@@ -1,0 +1,24 @@
+name: SYSTEM
+summary: stop or start the background merges of tables
+see-also: OPTIMIZE, CREATE TABLE
+
+SYNOPSIS
+       SYSTEM STOP MERGES [[schema.]table-name]
+       SYSTEM START MERGES [[schema.]table-name]
+
+DESCRIPTION
+       Stops or starts background merges for a table or every table.
+       The state is shared by sessions and lasts while the server is open.
+       OPTIMIZE of a stopped table returns MERGES_STOPPED.
+
+EXAMPLES
+       -- Keep the parts of one table as the inserts write them.
+       SYSTEM STOP MERGES events;
+       INSERT INTO events VALUES (1, 'a');
+       SELECT data_part_name FROM system.data_parts
+       WHERE is_active AND table_name = 'events';
+       SYSTEM START MERGES events;
+
+       -- Every table of the connection's databases.
+       SYSTEM STOP MERGES;
+       SYSTEM START MERGES;

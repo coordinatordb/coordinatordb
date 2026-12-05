@@ -1,0 +1,124 @@
+---
+title: "Logging and Audit Trail"
+description: "Configure server diagnostic logs, size-based rotation, and structured JSON Lines security audit logging."
+---
+
+CoordinatorDB supports two independent logging streams:
+
+1. **Diagnostic server logs** (`<logger>`) — Human-readable operational and query logs written to stderr and optionally rotated into `<log>` and `<errorlog>` files.
+2. **Security audit trail** (`<audit_log>`) — Append-only structured JSON Lines records for authentication attempts and statement outcomes, excluding SQL text and passwords.
+
+## Diagnostic Server Logs
+
+Every log event always goes to stderr (`console`). Adding a `<logger>` section to `config.xml` also writes records to disk with automatic size-based rotation:
+
+```xml
+<coordinator>
+  <logger>
+    <level>information</level>
+    <log>logs/coordinator-server.log</log>
+    <errorlog>logs/coordinator-server.err.log</errorlog>
+    <size>1000M</size>
+    <count>10</count>
+  </logger>
+</coordinator>
+```
+
+> Relative paths in `<log>`, `<errorlog>`, and `<audit_log>` resolve against the directory containing `config.xml`. Parent directories are created automatically at startup.
+
+### Log Levels
+
+`<level>` controls the least severe level written to files (it does not filter stderr):
+
+| Level | Events Written to `<log>` | Events Written to `<errorlog>` |
+|---|---|---|
+| `none` | Nothing (no log files opened) | Nothing |
+| `fatal` | `Fatal` only | `Fatal` only |
+| `error` | `Error`, `Fatal` | `Error`, `Fatal` |
+| `warning` | `Warning`, `Error`, `Fatal` | `Error`, `Fatal` |
+| `information` | `Information`, `Warning`, `Error`, `Fatal` | `Error`, `Fatal` |
+| `debug` (default) | All levels (`Debug` through `Fatal`) | `Error`, `Fatal` |
+
+### Log Line Format
+
+Each diagnostic record uses a consistent structure with microsecond local time, OS thread ID, query UUID (or empty `{}` outside a query), level, source component, and message:
+
+```text
+2026.10.22 18:44:22.729326 [ 37071306 ] {} <Information> Application: Starting CoordinatorDB 0.1.0
+2026.10.22 18:44:28.331955 [ 37071967 ] {} <Information> TCPServer: (from 127.0.0.1:53130) Client connected.
+2026.10.22 18:44:28.332410 [ 37071967 ] {3367f7cf-386d-4b39-b909-a335c4ec903c} <Debug> executeQuery: (from 127.0.0.1:53130)
+SELECT * FROM nope
+2026.10.22 18:44:28.333602 [ 37071967 ] {3367f7cf-386d-4b39-b909-a335c4ec903c} <Error> executeQuery: CoordinatorDB::Exception [code=1002 name=UNKNOWN_TABLE]: Unknown table nope (from 127.0.0.1:53130) (in query: SELECT * FROM nope) (elapsed: 0.001 sec)
+```
+
+### Log Sources
+
+| Source | What It Logs |
+|---|---|
+| `Application` | Startup banner, OS and available RAM, database open, bound addresses, and fatal startup errors. |
+| `TCPServer` | Native TCP client connect/disconnect events and socket accept or thread spawn failures. |
+| `TCPHandler` | Native wire protocol errors, refused handshakes, and broken sessions. |
+| `HTTPServer` | HTTP listener errors and socket warnings. |
+| `HTTPHandler` | HTTP authentication failures, bad request parameters, and admission rejections. |
+| `executeQuery` | Query start (`Debug`), query completion with row count and elapsed time (`Debug`), and query errors (`Error`, single-line with escaped control characters). |
+| `Logger` | Console-only error alerts if writing or rotating a log file fails (reported once per outage so a full disk never floods stderr). |
+
+### Size-Based Rotation
+
+- Before writing a record to a non-empty file, if the record would push the file past `<size>`, CoordinatorDB rotates `<file>` to `<file>.1`, shifts older archives up to `<file>.<count>`, and removes any archive above `<count>`.
+- Setting `<count>0</count>` truncates the active log file instead of keeping numbered archives.
+- A single record is never split across files; a record larger than `<size>` occupies its own file.
+- Lowering `<count>` removes excess numbered archives at the next server startup.
+- `<log>` and `<errorlog>` must resolve to different files, and neither may be a numbered archive (`.1`, `.2`, ...) of the other; otherwise startup fails with `CONFIGURATION_ERROR`.
+
+> When omitted from `config.xml`, `<size>` defaults to `100M` (100 MiB) and `<count>` defaults to `1`. The sample `config.xml` sets `1000M` and `10`. Binary units (`B`, `K`/`KB`/`KiB`, `M`/`MB`/`MiB`, `G`/`GB`/`GiB`) are case-insensitive and use powers of 1024.
+
+## Structured Security Audit Log
+
+Enable `<audit_log>` in `config.xml` to write one JSON object per line for every authentication attempt and every completed native or HTTP statement:
+
+```xml
+<coordinator>
+  <audit_log>logs/coordinator-audit.jsonl</audit_log>
+</coordinator>
+```
+
+The audit log **never writes SQL query text or passwords**, making it safe to forward directly to SIEM or compliance storage.
+
+### Authentication Audit Record
+
+```json
+{"timestamp_ns":1796126400123456789,"event":"authentication","interface":"native","user":"alice","peer":"127.0.0.1:53130","success":true}
+{"timestamp_ns":1796126401987654321,"event":"authentication","interface":"http","user":"bob","peer":"127.0.0.1:53142","success":false,"error_code":"AUTHENTICATION_FAILED"}
+```
+
+### Statement Audit Record
+
+```json
+{"timestamp_ns":1796126402555000000,"query_id":"3367f7cf-386d-4b39-b909-a335c4ec903c","interface":"http","user":"alice","peer":"127.0.0.1:53130","statement":"Select","success":true,"elapsed_ms":1.428}
+{"timestamp_ns":1796126403111000000,"query_id":"9a4e1b10-08df-4b92-8e1a-22c910a7f4e1","interface":"native","user":"alice","peer":"127.0.0.1:53130","statement":"Drop","success":false,"elapsed_ms":0.214,"error_code":"ACCESS_DENIED"}
+```
+
+### Audit Fields
+
+| Field | Present On | Description |
+|---|---|---|
+| `timestamp_ns` | All | Unix timestamp in nanoseconds when the event completed. |
+| `event` | Authentication | Literal `"authentication"`. |
+| `query_id` | Statement | UUIDv4 query identifier matching diagnostic logs and `system.running_queries`. |
+| `interface` | All | `"native"` or `"http"`. |
+| `user` | All | Authenticated (or attempted) username. |
+| `peer` | All | Client socket address (`IP:port`). |
+| `statement` | Statement | High-level statement kind (such as `Select`, `Insert`, `Create`, `Change`, `Drop`). |
+| `success` | All | `true` or `false`. |
+| `elapsed_ms` | Statement | Execution duration in milliseconds (3 decimal places). |
+| `error_code` | Failures only | Stable symbolic error code name (such as `ACCESS_DENIED` or `AUTHENTICATION_FAILED`). |
+
+> `<audit_log>` is append-only and does not perform built-in size rotation. Use an external tool such as `logrotate` (with `copytruncate`) or ship lines continuously if audit volume is high.
+
+## See Also
+
+- [Server Configuration (config.xml)](configuration/server.mdx)
+- [Authentication, RBAC, and TLS](server/security.mdx)
+- [Error Codes](error_codes.mdx)
+- [Errors (`system.errors`)](../sql/meta/errors.mdx)

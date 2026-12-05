@@ -1,0 +1,5450 @@
+# Result type of fn(a[, b]) over non-constant values: fn<TAB>A[<TAB>B].
+plus	UInt8	UInt8
+plus	UInt8	UInt16
+plus	UInt8	UInt32
+plus	UInt8	UInt64
+plus	UInt8	UInt128
+plus	UInt8	UInt256
+plus	UInt8	Int8
+plus	UInt8	Int16
+plus	UInt8	Int32
+plus	UInt8	Int64
+plus	UInt8	Int128
+plus	UInt8	Int256
+plus	UInt8	BFloat16
+plus	UInt8	Float32
+plus	UInt8	Float64
+plus	UInt8	Decimal(9, 2)
+plus	UInt8	Decimal(18, 4)
+plus	UInt8	Decimal(38, 10)
+plus	UInt8	Decimal(76, 20)
+plus	UInt8	Bool
+plus	UInt16	UInt8
+plus	UInt16	UInt16
+plus	UInt16	UInt32
+plus	UInt16	UInt64
+plus	UInt16	UInt128
+plus	UInt16	UInt256
+plus	UInt16	Int8
+plus	UInt16	Int16
+plus	UInt16	Int32
+plus	UInt16	Int64
+plus	UInt16	Int128
+plus	UInt16	Int256
+plus	UInt16	BFloat16
+plus	UInt16	Float32
+plus	UInt16	Float64
+plus	UInt16	Decimal(9, 2)
+plus	UInt16	Decimal(18, 4)
+plus	UInt16	Decimal(38, 10)
+plus	UInt16	Decimal(76, 20)
+plus	UInt16	Bool
+plus	UInt32	UInt8
+plus	UInt32	UInt16
+plus	UInt32	UInt32
+plus	UInt32	UInt64
+plus	UInt32	UInt128
+plus	UInt32	UInt256
+plus	UInt32	Int8
+plus	UInt32	Int16
+plus	UInt32	Int32
+plus	UInt32	Int64
+plus	UInt32	Int128
+plus	UInt32	Int256
+plus	UInt32	BFloat16
+plus	UInt32	Float32
+plus	UInt32	Float64
+plus	UInt32	Decimal(9, 2)
+plus	UInt32	Decimal(18, 4)
+plus	UInt32	Decimal(38, 10)
+plus	UInt32	Decimal(76, 20)
+plus	UInt32	Bool
+plus	UInt64	UInt8
+plus	UInt64	UInt16
+plus	UInt64	UInt32
+plus	UInt64	UInt64
+plus	UInt64	UInt128
+plus	UInt64	UInt256
+plus	UInt64	Int8
+plus	UInt64	Int16
+plus	UInt64	Int32
+plus	UInt64	Int64
+plus	UInt64	Int128
+plus	UInt64	Int256
+plus	UInt64	BFloat16
+plus	UInt64	Float32
+plus	UInt64	Float64
+plus	UInt64	Decimal(9, 2)
+plus	UInt64	Decimal(18, 4)
+plus	UInt64	Decimal(38, 10)
+plus	UInt64	Decimal(76, 20)
+plus	UInt64	Bool
+plus	UInt128	UInt8
+plus	UInt128	UInt16
+plus	UInt128	UInt32
+plus	UInt128	UInt64
+plus	UInt128	UInt128
+plus	UInt128	UInt256
+plus	UInt128	Int8
+plus	UInt128	Int16
+plus	UInt128	Int32
+plus	UInt128	Int64
+plus	UInt128	Int128
+plus	UInt128	Int256
+plus	UInt128	BFloat16
+plus	UInt128	Float32
+plus	UInt128	Float64
+plus	UInt128	Decimal(9, 2)
+plus	UInt128	Decimal(18, 4)
+plus	UInt128	Decimal(38, 10)
+plus	UInt128	Decimal(76, 20)
+plus	UInt128	Bool
+plus	UInt256	UInt8
+plus	UInt256	UInt16
+plus	UInt256	UInt32
+plus	UInt256	UInt64
+plus	UInt256	UInt128
+plus	UInt256	UInt256
+plus	UInt256	Int8
+plus	UInt256	Int16
+plus	UInt256	Int32
+plus	UInt256	Int64
+plus	UInt256	Int128
+plus	UInt256	Int256
+plus	UInt256	BFloat16
+plus	UInt256	Float32
+plus	UInt256	Float64
+plus	UInt256	Decimal(9, 2)
+plus	UInt256	Decimal(18, 4)
+plus	UInt256	Decimal(38, 10)
+plus	UInt256	Decimal(76, 20)
+plus	UInt256	Bool
+plus	Int8	UInt8
+plus	Int8	UInt16
+plus	Int8	UInt32
+plus	Int8	UInt64
+plus	Int8	UInt128
+plus	Int8	UInt256
+plus	Int8	Int8
+plus	Int8	Int16
+plus	Int8	Int32
+plus	Int8	Int64
+plus	Int8	Int128
+plus	Int8	Int256
+plus	Int8	BFloat16
+plus	Int8	Float32
+plus	Int8	Float64
+plus	Int8	Decimal(9, 2)
+plus	Int8	Decimal(18, 4)
+plus	Int8	Decimal(38, 10)
+plus	Int8	Decimal(76, 20)
+plus	Int8	Bool
+plus	Int16	UInt8
+plus	Int16	UInt16
+plus	Int16	UInt32
+plus	Int16	UInt64
+plus	Int16	UInt128
+plus	Int16	UInt256
+plus	Int16	Int8
+plus	Int16	Int16
+plus	Int16	Int32
+plus	Int16	Int64
+plus	Int16	Int128
+plus	Int16	Int256
+plus	Int16	BFloat16
+plus	Int16	Float32
+plus	Int16	Float64
+plus	Int16	Decimal(9, 2)
+plus	Int16	Decimal(18, 4)
+plus	Int16	Decimal(38, 10)
+plus	Int16	Decimal(76, 20)
+plus	Int16	Bool
+plus	Int32	UInt8
+plus	Int32	UInt16
+plus	Int32	UInt32
+plus	Int32	UInt64
+plus	Int32	UInt128
+plus	Int32	UInt256
+plus	Int32	Int8
+plus	Int32	Int16
+plus	Int32	Int32
+plus	Int32	Int64
+plus	Int32	Int128
+plus	Int32	Int256
+plus	Int32	BFloat16
+plus	Int32	Float32
+plus	Int32	Float64
+plus	Int32	Decimal(9, 2)
+plus	Int32	Decimal(18, 4)
+plus	Int32	Decimal(38, 10)
+plus	Int32	Decimal(76, 20)
+plus	Int32	Bool
+plus	Int64	UInt8
+plus	Int64	UInt16
+plus	Int64	UInt32
+plus	Int64	UInt64
+plus	Int64	UInt128
+plus	Int64	UInt256
+plus	Int64	Int8
+plus	Int64	Int16
+plus	Int64	Int32
+plus	Int64	Int64
+plus	Int64	Int128
+plus	Int64	Int256
+plus	Int64	BFloat16
+plus	Int64	Float32
+plus	Int64	Float64
+plus	Int64	Decimal(9, 2)
+plus	Int64	Decimal(18, 4)
+plus	Int64	Decimal(38, 10)
+plus	Int64	Decimal(76, 20)
+plus	Int64	Bool
+plus	Int128	UInt8
+plus	Int128	UInt16
+plus	Int128	UInt32
+plus	Int128	UInt64
+plus	Int128	UInt128
+plus	Int128	UInt256
+plus	Int128	Int8
+plus	Int128	Int16
+plus	Int128	Int32
+plus	Int128	Int64
+plus	Int128	Int128
+plus	Int128	Int256
+plus	Int128	BFloat16
+plus	Int128	Float32
+plus	Int128	Float64
+plus	Int128	Decimal(9, 2)
+plus	Int128	Decimal(18, 4)
+plus	Int128	Decimal(38, 10)
+plus	Int128	Decimal(76, 20)
+plus	Int128	Bool
+plus	Int256	UInt8
+plus	Int256	UInt16
+plus	Int256	UInt32
+plus	Int256	UInt64
+plus	Int256	UInt128
+plus	Int256	UInt256
+plus	Int256	Int8
+plus	Int256	Int16
+plus	Int256	Int32
+plus	Int256	Int64
+plus	Int256	Int128
+plus	Int256	Int256
+plus	Int256	BFloat16
+plus	Int256	Float32
+plus	Int256	Float64
+plus	Int256	Decimal(9, 2)
+plus	Int256	Decimal(18, 4)
+plus	Int256	Decimal(38, 10)
+plus	Int256	Decimal(76, 20)
+plus	Int256	Bool
+plus	BFloat16	UInt8
+plus	BFloat16	UInt16
+plus	BFloat16	UInt32
+plus	BFloat16	UInt64
+plus	BFloat16	UInt128
+plus	BFloat16	UInt256
+plus	BFloat16	Int8
+plus	BFloat16	Int16
+plus	BFloat16	Int32
+plus	BFloat16	Int64
+plus	BFloat16	Int128
+plus	BFloat16	Int256
+plus	BFloat16	BFloat16
+plus	BFloat16	Float32
+plus	BFloat16	Float64
+plus	BFloat16	Decimal(9, 2)
+plus	BFloat16	Decimal(18, 4)
+plus	BFloat16	Decimal(38, 10)
+plus	BFloat16	Decimal(76, 20)
+plus	BFloat16	Bool
+plus	Float32	UInt8
+plus	Float32	UInt16
+plus	Float32	UInt32
+plus	Float32	UInt64
+plus	Float32	UInt128
+plus	Float32	UInt256
+plus	Float32	Int8
+plus	Float32	Int16
+plus	Float32	Int32
+plus	Float32	Int64
+plus	Float32	Int128
+plus	Float32	Int256
+plus	Float32	BFloat16
+plus	Float32	Float32
+plus	Float32	Float64
+plus	Float32	Decimal(9, 2)
+plus	Float32	Decimal(18, 4)
+plus	Float32	Decimal(38, 10)
+plus	Float32	Decimal(76, 20)
+plus	Float32	Bool
+plus	Float64	UInt8
+plus	Float64	UInt16
+plus	Float64	UInt32
+plus	Float64	UInt64
+plus	Float64	UInt128
+plus	Float64	UInt256
+plus	Float64	Int8
+plus	Float64	Int16
+plus	Float64	Int32
+plus	Float64	Int64
+plus	Float64	Int128
+plus	Float64	Int256
+plus	Float64	BFloat16
+plus	Float64	Float32
+plus	Float64	Float64
+plus	Float64	Decimal(9, 2)
+plus	Float64	Decimal(18, 4)
+plus	Float64	Decimal(38, 10)
+plus	Float64	Decimal(76, 20)
+plus	Float64	Bool
+plus	Decimal(9, 2)	UInt8
+plus	Decimal(9, 2)	UInt16
+plus	Decimal(9, 2)	UInt32
+plus	Decimal(9, 2)	UInt64
+plus	Decimal(9, 2)	UInt128
+plus	Decimal(9, 2)	UInt256
+plus	Decimal(9, 2)	Int8
+plus	Decimal(9, 2)	Int16
+plus	Decimal(9, 2)	Int32
+plus	Decimal(9, 2)	Int64
+plus	Decimal(9, 2)	Int128
+plus	Decimal(9, 2)	Int256
+plus	Decimal(9, 2)	BFloat16
+plus	Decimal(9, 2)	Float32
+plus	Decimal(9, 2)	Float64
+plus	Decimal(9, 2)	Decimal(9, 2)
+plus	Decimal(9, 2)	Decimal(18, 4)
+plus	Decimal(9, 2)	Decimal(38, 10)
+plus	Decimal(9, 2)	Decimal(76, 20)
+plus	Decimal(9, 2)	Bool
+plus	Decimal(18, 4)	UInt8
+plus	Decimal(18, 4)	UInt16
+plus	Decimal(18, 4)	UInt32
+plus	Decimal(18, 4)	UInt64
+plus	Decimal(18, 4)	UInt128
+plus	Decimal(18, 4)	UInt256
+plus	Decimal(18, 4)	Int8
+plus	Decimal(18, 4)	Int16
+plus	Decimal(18, 4)	Int32
+plus	Decimal(18, 4)	Int64
+plus	Decimal(18, 4)	Int128
+plus	Decimal(18, 4)	Int256
+plus	Decimal(18, 4)	BFloat16
+plus	Decimal(18, 4)	Float32
+plus	Decimal(18, 4)	Float64
+plus	Decimal(18, 4)	Decimal(9, 2)
+plus	Decimal(18, 4)	Decimal(18, 4)
+plus	Decimal(18, 4)	Decimal(38, 10)
+plus	Decimal(18, 4)	Decimal(76, 20)
+plus	Decimal(18, 4)	Bool
+plus	Decimal(38, 10)	UInt8
+plus	Decimal(38, 10)	UInt16
+plus	Decimal(38, 10)	UInt32
+plus	Decimal(38, 10)	UInt64
+plus	Decimal(38, 10)	UInt128
+plus	Decimal(38, 10)	UInt256
+plus	Decimal(38, 10)	Int8
+plus	Decimal(38, 10)	Int16
+plus	Decimal(38, 10)	Int32
+plus	Decimal(38, 10)	Int64
+plus	Decimal(38, 10)	Int128
+plus	Decimal(38, 10)	Int256
+plus	Decimal(38, 10)	BFloat16
+plus	Decimal(38, 10)	Float32
+plus	Decimal(38, 10)	Float64
+plus	Decimal(38, 10)	Decimal(9, 2)
+plus	Decimal(38, 10)	Decimal(18, 4)
+plus	Decimal(38, 10)	Decimal(38, 10)
+plus	Decimal(38, 10)	Decimal(76, 20)
+plus	Decimal(38, 10)	Bool
+plus	Decimal(76, 20)	UInt8
+plus	Decimal(76, 20)	UInt16
+plus	Decimal(76, 20)	UInt32
+plus	Decimal(76, 20)	UInt64
+plus	Decimal(76, 20)	UInt128
+plus	Decimal(76, 20)	UInt256
+plus	Decimal(76, 20)	Int8
+plus	Decimal(76, 20)	Int16
+plus	Decimal(76, 20)	Int32
+plus	Decimal(76, 20)	Int64
+plus	Decimal(76, 20)	Int128
+plus	Decimal(76, 20)	Int256
+plus	Decimal(76, 20)	BFloat16
+plus	Decimal(76, 20)	Float32
+plus	Decimal(76, 20)	Float64
+plus	Decimal(76, 20)	Decimal(9, 2)
+plus	Decimal(76, 20)	Decimal(18, 4)
+plus	Decimal(76, 20)	Decimal(38, 10)
+plus	Decimal(76, 20)	Decimal(76, 20)
+plus	Decimal(76, 20)	Bool
+plus	Bool	UInt8
+plus	Bool	UInt16
+plus	Bool	UInt32
+plus	Bool	UInt64
+plus	Bool	UInt128
+plus	Bool	UInt256
+plus	Bool	Int8
+plus	Bool	Int16
+plus	Bool	Int32
+plus	Bool	Int64
+plus	Bool	Int128
+plus	Bool	Int256
+plus	Bool	BFloat16
+plus	Bool	Float32
+plus	Bool	Float64
+plus	Bool	Decimal(9, 2)
+plus	Bool	Decimal(18, 4)
+plus	Bool	Decimal(38, 10)
+plus	Bool	Decimal(76, 20)
+plus	Bool	Bool
+minus	UInt8	UInt8
+minus	UInt8	UInt16
+minus	UInt8	UInt32
+minus	UInt8	UInt64
+minus	UInt8	UInt128
+minus	UInt8	UInt256
+minus	UInt8	Int8
+minus	UInt8	Int16
+minus	UInt8	Int32
+minus	UInt8	Int64
+minus	UInt8	Int128
+minus	UInt8	Int256
+minus	UInt8	BFloat16
+minus	UInt8	Float32
+minus	UInt8	Float64
+minus	UInt8	Decimal(9, 2)
+minus	UInt8	Decimal(18, 4)
+minus	UInt8	Decimal(38, 10)
+minus	UInt8	Decimal(76, 20)
+minus	UInt8	Bool
+minus	UInt16	UInt8
+minus	UInt16	UInt16
+minus	UInt16	UInt32
+minus	UInt16	UInt64
+minus	UInt16	UInt128
+minus	UInt16	UInt256
+minus	UInt16	Int8
+minus	UInt16	Int16
+minus	UInt16	Int32
+minus	UInt16	Int64
+minus	UInt16	Int128
+minus	UInt16	Int256
+minus	UInt16	BFloat16
+minus	UInt16	Float32
+minus	UInt16	Float64
+minus	UInt16	Decimal(9, 2)
+minus	UInt16	Decimal(18, 4)
+minus	UInt16	Decimal(38, 10)
+minus	UInt16	Decimal(76, 20)
+minus	UInt16	Bool
+minus	UInt32	UInt8
+minus	UInt32	UInt16
+minus	UInt32	UInt32
+minus	UInt32	UInt64
+minus	UInt32	UInt128
+minus	UInt32	UInt256
+minus	UInt32	Int8
+minus	UInt32	Int16
+minus	UInt32	Int32
+minus	UInt32	Int64
+minus	UInt32	Int128
+minus	UInt32	Int256
+minus	UInt32	BFloat16
+minus	UInt32	Float32
+minus	UInt32	Float64
+minus	UInt32	Decimal(9, 2)
+minus	UInt32	Decimal(18, 4)
+minus	UInt32	Decimal(38, 10)
+minus	UInt32	Decimal(76, 20)
+minus	UInt32	Bool
+minus	UInt64	UInt8
+minus	UInt64	UInt16
+minus	UInt64	UInt32
+minus	UInt64	UInt64
+minus	UInt64	UInt128
+minus	UInt64	UInt256
+minus	UInt64	Int8
+minus	UInt64	Int16
+minus	UInt64	Int32
+minus	UInt64	Int64
+minus	UInt64	Int128
+minus	UInt64	Int256
+minus	UInt64	BFloat16
+minus	UInt64	Float32
+minus	UInt64	Float64
+minus	UInt64	Decimal(9, 2)
+minus	UInt64	Decimal(18, 4)
+minus	UInt64	Decimal(38, 10)
+minus	UInt64	Decimal(76, 20)
+minus	UInt64	Bool
+minus	UInt128	UInt8
+minus	UInt128	UInt16
+minus	UInt128	UInt32
+minus	UInt128	UInt64
+minus	UInt128	UInt128
+minus	UInt128	UInt256
+minus	UInt128	Int8
+minus	UInt128	Int16
+minus	UInt128	Int32
+minus	UInt128	Int64
+minus	UInt128	Int128
+minus	UInt128	Int256
+minus	UInt128	BFloat16
+minus	UInt128	Float32
+minus	UInt128	Float64
+minus	UInt128	Decimal(9, 2)
+minus	UInt128	Decimal(18, 4)
+minus	UInt128	Decimal(38, 10)
+minus	UInt128	Decimal(76, 20)
+minus	UInt128	Bool
+minus	UInt256	UInt8
+minus	UInt256	UInt16
+minus	UInt256	UInt32
+minus	UInt256	UInt64
+minus	UInt256	UInt128
+minus	UInt256	UInt256
+minus	UInt256	Int8
+minus	UInt256	Int16
+minus	UInt256	Int32
+minus	UInt256	Int64
+minus	UInt256	Int128
+minus	UInt256	Int256
+minus	UInt256	BFloat16
+minus	UInt256	Float32
+minus	UInt256	Float64
+minus	UInt256	Decimal(9, 2)
+minus	UInt256	Decimal(18, 4)
+minus	UInt256	Decimal(38, 10)
+minus	UInt256	Decimal(76, 20)
+minus	UInt256	Bool
+minus	Int8	UInt8
+minus	Int8	UInt16
+minus	Int8	UInt32
+minus	Int8	UInt64
+minus	Int8	UInt128
+minus	Int8	UInt256
+minus	Int8	Int8
+minus	Int8	Int16
+minus	Int8	Int32
+minus	Int8	Int64
+minus	Int8	Int128
+minus	Int8	Int256
+minus	Int8	BFloat16
+minus	Int8	Float32
+minus	Int8	Float64
+minus	Int8	Decimal(9, 2)
+minus	Int8	Decimal(18, 4)
+minus	Int8	Decimal(38, 10)
+minus	Int8	Decimal(76, 20)
+minus	Int8	Bool
+minus	Int16	UInt8
+minus	Int16	UInt16
+minus	Int16	UInt32
+minus	Int16	UInt64
+minus	Int16	UInt128
+minus	Int16	UInt256
+minus	Int16	Int8
+minus	Int16	Int16
+minus	Int16	Int32
+minus	Int16	Int64
+minus	Int16	Int128
+minus	Int16	Int256
+minus	Int16	BFloat16
+minus	Int16	Float32
+minus	Int16	Float64
+minus	Int16	Decimal(9, 2)
+minus	Int16	Decimal(18, 4)
+minus	Int16	Decimal(38, 10)
+minus	Int16	Decimal(76, 20)
+minus	Int16	Bool
+minus	Int32	UInt8
+minus	Int32	UInt16
+minus	Int32	UInt32
+minus	Int32	UInt64
+minus	Int32	UInt128
+minus	Int32	UInt256
+minus	Int32	Int8
+minus	Int32	Int16
+minus	Int32	Int32
+minus	Int32	Int64
+minus	Int32	Int128
+minus	Int32	Int256
+minus	Int32	BFloat16
+minus	Int32	Float32
+minus	Int32	Float64
+minus	Int32	Decimal(9, 2)
+minus	Int32	Decimal(18, 4)
+minus	Int32	Decimal(38, 10)
+minus	Int32	Decimal(76, 20)
+minus	Int32	Bool
+minus	Int64	UInt8
+minus	Int64	UInt16
+minus	Int64	UInt32
+minus	Int64	UInt64
+minus	Int64	UInt128
+minus	Int64	UInt256
+minus	Int64	Int8
+minus	Int64	Int16
+minus	Int64	Int32
+minus	Int64	Int64
+minus	Int64	Int128
+minus	Int64	Int256
+minus	Int64	BFloat16
+minus	Int64	Float32
+minus	Int64	Float64
+minus	Int64	Decimal(9, 2)
+minus	Int64	Decimal(18, 4)
+minus	Int64	Decimal(38, 10)
+minus	Int64	Decimal(76, 20)
+minus	Int64	Bool
+minus	Int128	UInt8
+minus	Int128	UInt16
+minus	Int128	UInt32
+minus	Int128	UInt64
+minus	Int128	UInt128
+minus	Int128	UInt256
+minus	Int128	Int8
+minus	Int128	Int16
+minus	Int128	Int32
+minus	Int128	Int64
+minus	Int128	Int128
+minus	Int128	Int256
+minus	Int128	BFloat16
+minus	Int128	Float32
+minus	Int128	Float64
+minus	Int128	Decimal(9, 2)
+minus	Int128	Decimal(18, 4)
+minus	Int128	Decimal(38, 10)
+minus	Int128	Decimal(76, 20)
+minus	Int128	Bool
+minus	Int256	UInt8
+minus	Int256	UInt16
+minus	Int256	UInt32
+minus	Int256	UInt64
+minus	Int256	UInt128
+minus	Int256	UInt256
+minus	Int256	Int8
+minus	Int256	Int16
+minus	Int256	Int32
+minus	Int256	Int64
+minus	Int256	Int128
+minus	Int256	Int256
+minus	Int256	BFloat16
+minus	Int256	Float32
+minus	Int256	Float64
+minus	Int256	Decimal(9, 2)
+minus	Int256	Decimal(18, 4)
+minus	Int256	Decimal(38, 10)
+minus	Int256	Decimal(76, 20)
+minus	Int256	Bool
+minus	BFloat16	UInt8
+minus	BFloat16	UInt16
+minus	BFloat16	UInt32
+minus	BFloat16	UInt64
+minus	BFloat16	UInt128
+minus	BFloat16	UInt256
+minus	BFloat16	Int8
+minus	BFloat16	Int16
+minus	BFloat16	Int32
+minus	BFloat16	Int64
+minus	BFloat16	Int128
+minus	BFloat16	Int256
+minus	BFloat16	BFloat16
+minus	BFloat16	Float32
+minus	BFloat16	Float64
+minus	BFloat16	Decimal(9, 2)
+minus	BFloat16	Decimal(18, 4)
+minus	BFloat16	Decimal(38, 10)
+minus	BFloat16	Decimal(76, 20)
+minus	BFloat16	Bool
+minus	Float32	UInt8
+minus	Float32	UInt16
+minus	Float32	UInt32
+minus	Float32	UInt64
+minus	Float32	UInt128
+minus	Float32	UInt256
+minus	Float32	Int8
+minus	Float32	Int16
+minus	Float32	Int32
+minus	Float32	Int64
+minus	Float32	Int128
+minus	Float32	Int256
+minus	Float32	BFloat16
+minus	Float32	Float32
+minus	Float32	Float64
+minus	Float32	Decimal(9, 2)
+minus	Float32	Decimal(18, 4)
+minus	Float32	Decimal(38, 10)
+minus	Float32	Decimal(76, 20)
+minus	Float32	Bool
+minus	Float64	UInt8
+minus	Float64	UInt16
+minus	Float64	UInt32
+minus	Float64	UInt64
+minus	Float64	UInt128
+minus	Float64	UInt256
+minus	Float64	Int8
+minus	Float64	Int16
+minus	Float64	Int32
+minus	Float64	Int64
+minus	Float64	Int128
+minus	Float64	Int256
+minus	Float64	BFloat16
+minus	Float64	Float32
+minus	Float64	Float64
+minus	Float64	Decimal(9, 2)
+minus	Float64	Decimal(18, 4)
+minus	Float64	Decimal(38, 10)
+minus	Float64	Decimal(76, 20)
+minus	Float64	Bool
+minus	Decimal(9, 2)	UInt8
+minus	Decimal(9, 2)	UInt16
+minus	Decimal(9, 2)	UInt32
+minus	Decimal(9, 2)	UInt64
+minus	Decimal(9, 2)	UInt128
+minus	Decimal(9, 2)	UInt256
+minus	Decimal(9, 2)	Int8
+minus	Decimal(9, 2)	Int16
+minus	Decimal(9, 2)	Int32
+minus	Decimal(9, 2)	Int64
+minus	Decimal(9, 2)	Int128
+minus	Decimal(9, 2)	Int256
+minus	Decimal(9, 2)	BFloat16
+minus	Decimal(9, 2)	Float32
+minus	Decimal(9, 2)	Float64
+minus	Decimal(9, 2)	Decimal(9, 2)
+minus	Decimal(9, 2)	Decimal(18, 4)
+minus	Decimal(9, 2)	Decimal(38, 10)
+minus	Decimal(9, 2)	Decimal(76, 20)
+minus	Decimal(9, 2)	Bool
+minus	Decimal(18, 4)	UInt8
+minus	Decimal(18, 4)	UInt16
+minus	Decimal(18, 4)	UInt32
+minus	Decimal(18, 4)	UInt64
+minus	Decimal(18, 4)	UInt128
+minus	Decimal(18, 4)	UInt256
+minus	Decimal(18, 4)	Int8
+minus	Decimal(18, 4)	Int16
+minus	Decimal(18, 4)	Int32
+minus	Decimal(18, 4)	Int64
+minus	Decimal(18, 4)	Int128
+minus	Decimal(18, 4)	Int256
+minus	Decimal(18, 4)	BFloat16
+minus	Decimal(18, 4)	Float32
+minus	Decimal(18, 4)	Float64
+minus	Decimal(18, 4)	Decimal(9, 2)
+minus	Decimal(18, 4)	Decimal(18, 4)
+minus	Decimal(18, 4)	Decimal(38, 10)
+minus	Decimal(18, 4)	Decimal(76, 20)
+minus	Decimal(18, 4)	Bool
+minus	Decimal(38, 10)	UInt8
+minus	Decimal(38, 10)	UInt16
+minus	Decimal(38, 10)	UInt32
+minus	Decimal(38, 10)	UInt64
+minus	Decimal(38, 10)	UInt128
+minus	Decimal(38, 10)	UInt256
+minus	Decimal(38, 10)	Int8
+minus	Decimal(38, 10)	Int16
+minus	Decimal(38, 10)	Int32
+minus	Decimal(38, 10)	Int64
+minus	Decimal(38, 10)	Int128
+minus	Decimal(38, 10)	Int256
+minus	Decimal(38, 10)	BFloat16
+minus	Decimal(38, 10)	Float32
+minus	Decimal(38, 10)	Float64
+minus	Decimal(38, 10)	Decimal(9, 2)
+minus	Decimal(38, 10)	Decimal(18, 4)
+minus	Decimal(38, 10)	Decimal(38, 10)
+minus	Decimal(38, 10)	Decimal(76, 20)
+minus	Decimal(38, 10)	Bool
+minus	Decimal(76, 20)	UInt8
+minus	Decimal(76, 20)	UInt16
+minus	Decimal(76, 20)	UInt32
+minus	Decimal(76, 20)	UInt64
+minus	Decimal(76, 20)	UInt128
+minus	Decimal(76, 20)	UInt256
+minus	Decimal(76, 20)	Int8
+minus	Decimal(76, 20)	Int16
+minus	Decimal(76, 20)	Int32
+minus	Decimal(76, 20)	Int64
+minus	Decimal(76, 20)	Int128
+minus	Decimal(76, 20)	Int256
+minus	Decimal(76, 20)	BFloat16
+minus	Decimal(76, 20)	Float32
+minus	Decimal(76, 20)	Float64
+minus	Decimal(76, 20)	Decimal(9, 2)
+minus	Decimal(76, 20)	Decimal(18, 4)
+minus	Decimal(76, 20)	Decimal(38, 10)
+minus	Decimal(76, 20)	Decimal(76, 20)
+minus	Decimal(76, 20)	Bool
+minus	Bool	UInt8
+minus	Bool	UInt16
+minus	Bool	UInt32
+minus	Bool	UInt64
+minus	Bool	UInt128
+minus	Bool	UInt256
+minus	Bool	Int8
+minus	Bool	Int16
+minus	Bool	Int32
+minus	Bool	Int64
+minus	Bool	Int128
+minus	Bool	Int256
+minus	Bool	BFloat16
+minus	Bool	Float32
+minus	Bool	Float64
+minus	Bool	Decimal(9, 2)
+minus	Bool	Decimal(18, 4)
+minus	Bool	Decimal(38, 10)
+minus	Bool	Decimal(76, 20)
+minus	Bool	Bool
+multiply	UInt8	UInt8
+multiply	UInt8	UInt16
+multiply	UInt8	UInt32
+multiply	UInt8	UInt64
+multiply	UInt8	UInt128
+multiply	UInt8	UInt256
+multiply	UInt8	Int8
+multiply	UInt8	Int16
+multiply	UInt8	Int32
+multiply	UInt8	Int64
+multiply	UInt8	Int128
+multiply	UInt8	Int256
+multiply	UInt8	BFloat16
+multiply	UInt8	Float32
+multiply	UInt8	Float64
+multiply	UInt8	Decimal(9, 2)
+multiply	UInt8	Decimal(18, 4)
+multiply	UInt8	Decimal(38, 10)
+multiply	UInt8	Decimal(76, 20)
+multiply	UInt8	Bool
+multiply	UInt16	UInt8
+multiply	UInt16	UInt16
+multiply	UInt16	UInt32
+multiply	UInt16	UInt64
+multiply	UInt16	UInt128
+multiply	UInt16	UInt256
+multiply	UInt16	Int8
+multiply	UInt16	Int16
+multiply	UInt16	Int32
+multiply	UInt16	Int64
+multiply	UInt16	Int128
+multiply	UInt16	Int256
+multiply	UInt16	BFloat16
+multiply	UInt16	Float32
+multiply	UInt16	Float64
+multiply	UInt16	Decimal(9, 2)
+multiply	UInt16	Decimal(18, 4)
+multiply	UInt16	Decimal(38, 10)
+multiply	UInt16	Decimal(76, 20)
+multiply	UInt16	Bool
+multiply	UInt32	UInt8
+multiply	UInt32	UInt16
+multiply	UInt32	UInt32
+multiply	UInt32	UInt64
+multiply	UInt32	UInt128
+multiply	UInt32	UInt256
+multiply	UInt32	Int8
+multiply	UInt32	Int16
+multiply	UInt32	Int32
+multiply	UInt32	Int64
+multiply	UInt32	Int128
+multiply	UInt32	Int256
+multiply	UInt32	BFloat16
+multiply	UInt32	Float32
+multiply	UInt32	Float64
+multiply	UInt32	Decimal(9, 2)
+multiply	UInt32	Decimal(18, 4)
+multiply	UInt32	Decimal(38, 10)
+multiply	UInt32	Decimal(76, 20)
+multiply	UInt32	Bool
+multiply	UInt64	UInt8
+multiply	UInt64	UInt16
+multiply	UInt64	UInt32
+multiply	UInt64	UInt64
+multiply	UInt64	UInt128
+multiply	UInt64	UInt256
+multiply	UInt64	Int8
+multiply	UInt64	Int16
+multiply	UInt64	Int32
+multiply	UInt64	Int64
+multiply	UInt64	Int128
+multiply	UInt64	Int256
+multiply	UInt64	BFloat16
+multiply	UInt64	Float32
+multiply	UInt64	Float64
+multiply	UInt64	Decimal(9, 2)
+multiply	UInt64	Decimal(18, 4)
+multiply	UInt64	Decimal(38, 10)
+multiply	UInt64	Decimal(76, 20)
+multiply	UInt64	Bool
+multiply	UInt128	UInt8
+multiply	UInt128	UInt16
+multiply	UInt128	UInt32
+multiply	UInt128	UInt64
+multiply	UInt128	UInt128
+multiply	UInt128	UInt256
+multiply	UInt128	Int8
+multiply	UInt128	Int16
+multiply	UInt128	Int32
+multiply	UInt128	Int64
+multiply	UInt128	Int128
+multiply	UInt128	Int256
+multiply	UInt128	BFloat16
+multiply	UInt128	Float32
+multiply	UInt128	Float64
+multiply	UInt128	Decimal(9, 2)
+multiply	UInt128	Decimal(18, 4)
+multiply	UInt128	Decimal(38, 10)
+multiply	UInt128	Decimal(76, 20)
+multiply	UInt128	Bool
+multiply	UInt256	UInt8
+multiply	UInt256	UInt16
+multiply	UInt256	UInt32
+multiply	UInt256	UInt64
+multiply	UInt256	UInt128
+multiply	UInt256	UInt256
+multiply	UInt256	Int8
+multiply	UInt256	Int16
+multiply	UInt256	Int32
+multiply	UInt256	Int64
+multiply	UInt256	Int128
+multiply	UInt256	Int256
+multiply	UInt256	BFloat16
+multiply	UInt256	Float32
+multiply	UInt256	Float64
+multiply	UInt256	Decimal(9, 2)
+multiply	UInt256	Decimal(18, 4)
+multiply	UInt256	Decimal(38, 10)
+multiply	UInt256	Decimal(76, 20)
+multiply	UInt256	Bool
+multiply	Int8	UInt8
+multiply	Int8	UInt16
+multiply	Int8	UInt32
+multiply	Int8	UInt64
+multiply	Int8	UInt128
+multiply	Int8	UInt256
+multiply	Int8	Int8
+multiply	Int8	Int16
+multiply	Int8	Int32
+multiply	Int8	Int64
+multiply	Int8	Int128
+multiply	Int8	Int256
+multiply	Int8	BFloat16
+multiply	Int8	Float32
+multiply	Int8	Float64
+multiply	Int8	Decimal(9, 2)
+multiply	Int8	Decimal(18, 4)
+multiply	Int8	Decimal(38, 10)
+multiply	Int8	Decimal(76, 20)
+multiply	Int8	Bool
+multiply	Int16	UInt8
+multiply	Int16	UInt16
+multiply	Int16	UInt32
+multiply	Int16	UInt64
+multiply	Int16	UInt128
+multiply	Int16	UInt256
+multiply	Int16	Int8
+multiply	Int16	Int16
+multiply	Int16	Int32
+multiply	Int16	Int64
+multiply	Int16	Int128
+multiply	Int16	Int256
+multiply	Int16	BFloat16
+multiply	Int16	Float32
+multiply	Int16	Float64
+multiply	Int16	Decimal(9, 2)
+multiply	Int16	Decimal(18, 4)
+multiply	Int16	Decimal(38, 10)
+multiply	Int16	Decimal(76, 20)
+multiply	Int16	Bool
+multiply	Int32	UInt8
+multiply	Int32	UInt16
+multiply	Int32	UInt32
+multiply	Int32	UInt64
+multiply	Int32	UInt128
+multiply	Int32	UInt256
+multiply	Int32	Int8
+multiply	Int32	Int16
+multiply	Int32	Int32
+multiply	Int32	Int64
+multiply	Int32	Int128
+multiply	Int32	Int256
+multiply	Int32	BFloat16
+multiply	Int32	Float32
+multiply	Int32	Float64
+multiply	Int32	Decimal(9, 2)
+multiply	Int32	Decimal(18, 4)
+multiply	Int32	Decimal(38, 10)
+multiply	Int32	Decimal(76, 20)
+multiply	Int32	Bool
+multiply	Int64	UInt8
+multiply	Int64	UInt16
+multiply	Int64	UInt32
+multiply	Int64	UInt64
+multiply	Int64	UInt128
+multiply	Int64	UInt256
+multiply	Int64	Int8
+multiply	Int64	Int16
+multiply	Int64	Int32
+multiply	Int64	Int64
+multiply	Int64	Int128
+multiply	Int64	Int256
+multiply	Int64	BFloat16
+multiply	Int64	Float32
+multiply	Int64	Float64
+multiply	Int64	Decimal(9, 2)
+multiply	Int64	Decimal(18, 4)
+multiply	Int64	Decimal(38, 10)
+multiply	Int64	Decimal(76, 20)
+multiply	Int64	Bool
+multiply	Int128	UInt8
+multiply	Int128	UInt16
+multiply	Int128	UInt32
+multiply	Int128	UInt64
+multiply	Int128	UInt128
+multiply	Int128	UInt256
+multiply	Int128	Int8
+multiply	Int128	Int16
+multiply	Int128	Int32
+multiply	Int128	Int64
+multiply	Int128	Int128
+multiply	Int128	Int256
+multiply	Int128	BFloat16
+multiply	Int128	Float32
+multiply	Int128	Float64
+multiply	Int128	Decimal(9, 2)
+multiply	Int128	Decimal(18, 4)
+multiply	Int128	Decimal(38, 10)
+multiply	Int128	Decimal(76, 20)
+multiply	Int128	Bool
+multiply	Int256	UInt8
+multiply	Int256	UInt16
+multiply	Int256	UInt32
+multiply	Int256	UInt64
+multiply	Int256	UInt128
+multiply	Int256	UInt256
+multiply	Int256	Int8
+multiply	Int256	Int16
+multiply	Int256	Int32
+multiply	Int256	Int64
+multiply	Int256	Int128
+multiply	Int256	Int256
+multiply	Int256	BFloat16
+multiply	Int256	Float32
+multiply	Int256	Float64
+multiply	Int256	Decimal(9, 2)
+multiply	Int256	Decimal(18, 4)
+multiply	Int256	Decimal(38, 10)
+multiply	Int256	Decimal(76, 20)
+multiply	Int256	Bool
+multiply	BFloat16	UInt8
+multiply	BFloat16	UInt16
+multiply	BFloat16	UInt32
+multiply	BFloat16	UInt64
+multiply	BFloat16	UInt128
+multiply	BFloat16	UInt256
+multiply	BFloat16	Int8
+multiply	BFloat16	Int16
+multiply	BFloat16	Int32
+multiply	BFloat16	Int64
+multiply	BFloat16	Int128
+multiply	BFloat16	Int256
+multiply	BFloat16	BFloat16
+multiply	BFloat16	Float32
+multiply	BFloat16	Float64
+multiply	BFloat16	Decimal(9, 2)
+multiply	BFloat16	Decimal(18, 4)
+multiply	BFloat16	Decimal(38, 10)
+multiply	BFloat16	Decimal(76, 20)
+multiply	BFloat16	Bool
+multiply	Float32	UInt8
+multiply	Float32	UInt16
+multiply	Float32	UInt32
+multiply	Float32	UInt64
+multiply	Float32	UInt128
+multiply	Float32	UInt256
+multiply	Float32	Int8
+multiply	Float32	Int16
+multiply	Float32	Int32
+multiply	Float32	Int64
+multiply	Float32	Int128
+multiply	Float32	Int256
+multiply	Float32	BFloat16
+multiply	Float32	Float32
+multiply	Float32	Float64
+multiply	Float32	Decimal(9, 2)
+multiply	Float32	Decimal(18, 4)
+multiply	Float32	Decimal(38, 10)
+multiply	Float32	Decimal(76, 20)
+multiply	Float32	Bool
+multiply	Float64	UInt8
+multiply	Float64	UInt16
+multiply	Float64	UInt32
+multiply	Float64	UInt64
+multiply	Float64	UInt128
+multiply	Float64	UInt256
+multiply	Float64	Int8
+multiply	Float64	Int16
+multiply	Float64	Int32
+multiply	Float64	Int64
+multiply	Float64	Int128
+multiply	Float64	Int256
+multiply	Float64	BFloat16
+multiply	Float64	Float32
+multiply	Float64	Float64
+multiply	Float64	Decimal(9, 2)
+multiply	Float64	Decimal(18, 4)
+multiply	Float64	Decimal(38, 10)
+multiply	Float64	Decimal(76, 20)
+multiply	Float64	Bool
+multiply	Decimal(9, 2)	UInt8
+multiply	Decimal(9, 2)	UInt16
+multiply	Decimal(9, 2)	UInt32
+multiply	Decimal(9, 2)	UInt64
+multiply	Decimal(9, 2)	UInt128
+multiply	Decimal(9, 2)	UInt256
+multiply	Decimal(9, 2)	Int8
+multiply	Decimal(9, 2)	Int16
+multiply	Decimal(9, 2)	Int32
+multiply	Decimal(9, 2)	Int64
+multiply	Decimal(9, 2)	Int128
+multiply	Decimal(9, 2)	Int256
+multiply	Decimal(9, 2)	BFloat16
+multiply	Decimal(9, 2)	Float32
+multiply	Decimal(9, 2)	Float64
+multiply	Decimal(9, 2)	Decimal(9, 2)
+multiply	Decimal(9, 2)	Decimal(18, 4)
+multiply	Decimal(9, 2)	Decimal(38, 10)
+multiply	Decimal(9, 2)	Decimal(76, 20)
+multiply	Decimal(9, 2)	Bool
+multiply	Decimal(18, 4)	UInt8
+multiply	Decimal(18, 4)	UInt16
+multiply	Decimal(18, 4)	UInt32
+multiply	Decimal(18, 4)	UInt64
+multiply	Decimal(18, 4)	UInt128
+multiply	Decimal(18, 4)	UInt256
+multiply	Decimal(18, 4)	Int8
+multiply	Decimal(18, 4)	Int16
+multiply	Decimal(18, 4)	Int32
+multiply	Decimal(18, 4)	Int64
+multiply	Decimal(18, 4)	Int128
+multiply	Decimal(18, 4)	Int256
+multiply	Decimal(18, 4)	BFloat16
+multiply	Decimal(18, 4)	Float32
+multiply	Decimal(18, 4)	Float64
+multiply	Decimal(18, 4)	Decimal(9, 2)
+multiply	Decimal(18, 4)	Decimal(18, 4)
+multiply	Decimal(18, 4)	Decimal(38, 10)
+multiply	Decimal(18, 4)	Decimal(76, 20)
+multiply	Decimal(18, 4)	Bool
+multiply	Decimal(38, 10)	UInt8
+multiply	Decimal(38, 10)	UInt16
+multiply	Decimal(38, 10)	UInt32
+multiply	Decimal(38, 10)	UInt64
+multiply	Decimal(38, 10)	UInt128
+multiply	Decimal(38, 10)	UInt256
+multiply	Decimal(38, 10)	Int8
+multiply	Decimal(38, 10)	Int16
+multiply	Decimal(38, 10)	Int32
+multiply	Decimal(38, 10)	Int64
+multiply	Decimal(38, 10)	Int128
+multiply	Decimal(38, 10)	Int256
+multiply	Decimal(38, 10)	BFloat16
+multiply	Decimal(38, 10)	Float32
+multiply	Decimal(38, 10)	Float64
+multiply	Decimal(38, 10)	Decimal(9, 2)
+multiply	Decimal(38, 10)	Decimal(18, 4)
+multiply	Decimal(38, 10)	Decimal(38, 10)
+multiply	Decimal(38, 10)	Decimal(76, 20)
+multiply	Decimal(38, 10)	Bool
+multiply	Decimal(76, 20)	UInt8
+multiply	Decimal(76, 20)	UInt16
+multiply	Decimal(76, 20)	UInt32
+multiply	Decimal(76, 20)	UInt64
+multiply	Decimal(76, 20)	UInt128
+multiply	Decimal(76, 20)	UInt256
+multiply	Decimal(76, 20)	Int8
+multiply	Decimal(76, 20)	Int16
+multiply	Decimal(76, 20)	Int32
+multiply	Decimal(76, 20)	Int64
+multiply	Decimal(76, 20)	Int128
+multiply	Decimal(76, 20)	Int256
+multiply	Decimal(76, 20)	BFloat16
+multiply	Decimal(76, 20)	Float32
+multiply	Decimal(76, 20)	Float64
+multiply	Decimal(76, 20)	Decimal(9, 2)
+multiply	Decimal(76, 20)	Decimal(18, 4)
+multiply	Decimal(76, 20)	Decimal(38, 10)
+multiply	Decimal(76, 20)	Decimal(76, 20)
+multiply	Decimal(76, 20)	Bool
+multiply	Bool	UInt8
+multiply	Bool	UInt16
+multiply	Bool	UInt32
+multiply	Bool	UInt64
+multiply	Bool	UInt128
+multiply	Bool	UInt256
+multiply	Bool	Int8
+multiply	Bool	Int16
+multiply	Bool	Int32
+multiply	Bool	Int64
+multiply	Bool	Int128
+multiply	Bool	Int256
+multiply	Bool	BFloat16
+multiply	Bool	Float32
+multiply	Bool	Float64
+multiply	Bool	Decimal(9, 2)
+multiply	Bool	Decimal(18, 4)
+multiply	Bool	Decimal(38, 10)
+multiply	Bool	Decimal(76, 20)
+multiply	Bool	Bool
+divide	UInt8	UInt8
+divide	UInt8	UInt16
+divide	UInt8	UInt32
+divide	UInt8	UInt64
+divide	UInt8	UInt128
+divide	UInt8	UInt256
+divide	UInt8	Int8
+divide	UInt8	Int16
+divide	UInt8	Int32
+divide	UInt8	Int64
+divide	UInt8	Int128
+divide	UInt8	Int256
+divide	UInt8	BFloat16
+divide	UInt8	Float32
+divide	UInt8	Float64
+divide	UInt8	Decimal(9, 2)
+divide	UInt8	Decimal(18, 4)
+divide	UInt8	Decimal(38, 10)
+divide	UInt8	Decimal(76, 20)
+divide	UInt8	Bool
+divide	UInt16	UInt8
+divide	UInt16	UInt16
+divide	UInt16	UInt32
+divide	UInt16	UInt64
+divide	UInt16	UInt128
+divide	UInt16	UInt256
+divide	UInt16	Int8
+divide	UInt16	Int16
+divide	UInt16	Int32
+divide	UInt16	Int64
+divide	UInt16	Int128
+divide	UInt16	Int256
+divide	UInt16	BFloat16
+divide	UInt16	Float32
+divide	UInt16	Float64
+divide	UInt16	Decimal(9, 2)
+divide	UInt16	Decimal(18, 4)
+divide	UInt16	Decimal(38, 10)
+divide	UInt16	Decimal(76, 20)
+divide	UInt16	Bool
+divide	UInt32	UInt8
+divide	UInt32	UInt16
+divide	UInt32	UInt32
+divide	UInt32	UInt64
+divide	UInt32	UInt128
+divide	UInt32	UInt256
+divide	UInt32	Int8
+divide	UInt32	Int16
+divide	UInt32	Int32
+divide	UInt32	Int64
+divide	UInt32	Int128
+divide	UInt32	Int256
+divide	UInt32	BFloat16
+divide	UInt32	Float32
+divide	UInt32	Float64
+divide	UInt32	Decimal(9, 2)
+divide	UInt32	Decimal(18, 4)
+divide	UInt32	Decimal(38, 10)
+divide	UInt32	Decimal(76, 20)
+divide	UInt32	Bool
+divide	UInt64	UInt8
+divide	UInt64	UInt16
+divide	UInt64	UInt32
+divide	UInt64	UInt64
+divide	UInt64	UInt128
+divide	UInt64	UInt256
+divide	UInt64	Int8
+divide	UInt64	Int16
+divide	UInt64	Int32
+divide	UInt64	Int64
+divide	UInt64	Int128
+divide	UInt64	Int256
+divide	UInt64	BFloat16
+divide	UInt64	Float32
+divide	UInt64	Float64
+divide	UInt64	Decimal(9, 2)
+divide	UInt64	Decimal(18, 4)
+divide	UInt64	Decimal(38, 10)
+divide	UInt64	Decimal(76, 20)
+divide	UInt64	Bool
+divide	UInt128	UInt8
+divide	UInt128	UInt16
+divide	UInt128	UInt32
+divide	UInt128	UInt64
+divide	UInt128	UInt128
+divide	UInt128	UInt256
+divide	UInt128	Int8
+divide	UInt128	Int16
+divide	UInt128	Int32
+divide	UInt128	Int64
+divide	UInt128	Int128
+divide	UInt128	Int256
+divide	UInt128	BFloat16
+divide	UInt128	Float32
+divide	UInt128	Float64
+divide	UInt128	Decimal(9, 2)
+divide	UInt128	Decimal(18, 4)
+divide	UInt128	Decimal(38, 10)
+divide	UInt128	Decimal(76, 20)
+divide	UInt128	Bool
+divide	UInt256	UInt8
+divide	UInt256	UInt16
+divide	UInt256	UInt32
+divide	UInt256	UInt64
+divide	UInt256	UInt128
+divide	UInt256	UInt256
+divide	UInt256	Int8
+divide	UInt256	Int16
+divide	UInt256	Int32
+divide	UInt256	Int64
+divide	UInt256	Int128
+divide	UInt256	Int256
+divide	UInt256	BFloat16
+divide	UInt256	Float32
+divide	UInt256	Float64
+divide	UInt256	Decimal(9, 2)
+divide	UInt256	Decimal(18, 4)
+divide	UInt256	Decimal(38, 10)
+divide	UInt256	Decimal(76, 20)
+divide	UInt256	Bool
+divide	Int8	UInt8
+divide	Int8	UInt16
+divide	Int8	UInt32
+divide	Int8	UInt64
+divide	Int8	UInt128
+divide	Int8	UInt256
+divide	Int8	Int8
+divide	Int8	Int16
+divide	Int8	Int32
+divide	Int8	Int64
+divide	Int8	Int128
+divide	Int8	Int256
+divide	Int8	BFloat16
+divide	Int8	Float32
+divide	Int8	Float64
+divide	Int8	Decimal(9, 2)
+divide	Int8	Decimal(18, 4)
+divide	Int8	Decimal(38, 10)
+divide	Int8	Decimal(76, 20)
+divide	Int8	Bool
+divide	Int16	UInt8
+divide	Int16	UInt16
+divide	Int16	UInt32
+divide	Int16	UInt64
+divide	Int16	UInt128
+divide	Int16	UInt256
+divide	Int16	Int8
+divide	Int16	Int16
+divide	Int16	Int32
+divide	Int16	Int64
+divide	Int16	Int128
+divide	Int16	Int256
+divide	Int16	BFloat16
+divide	Int16	Float32
+divide	Int16	Float64
+divide	Int16	Decimal(9, 2)
+divide	Int16	Decimal(18, 4)
+divide	Int16	Decimal(38, 10)
+divide	Int16	Decimal(76, 20)
+divide	Int16	Bool
+divide	Int32	UInt8
+divide	Int32	UInt16
+divide	Int32	UInt32
+divide	Int32	UInt64
+divide	Int32	UInt128
+divide	Int32	UInt256
+divide	Int32	Int8
+divide	Int32	Int16
+divide	Int32	Int32
+divide	Int32	Int64
+divide	Int32	Int128
+divide	Int32	Int256
+divide	Int32	BFloat16
+divide	Int32	Float32
+divide	Int32	Float64
+divide	Int32	Decimal(9, 2)
+divide	Int32	Decimal(18, 4)
+divide	Int32	Decimal(38, 10)
+divide	Int32	Decimal(76, 20)
+divide	Int32	Bool
+divide	Int64	UInt8
+divide	Int64	UInt16
+divide	Int64	UInt32
+divide	Int64	UInt64
+divide	Int64	UInt128
+divide	Int64	UInt256
+divide	Int64	Int8
+divide	Int64	Int16
+divide	Int64	Int32
+divide	Int64	Int64
+divide	Int64	Int128
+divide	Int64	Int256
+divide	Int64	BFloat16
+divide	Int64	Float32
+divide	Int64	Float64
+divide	Int64	Decimal(9, 2)
+divide	Int64	Decimal(18, 4)
+divide	Int64	Decimal(38, 10)
+divide	Int64	Decimal(76, 20)
+divide	Int64	Bool
+divide	Int128	UInt8
+divide	Int128	UInt16
+divide	Int128	UInt32
+divide	Int128	UInt64
+divide	Int128	UInt128
+divide	Int128	UInt256
+divide	Int128	Int8
+divide	Int128	Int16
+divide	Int128	Int32
+divide	Int128	Int64
+divide	Int128	Int128
+divide	Int128	Int256
+divide	Int128	BFloat16
+divide	Int128	Float32
+divide	Int128	Float64
+divide	Int128	Decimal(9, 2)
+divide	Int128	Decimal(18, 4)
+divide	Int128	Decimal(38, 10)
+divide	Int128	Decimal(76, 20)
+divide	Int128	Bool
+divide	Int256	UInt8
+divide	Int256	UInt16
+divide	Int256	UInt32
+divide	Int256	UInt64
+divide	Int256	UInt128
+divide	Int256	UInt256
+divide	Int256	Int8
+divide	Int256	Int16
+divide	Int256	Int32
+divide	Int256	Int64
+divide	Int256	Int128
+divide	Int256	Int256
+divide	Int256	BFloat16
+divide	Int256	Float32
+divide	Int256	Float64
+divide	Int256	Decimal(9, 2)
+divide	Int256	Decimal(18, 4)
+divide	Int256	Decimal(38, 10)
+divide	Int256	Decimal(76, 20)
+divide	Int256	Bool
+divide	BFloat16	UInt8
+divide	BFloat16	UInt16
+divide	BFloat16	UInt32
+divide	BFloat16	UInt64
+divide	BFloat16	UInt128
+divide	BFloat16	UInt256
+divide	BFloat16	Int8
+divide	BFloat16	Int16
+divide	BFloat16	Int32
+divide	BFloat16	Int64
+divide	BFloat16	Int128
+divide	BFloat16	Int256
+divide	BFloat16	BFloat16
+divide	BFloat16	Float32
+divide	BFloat16	Float64
+divide	BFloat16	Decimal(9, 2)
+divide	BFloat16	Decimal(18, 4)
+divide	BFloat16	Decimal(38, 10)
+divide	BFloat16	Decimal(76, 20)
+divide	BFloat16	Bool
+divide	Float32	UInt8
+divide	Float32	UInt16
+divide	Float32	UInt32
+divide	Float32	UInt64
+divide	Float32	UInt128
+divide	Float32	UInt256
+divide	Float32	Int8
+divide	Float32	Int16
+divide	Float32	Int32
+divide	Float32	Int64
+divide	Float32	Int128
+divide	Float32	Int256
+divide	Float32	BFloat16
+divide	Float32	Float32
+divide	Float32	Float64
+divide	Float32	Decimal(9, 2)
+divide	Float32	Decimal(18, 4)
+divide	Float32	Decimal(38, 10)
+divide	Float32	Decimal(76, 20)
+divide	Float32	Bool
+divide	Float64	UInt8
+divide	Float64	UInt16
+divide	Float64	UInt32
+divide	Float64	UInt64
+divide	Float64	UInt128
+divide	Float64	UInt256
+divide	Float64	Int8
+divide	Float64	Int16
+divide	Float64	Int32
+divide	Float64	Int64
+divide	Float64	Int128
+divide	Float64	Int256
+divide	Float64	BFloat16
+divide	Float64	Float32
+divide	Float64	Float64
+divide	Float64	Decimal(9, 2)
+divide	Float64	Decimal(18, 4)
+divide	Float64	Decimal(38, 10)
+divide	Float64	Decimal(76, 20)
+divide	Float64	Bool
+divide	Decimal(9, 2)	UInt8
+divide	Decimal(9, 2)	UInt16
+divide	Decimal(9, 2)	UInt32
+divide	Decimal(9, 2)	UInt64
+divide	Decimal(9, 2)	UInt128
+divide	Decimal(9, 2)	UInt256
+divide	Decimal(9, 2)	Int8
+divide	Decimal(9, 2)	Int16
+divide	Decimal(9, 2)	Int32
+divide	Decimal(9, 2)	Int64
+divide	Decimal(9, 2)	Int128
+divide	Decimal(9, 2)	Int256
+divide	Decimal(9, 2)	BFloat16
+divide	Decimal(9, 2)	Float32
+divide	Decimal(9, 2)	Float64
+divide	Decimal(9, 2)	Decimal(9, 2)
+divide	Decimal(9, 2)	Decimal(18, 4)
+divide	Decimal(9, 2)	Decimal(38, 10)
+divide	Decimal(9, 2)	Decimal(76, 20)
+divide	Decimal(9, 2)	Bool
+divide	Decimal(18, 4)	UInt8
+divide	Decimal(18, 4)	UInt16
+divide	Decimal(18, 4)	UInt32
+divide	Decimal(18, 4)	UInt64
+divide	Decimal(18, 4)	UInt128
+divide	Decimal(18, 4)	UInt256
+divide	Decimal(18, 4)	Int8
+divide	Decimal(18, 4)	Int16
+divide	Decimal(18, 4)	Int32
+divide	Decimal(18, 4)	Int64
+divide	Decimal(18, 4)	Int128
+divide	Decimal(18, 4)	Int256
+divide	Decimal(18, 4)	BFloat16
+divide	Decimal(18, 4)	Float32
+divide	Decimal(18, 4)	Float64
+divide	Decimal(18, 4)	Decimal(9, 2)
+divide	Decimal(18, 4)	Decimal(18, 4)
+divide	Decimal(18, 4)	Decimal(38, 10)
+divide	Decimal(18, 4)	Decimal(76, 20)
+divide	Decimal(18, 4)	Bool
+divide	Decimal(38, 10)	UInt8
+divide	Decimal(38, 10)	UInt16
+divide	Decimal(38, 10)	UInt32
+divide	Decimal(38, 10)	UInt64
+divide	Decimal(38, 10)	UInt128
+divide	Decimal(38, 10)	UInt256
+divide	Decimal(38, 10)	Int8
+divide	Decimal(38, 10)	Int16
+divide	Decimal(38, 10)	Int32
+divide	Decimal(38, 10)	Int64
+divide	Decimal(38, 10)	Int128
+divide	Decimal(38, 10)	Int256
+divide	Decimal(38, 10)	BFloat16
+divide	Decimal(38, 10)	Float32
+divide	Decimal(38, 10)	Float64
+divide	Decimal(38, 10)	Decimal(9, 2)
+divide	Decimal(38, 10)	Decimal(18, 4)
+divide	Decimal(38, 10)	Decimal(38, 10)
+divide	Decimal(38, 10)	Decimal(76, 20)
+divide	Decimal(38, 10)	Bool
+divide	Decimal(76, 20)	UInt8
+divide	Decimal(76, 20)	UInt16
+divide	Decimal(76, 20)	UInt32
+divide	Decimal(76, 20)	UInt64
+divide	Decimal(76, 20)	UInt128
+divide	Decimal(76, 20)	UInt256
+divide	Decimal(76, 20)	Int8
+divide	Decimal(76, 20)	Int16
+divide	Decimal(76, 20)	Int32
+divide	Decimal(76, 20)	Int64
+divide	Decimal(76, 20)	Int128
+divide	Decimal(76, 20)	Int256
+divide	Decimal(76, 20)	BFloat16
+divide	Decimal(76, 20)	Float32
+divide	Decimal(76, 20)	Float64
+divide	Decimal(76, 20)	Decimal(9, 2)
+divide	Decimal(76, 20)	Decimal(18, 4)
+divide	Decimal(76, 20)	Decimal(38, 10)
+divide	Decimal(76, 20)	Decimal(76, 20)
+divide	Decimal(76, 20)	Bool
+divide	Bool	UInt8
+divide	Bool	UInt16
+divide	Bool	UInt32
+divide	Bool	UInt64
+divide	Bool	UInt128
+divide	Bool	UInt256
+divide	Bool	Int8
+divide	Bool	Int16
+divide	Bool	Int32
+divide	Bool	Int64
+divide	Bool	Int128
+divide	Bool	Int256
+divide	Bool	BFloat16
+divide	Bool	Float32
+divide	Bool	Float64
+divide	Bool	Decimal(9, 2)
+divide	Bool	Decimal(18, 4)
+divide	Bool	Decimal(38, 10)
+divide	Bool	Decimal(76, 20)
+divide	Bool	Bool
+intDiv	UInt8	UInt8
+intDiv	UInt8	UInt16
+intDiv	UInt8	UInt32
+intDiv	UInt8	UInt64
+intDiv	UInt8	UInt128
+intDiv	UInt8	UInt256
+intDiv	UInt8	Int8
+intDiv	UInt8	Int16
+intDiv	UInt8	Int32
+intDiv	UInt8	Int64
+intDiv	UInt8	Int128
+intDiv	UInt8	Int256
+intDiv	UInt8	BFloat16
+intDiv	UInt8	Float32
+intDiv	UInt8	Float64
+intDiv	UInt8	Decimal(9, 2)
+intDiv	UInt8	Decimal(18, 4)
+intDiv	UInt8	Decimal(38, 10)
+intDiv	UInt8	Decimal(76, 20)
+intDiv	UInt8	Bool
+intDiv	UInt16	UInt8
+intDiv	UInt16	UInt16
+intDiv	UInt16	UInt32
+intDiv	UInt16	UInt64
+intDiv	UInt16	UInt128
+intDiv	UInt16	UInt256
+intDiv	UInt16	Int8
+intDiv	UInt16	Int16
+intDiv	UInt16	Int32
+intDiv	UInt16	Int64
+intDiv	UInt16	Int128
+intDiv	UInt16	Int256
+intDiv	UInt16	BFloat16
+intDiv	UInt16	Float32
+intDiv	UInt16	Float64
+intDiv	UInt16	Decimal(9, 2)
+intDiv	UInt16	Decimal(18, 4)
+intDiv	UInt16	Decimal(38, 10)
+intDiv	UInt16	Decimal(76, 20)
+intDiv	UInt16	Bool
+intDiv	UInt32	UInt8
+intDiv	UInt32	UInt16
+intDiv	UInt32	UInt32
+intDiv	UInt32	UInt64
+intDiv	UInt32	UInt128
+intDiv	UInt32	UInt256
+intDiv	UInt32	Int8
+intDiv	UInt32	Int16
+intDiv	UInt32	Int32
+intDiv	UInt32	Int64
+intDiv	UInt32	Int128
+intDiv	UInt32	Int256
+intDiv	UInt32	BFloat16
+intDiv	UInt32	Float32
+intDiv	UInt32	Float64
+intDiv	UInt32	Decimal(9, 2)
+intDiv	UInt32	Decimal(18, 4)
+intDiv	UInt32	Decimal(38, 10)
+intDiv	UInt32	Decimal(76, 20)
+intDiv	UInt32	Bool
+intDiv	UInt64	UInt8
+intDiv	UInt64	UInt16
+intDiv	UInt64	UInt32
+intDiv	UInt64	UInt64
+intDiv	UInt64	UInt128
+intDiv	UInt64	UInt256
+intDiv	UInt64	Int8
+intDiv	UInt64	Int16
+intDiv	UInt64	Int32
+intDiv	UInt64	Int64
+intDiv	UInt64	Int128
+intDiv	UInt64	Int256
+intDiv	UInt64	BFloat16
+intDiv	UInt64	Float32
+intDiv	UInt64	Float64
+intDiv	UInt64	Decimal(9, 2)
+intDiv	UInt64	Decimal(18, 4)
+intDiv	UInt64	Decimal(38, 10)
+intDiv	UInt64	Decimal(76, 20)
+intDiv	UInt64	Bool
+intDiv	UInt128	UInt8
+intDiv	UInt128	UInt16
+intDiv	UInt128	UInt32
+intDiv	UInt128	UInt64
+intDiv	UInt128	UInt128
+intDiv	UInt128	UInt256
+intDiv	UInt128	Int8
+intDiv	UInt128	Int16
+intDiv	UInt128	Int32
+intDiv	UInt128	Int64
+intDiv	UInt128	Int128
+intDiv	UInt128	Int256
+intDiv	UInt128	BFloat16
+intDiv	UInt128	Float32
+intDiv	UInt128	Float64
+intDiv	UInt128	Decimal(9, 2)
+intDiv	UInt128	Decimal(18, 4)
+intDiv	UInt128	Decimal(38, 10)
+intDiv	UInt128	Decimal(76, 20)
+intDiv	UInt128	Bool
+intDiv	UInt256	UInt8
+intDiv	UInt256	UInt16
+intDiv	UInt256	UInt32
+intDiv	UInt256	UInt64
+intDiv	UInt256	UInt128
+intDiv	UInt256	UInt256
+intDiv	UInt256	Int8
+intDiv	UInt256	Int16
+intDiv	UInt256	Int32
+intDiv	UInt256	Int64
+intDiv	UInt256	Int128
+intDiv	UInt256	Int256
+intDiv	UInt256	BFloat16
+intDiv	UInt256	Float32
+intDiv	UInt256	Float64
+intDiv	UInt256	Decimal(9, 2)
+intDiv	UInt256	Decimal(18, 4)
+intDiv	UInt256	Decimal(38, 10)
+intDiv	UInt256	Decimal(76, 20)
+intDiv	UInt256	Bool
+intDiv	Int8	UInt8
+intDiv	Int8	UInt16
+intDiv	Int8	UInt32
+intDiv	Int8	UInt64
+intDiv	Int8	UInt128
+intDiv	Int8	UInt256
+intDiv	Int8	Int8
+intDiv	Int8	Int16
+intDiv	Int8	Int32
+intDiv	Int8	Int64
+intDiv	Int8	Int128
+intDiv	Int8	Int256
+intDiv	Int8	BFloat16
+intDiv	Int8	Float32
+intDiv	Int8	Float64
+intDiv	Int8	Decimal(9, 2)
+intDiv	Int8	Decimal(18, 4)
+intDiv	Int8	Decimal(38, 10)
+intDiv	Int8	Decimal(76, 20)
+intDiv	Int8	Bool
+intDiv	Int16	UInt8
+intDiv	Int16	UInt16
+intDiv	Int16	UInt32
+intDiv	Int16	UInt64
+intDiv	Int16	UInt128
+intDiv	Int16	UInt256
+intDiv	Int16	Int8
+intDiv	Int16	Int16
+intDiv	Int16	Int32
+intDiv	Int16	Int64
+intDiv	Int16	Int128
+intDiv	Int16	Int256
+intDiv	Int16	BFloat16
+intDiv	Int16	Float32
+intDiv	Int16	Float64
+intDiv	Int16	Decimal(9, 2)
+intDiv	Int16	Decimal(18, 4)
+intDiv	Int16	Decimal(38, 10)
+intDiv	Int16	Decimal(76, 20)
+intDiv	Int16	Bool
+intDiv	Int32	UInt8
+intDiv	Int32	UInt16
+intDiv	Int32	UInt32
+intDiv	Int32	UInt64
+intDiv	Int32	UInt128
+intDiv	Int32	UInt256
+intDiv	Int32	Int8
+intDiv	Int32	Int16
+intDiv	Int32	Int32
+intDiv	Int32	Int64
+intDiv	Int32	Int128
+intDiv	Int32	Int256
+intDiv	Int32	BFloat16
+intDiv	Int32	Float32
+intDiv	Int32	Float64
+intDiv	Int32	Decimal(9, 2)
+intDiv	Int32	Decimal(18, 4)
+intDiv	Int32	Decimal(38, 10)
+intDiv	Int32	Decimal(76, 20)
+intDiv	Int32	Bool
+intDiv	Int64	UInt8
+intDiv	Int64	UInt16
+intDiv	Int64	UInt32
+intDiv	Int64	UInt64
+intDiv	Int64	UInt128
+intDiv	Int64	UInt256
+intDiv	Int64	Int8
+intDiv	Int64	Int16
+intDiv	Int64	Int32
+intDiv	Int64	Int64
+intDiv	Int64	Int128
+intDiv	Int64	Int256
+intDiv	Int64	BFloat16
+intDiv	Int64	Float32
+intDiv	Int64	Float64
+intDiv	Int64	Decimal(9, 2)
+intDiv	Int64	Decimal(18, 4)
+intDiv	Int64	Decimal(38, 10)
+intDiv	Int64	Decimal(76, 20)
+intDiv	Int64	Bool
+intDiv	Int128	UInt8
+intDiv	Int128	UInt16
+intDiv	Int128	UInt32
+intDiv	Int128	UInt64
+intDiv	Int128	UInt128
+intDiv	Int128	UInt256
+intDiv	Int128	Int8
+intDiv	Int128	Int16
+intDiv	Int128	Int32
+intDiv	Int128	Int64
+intDiv	Int128	Int128
+intDiv	Int128	Int256
+intDiv	Int128	BFloat16
+intDiv	Int128	Float32
+intDiv	Int128	Float64
+intDiv	Int128	Decimal(9, 2)
+intDiv	Int128	Decimal(18, 4)
+intDiv	Int128	Decimal(38, 10)
+intDiv	Int128	Decimal(76, 20)
+intDiv	Int128	Bool
+intDiv	Int256	UInt8
+intDiv	Int256	UInt16
+intDiv	Int256	UInt32
+intDiv	Int256	UInt64
+intDiv	Int256	UInt128
+intDiv	Int256	UInt256
+intDiv	Int256	Int8
+intDiv	Int256	Int16
+intDiv	Int256	Int32
+intDiv	Int256	Int64
+intDiv	Int256	Int128
+intDiv	Int256	Int256
+intDiv	Int256	BFloat16
+intDiv	Int256	Float32
+intDiv	Int256	Float64
+intDiv	Int256	Decimal(9, 2)
+intDiv	Int256	Decimal(18, 4)
+intDiv	Int256	Decimal(38, 10)
+intDiv	Int256	Decimal(76, 20)
+intDiv	Int256	Bool
+intDiv	BFloat16	UInt8
+intDiv	BFloat16	UInt16
+intDiv	BFloat16	UInt32
+intDiv	BFloat16	UInt64
+intDiv	BFloat16	UInt128
+intDiv	BFloat16	UInt256
+intDiv	BFloat16	Int8
+intDiv	BFloat16	Int16
+intDiv	BFloat16	Int32
+intDiv	BFloat16	Int64
+intDiv	BFloat16	Int128
+intDiv	BFloat16	Int256
+intDiv	BFloat16	BFloat16
+intDiv	BFloat16	Float32
+intDiv	BFloat16	Float64
+intDiv	BFloat16	Decimal(9, 2)
+intDiv	BFloat16	Decimal(18, 4)
+intDiv	BFloat16	Decimal(38, 10)
+intDiv	BFloat16	Decimal(76, 20)
+intDiv	BFloat16	Bool
+intDiv	Float32	UInt8
+intDiv	Float32	UInt16
+intDiv	Float32	UInt32
+intDiv	Float32	UInt64
+intDiv	Float32	UInt128
+intDiv	Float32	UInt256
+intDiv	Float32	Int8
+intDiv	Float32	Int16
+intDiv	Float32	Int32
+intDiv	Float32	Int64
+intDiv	Float32	Int128
+intDiv	Float32	Int256
+intDiv	Float32	BFloat16
+intDiv	Float32	Float32
+intDiv	Float32	Float64
+intDiv	Float32	Decimal(9, 2)
+intDiv	Float32	Decimal(18, 4)
+intDiv	Float32	Decimal(38, 10)
+intDiv	Float32	Decimal(76, 20)
+intDiv	Float32	Bool
+intDiv	Float64	UInt8
+intDiv	Float64	UInt16
+intDiv	Float64	UInt32
+intDiv	Float64	UInt64
+intDiv	Float64	UInt128
+intDiv	Float64	UInt256
+intDiv	Float64	Int8
+intDiv	Float64	Int16
+intDiv	Float64	Int32
+intDiv	Float64	Int64
+intDiv	Float64	Int128
+intDiv	Float64	Int256
+intDiv	Float64	BFloat16
+intDiv	Float64	Float32
+intDiv	Float64	Float64
+intDiv	Float64	Decimal(9, 2)
+intDiv	Float64	Decimal(18, 4)
+intDiv	Float64	Decimal(38, 10)
+intDiv	Float64	Decimal(76, 20)
+intDiv	Float64	Bool
+intDiv	Decimal(9, 2)	UInt8
+intDiv	Decimal(9, 2)	UInt16
+intDiv	Decimal(9, 2)	UInt32
+intDiv	Decimal(9, 2)	UInt64
+intDiv	Decimal(9, 2)	UInt128
+intDiv	Decimal(9, 2)	UInt256
+intDiv	Decimal(9, 2)	Int8
+intDiv	Decimal(9, 2)	Int16
+intDiv	Decimal(9, 2)	Int32
+intDiv	Decimal(9, 2)	Int64
+intDiv	Decimal(9, 2)	Int128
+intDiv	Decimal(9, 2)	Int256
+intDiv	Decimal(9, 2)	BFloat16
+intDiv	Decimal(9, 2)	Float32
+intDiv	Decimal(9, 2)	Float64
+intDiv	Decimal(9, 2)	Decimal(9, 2)
+intDiv	Decimal(9, 2)	Decimal(18, 4)
+intDiv	Decimal(9, 2)	Decimal(38, 10)
+intDiv	Decimal(9, 2)	Decimal(76, 20)
+intDiv	Decimal(9, 2)	Bool
+intDiv	Decimal(18, 4)	UInt8
+intDiv	Decimal(18, 4)	UInt16
+intDiv	Decimal(18, 4)	UInt32
+intDiv	Decimal(18, 4)	UInt64
+intDiv	Decimal(18, 4)	UInt128
+intDiv	Decimal(18, 4)	UInt256
+intDiv	Decimal(18, 4)	Int8
+intDiv	Decimal(18, 4)	Int16
+intDiv	Decimal(18, 4)	Int32
+intDiv	Decimal(18, 4)	Int64
+intDiv	Decimal(18, 4)	Int128
+intDiv	Decimal(18, 4)	Int256
+intDiv	Decimal(18, 4)	BFloat16
+intDiv	Decimal(18, 4)	Float32
+intDiv	Decimal(18, 4)	Float64
+intDiv	Decimal(18, 4)	Decimal(9, 2)
+intDiv	Decimal(18, 4)	Decimal(18, 4)
+intDiv	Decimal(18, 4)	Decimal(38, 10)
+intDiv	Decimal(18, 4)	Decimal(76, 20)
+intDiv	Decimal(18, 4)	Bool
+intDiv	Decimal(38, 10)	UInt8
+intDiv	Decimal(38, 10)	UInt16
+intDiv	Decimal(38, 10)	UInt32
+intDiv	Decimal(38, 10)	UInt64
+intDiv	Decimal(38, 10)	UInt128
+intDiv	Decimal(38, 10)	UInt256
+intDiv	Decimal(38, 10)	Int8
+intDiv	Decimal(38, 10)	Int16
+intDiv	Decimal(38, 10)	Int32
+intDiv	Decimal(38, 10)	Int64
+intDiv	Decimal(38, 10)	Int128
+intDiv	Decimal(38, 10)	Int256
+intDiv	Decimal(38, 10)	BFloat16
+intDiv	Decimal(38, 10)	Float32
+intDiv	Decimal(38, 10)	Float64
+intDiv	Decimal(38, 10)	Decimal(9, 2)
+intDiv	Decimal(38, 10)	Decimal(18, 4)
+intDiv	Decimal(38, 10)	Decimal(38, 10)
+intDiv	Decimal(38, 10)	Decimal(76, 20)
+intDiv	Decimal(38, 10)	Bool
+intDiv	Decimal(76, 20)	UInt8
+intDiv	Decimal(76, 20)	UInt16
+intDiv	Decimal(76, 20)	UInt32
+intDiv	Decimal(76, 20)	UInt64
+intDiv	Decimal(76, 20)	UInt128
+intDiv	Decimal(76, 20)	UInt256
+intDiv	Decimal(76, 20)	Int8
+intDiv	Decimal(76, 20)	Int16
+intDiv	Decimal(76, 20)	Int32
+intDiv	Decimal(76, 20)	Int64
+intDiv	Decimal(76, 20)	Int128
+intDiv	Decimal(76, 20)	Int256
+intDiv	Decimal(76, 20)	BFloat16
+intDiv	Decimal(76, 20)	Float32
+intDiv	Decimal(76, 20)	Float64
+intDiv	Decimal(76, 20)	Decimal(9, 2)
+intDiv	Decimal(76, 20)	Decimal(18, 4)
+intDiv	Decimal(76, 20)	Decimal(38, 10)
+intDiv	Decimal(76, 20)	Decimal(76, 20)
+intDiv	Decimal(76, 20)	Bool
+intDiv	Bool	UInt8
+intDiv	Bool	UInt16
+intDiv	Bool	UInt32
+intDiv	Bool	UInt64
+intDiv	Bool	UInt128
+intDiv	Bool	UInt256
+intDiv	Bool	Int8
+intDiv	Bool	Int16
+intDiv	Bool	Int32
+intDiv	Bool	Int64
+intDiv	Bool	Int128
+intDiv	Bool	Int256
+intDiv	Bool	BFloat16
+intDiv	Bool	Float32
+intDiv	Bool	Float64
+intDiv	Bool	Decimal(9, 2)
+intDiv	Bool	Decimal(18, 4)
+intDiv	Bool	Decimal(38, 10)
+intDiv	Bool	Decimal(76, 20)
+intDiv	Bool	Bool
+modulo	UInt8	UInt8
+modulo	UInt8	UInt16
+modulo	UInt8	UInt32
+modulo	UInt8	UInt64
+modulo	UInt8	UInt128
+modulo	UInt8	UInt256
+modulo	UInt8	Int8
+modulo	UInt8	Int16
+modulo	UInt8	Int32
+modulo	UInt8	Int64
+modulo	UInt8	Int128
+modulo	UInt8	Int256
+modulo	UInt8	BFloat16
+modulo	UInt8	Float32
+modulo	UInt8	Float64
+modulo	UInt8	Decimal(9, 2)
+modulo	UInt8	Decimal(18, 4)
+modulo	UInt8	Decimal(38, 10)
+modulo	UInt8	Decimal(76, 20)
+modulo	UInt8	Bool
+modulo	UInt16	UInt8
+modulo	UInt16	UInt16
+modulo	UInt16	UInt32
+modulo	UInt16	UInt64
+modulo	UInt16	UInt128
+modulo	UInt16	UInt256
+modulo	UInt16	Int8
+modulo	UInt16	Int16
+modulo	UInt16	Int32
+modulo	UInt16	Int64
+modulo	UInt16	Int128
+modulo	UInt16	Int256
+modulo	UInt16	BFloat16
+modulo	UInt16	Float32
+modulo	UInt16	Float64
+modulo	UInt16	Decimal(9, 2)
+modulo	UInt16	Decimal(18, 4)
+modulo	UInt16	Decimal(38, 10)
+modulo	UInt16	Decimal(76, 20)
+modulo	UInt16	Bool
+modulo	UInt32	UInt8
+modulo	UInt32	UInt16
+modulo	UInt32	UInt32
+modulo	UInt32	UInt64
+modulo	UInt32	UInt128
+modulo	UInt32	UInt256
+modulo	UInt32	Int8
+modulo	UInt32	Int16
+modulo	UInt32	Int32
+modulo	UInt32	Int64
+modulo	UInt32	Int128
+modulo	UInt32	Int256
+modulo	UInt32	BFloat16
+modulo	UInt32	Float32
+modulo	UInt32	Float64
+modulo	UInt32	Decimal(9, 2)
+modulo	UInt32	Decimal(18, 4)
+modulo	UInt32	Decimal(38, 10)
+modulo	UInt32	Decimal(76, 20)
+modulo	UInt32	Bool
+modulo	UInt64	UInt8
+modulo	UInt64	UInt16
+modulo	UInt64	UInt32
+modulo	UInt64	UInt64
+modulo	UInt64	UInt128
+modulo	UInt64	UInt256
+modulo	UInt64	Int8
+modulo	UInt64	Int16
+modulo	UInt64	Int32
+modulo	UInt64	Int64
+modulo	UInt64	Int128
+modulo	UInt64	Int256
+modulo	UInt64	BFloat16
+modulo	UInt64	Float32
+modulo	UInt64	Float64
+modulo	UInt64	Decimal(9, 2)
+modulo	UInt64	Decimal(18, 4)
+modulo	UInt64	Decimal(38, 10)
+modulo	UInt64	Decimal(76, 20)
+modulo	UInt64	Bool
+modulo	UInt128	UInt8
+modulo	UInt128	UInt16
+modulo	UInt128	UInt32
+modulo	UInt128	UInt64
+modulo	UInt128	UInt128
+modulo	UInt128	UInt256
+modulo	UInt128	Int8
+modulo	UInt128	Int16
+modulo	UInt128	Int32
+modulo	UInt128	Int64
+modulo	UInt128	Int128
+modulo	UInt128	Int256
+modulo	UInt128	BFloat16
+modulo	UInt128	Float32
+modulo	UInt128	Float64
+modulo	UInt128	Decimal(9, 2)
+modulo	UInt128	Decimal(18, 4)
+modulo	UInt128	Decimal(38, 10)
+modulo	UInt128	Decimal(76, 20)
+modulo	UInt128	Bool
+modulo	UInt256	UInt8
+modulo	UInt256	UInt16
+modulo	UInt256	UInt32
+modulo	UInt256	UInt64
+modulo	UInt256	UInt128
+modulo	UInt256	UInt256
+modulo	UInt256	Int8
+modulo	UInt256	Int16
+modulo	UInt256	Int32
+modulo	UInt256	Int64
+modulo	UInt256	Int128
+modulo	UInt256	Int256
+modulo	UInt256	BFloat16
+modulo	UInt256	Float32
+modulo	UInt256	Float64
+modulo	UInt256	Decimal(9, 2)
+modulo	UInt256	Decimal(18, 4)
+modulo	UInt256	Decimal(38, 10)
+modulo	UInt256	Decimal(76, 20)
+modulo	UInt256	Bool
+modulo	Int8	UInt8
+modulo	Int8	UInt16
+modulo	Int8	UInt32
+modulo	Int8	UInt64
+modulo	Int8	UInt128
+modulo	Int8	UInt256
+modulo	Int8	Int8
+modulo	Int8	Int16
+modulo	Int8	Int32
+modulo	Int8	Int64
+modulo	Int8	Int128
+modulo	Int8	Int256
+modulo	Int8	BFloat16
+modulo	Int8	Float32
+modulo	Int8	Float64
+modulo	Int8	Decimal(9, 2)
+modulo	Int8	Decimal(18, 4)
+modulo	Int8	Decimal(38, 10)
+modulo	Int8	Decimal(76, 20)
+modulo	Int8	Bool
+modulo	Int16	UInt8
+modulo	Int16	UInt16
+modulo	Int16	UInt32
+modulo	Int16	UInt64
+modulo	Int16	UInt128
+modulo	Int16	UInt256
+modulo	Int16	Int8
+modulo	Int16	Int16
+modulo	Int16	Int32
+modulo	Int16	Int64
+modulo	Int16	Int128
+modulo	Int16	Int256
+modulo	Int16	BFloat16
+modulo	Int16	Float32
+modulo	Int16	Float64
+modulo	Int16	Decimal(9, 2)
+modulo	Int16	Decimal(18, 4)
+modulo	Int16	Decimal(38, 10)
+modulo	Int16	Decimal(76, 20)
+modulo	Int16	Bool
+modulo	Int32	UInt8
+modulo	Int32	UInt16
+modulo	Int32	UInt32
+modulo	Int32	UInt64
+modulo	Int32	UInt128
+modulo	Int32	UInt256
+modulo	Int32	Int8
+modulo	Int32	Int16
+modulo	Int32	Int32
+modulo	Int32	Int64
+modulo	Int32	Int128
+modulo	Int32	Int256
+modulo	Int32	BFloat16
+modulo	Int32	Float32
+modulo	Int32	Float64
+modulo	Int32	Decimal(9, 2)
+modulo	Int32	Decimal(18, 4)
+modulo	Int32	Decimal(38, 10)
+modulo	Int32	Decimal(76, 20)
+modulo	Int32	Bool
+modulo	Int64	UInt8
+modulo	Int64	UInt16
+modulo	Int64	UInt32
+modulo	Int64	UInt64
+modulo	Int64	UInt128
+modulo	Int64	UInt256
+modulo	Int64	Int8
+modulo	Int64	Int16
+modulo	Int64	Int32
+modulo	Int64	Int64
+modulo	Int64	Int128
+modulo	Int64	Int256
+modulo	Int64	BFloat16
+modulo	Int64	Float32
+modulo	Int64	Float64
+modulo	Int64	Decimal(9, 2)
+modulo	Int64	Decimal(18, 4)
+modulo	Int64	Decimal(38, 10)
+modulo	Int64	Decimal(76, 20)
+modulo	Int64	Bool
+modulo	Int128	UInt8
+modulo	Int128	UInt16
+modulo	Int128	UInt32
+modulo	Int128	UInt64
+modulo	Int128	UInt128
+modulo	Int128	UInt256
+modulo	Int128	Int8
+modulo	Int128	Int16
+modulo	Int128	Int32
+modulo	Int128	Int64
+modulo	Int128	Int128
+modulo	Int128	Int256
+modulo	Int128	BFloat16
+modulo	Int128	Float32
+modulo	Int128	Float64
+modulo	Int128	Decimal(9, 2)
+modulo	Int128	Decimal(18, 4)
+modulo	Int128	Decimal(38, 10)
+modulo	Int128	Decimal(76, 20)
+modulo	Int128	Bool
+modulo	Int256	UInt8
+modulo	Int256	UInt16
+modulo	Int256	UInt32
+modulo	Int256	UInt64
+modulo	Int256	UInt128
+modulo	Int256	UInt256
+modulo	Int256	Int8
+modulo	Int256	Int16
+modulo	Int256	Int32
+modulo	Int256	Int64
+modulo	Int256	Int128
+modulo	Int256	Int256
+modulo	Int256	BFloat16
+modulo	Int256	Float32
+modulo	Int256	Float64
+modulo	Int256	Decimal(9, 2)
+modulo	Int256	Decimal(18, 4)
+modulo	Int256	Decimal(38, 10)
+modulo	Int256	Decimal(76, 20)
+modulo	Int256	Bool
+modulo	BFloat16	UInt8
+modulo	BFloat16	UInt16
+modulo	BFloat16	UInt32
+modulo	BFloat16	UInt64
+modulo	BFloat16	UInt128
+modulo	BFloat16	UInt256
+modulo	BFloat16	Int8
+modulo	BFloat16	Int16
+modulo	BFloat16	Int32
+modulo	BFloat16	Int64
+modulo	BFloat16	Int128
+modulo	BFloat16	Int256
+modulo	BFloat16	BFloat16
+modulo	BFloat16	Float32
+modulo	BFloat16	Float64
+modulo	BFloat16	Decimal(9, 2)
+modulo	BFloat16	Decimal(18, 4)
+modulo	BFloat16	Decimal(38, 10)
+modulo	BFloat16	Decimal(76, 20)
+modulo	BFloat16	Bool
+modulo	Float32	UInt8
+modulo	Float32	UInt16
+modulo	Float32	UInt32
+modulo	Float32	UInt64
+modulo	Float32	UInt128
+modulo	Float32	UInt256
+modulo	Float32	Int8
+modulo	Float32	Int16
+modulo	Float32	Int32
+modulo	Float32	Int64
+modulo	Float32	Int128
+modulo	Float32	Int256
+modulo	Float32	BFloat16
+modulo	Float32	Float32
+modulo	Float32	Float64
+modulo	Float32	Decimal(9, 2)
+modulo	Float32	Decimal(18, 4)
+modulo	Float32	Decimal(38, 10)
+modulo	Float32	Decimal(76, 20)
+modulo	Float32	Bool
+modulo	Float64	UInt8
+modulo	Float64	UInt16
+modulo	Float64	UInt32
+modulo	Float64	UInt64
+modulo	Float64	UInt128
+modulo	Float64	UInt256
+modulo	Float64	Int8
+modulo	Float64	Int16
+modulo	Float64	Int32
+modulo	Float64	Int64
+modulo	Float64	Int128
+modulo	Float64	Int256
+modulo	Float64	BFloat16
+modulo	Float64	Float32
+modulo	Float64	Float64
+modulo	Float64	Decimal(9, 2)
+modulo	Float64	Decimal(18, 4)
+modulo	Float64	Decimal(38, 10)
+modulo	Float64	Decimal(76, 20)
+modulo	Float64	Bool
+modulo	Decimal(9, 2)	UInt8
+modulo	Decimal(9, 2)	UInt16
+modulo	Decimal(9, 2)	UInt32
+modulo	Decimal(9, 2)	UInt64
+modulo	Decimal(9, 2)	UInt128
+modulo	Decimal(9, 2)	UInt256
+modulo	Decimal(9, 2)	Int8
+modulo	Decimal(9, 2)	Int16
+modulo	Decimal(9, 2)	Int32
+modulo	Decimal(9, 2)	Int64
+modulo	Decimal(9, 2)	Int128
+modulo	Decimal(9, 2)	Int256
+modulo	Decimal(9, 2)	BFloat16
+modulo	Decimal(9, 2)	Float32
+modulo	Decimal(9, 2)	Float64
+modulo	Decimal(9, 2)	Decimal(9, 2)
+modulo	Decimal(9, 2)	Decimal(18, 4)
+modulo	Decimal(9, 2)	Decimal(38, 10)
+modulo	Decimal(9, 2)	Decimal(76, 20)
+modulo	Decimal(9, 2)	Bool
+modulo	Decimal(18, 4)	UInt8
+modulo	Decimal(18, 4)	UInt16
+modulo	Decimal(18, 4)	UInt32
+modulo	Decimal(18, 4)	UInt64
+modulo	Decimal(18, 4)	UInt128
+modulo	Decimal(18, 4)	UInt256
+modulo	Decimal(18, 4)	Int8
+modulo	Decimal(18, 4)	Int16
+modulo	Decimal(18, 4)	Int32
+modulo	Decimal(18, 4)	Int64
+modulo	Decimal(18, 4)	Int128
+modulo	Decimal(18, 4)	Int256
+modulo	Decimal(18, 4)	BFloat16
+modulo	Decimal(18, 4)	Float32
+modulo	Decimal(18, 4)	Float64
+modulo	Decimal(18, 4)	Decimal(9, 2)
+modulo	Decimal(18, 4)	Decimal(18, 4)
+modulo	Decimal(18, 4)	Decimal(38, 10)
+modulo	Decimal(18, 4)	Decimal(76, 20)
+modulo	Decimal(18, 4)	Bool
+modulo	Decimal(38, 10)	UInt8
+modulo	Decimal(38, 10)	UInt16
+modulo	Decimal(38, 10)	UInt32
+modulo	Decimal(38, 10)	UInt64
+modulo	Decimal(38, 10)	UInt128
+modulo	Decimal(38, 10)	UInt256
+modulo	Decimal(38, 10)	Int8
+modulo	Decimal(38, 10)	Int16
+modulo	Decimal(38, 10)	Int32
+modulo	Decimal(38, 10)	Int64
+modulo	Decimal(38, 10)	Int128
+modulo	Decimal(38, 10)	Int256
+modulo	Decimal(38, 10)	BFloat16
+modulo	Decimal(38, 10)	Float32
+modulo	Decimal(38, 10)	Float64
+modulo	Decimal(38, 10)	Decimal(9, 2)
+modulo	Decimal(38, 10)	Decimal(18, 4)
+modulo	Decimal(38, 10)	Decimal(38, 10)
+modulo	Decimal(38, 10)	Decimal(76, 20)
+modulo	Decimal(38, 10)	Bool
+modulo	Decimal(76, 20)	UInt8
+modulo	Decimal(76, 20)	UInt16
+modulo	Decimal(76, 20)	UInt32
+modulo	Decimal(76, 20)	UInt64
+modulo	Decimal(76, 20)	UInt128
+modulo	Decimal(76, 20)	UInt256
+modulo	Decimal(76, 20)	Int8
+modulo	Decimal(76, 20)	Int16
+modulo	Decimal(76, 20)	Int32
+modulo	Decimal(76, 20)	Int64
+modulo	Decimal(76, 20)	Int128
+modulo	Decimal(76, 20)	Int256
+modulo	Decimal(76, 20)	BFloat16
+modulo	Decimal(76, 20)	Float32
+modulo	Decimal(76, 20)	Float64
+modulo	Decimal(76, 20)	Decimal(9, 2)
+modulo	Decimal(76, 20)	Decimal(18, 4)
+modulo	Decimal(76, 20)	Decimal(38, 10)
+modulo	Decimal(76, 20)	Decimal(76, 20)
+modulo	Decimal(76, 20)	Bool
+modulo	Bool	UInt8
+modulo	Bool	UInt16
+modulo	Bool	UInt32
+modulo	Bool	UInt64
+modulo	Bool	UInt128
+modulo	Bool	UInt256
+modulo	Bool	Int8
+modulo	Bool	Int16
+modulo	Bool	Int32
+modulo	Bool	Int64
+modulo	Bool	Int128
+modulo	Bool	Int256
+modulo	Bool	BFloat16
+modulo	Bool	Float32
+modulo	Bool	Float64
+modulo	Bool	Decimal(9, 2)
+modulo	Bool	Decimal(18, 4)
+modulo	Bool	Decimal(38, 10)
+modulo	Bool	Decimal(76, 20)
+modulo	Bool	Bool
+bitAnd	UInt8	UInt8
+bitAnd	UInt8	UInt16
+bitAnd	UInt8	UInt32
+bitAnd	UInt8	UInt64
+bitAnd	UInt8	UInt128
+bitAnd	UInt8	UInt256
+bitAnd	UInt8	Int8
+bitAnd	UInt8	Int16
+bitAnd	UInt8	Int32
+bitAnd	UInt8	Int64
+bitAnd	UInt8	Int128
+bitAnd	UInt8	Int256
+bitAnd	UInt8	BFloat16
+bitAnd	UInt8	Float32
+bitAnd	UInt8	Float64
+bitAnd	UInt8	Decimal(9, 2)
+bitAnd	UInt8	Decimal(18, 4)
+bitAnd	UInt8	Decimal(38, 10)
+bitAnd	UInt8	Decimal(76, 20)
+bitAnd	UInt8	Bool
+bitAnd	UInt16	UInt8
+bitAnd	UInt16	UInt16
+bitAnd	UInt16	UInt32
+bitAnd	UInt16	UInt64
+bitAnd	UInt16	UInt128
+bitAnd	UInt16	UInt256
+bitAnd	UInt16	Int8
+bitAnd	UInt16	Int16
+bitAnd	UInt16	Int32
+bitAnd	UInt16	Int64
+bitAnd	UInt16	Int128
+bitAnd	UInt16	Int256
+bitAnd	UInt16	BFloat16
+bitAnd	UInt16	Float32
+bitAnd	UInt16	Float64
+bitAnd	UInt16	Decimal(9, 2)
+bitAnd	UInt16	Decimal(18, 4)
+bitAnd	UInt16	Decimal(38, 10)
+bitAnd	UInt16	Decimal(76, 20)
+bitAnd	UInt16	Bool
+bitAnd	UInt32	UInt8
+bitAnd	UInt32	UInt16
+bitAnd	UInt32	UInt32
+bitAnd	UInt32	UInt64
+bitAnd	UInt32	UInt128
+bitAnd	UInt32	UInt256
+bitAnd	UInt32	Int8
+bitAnd	UInt32	Int16
+bitAnd	UInt32	Int32
+bitAnd	UInt32	Int64
+bitAnd	UInt32	Int128
+bitAnd	UInt32	Int256
+bitAnd	UInt32	BFloat16
+bitAnd	UInt32	Float32
+bitAnd	UInt32	Float64
+bitAnd	UInt32	Decimal(9, 2)
+bitAnd	UInt32	Decimal(18, 4)
+bitAnd	UInt32	Decimal(38, 10)
+bitAnd	UInt32	Decimal(76, 20)
+bitAnd	UInt32	Bool
+bitAnd	UInt64	UInt8
+bitAnd	UInt64	UInt16
+bitAnd	UInt64	UInt32
+bitAnd	UInt64	UInt64
+bitAnd	UInt64	UInt128
+bitAnd	UInt64	UInt256
+bitAnd	UInt64	Int8
+bitAnd	UInt64	Int16
+bitAnd	UInt64	Int32
+bitAnd	UInt64	Int64
+bitAnd	UInt64	Int128
+bitAnd	UInt64	Int256
+bitAnd	UInt64	BFloat16
+bitAnd	UInt64	Float32
+bitAnd	UInt64	Float64
+bitAnd	UInt64	Decimal(9, 2)
+bitAnd	UInt64	Decimal(18, 4)
+bitAnd	UInt64	Decimal(38, 10)
+bitAnd	UInt64	Decimal(76, 20)
+bitAnd	UInt64	Bool
+bitAnd	UInt128	UInt8
+bitAnd	UInt128	UInt16
+bitAnd	UInt128	UInt32
+bitAnd	UInt128	UInt64
+bitAnd	UInt128	UInt128
+bitAnd	UInt128	UInt256
+bitAnd	UInt128	Int8
+bitAnd	UInt128	Int16
+bitAnd	UInt128	Int32
+bitAnd	UInt128	Int64
+bitAnd	UInt128	Int128
+bitAnd	UInt128	Int256
+bitAnd	UInt128	BFloat16
+bitAnd	UInt128	Float32
+bitAnd	UInt128	Float64
+bitAnd	UInt128	Decimal(9, 2)
+bitAnd	UInt128	Decimal(18, 4)
+bitAnd	UInt128	Decimal(38, 10)
+bitAnd	UInt128	Decimal(76, 20)
+bitAnd	UInt128	Bool
+bitAnd	UInt256	UInt8
+bitAnd	UInt256	UInt16
+bitAnd	UInt256	UInt32
+bitAnd	UInt256	UInt64
+bitAnd	UInt256	UInt128
+bitAnd	UInt256	UInt256
+bitAnd	UInt256	Int8
+bitAnd	UInt256	Int16
+bitAnd	UInt256	Int32
+bitAnd	UInt256	Int64
+bitAnd	UInt256	Int128
+bitAnd	UInt256	Int256
+bitAnd	UInt256	BFloat16
+bitAnd	UInt256	Float32
+bitAnd	UInt256	Float64
+bitAnd	UInt256	Decimal(9, 2)
+bitAnd	UInt256	Decimal(18, 4)
+bitAnd	UInt256	Decimal(38, 10)
+bitAnd	UInt256	Decimal(76, 20)
+bitAnd	UInt256	Bool
+bitAnd	Int8	UInt8
+bitAnd	Int8	UInt16
+bitAnd	Int8	UInt32
+bitAnd	Int8	UInt64
+bitAnd	Int8	UInt128
+bitAnd	Int8	UInt256
+bitAnd	Int8	Int8
+bitAnd	Int8	Int16
+bitAnd	Int8	Int32
+bitAnd	Int8	Int64
+bitAnd	Int8	Int128
+bitAnd	Int8	Int256
+bitAnd	Int8	BFloat16
+bitAnd	Int8	Float32
+bitAnd	Int8	Float64
+bitAnd	Int8	Decimal(9, 2)
+bitAnd	Int8	Decimal(18, 4)
+bitAnd	Int8	Decimal(38, 10)
+bitAnd	Int8	Decimal(76, 20)
+bitAnd	Int8	Bool
+bitAnd	Int16	UInt8
+bitAnd	Int16	UInt16
+bitAnd	Int16	UInt32
+bitAnd	Int16	UInt64
+bitAnd	Int16	UInt128
+bitAnd	Int16	UInt256
+bitAnd	Int16	Int8
+bitAnd	Int16	Int16
+bitAnd	Int16	Int32
+bitAnd	Int16	Int64
+bitAnd	Int16	Int128
+bitAnd	Int16	Int256
+bitAnd	Int16	BFloat16
+bitAnd	Int16	Float32
+bitAnd	Int16	Float64
+bitAnd	Int16	Decimal(9, 2)
+bitAnd	Int16	Decimal(18, 4)
+bitAnd	Int16	Decimal(38, 10)
+bitAnd	Int16	Decimal(76, 20)
+bitAnd	Int16	Bool
+bitAnd	Int32	UInt8
+bitAnd	Int32	UInt16
+bitAnd	Int32	UInt32
+bitAnd	Int32	UInt64
+bitAnd	Int32	UInt128
+bitAnd	Int32	UInt256
+bitAnd	Int32	Int8
+bitAnd	Int32	Int16
+bitAnd	Int32	Int32
+bitAnd	Int32	Int64
+bitAnd	Int32	Int128
+bitAnd	Int32	Int256
+bitAnd	Int32	BFloat16
+bitAnd	Int32	Float32
+bitAnd	Int32	Float64
+bitAnd	Int32	Decimal(9, 2)
+bitAnd	Int32	Decimal(18, 4)
+bitAnd	Int32	Decimal(38, 10)
+bitAnd	Int32	Decimal(76, 20)
+bitAnd	Int32	Bool
+bitAnd	Int64	UInt8
+bitAnd	Int64	UInt16
+bitAnd	Int64	UInt32
+bitAnd	Int64	UInt64
+bitAnd	Int64	UInt128
+bitAnd	Int64	UInt256
+bitAnd	Int64	Int8
+bitAnd	Int64	Int16
+bitAnd	Int64	Int32
+bitAnd	Int64	Int64
+bitAnd	Int64	Int128
+bitAnd	Int64	Int256
+bitAnd	Int64	BFloat16
+bitAnd	Int64	Float32
+bitAnd	Int64	Float64
+bitAnd	Int64	Decimal(9, 2)
+bitAnd	Int64	Decimal(18, 4)
+bitAnd	Int64	Decimal(38, 10)
+bitAnd	Int64	Decimal(76, 20)
+bitAnd	Int64	Bool
+bitAnd	Int128	UInt8
+bitAnd	Int128	UInt16
+bitAnd	Int128	UInt32
+bitAnd	Int128	UInt64
+bitAnd	Int128	UInt128
+bitAnd	Int128	UInt256
+bitAnd	Int128	Int8
+bitAnd	Int128	Int16
+bitAnd	Int128	Int32
+bitAnd	Int128	Int64
+bitAnd	Int128	Int128
+bitAnd	Int128	Int256
+bitAnd	Int128	BFloat16
+bitAnd	Int128	Float32
+bitAnd	Int128	Float64
+bitAnd	Int128	Decimal(9, 2)
+bitAnd	Int128	Decimal(18, 4)
+bitAnd	Int128	Decimal(38, 10)
+bitAnd	Int128	Decimal(76, 20)
+bitAnd	Int128	Bool
+bitAnd	Int256	UInt8
+bitAnd	Int256	UInt16
+bitAnd	Int256	UInt32
+bitAnd	Int256	UInt64
+bitAnd	Int256	UInt128
+bitAnd	Int256	UInt256
+bitAnd	Int256	Int8
+bitAnd	Int256	Int16
+bitAnd	Int256	Int32
+bitAnd	Int256	Int64
+bitAnd	Int256	Int128
+bitAnd	Int256	Int256
+bitAnd	Int256	BFloat16
+bitAnd	Int256	Float32
+bitAnd	Int256	Float64
+bitAnd	Int256	Decimal(9, 2)
+bitAnd	Int256	Decimal(18, 4)
+bitAnd	Int256	Decimal(38, 10)
+bitAnd	Int256	Decimal(76, 20)
+bitAnd	Int256	Bool
+bitAnd	BFloat16	UInt8
+bitAnd	BFloat16	UInt16
+bitAnd	BFloat16	UInt32
+bitAnd	BFloat16	UInt64
+bitAnd	BFloat16	UInt128
+bitAnd	BFloat16	UInt256
+bitAnd	BFloat16	Int8
+bitAnd	BFloat16	Int16
+bitAnd	BFloat16	Int32
+bitAnd	BFloat16	Int64
+bitAnd	BFloat16	Int128
+bitAnd	BFloat16	Int256
+bitAnd	BFloat16	BFloat16
+bitAnd	BFloat16	Float32
+bitAnd	BFloat16	Float64
+bitAnd	BFloat16	Decimal(9, 2)
+bitAnd	BFloat16	Decimal(18, 4)
+bitAnd	BFloat16	Decimal(38, 10)
+bitAnd	BFloat16	Decimal(76, 20)
+bitAnd	BFloat16	Bool
+bitAnd	Float32	UInt8
+bitAnd	Float32	UInt16
+bitAnd	Float32	UInt32
+bitAnd	Float32	UInt64
+bitAnd	Float32	UInt128
+bitAnd	Float32	UInt256
+bitAnd	Float32	Int8
+bitAnd	Float32	Int16
+bitAnd	Float32	Int32
+bitAnd	Float32	Int64
+bitAnd	Float32	Int128
+bitAnd	Float32	Int256
+bitAnd	Float32	BFloat16
+bitAnd	Float32	Float32
+bitAnd	Float32	Float64
+bitAnd	Float32	Decimal(9, 2)
+bitAnd	Float32	Decimal(18, 4)
+bitAnd	Float32	Decimal(38, 10)
+bitAnd	Float32	Decimal(76, 20)
+bitAnd	Float32	Bool
+bitAnd	Float64	UInt8
+bitAnd	Float64	UInt16
+bitAnd	Float64	UInt32
+bitAnd	Float64	UInt64
+bitAnd	Float64	UInt128
+bitAnd	Float64	UInt256
+bitAnd	Float64	Int8
+bitAnd	Float64	Int16
+bitAnd	Float64	Int32
+bitAnd	Float64	Int64
+bitAnd	Float64	Int128
+bitAnd	Float64	Int256
+bitAnd	Float64	BFloat16
+bitAnd	Float64	Float32
+bitAnd	Float64	Float64
+bitAnd	Float64	Decimal(9, 2)
+bitAnd	Float64	Decimal(18, 4)
+bitAnd	Float64	Decimal(38, 10)
+bitAnd	Float64	Decimal(76, 20)
+bitAnd	Float64	Bool
+bitAnd	Decimal(9, 2)	UInt8
+bitAnd	Decimal(9, 2)	UInt16
+bitAnd	Decimal(9, 2)	UInt32
+bitAnd	Decimal(9, 2)	UInt64
+bitAnd	Decimal(9, 2)	UInt128
+bitAnd	Decimal(9, 2)	UInt256
+bitAnd	Decimal(9, 2)	Int8
+bitAnd	Decimal(9, 2)	Int16
+bitAnd	Decimal(9, 2)	Int32
+bitAnd	Decimal(9, 2)	Int64
+bitAnd	Decimal(9, 2)	Int128
+bitAnd	Decimal(9, 2)	Int256
+bitAnd	Decimal(9, 2)	BFloat16
+bitAnd	Decimal(9, 2)	Float32
+bitAnd	Decimal(9, 2)	Float64
+bitAnd	Decimal(9, 2)	Decimal(9, 2)
+bitAnd	Decimal(9, 2)	Decimal(18, 4)
+bitAnd	Decimal(9, 2)	Decimal(38, 10)
+bitAnd	Decimal(9, 2)	Decimal(76, 20)
+bitAnd	Decimal(9, 2)	Bool
+bitAnd	Decimal(18, 4)	UInt8
+bitAnd	Decimal(18, 4)	UInt16
+bitAnd	Decimal(18, 4)	UInt32
+bitAnd	Decimal(18, 4)	UInt64
+bitAnd	Decimal(18, 4)	UInt128
+bitAnd	Decimal(18, 4)	UInt256
+bitAnd	Decimal(18, 4)	Int8
+bitAnd	Decimal(18, 4)	Int16
+bitAnd	Decimal(18, 4)	Int32
+bitAnd	Decimal(18, 4)	Int64
+bitAnd	Decimal(18, 4)	Int128
+bitAnd	Decimal(18, 4)	Int256
+bitAnd	Decimal(18, 4)	BFloat16
+bitAnd	Decimal(18, 4)	Float32
+bitAnd	Decimal(18, 4)	Float64
+bitAnd	Decimal(18, 4)	Decimal(9, 2)
+bitAnd	Decimal(18, 4)	Decimal(18, 4)
+bitAnd	Decimal(18, 4)	Decimal(38, 10)
+bitAnd	Decimal(18, 4)	Decimal(76, 20)
+bitAnd	Decimal(18, 4)	Bool
+bitAnd	Decimal(38, 10)	UInt8
+bitAnd	Decimal(38, 10)	UInt16
+bitAnd	Decimal(38, 10)	UInt32
+bitAnd	Decimal(38, 10)	UInt64
+bitAnd	Decimal(38, 10)	UInt128
+bitAnd	Decimal(38, 10)	UInt256
+bitAnd	Decimal(38, 10)	Int8
+bitAnd	Decimal(38, 10)	Int16
+bitAnd	Decimal(38, 10)	Int32
+bitAnd	Decimal(38, 10)	Int64
+bitAnd	Decimal(38, 10)	Int128
+bitAnd	Decimal(38, 10)	Int256
+bitAnd	Decimal(38, 10)	BFloat16
+bitAnd	Decimal(38, 10)	Float32
+bitAnd	Decimal(38, 10)	Float64
+bitAnd	Decimal(38, 10)	Decimal(9, 2)
+bitAnd	Decimal(38, 10)	Decimal(18, 4)
+bitAnd	Decimal(38, 10)	Decimal(38, 10)
+bitAnd	Decimal(38, 10)	Decimal(76, 20)
+bitAnd	Decimal(38, 10)	Bool
+bitAnd	Decimal(76, 20)	UInt8
+bitAnd	Decimal(76, 20)	UInt16
+bitAnd	Decimal(76, 20)	UInt32
+bitAnd	Decimal(76, 20)	UInt64
+bitAnd	Decimal(76, 20)	UInt128
+bitAnd	Decimal(76, 20)	UInt256
+bitAnd	Decimal(76, 20)	Int8
+bitAnd	Decimal(76, 20)	Int16
+bitAnd	Decimal(76, 20)	Int32
+bitAnd	Decimal(76, 20)	Int64
+bitAnd	Decimal(76, 20)	Int128
+bitAnd	Decimal(76, 20)	Int256
+bitAnd	Decimal(76, 20)	BFloat16
+bitAnd	Decimal(76, 20)	Float32
+bitAnd	Decimal(76, 20)	Float64
+bitAnd	Decimal(76, 20)	Decimal(9, 2)
+bitAnd	Decimal(76, 20)	Decimal(18, 4)
+bitAnd	Decimal(76, 20)	Decimal(38, 10)
+bitAnd	Decimal(76, 20)	Decimal(76, 20)
+bitAnd	Decimal(76, 20)	Bool
+bitAnd	Bool	UInt8
+bitAnd	Bool	UInt16
+bitAnd	Bool	UInt32
+bitAnd	Bool	UInt64
+bitAnd	Bool	UInt128
+bitAnd	Bool	UInt256
+bitAnd	Bool	Int8
+bitAnd	Bool	Int16
+bitAnd	Bool	Int32
+bitAnd	Bool	Int64
+bitAnd	Bool	Int128
+bitAnd	Bool	Int256
+bitAnd	Bool	BFloat16
+bitAnd	Bool	Float32
+bitAnd	Bool	Float64
+bitAnd	Bool	Decimal(9, 2)
+bitAnd	Bool	Decimal(18, 4)
+bitAnd	Bool	Decimal(38, 10)
+bitAnd	Bool	Decimal(76, 20)
+bitAnd	Bool	Bool
+bitOr	UInt8	UInt8
+bitOr	UInt8	UInt16
+bitOr	UInt8	UInt32
+bitOr	UInt8	UInt64
+bitOr	UInt8	UInt128
+bitOr	UInt8	UInt256
+bitOr	UInt8	Int8
+bitOr	UInt8	Int16
+bitOr	UInt8	Int32
+bitOr	UInt8	Int64
+bitOr	UInt8	Int128
+bitOr	UInt8	Int256
+bitOr	UInt8	BFloat16
+bitOr	UInt8	Float32
+bitOr	UInt8	Float64
+bitOr	UInt8	Decimal(9, 2)
+bitOr	UInt8	Decimal(18, 4)
+bitOr	UInt8	Decimal(38, 10)
+bitOr	UInt8	Decimal(76, 20)
+bitOr	UInt8	Bool
+bitOr	UInt16	UInt8
+bitOr	UInt16	UInt16
+bitOr	UInt16	UInt32
+bitOr	UInt16	UInt64
+bitOr	UInt16	UInt128
+bitOr	UInt16	UInt256
+bitOr	UInt16	Int8
+bitOr	UInt16	Int16
+bitOr	UInt16	Int32
+bitOr	UInt16	Int64
+bitOr	UInt16	Int128
+bitOr	UInt16	Int256
+bitOr	UInt16	BFloat16
+bitOr	UInt16	Float32
+bitOr	UInt16	Float64
+bitOr	UInt16	Decimal(9, 2)
+bitOr	UInt16	Decimal(18, 4)
+bitOr	UInt16	Decimal(38, 10)
+bitOr	UInt16	Decimal(76, 20)
+bitOr	UInt16	Bool
+bitOr	UInt32	UInt8
+bitOr	UInt32	UInt16
+bitOr	UInt32	UInt32
+bitOr	UInt32	UInt64
+bitOr	UInt32	UInt128
+bitOr	UInt32	UInt256
+bitOr	UInt32	Int8
+bitOr	UInt32	Int16
+bitOr	UInt32	Int32
+bitOr	UInt32	Int64
+bitOr	UInt32	Int128
+bitOr	UInt32	Int256
+bitOr	UInt32	BFloat16
+bitOr	UInt32	Float32
+bitOr	UInt32	Float64
+bitOr	UInt32	Decimal(9, 2)
+bitOr	UInt32	Decimal(18, 4)
+bitOr	UInt32	Decimal(38, 10)
+bitOr	UInt32	Decimal(76, 20)
+bitOr	UInt32	Bool
+bitOr	UInt64	UInt8
+bitOr	UInt64	UInt16
+bitOr	UInt64	UInt32
+bitOr	UInt64	UInt64
+bitOr	UInt64	UInt128
+bitOr	UInt64	UInt256
+bitOr	UInt64	Int8
+bitOr	UInt64	Int16
+bitOr	UInt64	Int32
+bitOr	UInt64	Int64
+bitOr	UInt64	Int128
+bitOr	UInt64	Int256
+bitOr	UInt64	BFloat16
+bitOr	UInt64	Float32
+bitOr	UInt64	Float64
+bitOr	UInt64	Decimal(9, 2)
+bitOr	UInt64	Decimal(18, 4)
+bitOr	UInt64	Decimal(38, 10)
+bitOr	UInt64	Decimal(76, 20)
+bitOr	UInt64	Bool
+bitOr	UInt128	UInt8
+bitOr	UInt128	UInt16
+bitOr	UInt128	UInt32
+bitOr	UInt128	UInt64
+bitOr	UInt128	UInt128
+bitOr	UInt128	UInt256
+bitOr	UInt128	Int8
+bitOr	UInt128	Int16
+bitOr	UInt128	Int32
+bitOr	UInt128	Int64
+bitOr	UInt128	Int128
+bitOr	UInt128	Int256
+bitOr	UInt128	BFloat16
+bitOr	UInt128	Float32
+bitOr	UInt128	Float64
+bitOr	UInt128	Decimal(9, 2)
+bitOr	UInt128	Decimal(18, 4)
+bitOr	UInt128	Decimal(38, 10)
+bitOr	UInt128	Decimal(76, 20)
+bitOr	UInt128	Bool
+bitOr	UInt256	UInt8
+bitOr	UInt256	UInt16
+bitOr	UInt256	UInt32
+bitOr	UInt256	UInt64
+bitOr	UInt256	UInt128
+bitOr	UInt256	UInt256
+bitOr	UInt256	Int8
+bitOr	UInt256	Int16
+bitOr	UInt256	Int32
+bitOr	UInt256	Int64
+bitOr	UInt256	Int128
+bitOr	UInt256	Int256
+bitOr	UInt256	BFloat16
+bitOr	UInt256	Float32
+bitOr	UInt256	Float64
+bitOr	UInt256	Decimal(9, 2)
+bitOr	UInt256	Decimal(18, 4)
+bitOr	UInt256	Decimal(38, 10)
+bitOr	UInt256	Decimal(76, 20)
+bitOr	UInt256	Bool
+bitOr	Int8	UInt8
+bitOr	Int8	UInt16
+bitOr	Int8	UInt32
+bitOr	Int8	UInt64
+bitOr	Int8	UInt128
+bitOr	Int8	UInt256
+bitOr	Int8	Int8
+bitOr	Int8	Int16
+bitOr	Int8	Int32
+bitOr	Int8	Int64
+bitOr	Int8	Int128
+bitOr	Int8	Int256
+bitOr	Int8	BFloat16
+bitOr	Int8	Float32
+bitOr	Int8	Float64
+bitOr	Int8	Decimal(9, 2)
+bitOr	Int8	Decimal(18, 4)
+bitOr	Int8	Decimal(38, 10)
+bitOr	Int8	Decimal(76, 20)
+bitOr	Int8	Bool
+bitOr	Int16	UInt8
+bitOr	Int16	UInt16
+bitOr	Int16	UInt32
+bitOr	Int16	UInt64
+bitOr	Int16	UInt128
+bitOr	Int16	UInt256
+bitOr	Int16	Int8
+bitOr	Int16	Int16
+bitOr	Int16	Int32
+bitOr	Int16	Int64
+bitOr	Int16	Int128
+bitOr	Int16	Int256
+bitOr	Int16	BFloat16
+bitOr	Int16	Float32
+bitOr	Int16	Float64
+bitOr	Int16	Decimal(9, 2)
+bitOr	Int16	Decimal(18, 4)
+bitOr	Int16	Decimal(38, 10)
+bitOr	Int16	Decimal(76, 20)
+bitOr	Int16	Bool
+bitOr	Int32	UInt8
+bitOr	Int32	UInt16
+bitOr	Int32	UInt32
+bitOr	Int32	UInt64
+bitOr	Int32	UInt128
+bitOr	Int32	UInt256
+bitOr	Int32	Int8
+bitOr	Int32	Int16
+bitOr	Int32	Int32
+bitOr	Int32	Int64
+bitOr	Int32	Int128
+bitOr	Int32	Int256
+bitOr	Int32	BFloat16
+bitOr	Int32	Float32
+bitOr	Int32	Float64
+bitOr	Int32	Decimal(9, 2)
+bitOr	Int32	Decimal(18, 4)
+bitOr	Int32	Decimal(38, 10)
+bitOr	Int32	Decimal(76, 20)
+bitOr	Int32	Bool
+bitOr	Int64	UInt8
+bitOr	Int64	UInt16
+bitOr	Int64	UInt32
+bitOr	Int64	UInt64
+bitOr	Int64	UInt128
+bitOr	Int64	UInt256
+bitOr	Int64	Int8
+bitOr	Int64	Int16
+bitOr	Int64	Int32
+bitOr	Int64	Int64
+bitOr	Int64	Int128
+bitOr	Int64	Int256
+bitOr	Int64	BFloat16
+bitOr	Int64	Float32
+bitOr	Int64	Float64
+bitOr	Int64	Decimal(9, 2)
+bitOr	Int64	Decimal(18, 4)
+bitOr	Int64	Decimal(38, 10)
+bitOr	Int64	Decimal(76, 20)
+bitOr	Int64	Bool
+bitOr	Int128	UInt8
+bitOr	Int128	UInt16
+bitOr	Int128	UInt32
+bitOr	Int128	UInt64
+bitOr	Int128	UInt128
+bitOr	Int128	UInt256
+bitOr	Int128	Int8
+bitOr	Int128	Int16
+bitOr	Int128	Int32
+bitOr	Int128	Int64
+bitOr	Int128	Int128
+bitOr	Int128	Int256
+bitOr	Int128	BFloat16
+bitOr	Int128	Float32
+bitOr	Int128	Float64
+bitOr	Int128	Decimal(9, 2)
+bitOr	Int128	Decimal(18, 4)
+bitOr	Int128	Decimal(38, 10)
+bitOr	Int128	Decimal(76, 20)
+bitOr	Int128	Bool
+bitOr	Int256	UInt8
+bitOr	Int256	UInt16
+bitOr	Int256	UInt32
+bitOr	Int256	UInt64
+bitOr	Int256	UInt128
+bitOr	Int256	UInt256
+bitOr	Int256	Int8
+bitOr	Int256	Int16
+bitOr	Int256	Int32
+bitOr	Int256	Int64
+bitOr	Int256	Int128
+bitOr	Int256	Int256
+bitOr	Int256	BFloat16
+bitOr	Int256	Float32
+bitOr	Int256	Float64
+bitOr	Int256	Decimal(9, 2)
+bitOr	Int256	Decimal(18, 4)
+bitOr	Int256	Decimal(38, 10)
+bitOr	Int256	Decimal(76, 20)
+bitOr	Int256	Bool
+bitOr	BFloat16	UInt8
+bitOr	BFloat16	UInt16
+bitOr	BFloat16	UInt32
+bitOr	BFloat16	UInt64
+bitOr	BFloat16	UInt128
+bitOr	BFloat16	UInt256
+bitOr	BFloat16	Int8
+bitOr	BFloat16	Int16
+bitOr	BFloat16	Int32
+bitOr	BFloat16	Int64
+bitOr	BFloat16	Int128
+bitOr	BFloat16	Int256
+bitOr	BFloat16	BFloat16
+bitOr	BFloat16	Float32
+bitOr	BFloat16	Float64
+bitOr	BFloat16	Decimal(9, 2)
+bitOr	BFloat16	Decimal(18, 4)
+bitOr	BFloat16	Decimal(38, 10)
+bitOr	BFloat16	Decimal(76, 20)
+bitOr	BFloat16	Bool
+bitOr	Float32	UInt8
+bitOr	Float32	UInt16
+bitOr	Float32	UInt32
+bitOr	Float32	UInt64
+bitOr	Float32	UInt128
+bitOr	Float32	UInt256
+bitOr	Float32	Int8
+bitOr	Float32	Int16
+bitOr	Float32	Int32
+bitOr	Float32	Int64
+bitOr	Float32	Int128
+bitOr	Float32	Int256
+bitOr	Float32	BFloat16
+bitOr	Float32	Float32
+bitOr	Float32	Float64
+bitOr	Float32	Decimal(9, 2)
+bitOr	Float32	Decimal(18, 4)
+bitOr	Float32	Decimal(38, 10)
+bitOr	Float32	Decimal(76, 20)
+bitOr	Float32	Bool
+bitOr	Float64	UInt8
+bitOr	Float64	UInt16
+bitOr	Float64	UInt32
+bitOr	Float64	UInt64
+bitOr	Float64	UInt128
+bitOr	Float64	UInt256
+bitOr	Float64	Int8
+bitOr	Float64	Int16
+bitOr	Float64	Int32
+bitOr	Float64	Int64
+bitOr	Float64	Int128
+bitOr	Float64	Int256
+bitOr	Float64	BFloat16
+bitOr	Float64	Float32
+bitOr	Float64	Float64
+bitOr	Float64	Decimal(9, 2)
+bitOr	Float64	Decimal(18, 4)
+bitOr	Float64	Decimal(38, 10)
+bitOr	Float64	Decimal(76, 20)
+bitOr	Float64	Bool
+bitOr	Decimal(9, 2)	UInt8
+bitOr	Decimal(9, 2)	UInt16
+bitOr	Decimal(9, 2)	UInt32
+bitOr	Decimal(9, 2)	UInt64
+bitOr	Decimal(9, 2)	UInt128
+bitOr	Decimal(9, 2)	UInt256
+bitOr	Decimal(9, 2)	Int8
+bitOr	Decimal(9, 2)	Int16
+bitOr	Decimal(9, 2)	Int32
+bitOr	Decimal(9, 2)	Int64
+bitOr	Decimal(9, 2)	Int128
+bitOr	Decimal(9, 2)	Int256
+bitOr	Decimal(9, 2)	BFloat16
+bitOr	Decimal(9, 2)	Float32
+bitOr	Decimal(9, 2)	Float64
+bitOr	Decimal(9, 2)	Decimal(9, 2)
+bitOr	Decimal(9, 2)	Decimal(18, 4)
+bitOr	Decimal(9, 2)	Decimal(38, 10)
+bitOr	Decimal(9, 2)	Decimal(76, 20)
+bitOr	Decimal(9, 2)	Bool
+bitOr	Decimal(18, 4)	UInt8
+bitOr	Decimal(18, 4)	UInt16
+bitOr	Decimal(18, 4)	UInt32
+bitOr	Decimal(18, 4)	UInt64
+bitOr	Decimal(18, 4)	UInt128
+bitOr	Decimal(18, 4)	UInt256
+bitOr	Decimal(18, 4)	Int8
+bitOr	Decimal(18, 4)	Int16
+bitOr	Decimal(18, 4)	Int32
+bitOr	Decimal(18, 4)	Int64
+bitOr	Decimal(18, 4)	Int128
+bitOr	Decimal(18, 4)	Int256
+bitOr	Decimal(18, 4)	BFloat16
+bitOr	Decimal(18, 4)	Float32
+bitOr	Decimal(18, 4)	Float64
+bitOr	Decimal(18, 4)	Decimal(9, 2)
+bitOr	Decimal(18, 4)	Decimal(18, 4)
+bitOr	Decimal(18, 4)	Decimal(38, 10)
+bitOr	Decimal(18, 4)	Decimal(76, 20)
+bitOr	Decimal(18, 4)	Bool
+bitOr	Decimal(38, 10)	UInt8
+bitOr	Decimal(38, 10)	UInt16
+bitOr	Decimal(38, 10)	UInt32
+bitOr	Decimal(38, 10)	UInt64
+bitOr	Decimal(38, 10)	UInt128
+bitOr	Decimal(38, 10)	UInt256
+bitOr	Decimal(38, 10)	Int8
+bitOr	Decimal(38, 10)	Int16
+bitOr	Decimal(38, 10)	Int32
+bitOr	Decimal(38, 10)	Int64
+bitOr	Decimal(38, 10)	Int128
+bitOr	Decimal(38, 10)	Int256
+bitOr	Decimal(38, 10)	BFloat16
+bitOr	Decimal(38, 10)	Float32
+bitOr	Decimal(38, 10)	Float64
+bitOr	Decimal(38, 10)	Decimal(9, 2)
+bitOr	Decimal(38, 10)	Decimal(18, 4)
+bitOr	Decimal(38, 10)	Decimal(38, 10)
+bitOr	Decimal(38, 10)	Decimal(76, 20)
+bitOr	Decimal(38, 10)	Bool
+bitOr	Decimal(76, 20)	UInt8
+bitOr	Decimal(76, 20)	UInt16
+bitOr	Decimal(76, 20)	UInt32
+bitOr	Decimal(76, 20)	UInt64
+bitOr	Decimal(76, 20)	UInt128
+bitOr	Decimal(76, 20)	UInt256
+bitOr	Decimal(76, 20)	Int8
+bitOr	Decimal(76, 20)	Int16
+bitOr	Decimal(76, 20)	Int32
+bitOr	Decimal(76, 20)	Int64
+bitOr	Decimal(76, 20)	Int128
+bitOr	Decimal(76, 20)	Int256
+bitOr	Decimal(76, 20)	BFloat16
+bitOr	Decimal(76, 20)	Float32
+bitOr	Decimal(76, 20)	Float64
+bitOr	Decimal(76, 20)	Decimal(9, 2)
+bitOr	Decimal(76, 20)	Decimal(18, 4)
+bitOr	Decimal(76, 20)	Decimal(38, 10)
+bitOr	Decimal(76, 20)	Decimal(76, 20)
+bitOr	Decimal(76, 20)	Bool
+bitOr	Bool	UInt8
+bitOr	Bool	UInt16
+bitOr	Bool	UInt32
+bitOr	Bool	UInt64
+bitOr	Bool	UInt128
+bitOr	Bool	UInt256
+bitOr	Bool	Int8
+bitOr	Bool	Int16
+bitOr	Bool	Int32
+bitOr	Bool	Int64
+bitOr	Bool	Int128
+bitOr	Bool	Int256
+bitOr	Bool	BFloat16
+bitOr	Bool	Float32
+bitOr	Bool	Float64
+bitOr	Bool	Decimal(9, 2)
+bitOr	Bool	Decimal(18, 4)
+bitOr	Bool	Decimal(38, 10)
+bitOr	Bool	Decimal(76, 20)
+bitOr	Bool	Bool
+bitXor	UInt8	UInt8
+bitXor	UInt8	UInt16
+bitXor	UInt8	UInt32
+bitXor	UInt8	UInt64
+bitXor	UInt8	UInt128
+bitXor	UInt8	UInt256
+bitXor	UInt8	Int8
+bitXor	UInt8	Int16
+bitXor	UInt8	Int32
+bitXor	UInt8	Int64
+bitXor	UInt8	Int128
+bitXor	UInt8	Int256
+bitXor	UInt8	BFloat16
+bitXor	UInt8	Float32
+bitXor	UInt8	Float64
+bitXor	UInt8	Decimal(9, 2)
+bitXor	UInt8	Decimal(18, 4)
+bitXor	UInt8	Decimal(38, 10)
+bitXor	UInt8	Decimal(76, 20)
+bitXor	UInt8	Bool
+bitXor	UInt16	UInt8
+bitXor	UInt16	UInt16
+bitXor	UInt16	UInt32
+bitXor	UInt16	UInt64
+bitXor	UInt16	UInt128
+bitXor	UInt16	UInt256
+bitXor	UInt16	Int8
+bitXor	UInt16	Int16
+bitXor	UInt16	Int32
+bitXor	UInt16	Int64
+bitXor	UInt16	Int128
+bitXor	UInt16	Int256
+bitXor	UInt16	BFloat16
+bitXor	UInt16	Float32
+bitXor	UInt16	Float64
+bitXor	UInt16	Decimal(9, 2)
+bitXor	UInt16	Decimal(18, 4)
+bitXor	UInt16	Decimal(38, 10)
+bitXor	UInt16	Decimal(76, 20)
+bitXor	UInt16	Bool
+bitXor	UInt32	UInt8
+bitXor	UInt32	UInt16
+bitXor	UInt32	UInt32
+bitXor	UInt32	UInt64
+bitXor	UInt32	UInt128
+bitXor	UInt32	UInt256
+bitXor	UInt32	Int8
+bitXor	UInt32	Int16
+bitXor	UInt32	Int32
+bitXor	UInt32	Int64
+bitXor	UInt32	Int128
+bitXor	UInt32	Int256
+bitXor	UInt32	BFloat16
+bitXor	UInt32	Float32
+bitXor	UInt32	Float64
+bitXor	UInt32	Decimal(9, 2)
+bitXor	UInt32	Decimal(18, 4)
+bitXor	UInt32	Decimal(38, 10)
+bitXor	UInt32	Decimal(76, 20)
+bitXor	UInt32	Bool
+bitXor	UInt64	UInt8
+bitXor	UInt64	UInt16
+bitXor	UInt64	UInt32
+bitXor	UInt64	UInt64
+bitXor	UInt64	UInt128
+bitXor	UInt64	UInt256
+bitXor	UInt64	Int8
+bitXor	UInt64	Int16
+bitXor	UInt64	Int32
+bitXor	UInt64	Int64
+bitXor	UInt64	Int128
+bitXor	UInt64	Int256
+bitXor	UInt64	BFloat16
+bitXor	UInt64	Float32
+bitXor	UInt64	Float64
+bitXor	UInt64	Decimal(9, 2)
+bitXor	UInt64	Decimal(18, 4)
+bitXor	UInt64	Decimal(38, 10)
+bitXor	UInt64	Decimal(76, 20)
+bitXor	UInt64	Bool
+bitXor	UInt128	UInt8
+bitXor	UInt128	UInt16
+bitXor	UInt128	UInt32
+bitXor	UInt128	UInt64
+bitXor	UInt128	UInt128
+bitXor	UInt128	UInt256
+bitXor	UInt128	Int8
+bitXor	UInt128	Int16
+bitXor	UInt128	Int32
+bitXor	UInt128	Int64
+bitXor	UInt128	Int128
+bitXor	UInt128	Int256
+bitXor	UInt128	BFloat16
+bitXor	UInt128	Float32
+bitXor	UInt128	Float64
+bitXor	UInt128	Decimal(9, 2)
+bitXor	UInt128	Decimal(18, 4)
+bitXor	UInt128	Decimal(38, 10)
+bitXor	UInt128	Decimal(76, 20)
+bitXor	UInt128	Bool
+bitXor	UInt256	UInt8
+bitXor	UInt256	UInt16
+bitXor	UInt256	UInt32
+bitXor	UInt256	UInt64
+bitXor	UInt256	UInt128
+bitXor	UInt256	UInt256
+bitXor	UInt256	Int8
+bitXor	UInt256	Int16
+bitXor	UInt256	Int32
+bitXor	UInt256	Int64
+bitXor	UInt256	Int128
+bitXor	UInt256	Int256
+bitXor	UInt256	BFloat16
+bitXor	UInt256	Float32
+bitXor	UInt256	Float64
+bitXor	UInt256	Decimal(9, 2)
+bitXor	UInt256	Decimal(18, 4)
+bitXor	UInt256	Decimal(38, 10)
+bitXor	UInt256	Decimal(76, 20)
+bitXor	UInt256	Bool
+bitXor	Int8	UInt8
+bitXor	Int8	UInt16
+bitXor	Int8	UInt32
+bitXor	Int8	UInt64
+bitXor	Int8	UInt128
+bitXor	Int8	UInt256
+bitXor	Int8	Int8
+bitXor	Int8	Int16
+bitXor	Int8	Int32
+bitXor	Int8	Int64
+bitXor	Int8	Int128
+bitXor	Int8	Int256
+bitXor	Int8	BFloat16
+bitXor	Int8	Float32
+bitXor	Int8	Float64
+bitXor	Int8	Decimal(9, 2)
+bitXor	Int8	Decimal(18, 4)
+bitXor	Int8	Decimal(38, 10)
+bitXor	Int8	Decimal(76, 20)
+bitXor	Int8	Bool
+bitXor	Int16	UInt8
+bitXor	Int16	UInt16
+bitXor	Int16	UInt32
+bitXor	Int16	UInt64
+bitXor	Int16	UInt128
+bitXor	Int16	UInt256
+bitXor	Int16	Int8
+bitXor	Int16	Int16
+bitXor	Int16	Int32
+bitXor	Int16	Int64
+bitXor	Int16	Int128
+bitXor	Int16	Int256
+bitXor	Int16	BFloat16
+bitXor	Int16	Float32
+bitXor	Int16	Float64
+bitXor	Int16	Decimal(9, 2)
+bitXor	Int16	Decimal(18, 4)
+bitXor	Int16	Decimal(38, 10)
+bitXor	Int16	Decimal(76, 20)
+bitXor	Int16	Bool
+bitXor	Int32	UInt8
+bitXor	Int32	UInt16
+bitXor	Int32	UInt32
+bitXor	Int32	UInt64
+bitXor	Int32	UInt128
+bitXor	Int32	UInt256
+bitXor	Int32	Int8
+bitXor	Int32	Int16
+bitXor	Int32	Int32
+bitXor	Int32	Int64
+bitXor	Int32	Int128
+bitXor	Int32	Int256
+bitXor	Int32	BFloat16
+bitXor	Int32	Float32
+bitXor	Int32	Float64
+bitXor	Int32	Decimal(9, 2)
+bitXor	Int32	Decimal(18, 4)
+bitXor	Int32	Decimal(38, 10)
+bitXor	Int32	Decimal(76, 20)
+bitXor	Int32	Bool
+bitXor	Int64	UInt8
+bitXor	Int64	UInt16
+bitXor	Int64	UInt32
+bitXor	Int64	UInt64
+bitXor	Int64	UInt128
+bitXor	Int64	UInt256
+bitXor	Int64	Int8
+bitXor	Int64	Int16
+bitXor	Int64	Int32
+bitXor	Int64	Int64
+bitXor	Int64	Int128
+bitXor	Int64	Int256
+bitXor	Int64	BFloat16
+bitXor	Int64	Float32
+bitXor	Int64	Float64
+bitXor	Int64	Decimal(9, 2)
+bitXor	Int64	Decimal(18, 4)
+bitXor	Int64	Decimal(38, 10)
+bitXor	Int64	Decimal(76, 20)
+bitXor	Int64	Bool
+bitXor	Int128	UInt8
+bitXor	Int128	UInt16
+bitXor	Int128	UInt32
+bitXor	Int128	UInt64
+bitXor	Int128	UInt128
+bitXor	Int128	UInt256
+bitXor	Int128	Int8
+bitXor	Int128	Int16
+bitXor	Int128	Int32
+bitXor	Int128	Int64
+bitXor	Int128	Int128
+bitXor	Int128	Int256
+bitXor	Int128	BFloat16
+bitXor	Int128	Float32
+bitXor	Int128	Float64
+bitXor	Int128	Decimal(9, 2)
+bitXor	Int128	Decimal(18, 4)
+bitXor	Int128	Decimal(38, 10)
+bitXor	Int128	Decimal(76, 20)
+bitXor	Int128	Bool
+bitXor	Int256	UInt8
+bitXor	Int256	UInt16
+bitXor	Int256	UInt32
+bitXor	Int256	UInt64
+bitXor	Int256	UInt128
+bitXor	Int256	UInt256
+bitXor	Int256	Int8
+bitXor	Int256	Int16
+bitXor	Int256	Int32
+bitXor	Int256	Int64
+bitXor	Int256	Int128
+bitXor	Int256	Int256
+bitXor	Int256	BFloat16
+bitXor	Int256	Float32
+bitXor	Int256	Float64
+bitXor	Int256	Decimal(9, 2)
+bitXor	Int256	Decimal(18, 4)
+bitXor	Int256	Decimal(38, 10)
+bitXor	Int256	Decimal(76, 20)
+bitXor	Int256	Bool
+bitXor	BFloat16	UInt8
+bitXor	BFloat16	UInt16
+bitXor	BFloat16	UInt32
+bitXor	BFloat16	UInt64
+bitXor	BFloat16	UInt128
+bitXor	BFloat16	UInt256
+bitXor	BFloat16	Int8
+bitXor	BFloat16	Int16
+bitXor	BFloat16	Int32
+bitXor	BFloat16	Int64
+bitXor	BFloat16	Int128
+bitXor	BFloat16	Int256
+bitXor	BFloat16	BFloat16
+bitXor	BFloat16	Float32
+bitXor	BFloat16	Float64
+bitXor	BFloat16	Decimal(9, 2)
+bitXor	BFloat16	Decimal(18, 4)
+bitXor	BFloat16	Decimal(38, 10)
+bitXor	BFloat16	Decimal(76, 20)
+bitXor	BFloat16	Bool
+bitXor	Float32	UInt8
+bitXor	Float32	UInt16
+bitXor	Float32	UInt32
+bitXor	Float32	UInt64
+bitXor	Float32	UInt128
+bitXor	Float32	UInt256
+bitXor	Float32	Int8
+bitXor	Float32	Int16
+bitXor	Float32	Int32
+bitXor	Float32	Int64
+bitXor	Float32	Int128
+bitXor	Float32	Int256
+bitXor	Float32	BFloat16
+bitXor	Float32	Float32
+bitXor	Float32	Float64
+bitXor	Float32	Decimal(9, 2)
+bitXor	Float32	Decimal(18, 4)
+bitXor	Float32	Decimal(38, 10)
+bitXor	Float32	Decimal(76, 20)
+bitXor	Float32	Bool
+bitXor	Float64	UInt8
+bitXor	Float64	UInt16
+bitXor	Float64	UInt32
+bitXor	Float64	UInt64
+bitXor	Float64	UInt128
+bitXor	Float64	UInt256
+bitXor	Float64	Int8
+bitXor	Float64	Int16
+bitXor	Float64	Int32
+bitXor	Float64	Int64
+bitXor	Float64	Int128
+bitXor	Float64	Int256
+bitXor	Float64	BFloat16
+bitXor	Float64	Float32
+bitXor	Float64	Float64
+bitXor	Float64	Decimal(9, 2)
+bitXor	Float64	Decimal(18, 4)
+bitXor	Float64	Decimal(38, 10)
+bitXor	Float64	Decimal(76, 20)
+bitXor	Float64	Bool
+bitXor	Decimal(9, 2)	UInt8
+bitXor	Decimal(9, 2)	UInt16
+bitXor	Decimal(9, 2)	UInt32
+bitXor	Decimal(9, 2)	UInt64
+bitXor	Decimal(9, 2)	UInt128
+bitXor	Decimal(9, 2)	UInt256
+bitXor	Decimal(9, 2)	Int8
+bitXor	Decimal(9, 2)	Int16
+bitXor	Decimal(9, 2)	Int32
+bitXor	Decimal(9, 2)	Int64
+bitXor	Decimal(9, 2)	Int128
+bitXor	Decimal(9, 2)	Int256
+bitXor	Decimal(9, 2)	BFloat16
+bitXor	Decimal(9, 2)	Float32
+bitXor	Decimal(9, 2)	Float64
+bitXor	Decimal(9, 2)	Decimal(9, 2)
+bitXor	Decimal(9, 2)	Decimal(18, 4)
+bitXor	Decimal(9, 2)	Decimal(38, 10)
+bitXor	Decimal(9, 2)	Decimal(76, 20)
+bitXor	Decimal(9, 2)	Bool
+bitXor	Decimal(18, 4)	UInt8
+bitXor	Decimal(18, 4)	UInt16
+bitXor	Decimal(18, 4)	UInt32
+bitXor	Decimal(18, 4)	UInt64
+bitXor	Decimal(18, 4)	UInt128
+bitXor	Decimal(18, 4)	UInt256
+bitXor	Decimal(18, 4)	Int8
+bitXor	Decimal(18, 4)	Int16
+bitXor	Decimal(18, 4)	Int32
+bitXor	Decimal(18, 4)	Int64
+bitXor	Decimal(18, 4)	Int128
+bitXor	Decimal(18, 4)	Int256
+bitXor	Decimal(18, 4)	BFloat16
+bitXor	Decimal(18, 4)	Float32
+bitXor	Decimal(18, 4)	Float64
+bitXor	Decimal(18, 4)	Decimal(9, 2)
+bitXor	Decimal(18, 4)	Decimal(18, 4)
+bitXor	Decimal(18, 4)	Decimal(38, 10)
+bitXor	Decimal(18, 4)	Decimal(76, 20)
+bitXor	Decimal(18, 4)	Bool
+bitXor	Decimal(38, 10)	UInt8
+bitXor	Decimal(38, 10)	UInt16
+bitXor	Decimal(38, 10)	UInt32
+bitXor	Decimal(38, 10)	UInt64
+bitXor	Decimal(38, 10)	UInt128
+bitXor	Decimal(38, 10)	UInt256
+bitXor	Decimal(38, 10)	Int8
+bitXor	Decimal(38, 10)	Int16
+bitXor	Decimal(38, 10)	Int32
+bitXor	Decimal(38, 10)	Int64
+bitXor	Decimal(38, 10)	Int128
+bitXor	Decimal(38, 10)	Int256
+bitXor	Decimal(38, 10)	BFloat16
+bitXor	Decimal(38, 10)	Float32
+bitXor	Decimal(38, 10)	Float64
+bitXor	Decimal(38, 10)	Decimal(9, 2)
+bitXor	Decimal(38, 10)	Decimal(18, 4)
+bitXor	Decimal(38, 10)	Decimal(38, 10)
+bitXor	Decimal(38, 10)	Decimal(76, 20)
+bitXor	Decimal(38, 10)	Bool
+bitXor	Decimal(76, 20)	UInt8
+bitXor	Decimal(76, 20)	UInt16
+bitXor	Decimal(76, 20)	UInt32
+bitXor	Decimal(76, 20)	UInt64
+bitXor	Decimal(76, 20)	UInt128
+bitXor	Decimal(76, 20)	UInt256
+bitXor	Decimal(76, 20)	Int8
+bitXor	Decimal(76, 20)	Int16
+bitXor	Decimal(76, 20)	Int32
+bitXor	Decimal(76, 20)	Int64
+bitXor	Decimal(76, 20)	Int128
+bitXor	Decimal(76, 20)	Int256
+bitXor	Decimal(76, 20)	BFloat16
+bitXor	Decimal(76, 20)	Float32
+bitXor	Decimal(76, 20)	Float64
+bitXor	Decimal(76, 20)	Decimal(9, 2)
+bitXor	Decimal(76, 20)	Decimal(18, 4)
+bitXor	Decimal(76, 20)	Decimal(38, 10)
+bitXor	Decimal(76, 20)	Decimal(76, 20)
+bitXor	Decimal(76, 20)	Bool
+bitXor	Bool	UInt8
+bitXor	Bool	UInt16
+bitXor	Bool	UInt32
+bitXor	Bool	UInt64
+bitXor	Bool	UInt128
+bitXor	Bool	UInt256
+bitXor	Bool	Int8
+bitXor	Bool	Int16
+bitXor	Bool	Int32
+bitXor	Bool	Int64
+bitXor	Bool	Int128
+bitXor	Bool	Int256
+bitXor	Bool	BFloat16
+bitXor	Bool	Float32
+bitXor	Bool	Float64
+bitXor	Bool	Decimal(9, 2)
+bitXor	Bool	Decimal(18, 4)
+bitXor	Bool	Decimal(38, 10)
+bitXor	Bool	Decimal(76, 20)
+bitXor	Bool	Bool
+bitShiftLeft	UInt8	UInt8
+bitShiftLeft	UInt8	UInt16
+bitShiftLeft	UInt8	UInt32
+bitShiftLeft	UInt8	UInt64
+bitShiftLeft	UInt8	UInt128
+bitShiftLeft	UInt8	UInt256
+bitShiftLeft	UInt8	Int8
+bitShiftLeft	UInt8	Int16
+bitShiftLeft	UInt8	Int32
+bitShiftLeft	UInt8	Int64
+bitShiftLeft	UInt8	Int128
+bitShiftLeft	UInt8	Int256
+bitShiftLeft	UInt8	BFloat16
+bitShiftLeft	UInt8	Float32
+bitShiftLeft	UInt8	Float64
+bitShiftLeft	UInt8	Decimal(9, 2)
+bitShiftLeft	UInt8	Decimal(18, 4)
+bitShiftLeft	UInt8	Decimal(38, 10)
+bitShiftLeft	UInt8	Decimal(76, 20)
+bitShiftLeft	UInt8	Bool
+bitShiftLeft	UInt16	UInt8
+bitShiftLeft	UInt16	UInt16
+bitShiftLeft	UInt16	UInt32
+bitShiftLeft	UInt16	UInt64
+bitShiftLeft	UInt16	UInt128
+bitShiftLeft	UInt16	UInt256
+bitShiftLeft	UInt16	Int8
+bitShiftLeft	UInt16	Int16
+bitShiftLeft	UInt16	Int32
+bitShiftLeft	UInt16	Int64
+bitShiftLeft	UInt16	Int128
+bitShiftLeft	UInt16	Int256
+bitShiftLeft	UInt16	BFloat16
+bitShiftLeft	UInt16	Float32
+bitShiftLeft	UInt16	Float64
+bitShiftLeft	UInt16	Decimal(9, 2)
+bitShiftLeft	UInt16	Decimal(18, 4)
+bitShiftLeft	UInt16	Decimal(38, 10)
+bitShiftLeft	UInt16	Decimal(76, 20)
+bitShiftLeft	UInt16	Bool
+bitShiftLeft	UInt32	UInt8
+bitShiftLeft	UInt32	UInt16
+bitShiftLeft	UInt32	UInt32
+bitShiftLeft	UInt32	UInt64
+bitShiftLeft	UInt32	UInt128
+bitShiftLeft	UInt32	UInt256
+bitShiftLeft	UInt32	Int8
+bitShiftLeft	UInt32	Int16
+bitShiftLeft	UInt32	Int32
+bitShiftLeft	UInt32	Int64
+bitShiftLeft	UInt32	Int128
+bitShiftLeft	UInt32	Int256
+bitShiftLeft	UInt32	BFloat16
+bitShiftLeft	UInt32	Float32
+bitShiftLeft	UInt32	Float64
+bitShiftLeft	UInt32	Decimal(9, 2)
+bitShiftLeft	UInt32	Decimal(18, 4)
+bitShiftLeft	UInt32	Decimal(38, 10)
+bitShiftLeft	UInt32	Decimal(76, 20)
+bitShiftLeft	UInt32	Bool
+bitShiftLeft	UInt64	UInt8
+bitShiftLeft	UInt64	UInt16
+bitShiftLeft	UInt64	UInt32
+bitShiftLeft	UInt64	UInt64
+bitShiftLeft	UInt64	UInt128
+bitShiftLeft	UInt64	UInt256
+bitShiftLeft	UInt64	Int8
+bitShiftLeft	UInt64	Int16
+bitShiftLeft	UInt64	Int32
+bitShiftLeft	UInt64	Int64
+bitShiftLeft	UInt64	Int128
+bitShiftLeft	UInt64	Int256
+bitShiftLeft	UInt64	BFloat16
+bitShiftLeft	UInt64	Float32
+bitShiftLeft	UInt64	Float64
+bitShiftLeft	UInt64	Decimal(9, 2)
+bitShiftLeft	UInt64	Decimal(18, 4)
+bitShiftLeft	UInt64	Decimal(38, 10)
+bitShiftLeft	UInt64	Decimal(76, 20)
+bitShiftLeft	UInt64	Bool
+bitShiftLeft	UInt128	UInt8
+bitShiftLeft	UInt128	UInt16
+bitShiftLeft	UInt128	UInt32
+bitShiftLeft	UInt128	UInt64
+bitShiftLeft	UInt128	UInt128
+bitShiftLeft	UInt128	UInt256
+bitShiftLeft	UInt128	Int8
+bitShiftLeft	UInt128	Int16
+bitShiftLeft	UInt128	Int32
+bitShiftLeft	UInt128	Int64
+bitShiftLeft	UInt128	Int128
+bitShiftLeft	UInt128	Int256
+bitShiftLeft	UInt128	BFloat16
+bitShiftLeft	UInt128	Float32
+bitShiftLeft	UInt128	Float64
+bitShiftLeft	UInt128	Decimal(9, 2)
+bitShiftLeft	UInt128	Decimal(18, 4)
+bitShiftLeft	UInt128	Decimal(38, 10)
+bitShiftLeft	UInt128	Decimal(76, 20)
+bitShiftLeft	UInt128	Bool
+bitShiftLeft	UInt256	UInt8
+bitShiftLeft	UInt256	UInt16
+bitShiftLeft	UInt256	UInt32
+bitShiftLeft	UInt256	UInt64
+bitShiftLeft	UInt256	UInt128
+bitShiftLeft	UInt256	UInt256
+bitShiftLeft	UInt256	Int8
+bitShiftLeft	UInt256	Int16
+bitShiftLeft	UInt256	Int32
+bitShiftLeft	UInt256	Int64
+bitShiftLeft	UInt256	Int128
+bitShiftLeft	UInt256	Int256
+bitShiftLeft	UInt256	BFloat16
+bitShiftLeft	UInt256	Float32
+bitShiftLeft	UInt256	Float64
+bitShiftLeft	UInt256	Decimal(9, 2)
+bitShiftLeft	UInt256	Decimal(18, 4)
+bitShiftLeft	UInt256	Decimal(38, 10)
+bitShiftLeft	UInt256	Decimal(76, 20)
+bitShiftLeft	UInt256	Bool
+bitShiftLeft	Int8	UInt8
+bitShiftLeft	Int8	UInt16
+bitShiftLeft	Int8	UInt32
+bitShiftLeft	Int8	UInt64
+bitShiftLeft	Int8	UInt128
+bitShiftLeft	Int8	UInt256
+bitShiftLeft	Int8	Int8
+bitShiftLeft	Int8	Int16
+bitShiftLeft	Int8	Int32
+bitShiftLeft	Int8	Int64
+bitShiftLeft	Int8	Int128
+bitShiftLeft	Int8	Int256
+bitShiftLeft	Int8	BFloat16
+bitShiftLeft	Int8	Float32
+bitShiftLeft	Int8	Float64
+bitShiftLeft	Int8	Decimal(9, 2)
+bitShiftLeft	Int8	Decimal(18, 4)
+bitShiftLeft	Int8	Decimal(38, 10)
+bitShiftLeft	Int8	Decimal(76, 20)
+bitShiftLeft	Int8	Bool
+bitShiftLeft	Int16	UInt8
+bitShiftLeft	Int16	UInt16
+bitShiftLeft	Int16	UInt32
+bitShiftLeft	Int16	UInt64
+bitShiftLeft	Int16	UInt128
+bitShiftLeft	Int16	UInt256
+bitShiftLeft	Int16	Int8
+bitShiftLeft	Int16	Int16
+bitShiftLeft	Int16	Int32
+bitShiftLeft	Int16	Int64
+bitShiftLeft	Int16	Int128
+bitShiftLeft	Int16	Int256
+bitShiftLeft	Int16	BFloat16
+bitShiftLeft	Int16	Float32
+bitShiftLeft	Int16	Float64
+bitShiftLeft	Int16	Decimal(9, 2)
+bitShiftLeft	Int16	Decimal(18, 4)
+bitShiftLeft	Int16	Decimal(38, 10)
+bitShiftLeft	Int16	Decimal(76, 20)
+bitShiftLeft	Int16	Bool
+bitShiftLeft	Int32	UInt8
+bitShiftLeft	Int32	UInt16
+bitShiftLeft	Int32	UInt32
+bitShiftLeft	Int32	UInt64
+bitShiftLeft	Int32	UInt128
+bitShiftLeft	Int32	UInt256
+bitShiftLeft	Int32	Int8
+bitShiftLeft	Int32	Int16
+bitShiftLeft	Int32	Int32
+bitShiftLeft	Int32	Int64
+bitShiftLeft	Int32	Int128
+bitShiftLeft	Int32	Int256
+bitShiftLeft	Int32	BFloat16
+bitShiftLeft	Int32	Float32
+bitShiftLeft	Int32	Float64
+bitShiftLeft	Int32	Decimal(9, 2)
+bitShiftLeft	Int32	Decimal(18, 4)
+bitShiftLeft	Int32	Decimal(38, 10)
+bitShiftLeft	Int32	Decimal(76, 20)
+bitShiftLeft	Int32	Bool
+bitShiftLeft	Int64	UInt8
+bitShiftLeft	Int64	UInt16
+bitShiftLeft	Int64	UInt32
+bitShiftLeft	Int64	UInt64
+bitShiftLeft	Int64	UInt128
+bitShiftLeft	Int64	UInt256
+bitShiftLeft	Int64	Int8
+bitShiftLeft	Int64	Int16
+bitShiftLeft	Int64	Int32
+bitShiftLeft	Int64	Int64
+bitShiftLeft	Int64	Int128
+bitShiftLeft	Int64	Int256
+bitShiftLeft	Int64	BFloat16
+bitShiftLeft	Int64	Float32
+bitShiftLeft	Int64	Float64
+bitShiftLeft	Int64	Decimal(9, 2)
+bitShiftLeft	Int64	Decimal(18, 4)
+bitShiftLeft	Int64	Decimal(38, 10)
+bitShiftLeft	Int64	Decimal(76, 20)
+bitShiftLeft	Int64	Bool
+bitShiftLeft	Int128	UInt8
+bitShiftLeft	Int128	UInt16
+bitShiftLeft	Int128	UInt32
+bitShiftLeft	Int128	UInt64
+bitShiftLeft	Int128	UInt128
+bitShiftLeft	Int128	UInt256
+bitShiftLeft	Int128	Int8
+bitShiftLeft	Int128	Int16
+bitShiftLeft	Int128	Int32
+bitShiftLeft	Int128	Int64
+bitShiftLeft	Int128	Int128
+bitShiftLeft	Int128	Int256
+bitShiftLeft	Int128	BFloat16
+bitShiftLeft	Int128	Float32
+bitShiftLeft	Int128	Float64
+bitShiftLeft	Int128	Decimal(9, 2)
+bitShiftLeft	Int128	Decimal(18, 4)
+bitShiftLeft	Int128	Decimal(38, 10)
+bitShiftLeft	Int128	Decimal(76, 20)
+bitShiftLeft	Int128	Bool
+bitShiftLeft	Int256	UInt8
+bitShiftLeft	Int256	UInt16
+bitShiftLeft	Int256	UInt32
+bitShiftLeft	Int256	UInt64
+bitShiftLeft	Int256	UInt128
+bitShiftLeft	Int256	UInt256
+bitShiftLeft	Int256	Int8
+bitShiftLeft	Int256	Int16
+bitShiftLeft	Int256	Int32
+bitShiftLeft	Int256	Int64
+bitShiftLeft	Int256	Int128
+bitShiftLeft	Int256	Int256
+bitShiftLeft	Int256	BFloat16
+bitShiftLeft	Int256	Float32
+bitShiftLeft	Int256	Float64
+bitShiftLeft	Int256	Decimal(9, 2)
+bitShiftLeft	Int256	Decimal(18, 4)
+bitShiftLeft	Int256	Decimal(38, 10)
+bitShiftLeft	Int256	Decimal(76, 20)
+bitShiftLeft	Int256	Bool
+bitShiftLeft	BFloat16	UInt8
+bitShiftLeft	BFloat16	UInt16
+bitShiftLeft	BFloat16	UInt32
+bitShiftLeft	BFloat16	UInt64
+bitShiftLeft	BFloat16	UInt128
+bitShiftLeft	BFloat16	UInt256
+bitShiftLeft	BFloat16	Int8
+bitShiftLeft	BFloat16	Int16
+bitShiftLeft	BFloat16	Int32
+bitShiftLeft	BFloat16	Int64
+bitShiftLeft	BFloat16	Int128
+bitShiftLeft	BFloat16	Int256
+bitShiftLeft	BFloat16	BFloat16
+bitShiftLeft	BFloat16	Float32
+bitShiftLeft	BFloat16	Float64
+bitShiftLeft	BFloat16	Decimal(9, 2)
+bitShiftLeft	BFloat16	Decimal(18, 4)
+bitShiftLeft	BFloat16	Decimal(38, 10)
+bitShiftLeft	BFloat16	Decimal(76, 20)
+bitShiftLeft	BFloat16	Bool
+bitShiftLeft	Float32	UInt8
+bitShiftLeft	Float32	UInt16
+bitShiftLeft	Float32	UInt32
+bitShiftLeft	Float32	UInt64
+bitShiftLeft	Float32	UInt128
+bitShiftLeft	Float32	UInt256
+bitShiftLeft	Float32	Int8
+bitShiftLeft	Float32	Int16
+bitShiftLeft	Float32	Int32
+bitShiftLeft	Float32	Int64
+bitShiftLeft	Float32	Int128
+bitShiftLeft	Float32	Int256
+bitShiftLeft	Float32	BFloat16
+bitShiftLeft	Float32	Float32
+bitShiftLeft	Float32	Float64
+bitShiftLeft	Float32	Decimal(9, 2)
+bitShiftLeft	Float32	Decimal(18, 4)
+bitShiftLeft	Float32	Decimal(38, 10)
+bitShiftLeft	Float32	Decimal(76, 20)
+bitShiftLeft	Float32	Bool
+bitShiftLeft	Float64	UInt8
+bitShiftLeft	Float64	UInt16
+bitShiftLeft	Float64	UInt32
+bitShiftLeft	Float64	UInt64
+bitShiftLeft	Float64	UInt128
+bitShiftLeft	Float64	UInt256
+bitShiftLeft	Float64	Int8
+bitShiftLeft	Float64	Int16
+bitShiftLeft	Float64	Int32
+bitShiftLeft	Float64	Int64
+bitShiftLeft	Float64	Int128
+bitShiftLeft	Float64	Int256
+bitShiftLeft	Float64	BFloat16
+bitShiftLeft	Float64	Float32
+bitShiftLeft	Float64	Float64
+bitShiftLeft	Float64	Decimal(9, 2)
+bitShiftLeft	Float64	Decimal(18, 4)
+bitShiftLeft	Float64	Decimal(38, 10)
+bitShiftLeft	Float64	Decimal(76, 20)
+bitShiftLeft	Float64	Bool
+bitShiftLeft	Decimal(9, 2)	UInt8
+bitShiftLeft	Decimal(9, 2)	UInt16
+bitShiftLeft	Decimal(9, 2)	UInt32
+bitShiftLeft	Decimal(9, 2)	UInt64
+bitShiftLeft	Decimal(9, 2)	UInt128
+bitShiftLeft	Decimal(9, 2)	UInt256
+bitShiftLeft	Decimal(9, 2)	Int8
+bitShiftLeft	Decimal(9, 2)	Int16
+bitShiftLeft	Decimal(9, 2)	Int32
+bitShiftLeft	Decimal(9, 2)	Int64
+bitShiftLeft	Decimal(9, 2)	Int128
+bitShiftLeft	Decimal(9, 2)	Int256
+bitShiftLeft	Decimal(9, 2)	BFloat16
+bitShiftLeft	Decimal(9, 2)	Float32
+bitShiftLeft	Decimal(9, 2)	Float64
+bitShiftLeft	Decimal(9, 2)	Decimal(9, 2)
+bitShiftLeft	Decimal(9, 2)	Decimal(18, 4)
+bitShiftLeft	Decimal(9, 2)	Decimal(38, 10)
+bitShiftLeft	Decimal(9, 2)	Decimal(76, 20)
+bitShiftLeft	Decimal(9, 2)	Bool
+bitShiftLeft	Decimal(18, 4)	UInt8
+bitShiftLeft	Decimal(18, 4)	UInt16
+bitShiftLeft	Decimal(18, 4)	UInt32
+bitShiftLeft	Decimal(18, 4)	UInt64
+bitShiftLeft	Decimal(18, 4)	UInt128
+bitShiftLeft	Decimal(18, 4)	UInt256
+bitShiftLeft	Decimal(18, 4)	Int8
+bitShiftLeft	Decimal(18, 4)	Int16
+bitShiftLeft	Decimal(18, 4)	Int32
+bitShiftLeft	Decimal(18, 4)	Int64
+bitShiftLeft	Decimal(18, 4)	Int128
+bitShiftLeft	Decimal(18, 4)	Int256
+bitShiftLeft	Decimal(18, 4)	BFloat16
+bitShiftLeft	Decimal(18, 4)	Float32
+bitShiftLeft	Decimal(18, 4)	Float64
+bitShiftLeft	Decimal(18, 4)	Decimal(9, 2)
+bitShiftLeft	Decimal(18, 4)	Decimal(18, 4)
+bitShiftLeft	Decimal(18, 4)	Decimal(38, 10)
+bitShiftLeft	Decimal(18, 4)	Decimal(76, 20)
+bitShiftLeft	Decimal(18, 4)	Bool
+bitShiftLeft	Decimal(38, 10)	UInt8
+bitShiftLeft	Decimal(38, 10)	UInt16
+bitShiftLeft	Decimal(38, 10)	UInt32
+bitShiftLeft	Decimal(38, 10)	UInt64
+bitShiftLeft	Decimal(38, 10)	UInt128
+bitShiftLeft	Decimal(38, 10)	UInt256
+bitShiftLeft	Decimal(38, 10)	Int8
+bitShiftLeft	Decimal(38, 10)	Int16
+bitShiftLeft	Decimal(38, 10)	Int32
+bitShiftLeft	Decimal(38, 10)	Int64
+bitShiftLeft	Decimal(38, 10)	Int128
+bitShiftLeft	Decimal(38, 10)	Int256
+bitShiftLeft	Decimal(38, 10)	BFloat16
+bitShiftLeft	Decimal(38, 10)	Float32
+bitShiftLeft	Decimal(38, 10)	Float64
+bitShiftLeft	Decimal(38, 10)	Decimal(9, 2)
+bitShiftLeft	Decimal(38, 10)	Decimal(18, 4)
+bitShiftLeft	Decimal(38, 10)	Decimal(38, 10)
+bitShiftLeft	Decimal(38, 10)	Decimal(76, 20)
+bitShiftLeft	Decimal(38, 10)	Bool
+bitShiftLeft	Decimal(76, 20)	UInt8
+bitShiftLeft	Decimal(76, 20)	UInt16
+bitShiftLeft	Decimal(76, 20)	UInt32
+bitShiftLeft	Decimal(76, 20)	UInt64
+bitShiftLeft	Decimal(76, 20)	UInt128
+bitShiftLeft	Decimal(76, 20)	UInt256
+bitShiftLeft	Decimal(76, 20)	Int8
+bitShiftLeft	Decimal(76, 20)	Int16
+bitShiftLeft	Decimal(76, 20)	Int32
+bitShiftLeft	Decimal(76, 20)	Int64
+bitShiftLeft	Decimal(76, 20)	Int128
+bitShiftLeft	Decimal(76, 20)	Int256
+bitShiftLeft	Decimal(76, 20)	BFloat16
+bitShiftLeft	Decimal(76, 20)	Float32
+bitShiftLeft	Decimal(76, 20)	Float64
+bitShiftLeft	Decimal(76, 20)	Decimal(9, 2)
+bitShiftLeft	Decimal(76, 20)	Decimal(18, 4)
+bitShiftLeft	Decimal(76, 20)	Decimal(38, 10)
+bitShiftLeft	Decimal(76, 20)	Decimal(76, 20)
+bitShiftLeft	Decimal(76, 20)	Bool
+bitShiftLeft	Bool	UInt8
+bitShiftLeft	Bool	UInt16
+bitShiftLeft	Bool	UInt32
+bitShiftLeft	Bool	UInt64
+bitShiftLeft	Bool	UInt128
+bitShiftLeft	Bool	UInt256
+bitShiftLeft	Bool	Int8
+bitShiftLeft	Bool	Int16
+bitShiftLeft	Bool	Int32
+bitShiftLeft	Bool	Int64
+bitShiftLeft	Bool	Int128
+bitShiftLeft	Bool	Int256
+bitShiftLeft	Bool	BFloat16
+bitShiftLeft	Bool	Float32
+bitShiftLeft	Bool	Float64
+bitShiftLeft	Bool	Decimal(9, 2)
+bitShiftLeft	Bool	Decimal(18, 4)
+bitShiftLeft	Bool	Decimal(38, 10)
+bitShiftLeft	Bool	Decimal(76, 20)
+bitShiftLeft	Bool	Bool
+bitShiftRight	UInt8	UInt8
+bitShiftRight	UInt8	UInt16
+bitShiftRight	UInt8	UInt32
+bitShiftRight	UInt8	UInt64
+bitShiftRight	UInt8	UInt128
+bitShiftRight	UInt8	UInt256
+bitShiftRight	UInt8	Int8
+bitShiftRight	UInt8	Int16
+bitShiftRight	UInt8	Int32
+bitShiftRight	UInt8	Int64
+bitShiftRight	UInt8	Int128
+bitShiftRight	UInt8	Int256
+bitShiftRight	UInt8	BFloat16
+bitShiftRight	UInt8	Float32
+bitShiftRight	UInt8	Float64
+bitShiftRight	UInt8	Decimal(9, 2)
+bitShiftRight	UInt8	Decimal(18, 4)
+bitShiftRight	UInt8	Decimal(38, 10)
+bitShiftRight	UInt8	Decimal(76, 20)
+bitShiftRight	UInt8	Bool
+bitShiftRight	UInt16	UInt8
+bitShiftRight	UInt16	UInt16
+bitShiftRight	UInt16	UInt32
+bitShiftRight	UInt16	UInt64
+bitShiftRight	UInt16	UInt128
+bitShiftRight	UInt16	UInt256
+bitShiftRight	UInt16	Int8
+bitShiftRight	UInt16	Int16
+bitShiftRight	UInt16	Int32
+bitShiftRight	UInt16	Int64
+bitShiftRight	UInt16	Int128
+bitShiftRight	UInt16	Int256
+bitShiftRight	UInt16	BFloat16
+bitShiftRight	UInt16	Float32
+bitShiftRight	UInt16	Float64
+bitShiftRight	UInt16	Decimal(9, 2)
+bitShiftRight	UInt16	Decimal(18, 4)
+bitShiftRight	UInt16	Decimal(38, 10)
+bitShiftRight	UInt16	Decimal(76, 20)
+bitShiftRight	UInt16	Bool
+bitShiftRight	UInt32	UInt8
+bitShiftRight	UInt32	UInt16
+bitShiftRight	UInt32	UInt32
+bitShiftRight	UInt32	UInt64
+bitShiftRight	UInt32	UInt128
+bitShiftRight	UInt32	UInt256
+bitShiftRight	UInt32	Int8
+bitShiftRight	UInt32	Int16
+bitShiftRight	UInt32	Int32
+bitShiftRight	UInt32	Int64
+bitShiftRight	UInt32	Int128
+bitShiftRight	UInt32	Int256
+bitShiftRight	UInt32	BFloat16
+bitShiftRight	UInt32	Float32
+bitShiftRight	UInt32	Float64
+bitShiftRight	UInt32	Decimal(9, 2)
+bitShiftRight	UInt32	Decimal(18, 4)
+bitShiftRight	UInt32	Decimal(38, 10)
+bitShiftRight	UInt32	Decimal(76, 20)
+bitShiftRight	UInt32	Bool
+bitShiftRight	UInt64	UInt8
+bitShiftRight	UInt64	UInt16
+bitShiftRight	UInt64	UInt32
+bitShiftRight	UInt64	UInt64
+bitShiftRight	UInt64	UInt128
+bitShiftRight	UInt64	UInt256
+bitShiftRight	UInt64	Int8
+bitShiftRight	UInt64	Int16
+bitShiftRight	UInt64	Int32
+bitShiftRight	UInt64	Int64
+bitShiftRight	UInt64	Int128
+bitShiftRight	UInt64	Int256
+bitShiftRight	UInt64	BFloat16
+bitShiftRight	UInt64	Float32
+bitShiftRight	UInt64	Float64
+bitShiftRight	UInt64	Decimal(9, 2)
+bitShiftRight	UInt64	Decimal(18, 4)
+bitShiftRight	UInt64	Decimal(38, 10)
+bitShiftRight	UInt64	Decimal(76, 20)
+bitShiftRight	UInt64	Bool
+bitShiftRight	UInt128	UInt8
+bitShiftRight	UInt128	UInt16
+bitShiftRight	UInt128	UInt32
+bitShiftRight	UInt128	UInt64
+bitShiftRight	UInt128	UInt128
+bitShiftRight	UInt128	UInt256
+bitShiftRight	UInt128	Int8
+bitShiftRight	UInt128	Int16
+bitShiftRight	UInt128	Int32
+bitShiftRight	UInt128	Int64
+bitShiftRight	UInt128	Int128
+bitShiftRight	UInt128	Int256
+bitShiftRight	UInt128	BFloat16
+bitShiftRight	UInt128	Float32
+bitShiftRight	UInt128	Float64
+bitShiftRight	UInt128	Decimal(9, 2)
+bitShiftRight	UInt128	Decimal(18, 4)
+bitShiftRight	UInt128	Decimal(38, 10)
+bitShiftRight	UInt128	Decimal(76, 20)
+bitShiftRight	UInt128	Bool
+bitShiftRight	UInt256	UInt8
+bitShiftRight	UInt256	UInt16
+bitShiftRight	UInt256	UInt32
+bitShiftRight	UInt256	UInt64
+bitShiftRight	UInt256	UInt128
+bitShiftRight	UInt256	UInt256
+bitShiftRight	UInt256	Int8
+bitShiftRight	UInt256	Int16
+bitShiftRight	UInt256	Int32
+bitShiftRight	UInt256	Int64
+bitShiftRight	UInt256	Int128
+bitShiftRight	UInt256	Int256
+bitShiftRight	UInt256	BFloat16
+bitShiftRight	UInt256	Float32
+bitShiftRight	UInt256	Float64
+bitShiftRight	UInt256	Decimal(9, 2)
+bitShiftRight	UInt256	Decimal(18, 4)
+bitShiftRight	UInt256	Decimal(38, 10)
+bitShiftRight	UInt256	Decimal(76, 20)
+bitShiftRight	UInt256	Bool
+bitShiftRight	Int8	UInt8
+bitShiftRight	Int8	UInt16
+bitShiftRight	Int8	UInt32
+bitShiftRight	Int8	UInt64
+bitShiftRight	Int8	UInt128
+bitShiftRight	Int8	UInt256
+bitShiftRight	Int8	Int8
+bitShiftRight	Int8	Int16
+bitShiftRight	Int8	Int32
+bitShiftRight	Int8	Int64
+bitShiftRight	Int8	Int128
+bitShiftRight	Int8	Int256
+bitShiftRight	Int8	BFloat16
+bitShiftRight	Int8	Float32
+bitShiftRight	Int8	Float64
+bitShiftRight	Int8	Decimal(9, 2)
+bitShiftRight	Int8	Decimal(18, 4)
+bitShiftRight	Int8	Decimal(38, 10)
+bitShiftRight	Int8	Decimal(76, 20)
+bitShiftRight	Int8	Bool
+bitShiftRight	Int16	UInt8
+bitShiftRight	Int16	UInt16
+bitShiftRight	Int16	UInt32
+bitShiftRight	Int16	UInt64
+bitShiftRight	Int16	UInt128
+bitShiftRight	Int16	UInt256
+bitShiftRight	Int16	Int8
+bitShiftRight	Int16	Int16
+bitShiftRight	Int16	Int32
+bitShiftRight	Int16	Int64
+bitShiftRight	Int16	Int128
+bitShiftRight	Int16	Int256
+bitShiftRight	Int16	BFloat16
+bitShiftRight	Int16	Float32
+bitShiftRight	Int16	Float64
+bitShiftRight	Int16	Decimal(9, 2)
+bitShiftRight	Int16	Decimal(18, 4)
+bitShiftRight	Int16	Decimal(38, 10)
+bitShiftRight	Int16	Decimal(76, 20)
+bitShiftRight	Int16	Bool
+bitShiftRight	Int32	UInt8
+bitShiftRight	Int32	UInt16
+bitShiftRight	Int32	UInt32
+bitShiftRight	Int32	UInt64
+bitShiftRight	Int32	UInt128
+bitShiftRight	Int32	UInt256
+bitShiftRight	Int32	Int8
+bitShiftRight	Int32	Int16
+bitShiftRight	Int32	Int32
+bitShiftRight	Int32	Int64
+bitShiftRight	Int32	Int128
+bitShiftRight	Int32	Int256
+bitShiftRight	Int32	BFloat16
+bitShiftRight	Int32	Float32
+bitShiftRight	Int32	Float64
+bitShiftRight	Int32	Decimal(9, 2)
+bitShiftRight	Int32	Decimal(18, 4)
+bitShiftRight	Int32	Decimal(38, 10)
+bitShiftRight	Int32	Decimal(76, 20)
+bitShiftRight	Int32	Bool
+bitShiftRight	Int64	UInt8
+bitShiftRight	Int64	UInt16
+bitShiftRight	Int64	UInt32
+bitShiftRight	Int64	UInt64
+bitShiftRight	Int64	UInt128
+bitShiftRight	Int64	UInt256
+bitShiftRight	Int64	Int8
+bitShiftRight	Int64	Int16
+bitShiftRight	Int64	Int32
+bitShiftRight	Int64	Int64
+bitShiftRight	Int64	Int128
+bitShiftRight	Int64	Int256
+bitShiftRight	Int64	BFloat16
+bitShiftRight	Int64	Float32
+bitShiftRight	Int64	Float64
+bitShiftRight	Int64	Decimal(9, 2)
+bitShiftRight	Int64	Decimal(18, 4)
+bitShiftRight	Int64	Decimal(38, 10)
+bitShiftRight	Int64	Decimal(76, 20)
+bitShiftRight	Int64	Bool
+bitShiftRight	Int128	UInt8
+bitShiftRight	Int128	UInt16
+bitShiftRight	Int128	UInt32
+bitShiftRight	Int128	UInt64
+bitShiftRight	Int128	UInt128
+bitShiftRight	Int128	UInt256
+bitShiftRight	Int128	Int8
+bitShiftRight	Int128	Int16
+bitShiftRight	Int128	Int32
+bitShiftRight	Int128	Int64
+bitShiftRight	Int128	Int128
+bitShiftRight	Int128	Int256
+bitShiftRight	Int128	BFloat16
+bitShiftRight	Int128	Float32
+bitShiftRight	Int128	Float64
+bitShiftRight	Int128	Decimal(9, 2)
+bitShiftRight	Int128	Decimal(18, 4)
+bitShiftRight	Int128	Decimal(38, 10)
+bitShiftRight	Int128	Decimal(76, 20)
+bitShiftRight	Int128	Bool
+bitShiftRight	Int256	UInt8
+bitShiftRight	Int256	UInt16
+bitShiftRight	Int256	UInt32
+bitShiftRight	Int256	UInt64
+bitShiftRight	Int256	UInt128
+bitShiftRight	Int256	UInt256
+bitShiftRight	Int256	Int8
+bitShiftRight	Int256	Int16
+bitShiftRight	Int256	Int32
+bitShiftRight	Int256	Int64
+bitShiftRight	Int256	Int128
+bitShiftRight	Int256	Int256
+bitShiftRight	Int256	BFloat16
+bitShiftRight	Int256	Float32
+bitShiftRight	Int256	Float64
+bitShiftRight	Int256	Decimal(9, 2)
+bitShiftRight	Int256	Decimal(18, 4)
+bitShiftRight	Int256	Decimal(38, 10)
+bitShiftRight	Int256	Decimal(76, 20)
+bitShiftRight	Int256	Bool
+bitShiftRight	BFloat16	UInt8
+bitShiftRight	BFloat16	UInt16
+bitShiftRight	BFloat16	UInt32
+bitShiftRight	BFloat16	UInt64
+bitShiftRight	BFloat16	UInt128
+bitShiftRight	BFloat16	UInt256
+bitShiftRight	BFloat16	Int8
+bitShiftRight	BFloat16	Int16
+bitShiftRight	BFloat16	Int32
+bitShiftRight	BFloat16	Int64
+bitShiftRight	BFloat16	Int128
+bitShiftRight	BFloat16	Int256
+bitShiftRight	BFloat16	BFloat16
+bitShiftRight	BFloat16	Float32
+bitShiftRight	BFloat16	Float64
+bitShiftRight	BFloat16	Decimal(9, 2)
+bitShiftRight	BFloat16	Decimal(18, 4)
+bitShiftRight	BFloat16	Decimal(38, 10)
+bitShiftRight	BFloat16	Decimal(76, 20)
+bitShiftRight	BFloat16	Bool
+bitShiftRight	Float32	UInt8
+bitShiftRight	Float32	UInt16
+bitShiftRight	Float32	UInt32
+bitShiftRight	Float32	UInt64
+bitShiftRight	Float32	UInt128
+bitShiftRight	Float32	UInt256
+bitShiftRight	Float32	Int8
+bitShiftRight	Float32	Int16
+bitShiftRight	Float32	Int32
+bitShiftRight	Float32	Int64
+bitShiftRight	Float32	Int128
+bitShiftRight	Float32	Int256
+bitShiftRight	Float32	BFloat16
+bitShiftRight	Float32	Float32
+bitShiftRight	Float32	Float64
+bitShiftRight	Float32	Decimal(9, 2)
+bitShiftRight	Float32	Decimal(18, 4)
+bitShiftRight	Float32	Decimal(38, 10)
+bitShiftRight	Float32	Decimal(76, 20)
+bitShiftRight	Float32	Bool
+bitShiftRight	Float64	UInt8
+bitShiftRight	Float64	UInt16
+bitShiftRight	Float64	UInt32
+bitShiftRight	Float64	UInt64
+bitShiftRight	Float64	UInt128
+bitShiftRight	Float64	UInt256
+bitShiftRight	Float64	Int8
+bitShiftRight	Float64	Int16
+bitShiftRight	Float64	Int32
+bitShiftRight	Float64	Int64
+bitShiftRight	Float64	Int128
+bitShiftRight	Float64	Int256
+bitShiftRight	Float64	BFloat16
+bitShiftRight	Float64	Float32
+bitShiftRight	Float64	Float64
+bitShiftRight	Float64	Decimal(9, 2)
+bitShiftRight	Float64	Decimal(18, 4)
+bitShiftRight	Float64	Decimal(38, 10)
+bitShiftRight	Float64	Decimal(76, 20)
+bitShiftRight	Float64	Bool
+bitShiftRight	Decimal(9, 2)	UInt8
+bitShiftRight	Decimal(9, 2)	UInt16
+bitShiftRight	Decimal(9, 2)	UInt32
+bitShiftRight	Decimal(9, 2)	UInt64
+bitShiftRight	Decimal(9, 2)	UInt128
+bitShiftRight	Decimal(9, 2)	UInt256
+bitShiftRight	Decimal(9, 2)	Int8
+bitShiftRight	Decimal(9, 2)	Int16
+bitShiftRight	Decimal(9, 2)	Int32
+bitShiftRight	Decimal(9, 2)	Int64
+bitShiftRight	Decimal(9, 2)	Int128
+bitShiftRight	Decimal(9, 2)	Int256
+bitShiftRight	Decimal(9, 2)	BFloat16
+bitShiftRight	Decimal(9, 2)	Float32
+bitShiftRight	Decimal(9, 2)	Float64
+bitShiftRight	Decimal(9, 2)	Decimal(9, 2)
+bitShiftRight	Decimal(9, 2)	Decimal(18, 4)
+bitShiftRight	Decimal(9, 2)	Decimal(38, 10)
+bitShiftRight	Decimal(9, 2)	Decimal(76, 20)
+bitShiftRight	Decimal(9, 2)	Bool
+bitShiftRight	Decimal(18, 4)	UInt8
+bitShiftRight	Decimal(18, 4)	UInt16
+bitShiftRight	Decimal(18, 4)	UInt32
+bitShiftRight	Decimal(18, 4)	UInt64
+bitShiftRight	Decimal(18, 4)	UInt128
+bitShiftRight	Decimal(18, 4)	UInt256
+bitShiftRight	Decimal(18, 4)	Int8
+bitShiftRight	Decimal(18, 4)	Int16
+bitShiftRight	Decimal(18, 4)	Int32
+bitShiftRight	Decimal(18, 4)	Int64
+bitShiftRight	Decimal(18, 4)	Int128
+bitShiftRight	Decimal(18, 4)	Int256
+bitShiftRight	Decimal(18, 4)	BFloat16
+bitShiftRight	Decimal(18, 4)	Float32
+bitShiftRight	Decimal(18, 4)	Float64
+bitShiftRight	Decimal(18, 4)	Decimal(9, 2)
+bitShiftRight	Decimal(18, 4)	Decimal(18, 4)
+bitShiftRight	Decimal(18, 4)	Decimal(38, 10)
+bitShiftRight	Decimal(18, 4)	Decimal(76, 20)
+bitShiftRight	Decimal(18, 4)	Bool
+bitShiftRight	Decimal(38, 10)	UInt8
+bitShiftRight	Decimal(38, 10)	UInt16
+bitShiftRight	Decimal(38, 10)	UInt32
+bitShiftRight	Decimal(38, 10)	UInt64
+bitShiftRight	Decimal(38, 10)	UInt128
+bitShiftRight	Decimal(38, 10)	UInt256
+bitShiftRight	Decimal(38, 10)	Int8
+bitShiftRight	Decimal(38, 10)	Int16
+bitShiftRight	Decimal(38, 10)	Int32
+bitShiftRight	Decimal(38, 10)	Int64
+bitShiftRight	Decimal(38, 10)	Int128
+bitShiftRight	Decimal(38, 10)	Int256
+bitShiftRight	Decimal(38, 10)	BFloat16
+bitShiftRight	Decimal(38, 10)	Float32
+bitShiftRight	Decimal(38, 10)	Float64
+bitShiftRight	Decimal(38, 10)	Decimal(9, 2)
+bitShiftRight	Decimal(38, 10)	Decimal(18, 4)
+bitShiftRight	Decimal(38, 10)	Decimal(38, 10)
+bitShiftRight	Decimal(38, 10)	Decimal(76, 20)
+bitShiftRight	Decimal(38, 10)	Bool
+bitShiftRight	Decimal(76, 20)	UInt8
+bitShiftRight	Decimal(76, 20)	UInt16
+bitShiftRight	Decimal(76, 20)	UInt32
+bitShiftRight	Decimal(76, 20)	UInt64
+bitShiftRight	Decimal(76, 20)	UInt128
+bitShiftRight	Decimal(76, 20)	UInt256
+bitShiftRight	Decimal(76, 20)	Int8
+bitShiftRight	Decimal(76, 20)	Int16
+bitShiftRight	Decimal(76, 20)	Int32
+bitShiftRight	Decimal(76, 20)	Int64
+bitShiftRight	Decimal(76, 20)	Int128
+bitShiftRight	Decimal(76, 20)	Int256
+bitShiftRight	Decimal(76, 20)	BFloat16
+bitShiftRight	Decimal(76, 20)	Float32
+bitShiftRight	Decimal(76, 20)	Float64
+bitShiftRight	Decimal(76, 20)	Decimal(9, 2)
+bitShiftRight	Decimal(76, 20)	Decimal(18, 4)
+bitShiftRight	Decimal(76, 20)	Decimal(38, 10)
+bitShiftRight	Decimal(76, 20)	Decimal(76, 20)
+bitShiftRight	Decimal(76, 20)	Bool
+bitShiftRight	Bool	UInt8
+bitShiftRight	Bool	UInt16
+bitShiftRight	Bool	UInt32
+bitShiftRight	Bool	UInt64
+bitShiftRight	Bool	UInt128
+bitShiftRight	Bool	UInt256
+bitShiftRight	Bool	Int8
+bitShiftRight	Bool	Int16
+bitShiftRight	Bool	Int32
+bitShiftRight	Bool	Int64
+bitShiftRight	Bool	Int128
+bitShiftRight	Bool	Int256
+bitShiftRight	Bool	BFloat16
+bitShiftRight	Bool	Float32
+bitShiftRight	Bool	Float64
+bitShiftRight	Bool	Decimal(9, 2)
+bitShiftRight	Bool	Decimal(18, 4)
+bitShiftRight	Bool	Decimal(38, 10)
+bitShiftRight	Bool	Decimal(76, 20)
+bitShiftRight	Bool	Bool
+negate	UInt8
+negate	UInt16
+negate	UInt32
+negate	UInt64
+negate	UInt128
+negate	UInt256
+negate	Int8
+negate	Int16
+negate	Int32
+negate	Int64
+negate	Int128
+negate	Int256
+negate	BFloat16
+negate	Float32
+negate	Float64
+negate	Decimal(9, 2)
+negate	Decimal(18, 4)
+negate	Decimal(38, 10)
+negate	Decimal(76, 20)
+negate	Bool
+negate	Date
+negate	Date32
+negate	DateTime
+negate	DateTime('UTC')
+negate	DateTime64(3)
+negate	DateTime64(6, 'UTC')
+negate	Time
+negate	Time64(3)
+negate	IntervalNanosecond
+negate	IntervalSecond
+negate	IntervalMinute
+negate	IntervalDay
+negate	IntervalWeek
+negate	IntervalMonth
+negate	IntervalYear
+abs	UInt8
+abs	UInt16
+abs	UInt32
+abs	UInt64
+abs	UInt128
+abs	UInt256
+abs	Int8
+abs	Int16
+abs	Int32
+abs	Int64
+abs	Int128
+abs	Int256
+abs	BFloat16
+abs	Float32
+abs	Float64
+abs	Decimal(9, 2)
+abs	Decimal(18, 4)
+abs	Decimal(38, 10)
+abs	Decimal(76, 20)
+abs	Bool
+abs	Date
+abs	Date32
+abs	DateTime
+abs	DateTime('UTC')
+abs	DateTime64(3)
+abs	DateTime64(6, 'UTC')
+abs	Time
+abs	Time64(3)
+abs	IntervalNanosecond
+abs	IntervalSecond
+abs	IntervalMinute
+abs	IntervalDay
+abs	IntervalWeek
+abs	IntervalMonth
+abs	IntervalYear
+bitNot	UInt8
+bitNot	UInt16
+bitNot	UInt32
+bitNot	UInt64
+bitNot	UInt128
+bitNot	UInt256
+bitNot	Int8
+bitNot	Int16
+bitNot	Int32
+bitNot	Int64
+bitNot	Int128
+bitNot	Int256
+bitNot	BFloat16
+bitNot	Float32
+bitNot	Float64
+bitNot	Decimal(9, 2)
+bitNot	Decimal(18, 4)
+bitNot	Decimal(38, 10)
+bitNot	Decimal(76, 20)
+bitNot	Bool
+bitNot	Date
+bitNot	Date32
+bitNot	DateTime
+bitNot	DateTime('UTC')
+bitNot	DateTime64(3)
+bitNot	DateTime64(6, 'UTC')
+bitNot	Time
+bitNot	Time64(3)
+bitNot	IntervalNanosecond
+bitNot	IntervalSecond
+bitNot	IntervalMinute
+bitNot	IntervalDay
+bitNot	IntervalWeek
+bitNot	IntervalMonth
+bitNot	IntervalYear
+plus	Date	Date
+plus	Date	Date32
+plus	Date	DateTime
+plus	Date	DateTime('UTC')
+plus	Date	DateTime64(3)
+plus	Date	DateTime64(6, 'UTC')
+plus	Date	Time
+plus	Date	Time64(3)
+plus	Date	IntervalNanosecond
+plus	Date	IntervalSecond
+plus	Date	IntervalMinute
+plus	Date	IntervalDay
+plus	Date	IntervalWeek
+plus	Date	IntervalMonth
+plus	Date	IntervalYear
+plus	Date	UInt8
+plus	Date	Int16
+plus	Date	Int64
+plus	Date	Float64
+plus	Date	Decimal(9, 2)
+plus	Date32	Date
+plus	Date32	Date32
+plus	Date32	DateTime
+plus	Date32	DateTime('UTC')
+plus	Date32	DateTime64(3)
+plus	Date32	DateTime64(6, 'UTC')
+plus	Date32	Time
+plus	Date32	Time64(3)
+plus	Date32	IntervalNanosecond
+plus	Date32	IntervalSecond
+plus	Date32	IntervalMinute
+plus	Date32	IntervalDay
+plus	Date32	IntervalWeek
+plus	Date32	IntervalMonth
+plus	Date32	IntervalYear
+plus	Date32	UInt8
+plus	Date32	Int16
+plus	Date32	Int64
+plus	Date32	Float64
+plus	Date32	Decimal(9, 2)
+plus	DateTime	Date
+plus	DateTime	Date32
+plus	DateTime	DateTime
+plus	DateTime	DateTime('UTC')
+plus	DateTime	DateTime64(3)
+plus	DateTime	DateTime64(6, 'UTC')
+plus	DateTime	Time
+plus	DateTime	Time64(3)
+plus	DateTime	IntervalNanosecond
+plus	DateTime	IntervalSecond
+plus	DateTime	IntervalMinute
+plus	DateTime	IntervalDay
+plus	DateTime	IntervalWeek
+plus	DateTime	IntervalMonth
+plus	DateTime	IntervalYear
+plus	DateTime	UInt8
+plus	DateTime	Int16
+plus	DateTime	Int64
+plus	DateTime	Float64
+plus	DateTime	Decimal(9, 2)
+plus	DateTime('UTC')	Date
+plus	DateTime('UTC')	Date32
+plus	DateTime('UTC')	DateTime
+plus	DateTime('UTC')	DateTime('UTC')
+plus	DateTime('UTC')	DateTime64(3)
+plus	DateTime('UTC')	DateTime64(6, 'UTC')
+plus	DateTime('UTC')	Time
+plus	DateTime('UTC')	Time64(3)
+plus	DateTime('UTC')	IntervalNanosecond
+plus	DateTime('UTC')	IntervalSecond
+plus	DateTime('UTC')	IntervalMinute
+plus	DateTime('UTC')	IntervalDay
+plus	DateTime('UTC')	IntervalWeek
+plus	DateTime('UTC')	IntervalMonth
+plus	DateTime('UTC')	IntervalYear
+plus	DateTime('UTC')	UInt8
+plus	DateTime('UTC')	Int16
+plus	DateTime('UTC')	Int64
+plus	DateTime('UTC')	Float64
+plus	DateTime('UTC')	Decimal(9, 2)
+plus	DateTime64(3)	Date
+plus	DateTime64(3)	Date32
+plus	DateTime64(3)	DateTime
+plus	DateTime64(3)	DateTime('UTC')
+plus	DateTime64(3)	DateTime64(3)
+plus	DateTime64(3)	DateTime64(6, 'UTC')
+plus	DateTime64(3)	Time
+plus	DateTime64(3)	Time64(3)
+plus	DateTime64(3)	IntervalNanosecond
+plus	DateTime64(3)	IntervalSecond
+plus	DateTime64(3)	IntervalMinute
+plus	DateTime64(3)	IntervalDay
+plus	DateTime64(3)	IntervalWeek
+plus	DateTime64(3)	IntervalMonth
+plus	DateTime64(3)	IntervalYear
+plus	DateTime64(3)	UInt8
+plus	DateTime64(3)	Int16
+plus	DateTime64(3)	Int64
+plus	DateTime64(3)	Float64
+plus	DateTime64(3)	Decimal(9, 2)
+plus	DateTime64(6, 'UTC')	Date
+plus	DateTime64(6, 'UTC')	Date32
+plus	DateTime64(6, 'UTC')	DateTime
+plus	DateTime64(6, 'UTC')	DateTime('UTC')
+plus	DateTime64(6, 'UTC')	DateTime64(3)
+plus	DateTime64(6, 'UTC')	DateTime64(6, 'UTC')
+plus	DateTime64(6, 'UTC')	Time
+plus	DateTime64(6, 'UTC')	Time64(3)
+plus	DateTime64(6, 'UTC')	IntervalNanosecond
+plus	DateTime64(6, 'UTC')	IntervalSecond
+plus	DateTime64(6, 'UTC')	IntervalMinute
+plus	DateTime64(6, 'UTC')	IntervalDay
+plus	DateTime64(6, 'UTC')	IntervalWeek
+plus	DateTime64(6, 'UTC')	IntervalMonth
+plus	DateTime64(6, 'UTC')	IntervalYear
+plus	DateTime64(6, 'UTC')	UInt8
+plus	DateTime64(6, 'UTC')	Int16
+plus	DateTime64(6, 'UTC')	Int64
+plus	DateTime64(6, 'UTC')	Float64
+plus	DateTime64(6, 'UTC')	Decimal(9, 2)
+plus	Time	Date
+plus	Time	Date32
+plus	Time	DateTime
+plus	Time	DateTime('UTC')
+plus	Time	DateTime64(3)
+plus	Time	DateTime64(6, 'UTC')
+plus	Time	Time
+plus	Time	Time64(3)
+plus	Time	IntervalNanosecond
+plus	Time	IntervalSecond
+plus	Time	IntervalMinute
+plus	Time	IntervalDay
+plus	Time	IntervalWeek
+plus	Time	IntervalMonth
+plus	Time	IntervalYear
+plus	Time	UInt8
+plus	Time	Int16
+plus	Time	Int64
+plus	Time	Float64
+plus	Time	Decimal(9, 2)
+plus	Time64(3)	Date
+plus	Time64(3)	Date32
+plus	Time64(3)	DateTime
+plus	Time64(3)	DateTime('UTC')
+plus	Time64(3)	DateTime64(3)
+plus	Time64(3)	DateTime64(6, 'UTC')
+plus	Time64(3)	Time
+plus	Time64(3)	Time64(3)
+plus	Time64(3)	IntervalNanosecond
+plus	Time64(3)	IntervalSecond
+plus	Time64(3)	IntervalMinute
+plus	Time64(3)	IntervalDay
+plus	Time64(3)	IntervalWeek
+plus	Time64(3)	IntervalMonth
+plus	Time64(3)	IntervalYear
+plus	Time64(3)	UInt8
+plus	Time64(3)	Int16
+plus	Time64(3)	Int64
+plus	Time64(3)	Float64
+plus	Time64(3)	Decimal(9, 2)
+plus	IntervalNanosecond	Date
+plus	IntervalNanosecond	Date32
+plus	IntervalNanosecond	DateTime
+plus	IntervalNanosecond	DateTime('UTC')
+plus	IntervalNanosecond	DateTime64(3)
+plus	IntervalNanosecond	DateTime64(6, 'UTC')
+plus	IntervalNanosecond	Time
+plus	IntervalNanosecond	Time64(3)
+plus	IntervalNanosecond	IntervalNanosecond
+plus	IntervalNanosecond	IntervalSecond
+plus	IntervalNanosecond	IntervalMinute
+plus	IntervalNanosecond	IntervalDay
+plus	IntervalNanosecond	IntervalWeek
+plus	IntervalNanosecond	IntervalMonth
+plus	IntervalNanosecond	IntervalYear
+plus	IntervalNanosecond	UInt8
+plus	IntervalNanosecond	Int16
+plus	IntervalNanosecond	Int64
+plus	IntervalNanosecond	Float64
+plus	IntervalNanosecond	Decimal(9, 2)
+plus	IntervalSecond	Date
+plus	IntervalSecond	Date32
+plus	IntervalSecond	DateTime
+plus	IntervalSecond	DateTime('UTC')
+plus	IntervalSecond	DateTime64(3)
+plus	IntervalSecond	DateTime64(6, 'UTC')
+plus	IntervalSecond	Time
+plus	IntervalSecond	Time64(3)
+plus	IntervalSecond	IntervalNanosecond
+plus	IntervalSecond	IntervalSecond
+plus	IntervalSecond	IntervalMinute
+plus	IntervalSecond	IntervalDay
+plus	IntervalSecond	IntervalWeek
+plus	IntervalSecond	IntervalMonth
+plus	IntervalSecond	IntervalYear
+plus	IntervalSecond	UInt8
+plus	IntervalSecond	Int16
+plus	IntervalSecond	Int64
+plus	IntervalSecond	Float64
+plus	IntervalSecond	Decimal(9, 2)
+plus	IntervalMinute	Date
+plus	IntervalMinute	Date32
+plus	IntervalMinute	DateTime
+plus	IntervalMinute	DateTime('UTC')
+plus	IntervalMinute	DateTime64(3)
+plus	IntervalMinute	DateTime64(6, 'UTC')
+plus	IntervalMinute	Time
+plus	IntervalMinute	Time64(3)
+plus	IntervalMinute	IntervalNanosecond
+plus	IntervalMinute	IntervalSecond
+plus	IntervalMinute	IntervalMinute
+plus	IntervalMinute	IntervalDay
+plus	IntervalMinute	IntervalWeek
+plus	IntervalMinute	IntervalMonth
+plus	IntervalMinute	IntervalYear
+plus	IntervalMinute	UInt8
+plus	IntervalMinute	Int16
+plus	IntervalMinute	Int64
+plus	IntervalMinute	Float64
+plus	IntervalMinute	Decimal(9, 2)
+plus	IntervalDay	Date
+plus	IntervalDay	Date32
+plus	IntervalDay	DateTime
+plus	IntervalDay	DateTime('UTC')
+plus	IntervalDay	DateTime64(3)
+plus	IntervalDay	DateTime64(6, 'UTC')
+plus	IntervalDay	Time
+plus	IntervalDay	Time64(3)
+plus	IntervalDay	IntervalNanosecond
+plus	IntervalDay	IntervalSecond
+plus	IntervalDay	IntervalMinute
+plus	IntervalDay	IntervalDay
+plus	IntervalDay	IntervalWeek
+plus	IntervalDay	IntervalMonth
+plus	IntervalDay	IntervalYear
+plus	IntervalDay	UInt8
+plus	IntervalDay	Int16
+plus	IntervalDay	Int64
+plus	IntervalDay	Float64
+plus	IntervalDay	Decimal(9, 2)
+plus	IntervalWeek	Date
+plus	IntervalWeek	Date32
+plus	IntervalWeek	DateTime
+plus	IntervalWeek	DateTime('UTC')
+plus	IntervalWeek	DateTime64(3)
+plus	IntervalWeek	DateTime64(6, 'UTC')
+plus	IntervalWeek	Time
+plus	IntervalWeek	Time64(3)
+plus	IntervalWeek	IntervalNanosecond
+plus	IntervalWeek	IntervalSecond
+plus	IntervalWeek	IntervalMinute
+plus	IntervalWeek	IntervalDay
+plus	IntervalWeek	IntervalWeek
+plus	IntervalWeek	IntervalMonth
+plus	IntervalWeek	IntervalYear
+plus	IntervalWeek	UInt8
+plus	IntervalWeek	Int16
+plus	IntervalWeek	Int64
+plus	IntervalWeek	Float64
+plus	IntervalWeek	Decimal(9, 2)
+plus	IntervalMonth	Date
+plus	IntervalMonth	Date32
+plus	IntervalMonth	DateTime
+plus	IntervalMonth	DateTime('UTC')
+plus	IntervalMonth	DateTime64(3)
+plus	IntervalMonth	DateTime64(6, 'UTC')
+plus	IntervalMonth	Time
+plus	IntervalMonth	Time64(3)
+plus	IntervalMonth	IntervalNanosecond
+plus	IntervalMonth	IntervalSecond
+plus	IntervalMonth	IntervalMinute
+plus	IntervalMonth	IntervalDay
+plus	IntervalMonth	IntervalWeek
+plus	IntervalMonth	IntervalMonth
+plus	IntervalMonth	IntervalYear
+plus	IntervalMonth	UInt8
+plus	IntervalMonth	Int16
+plus	IntervalMonth	Int64
+plus	IntervalMonth	Float64
+plus	IntervalMonth	Decimal(9, 2)
+plus	IntervalYear	Date
+plus	IntervalYear	Date32
+plus	IntervalYear	DateTime
+plus	IntervalYear	DateTime('UTC')
+plus	IntervalYear	DateTime64(3)
+plus	IntervalYear	DateTime64(6, 'UTC')
+plus	IntervalYear	Time
+plus	IntervalYear	Time64(3)
+plus	IntervalYear	IntervalNanosecond
+plus	IntervalYear	IntervalSecond
+plus	IntervalYear	IntervalMinute
+plus	IntervalYear	IntervalDay
+plus	IntervalYear	IntervalWeek
+plus	IntervalYear	IntervalMonth
+plus	IntervalYear	IntervalYear
+plus	IntervalYear	UInt8
+plus	IntervalYear	Int16
+plus	IntervalYear	Int64
+plus	IntervalYear	Float64
+plus	IntervalYear	Decimal(9, 2)
+plus	UInt8	Date
+plus	UInt8	Date32
+plus	UInt8	DateTime
+plus	UInt8	DateTime('UTC')
+plus	UInt8	DateTime64(3)
+plus	UInt8	DateTime64(6, 'UTC')
+plus	UInt8	Time
+plus	UInt8	Time64(3)
+plus	UInt8	IntervalNanosecond
+plus	UInt8	IntervalSecond
+plus	UInt8	IntervalMinute
+plus	UInt8	IntervalDay
+plus	UInt8	IntervalWeek
+plus	UInt8	IntervalMonth
+plus	UInt8	IntervalYear
+plus	UInt8	UInt8
+plus	UInt8	Int16
+plus	UInt8	Int64
+plus	UInt8	Float64
+plus	UInt8	Decimal(9, 2)
+plus	Int16	Date
+plus	Int16	Date32
+plus	Int16	DateTime
+plus	Int16	DateTime('UTC')
+plus	Int16	DateTime64(3)
+plus	Int16	DateTime64(6, 'UTC')
+plus	Int16	Time
+plus	Int16	Time64(3)
+plus	Int16	IntervalNanosecond
+plus	Int16	IntervalSecond
+plus	Int16	IntervalMinute
+plus	Int16	IntervalDay
+plus	Int16	IntervalWeek
+plus	Int16	IntervalMonth
+plus	Int16	IntervalYear
+plus	Int16	UInt8
+plus	Int16	Int16
+plus	Int16	Int64
+plus	Int16	Float64
+plus	Int16	Decimal(9, 2)
+plus	Int64	Date
+plus	Int64	Date32
+plus	Int64	DateTime
+plus	Int64	DateTime('UTC')
+plus	Int64	DateTime64(3)
+plus	Int64	DateTime64(6, 'UTC')
+plus	Int64	Time
+plus	Int64	Time64(3)
+plus	Int64	IntervalNanosecond
+plus	Int64	IntervalSecond
+plus	Int64	IntervalMinute
+plus	Int64	IntervalDay
+plus	Int64	IntervalWeek
+plus	Int64	IntervalMonth
+plus	Int64	IntervalYear
+plus	Int64	UInt8
+plus	Int64	Int16
+plus	Int64	Int64
+plus	Int64	Float64
+plus	Int64	Decimal(9, 2)
+plus	Float64	Date
+plus	Float64	Date32
+plus	Float64	DateTime
+plus	Float64	DateTime('UTC')
+plus	Float64	DateTime64(3)
+plus	Float64	DateTime64(6, 'UTC')
+plus	Float64	Time
+plus	Float64	Time64(3)
+plus	Float64	IntervalNanosecond
+plus	Float64	IntervalSecond
+plus	Float64	IntervalMinute
+plus	Float64	IntervalDay
+plus	Float64	IntervalWeek
+plus	Float64	IntervalMonth
+plus	Float64	IntervalYear
+plus	Float64	UInt8
+plus	Float64	Int16
+plus	Float64	Int64
+plus	Float64	Float64
+plus	Float64	Decimal(9, 2)
+plus	Decimal(9, 2)	Date
+plus	Decimal(9, 2)	Date32
+plus	Decimal(9, 2)	DateTime
+plus	Decimal(9, 2)	DateTime('UTC')
+plus	Decimal(9, 2)	DateTime64(3)
+plus	Decimal(9, 2)	DateTime64(6, 'UTC')
+plus	Decimal(9, 2)	Time
+plus	Decimal(9, 2)	Time64(3)
+plus	Decimal(9, 2)	IntervalNanosecond
+plus	Decimal(9, 2)	IntervalSecond
+plus	Decimal(9, 2)	IntervalMinute
+plus	Decimal(9, 2)	IntervalDay
+plus	Decimal(9, 2)	IntervalWeek
+plus	Decimal(9, 2)	IntervalMonth
+plus	Decimal(9, 2)	IntervalYear
+plus	Decimal(9, 2)	UInt8
+plus	Decimal(9, 2)	Int16
+plus	Decimal(9, 2)	Int64
+plus	Decimal(9, 2)	Float64
+plus	Decimal(9, 2)	Decimal(9, 2)
+minus	Date	Date
+minus	Date	Date32
+minus	Date	DateTime
+minus	Date	DateTime('UTC')
+minus	Date	DateTime64(3)
+minus	Date	DateTime64(6, 'UTC')
+minus	Date	Time
+minus	Date	Time64(3)
+minus	Date	IntervalNanosecond
+minus	Date	IntervalSecond
+minus	Date	IntervalMinute
+minus	Date	IntervalDay
+minus	Date	IntervalWeek
+minus	Date	IntervalMonth
+minus	Date	IntervalYear
+minus	Date	UInt8
+minus	Date	Int16
+minus	Date	Int64
+minus	Date	Float64
+minus	Date	Decimal(9, 2)
+minus	Date32	Date
+minus	Date32	Date32
+minus	Date32	DateTime
+minus	Date32	DateTime('UTC')
+minus	Date32	DateTime64(3)
+minus	Date32	DateTime64(6, 'UTC')
+minus	Date32	Time
+minus	Date32	Time64(3)
+minus	Date32	IntervalNanosecond
+minus	Date32	IntervalSecond
+minus	Date32	IntervalMinute
+minus	Date32	IntervalDay
+minus	Date32	IntervalWeek
+minus	Date32	IntervalMonth
+minus	Date32	IntervalYear
+minus	Date32	UInt8
+minus	Date32	Int16
+minus	Date32	Int64
+minus	Date32	Float64
+minus	Date32	Decimal(9, 2)
+minus	DateTime	Date
+minus	DateTime	Date32
+minus	DateTime	DateTime
+minus	DateTime	DateTime('UTC')
+minus	DateTime	DateTime64(3)
+minus	DateTime	DateTime64(6, 'UTC')
+minus	DateTime	Time
+minus	DateTime	Time64(3)
+minus	DateTime	IntervalNanosecond
+minus	DateTime	IntervalSecond
+minus	DateTime	IntervalMinute
+minus	DateTime	IntervalDay
+minus	DateTime	IntervalWeek
+minus	DateTime	IntervalMonth
+minus	DateTime	IntervalYear
+minus	DateTime	UInt8
+minus	DateTime	Int16
+minus	DateTime	Int64
+minus	DateTime	Float64
+minus	DateTime	Decimal(9, 2)
+minus	DateTime('UTC')	Date
+minus	DateTime('UTC')	Date32
+minus	DateTime('UTC')	DateTime
+minus	DateTime('UTC')	DateTime('UTC')
+minus	DateTime('UTC')	DateTime64(3)
+minus	DateTime('UTC')	DateTime64(6, 'UTC')
+minus	DateTime('UTC')	Time
+minus	DateTime('UTC')	Time64(3)
+minus	DateTime('UTC')	IntervalNanosecond
+minus	DateTime('UTC')	IntervalSecond
+minus	DateTime('UTC')	IntervalMinute
+minus	DateTime('UTC')	IntervalDay
+minus	DateTime('UTC')	IntervalWeek
+minus	DateTime('UTC')	IntervalMonth
+minus	DateTime('UTC')	IntervalYear
+minus	DateTime('UTC')	UInt8
+minus	DateTime('UTC')	Int16
+minus	DateTime('UTC')	Int64
+minus	DateTime('UTC')	Float64
+minus	DateTime('UTC')	Decimal(9, 2)
+minus	DateTime64(3)	Date
+minus	DateTime64(3)	Date32
+minus	DateTime64(3)	DateTime
+minus	DateTime64(3)	DateTime('UTC')
+minus	DateTime64(3)	DateTime64(3)
+minus	DateTime64(3)	DateTime64(6, 'UTC')
+minus	DateTime64(3)	Time
+minus	DateTime64(3)	Time64(3)
+minus	DateTime64(3)	IntervalNanosecond
+minus	DateTime64(3)	IntervalSecond
+minus	DateTime64(3)	IntervalMinute
+minus	DateTime64(3)	IntervalDay
+minus	DateTime64(3)	IntervalWeek
+minus	DateTime64(3)	IntervalMonth
+minus	DateTime64(3)	IntervalYear
+minus	DateTime64(3)	UInt8
+minus	DateTime64(3)	Int16
+minus	DateTime64(3)	Int64
+minus	DateTime64(3)	Float64
+minus	DateTime64(3)	Decimal(9, 2)
+minus	DateTime64(6, 'UTC')	Date
+minus	DateTime64(6, 'UTC')	Date32
+minus	DateTime64(6, 'UTC')	DateTime
+minus	DateTime64(6, 'UTC')	DateTime('UTC')
+minus	DateTime64(6, 'UTC')	DateTime64(3)
+minus	DateTime64(6, 'UTC')	DateTime64(6, 'UTC')
+minus	DateTime64(6, 'UTC')	Time
+minus	DateTime64(6, 'UTC')	Time64(3)
+minus	DateTime64(6, 'UTC')	IntervalNanosecond
+minus	DateTime64(6, 'UTC')	IntervalSecond
+minus	DateTime64(6, 'UTC')	IntervalMinute
+minus	DateTime64(6, 'UTC')	IntervalDay
+minus	DateTime64(6, 'UTC')	IntervalWeek
+minus	DateTime64(6, 'UTC')	IntervalMonth
+minus	DateTime64(6, 'UTC')	IntervalYear
+minus	DateTime64(6, 'UTC')	UInt8
+minus	DateTime64(6, 'UTC')	Int16
+minus	DateTime64(6, 'UTC')	Int64
+minus	DateTime64(6, 'UTC')	Float64
+minus	DateTime64(6, 'UTC')	Decimal(9, 2)
+minus	Time	Date
+minus	Time	Date32
+minus	Time	DateTime
+minus	Time	DateTime('UTC')
+minus	Time	DateTime64(3)
+minus	Time	DateTime64(6, 'UTC')
+minus	Time	Time
+minus	Time	Time64(3)
+minus	Time	IntervalNanosecond
+minus	Time	IntervalSecond
+minus	Time	IntervalMinute
+minus	Time	IntervalDay
+minus	Time	IntervalWeek
+minus	Time	IntervalMonth
+minus	Time	IntervalYear
+minus	Time	UInt8
+minus	Time	Int16
+minus	Time	Int64
+minus	Time	Float64
+minus	Time	Decimal(9, 2)
+minus	Time64(3)	Date
+minus	Time64(3)	Date32
+minus	Time64(3)	DateTime
+minus	Time64(3)	DateTime('UTC')
+minus	Time64(3)	DateTime64(3)
+minus	Time64(3)	DateTime64(6, 'UTC')
+minus	Time64(3)	Time
+minus	Time64(3)	Time64(3)
+minus	Time64(3)	IntervalNanosecond
+minus	Time64(3)	IntervalSecond
+minus	Time64(3)	IntervalMinute
+minus	Time64(3)	IntervalDay
+minus	Time64(3)	IntervalWeek
+minus	Time64(3)	IntervalMonth
+minus	Time64(3)	IntervalYear
+minus	Time64(3)	UInt8
+minus	Time64(3)	Int16
+minus	Time64(3)	Int64
+minus	Time64(3)	Float64
+minus	Time64(3)	Decimal(9, 2)
+minus	IntervalNanosecond	Date
+minus	IntervalNanosecond	Date32
+minus	IntervalNanosecond	DateTime
+minus	IntervalNanosecond	DateTime('UTC')
+minus	IntervalNanosecond	DateTime64(3)
+minus	IntervalNanosecond	DateTime64(6, 'UTC')
+minus	IntervalNanosecond	Time
+minus	IntervalNanosecond	Time64(3)
+minus	IntervalNanosecond	IntervalNanosecond
+minus	IntervalNanosecond	IntervalSecond
+minus	IntervalNanosecond	IntervalMinute
+minus	IntervalNanosecond	IntervalDay
+minus	IntervalNanosecond	IntervalWeek
+minus	IntervalNanosecond	IntervalMonth
+minus	IntervalNanosecond	IntervalYear
+minus	IntervalNanosecond	UInt8
+minus	IntervalNanosecond	Int16
+minus	IntervalNanosecond	Int64
+minus	IntervalNanosecond	Float64
+minus	IntervalNanosecond	Decimal(9, 2)
+minus	IntervalSecond	Date
+minus	IntervalSecond	Date32
+minus	IntervalSecond	DateTime
+minus	IntervalSecond	DateTime('UTC')
+minus	IntervalSecond	DateTime64(3)
+minus	IntervalSecond	DateTime64(6, 'UTC')
+minus	IntervalSecond	Time
+minus	IntervalSecond	Time64(3)
+minus	IntervalSecond	IntervalNanosecond
+minus	IntervalSecond	IntervalSecond
+minus	IntervalSecond	IntervalMinute
+minus	IntervalSecond	IntervalDay
+minus	IntervalSecond	IntervalWeek
+minus	IntervalSecond	IntervalMonth
+minus	IntervalSecond	IntervalYear
+minus	IntervalSecond	UInt8
+minus	IntervalSecond	Int16
+minus	IntervalSecond	Int64
+minus	IntervalSecond	Float64
+minus	IntervalSecond	Decimal(9, 2)
+minus	IntervalMinute	Date
+minus	IntervalMinute	Date32
+minus	IntervalMinute	DateTime
+minus	IntervalMinute	DateTime('UTC')
+minus	IntervalMinute	DateTime64(3)
+minus	IntervalMinute	DateTime64(6, 'UTC')
+minus	IntervalMinute	Time
+minus	IntervalMinute	Time64(3)
+minus	IntervalMinute	IntervalNanosecond
+minus	IntervalMinute	IntervalSecond
+minus	IntervalMinute	IntervalMinute
+minus	IntervalMinute	IntervalDay
+minus	IntervalMinute	IntervalWeek
+minus	IntervalMinute	IntervalMonth
+minus	IntervalMinute	IntervalYear
+minus	IntervalMinute	UInt8
+minus	IntervalMinute	Int16
+minus	IntervalMinute	Int64
+minus	IntervalMinute	Float64
+minus	IntervalMinute	Decimal(9, 2)
+minus	IntervalDay	Date
+minus	IntervalDay	Date32
+minus	IntervalDay	DateTime
+minus	IntervalDay	DateTime('UTC')
+minus	IntervalDay	DateTime64(3)
+minus	IntervalDay	DateTime64(6, 'UTC')
+minus	IntervalDay	Time
+minus	IntervalDay	Time64(3)
+minus	IntervalDay	IntervalNanosecond
+minus	IntervalDay	IntervalSecond
+minus	IntervalDay	IntervalMinute
+minus	IntervalDay	IntervalDay
+minus	IntervalDay	IntervalWeek
+minus	IntervalDay	IntervalMonth
+minus	IntervalDay	IntervalYear
+minus	IntervalDay	UInt8
+minus	IntervalDay	Int16
+minus	IntervalDay	Int64
+minus	IntervalDay	Float64
+minus	IntervalDay	Decimal(9, 2)
+minus	IntervalWeek	Date
+minus	IntervalWeek	Date32
+minus	IntervalWeek	DateTime
+minus	IntervalWeek	DateTime('UTC')
+minus	IntervalWeek	DateTime64(3)
+minus	IntervalWeek	DateTime64(6, 'UTC')
+minus	IntervalWeek	Time
+minus	IntervalWeek	Time64(3)
+minus	IntervalWeek	IntervalNanosecond
+minus	IntervalWeek	IntervalSecond
+minus	IntervalWeek	IntervalMinute
+minus	IntervalWeek	IntervalDay
+minus	IntervalWeek	IntervalWeek
+minus	IntervalWeek	IntervalMonth
+minus	IntervalWeek	IntervalYear
+minus	IntervalWeek	UInt8
+minus	IntervalWeek	Int16
+minus	IntervalWeek	Int64
+minus	IntervalWeek	Float64
+minus	IntervalWeek	Decimal(9, 2)
+minus	IntervalMonth	Date
+minus	IntervalMonth	Date32
+minus	IntervalMonth	DateTime
+minus	IntervalMonth	DateTime('UTC')
+minus	IntervalMonth	DateTime64(3)
+minus	IntervalMonth	DateTime64(6, 'UTC')
+minus	IntervalMonth	Time
+minus	IntervalMonth	Time64(3)
+minus	IntervalMonth	IntervalNanosecond
+minus	IntervalMonth	IntervalSecond
+minus	IntervalMonth	IntervalMinute
+minus	IntervalMonth	IntervalDay
+minus	IntervalMonth	IntervalWeek
+minus	IntervalMonth	IntervalMonth
+minus	IntervalMonth	IntervalYear
+minus	IntervalMonth	UInt8
+minus	IntervalMonth	Int16
+minus	IntervalMonth	Int64
+minus	IntervalMonth	Float64
+minus	IntervalMonth	Decimal(9, 2)
+minus	IntervalYear	Date
+minus	IntervalYear	Date32
+minus	IntervalYear	DateTime
+minus	IntervalYear	DateTime('UTC')
+minus	IntervalYear	DateTime64(3)
+minus	IntervalYear	DateTime64(6, 'UTC')
+minus	IntervalYear	Time
+minus	IntervalYear	Time64(3)
+minus	IntervalYear	IntervalNanosecond
+minus	IntervalYear	IntervalSecond
+minus	IntervalYear	IntervalMinute
+minus	IntervalYear	IntervalDay
+minus	IntervalYear	IntervalWeek
+minus	IntervalYear	IntervalMonth
+minus	IntervalYear	IntervalYear
+minus	IntervalYear	UInt8
+minus	IntervalYear	Int16
+minus	IntervalYear	Int64
+minus	IntervalYear	Float64
+minus	IntervalYear	Decimal(9, 2)
+minus	UInt8	Date
+minus	UInt8	Date32
+minus	UInt8	DateTime
+minus	UInt8	DateTime('UTC')
+minus	UInt8	DateTime64(3)
+minus	UInt8	DateTime64(6, 'UTC')
+minus	UInt8	Time
+minus	UInt8	Time64(3)
+minus	UInt8	IntervalNanosecond
+minus	UInt8	IntervalSecond
+minus	UInt8	IntervalMinute
+minus	UInt8	IntervalDay
+minus	UInt8	IntervalWeek
+minus	UInt8	IntervalMonth
+minus	UInt8	IntervalYear
+minus	UInt8	UInt8
+minus	UInt8	Int16
+minus	UInt8	Int64
+minus	UInt8	Float64
+minus	UInt8	Decimal(9, 2)
+minus	Int16	Date
+minus	Int16	Date32
+minus	Int16	DateTime
+minus	Int16	DateTime('UTC')
+minus	Int16	DateTime64(3)
+minus	Int16	DateTime64(6, 'UTC')
+minus	Int16	Time
+minus	Int16	Time64(3)
+minus	Int16	IntervalNanosecond
+minus	Int16	IntervalSecond
+minus	Int16	IntervalMinute
+minus	Int16	IntervalDay
+minus	Int16	IntervalWeek
+minus	Int16	IntervalMonth
+minus	Int16	IntervalYear
+minus	Int16	UInt8
+minus	Int16	Int16
+minus	Int16	Int64
+minus	Int16	Float64
+minus	Int16	Decimal(9, 2)
+minus	Int64	Date
+minus	Int64	Date32
+minus	Int64	DateTime
+minus	Int64	DateTime('UTC')
+minus	Int64	DateTime64(3)
+minus	Int64	DateTime64(6, 'UTC')
+minus	Int64	Time
+minus	Int64	Time64(3)
+minus	Int64	IntervalNanosecond
+minus	Int64	IntervalSecond
+minus	Int64	IntervalMinute
+minus	Int64	IntervalDay
+minus	Int64	IntervalWeek
+minus	Int64	IntervalMonth
+minus	Int64	IntervalYear
+minus	Int64	UInt8
+minus	Int64	Int16
+minus	Int64	Int64
+minus	Int64	Float64
+minus	Int64	Decimal(9, 2)
+minus	Float64	Date
+minus	Float64	Date32
+minus	Float64	DateTime
+minus	Float64	DateTime('UTC')
+minus	Float64	DateTime64(3)
+minus	Float64	DateTime64(6, 'UTC')
+minus	Float64	Time
+minus	Float64	Time64(3)
+minus	Float64	IntervalNanosecond
+minus	Float64	IntervalSecond
+minus	Float64	IntervalMinute
+minus	Float64	IntervalDay
+minus	Float64	IntervalWeek
+minus	Float64	IntervalMonth
+minus	Float64	IntervalYear
+minus	Float64	UInt8
+minus	Float64	Int16
+minus	Float64	Int64
+minus	Float64	Float64
+minus	Float64	Decimal(9, 2)
+minus	Decimal(9, 2)	Date
+minus	Decimal(9, 2)	Date32
+minus	Decimal(9, 2)	DateTime
+minus	Decimal(9, 2)	DateTime('UTC')
+minus	Decimal(9, 2)	DateTime64(3)
+minus	Decimal(9, 2)	DateTime64(6, 'UTC')
+minus	Decimal(9, 2)	Time
+minus	Decimal(9, 2)	Time64(3)
+minus	Decimal(9, 2)	IntervalNanosecond
+minus	Decimal(9, 2)	IntervalSecond
+minus	Decimal(9, 2)	IntervalMinute
+minus	Decimal(9, 2)	IntervalDay
+minus	Decimal(9, 2)	IntervalWeek
+minus	Decimal(9, 2)	IntervalMonth
+minus	Decimal(9, 2)	IntervalYear
+minus	Decimal(9, 2)	UInt8
+minus	Decimal(9, 2)	Int16
+minus	Decimal(9, 2)	Int64
+minus	Decimal(9, 2)	Float64
+minus	Decimal(9, 2)	Decimal(9, 2)
+multiply	IntervalDay	UInt8
+multiply	IntervalDay	Int16
+multiply	IntervalDay	Int64
+multiply	IntervalDay	Float64
+multiply	IntervalDay	Decimal(9, 2)
+multiply	IntervalDay	IntervalDay
+multiply	IntervalSecond	UInt8
+multiply	IntervalSecond	Int16
+multiply	IntervalSecond	Int64
+multiply	IntervalSecond	Float64
+multiply	IntervalSecond	Decimal(9, 2)
+multiply	IntervalSecond	IntervalDay
+multiply	Time	UInt8
+multiply	Time	Int16
+multiply	Time	Int64
+multiply	Time	Float64
+multiply	Time	Decimal(9, 2)
+multiply	Time	IntervalDay
+multiply	Time64(3)	UInt8
+multiply	Time64(3)	Int16
+multiply	Time64(3)	Int64
+multiply	Time64(3)	Float64
+multiply	Time64(3)	Decimal(9, 2)
+multiply	Time64(3)	IntervalDay
+multiply	Date	UInt8
+multiply	Date	Int16
+multiply	Date	Int64
+multiply	Date	Float64
+multiply	Date	Decimal(9, 2)
+multiply	Date	IntervalDay
+multiply	DateTime	UInt8
+multiply	DateTime	Int16
+multiply	DateTime	Int64
+multiply	DateTime	Float64
+multiply	DateTime	Decimal(9, 2)
+multiply	DateTime	IntervalDay
+divide	IntervalDay	UInt8
+divide	IntervalDay	Int16
+divide	IntervalDay	Int64
+divide	IntervalDay	Float64
+divide	IntervalDay	Decimal(9, 2)
+divide	IntervalDay	IntervalDay
+divide	IntervalSecond	UInt8
+divide	IntervalSecond	Int16
+divide	IntervalSecond	Int64
+divide	IntervalSecond	Float64
+divide	IntervalSecond	Decimal(9, 2)
+divide	IntervalSecond	IntervalDay
+divide	Time	UInt8
+divide	Time	Int16
+divide	Time	Int64
+divide	Time	Float64
+divide	Time	Decimal(9, 2)
+divide	Time	IntervalDay
+divide	Time64(3)	UInt8
+divide	Time64(3)	Int16
+divide	Time64(3)	Int64
+divide	Time64(3)	Float64
+divide	Time64(3)	Decimal(9, 2)
+divide	Time64(3)	IntervalDay
+divide	Date	UInt8
+divide	Date	Int16
+divide	Date	Int64
+divide	Date	Float64
+divide	Date	Decimal(9, 2)
+divide	Date	IntervalDay
+divide	DateTime	UInt8
+divide	DateTime	Int16
+divide	DateTime	Int64
+divide	DateTime	Float64
+divide	DateTime	Decimal(9, 2)
+divide	DateTime	IntervalDay
+intDiv	IntervalDay	UInt8
+intDiv	IntervalDay	Int16
+intDiv	IntervalDay	Int64
+intDiv	IntervalDay	Float64
+intDiv	IntervalDay	Decimal(9, 2)
+intDiv	IntervalDay	IntervalDay
+intDiv	IntervalSecond	UInt8
+intDiv	IntervalSecond	Int16
+intDiv	IntervalSecond	Int64
+intDiv	IntervalSecond	Float64
+intDiv	IntervalSecond	Decimal(9, 2)
+intDiv	IntervalSecond	IntervalDay
+intDiv	Time	UInt8
+intDiv	Time	Int16
+intDiv	Time	Int64
+intDiv	Time	Float64
+intDiv	Time	Decimal(9, 2)
+intDiv	Time	IntervalDay
+intDiv	Time64(3)	UInt8
+intDiv	Time64(3)	Int16
+intDiv	Time64(3)	Int64
+intDiv	Time64(3)	Float64
+intDiv	Time64(3)	Decimal(9, 2)
+intDiv	Time64(3)	IntervalDay
+intDiv	Date	UInt8
+intDiv	Date	Int16
+intDiv	Date	Int64
+intDiv	Date	Float64
+intDiv	Date	Decimal(9, 2)
+intDiv	Date	IntervalDay
+intDiv	DateTime	UInt8
+intDiv	DateTime	Int16
+intDiv	DateTime	Int64
+intDiv	DateTime	Float64
+intDiv	DateTime	Decimal(9, 2)
+intDiv	DateTime	IntervalDay
+modulo	IntervalDay	UInt8
+modulo	IntervalDay	Int16
+modulo	IntervalDay	Int64
+modulo	IntervalDay	Float64
+modulo	IntervalDay	Decimal(9, 2)
+modulo	IntervalDay	IntervalDay
+modulo	IntervalSecond	UInt8
+modulo	IntervalSecond	Int16
+modulo	IntervalSecond	Int64
+modulo	IntervalSecond	Float64
+modulo	IntervalSecond	Decimal(9, 2)
+modulo	IntervalSecond	IntervalDay
+modulo	Time	UInt8
+modulo	Time	Int16
+modulo	Time	Int64
+modulo	Time	Float64
+modulo	Time	Decimal(9, 2)
+modulo	Time	IntervalDay
+modulo	Time64(3)	UInt8
+modulo	Time64(3)	Int16
+modulo	Time64(3)	Int64
+modulo	Time64(3)	Float64
+modulo	Time64(3)	Decimal(9, 2)
+modulo	Time64(3)	IntervalDay
+modulo	Date	UInt8
+modulo	Date	Int16
+modulo	Date	Int64
+modulo	Date	Float64
+modulo	Date	Decimal(9, 2)
+modulo	Date	IntervalDay
+modulo	DateTime	UInt8
+modulo	DateTime	Int16
+modulo	DateTime	Int64
+modulo	DateTime	Float64
+modulo	DateTime	Decimal(9, 2)
+modulo	DateTime	IntervalDay

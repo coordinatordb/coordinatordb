@@ -1,0 +1,17 @@
+[package]
+name = "coordinator-columns"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+bytemuck = "1.25"
+coordinator-blocks = { path = "../coordinator-blocks" }
+coordinator-types = { path = "../coordinator-types" }
+# The one-value codec (`RowBinary`), whose concatenation is the `Native`
+# column of every scalar type, and the `VarUInt` codec.
+coordinator-fileformat = { path = "../coordinator-fileformat" }
+coordinator-memory = { path = "../coordinator-memory" }

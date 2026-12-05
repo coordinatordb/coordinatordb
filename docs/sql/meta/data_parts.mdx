@@ -1,0 +1,189 @@
+---
+title: "system.data_parts"
+description: "Inspect active and inactive MergeColumns parts, row counts, byte sizes, marks, TTL metadata, and delete masks."
+---
+
+`system.data_parts` reports one row per immutable data part — both active parts visible to queries and inactive parts waiting for background cleanup — across all `MergeColumns` tables (including temporary `MergeColumns` tables, listed with `database_name = ''`).
+
+## Examples
+
+Create and populate a sample `events` table:
+
+```sql
+CREATE TABLE events (
+    id UInt64,
+    event_type String,
+    amount Int64
+) ENGINE = MergeColumns ORDER BY id;
+
+INSERT INTO events VALUES
+    (1, 'click', 0),
+    (2, 'purchase', 120),
+    (3, 'purchase', 45);
+```
+
+```sql
+-- Inspect active parts of the events table
+SELECT
+    data_part_name,
+    row_count,
+    mark_count,
+    storage_bytes,
+    compressed_bytes,
+    uncompressed_bytes,
+    default_codec,
+    storage_disk,
+    has_delete_mask
+FROM system.data_parts
+WHERE database_name = 'default'
+  AND table_name = 'events'
+  AND is_active = 1
+ORDER BY min_source_block;
+```
+
+| data_part_name | row_count | mark_count | storage_bytes | compressed_bytes | uncompressed_bytes | default_codec | storage_disk | has_delete_mask |
+| --- | ---: | ---: | ---: | ---: | ---: | --- | --- | ---: |
+| all_1_1_0 | 3 | 1 | 350 | 99 | 72 | LZ4 | default | 0 |
+
+*Example output (runtime values vary per run).*
+
+```sql
+-- Summarize active vs. inactive storage footprint per table
+SELECT
+    database_name,
+    table_name,
+    is_active,
+    count() AS parts,
+    sum(row_count) AS rows,
+    sum(storage_bytes) AS disk_bytes
+FROM system.data_parts
+GROUP BY database_name, table_name, is_active
+ORDER BY disk_bytes DESC;
+```
+
+| database_name | table_name | is_active | parts | rows | disk_bytes |
+| --- | --- | ---: | ---: | ---: | ---: |
+| default | events | 1 | 1 | 3 | 350 |
+
+*Example output (runtime values vary per run).*
+
+## Part Naming Convention
+
+Each part's `data_part_name` follows `all_<min_block>_<max_block>_<level>[_<mutation>]`:
+
+- `all` identifies the single partition.
+- `<min_block>` and `<max_block>` are the block numbers spanning the source inserts merged into this part.
+- `<level>` is `0` for a freshly inserted part and increments with merges.
+- Optional `_<mutation>` records the latest mutation version applied to the part.
+
+## Columns
+
+### Identity, Layout, and State
+
+| Column | Type | Description |
+| --- | --- | --- |
+| `partition_value` | `String` | String form of the partition key value (`'tuple()'` for unpartitioned tables). |
+| `data_part_name` | `String` | Immutable part name (`all_<min>_<max>_<level>[_<mutation>]`). |
+| `uuid` | `UUID` | Part UUID (nil UUID when unassigned). |
+| `column_layout` | `String` | Column storage format (`Wide`: each column stored in its own file). |
+| `file_layout` | `String` | Storage file layout (`Full`: each file stored separately). |
+| `is_active` | `UInt8` | `1` if the part is currently active and read by queries; `0` if superseded by a merge/mutation and awaiting cleanup. |
+| `database_name` | `String` | Database name (`''` for temporary tables). Key filter column. |
+| `table_name` | `String` | Table name. Key filter column. |
+| `engine_name` | `String` | Table engine name without parameters (for example, `MergeColumns`). |
+| `storage_disk` | `String` | Name of the configured disk storing this part. |
+| `part_directory` | `String` | Absolute filesystem path to the part directory (`''` for temporary tables). |
+| `default_codec` | `String` | Default compression codec name used for this part. |
+| `projection_names` | `Array(String)` | Names of projections built inside this part. |
+| `is_visible` | `UInt8` | `1` if the part is visible to `SELECT` queries. |
+| `has_delete_mask` | `UInt8` | `1` if the part carries a lightweight delete mask, else `0`. |
+| `has_frozen_copy` | `UInt8` | `1` if a frozen backup copy exists, else `0`. |
+
+### Row, Granule, Size, and Merge Lineage Columns
+
+| Column | Type | Description |
+| --- | --- | --- |
+| `mark_count` | `UInt64` | Number of granule marks in the part. |
+| `row_count` | `UInt64` | Exact number of rows stored in the part. |
+| `file_count` | `UInt64` | Number of files inside the part directory (read lazily from part metadata). |
+| `storage_bytes` | `UInt64` | Total size of all files in the part on disk, in bytes. |
+| `compressed_bytes` | `UInt64` | Compressed column data bytes excluding auxiliary mark and index files (read lazily). |
+| `uncompressed_bytes` | `UInt64` | Uncompressed column data bytes excluding auxiliary files (read lazily). |
+| `primary_key_file_bytes` | `UInt64` | On-disk size of the primary key index file, in bytes (read lazily). |
+| `mark_file_bytes` | `UInt64` | Total size of mark files, in bytes (read lazily). |
+| `skipping_index_compressed_bytes` | `UInt64` | Compressed bytes of `data skipping index` blocks in this part (read lazily). |
+| `skipping_index_uncompressed_bytes` | `UInt64` | Uncompressed bytes of `data skipping index` blocks in this part (read lazily). |
+| `skipping_index_mark_bytes` | `UInt64` | Bytes of marks locating `data skipping index` blocks in this part (read lazily). |
+| `modified_at` | `DateTime` | Last modification / creation time of the part directory. |
+| `deactivated_at` | `DateTime` | Time when the part became inactive (`1970-01-01 00:00:00` while active). |
+| `reference_count` | `UInt32` | Live reference count for the part (values above `2` indicate active queries or merges). |
+| `partition_id` | `String` | Partition ID (`'all'`). |
+| `min_source_block` | `Int64` | Lowest source block number merged into this part. |
+| `max_source_block` | `Int64` | Highest source block number merged into this part. |
+| `merge_depth` | `UInt32` | Merge tree depth (`0` for newly inserted parts; increases after merges). |
+| `mutation_version` | `UInt64` | Data version used to track which mutations have been applied to this part. |
+
+### TTL Metadata Columns
+
+| Column | Type | Description |
+| --- | --- | --- |
+| `earliest_delete_at` | `DateTime` | Earliest expiration timestamp for the table's TTL `DELETE` rule. |
+| `latest_delete_at` | `DateTime` | Latest expiration timestamp for the table's TTL `DELETE` rule. |
+| `move_ttl_expressions` | `Array(String)` | Expressions of configured TTL `MOVE` rules. |
+| `move_ttl_earliest_times` | `Array(DateTime)` | Minimum evaluated timestamp per TTL `MOVE` rule. |
+| `move_ttl_latest_times` | `Array(DateTime)` | Maximum evaluated timestamp per TTL `MOVE` rule. |
+| `recompression_ttl_expressions` | `Array(String)` | Expressions of configured TTL `RECOMPRESS` rules. |
+| `recompression_ttl_earliest_times` | `Array(DateTime)` | Minimum evaluated timestamp per TTL `RECOMPRESS` rule. |
+| `recompression_ttl_latest_times` | `Array(DateTime)` | Maximum evaluated timestamp per TTL `RECOMPRESS` rule. |
+| `group_by_ttl_expressions` | `Array(String)` | Expressions of configured TTL `GROUP BY` rules. |
+| `group_by_ttl_earliest_times` | `Array(DateTime)` | Minimum evaluated timestamp per TTL `GROUP BY` rule. |
+| `group_by_ttl_latest_times` | `Array(DateTime)` | Maximum evaluated timestamp per TTL `GROUP BY` rule. |
+| `conditional_delete_ttl_expressions` | `Array(String)` | Expressions of configured conditional TTL `DELETE WHERE` rules. |
+| `conditional_delete_ttl_earliest_times` | `Array(DateTime)` | Minimum evaluated timestamp per conditional TTL `DELETE WHERE` rule. |
+| `conditional_delete_ttl_latest_times` | `Array(DateTime)` | Maximum evaluated timestamp per conditional TTL `DELETE WHERE` rule. |
+
+### Key Bounds, Hashes, Memory, Transaction, and Cleanup Columns
+
+The following columns are part of the fixed schema and currently report default/nontransactional values when not separately recorded:
+
+| Column | Type | Description |
+| --- | --- | --- |
+| `min_key_date` | `Date` | Minimum date key bound (`1970-01-01` default). |
+| `max_key_date` | `Date` | Maximum date key bound (`1970-01-01` default). |
+| `min_key_timestamp` | `DateTime` | Minimum timestamp key bound (`1970-01-01 00:00:00` default). |
+| `max_key_timestamp` | `DateTime` | Maximum timestamp key bound (`1970-01-01 00:00:00` default). |
+| `primary_key_memory_bytes` | `UInt64` | In-memory primary key bytes (`0` when not separately tracked). |
+| `primary_key_reserved_bytes` | `UInt64` | Reserved in-memory primary key bytes. |
+| `granularity_memory_bytes` | `UInt64` | In-memory index granularity bytes. |
+| `granularity_reserved_bytes` | `UInt64` | Reserved in-memory index granularity bytes. |
+| `stored_files_hash` | `String` | Compressed files hash (`''` when uncomputed). |
+| `uncompressed_files_hash` | `String` | Uncompressed files hash (`''` when uncomputed). |
+| `decompressed_content_hash` | `String` | Decompressed content hash (`''` when uncomputed). |
+| `creation_tid` | `Tuple(UInt64, UInt64, UUID)` | Transaction ID that created the part (`(1, 1, 00000000-...)` nontransactional default). |
+| `removal_tid_lock` | `UInt64` | Lock hash for removal transaction (`0` default). |
+| `removal_tid` | `Tuple(UInt64, UInt64, UUID)` | Transaction ID that removed the part (`(0, 0, 00000000-...)` default). |
+| `creation_csn` | `UInt64` | Commit sequence number of creation (`1` default). |
+| `removal_csn` | `UInt64` | Commit sequence number of removal (`0` default). |
+| `last_removal_attempt_at` | `DateTime` | Time of last cleanup attempt (`1970-01-01 00:00:00` default). |
+| `cleanup_state` | `String` | Current part removal cleanup state. |
+
+### Alias Columns (Hidden from `SELECT *`)
+
+| Alias Column | Type | Definition |
+| --- | --- | --- |
+| `part_size_bytes` | `UInt64` | `ALIAS storage_bytes` |
+| `mark_storage_bytes` | `UInt64` | `ALIAS mark_file_bytes` |
+| `object_name` | `String` | `ALIAS data_part_name` |
+
+## Performance Notes
+
+- Always filter with `WHERE database_name = '...' AND table_name = '...'` when inspecting a specific table.
+- Detailed size and skipping-index columns (`file_count`, `compressed_bytes`, `uncompressed_bytes`, `primary_key_file_bytes`, `mark_file_bytes`, `skipping_index_*`, and `projection_names` when projections exist) open part metadata on disk only when selected.
+
+## See Also
+
+- [MergeColumns Engine](../../storage/engines/mergecolumns.mdx)
+- [system.table_catalog](./table_catalog.mdx)
+- [system.table_changes](./table_changes.mdx)
+- [TTL (Time-To-Live)](../../storage/ttl.mdx)
+- [Projections](../../storage/projections.mdx)

@@ -1,0 +1,72 @@
+---
+title: "Installation"
+description: "Build and install CoordinatorDB and its embedded Playground assets using ./scripts/build.sh."
+---
+
+CoordinatorDB compiles from source into a single release binary, `target/release/coordinator-db`. The browser Playground UI is compiled and embedded directly into the executable, so no separate web server or runtime asset directory is needed after building.
+
+## Prerequisites
+
+- **Rust toolchain** supporting the Rust 2024 edition (`cargo` and `rustc`)
+- **Node.js and npm** to type-check and bundle the Playground frontend (`crates/coordinator-playground/web/`)
+
+## Building from Source
+
+1. Install the Playground frontend dependencies (required on a fresh checkout or whenever `crates/coordinator-playground/web/package.json` or `package-lock.json` changes):
+
+```bash
+npm --prefix crates/coordinator-playground/web ci
+```
+
+2. Build the Playground bundle and the release `coordinator-db` binary:
+
+```bash
+./scripts/build.sh
+```
+
+`./scripts/build.sh` runs two steps in order:
+
+```bash
+npm --prefix crates/coordinator-playground/web run build
+cargo build --release -p coordinator-cli "$@"
+```
+
+Any extra arguments passed to `./scripts/build.sh` are forwarded directly to `cargo build` (for example, `./scripts/build.sh --locked`).
+
+> Always build `coordinator-db` with `./scripts/build.sh` instead of running `cargo build` directly. The Rust crate embeds `crates/coordinator-playground/web/dist/` at compile time, so building via the script guarantees fresh Playground assets in the binary.
+
+## Verifying the Build
+
+Check the binary version and command summary:
+
+```bash
+./target/release/coordinator-db --version
+./target/release/coordinator-db --help
+```
+
+Expected version output:
+
+```text
+coordinator-db 0.1.0
+```
+
+## Adding to Your PATH
+
+To run `coordinator-db` from any directory, copy or symlink the release binary into a directory on your `PATH`:
+
+```bash
+install -m 755 target/release/coordinator-db /usr/local/bin/coordinator-db
+```
+
+Alternatively, install into a user-local directory such as `~/.local/bin`:
+
+```bash
+mkdir -p ~/.local/bin
+ln -sf "$(pwd)/target/release/coordinator-db" ~/.local/bin/coordinator-db
+```
+
+## See Also
+
+- [Quickstart](./quickstart.mdx)
+- [Clients and Interfaces](./clients/overview.mdx)
+- [Server Setup](./operations_manual/server/setup.mdx)

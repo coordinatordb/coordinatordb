@@ -1,0 +1,364 @@
+/*!
+ * [`SystemContext`], what the system tables read of the connection beyond its schema,
+ * and the plain structs it answers with.
+ *
+ * The executor implements the context over the storage of the running statement,
+ * so the rows of a system table come
+ * from the same snapshot as the rest of the statement. The structs here mirror the
+ * storage interface's own, so this crate needs no storage dependency and the planner,
+ * which binds against the schemas of this crate, gets none either.
+ */
+
+use crate::process_list::SystemProcess;
+use coordinator_catalog::{Catalog, TableDef, ViewDef};
+use coordinator_sql::Setting;
+use coordinator_types::{DataType, DatabaseId, Result, SystemError};
+
+/**
+ * The rows and bytes of one table (`system.table_catalog.row_count`, `storage_bytes`):
+ * `None` where the
+ * engine does not know the number without reading the table.
+ */
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Totals {
+    /** The rows, the ones a `DELETE` hid and a merge has not dropped included. */
+    pub rows: Option<u64>,
+    /** The bytes of the active parts' files, or of the rows held in memory. */
+    pub bytes: Option<u64>,
+}
+
+/** One command of one mutation of a table: a row of `system.table_changes`. */
+#[derive(Debug, Clone, Default)]
+pub struct SystemMutation {
+    /** The mutation's id, its file's name. */
+    pub mutation_id: String,
+    /** The command's text, in parentheses. */
+    pub command: String,
+    /** When it was submitted, in seconds since the Unix epoch. */
+    pub create_time: u64,
+    /** When it finished, in seconds since the Unix epoch; 0 when not, or after a restart. */
+    pub finish_time: u64,
+    /** The number it took from the table's block counter. */
+    pub version: u64,
+    /** The parts being mutated by it now. */
+    pub parts_in_progress: Vec<String>,
+    /** The parts it has yet to reach. */
+    pub parts_to_do: Vec<String>,
+    /** Why a part waits instead of being mutated. */
+    pub postpone_reasons: Vec<(String, String)>,
+    /** Every part has reached it. */
+    pub is_done: bool,
+    /** The part of its latest failure; empty without one. */
+    pub latest_failed_part: String,
+    /** When it last failed, in seconds since the Unix epoch; 0 without a failure. */
+    pub latest_fail_time: u64,
+    /** Why it last failed; empty without a failure. */
+    pub latest_fail_reason: String,
+    /** The name of the code of its latest failure; empty without one. */
+    pub latest_fail_code: String,
+}
+
+/**
+ * One part of a table whose engine keeps its rows in parts, active or waiting to be removed:
+ * a row of `system.data_parts`.
+ *
+ * # Examples
+ *
+ * ```
+ * use coordinator_system::SystemPart;
+ *
+ * let part = SystemPart {
+ *     name: "all_1_1_0".into(),
+ *     rows: 3,
+ *     bytes_on_disk: 512,
+ *     level: 0,
+ *     min_block_number: 1,
+ *     max_block_number: 1,
+ *     marks: 2,
+ *     modification_time: 1_700_000_000,
+ *     has_lightweight_delete: false,
+ *     dir: "7/all_1_1_0".into(),
+ *     path: "/data/7/all_1_1_0".into(),
+ *     active: true,
+ *     remove_time: 0,
+ *     data_version: 1,
+ *     reference_count: 1,
+ *     compression_codec: "LZ4".into(),
+ *     disk_name: "default".into(),
+ *     ttl: Default::default(),
+ * };
+ * assert_eq!(part.max_block_number - part.min_block_number + 1, 1);
+ * ```
+ */
+/** One lifecycle expression and its expiration range in nanoseconds. */
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemTtlRangeInfo {
+    /** The canonical lifecycle expression. */
+    pub expression: String,
+    /** Earliest expiration, absent for an all-NULL range. */
+    pub min: Option<i128>,
+    /** Latest expiration, absent for an all-NULL range. */
+    pub max: Option<i128>,
+}
+
+/** Lifecycle ranges exposed independently of a storage engine. */
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SystemTtlPartInfo {
+    /** The first unconditional row deletion rule. */
+    pub delete: Option<SystemTtlRangeInfo>,
+    /** Conditional row deletion rules. */
+    pub rows_where: Vec<SystemTtlRangeInfo>,
+    /** Disk and volume move rules. */
+    pub moves: Vec<SystemTtlRangeInfo>,
+    /** Recompression rules. */
+    pub recompression: Vec<SystemTtlRangeInfo>,
+    /** Rollup rules. */
+    pub group_by: Vec<SystemTtlRangeInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemPart {
+    /** The part's name: `all_<min block>_<max block>_<level>[_<mutation>]`. */
+    pub name: String,
+    /** The rows the part holds, the ones a `DELETE` hid included. */
+    pub rows: u64,
+    /** The total size of the part's files, in bytes. */
+    pub bytes_on_disk: u64,
+    /** How many merges deep the part is: 0 for a part an `INSERT` wrote. */
+    pub level: u32,
+    /** The first insert block the part's rows come from. */
+    pub min_block_number: u64,
+    /** The last insert block the part's rows come from. */
+    pub max_block_number: u64,
+    /** The part's granules, one mark each. */
+    pub marks: u64,
+    /** When the part was published, in seconds since the Unix epoch. */
+    pub modification_time: u64,
+    /** A `DELETE` hid rows of the part, which a merge has not dropped yet. */
+    pub has_lightweight_delete: bool,
+    /** The part's directory, relative to the database's `tables/` directory. */
+    pub dir: String,
+    /** The part's absolute directory on its configured disk, empty for an in-memory database. */
+    pub path: String,
+    /** The table reads the part; otherwise it was replaced, and waits to be removed. */
+    pub active: bool,
+    /** When the part was replaced, in seconds since the Unix epoch; 0 for an active part. */
+    pub remove_time: u64,
+    /** The version of the part's data: its mutation, or else its first block. */
+    pub data_version: u64,
+    /** The part-list reference and every live read or background lease. */
+    pub reference_count: u32,
+    /** The block codec recorded in the part metadata. */
+    pub compression_codec: String,
+    /** The configured disk holding the part. */
+    pub disk_name: String,
+    /** Lifecycle ranges known for this part. */
+    pub ttl: SystemTtlPartInfo,
+}
+
+/**
+ * The sizes of one part's files, read from the part's metadata: the size columns of
+ * `system.data_parts`, and per column the part's share of the size columns of
+ * `system.column_catalog`.
+ */
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PartSizes {
+    /** The bytes of the columns' data files. */
+    pub data_compressed_bytes: u64,
+    /** The stream bytes before compression, excluding marks and indexes. */
+    pub data_uncompressed_bytes: u64,
+    /** The bytes of the columns' marks files. */
+    pub marks_bytes: u64,
+    /** The bytes of the primary index file. */
+    pub primary_key_bytes: u64,
+    pub projection_names: Vec<String>,
+    pub skipping_index_bytes: u64,
+    pub skipping_index_uncompressed_bytes: u64,
+    pub skipping_index_mark_bytes: u64,
+    /** The files in the part's directory. */
+    pub files: u64,
+    /** Each stored column: position, compressed bytes, uncompressed bytes, marks bytes. */
+    pub columns: Vec<(usize, u64, u64, u64)>,
+}
+
+/** On-read command counts of one table. */
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OnReadCounts {
+    pub data: u64,
+    pub columns: u64,
+    pub metadata: u64,
+}
+
+/** One open client connection, as a row of `system.client_connections`. */
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SystemConnection {
+    /** Random UUID of the connection, as its 16 bytes read big-endian. */
+    pub connection_id: u128,
+    /** The query interface: `TCP` or `HTTP`. */
+    pub protocol: String,
+    /** The client IP address as 16 bytes read big-endian. */
+    pub client_address: u128,
+    /** The remote TCP port of the client. */
+    pub client_port: u16,
+    /** The local server port that accepted the socket. */
+    pub server_port: u16,
+    /** The authenticated user. */
+    pub user: String,
+    /** The running query's id; empty while the connection is idle. */
+    pub query_id: String,
+    /** The client application name from the handshake. */
+    pub client_name: String,
+    /** The client release's major version. */
+    pub client_version_major: u64,
+    /** The client release's minor version. */
+    pub client_version_minor: u64,
+    /** The client release's patch version. */
+    pub client_version_patch: u64,
+    /** When the server accepted the socket, in seconds since the Unix epoch. */
+    pub connected_time: u64,
+    /** When the latest query started; `None` before the first query. */
+    pub last_query_time: Option<u64>,
+}
+
+/** One configured disk and its current capacity, as a row of `system.storage_targets`. */
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SystemDisk {
+    /** The disk's name in the server configuration. */
+    pub name: String,
+    /** The disk's mount point, with a trailing directory separator. */
+    pub path: String,
+    /** Bytes available to an unprivileged process. */
+    pub free_space: u64,
+    /** Total bytes in the disk's file system. */
+    pub total_space: u64,
+}
+
+/** One storage policy and its volume's ordered disks. */
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SystemStoragePolicy {
+    /** The policy name. */
+    pub name: String,
+    /** Its volume name. */
+    pub volume: String,
+    /** Ordered disks of the volume. */
+    pub disks: Vec<String>,
+}
+
+/** The server-owned registry that `system.client_connections` reads without a storage dependency. */
+pub trait ConnectionSource: Send + Sync {
+    /** Clone one consistent snapshot of the currently open client connections. */
+    fn snapshot(&self) -> Vec<SystemConnection>;
+}
+
+/**
+ * What the system tables read of the connection: its schema and namespaces, what
+ * the engines of its tables report, its disks, and the client connections of its server.
+ * One context serves one statement, over that statement's snapshot.
+ *
+ * `'c` is the life of the statement's schema, which the objects a scan lists borrow.
+ *
+ * Each method is asked only for what a query shows: the tables call the storage methods
+ * per table they list, after the filter on `database_name` and `table_name` has narrowed the
+ * list, and only when a column that needs the answer is read.
+ */
+pub trait SystemContext<'c> {
+    /**
+     * The schema of every namespace; [`Catalog::namespaces`] names them. It lives as long
+     * as the statement (`'c`), so a scan keeps the objects it lists across pulls.
+     */
+    fn catalog(&self) -> &'c dyn Catalog;
+
+    /** The open client connections of the server; none for an embedded connection. */
+    fn connections(&self) -> Vec<SystemConnection>;
+
+    /** The queries running in this process at the moment the scan opens. */
+    fn processes(&self) -> Vec<SystemProcess>;
+
+    /** The process-local error counters and latest details, ordered by code and origin. */
+    fn errors(&self, names: Option<&[Vec<u8>]>) -> Vec<SystemError>;
+
+    /**
+     * The configured disks and their current capacity; none for an in-memory connection.
+     *
+     * # Errors
+     *
+     * `IO_ERROR` when the operating system cannot inspect a disk's file system.
+     */
+    fn disks(&self) -> Result<Vec<SystemDisk>>;
+
+    /** Configured storage policies; the default policy when no registry overrides it. */
+    fn storage_policies(&self) -> Result<Vec<SystemStoragePolicy>> {
+        Ok(vec![SystemStoragePolicy {
+            name: "default".to_string(),
+            volume: "default".to_string(),
+            disks: Vec::new(),
+        }])
+    }
+
+    /**
+     * The settings the engine of `table` records in every table's storage clause when the
+     * `CREATE TABLE` does not give them (`index_step = 8192` of MergeColumns), for
+     * `SHOW CREATE` and `engine_clause`.
+     *
+     * # Errors
+     *
+     * `UNKNOWN_STORAGE` when the table names an engine the connection does not have.
+     */
+    fn recorded_settings(&self, db: DatabaseId, table: &TableDef) -> Result<Vec<Setting>>;
+
+    /**
+     * The rows and bytes of `table` of namespace `db`.
+     *
+     * # Errors
+     *
+     * The errors of opening the table and of the engine's read.
+     */
+    fn totals(&self, db: DatabaseId, table: &TableDef) -> Result<Totals>;
+
+    /**
+     * The parts of `table` of namespace `db` now on disk, the active ones and those replaced
+     * and not yet removed ([`SystemPart::active`] tells which), in block order; `None` for an
+     * engine that does not keep its rows in parts.
+     *
+     * # Errors
+     *
+     * The errors of opening the table and of the engine's read.
+     */
+    fn parts(&self, db: DatabaseId, table: &TableDef) -> Result<Option<Vec<SystemPart>>>;
+
+    /**
+     * The sizes of the files of the part named `part` of `table`, one of the parts
+     * [`parts`](SystemContext::parts) returned; `None` for an engine without parts.
+     *
+     * # Errors
+     *
+     * The errors of reading the part's metadata (`IO_ERROR`, `CHECKSUM_DOESNT_MATCH`,
+     * `FORMAT_ERROR`).
+     */
+    fn part_sizes(&self, db: DatabaseId, table: &TableDef, part: &str)
+    -> Result<Option<PartSizes>>;
+
+    /**
+     * The commands of the mutations `table` of namespace `db` remembers, by number; none for an
+     * engine that applies its mutations before the statement returns.
+     *
+     * # Errors
+     *
+     * The errors of opening the table and of the engine's read.
+     */
+    fn mutations(&self, db: DatabaseId, table: &TableDef) -> Result<Vec<SystemMutation>>;
+
+    fn on_read_counts(&self, _db: DatabaseId, _table: &TableDef) -> Result<OnReadCounts> {
+        Ok(OnReadCounts::default())
+    }
+
+    /**
+     * The names and types of the columns of `view` of namespace `db`, as a query of the
+     * view returns them.
+     *
+     * # Errors
+     *
+     * The errors of compiling the view's `SELECT` (a view whose tables were dropped).
+     */
+    fn view_columns(&self, db: DatabaseId, view: &ViewDef) -> Result<Vec<(String, DataType)>>;
+}

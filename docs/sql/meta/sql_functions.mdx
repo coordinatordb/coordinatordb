@@ -1,0 +1,96 @@
+---
+title: "system.sql_functions"
+description: "Inspect registered scalar, aggregate, window, and special-form SQL functions, aliases, case rules, and documentation."
+---
+
+`system.sql_functions` lists every built-in scalar, aggregate, window, and special-form SQL function registered in CoordinatorDB, together with its case-sensitivity rule, alias target, signature, category, determinism flag, higher-order (lambda) flag, and inline documentation. (Table functions are listed separately in [`system.source_functions`](./source_functions.mdx).)
+
+## Examples
+
+```sql
+-- Search for built-in functions related to arrays or JSON
+SELECT
+    function_name,
+    function_categories,
+    accepts_lambda,
+    signature
+FROM system.sql_functions
+WHERE function_name LIKE 'array_%'
+ORDER BY function_name
+LIMIT 20;
+```
+
+| function_name | function_categories | accepts_lambda | signature |
+| --- | --- | ---: | --- |
+| array_adjacent_differences | Arrays | 1 | array_adjacent_differences(arr) |
+| array_all | Arrays | 1 | array_all(func(x[, y1, ..., yN]), source_arr[, cond1_arr, ... , condN_arr]) |
+| array_any | Arrays | 1 | array_any(func(x[, y1, ..., yN]), source_arr[, cond1_arr, ... , condN_arr]) |
+| array_append | Arrays | 0 | array_append(arr, x) |
+| array_avg | Arrays | 1 | array_avg([func(x[, y1, ..., yN])], source_arr[, cond1_arr, ... , condN_arr]) |
+| array_concat | Arrays | 0 | array_concat(arr1 [, arr2, ... , arrN]) |
+
+*Showing 6 of 20 rows.*
+
+```sql
+-- Read metadata and signature for a specific function
+SELECT
+    function_name,
+    is_aggregate_or_window,
+    name_is_case_insensitive,
+    alias_target,
+    function_categories,
+    signature
+FROM system.sql_functions
+WHERE function_name = 'checked_cast';
+```
+
+| function_name | is_aggregate_or_window | name_is_case_insensitive | alias_target | function_categories | signature |
+| --- | ---: | ---: | --- | --- | --- |
+| checked_cast | 0 | 0 |  | Type Conversion | checked_cast(x, T) |
+
+```sql
+-- List all aggregate and window functions
+SELECT function_name, alias_target, signature
+FROM system.sql_functions
+WHERE is_aggregate_or_window = 1
+ORDER BY function_name;
+```
+
+| function_name | alias_target | signature |
+| --- | --- | --- |
+| any |  | any(column)[ RESPECT NULLS] |
+| anyHeavy |  | anyHeavy(column) |
+| anyLast |  | anyLast(column) [RESPECT NULLS] |
+| argMax |  | argMax(arg, val) |
+| argMin |  | argMin(arg, val) |
+| avg |  | avg(x) |
+
+*Showing 6 of 79 rows.*
+
+## Columns
+
+| Column | Type | Description |
+| --- | --- | --- |
+| `function_name` | `String` | Registered name of the function. Key filter column. |
+| `is_aggregate_or_window` | `UInt8` | `1` if the function is an aggregate or window function, `0` for scalar and special-form functions. |
+| `name_is_case_insensitive` | `UInt8` | `1` if the function name can be written in any letter case, `0` if it is case-sensitive. |
+| `alias_target` | `String` | Canonical function name when this entry is an alias, or `''` for primary names. |
+| `create_statement` | `String` | Empty string `''` (reserved for compatibility). |
+| `function_origin` | `Enum8('System' = 0, 'SQLUserDefined' = 1, 'ExecutableUserDefined' = 2, 'WasmUserDefined' = 3)` | Function origin (`'System'` for built-in functions). |
+| `summary` | `String` | High-level description of what the function does. |
+| `signature` | `String` | Call syntax signature. |
+| `argument_descriptions` | `String` | Description of the function's arguments. |
+| `parameter_descriptions` | `String` | Description of literal parameters (applicable to parametric aggregates). |
+| `return_description` | `String` | Description of the returned value and type. |
+| `usage_examples` | `String` | Example SQL queries demonstrating the function. |
+| `first_catalog_version` | `String` | Reference catalog version in which the function first appeared (not a CoordinatorDB release number). |
+| `function_categories` | `String` | Category grouping of the function (for example, `Strings`, `Arrays`, `Aggregate`). |
+| `is_deterministic` | `Nullable(UInt8)` | `1` if identical inputs always yield the same result, `0` if non-deterministic, `NULL` when unspecified. |
+| `accepts_lambda` | `Nullable(UInt8)` | `1` if the function is higher-order and accepts a lambda argument (such as `array_map`, `array_filter`, `map_apply`), `0` if not, `NULL` when unspecified. |
+
+## See Also
+
+- [Functions Overview](../functions/overview.mdx)
+- [system.source_functions](./source_functions.mdx)
+- [Aggregate Functions](../functions/aggregates.mdx)
+- [Window Functions](../functions/window_functions.mdx)

@@ -1,0 +1,76 @@
+Variant(Bool, Int64)	1	Int64	1
+Variant(Bool, Int64)	0	Int64	0
+Variant(Bool, Int64)	true	Bool	true
+Variant(Bool, Int64)	yes	!INCORRECT_DATA
+Variant(Bool, Int64)	TRUE	!INCORRECT_DATA
+Variant(UInt8, String)	300	String	300
+Variant(UInt8, String)	+1	UInt8	1
+Variant(UInt8, String)	01	UInt8	1
+Variant(UInt8, String)	-1	String	-1
+Variant(UInt8, String)	1	UInt8	1
+Variant(UInt8, String)	NULL	None	\N
+Variant(UInt8, String)	null	None	\N
+Variant(UInt8, String)	\\N	String	\\N
+Variant(UInt8, String)		String	
+Variant(Int32, Date)	abc	!INCORRECT_DATA
+Variant(Int32, Date)	1	Int32	1
+Variant(Int32, Date)	2024-01-01	Date	2024-01-01
+Variant(Int32, Date)	yes	!INCORRECT_DATA
+Variant(Int32, Date)	NULL	None	\N
+Variant(Int32, Date)		!INCORRECT_DATA
+Variant(Int32, Date)	[1,2]	!INCORRECT_DATA
+Variant(Int32, Date)	300	Int32	300
+Variant(Array(Int32), String)	[01]	Array(Int32)	[1]
+Variant(Array(Int32), String)	[+1]	Array(Int32)	[1]
+Variant(Array(Int32), String)	[2147483648]	String	[2147483648]
+Variant(Array(Int32), String)	[1]	Array(Int32)	[1]
+Variant(Array(Int32), String)	[]	Array(Int32)	[]
+Variant(Float64, Int64, String)	1	Int64	1
+Variant(Float64, Int64, String)	1.5	Float64	1.5
+Variant(Float64, Int64, String)	1e3	Float64	1000
+Variant(Float64, Int64, String)	nan	Float64	nan
+Variant(Float64, Int64, String)	inf	Float64	inf
+Variant(Float64, Int64, String)		String	
+Variant(Float64, Int64, String)	9223372036854775808	Float64	9223372036854776000
+Variant(Date, String)	2024-01-01	Date	2024-01-01
+Variant(Date, String)	2024-01-01 10:00:00	String	2024-01-01 10:00:00
+Variant(Date, String)	20240101	Date	2024-01-01
+Variant(Date, String)	2024-1-1	Date	2024-01-01
+Variant(Date, String)		String	
+Variant(Date, String)	19000	String	19000
+Variant(Date, String)	2024-13-01	Date	1970-01-01
+Variant(DateTime('UTC'), String)	2024-01-01	DateTime(\'UTC\')	2024-01-01 00:00:00
+Variant(DateTime('UTC'), String)	2024-01-01 10:00:00	DateTime(\'UTC\')	2024-01-01 10:00:00
+Variant(DateTime('UTC'), String)	1704448800	DateTime(\'UTC\')	2024-01-05 10:00:00
+Variant(DateTime('UTC'), String)	abc	String	abc
+Variant(IPv4, IPv6, String, UUID)	1.2.3.4	IPv4	1.2.3.4
+Variant(IPv4, IPv6, String, UUID)	::1	IPv6	::1
+Variant(IPv4, IPv6, String, UUID)	61f0c404-5cb3-11e7-907b-a6006ad3dba0	UUID	61f0c404-5cb3-11e7-907b-a6006ad3dba0
+Variant(IPv4, IPv6, String, UUID)	x	String	x
+Variant(Decimal(5, 2), String)	1.555	Decimal(5, 2)	1.55
+Variant(Decimal(5, 2), String)	1e2	Decimal(5, 2)	100
+Variant(Decimal(5, 2), String)	1234.5	String	1234.5
+Variant(Decimal(5, 2), String)	1e	String	1e
+Variant(Decimal(5, 2), String)	x	String	x
+Variant(Array(Bool), String)	[true]	Array(Bool)	[true]
+Variant(Array(Bool), String)	['yes']	String	[\'yes\']
+Variant(Array(Bool), String)	[1]	Array(Bool)	[true]
+Variant(Array(Bool), String)	['true']	Array(Bool)	[true]
+Variant(Array(Date), String)	['2024-01-01']	Array(Date)	['2024-01-01']
+Variant(Array(Date), String)	['2024-01-01 00:00:00']	String	[\'2024-01-01 00:00:00\']
+Variant(Tuple(UInt8, String), Map(String, UInt8), String)	(1, 'a')	Tuple(UInt8, String)	(1,'a')
+Variant(Tuple(UInt8, String), Map(String, UInt8), String)	{'a': 1}	Map(String, UInt8)	{'a':1}
+Variant(Tuple(UInt8, String), Map(String, UInt8), String)	(300, 'a')	String	(300, \'a\')
+Variant(Int64, UInt64)	1	Int64	1
+Variant(Int64, UInt64)	-1	Int64	-1
+Variant(Int64, UInt64)	18446744073709551615	UInt64	18446744073709551615
+Variant(Int64, UInt64)	18446744073709551616	!INCORRECT_DATA
+Variant(Int128, String)	-5	Int128	-5
+Variant(Int128, String)	170141183460469231731687303715884105728	Int128	-170141183460469231731687303715884105728
+Variant(Float32, String)	1.5	Float32	1.5
+Variant(Float32, String)	0.1	Float32	0.1
+Variant(Float32, String)	1e39	Float32	inf
+Variant(Float32, String)	nan	Float32	nan
+Variant(FixedString(2), UInt8)	ab	FixedString(2)	ab
+Variant(FixedString(2), UInt8)	abc	!INCORRECT_DATA
+Variant(FixedString(2), UInt8)	7	UInt8	7

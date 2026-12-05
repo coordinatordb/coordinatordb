@@ -1,0 +1,80 @@
+---
+title: "system.errors"
+description: "Inspect process-local error code counts, last messages, and optional zero-count rows."
+---
+
+`system.errors` reports process-local counters and the latest diagnostic details for every CoordinatorDB error code that has occurred since the server started.
+
+By default, only error codes with `occurrences > 0` are returned. Enable `system_events_show_zero_values = 1` (either per query via `SETTINGS` or per session via `SET`) to include all registered error codes with zero occurrences as well.
+
+## Examples
+
+```sql
+-- Show the most frequent errors since server start
+SELECT
+    error_name,
+    error_code,
+    occurrences,
+    last_seen_at,
+    last_message,
+    query_id
+FROM system.errors
+ORDER BY occurrences DESC, error_name ASC;
+```
+
+| error_name | error_code | occurrences | last_seen_at | last_message | query_id |
+| --- | ---: | ---: | --- | --- | --- |
+| UNSUPPORTED_FEATURE | 1013 | 84 | 2026-12-04 06:17:19 | INSERT FORMAT sql_values requires the streaming client protocol | 78c3352d-c574-4fda-a7f5-5973418d86bb |
+| CANNOT_PARSE_TEXT | 1043 | 8 | 2026-12-04 06:17:19 | Cannot parse 'abc' as Int32 | c50fa57f-8666-46e0-9fb1-ddf0666eeed7 |
+| CANNOT_PARSE_IPV4 | 1057 | 5 | 2026-12-04 06:17:19 | Cannot parse 'not-an-ip' as IPv4 | e6c1b42c-8c51-49f3-815d-e10827ca5a1b |
+| CANNOT_PARSE_UUID | 1056 | 5 | 2026-12-04 06:17:19 | Cannot parse 'bad' as UUID | 1a3385de-cdad-4bb8-b0d0-2da0756bc4ca |
+| CANNOT_PARSE_IPV6 | 1058 | 3 | 2026-12-04 06:17:19 | Cannot parse 'bad' as IPv6 | 008ca7dc-aee3-45cf-87c6-af49478ff6f6 |
+| CANNOT_READ_ARRAY_FROM_TEXT | 1059 | 3 | 2026-12-04 06:17:18 | Cannot read Array(UInt8) from 'ok': expected '[' at offset 0, found 'ok' | 4c2663f2-e6ef-4dfe-a976-078f5257d6b9 |
+| CANNOT_CONVERT_TYPE | 1042 | 1 | 2026-12-04 06:17:17 | Cannot convert UInt8 to Variant(Array(UInt8), Int64, String): a value converts to a Variant only from a type of its members | 9381a917-5dc0-4dde-a2af-199cdb8da507 |
+| DEPENDENT_OBJECTS_EXIST | 1035 | 1 | 2026-12-04 06:17:16 | Table user_orders has a FOREIGN KEY dependent on this table | 8497b567-7dad-43bb-91be-73e5c14f262b |
+| UNKNOWN_COLUMN | 1003 | 1 | 2026-12-04 06:17:18 | Unknown expression identifier blocked_ids | 18521ce7-9a7b-4057-ad3a-e60cdf20683a |
+
+*Example output (runtime values vary per run).*
+
+```sql
+-- Inspect a specific error code even if it has not occurred yet
+SELECT error_name, error_code, occurrences
+FROM system.errors
+WHERE error_name = 'UNKNOWN_TABLE'
+SETTINGS system_events_show_zero_values = 1;
+```
+
+| error_name | error_code | occurrences |
+| --- | ---: | ---: |
+| UNKNOWN_TABLE | 1002 | 0 |
+| UNKNOWN_TABLE | 1002 | 0 |
+
+*Example output (runtime values vary per run).*
+
+## Columns
+
+| Column | Type | Description |
+| --- | --- | --- |
+| `error_name` | `String` | Symbolic error code name (for example, `UNKNOWN_TABLE`, `SYNTAX_ERROR`). Key filter column. |
+| `error_code` | `Int32` | Numeric error code. |
+| `occurrences` | `UInt64` | Number of times this error has occurred in the current process. |
+| `last_seen_at` | `DateTime` | Timestamp of the most recent occurrence (`1970-01-01 00:00:00` when `occurrences = 0`). |
+| `last_message` | `String` | Formatted error message from the most recent occurrence. |
+| `last_message_template` | `String` | Format template string (empty `''` because CoordinatorDB stores formatted messages). |
+| `stack_addresses` | `Array(UInt64)` | Native instruction addresses captured in the stack trace of the last error. |
+| `is_remote_error` | `UInt8` | `1` if the error was received remotely, `0` for a local error. |
+| `query_id` | `String` | Query ID of the statement that triggered the last error, if available. |
+| `stack_symbols` | `Array(LowCardinality(String))` | Demangled symbol names for `stack_addresses`, resolved lazily when selected. |
+| `stack_locations` | `Array(LowCardinality(String))` | Source file names and line numbers for `stack_addresses`, resolved lazily when selected and debug info is present. |
+
+## Performance Notes
+
+- Filtering on `error_name` narrows the snapshot directly.
+- Omit `stack_symbols` and `stack_locations` unless you need symbolized traces — CoordinatorDB skips native symbol resolution completely when those two columns are not selected.
+
+## See Also
+
+- [Error Codes Reference](../../operations_manual/error_codes.mdx)
+- [Query Settings](../../operations_manual/configuration/query_settings.mdx)
+- [system.running_queries](./running_queries.mdx)
+- [System Tables Overview](./overview.mdx)

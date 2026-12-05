@@ -1,0 +1,129 @@
+---
+title: "Query Syntax Overview"
+description: "Clause order and structure of SELECT queries, CTEs, joins, grouping, windows, and set operations."
+---
+
+A `SELECT` query reads rows from tables, views, subqueries, table functions, or inline `VALUES`, transforms and filters them, and returns typed result columns. CoordinatorDB supports standard analytical SQL clauses, common table expressions (including `WITH RECURSIVE`), window functions, conditional aggregate filters, set operations, and per-query `SETTINGS`.
+
+## Full Query Structure
+
+```sql
+[WITH [RECURSIVE] cte_name [(col1, col2, ...)] AS [REALIZED] (select_stmt), ...]
+SELECT [DISTINCT | ALL] select_list
+[FROM table_or_join]
+[WHERE condition]
+[GROUP BY grouping_expr, ...]
+[HAVING group_condition]
+[WINDOW window_name AS (window_spec), ...]
+[ORDER BY sort_expr [ASC | DESC] [NULLS FIRST | LAST] [COLLATE 'locale'], ...]
+[LIMIT count [OFFSET skip] | LIMIT skip, count | OFFSET skip]
+[SETTINGS setting_name = value, ...]
+```
+
+A standalone `VALUES` query can also serve as a query core or set-operation arm:
+
+```sql
+VALUES (expr1, expr2), (expr3, expr4)
+[ORDER BY ...]
+[LIMIT ...]
+```
+
+## Example
+
+```sql
+CREATE TABLE users (
+    id UInt64,
+    country String,
+    active Bool
+)
+ENGINE = MergeColumns
+ORDER BY id;
+
+INSERT INTO users VALUES
+    (1, 'US', true),
+    (2, 'DE', true),
+    (3, 'US', false);
+
+CREATE TABLE orders (
+    id UInt64,
+    user_id UInt64,
+    status String,
+    amount Int64,
+    created_at Date
+)
+ENGINE = MergeColumns
+ORDER BY id;
+
+INSERT INTO orders VALUES
+    (101, 1, 'paid',     120, '2026-01-05'),
+    (102, 1, 'paid',     200, '2026-01-10'),
+    (103, 2, 'refunded',  50, '2026-01-12'),
+    (104, 2, 'paid',     180, '2026-01-15');
+
+WITH active_users AS (
+    SELECT id, country
+    FROM users
+    WHERE active = true
+)
+SELECT
+    u.country,
+    count() AS orders,
+    sum(o.amount) FILTER (WHERE o.status = 'paid') AS paid_revenue
+FROM orders AS o
+INNER JOIN active_users AS u ON o.user_id = u.id
+WHERE o.created_at >= '2026-01-01'
+GROUP BY u.country
+HAVING count() >= 2
+ORDER BY paid_revenue DESC NULLS LAST
+LIMIT 20
+SETTINGS max_workers = 4;
+```
+
+| country | orders | paid_revenue |
+| --- | ---: | ---: |
+| US | 2 | 320 |
+| DE | 2 | 180 |
+
+## Logical Evaluation Order
+
+Clauses are written in standard SQL order, and logically evaluated as follows:
+
+1. `WITH` defines common table expressions visible to the query body.
+2. `FROM` reads sources and applies `JOIN` operators.
+3. `WHERE` filters input rows (with automatic primary-key range pruning and `PREWHERE` pushdown on `MergeColumns` tables).
+4. `GROUP BY` partitions rows into groups and computes aggregates (including any `FILTER (WHERE ...)` predicates).
+5. `HAVING` filters the resulting groups.
+6. `WINDOW` and `OVER (...)` evaluate window functions over the post-filter or post-aggregate rows.
+7. `SELECT` computes output expressions and aliases.
+8. `DISTINCT` removes duplicate output rows.
+9. Set operations (`INTERSECT`, `UNION`, `EXCEPT`) combine multiple query arms.
+10. `ORDER BY` sorts the rows.
+11. `LIMIT` and `OFFSET` slice the final result.
+
+> In compound queries (`UNION ALL`, `UNION DISTINCT`, `INTERSECT`, `EXCEPT`), `ORDER BY` and `LIMIT` belong to the individual query arm they follow. To sort or limit the combined result, wrap the compound query in a subquery: `SELECT * FROM (... UNION ALL ...) ORDER BY ... LIMIT ...`.
+
+> `SETTINGS` is only accepted on top-level `SELECT` statements. It is not allowed inside subqueries, CTE bodies, views, or `INSERT ... SELECT` sources.
+
+## Query Clauses
+
+| Clause | Purpose | Reference |
+| --- | --- | --- |
+| `SELECT` | Choose output expressions, wildcards, aliases, and `DISTINCT` | [SELECT Clause](./select.mdx) |
+| `FROM` / `JOIN` | Read tables, subqueries, table functions, and join sources | [FROM and JOIN Clauses](./from.mdx) |
+| `WHERE` | Filter rows before grouping and projection | [WHERE Clause](./where.mdx) |
+| `GROUP BY` | Group rows and compute aggregates | [GROUP BY Clause](./groupby.mdx) |
+| `HAVING` | Filter aggregated groups | [HAVING Clause](./having.mdx) |
+| `WINDOW` | Define named windows and compute analytic frames | [WINDOW Clause](./window.mdx) |
+| `FILTER` | Conditionally filter rows entering an aggregate call | [FILTER Clause](./filter.mdx) |
+| `ORDER BY` | Sort rows with direction, `NULLS`, and locale `COLLATE` | [ORDER BY Clause](./orderby.mdx) |
+| `LIMIT` / `OFFSET` | Take or skip leading, trailing, or fractional rows | [LIMIT and OFFSET Clauses](./limit.mdx) |
+| `WITH` | Define reusable, `REALIZED`, and `RECURSIVE` CTEs | [WITH Clause (CTEs)](./with.mdx) |
+| `VALUES` | Construct inline row sets without a table | [VALUES Clause](./values.mdx) |
+| Set operations | Combine query arms with `UNION`, `INTERSECT`, and `EXCEPT` | [Set Operations](./setops.mdx) |
+
+## See Also
+
+- [SELECT Statement](../statements/select.mdx)
+- [Order Preservation](../dialect/order_preservation.mdx)
+- [Query Settings](../../operations_manual/configuration/query_settings.mdx)
+- [SQL Expressions Overview](../expressions/overview.mdx)

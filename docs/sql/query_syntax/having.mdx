@@ -1,0 +1,106 @@
+---
+title: "HAVING Clause"
+description: "Filter aggregated groups after GROUP BY evaluation."
+---
+
+The `HAVING` clause filters groups produced by `GROUP BY` (or the single implicit group of an ungrouped aggregate query). Unlike `WHERE`, which runs before aggregation and cannot reference aggregate functions, `HAVING` runs after aggregation and can test both grouping keys and aggregate results.
+
+## Syntax
+
+```sql
+SELECT ...
+FROM table_source
+[WHERE row_condition]
+[GROUP BY expr [, ...]]
+HAVING group_condition
+```
+
+## Sample Data
+
+The examples below query the following `orders` table:
+
+```sql
+CREATE TABLE orders (
+    id UInt64,
+    user_id UInt64,
+    country String,
+    status String,
+    amount Int64
+)
+ENGINE = MergeColumns
+ORDER BY id;
+
+INSERT INTO orders VALUES
+    (1, 10, 'US', 'paid',     150),
+    (2, 10, 'US', 'paid',     200),
+    (3, 20, 'DE', 'paid',     120),
+    (4, 20, 'DE', 'refunded',  80),
+    (5, 30, 'JP', 'paid',      90);
+```
+
+## Examples
+
+### Filtering Groups by Aggregate Results
+
+```sql
+SELECT
+    user_id,
+    count() AS order_count,
+    sum(amount) AS total_spent
+FROM orders
+WHERE status = 'paid'
+GROUP BY user_id
+HAVING count() >= 2 AND sum(amount) > 200
+ORDER BY total_spent DESC;
+```
+
+| user_id | order_count | total_spent |
+| ---: | ---: | ---: |
+| 10 | 2 | 350 |
+
+### Referencing `SELECT` Aliases in `HAVING`
+
+`HAVING` can reference aliases defined in the `SELECT` list (real columns from `FROM` still take precedence if a name matches both):
+
+```sql
+SELECT
+    country,
+    sum(amount) AS revenue
+FROM orders
+GROUP BY country
+HAVING revenue >= 200
+ORDER BY revenue DESC;
+```
+
+| country | revenue |
+| --- | ---: |
+| US | 350 |
+| DE | 200 |
+
+### `HAVING` Without `GROUP BY`
+
+When `HAVING` is used without `GROUP BY`, the entire input is aggregated into a single group, and `HAVING` decides whether that single summary row is returned:
+
+```sql
+SELECT count() AS n, avg(amount) AS avg_amount
+FROM orders
+HAVING count() > 0;
+```
+
+| n | avg_amount |
+| ---: | ---: |
+| 5 | 128 |
+
+## Rules and Caveats
+
+- The `HAVING` predicate must evaluate to a valid filter type (`Bool`, integer up to 64 bits, `Float32`, `Float64`, or `Nullable`/`LowCardinality` of one). Rows where the predicate is `0`, `false`, or `NULL` are excluded.
+- Columns referenced in `HAVING` outside aggregate calls must appear in `GROUP BY`; otherwise the query fails with `NOT_AN_AGGREGATE`.
+- Window functions are not allowed inside `HAVING` (`FUNCTION_MISUSE`). To filter on a window function result, wrap the query in a subquery or CTE and filter in an outer `WHERE`.
+- Push non-aggregate predicates that depend only on base columns into `WHERE` rather than `HAVING` so CoordinatorDB can prune granules and filter rows before building hash groups.
+
+## See Also
+
+- [GROUP BY Clause](./groupby.mdx)
+- [WHERE Clause](./where.mdx)
+- [FILTER Clause](./filter.mdx)
+- [Aggregate Functions](../functions/aggregates.mdx)

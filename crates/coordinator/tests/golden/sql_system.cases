@@ -1,0 +1,115 @@
+# The system database and the statements that read it (SHOW, DESCRIBE, EXISTS), checked
+# against the reference engine (26.8) on the same SQL. Queries of system.tables and system.columns
+# name the database `default`, since the reference server has databases of its own.
+# Writes to system tables are in tests/error_codes.rs: the engine names their errors
+# NOT_IMPLEMENTED, which stands for another cause here. The engine of a MergeTree table
+# (MergeColumns here) and its part type (the reference writes small parts Compact, this
+# engine always Wide) are left out of the results, and so is `marks` of a part: a part
+# here has no final mark, which the reference's parts with adaptive granularity add.
+# system.disks intentionally reports decimal gigabytes in Float64 *_space_gb columns
+# instead of the reference's byte counts in UInt64 *_space columns.
+setup	CREATE TABLE m (k Int64, s String DEFAULT 'x', n Nullable(Int32)) ENGINE = Memory
+setup	CREATE TABLE mt (k Int64, v String, w Float64) ENGINE = MergeTree ORDER BY (k, v) PRIMARY KEY k	=>	setup	CREATE TABLE mt (k Int64, v String, w Float64) ENGINE = MergeColumns ORDER BY (k, v) PRIMARY KEY k
+setup	INSERT INTO mt VALUES (1, 'a', 0.5), (2, 'b', 1.5)
+setup	INSERT INTO mt VALUES (3, 'c', 2.5)
+setup	CREATE VIEW v AS SELECT k, s FROM m WHERE k > 0
+setup	CREATE TEMPORARY TABLE tt (x UInt8) ENGINE = Memory
+# SHOW TABLES and SHOW DATABASES.
+SHOW TABLES FROM default
+SHOW TABLES IN default LIKE 'm%'
+SHOW TABLES FROM default NOT LIKE 'm%'
+SHOW TABLES FROM default LIMIT 2
+SHOW TABLES FROM default LIKE '%' LIMIT 1 + 1
+SHOW TABLES FROM nope
+SHOW TEMPORARY TABLES
+SHOW DATABASES LIKE 'default'
+SHOW DATABASES LIKE 'sys%'
+SHOW DATABASES NOT LIKE '%' LIMIT 1
+# DESCRIBE. The reference column catalog omits the per-column TTL expression.
+# Compare the shared columns here. system_tables.rs checks the full project schema.
+DESCRIBE m
+DESCRIBE TABLE default.mt
+DESC v
+DESCRIBE tt
+DESCRIBE system.databases	=>	DESCRIBE system.database_catalog
+DESCRIBE system.disks	=>	DESCRIBE system.storage_targets
+DESCRIBE system.formats	=>	DESCRIBE system.data_formats
+DESCRIBE system.tables	=>	DESCRIBE system.table_catalog
+DESCRIBE system.columns	=>	SELECT column_name, data_type, default_clause_kind, default_sql, column_comment, codec_name, expiry_expression FROM system.column_catalog WHERE database_name = 'system' AND table_name = 'column_catalog' AND column_name != 'expiry_expression' ORDER BY ordinal
+DESCRIBE system.parts	=>	DESCRIBE system.data_parts
+DESCRIBE nope
+DESCRIBE nope.m
+# EXISTS.
+EXISTS m
+EXISTS TABLE default.m
+EXISTS TABLE v
+EXISTS VIEW v
+EXISTS VIEW m
+EXISTS nope
+EXISTS nope.m
+EXISTS tt
+EXISTS TEMPORARY tt
+EXISTS TEMPORARY TABLE tt
+EXISTS TEMPORARY m
+EXISTS system.tables	=>	EXISTS system.table_catalog
+EXISTS system.nope
+EXISTS DATABASE default
+EXISTS DATABASE system
+EXISTS DATABASE nope
+# SHOW CREATE.
+SHOW CREATE TABLE m
+SHOW CREATE m
+SHOW CREATE TABLE v
+SHOW CREATE VIEW v
+SHOW CREATE TEMPORARY TABLE tt
+SHOW CREATE TABLE tt
+SHOW CREATE DATABASE default
+SHOW CREATE DATABASE system
+SHOW CREATE TABLE system.databases	=>	SHOW CREATE TABLE system.database_catalog
+SHOW CREATE TABLE nope
+SHOW CREATE DATABASE nope
+# system.databases.
+SELECT name, engine, comment FROM system.databases WHERE name IN ('default', 'system') ORDER BY name	=>	SELECT object_name, engine_name, database_comment FROM system.database_catalog WHERE object_name IN ('default', 'system') ORDER BY object_name
+SELECT database FROM system.databases WHERE name = 'default'	=>	SELECT database_name FROM system.database_catalog WHERE object_name = 'default'
+# system.tables.
+SELECT database, name, is_temporary FROM system.tables WHERE database = 'default' ORDER BY name	=>	SELECT database_name, object_name, is_session_scoped FROM system.table_catalog WHERE database_name = 'default' ORDER BY object_name
+SELECT name, engine FROM system.tables WHERE database = 'default' AND name IN ('m', 'v') ORDER BY name	=>	SELECT object_name, engine_name FROM system.table_catalog WHERE database_name = 'default' AND object_name IN ('m', 'v') ORDER BY object_name
+SELECT name, sorting_key, primary_key FROM system.tables WHERE database = 'default' AND name = 'mt'	=>	SELECT object_name, sort_expression, primary_key_expression FROM system.table_catalog WHERE database_name = 'default' AND object_name = 'mt'
+SELECT name, as_select FROM system.tables WHERE database = 'default' AND name = 'v'	=>	SELECT object_name, view_query FROM system.table_catalog WHERE database_name = 'default' AND object_name = 'v'
+SELECT name, total_rows FROM system.tables WHERE database = 'default' AND name IN ('m', 'mt') ORDER BY name	=>	SELECT object_name, row_count FROM system.table_catalog WHERE database_name = 'default' AND object_name IN ('m', 'mt') ORDER BY object_name
+SELECT create_table_query FROM system.tables WHERE database = 'default' AND table = 'm'	=>	SELECT create_statement FROM system.table_catalog WHERE database_name = 'default' AND table_name = 'm'
+SELECT database, name, engine, is_temporary FROM system.tables WHERE is_temporary	=>	SELECT database_name, object_name, engine_name, is_session_scoped FROM system.table_catalog WHERE is_session_scoped
+SELECT name, engine FROM system.tables WHERE database = 'system' AND name IN ('databases', 'tables', 'columns', 'parts') ORDER BY name	=>	SELECT object_name, engine_name FROM system.table_catalog WHERE database_name = 'system' AND object_name IN ('database_catalog', 'table_catalog', 'column_catalog', 'data_parts') ORDER BY object_name
+SELECT count() FROM system.tables WHERE database = 'default' AND name = 'nope'	=>	SELECT count() FROM system.table_catalog WHERE database_name = 'default' AND object_name = 'nope'
+# system.columns.
+SELECT table, name, type, position, default_kind, default_expression FROM system.columns WHERE database = 'default' AND table IN ('m', 'v') ORDER BY table, position	=>	SELECT table_name, column_name, data_type, ordinal, default_clause_kind, default_sql FROM system.column_catalog WHERE database_name = 'default' AND table_name IN ('m', 'v') ORDER BY table_name, ordinal
+SELECT name, is_in_sorting_key, is_in_primary_key FROM system.columns WHERE database = 'default' AND table = 'mt' ORDER BY position	=>	SELECT column_name, used_in_sort_key, used_in_primary_key FROM system.column_catalog WHERE database_name = 'default' AND table_name = 'mt' ORDER BY ordinal
+SELECT column, type FROM system.columns WHERE database = 'system' AND table = 'databases' ORDER BY position	=>	SELECT field_name, data_type FROM system.column_catalog WHERE database_name = 'system' AND table_name = 'database_catalog' ORDER BY ordinal
+SELECT table, count() FROM system.columns WHERE database = 'system' AND table IN ('databases', 'tables', 'columns', 'parts') GROUP BY table ORDER BY table	=>	SELECT table_name, count() FROM system.column_catalog WHERE database_name = 'system' AND table_name IN ('database_catalog', 'table_catalog', 'column_catalog', 'data_parts') AND NOT (table_name = 'column_catalog' AND column_name = 'expiry_expression') GROUP BY table_name ORDER BY table_name
+# system.parts.
+SELECT name, part_name, rows, level, min_block_number, max_block_number, active FROM system.parts WHERE database = 'default' AND table = 'mt' ORDER BY name	=>	SELECT data_part_name, object_name, row_count, merge_depth, min_source_block, max_source_block, is_active FROM system.data_parts WHERE database_name = 'default' AND table_name = 'mt' ORDER BY data_part_name
+SELECT partition, partition_id FROM system.parts WHERE database = 'default' AND table = 'mt' ORDER BY name	=>	SELECT partition_value, partition_id FROM system.data_parts WHERE database_name = 'default' AND table_name = 'mt' ORDER BY data_part_name
+SELECT count() FROM system.parts WHERE database = 'default' AND table = 'm'	=>	SELECT count() FROM system.data_parts WHERE database_name = 'default' AND table_name = 'm'
+# Joins of system tables.
+SELECT t.name, count() FROM system.tables AS t JOIN system.columns AS c ON c.database = t.database AND c.table = t.name WHERE t.database = 'default' GROUP BY t.name ORDER BY t.name	=>	SELECT t.object_name, count() FROM system.table_catalog AS t JOIN system.column_catalog AS c ON c.database_name = t.database_name AND c.table_name = t.object_name WHERE t.database_name = 'default' GROUP BY t.object_name ORDER BY t.object_name
+# Unknown system tables and the case of the names.
+SELECT * FROM system.nope
+SELECT * FROM system.Tables	=>	SELECT * FROM system.Table_catalog
+SELECT * FROM SYSTEM.tables	=>	SELECT * FROM SYSTEM.table_catalog
+# Sorting keys as written: `(k)` stays parenthesized, `tuple(...)` shows its elements,
+# `tuple()` is the empty key. Their SHOW CREATE names the engine, so it is checked in
+# tests/system_tables.rs.
+setup	CREATE TABLE k0 (k Int64) ENGINE = MergeTree ORDER BY tuple()	=>	setup	CREATE TABLE k0 (k Int64) ENGINE = MergeColumns ORDER BY tuple()
+setup	CREATE TABLE k1 (k Int64, v String) ENGINE = MergeTree ORDER BY (k)	=>	setup	CREATE TABLE k1 (k Int64, v String) ENGINE = MergeColumns ORDER BY (k)
+setup	CREATE TABLE k2 (k Int64, v String) ENGINE = MergeTree ORDER BY tuple(k, v)	=>	setup	CREATE TABLE k2 (k Int64, v String) ENGINE = MergeColumns ORDER BY tuple(k, v)
+SELECT name, sorting_key, primary_key FROM system.tables WHERE database = 'default' AND name IN ('k0', 'k1', 'k2') ORDER BY name	=>	SELECT object_name, sort_expression, primary_key_expression FROM system.table_catalog WHERE database_name = 'default' AND object_name IN ('k0', 'k1', 'k2') ORDER BY object_name
+# A view's column list names the columns of its query; a compound query keeps the
+# operator's explicit mode.
+setup	CREATE VIEW vc (p, q) AS SELECT k, s FROM m
+setup	CREATE VIEW ve AS SELECT k FROM m EXCEPT SELECT k FROM mt
+setup	CREATE VIEW vi AS SELECT k FROM m INTERSECT SELECT k FROM mt
+SHOW CREATE VIEW vc
+SELECT name, as_select FROM system.tables WHERE database = 'default' AND name IN ('vc', 've', 'vi') ORDER BY name	=>	SELECT object_name, view_query FROM system.table_catalog WHERE database_name = 'default' AND object_name IN ('vc', 've', 'vi') ORDER BY object_name
+SELECT create_table_query FROM system.tables WHERE database = 'default' AND name = 'vc'	=>	SELECT create_statement FROM system.table_catalog WHERE database_name = 'default' AND object_name = 'vc'
+SELECT table, name, type FROM system.columns WHERE database = 'default' AND table = 'vc' ORDER BY position	=>	SELECT table_name, column_name, data_type FROM system.column_catalog WHERE database_name = 'default' AND table_name = 'vc' ORDER BY ordinal
+SHOW CREATE VIEW ve

@@ -1,0 +1,116 @@
+/*!
+ * SQL front end: turns SQL text into the engine's parsed statement AST.
+ *
+ * A separate crate so it compiles and tests independently of storage and
+ * execution. This `lib.rs` is a **thin hub**: it only declares the submodules and
+ * re-exports their public types plus the single [`parse`] entrypoint (the SQL
+ * seam — there must be exactly one `pub fn parse` in this crate). All real code
+ * lives in the submodule files so features land in their own file and parallel
+ * edits don't contend on the crate root.
+ *
+ * Layout:
+ * - [`token`] / [`keyword`] — the tokenizer and keyword table.
+ * - `ast_*` — the statement and expression AST, re-exported at the crate root.
+ * - `parser` — the recursive-descent / Pratt parser that builds the AST.
+ * - [`format`] — the SQL text of an AST.
+ */
+
+pub mod ast_ddl;
+pub mod ast_dml;
+pub mod ast_expr;
+pub mod ast_select;
+pub mod ast_stmt;
+pub mod format;
+pub mod keyword;
+mod normalized;
+mod parser;
+pub mod token;
+
+pub use ast_ddl::*;
+pub use ast_dml::*;
+pub use ast_expr::*;
+pub use ast_select::*;
+pub use ast_stmt::*;
+pub use format::{
+    Layout, TypedColumn, back_quote, format_change_command, format_column_def,
+    format_create_dictionary, format_create_table, format_create_view, format_expr, format_number,
+    format_select, format_statement, format_storage_clause, quote_identifier, quote_string,
+};
+pub use keyword::Keyword;
+pub use normalized::{
+    normalized_query_hash, normalized_query_hash_with_names, query_kind, sip_hash64,
+};
+pub use parser::{highlight_keywords, parse_qualified_name_text};
+pub use token::{
+    LossyTokens, QuoteKind, Token, TokenKind, is_ident_continue, is_ident_start,
+    statement_recovery_offset, tokenize, tokenize_lossy,
+};
+
+use coordinator_types::Result;
+
+/**
+ * Parse a SQL program (one or more `;`-separated statements) into an [`Ast`].
+ *
+ * This is the SQL seam the engine's front end routes through. It tokenizes the
+ * whole input and parses every statement; a trailing `;`, trailing whitespace or
+ * comments, and empty statements between `;;` are all allowed. Input with no
+ * statement at all (empty, or only comments and `;`) gives an empty [`Ast`].
+ *
+ * # Returns
+ *
+ * The statements in source order, each with its verbatim source text in
+ * [`Ast::statement_sources`] (no surrounding whitespace, comments, or `;`).
+ *
+ * # Errors
+ *
+ * Returns the first failure:
+ *
+ * - a lexical error (see [`tokenize`]);
+ * - `SYNTAX_ERROR` - a syntax error, or a statement not followed by `;` or end of
+ *   input; the message names the offending token and its byte offset
+ *   (`... near 'FROM' (byte offset 7)`);
+ * - `INCOMPLETE_INPUT` - the same syntax error found at the end of input
+ *   (`... near end of input`): the statement stopped too early, so an interactive
+ *   client can read more lines;
+ * - `SQL_LIMIT_EXCEEDED` - nesting deeper than 64 levels, a compound SELECT with more
+ *   than 500 terms, a join of more than 64 tables, or more than 1000 operators folded
+ *   at one expression level (past them the parser errors instead of
+ *   risking a native stack overflow);
+ * - `UNSUPPORTED_COLLATION_LOCALE` - an `ORDER BY ... COLLATE 'locale'` names no
+ *   collation locale (`'xx'`), or gives a keyword a value it does not take
+ *   (`'en-u-ks-foo'`, `'en-u-kr-hira-kana'`), reported once its statement has parsed;
+ * - `UNSUPPORTED_FEATURE` - `CREATE VIRTUAL TABLE` (`unsupported: ...`);
+ * - `INTERNAL_ERROR` - a statement parser returned without consuming a token (a parser
+ *   bug).
+ *
+ * # Examples
+ *
+ * ```
+ * use coordinator_sql::{parse, Statement};
+ * use coordinator_types::ErrorCode;
+ *
+ * # fn main() -> coordinator_types::Result<()> {
+ * let ast = parse("CREATE TABLE t(a Int64 NULL);  SELECT a FROM t; -- done")?;
+ * assert_eq!(ast.statements.len(), 2);
+ * assert!(matches!(ast.statements[0], Statement::CreateTable(_)));
+ * assert_eq!(ast.statement_sources[1], "SELECT a FROM t");
+ *
+ * let err = parse("SELECT FROM t").unwrap_err();
+ * assert_eq!(err.error_code(), ErrorCode::SyntaxError);
+ * assert!(err.message().contains("near 'FROM' (byte offset 7)"));
+ * # Ok(())
+ * # }
+ * ```
+ */
+pub fn parse(sql: &str) -> Result<Ast> {
+    parser::parse_program(sql)
+}
+
+/**
+ * Parse the first statement without inspecting the rest of the script.
+ * Comments-only input returns `None`; a leading or standalone semicolon is an
+ * `Empty query` syntax error.
+ */
+pub fn parse_statement_prefix(sql: &str) -> Result<Option<StatementPrefix>> {
+    parser::parse_statement_prefix(sql)
+}

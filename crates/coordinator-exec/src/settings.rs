@@ -1,0 +1,147 @@
+/*!
+ * [`QuerySettings`]: the query settings a statement runs with, with project-owned names
+ * and  defaults and behavior. A connection keeps its own
+ * (`SET name = value`), and a `SELECT` statement's
+ * `SETTINGS` clause overrides them for that statement alone; the engine resolves both
+ * into the value the [`Runtime`](crate::Runtime) holds while the statement runs.
+ */
+
+use coordinator_fileformat::options::FormatOptions;
+use std::num::NonZeroUsize;
+use std::sync::OnceLock;
+
+/**
+ * The query settings of one statement.
+ *
+ * # Examples
+ *
+ * ```
+ * use coordinator_exec::QuerySettings;
+ *
+ * let settings = QuerySettings::default();
+ * assert_eq!((settings.max_workers, settings.max_query_memory), (0, 0));
+ * assert_eq!(settings.merge_min_rows_per_task, 16_384);
+ * assert!(settings.workers() >= 1);
+ * ```
+ */
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VectorFilterStrategy {
+    Auto,
+    PreFilter,
+    PostFilter,
+}
+
+impl VectorFilterStrategy {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "auto" => Some(Self::Auto),
+            "prefilter" => Some(Self::PreFilter),
+            "postfilter" => Some(Self::PostFilter),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::PreFilter => "prefilter",
+            Self::PostFilter => "postfilter",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuerySettings {
+    /**
+     * The most threads one statement reads and computes with; `0` is the machine's
+     * parallelism ([`std::thread::available_parallelism`]). A
+     * statement takes more than one only for a part of its plan the planner marked
+     * parallel, over a table whose engine splits its scan.
+     */
+    pub max_workers: u64,
+    /**
+     * The most bytes the rows and states one statement buffers may take at once; `0` for
+     * no limit, the engine's default. Over it the statement fails with
+     * `QUERY_MEMORY_LIMIT_EXCEEDED` (see [`MemoryTracker`](crate::MemoryTracker)).
+     */
+    pub max_query_memory: u64,
+    /** Query execution deadline in seconds; 0 disables it. */
+    pub max_query_time: u64,
+    /** Bytes ORDER BY may buffer before spilling; 0 disables external sort. */
+    pub max_sort_memory: u64,
+    /** Bytes GROUP BY may buffer before spilling; 0 disables external aggregation. */
+    pub max_group_by_memory: u64,
+    /**
+     * The fewest rows one part of a parallel scan (a morsel) holds: a table of no more
+     * rows is read by one thread.
+     */
+    pub merge_min_rows_per_task: u64,
+    /**
+     * Whether `CHANGE TABLE ... DELETE|UPDATE` waits for its mutation: `0` returns at once,
+     * and any other value waits until every part has reached it.
+     */
+    pub wait_for_mutations: u64,
+    /**
+     * Whether `DELETE FROM` waits for its mutation: `0` returns at once, and any other value
+     * waits. The default is `2`.
+     */
+    pub wait_for_deletes: u64,
+    /**
+     * Whether an `CHANGE TABLE` of columns waits for its mutation: `0` returns at once, and any
+     * other value waits. The default is `1`.
+     */
+    pub wait_for_alter: u64,
+    /** Whether system event tables include rows whose counters are zero. */
+    pub system_events_show_zero_values: bool,
+    /** HNSW candidate list size during one graph search; the recall/latency control. */
+    pub hnsw_candidate_list_size_for_search: u64,
+    /** Initial candidate oversampling before post-filtering and the global top-k. */
+    pub vector_search_index_fetch_multiplier: f64,
+    /** Largest LIMIT accepted for an ANN query. */
+    pub max_limit_for_vector_search_queries: u64,
+    /** Fixed ANN post-filter, exact pre-filter, or statistics-driven adaptive search. */
+    pub vector_search_filter_strategy: VectorFilterStrategy,
+    /** Typed input/output format options resolved for this statement. */
+    pub format_options: FormatOptions,
+}
+
+/** The default of [`QuerySettings::merge_min_rows_per_task`]: two granules of 8192 rows. */
+pub const DEFAULT_MERGE_MIN_ROWS_PER_TASK: u64 = 2 * 8192;
+
+impl Default for QuerySettings {
+    fn default() -> QuerySettings {
+        QuerySettings {
+            max_workers: 0,
+            max_query_memory: 0,
+            max_query_time: 0,
+            max_sort_memory: 0,
+            max_group_by_memory: 0,
+            merge_min_rows_per_task: DEFAULT_MERGE_MIN_ROWS_PER_TASK,
+            wait_for_mutations: 0,
+            wait_for_deletes: 2,
+            wait_for_alter: 1,
+            system_events_show_zero_values: false,
+            hnsw_candidate_list_size_for_search: 256,
+            vector_search_index_fetch_multiplier: 1.0,
+            max_limit_for_vector_search_queries: 100,
+            vector_search_filter_strategy: VectorFilterStrategy::Auto,
+            format_options: FormatOptions::default(),
+        }
+    }
+}
+
+impl QuerySettings {
+    /**
+     * The threads a parallel part of a statement may take: `max_workers`, or the
+     * machine's parallelism when it is `0` (one when that cannot be read), read once per
+     * process since the call asks the system each time.
+     */
+    pub fn workers(&self) -> usize {
+        static CORES: OnceLock<usize> = OnceLock::new();
+        match self.max_workers {
+            0 => *CORES
+                .get_or_init(|| std::thread::available_parallelism().map_or(1, NonZeroUsize::get)),
+            n => usize::try_from(n).unwrap_or(usize::MAX),
+        }
+    }
+}

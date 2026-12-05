@@ -1,0 +1,13 @@
+name: RENAME TABLE
+summary: rename a table without moving data
+see-also: CREATE TABLE, CREATE DATABASE, CHANGE TABLE
+
+SYNOPSIS
+       RENAME TABLE [database.]source TO [database.]destination
+
+DESCRIPTION
+       Changes metadata names while preserving the table UUID and data.
+       The destination may be in another database.
+
+EXAMPLES
+       RENAME TABLE default.users TO analytics.users;

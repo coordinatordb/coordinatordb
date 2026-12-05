@@ -1,0 +1,424 @@
+/*! Single-statement pull queries with owned, memory-accounted result batches. */
+
+use crate::engine::SqlEngine;
+use crate::settings::StatementSettings;
+use coordinator_catalog::AtomicCatalog;
+use coordinator_columns::{Block, BlockSchema};
+use coordinator_exec::Runtime;
+use coordinator_fileformat::options::FormatOptions;
+use coordinator_sql::{Setting, Statement, StatementPrefix, parse, parse_statement_prefix};
+use coordinator_storage::{StorageSession, StorageSet};
+use coordinator_types::{DataType, Error, ErrorCode, QueryResult, Result, Row};
+use std::sync::Arc;
+
+/** The largest number of rows handed to one output consumer. */
+const STREAM_BATCH_ROWS: usize = 1024;
+
+/** Result schema and effective output options captured before execution begins. */
+#[derive(Clone, Debug)]
+pub struct StreamMetadata {
+    pub columns: Vec<String>,
+    pub types: Vec<DataType>,
+    /** The trailing SQL `FORMAT` name, without client-side defaulting. */
+    pub output_format: Option<String>,
+    pub format_options: FormatOptions,
+}
+
+/** One owned row batch for row-oriented output clients. */
+#[derive(Debug)]
+pub struct StreamBatch {
+    pub first_row: usize,
+    pub rows: Vec<Row>,
+}
+
+/** One owned column batch, shared with its execution buffers without row materialization. */
+#[derive(Debug)]
+pub struct StreamBlock {
+    pub first_row: usize,
+    pub block: Block,
+}
+
+/** A synchronous pull stream. `None` is a clean, finalized end of the result. */
+pub trait QueryStream {
+    fn metadata(&self) -> &StreamMetadata;
+
+    /** Pull the next typed block, or finish the statement at end of input. */
+    fn next_block_batch(&mut self) -> Result<Option<StreamBlock>>;
+
+    /**
+     * Pull the next bounded row batch for row-oriented clients and formats.
+     *
+     * # Errors
+     *
+     * Returns the original execution, cancellation, memory, deadline, or cleanup error.
+     * After an error the stream is closed and its session state has been restored.
+     */
+    fn next_batch(&mut self) -> Result<Option<StreamBatch>> {
+        let Some(batch) = self.next_block_batch()? else {
+            return Ok(None);
+        };
+        Ok(Some(StreamBatch {
+            first_row: batch.first_row,
+            rows: batch.block.to_rows()?,
+        }))
+    }
+}
+
+impl SqlEngine {
+    pub(crate) fn query_stream_with_settings(
+        &mut self,
+        sql: &str,
+        settings: &[Setting],
+        read_only: bool,
+    ) -> Result<Box<dyn QueryStream + '_>> {
+        let prefix = parse_statement_prefix(sql)?;
+        self.query_stream_parsed(prefix, sql, settings, read_only)
+    }
+
+    pub(crate) fn query_stream_parsed(
+        &mut self,
+        prefix: Option<StatementPrefix>,
+        sql: &str,
+        settings: &[Setting],
+        read_only: bool,
+    ) -> Result<Box<dyn QueryStream + '_>> {
+        let consumed = match &prefix {
+            Some(StatementPrefix::Statement { consumed, .. }) => *consumed,
+            _ => 0,
+        };
+        if !parse(&sql[consumed..])?.statements.is_empty() {
+            return Err(one_statement_error());
+        }
+        self.query_stream_prefix(prefix, settings, read_only)
+    }
+
+    pub(crate) fn query_stream_prefix(
+        &mut self,
+        prefix: Option<StatementPrefix>,
+        settings: &[Setting],
+        read_only: bool,
+    ) -> Result<Box<dyn QueryStream + '_>> {
+        let Some(prefix) = prefix else {
+            return Err(one_statement_error());
+        };
+        let StatementPrefix::Statement {
+            statement,
+            source,
+            consumed: _,
+            output_format,
+            formatted_insert,
+        } = prefix
+        else {
+            return Err(one_statement_error());
+        };
+        if read_only
+            && !matches!(
+                statement,
+                Statement::Select(_)
+                    | Statement::ShowTables(_)
+                    | Statement::ShowDatabases(_)
+                    | Statement::ShowCreate(_)
+                    | Statement::Describe(_)
+                    | Statement::Exists(_)
+                    | Statement::Explain(_)
+            )
+        {
+            return Err(Error::new(
+                ErrorCode::ReadOnly,
+                "Only read-only statements are allowed in this execution mode",
+            ));
+        }
+        if formatted_insert.is_some() {
+            return Err(Error::new(
+                ErrorCode::UnsupportedFeature,
+                "Formatted INSERT requires the incremental input API",
+            ));
+        }
+        if !matches!(statement, Statement::Select(_)) {
+            let result = self
+                .run_parsed_statement_with_settings(&statement, &source, settings)?
+                .unwrap_or_else(empty_result);
+            return Ok(Box::new(CollectedStream {
+                metadata: StreamMetadata {
+                    columns: result.columns,
+                    types: result.types,
+                    output_format,
+                    format_options: self.rt.query_settings().format_options.clone(),
+                },
+                rows: result.rows.into(),
+                first_row: 0,
+            }));
+        }
+        self.select_stream(&statement, &source, output_format, settings)
+    }
+
+    fn select_stream<'a>(
+        &'a mut self,
+        statement: &Statement,
+        source: &str,
+        output_format: Option<String>,
+        settings: &[Setting],
+    ) -> Result<Box<dyn QueryStream + 'a>> {
+        let session_settings = self.rt.query_settings().clone();
+        let request: Vec<_> = settings
+            .iter()
+            .filter(|setting| !self.overridden_settings.contains(&setting.name))
+            .cloned()
+            .collect();
+        let request_settings = crate::settings::with_settings(session_settings.clone(), &request)?;
+        self.session.end_statement();
+        self.session.pin_snapshot();
+        self.refresh_snapshot();
+        self.rt.set_current_database(&self.current_name);
+        if !request.is_empty() {
+            self.rt.set_query_settings(request_settings);
+        }
+        let context = match self.begin_statement_settings(statement, source, &request) {
+            Ok(context) => context,
+            Err(error) => {
+                self.finish_select_start(session_settings, !request.is_empty());
+                return Err(error);
+            }
+        };
+        let plan = match self.planner.plan_for_snapshot(
+            statement,
+            &self.snapshot,
+            self.statement_input_resources(),
+            self.statement_access(),
+            Some(StorageSet { session: &self.session }.view()),
+        ) {
+            Ok(plan) => plan,
+            Err(error) => {
+                context.finish(&mut self.rt, &mut self.statement_input);
+                self.finish_select_start(session_settings, !request.is_empty());
+                return Err(error);
+            }
+        };
+        let metadata = StreamMetadata {
+            columns: plan.result_columns.clone(),
+            types: plan.result_types.clone(),
+            output_format,
+            format_options: self.rt.query_settings().format_options.clone(),
+        };
+        self.stream_plan = Some(plan);
+        let SqlEngine {
+            stream_plan,
+            executor,
+            snapshot,
+            session,
+            rt,
+            statement_input,
+            catalog,
+            ..
+        } = self;
+        let cursor = executor.execute_blocks(
+            stream_plan.as_ref().expect("stream plan installed"),
+            snapshot,
+            StorageSet { session },
+        );
+        let cursor = match cursor {
+            Ok(cursor) => cursor,
+            Err(error) => {
+                context.finish(rt, statement_input);
+                if !request.is_empty() {
+                    rt.set_query_settings(session_settings);
+                }
+                session.abort_statement();
+                session.unpin_snapshot();
+                return Err(error);
+            }
+        };
+        Ok(Box::new(SelectStream {
+            cursor: Some(cursor),
+            rt,
+            session,
+            statement_input,
+            catalog,
+            context: Some(context),
+            session_settings,
+            restore_request: !request.is_empty(),
+            metadata,
+            state: StreamState::Active,
+            next_row: 0,
+            pending: None,
+            pending_row: 0,
+        }))
+    }
+
+    fn finish_select_start(
+        &mut self,
+        session_settings: coordinator_exec::QuerySettings,
+        restore: bool,
+    ) {
+        if restore {
+            self.rt.set_query_settings(session_settings);
+        }
+        self.session.abort_statement();
+        self.session.end_statement();
+        self.session.unpin_snapshot();
+    }
+}
+
+fn empty_result() -> QueryResult {
+    QueryResult {
+        columns: Vec::new(),
+        types: Vec::new(),
+        rows: Vec::new(),
+    }
+}
+
+fn one_statement_error() -> Error {
+    Error::new(ErrorCode::SyntaxError, "Multi-statements are not allowed")
+}
+
+struct CollectedStream {
+    metadata: StreamMetadata,
+    rows: std::collections::VecDeque<Row>,
+    first_row: usize,
+}
+
+impl QueryStream for CollectedStream {
+    fn metadata(&self) -> &StreamMetadata {
+        &self.metadata
+    }
+
+    fn next_block_batch(&mut self) -> Result<Option<StreamBlock>> {
+        if self.rows.is_empty() {
+            return Ok(None);
+        }
+        let count = self.rows.len().min(STREAM_BATCH_ROWS);
+        let rows = self.rows.drain(..count).collect::<Vec<_>>();
+        let block = Block::from_rows(
+            Arc::new(BlockSchema::new(self.metadata.types.clone())),
+            rows,
+        )?;
+        let batch = StreamBlock {
+            first_row: self.first_row,
+            block,
+        };
+        self.first_row += batch.block.rows();
+        Ok(Some(batch))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamState {
+    Active,
+    Finished,
+    Failed,
+}
+
+/** A read cursor plus every piece of statement state that must outlive individual pulls. */
+struct SelectStream<'a> {
+    cursor: Option<Box<dyn coordinator_exec::BlockCursor + 'a>>,
+    rt: &'a mut Runtime,
+    session: &'a StorageSession,
+    statement_input: &'a mut Option<Arc<coordinator_functions::TableFunctionBindResources>>,
+    catalog: &'a AtomicCatalog,
+    context: Option<StatementSettings>,
+    session_settings: coordinator_exec::QuerySettings,
+    restore_request: bool,
+    metadata: StreamMetadata,
+    state: StreamState,
+    next_row: usize,
+    pending: Option<Block>,
+    pending_row: usize,
+}
+
+impl SelectStream<'_> {
+    fn cleanup(&mut self, state: StreamState) -> Result<()> {
+        if self.state != StreamState::Active {
+            return Ok(());
+        }
+        self.cursor.take();
+        self.context
+            .take()
+            .expect("active stream has settings")
+            .finish(self.rt, self.statement_input);
+        if self.restore_request {
+            self.rt.set_query_settings(self.session_settings.clone());
+        }
+        self.session.abort_statement();
+        self.session.unpin_snapshot();
+        // Open table handles are reclaimed by the next statement's initial `end_statement`.
+        // The cursor's storage borrow makes the shared session immutable at this boundary.
+        self.state = state;
+        self.catalog.collect_dropped().map(|_| ())
+    }
+
+    fn fail(&mut self, error: Error) -> Error {
+        let _ = self.cleanup(StreamState::Failed);
+        error
+    }
+}
+
+impl QueryStream for SelectStream<'_> {
+    fn metadata(&self) -> &StreamMetadata {
+        &self.metadata
+    }
+
+    fn next_block_batch(&mut self) -> Result<Option<StreamBlock>> {
+        if self.state != StreamState::Active {
+            return Ok(None);
+        }
+        loop {
+            if self.pending.is_none() {
+                match self
+                    .cursor
+                    .as_mut()
+                    .expect("active stream has a cursor")
+                    .next_block(self.rt)
+                {
+                    Ok(Some(block)) => {
+                        self.pending = Some(block);
+                        self.pending_row = 0;
+                    }
+                    Ok(None) => {
+                        if let Err(error) = self.cleanup(StreamState::Finished) {
+                            self.state = StreamState::Failed;
+                            return Err(error);
+                        }
+                        return Ok(None);
+                    }
+                    Err(error) => return Err(self.fail(error)),
+                }
+            }
+            let block = self.pending.as_ref().expect("pending block installed");
+            if self.pending_row >= block.rows() {
+                self.pending = None;
+                continue;
+            }
+            let end = (self.pending_row + STREAM_BATCH_ROWS).min(block.rows());
+            let batch = match block.slice(self.pending_row..end) {
+                Ok(block) => StreamBlock {
+                    first_row: self.next_row,
+                    block,
+                },
+                Err(error) => return Err(self.fail(error)),
+            };
+            self.next_row += batch.block.rows();
+            self.pending_row = end;
+            return Ok(Some(batch));
+        }
+    }
+
+    fn next_batch(&mut self) -> Result<Option<StreamBatch>> {
+        let batch = self.next_block_batch()?;
+        match batch {
+            Some(batch) => match batch.block.to_rows() {
+                Ok(rows) => Ok(Some(StreamBatch {
+                    first_row: batch.first_row,
+                    rows,
+                })),
+                Err(error) => Err(self.fail(error)),
+            },
+            None => Ok(None),
+        }
+    }
+}
+
+impl Drop for SelectStream<'_> {
+    fn drop(&mut self) {
+        let _ = self.cleanup(StreamState::Failed);
+    }
+}

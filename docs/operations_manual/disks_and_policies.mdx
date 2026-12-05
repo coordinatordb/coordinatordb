@@ -1,0 +1,147 @@
+---
+title: "Disks, Volumes, and Storage Policies"
+description: "Configure multi-disk local storage tiers and placement policies for MergeColumns tables and TTL moves."
+---
+
+CoordinatorDB can spread `MergeColumns` data parts across multiple local directories or mount points using **disks**, **volumes**, and **storage policies**. This lets you keep hot data on fast NVMe storage and automatically move older parts to larger, cheaper disks with TTL rules.
+
+## Concepts
+
+| Concept | Description |
+|---|---|
+| **Disk** | A named local directory root. The server's `<data_dir>` is always registered automatically as the implicit `default` disk. |
+| **Volume** | A named, ordered list of one or more disks. When CoordinatorDB writes to or moves a part into a volume, it picks the disk in that volume with the most free space (breaking ties in declaration order). |
+| **Storage policy** | A named policy mapped to a volume. A table's `storage_policy` setting selects where newly created parts are placed. |
+
+> The `default` disk, `default` volume, and `default` policy always exist implicitly and do not need to be declared in `config.xml`. All configured disks share the same database caches and snapshot pins.
+
+## Configuring `<storage_configuration>`
+
+Add a `<storage_configuration>` block inside `<coordinator>` in `config.xml`. Relative disk paths resolve against the directory containing `config.xml`.
+
+```xml
+<coordinator>
+  <data_dir>data</data_dir>
+
+  <storage_configuration>
+    <disks>
+      <fast_nvme>
+        <path>/mnt/nvme/coordinator</path>
+      </fast_nvme>
+      <cold_hdd_1>
+        <path>/mnt/hdd1/coordinator</path>
+      </cold_hdd_1>
+      <cold_hdd_2>
+        <path>/mnt/hdd2/coordinator</path>
+      </cold_hdd_2>
+    </disks>
+
+    <volumes>
+      <hot_volume>
+        <disk>fast_nvme</disk>
+      </hot_volume>
+      <cold_volume>
+        <disk>cold_hdd_1</disk>
+        <disk>cold_hdd_2</disk>
+      </cold_volume>
+    </volumes>
+
+    <policies>
+      <hot_policy>
+        <volume>hot_volume</volume>
+      </hot_policy>
+      <cold_policy>
+        <volume>cold_volume</volume>
+      </cold_policy>
+    </policies>
+
+    <default_policy>default</default_policy>
+  </storage_configuration>
+</coordinator>
+```
+
+### Validation Rules
+
+- Disk names, volume names, and policy names must be unique and non-empty.
+- The `default` disk name is reserved for `<data_dir>`.
+- Every `<disk>` referenced inside a `<volume>` must be `default` or declared under `<disks>`.
+- Every `<volume>` referenced by a policy must be `default` or declared under `<volumes>`.
+- If `<default_policy>` is set, it selects the volume used by tables with `storage_policy = 'default'`.
+- Missing disk directories are created automatically at server startup.
+
+## Assigning Policies and Moving Parts with TTL
+
+Set `storage_policy` on a `MergeColumns` table to control where new parts land, and attach `TTL ... TO VOLUME` or `TTL ... TO DISK` rules to move aged parts between tiers:
+
+```sql
+CREATE TABLE events (
+    happened DateTime,
+    tenant UInt64,
+    payload String
+)
+ENGINE = MergeColumns
+ORDER BY (tenant, happened)
+TTL happened + INTERVAL 30 DAY TO VOLUME 'cold_volume',
+    happened + INTERVAL 90 DAY TO DISK 'cold_hdd_2',
+    happened + INTERVAL 365 DAY DELETE
+SETTINGS storage_policy = 'hot_policy';
+```
+
+### How Part Moves Work
+
+1. A part becomes eligible for `TO DISK` or `TO VOLUME` only when **every visible row** in that part has expired under the rule.
+2. During background maintenance (or `OPTIMIZE TABLE ... FINAL` / `CHANGE TABLE ... REALIZE TTL`), CoordinatorDB copies the entire part directory to a temporary destination directory (`.move_<id>`) on the target disk and syncs every copied file.
+3. CoordinatorDB writes and syncs a durable move intent file under `.disk_moves/` on the `default` disk.
+4. The temporary directory is renamed into place on the destination disk, routing updates to the new disk, and only then are the source files and intent record removed.
+5. If the server crashes mid-move, startup recovery inspects `.disk_moves/` and rolls forward any completed copy without ever deleting source data when the destination is missing.
+
+> A table's `storage_policy` can also be changed later with `CHANGE TABLE events MODIFY SETTING storage_policy = 'cold_policy'`. That applies to new parts written afterward; existing parts stay on their current disks unless moved by TTL or rewrites.
+
+## Inspecting Disks, Policies, and Part Placement
+
+List configured disks and free space using `system.storage_targets`:
+
+```sql
+SELECT disk_name, root_path, free_gb, capacity_gb, disk_type
+FROM system.storage_targets
+ORDER BY disk_name;
+```
+
+| disk_name | root_path | free_gb | capacity_gb | disk_type |
+| --- | --- | ---: | ---: | --- |
+| default | /var/lib/coordinator-db/ | 394.3389184 | 994.66258432 | Local |
+
+*Example output (runtime values vary per run).*
+
+List policies and their volumes using `system.placement_policies`:
+
+```sql
+SELECT placement_policy, placement_volume, disk_names
+FROM system.placement_policies
+ORDER BY placement_policy;
+```
+
+| placement_policy | placement_volume | disk_names |
+| --- | --- | --- |
+| default | default | `['default']` |
+
+Check which disk holds each active data part using `system.data_parts`:
+
+```sql
+SELECT table_name, data_part_name, storage_disk, storage_bytes
+FROM system.data_parts
+WHERE is_active = 1
+ORDER BY table_name, data_part_name;
+```
+
+## Backups with Multiple Disks
+
+When using `coordinator-db backup` or `coordinator-db restore` with multi-disk storage, pass `--config config.xml` so the tool discovers every configured disk and restores each disk's contents cleanly.
+
+## See Also
+
+- [Server Configuration (config.xml)](configuration/server.mdx)
+- [Backup and Point-in-Time Recovery](backup_and_restore.mdx)
+- [TTL Lifecycle Rules](../storage/ttl.mdx)
+- [Storage Targets (`system.storage_targets`)](../sql/meta/storage_targets.mdx)
+- [Placement Policies (`system.placement_policies`)](../sql/meta/placement_policies.mdx)

@@ -1,0 +1,128 @@
+# Statements whose text this engine's formatter writes, each checked against
+# `formatQuerySingleLine` and `formatQuery` of the same SQL. A line is
+# the SQL as written; the test parses it, formats it in both layouts, and compares.
+# Literals.
+SELECT 1, -1, 0x1F, 1.5, 1e3, 1.0, .5, 2.5e-3, 1e-7, 1e20, 1e21, -0.0, 18446744073709551615
+# String escapes use native backslash and doubled-quote forms.
+SELECT 'a', 'it''s', NULL, true, false, x'4142'
+SELECT -(1), - -1, -a, -(a + b), +1, +a
+# Identifiers.
+SELECT a, a_1, `a b`, "c", `from`, `select`, `order`, `1a`, t.a, db.t.a, `x``y`
+SELECT a AS x, b AS `from`, c AS "y z"
+# Operators and their parentheses.
+SELECT a + b * c, (a + b) * c, a - b - c, a - (b - c), a * b / c % d
+SELECT a = b, a == b, a != b, a <> b, a < b, a <= b, a > b, a >= b
+SELECT (1 = 1) = 1, NOT a, NOT NOT a, NOT (a = b), a = (NOT b)
+SELECT a AND b AND c, a OR b OR c, (a OR b) AND c, a AND (b OR c), (a AND b) OR (c AND d)
+SELECT a IS NULL, a IS NOT NULL, (x IS NULL) IS NULL, a + 1 IS NULL
+SELECT a IS NOT DISTINCT FROM b, a IS DISTINCT FROM b, a <=> b
+SELECT a || b, a || b || c, concat(a, b)
+SELECT a LIKE 'x%', a NOT LIKE 'x%', a REGEXP 'x', a LIKE 'x' AND b
+SELECT a BETWEEN 1 AND 2, a NOT BETWEEN 1 AND 2, a + 1 BETWEEN b AND c * 2
+SELECT a IN (1, 2), a NOT IN (1, 2), a IN (1), a IN (), (a, b) IN ((1, 2)), a IN t, a IN db.t
+SELECT a IN (SELECT 1), exists(SELECT 1), NOT EXISTS (SELECT 1)
+# Functions.
+SELECT f(), f(a), f(a, b), count(*), count(), count(DISTINCT a), sum(a) FILTER (WHERE a > 1), count(DISTINCT a) FILTER (WHERE b)
+SELECT toUInt8(a), lower(s), CoUnT(a), dateDiff('day', a, b)
+SELECT CAST(a AS Int32), CAST(a AS Nullable(String)), a::UInt8, CAST(a AS Decimal(10, 2)), CAST(a AS DateTime('UTC')), -1::UInt8
+SELECT CAST(a AS Enum8('a' = 1, 'b' = 2)), CAST(a AS Tuple(x Int8, `y z` String)), CAST(a AS Array(Nullable(Int32)))
+SELECT CASE WHEN a THEN 1 END, CASE WHEN a THEN 1 WHEN b THEN 2 ELSE 3 END, CASE a WHEN 1 THEN 'x' ELSE 'y' END
+SELECT INTERVAL 1 DAY, INTERVAL a HOUR, d + INTERVAL 2 MONTH
+SELECT (1, 2), (1,), (), [1, 2], [], [[1], [2]], (1, 'a').2, t.1, f(x).1, x.1.2, a[1], (a + b)[1], m['k']
+# Windows.
+SELECT sum(a) OVER (), sum(a) OVER (PARTITION BY b), sum(a) OVER (PARTITION BY b, c ORDER BY d DESC)
+SELECT sum(a) OVER (ORDER BY b ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), sum(a) OVER (ROWS UNBOUNDED PRECEDING)
+SELECT sum(a) OVER (RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), sum(a) OVER (ORDER BY a GROUPS BETWEEN 1 PRECEDING AND 2 FOLLOWING)
+SELECT sum(a) OVER w FROM t WINDOW w AS (PARTITION BY b)
+SELECT sum(a) OVER (w ORDER BY c) FROM t WINDOW w AS (PARTITION BY b), v AS (ORDER BY a)
+# Clauses.
+SELECT * FROM t
+SELECT t.* FROM t
+SELECT DISTINCT a FROM t
+SELECT DISTINCT a, b FROM t
+SELECT a FROM t WHERE a > 1 GROUP BY a HAVING count() > 1 ORDER BY a LIMIT 10
+SELECT a, b FROM t GROUP BY a, b ORDER BY a, b DESC NULLS FIRST, c NULLS LAST
+SELECT a FROM t ORDER BY a COLLATE 'tr', b DESC COLLATE 'de'
+SELECT a FROM t LIMIT 5 OFFSET 2
+SELECT a FROM t LIMIT 2, 5
+SELECT a FROM t OFFSET 3
+SELECT a FROM t SETTINGS max_threads = 1, x = 'y'
+SELECT 1 AS x SETTINGS a = 1
+# Subqueries.
+SELECT (SELECT 1)
+SELECT a, (SELECT 1) AS s FROM t
+SELECT (SELECT 1) + 1
+SELECT * FROM t WHERE a IN (SELECT 1)
+SELECT * FROM t WHERE exists(SELECT 1) AND a IN (1, 2)
+SELECT * FROM t ORDER BY (SELECT 1)
+SELECT * FROM t GROUP BY (SELECT 1)
+SELECT * FROM (SELECT (SELECT 1) AS x, y FROM t WHERE z IN (SELECT 2)) AS s
+# FROM and joins.
+SELECT * FROM t AS t1
+SELECT * FROM db.t
+SELECT * FROM numbers(10)
+SELECT * FROM numbers(10) AS n
+SELECT * FROM t1, t2, t3
+SELECT * FROM (SELECT 1 AS x) AS s, t
+SELECT * FROM t1, (SELECT 1) AS s
+SELECT * FROM (SELECT 1)
+SELECT * FROM t1 JOIN t2 ON t1.a = t2.a, t3
+SELECT * FROM t1 INNER JOIN t2 ON t1.a = t2.a AND t1.b = t2.b
+SELECT * FROM t1 LEFT JOIN t2 USING (a) CROSS JOIN t3
+SELECT * FROM t1 LEFT OUTER JOIN t2 USING (a, b)
+SELECT * FROM t1 RIGHT JOIN t2 ON 1 FULL JOIN t3 ON 1
+SELECT * FROM t1 NATURAL JOIN t2
+SELECT * FROM t1 CROSS JOIN t2, t3 JOIN t4 ON 1
+SELECT * FROM t1 JOIN (SELECT 1 AS x) AS s ON 1
+SELECT * FROM (SELECT 1) AS s INNER JOIN (SELECT 2) AS u ON 1
+SELECT * FROM (t1 JOIN t2 ON 1)
+SELECT * FROM t1 JOIN (t2 JOIN t3 ON 1) ON 1
+SELECT * FROM t1 AS a JOIN t2 AS b ON a.x = b.x WHERE a.y = 1
+# WITH.
+WITH x AS (SELECT 1) SELECT * FROM x
+WITH x AS (SELECT 1), y AS (SELECT 2) SELECT * FROM x, y
+WITH RECURSIVE x AS (SELECT 1) SELECT * FROM x
+WITH x AS (SELECT 1) SELECT * FROM x UNION ALL SELECT 2
+# Set operators. A bare INTERSECT or EXCEPT parses to the ALL operator, which the
+# formatter writes with its mode, as the reference writes a stored view; so the lines name it.
+SELECT 1 UNION ALL SELECT 2
+SELECT 1 UNION ALL SELECT 2 UNION DISTINCT SELECT 3
+SELECT 1 INTERSECT ALL SELECT 2
+SELECT 1 INTERSECT DISTINCT SELECT 2
+SELECT 1 EXCEPT ALL SELECT 2
+SELECT 1 EXCEPT DISTINCT SELECT 2
+SELECT 1 EXCEPT ALL SELECT 2 EXCEPT ALL SELECT 3
+SELECT 1 INTERSECT ALL SELECT 2 EXCEPT ALL SELECT 3
+SELECT 1 UNION ALL SELECT 2 INTERSECT ALL SELECT 3
+SELECT 1 UNION ALL SELECT 2 EXCEPT ALL SELECT 3
+(SELECT 1 UNION ALL SELECT 2) EXCEPT ALL SELECT 3
+SELECT 1 EXCEPT ALL (SELECT 2 UNION ALL SELECT 3)
+SELECT 1 UNION ALL (SELECT 2 UNION ALL SELECT 3)
+(SELECT 1 UNION ALL SELECT 2) UNION ALL SELECT 3
+SELECT 1 UNION ALL (SELECT 2 EXCEPT ALL SELECT 3)
+(SELECT 1) UNION ALL (SELECT 2)
+(SELECT 1)
+((SELECT 1))
+SELECT * FROM ((SELECT 1))
+SELECT * FROM (SELECT 1 UNION ALL SELECT 2)
+SELECT a FROM t LIMIT 1 UNION ALL SELECT b FROM u
+# CREATE TABLE.
+CREATE TABLE t (a Int32, b String) ENGINE = Memory
+CREATE TABLE t (a decimal(10,2), b int, c Nullable(String), d DateTime('UTC'), e Array(Int32)) ENGINE = Memory
+CREATE TABLE t (a Int32 NULL, b Int32 NOT NULL, c Int32 DEFAULT 1 + 2, d Int32 DEFAULT -1, e Float64 DEFAULT 1e3, f String DEFAULT 'x') ENGINE = Memory
+CREATE TABLE t (a Int32, b String, CONSTRAINT c1 CHECK (a > 0 AND a < 10)) ENGINE = MergeTree ORDER BY a
+CREATE TABLE t (a Int32) ENGINE = MergeTree() PRIMARY KEY a ORDER BY (a, b) SETTINGS index_granularity = 1024
+CREATE TABLE t (a Int32) ENGINE = MergeTree ORDER BY tuple()
+CREATE TABLE t (a Int32) ENGINE = MergeTree ORDER BY () PRIMARY KEY ()
+CREATE TABLE t (a Int32) ENGINE = MergeTree ORDER BY a SETTINGS x = true, y = -1, z = 1.5, w = 'v'
+CREATE TABLE IF NOT EXISTS db.t (a Int32) ENGINE = Memory
+CREATE TEMPORARY TABLE t (a Int32)
+CREATE TABLE t (`a b` Int32, `from` Int32, `select` Int32, `x``y` Int32)
+CREATE TABLE t ENGINE = Memory AS SELECT 1 AS a
+CREATE TABLE t ENGINE = MergeTree ORDER BY a AS SELECT a, count() AS c FROM u GROUP BY a
+CREATE TABLE t (a Int32) ENGINE = Log('x', 1)
+# CREATE VIEW.
+CREATE VIEW v AS SELECT a, count() AS c FROM t GROUP BY a
+CREATE VIEW v (x, y) AS SELECT 1, 2
+CREATE VIEW IF NOT EXISTS db.v AS SELECT 1
+CREATE VIEW v AS SELECT 1 UNION ALL SELECT 2

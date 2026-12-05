@@ -1,0 +1,293 @@
+# An operator over values: fn<TAB>A<TAB>a[<TAB>B<TAB>b]. A type may be a chain
+# T1>T2 (the text read as T1, then cast to T2); the text \N is NULL. The results are
+# the result type and the value, a string-typed value as the hex of its bytes.
+plus	UInt8	255	UInt8	1
+plus	Int64	9223372036854775807	Int64	1
+plus	UInt64	18446744073709551615	Int8	1
+minus	UInt32	0	UInt32	1
+minus	UInt64	0	UInt64	1
+minus	Int8	-128	UInt8	255
+multiply	Int64	-9223372036854775808	Int8	-1
+multiply	Int128	170141183460469231731687303715884105727	Int8	2
+multiply	UInt256	115792089237316195423570985008687907853269984665640564039457584007913129639935	UInt256	115792089237316195423570985008687907853269984665640564039457584007913129639935
+plus	Int256	-57896044618658097711785492504343953926634992332820282019728792003956564819968	Int8	-1
+minus	UInt128	0	UInt256	1
+bitAnd	Int8	-1	UInt16	65535
+bitOr	UInt8	1	Int64	-2
+bitXor	UInt128	255	Int8	-1
+bitAnd	Int256	-1	UInt8	7
+bitShiftLeft	UInt8	1	UInt8	7
+bitShiftLeft	UInt8	1	UInt8	8
+bitShiftLeft	Int8	1	Int64	7
+bitShiftLeft	UInt8	255	UInt16	4
+bitShiftRight	Int8	-128	UInt8	1
+bitShiftRight	UInt8	255	Int8	1
+bitShiftRight	UInt64	18446744073709551615	Int8	60
+bitShiftLeft	Int32	1	Int8	-1
+bitShiftLeft	Int32	1	UInt128	1
+bitShiftLeft	UInt256	1	UInt8	255
+bitShiftRight	Int256	-8	UInt8	2
+bitShiftLeft	Int128	1	UInt64	18446744073709551615
+bitShiftLeft	String	abc	UInt8	4
+bitShiftRight	String	abc	UInt8	4
+bitShiftLeft	String	abc	UInt8	9
+bitShiftRight	String	abc	UInt16	9
+bitShiftLeft	String	abc	UInt8	24
+bitShiftLeft	String	abc	UInt8	0
+bitShiftLeft	FixedString(3)	abc	UInt8	4
+bitShiftLeft	FixedString(3)	abc	UInt8	9
+bitShiftRight	FixedString(3)	abc	UInt8	12
+bitShiftRight	FixedString(3)	abc	UInt8	30
+bitShiftLeft	String	abc	Int8	-1
+bitAnd	FixedString(2)	ab	FixedString(2)	cd
+bitXor	FixedString(2)	ab	FixedString(2)	cd
+intDiv	Int32	7	Int32	-2
+intDiv	Int32	-2147483648	Int32	-1
+intDiv	Int8	-128	UInt8	255
+intDiv	UInt8	200	Int8	-1
+intDiv	UInt64	18446744073709551615	Int8	2
+intDiv	UInt32	7	UInt32	0
+intDiv	Int64	-7	UInt64	2
+intDiv	UInt8	7	Int64	-2
+intDiv	Int128	-7	Int256	2
+intDiv	UInt256	115792089237316195423570985008687907853269984665640564039457584007913129639935	UInt8	7
+intDiv	Float64	7.5	UInt8	2
+intDiv	Float64	-7.5	Float32	2
+intDiv	UInt8	200	Float64	1
+intDiv	UInt8	100	Float64	1
+intDiv	UInt8	127	Float64	1
+intDiv	Float32	inf	UInt8	1
+intDiv	Float64	nan	UInt8	1
+intDiv	Float64	1	Float64	0
+intDiv	Float64	1e300	Float64	1e-300
+intDiv	BFloat16	7	UInt8	2
+intDiv	BFloat16	7	UInt16	257
+intDiv	Int32	7	BFloat16	2.5
+intDiv	Float32	16777217	UInt32	1
+intDiv	Decimal(9, 1)	7.5	UInt8	2
+intDiv	UInt8	7	Decimal(9, 1)	2.5
+intDiv	Decimal(9, 2)	7.5	Decimal(9, 1)	2.5
+intDiv	Decimal(9, 1)	7.5	Float64	2
+intDiv	Decimal(18, 2)	1000	Decimal(9, 2)	0.5
+intDiv	Decimal(9, 1)	7.5	UInt8	0
+modulo	Int8	-7	UInt64	3
+modulo	Int32	-7	UInt32	2
+modulo	UInt64	18446744073709551615	Int8	-3
+modulo	UInt256	7	Int8	-2
+modulo	Int128	-7	UInt64	3
+modulo	Int8	-128	Int8	-1
+modulo	Int64	-9223372036854775808	Int8	-1
+modulo	Int8	-7	UInt128	3
+modulo	Int16	-7	Int256	3
+modulo	Int32	7	UInt8	0
+modulo	Float64	7.5	Float64	2
+modulo	Float64	-7.5	UInt8	2
+modulo	Float64	1	Float64	0
+modulo	Float32	5.5	Int64	-2
+modulo	Date	2020-01-01	UInt8	7
+modulo	DateTime('UTC')	2020-01-01 00:00:00	UInt8	7
+modulo	Time	01:00:00	UInt8	7
+modulo	Decimal(9, 1)	7.5	UInt8	2
+modulo	UInt8	7	Decimal(9, 1)	2.5
+modulo	Decimal(9, 2)	1	Decimal(9, 3)	1
+modulo	Decimal(9, 3)	1	Decimal(9, 2)	1
+modulo	Decimal(9, 1)	7.5	Float32	2
+modulo	Decimal(9, 1)	7.5	UInt8	0
+divide	Int32	1	Int32	0
+divide	Int32	-1	Int32	0
+divide	Int32	0	Int32	0
+divide	UInt64	18446744073709551615	UInt8	1
+divide	Float32	1	Float32	3
+divide	Int128	-7	UInt8	2
+divide	Decimal(9, 2)	1	Decimal(9, 1)	3
+divide	Decimal(9, 2)	1	Decimal(9, 3)	1
+divide	UInt8	1	Decimal(9, 2)	3
+divide	Decimal(9, 5)	1	UInt8	0
+divide	UInt8	1	Decimal(9, 5)	3
+divide	Decimal(18, 2)	1	Int64	3
+divide	Decimal(9, 2)	1	Int64	4294967297
+divide	Decimal(9, 2)	1.5	Float64	2
+divide	Decimal(76, 2)	1	Decimal(76, 3)	3
+divide	Decimal(38, 10)	1	Decimal(38, 10)	3
+plus	Float32	0.1	Float32	0.2
+plus	BFloat16	1.5	BFloat16	1.25
+multiply	BFloat16	3	UInt16	300
+plus	Float64	1	Int64	9007199254740993
+minus	Float32	1	UInt8	3
+multiply	Float64	1e308	Float64	10
+plus	Decimal(9, 2)	1.5	Decimal(9, 3)	1.25
+plus	Decimal(9, 2)	1	Int64	4294967296
+minus	Decimal(9, 0)	-999999999	Decimal(9, 0)	999999999
+multiply	Decimal(9, 0)	99999	Decimal(9, 0)	99999
+multiply	Decimal(9, 2)	1.5	Int8	-3
+multiply	Decimal(38, 10)	1	Decimal(38, 10)	1
+multiply	Decimal(76, 30)	1000000000000000000000000000000000000000	Decimal(76, 30)	10000000000
+plus	Decimal(9, 2)	1	Float64	0.5
+plus	Decimal(76, 0)	1	Decimal(9, 9)	0.5
+minus	Int8	1	Decimal(18, 17)	0.5
+negate	UInt64	1
+negate	Int8	-128
+negate	UInt8	200
+negate	Int256	-57896044618658097711785492504343953926634992332820282019728792003956564819968
+negate	Float32	1.5
+negate	Decimal(9, 2)	1.5
+negate	IntervalDay	5
+negate	Tuple(UInt8, Float64)	(1,2.5)
+negate	Nullable(Int8)	\N
+abs	Int8	-128
+abs	Int64	-9223372036854775808
+abs	Float64	-1.5
+abs	Decimal(9, 2)	-1.5
+abs	UInt16	7
+bitNot	UInt8	1
+bitNot	Int64	0
+bitNot	Float32	1.5
+bitNot	Float64	-1.5
+bitNot	UInt128	0
+bitNot	String	abc
+bitNot	FixedString(2)	ab
+plus	Array(UInt8)	[1,2]	Array(UInt8)	[3,4]
+plus	Array(UInt8)	[1]	Array(UInt8)	[1,2]
+minus	Array(Float64)	[]	Array(Int8)	[]
+multiply	Array(UInt8)	[1,2]	UInt8	3
+divide	UInt8	6	Array(UInt8)	[1,2]
+modulo	Array(Int8)	[7,-7]	UInt8	3
+plus	Array(Array(UInt8))	[[1],[2,3]]	Array(Array(UInt8))	[[1],[1,1]]
+plus	Array(Array(UInt8))	[[1],[2,3]]	Array(Array(UInt8))	[[1],[1]]
+multiply	Array(UInt8)	[1,2]	Nullable(UInt8)	\N
+plus	Tuple(UInt8, Int8)	(1,2)	Tuple(UInt8, Int8)	(3,4)
+minus	Tuple(UInt8, Float32)	(1,2)	Tuple(Int8, UInt8)	(3,4)
+multiply	Tuple(UInt8, UInt8)	(1,2)	Tuple(UInt8, UInt8)	(3,4)
+multiply	Tuple(Int8, Float64)	(1,2)	Tuple(UInt8, UInt8)	(3,4)
+plus	Tuple(Nullable(UInt8), UInt8)	(NULL,1)	Tuple(UInt8, UInt8)	(1,1)
+multiply	UInt8	2	Tuple(UInt8, Int16)	(3,-4)
+divide	Tuple(UInt8, UInt8)	(3,4)	UInt8	2
+intDiv	Tuple(Int8, Int8)	(7,-7)	Int8	2
+modulo	Tuple(Int8, Int8)	(7,-7)	Int8	0
+plus	Nullable(UInt8)	\N	UInt8	1
+plus	Nullable(UInt8)	3	Nullable(Int64)	4
+bitShiftLeft	LowCardinality(String)	abc	UInt8	4
+bitShiftRight	LowCardinality(Nullable(String))	\N	UInt8	1
+bitShiftRight	LowCardinality(Nullable(String))	abc	UInt8	8
+bitAnd	FixedString(2)>LowCardinality(FixedString(2))	ab	UInt8	1
+plus	Variant(Int8, String)	5	UInt8	1
+plus	Variant(Int8, String)	abc	UInt8	1
+plus	Variant(Int8, String)	\N	UInt8	1
+plus	Int64>Variant(Int64, String)	7	UInt8	1
+plus	Variant(Float64, Int64)	1.5	UInt8	1
+plus	Variant(Float64, Int64)	7	UInt8	1
+plus	UInt8	1	Variant(Array(UInt8), Int64)	[1,2]
+negate	UInt8>Variant(String, UInt8)	7
+negate	Variant(String, UInt8)	abc
+bitNot	Variant(Int8, String)	abc
+plus	Int64>Dynamic	5	UInt8	1
+plus	Float64>Dynamic	5.5	Int8	1
+plus	Int64>Dynamic	5	Int64>Dynamic	7
+plus	IntervalDay	1	IntervalDay	2
+plus	IntervalDay	9223372036854775807	IntervalDay	1
+minus	IntervalDay	1	IntervalHour	1
+plus	Tuple(IntervalDay, IntervalHour)	(1,2)	IntervalHour	3
+minus	Tuple(IntervalDay, IntervalHour)	(1,2)	IntervalHour	3
+plus	Tuple(IntervalDay, IntervalHour)	(1,2)	IntervalDay	3
+plus	IPv4	1.2.3.4	UInt8	1
+minus	IPv4	1.2.3.4	IPv4	1.2.3.3
+bitAnd	IPv6	::ffff	IPv6	::ff
+plus	IPv6	::1	Int8	-1
+plus	Date	2020-01-31	IntervalMonth	1
+plus	Date	2149-06-01	IntervalMonth	1
+plus	Date	1970-01-31	IntervalMonth	-1
+plus	Date	2149-06-06	UInt8	1
+minus	Date	1970-01-01	UInt8	1
+plus	Date	2020-01-01	Float64	1.7
+minus	Date	2020-01-01	Float64	1.7
+plus	Date	2020-01-01	Float64	nan
+plus	Date	2020-01-01	Float64	1e19
+plus	Date	2020-01-01	UInt64	18446744073709551615
+plus	Date	2020-01-01	IntervalWeek	2
+plus	Date	2020-01-01	IntervalHour	25
+plus	Date	2020-01-01	IntervalQuarter	-1
+plus	UInt8	1	Date	2020-01-01
+plus	IntervalDay	1	Date	2020-01-01
+minus	IntervalDay	1	Date	2020-01-01
+plus	Date32	1900-01-01	IntervalHour	1
+plus	Date32	2020-02-29	IntervalYear	1
+plus	Date32	2299-12-31	IntervalDay	1
+plus	Date32	1900-01-01	IntervalMonth	-1
+plus	DateTime('UTC')	2020-01-01 00:00:00	IntervalMillisecond	1500
+plus	DateTime('UTC')	2020-01-01 00:00:00	Int8	-1
+plus	DateTime('UTC')	2106-02-07 06:28:15	UInt8	1
+plus	DateTime('America/New_York')	2020-03-07 12:00:00	IntervalDay	1
+plus	DateTime('America/New_York')	2020-03-08 01:30:00	IntervalHour	1
+plus	DateTime('America/New_York')	2020-02-08 02:30:00	IntervalMonth	1
+plus	DateTime('America/New_York')	2020-11-01 01:30:00	IntervalDay	1
+minus	DateTime('UTC')	1970-01-01 00:00:00	IntervalMonth	1
+minus	DateTime('UTC')	1970-01-01 00:00:00	IntervalDay	1
+plus	DateTime64(3, 'UTC')	2020-01-01 00:00:00.123	IntervalDay	1
+plus	DateTime64(3, 'UTC')	2020-01-31 10:00:00.5	IntervalMonth	1
+plus	DateTime64(3, 'UTC')	2020-01-01 00:00:00.123	IntervalMicrosecond	1
+plus	DateTime64(9, 'UTC')	2020-01-01 00:00:00.123456789	IntervalMillisecond	1
+plus	DateTime64(3, 'UTC')	1969-12-31 23:59:59.5	IntervalMonth	1
+plus	DateTime64(3, 'UTC')	2020-01-01 00:00:00	Float64	1.5
+plus	DateTime64(3, 'UTC')	2020-01-01 00:00:00	IntervalSecond	9223372036854775807
+plus	DateTime64(3, 'America/New_York')	2020-03-07 12:00:00.250	IntervalWeek	1
+minus	DateTime64(3, 'UTC')	2020-01-01 00:00:01.5	DateTime('UTC')	2020-01-01 00:00:00
+minus	DateTime('UTC')	2020-01-01 00:00:00	DateTime64(1, 'UTC')	2020-01-01 00:00:01.5
+minus	DateTime('UTC')	2020-01-01 00:00:00	DateTime('UTC')	2020-01-01 00:00:01
+minus	DateTime('UTC')	2020-01-01 00:00:00	DateTime('America/New_York')	2020-01-01 00:00:00
+minus	Date	2020-01-02	Date	2020-01-01
+minus	Date32	2020-01-02	Date32	2020-01-01
+minus	Time64(2)	00:00:01.25	Time	00:00:01
+minus	Time	00:00:01	Time	00:00:03
+plus	Time	01:00:00	IntervalHour	1000
+plus	Time	01:00:00	Int64	1
+minus	Time	01:00:00	Float64	1.5
+plus	Time64(3)	01:00:00.5	IntervalMillisecond	1
+plus	Time64(3)	999:59:59.5	IntervalMillisecond	600
+minus	Time64(3)	-999:59:59.5	IntervalMillisecond	600
+plus	Time	999:59:59	Int64	1
+minus	Time	999:59:59	Time	-999:59:59
+plus	Time64(3)	01:00:00.5	IntervalMicrosecond	1
+plus	Time64(3)	01:00:00.5	IntervalMinute	2
+plus	String	2020-01-01 10:00:00	IntervalHour	1
+plus	String	2020-01-01 10:00:00.123456	IntervalMicrosecond	1
+plus	String	abc	IntervalDay	1
+plus	Date	2020-01-01	Time	01:02:03
+plus	Date	2020-01-01	Time	-01:00:00
+plus	Date32	1950-01-01	Time64(1)	01:02:03.5
+plus	Time	01:00:00	Date	2020-01-01
+plus	Date32	1950-01-01	Time	01:00:00
+plus	Date	2020-01-01	Tuple(IntervalDay, IntervalHour)	(1,2)
+minus	DateTime('UTC')	2020-03-31 00:00:00	Tuple(IntervalMonth, IntervalDay)	(1,1)
+plus	Tuple(IntervalMonth)	(1)	Date32	2020-01-31
+plus	Date	2020-01-01	Decimal(9, 0)	1
+plus	Date	2020-01-31	IntervalYear	500
+plus	Date	2149-01-31	IntervalMonth	1
+plus	Date	2149-06-06	IntervalMonth	2
+plus	Date	2149-06-06	IntervalDay	1
+minus	Date	1970-03-31	IntervalYear	100
+plus	DateTime('UTC')	2106-01-31 00:00:00	IntervalMonth	1
+plus	DateTime('UTC')	1970-01-31 10:00:00	IntervalMonth	-1
+plus	DateTime('UTC')	2020-01-31 10:00:00	IntervalYear	500
+plus	Date32	2299-12-31	IntervalMonth	1
+minus	Date32	1900-01-01	IntervalDay	1
+plus	Date32	2020-02-29	IntervalYear	1
+plus	DateTime64(3, 'UTC')	2299-12-31 00:00:00.123	IntervalMonth	1
+plus	DateTime64(3, 'UTC')	1900-01-31 00:00:00.5	IntervalMonth	-1
+multiply	Decimal(38, 0)	100000000000000000000000000000000000	Decimal(38, 0)	100000000000
+multiply	Decimal(18, 0)	1000000000000	Decimal(18, 0)	10000000
+plus	Decimal(76, 0)	5000000000000000000000000000000000000000000000000000000000000000000000000000	Decimal(76, 0)	5000000000000000000000000000000000000000000000000000000000000000000000000000
+plus	Decimal(76, 0)	9000000000000000000000000000000000000000000000000000000000000000000000000000	Decimal(76, 1)	1
+plus	Decimal(38, 0)	20000000000000000000000000000000000000	Decimal(38, 1)	1
+plus	Decimal(38, 0)	99999999999999999999999999999999999999	Decimal(38, 0)	99999999999999999999999999999999999999
+minus	Decimal(38, 30)	1	Decimal(38, 0)	10000000000
+divide	Decimal(38, 0)	1	Decimal(38, 30)	3
+divide	UInt8	1	Decimal(38, 20)	3
+intDiv	Decimal(76, 0)	100	Decimal(76, 40)	3
+plus	Int64>Dynamic	5	UInt8	1
+plus	Float32>Dynamic	1.5	UInt8	1
+plus	String>Dynamic	abc	UInt8	1
+plus	Dynamic	\N	UInt8	1
+negate	Int8>Dynamic	5
+bitShiftRight	String>Dynamic	abc	UInt8	8
+plus	Int64>Dynamic	5	Int64>Dynamic	7
+minus	Date>Dynamic	2020-01-01	IntervalDay	1

@@ -1,0 +1,16 @@
+[package]
+name = "coordinator-catalog"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+coordinator-types = { path = "../coordinator-types" }
+coordinator-files = { path = "../coordinator-files" }
+coordinator-sql = { path = "../coordinator-sql" }
+
+[dev-dependencies]
+coordinator-snapshot = { path = "../coordinator-snapshot" }

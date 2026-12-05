@@ -1,0 +1,96 @@
+---
+title: "Vector Distance Functions"
+description: "Compute l2_distance, cosine_distance, dot_product, and transposed QBit distance metrics."
+---
+
+Vector distance functions measure similarity and distance between numeric vectors stored as `Array` or `Tuple` columns, as well as bit-transposed `QBit` columns that trade precision for reduced I/O during nearest-neighbor scans.
+
+## Quick Examples
+
+```sql
+-- Exact Euclidean distance, cosine distance, and dot product
+SELECT
+    l2_distance([0.0, 0.0], [3.0, 4.0]) AS l2,
+    cosine_distance([1.0, 0.0], [0.0, 1.0]) AS cos_d,
+    dot_product([1.0, 2.0, 3.0], [4.0, 5.0, 6.0]) AS dot;
+```
+
+| l2 | cos_d | dot |
+| ---: | ---: | ---: |
+| 5 | 1 | 32 |
+
+```sql
+CREATE TABLE documents (
+    id UInt64,
+    embedding Array(Float32),
+    qbit_vec QBit(Float32, 4)
+)
+ENGINE = MergeColumns
+ORDER BY id;
+
+INSERT INTO documents VALUES
+    (1, [0.1, 0.2, 0.9, 0.0], [0.1, 0.2, 0.9, 0.0]),
+    (2, [0.2, 0.3, 0.8, 0.1], [0.2, 0.3, 0.8, 0.1]),
+    (3, [0.9, 0.1, 0.0, 0.2], [0.9, 0.1, 0.0, 0.2]);
+
+-- Nearest-neighbor search ordered by cosine distance
+SELECT id, cosine_distance(embedding, [0.1, 0.2, 0.9, 0.0]) AS dist
+FROM documents
+ORDER BY dist ASC
+LIMIT 10;
+```
+
+| id | dist |
+| ---: | ---: |
+| 1 | 1.1102230246251565e-16 |
+| 2 | 0.023227419968657848 |
+| 3 | 0.8720930226010171 |
+
+```sql
+-- Approximate distance over a bit-transposed QBit(Float32, 4) column using 8 leading bit planes
+SELECT id, l2_distance_transposed(qbit_vec, [0.1, 0.2, 0.9, 0.0], 8) AS approx_dist
+FROM documents
+ORDER BY approx_dist ASC
+LIMIT 10;
+```
+
+| id | approx_dist |
+| ---: | ---: |
+| 1 | 0.11792476415070753 |
+| 2 | 0.19724667297574372 |
+| 3 | 1.3043796418221194 |
+
+## Complete Reference
+
+All vector functions are case-sensitive.
+
+| Function | Syntax | Sort for Nearest Neighbors | Description |
+|---|---|---|---|
+| `l2_distance` | `l2_distance(v1, v2)` | `ASC` (smaller = closer) | Computes Euclidean (L2) distance between two equal-length numeric `Array` or `Tuple` vectors. |
+| `cosine_distance` | `cosine_distance(v1, v2)` | `ASC` (smaller = closer) | Computes `1 - cosine_similarity(v1, v2)` between two equal-length numeric `Array` or `Tuple` vectors. |
+| `dot_product` | `dot_product(v1, v2)` | `DESC` (larger = closer) | Computes the inner (dot) product `sum(v1[i] * v2[i])` of two equal-length numeric `Array` or `Tuple` vectors. |
+| `l2_distance_transposed` | `l2_distance_transposed(qbit_col, ref, precision[, used_dims])` | `ASC` (smaller = closer) | Computes approximate Euclidean distance from the leading `precision` bit planes of a `QBit` column against numeric array `ref`. |
+| `cosine_distance_transposed` | `cosine_distance_transposed(qbit_col, ref, precision[, used_dims])` | `ASC` (smaller = closer) | Computes approximate cosine distance from the leading `precision` bit planes of a `QBit` column against numeric array `ref`. |
+| `dot_product_transposed` | `dot_product_transposed(qbit_col, ref, precision[, used_dims])` | `DESC` (larger = closer) | Computes approximate dot product from the leading `precision` bit planes of a `QBit` column against numeric array `ref`. |
+
+## Transposed `QBit` Parameters
+
+The `*_transposed` functions operate specifically on `QBit(ElementType, Dimension)` columns:
+
+- **`precision`**: constant unsigned integer specifying how many leading bit planes to read, from `1` up to the element bit width (`16` for `BFloat16`, `32` for `Float32`, `64` for `Float64`). Fewer bit planes read less data from disk at the cost of distance accuracy.
+- **`used_dims`** *(optional)*: constant unsigned integer specifying a leading prefix of dimensions to evaluate (for Matryoshka-style embeddings). Must be a positive multiple of the column's `QBit` stride and at most the full `QBit` dimension. Defaults to the full dimension.
+- **`ref`**: numeric `Array` with at least `used_dims` elements.
+
+## Return Types and Vector Lengths
+
+- For `l2_distance` and `cosine_distance` on `Array` inputs, the return type is `Float32` when both element types widen to `Float32` or `BFloat16`, and `Float64` otherwise.
+- For `dot_product` on integer `Array` or `Tuple` inputs, exact integer arithmetic is preserved; floating-point inputs return `Float32` or `Float64`.
+- Vectors of different lengths fail with `SIZES_OF_ARRAYS_DONT_MATCH`.
+
+## See Also
+
+- [Vector Search Guide](../../guides/search/vector_search.mdx)
+- [Hybrid Search Guide](../../guides/search/hybrid_search.mdx)
+- [Vector Similarity Index](../indexes/vector_similarity.mdx)
+- [QBit Data Type](../data_types/qbit.mdx)
+- [Full-Text and Hybrid Search Functions](./search.mdx)

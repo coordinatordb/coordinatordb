@@ -1,0 +1,118 @@
+---
+title: "system.running_queries"
+description: "Monitor currently executing statements, elapsed time, memory usage, progress, settings, and participating threads."
+---
+
+`system.running_queries` returns a live, read-only snapshot of all queries currently executing in the CoordinatorDB process — including the query reading `system.running_queries` itself. It exposes client metadata, elapsed time, read/write progress, tracked and reclaimable memory, active query settings, and participating thread IDs.
+
+## Examples
+
+```sql
+-- Show currently running queries ordered by elapsed time
+SELECT
+    query_id,
+    user_name,
+    database_name,
+    statement_kind,
+    elapsed_seconds,
+    rows_read,
+    memory_bytes,
+    peak_memory_bytes,
+    query_text
+FROM system.running_queries
+ORDER BY elapsed_seconds DESC;
+```
+
+| query_id | user_name | database_name | statement_kind | elapsed_seconds | rows_read | memory_bytes | peak_memory_bytes | query_text |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: | --- |
+| 093772b0-5b94-412d-b25d-8fb0190d550a | default | default | Select | 0.000038125 | 0 | 0 | 0 | SELECT query_id, user_name, database_name, statement_kind, elapsed_seconds, rows_read, memory_bytes, peak_memory_bytes, query_text FROM s... |
+
+*Example output (runtime values vary per run).*
+
+```sql
+-- Inspect modified settings and profile counters for a specific query
+SELECT
+    query_id,
+    query_settings,
+    profile_counters,
+    peak_thread_count
+FROM system.running_queries
+WHERE query_id = 'my-query-123';
+```
+
+## Columns
+
+### Query Identity, Execution, and Progress
+
+| Column | Type | Description |
+| --- | --- | --- |
+| `is_root_query` | `UInt8` | `1` for a top-level initial query, `0` for a child query. |
+| `user_name` | `String` | Authenticated user executing the query. |
+| `query_id` | `String` | Unique query identifier. Key filter column. |
+| `root_user_name` | `String` | User who launched the initial query in the query chain. |
+| `initial_query_id` | `String` | Query ID of the initial query in the query chain. |
+| `database_name` | `String` | Current default database for the query. |
+| `is_internal_query` | `UInt8` | `1` if the query is an internal auxiliary query, else `0`. |
+| `statement_kind` | `String` | Statement kind (for example, `Select`, `Insert`, `Create`, `Change`). |
+| `query_text` | `String` | SQL text of the statement (`INSERT` payload data is omitted). |
+| `query_fingerprint` | `UInt64` | Normalized hash identical for queries that differ only by literal values. |
+| `elapsed_seconds` | `Float64` | Wall-clock seconds since query execution started. |
+| `cancellation_requested` | `UInt8` | `1` if cancellation has been requested for the query, else `0`. |
+| `response_sent` | `UInt8` | `1` once all result data has been sent to the client, else `0`. |
+| `rows_read` | `UInt64` | Number of rows read from input sources so far. |
+| `bytes_read` | `UInt64` | Uncompressed bytes read from input sources so far. |
+| `estimated_rows_to_read` | `UInt64` | Approximate total rows expected to be read. |
+| `rows_written` | `UInt64` | Number of rows written to storage so far. |
+| `bytes_written` | `UInt64` | Number of bytes written to storage so far. |
+
+### Memory, Threads, Counters, and Settings
+
+| Column | Type | Description |
+| --- | --- | --- |
+| `memory_bytes` | `Int64` | Current tracked RAM held by the query, in bytes. |
+| `peak_memory_bytes` | `Int64` | Highest observed tracked memory usage of the query, in bytes. |
+| `reclaimable_memory_bytes` | `Int64` | Tracked memory currently held by spillable operators (such as external sort or `GROUP BY`). |
+| `thread_ids` | `Array(UInt64)` | OS thread IDs of all threads that have participated in executing the query. |
+| `peak_thread_count` | `UInt64` | Maximum number of simultaneous threads executing the query. |
+| `profile_counters` | `Map(LowCardinality(String), UInt64)` | Map of profile event names to counter values recorded for this query. |
+| `query_settings` | `Map(LowCardinality(String), LowCardinality(String))` | Map of non-default query settings and their effective values. |
+
+### Client and Network Metadata
+
+| Column | Type | Description |
+| --- | --- | --- |
+| `peer_ip` | `IPv6` | IP address of the client connection. |
+| `peer_port` | `UInt16` | TCP port of the client connection. |
+| `root_client_ip` | `IPv6` | IP address from which the initial query was launched. |
+| `root_client_port` | `UInt16` | Client port from which the initial query was launched. |
+| `client_interface` | `Enum8('Unknown' = 0, 'TCP' = 1, 'HTTP' = 2, 'gRPC' = 3, 'MySQL' = 4, 'PostgreSQL' = 5, 'Local' = 6, 'TCP_Interserver' = 7, 'Prometheus' = 8, 'Background' = 9, 'ArrowFlight' = 10, 'IcebergRESTCatalog' = 11)` | Client interface that submitted the query. |
+| `client_os_user` | `String` | OS username reported by the client. |
+| `peer_hostname` | `String` | Hostname of the client machine. |
+| `client_application` | `String` | Client application name. |
+| `invoking_agent` | `LowCardinality(String)` | AI coding agent that invoked the client, or `''`. |
+| `client_protocol_revision` | `UInt64` | Native protocol revision of the client. |
+| `client_major_version` | `UInt64` | Major version of the client. |
+| `client_minor_version` | `UInt64` | Minor version of the client. |
+| `client_patch_version` | `UInt64` | Patch version of the client. |
+| `request_method` | `Enum8('UNKNOWN' = 0, 'GET' = 1, 'POST' = 2, 'OPTIONS' = 3, 'HEAD' = 4, 'PUT' = 5, 'DELETE' = 6, 'TRACE' = 7, 'CONNECT' = 8, 'PATCH' = 9)` | HTTP request method, or `UNKNOWN` for non-HTTP interfaces. |
+| `user_agent` | `String` | HTTP `User-Agent` header passed with the request. |
+| `request_referer` | `String` | HTTP `Referer` header passed with the request. |
+| `forwarded_for_header` | `String` | HTTP `X-Forwarded-For` header passed with the request. |
+| `query_quota_key` | `String` | Quota key specified for the query, if any. |
+| `forwarding_depth` | `UInt64` | Number of hops the query was forwarded between nodes. |
+
+### Alias Columns (Hidden from `SELECT *`)
+
+| Alias Column | Type | Definition |
+| --- | --- | --- |
+| `counter_names` | `Array(String)` | `ALIAS map_keys(profile_counters)` |
+| `counter_values` | `Array(UInt64)` | `ALIAS map_values(profile_counters)` |
+| `setting_names` | `Array(String)` | `ALIAS map_keys(query_settings)` |
+| `setting_values` | `Array(String)` | `ALIAS map_values(query_settings)` |
+
+## See Also
+
+- [system.client_connections](./client_connections.mdx)
+- [system.errors](./errors.mdx)
+- [Query Settings](../../operations_manual/configuration/query_settings.mdx)
+- [Memory Management and Spilling](../../guides/performance/memory_and_spilling.mdx)

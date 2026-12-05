@@ -1,0 +1,104 @@
+---
+title: "Configuration Overview"
+description: "Understand how config.xml, session SET, statement SETTINGS, and CLI flags interact and override each other."
+---
+
+CoordinatorDB organizes settings into three layers—**server configuration**, **query/session settings**, and **table engine settings**—with strict validation at every layer so typos never fail silently.
+
+## Configuration Layers
+
+| Layer | Where It Lives | Scope | Reload Behavior |
+|---|---|---|---|
+| **Server configuration** | `config.xml` + `coordinator-db serve` flags (`--addr`, `--path`, `--config`) | Entire server process (listeners, TLS, caches, admission limits, background threads, logging, disks) | Read once at startup; restart server to apply changes. |
+| **Users & roles** | `users.xml` (next to `config.xml` or `<http><users_file>`) | Authentication and RBAC for native TCP and HTTP | Read once at startup; restart server to apply changes. |
+| **Query settings** | `config.xml` defaults, CLI `--<setting> VALUE` flags, SQL `SET`, or statement `SETTINGS` | Single query or current native session | Immediate. |
+| **Table settings** | `CREATE TABLE ... SETTINGS` or `CHANGE TABLE ... MODIFY SETTING` | Stored persistently on one table | Immediate (except read-only settings like `index_step`). |
+
+## Precedence Rules
+
+### Server Startup Options
+
+1. Command-line flags on `coordinator-db serve` (`--addr`, `--path`) override `<host>`/`<port>` and `<data_dir>` in `config.xml`.
+2. Without `--config`, `coordinator-db serve` searches for `config.xml` in the current working directory first, then next to the `coordinator-db` executable.
+3. Omitted XML elements keep their built-in defaults.
+
+### Query Settings Precedence
+
+From lowest to highest priority:
+
+1. **Built-in defaults** (for example, `max_workers = 0`, `max_query_time = 0`).
+2. **Server defaults in `config.xml`** (`<max_query_time>`, `<max_sort_memory>`, `<max_group_by_memory>`).
+3. **Session `SET` statements** (`SET max_workers = 4, max_query_memory = 1073741824`) — apply for the rest of the native TCP connection.
+4. **CLI request flags** (`coordinator-db --max_workers 4 --query "SELECT ..."`) — apply to the request without leaking into persistent session `SET` values.
+5. **Statement-level `SETTINGS` clause** (`SELECT ... SETTINGS max_workers = 2`) — overrides session and request settings for that single statement only, then restores the previous values.
+
+> If the same setting name appears more than once in one `SET` or `SETTINGS` clause, every value is validated and the **last value wins**. Setting names are **case-sensitive**; unknown names fail with `UNKNOWN_SETTING` (`1073`) and invalid values fail with `INVALID_SETTING_VALUE` (`1074`).
+
+## Quick Examples
+
+First, create and populate a sample `events` table:
+
+```sql
+CREATE TABLE events (
+    id UInt64,
+    category String
+) ENGINE = MergeColumns ORDER BY id;
+
+INSERT INTO events VALUES
+    (1, 'click'),
+    (2, 'signup'),
+    (3, 'click');
+```
+
+Set session defaults in an interactive native session:
+
+```sql
+SET max_workers = 4, max_query_memory = 2147483648;
+```
+
+Override one query without changing session state:
+
+```sql
+SELECT category, count()
+FROM events
+GROUP BY category
+SETTINGS max_group_by_memory = 536870912, max_query_time = 30;
+```
+
+| category | count() |
+| --- | ---: |
+| click | 2 |
+| signup | 1 |
+
+Pass query settings as CLI flags:
+
+```console
+coordinator-db --max_workers 2 --parquet_compression zstd --format parquet \
+  --query "SELECT * FROM events" > events.parquet
+```
+
+Check active modified settings on running queries:
+
+```sql
+SELECT query_id, query_settings
+FROM system.running_queries;
+```
+
+| query_id | query_settings |
+| --- | --- |
+| e921b240-8361-42db-9003-f5dc19425181 | `{'max_query_time':'5'}` |
+
+*Example output (runtime values vary per run).*
+
+## Reference Pages
+
+- [Server Configuration (config.xml)](server.mdx) — All XML options for `coordinator-db serve`.
+- [Query and Session Settings](query_settings.mdx) — All 27 query, execution, vector search, introspection, and format settings.
+- [Table Engine Settings](table_settings.mdx) — All `MergeColumns` and `Memory` table settings.
+
+## See Also
+
+- [Server Setup and Deployment](../server/setup.mdx)
+- [Authentication, RBAC, and TLS](../server/security.mdx)
+- [SET Statement](../../sql/statements/set.mdx)
+- [System and Parser Limits](../limits.mdx)

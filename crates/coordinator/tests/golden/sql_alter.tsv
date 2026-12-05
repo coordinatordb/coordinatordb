@@ -1,0 +1,102 @@
+setup	CREATE TABLE t (a Int64, b String, c Int64 DEFAULT a + 1) ENGINE = MergeColumns ORDER BY a	
+setup	INSERT INTO t (a, b) VALUES (1, 'x'), (2, 'y'), (3, 'z')	
+setup	INSERT INTO t (a, b) VALUES (4, 'p')	
+setup	CHANGE TABLE t RENAME COLUMN b TO b	!DUPLICATE_COLUMN
+SELECT a, b, c FROM t ORDER BY a	Int64	String	Int64\n1	x	2\n2	y	3\n3	z	4\n4	p	5
+setup	CHANGE TABLE t ADD COLUMN d Int64 DEFAULT a * 10	
+SELECT a, d FROM t ORDER BY a	Int64	Int64\n1	10\n2	20\n3	30\n4	40
+SELECT data_part_name, is_active FROM system.data_parts WHERE table_name = 't' ORDER BY data_part_name	String	UInt8\nall_1_1_0	1\nall_2_2_0	1
+SELECT count() FROM system.table_changes WHERE table_name = 't'	UInt64\n0
+setup	CHANGE TABLE t ADD COLUMN IF NOT EXISTS d String	
+setup	CHANGE TABLE t ADD COLUMN d String	!DUPLICATE_COLUMN
+setup	CHANGE TABLE t ADD COLUMN e Int64 FIRST	
+setup	CHANGE TABLE t ADD COLUMN f String AFTER a	
+SELECT column_name, data_type, default_clause_kind, default_sql FROM system.column_catalog WHERE table_name = 't' ORDER BY ordinal	String	String	String	String\ne	Int64		\na	Int64		\nf	String		\nb	String		\nc	Int64	DEFAULT	a + 1\nd	Int64	DEFAULT	a * 10
+SELECT * FROM t ORDER BY a	Int64	Int64	String	String	Int64	Int64\n0	1		x	2	10\n0	2		y	3	20\n0	3		z	4	30\n0	4		p	5	40
+setup	CHANGE TABLE t ADD COLUMN g Int64 AFTER nope	!NO_SUCH_COLUMN_IN_TABLE
+setup	CHANGE TABLE t MODIFY COLUMN f String DEFAULT 'q' AFTER e	
+SELECT column_name, data_type, default_clause_kind, default_sql FROM system.column_catalog WHERE table_name = 't' ORDER BY ordinal	String	String	String	String\ne	Int64		\nf	String	DEFAULT	\'q\'\na	Int64		\nb	String		\nc	Int64	DEFAULT	a + 1\nd	Int64	DEFAULT	a * 10
+SELECT a, f FROM t ORDER BY a	Int64	String\n1	q\n2	q\n3	q\n4	q
+setup	CHANGE TABLE t MODIFY COLUMN IF EXISTS zz Int64	
+setup	CHANGE TABLE t MODIFY COLUMN zz Int64	!NOT_FOUND_COLUMN_IN_BLOCK
+setup	INSERT INTO t (a, b) VALUES (5, 'n')	
+SELECT a, b, c, d, e, f FROM t ORDER BY a	Int64	String	Int64	Int64	Int64	String\n1	x	2	10	0	q\n2	y	3	20	0	q\n3	z	4	30	0	q\n4	p	5	40	0	q\n5	n	6	50	0	q
+setup	CHANGE TABLE t DROP COLUMN e	
+setup	CHANGE TABLE t DROP COLUMN IF EXISTS zz	
+setup	CHANGE TABLE t DROP COLUMN zz	!NOT_FOUND_COLUMN_IN_BLOCK
+SELECT * FROM t ORDER BY a	String	Int64	String	Int64	Int64\nq	1	x	2	10\nq	2	y	3	20\nq	3	z	4	30\nq	4	p	5	40\nq	5	n	6	50
+SELECT data_part_name, is_active FROM system.data_parts WHERE table_name = 't' AND is_active ORDER BY data_part_name	String	UInt8\nall_1_1_0_4	1\nall_2_2_0_4	1\nall_3_3_0_4	1
+SELECT mutation_id, change_command, is_complete FROM system.table_changes WHERE table_name = 't' ORDER BY mutation_id	String	String	UInt8\nmutation_4.txt	(DROP COLUMN e)	1
+setup	CHANGE TABLE t RENAME COLUMN c TO c2	
+setup	CHANGE TABLE t RENAME COLUMN IF EXISTS zz TO y	
+setup	CHANGE TABLE t RENAME COLUMN zz TO y	!NOT_FOUND_COLUMN_IN_BLOCK
+SELECT a, c2 FROM t ORDER BY a	Int64	Int64\n1	2\n2	3\n3	4\n4	5\n5	6
+SELECT column_name, data_type, default_clause_kind, default_sql FROM system.column_catalog WHERE table_name = 't' ORDER BY ordinal	String	String	String	String\nf	String	DEFAULT	\'q\'\na	Int64		\nb	String		\nc2	Int64	DEFAULT	a + 1\nd	Int64	DEFAULT	a * 10
+SELECT mutation_id, change_command, is_complete FROM system.table_changes WHERE table_name = 't' ORDER BY mutation_id	String	String	UInt8\nmutation_4.txt	(DROP COLUMN e)	1\nmutation_5.txt	(RENAME COLUMN c TO c2)	1
+setup	CHANGE TABLE t MODIFY COLUMN d String	
+SELECT toTypeName(d), d FROM t ORDER BY a	String	String\nString	10\nString	20\nString	30\nString	40\nString	50
+SELECT mutation_id, change_command, is_complete FROM system.table_changes WHERE table_name = 't' ORDER BY mutation_id	String	String	UInt8\nmutation_4.txt	(DROP COLUMN e)	1\nmutation_5.txt	(RENAME COLUMN c TO c2)	1\nmutation_6.txt	(MODIFY COLUMN `d` String)	1
+setup	CHANGE TABLE t ADD COLUMN h Int64, DROP COLUMN f	
+SELECT column_name FROM system.column_catalog WHERE table_name = 't' ORDER BY ordinal	String\na\nb\nc2\nd\nh
+setup	CHANGE TABLE t ADD COLUMN g1 Int64, DELETE WHERE g1 = 1	!UNKNOWN_IDENTIFIER
+SELECT column_name FROM system.column_catalog WHERE table_name = 't' ORDER BY ordinal	String\na\nb\nc2\nd\nh\ng1
+setup	CHANGE TABLE t ADD COLUMN g3 Int64, ADD COLUMN g3 Int64	!DUPLICATE_COLUMN
+SELECT count() FROM system.column_catalog WHERE table_name = 't' AND column_name = 'g3'	UInt64\n0
+setup	CHANGE TABLE t RENAME COLUMN b TO b2, DELETE WHERE b = 'y'	!UNKNOWN_IDENTIFIER
+SELECT column_name FROM system.column_catalog WHERE table_name = 't' ORDER BY ordinal	String\na\nb2\nc2\nd\nh\ng1
+setup	CHANGE TABLE t RENAME COLUMN b2 TO b, UPDATE d = '0' WHERE a = 1 SETTINGS mutations_sync = 2	
+SELECT a, b, d FROM t ORDER BY a	Int64	String	String\n1	x	0\n2	y	20\n3	z	30\n4	p	40\n5	n	50
+setup	OPTIMIZE TABLE t FINAL	
+SELECT * FROM t ORDER BY a	Int64	String	Int64	String	Int64	Int64\n1	x	2	0	0	0\n2	y	3	20	0	0\n3	z	4	30	0	0\n4	p	5	40	0	0\n5	n	6	50	0	0
+SELECT data_part_name, row_count FROM system.data_parts WHERE table_name = 't' AND is_active ORDER BY data_part_name	String	UInt64\nall_1_3_1_10	5
+setup	CREATE TABLE fl (a Int64, s String) ENGINE = MergeColumns ORDER BY a	
+setup	INSERT INTO fl VALUES (1, 'x'), (2, 'y')	
+setup	CHANGE TABLE fl ADD COLUMN d Int64 DEFAULT a * 10	
+setup	CHANGE TABLE fl DELETE WHERE d = 20 SETTINGS mutations_sync = 2	
+SELECT a, d FROM fl ORDER BY a	Int64	Int64\n1	10
+setup	INSERT INTO fl VALUES (3, 'z', 7)	
+setup	OPTIMIZE TABLE fl FINAL	
+setup	CHANGE TABLE fl MODIFY COLUMN d Int64 DEFAULT a * 100	
+setup	INSERT INTO fl (a, s) VALUES (4, 'w')	
+SELECT a, d FROM fl ORDER BY a	Int64	Int64\n1	10\n3	7\n4	400
+SELECT column_name, default_clause_kind, default_sql FROM system.column_catalog WHERE table_name = 'fl' ORDER BY ordinal	String	String	String\na		\ns		\nd	DEFAULT	a * 100
+setup	CHANGE TABLE fl ADD COLUMN x2 Int64, DROP COLUMN zz	!NOT_FOUND_COLUMN_IN_BLOCK
+SELECT column_name FROM system.column_catalog WHERE table_name = 'fl' ORDER BY ordinal	String\na\ns\nd
+setup	CREATE TABLE k (a Int64, b Int64, n Int64) ENGINE = MergeColumns ORDER BY a	
+setup	INSERT INTO k VALUES (1, 2, 3)	
+setup	CHANGE TABLE k DROP COLUMN a	!ALTER_OF_COLUMN_IS_FORBIDDEN
+setup	CHANGE TABLE k RENAME COLUMN a TO z	!ALTER_OF_COLUMN_IS_FORBIDDEN
+setup	CHANGE TABLE k MODIFY COLUMN a String	!ALTER_OF_COLUMN_IS_FORBIDDEN
+setup	CHANGE TABLE k MODIFY COLUMN a Int64	
+setup	CHANGE TABLE k ADD COLUMN x Int64 FIRST	
+setup	CHANGE TABLE k MODIFY COLUMN x Int64 AFTER n	
+SELECT * FROM k	Int64	Int64	Int64	Int64\n1	2	3	0
+SELECT column_name, used_in_sort_key FROM system.column_catalog WHERE table_name = 'k' ORDER BY ordinal	String	UInt8\na	1\nb	0\nn	0\nx	0
+setup	CREATE TABLE u (a Int64, b String) ENGINE = MergeColumns ORDER BY a	
+setup	INSERT INTO u VALUES (1, 'x')	
+setup	CHANGE TABLE u MODIFY COLUMN b UInt8	!UNFINISHED
+SELECT mutation_id, change_command, is_complete, last_error_name FROM system.table_changes WHERE table_name = 'u'	String	String	UInt8	String\nmutation_2.txt	(MODIFY COLUMN `b` UInt8)	0	CANNOT_PARSE_TEXT
+SELECT column_name, data_type FROM system.column_catalog WHERE table_name = 'u' ORDER BY ordinal	String	String\na	Int64\nb	UInt8
+KILL MUTATION WHERE table_name = 'u' AND is_complete = 0	String	String	String	String	String\nwaiting	default	u	mutation_2.txt	(MODIFY COLUMN `b` UInt8)
+SELECT count() FROM system.table_changes WHERE table_name = 'u'	UInt64\n0
+SELECT mutation_id FROM system.table_changes WHERE table_name = 'u'	String
+setup	CREATE TABLE m (a Int64, b String, c Int64 DEFAULT a + 1, s String) ENGINE = Memory	
+setup	INSERT INTO m (a, b, s) VALUES (1, 'x', '7'), (2, 'y', '8')	
+setup	CHANGE TABLE m RENAME COLUMN b TO b	!DUPLICATE_COLUMN
+setup	CHANGE TABLE m MODIFY COLUMN c String	
+SELECT toTypeName(c), c FROM m ORDER BY a	String	String\nString	2\nString	3
+setup	CHANGE TABLE m MODIFY COLUMN s Int32	
+SELECT toTypeName(s), s FROM m ORDER BY a	String	Int32\nInt32	7\nInt32	8
+setup	CHANGE TABLE m RENAME COLUMN b TO b2	
+SELECT a, b2 FROM m ORDER BY a	Int64	String\n1	\n2	
+setup	CHANGE TABLE m UPDATE b2 = 'w' WHERE a = 1	!NOT_FOUND_COLUMN_IN_BLOCK
+setup	CHANGE TABLE m RENAME COLUMN b2 TO b	
+SELECT a, b FROM m ORDER BY a	Int64	String\n1	x\n2	y
+setup	CHANGE TABLE m DROP COLUMN s	
+setup	CHANGE TABLE m ADD COLUMN s Int32	
+SELECT a, s FROM m ORDER BY a	Int64	Int32\n1	7\n2	8
+setup	INSERT INTO m (a) VALUES (3)	
+SELECT a, b, c, s FROM m ORDER BY a	Int64	String	String	Int32\n1	x	2	7\n2	y	3	8\n3		4	0
+setup	CHANGE TABLE m ADD COLUMN IF NOT EXISTS z Int64 DEFAULT a * 2	
+SELECT a, z FROM m ORDER BY a	Int64	Int64\n1	0\n2	0\n3	0
+SELECT count() FROM system.table_changes WHERE table_name = 'm'	UInt64\n0

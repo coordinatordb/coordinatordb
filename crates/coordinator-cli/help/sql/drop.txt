@@ -1,0 +1,23 @@
+name: DROP
+summary: remove a table, view, database or index
+aliases: DROP TABLE, DROP VIEW, DROP DATABASE, DROP INDEX
+see-also: CREATE TABLE, CREATE DATABASE, CREATE VIEW
+
+SYNOPSIS
+       DROP [TEMPORARY] TABLE [IF EXISTS] [database.]name [SYNC]
+       DROP VIEW [IF EXISTS] [database.]name
+       DROP DATABASE [IF EXISTS] name [SYNC]
+       DROP INDEX [IF EXISTS] index ON [database.]table [SYNC]
+
+DESCRIPTION
+       DROP INDEX with SYNC waits for its stored summaries to be removed.
+       Removes metadata immediately. A table keeps its data for 480 seconds
+       and until existing readers finish. SYNC waits for readers and removes
+       the data immediately. Temporary table lookup is session-local.
+
+EXAMPLES
+       DROP TABLE IF EXISTS archive;
+       DROP TEMPORARY TABLE IF EXISTS scratch;
+       DROP VIEW IF EXISTS active_users;
+       DROP DATABASE IF EXISTS analytics SYNC;
+       DROP INDEX IF EXISTS unused ON users;

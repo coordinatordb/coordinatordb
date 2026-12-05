@@ -1,0 +1,61 @@
+---
+title: "Server Overview"
+description: "Run CoordinatorDB as a standalone server exposing native TCP, HTTP SQL, and Playground listeners."
+---
+
+`coordinator-db serve` runs CoordinatorDB as a standalone database server over one data directory. A single server process serves native TCP clients, stateless HTTP SQL requests, and the embedded browser Playground simultaneously while sharing one catalog, cache pool, memory tracker, and background maintenance pool.
+
+## Starting the Server
+
+Start the server with defaults:
+
+```console
+coordinator-db serve
+```
+
+By default, `coordinator-db serve` listens on:
+
+- **Native TCP:** `127.0.0.1:7400`
+- **HTTP SQL:** `http://127.0.0.1:7402/`
+- **Health check:** `http://127.0.0.1:7402/ping`
+- **Playground:** `http://127.0.0.1:7402/play`
+
+Example startup output:
+
+```text
+2026.12.01 10:00:00.104210 [ 42101 ] {} <Information> Application: Starting CoordinatorDB 0.1.0
+2026.12.01 10:00:00.104512 [ 42101 ] {} <Information> Application: OS name: Darwin
+2026.12.01 10:00:00.104602 [ 42101 ] {} <Information> Application: Available RAM: 16.00 GiB (17179869184 bytes)
+2026.12.01 10:00:00.104650 [ 42101 ] {} <Information> Application: Opening database /srv/coordinatordb/data
+2026.12.01 10:00:00.128300 [ 42101 ] {} <Information> Application: Listening for native protocol (tcp): 127.0.0.1:7400
+2026.12.01 10:00:00.128320 [ 42101 ] {} <Information> Application: Listening for HTTP protocol (http): 127.0.0.1:7402
+2026.12.01 10:00:00.128325 [ 42101 ] {} <Information> Application: Playground: http://127.0.0.1:7402/play
+2026.12.01 10:00:00.128330 [ 42101 ] {} <Information> Application: Ready for connections.
+```
+
+## Comparing Listeners
+
+| Feature | Native TCP (`7400`) | HTTP SQL (`7402/`) | Playground (`7402/play`) |
+|---|---|---|---|
+| Session state (`USE`, `SET`, temp tables) | Stateful per connection | Stateless (reset before every request) | Stateful per browser tab (backed by a real `coordinator-db client` PTY) |
+| Bind addresses | Any interface or loopback | Loopback only (`127.0.0.1`, `::1`, `localhost`) | Served on the HTTP listener |
+| Encryption | Built-in native TLS (`<tls>`) | Place behind an HTTPS reverse proxy | Place behind an HTTPS reverse proxy |
+| Authentication | Native `HELLO` v11 credentials | HTTP Basic `Authorization` header | HTTP Basic + user-bound `HttpOnly` WebSocket cookie |
+| Streaming inserts | Bounded native `INSERT` frames | Chunked HTTP `POST` body | Streamed file upload + native `import` |
+| Can be disabled | Always active | `<http><enabled>false</enabled></http>` | `<http><playground_enabled>false</playground_enabled></http>` |
+
+## How Sessions and Workers Share State
+
+- **Shared server state:** Startup opens the data directory once, runs recovery once, and shares the catalog, file storage, caches, and background maintenance pool across all connections.
+- **Native TCP sessions:** Each accepted TCP client runs on its own OS thread and retains its selected database, `SET` overrides, and temporary tables until it disconnects.
+- **HTTP query workers:** The HTTP listener uses a persistent pool of worker threads (sized to `min(CPU cores, max_running_queries)` when `<max_running_queries>` is set, or CPU cores when `0`), each holding a reusable SQL session that resets before every request. Bounded 64 KiB buffers stream large uploads and downloads without buffering full payloads in RAM.
+- **Playground sessions:** Each Playground browser tab launches a real `coordinator-db client` process connected to the local native TCP listener on a pseudo-terminal. Idle sessions expire after 30 minutes.
+
+## See Also
+
+- [Server Setup and Deployment](setup.mdx)
+- [Authentication, RBAC, and TLS](security.mdx)
+- [HTTPS Reverse Proxy](reverse_proxy.mdx)
+- [Native Wire Protocol](wire_protocol.mdx)
+- [HTTP API Overview](../../clients/http/overview.mdx)
+- [Playground Overview](../../clients/playground/overview.mdx)

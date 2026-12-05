@@ -1,0 +1,91 @@
+UInt8	01
+UInt16	02
+UInt32	03
+UInt64	04
+UInt128	05
+UInt256	06
+Int8	07
+Int16	08
+Int32	09
+Int64	0a
+Int128	0b
+Int256	0c
+BFloat16	31
+Float32	0d
+Float64	0e
+Bool	2d
+Decimal(9, 2)	190902
+Decimal(18, 0)	1a1200
+Decimal(38, 10)	1b260a
+Decimal(76, 76)	1c4c4c
+INTEGER	09
+DOUBLE PRECISION	0e
+String	15
+FixedString(1)	1601
+FixedString(300)	16ac02
+LONGTEXT	15
+Date	0f
+Date32	10
+DateTime	11
+DateTime('Asia/Kolkata')	120c417369612f4b6f6c6b617461
+DateTime64(0)	1300
+DateTime64(9, 'America/New_York')	140910416d65726963612f4e65775f596f726b
+Time	32
+Time64(3)	3403
+IntervalNanosecond	2200
+IntervalMicrosecond	2201
+IntervalMillisecond	2202
+IntervalSecond	2203
+IntervalMinute	2204
+IntervalHour	2205
+IntervalDay	2206
+IntervalWeek	2207
+IntervalMonth	2208
+IntervalQuarter	2209
+IntervalYear	220a
+UUID	1d
+IPv4	28
+IPv6	29
+Enum8('a' = -128, 'b' = 127)	170201618001627f
+Enum16('x' = -32768, 'y' = 0, 'z' = 32767)	18030178008001790000017aff7f
+Enum('a' = 1, 'b' = 300)	18020161010001622c01
+Enum8('it''s' = 1)	1701046974277301
+Nullable(UInt8)	2301
+Nullable(Nothing)	2300
+LowCardinality(String)	2615
+LowCardinality(Nullable(FixedString(4)))	26231604
+LowCardinality(Int8)	2607
+Array(Nothing)	1e00
+Array(Array(Nullable(String)))	1e1e2315
+Tuple(UInt8, String)	1f020115
+Tuple(a UInt8, `b c` Array(Int16))	2002016101036220631e08
+Tuple()	1f00
+Map(String, UInt64)	271504
+Map(LowCardinality(String), Map(UInt8, Array(UUID)))	27261527011e1d
+Nested(a UInt8, b String)	2f02016101016215
+Variant(String, UInt64, Array(UInt8))	2a031e011504
+Dynamic	2b20
+Dynamic(max_types = 10)	2b0a
+Dynamic(max_types = 0)	2b00
+QBit(BFloat16, 3)	363103
+QBit(Float64, 1000)	360ee807
+JSON	3000800820000000
+JSON(max_dynamic_paths = 10, max_dynamic_types = 2)	30000a02000000
+JSON(a UInt8, b.c Array(String))	30008008200203622e631e150161010000
+JSON(a UInt8, SKIP b, SKIP REGEXP '^x.*')	30008008200101610101016201045e782e2a
+AggregateFunction(sum, UInt64)	25000373756d000104
+AggregateFunction(uniq, String, UInt8)	250004756e697100021501
+AggregateFunction(quantiles(0.5, 0.9), Float64)	2500097175616e74696c65730207000000000000e03f07cdccccccccccec3f010e
+AggregateFunction(groupArray(10), Nullable(String))	25000a67726f7570417272617901010a012315
+AggregateFunction(count)	250005636f756e740000
+AggregateFunction(1, sumMap, Array(UInt8), Array(UInt64))	25010673756d4d617000021e011e04
+SimpleAggregateFunction(sum, UInt64)	2e0373756d000104
+SimpleAggregateFunction(anyLast, Nullable(String))	2e07616e794c61737400012315
+Point	2c05506f696e74
+Ring	2c0452696e67
+LineString	2c0a4c696e65537472696e67
+MultiLineString	2c0f4d756c74694c696e65537472696e67
+Polygon	2c07506f6c79676f6e
+MultiPolygon	2c0c4d756c7469506f6c79676f6e
+MultiPoint	2c0a4d756c7469506f696e74
+Geometry	2c0847656f6d65747279

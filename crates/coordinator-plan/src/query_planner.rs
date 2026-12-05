@@ -1,0 +1,391 @@
+/*!
+ * [`QueryPlanner`] — the concrete implementation of the [`Planner`] seam. It owns
+ * the built-in [`FunctionRegistry`] (one per planner, shared read-only across
+ * statements) and dispatches each parsed statement to its compiler in the
+ * [`compile`](crate::compile) module.
+ *
+ * Read queries (`SELECT` / `VALUES`), `EXPLAIN SELECT`, and `INSERT` are routed
+ * to their compilers. DDL, transactions, utility statements, and lightweight
+ * mutations are executed by the engine directly rather than planned, so planning
+ * one returns a loud, specific error naming the statement kind.
+ */
+
+use std::sync::Arc;
+
+use coordinator_catalog::{Catalog, ColumnTypeInference, TableDef, ViewDef};
+use coordinator_functions::FunctionRegistry;
+use coordinator_sql::Statement;
+use coordinator_types::{DataType, DatabaseId, Error, ErrorCode, Result};
+
+use crate::bind::ColumnTypeBinder;
+use crate::compile::{compile_insert, compile_select};
+use crate::plan::{GeneratedProgram, Plan};
+use crate::plan_ctx::PlanCtx;
+use crate::planner::Planner;
+
+/**
+ * The engine's query planner: the live [`Planner`] the facade routes every
+ * statement through.
+ *
+ * Construction builds the built-in function registry once; reuse one planner across
+ * statements rather than creating one per statement.
+ *
+ * # Examples
+ *
+ * ```
+ * use coordinator_catalog::CatalogSnapshot;
+ * use coordinator_plan::{Planner, QueryPlanner};
+ * use coordinator_sql::parse;
+ *
+ * # fn main() -> coordinator_types::Result<()> {
+ * let planner = QueryPlanner::new();
+ * let catalog = coordinator_catalog::CatalogSnapshot::single(coordinator_types::DatabaseId::DEFAULT, vec![]);
+ *
+ * let ast = parse("SELECT 1 + 2, 'x'")?;
+ * let plan = planner.plan(&ast.statements[0], &catalog)?;
+ * assert_eq!(plan.result_columns, ["1+2", "'x'"]);
+ * assert_eq!(plan.result_types[0].to_string(), "UInt16");
+ * assert!(!plan.mutates);
+ *
+ * // DDL is executed by the engine, not planned.
+ * let ddl = parse("CREATE TABLE t(a Int64 NULL)")?;
+ * assert!(planner.plan(&ddl.statements[0], &catalog).is_err());
+ * # Ok(())
+ * # }
+ * ```
+ */
+#[derive(Clone)]
+pub struct QueryPlanner {
+    /** The built-in scalar, aggregate, and table functions every statement binds against. */
+    registry: Arc<FunctionRegistry>,
+}
+
+impl QueryPlanner {
+    /** A planner with the full set of built-in functions registered. */
+    pub fn new() -> Self {
+        QueryPlanner {
+            registry: Arc::new(FunctionRegistry::builtins()),
+        }
+    }
+
+    /**
+     * The names and types of the columns of `view`, as a query of it returns them, bound
+     * with this planner's functions ([`view_columns`](crate::view_columns)).
+     *
+     * # Errors
+     *
+     * The errors of compiling the view's query: `UNKNOWN_TABLE` for a dropped table it
+     * reads, `CIRCULAR_REFERENCE`, `FORMAT_ERROR` for a corrupt stored definition.
+     *
+     * # Examples
+     *
+     * ```ignore
+     * // CREATE VIEW v AS SELECT 1 AS a
+     * assert_eq!(planner.view_columns(&catalog, v)?, [("a".to_string(), DataType::UInt8)]);
+     * ```
+     */
+    pub fn view_columns(
+        &self,
+        catalog: &dyn Catalog,
+        view: &ViewDef,
+    ) -> Result<Vec<(String, DataType)>> {
+        crate::view_columns(&self.registry, catalog, view)
+    }
+
+    /** Resolve a view using the current statement's external-input cache and memory budget. */
+    pub fn view_columns_with_resources(
+        &self,
+        catalog: &dyn Catalog,
+        view: &ViewDef,
+        resources: Arc<coordinator_functions::TableFunctionBindResources>,
+    ) -> Result<Vec<(String, DataType)>> {
+        crate::view_columns_with_resources(&self.registry, catalog, view, resources)
+    }
+
+    /**
+     * The [`ColumnTypeInference`] a catalog store needs to type the columns a table
+     * declares without a type: a [`ColumnTypeBinder`] over this planner's function
+     * registry, so a column expression binds exactly as a statement would. The engine
+     * installs one into every store it opens
+     * ([`CatalogSnapshot::set_type_inference`](coordinator_catalog::CatalogSnapshot::set_type_inference)).
+     */
+    pub fn column_type_inference(&self) -> Arc<dyn ColumnTypeInference> {
+        Arc::new(ColumnTypeBinder::new(Arc::clone(&self.registry)))
+    }
+
+    /**
+     * Bind the REALIZED and ALIAS expressions of `table` in dependency order.
+     * The caller selects database `db` explicitly, so a temporary table with the same
+     * name cannot change which definition is bound. Binding uses this planner's
+     * function registry, as it does when compiling a statement.
+     *
+     * # Returns
+     *
+     * The table's [`GeneratedProgram`] values, or an empty vector when the table is
+     * absent or has no computed columns.
+     *
+     * # Errors
+     *
+     * * Any binding error of a generation expression (`UNKNOWN_COLUMN`,
+     *   `UNKNOWN_FUNCTION`, …); `INVALID_DEFINITION` when it contains a subquery;
+     *   `CIRCULAR_REFERENCE` when the generated columns form a dependency cycle.
+     * * Catalog lookup errors propagate unchanged.
+     */
+    pub fn table_generated_programs(
+        &self,
+        catalog: &dyn Catalog,
+        db: DatabaseId,
+        table: &str,
+    ) -> Result<Vec<GeneratedProgram>> {
+        let td = match catalog.table_in(db, table)? {
+            Some(td) => td,
+            // Not a base table (or dropped): no programs. `create_index` raises the real
+            // "Unknown table" error for a genuinely missing table; this just yields none.
+            None => return Ok(Vec::new()),
+        };
+        let mut ctx = PlanCtx::new(&self.registry, catalog);
+        crate::compile::generated::bind_generated_programs(&mut ctx, td)
+    }
+}
+
+impl QueryPlanner {
+    /**
+     * Compile the commands of a mutation of rows of table `def`, against `def` itself, which may
+     * be other than what `catalog` has when the mutation was written earlier.
+     *
+     * # Errors
+     *
+     * `UNKNOWN_COLUMN`, `CANNOT_UPDATE_COLUMN`, `MULTIPLE_ASSIGNMENTS_TO_COLUMN`,
+     * `UNSUPPORTED_FEATURE` for a subquery that reads the row, and the expressions' binding errors.
+     */
+    pub fn mutation(
+        &self,
+        catalog: &dyn Catalog,
+        db: DatabaseId,
+        def: &TableDef,
+        commands: &[coordinator_sql::ChangeCommand],
+    ) -> Result<crate::compile::mutation::MutationPlan> {
+        let mut ctx = PlanCtx::new(&self.registry, catalog);
+        let planned =
+            crate::compile::mutation::compile_mutation_commands(&mut ctx, db, def, commands)?;
+        let ctes = std::mem::take(&mut ctx.ctes);
+        let subqueries = std::mem::take(&mut ctx.subqueries);
+        drop(ctx);
+        let mut plan = Plan {
+            root: crate::compile::mutation::subquery_holder(def, db),
+            result_columns: Vec::new(),
+            result_types: Vec::new(),
+            ctes,
+            subqueries,
+            mutates: false,
+            generated: Vec::new(),
+        };
+        if !plan.subqueries.is_empty() || !plan.ctes.is_empty() {
+            crate::compile::generated::populate_generated(&mut plan, &self.registry, catalog)?;
+        }
+        Ok(crate::compile::mutation::MutationPlan {
+            commands: planned,
+            plan,
+        })
+    }
+
+    /**
+     * The columns of `def` whose value is computed per row, in the order to evaluate them, for a
+     * part that lacks them.
+     *
+     * # Errors
+     *
+     * `CIRCULAR_REFERENCE` for expressions that read each other, and their binding errors.
+     */
+    pub fn computed_columns(
+        &self,
+        def: &TableDef,
+    ) -> Result<Vec<(usize, crate::compile::mutation::PlannedRowExpr)>> {
+        let catalog = coordinator_catalog::CatalogSnapshot::single(DatabaseId::DEFAULT, Vec::new());
+        let mut ctx = PlanCtx::new(&self.registry, &catalog);
+        crate::compile::mutation::compile_computed_columns(&mut ctx, def)
+    }
+
+    /** Validate and bind the lifecycle rules stored in `def`. */
+    pub fn ttl(&self, def: &TableDef) -> Result<crate::compile::ttl::PlannedTtl> {
+        let catalog = coordinator_catalog::CatalogSnapshot::single(DatabaseId::DEFAULT, Vec::new());
+        let mut ctx = PlanCtx::new(&self.registry, &catalog);
+        crate::compile::ttl::compile_ttl(&mut ctx, def)
+    }
+
+    /** Compile a data skipping index over the table's physical input columns. */
+    pub fn index_expression(
+        &self,
+        table: &TableDef,
+        expr: &coordinator_sql::Expr,
+    ) -> Result<crate::PlannedRowExpr> {
+        let catalog = coordinator_catalog::CatalogSnapshot::single(DatabaseId::DEFAULT, Vec::new());
+        let mut ctx = PlanCtx::new(&self.registry, &catalog);
+        let bound = crate::compile::skipping::bind_index_key(&mut ctx, table, expr)?;
+        let mut planned = crate::PlannedRowExpr::of(bound.expr);
+        planned.reads.retain(|&i| i < table.columns.len());
+        Ok(planned)
+    }
+}
+
+impl Default for QueryPlanner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Planner for QueryPlanner {
+    /**
+     * Compile `SELECT` / `INSERT` / `UPDATE` / `DELETE` through their compilers, then run
+     * the whole-plan post-passes: bind the generated-column programs of every touched
+     * table, mark covering index scans, then mark the parts that may run on several
+     * threads.
+     *
+     * # Errors
+     *
+     * * `INTERNAL_ERROR` `<KIND> is executed by the engine, not the query planner` - every
+     *   other statement kind (the engine never routes one here).
+     * * Any binding or compile error of the statement or of a touched table's generated
+     *   columns.
+     * * Catalog lookup errors propagate unchanged.
+     */
+    fn plan(&self, statement: &Statement, catalog: &dyn Catalog) -> Result<Plan> {
+        self.plan_with_resources(
+            statement,
+            catalog,
+            Arc::new(coordinator_functions::TableFunctionBindResources::default()),
+        )
+    }
+
+    fn plan_with_resources(
+        &self,
+        statement: &Statement,
+        catalog: &dyn Catalog,
+        resources: Arc<coordinator_functions::TableFunctionBindResources>,
+    ) -> Result<Plan> {
+        self.plan_with_access(statement, catalog, resources, crate::StatementAccess::allow_all())
+    }
+
+    fn plan_with_access(
+        &self,
+        statement: &Statement,
+        catalog: &dyn Catalog,
+        resources: Arc<coordinator_functions::TableFunctionBindResources>,
+        access: crate::StatementAccess,
+    ) -> Result<Plan> {
+        self.plan_for_snapshot(statement, catalog, resources, access, None)
+    }
+}
+
+impl QueryPlanner {
+    /** Plan a statement with optional estimates from its pinned storage snapshot. */
+    pub fn plan_for_snapshot(
+        &self,
+        statement: &Statement,
+        catalog: &dyn Catalog,
+        resources: Arc<coordinator_functions::TableFunctionBindResources>,
+        access: crate::StatementAccess,
+        storage: Option<coordinator_storage::StorageView<'_>>,
+    ) -> Result<Plan> {
+        let mut ctx = PlanCtx::with_access(&self.registry, catalog, resources, access);
+        ctx.storage = storage;
+        let (root, result_columns, result_types, mutates) = match statement {
+            Statement::Select(sel) => {
+                let rel = compile_select(&mut ctx, sel)?;
+                (rel.node, rel.names, rel.types, false)
+            }
+            Statement::Explain(inner) => {
+                let Statement::Select(select) = inner.as_ref() else {
+                    return Err(Error::new(
+                        ErrorCode::UnsupportedFeature,
+                        "EXPLAIN requires a SELECT query",
+                    ));
+                };
+                let root = crate::compile::explain::compile_explain(&mut ctx, select)?;
+                (
+                    root,
+                    vec!["explain".to_owned()],
+                    vec![DataType::String],
+                    false,
+                )
+            }
+            Statement::Insert(ins) => {
+                let (root, result_columns, result_types) = compile_insert(&mut ctx, ins)?;
+                (root, result_columns, result_types, true)
+            }
+
+            Statement::Delete(_del) => {
+                return Err(Error::new(
+                    ErrorCode::UnsupportedFeature,
+                    "Use CHANGE TABLE ... UPDATE or DELETE for data mutations",
+                ));
+            }
+            other => {
+                return Err(Error::internal(format!(
+                    "{} is executed by the engine, not the query planner",
+                    stmt_kind(other)
+                )));
+            }
+        };
+        // Move the side tables out of the context, releasing its catalog/registry borrow
+        // so the generated-column pass can re-borrow them.
+        let ctes = std::mem::take(&mut ctx.ctes);
+        let subqueries = std::mem::take(&mut ctx.subqueries);
+        drop(ctx);
+        let mut plan = Plan {
+            root,
+            result_columns,
+            result_types,
+            ctes,
+            subqueries,
+            mutates,
+            generated: Vec::new(),
+        };
+        // Bind each table's generated expressions once. Scans select the requested ALIAS
+        // dependency closure; INSERT carries its stored-value and constraint fills.
+        crate::compile::generated::populate_generated(&mut plan, &self.registry, catalog)?;
+        crate::compile::cte::inline_single_use(&mut plan);
+        // Parallel post-pass: wrap each part a scan's threads may run alone in a
+        // `Parallel` node. Runs last, over the final shape of every other pass.
+        crate::compile::parallel::mark_parallel(catalog, &mut plan);
+        Ok(plan)
+    }
+}
+
+/** A human-readable name for a statement kind, for error messages. */
+fn stmt_kind(s: &Statement) -> &'static str {
+    match s {
+        Statement::CreateDatabase(_) => "CREATE DATABASE",
+        Statement::DropDatabase(_) => "DROP DATABASE",
+        Statement::UseDatabase(_) => "USE",
+        Statement::RenameTable { .. } => "RENAME TABLE",
+
+        Statement::Select(_) => "SELECT",
+        Statement::Insert(_) => "INSERT",
+        Statement::Truncate { .. } => "TRUNCATE TABLE",
+        Statement::Update(_) => "UPDATE",
+        Statement::Delete(_) => "DELETE",
+        Statement::CreateTable(_) => "CREATE TABLE",
+        Statement::CreateIndex(_) => "CREATE INDEX",
+        Statement::CreateView(_) => "CREATE VIEW",
+        Statement::CreateDictionary(_) => "CREATE DICTIONARY",
+
+        Statement::Drop(_) => "DROP",
+        Statement::ChangeTable(_) => "CHANGE TABLE",
+        Statement::KillMutation { .. } => "KILL MUTATION",
+        Statement::Begin => "BEGIN",
+        Statement::Commit => "COMMIT",
+        Statement::Rollback => "ROLLBACK",
+
+        Statement::Optimize { .. } => "OPTIMIZE",
+        Statement::System { .. } => "SYSTEM",
+        Statement::Set(_) => "SET",
+
+        Statement::ShowTables(_) => "SHOW TABLES",
+        Statement::ShowDatabases(_) => "SHOW DATABASES",
+        Statement::ShowCreate(_) => "SHOW CREATE",
+        Statement::Describe(_) => "DESCRIBE",
+        Statement::Exists(_) => "EXISTS",
+        Statement::Explain(_) => "EXPLAIN",
+    }
+}

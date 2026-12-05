@@ -1,0 +1,47 @@
+[package]
+name = "coordinator-functions"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+coordinator-types = { path = "../coordinator-types" }
+coordinator-expr = { path = "../coordinator-expr" }
+coordinator-sql = { path = "../coordinator-sql" }
+coordinator-fileformat = { path = "../coordinator-fileformat" }
+coordinator-columns = { path = "../coordinator-columns" }
+coordinator-arrow = { path = "../coordinator-arrow" }
+coordinator-memory = { path = "../coordinator-memory" }
+# Blocking HTTP(S) transport; response decompression stays in coordinator-fileformat.
+ureq = { version = "=3.5.1", default-features = false, features = ["rustls"] }
+url = "2.5"
+# The locale collation of `ORDER BY ... COLLATE 'locale'` (`LocaleSortKey`).
+coordinator-collation = { path = "../coordinator-collation" }
+# RFC 4648 Base64 with permissive whitespace and trailing-bit decoding.
+base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }
+# Standard digest and non-cryptographic hash algorithms; specialized variants stay native.
+md-5 = { version = "0.10.6", default-features = false }
+sha1 = { version = "0.10.6", default-features = false }
+sha2 = { version = "0.10.9", default-features = false }
+siphasher = { version = "1.0.1", default-features = false }
+twox-hash = { version = "2.1.2", default-features = false, features = ["xxhash64"] }
+# CRC32C used by approximate distinct-count correction.
+crc32c = { version = "0.6.8", default-features = false }
+rand_pcg = "0.10"
+memchr = "2"
+hashbrown = "0.17"
+itoa = "1"
+smallvec = "1"
+
+[target.'cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))'.dependencies]
+sha2 = { version = "0.10.9", default-features = false, features = ["asm"] }
+
+[dev-dependencies]
+arrow = { version = "=60.1.0", default-features = false, features = ["ipc", "ipc_compression"] }
+rustls = "0.23"
+rcgen = "0.14"
+flate2 = "1"
+zstd = "0.13"

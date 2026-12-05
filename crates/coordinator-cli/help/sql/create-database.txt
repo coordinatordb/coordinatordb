@@ -1,0 +1,13 @@
+name: CREATE DATABASE
+summary: create an Atomic database
+see-also: USE, CREATE TABLE, DROP, SHOW
+
+SYNOPSIS
+       CREATE DATABASE [IF NOT EXISTS] name [ENGINE = Atomic]
+
+DESCRIPTION
+       Creates a server-wide database. Each session starts in default.
+       USE changes the current database for subsequent statements.
+
+EXAMPLES
+       CREATE DATABASE IF NOT EXISTS analytics ENGINE = Atomic;

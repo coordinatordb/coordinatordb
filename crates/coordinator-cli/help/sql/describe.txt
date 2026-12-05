@@ -1,0 +1,38 @@
+name: DESCRIBE
+summary: list the columns of a table or view
+aliases: DESC
+see-also: SHOW, EXISTS, SELECT
+
+SYNOPSIS
+       {DESCRIBE | DESC} [TABLE] [schema.]name
+
+DESCRIPTION
+       Lists the columns of a table, a view, or a system table in their
+       order, one row each, with these result columns:
+
+       name                the name of the column
+       type                its type, such as Nullable(String)
+       default_type        DEFAULT, REALIZED, or ALIAS when the column
+                           has an expression, else ''
+       default_expression  that expression, else ''
+       comment             the comment of a system table's column, else ''
+       codec_expression    always '': no column has a codec of its own
+       ttl_expression      the column expiration expression, else ''
+
+       A generated column is REALIZED when it is stored and ALIAS when
+       it is computed on read. The rows come from system.column_catalog (see
+       SELECT).
+
+       An unqualified name is looked up as in a query: temporary objects
+       first, then the current database. An unknown name fails
+       with "Unknown table name" (UNKNOWN_TABLE), and an unknown schema
+       with "unknown database name" (UNKNOWN_DATABASE). A view whose query
+       no longer compiles, because a table it reads was dropped, fails with
+       the error of its query.
+
+EXAMPLES
+       -- The columns of a table.
+       DESCRIBE users;
+
+       -- The columns of a system table, with their comments.
+       DESC TABLE system.data_parts;

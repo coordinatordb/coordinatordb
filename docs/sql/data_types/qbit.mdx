@@ -1,0 +1,103 @@
+---
+title: "QBit Type"
+description: "Store bit-transposed vectors for variable-precision similarity search using QBit(element, dimension[, stride])."
+---
+
+`QBit(element_type, dimension[, stride])` stores fixed-length numeric vectors in **bit-transposed** layout — grouping bit `k` of every dimension together into bit planes rather than storing elements sequentially. At query time, similarity functions can read only the most significant `precision` bit planes instead of full floats, trading off precision for significantly lower I/O and faster vector scans.
+
+## Syntax
+
+```sql
+QBit(element_type, dimension)
+QBit(element_type, dimension, stride)
+```
+
+`QBit` is **case-sensitive**.
+
+| Parameter | Allowed Values | Notes |
+| --- | --- | --- |
+| `element_type` | `Int8`, `BFloat16`, `Float32`, `Float64` | Determines the number of bit planes: `8`, `16`, `32`, or `64`. |
+| `dimension` | Positive integer (`1` to `2^32 - 1`) | Fixed vector length. |
+| `stride` | Optional positive divisor of `dimension` | Dimensions stored together per group. Defaults to `dimension` (unstrided). When `stride < dimension`, `stride` must be a multiple of `8` and `dimension / stride <= 1024`. |
+
+Canonical output omits `stride` when it equals `dimension` (`QBit(Float32, 384, 384)` prints as `QBit(Float32, 384)`).
+
+## Examples
+
+### Creating a `QBit` Table and Running Transposed Similarity Search
+
+```sql
+CREATE TABLE embeddings (
+    id UInt64,
+    title String,
+    vec QBit(Float32, 4)
+) ENGINE = MergeColumns
+ORDER BY id;
+
+INSERT INTO embeddings VALUES
+    (1, 'alpha', [1.0, 0.0, 0.0, 0.0]),
+    (2, 'beta',  [0.8, 0.2, 0.0, 0.0]),
+    (3, 'gamma', [0.0, 0.0, 1.0, 0.0]);
+
+-- Compare using only the top 16 most significant bit planes
+SELECT
+    id,
+    title,
+    l2_distance_transposed(vec, [1.0, 0.0, 0.0, 0.0], 16) AS dist
+FROM embeddings
+ORDER BY dist ASC
+LIMIT 2;
+```
+
+| id | title | dist |
+| ---: | --- | ---: |
+| 1 | alpha | 0.00390625 |
+| 2 | beta | 0.2834660854876719 |
+
+### Variable-Precision Distance Functions
+
+CoordinatorDB provides three bit-plane vector distance functions that operate directly on `QBit` columns:
+
+- `l2_distance_transposed(vec, reference, precision[, used_dims])`
+- `cosine_distance_transposed(vec, reference, precision[, used_dims])`
+- `dot_product_transposed(vec, reference, precision[, used_dims])`
+
+Increasing `precision` (up to the element bit width: `8`, `16`, `32`, or `64`) improves accuracy at the cost of reading more bit planes; decreasing `precision` accelerates scans.
+
+### Casting Arrays to `QBit`
+
+Convert an array literal or expression with `CAST` or `::`:
+
+```sql
+SELECT CAST([1.0, -0.5, 0.25, 0.0] AS QBit(Float32, 4)) AS q;
+```
+
+| q |
+| --- |
+| `[1,-0.5,0.25,0]` |
+
+```sql
+SELECT [1.0, 0.0, 0.0, 0.0]::QBit(BFloat16, 4) AS q16;
+```
+
+| q16 |
+| --- |
+| `[1,0,0,0]` |
+
+An array whose length does not match `dimension` raises `SIZES_OF_ARRAYS_DONT_MATCH`.
+
+## Bit-Plane Subcolumns and Rules
+
+- **Bit-plane access**: Each bit plane `1..=element_bits` (with `1` as the most significant bit) corresponds to a `FixedString(ceil(dimension / 8))` plane holding bit `i` of element `i`.
+- **Default value**: A vector of `dimension` zeros (for example, `[0, 0, 0, 0]`).
+- **Nullability**: `Nullable(QBit(...))` is supported.
+- **Comparisons and keys**:
+  - `QBit` supports equality comparisons (`=`, `!=`), but does **not** define an ordering (`<`, `>`, `ORDER BY vec`, `min`, `max` fail with `ILLEGAL_TYPE_OF_ARGUMENT`). Sort by a distance function such as `l2_distance_transposed(...)` instead.
+  - `QBit` cannot be used in `PRIMARY KEY`, `UNIQUE`, or standard index keys, nor inside `JSON` typed paths.
+
+## See Also
+
+- [Vector Search Guide](../../guides/search/vector_search.mdx)
+- [Vector Functions](../functions/vector.mdx)
+- [Vector Similarity Index](../indexes/vector_similarity.mdx)
+- [Numeric Types](./numeric.mdx)

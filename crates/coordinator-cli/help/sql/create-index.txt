@@ -1,0 +1,59 @@
+name: CREATE INDEX
+summary: declare a data skipping index on MergeColumns blocks
+see-also: CREATE TABLE, CHANGE TABLE, DROP
+
+SYNOPSIS
+       CREATE INDEX [IF NOT EXISTS] name ON [database.]table (expression)
+           TYPE kind [GRANULARITY N]
+
+DESCRIPTION
+       MergeColumns can skip a block when its summary proves that no row
+       can match a filter. GRANULARITY counts table granules per summary
+       and defaults to 1. The expression must be deterministic.
+
+       minmax stores value ranges. set(N) stores up to N distinct values
+       per block; set(0) keeps every distinct value. bloom_filter(p)
+       summarizes membership with false-positive probability p (default
+       0.025). A false positive makes the query read the block.
+
+       full_text('simple'[, k1, b]) builds an inverted index for one stored
+       String column. Use ORDER BY bm25(column, query) DESC LIMIT N. The
+       optional BM25 parameters default to k1 = 1.2 and b = 0.75. Scores use
+       statistics from all available blocks in the statement snapshot. Parts
+       with deletion masks or unavailable blocks use an exact fallback index.
+
+       vector_similarity('hnsw', metric, dimensions[, quantization,
+       connectivity, expansion_add]) builds disk-resident HNSW graphs for one
+       stored Array(Float32), Array(Float64), or Array(BFloat16) column. Its
+       granularity defaults to 100000000. Quantization is f64, f32, f16,
+       bf16 (the default), i8, or b1. The graph uses that compact scalar
+       representation; exact rescoring retains the column's original scalar
+       precision. Use ORDER BY the same metric ASC (dot_product DESC) LIMIT N
+       to select candidates. Each block stores full-precision vectors
+       addressable by row ID, so ANN candidates are rescored without reading
+       full vector granules. Deleted row IDs are skipped without disabling
+       the graph. Missing, stale, or corrupt blocks fall back to exact search.
+       The exact vector copy is included in the index cache memory accounting.
+
+       New and merged parts receive the index without rescanning old parts.
+       REALIZE INDEX builds it for existing parts as a durable background
+       mutation: SETTINGS wait_for_mutations = 0 returns immediately, while
+       a nonzero value waits. system.table_changes exposes its progress and
+       failure state. CLEAR INDEX removes stored summaries and keeps the
+       definition. DROP INDEX also removes the definition.
+
+       part_cache_bytes bounds retained index blocks per database;
+       max_server_memory also accounts for them. Query-side candidate and
+       materialization buffers obey max_query_memory.
+
+       An older part may compute a missing column from its DEFAULT on
+       every read. If that value can change between reads, a merge must
+       store the value before the index can cover that part.
+
+EXAMPLES
+       CREATE INDEX events_message ON events(lower(message)) TYPE bloom_filter;
+       CHANGE TABLE events REALIZE INDEX events_message;
+       CREATE INDEX documents_content ON documents(content)
+           TYPE full_text('simple');
+       SELECT id FROM documents
+           ORDER BY bm25(content, 'columnar database') DESC LIMIT 10;

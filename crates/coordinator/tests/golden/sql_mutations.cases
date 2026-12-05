@@ -1,0 +1,90 @@
+# CHANGE TABLE ... DELETE|UPDATE, DELETE FROM and KILL MUTATION, checked against the reference engine (26.8) on the
+# reference server after translating CHANGE TABLE to ALTER TABLE, with statements waiting for their
+# mutations. The errors whose the engine name stands
+# for several causes here are in tests/error_codes.rs.
+setup	CREATE TABLE t (a Int64, b String, c Int64 DEFAULT a + 1) ENGINE = MergeTree ORDER BY a	=>	setup	CREATE TABLE t (a Int64, b String, c Int64 DEFAULT a + 1) ENGINE = MergeColumns ORDER BY a
+setup	INSERT INTO t (a, b) VALUES (1, 'x'), (2, 'y'), (3, 'z')
+setup	INSERT INTO t (a, b) VALUES (4, 'p')
+SELECT name, rows, active, data_version FROM system.parts WHERE table = 't' ORDER BY name	=>	SELECT data_part_name, row_count, is_active, mutation_version FROM system.data_parts WHERE table_name = 't' ORDER BY data_part_name
+# ALTER DELETE rewrites a part; a part it finds nothing in is cloned under the new version.
+setup	CHANGE TABLE t DELETE WHERE a = 2 SETTINGS mutations_sync = 2
+SELECT a, b, c FROM t ORDER BY a
+SELECT name, rows, active, data_version FROM system.parts WHERE table = 't' AND active ORDER BY name	=>	SELECT data_part_name, row_count, is_active, mutation_version FROM system.data_parts WHERE table_name = 't' AND is_active ORDER BY data_part_name
+SELECT mutation_id, command, block_numbers.partition_id, block_numbers.number, parts_to_do_names, parts_to_do, is_done, is_killed, latest_failed_part, latest_fail_reason FROM system.mutations WHERE table = 't'	=>	SELECT mutation_id, change_command, block_numbers.partition_id, partition_block_numbers, pending_part_names, pending_part_count, is_complete, was_cancelled, last_failed_part_name, last_error_message FROM system.table_changes WHERE table_name = 't'
+# ALTER UPDATE: new values see the row as it was, a DEFAULT stored stays.
+setup	CHANGE TABLE t UPDATE b = 'q', c = c * 2 WHERE a = 3 SETTINGS mutations_sync = 2
+SELECT a, b, c FROM t ORDER BY a
+SELECT name, rows FROM system.parts WHERE table = 't' AND active ORDER BY name	=>	SELECT data_part_name, row_count FROM system.data_parts WHERE table_name = 't' AND is_active ORDER BY data_part_name
+SELECT mutation_id, command FROM system.mutations WHERE table = 't' ORDER BY mutation_id	=>	SELECT mutation_id, change_command FROM system.table_changes WHERE table_name = 't' ORDER BY mutation_id
+# Commands of one statement are one mutation and one command row each.
+setup	CHANGE TABLE t DELETE WHERE a = 1, UPDATE b = 'k' WHERE a = 4 SETTINGS mutations_sync = 2
+SELECT a, b, c FROM t ORDER BY a
+SELECT mutation_id, command, is_done FROM system.mutations WHERE table = 't' ORDER BY mutation_id, command	=>	SELECT mutation_id, change_command, is_complete FROM system.table_changes WHERE table_name = 't' ORDER BY mutation_id, change_command
+# DELETE FROM marks the rows removed.
+setup	DELETE FROM t WHERE a = 4
+SELECT a, b FROM t ORDER BY a
+SELECT name, rows, has_lightweight_delete FROM system.parts WHERE table = 't' AND active ORDER BY name	=>	SELECT data_part_name, row_count, has_delete_mask FROM system.data_parts WHERE table_name = 't' AND is_active ORDER BY data_part_name
+SELECT mutation_id, command, is_done FROM system.mutations WHERE table = 't' ORDER BY mutation_id, command	=>	SELECT mutation_id, change_command, is_complete FROM system.table_changes WHERE table_name = 't' ORDER BY mutation_id, change_command
+SELECT count() FROM t
+setup	OPTIMIZE TABLE t FINAL
+SELECT name, rows, has_lightweight_delete FROM system.parts WHERE table = 't' AND active ORDER BY name	=>	SELECT data_part_name, row_count, has_delete_mask FROM system.data_parts WHERE table_name = 't' AND is_active ORDER BY data_part_name
+SELECT a, b FROM t ORDER BY a
+# Removing every row of a part leaves it, empty, covering what it replaced.
+setup	CHANGE TABLE t DELETE WHERE 1 SETTINGS mutations_sync = 2
+SELECT count() FROM t
+SELECT name, rows FROM system.parts WHERE table = 't' AND active ORDER BY name	=>	SELECT data_part_name, row_count FROM system.data_parts WHERE table_name = 't' AND is_active ORDER BY data_part_name
+setup	INSERT INTO t (a, b) VALUES (9, 'n')
+SELECT a, b, c FROM t
+SELECT name, rows FROM system.parts WHERE table = 't' AND active ORDER BY name	=>	SELECT data_part_name, row_count FROM system.data_parts WHERE table_name = 't' AND is_active ORDER BY data_part_name
+# Errors of a statement, before anything runs.
+setup	CREATE TABLE e (a Int64, b String, c Int64 DEFAULT a + 1) ENGINE = MergeTree ORDER BY a	=>	setup	CREATE TABLE e (a Int64, b String, c Int64 DEFAULT a + 1) ENGINE = MergeColumns ORDER BY a
+setup	INSERT INTO e (a, b) VALUES (1, 'x'), (2, 'y')
+setup	CHANGE TABLE e UPDATE a = 5 WHERE a = 1
+setup	CHANGE TABLE e UPDATE nope = 5 WHERE a = 1
+setup	CHANGE TABLE e UPDATE b = 'n' WHERE nope = 1
+setup	CHANGE TABLE e DELETE WHERE nope = 1
+setup	CHANGE TABLE e UPDATE c = 1, c = 2 WHERE 1
+setup	CHANGE TABLE e DELETE WHERE 1 SETTINGS nope = 3
+setup	DELETE FROM e
+setup	DELETE FROM e WHERE nope = 1
+setup	DELETE FROM nope WHERE 1
+SELECT a, b, c FROM e ORDER BY a
+SELECT count() FROM system.mutations WHERE table = 'e'	=>	SELECT count() FROM system.table_changes WHERE table_name = 'e'
+# A subquery is computed once.
+setup	CREATE TABLE s (x Int64) ENGINE = Memory
+setup	INSERT INTO s VALUES (1), (2)
+setup	CREATE TABLE q (a Int64, c Int64) ENGINE = MergeTree ORDER BY a	=>	setup	CREATE TABLE q (a Int64, c Int64) ENGINE = MergeColumns ORDER BY a
+setup	INSERT INTO q VALUES (1, 0), (2, 0), (3, 0)
+setup	CHANGE TABLE q DELETE WHERE a IN (SELECT x FROM s WHERE x = 1) SETTINGS mutations_sync = 2
+setup	CHANGE TABLE q UPDATE c = (SELECT max(x) FROM s) WHERE a = 2 SETTINGS mutations_sync = 2
+SELECT a, c FROM q ORDER BY a
+# A correlated subquery is refused when it is compiled.
+setup	CHANGE TABLE q DELETE WHERE a IN (SELECT x FROM s WHERE x = q.a)
+# A failing mutation waits, shows why, and blocks the ones after it until it is killed.
+setup	CREATE TABLE f (a Int64, c String) ENGINE = MergeTree ORDER BY a	=>	setup	CREATE TABLE f (a Int64, c String) ENGINE = MergeColumns ORDER BY a
+setup	INSERT INTO f VALUES (1, 'x'), (2, 'y')
+setup	CHANGE TABLE f DELETE WHERE CAST(c AS UInt8) > 1 SETTINGS mutations_sync = 2
+SELECT mutation_id, command, is_done, latest_failed_part, latest_fail_error_code_name, parts_to_do, parts_to_do_names FROM system.mutations WHERE table = 'f'	=>	SELECT mutation_id, change_command, is_complete, last_failed_part_name, last_error_name, pending_part_count, pending_part_names FROM system.table_changes WHERE table_name = 'f'
+SELECT count() FROM system.mutations WHERE table = 'f' AND is_done = 0	=>	SELECT count() FROM system.table_changes WHERE table_name = 'f' AND is_complete = 0
+KILL MUTATION WHERE table = 'f' AND is_done = 0 TEST	=>	KILL MUTATION WHERE table_name = 'f' AND is_complete = 0 TEST
+KILL MUTATION WHERE table = 'f' AND is_done = 0	=>	KILL MUTATION WHERE table_name = 'f' AND is_complete = 0
+KILL MUTATION WHERE table = 'f' AND is_done = 0	=>	KILL MUTATION WHERE table_name = 'f' AND is_complete = 0
+SELECT count() FROM system.mutations WHERE table = 'f'	=>	SELECT count() FROM system.table_changes WHERE table_name = 'f'
+setup	CHANGE TABLE f DELETE WHERE a = 1 SETTINGS mutations_sync = 2
+SELECT a, c FROM f
+setup	KILL MUTATION WHERE nope = 1
+setup	KILL MUTATION WHERE 1 ASYNC TEST
+# Memory applies a mutation before the statement returns, and shows none.
+setup	CREATE TABLE m (a Int64, b String, z Int64) ENGINE = Memory
+setup	INSERT INTO m VALUES (1, 'x', 3), (2, 'y', 6)
+setup	INSERT INTO m VALUES (3, 'w', 9)
+setup	CHANGE TABLE m UPDATE z = a * 3, b = 'u' WHERE a = 3
+SELECT a, b, z FROM m ORDER BY a
+setup	CHANGE TABLE m DELETE WHERE z = 3
+SELECT a, b, z FROM m ORDER BY a
+SELECT count() FROM system.mutations WHERE table = 'm'	=>	SELECT count() FROM system.table_changes WHERE table_name = 'm'
+setup	CHANGE TABLE m UPDATE nope = 1 WHERE 1
+# Other engines of the catalog.
+setup	CREATE VIEW v AS SELECT 1 AS x
+setup	CHANGE TABLE v DELETE WHERE 1
+setup	CHANGE TABLE v ADD COLUMN y Int64

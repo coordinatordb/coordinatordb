@@ -1,0 +1,20 @@
+[package]
+name = "coordinator-collation"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+# Locale collation, the order of `ORDER BY s COLLATE 'de'`: a port of ICU4C's collation
+# algorithm over ICU 78.1's collation data, embedded in the crate (`data/`). It has no
+# dependencies beyond std and the engine's error types; it is a crate of its own so the
+# embedded data stays out of every crate that does not sort under a locale.
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+coordinator-types = { path = "../coordinator-types" }
+
+# Sort keys under several names; std only, a plain `fn main`.
+[[bench]]
+name = "sort_key"
+harness = false

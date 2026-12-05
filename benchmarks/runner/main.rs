@@ -1,0 +1,384 @@
+/*! Extensible CoordinatorDB comparative benchmark command. */
+
+#[path = "../clickhouse/mod.rs"]
+mod clickhouse;
+#[path = "../coordinator/mod.rs"]
+mod coordinator;
+
+mod cleanup;
+mod dataset;
+mod execution;
+mod http;
+mod hybrid;
+mod model;
+mod profile;
+mod report;
+mod scenario;
+mod vector;
+
+use crate::clickhouse::ClickHouse;
+use crate::coordinator::Coordinator;
+use crate::dataset::Dataset;
+use crate::model::{
+    Attempt, Config, Database, DatabaseReport, Environment, RunReport, ScaleReport, Scenario,
+    ScenarioReport, invalid, io, protocol,
+};
+use coordinator_types::Result;
+use report::equivalent;
+use std::env;
+use std::fs;
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::process::{Command, ExitCode};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const HELP: &str = "Usage: ./benchmarks/run.sh [options]
+
+Options:
+  --rows N[,N...]    Event counts (default: 100000,1000000)
+  --warmups N        Unmeasured validation runs per database (default: 1; at least one)
+  --runs N           Measured runs per scenario (default: 5)
+  --scenario NAME    Run only a scenario; may be repeated
+  --output PATH      JSON report path (default: benchmarks/results/benchmark-*.json)
+  --profile DIR      Profile selected scenarios, or the seven core scenarios by default
+  --profile-seconds N Sampling duration per scenario (default: 10)
+  -h, --help         Print this help";
+
+struct Arguments {
+    config: Config,
+    profile: Option<PathBuf>,
+    profile_seconds: u64,
+}
+
+fn main() -> ExitCode {
+    if let Err(error) = cleanup::install_signal_handler() {
+        eprintln!("{error}");
+        return ExitCode::FAILURE;
+    }
+    let result = parse_args().and_then(|config| match config {
+        None => {
+            println!("{HELP}");
+            Ok(true)
+        }
+        Some(arguments) => match arguments.profile {
+            Some(output) => profile::run(arguments.config, output, arguments.profile_seconds),
+            None => run(arguments.config),
+        },
+    });
+    cleanup::cleanup();
+    match result {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(config: Config) -> Result<bool> {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("benchmarks has a repository parent")
+        .to_path_buf();
+    if config.scenarios.iter().any(|name| name == "vector_search") {
+        if config.scenarios.len() != 1 {
+            return Err(invalid("vector_search must be run separately"));
+        }
+        return vector::run(&root, config);
+    }
+    if config.scenarios.iter().any(|name| name == "hybrid_search") {
+        if config.scenarios.len() != 1 {
+            return Err(invalid("hybrid_search must be run separately"));
+        }
+        return hybrid::run(&root, config);
+    }
+    let scenarios = scenario::load(&root.join("benchmarks/scenarios"), &config.scenarios)?;
+    let temporary = tempfile::tempdir()?;
+    cleanup::temporary_directory(temporary.path().to_path_buf());
+    let listeners = allocate_listeners()?;
+    let ports: Vec<u16> = listeners
+        .iter()
+        .map(|listener| listener.local_addr().map(|address| address.port()))
+        .collect::<std::io::Result<_>>()?;
+    drop(listeners);
+
+    println!("Starting isolated CoordinatorDB and ClickHouse environments...");
+    let coordinator = Coordinator::start(&root, temporary.path(), ports[0], ports[1])?;
+    let clickhouse = ClickHouse::start(temporary.path(), ports[2])?;
+    let databases: Vec<Box<dyn Database>> = vec![Box::new(coordinator), Box::new(clickhouse)];
+    let mut versions = Vec::new();
+    for database in &databases {
+        versions.push((database.id().to_owned(), database.version()?));
+    }
+    let created = unix_seconds()?;
+    let mut report = RunReport {
+        schema_version: 1,
+        created_unix_seconds: created,
+        config: config.clone(),
+        environment: Environment {
+            os: env::consts::OS.into(),
+            architecture: env::consts::ARCH.into(),
+            rust: rust_version(),
+            databases: versions,
+            clickhouse_image: clickhouse::IMAGE.into(),
+        },
+        memory_metric: "Maximum tracked query memory observed by polling the database system table during execution; N/A when no sample observed the query. This is not process RSS.".into(),
+        scales: Vec::new(),
+    };
+
+    for rows in &config.rows {
+        println!("\nPreparing {rows} events in every database...");
+        let dataset = Dataset::generate(temporary.path(), *rows)?;
+        for database in &databases {
+            database.prepare(&dataset)?;
+        }
+        let mut scale = ScaleReport {
+            rows: *rows,
+            scenarios: Vec::new(),
+        };
+        for scenario in &scenarios {
+            println!("Running {} at {rows} rows...", scenario.name);
+            scale.scenarios.push(run_scenario(
+                &databases,
+                scenario,
+                config.warmups,
+                config.runs,
+            ));
+        }
+        report.scales.push(scale);
+    }
+
+    report::print(&report);
+    let output = config.output.unwrap_or_else(|| {
+        root.join("benchmarks/results")
+            .join(format!("benchmark-{created}-{}.json", std::process::id()))
+    });
+    if let Some(parent) = output.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(&report)
+        .map_err(|error| protocol(format!("Cannot encode JSON report: {error}")))?;
+    fs::write(&output, format!("{json}\n"))?;
+    println!("\nJSON report: {}", output.display());
+    let success = report.scales.iter().all(|scale| {
+        scale.scenarios.iter().all(|scenario| {
+            scenario
+                .databases
+                .iter()
+                .all(|database| database.status == "OK")
+        })
+    });
+    Ok(success)
+}
+
+fn run_scenario(
+    databases: &[Box<dyn Database>],
+    scenario: &Scenario,
+    warmups: usize,
+    runs: usize,
+) -> ScenarioReport {
+    let mut reports: Vec<DatabaseReport> = databases
+        .iter()
+        .map(|database| DatabaseReport::pending(database.label()))
+        .collect();
+    let mut validation = Vec::new();
+    let mut failed = false;
+    for index in 0..databases.len() {
+        let mut result = None;
+        for _ in 0..warmups.max(1) {
+            match databases[index].execute(databases[index].scenario_sql(scenario), false) {
+                Ok(execution) => result = Some(execution),
+                Err(error) => {
+                    reports[index].status = "ERROR".into();
+                    reports[index].error = Some(error.to_string());
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        validation.push(result);
+    }
+    if failed {
+        for report in &mut reports {
+            if report.status == "PENDING" {
+                report.status = "SKIPPED".into();
+            }
+        }
+        return ScenarioReport {
+            name: scenario.name.clone(),
+            sql: scenario.sql.clone(),
+            databases: reports,
+        };
+    }
+    let rows: Vec<_> = validation
+        .iter()
+        .map(|execution| &execution.as_ref().expect("validated").rows)
+        .collect();
+    if !all_equivalent(&rows, scenario.ordered) {
+        for report in &mut reports {
+            report.status = "MISMATCH".into();
+            report.error = Some("Databases returned different query results".into());
+        }
+        return ScenarioReport {
+            name: scenario.name.clone(),
+            sql: scenario.sql.clone(),
+            databases: reports,
+        };
+    }
+
+    for run in 0..runs {
+        let mut current: Vec<Option<Vec<serde_json::Value>>> = vec![None; databases.len()];
+        for offset in 0..databases.len() {
+            let index = if run % 2 == 0 {
+                offset
+            } else {
+                databases.len() - 1 - offset
+            };
+            match databases[index].execute(databases[index].scenario_sql(scenario), true) {
+                Ok(execution) => {
+                    reports[index].attempts.push(Attempt {
+                        elapsed_ms: execution.elapsed_ms,
+                        memory_bytes: execution.memory_bytes,
+                        peak_thread_count: execution.peak_thread_count,
+                    });
+                    current[index] = Some(execution.rows);
+                }
+                Err(error) => {
+                    reports[index].status = "ERROR".into();
+                    reports[index].error = Some(error.to_string());
+                    failed = true;
+                }
+            }
+        }
+        if failed {
+            break;
+        }
+        let rows: Vec<_> = current
+            .iter()
+            .map(|rows| rows.as_ref().expect("executed"))
+            .collect();
+        if !all_equivalent(&rows, scenario.ordered) {
+            for report in &mut reports {
+                report.status = "MISMATCH".into();
+                report.error = Some("Databases returned different query results".into());
+            }
+            failed = true;
+            break;
+        }
+    }
+    for report in &mut reports {
+        if report.status == "PENDING" {
+            report.status = if failed { "SKIPPED" } else { "OK" }.into();
+        }
+    }
+    ScenarioReport {
+        name: scenario.name.clone(),
+        sql: scenario.sql.clone(),
+        databases: reports,
+    }
+}
+
+fn all_equivalent(rows: &[&Vec<serde_json::Value>], ordered: bool) -> bool {
+    rows.first().is_none_or(|first| {
+        rows.iter()
+            .skip(1)
+            .all(|other| equivalent(first, other, ordered))
+    })
+}
+
+fn allocate_listeners() -> Result<Vec<TcpListener>> {
+    (0..3)
+        .map(|_| TcpListener::bind("127.0.0.1:0").map_err(coordinator_types::Error::from))
+        .collect()
+}
+
+fn unix_seconds() -> Result<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .map_err(|error| io(error.to_string()))
+}
+
+fn rust_version() -> String {
+    Command::new("rustc")
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        .unwrap_or_else(|| "unknown".into())
+}
+
+fn parse_args() -> Result<Option<Arguments>> {
+    let mut arguments = Arguments {
+        config: Config::default(),
+        profile: None,
+        profile_seconds: 10,
+    };
+    let mut values = env::args().skip(1);
+    while let Some(argument) = values.next() {
+        match argument.as_str() {
+            "-h" | "--help" => return Ok(None),
+            "--rows" => {
+                let value = next_value(&mut values, "--rows")?;
+                arguments.config.rows = value
+                    .split(',')
+                    .map(|value| parse_positive(value, "row count"))
+                    .collect::<Result<_>>()?;
+            }
+            "--warmups" => {
+                arguments.config.warmups = next_value(&mut values, "--warmups")?
+                    .parse()
+                    .map_err(|_| invalid("--warmups must be a nonnegative integer"))?;
+            }
+            "--runs" => {
+                arguments.config.runs =
+                    parse_positive(&next_value(&mut values, "--runs")?, "run count")?;
+            }
+            "--scenario" => arguments
+                .config
+                .scenarios
+                .push(next_value(&mut values, "--scenario")?),
+            "--output" => {
+                arguments.config.output = Some(PathBuf::from(next_value(&mut values, "--output")?))
+            }
+            "--profile" => {
+                arguments.profile = Some(PathBuf::from(next_value(&mut values, "--profile")?))
+            }
+            "--profile-seconds" => {
+                arguments.profile_seconds = parse_positive(
+                    &next_value(&mut values, "--profile-seconds")?,
+                    "profile duration",
+                )?;
+            }
+            _ => {
+                return Err(invalid(format!(
+                    "Unknown benchmark option {argument}\n{HELP}"
+                )));
+            }
+        }
+    }
+    if arguments.config.rows.is_empty() {
+        return Err(invalid("--rows requires at least one row count"));
+    }
+    Ok(Some(arguments))
+}
+
+fn next_value(arguments: &mut impl Iterator<Item = String>, option: &str) -> Result<String> {
+    arguments
+        .next()
+        .ok_or_else(|| invalid(format!("{option} requires a value")))
+}
+
+fn parse_positive<T>(value: &str, name: &str) -> Result<T>
+where
+    T: std::str::FromStr + TryFrom<u64>,
+{
+    let number = value
+        .parse::<u64>()
+        .ok()
+        .filter(|number| *number > 0)
+        .ok_or_else(|| invalid(format!("{name} must be a positive integer")))?;
+    T::try_from(number).map_err(|_| invalid(format!("{name} is too large")))
+}

@@ -1,0 +1,108 @@
+---
+title: "JSON Type"
+description: "Store typed and dynamic JSON documents with path hints, skip rules, and dot-path subcolumn access."
+---
+
+The `JSON` data type stores structured JSON objects with automatic path extraction, optional typed path hints, skip rules, and fast dot-path subcolumn access. Each JSON path is accessed directly in SQL without re-parsing raw JSON strings on every query.
+
+## Syntax
+
+```sql
+JSON
+JSON(
+    [max_dynamic_paths = N,]
+    [max_dynamic_types = M,]
+    [path.to.field DataType,]
+    [SKIP path.to.ignore,]
+    [SKIP REGEXP 'pattern',]
+    ...
+)
+```
+
+`JSON` is matched **case-insensitively**. All arguments inside `JSON(...)` are optional and can appear in any order:
+
+| Parameter | Valid Range / Form | Default | Description |
+| --- | --- | --- | --- |
+| `max_dynamic_paths` | `0` to `10000` | `1024` | Maximum number of dynamic paths tracked as separate subcolumns. |
+| `max_dynamic_types` | `0` to `254` | `32` | Maximum distinct types per dynamic path (same semantics as `Dynamic(max_types=M)`). |
+| `path.to.field Type` | Compound identifier + valid type | None | Declares a fixed static type for that JSON path (always present, using the type's default if absent in input). |
+| `SKIP path.to.ignore` | Compound identifier | None | Drops that path and all nested paths beneath it during parsing. |
+| `SKIP REGEXP 're'` | Regex string literal | None | Drops all paths matching the regular expression. |
+
+## Examples
+
+### Creating a `JSON` Column with Hints and Skip Rules
+
+```sql
+CREATE TABLE events (
+    id UInt64,
+    data JSON(
+        max_dynamic_paths=256,
+        max_dynamic_types=16,
+        user.id UInt64,
+        user.country LowCardinality(String),
+        SKIP debug,
+        SKIP REGEXP '^tmp_.*'
+    )
+) ENGINE = MergeColumns
+ORDER BY id;
+
+INSERT INTO events VALUES
+    (1, '{"user":{"id":101,"country":"US","tier":"pro"},"latency_ms":14.5,"debug":{"trace":1}}'),
+    (2, '{"user":{"id":102,"country":"DE"},"latency_ms":9,"tags":["web","mobile"]}');
+```
+
+### Dot-Path, Typed, and Sub-Object Access
+
+CoordinatorDB supports three subcolumn access forms on `JSON` columns:
+
+| Syntax | Return Type | Behavior |
+| --- | --- | --- |
+| `col.path.to.field` | Declared `Type` if typed, else `Dynamic` | Reads the value at `path.to.field` (`NULL` if absent on a dynamic path; type default on a typed path). |
+| `col.path.to.field.:Type` | `Nullable(Type)` (or `Type` for non-nullable composites) | Reads only values of concrete type `Type` at an undeclared path (`NULL` or default for other types). On a typed path, only its declared type is accepted. |
+| `col.^path` | `JSON(...)` | Returns the nested sub-object under `path` as a `JSON` value (preserving limits, skip rules, and relative typed paths). |
+
+```sql
+SELECT
+    id,
+    data.user.id AS user_id,
+    data.user.tier AS dynamic_tier,
+    data.latency_ms.:Float64 AS latency_float,
+    data.^user AS user_object
+FROM events
+ORDER BY id;
+```
+
+| id | user_id | dynamic_tier | latency_float | user_object |
+| ---: | ---: | --- | ---: | --- |
+| 1 | 101 | pro | 14.5 | `{"country":"US","id":101,"tier":"pro"}` |
+| 2 | 102 | NULL | NULL | `{"country":"DE","id":102}` |
+
+You can also chain further subcolumns onto declared or typed paths — for example, `data.tags.:Array(String).size0` or `data.user.tier.:String.null`.
+
+For JSON expressions (not just table columns), `tuple_element(j, 'path')` reads a path and returns a nested `JSON` inside `Dynamic` when the path points to a sub-object:
+
+```sql
+SELECT
+    tuple_element(CAST('{"a":{"b":1,"c":"x"}}' AS JSON), 'a') AS sub_obj;
+```
+
+| sub_obj |
+| --- |
+| `{"b":1,"c":"x"}` |
+
+## Rules and Restrictions
+
+- **Default value**: A JSON object holding only the default values of declared typed paths (`{}` when no typed paths are declared).
+- **Disallowed types inside typed paths**: `Nothing`, `BFloat16`, `Interval*`, `QBit`, `AggregateFunction`, and any `Map` whose key type is not `String` or `LowCardinality(String)` are rejected (`INVALID_TYPE_DEFINITION`).
+- **No conflict with `SKIP`**: A typed path cannot match any `SKIP` path prefix (`JSON(a.b UInt8, SKIP a)` raises `INVALID_TYPE_DEFINITION`).
+- **Nullability**: `Nullable(JSON)` is supported.
+- **Not allowed in index keys**: `JSON` cannot be used in `PRIMARY KEY`, `UNIQUE`, or index keys (`ILLEGAL_TYPE_OF_ARGUMENT`). To index a JSON field, extract it into a `REALIZED` generated column or a dedicated typed column.
+- **Supertypes**: Combining two `JSON` types keeps the intersection of their typed paths (widened via supertype) and skip rules, and takes the maximum `max_dynamic_paths` and `max_dynamic_types`.
+
+## See Also
+
+- [Dynamic Type](./dynamic.mdx)
+- [JSON Functions](../functions/json.mdx)
+- [Subcolumns](../expressions/subcolumns.mdx)
+- [CREATE TABLE Statement](../statements/create_table.mdx)

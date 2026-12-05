@@ -1,0 +1,189 @@
+---
+title: "Set Operations"
+description: "Combine query results using UNION ALL, UNION DISTINCT, INTERSECT, and EXCEPT with explicit precedence."
+---
+
+Set operations combine the result sets of two or more queries (`SELECT` cores, `VALUES` lists, or parenthesized queries) into a single result set.
+
+## Supported Operators
+
+| Operator | Duplicate Handling | Result |
+| --- | --- | --- |
+| `UNION ALL` | Keeps all duplicates | All rows from the left arm followed by all rows from the right arm. |
+| `UNION DISTINCT` | Removes duplicates | First appearance of each distinct row across both arms. |
+| `INTERSECT [ALL]` | Keeps multiset minimum | Each left row that matches an unmatched right row (multiplicity is `min(left_count, right_count)`). |
+| `INTERSECT DISTINCT` | Removes duplicates | First appearance of each distinct left row that also appears in the right arm. |
+| `EXCEPT [ALL]` | Multiset difference | Left rows with one matching left row removed for each matching right row (`max(left_count - right_count, 0)`). |
+| `EXCEPT DISTINCT` | Removes duplicates | First appearance of each distinct left row that does not appear in the right arm. |
+
+> **Important:** A bare `UNION` without `ALL` or `DISTINCT` is **not** allowed and fails with `EXPECTED_ALL_OR_DISTINCT`. Always write `UNION ALL` or `UNION DISTINCT` explicitly. By contrast, bare `INTERSECT` defaults to `INTERSECT ALL`, and bare `EXCEPT` defaults to `EXCEPT ALL`.
+
+## Sample Data
+
+The examples below reuse these `users` and `orders` tables:
+
+```sql
+CREATE TABLE users (
+    id UInt64,
+    email String,
+    country String,
+    active Bool
+)
+ENGINE = MergeColumns
+ORDER BY id;
+
+INSERT INTO users VALUES
+    (1, 'alice@example.com', 'US', true),
+    (2, 'bob@example.com',   'DE', true),
+    (3, 'carol@example.com', 'US', false),
+    (4, 'dan@example.com',   'JP', true);
+
+CREATE TABLE orders (
+    id UInt64,
+    user_id UInt64,
+    country String,
+    amount Int64,
+    created_at Date
+)
+ENGINE = MergeColumns
+ORDER BY id;
+
+INSERT INTO orders VALUES
+    (101, 1, 'US', 120, '2026-01-02'),
+    (102, 1, 'US',  80, '2026-01-05'),
+    (103, 2, 'DE', 250, '2026-01-03'),
+    (104, 3, 'FR',  60, '2026-01-06');
+```
+
+## Examples
+
+### `UNION ALL` and `UNION DISTINCT`
+
+```sql
+-- Combine rows keeping duplicates
+SELECT country FROM users
+UNION ALL
+SELECT country FROM orders;
+```
+
+| country |
+| --- |
+| US |
+| DE |
+| US |
+| JP |
+| US |
+| US |
+| DE |
+| FR |
+
+```sql
+-- Combine rows and deduplicate
+SELECT country FROM users
+UNION DISTINCT
+SELECT country FROM orders;
+```
+
+| country |
+| --- |
+| US |
+| DE |
+| JP |
+| FR |
+
+### `INTERSECT` and `EXCEPT`
+
+```sql
+-- Active users who have placed an order (distinct)
+SELECT id FROM users WHERE active = true
+INTERSECT DISTINCT
+SELECT user_id FROM orders;
+```
+
+| id |
+| ---: |
+| 1 |
+| 2 |
+
+```sql
+-- Users who have never placed an order (distinct)
+SELECT id FROM users
+EXCEPT DISTINCT
+SELECT user_id FROM orders;
+```
+
+| id |
+| ---: |
+| 4 |
+
+### Precedence and Parentheses
+
+`INTERSECT` binds tighter than `UNION` and `EXCEPT`, which share the same precedence level and group left-to-right:
+
+- `a UNION ALL b EXCEPT c` evaluates as `(a UNION ALL b) EXCEPT c`.
+- `a UNION ALL b INTERSECT c` evaluates as `a UNION ALL (b INTERSECT c)`.
+
+Use parentheses around any query arm to override grouping or attach a CTE to one arm:
+
+```sql
+(
+    SELECT id FROM users WHERE country = 'US'
+    UNION ALL
+    SELECT id FROM users WHERE country = 'DE'
+)
+INTERSECT DISTINCT
+SELECT user_id FROM orders;
+```
+
+### `ORDER BY` and `LIMIT` in Compound Queries
+
+Each arm in a compound query owns its own `ORDER BY` and `LIMIT`. Clauses written at the end of a compound query apply **only to the last arm**, not to the combined output:
+
+```sql
+-- Sorts and limits ONLY the second arm, then appends it to the first arm
+SELECT id, created_at FROM orders WHERE amount >= 200
+UNION ALL
+SELECT id, created_at FROM orders WHERE amount < 200 ORDER BY created_at DESC LIMIT 2;
+```
+
+| id | created_at |
+| ---: | --- |
+| 103 | 2026-01-03 |
+| 104 | 2026-01-06 |
+| 102 | 2026-01-05 |
+
+```sql
+-- To sort and limit the COMBINED result, wrap the compound in a subquery:
+SELECT *
+FROM (
+    SELECT id, created_at FROM orders WHERE amount >= 200
+    UNION ALL
+    SELECT id, created_at FROM orders WHERE amount < 200
+)
+ORDER BY created_at DESC
+LIMIT 3;
+```
+
+| id | created_at |
+| ---: | --- |
+| 104 | 2026-01-06 |
+| 102 | 2026-01-05 |
+| 103 | 2026-01-03 |
+
+> Trailing clauses directly after a parenthesized operand — such as `(SELECT 1) UNION ALL (SELECT 2) ORDER BY 1` — are a syntax error. Put per-arm `ORDER BY`/`LIMIT` inside the parentheses, or wrap the whole compound in `SELECT * FROM (...) ORDER BY ...`.
+
+## Column Names, Types, and Limits
+
+- **Width**: Every arm of a set operation must return the same number of columns (`COLUMN_COUNT_MISMATCH` otherwise).
+- **Column names**: Output column names come from the leftmost arm.
+- **Column types**: Each output column's type is the least supertype across all arms, falling back to a `Variant` when no lossless scalar supertype exists (for example, `SELECT 1 UNION ALL SELECT 'a'` produces `Variant(String, UInt8)`). Each arm's column values are cast to the resolved output type.
+- **Equality comparison**: Set-operation deduplication and matching use binary equality for strings regardless of any `COLLATE` clause in an arm's `ORDER BY`.
+- **Term limit**: A single compound query can contain at most **500** terms (`SQL_LIMIT_EXCEEDED` beyond 500).
+
+## See Also
+
+- [WITH Clause (CTEs)](./with.mdx)
+- [ORDER BY Clause](./orderby.mdx)
+- [LIMIT and OFFSET Clauses](./limit.mdx)
+- [Type Conversion and Supertypes](../data_types/typecasting.mdx)
+- [Variant Type](../data_types/variant.mdx)

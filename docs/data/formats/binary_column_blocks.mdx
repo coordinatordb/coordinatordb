@@ -1,0 +1,84 @@
+---
+title: "Binary Column Blocks Format"
+description: "Read and write length-free, uncompressed, self-describing columnar blocks using binary_column_blocks."
+---
+
+The `binary_column_blocks` format is CoordinatorDB's native columnar interchange format. It stores a length-free sequence of uncompressed, self-describing blocks where every block carries its column count, row count, column names, SQL type names, and column-major binary payloads.
+
+## Quick Examples
+
+First, create and populate a sample `events` table:
+
+```sql
+CREATE TABLE events (
+    id UInt64,
+    name String
+) ENGINE = MergeColumns ORDER BY id;
+
+INSERT INTO events VALUES
+    (1, 'signup'),
+    (2, 'purchase'),
+    (3, 'logout');
+```
+
+Export the table to a native columnar dump:
+
+```console
+coordinator-db --query "SELECT * FROM events FORMAT binary_column_blocks" > events.native
+```
+
+Query the dump directly with automatic schema inference:
+
+```sql
+SELECT count(*), min(id), max(id)
+FROM file('events.native', 'binary_column_blocks');
+```
+
+Load multiple `.native` files into a table:
+
+```sql
+INSERT INTO events
+SELECT * FROM file(['part_a.native', 'part_b.native'], 'binary_column_blocks');
+```
+
+Stream a `.native` payload straight into a table from stdin:
+
+```console
+cat events.native | coordinator-db --query "INSERT INTO events FORMAT binary_column_blocks"
+```
+
+## Capabilities
+
+| Property | Value |
+|---|---|
+| Input / Output | Both |
+| Schema inference | Yes (from the first complete block) |
+| Prefers large blocks | Yes |
+| Appendable | Yes (concatenate multiple non-empty streams with the same schema) |
+| HTTP `Content-Type` | `application/octet-stream` |
+| Recognized file extension | `.native` (plus `.native.gz` and `.native.zst`) |
+
+## Wire Layout
+
+A `binary_column_blocks` stream is zero or more blocks concatenated back-to-back with no outer envelope or trailer. Each block has the following layout:
+
+1. `column_count` — unsigned LEB128 varint.
+2. `row_count` — unsigned LEB128 varint.
+3. For each column (`0 .. column_count`):
+   - `name` — LEB128 byte length followed by UTF-8 column name bytes.
+   - `type` — LEB128 byte length followed by the canonical SQL type string (for example, `Nullable(String)`).
+   - `payload` — column-major binary values for all `row_count` rows encoded with CoordinatorDB's column value codec.
+
+## Decoding and Output Rules
+
+- **Schema consistency**: Without an explicit `structure`, the first block defines the output schema. Every subsequent block in the stream must match the same column names and types in the same order.
+- **Empty inputs and outputs**: Empty query results emit zero bytes. On input, an empty stream is valid when an explicit `structure` (or target table schema in `INSERT`) is provided; schema inference on an empty stream returns `CANNOT_EXTRACT_TABLE_STRUCTURE`.
+- **Bounded streaming**: The decoder retains at most one decoded block in memory at a time, accounts decoded values against `max_query_memory`, and stops reading early when a query finishes (for example, with `LIMIT`).
+- **Compression**: Blocks themselves are uncompressed for fast parsing and writing. Wrap `.native` files in `.gz` or `.zst` when reading via `file()` or `url()` for transparent stream compression.
+
+## See Also
+
+- [Binary Rows Formats](binary_rows.mdx)
+- [Apache Arrow Formats](arrow.mdx)
+- [Data Formats](overview.mdx)
+- [Inserting Data](../insert.mdx)

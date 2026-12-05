@@ -1,0 +1,98 @@
+---
+title: "Indexes Overview"
+description: "Accelerate MergeColumns queries with sparse primary keys, data skipping indexes, full-text search indexes, and vector similarity indexes."
+---
+
+`MergeColumns` tables store data in sorted, immutable columnar parts divided into fixed-size **granules** (default `8192` rows, configured by `index_step`). CoordinatorDB accelerates queries over these parts using a sparse primary index plus five specialized index types declared on table expressions or columns.
+
+## Index Types
+
+| Index Type | Declared With | Purpose | Best For |
+|---|---|---|---|
+| **Primary key** | `ORDER BY` / `PRIMARY KEY` | Sparse mark per granule | Range scans, equality lookups, and prefix filters on the sort order |
+| **`minmax`** | `TYPE minmax` | Min and max value summary per index block | Numeric, date/time, string prefix, and range filters on non-primary columns |
+| **`set(N)`** | `TYPE set(N)` | Bounded set of up to `N` distinct values per index block | Low-cardinality equality and `IN` filters (`status`, `country`, `tenant_id`) |
+| **`bloom_filter([p])`** | `TYPE bloom_filter([p])` | Probabilistic membership filter per index block | High-cardinality equality, `IN`, array element checks, and map key/value lookups |
+| **`full_text`** | `TYPE full_text('simple'[, k1, b])` | Inverted index with corpus-wide BM25 scoring | Ranked full-text search via `ORDER BY bm25(col, query) DESC LIMIT N` |
+| **`vector_similarity`** | `TYPE vector_similarity('hnsw', ...)` | On-disk HNSW graph with quantization and exact rescoring | Approximate nearest-neighbor search over float arrays |
+
+## Granules and Index Blocks
+
+Every `MergeColumns` part splits its sorted rows into **granules** of `index_step` rows (default `8192`).
+
+- The **sparse primary index** stores one entry per granule, allowing the query engine to prune whole granules using key ranges before reading column files.
+- A **data skipping index** summarizes consecutive groups of granules called **index blocks**. The `GRANULARITY N` clause sets how many granules each index block covers:
+  - `minmax`, `set`, `bloom_filter`, and `full_text` default to `GRANULARITY 1` (one index block per granule).
+  - `vector_similarity` defaults to `GRANULARITY 100000000` (one HNSW graph per part).
+
+A smaller `GRANULARITY` improves pruning precision at the cost of more index metadata; a larger `GRANULARITY` produces fewer, larger index blocks.
+
+## Declaring and Managing Indexes
+
+Indexes can be declared inline in `CREATE TABLE`, added later with `CREATE INDEX` or `CHANGE TABLE ... ADD INDEX`, built over existing parts with `REALIZE INDEX`, cleared with `CLEAR INDEX`, and removed with `DROP INDEX`:
+
+```sql
+CREATE TABLE documents (
+    id UInt64,
+    tenant_id UInt64,
+    created_at DateTime,
+    tags Array(String),
+    content String,
+    embedding Array(Float32),
+    INDEX idx_created created_at TYPE minmax GRANULARITY 4,
+    INDEX idx_tenant tenant_id TYPE set(64) GRANULARITY 4,
+    INDEX idx_tags tags TYPE bloom_filter(0.01) GRANULARITY 2,
+    INDEX idx_content content TYPE full_text('simple'),
+    INDEX idx_embedding embedding TYPE vector_similarity('hnsw', 'cosine_distance', 4)
+)
+ENGINE = MergeColumns
+ORDER BY id;
+
+INSERT INTO documents VALUES
+    (1, 42, '2026-01-15 10:00:00', ['search', 'docs'], 'Columnar storage and granule pruning', [0.1, 0.2, 0.9, 0.0]),
+    (2, 42, '2026-02-20 14:30:00', ['vector', 'hnsw'], 'Approximate nearest neighbor vector index', [0.2, 0.3, 0.8, 0.1]),
+    (3, 7,  '2025-12-01 09:00:00', ['archive'], 'Historical event log summary', [0.9, 0.1, 0.0, 0.2]);
+```
+
+Adding an index to an existing table applies automatically to newly inserted and merged parts without rescanning historical parts. To build summaries for existing parts immediately, run `REALIZE INDEX`:
+
+```sql
+CREATE INDEX idx_tenant_bloom ON documents (tenant_id) TYPE bloom_filter(0.01) GRANULARITY 4;
+CHANGE TABLE documents REALIZE INDEX idx_tenant_bloom SETTINGS wait_for_mutations = 2;
+```
+
+## Inspecting Index Pruning
+
+Use `EXPLAIN SELECT` to verify which indexes a query uses and how many granules each index eliminates:
+
+```sql
+EXPLAIN SELECT id FROM documents WHERE tenant_id = 42 AND created_at >= '2026-01-01 00:00:00';
+```
+
+```text
+Output: id
+
+Read from documents
+Index documents.idx_created: granules 1 -> 1
+Index documents.idx_tenant: granules 1 -> 1
+Index documents.idx_tenant_bloom: granules 1 -> 1
+```
+
+Granules whose index blocks are missing, stale, or not yet realized are never skipped — they are always scanned conservatively so query results remain exact.
+
+> Indexes are supported only on `MergeColumns` tables. Attempting to declare a data skipping, full-text, or vector similarity index on a `Memory` table fails because `Memory` does not support the `DataSkippingIndex` capability.
+
+## Memory Accounting
+
+Retained on-disk index blocks (including exact vector copies used for rescoring and inverted index segments) are bounded per database by the server setting `part_cache_bytes` and counted toward `max_server_memory`. Per-query candidate and materialization buffers obey `max_query_memory`.
+
+## See Also
+
+- [Primary Key and Sorting Key](./primary_key.mdx)
+- [MinMax Data Skipping Index](./minmax.mdx)
+- [Set Data Skipping Index](./set.mdx)
+- [Bloom Filter Data Skipping Index](./bloom_filter.mdx)
+- [Full-Text Index](./full_text.mdx)
+- [Vector Similarity Index](./vector_similarity.mdx)
+- [CREATE INDEX Statement](../statements/create_index.mdx)
+- [Indexing Performance Guide](../../guides/performance/indexing.mdx)

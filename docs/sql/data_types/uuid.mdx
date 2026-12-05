@@ -1,0 +1,67 @@
+---
+title: "UUID Type"
+description: "Store 128-bit universally unique identifiers using the UUID data type."
+---
+
+The `UUID` type stores 128-bit universally unique identifiers in compact 16-byte binary form rather than 36-byte ASCII strings. Storing identifiers as `UUID` saves disk space and memory and speeds up equality lookups and sorting.
+
+## Properties
+
+- **Canonical name**: `UUID` (case-sensitive, no arguments).
+- **Width**: 16 bytes (128 bits).
+- **Text format**: Standard hyphenated hexadecimal `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` (36 characters).
+- **Default value**: Nil UUID `00000000-0000-0000-0000-000000000000`.
+- **Supported wrappers**: `Nullable(UUID)`, `LowCardinality(UUID)`, `LowCardinality(Nullable(UUID))`.
+
+## Examples
+
+### Generating and Storing UUIDs
+
+```sql
+CREATE TABLE events (
+    event_id UUID DEFAULT generate_uuid_v4(),
+    user_id UUID,
+    event_type String
+) ENGINE = MergeColumns
+ORDER BY (user_id, event_id);
+
+INSERT INTO events (user_id, event_type) VALUES
+    ('550e8400-e29b-41d4-a716-446655440000', 'login'),
+    (to_uuid('6ba7b810-9dad-11d1-80b4-00c04fd430c8'), 'purchase');
+
+SELECT event_id, user_id, event_type
+FROM events;
+```
+
+| event_id | user_id | event_type |
+| --- | --- | --- |
+| 6177c46d-8a9d-48b3-aaae-f028e598036a | 6ba7b810-9dad-11d1-80b4-00c04fd430c8 | purchase |
+| dca4853a-166b-41c0-bcc4-43d48dcd0a89 | 550e8400-e29b-41d4-a716-446655440000 | login |
+
+### Safe String Parsing
+
+Use `to_uuid`, `to_uuid_or_null`, `to_uuid_or_zero`, or `to_uuid_or_default` when converting text to `UUID`:
+
+```sql
+SELECT
+    to_uuid('550e8400-e29b-41d4-a716-446655440000') AS parsed,
+    to_uuid_or_null('not-a-uuid') AS invalid_null,
+    to_uuid_or_zero('not-a-uuid') AS invalid_zero;
+```
+
+| parsed | invalid_null | invalid_zero |
+| --- | --- | --- |
+| 550e8400-e29b-41d4-a716-446655440000 | NULL | 00000000-0000-0000-0000-000000000000 |
+
+## Comparison and Casting Notes
+
+- `UUID` compares directly with another `UUID` or with a `String` (which is parsed as a `UUID` at runtime).
+- `UUID` does **not** compare directly with `UInt128` or convert implicitly to integers (`ILLEGAL_TYPE_OF_ARGUMENT` / `CANNOT_CONVERT_TYPE`).
+- `UUID` is one of the three base types permitted inside `LowCardinality` table columns by default (alongside `String` and `FixedString`).
+
+## See Also
+
+- [UUID Functions](../functions/uuid.mdx)
+- [LowCardinality Type](./lowcardinality.mdx)
+- [String and FixedString Types](./string.mdx)
+- [Type Conversion and Supertypes](./typecasting.mdx)

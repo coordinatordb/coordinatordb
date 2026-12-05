@@ -1,0 +1,545 @@
+# Result type of an aggregate function over non-constant values: fn<TAB>A.
+# The aggregates are this engine's built-ins that the reference has under the same name;
+# groupConcat is group_concat.
+count
+count	UInt8
+count	UInt16
+count	UInt32
+count	UInt64
+count	UInt128
+count	UInt256
+count	Int8
+count	Int16
+count	Int32
+count	Int64
+count	Int128
+count	Int256
+count	BFloat16
+count	Float32
+count	Float64
+count	Decimal(9, 2)
+count	Decimal(18, 4)
+count	Decimal(38, 10)
+count	Decimal(76, 20)
+count	Bool
+count	String
+count	FixedString(3)
+count	Date
+count	Date32
+count	DateTime
+count	DateTime64(3)
+count	Time
+count	UUID
+count	IPv4
+count	IPv6
+count	Enum8('a' = 1)
+count	Enum16('a' = 1)
+count	IntervalDay
+count	Array(UInt8)
+count	Tuple(UInt8, String)
+count	Map(String, UInt8)
+count	Nullable(Int32)
+count	Nullable(UInt8)
+count	Nullable(Float64)
+count	Nullable(String)
+count	Nullable(Decimal(9, 2))
+count	Nullable(Date)
+count	Nullable(Nothing)
+count	LowCardinality(String)
+count	LowCardinality(Nullable(String))
+count	LowCardinality(UInt32)
+count	LowCardinality(Nullable(Int8))
+count	Dynamic
+count	Variant(Int8, String)
+count	Array(Nullable(String))
+sum	UInt8
+sum	UInt16
+sum	UInt32
+sum	UInt64
+sum	UInt128
+sum	UInt256
+sum	Int8
+sum	Int16
+sum	Int32
+sum	Int64
+sum	Int128
+sum	Int256
+sum	BFloat16
+sum	Float32
+sum	Float64
+sum	Decimal(9, 2)
+sum	Decimal(18, 4)
+sum	Decimal(38, 10)
+sum	Decimal(76, 20)
+sum	Bool
+sum	String
+sum	FixedString(3)
+sum	Date
+sum	Date32
+sum	DateTime
+sum	DateTime64(3)
+sum	Time
+sum	UUID
+sum	IPv4
+sum	IPv6
+sum	Enum8('a' = 1)
+sum	Enum16('a' = 1)
+sum	IntervalDay
+sum	Array(UInt8)
+sum	Tuple(UInt8, String)
+sum	Map(String, UInt8)
+sum	Nullable(Int32)
+sum	Nullable(UInt8)
+sum	Nullable(Float64)
+sum	Nullable(String)
+sum	Nullable(Decimal(9, 2))
+sum	Nullable(Date)
+sum	Nullable(Nothing)
+sum	LowCardinality(String)
+sum	LowCardinality(Nullable(String))
+sum	LowCardinality(UInt32)
+sum	LowCardinality(Nullable(Int8))
+sum	Dynamic
+sum	Variant(Int8, String)
+sum	Array(Nullable(String))
+sumWithOverflow	UInt8
+sumWithOverflow	UInt16
+sumWithOverflow	UInt32
+sumWithOverflow	UInt64
+sumWithOverflow	UInt128
+sumWithOverflow	UInt256
+sumWithOverflow	Int8
+sumWithOverflow	Int16
+sumWithOverflow	Int32
+sumWithOverflow	Int64
+sumWithOverflow	Int128
+sumWithOverflow	Int256
+sumWithOverflow	BFloat16
+sumWithOverflow	Float32
+sumWithOverflow	Float64
+sumWithOverflow	Decimal(9, 2)
+sumWithOverflow	Decimal(18, 4)
+sumWithOverflow	Decimal(38, 10)
+sumWithOverflow	Decimal(76, 20)
+sumWithOverflow	Bool
+sumWithOverflow	String
+sumWithOverflow	FixedString(3)
+sumWithOverflow	Date
+sumWithOverflow	Date32
+sumWithOverflow	DateTime
+sumWithOverflow	DateTime64(3)
+sumWithOverflow	Time
+sumWithOverflow	UUID
+sumWithOverflow	IPv4
+sumWithOverflow	IPv6
+sumWithOverflow	Enum8('a' = 1)
+sumWithOverflow	Enum16('a' = 1)
+sumWithOverflow	IntervalDay
+sumWithOverflow	Array(UInt8)
+sumWithOverflow	Tuple(UInt8, String)
+sumWithOverflow	Map(String, UInt8)
+sumWithOverflow	Nullable(Int32)
+sumWithOverflow	Nullable(UInt8)
+sumWithOverflow	Nullable(Float64)
+sumWithOverflow	Nullable(String)
+sumWithOverflow	Nullable(Decimal(9, 2))
+sumWithOverflow	Nullable(Date)
+sumWithOverflow	Nullable(Nothing)
+sumWithOverflow	LowCardinality(String)
+sumWithOverflow	LowCardinality(Nullable(String))
+sumWithOverflow	LowCardinality(UInt32)
+sumWithOverflow	LowCardinality(Nullable(Int8))
+sumWithOverflow	Dynamic
+sumWithOverflow	Variant(Int8, String)
+sumWithOverflow	Array(Nullable(String))
+avg	UInt8
+avg	UInt16
+avg	UInt32
+avg	UInt64
+avg	UInt128
+avg	UInt256
+avg	Int8
+avg	Int16
+avg	Int32
+avg	Int64
+avg	Int128
+avg	Int256
+avg	BFloat16
+avg	Float32
+avg	Float64
+avg	Decimal(9, 2)
+avg	Decimal(18, 4)
+avg	Decimal(38, 10)
+avg	Decimal(76, 20)
+avg	Bool
+avg	String
+avg	FixedString(3)
+avg	Date
+avg	Date32
+avg	DateTime
+avg	DateTime64(3)
+avg	Time
+avg	UUID
+avg	IPv4
+avg	IPv6
+avg	Enum8('a' = 1)
+avg	Enum16('a' = 1)
+avg	IntervalDay
+avg	Array(UInt8)
+avg	Tuple(UInt8, String)
+avg	Map(String, UInt8)
+avg	Nullable(Int32)
+avg	Nullable(UInt8)
+avg	Nullable(Float64)
+avg	Nullable(String)
+avg	Nullable(Decimal(9, 2))
+avg	Nullable(Date)
+avg	Nullable(Nothing)
+avg	LowCardinality(String)
+avg	LowCardinality(Nullable(String))
+avg	LowCardinality(UInt32)
+avg	LowCardinality(Nullable(Int8))
+avg	Dynamic
+avg	Variant(Int8, String)
+avg	Array(Nullable(String))
+min	UInt8
+min	UInt16
+min	UInt32
+min	UInt64
+min	UInt128
+min	UInt256
+min	Int8
+min	Int16
+min	Int32
+min	Int64
+min	Int128
+min	Int256
+min	BFloat16
+min	Float32
+min	Float64
+min	Decimal(9, 2)
+min	Decimal(18, 4)
+min	Decimal(38, 10)
+min	Decimal(76, 20)
+min	Bool
+min	String
+min	FixedString(3)
+min	Date
+min	Date32
+min	DateTime
+min	DateTime64(3)
+min	Time
+min	UUID
+min	IPv4
+min	IPv6
+min	Enum8('a' = 1)
+min	Enum16('a' = 1)
+min	IntervalDay
+min	Array(UInt8)
+min	Tuple(UInt8, String)
+min	Map(String, UInt8)
+min	Nullable(Int32)
+min	Nullable(UInt8)
+min	Nullable(Float64)
+min	Nullable(String)
+min	Nullable(Decimal(9, 2))
+min	Nullable(Date)
+min	Nullable(Nothing)
+min	LowCardinality(String)
+min	LowCardinality(Nullable(String))
+min	LowCardinality(UInt32)
+min	LowCardinality(Nullable(Int8))
+min	Dynamic
+min	Variant(Int8, String)
+min	Array(Nullable(String))
+max	UInt8
+max	UInt16
+max	UInt32
+max	UInt64
+max	UInt128
+max	UInt256
+max	Int8
+max	Int16
+max	Int32
+max	Int64
+max	Int128
+max	Int256
+max	BFloat16
+max	Float32
+max	Float64
+max	Decimal(9, 2)
+max	Decimal(18, 4)
+max	Decimal(38, 10)
+max	Decimal(76, 20)
+max	Bool
+max	String
+max	FixedString(3)
+max	Date
+max	Date32
+max	DateTime
+max	DateTime64(3)
+max	Time
+max	UUID
+max	IPv4
+max	IPv6
+max	Enum8('a' = 1)
+max	Enum16('a' = 1)
+max	IntervalDay
+max	Array(UInt8)
+max	Tuple(UInt8, String)
+max	Map(String, UInt8)
+max	Nullable(Int32)
+max	Nullable(UInt8)
+max	Nullable(Float64)
+max	Nullable(String)
+max	Nullable(Decimal(9, 2))
+max	Nullable(Date)
+max	Nullable(Nothing)
+max	LowCardinality(String)
+max	LowCardinality(Nullable(String))
+max	LowCardinality(UInt32)
+max	LowCardinality(Nullable(Int8))
+max	Dynamic
+max	Variant(Int8, String)
+max	Array(Nullable(String))
+groupConcat	UInt8
+groupConcat	UInt16
+groupConcat	UInt32
+groupConcat	UInt64
+groupConcat	UInt128
+groupConcat	UInt256
+groupConcat	Int8
+groupConcat	Int16
+groupConcat	Int32
+groupConcat	Int64
+groupConcat	Int128
+groupConcat	Int256
+groupConcat	BFloat16
+groupConcat	Float32
+groupConcat	Float64
+groupConcat	Decimal(9, 2)
+groupConcat	Decimal(18, 4)
+groupConcat	Decimal(38, 10)
+groupConcat	Decimal(76, 20)
+groupConcat	Bool
+groupConcat	String
+groupConcat	FixedString(3)
+groupConcat	Date
+groupConcat	Date32
+groupConcat	DateTime
+groupConcat	DateTime64(3)
+groupConcat	Time
+groupConcat	UUID
+groupConcat	IPv4
+groupConcat	IPv6
+groupConcat	Enum8('a' = 1)
+groupConcat	Enum16('a' = 1)
+groupConcat	IntervalDay
+groupConcat	Array(UInt8)
+groupConcat	Tuple(UInt8, String)
+groupConcat	Map(String, UInt8)
+groupConcat	Nullable(Int32)
+groupConcat	Nullable(UInt8)
+groupConcat	Nullable(Float64)
+groupConcat	Nullable(String)
+groupConcat	Nullable(Decimal(9, 2))
+groupConcat	Nullable(Date)
+groupConcat	Nullable(Nothing)
+groupConcat	LowCardinality(String)
+groupConcat	LowCardinality(Nullable(String))
+groupConcat	LowCardinality(UInt32)
+groupConcat	LowCardinality(Nullable(Int8))
+groupConcat	Dynamic
+groupConcat	Variant(Int8, String)
+groupConcat	Array(Nullable(String))
+# Phase 1 aggregate families and their parameterized forms.
+groupArray	UInt8
+groupArray	String
+groupArray	Nullable(Int32)
+groupArray	Array(UInt8)
+groupArray	Tuple(UInt8, String)
+groupArray(3)	UInt8
+groupArray(0)	UInt8
+groupUniqArray	UInt8
+groupUniqArray	String
+groupUniqArray	Nullable(Int32)
+groupUniqArray	Array(UInt8)
+groupUniqArray(2)	UInt8
+argMin	UInt8	Int64
+argMin	String	Float64
+argMin	Nullable(UInt8)	UInt8
+argMax	UInt8	Int64
+argMax	String	Float64
+argMax	Nullable(UInt8)	UInt8
+uniq	UInt8
+uniq	Int64
+uniq	Float64
+uniq	String
+uniq	UUID
+uniq	Nullable(UInt8)
+uniq	UInt8	String
+uniqExact	UInt8
+uniqExact	Int64
+uniqExact	Float64
+uniqExact	String
+uniqExact	UUID
+uniqExact	Nullable(UInt8)
+uniqExact	UInt8	String
+uniqCombined	UInt8
+uniqCombined	Int64
+uniqCombined	Float64
+uniqCombined	String
+uniqCombined	UUID
+uniqCombined	Nullable(UInt8)
+uniqCombined	UInt8	String
+uniqCombined(12)	UInt64
+uniqCombined(20)	UInt64
+uniqCombined(11)	UInt64
+uniqHLL12	UInt8
+uniqHLL12	Int64
+uniqHLL12	Float64
+uniqHLL12	String
+uniqHLL12	UUID
+uniqHLL12	Nullable(UInt8)
+uniqHLL12	UInt8	String
+uniqTheta	UInt8
+uniqTheta	Int64
+uniqTheta	Float64
+uniqTheta	String
+uniqTheta	UUID
+uniqTheta	Nullable(UInt8)
+uniqTheta	UInt8	String
+quantile	UInt8
+quantile	Int64
+quantile	Float64
+quantile	Nullable(Float64)
+quantile	Date
+quantile	DateTime
+quantile	String
+quantile(0.25)	UInt8
+quantiles	UInt8
+quantiles(0, 0.5, 1)	UInt8
+quantiles()	UInt8
+median	UInt8
+median	Float64
+quantileExact	UInt8
+quantileExact	Int64
+quantileExact	Float64
+quantileExact	Nullable(Float64)
+quantileExact	Date
+quantileExact	String
+quantileExact(0.25)	UInt8
+quantilesExact	UInt8
+quantilesExact(0, 0.5, 1)	UInt8
+quantileTDigest	UInt8
+quantileTDigest	Int64
+quantileTDigest	Float64
+quantileTDigest	Nullable(Float64)
+quantileTDigest	Date
+quantileTDigest	String
+quantileTDigest(0.25)	UInt8
+quantilesTDigest	UInt8
+quantilesTDigest(0, 0.5, 1)	UInt8
+medianTDigest	UInt8
+medianTDigest	Float64
+topK	UInt8
+topK	String
+topK	Float64
+topK	Nullable(UInt8)
+topK	Tuple(UInt8, String)
+topK(2)	UInt8
+topK(2, 1, 'counts')	String
+topK(0)	UInt8
+topK(1, 0)	UInt8
+topKWeighted	UInt8	UInt64
+topKWeighted	String	Int64
+topKWeighted	String	Float64
+topKWeighted(2)	UInt8	UInt64
+topKWeighted(2, 1, 'counts')	String	UInt64
+# Phase 3 collection and map aggregates.
+groupArrayInsertAt	String	UInt32
+groupArrayInsertAt('-', 5)	String	UInt32
+groupArrayInsertAt	Int64	Int64
+groupArrayInsertAt(0, 0)	Int64	UInt32
+groupArrayIntersect	Array(Int64)
+groupArrayIntersect	Array(Nullable(String))
+groupArrayIntersect	Int64
+groupArrayLast(3)	Int64
+groupArrayLast	Int64
+groupArraySample(3, 42)	Int64
+groupArraySample	Int64
+groupArraySorted(3)	Int64
+groupArraySorted(0)	Int64
+sumMapWithOverflow	Array(String)	Array(UInt8)
+sumMapWithOverflow	Array(String)	Array(Nullable(Int64))
+sumMapWithOverflow	Tuple(Array(String), Array(UInt8))
+sumMapWithOverflow	Map(String, UInt8)
+sumMapWithOverflow	Array(String)	Array(String)
+# Phase 3 weighted and statistical aggregates.
+anyHeavy	String
+anyHeavy	Nullable(Int64)
+avgWeighted	Int32	Int32
+avgWeighted	Float32	Float32
+avgWeighted	Float64	UInt64
+avgWeighted	Decimal(18, 2)	Float64
+avgWeighted	Float64	Decimal(18, 2)
+sumCount	Int16
+sumCount	Nullable(Int16)
+sumCount	Float32
+sumCount	Decimal(18, 2)
+sumCount	String
+corr	Float64	Float64
+corr	Float32	Float32
+corr	Decimal(18, 2)	Int64
+covarPop	Int64	Int64
+covarPop	Decimal(18, 2)	Decimal(18, 2)
+covarSamp	Float32	Float32
+covarSamp	String	Int64
+stddevPop	Int64
+stddevPop	Float32
+stddevSamp	Decimal(18, 2)
+varPop	Int64
+varPop	Float32
+varSamp	Decimal(18, 2)
+varSamp	String
+# Phase 3 quantile variants and aliases.
+quantileDeterministic	UInt64	UInt64
+quantileDeterministic	Date	UInt64
+quantileDeterministic	Float64	Float64
+quantileDeterministic(0.25)	Int64	UInt64
+quantilesDeterministic(0, 0.5, 1)	Int64	UInt64
+medianDeterministic	Int64	UInt64
+quantileExactWeighted	UInt64	UInt64
+quantileExactWeighted	Decimal(18, 2)	UInt64
+quantileExactWeighted	DateTime64(3)	UInt64
+quantileExactWeighted	Int64	Int64
+quantilesExactWeighted(0, 0.5, 1)	Int64	UInt64
+medianExactWeighted	Int64	UInt64
+quantileTDigestWeighted	Float64	UInt64
+quantileTDigestWeighted	DateTime	UInt64
+quantileTDigestWeighted	Decimal(18, 2)	UInt64
+quantilesTDigestWeighted(0, 0.5, 1)	Int64	UInt64
+medianTDigestWeighted	Int64	UInt64
+quantileTiming	UInt64
+quantileTiming	Float32
+quantileTiming	DateTime
+quantileTiming	DateTime64(3)
+quantileTiming	Decimal(18, 2)
+quantilesTiming(0, 0.5, 1)	Int64
+medianTiming	Int64
+quantileTimingWeighted	UInt64	UInt64
+quantileTimingWeighted	Float32	UInt64
+quantileTimingWeighted	Int64	Int64
+quantilesTimingWeighted(0, 0.5, 1)	Int64	UInt64
+medianTimingWeighted	Int64	UInt64
+# Phase 3 uniqueness.
+uniqCombined64	UInt64
+uniqCombined64	String
+uniqCombined64	Int64	String
+uniqCombined64(12)	UInt64
+uniqCombined64(11)	UInt64
+uniqUpTo	UInt64
+uniqUpTo	String
+uniqUpTo(4)	UInt64
+uniqUpTo(101)	UInt64
+groupArrayInsertAt(NULL, 0)	String	UInt32

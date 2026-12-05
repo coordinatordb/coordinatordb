@@ -1,0 +1,871 @@
+/*!
+ * Browser sessions backed by the real `coordinator-db client` on a pseudo-terminal.
+ *
+ * The browser owns only terminal rendering. This manager owns the child process, its
+ * native SQL session, bounded output replay, authentication cookie, and idle cleanup.
+ */
+
+use crate::log::QueryId;
+use coordinator::{DataType, Error, ErrorCode};
+use coordinator_fileformat::format::InputFormat;
+use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
+use std::thread;
+use std::time::{Duration, Instant};
+use subtle::ConstantTimeEq;
+use tokio::sync::broadcast;
+use url::Url;
+
+/** The browser reconnects to the same console for this long after its last activity. */
+pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/** Raw terminal bytes retained for a reconnecting browser. */
+const REPLAY_BYTES: usize = 4 * 1024 * 1024;
+/** Output chunks buffered for each browser before it is considered too slow. */
+const OUTPUT_CHUNKS: usize = 256;
+/** The HttpOnly cookie that authenticates a WebSocket reconnect. */
+pub(crate) const SESSION_COOKIE: &str = "coordinatordb_playground";
+
+/** Credentials captured from the authenticated session-creation request. */
+#[derive(Clone)]
+pub(crate) struct ConsoleCredentials {
+    pub username: String,
+    pub password: String,
+}
+
+/** The identifier and one-time cookie value of a new browser console. */
+pub(crate) struct ConsoleTicket {
+    pub id: String,
+    pub token: String,
+}
+
+/** A temporary upload that has not yet been published under its final name. */
+pub(crate) struct UploadTarget {
+    pub id: String,
+    pub user: String,
+    pub temporary: PathBuf,
+    pub max_file_size: u64,
+}
+
+/** A published file waiting for its CTAS in the same native console session. */
+#[derive(Clone)]
+pub(crate) struct ImportTarget {
+    pub relative_path: String,
+    pub table_base: String,
+    pub format: InputFormat,
+}
+
+struct PendingImport {
+    user: String,
+    file: PathBuf,
+    target: ImportTarget,
+    created: Instant,
+}
+
+/** Metadata returned after a completed upload. */
+pub(crate) struct UploadedFile {
+    pub id: String,
+    pub file_name: String,
+    pub table_base: String,
+}
+
+pub(crate) struct FileMetadata {
+    pub file_name: String,
+    pub size: u64,
+}
+
+pub(crate) struct ConsoleSession {
+    user: String,
+    token: String,
+    child: Mutex<Box<dyn Child>>,
+    killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    master: Mutex<Box<dyn MasterPty>>,
+    writer: Mutex<Box<dyn Write + Send>>,
+    output: broadcast::Sender<Vec<u8>>,
+    replay: Mutex<Vec<u8>>,
+    password_prompt: (Mutex<bool>, Condvar),
+    last_activity: Mutex<Instant>,
+    alive: AtomicBool,
+}
+
+impl ConsoleSession {
+    fn start(
+        executable: &Path,
+        native: SocketAddr,
+        root: &Path,
+        credentials: ConsoleCredentials,
+        ask_password: bool,
+        tls_ca: Option<&Path>,
+    ) -> Result<Arc<Self>, Error> {
+        let home = root
+            .join("homes")
+            .join(user_directory(&credentials.username));
+        std::fs::create_dir_all(&home)?;
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: 40,
+                cols: 120,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|error| Error::new(ErrorCode::IoError, error.to_string()))?;
+        let mut address = native;
+        if address.ip().is_unspecified() {
+            address.set_ip(match address {
+                SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+                SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+            });
+        }
+        let mut connection = Url::parse(&format!("coordinatordb://{address}/default"))
+            .expect("a socket address is a valid connection authority");
+        connection
+            .set_username(&credentials.username)
+            .map_err(|_| {
+                Error::new(ErrorCode::ConfigurationError, "invalid Playground username")
+            })?;
+        if let Some(certificate) = tls_ca {
+            connection
+                .query_pairs_mut()
+                .append_pair("tls", "true")
+                .append_pair("tls_ca", &certificate.to_string_lossy());
+        }
+        let mut command = CommandBuilder::new(executable);
+        command.args(["client", "--tcp", connection.as_str()]);
+        if ask_password {
+            command.arg("--ask-password");
+        }
+        command.env("HOME", &home);
+        command.env("USERPROFILE", &home);
+        command.env("TERM", "xterm-256color");
+        command.env("COORDINATORDB_PLAYGROUND", "1");
+        command.cwd(&home);
+        let child = pair
+            .slave
+            .spawn_command(command)
+            .map_err(|error| Error::new(ErrorCode::IoError, error.to_string()))?;
+        let killer = child.clone_killer();
+        let mut reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|error| Error::new(ErrorCode::IoError, error.to_string()))?;
+        let writer = pair
+            .master
+            .take_writer()
+            .map_err(|error| Error::new(ErrorCode::IoError, error.to_string()))?;
+        let (output, _) = broadcast::channel(OUTPUT_CHUNKS);
+        let session = Arc::new(Self {
+            user: credentials.username,
+            token: random_token(),
+            child: Mutex::new(child),
+            killer: Mutex::new(killer),
+            master: Mutex::new(pair.master),
+            writer: Mutex::new(writer),
+            output,
+            replay: Mutex::new(Vec::new()),
+            password_prompt: (Mutex::new(false), Condvar::new()),
+            last_activity: Mutex::new(Instant::now()),
+            alive: AtomicBool::new(true),
+        });
+        let weak = Arc::downgrade(&session);
+        thread::Builder::new()
+            .name("playground-output".to_owned())
+            .spawn(move || {
+                let mut buffer = [0; 16 * 1024];
+                loop {
+                    match reader.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(read) => {
+                            let Some(session) = weak.upgrade() else { break };
+                            session.publish(&buffer[..read]);
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+                if let Some(session) = weak.upgrade() {
+                    session.alive.store(false, Ordering::Release);
+                }
+            })?;
+        if ask_password {
+            let prompted = session
+                .password_prompt
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let prompted = session
+                .password_prompt
+                .1
+                .wait_timeout_while(prompted, Duration::from_secs(5), |prompted| !*prompted)
+                .map_err(|error| Error::new(ErrorCode::TimeoutExceeded, error.to_string()))?;
+            if !*prompted.0 {
+                return Err(Error::new(
+                    ErrorCode::TimeoutExceeded,
+                    "CoordinatorDB client did not request its password",
+                ));
+            }
+            let mut writer = session
+                .writer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            writer.write_all(credentials.password.as_bytes())?;
+            writer.write_all(b"\n")?;
+            writer.flush()?;
+        }
+        Ok(session)
+    }
+
+    fn publish(&self, bytes: &[u8]) {
+        *self
+            .last_activity
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Instant::now();
+        let mut replay = self.replay.lock().unwrap_or_else(PoisonError::into_inner);
+        replay.extend_from_slice(bytes);
+        let mut prompted = self
+            .password_prompt
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !*prompted
+            && replay
+                .windows(b"Password:".len())
+                .any(|window| window == b"Password:")
+        {
+            *prompted = true;
+            self.password_prompt.1.notify_all();
+        }
+        if replay.len() > REPLAY_BYTES {
+            let excess = replay.len() - REPLAY_BYTES;
+            replay.drain(..excess);
+        }
+        let _ = self.output.send(bytes.to_vec());
+    }
+
+    fn subscribe(&self) -> (Vec<u8>, broadcast::Receiver<Vec<u8>>) {
+        let replay = self.replay.lock().unwrap_or_else(PoisonError::into_inner);
+        let receiver = self.output.subscribe();
+        (replay.clone(), receiver)
+    }
+
+    fn input(&self, bytes: &[u8]) -> std::io::Result<()> {
+        *self
+            .last_activity
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Instant::now();
+        let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        writer.write_all(bytes)?;
+        writer.flush()
+    }
+
+    fn resize(&self, columns: u16, rows: u16) -> Result<(), Error> {
+        self.master
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .resize(PtySize {
+                rows,
+                cols: columns,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|error| Error::new(ErrorCode::IoError, error.to_string()))
+    }
+
+    fn expired(&self) -> bool {
+        !self.alive.load(Ordering::Acquire)
+            || self
+                .last_activity
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .elapsed()
+                >= IDLE_TIMEOUT
+    }
+}
+
+impl Drop for ConsoleSession {
+    fn drop(&mut self) {
+        if let Ok(killer) = self.killer.get_mut() {
+            let _ = killer.kill();
+        }
+        if let Ok(child) = self.child.get_mut() {
+            let _ = child.wait();
+        }
+    }
+}
+
+/** Owns every browser console and closes dead or idle children without a new limit. */
+pub(crate) struct PlaygroundManager {
+    executable: PathBuf,
+    native: SocketAddr,
+    root: PathBuf,
+    files_root: PathBuf,
+    ask_password: bool,
+    tls_ca: Option<PathBuf>,
+    max_file_size: u64,
+    sessions: Mutex<HashMap<String, Arc<ConsoleSession>>>,
+    uploads: Mutex<HashMap<String, PendingImport>>,
+    stopping: Arc<AtomicBool>,
+    reaper: Mutex<Option<thread::JoinHandle<()>>>,
+}
+
+impl PlaygroundManager {
+    /** Start session cleanup. Console processes themselves start on browser demand. */
+    pub(crate) fn start(
+        native: SocketAddr,
+        database: &Path,
+        ask_password: bool,
+        tls_ca: Option<PathBuf>,
+        max_file_size: u64,
+    ) -> Result<Arc<Self>, Error> {
+        let root = database.join("playground");
+        std::fs::create_dir_all(&root)?;
+        let manager = Arc::new(Self {
+            executable: std::env::current_exe()?,
+            native,
+            root,
+            files_root: database.join("user_files/.playground"),
+            ask_password,
+            tls_ca,
+            max_file_size,
+            sessions: Mutex::new(HashMap::new()),
+            uploads: Mutex::new(HashMap::new()),
+            stopping: Arc::new(AtomicBool::new(false)),
+            reaper: Mutex::new(None),
+        });
+        let weak: Weak<Self> = Arc::downgrade(&manager);
+        let stopping = Arc::clone(&manager.stopping);
+        let reaper = thread::Builder::new()
+            .name("playground-reaper".to_owned())
+            .spawn(move || {
+                while !stopping.load(Ordering::Acquire) {
+                    if let Some(manager) = weak.upgrade() {
+                        manager.reap();
+                    }
+                    thread::sleep(Duration::from_secs(1));
+                }
+            })?;
+        *manager
+            .reaper
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(reaper);
+        Ok(manager)
+    }
+
+    /** Start a child and return its opaque browser credentials. */
+    pub(crate) fn create(
+        self: &Arc<Self>,
+        credentials: ConsoleCredentials,
+    ) -> Result<ConsoleTicket, Error> {
+        let session = ConsoleSession::start(
+            &self.executable,
+            self.native,
+            &self.root,
+            credentials,
+            self.ask_password,
+            self.tls_ca.as_deref(),
+        )?;
+        let id = format!("{:032x}", QueryId::random().bits());
+        let token = session.token.clone();
+        self.sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id.clone(), session);
+        Ok(ConsoleTicket { id, token })
+    }
+
+    /** Reissue a tab cookie after reload only to the authenticated session owner. */
+    pub(crate) fn attach(&self, id: &str, user: &str) -> Option<ConsoleTicket> {
+        let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        sessions.get(id).and_then(|session| {
+            (session.alive.load(Ordering::Acquire) && session.user == user).then(|| ConsoleTicket {
+                id: id.to_owned(),
+                token: session.token.clone(),
+            })
+        })
+    }
+
+    /** Resolve a WebSocket cookie to its user-bound live console. */
+    pub(crate) fn authorize(&self, id: &str, token: &str) -> Option<Arc<ConsoleSession>> {
+        let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        sessions
+            .get(id)
+            .filter(|session| {
+                session.alive.load(Ordering::Acquire)
+                    && bool::from(session.token.as_bytes().ct_eq(token.as_bytes()))
+            })
+            .cloned()
+    }
+
+    /** Close a console after authenticating its owner through the normal HTTP policy. */
+    pub(crate) fn close(&self, id: &str, user: &str) -> bool {
+        let removed = self
+            .sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(id);
+        if let Some(session) = removed {
+            if session.user != user {
+                self.sessions
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(id.to_owned(), session);
+                return false;
+            }
+            return true;
+        }
+        false
+    }
+
+    /** Create a unique temporary destination; the request body never chooses a host path. */
+    pub(crate) fn begin_upload(&self, user: &str, name: &str) -> Result<UploadTarget, Error> {
+        validate_file_name(name)?;
+        let format = coordinator_fileformat::format::InputFormat::for_path(name)?;
+        if !matches!(
+            format.name(),
+            "arrow_file"
+                | "arrow_stream"
+                | "csv"
+                | "tsv"
+                | "json_lines"
+                | "message_pack"
+                | "numpy"
+                | "parquet"
+        ) {
+            return Err(Error::new(
+                ErrorCode::UnsupportedFeature,
+                "Playground import requires a format with automatic schema inference",
+            ));
+        }
+        let id = random_token();
+        let root = self.user_files(user);
+        std::fs::create_dir_all(&root)?;
+        Ok(UploadTarget {
+            temporary: root.join(format!(".upload-{id}")),
+            id,
+            user: user.to_owned(),
+            max_file_size: self.max_file_size,
+        })
+    }
+
+    /** Atomically publish a fully streamed upload without replacing an existing file. */
+    pub(crate) fn finish_upload(
+        &self,
+        target: UploadTarget,
+        requested_name: &str,
+    ) -> Result<UploadedFile, Error> {
+        validate_file_name(requested_name)?;
+        let root = self.user_files(&target.user);
+        let (parent, leaf) = requested_name
+            .rsplit_once('/')
+            .map_or(("", requested_name), |(parent, leaf)| (parent, leaf));
+        let mut directory = root.clone();
+        if !parent.is_empty() {
+            directory.push(parent);
+            std::fs::create_dir_all(&directory)?;
+        }
+        ensure_inside(&root, &directory)?;
+        let stem = table_stem(leaf);
+        let format = InputFormat::for_path(requested_name)?;
+        for suffix in 0u64.. {
+            let name = if suffix == 0 {
+                leaf.to_owned()
+            } else {
+                format!("{stem}-{suffix}{}", file_suffix(leaf))
+            };
+            let file = directory.join(&name);
+            match std::fs::hard_link(&target.temporary, &file) {
+                Ok(()) => {
+                    std::fs::remove_file(&target.temporary)?;
+                    let relative = if parent.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{parent}/{name}")
+                    };
+                    let relative_path =
+                        format!(".playground/{}/{relative}", user_directory(&target.user));
+                    let format = import_format(&file, format);
+                    self.uploads
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(
+                            target.id.clone(),
+                            PendingImport {
+                                user: target.user.clone(),
+                                file,
+                                target: ImportTarget {
+                                    relative_path,
+                                    table_base: stem.clone(),
+                                    format,
+                                },
+                                created: Instant::now(),
+                            },
+                        );
+                    return Ok(UploadedFile {
+                        id: target.id,
+                        file_name: relative,
+                        table_base: if suffix == 0 {
+                            stem
+                        } else {
+                            format!("{stem}_{suffix}")
+                        },
+                    });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        unreachable!("u64 file suffix space is finite")
+    }
+
+    /** Return an import only to the user who uploaded it. */
+    pub(crate) fn import_target(&self, id: &str, user: &str) -> Result<ImportTarget, Error> {
+        self.uploads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)
+            .filter(|pending| pending.user == user)
+            .map(|pending| pending.target.clone())
+            .ok_or_else(|| Error::new(ErrorCode::InvalidArgument, "Playground upload not found"))
+    }
+
+    /** Commit the file on success or remove the new file after any failed import. */
+    pub(crate) fn finish_import(&self, id: &str, user: &str, succeeded: bool) {
+        let pending = self
+            .uploads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(id)
+            .filter(|pending| pending.user == user);
+        if let Some(pending) = pending
+            && !succeeded
+        {
+            let _ = std::fs::remove_file(pending.file);
+        }
+    }
+
+    /** List only regular files below the authenticated user's private root. */
+    pub(crate) fn files(&self, user: &str) -> Result<Vec<FileMetadata>, Error> {
+        let root = self.user_files(user);
+        if !root.exists() {
+            return Ok(Vec::new());
+        }
+        let mut files = Vec::new();
+        collect_files(&root, &root, &mut files)?;
+        files.sort_by(|a, b| a.file_name.cmp(&b.file_name));
+        Ok(files)
+    }
+
+    /** Resolve a regular, non-symlink file for a streaming download. */
+    pub(crate) fn file(&self, user: &str, name: &str) -> Result<PathBuf, Error> {
+        let path = self.resolve_file(user, name)?;
+        let metadata = std::fs::symlink_metadata(&path)?;
+        if !metadata.is_file() || metadata.file_type().is_symlink() {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "Playground file not found",
+            ));
+        }
+        Ok(path)
+    }
+
+    /** Delete one file without touching a table created from it. */
+    pub(crate) fn delete_file(&self, user: &str, name: &str) -> Result<(), Error> {
+        let path = self.file(user, name)?;
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+
+    /** Delete all of one user's files without touching their tables. */
+    pub(crate) fn delete_files(&self, user: &str) -> Result<(), Error> {
+        let root = self.user_files(user);
+        if root.exists() {
+            for file in self.files(user)? {
+                self.delete_file(user, &file.file_name)?;
+            }
+        }
+        self.uploads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|_, pending| pending.user != user);
+        Ok(())
+    }
+
+    fn resolve_file(&self, user: &str, name: &str) -> Result<PathBuf, Error> {
+        validate_file_name(name)?;
+        let root = self.user_files(user);
+        let path = root.join(name);
+        ensure_inside(&root, &path)?;
+        Ok(path)
+    }
+
+    fn user_files(&self, user: &str) -> PathBuf {
+        self.files_root.join(user_directory(user))
+    }
+
+    fn reap(&self) {
+        let expired: Vec<String> = self
+            .sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|(_, session)| session.expired())
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        for id in expired {
+            sessions.remove(&id);
+        }
+        drop(sessions);
+        let expired_uploads: Vec<PendingImport> = {
+            let mut uploads = self.uploads.lock().unwrap_or_else(PoisonError::into_inner);
+            let expired: Vec<String> = uploads
+                .iter()
+                .filter(|(_, pending)| pending.created.elapsed() >= IDLE_TIMEOUT)
+                .map(|(id, _)| id.clone())
+                .collect();
+            expired
+                .into_iter()
+                .filter_map(|id| uploads.remove(&id))
+                .collect()
+        };
+        for pending in expired_uploads {
+            let _ = std::fs::remove_file(pending.file);
+        }
+    }
+}
+
+impl Drop for PlaygroundManager {
+    fn drop(&mut self) {
+        self.stopping.store(true, Ordering::Release);
+        let reaper = self
+            .reaper
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(reaper) = reaper {
+            let _ = reaper.join();
+        }
+        self.sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+}
+
+/** Extract the session cookie without accepting credentials from the URL. */
+pub(crate) fn session_token(headers: &axum::http::HeaderMap) -> Option<&str> {
+    let cookies = headers.get(axum::http::header::COOKIE)?.to_str().ok()?;
+    cookies.split(';').find_map(|cookie| {
+        let (name, value) = cookie.trim().split_once('=')?;
+        (name == SESSION_COOKIE).then_some(value)
+    })
+}
+
+/** A stable, path-safe directory name that does not reveal the username. */
+pub(crate) fn user_directory(user: &str) -> String {
+    coordinator_types::playground_user_directory(user)
+}
+
+/** Generate 256 bits of opaque session material without putting it in a URL. */
+fn random_token() -> String {
+    format!(
+        "{:032x}{:032x}",
+        QueryId::random().bits(),
+        QueryId::random().bits()
+    )
+}
+
+fn validate_file_name(name: &str) -> Result<(), Error> {
+    let valid = !name.is_empty()
+        && name.len() <= 4096
+        && !name.contains(['\\', '\0'])
+        && !name.chars().any(char::is_control)
+        && Path::new(name).components().all(|component| {
+            matches!(component, std::path::Component::Normal(part) if part != "." && part != "..")
+        });
+    if valid {
+        Ok(())
+    } else {
+        Err(Error::new(
+            ErrorCode::InvalidArgument,
+            "Playground file name must be a safe relative path",
+        ))
+    }
+}
+
+/** Ensure canonicalization cannot escape the user's root through a symlink. */
+fn ensure_inside(root: &Path, path: &Path) -> Result<(), Error> {
+    let root = std::fs::canonicalize(root)?;
+    let path = std::fs::canonicalize(path)?;
+    if path.starts_with(root) {
+        Ok(())
+    } else {
+        Err(Error::new(
+            ErrorCode::AccessDenied,
+            "Playground file path is outside its user root",
+        ))
+    }
+}
+
+fn collect_files(
+    root: &Path,
+    directory: &Path,
+    files: &mut Vec<FileMetadata>,
+) -> Result<(), Error> {
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        let metadata = std::fs::symlink_metadata(entry.path())?;
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if metadata.is_dir() {
+            collect_files(root, &entry.path(), files)?;
+        } else if metadata.is_file() {
+            let file_name = entry
+                .path()
+                .strip_prefix(root)
+                .expect("recursive file remains below its root")
+                .to_string_lossy()
+                .replace('\\', "/");
+            if !file_name.starts_with(".upload-") {
+                files.push(FileMetadata {
+                    file_name,
+                    size: metadata.len(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/** Select named CSV/TSV columns when treating the first record as a header improves the inferred schema. */
+fn import_format(path: &Path, format: InputFormat) -> InputFormat {
+    let header_name = match format.name() {
+        "csv" => "csv_with_column_names",
+        "tsv" => "tsv_with_column_names",
+        _ => return format,
+    };
+    let with_header = InputFormat::resolve(header_name).expect("named delimited formats exist");
+    let Ok(plain) = infer_upload_schema(path, format) else {
+        return format;
+    };
+    let Ok(named) = infer_upload_schema(path, with_header) else {
+        return format;
+    };
+    let useful_names = !named.is_empty()
+        && named.iter().enumerate().all(|(index, column)| {
+            let mut characters = column.name.chars();
+            characters
+                .next()
+                .is_some_and(|character| character.is_alphabetic() || character == '_')
+                && characters.all(|character| character.is_alphanumeric() || character == '_')
+                && named[..index]
+                    .iter()
+                    .all(|earlier| earlier.name != column.name)
+        });
+    let typed_rows = named.iter().any(|column| match &column.data_type {
+        DataType::Nothing => false,
+        DataType::Nullable(inner) if **inner == DataType::Nothing => false,
+        _ => true,
+    });
+    let better_types = plain.len() == named.len()
+        && plain
+            .iter()
+            .zip(&named)
+            .any(|(plain, named)| plain.data_type != named.data_type);
+    if useful_names && typed_rows && better_types {
+        with_header
+    } else {
+        format
+    }
+}
+
+/** Infer an upload preview through the same decoder and compression detection as `file()`. */
+fn infer_upload_schema(
+    path: &Path,
+    format: InputFormat,
+) -> coordinator::Result<coordinator_fileformat::input::InputSchema> {
+    let file = std::fs::File::open(path)?;
+    let reader = std::io::BufReader::new(file);
+    let mut reader = coordinator_fileformat::compression::Compression::Auto
+        .reader(Box::new(reader), &path.to_string_lossy())?;
+    format.infer_schema(
+        &mut reader,
+        coordinator_fileformat::input::InputConfig::default(),
+        &coordinator_fileformat::options::FormatOptions::default(),
+    )
+}
+
+fn table_stem(file_name: &str) -> String {
+    let mut stem = file_name;
+    for compression in [".gz", ".zst"] {
+        stem = stem.strip_suffix(compression).unwrap_or(stem);
+    }
+    stem = Path::new(stem)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or(stem);
+    let mut name: String = stem
+        .chars()
+        .map(|character| {
+            if character.is_alphanumeric() || character == '_' {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if name.is_empty() {
+        name = "imported_data".to_owned();
+    }
+    if name
+        .chars()
+        .next()
+        .is_some_and(|character| character.is_numeric())
+    {
+        name.insert(0, '_');
+    }
+    name
+}
+
+fn file_suffix(file_name: &str) -> String {
+    let (without_compression, compression) = [".gz", ".zst"]
+        .iter()
+        .find_map(|suffix| file_name.strip_suffix(suffix).map(|name| (name, *suffix)))
+        .unwrap_or((file_name, ""));
+    match without_compression.rsplit_once('.') {
+        Some((_, extension)) => format!(".{extension}{compression}"),
+        None => compression.to_owned(),
+    }
+}
+
+/** Public terminal operations exposed by an authenticated session. */
+#[derive(Clone)]
+pub(crate) struct ConsoleConnection {
+    session: Arc<ConsoleSession>,
+}
+
+impl ConsoleConnection {
+    pub(crate) fn new(session: Arc<ConsoleSession>) -> Self {
+        Self { session }
+    }
+
+    pub(crate) fn subscribe(&self) -> (Vec<u8>, broadcast::Receiver<Vec<u8>>) {
+        self.session.subscribe()
+    }
+
+    pub(crate) fn input(&self, bytes: &[u8]) -> std::io::Result<()> {
+        self.session.input(bytes)
+    }
+
+    pub(crate) fn resize(&self, columns: u16, rows: u16) -> Result<(), Error> {
+        self.session.resize(columns, rows)
+    }
+
+    pub(crate) fn is_alive(&self) -> bool {
+        self.session.alive.load(Ordering::Acquire)
+    }
+}

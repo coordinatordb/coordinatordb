@@ -1,0 +1,214 @@
+---
+title: "FROM and JOIN Clauses"
+description: "Read from tables, subqueries, and table functions using INNER, LEFT, RIGHT, FULL, CROSS, SEMI, ANTI, and NATURAL joins."
+---
+
+The `FROM` clause specifies the row sources of a query: tables, views, CTEs, subqueries, table functions, and joins between them. You can omit `FROM` entirely when evaluating constant expressions or scalar functions.
+
+## Syntax
+
+```sql
+FROM table_source [join_operator table_source [ON condition | USING (col, ...)]] ...
+```
+
+A `table_source` can be:
+
+- `[database.]table_name [[AS] alias]`
+- `(select_stmt) [[AS] alias [(col1, col2, ...)]]`
+- `table_function(arg, ...) [[AS] alias]`
+- `(join_tree)` — a parenthesized join controlling grouping order
+
+## Supported Join Types
+
+| Join Syntax | Behavior |
+| --- | --- |
+| `INNER JOIN` or `JOIN` | Keeps pairs of left and right rows matching the join condition. |
+| `LEFT [OUTER] JOIN` | Keeps all left rows; unmatched right columns become `NULL` (or type default when non-nullable cannot hold `NULL`). |
+| `RIGHT [OUTER] JOIN` | Keeps all right rows; unmatched left columns become `NULL`. |
+| `FULL [OUTER] JOIN` | Keeps all rows from both sides; unmatched columns on either side become `NULL`. |
+| `CROSS JOIN` or `,` | Cartesian product of left and right rows (takes no `ON` or `USING` clause). |
+| `[LEFT] SEMI JOIN` | Emits each left row once if at least one matching right row exists. |
+| `[LEFT] ANTI JOIN` | Emits each left row once if no matching right row exists. |
+| `NATURAL [INNER \| LEFT \| RIGHT \| FULL] JOIN` | Joins on all columns sharing the same name on both sides (cannot be combined with `ON`, `USING`, or `CROSS`). |
+
+> A single `FROM` clause supports at most **64** tables. Exceeding 64 tables raises `SQL_LIMIT_EXCEEDED`.
+
+## Sample Data
+
+The examples below reuse these `users` and `orders` tables:
+
+```sql
+CREATE TABLE users (
+    user_id UInt64,
+    name String
+)
+ENGINE = MergeColumns
+ORDER BY user_id;
+
+INSERT INTO users VALUES
+    (1, 'Alice'),
+    (2, 'Bob'),
+    (3, 'Carol');
+
+CREATE TABLE orders (
+    order_id UInt64,
+    user_id UInt64,
+    country String,
+    status String,
+    amount Int64
+)
+ENGINE = MergeColumns
+ORDER BY order_id;
+
+INSERT INTO orders VALUES
+    (101, 1, 'US', 'paid',    120),
+    (102, 1, 'US', 'pending',  80),
+    (103, 2, 'DE', 'paid',    250);
+```
+
+## Examples
+
+### Inner and Left Joins
+
+```sql
+SELECT
+    u.user_id,
+    u.name,
+    o.order_id,
+    o.amount
+FROM users AS u
+LEFT JOIN orders AS o ON u.user_id = o.user_id
+ORDER BY u.user_id, o.order_id;
+```
+
+| user_id | name | order_id | amount |
+| ---: | --- | ---: | ---: |
+| 1 | Alice | 101 | 120 |
+| 1 | Alice | 102 | 80 |
+| 2 | Bob | 103 | 250 |
+| 3 | Carol | NULL | NULL |
+
+### Semi and Anti Joins
+
+Use `SEMI JOIN` to test membership without duplicating left rows, and `ANTI JOIN` to find rows with no match:
+
+```sql
+-- Users who have placed at least one paid order
+SELECT u.user_id, u.name
+FROM users AS u
+SEMI JOIN orders AS o
+    ON u.user_id = o.user_id AND o.status = 'paid';
+```
+
+| user_id | name |
+| ---: | --- |
+| 1 | Alice |
+| 2 | Bob |
+
+```sql
+-- Users who have never placed an order
+SELECT u.user_id, u.name
+FROM users AS u
+ANTI JOIN orders AS o
+    ON u.user_id = o.user_id;
+```
+
+| user_id | name |
+| ---: | --- |
+| 3 | Carol |
+
+### `USING` and `NATURAL` Joins
+
+`USING (col, ...)` joins on equal column names and coalesces each shared column into a single unqualified column whose type is the strict least supertype of both sides (wrapped in `Nullable` for `FULL JOIN`):
+
+```sql
+SELECT user_id, u.name, o.amount
+FROM users AS u
+INNER JOIN orders AS o USING (user_id);
+```
+
+| user_id | name | amount |
+| ---: | --- | ---: |
+| 1 | Alice | 120 |
+| 1 | Alice | 80 |
+| 2 | Bob | 250 |
+
+### Subqueries with Column Aliases
+
+Derived tables can rename their output columns directly in the `FROM` clause with `AS alias(c1, c2, ...)`:
+
+```sql
+SELECT t.country, t.total_spent
+FROM (
+    SELECT country, sum(amount)
+    FROM orders
+    GROUP BY country
+) AS t(country, total_spent)
+ORDER BY t.total_spent DESC;
+```
+
+| country | total_spent |
+| --- | ---: |
+| DE | 250 |
+| US | 200 |
+
+### Table Functions as Sources
+
+Table functions can appear anywhere a table can appear, including inside joins:
+
+```sql
+SELECT n.number, u.name
+FROM numbers(1, 5) AS n
+LEFT JOIN users AS u ON u.user_id = n.number
+ORDER BY n.number;
+```
+
+| number | name |
+| ---: | --- |
+| 1 | Alice |
+| 2 | Bob |
+| 3 | Carol |
+| 4 | NULL |
+| 5 | NULL |
+
+### Parenthesized Joins
+
+Joins fold left-to-right by default. Use parentheses to group an explicit join subtree:
+
+```sql
+CREATE TABLE payments (
+    order_id UInt64,
+    method String
+)
+ENGINE = MergeColumns
+ORDER BY order_id;
+
+INSERT INTO payments VALUES
+    (101, 'card'),
+    (103, 'wire');
+
+SELECT u.user_id, o.order_id, p.method
+FROM users AS u
+LEFT JOIN (
+    orders AS o
+    INNER JOIN payments AS p ON o.order_id = p.order_id
+) ON u.user_id = o.user_id;
+```
+
+| user_id | order_id | method |
+| ---: | ---: | --- |
+| 1 | 101 | card |
+| 2 | 103 | wire |
+| 3 | NULL | NULL |
+
+## Notes on Outer Joins and Nullability
+
+- In `LEFT`, `RIGHT`, `FULL`, and `ANTI` joins, columns from a non-preserved side become `Nullable` where the type can be placed inside `Nullable` (and fall back to the type's default value for non-nullable composite types like `Array` or `Map`).
+- Index hints (`INDEXED BY` / `NOT INDEXED`) are not supported and raise a syntax error.
+
+## See Also
+
+- [Table Functions](../functions/table_functions.mdx)
+- [Subqueries](../expressions/subqueries.mdx)
+- [WITH Clause (CTEs)](./with.mdx)
+- [WHERE Clause](./where.mdx)

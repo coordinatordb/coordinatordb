@@ -1,0 +1,125 @@
+<coordinator>
+  <!-- Server data directory. Relative paths start in this file's directory. -->
+  <data_dir>data</data_dir>
+
+  <!-- Optional named local disks, volumes and policies. Relative paths start in
+       this file's directory. The data_dir disk and default volume/policy are implicit.
+  <storage_configuration>
+    <disks>
+      <cold><path>data-cold</path></cold>
+    </disks>
+    <volumes>
+      <cold_volume><disk>cold</disk></cold_volume>
+    </volumes>
+    <policies>
+      <cold_policy><volume>cold_volume</volume></cold_policy>
+    </policies>
+    <default_policy>default</default_policy>
+  </storage_configuration>
+  -->
+
+  <!-- Native-protocol listener. The command-line address option overrides both values;
+       port 0 asks the operating system for a free port. -->
+  <host>127.0.0.1</host>
+  <port>7400</port>
+
+  <!-- Optional native TLS. When enabled, every native client uses tls=true.
+       PEM paths start in this file's directory. Playground trusts certificate automatically.
+  <tls>
+    <enabled>true</enabled>
+    <certificate>server-cert.pem</certificate>
+    <private_key>server-key.pem</private_key>
+  </tls>
+  -->
+
+  <!-- Optional structured JSON Lines audit of authentication and statement outcomes.
+       SQL text and credentials are not written to this file. -->
+  <!-- <audit_log>logs/coordinator-audit.jsonl</audit_log> -->
+
+  <!-- Independent HTTP listener for SQL at / and Playground at /play. Only loopback
+       addresses are accepted; port 0 asks the operating system for a free port.
+       Users are read once at startup from users.xml beside this file by default.
+       Without configured users, loopback access is anonymous; configured users require
+       Basic authentication everywhere except /ping and the WebSocket, which uses its
+       user-bound session cookie. An explicit users_file must exist.
+       An optional per-user <select> allow-list limits reads of named tables, views,
+       and dictionaries; without it users retain full SELECT authority.
+       See users.xml.example. -->
+  <http>
+    <enabled>true</enabled>
+    <!-- Set to false to disable Playground while keeping HTTP SQL at /. -->
+    <playground_enabled>true</playground_enabled>
+    <host>127.0.0.1</host>
+    <port>7402</port>
+    <!-- <users_file>users.xml</users_file> -->
+    <!-- Largest single streamed Playground upload. -->
+    <max_playground_file_size>1G</max_playground_file_size>
+  </http>
+
+  <!-- Process-wide maintenance workers and scheduled-task budget per worker. -->
+  <background_threads>16</background_threads>
+  <background_tasks_per_thread>2</background_tasks_per_thread>
+
+  <!-- Bytes of part metadata, primary indexes, and delete masks retained per database;
+       0 disables retention. -->
+  <part_cache_bytes>64M</part_cache_bytes>
+
+  <!-- Bytes of decompressed column blocks retained per database, in a sharded LRU;
+       0 disables the block cache. Cached memory also counts toward max_server_memory. -->
+  <uncompressed_cache_bytes>0</uncompressed_cache_bytes>
+
+  <!-- Largest native-protocol payload, advertised to the client during HELLO. -->
+  <max_message_size>16M</max_message_size>
+
+  <!-- Process-wide tracked memory and admission limits. Zero is unlimited for
+       memory and concurrent queries; max_clients must be positive. -->
+  <max_server_memory>0</max_server_memory>
+  <max_running_queries>0</max_running_queries>
+  <max_clients>4096</max_clients>
+
+  <!-- Collect live native sessions for system.client_connections; false avoids per-query
+       registry synchronization and leaves the table empty. -->
+  <collect_connection_metrics>true</collect_connection_metrics>
+
+  <!-- Default statement deadline in seconds; 0 disables it. -->
+  <max_query_time>0</max_query_time>
+
+  <!-- Per-statement spill thresholds; 0 keeps sort/group-by in memory. -->
+  <max_sort_memory>0</max_sort_memory>
+  <max_group_by_memory>0</max_group_by_memory>
+
+  <!-- File logging and rotation. Relative paths start in this file's directory. -->
+  <logger>
+      <!-- Possible levels and the events written to the files:
+          none: no file events.
+          fatal: Fatal only.
+          error: Error and Fatal.
+          warning: Warning, Error, and Fatal.
+          information: Information, Warning, Error, and Fatal.
+          debug: Debug, Information, Warning, Error, and Fatal (default).
+          Omitting level uses debug.
+          Console messages and the structured query journal are independent. -->
+      <level>debug</level>
+
+      <!-- General diagnostic destination. Parent directories are created as needed.
+          Must differ from errorlog and its numbered archives. -->
+      <log>logs/coordinator-server.log</log>
+
+      <!-- Error and Fatal destination, subject to level; these records also go to log.
+          Must differ from log and its numbered archives. -->
+      <errorlog>logs/coordinator-server.err.log</errorlog>
+
+      <!-- Positive rotation threshold for each destination.
+          B or no suffix means bytes; K/KB/KiB, M/MB/MiB, G/GB/GiB use 1024.
+          Units ignore case; 1000M means 1,048,576,000 bytes.
+          The resulting byte count must fit in an unsigned 64-bit integer.
+          A record is never split: an oversized record may exceed the threshold. -->
+      <size>1000M</size>
+
+      <!-- Maximum uncompressed archives per destination: .1 is the newest.
+          A nonnegative integer fitting the platform's usize is required;
+          0 keeps no archives.
+          Lowering this value removes excess archives at startup. -->
+      <count>10</count>
+  </logger>
+</coordinator>

@@ -1,0 +1,221 @@
+setup	CREATE TABLE t (i Int32, n Nullable(Int32), s String, ns Nullable(String)) ENGINE = Memory	
+setup	INSERT INTO t VALUES (1, 1, 'Hello', 'a'), (2, NULL, 'héllo', NULL), (-3, 3, '', 'xyz')	
+SELECT length('héllo'), OCTET_LENGTH('héllo'), upper('héllo'), lower('HÉLLO')	UInt64	UInt64	String	String\n6	6	HéLLO	hÉllo
+SELECT substr('hello', 2), substr('hello', 2, 2), substr('hello', -3), substr('hello', -3, 2), substr('hello', 0), substr('hello', 0, 2)	String	String	String	String	String	String\nello	el	llo	ll		
+SELECT substring('hello', 2, 3), SUBSTR('hello', 1, 1)	String	String\nell	h
+SELECT instr('Hello', 'L'), instr('abc', ''), instr('abc', 'z')	UInt64	UInt64	UInt64\n3	1	0
+SELECT replace('aXbX', 'X', 'y'), replace('aaa', 'a', 'b')	String	String\nayby	bbb
+SELECT concat('a', 1, 'b'), concat('a', NULL)	String	Nullable(Nothing)\na1b	\N
+SELECT concat_ws(',', 'a', 'b'), concat_ws(',', 'a', NULL, 'b')	String	Nullable(Nothing)\na,b	\N
+SELECT trim('  a  '), ltrim('  a'), rtrim('a  ')	String	String	String\na	a	a
+SELECT hex('abc'), hex(255), unhex('616263'), char(65, 66)	String	String	String	String\n616263	FF	abc	AB
+SELECT length(s), upper(s), substr(s, 2) FROM t ORDER BY i	UInt64	String	String\n0		\n5	HELLO	ello\n6	HéLLO	éllo
+SELECT length(ns), upper(ns) FROM t ORDER BY i	Nullable(UInt64)	Nullable(String)\n3	XYZ\n1	A\n\N	\N
+SELECT abs(-5), sign(-3), round(2.5), round(-2.5), round(15, -1), ceil(1.2), floor(-1.2), trunc(-1.7)	UInt8	Int8	Float64	Float64	UInt8	Float64	Float64	Float64\n5	-1	2	-2	20	2	-2	-1
+SELECT log10(100), log2(8), sqrt(16), pow(2, 10), power(2, 3)	Float64	Float64	Float64	Float64	Float64\n2	3	4	1024	8
+SELECT mod(-7, 3), mod(7.5, 2), pi(), degrees(pi()), radians(180)	Int16	Float64	Float64	Float64	Float64\n-1	1.5	3.141592653589793	180	3.141592653589793
+SELECT abs(i), sign(i), mod(i, 2) FROM t ORDER BY i	UInt32	Int8	Int16\n3	-1	-1\n1	1	1\n2	1	0
+SELECT coalesce(NULL, 1), coalesce(n, 0) FROM t ORDER BY i	UInt8	Int32\n1	3\n1	1\n1	0
+SELECT ifNull(n, -1), IFNULL(n, -2), nullIf(i, 1) FROM t ORDER BY i	Int32	Int32	Nullable(Int32)\n3	3	-3\n1	1	\N\n-1	-2	2
+SELECT if(i > 0, 'pos', 'neg') FROM t ORDER BY i	String\nneg\npos\npos
+SELECT count(), sum(i), min(i), max(i), avg(i) FROM t	UInt64	Int64	Int32	Int32	Float64\n3	0	-3	2	0
+SELECT count(n), sum(n), min(n), max(n) FROM t	UInt64	Nullable(Int64)	Nullable(Int32)	Nullable(Int32)\n2	4	1	3
+SELECT groupConcat(s) FROM (SELECT s FROM t ORDER BY i)	String\nHellohéllo
+SELECT date('2024-01-02'), DATE(1), date(1700000000), date(NULL)	Date	Date	Date	Nullable(Nothing)\n2024-01-02	1970-01-02	2023-11-14	\N
+SELECT timeDiff(toDate('2024-01-01'), toDate('2024-01-02')), TIMEDIFF(toDate('2024-01-02'), toDate('2024-01-01'))	Int64	Int64\n86400	-86400
+SELECT timediff(toDateTime64('2024-01-01 00:00:00.900',3),toDateTime64('2024-01-01 00:00:01.100',3))	Int64\n1
+SELECT timediff('2024-01-01','2024-01-02')	!ILLEGAL_TYPE_OF_ARGUMENT
+SELECT timediff(toDate('2024-01-01'),toDate('2024-01-02'),'UTC')	!NUMBER_OF_ARGUMENTS_DOESNT_MATCH
+SELECT format('{1}:{0}:{1}',12,'x'), format('{{ {} }}', 'x'), format('{}', 1, 2)	String	String	String\nx:12:x	{ x }	1
+SELECT format('{}|{}',toDate('2024-01-01'),[1,2]), format('{}',NULL)	String	Nullable(Nothing)\n2024-01-01|[1,2]	\N
+SELECT printf('%s:%d:%04x:%.2f:%%','x',-2,31,1.25)	String\nx:-2:001f:1.25:%
+SELECT printf('%*.*f',8,2,1.25)	!NUMBER_OF_ARGUMENTS_DOESNT_MATCH
+SELECT printf('%d',toUInt64(18446744073709551615)), printf('%s',NULL)	String	Nullable(Nothing)\n-1	\N
+SELECT printf('%d')	!NUMBER_OF_ARGUMENTS_DOESNT_MATCH
+SELECT printf('%d',1,2)	!NUMBER_OF_ARGUMENTS_DOESNT_MATCH
+SELECT json_array_length('[1,2,null,{"x":1},[3]]'), JSON_ARRAY_LENGTH('[]'), JSONArrayLength('{}'), json_array_length('bad'), json_array_length(NULL)	Nullable(UInt64)	Nullable(UInt64)	Nullable(UInt64)	Nullable(UInt64)	Nullable(Nothing)\n5	0	\N	\N	\N
+SELECT json_array_length('[1,]'),json_array_length('[NaN]'),json_array_length('["\\uD800"]'),json_array_length('["a",{"k":[true,false]}]')	Nullable(UInt64)	Nullable(UInt64)	Nullable(UInt64)	Nullable(UInt64)\n\N	\N	\N	2
+SELECT json_array_length('[1]','$')	!NUMBER_OF_ARGUMENTS_DOESNT_MATCH
+SELECT json_array_length(1)	!ILLEGAL_TYPE_OF_ARGUMENT
+SELECT UPPER('abc'), ABS(-2), IFNULL(NULL,3), DATE('2024-01-01')	String	UInt8	UInt8	Date\nABC	2	3	2024-01-01
+SELECT FORMAT('{}',1)	!UNKNOWN_FUNCTION
+SELECT PRINTF('%d',1)	!UNKNOWN_FUNCTION
+SELECT TOTYPENAME(1)	!UNKNOWN_FUNCTION
+SELECT MULTIIF(1,2,3)	!UNKNOWN_FUNCTION
+SELECT TRIM(' a ')	String\na
+SELECT ltrim(' a'),rtrim('a ')	String	String\na	a
+SELECT jsonArrayLength('[1]')	!UNKNOWN_FUNCTION
+SELECT coalesce(),coalesce(1),coalesce(NULL,NULL),coalesce(NULL,2,3)	Nullable(Nothing)	UInt8	Nullable(Nothing)	UInt8\n\N	1	\N	2
+SELECT multiIf(0,'a',1,'b','c'),caseWithExpression(2,1,'a',2,'b','c')	String	String\nb	b
+SELECT match('ABC','(?i)b'),match('a\nb','a.b'),'abc' REGEXP '^a.*c$'	UInt8	UInt8	UInt8\n1	1	1
+SELECT 'ABC' LIKE 'a%',like('abc','a%'),'café' LIKE 'caf_','a%b' LIKE 'a\\%b'	UInt8	UInt8	UInt8	UInt8\n0	1	1	1
+SELECT i, first_value(n) OVER (ORDER BY i), last_value(n) OVER (ORDER BY i) FROM t ORDER BY i	Int32	Nullable(Int32)	Nullable(Int32)\n-3	3	3\n1	3	1\n2	3	1
+SELECT any(n), anyLast(n),first_value(n),last_value(n) FROM (SELECT n FROM t ORDER BY i)	Nullable(Int32)	Nullable(Int32)	Nullable(Int32)	Nullable(Int32)\n3	1	3	1
+SELECT countDistinct(s),sumIf(i,i>0),sumDistinctIf(i,i>0),maxIf(i,i<0) FROM t	UInt64	Int64	Int64	Int32\n3	3	3	-3
+SELECT count(s) FILTER (WHERE i>0),sum(DISTINCT i) FROM t	UInt64	Int64\n2	0
+SELECT greatest(1,2,3),least('b','a'),log(1),ln(1),round(log(100),6)	UInt8	String	Float64	Float64	Float64\n3	a	0	0	4.60517
+SELECT min(1,2)	!NUMBER_OF_ARGUMENTS_DOESNT_MATCH
+SELECT i, sum(DISTINCT n) OVER (ORDER BY i),sumDistinct(n) OVER (ORDER BY i),first_value(n) FILTER(WHERE n>1) OVER(ORDER BY i) FROM t ORDER BY i	Int32	Nullable(Int64)	Nullable(Int64)	Nullable(Int32)\n-3	3	3	3\n1	4	4	3\n2	4	4	3
+SELECT groupConcat(s, '-') FROM (SELECT s FROM t ORDER BY i)	String\nHello-héllo
+SELECT group_concat(s, s) FROM t	!ILLEGAL_TYPE_OF_ARGUMENT
+SELECT string_agg(s, concat('-', '')) FROM t	!ILLEGAL_TYPE_OF_ARGUMENT
+SELECT groupConcat(s, CAST('-' AS String)) FROM t	!ILLEGAL_TYPE_OF_ARGUMENT
+SELECT groupConcat(s, currentDatabase()) FROM t	!ILLEGAL_TYPE_OF_ARGUMENT
+SELECT groupConcat(s, s) OVER () FROM t	!ILLEGAL_TYPE_OF_ARGUMENT
+SELECT groupConcatIf(s, s, i > 0) FROM t	!NUMBER_OF_ARGUMENTS_DOESNT_MATCH
+SELECT groupConcatState(s, s) FROM t	!NUMBER_OF_ARGUMENTS_DOESNT_MATCH
+SELECT groupConcat(DISTINCT s, '-') FROM t	!NUMBER_OF_ARGUMENTS_DOESNT_MATCH
+SELECT groupConcatDistinct(s, '-') FROM t	!NUMBER_OF_ARGUMENTS_DOESNT_MATCH
+SELECT toTypeName(CAST('', 'AggregateFunction(groupConcat, String, String)'))	!NUMBER_OF_ARGUMENTS_DOESNT_MATCH
+SELECT groupConcat(s, '-') FROM (SELECT '' s UNION ALL SELECT '')	String\n
+SELECT groupConcat(s, '-') FROM (SELECT CAST('', 'Nullable(String)') s UNION ALL SELECT CAST('', 'Nullable(String)'))	Nullable(String)\n
+SELECT groupConcat(s, '-') FROM (SELECT CAST('', 'Nullable(String)') s WHERE 0)	Nullable(String)\n\N
+SELECT identity(5), ignore(1, 'x'), materialize(5), throwIf(0), isConstant(1), defaultValueOfTypeName('Int32'), length(defaultValueOfTypeName('String'))	UInt8	UInt8	UInt8	UInt8	UInt8	Int32	UInt64\n5	0	5	0	1	0	0
+SELECT hex(toStringCutToZero(unhex('61006200'))), assumeNotNull(toNullable(3)), toNullable(3), isNullable(toNullable(3)), isZeroOrNull(NULL)	String	UInt8	Nullable(UInt8)	UInt8	UInt8\n61	3	3	1	1
+SELECT isFinite(1.5), isInfinite(1/0), isNaN(0/0), isZeroOrNull(0)	UInt8	UInt8	UInt8	UInt8\n1	1	1	1
+SELECT empty(''), notEmpty('x'), lengthUTF8('café'), lowerUTF8('ABCñ'), upperUTF8('abcñ')	UInt8	UInt8	UInt64	String	String\n1	1	4	abcñ	ABCÑ
+SELECT lowerUTF8('AΣ'), extract('ab', '(a(b))')	String	String\naς	ab
+SELECT position('abcabc', 'bc'), positionUTF8('ééabc', 'abc'), positionCaseInsensitive('ABCabc', 'bca'), position('abc', '')	UInt64	UInt64	UInt64	UInt64\n2	3	2	1
+SELECT startsWith('abc', 'ab'), endsWith('abc', 'bc'), left('abcdef', 3), right('abcdef', -3), length(left('abc', 0)), length(right('abc', 0))	UInt8	UInt8	String	String	UInt64	UInt64\n1	1	abc	def	0	0
+SELECT leftPad('abc', 6), leftPad('abc', 6, 'xy'), rightPad('abc', 6), repeat('ab', 3), length(repeat('ab', 0))	String	String	String	String	UInt64\n   abc	xyxabc	abc   	ababab	0
+SELECT reverse('abc'), reverseUTF8('abcrésumé'), hex(reverse(unhex('610062')))	String	String	String\ncba	émusércba	620061
+SELECT splitByChar(',', 'a,b,,c'), splitByString('::', 'a::b::::c'), splitByRegexp('[ ,]+', 'a,b  c'), splitByWhitespace('  a\tb\n c ')	Array(String)	Array(String)	Array(String)	Array(String)\n['a','b','','c']	['a','b','','c']	['a','b','c']	['a','b','c']
+SELECT extract('abc123def', '[0-9]+'), extractAll('a1b22', '[0-9]+'), extractGroups('abc123', '([a-z]+)([0-9]+)'), extractAllGroups('a1b22', '([a-z])([0-9]+)')	String	Array(String)	Array(String)	Array(Array(String))\n123	['1','22']	['abc','123']	[['a','1'],['b','22']]
+SELECT base64Encode('hello'), hex(base64Decode('aGVsbG8=')), length(tryBase64Decode('!')), length(tryBase64Decode(''))	String	String	UInt64	UInt64\naGVsbG8=	68656C6C6F	0	0
+SELECT bitAnd(12, 10), bitOr(12, 10), bitXor(12, 10), bitNot(toUInt8(12)), bitShiftLeft(1, 3), bitShiftRight(-8, 1), bitCount(toInt8(-1))	UInt8	UInt8	UInt8	UInt8	UInt8	Int8	UInt8\n8	14	6	243	8	-4	8
+SELECT cityHash64('Moscow'), cityHash64(toUInt64(1)), sipHash64('x'), xxHash64('x')	UInt64	UInt64	UInt64	UInt64\n12507901496292878638	10577349846663553072	6982149393400456965	6665539201184043299
+SELECT hex(MD5('x')), hex(SHA1('x')), hex(SHA256('x')), hex(SHA512('x'))	String	String	String	String\n9DD4E461268C8034F5C8564E155C67A6	11F6AD8EC52A2984ABAAFD7C3B516503785C2072	2D711642B726B04401627CA9FBAC32F5C8530FB1903CC4DB02258717921A4881	A4ABD4448C49562D828115D13A1FCCEA927F52B4D5459297F8B43E42DA89238BC13626E43DCB38DDB082488927EC904FB42057443983E88585179D50551AFE62
+SELECT groupArray(number), groupArray(3)(number), groupUniqArray(number % 3), argMin(number, -number), argMax(number, -number) FROM numbers(10)	Array(UInt64)	Array(UInt64)	Array(UInt8)	UInt64	UInt64\n[0,1,2,3,4,5,6,7,8,9]	[0,1,2]	[0,1,2]	9	0
+SELECT uniq(number), uniqCombined(number), uniqHLL12(number), uniqTheta(number), uniqExact(number) FROM numbers(100)	UInt64	UInt64	UInt64	UInt64	UInt64\n100	100	98	100	100
+SELECT uniq(number), uniqCombined(number), uniqHLL12(number), uniqTheta(number) FROM numbers(10000)	UInt64	UInt64	UInt64	UInt64\n10000	10020	9037	10013
+SELECT uniqCombined(number), uniqCombined(12)(number), uniqCombined(20)(number), uniqHLL12(number) FROM numbers(100000)	UInt64	UInt64	UInt64	UInt64\n100314	98160	100088	101344
+SELECT quantile(number), quantile(0.25)(number), quantiles(0, 0.5, 1)(number), median(number) FROM numbers(10)	Float64	Float64	Array(Float64)	Float64\n4.5	2.25	[0,4.5,9]	4.5
+SELECT quantileExact(number), quantileExact(0.25)(number), quantilesExact(0, 0.5, 1)(number) FROM numbers(10)	UInt64	UInt64	Array(UInt64)\n5	2	[0,5,9]
+SELECT quantileTDigest(number), quantileTDigest(0.25)(number), quantilesTDigest(0, 0.5, 1)(number), medianTDigest(number) FROM numbers(10)	Float32	Float32	Array(Float32)	Float32\n4	2	[0,4,9]	4
+SELECT quantile(0.5)(x), toTypeName(quantile(0.5)(x)) FROM (SELECT toDecimal64(1.5, 2) AS x)	Decimal(18, 2)	String\n1.5	Decimal(18, 2)
+SELECT quantileTDigest(0.5)(toDecimal64(1.5, 2))	!ILLEGAL_TYPE_OF_ARGUMENT
+SELECT topK(2)(number % 2), topKWeighted(2)(number % 2, 1) FROM numbers(101)	Array(UInt8)	Array(UInt8)\n[0,1]	[0,1]
+SELECT topK(2, 1, 'counts')(number % 2), topKWeighted(2, 1, 'counts')(number % 2, 1) FROM numbers(101)	Array(Tuple(item UInt8, count UInt64, error UInt64))	Array(Tuple(item UInt8, count UInt64, error UInt64))\n[(0,51,0),(1,50,0)]	[(0,51,0),(1,50,0)]
+SELECT toTypeName(quantile(x)), toTypeName(quantileTDigest(x)), toTypeName(uniqCombined(x)), toTypeName(topK(x)) FROM (SELECT toNullable(1) AS x)	String	String	String	String\nNullable(Float64)	Nullable(Float32)	Nullable(UInt64)	Array(UInt8)
+SELECT toTypeName(quantile(d)), quantile(d) FROM (SELECT toDate('2020-01-02') AS d)	String	Date\nDate	2020-01-02
+SELECT quantiles(number) FROM numbers(10)	!NUMBER_OF_ARGUMENTS_DOESNT_MATCH
+SELECT uniqCombined(11)(number) FROM numbers(10)	!ARGUMENT_OUT_OF_BOUND
+SELECT topK(0)(number) FROM numbers(10)	!ARGUMENT_OUT_OF_BOUND
+SELECT topKWeighted(2)('x', 1.5)	!ILLEGAL_TYPE_OF_ARGUMENT
+SELECT hex(groupArrayState(number)), hex(groupUniqArrayState(number % 3)), hex(argMinState(number, -number)), hex(argMaxState(number, -number)) FROM numbers(3)	String	String	String	String\n03000000000000000001000000000000000200000000000000	03000102	01020000000000000001FEFFFFFFFFFFFFFF	010000000000000000010000000000000000
+SELECT hex(uniqState(number)), hex(uniqCombinedState(number)), hex(uniqHLL12State(number)) FROM numbers(10)	String	String	String\n000A000000007518F0A82CCBC23487C6A393D5F1F4F7E7830665CED8F809DDD168E475554CD573457CC7	010A000000002CCBC234E7830665CED8F8097518F0A875554CD573457CC7DDD168E487C6A393D5F1F4F7	000A0000000000000000010000000000000002000000000000000300000000000000040000000000000005000000000000000600000000000000070000000000000008000000000000000900000000000000
+SELECT hex(uniqThetaState(number)) FROM numbers(1)	String\n1001030300001ACC93E56B61EEC8804420
+SELECT toTypeName(quantileState(0.5)(number)), hex(quantileExactState(0.5)(number)), hex(quantileTDigestState(0.5)(number)) FROM numbers(10)	String	String	String\nAggregateFunction(quantile(0.5), UInt64)	0A0000000000000000010000000000000002000000000000000300000000000000040000000000000005000000000000000600000000000000070000000000000008000000000000000900000000000000	0A000000000000803F0000803F0000803F000000400000803F000040400000803F000080400000803F0000A0400000803F0000C0400000803F0000E0400000803F000000410000803F000010410000803F
+SELECT hex(topKState(2, 1, 'counts')(toString(number % 2))), hex(topKWeightedState(2, 1, 'counts')(toString(number % 2), 1)) FROM numbers(101)	String	String\n0201303300013132001000000000000000000000000000000000	0201303300013132001000000000000000000000000000000000
+SELECT groupArrayMerge(s) FROM (SELECT groupArrayState(number) AS s FROM numbers(3))	Array(UInt64)\n[0,1,2]
+SELECT groupArrayMerge(2)(s) FROM (SELECT groupArrayState(2)(number) AS s FROM numbers(10))	Array(UInt64)\n[0,1]
+SELECT groupUniqArrayMerge(2)(s) FROM (SELECT groupUniqArrayState(2)(number) AS s FROM numbers(10))	Array(UInt64)\n[0,1]
+SELECT uniqCombinedMerge(s) FROM (SELECT uniqCombinedState(number) AS s FROM numbers(10000))	UInt64\n10020
+SELECT uniqHLL12Merge(s) FROM (SELECT uniqHLL12State(number) AS s FROM numbers(10000))	UInt64\n9037
+SELECT quantileMerge(0.5)(s) FROM (SELECT quantileState(0.5)(number) AS s FROM numbers(10))	Float64\n4.5
+SELECT quantileExactMerge(0.5)(s) FROM (SELECT quantileExactState(0.5)(number) AS s FROM numbers(10))	UInt64\n5
+SELECT quantileTDigestMerge(0.5)(s) FROM (SELECT quantileTDigestState(0.5)(number) AS s FROM numbers(10))	Float32\n4
+SELECT finalizeAggregation(CAST(unhex('01012CCBC234') AS AggregateFunction(uniqCombined, UInt64)))	UInt64\n1
+SELECT finalizeAggregation(CAST(unhex('1001030300001ACC93649F00331E40E803') AS AggregateFunction(uniqTheta, UInt64)))	UInt64\n1
+SELECT throwIf(1, 'failure')	!FUNCTION_THROW_IF_VALUE_IS_NON_ZERO
+SELECT toTypeName(rand()), toTypeName(rand64()), toTypeName(randomFixedString(3)), length(randomFixedString(3)), length(randomString(4)), length(randomPrintableASCII(4))	String	String	String	UInt64	UInt64	UInt64\nUInt32	UInt64	FixedString(3)	3	4	4
+SELECT toTypeName(generateUUIDv4())	String\nUUID
+SELECT randomString(-1)	!TOO_LARGE_STRING_SIZE
+SELECT groupArrayInsertAt(toString(number), number * 2), hex(groupArrayInsertAtState(toString(number), number * 2)) FROM numbers(3)	Array(String)	String\n['0','','1','','2']	050001300100013101000132
+SELECT groupArrayInsertAt('-', 5)(toString(number), number * 2), hex(groupArrayInsertAtState('-', 5)(toString(number), number * 2)) FROM numbers(4)	Array(String)	String\n['0','-','1','-','2']	050001300100013101000132
+SELECT groupArrayLast(3)(number), hex(groupArrayLastState(3)(number)) FROM numbers(6)	Array(UInt64)	String\n[3,4,5]	030300000000000000040000000000000005000000000000000600000000000000
+SELECT groupArrayLast(3)(number), hex(groupArrayLastState(3)(number)) FROM numbers(4)	Array(UInt64)	String\n[3,1,2]	030300000000000000010000000000000002000000000000000400000000000000
+SELECT groupArraySample(3, 42)(number), hex(groupArraySampleState(3, 42)(number)) FROM numbers(6)	Array(UInt64)	String\n[3,1,5]	0303000000000000000100000000000000050000000000000006000000000000002A363336343133363232333834363739333030352030203135363839383937383634353736343931383135
+SELECT groupArraySorted(3)(number % 5), hex(groupArraySortedState(3)(number % 5)) FROM numbers(8)	Array(UInt8)	String\n[0,0,1]	03010000
+SELECT length(groupArrayIntersect(a)), toTypeName(groupArrayIntersect(a)) FROM (SELECT [3,1,2,2] AS a UNION ALL SELECT [2,3,4] UNION ALL SELECT [3,2,5])	UInt64	String\n2	Array(UInt8)
+SELECT sumMapWithOverflow(k, v), toTypeName(sumMapWithOverflow(k, v)) FROM (SELECT ['a','b'] AS k, [toUInt8(250),toUInt8(10)] AS v UNION ALL SELECT ['a'], [toUInt8(10)])	Tuple(Array(String), Array(UInt8))	String\n(['a','b'],[4,10])	Tuple(Array(String), Array(UInt8))
+SELECT sumMapWithOverflow((['a','b'],[toUInt8(250),toUInt8(10)]))	Tuple(Array(String), Array(UInt8))\n(['a','b'],[250,10])
+SELECT sumMapWithOverflow(k,v), toTypeName(sumMapWithOverflow(k,v)), hex(sumMapWithOverflowState(k,v)) FROM (SELECT ['a','b'] AS k, [toNullable(toUInt8(250)),NULL] AS v UNION ALL SELECT ['a','b'], [toNullable(toUInt8(10)),toNullable(toUInt8(5))])	Tuple(Array(String), Array(UInt8))	String	String\n(['a','b'],[4,5])	Tuple(Array(String), Array(UInt8))	0201610004010000000000000162000500000000000000
+SELECT sumMapWithOverflow(k,v), toTypeName(sumMapWithOverflow(k,v)), hex(sumMapWithOverflowState(k,v)) FROM (SELECT ['a'] AS k, [CAST(NULL AS Nullable(UInt8))] AS v)	Tuple(Array(String), Array(UInt8))	String	String\n([],[])	Tuple(Array(String), Array(UInt8))	01016101
+SELECT anyHeavy(s), hex(anyHeavyState(s)) FROM (SELECT 'a' AS s UNION ALL SELECT 'b' UNION ALL SELECT 'a' UNION ALL SELECT 'a')	String	String\na	0200000061000200000000000000
+SELECT avgWeighted(x,w), hex(avgWeightedState(x,w)) FROM (SELECT 4 AS x, 1 AS w UNION ALL SELECT 1, 0 UNION ALL SELECT 10, 2)	Float64	String\n8	180000000000000003
+SELECT avgWeighted(x,w) FROM (SELECT 0 AS x, 0 AS w UNION ALL SELECT 1, 0)	Float64\nnan
+SELECT sumCount(x), toTypeName(sumCount(x)), hex(sumCountState(x)) FROM (SELECT toInt16(2) AS x UNION ALL SELECT toInt16(3))	Tuple(Int64, UInt64)	String	String\n(5,2)	Tuple(Int64, UInt64)	050000000000000002
+SELECT sumCount(x), toTypeName(sumCount(x)), hex(sumCountState(x)) FROM (SELECT toNullable(toInt16(2)) AS x UNION ALL SELECT CAST(NULL AS Nullable(Int16)))	Tuple(Int64, UInt64)	String	String\n(2,1)	Tuple(Int64, UInt64)	020000000000000001
+SELECT sumCount(x), toTypeName(sumCount(x)), hex(sumCountState(x)) FROM (SELECT toNullable(toInt16(2)) AS x WHERE 0)	Tuple(Int64, UInt64)	String	String\n(0,0)	Tuple(Int64, UInt64)	000000000000000000
+SELECT sumCount(x), toTypeName(sumCount(x)), hex(sumCountState(x)) FROM (SELECT CAST(NULL AS Nullable(Int16)) AS x UNION ALL SELECT CAST(NULL AS Nullable(Int16)))	Tuple(Int64, UInt64)	String	String\n(0,0)	Tuple(Int64, UInt64)	000000000000000000
+SELECT corr(x,y), covarPop(x,y), covarSamp(x,y), stddevPop(x), stddevSamp(x), varPop(x), varSamp(x) FROM (SELECT 1 AS x, 2 AS y UNION ALL SELECT 2, 4 UNION ALL SELECT 3, 8)	Float64	Float64	Float64	Float64	Float64	Float64	Float64\n0.9819805060619657	2	3	0.816496580927726	1	0.6666666666666666	1
+SELECT hex(corrState(x,y)), hex(covarPopState(x,y)), hex(covarSampState(x,y)), hex(stddevPopState(x)), hex(stddevSampState(x)), hex(varPopState(x)), hex(varSampState(x)) FROM (SELECT 1 AS x, 2 AS y UNION ALL SELECT 2, 4 UNION ALL SELECT 3, 8)	String	String	String	String	String	String	String\n000000000000084000000000000018400000000000002C4000000000000041400000000000002C400000000000005540	000000000000084000000000000018400000000000002C400000000000004140	000000000000084000000000000018400000000000002C400000000000004140	000000000000084000000000000018400000000000002C40	000000000000084000000000000018400000000000002C40	000000000000084000000000000018400000000000002C40	000000000000084000000000000018400000000000002C40
+SELECT varPop(x), varSamp(x), covarPop(x,x), covarSamp(x,x), corr(x,x) FROM (SELECT toInt64(1) AS x)	Float64	Float64	Float64	Float64	Float64\n0	nan	0	nan	nan
+SELECT quantileDeterministic(number, number+1), quantilesDeterministic(0,0.5,1)(number,number+1), medianDeterministic(number,number+1), hex(quantileDeterministicState(number,number+1)) FROM numbers(10)	Float64	Array(Float64)	Float64	String\n4.5	[0,4.5,9]	4.5	0A000000000000000A0000000000000000000000000000002CCBC234000000000100000000000000E7830665000000000200000000000000CED8F8090000000003000000000000007518F0A800000000040000000000000075554CD500000000050000000000000073457CC7000000000600000000000000DDD168E400000000070000000000000087C6A393000000000800000000000000D5F1F4F70000000009000000000000000DD348250000000000
+SELECT right(hex(quantileDeterministicState(number,number+1)),2), length(hex(quantileDeterministicState(number,number+1))), quantileDeterministic(number,number+1) FROM numbers(10000)	String	UInt64	Float64\n01	160930	5014.5
+SELECT quantileExactWeighted(x,w), quantilesExactWeighted(0,0.5,1)(x,w), medianExactWeighted(x,w), hex(quantileExactWeightedState(x,w)) FROM (SELECT 1 AS x, toUInt64(1) AS w UNION ALL SELECT 2, toUInt64(2) UNION ALL SELECT 3, toUInt64(1))	UInt8	Array(UInt8)	UInt8	String\n2	[1,2,3]	2	03010100000000000000020200000000000000030100000000000000
+SELECT quantileTDigestWeighted(x,w), quantilesTDigestWeighted(0,0.5,1)(x,w), medianTDigestWeighted(x,w), hex(quantileTDigestWeightedState(x,w)) FROM (SELECT 1 AS x, toUInt64(1) AS w UNION ALL SELECT 2, toUInt64(2) UNION ALL SELECT 3, toUInt64(1))	Float32	Array(Float32)	Float32	String\n2	[1,2,3]	2	030000803F0000803F0000004000000040000040400000803F
+SELECT quantileTiming(x), quantilesTiming(0,0.5,1)(x), medianTiming(x), hex(quantileTimingState(x)) FROM (SELECT 1 AS x UNION ALL SELECT 2 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 30001)	Float32	Array(Float32)	Float32	String\n2	[1,2,30000]	2	01050001000200020003003075
+SELECT quantileTimingWeighted(x,w), quantilesTimingWeighted(0,0.5,1)(x,w), medianTimingWeighted(x,w), hex(quantileTimingWeightedState(x,w)) FROM (SELECT 1 AS x, toUInt64(1) AS w UNION ALL SELECT 2, toUInt64(2) UNION ALL SELECT 3, toUInt64(1))	Float32	Array(Float32)	Float32	String\n2	[1,2,3]	2	0104000100020002000300
+SELECT quantileExactWeighted(0.5)(1, -1)	!ILLEGAL_TYPE_OF_ARGUMENT
+SELECT quantileTimingWeighted(0.5)(1, -1)	!ILLEGAL_TYPE_OF_ARGUMENT
+SELECT quantileDeterministicMerge(s) FROM (SELECT quantileDeterministicState(number,number+1) AS s FROM numbers(10))	Float64\n4.5
+SELECT quantileDeterministicMerge(s) FROM (SELECT quantileDeterministicState(number,number+1) AS s FROM numbers(9000) UNION ALL SELECT quantileDeterministicState(number+9000,number+9001) FROM numbers(9000))	Float64\n9202
+SELECT quantileExactWeightedMerge(s) FROM (SELECT quantileExactWeightedState(number,toUInt64(1)) AS s FROM numbers(10))	UInt64\n4
+SELECT quantileTimingMerge(s) FROM (SELECT quantileTimingState(number) AS s FROM numbers(10))	Float32\n5
+SELECT uniqCombined64(number), hex(uniqCombined64State(number)) FROM numbers(10)	UInt64	String\n10	010A00000000000000002CCBC234FCBC56B4E7830665202ABF3ACED8F809C581510B7518F0A86804904775554CD537D76AD673457CC7B1B3B4E8DDD168E4CB29077487C6A393A5CCAB46D5F1F4F71F9A2091
+SELECT uniqCombined64(number), uniqCombined64(12)(number) FROM numbers(10000)	UInt64	UInt64\n10020	9949
+SELECT length(hex(uniqCombined64State(number))), uniqCombined64(number) FROM numbers(10000)	UInt64	UInt64\n197010	10020
+SELECT uniqUpTo(number), uniqUpTo(4)(number), hex(uniqUpToState(4)(number)) FROM numbers(10)	UInt64	UInt64	String\n6	5	05
+SELECT uniqUpTo(s), hex(uniqUpToState(s)) FROM (SELECT 'a' AS s UNION ALL SELECT 'b' UNION ALL SELECT 'a')	UInt64	String\n2	02FAAC03D02C6620240D932976BEACA944
+SELECT uniqCombined64Merge(s) FROM (SELECT uniqCombined64State(number) AS s FROM numbers(10000))	UInt64\n10020
+SELECT uniqUpTo(101)(number) FROM numbers(2)	!ARGUMENT_OUT_OF_BOUND
+SELECT number, groupArrayIntersect([number%2]) OVER (ORDER BY number%2), groupArrayLast(2)(number) OVER (ORDER BY number%2), groupArraySample(2,42)(number) OVER (ORDER BY number%2), groupArraySorted(2)(number) OVER (ORDER BY number%2) FROM numbers(4) ORDER BY number	UInt64	Array(UInt8)	Array(UInt64)	Array(UInt64)	Array(UInt64)\n0	[0]	[0,2]	[0,2]	[0,2]\n1	[]	[1,3]	[3,2]	[0,2]\n2	[0]	[0,2]	[0,2]	[0,2]\n3	[]	[1,3]	[3,2]	[0,2]
+SELECT number, nonNegativeDerivative(number, toDateTime(number)) OVER (ORDER BY number) FROM numbers(4)	UInt64	Float64\n0	0\n1	1\n2	1\n3	1
+SELECT number, nonNegativeDerivative(10-number, toDateTime(number)) OVER (ORDER BY number) FROM numbers(4)	UInt64	Float64\n0	0\n1	0\n2	0\n3	0
+SELECT number, nonNegativeDerivative(number, toDateTime(number), INTERVAL 2 SECOND) OVER (ORDER BY number) FROM numbers(4)	UInt64	Float64\n0	0\n1	2\n2	2\n3	2
+SELECT number, nonNegativeDerivative(number, toDateTime64(number/10,3), INTERVAL 5 MILLISECOND) OVER (ORDER BY number) FROM numbers(4)	UInt64	Float64\n0	0\n1	0.05\n2	0.05\n3	0.05
+unordered	SELECT number, nonNegativeDerivative(number, toDateTime(number)) OVER (ORDER BY number DESC) FROM numbers(4)	UInt64	Float64\n0	0\n1	0\n2	0\n3	0
+SELECT nonNegativeDerivative(number, toDateTime(number), INTERVAL 1 MONTH) OVER (ORDER BY number) FROM numbers(2)	!ILLEGAL_TYPE_OF_ARGUMENT
+SELECT groupArrayInsertAt(number, 16777215) FROM numbers(2)	!TOO_LARGE_ARRAY_SIZE
+SELECT number % 2 AS p, nonNegativeDerivative(number, toDateTime(number)) OVER (PARTITION BY p ORDER BY number) FROM numbers(6) ORDER BY number	UInt8	Float64\n0	0\n1	0\n0	1\n1	1\n0	1\n1	1
+SELECT number, nonNegativeDerivative(number, toDateTime(number)) OVER (ORDER BY number ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM numbers(4)	UInt64	Float64\n0	0\n1	1\n2	1\n3	1
+SELECT number, nonNegativeDerivative(number, toDateTime(number)) OVER (ORDER BY number RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM numbers(4)	UInt64	Float64\n0	0\n1	1\n2	1\n3	1
+SELECT number, nonNegativeDerivative(number, toDateTime(number)) OVER (ORDER BY number GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM numbers(4)	UInt64	Float64\n0	0\n1	1\n2	1\n3	1
+SELECT nonNegativeDerivative(number) OVER ()	!UNKNOWN_IDENTIFIER
+SELECT groupArrayInsertAtMerge(s) FROM (SELECT groupArrayInsertAtState(toString(number),number*2) AS s FROM numbers(3))	Array(String)\n['0','','1','','2']
+SELECT length(groupArrayIntersectMerge(s)) FROM (SELECT groupArrayIntersectState([number%3]) AS s FROM numbers(6))	UInt64\n0
+SELECT groupArrayLastMerge(3)(s) FROM (SELECT groupArrayLastState(3)(number) AS s FROM numbers(6))	Array(UInt64)\n[3,4,5]
+SELECT groupArraySampleMerge(3,42)(s) FROM (SELECT groupArraySampleState(3,42)(number) AS s FROM numbers(6))	Array(UInt64)\n[3,1,5]
+SELECT groupArraySortedMerge(3)(s) FROM (SELECT groupArraySortedState(3)(number%5) AS s FROM numbers(8))	Array(UInt8)\n[0,0,1]
+SELECT sumMapWithOverflowMerge(s) FROM (SELECT sumMapWithOverflowState(['a'],[toUInt8(250)]) AS s UNION ALL SELECT sumMapWithOverflowState(['a'],[toUInt8(10)]))	Tuple(Array(String), Array(UInt8))\n(['a'],[4])
+SELECT sumMapWithOverflowMerge(s) FROM (SELECT sumMapWithOverflowState(['a'], [toNullable(toUInt8(250))]) AS s UNION ALL SELECT sumMapWithOverflowState(['a'],[CAST(NULL AS Nullable(UInt8))]))	Tuple(Array(String), Array(UInt8))\n(['a'],[250])
+SELECT anyHeavyMerge(s) FROM (SELECT anyHeavyState('a') AS s UNION ALL SELECT anyHeavyState('a'))	String\na
+SELECT avgWeightedMerge(s) FROM (SELECT avgWeightedState(4,1) AS s UNION ALL SELECT avgWeightedState(10,2))	Float64\n8
+SELECT sumCountMerge(s) FROM (SELECT sumCountState(toInt16(2)) AS s UNION ALL SELECT sumCountState(toInt16(3)))	Tuple(Int64, UInt64)\n(5,2)
+SELECT sumCountMerge(s) FROM (SELECT sumCountState(toNullable(toInt16(2))) AS s UNION ALL SELECT sumCountState(CAST(NULL AS Nullable(Int16))))	Tuple(Int64, UInt64)\n(2,1)
+SELECT corrMerge(s) FROM (SELECT corrState(x,y) AS s FROM (SELECT 1 AS x,2 AS y UNION ALL SELECT 2,4 UNION ALL SELECT 3,8))	Float64\n0.9819805060619657
+SELECT covarPopMerge(s) FROM (SELECT covarPopState(x,y) AS s FROM (SELECT 1 AS x,2 AS y UNION ALL SELECT 2,4 UNION ALL SELECT 3,8))	Float64\n2
+SELECT covarSampMerge(s) FROM (SELECT covarSampState(x,y) AS s FROM (SELECT 1 AS x,2 AS y UNION ALL SELECT 2,4 UNION ALL SELECT 3,8))	Float64\n3
+SELECT stddevPopMerge(s) FROM (SELECT stddevPopState(x) AS s FROM (SELECT 1 AS x UNION ALL SELECT 2 UNION ALL SELECT 3))	Float64\n0.816496580927726
+SELECT stddevSampMerge(s) FROM (SELECT stddevSampState(x) AS s FROM (SELECT 1 AS x UNION ALL SELECT 2 UNION ALL SELECT 3))	Float64\n1
+SELECT varPopMerge(s) FROM (SELECT varPopState(x) AS s FROM (SELECT 1 AS x UNION ALL SELECT 2 UNION ALL SELECT 3))	Float64\n0.6666666666666666
+SELECT varSampMerge(s) FROM (SELECT varSampState(x) AS s FROM (SELECT 1 AS x UNION ALL SELECT 2 UNION ALL SELECT 3))	Float64\n1
+SELECT quantileTDigestWeightedMerge(s) FROM (SELECT quantileTDigestWeightedState(number,toUInt64(1)) AS s FROM numbers(10))	Float32\n4
+SELECT quantileTimingWeightedMerge(s) FROM (SELECT quantileTimingWeightedState(number,toUInt64(1)) AS s FROM numbers(10))	Float32\n5
+SELECT uniqUpToMerge(4)(s) FROM (SELECT uniqUpToState(4)(number) AS s FROM numbers(10))	UInt64\n5
+SELECT groupArrayInsertAt(NULL,0)(toString(number),number*2), toTypeName(groupArrayInsertAtState(NULL,0)(toString(number),number*2)) FROM numbers(3)	Array(String)	String\n['0','','1','','2']	AggregateFunction(groupArrayInsertAt(NULL, 0), String, UInt64)
+SELECT toTypeName(quantileDeterministicState(number,number+1)), toTypeName(sumMapWithOverflowState(['a'],[toUInt8(1)])) FROM numbers(1)	String	String\nAggregateFunction(1, quantileDeterministic, UInt64, UInt64)	AggregateFunction(1, sumMapWithOverflow, Array(String), Array(UInt8))
+SELECT quantileDeterministicMerge(CAST(unhex('0100000000000000010000000000000005000000000000002CCBC23400000000') AS AggregateFunction(quantileDeterministic, UInt64, UInt64)))	Float64\n5
+SELECT sumMapWithOverflowMerge(CAST(unhex('010161FA') AS AggregateFunction(0, sumMapWithOverflow, Array(String), Array(UInt8))))	Tuple(Array(String), Array(UInt8))\n(['a'],[250])
+SELECT quantileTiming(x), quantileTimingWeighted(x,toUInt64(1)) FROM (SELECT -1 AS x UNION ALL SELECT 0/0 UNION ALL SELECT 1)	Float32	Float32\n1	1
+SELECT quantileTiming(x), quantileTimingWeighted(x,toUInt64(1)) FROM (SELECT 9223372036854775808.0 AS x)	Float32	Float32\n30000	30000
+SELECT sumMapWithOverflowMerge(s) FROM (SELECT sumMapWithOverflowState(['a'],[toDecimal32(1.25,2)]) AS s UNION ALL SELECT sumMapWithOverflowState(['a'],[toDecimal32(2.5,2)]))	Tuple(Array(String), Array(Decimal(9, 2)))\n(['a'],[3.75])
+SELECT sumMapWithOverflowMerge(s) FROM (SELECT sumMapWithOverflowState(['a'],[toDecimal64(1.25,2)]) AS s UNION ALL SELECT sumMapWithOverflowState(['a'],[toDecimal64(2.5,2)]))	Tuple(Array(String), Array(Decimal(18, 2)))\n(['a'],[3.75])
+SELECT toTypeName(medianDeterministicState(number,number+1)) FROM numbers(10)	String\nAggregateFunction(1, quantileDeterministic, UInt64, UInt64)
+SELECT medianDeterministicMerge(s) FROM (SELECT medianDeterministicState(number,number+1) AS s FROM numbers(10))	Float64\n4.5
+SELECT finalizeAggregation(CAST(unhex('0100000000000000010000000000000005000000000000002CCBC23400000000') AS AggregateFunction(quantileDeterministic, UInt64, UInt64))), finalizeAggregation(CAST(unhex('010161FA') AS AggregateFunction(0, sumMapWithOverflow, Array(String), Array(UInt8))))	Float64	Tuple(Array(String), Array(UInt8))\n5	(['a'],[250])
+SELECT avgWeightedMerge(s), hex(avgWeightedState(toInt8(100),toInt8(1))) FROM (SELECT avgWeightedState(toInt8(100),toInt8(1)) AS s UNION ALL SELECT avgWeightedState(toInt8(100),toInt8(1)))	Float64	String\n100	C8000000000000000200000000000000
+SELECT quantileTDigest(x), quantileTDigestWeighted(x,toUInt64(1)), toTypeName(quantileTDigest(x)), toTypeName(quantileTDigestWeighted(x,toUInt64(1))) FROM (SELECT toUInt64(1) AS x WHERE 0)	Float32	Float32	String	String\nnan	nan	Float32	Float32
+SELECT quantileExactWeighted(x,w), hex(quantileExactWeightedState(x,w)) FROM (SELECT 1 AS x, toUInt64(18446744073709551615) AS w UNION ALL SELECT 1, toUInt64(18446744073709551615))	UInt8	String\n1	0101FEFFFFFFFFFFFFFF
+SELECT avgWeighted(toFloat64(4),toUInt64(2)), avgWeighted(toInt8(-1),toUInt8(1)), avgWeighted(toInt128(4),toUInt128(2)), avgWeighted(toFloat64(4),toInt8(2)), hex(avgWeightedState(toFloat64(4),toInt8(2)))	Float64	Float64	Float64	Float64	String\n4	18446744073709552000	4	4	08000000000000000200000000000000
+SELECT avgWeightedMerge(s) FROM (SELECT avgWeightedState(toUInt8(100),toUInt8(200)) AS s UNION ALL SELECT avgWeightedState(toUInt8(100),toUInt8(200)))	Float64\n100
+SELECT hex(avgWeightedState(x,w)) FROM (SELECT toUInt8(100) AS x,toUInt8(200) AS w UNION ALL SELECT toUInt8(100),toUInt8(200))	String\n409C0000000000009003
+SELECT nonNegativeDerivative(sum(number),toDateTime(sum(number))) OVER () FROM numbers(4) WHERE arrayJoin([1]) = 1	Float64\n0
+SELECT avgWeighted(toInt64(4),toFloat32(2)), hex(avgWeightedState(toInt64(4),toFloat32(2)))	Float64	String\n4	00000000000020400000000000000040
+SELECT avgWeighted(toInt128(4),toInt8(2)), hex(avgWeightedState(toInt128(4),toInt8(2)))	Float64	String\n4	08000000000000000200000000000000
+SELECT avgWeighted(toInt8(4),toInt128(2)), hex(avgWeightedState(toInt8(4),toInt128(2)))	Float64	String\n4	00000000000020400000000000000040
+SELECT L2Distance([1, 2], [4, 6]), cosineDistance([1, 0], [0, 1]), dotProduct((1, 2), (3, 4))	Float64	Float64	UInt16\n5	1	11
+SELECT L2DistanceTransposed([0, 1]::QBit(Float64, 2), [1, 2], 16), round(cosineDistanceTransposed([0, 1]::QBit(Float64, 2), [1, 2], 16), 6), dotProductTransposed([0, 1]::QBit(Float64, 2), [1, 2], 16)	Float64	Float64	Float64\n1.3922918381215914	0.105573	2.0625
+SELECT dotProduct([1, 2, 3], [4, 5, 6]), scalarProduct([1, 2], [3, 4]), distanceL2([0, 0], [3, 4]), distanceCosine([1, 0], [1, 0])	UInt16	UInt16	Float64	Float64\n32	11	5	0

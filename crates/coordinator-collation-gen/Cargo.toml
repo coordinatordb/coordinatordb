@@ -1,0 +1,13 @@
+[package]
+name = "coordinator-collation-gen"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+# The generator of `coordinator-collation`'s data: reads ICU's binary data (the
+# common data file, the NFC data, the property names) and writes the blob the
+# collation crate embeds and its table of script names. It runs only by hand, from
+# `crates/coordinator-collation/data/generate.sh`; std only.
+[[bin]]
+name = "coordinator-collation-gen"
+path = "src/main.rs"

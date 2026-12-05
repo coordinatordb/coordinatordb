@@ -1,0 +1,118 @@
+# CHANGE TABLE ... ADD|DROP|RENAME|MODIFY COLUMN of MergeTree and Memory tables, checked against
+# the reference engine (26.8), translating CHANGE TABLE to ALTER TABLE for the reference server. Statements wait
+# for their mutations. The errors whose
+# the engine name stands for several causes here are in tests/error_codes.rs.
+setup	CREATE TABLE t (a Int64, b String, c Int64 DEFAULT a + 1) ENGINE = MergeTree ORDER BY a	=>	setup	CREATE TABLE t (a Int64, b String, c Int64 DEFAULT a + 1) ENGINE = MergeColumns ORDER BY a
+setup	INSERT INTO t (a, b) VALUES (1, 'x'), (2, 'y'), (3, 'z')
+setup	INSERT INTO t (a, b) VALUES (4, 'p')
+setup	CHANGE TABLE t RENAME COLUMN b TO b
+SELECT a, b, c FROM t ORDER BY a
+# ADD and MODIFY of the DEFAULT alone change the definition: no part, no mutation.
+setup	CHANGE TABLE t ADD COLUMN d Int64 DEFAULT a * 10
+SELECT a, d FROM t ORDER BY a
+SELECT name, active FROM system.parts WHERE table = 't' ORDER BY name	=>	SELECT data_part_name, is_active FROM system.data_parts WHERE table_name = 't' ORDER BY data_part_name
+SELECT count() FROM system.mutations WHERE table = 't'	=>	SELECT count() FROM system.table_changes WHERE table_name = 't'
+setup	CHANGE TABLE t ADD COLUMN IF NOT EXISTS d String
+setup	CHANGE TABLE t ADD COLUMN d String
+setup	CHANGE TABLE t ADD COLUMN e Int64 FIRST
+setup	CHANGE TABLE t ADD COLUMN f String AFTER a
+SELECT name, type, default_kind, default_expression FROM system.columns WHERE table = 't' ORDER BY position	=>	SELECT column_name, data_type, default_clause_kind, default_sql FROM system.column_catalog WHERE table_name = 't' ORDER BY ordinal
+SELECT * FROM t ORDER BY a
+setup	CHANGE TABLE t ADD COLUMN g Int64 AFTER nope
+setup	CHANGE TABLE t MODIFY COLUMN f String DEFAULT 'q' AFTER e
+SELECT name, type, default_kind, default_expression FROM system.columns WHERE table = 't' ORDER BY position	=>	SELECT column_name, data_type, default_clause_kind, default_sql FROM system.column_catalog WHERE table_name = 't' ORDER BY ordinal
+SELECT a, f FROM t ORDER BY a
+setup	CHANGE TABLE t MODIFY COLUMN IF EXISTS zz Int64
+setup	CHANGE TABLE t MODIFY COLUMN zz Int64
+# A row written from now on holds the new columns.
+setup	INSERT INTO t (a, b) VALUES (5, 'n')
+SELECT a, b, c, d, e, f FROM t ORDER BY a
+# DROP reaches every part.
+setup	CHANGE TABLE t DROP COLUMN e
+setup	CHANGE TABLE t DROP COLUMN IF EXISTS zz
+setup	CHANGE TABLE t DROP COLUMN zz
+SELECT * FROM t ORDER BY a
+SELECT name, active FROM system.parts WHERE table = 't' AND active ORDER BY name	=>	SELECT data_part_name, is_active FROM system.data_parts WHERE table_name = 't' AND is_active ORDER BY data_part_name
+SELECT mutation_id, command, is_done FROM system.mutations WHERE table = 't' ORDER BY mutation_id	=>	SELECT mutation_id, change_command, is_complete FROM system.table_changes WHERE table_name = 't' ORDER BY mutation_id
+# RENAME keeps the values.
+setup	CHANGE TABLE t RENAME COLUMN c TO c2
+setup	CHANGE TABLE t RENAME COLUMN IF EXISTS zz TO y
+setup	CHANGE TABLE t RENAME COLUMN zz TO y
+SELECT a, c2 FROM t ORDER BY a
+SELECT name, type, default_kind, default_expression FROM system.columns WHERE table = 't' ORDER BY position	=>	SELECT column_name, data_type, default_clause_kind, default_sql FROM system.column_catalog WHERE table_name = 't' ORDER BY ordinal
+SELECT mutation_id, command, is_done FROM system.mutations WHERE table = 't' ORDER BY mutation_id	=>	SELECT mutation_id, change_command, is_complete FROM system.table_changes WHERE table_name = 't' ORDER BY mutation_id
+# MODIFY of the type converts the values.
+setup	CHANGE TABLE t MODIFY COLUMN d String
+SELECT toTypeName(d), d FROM t ORDER BY a
+SELECT mutation_id, command, is_done FROM system.mutations WHERE table = 't' ORDER BY mutation_id	=>	SELECT mutation_id, change_command, is_complete FROM system.table_changes WHERE table_name = 't' ORDER BY mutation_id
+# Several commands: each run of commands of one kind is one change, in the order written.
+setup	CHANGE TABLE t ADD COLUMN h Int64, DROP COLUMN f
+SELECT name FROM system.columns WHERE table = 't' ORDER BY position	=>	SELECT column_name FROM system.column_catalog WHERE table_name = 't' ORDER BY ordinal
+setup	CHANGE TABLE t ADD COLUMN g1 Int64, DELETE WHERE g1 = 1
+SELECT name FROM system.columns WHERE table = 't' ORDER BY position	=>	SELECT column_name FROM system.column_catalog WHERE table_name = 't' ORDER BY ordinal
+setup	CHANGE TABLE t ADD COLUMN g3 Int64, ADD COLUMN g3 Int64
+SELECT count() FROM system.columns WHERE table = 't' AND name = 'g3'	=>	SELECT count() FROM system.column_catalog WHERE table_name = 't' AND column_name = 'g3'
+setup	CHANGE TABLE t RENAME COLUMN b TO b2, DELETE WHERE b = 'y'
+SELECT name FROM system.columns WHERE table = 't' ORDER BY position	=>	SELECT column_name FROM system.column_catalog WHERE table_name = 't' ORDER BY ordinal
+setup	CHANGE TABLE t RENAME COLUMN b2 TO b, UPDATE d = '0' WHERE a = 1 SETTINGS mutations_sync = 2
+SELECT a, b, d FROM t ORDER BY a
+# Merges read every part by name.
+setup	OPTIMIZE TABLE t FINAL
+SELECT * FROM t ORDER BY a
+SELECT name, rows FROM system.parts WHERE table = 't' AND active ORDER BY name	=>	SELECT data_part_name, row_count FROM system.data_parts WHERE table_name = 't' AND is_active ORDER BY data_part_name
+# A DEFAULT no part holds is computed for a read, for a mutation and by a merge, which stores it.
+setup	CREATE TABLE fl (a Int64, s String) ENGINE = MergeTree ORDER BY a	=>	setup	CREATE TABLE fl (a Int64, s String) ENGINE = MergeColumns ORDER BY a
+setup	INSERT INTO fl VALUES (1, 'x'), (2, 'y')
+setup	CHANGE TABLE fl ADD COLUMN d Int64 DEFAULT a * 10
+setup	CHANGE TABLE fl DELETE WHERE d = 20 SETTINGS mutations_sync = 2
+SELECT a, d FROM fl ORDER BY a
+setup	INSERT INTO fl VALUES (3, 'z', 7)
+setup	OPTIMIZE TABLE fl FINAL
+setup	CHANGE TABLE fl MODIFY COLUMN d Int64 DEFAULT a * 100
+setup	INSERT INTO fl (a, s) VALUES (4, 'w')
+SELECT a, d FROM fl ORDER BY a
+SELECT name, default_kind, default_expression FROM system.columns WHERE table = 'fl' ORDER BY position	=>	SELECT column_name, default_clause_kind, default_sql FROM system.column_catalog WHERE table_name = 'fl' ORDER BY ordinal
+# A statement that fails changes nothing, the commands before the failure included.
+setup	CHANGE TABLE fl ADD COLUMN x2 Int64, DROP COLUMN zz
+SELECT name FROM system.columns WHERE table = 'fl' ORDER BY position	=>	SELECT column_name FROM system.column_catalog WHERE table_name = 'fl' ORDER BY ordinal
+# The key is what ORDER BY sorts by.
+setup	CREATE TABLE k (a Int64, b Int64, n Int64) ENGINE = MergeTree ORDER BY a	=>	setup	CREATE TABLE k (a Int64, b Int64, n Int64) ENGINE = MergeColumns ORDER BY a
+setup	INSERT INTO k VALUES (1, 2, 3)
+setup	CHANGE TABLE k DROP COLUMN a
+setup	CHANGE TABLE k RENAME COLUMN a TO z
+setup	CHANGE TABLE k MODIFY COLUMN a String
+setup	CHANGE TABLE k MODIFY COLUMN a Int64
+setup	CHANGE TABLE k ADD COLUMN x Int64 FIRST
+setup	CHANGE TABLE k MODIFY COLUMN x Int64 AFTER n
+SELECT * FROM k
+SELECT name, is_in_sorting_key FROM system.columns WHERE table = 'k' ORDER BY position	=>	SELECT column_name, used_in_sort_key FROM system.column_catalog WHERE table_name = 'k' ORDER BY ordinal
+# A value that does not convert fails the statement and keeps the table waiting.
+setup	CREATE TABLE u (a Int64, b String) ENGINE = MergeTree ORDER BY a	=>	setup	CREATE TABLE u (a Int64, b String) ENGINE = MergeColumns ORDER BY a
+setup	INSERT INTO u VALUES (1, 'x')
+setup	CHANGE TABLE u MODIFY COLUMN b UInt8
+SELECT mutation_id, command, is_done, latest_fail_error_code_name FROM system.mutations WHERE table = 'u'	=>	SELECT mutation_id, change_command, is_complete, last_error_name FROM system.table_changes WHERE table_name = 'u'
+SELECT name, type FROM system.columns WHERE table = 'u' ORDER BY position	=>	SELECT column_name, data_type FROM system.column_catalog WHERE table_name = 'u' ORDER BY ordinal
+KILL MUTATION WHERE table = 'u' AND is_done = 0	=>	KILL MUTATION WHERE table_name = 'u' AND is_complete = 0
+SELECT count() FROM system.mutations WHERE table = 'u'	=>	SELECT count() FROM system.table_changes WHERE table_name = 'u'
+SELECT mutation_id FROM system.mutations WHERE table = 'u'	=>	SELECT mutation_id FROM system.table_changes WHERE table_name = 'u'
+# Memory: the definition changes, and a block keeps the columns it was made with.
+setup	CREATE TABLE m (a Int64, b String, c Int64 DEFAULT a + 1, s String) ENGINE = Memory
+setup	INSERT INTO m (a, b, s) VALUES (1, 'x', '7'), (2, 'y', '8')
+setup	CHANGE TABLE m RENAME COLUMN b TO b
+setup	CHANGE TABLE m MODIFY COLUMN c String
+SELECT toTypeName(c), c FROM m ORDER BY a
+setup	CHANGE TABLE m MODIFY COLUMN s Int32
+SELECT toTypeName(s), s FROM m ORDER BY a
+setup	CHANGE TABLE m RENAME COLUMN b TO b2
+SELECT a, b2 FROM m ORDER BY a
+setup	CHANGE TABLE m UPDATE b2 = 'w' WHERE a = 1
+setup	CHANGE TABLE m RENAME COLUMN b2 TO b
+SELECT a, b FROM m ORDER BY a
+setup	CHANGE TABLE m DROP COLUMN s
+setup	CHANGE TABLE m ADD COLUMN s Int32
+SELECT a, s FROM m ORDER BY a
+setup	INSERT INTO m (a) VALUES (3)
+SELECT a, b, c, s FROM m ORDER BY a
+setup	CHANGE TABLE m ADD COLUMN IF NOT EXISTS z Int64 DEFAULT a * 2
+SELECT a, z FROM m ORDER BY a
+SELECT count() FROM system.mutations WHERE table = 'm'	=>	SELECT count() FROM system.table_changes WHERE table_name = 'm'

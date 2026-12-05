@@ -1,0 +1,15 @@
+syntax = "proto3";
+package unknown;
+message Event {
+  int32 id = 1;
+  string name = 2;
+  message Child { optional int32 x = 1; repeated string y = 2;   string unknown = 99;
+}
+  Child child = 3;
+  repeated uint32 tags = 4 [packed = true];
+  optional string optional_text = 5;
+  bool enabled = 6;
+  map<string, uint32> attrs = 7;
+  uint32 birth_date = 8;
+  string unknown = 99;
+}

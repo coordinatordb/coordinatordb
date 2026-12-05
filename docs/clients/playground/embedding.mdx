@@ -1,0 +1,47 @@
+---
+title: "Embedding Playground"
+description: "Embed the compact Playground interface in same-origin iframes using the ?embed query parameter."
+---
+
+Append `?embed` to `/play` to load Playground in a compact layout designed for embedding inside a same-origin `<iframe>`.
+
+## Enabling Compact Embed Mode
+
+Load `/play?embed` (Playground checks `URLSearchParams.has("embed")`, so both `?embed` and `?embed=1` enable embed mode):
+
+```html
+<iframe
+  src="/play?embed"
+  title="CoordinatorDB Playground"
+  width="100%"
+  height="520"
+  style="border: 1px solid #cfd6dd; border-radius: 8px;"
+></iframe>
+```
+
+## What Changes in Embed Mode
+
+When `?embed` is present, Playground adds the `embed` class to the document root (`html.embed`) and simplifies the top bar:
+
+- **Hidden:** Top navigation items (**New**, **Import**, and **Datasets**) and the mobile menu button.
+- **Kept:** Header brand bar (clicking the brand opens a new console tab), light/dark theme toggle, console tab strip (`+` button and per-tab close buttons), full interactive terminal, and drag-and-drop file import.
+
+## Same-Origin Policy and Reverse Proxies
+
+CoordinatorDB serves `/play` with strict browser security headers:
+
+- `Content-Security-Policy` includes `frame-ancestors 'self'`, which blocks cross-origin `<iframe>` embedding.
+- Session creation (`POST /play/session`) sets the `coordinatordb_playground` cookie with `HttpOnly; SameSite=Strict`.
+
+Because of these headers, both the host web page and `/play?embed` must be served from the **same origin** (scheme, host, and port). When placing CoordinatorDB behind a reverse proxy:
+
+- Route `/play` and `/play/*` to CoordinatorDB's loopback HTTP listener (`http://127.0.0.1:7402`).
+- Enable WebSocket forwarding (`Upgrade` and `Connection` headers) for `/play/session/{id}/terminal`.
+- If `users.xml` is enabled, ensure the browser authenticates via HTTP Basic authentication on that same origin so `/play`, `POST /play/session`, and the WebSocket upgrade succeed.
+
+## See Also
+
+- [Playground Overview](./overview.mdx)
+- [HTTP API Reference](../http/api.mdx)
+- [Reverse Proxy Setup](../../operations_manual/server/reverse_proxy.mdx)
+- [Server Security](../../operations_manual/server/security.mdx)

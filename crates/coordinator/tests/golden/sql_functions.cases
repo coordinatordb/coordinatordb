@@ -1,0 +1,254 @@
+# Functions whose names the reference engine (26.8) has, checked value by value on the same SQL.
+# A `setup` line runs once, in order; `unordered` sorts the rows on both sides; every
+# other line is a query whose types and rows are the expected output.
+setup	CREATE TABLE t (i Int32, n Nullable(Int32), s String, ns Nullable(String)) ENGINE = Memory
+setup	INSERT INTO t VALUES (1, 1, 'Hello', 'a'), (2, NULL, 'héllo', NULL), (-3, 3, '', 'xyz')
+# Strings: bytes, ASCII case.
+SELECT length('héllo'), OCTET_LENGTH('héllo'), upper('héllo'), lower('HÉLLO')
+SELECT substr('hello', 2), substr('hello', 2, 2), substr('hello', -3), substr('hello', -3, 2), substr('hello', 0), substr('hello', 0, 2)
+SELECT substring('hello', 2, 3), SUBSTR('hello', 1, 1)
+SELECT instr('Hello', 'L'), instr('abc', ''), instr('abc', 'z')
+SELECT replace('aXbX', 'X', 'y'), replace('aaa', 'a', 'b')
+SELECT concat('a', 1, 'b'), concat('a', NULL)
+SELECT concat_ws(',', 'a', 'b'), concat_ws(',', 'a', NULL, 'b')
+SELECT trim('  a  '), ltrim('  a'), rtrim('a  ')
+SELECT hex('abc'), hex(255), unhex('616263'), char(65, 66)
+SELECT length(s), upper(s), substr(s, 2) FROM t ORDER BY i
+SELECT length(ns), upper(ns) FROM t ORDER BY i
+# Numbers.
+SELECT abs(-5), sign(-3), round(2.5), round(-2.5), round(15, -1), ceil(1.2), floor(-1.2), trunc(-1.7)
+# `log`, `ln` and `exp` are left out: the engine computes them with a vectorized
+# approximation (`log(100)` = 4.6051701869546955), whose last digits depend on the CPU;
+# this engine's are correctly rounded.
+SELECT log10(100), log2(8), sqrt(16), pow(2, 10), power(2, 3)
+SELECT mod(-7, 3), mod(7.5, 2), pi(), degrees(pi()), radians(180)
+SELECT abs(i), sign(i), mod(i, 2) FROM t ORDER BY i
+# Conditionals.
+SELECT coalesce(NULL, 1), coalesce(n, 0) FROM t ORDER BY i
+SELECT ifNull(n, -1), IFNULL(n, -2), nullIf(i, 1) FROM t ORDER BY i
+SELECT if(i > 0, 'pos', 'neg') FROM t ORDER BY i
+# Aggregates.
+SELECT count(), sum(i), min(i), max(i), avg(i) FROM t
+SELECT count(n), sum(n), min(n), max(n) FROM t
+SELECT groupConcat(s) FROM (SELECT s FROM t ORDER BY i)
+# Native formatting, date aliases and JSON array length.
+SELECT date('2024-01-02'), DATE(1), date(1700000000), date(NULL)
+SELECT timeDiff(toDate('2024-01-01'), toDate('2024-01-02')), TIMEDIFF(toDate('2024-01-02'), toDate('2024-01-01'))
+SELECT timediff(toDateTime64('2024-01-01 00:00:00.900',3),toDateTime64('2024-01-01 00:00:01.100',3))
+SELECT timediff('2024-01-01','2024-01-02')
+SELECT timediff(toDate('2024-01-01'),toDate('2024-01-02'),'UTC')
+SELECT format('{1}:{0}:{1}',12,'x'), format('{{ {} }}', 'x'), format('{}', 1, 2)
+SELECT format('{}|{}',toDate('2024-01-01'),[1,2]), format('{}',NULL)
+SELECT printf('%s:%d:%04x:%.2f:%%','x',-2,31,1.25)
+SELECT printf('%*.*f',8,2,1.25)
+SELECT printf('%d',toUInt64(18446744073709551615)), printf('%s',NULL)
+SELECT printf('%d')
+SELECT printf('%d',1,2)
+SELECT json_array_length('[1,2,null,{"x":1},[3]]'), JSON_ARRAY_LENGTH('[]'), JSONArrayLength('{}'), json_array_length('bad'), json_array_length(NULL)
+SELECT json_array_length('[1,]'),json_array_length('[NaN]'),json_array_length('["\\uD800"]'),json_array_length('["a",{"k":[true,false]}]')
+SELECT json_array_length('[1]','$')
+SELECT json_array_length(1)
+# Name case rules are taken from system.functions for the pinned server.
+SELECT UPPER('abc'), ABS(-2), IFNULL(NULL,3), DATE('2024-01-01')
+SELECT FORMAT('{}',1)
+SELECT PRINTF('%d',1)
+SELECT TOTYPENAME(1)
+SELECT MULTIIF(1,2,3)
+SELECT TRIM(' a ')
+SELECT ltrim(' a'),rtrim('a ')
+SELECT jsonArrayLength('[1]')
+# Conditional and predicate forms emitted by the metadata formatter.
+SELECT coalesce(),coalesce(1),coalesce(NULL,NULL),coalesce(NULL,2,3)
+SELECT multiIf(0,'a',1,'b','c'),caseWithExpression(2,1,'a',2,'b','c')
+SELECT match('ABC','(?i)b'),match('a\nb','a.b'),'abc' REGEXP '^a.*c$'
+SELECT 'ABC' LIKE 'a%',like('abc','a%'),'café' LIKE 'caf_','a%b' LIKE 'a\\%b'
+SELECT i, first_value(n) OVER (ORDER BY i), last_value(n) OVER (ORDER BY i) FROM t ORDER BY i
+SELECT any(n), anyLast(n),first_value(n),last_value(n) FROM (SELECT n FROM t ORDER BY i)
+SELECT countDistinct(s),sumIf(i,i>0),sumDistinctIf(i,i>0),maxIf(i,i<0) FROM t
+SELECT count(s) FILTER (WHERE i>0),sum(DISTINCT i) FROM t
+SELECT greatest(1,2,3),least('b','a'),log(1),ln(1),round(log(100),6)
+SELECT min(1,2)
+
+SELECT i, sum(DISTINCT n) OVER (ORDER BY i),sumDistinct(n) OVER (ORDER BY i),first_value(n) FILTER(WHERE n>1) OVER(ORDER BY i) FROM t ORDER BY i
+
+# Native groupConcat requires a literal String delimiter, before expression folding.
+SELECT groupConcat(s, '-') FROM (SELECT s FROM t ORDER BY i)
+SELECT group_concat(s, s) FROM t
+SELECT string_agg(s, concat('-', '')) FROM t
+SELECT groupConcat(s, CAST('-' AS String)) FROM t
+SELECT groupConcat(s, currentDatabase()) FROM t
+SELECT groupConcat(s, s) OVER () FROM t
+SELECT groupConcatIf(s, s, i > 0) FROM t
+SELECT groupConcatState(s, s) FROM t
+SELECT groupConcat(DISTINCT s, '-') FROM t
+SELECT groupConcatDistinct(s, '-') FROM t
+SELECT toTypeName(CAST('', 'AggregateFunction(groupConcat, String, String)'))
+
+# Empty converted texts do not add separators and remain empty values, not NULL.
+SELECT groupConcat(s, '-') FROM (SELECT '' s UNION ALL SELECT '')
+SELECT groupConcat(s, '-') FROM (SELECT CAST('', 'Nullable(String)') s UNION ALL SELECT CAST('', 'Nullable(String)'))
+SELECT groupConcat(s, '-') FROM (SELECT CAST('', 'Nullable(String)') s WHERE 0)
+# Phase 1 utility and text functions.
+SELECT identity(5), ignore(1, 'x'), materialize(5), throwIf(0), isConstant(1), defaultValueOfTypeName('Int32'), length(defaultValueOfTypeName('String'))
+SELECT hex(toStringCutToZero(unhex('61006200'))), assumeNotNull(toNullable(3)), toNullable(3), isNullable(toNullable(3)), isZeroOrNull(NULL)
+SELECT isFinite(1.5), isInfinite(1/0), isNaN(0/0), isZeroOrNull(0)
+SELECT empty(''), notEmpty('x'), lengthUTF8('café'), lowerUTF8('ABCñ'), upperUTF8('abcñ')
+SELECT lowerUTF8('AΣ'), extract('ab', '(a(b))')
+SELECT position('abcabc', 'bc'), positionUTF8('ééabc', 'abc'), positionCaseInsensitive('ABCabc', 'bca'), position('abc', '')
+SELECT startsWith('abc', 'ab'), endsWith('abc', 'bc'), left('abcdef', 3), right('abcdef', -3), length(left('abc', 0)), length(right('abc', 0))
+SELECT leftPad('abc', 6), leftPad('abc', 6, 'xy'), rightPad('abc', 6), repeat('ab', 3), length(repeat('ab', 0))
+SELECT reverse('abc'), reverseUTF8('abcrésumé'), hex(reverse(unhex('610062')))
+SELECT splitByChar(',', 'a,b,,c'), splitByString('::', 'a::b::::c'), splitByRegexp('[ ,]+', 'a,b  c'), splitByWhitespace('  a\tb\n c ')
+SELECT extract('abc123def', '[0-9]+'), extractAll('a1b22', '[0-9]+'), extractGroups('abc123', '([a-z]+)([0-9]+)'), extractAllGroups('a1b22', '([a-z])([0-9]+)')
+SELECT base64Encode('hello'), hex(base64Decode('aGVsbG8=')), length(tryBase64Decode('!')), length(tryBase64Decode(''))
+# Phase 1 bits and hashes.
+SELECT bitAnd(12, 10), bitOr(12, 10), bitXor(12, 10), bitNot(toUInt8(12)), bitShiftLeft(1, 3), bitShiftRight(-8, 1), bitCount(toInt8(-1))
+SELECT cityHash64('Moscow'), cityHash64(toUInt64(1)), sipHash64('x'), xxHash64('x')
+SELECT hex(MD5('x')), hex(SHA1('x')), hex(SHA256('x')), hex(SHA512('x'))
+# Phase 1 aggregate families and parameterized forms.
+SELECT groupArray(number), groupArray(3)(number), groupUniqArray(number % 3), argMin(number, -number), argMax(number, -number) FROM numbers(10)
+SELECT uniq(number), uniqCombined(number), uniqHLL12(number), uniqTheta(number), uniqExact(number) FROM numbers(100)
+SELECT uniq(number), uniqCombined(number), uniqHLL12(number), uniqTheta(number) FROM numbers(10000)
+SELECT uniqCombined(number), uniqCombined(12)(number), uniqCombined(20)(number), uniqHLL12(number) FROM numbers(100000)
+SELECT quantile(number), quantile(0.25)(number), quantiles(0, 0.5, 1)(number), median(number) FROM numbers(10)
+SELECT quantileExact(number), quantileExact(0.25)(number), quantilesExact(0, 0.5, 1)(number) FROM numbers(10)
+SELECT quantileTDigest(number), quantileTDigest(0.25)(number), quantilesTDigest(0, 0.5, 1)(number), medianTDigest(number) FROM numbers(10)
+SELECT quantile(0.5)(x), toTypeName(quantile(0.5)(x)) FROM (SELECT toDecimal64(1.5, 2) AS x)
+SELECT quantileTDigest(0.5)(toDecimal64(1.5, 2))
+SELECT topK(2)(number % 2), topKWeighted(2)(number % 2, 1) FROM numbers(101)
+SELECT topK(2, 1, 'counts')(number % 2), topKWeighted(2, 1, 'counts')(number % 2, 1) FROM numbers(101)
+SELECT toTypeName(quantile(x)), toTypeName(quantileTDigest(x)), toTypeName(uniqCombined(x)), toTypeName(topK(x)) FROM (SELECT toNullable(1) AS x)
+SELECT toTypeName(quantile(d)), quantile(d) FROM (SELECT toDate('2020-01-02') AS d)
+SELECT quantiles(number) FROM numbers(10)
+SELECT uniqCombined(11)(number) FROM numbers(10)
+SELECT topK(0)(number) FROM numbers(10)
+SELECT topKWeighted(2)('x', 1.5)
+# Native state serialization and merging.
+SELECT hex(groupArrayState(number)), hex(groupUniqArrayState(number % 3)), hex(argMinState(number, -number)), hex(argMaxState(number, -number)) FROM numbers(3)
+SELECT hex(uniqState(number)), hex(uniqCombinedState(number)), hex(uniqHLL12State(number)) FROM numbers(10)
+SELECT hex(uniqThetaState(number)) FROM numbers(1)
+SELECT toTypeName(quantileState(0.5)(number)), hex(quantileExactState(0.5)(number)), hex(quantileTDigestState(0.5)(number)) FROM numbers(10)
+SELECT hex(topKState(2, 1, 'counts')(toString(number % 2))), hex(topKWeightedState(2, 1, 'counts')(toString(number % 2), 1)) FROM numbers(101)
+SELECT groupArrayMerge(s) FROM (SELECT groupArrayState(number) AS s FROM numbers(3))
+SELECT groupArrayMerge(2)(s) FROM (SELECT groupArrayState(2)(number) AS s FROM numbers(10))
+SELECT groupUniqArrayMerge(2)(s) FROM (SELECT groupUniqArrayState(2)(number) AS s FROM numbers(10))
+SELECT uniqCombinedMerge(s) FROM (SELECT uniqCombinedState(number) AS s FROM numbers(10000))
+SELECT uniqHLL12Merge(s) FROM (SELECT uniqHLL12State(number) AS s FROM numbers(10000))
+SELECT quantileMerge(0.5)(s) FROM (SELECT quantileState(0.5)(number) AS s FROM numbers(10))
+SELECT quantileExactMerge(0.5)(s) FROM (SELECT quantileExactState(0.5)(number) AS s FROM numbers(10))
+SELECT quantileTDigestMerge(0.5)(s) FROM (SELECT quantileTDigestState(0.5)(number) AS s FROM numbers(10))
+SELECT finalizeAggregation(CAST(unhex('01012CCBC234') AS AggregateFunction(uniqCombined, UInt64)))
+SELECT finalizeAggregation(CAST(unhex('1001030300001ACC93649F00331E40E803') AS AggregateFunction(uniqTheta, UInt64)))
+SELECT throwIf(1, 'failure')
+# Random-function result shapes and error cases, no nondeterministic value expectations.
+SELECT toTypeName(rand()), toTypeName(rand64()), toTypeName(randomFixedString(3)), length(randomFixedString(3)), length(randomString(4)), length(randomPrintableASCII(4))
+SELECT toTypeName(generateUUIDv4())
+SELECT randomString(-1)
+# Phase 3 collection and map aggregation.
+SELECT groupArrayInsertAt(toString(number), number * 2), hex(groupArrayInsertAtState(toString(number), number * 2)) FROM numbers(3)
+SELECT groupArrayInsertAt('-', 5)(toString(number), number * 2), hex(groupArrayInsertAtState('-', 5)(toString(number), number * 2)) FROM numbers(4)
+SELECT groupArrayLast(3)(number), hex(groupArrayLastState(3)(number)) FROM numbers(6)
+SELECT groupArrayLast(3)(number), hex(groupArrayLastState(3)(number)) FROM numbers(4)
+SELECT groupArraySample(3, 42)(number), hex(groupArraySampleState(3, 42)(number)) FROM numbers(6)
+SELECT groupArraySorted(3)(number % 5), hex(groupArraySortedState(3)(number % 5)) FROM numbers(8)
+SELECT length(groupArrayIntersect(a)), toTypeName(groupArrayIntersect(a)) FROM (SELECT [3,1,2,2] AS a UNION ALL SELECT [2,3,4] UNION ALL SELECT [3,2,5])
+SELECT sumMapWithOverflow(k, v), toTypeName(sumMapWithOverflow(k, v)) FROM (SELECT ['a','b'] AS k, [toUInt8(250),toUInt8(10)] AS v UNION ALL SELECT ['a'], [toUInt8(10)])
+SELECT sumMapWithOverflow((['a','b'],[toUInt8(250),toUInt8(10)]))
+SELECT sumMapWithOverflow(k,v), toTypeName(sumMapWithOverflow(k,v)), hex(sumMapWithOverflowState(k,v)) FROM (SELECT ['a','b'] AS k, [toNullable(toUInt8(250)),NULL] AS v UNION ALL SELECT ['a','b'], [toNullable(toUInt8(10)),toNullable(toUInt8(5))])
+SELECT sumMapWithOverflow(k,v), toTypeName(sumMapWithOverflow(k,v)), hex(sumMapWithOverflowState(k,v)) FROM (SELECT ['a'] AS k, [CAST(NULL AS Nullable(UInt8))] AS v)
+# Phase 3 weighted and statistical aggregation.
+SELECT anyHeavy(s), hex(anyHeavyState(s)) FROM (SELECT 'a' AS s UNION ALL SELECT 'b' UNION ALL SELECT 'a' UNION ALL SELECT 'a')
+SELECT avgWeighted(x,w), hex(avgWeightedState(x,w)) FROM (SELECT 4 AS x, 1 AS w UNION ALL SELECT 1, 0 UNION ALL SELECT 10, 2)
+SELECT avgWeighted(x,w) FROM (SELECT 0 AS x, 0 AS w UNION ALL SELECT 1, 0)
+SELECT sumCount(x), toTypeName(sumCount(x)), hex(sumCountState(x)) FROM (SELECT toInt16(2) AS x UNION ALL SELECT toInt16(3))
+SELECT sumCount(x), toTypeName(sumCount(x)), hex(sumCountState(x)) FROM (SELECT toNullable(toInt16(2)) AS x UNION ALL SELECT CAST(NULL AS Nullable(Int16)))
+SELECT sumCount(x), toTypeName(sumCount(x)), hex(sumCountState(x)) FROM (SELECT toNullable(toInt16(2)) AS x WHERE 0)
+SELECT sumCount(x), toTypeName(sumCount(x)), hex(sumCountState(x)) FROM (SELECT CAST(NULL AS Nullable(Int16)) AS x UNION ALL SELECT CAST(NULL AS Nullable(Int16)))
+SELECT corr(x,y), covarPop(x,y), covarSamp(x,y), stddevPop(x), stddevSamp(x), varPop(x), varSamp(x) FROM (SELECT 1 AS x, 2 AS y UNION ALL SELECT 2, 4 UNION ALL SELECT 3, 8)
+SELECT hex(corrState(x,y)), hex(covarPopState(x,y)), hex(covarSampState(x,y)), hex(stddevPopState(x)), hex(stddevSampState(x)), hex(varPopState(x)), hex(varSampState(x)) FROM (SELECT 1 AS x, 2 AS y UNION ALL SELECT 2, 4 UNION ALL SELECT 3, 8)
+SELECT varPop(x), varSamp(x), covarPop(x,x), covarSamp(x,x), corr(x,x) FROM (SELECT toInt64(1) AS x)
+# Phase 3 quantiles, aliases, and native states.
+SELECT quantileDeterministic(number, number+1), quantilesDeterministic(0,0.5,1)(number,number+1), medianDeterministic(number,number+1), hex(quantileDeterministicState(number,number+1)) FROM numbers(10)
+SELECT right(hex(quantileDeterministicState(number,number+1)),2), length(hex(quantileDeterministicState(number,number+1))), quantileDeterministic(number,number+1) FROM numbers(10000)
+SELECT quantileExactWeighted(x,w), quantilesExactWeighted(0,0.5,1)(x,w), medianExactWeighted(x,w), hex(quantileExactWeightedState(x,w)) FROM (SELECT 1 AS x, toUInt64(1) AS w UNION ALL SELECT 2, toUInt64(2) UNION ALL SELECT 3, toUInt64(1))
+SELECT quantileTDigestWeighted(x,w), quantilesTDigestWeighted(0,0.5,1)(x,w), medianTDigestWeighted(x,w), hex(quantileTDigestWeightedState(x,w)) FROM (SELECT 1 AS x, toUInt64(1) AS w UNION ALL SELECT 2, toUInt64(2) UNION ALL SELECT 3, toUInt64(1))
+SELECT quantileTiming(x), quantilesTiming(0,0.5,1)(x), medianTiming(x), hex(quantileTimingState(x)) FROM (SELECT 1 AS x UNION ALL SELECT 2 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 30001)
+SELECT quantileTimingWeighted(x,w), quantilesTimingWeighted(0,0.5,1)(x,w), medianTimingWeighted(x,w), hex(quantileTimingWeightedState(x,w)) FROM (SELECT 1 AS x, toUInt64(1) AS w UNION ALL SELECT 2, toUInt64(2) UNION ALL SELECT 3, toUInt64(1))
+SELECT quantileExactWeighted(0.5)(1, -1)
+SELECT quantileTimingWeighted(0.5)(1, -1)
+SELECT quantileDeterministicMerge(s) FROM (SELECT quantileDeterministicState(number,number+1) AS s FROM numbers(10))
+SELECT quantileDeterministicMerge(s) FROM (SELECT quantileDeterministicState(number,number+1) AS s FROM numbers(9000) UNION ALL SELECT quantileDeterministicState(number+9000,number+9001) FROM numbers(9000))
+SELECT quantileExactWeightedMerge(s) FROM (SELECT quantileExactWeightedState(number,toUInt64(1)) AS s FROM numbers(10))
+SELECT quantileTimingMerge(s) FROM (SELECT quantileTimingState(number) AS s FROM numbers(10))
+# Phase 3 uniqueness.
+SELECT uniqCombined64(number), hex(uniqCombined64State(number)) FROM numbers(10)
+SELECT uniqCombined64(number), uniqCombined64(12)(number) FROM numbers(10000)
+SELECT length(hex(uniqCombined64State(number))), uniqCombined64(number) FROM numbers(10000)
+SELECT uniqUpTo(number), uniqUpTo(4)(number), hex(uniqUpToState(4)(number)) FROM numbers(10)
+SELECT uniqUpTo(s), hex(uniqUpToState(s)) FROM (SELECT 'a' AS s UNION ALL SELECT 'b' UNION ALL SELECT 'a')
+SELECT uniqCombined64Merge(s) FROM (SELECT uniqCombined64State(number) AS s FROM numbers(10000))
+SELECT uniqUpTo(101)(number) FROM numbers(2)
+# Phase 3 non-negative time-series derivative.
+SELECT number, groupArrayIntersect([number%2]) OVER (ORDER BY number%2), groupArrayLast(2)(number) OVER (ORDER BY number%2), groupArraySample(2,42)(number) OVER (ORDER BY number%2), groupArraySorted(2)(number) OVER (ORDER BY number%2) FROM numbers(4) ORDER BY number
+SELECT number, nonNegativeDerivative(number, toDateTime(number)) OVER (ORDER BY number) FROM numbers(4)
+SELECT number, nonNegativeDerivative(10-number, toDateTime(number)) OVER (ORDER BY number) FROM numbers(4)
+SELECT number, nonNegativeDerivative(number, toDateTime(number), INTERVAL 2 SECOND) OVER (ORDER BY number) FROM numbers(4)
+SELECT number, nonNegativeDerivative(number, toDateTime64(number/10,3), INTERVAL 5 MILLISECOND) OVER (ORDER BY number) FROM numbers(4)
+unordered SELECT number, nonNegativeDerivative(number, toDateTime(number)) OVER (ORDER BY number DESC) FROM numbers(4)
+SELECT nonNegativeDerivative(number, toDateTime(number), INTERVAL 1 MONTH) OVER (ORDER BY number) FROM numbers(2)
+# Native Phase 3 array limits and errors.
+SELECT groupArrayInsertAt(number, 16777215) FROM numbers(2)
+SELECT number % 2 AS p, nonNegativeDerivative(number, toDateTime(number)) OVER (PARTITION BY p ORDER BY number) FROM numbers(6) ORDER BY number
+SELECT number, nonNegativeDerivative(number, toDateTime(number)) OVER (ORDER BY number ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM numbers(4)
+SELECT number, nonNegativeDerivative(number, toDateTime(number)) OVER (ORDER BY number RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM numbers(4)
+SELECT number, nonNegativeDerivative(number, toDateTime(number)) OVER (ORDER BY number GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM numbers(4)
+SELECT nonNegativeDerivative(number) OVER ()
+# End-to-end merges for every remaining Phase 3 aggregate family.
+SELECT groupArrayInsertAtMerge(s) FROM (SELECT groupArrayInsertAtState(toString(number),number*2) AS s FROM numbers(3))
+SELECT length(groupArrayIntersectMerge(s)) FROM (SELECT groupArrayIntersectState([number%3]) AS s FROM numbers(6))
+SELECT groupArrayLastMerge(3)(s) FROM (SELECT groupArrayLastState(3)(number) AS s FROM numbers(6))
+SELECT groupArraySampleMerge(3,42)(s) FROM (SELECT groupArraySampleState(3,42)(number) AS s FROM numbers(6))
+SELECT groupArraySortedMerge(3)(s) FROM (SELECT groupArraySortedState(3)(number%5) AS s FROM numbers(8))
+SELECT sumMapWithOverflowMerge(s) FROM (SELECT sumMapWithOverflowState(['a'],[toUInt8(250)]) AS s UNION ALL SELECT sumMapWithOverflowState(['a'],[toUInt8(10)]))
+SELECT sumMapWithOverflowMerge(s) FROM (SELECT sumMapWithOverflowState(['a'], [toNullable(toUInt8(250))]) AS s UNION ALL SELECT sumMapWithOverflowState(['a'],[CAST(NULL AS Nullable(UInt8))]))
+SELECT anyHeavyMerge(s) FROM (SELECT anyHeavyState('a') AS s UNION ALL SELECT anyHeavyState('a'))
+SELECT avgWeightedMerge(s) FROM (SELECT avgWeightedState(4,1) AS s UNION ALL SELECT avgWeightedState(10,2))
+SELECT sumCountMerge(s) FROM (SELECT sumCountState(toInt16(2)) AS s UNION ALL SELECT sumCountState(toInt16(3)))
+SELECT sumCountMerge(s) FROM (SELECT sumCountState(toNullable(toInt16(2))) AS s UNION ALL SELECT sumCountState(CAST(NULL AS Nullable(Int16))))
+SELECT corrMerge(s) FROM (SELECT corrState(x,y) AS s FROM (SELECT 1 AS x,2 AS y UNION ALL SELECT 2,4 UNION ALL SELECT 3,8))
+SELECT covarPopMerge(s) FROM (SELECT covarPopState(x,y) AS s FROM (SELECT 1 AS x,2 AS y UNION ALL SELECT 2,4 UNION ALL SELECT 3,8))
+SELECT covarSampMerge(s) FROM (SELECT covarSampState(x,y) AS s FROM (SELECT 1 AS x,2 AS y UNION ALL SELECT 2,4 UNION ALL SELECT 3,8))
+SELECT stddevPopMerge(s) FROM (SELECT stddevPopState(x) AS s FROM (SELECT 1 AS x UNION ALL SELECT 2 UNION ALL SELECT 3))
+SELECT stddevSampMerge(s) FROM (SELECT stddevSampState(x) AS s FROM (SELECT 1 AS x UNION ALL SELECT 2 UNION ALL SELECT 3))
+SELECT varPopMerge(s) FROM (SELECT varPopState(x) AS s FROM (SELECT 1 AS x UNION ALL SELECT 2 UNION ALL SELECT 3))
+SELECT varSampMerge(s) FROM (SELECT varSampState(x) AS s FROM (SELECT 1 AS x UNION ALL SELECT 2 UNION ALL SELECT 3))
+SELECT quantileTDigestWeightedMerge(s) FROM (SELECT quantileTDigestWeightedState(number,toUInt64(1)) AS s FROM numbers(10))
+SELECT quantileTimingWeightedMerge(s) FROM (SELECT quantileTimingWeightedState(number,toUInt64(1)) AS s FROM numbers(10))
+SELECT uniqUpToMerge(4)(s) FROM (SELECT uniqUpToState(4)(number) AS s FROM numbers(10))
+# Phase 3 state versions and native boundary inputs.
+SELECT groupArrayInsertAt(NULL,0)(toString(number),number*2), toTypeName(groupArrayInsertAtState(NULL,0)(toString(number),number*2)) FROM numbers(3)
+SELECT toTypeName(quantileDeterministicState(number,number+1)), toTypeName(sumMapWithOverflowState(['a'],[toUInt8(1)])) FROM numbers(1)
+SELECT quantileDeterministicMerge(CAST(unhex('0100000000000000010000000000000005000000000000002CCBC23400000000') AS AggregateFunction(quantileDeterministic, UInt64, UInt64)))
+SELECT sumMapWithOverflowMerge(CAST(unhex('010161FA') AS AggregateFunction(0, sumMapWithOverflow, Array(String), Array(UInt8))))
+SELECT quantileTiming(x), quantileTimingWeighted(x,toUInt64(1)) FROM (SELECT -1 AS x UNION ALL SELECT 0/0 UNION ALL SELECT 1)
+SELECT quantileTiming(x), quantileTimingWeighted(x,toUInt64(1)) FROM (SELECT 9223372036854775808.0 AS x)
+SELECT sumMapWithOverflowMerge(s) FROM (SELECT sumMapWithOverflowState(['a'],[toDecimal32(1.25,2)]) AS s UNION ALL SELECT sumMapWithOverflowState(['a'],[toDecimal32(2.5,2)]))
+SELECT sumMapWithOverflowMerge(s) FROM (SELECT sumMapWithOverflowState(['a'],[toDecimal64(1.25,2)]) AS s UNION ALL SELECT sumMapWithOverflowState(['a'],[toDecimal64(2.5,2)]))
+# Phase 3 review: aliases, legacy finalization, narrow accumulators, empty and wrapping boundaries.
+SELECT toTypeName(medianDeterministicState(number,number+1)) FROM numbers(10)
+SELECT medianDeterministicMerge(s) FROM (SELECT medianDeterministicState(number,number+1) AS s FROM numbers(10))
+SELECT finalizeAggregation(CAST(unhex('0100000000000000010000000000000005000000000000002CCBC23400000000') AS AggregateFunction(quantileDeterministic, UInt64, UInt64))), finalizeAggregation(CAST(unhex('010161FA') AS AggregateFunction(0, sumMapWithOverflow, Array(String), Array(UInt8))))
+SELECT avgWeightedMerge(s), hex(avgWeightedState(toInt8(100),toInt8(1))) FROM (SELECT avgWeightedState(toInt8(100),toInt8(1)) AS s UNION ALL SELECT avgWeightedState(toInt8(100),toInt8(1)))
+SELECT quantileTDigest(x), quantileTDigestWeighted(x,toUInt64(1)), toTypeName(quantileTDigest(x)), toTypeName(quantileTDigestWeighted(x,toUInt64(1))) FROM (SELECT toUInt64(1) AS x WHERE 0)
+SELECT quantileExactWeighted(x,w), hex(quantileExactWeightedState(x,w)) FROM (SELECT 1 AS x, toUInt64(18446744073709551615) AS w UNION ALL SELECT 1, toUInt64(18446744073709551615))
+SELECT avgWeighted(toFloat64(4),toUInt64(2)), avgWeighted(toInt8(-1),toUInt8(1)), avgWeighted(toInt128(4),toUInt128(2)), avgWeighted(toFloat64(4),toInt8(2)), hex(avgWeightedState(toFloat64(4),toInt8(2)))
+SELECT avgWeightedMerge(s) FROM (SELECT avgWeightedState(toUInt8(100),toUInt8(200)) AS s UNION ALL SELECT avgWeightedState(toUInt8(100),toUInt8(200)))
+SELECT hex(avgWeightedState(x,w)) FROM (SELECT toUInt8(100) AS x,toUInt8(200) AS w UNION ALL SELECT toUInt8(100),toUInt8(200))
+SELECT nonNegativeDerivative(sum(number),toDateTime(sum(number))) OVER () FROM numbers(4) WHERE arrayJoin([1]) = 1
+SELECT avgWeighted(toInt64(4),toFloat32(2)), hex(avgWeightedState(toInt64(4),toFloat32(2)))
+SELECT avgWeighted(toInt128(4),toInt8(2)), hex(avgWeightedState(toInt128(4),toInt8(2)))
+SELECT avgWeighted(toInt8(4),toInt128(2)), hex(avgWeightedState(toInt8(4),toInt128(2)))
+# Vector distances, dot products, and QBit precision.
+SELECT L2Distance([1, 2], [4, 6]), cosineDistance([1, 0], [0, 1]), dotProduct((1, 2), (3, 4))
+SELECT L2DistanceTransposed([0, 1]::QBit(Float64, 2), [1, 2], 16), round(cosineDistanceTransposed([0, 1]::QBit(Float64, 2), [1, 2], 16), 6), dotProductTransposed([0, 1]::QBit(Float64, 2), [1, 2], 16)
+SELECT dotProduct([1, 2, 3], [4, 5, 6]), scalarProduct([1, 2], [3, 4]), distanceL2([0, 0], [3, 4]), distanceCosine([1, 0], [1, 0])

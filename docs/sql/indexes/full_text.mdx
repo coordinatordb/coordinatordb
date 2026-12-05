@@ -1,0 +1,147 @@
+---
+title: "Full-Text Index"
+description: "Build inverted text indexes on String columns with TYPE full_text('simple'[, k1, b]) for BM25 ranked search."
+---
+
+A `full_text` index builds an on-disk inverted index over a single stored `String` column of a `MergeColumns` table to accelerate ranked BM25 full-text queries (`ORDER BY bm25(column, query) DESC LIMIT N`). Scores use corpus-wide term statistics collected across all available index blocks in the statement snapshot.
+
+## Examples
+
+Create a table with a `full_text` index and query it with `bm25`:
+
+```sql
+CREATE TABLE documents (
+    id UInt64,
+    category String,
+    title String,
+    content String,
+    INDEX content_search content TYPE full_text('simple')
+)
+ENGINE = MergeColumns
+ORDER BY id;
+
+INSERT INTO documents VALUES
+    (1, 'engineering', 'Columnar Storage', 'Columnar databases compress similar values efficiently'),
+    (2, 'engineering', 'Query Plans', 'Granule pruning skips blocks before reading columnar data'),
+    (3, 'marketing', 'Launch Notes', 'New release highlights and customer stories');
+
+SELECT id, title, bm25(content, 'columnar database') AS score
+FROM documents
+WHERE category = 'engineering'
+ORDER BY bm25(content, 'columnar database') DESC
+LIMIT 10;
+```
+
+| id | title | score |
+| ---: | --- | ---: |
+| 1 | Columnar Storage | 0.4900511774126154 |
+| 2 | Query Plans | 0.4344571362775708 |
+
+Customize BM25 tuning parameters (`k1` and `b`) when adding an index to an existing table:
+
+```sql
+CREATE INDEX title_search
+    ON documents (title)
+    TYPE full_text('simple', 1.5, 0.8);
+
+CHANGE TABLE documents REALIZE INDEX title_search SETTINGS wait_for_mutations = 2;
+```
+
+## Syntax
+
+```sql
+-- Inline in CREATE TABLE
+INDEX index_name column_name TYPE full_text('simple'[, k1, b]) [GRANULARITY N]
+
+-- On an existing table
+CREATE INDEX [IF NOT EXISTS] index_name
+    ON [database.]table_name (column_name)
+    TYPE full_text('simple'[, k1, b]) [GRANULARITY N]
+
+-- Via CHANGE TABLE
+CHANGE TABLE [database.]table_name
+    ADD INDEX [IF NOT EXISTS] index_name column_name
+    TYPE full_text('simple'[, k1, b]) [GRANULARITY N]
+```
+
+| Parameter | Type / Allowed Values | Default | Description |
+|---|---|---|---|
+| `column_name` | Single stored `String` column | Required | Must be a plain stored `String` column (not `Nullable(String)`, not `ALIAS`, not an expression). Document bytes must be valid UTF-8. |
+| `analyzer` | `'simple'` | Required | Unicode word tokenization with lowercasing and term frequencies/positions. |
+| `k1` | Finite number `>= 0` | `1.2` | BM25 term-frequency saturation parameter. Must be provided together with `b` (pass either 1 or 3 arguments). |
+| `b` | Finite number `0 <= b <= 1` | `0.75` | BM25 document-length normalization factor. |
+| `GRANULARITY N` | Positive integer | `1` | Number of table granules per full-text index block. |
+
+## Query Requirements and Syntax
+
+To use the `full_text` index, a `SELECT` query must follow this shape:
+
+1. **Single `ORDER BY` key**: `ORDER BY bm25(column, 'query') DESC` (or an alias pointing to `bm25(...)`). `ASC` or multiple `ORDER BY` keys do not trigger the indexed candidate path.
+2. **Constant query string**: The second argument to `bm25` must be a constant `String` expression.
+3. **Bounded `LIMIT`**: A `LIMIT N` clause is required, and `N` must not exceed `max_limit_for_vector_search_queries` (default `100`).
+
+The query string supports full-text search syntax including terms, quoted exact phrases, and boolean clauses:
+
+```sql
+-- Phrase match
+SELECT id, title
+FROM documents
+ORDER BY bm25(content, '"granule pruning"') DESC
+LIMIT 5;
+```
+
+| id | title |
+| ---: | --- |
+| 2 | Query Plans |
+
+```sql
+-- Boolean terms (required and excluded)
+SELECT id, title
+FROM documents
+ORDER BY bm25(content, '+columnar -marketing') DESC
+LIMIT 5;
+```
+
+| id | title |
+| ---: | --- |
+| 1 | Columnar Storage |
+| 2 | Query Plans |
+
+## Scoring, Filtering, and Fallback
+
+- **Corpus-wide BM25 statistics**: CoordinatorDB aggregates document counts, total token counts, and per-term document frequencies across all available index blocks in the query snapshot before scoring candidates, so scores stay consistent across multiple parts.
+- **No duplicate text storage**: Each index block stores compact numeric term IDs and row IDs rather than duplicating the source text. Full output columns are read only for rows that survive the final global top-k.
+- **Residual `WHERE` filters**: Any additional `WHERE` predicates run after BM25 candidate scoring and before the global `LIMIT` top-k cut.
+- **Exact fallback**: Parts that have deletion masks, or parts whose index blocks are missing, stale, or corrupt, automatically fall back to an exact full-text evaluation so results remain accurate.
+- **Hybrid search**: Combine `bm25(...)` results with vector similarity search using `row_number()` and `rrf_score(rank, k)`. See the [Hybrid Search Guide](../../guides/search/hybrid_search.mdx).
+
+## Inspecting Execution with `EXPLAIN`
+
+`EXPLAIN SELECT` runs the full-text candidate phase against the current snapshot and reports candidate counts, post-filter rows, and materialized granules:
+
+```sql
+EXPLAIN SELECT id, title
+FROM documents
+WHERE category = 'engineering'
+ORDER BY bm25(content, 'columnar') DESC
+LIMIT 10;
+```
+
+```text
+Output: id, title
+
+Sort
+Filter
+  Filter column: category = 'engineering'
+Read from documents
+Full-text index documents.content_search: candidates 2, rescored 2, rows after post-filter 2, materialization granules 1, search rounds 1
+```
+
+## See Also
+
+- [Indexes Overview](./overview.mdx)
+- [Vector Similarity Index](./vector_similarity.mdx)
+- [Search Functions](../functions/search.mdx)
+- [Full-Text Search Guide](../../guides/search/full_text_search.mdx)
+- [Hybrid Search Guide](../../guides/search/hybrid_search.mdx)
+- [CREATE INDEX Statement](../statements/create_index.mdx)

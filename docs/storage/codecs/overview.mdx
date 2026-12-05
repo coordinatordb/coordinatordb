@@ -1,0 +1,60 @@
+---
+title: "Column Codecs Overview"
+description: "Chain lossless pre-compression transforms and block compression codecs with column CODEC(...) clauses."
+---
+
+In `MergeColumns` tables, you can customize how individual fixed-width columns are encoded and compressed on disk using the `CODEC(...)` column clause. A codec chain applies zero to eight lossless pre-compression transforms followed by one block compression codec, and every written block is protected by a CRC32C checksum.
+
+## Quick Example
+
+```sql
+CREATE TABLE telemetry (
+    device_id UInt64 CODEC(T64, LZ4),
+    ts DateTime64(3) CODEC(DoubleDelta, ZSTD(3)),
+    temperature Float64 CODEC(Gorilla, LZ4),
+    seq UInt64 CODEC(Delta, ZSTD(5)),
+    note String
+)
+ENGINE = MergeColumns
+ORDER BY (device_id, ts);
+```
+
+## Syntax
+
+```sql
+column_name DataType CODEC([Transform1, ..., TransformN,] CompressionCodec)
+```
+
+- **Transforms (optional, 0 to 8)**: Applied in left-to-right order before compression, and reversed automatically on read. Supported transforms: `Delta`, `DoubleDelta`, `Gorilla`, `T64`.
+- **Outer compression codec (required, last entry)**: Compresses the resulting byte stream. Supported codecs: `NONE`, `LZ4`, `ZSTD`, or `ZSTD(level)` (`-5` to `22`, default `3`).
+- **Default without `CODEC(...)`**: Columns without an explicit `CODEC(...)` use the part's default block codec (`LZ4`, unless changed for an entire part via `TTL ... RECOMPRESS CODEC(...)`).
+
+## Codec Chain Rules
+
+- **Fixed-width columns**: Per-column `CODEC(...)` clauses require a column whose underlying physical type (after unwrapping `Nullable`) has a fixed byte width — such as integers (`Int8`–`Int128`, `UInt8`–`UInt128`), floats (`Float32`, `Float64`, `BFloat16`), `Bool`, `Date`, `Date32`, `DateTime`, `DateTime64`, `Time`, `Time64`, `Decimal`, `UUID`, `IPv4`, `IPv6`, `Enum8`, `Enum16`, or `FixedString(N)`. Variable-width types like `String` or `Array(...)` cannot use a column `CODEC(...)` clause (they inherit the part's default codec and can still be recompressed part-wide with `TTL ... RECOMPRESS CODEC(...)`).
+- **Transform element widths**: `Delta`, `DoubleDelta`, and `T64` require an element width of `1`, `2`, `4`, `8`, or `16` bytes. `Gorilla` requires `4` or `8` bytes (`Float32` or `Float64`). None of the transforms accept arguments.
+- **Chain length limit**: At most 8 transforms plus 1 outer compression codec per column.
+- **Engine scope**: Column codecs apply to `MergeColumns` blocks on disk. `Memory` tables hold uncompressed blocks in RAM.
+- **Nullability**: For `Nullable(T)` columns, transforms apply only to the value stream; the null-mask stream uses only the outer compression codec.
+
+## Choosing a Codec Chain
+
+| Data Pattern | Recommended Codec | Why |
+|---|---|---|
+| Monotonic timestamps at regular intervals | `CODEC(DoubleDelta, LZ4)` or `CODEC(DoubleDelta, ZSTD(3))` | Second-order differences collapse regular steps to zeros |
+| Slowly increasing counters or IDs | `CODEC(Delta, LZ4)` | Small constant deltas compress tightly |
+| Bounded integers with small min–max span per block | `CODEC(T64, LZ4)` | Strips unused high bytes relative to the block minimum |
+| Smoothly varying sensor floats | `CODEC(Gorilla, LZ4)` | XOR against previous value strips unchanged leading bytes |
+| Pre-compressed / random fixed-width values (e.g., UUIDs) | `CODEC(NONE)` | Avoids wasted CPU when data is incompressible |
+| Cold historical parts (all column types) | `TTL ts + INTERVAL 90 DAY RECOMPRESS CODEC(ZSTD(5))` | Recompresses every column in the part, including `String` |
+
+## In This Section
+
+- [Compression Codecs](compression.mdx) — Block framing, CRC32C checksums, `NONE`, `LZ4`, `ZSTD(level)`, and block sizing settings.
+- [Pre-Compression Transforms](transforms.mdx) — Detailed behavior of `Delta`, `DoubleDelta`, `Gorilla`, and `T64`.
+
+## See Also
+
+- [MergeColumns Engine](../engines/mergecolumns.mdx)
+- [TTL and Data Lifecycle](../ttl.mdx)
+- [CREATE TABLE Statement](../../sql/statements/create_table.mdx)

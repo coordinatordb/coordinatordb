@@ -1,0 +1,207 @@
+/*! Query classification and normalized-query hashing. */
+
+use crate::{Statement, TokenKind, tokenize};
+use coordinator_types::Result;
+use siphasher::sip::SipHasher24;
+use std::hash::Hasher;
+
+/** SipHash-2-4 with both keys set to zero. */
+pub fn sip_hash64(bytes: &[u8]) -> u64 {
+    SipHasher24::new_with_keys(0, 0).hash(bytes)
+}
+
+/**
+ * Hash significant SQL tokens while replacing literals and complex aliases with placeholders.
+ * Comma-separated literal lists are coalesced before hashing.
+ *
+ * # Errors
+ *
+ * Returns the SQL lexer's first lexical error.
+ */
+pub fn normalized_query_hash(sql: &str) -> Result<u64> {
+    normalized_query_hash_with_names(sql, false)
+}
+
+/** The same hash with an explicit choice to preserve every identifier name. */
+pub fn normalized_query_hash_with_names(sql: &str, keep_names: bool) -> Result<u64> {
+    let tokens = tokenize(sql)?;
+    let mut hash = SipHasher24::new_with_keys(0, 0);
+    let mut literal_count = 0usize;
+    let mut previous_comma = false;
+    for token in tokens {
+        if matches!(
+            token.kind,
+            TokenKind::Number(_) | TokenKind::Str(_) | TokenKind::Blob(_)
+        ) {
+            if literal_count == 0 {
+                hash.write(&[0]);
+            }
+            literal_count += 1;
+            previous_comma = false;
+            continue;
+        }
+        if matches!(token.kind, TokenKind::Comma) && literal_count != 0 {
+            previous_comma = true;
+            continue;
+        }
+        if literal_count > 1 {
+            hash.write(&[0]);
+        }
+        if previous_comma {
+            hash.write(b",");
+        }
+        literal_count = 0;
+        previous_comma = false;
+        if matches!(token.kind, TokenKind::Eof) {
+            break;
+        }
+
+        let identifier = matches!(
+            token.kind,
+            TokenKind::Ident | TokenKind::QuotedIdent { .. } | TokenKind::Keyword(_)
+        ) && (matches!(token.kind, TokenKind::QuotedIdent { .. })
+            || sql.as_bytes().get(token.end) != Some(&b'('));
+        if identifier {
+            let text = token.text(sql).as_bytes();
+            if keep_names {
+                hash.write(text);
+            } else if complex_identifier(text) {
+                hash.write(&[1]);
+            } else {
+                hash.write(text);
+            }
+        } else {
+            hash.write(token.text(sql).as_bytes());
+        }
+    }
+    Ok(hash.finish())
+}
+
+fn complex_identifier(text: &[u8]) -> bool {
+    if text.len() >= 36 {
+        return true;
+    }
+    let mut digits = 0;
+    text.iter().any(|byte| {
+        if byte.is_ascii_whitespace() {
+            return true;
+        }
+        if byte.is_ascii_digit() {
+            digits += 1;
+        }
+        digits > 2
+    })
+}
+
+/** Broad query-kind name for this statement. */
+pub fn query_kind(statement: &Statement) -> &'static str {
+    match statement {
+        Statement::Select(_) => "Select",
+        Statement::Insert(_) => "Insert",
+        Statement::Truncate { .. } => "Truncate",
+        Statement::Update(_) => "Update",
+        Statement::Delete(_) => "Delete",
+        Statement::CreateDatabase(_)
+        | Statement::CreateTable(_)
+        | Statement::CreateIndex(_)
+        | Statement::CreateView(_)
+        | Statement::CreateDictionary(_) => "Create",
+        Statement::DropDatabase(_) | Statement::Drop(_) => "Drop",
+        Statement::RenameTable { .. } => "Rename",
+        Statement::ChangeTable(_) => "Change",
+        Statement::Optimize { .. } => "Optimize",
+        Statement::System { .. } => "System",
+        Statement::Set(_) => "Set",
+        Statement::UseDatabase(_) => "Use",
+        Statement::ShowTables(_) | Statement::ShowDatabases(_) | Statement::ShowCreate(_) => "Show",
+        Statement::Describe(_) => "Describe",
+        Statement::Exists(_) => "Exists",
+        Statement::Explain(_) => "Explain",
+        Statement::KillMutation { .. } => "KillQuery",
+        Statement::Begin => "Begin",
+        Statement::Commit => "Commit",
+        Statement::Rollback => "Rollback",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn literals_and_literal_lists_normalize_like_reference() {
+        for (left, right) in [
+            ("SELECT 1", "SELECT 999"),
+            ("SELECT 'a'", "SELECT 'longer'"),
+            (
+                "SELECT * FROM t WHERE x IN (1, 2, 3)",
+                "SELECT * FROM t WHERE x IN (9, 8)",
+            ),
+            ("SELECT 1 /* comment */ + 2", "SELECT 100 + 200"),
+        ] {
+            assert_eq!(
+                normalized_query_hash(left).unwrap(),
+                normalized_query_hash(right).unwrap(),
+                "{left} / {right}"
+            );
+        }
+        assert_ne!(
+            normalized_query_hash("SELECT 1").unwrap(),
+            normalized_query_hash("SELECT 1, 2").unwrap()
+        );
+        assert_ne!(
+            normalized_query_hash("SELECT a + 1").unwrap(),
+            normalized_query_hash("SELECT a * 1").unwrap()
+        );
+    }
+
+    #[test]
+    fn identifiers_follow_the_complexity_rule() {
+        assert_eq!(
+            normalized_query_hash("SELECT abc123 AS a123").unwrap(),
+            normalized_query_hash("SELECT abc123 AS z999").unwrap()
+        );
+        assert_ne!(
+            normalized_query_hash("SELECT abc12 AS alias").unwrap(),
+            normalized_query_hash("SELECT abc123 AS alias").unwrap()
+        );
+        assert_ne!(
+            normalized_query_hash_with_names("SELECT 1 AS abc123", true).unwrap(),
+            normalized_query_hash_with_names("SELECT 1 AS another", true).unwrap()
+        );
+    }
+
+    #[test]
+    fn every_statement_has_reference_query_kind() {
+        for (sql, kind) in [
+            ("SELECT 1", "Select"),
+            ("INSERT INTO t VALUES (1)", "Insert"),
+            ("DELETE FROM t WHERE 1", "Delete"),
+            ("CREATE DATABASE d", "Create"),
+            ("CREATE TABLE t(x Int64)", "Create"),
+            ("CREATE INDEX i ON t(x) TYPE minmax", "Create"),
+            ("CREATE VIEW v AS SELECT 1", "Create"),
+            ("DROP DATABASE d", "Drop"),
+            ("DROP TABLE t", "Drop"),
+            ("RENAME TABLE t TO u", "Rename"),
+            ("CHANGE TABLE t ADD COLUMN x Int64", "Change"),
+            ("OPTIMIZE TABLE t", "Optimize"),
+            ("SYSTEM STOP MERGES t", "System"),
+            ("SET max_workers = 2", "Set"),
+            ("USE default", "Use"),
+            ("SHOW TABLES", "Show"),
+            ("SHOW DATABASES", "Show"),
+            ("SHOW CREATE TABLE t", "Show"),
+            ("DESCRIBE t", "Describe"),
+            ("EXISTS TABLE t", "Exists"),
+            ("EXPLAIN SELECT 1", "Explain"),
+            ("KILL MUTATION WHERE mutation_id = 'x'", "KillQuery"),
+            ("BEGIN TRANSACTION", "Begin"),
+            ("COMMIT", "Commit"),
+            ("ROLLBACK", "Rollback"),
+        ] {
+            let ast = crate::parse(sql).unwrap();
+            assert_eq!(query_kind(&ast.statements[0]), kind, "{sql}");
+        }
+    }
+}

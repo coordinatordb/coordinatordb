@@ -1,0 +1,43 @@
+name: CREATE TABLE
+summary: define a typed table
+aliases: CREATE TEMPORARY TABLE
+see-also: CHANGE TABLE, DROP, INSERT, OPTIMIZE
+
+SYNOPSIS
+       CREATE [TEMPORARY] TABLE [IF NOT EXISTS] [database.]name
+           (column type [DEFAULT expr | REALIZED expr | ALIAS expr], ...)
+           [ENGINE = engine] [ORDER BY key] [PRIMARY KEY key]
+           [SETTINGS name = value, ...]
+       CREATE TABLE [database.]name [ENGINE = engine] AS SELECT ...
+
+DESCRIPTION
+       Creates a table in the current database. MergeColumns is the default
+       engine and stores sorted immutable column parts. Memory keeps rows
+       in process memory. ORDER BY specifies sorting, without uniqueness.
+       Named CONSTRAINT name CHECK expressions are checked for inserted rows.
+       In the column list, INDEX name expression TYPE kind [GRANULARITY N]
+       declares a data skipping index on a MergeColumns table.
+       Temporary tables belong to this session and default to Memory.
+       Omitted columns use DEFAULT expressions or their type defaults.
+       A vector_similarity index stores HNSW graphs for approximate
+       nearest-neighbor search over one Float array column. Its syntax is
+       TYPE vector_similarity('hnsw', metric, dimensions[, quantization,
+       connectivity, expansion_add]). Metrics are l2_distance, cosine_distance,
+       and dot_product. Quantization defaults to bf16; granularity defaults
+       to 100000000 table granules.
+       A full_text index stores an inverted index over one String column for
+       BM25 search. Its syntax is TYPE full_text('simple'[, k1, b]).
+
+EXAMPLES
+       CREATE TABLE users(id UInt64, name String) ORDER BY id;
+       CREATE TABLE recent(at DateTime, event String) ENGINE = Memory;
+       CREATE TEMPORARY TABLE scratch(v Int64);
+       CREATE TABLE copied ENGINE = Memory AS SELECT 1 AS k;
+       CREATE TABLE embeddings(
+           id UInt64,
+           content String,
+           INDEX content_search content TYPE full_text('simple'),
+           vec Array(Float32),
+           INDEX vec_ann vec TYPE vector_similarity(
+               'hnsw', 'cosine_distance', 1536)
+       ) ORDER BY id;

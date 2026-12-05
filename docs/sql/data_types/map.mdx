@@ -1,0 +1,83 @@
+---
+title: "Map Type"
+description: "Store typed key-value collections with Map(K, V) and access .keys and .values subcolumns."
+---
+
+`Map(K, V)` stores a typed collection of key-value pairs where every key has type `K` and every value has type `V`. Internally, a map is stored as parallel key and value arrays, making `.keys` and `.values` subcolumn reads fast without deserializing the opposite side.
+
+## Syntax
+
+```sql
+Map(key_type, value_type)
+```
+
+`Map` is matched **case-insensitively**.
+
+- **Key restriction**: `key_type` cannot be `Nullable` or `LowCardinality(Nullable(...))` (`INVALID_TYPE_DEFINITION`).
+- **Value type**: `value_type` can be any valid column type, including `Nullable`, `Array`, `Tuple`, or nested `Map`.
+- **Default value**: Empty map `{}`.
+- **Nullability**: `Map(K, V)` cannot be wrapped directly in `Nullable(...)`. Use an empty map for missing maps, or `Map(K, Nullable(V))` for nullable values.
+
+## Examples
+
+### Creating and Querying `Map` Columns
+
+Construct maps using the `map(k1, v1, k2, v2, ...)` or `map_from_arrays(keys, values)` functions, and look up values with bracket indexing `col[key]`:
+
+```sql
+CREATE TABLE events (
+    id UInt64,
+    attributes Map(String, String),
+    metrics Map(String, Float64)
+) ENGINE = MergeColumns
+ORDER BY id;
+
+INSERT INTO events VALUES
+    (1, map('env', 'prod', 'region', 'eu-central'), map('latency_ms', 12.4, 'cpu', 0.45)),
+    (2, map_from_arrays(['env'], ['staging']), map());
+
+SELECT
+    id,
+    attributes['region'] AS region,
+    metrics['latency_ms'] AS latency,
+    attributes.keys AS attr_keys,
+    attributes.values AS attr_values,
+    attributes.size0 AS attr_count
+FROM events
+ORDER BY id;
+```
+
+| id | region | latency | attr_keys | attr_values | attr_count |
+| ---: | --- | ---: | --- | --- | ---: |
+| 1 | eu-central | 12.4 | `['env','region']` | `['prod','eu-central']` | 2 |
+| 2 |  | 0 | `['env']` | `['staging']` | 1 |
+
+> Looking up a missing key with `m['missing']` returns the **default value** of `V` (`''` for `String`, `0` for numbers, `NULL` for `Nullable(V)`). Use `map_contains_key(m, 'k')` to distinguish a missing key from a key mapped to the default value.
+
+## Subcolumns
+
+Maps expose three built-in subcolumns:
+
+| Subcolumn | Result Type | Description |
+| --- | --- | --- |
+| `m.keys` | `Array(K)` | All keys in the map. |
+| `m.values` | `Array(V)` | All values in the map, aligned with `m.keys`. |
+| `m.size0` | `UInt64` | Number of entries in the map. |
+
+You can chain subcolumns on `.keys` and `.values`:
+
+- For `Map(String, Nullable(Int32))`, `m.values.null` has type `Array(UInt8)`.
+- For `Map(String, Array(UInt8))`, `m.values.size1` has type `Array(UInt64)`.
+- For `Array(Map(String, UInt8))`, `a.keys` has type `Array(Array(String))` and `a.size1` has type `Array(UInt64)`.
+
+## Casting and JSON Interop
+
+- You can cast a `Tuple(Array(K), Array(V))` or an `Array(Tuple(K, V))` to `Map(K, V)`. If the key and value arrays have different lengths, casting fails with `CANNOT_CONVERT_TYPE`.
+- Inside a `JSON(...)` typed path declaration, only maps with `String` or `LowCardinality(String)` keys are permitted.
+
+## See Also
+
+- [Map Functions](../functions/map.mdx)
+- [Array Type](./array.mdx)
+- [JSON Type](./json.mdx)
+- [Subcolumns](../expressions/subcolumns.mdx)

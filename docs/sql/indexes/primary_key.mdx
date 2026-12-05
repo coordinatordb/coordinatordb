@@ -1,0 +1,111 @@
+---
+title: "Primary Key and Sorting Key"
+description: "Choose ORDER BY sorting keys and PRIMARY KEY prefixes for granule pruning in MergeColumns tables."
+---
+
+In a `MergeColumns` table, the **sorting key** (`ORDER BY`) defines how rows are physically ordered inside each part, and the **primary key** (`PRIMARY KEY`) defines the sparse index built over every granule for range pruning. Unlike relational row-store primary keys, a `MergeColumns` primary key does **not** enforce uniqueness.
+
+## Examples
+
+Define a composite sorting key where the primary key defaults to the full sorting key:
+
+```sql
+CREATE TABLE events (
+    tenant_id UInt64,
+    event_date Date,
+    event_id UInt64,
+    payload String
+)
+ENGINE = MergeColumns
+ORDER BY (tenant_id, event_date, event_id);
+
+INSERT INTO events VALUES
+    (7, '2026-01-10', 1001, 'signup'),
+    (7, '2026-01-24', 1002, 'purchase'),
+    (9, '2026-02-02', 2001, 'login');
+```
+
+Keep a shorter in-memory primary index prefix while sorting rows by an additional trailing column:
+
+```sql
+CREATE TABLE events_compact_pk (
+    tenant_id UInt64,
+    event_date Date,
+    event_id UInt64,
+    payload String
+)
+ENGINE = MergeColumns
+PRIMARY KEY (tenant_id, event_date)
+ORDER BY (tenant_id, event_date, event_id);
+```
+
+Create an unsorted `MergeColumns` table with an empty key (`ORDER BY ()` or `ORDER BY tuple()`):
+
+```sql
+CREATE TABLE raw_logs (
+    line String,
+    received_at DateTime
+)
+ENGINE = MergeColumns
+ORDER BY ();
+```
+
+## Clause Combinations
+
+| Clauses Written | Sorting Key | Primary Key |
+|---|---|---|
+| Neither `ORDER BY` nor `PRIMARY KEY` | Empty (rows keep insertion order) | Empty |
+| `ORDER BY k` | `k` | `k` |
+| `PRIMARY KEY k` (or inline column/table `PRIMARY KEY`) | `k` | `k` |
+| `ORDER BY s PRIMARY KEY p` (in either order) | `s` | `p` (must be a prefix of `s`) |
+
+A key can be written as a single column (`ORDER BY id`), a parenthesized list (`ORDER BY (tenant_id, id)`), `tuple(tenant_id, id)`, or empty (`()` / `tuple()`). Inline column-level `PRIMARY KEY` and table-level `PRIMARY KEY (...)` inside the column list are normalized into the same sparse primary key clause; declaring more than one primary key fails with `INVALID_DEFINITION`.
+
+## Column and Type Rules
+
+Every column in `ORDER BY` or `PRIMARY KEY` must satisfy all of the following rules:
+
+- **Stored column only**: Every key element must be a plain stored column name (including `REALIZED` columns). Arbitrary expressions, constants, and virtual `ALIAS` columns are rejected with `SORTING_KEY_ELEMENT_NOT_A_STORED_COLUMN`.
+- **No duplicates**: A column cannot appear more than once in `ORDER BY` or `PRIMARY KEY` (`DUPLICATE_SORTING_KEY_COLUMN`).
+- **Prefix rule**: When both clauses are specified, `PRIMARY KEY` must be an exact prefix of `ORDER BY` (`PRIMARY_KEY_NOT_PREFIX_OF_SORTING_KEY`).
+- **Non-nullable and comparable**: Key columns cannot be `Nullable` (or contain `Nullable` children) and must have a comparable type. Types such as `Nullable(T)`, `Variant`, `Dynamic`, `JSON`, `Geometry`, `QBit`, `AggregateFunction`, and `SimpleAggregateFunction` are rejected with `ILLEGAL_TYPE_OF_ARGUMENT`.
+- **Immutable after creation**: The primary key and sorting key can only be specified in `CREATE TABLE`. `CHANGE TABLE ... ADD COLUMN` and `MODIFY COLUMN` reject `PRIMARY KEY`.
+
+## How Granule Pruning Works
+
+`MergeColumns` groups every `index_step` consecutive sorted rows (default `8192`, configurable from `1` to `1048576`) into a **granule** and stores the primary-key mark at granule boundaries.
+
+When a `SELECT` includes a `WHERE` filter on a leading prefix of the primary key — using `=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN (...)`, `LIKE 'prefix%'`, or `starts_with(...)` — the planner computes literal key ranges and skips every granule guaranteed to fall outside those ranges. The full `WHERE` predicate still checks every row read from the surviving granules.
+
+```sql
+-- Prunes granules using (tenant_id, event_date)
+EXPLAIN SELECT count()
+FROM events
+WHERE tenant_id = 7
+  AND event_date BETWEEN '2026-01-01' AND '2026-01-31';
+```
+
+```text
+Output: count()
+
+Aggregate
+Read from events
+```
+
+## Choosing a Good Sorting Key
+
+1. **Put low-to-medium cardinality filter columns first**: Place columns frequently used in equality filters (`tenant_id`, `service`, `event_type`) before range columns (`event_date`, `timestamp`).
+2. **Put the range column next**: Time or monotonic ID columns (`created_at`, `id`) after equality prefixes enable tight binary-search range pruning.
+3. **Add tie-breaker columns to `ORDER BY` only when helpful**: Including an extra column in `ORDER BY` beyond `PRIMARY KEY` improves columnar compression and localizes related rows without enlarging the sparse primary index.
+4. **Use projections or data skipping indexes for secondary access patterns**: If queries frequently filter on a column that is not a leading prefix of `PRIMARY KEY`, add a [data skipping index](./overview.mdx) or a [projection](../../storage/projections.mdx).
+
+> A `MergeColumns` sorting key does **not** guarantee `SELECT` output order. Because scans read multiple parts and execute across parallel worker tasks, always add an explicit `ORDER BY` to your `SELECT` when result order matters. See [Row Order and Sorting Guarantees](../dialect/order_preservation.mdx).
+
+## See Also
+
+- [Indexes Overview](./overview.mdx)
+- [CREATE TABLE Statement](../statements/create_table.mdx)
+- [Row Order and Sorting Guarantees](../dialect/order_preservation.mdx)
+- [MergeColumns Storage Engine](../../storage/engines/mergecolumns.mdx)
+- [Projections](../../storage/projections.mdx)
+- [Constraints](../constraints.mdx)

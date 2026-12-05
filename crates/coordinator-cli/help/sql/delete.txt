@@ -1,0 +1,15 @@
+name: DELETE
+summary: mark rows removed from a MergeColumns table
+see-also: CHANGE TABLE, KILL MUTATION, DROP
+
+SYNOPSIS
+       DELETE FROM [database.]table WHERE predicate
+           [SETTINGS wait_for_deletes = value]
+
+DESCRIPTION
+       Writes a delete mask through a mutation. Memory tables do not support
+       this statement; use CHANGE TABLE ... DELETE WHERE instead.
+       Existing readers keep their snapshot. Background merges reclaim space.
+
+EXAMPLES
+       DELETE FROM hits WHERE visits = 0;

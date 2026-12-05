@@ -1,0 +1,152 @@
+name: SET
+summary: set the query settings of the session
+see-also: SELECT, SYSTEM
+
+SYNOPSIS
+       SET setting-name = value [, ...]
+
+DESCRIPTION
+       Sets query settings for the rest of the connection's session. The
+       settings apply in order, so a name given twice keeps its last value. A
+       SELECT sets them for itself alone with
+       SETTINGS at its end (see SELECT). Names are case-sensitive, and each
+       setting takes its documented integer, boolean, string, or enum value.
+
+       max_workers (default 0)
+              The most threads one statement reads and computes with, from
+              0, the number of cores. A scan of a MergeColumns or Memory
+              table is split into morsels that up to this many threads read
+              at once, with the filters and projections over the scan and an
+              aggregation or a sort on top of them. A table without parallel
+              scan support is read by one thread. A statement starts no more
+              threads than it has
+              morsels, and when the system refuses a thread it goes on with
+              those it started.
+
+              Queries without ORDER BY do not promise row order. Parallel
+              sums and averages of floats may differ in their last bits.
+              Aggregates whose result follows row order, such as group_concat,
+              and DISTINCT aggregates fold rows on the statement's thread.
+              Filters and projections that run a subquery
+              also run there; their scans can still use multiple threads.
+
+       max_query_memory (default 0)
+              The most bytes the rows and states one statement holds at once,
+              from all its threads; 0 is no limit. Counted are sorts, groups
+              and aggregate states, DISTINCT, joins, CTEs, window functions,
+              buffered INSERT input, IN subquery sets, cached subquery
+              results, and the query result. Past the limit the
+              statement fails with "memory limit (for query) exceeded: would
+              use N bytes, maximum: M bytes" (QUERY_MEMORY_LIMIT_EXCEEDED).
+              The rows an engine holds on its own side, such as the part a
+              MergeColumns INSERT has not written yet, are not counted. A
+              thread of a statement on many threads takes its share in steps
+              of up to 4 MiB while the limit leaves room, so such a statement
+              may fail up to that much per thread before its rows reach the
+              limit. Each
+              thread of an aggregation keeps groups of its own until they are
+              merged, so a GROUP BY whose groups are spread over the table may
+              need up to that many times the memory of one thread; a lower
+              max_workers fits it into less.
+
+       merge_min_rows_per_task (default 163840)
+              The fewest rows of one morsel, from 1; a table of no more rows is
+              read by one thread. A MergeColumns morsel is whole granules, of
+              one part or of several in a row; a Memory morsel is a run of rows,
+              of one block or of several. HNSW tasks instead own independent
+              index blocks; exact fallback ranges use this row target.
+
+       max_query_time (default 0)
+              The statement execution deadline in seconds, from 0; 0 disables
+              it. Long scans, joins, sorts, aggregations, spill I/O, and result
+              construction check the deadline and fail with TIMEOUT_EXCEEDED.
+              Each statement starts a new deadline.
+
+       max_sort_memory (default 0)
+              The bytes ORDER BY may buffer before sorted runs spill to disk;
+              0 disables external sort. Full sorts and bounded top-k preserve
+              the same total order and duplicates. Parallel sorted runs use the
+              same bounded merge.
+
+       max_group_by_memory (default 0)
+              The bytes GROUP BY may buffer before aggregate-input records
+              spill to disk; 0 disables external aggregation. Spilled records
+              keep canonical keys, FILTER/argument values, and input sequence,
+              so DISTINCT, HAVING, group order, and order-sensitive aggregates
+              keep their behavior.
+
+       hnsw_candidate_list_size_for_search (default 256)
+              The HNSW candidate list size during graph search and the
+              per-query recall/latency control. Larger values can improve
+              recall at the cost of search time. Use 'prefilter' for exact
+              recall instead of an approximate graph search.
+
+       vector_search_index_fetch_multiplier (default 1.0)
+              Multiplies the initial number of ANN and QBit candidates before
+              post-filtering and the global top-k. Takes a finite value
+              from 1.0 to 1000.0. In auto mode this is only the initial
+              oversampling: the engine expands ANN candidate lists as needed.
+
+       max_limit_for_vector_search_queries (default 100)
+              Rejects a larger LIMIT before a vector index, full-text index,
+              or QBit scan.
+
+       vector_search_filter_strategy (default 'auto')
+              'postfilter' uses ANN or selected QBit planes before WHERE with
+              the requested fixed oversampling. 'prefilter' uses key and
+              skipping indexes followed by exact vector search. 'auto'
+              estimates WHERE selectivity from a bounded snapshot sample,
+              chooses exact prefilter for an estimated selectivity of at
+              most 1%, and otherwise starts ANN with selectivity-aware
+              oversampling. If the global top-k is short, auto doubles the
+              per-block candidate limit and finally runs an exact prefilter
+              when the graphs are exhausted. Thus auto returns LIMIT rows
+              whenever that many rows pass the filter. Explicit postfilter
+              keeps its fixed candidate limit and can return fewer rows.
+              EXPLAIN reports the chosen strategy, estimate, and search rounds.
+
+       system_events_show_zero_values (default 0)
+              Include both local and remote rows of every registered code in
+              system.errors, even when their counters are zero. At the default
+              only nonzero counters appear. Boolean values take 0 or 1.
+
+       Format options use these typed values and defaults: regexp_pattern = '',
+       regexp_value_format = 'Raw', regexp_skip_unmatched_lines = 0,
+       protobuf_schema = '', protobuf_schema_directory = '',
+       protobuf_generate_schema = 1, messagepack_columns_per_row = 0,
+       messagepack_uuid_format = 'EXT', arrow_compression = 'lz4_frame',
+       parquet_compression = 'zstd', parquet_rows_per_group = 1000000,
+       parquet_bytes_per_group = 536870912, and
+       max_input_temp_file_bytes = 1073741824. String settings take SQL string
+       literals; value format and compression settings are enums. Boolean
+       settings take 0 or 1. A zero temporary-file limit disables random-access
+       input spooling and Fortran-order NumPy reordering. Registered formats
+       include message_pack, protobuf, regexp, numpy, arrow_stream, arrow_file,
+       and parquet.
+       arrow_compression selects none, lz4_frame, or zstd for both Arrow
+       output modes. parquet_compression selects none, zstd, or gzip;
+       parquet_rows_per_group and parquet_bytes_per_group bound output groups.
+
+       Protobuf uses protobuf_schema = 'relative/file.proto:Message' for an
+       external proto2/proto3 schema. protobuf_schema_directory confines the
+       file and every import to one canonical schema directory (the current
+       directory when empty). protobuf_generate_schema = 1 generates a schema
+       from the explicit input/result structure when protobuf_schema is empty;
+       protobuf_generate_schema = 0 requires an external schema. These settings
+       apply to both input and output.
+
+       An unknown name fails with "unknown setting name" (UNKNOWN_SETTING),
+       and a value outside the setting's typed domain fails with
+       INVALID_SETTING_VALUE. Either way no setting changes.
+
+NOTES
+       The settings belong to the connection: every other session has its
+       own. The settings of a table are set with
+       CREATE TABLE ... SETTINGS and CHANGE TABLE ... MODIFY SETTING.
+
+EXAMPLES
+       -- Four threads and at most 10 GB per statement, for the session.
+       SET max_workers = 4, max_query_memory = 10000000000;
+
+       -- Back to every core and no limit.
+       SET max_workers = 0, max_query_memory = 0;

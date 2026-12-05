@@ -1,0 +1,271 @@
+use coordinator_types::{QueryResult, Result};
+use std::path::Path;
+use std::sync::Arc;
+
+// The concrete engine and its per-kind statement handling live in submodules so a
+// feature lands in its own file and this hub stays thin. `lib.rs` keeps only the
+// `Engine` seam trait and the two named constructors the facade routes through.
+mod alter;
+mod background;
+mod context;
+mod ctas;
+mod database;
+mod ddl;
+mod dispatch;
+mod engine;
+mod memory;
+mod optimize;
+mod registry;
+mod resolve;
+mod settings;
+mod show;
+mod stream;
+mod system_db;
+
+pub use context::ServerContext;
+pub use coordinator_storage::EngineRegistry;
+pub use registry::{builtin_registry, builtin_registry_with_config};
+pub use settings::{
+    QUERY_SETTINGS, format_options_with_settings, is_query_setting, parse_query_setting,
+};
+
+// The owned component seams the engine routes through, re-exported so the whole
+// route is nameable from one place. A concrete engine constructed in `open` /
+// `open_in_memory` wires concrete implementations of these behind the `Engine`
+// trait without changing the public surface.
+pub use coordinator_catalog::Catalog;
+pub use coordinator_exec::{Executor, RowCursor};
+pub use coordinator_plan::{Privilege, SelectAccess};
+pub use coordinator_plan::{Plan, Planner};
+pub use coordinator_sql::{Setting, StatementPrefix, parse};
+pub use coordinator_system::{
+    ClientInfo, ConnectionSource, INTERFACE_HTTP, INTERFACE_TCP, QueryCancellation, QueryId,
+    SystemConnection, thread_id,
+};
+pub use stream::{QueryStream, StreamBatch, StreamBlock, StreamMetadata};
+
+/** Process maintenance, memory, part-cache, and default query-execution settings. */
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineConfig {
+    /** Threads in the process-wide maintenance pool. */
+    pub background_threads: usize,
+    /** Scheduled maintenance tasks per worker. */
+    pub background_tasks_per_thread: usize,
+    /** Bytes retained by each database's part-metadata cache; 0 retains none. */
+    pub part_cache_bytes: usize,
+    /** Bytes retained by each database's decompressed-block cache; 0 disables it. */
+    pub uncompressed_cache_bytes: usize,
+    /** Process-wide tracked-memory budget; 0 is unlimited. */
+    pub max_server_memory: u64,
+    /** Default query execution deadline in seconds; 0 is unlimited. */
+    pub max_query_time: u64,
+    /** Default bytes before ORDER BY spills to disk; 0 disables spilling. */
+    pub max_sort_memory: u64,
+    /** Default bytes before GROUP BY spills to disk; 0 disables spilling. */
+    pub max_group_by_memory: u64,
+    /** Named local disks, volumes, and storage policies. */
+    pub storage: coordinator_files::StorageConfig,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            background_threads: 16,
+            background_tasks_per_thread: 2,
+            part_cache_bytes: 64 << 20,
+            uncompressed_cache_bytes: 0,
+            max_server_memory: 0,
+            max_query_time: 0,
+            max_sort_memory: 0,
+            max_group_by_memory: 0,
+            storage: coordinator_files::StorageConfig::default(),
+        }
+    }
+}
+
+/**
+ * The single engine interface the facade (`coordinator::Connection`) routes
+ * through. Object-safe so the facade can hold `Box<dyn Engine>` and swap the
+ * implementation behind this one stable seam without changing the public surface.
+ *
+ * The program methods parse the whole SQL text first, then run its `;`-separated
+ * statements in order. Each statement commits on its own, so when a
+ * statement fails the earlier ones stay committed and the later ones do not run.
+ *
+ * # Examples
+ *
+ * ```
+ * use coordinator_engine::Engine;
+ * use coordinator_types::{ErrorCode, Value};
+ *
+ * # fn main() -> coordinator_types::Result<()> {
+ * let mut db: Box<dyn Engine> = coordinator_engine::open_in_memory()?;
+ * db.execute("CREATE TABLE t(id Int64 PRIMARY KEY)")?;
+ * db.execute("INSERT INTO t VALUES (1), (1)")?; // sorting keys allow duplicate values
+ * let err = db.execute("INSERT INTO t(missing) VALUES (1)").unwrap_err();
+ * assert_eq!(err.error_code(), ErrorCode::UnknownColumn);
+ *
+ * // `query` returns the result set of the last statement that produced one.
+ * let count = db.query("INSERT INTO t VALUES (2); SELECT count(*) FROM t")?;
+ * assert_eq!(count.rows, [[Value::UInt64(3)]]); // count() is a UInt64
+ * // No row-producing statement: an empty result set, not an error.
+ * assert!(db.query("CREATE TABLE u(x Int64 NULL)")?.columns.is_empty());
+ * # Ok(())
+ * # }
+ * ```
+ */
+pub trait Engine {
+    /** Return the shared state for lightweight sessions when this engine owns a server context. */
+    fn server_context(&self) -> Option<ServerContext> {
+        None
+    }
+
+    /** Supply server metadata and transport cancellation until `finish_query`. */
+    fn begin_query(&mut self, id: QueryId, client: ClientInfo, cancellation: QueryCancellation);
+
+    /** Mark the response sent and remove the current process registration. */
+    fn finish_query(&mut self);
+
+    /** Request cancellation of a running query in this process. */
+    fn cancel_query(&mut self, id: QueryId) -> bool;
+
+    /** Install the SELECT authorization policy used by later statements. */
+    fn set_select_access(&mut self, _access: std::sync::Arc<dyn coordinator_plan::SelectAccess>) {}
+
+    /** Restore an independent request session over shared server state. */
+    fn reset_for_request(
+        &mut self,
+        database: Option<&str>,
+        access: Arc<dyn coordinator_plan::SelectAccess>,
+    ) -> Result<()>;
+
+    fn execute(&mut self, sql: &str) -> Result<()>;
+
+    fn query(&mut self, sql: &str) -> Result<QueryResult>;
+
+    fn query_with_settings(
+        &mut self,
+        sql: &str,
+        settings: &[coordinator_sql::Setting],
+    ) -> Result<QueryResult>;
+
+    /** Execute one statement and pull owned result batches until clean EOF. */
+    fn query_stream_with_settings<'a>(
+        &'a mut self,
+        sql: &str,
+        settings: &[coordinator_sql::Setting],
+    ) -> Result<Box<dyn QueryStream + 'a>>;
+
+    /** Execute one read-only statement through the same streaming boundary. */
+    fn query_stream_readonly<'a>(&'a mut self, sql: &str) -> Result<Box<dyn QueryStream + 'a>>;
+
+    /** Execute an already parsed statement without parsing its first operator again. */
+    fn query_stream_parsed<'a>(
+        &'a mut self,
+        prefix: Option<StatementPrefix>,
+        sql: &str,
+        read_only: bool,
+    ) -> Result<Box<dyn QueryStream + 'a>>;
+
+    /** Execute a prefix whose trailing input was already validated by the transport. */
+    fn query_stream_prefix<'a>(
+        &'a mut self,
+        prefix: Option<StatementPrefix>,
+        read_only: bool,
+    ) -> Result<Box<dyn QueryStream + 'a>>;
+
+    fn query_batch_with_settings(
+        &mut self,
+        sql: &str,
+        settings: &[coordinator_sql::Setting],
+        finish: bool,
+    ) -> Result<QueryResult>;
+
+    /** Execute one decoded formatted batch, including an `input(...)` INSERT SELECT. */
+    fn query_batch_records_with_settings(
+        &mut self,
+        prefix: &str,
+        format: &str,
+        records: &[String],
+        settings: &[coordinator_sql::Setting],
+        finish: bool,
+    ) -> Result<QueryResult>;
+
+    /** Execute one raw-record `input(...)` batch without generating SQL text. */
+    fn query_batch_raw_records_with_settings(
+        &mut self,
+        prefix: &str,
+        format: &str,
+        records: &[coordinator_fileformat::input::InputRecord],
+        settings: &[coordinator_sql::Setting],
+        finish: bool,
+    ) -> Result<QueryResult>;
+
+    /** Execute one binary `input(...)` batch, retaining a partial record for the next call. */
+    fn query_batch_bytes_with_settings(
+        &mut self,
+        prefix: &str,
+        format: &str,
+        data: &[u8],
+        settings: &[coordinator_sql::Setting],
+        finish: bool,
+    ) -> Result<QueryResult>;
+
+    fn finish_batch(&mut self) -> Result<()>;
+
+    fn abort_batch(&mut self);
+}
+
+pub fn open(path: &Path) -> Result<Box<dyn Engine>> {
+    Ok(Box::new(engine::SqlEngine::open(path)?))
+}
+
+/** Open `path` with process maintenance and part-cache `config`. */
+pub fn open_with_config(path: &Path, config: EngineConfig) -> Result<Box<dyn Engine>> {
+    Ok(Box::new(engine::SqlEngine::open_with_config(path, config)?))
+}
+
+/** Open `path` with `config` and the server registry exposed by `system.client_connections`. */
+pub fn open_with_config_and_connections(
+    path: &Path,
+    config: EngineConfig,
+    connections: Arc<dyn ConnectionSource>,
+) -> Result<Box<dyn Engine>> {
+    Ok(Box::new(
+        engine::SqlEngine::open_with_config_and_connections(path, config, Some(connections))?,
+    ))
+}
+
+pub fn open_with(path: &Path, registry: Arc<EngineRegistry>) -> Result<Box<dyn Engine>> {
+    Ok(Box::new(engine::SqlEngine::open_with(path, registry)?))
+}
+
+pub fn open_in_memory() -> Result<Box<dyn Engine>> {
+    Ok(Box::new(engine::SqlEngine::open_in_memory()?))
+}
+
+/**
+ * [`open_in_memory`] with the table engines of `registry` instead of the built-in ones.
+ *
+ * # Errors
+ *
+ * Those of [`open_in_memory`].
+ *
+ * # Examples
+ *
+ * ```
+ * use std::sync::Arc;
+ * use coordinator_types::ErrorCode;
+ *
+ * # fn main() -> coordinator_types::Result<()> {
+ * let mut db = coordinator_engine::open_in_memory_with(Arc::new(coordinator_engine::builtin_registry()))?;
+ * let err = db.execute("CREATE TABLE t(a Int64) ENGINE = Nope").unwrap_err();
+ * assert_eq!(err.error_code(), ErrorCode::UnknownStorage);
+ * assert_eq!(err.message(), "unknown table engine: Nope");
+ * # Ok(())
+ * # }
+ * ```
+ */
+pub fn open_in_memory_with(registry: Arc<EngineRegistry>) -> Result<Box<dyn Engine>> {
+    Ok(Box::new(engine::SqlEngine::open_in_memory_with(registry)?))
+}

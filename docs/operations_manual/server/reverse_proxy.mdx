@@ -1,0 +1,119 @@
+---
+title: "HTTPS Reverse Proxy"
+description: "Expose CoordinatorDB HTTP and Playground securely behind an unbuffered HTTPS reverse proxy such as nginx."
+---
+
+CoordinatorDB's HTTP listener binds strictly to loopback addresses (`127.0.0.1`, `::1`, or `localhost`). It refuses non-loopback addresses at startup with `CONFIGURATION_ERROR` so plaintext HTTP and Basic credentials are never accidentally exposed on a network interface.
+
+To serve HTTP SQL or Playground over the network, terminate TLS in a reverse proxy (such as nginx or Caddy) on the same host and forward traffic to `http://127.0.0.1:7402`.
+
+## Reverse Proxy Requirements
+
+Configure your proxy carefully for three CoordinatorDB behaviors:
+
+1. **Disable request and response buffering** so streaming `SELECT` downloads, streaming `INSERT` uploads, and Playground file transfers do not stall or exhaust proxy disk/RAM.
+2. **Support WebSocket upgrades on `/play/session/`** because Playground connects each browser tab to its console over a binary WebSocket authenticated by an `HttpOnly`, `SameSite=Strict` session cookie (`coordinatordb_playground`).
+3. **Require `users.xml` authentication** before exposing HTTP externally. Without `users.xml`, loopback requests run as anonymous `default` with full privileges, which means any external user hitting your reverse proxy would inherit full access.
+
+> Never expose CoordinatorDB through a reverse proxy without configuring `users.xml` (or enforcing authentication at the proxy layer) and terminating HTTPS.
+
+## Example nginx Configuration
+
+The configuration below terminates HTTPS on port `443`, proxies SQL requests at `/` and Playground at `/play` (including WebSocket terminal streams and large uploads) to `http://127.0.0.1:7402`, and disables buffering:
+
+```nginx
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen 443 ssl http2;
+    server_name db.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/db.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/db.example.com/privkey.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+
+    # Match or exceed <max_playground_file_size> (default 1G) and large INSERT bodies.
+    client_max_body_size 1g;
+
+    # Keep streaming requests and responses unbuffered.
+    proxy_buffering off;
+    proxy_request_buffering off;
+    proxy_http_version 1.1;
+
+    # Common proxy headers.
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+
+    # Long-running queries and interactive Playground terminals.
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+
+    # Health check endpoint (unauthenticated).
+    location = /ping {
+        proxy_pass http://127.0.0.1:7402/ping;
+    }
+
+    # Playground WebSocket terminal endpoint.
+    location ~ ^/play/session/[^/]+/terminal$ {
+        proxy_pass http://127.0.0.1:7402;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+    }
+
+    # HTTP SQL endpoint (/) and Playground routes (/play...).
+    location / {
+        proxy_pass http://127.0.0.1:7402;
+    }
+}
+```
+
+## Exposing SQL Only (Without Playground)
+
+If you want to expose only the SQL HTTP API and health check while disabling Playground completely, set `<playground_enabled>false</playground_enabled>` in `config.xml`:
+
+```xml
+<coordinator>
+  <http>
+    <enabled>true</enabled>
+    <playground_enabled>false</playground_enabled>
+    <host>127.0.0.1</host>
+    <port>7402</port>
+    <users_file>users.xml</users_file>
+  </http>
+</coordinator>
+```
+
+When `<playground_enabled>` is `false`, none of the `/play` routes are mounted.
+
+## Verifying the Proxy
+
+Check health without credentials:
+
+```console
+curl -s https://db.example.com/ping
+```
+
+Run an authenticated SQL query over HTTPS:
+
+```console
+curl -s -u alice:secret 'https://db.example.com/?query=SELECT+1'
+```
+
+## Notes on CORS, Headers, and Logging
+
+- The root SQL endpoint (`/`) sends `Access-Control-Allow-Origin: *`, `Access-Control-Allow-Methods: GET, POST, OPTIONS`, and `Access-Control-Allow-Headers: Authorization, Content-Type`. `OPTIONS /` preflight requests succeed with `204 No Content` without authentication.
+- If you want to restrict browser origins, override or strip CORS headers in the reverse proxy.
+- CoordinatorDB logs the direct socket peer (`127.0.0.1:<port>`) in its diagnostic and audit logs; keep reverse-proxy access logs if you need client IP correlation.
+
+## See Also
+
+- [Authentication, RBAC, and TLS](security.mdx)
+- [Server Setup and Deployment](setup.mdx)
+- [HTTP API Overview](../../clients/http/overview.mdx)
+- [HTTP Streaming](../../clients/http/streaming.mdx)
+- [Playground Overview](../../clients/playground/overview.mdx)

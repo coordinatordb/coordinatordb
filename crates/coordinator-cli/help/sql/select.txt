@@ -1,0 +1,19 @@
+name: SELECT
+summary: read and transform typed rows
+see-also: WITH, INSERT, CREATE VIEW, SHOW
+
+SYNOPSIS
+       [WITH name AS (SELECT ...), ...] SELECT expression [, ...]
+           [FROM table] [WHERE predicate] [GROUP BY expression, ...]
+           [HAVING predicate] [ORDER BY expression [ASC | DESC], ...]
+           [LIMIT count [OFFSET offset]] [SETTINGS name = value]
+
+DESCRIPTION
+       Reads tables, views, or query results. Aggregate functions require
+       every selected nonaggregate expression in GROUP BY. Filters use
+       three-valued SQL logic; comparisons of NULL produce NULL.
+
+EXAMPLES
+       SELECT id, name FROM users WHERE id > 0 ORDER BY id LIMIT 10;
+       SELECT count(), sum(visits) FROM hits;
+       WITH x AS (SELECT 1 AS n) SELECT n FROM x;

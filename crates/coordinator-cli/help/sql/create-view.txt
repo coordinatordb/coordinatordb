@@ -1,0 +1,14 @@
+name: CREATE VIEW
+summary: define a query as a named view
+see-also: CREATE TABLE, SELECT, DROP, SHOW
+
+SYNOPSIS
+       CREATE VIEW [IF NOT EXISTS] [database.]name [(column, ...)] AS SELECT ...
+
+DESCRIPTION
+       Registers a query. Unqualified table references are bound to the
+       session's current database when the view is created, even when the
+       view belongs to another database. Views store no result rows.
+
+EXAMPLES
+       CREATE VIEW active_users AS SELECT id, name FROM users WHERE id > 0;

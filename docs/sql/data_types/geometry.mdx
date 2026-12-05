@@ -1,0 +1,82 @@
+---
+title: "Geometry Types"
+description: "Store spatial domains including Point, Ring, LineString, MultiLineString, Polygon, MultiPolygon, MultiPoint, and Geometry."
+---
+
+CoordinatorDB provides eight spatial domain types for 2D planar coordinates and geographic shapes. Each geometry type is a named domain view over native `Tuple`, `Array`, or `Variant` storage types, so spatial columns inherit full columnar compression and tuple/array subcolumn access.
+
+## Geometry Type Hierarchy
+
+| Canonical Type | Underlying Storage Type | Default Value | Description |
+| --- | --- | --- | --- |
+| `Point` | `Tuple(Float64, Float64)` | `(0.0, 0.0)` | A single 2D coordinate `(x, y)` or `(lon, lat)`. |
+| `Ring` | `Array(Point)` | `[]` | A closed simple linear ring of points. |
+| `LineString` | `Array(Point)` | `[]` | An open polyline of points. |
+| `MultiPoint` | `Array(Point)` | `[]` | A collection of points. |
+| `MultiLineString` | `Array(LineString)` | `[]` | A collection of polylines. |
+| `Polygon` | `Array(Ring)` | `[]` | A polygon: first ring is the outer boundary, remaining rings are holes. |
+| `MultiPolygon` | `Array(Polygon)` | `[]` | A collection of polygons. |
+| `Geometry` | `Variant(LineString, MultiLineString, MultiPolygon, Point, Polygon, Ring, MultiPoint)` | `NULL` | Heterogeneous spatial union holding any of the seven concrete geometry types above, or `NULL`. |
+
+All eight names are **case-sensitive** and take no arguments (`GEOMETRY` in all caps is also accepted as a case-sensitive alias for `Geometry`).
+
+## Examples
+
+### Storing Points, Polygons, and Heterogeneous Geometries
+
+```sql
+CREATE TABLE places (
+    id UInt64,
+    name String,
+    location Point,
+    boundary Polygon,
+    shape Geometry
+) ENGINE = MergeColumns
+ORDER BY id;
+
+INSERT INTO places VALUES (
+    1,
+    'Central Plaza',
+    (13.4050, 52.5200),
+    [[(13.40, 52.52), (13.41, 52.52), (13.41, 52.53), (13.40, 52.53), (13.40, 52.52)]],
+    CAST((13.4050, 52.5200) AS Point)
+);
+
+SELECT
+    id,
+    name,
+    location.1 AS lon,
+    location.2 AS lat,
+    boundary.size0 AS ring_count,
+    toTypeName(location) AS loc_type
+FROM places
+ORDER BY id;
+```
+
+| id | name | lon | lat | ring_count | loc_type |
+| ---: | --- | ---: | ---: | ---: | --- |
+| 1 | Central Plaza | 13.405 | 52.52 | 1 | Point |
+
+### Subcolumn Access
+
+Because geometry domains delegate to their underlying storage types:
+
+- `pt.1` and `pt.2` return the `Float64` coordinates of a `Point`.
+- `ring.size0` returns the number of vertices (`UInt64`), and `ring.1` returns `Array(Float64)` of all `x` coordinates.
+- `poly.size0` returns the number of rings (`UInt64`), and `poly.size1` returns the vertex count of each ring (`Array(UInt64)`).
+
+## Rules and Caveats
+
+- **Nullability**:
+  - `Geometry` already holds `NULL` natively (as a `Variant` domain), so `Nullable(Geometry)` is forbidden.
+  - Array-based geometry domains (`Ring`, `LineString`, `MultiLineString`, `Polygon`, `MultiPolygon`, `MultiPoint`) cannot be placed inside `Nullable(...)` (empty arrays `[]` represent absence).
+  - `Nullable(Point)` is rejected for table columns and cast targets because `Point` is backed by `Tuple(Float64, Float64)`.
+- **Index keys**: `Geometry` cannot be used in `PRIMARY KEY`, `UNIQUE`, or index keys (`ILLEGAL_TYPE_OF_ARGUMENT`).
+- **Supertypes and casting**: In expressions and casts, concrete geometry domains compute as their underlying tuple/array types (for example, casting `Tuple(Float64, Float64)` to `Point` or comparing `Point` with a 2-element float tuple). `Geometry` preserves its fixed 7-member discriminator order (`LineString`, `MultiLineString`, `MultiPolygon`, `Point`, `Polygon`, `Ring`, `MultiPoint`).
+
+## See Also
+
+- [Tuple Type](./tuple.mdx)
+- [Array Type](./array.mdx)
+- [Variant Type](./variant.mdx)
+- [Subcolumns](../expressions/subcolumns.mdx)

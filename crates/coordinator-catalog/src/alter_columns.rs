@@ -1,0 +1,932 @@
+/*!
+ * `ALTER TABLE` of the columns and settings of a table of an engine with
+ * [`Capability::Mutations`](crate::Capability::Mutations), as the engine validates it: the
+ * commands of one batch run in order over a working copy of the table's stored `CREATE TABLE`, each
+ * seeing what the ones before it left, and the whole batch is then one change of the catalog or
+ * none.
+ *
+ * [`apply_commands`] is the pure part: it takes the stored text and gives the new text and what
+ * it changes in the parts ([`ColumnChange`]); the catalog binds the result and writes it.
+ */
+
+use std::collections::HashSet;
+
+use coordinator_sql::{
+    ChangeCommand, ColumnConstraintKind, ColumnDef, ColumnPosition, CreateTable, CreateTableBody,
+    IndexedColumnTarget, Layout, Statement, TableConstraintKind, TtlAction, format_change_command,
+    format_column_def,
+    format_create_table, format_expr, parse,
+};
+use coordinator_types::{DataType, Error, ErrorCode, Result, split_nested_name};
+
+use crate::alter_rewrite;
+use crate::atomic::ColumnTypes;
+use crate::drop_checks::expr_references_column;
+
+/** What a change of a table's columns asks of the parts that hold the columns. */
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ColumnChange {
+    /** Discard summaries of this generation when the catalog operation commits. */
+    DropIndex(u128),
+    /** Build a replacement index after its input columns have been converted. */
+    BuildIndex(u128),
+    /** The column's files go. */
+    Drop(String),
+    /** The column's files change names. */
+    Rename {
+        /** The old name. */
+        from: String,
+        /** The new name. */
+        to: String,
+    },
+    /** The column's values are converted. */
+    Modify {
+        /** The column. */
+        name: String,
+        /** The new type. */
+        ty: DataType,
+    },
+}
+
+/** The result of [`apply_commands`]. */
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct AppliedCommands {
+    /** The new stored `CREATE TABLE`. */
+    pub sql: String,
+    /** What the parts have to do, in order. */
+    pub changes: Vec<ColumnChange>,
+    /** The text of each command that gives a change, as `system.table_changes` shows it. */
+    pub texts: Vec<String>,
+    /** Whether a `MODIFY SETTING` ran. */
+    pub settings_changed: bool,
+    /** Whether a column changed in the definition, a plain `ADD COLUMN` among them. */
+    pub columns_changed: bool,
+}
+
+/**
+ * Parse a text this module wrote or the catalog stored into its one `CREATE TABLE`.
+ *
+ * # Errors
+ *
+ * `INTERNAL_ERROR` when it does not parse or is another statement.
+ */
+fn parse_create(sql: &str) -> Result<CreateTable> {
+    let ast = parse(sql).map_err(|e| {
+        Error::internal(format!(
+            "CHANGE TABLE produced sql that does not parse: {}",
+            e.message()
+        ))
+    })?;
+    match ast.statements.into_iter().next() {
+        Some(Statement::CreateTable(create)) => Ok(*create),
+        _ => Err(Error::internal(format!(
+            "CHANGE TABLE produced sql that is not a CREATE TABLE: {sql:?}"
+        ))),
+    }
+}
+
+/** The column definitions of `create`. */
+fn columns_of(create: &CreateTable) -> Result<&[ColumnDef]> {
+    match &create.body {
+        CreateTableBody::Columns { columns, .. } => Ok(columns),
+        CreateTableBody::AsSelect(_) => {
+            Err(Error::internal("a stored CREATE TABLE has no column list"))
+        }
+    }
+}
+
+/** The position of column `name` in `columns`. */
+fn find(columns: &[ColumnDef], name: &str) -> Option<usize> {
+    columns
+        .iter()
+        .position(|c| c.name.eq_ignore_ascii_case(name))
+}
+
+/** Whether a set of names written by the batch holds `name`. */
+fn holds(set: &HashSet<String>, name: &str) -> bool {
+    set.contains(&name.to_ascii_lowercase())
+}
+
+/**
+ * The expressions of a column's constraints that read other columns: its `DEFAULT` or its
+ * generation expression. A `DEFAULT` of one literal value reads none.
+ */
+fn computed_expr(column: &ColumnDef) -> Option<&coordinator_sql::Expr> {
+    column
+        .constraints
+        .iter()
+        .find_map(|constraint| match &constraint.kind {
+            ColumnConstraintKind::Default(coordinator_sql::DefaultValue::Expr { expr, .. }) => {
+                Some(&**expr)
+            }
+            ColumnConstraintKind::Generated { expr, .. } => Some(expr),
+            _ => None,
+        })
+}
+
+/**
+ * Refuse a `DROP COLUMN` of `name` when something left in `create` reads it.
+ *
+ * # Errors
+ *
+ * * `DEPENDENT_OBJECTS_EXIST` - a `DEFAULT` or a generation expression of another column reads it.
+ * * `UNKNOWN_COLUMN` - a `CHECK` reads it, as the engine reports a constraint it cannot resolve.
+ */
+fn check_drop(
+    create: &CreateTable,
+    owner: &str,
+    types: &ColumnTypes<'_>,
+    name: &str,
+) -> Result<()> {
+    let CreateTableBody::Columns {
+        columns,
+        constraints,
+        ..
+    } = &create.body
+    else {
+        return Err(Error::internal("a stored CREATE TABLE has no column list"));
+    };
+    let missing = |label: Option<&str>, expr: &coordinator_sql::Expr| {
+        Error::new(
+            ErrorCode::UnknownColumn,
+            format!(
+                "Missing columns: '{name}' while processing: '{} CHECK {}', required columns: '{name}'",
+                label.unwrap_or(""),
+                format_expr(expr)
+            ),
+        )
+    };
+    for column in columns {
+        if !column.name.eq_ignore_ascii_case(name)
+            && computed_expr(column).is_some_and(|expr| expr_references_column(expr, name))
+        {
+            return Err(Error::new(
+                ErrorCode::DependentObjectsExist,
+                format!(
+                    "Cannot drop column `{name}`, because column `{}` depends on it.",
+                    column.name
+                ),
+            ));
+        }
+    }
+    if constraints
+        .iter()
+        .any(|constraint| matches!(constraint.kind, TableConstraintKind::Index(_)))
+    {
+        let mut checked = create.clone();
+        checked.name.name = owner.to_owned();
+        let table = crate::table_def_from_ast(&checked, types.inference)?;
+        if let Some(index) = table.skipping_indexes().iter().find(|index| {
+            index
+                .dependencies
+                .iter()
+                .chain(&index.aliases)
+                .any(|&i| table.columns[i].name.eq_ignore_ascii_case(name))
+        }) {
+            return Err(Error::new(
+                ErrorCode::DependentObjectsExist,
+                format!(
+                    "Cannot drop column {name} because index {} depends on it",
+                    index.name
+                ),
+            ));
+        }
+    }
+    for constraint in constraints {
+        if let TableConstraintKind::Projection(projection) = &constraint.kind
+            && projection
+                .keys
+                .iter()
+                .chain(
+                    projection
+                        .aggregates
+                        .iter()
+                        .filter_map(|(_, name)| name.as_ref()),
+                )
+                .any(|column| column.eq_ignore_ascii_case(name))
+        {
+            return Err(Error::new(
+                ErrorCode::DependentObjectsExist,
+                format!(
+                    "Cannot drop column {name} because projection {} depends on it",
+                    projection.name
+                ),
+            ));
+        }
+        if let TableConstraintKind::Check(expr) = &constraint.kind
+            && expr_references_column(expr, name)
+        {
+            return Err(missing(constraint.name.as_deref(), expr));
+        }
+    }
+    for column in columns {
+        if column.name.eq_ignore_ascii_case(name) {
+            continue;
+        }
+        for constraint in &column.constraints {
+            if let ColumnConstraintKind::Ttl(expr) = &constraint.kind
+                && expr_references_column(expr, name)
+            {
+                return Err(Error::new(
+                    ErrorCode::DependentObjectsExist,
+                    format!(
+                        "Cannot drop column `{name}`, because TTL of column `{}` depends on it.",
+                        column.name
+                    ),
+                ));
+            }
+        }
+    }
+    if let Some(storage) = &create.storage {
+        for rule in &storage.ttl {
+            let mut depends = expr_references_column(&rule.expr, name);
+            match &rule.action {
+                TtlAction::Delete { predicate } => {
+                    depends |= predicate
+                        .as_ref()
+                        .is_some_and(|expr| expr_references_column(expr, name));
+                }
+                TtlAction::Rollup { group_by, set } => {
+                    depends |= group_by
+                        .iter()
+                        .any(|expr| expr_references_column(expr, name));
+                    depends |= set.iter().any(|(target, expr)| {
+                        target.eq_ignore_ascii_case(name) || expr_references_column(expr, name)
+                    });
+                }
+                TtlAction::MoveDisk(_) | TtlAction::MoveVolume(_) | TtlAction::Recompress(_) => {}
+            }
+            if depends {
+                return Err(Error::new(
+                    ErrorCode::DependentObjectsExist,
+                    format!("Cannot drop column `{name}`, because table TTL depends on it."),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/**
+ * `new` over `old` for `MODIFY COLUMN`: what `new` gives replaces what `old` has, and what it
+ * leaves out stays, so `MODIFY COLUMN c String` keeps the column's `DEFAULT`. A new type replaces
+ * the old `NULL` or `NOT NULL` modifier as well, since the type then says it all.
+ */
+fn merged_column(old: &ColumnDef, new: &ColumnDef) -> ColumnDef {
+    let computes = |kind: &ColumnConstraintKind| {
+        matches!(
+            kind,
+            ColumnConstraintKind::Default(_) | ColumnConstraintKind::Generated { .. }
+        )
+    };
+    let nullability = |kind: &ColumnConstraintKind| {
+        matches!(
+            kind,
+            ColumnConstraintKind::Null | ColumnConstraintKind::NotNull
+        )
+    };
+    let new_computes = new.constraints.iter().any(|c| computes(&c.kind));
+    let new_nullability =
+        new.type_name.is_some() || new.constraints.iter().any(|c| nullability(&c.kind));
+    let new_ttl = new
+        .constraints
+        .iter()
+        .any(|c| matches!(c.kind, ColumnConstraintKind::Ttl(_)));
+    let mut constraints: Vec<_> = old
+        .constraints
+        .iter()
+        .filter(|c| {
+            !(new_computes && computes(&c.kind))
+                && !(new_nullability && nullability(&c.kind))
+                && !(new_ttl && matches!(c.kind, ColumnConstraintKind::Ttl(_)))
+        })
+        .cloned()
+        .collect();
+    constraints.extend(new.constraints.iter().cloned());
+    ColumnDef {
+        name: old.name.clone(),
+        type_name: new.type_name.clone().or_else(|| old.type_name.clone()),
+        constraints,
+    }
+}
+
+/** Whether a column participates in a local UNIQUE or either side of a FOREIGN KEY. */
+fn is_relational_key(create: &CreateTable, name: &str) -> bool {
+    let CreateTableBody::Columns {
+        columns,
+        constraints,
+    } = &create.body
+    else {
+        return false;
+    };
+    if columns.iter().any(|column| {
+        column.name.eq_ignore_ascii_case(name)
+            && column
+                .constraints
+                .iter()
+                .any(|constraint| matches!(constraint.kind, ColumnConstraintKind::Unique))
+    }) {
+        return true;
+    }
+    constraints.iter().any(|constraint| match &constraint.kind {
+        TableConstraintKind::Unique { columns } => columns.iter().any(|column| {
+            matches!(&column.target, IndexedColumnTarget::Name(column) if column.eq_ignore_ascii_case(name))
+        }),
+        TableConstraintKind::ForeignKey(key) => key
+            .columns
+            .iter()
+            .any(|column| column.eq_ignore_ascii_case(name)),
+        _ => false,
+    })
+}
+
+/**
+ * Splice the column texts `texts` into `sql` at `position`, keeping their order.
+ *
+ * # Errors
+ *
+ * * `UNKNOWN_COLUMN` - `AFTER` names no column.
+ * * The errors of the text rewrites.
+ */
+fn splice(
+    sql: &str,
+    columns: &[ColumnDef],
+    texts: &[String],
+    position: Option<&ColumnPosition>,
+) -> Result<String> {
+    let mut out = sql.to_string();
+    let Some(position) = position else {
+        for text in texts {
+            out = alter_rewrite::splice_column_into_create(&out, text)?;
+        }
+        return Ok(out);
+    };
+    if let ColumnPosition::After(after) = position
+        && find(columns, after).is_none()
+    {
+        return Err(Error::new(
+            ErrorCode::UnknownColumn,
+            format!("Wrong column name. Cannot find column {after} to insert after."),
+        ));
+    }
+    // Each goes right at the same place, so the last goes first.
+    for text in texts.iter().rev() {
+        out = alter_rewrite::splice_column_at(&out, text, position)?;
+    }
+    Ok(out)
+}
+
+/**
+ * Run the commands of one batch over `sql`, the table's stored `CREATE TABLE`, as the engine
+ * validates them.
+ *
+ * * `keys` - the names of the table's sorting key columns.
+ * * `types` - how a definition's types are read, to tell whether a `MODIFY COLUMN` changes one.
+ *
+ * # Returns
+ *
+ * The new text and what it asks of the parts ([`AppliedCommands`]). A command `IF EXISTS` or
+ * `IF NOT EXISTS` lets pass does nothing.
+ *
+ * # Errors
+ *
+ * * `UNKNOWN_COLUMN` - a column named is not there, or a `CHECK` reads a dropped one.
+ * * `DUPLICATE_COLUMN` - an `ADD COLUMN` or `RENAME COLUMN` to a name in use.
+ * * `DEPENDENT_OBJECTS_EXIST` - a `DROP COLUMN` of a column a `DEFAULT` reads.
+ * * `ALTER_OF_COLUMN_IS_FORBIDDEN` - a `DROP`, `RENAME` or type change of a key column.
+ * * `INVALID_DEFINITION` - a `DROP` of the last column, or an `ADD` with no type and no `DEFAULT`.
+ * * `UNSUPPORTED_FEATURE` - renames that chain, a rename and a modify of one column, a rename of a
+ *   whole `Nested`, or a command that is not one of a table's columns or settings.
+ * * The errors of the text rewrites and of reading a type.
+ *
+ * # Examples
+ *
+ * ```ignore
+ * let sql = "CREATE TABLE t(a Int64, b String) ENGINE = MergeColumns ORDER BY a";
+ * let ast = parse("CHANGE TABLE t DROP COLUMN b, ADD COLUMN c Int64 FIRST")?;
+ * let Statement::ChangeTable(alter) = &ast.statements[0] else { unreachable!() };
+ * let applied = apply_commands(sql, "t", &["a".to_string()], types, &alter.commands)?;
+ * assert_eq!(applied.changes, [ColumnChange::Drop("b".to_string())]);
+ * ```
+ */
+pub(crate) fn apply_commands(
+    sql: &str,
+    owner: &str,
+    keys: &[String],
+    types: ColumnTypes<'_>,
+    commands: &[ChangeCommand],
+) -> Result<AppliedCommands> {
+    let mut out = AppliedCommands {
+        sql: sql.to_string(),
+        changes: Vec::new(),
+        texts: Vec::new(),
+        settings_changed: false,
+        columns_changed: false,
+    };
+    let is_key = |name: &str| keys.iter().any(|key| key.eq_ignore_ascii_case(name));
+    let (mut renamed_from, mut renamed_to, mut modified) =
+        (HashSet::new(), HashSet::new(), HashSet::new());
+    for command in commands {
+        let create = parse_create(&out.sql)?;
+        let columns = columns_of(&create)?;
+        match command {
+            ChangeCommand::AddProjection { .. } | ChangeCommand::AddIndex { .. } => {
+                let mut create = create;
+                let CreateTableBody::Columns { constraints, .. } = &mut create.body else {
+                    unreachable!()
+                };
+                let (name, if_not_exists, projection) = match command {
+                    ChangeCommand::AddIndex {
+                        index,
+                        if_not_exists,
+                    } => (&index.name, *if_not_exists, false),
+                    ChangeCommand::AddProjection {
+                        projection,
+                        if_not_exists,
+                    } => (&projection.name, *if_not_exists, true),
+                    _ => unreachable!(),
+                };
+                if constraints
+                    .iter()
+                    .any(|c| part_object(&c.kind, projection, name).is_some())
+                {
+                    if if_not_exists {
+                        continue;
+                    }
+                    let label = if projection { "Projection" } else { "Index" };
+                    return Err(Error::new(
+                        ErrorCode::ObjectAlreadyExists,
+                        format!("{label} {name} already exists"),
+                    ));
+                }
+                let id = Some(coordinator_types::new_uuid()?);
+                let kind = match command {
+                    ChangeCommand::AddIndex { index, .. } => {
+                        TableConstraintKind::Index(coordinator_sql::IndexDeclaration {
+                            id,
+                            ..index.clone()
+                        })
+                    }
+                    ChangeCommand::AddProjection { projection, .. } => {
+                        TableConstraintKind::Projection(coordinator_sql::ProjectionDeclaration {
+                            id,
+                            ..projection.clone()
+                        })
+                    }
+                    _ => unreachable!(),
+                };
+                constraints.push(coordinator_sql::TableConstraint { name: None, kind });
+                out.sql = format_create_table(&create, Layout::MultiLine);
+            }
+            ChangeCommand::DropProjection { name, if_exists }
+            | ChangeCommand::DropIndex { name, if_exists } => {
+                let mut create = create;
+                let CreateTableBody::Columns { constraints, .. } = &mut create.body else {
+                    unreachable!()
+                };
+                let projection = matches!(command, ChangeCommand::DropProjection { .. });
+                let entry = constraints
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, c)| part_object(&c.kind, projection, name).map(|id| (i, id)));
+                let Some((at, id)) = entry else {
+                    if *if_exists {
+                        continue;
+                    }
+                    let (code, label) = if projection {
+                        (ErrorCode::UnknownProjection, "Projection")
+                    } else {
+                        (ErrorCode::UnknownIndex, "Index")
+                    };
+                    return Err(Error::new(code, format!("{label} {name} does not exist")));
+                };
+                constraints.remove(at);
+                let id = id.ok_or_else(|| Error::format("Stored definition has no identity"))?;
+                out.changes.push(ColumnChange::DropIndex(id));
+                out.texts.push(format_change_command(command));
+                out.sql = format_create_table(&create, Layout::MultiLine);
+            }
+            ChangeCommand::AddColumn {
+                def,
+                if_not_exists,
+                position,
+                keyword,
+            } => {
+                if def
+                    .constraints
+                    .iter()
+                    .any(|constraint| matches!(constraint.kind, ColumnConstraintKind::Unique))
+                {
+                    return Err(Error::new(
+                        ErrorCode::UnsupportedFeature,
+                        "Adding a UNIQUE constraint through CHANGE TABLE is not supported",
+                    ));
+                }
+                if def.type_name.is_none() {
+                    return Err(Error::new(
+                        ErrorCode::InvalidArgument,
+                        format!(
+                            "Data type have to be specified for column `{}` to add.",
+                            def.name
+                        ),
+                    ));
+                }
+                require_keyword(*keyword, "ADD")?;
+                if find(columns, &def.name).is_some() {
+                    if *if_not_exists {
+                        continue;
+                    }
+                    return Err(Error::new(
+                        ErrorCode::DuplicateColumn,
+                        format!(
+                            "Cannot add column `{}`: column with this name already exists.",
+                            def.name
+                        ),
+                    ));
+                }
+                let computes = def.constraints.iter().any(|c| {
+                    matches!(
+                        c.kind,
+                        ColumnConstraintKind::Default(_) | ColumnConstraintKind::Generated { .. }
+                    )
+                });
+                if def.type_name.is_none() && !computes {
+                    return Err(Error::new(
+                        ErrorCode::InvalidDefinition,
+                        format!(
+                            "Data type have to be specified for column `{}` to add.",
+                            def.name
+                        ),
+                    ));
+                }
+                let text = format_column_def(def);
+                let texts =
+                    alter_rewrite::flatten_nested_column_def(&text)?.unwrap_or_else(|| vec![text]);
+                out.sql = splice(&out.sql, columns, &texts, position.as_ref())?;
+                out.columns_changed = true;
+            }
+            ChangeCommand::DropColumn {
+                name,
+                if_exists,
+                keyword,
+            } => {
+                require_keyword(*keyword, "DROP")?;
+                let members: Vec<String> = if let Some(index) = find(columns, name) {
+                    vec![columns[index].name.clone()]
+                } else {
+                    columns
+                        .iter()
+                        .filter(|c| {
+                            split_nested_name(&c.name)
+                                .is_some_and(|(group, _)| group.eq_ignore_ascii_case(name))
+                        })
+                        .map(|c| c.name.clone())
+                        .collect()
+                };
+                if members.is_empty() {
+                    if *if_exists {
+                        continue;
+                    }
+                    return Err(Error::new(
+                        ErrorCode::NotFoundColumnInBlock,
+                        format!("Wrong column name. Cannot find column `{name}` to drop."),
+                    ));
+                }
+                if columns.len() == members.len() {
+                    return Err(Error::new(
+                        ErrorCode::InvalidDefinition,
+                        "Cannot DROP or CLEAR all columns.",
+                    ));
+                }
+                for member in &members {
+                    if is_key(member) || is_relational_key(&create, member) {
+                        return Err(Error::new(
+                            ErrorCode::AlterOfColumnIsForbidden,
+                            format!(
+                                "Trying to ALTER DROP key {member} column which is a part of key expression."
+                            ),
+                        ));
+                    }
+                    let create = parse_create(&out.sql)?;
+                    check_drop(&create, owner, &types, member)?;
+                    out.sql = alter_rewrite::remove_column_from_create(&out.sql, member)?;
+                    out.changes.push(ColumnChange::Drop(member.clone()));
+                    out.texts
+                        .push(format_change_command(&ChangeCommand::DropColumn {
+                            name: member.clone(),
+                            if_exists: false,
+                            keyword: true,
+                        }));
+                }
+                out.columns_changed = true;
+            }
+            ChangeCommand::RenameColumn {
+                from,
+                to,
+                if_exists,
+                keyword,
+            } => {
+                require_keyword(*keyword, "RENAME")?;
+                if holds(&renamed_to, from) || holds(&renamed_from, to) {
+                    return Err(Error::new(
+                        ErrorCode::UnsupportedFeature,
+                        "Transitive renames in a single ALTER query are not allowed (don't make sense).",
+                    ));
+                }
+                if holds(&modified, from) || holds(&modified, to) {
+                    return Err(rename_and_modify(from));
+                }
+                let Some(index) = find(columns, from) else {
+                    if columns.iter().any(|c| {
+                        split_nested_name(&c.name)
+                            .is_some_and(|(group, _)| group.eq_ignore_ascii_case(from))
+                    }) {
+                        return Err(Error::new(
+                            ErrorCode::UnsupportedFeature,
+                            "Cannot rename whole Nested struct",
+                        ));
+                    }
+                    if *if_exists {
+                        continue;
+                    }
+                    return Err(Error::new(
+                        ErrorCode::NotFoundColumnInBlock,
+                        format!("Wrong column name. Cannot find column `{from}` to rename."),
+                    ));
+                };
+                match (split_nested_name(from), split_nested_name(to)) {
+                    (Some((a, _)), Some((b, _))) if !a.eq_ignore_ascii_case(b) => {
+                        return Err(Error::new(
+                            ErrorCode::InvalidDefinition,
+                            "Cannot rename column from one nested name to another",
+                        ));
+                    }
+                    (Some(_), None) | (None, Some(_)) => {
+                        return Err(Error::new(
+                            ErrorCode::InvalidDefinition,
+                            "Cannot rename column from nested struct to normal column and vice versa",
+                        ));
+                    }
+                    _ => {}
+                }
+                if find(columns, to).is_some() {
+                    return Err(Error::new(
+                        ErrorCode::DuplicateColumn,
+                        format!("Cannot rename to `{to}`: column with this name already exists."),
+                    ));
+                }
+                if is_key(from) || is_relational_key(&create, from) {
+                    return Err(Error::new(
+                        ErrorCode::AlterOfColumnIsForbidden,
+                        format!(
+                            "Trying to ALTER RENAME key {from} column which is a part of key expression."
+                        ),
+                    ));
+                }
+                // Parts use the stored spelling, even when the statement resolves another case.
+                let from = &columns[index].name;
+                renamed_from.insert(from.to_ascii_lowercase());
+                renamed_to.insert(to.to_ascii_lowercase());
+                out.sql = rename_table_column(&create, &out.sql, owner, &types, from, to)?;
+                out.changes.push(ColumnChange::Rename {
+                    from: from.clone(),
+                    to: to.clone(),
+                });
+                out.texts
+                    .push(format_change_command(&ChangeCommand::RenameColumn {
+                        from: from.clone(),
+                        to: to.clone(),
+                        if_exists: false,
+                        keyword: true,
+                    }));
+                out.columns_changed = true;
+            }
+            ChangeCommand::ModifyColumn {
+                def,
+                if_exists,
+                position,
+            } => {
+                if holds(&renamed_from, &def.name) || holds(&renamed_to, &def.name) {
+                    return Err(rename_and_modify(&def.name));
+                }
+                let Some(index) = find(columns, &def.name) else {
+                    if *if_exists {
+                        continue;
+                    }
+                    return Err(Error::new(
+                        ErrorCode::NotFoundColumnInBlock,
+                        format!("Wrong column. Cannot find column `{}` to modify.", def.name),
+                    ));
+                };
+                let adds_unique = def
+                    .constraints
+                    .iter()
+                    .any(|constraint| matches!(constraint.kind, ColumnConstraintKind::Unique))
+                    && !columns[index].constraints.iter().any(|constraint| {
+                        matches!(constraint.kind, ColumnConstraintKind::Unique)
+                    });
+                if adds_unique {
+                    return Err(Error::new(
+                        ErrorCode::UnsupportedFeature,
+                        "Adding a UNIQUE constraint through CHANGE TABLE is not supported",
+                    ));
+                }
+                let merged = merged_column(&columns[index], def);
+                let (before, after) = (types.of(&columns[index])?, types.of(&merged)?);
+                if before != after && (is_key(&def.name) || is_relational_key(&create, &def.name)) {
+                    return Err(Error::new(
+                        ErrorCode::AlterOfColumnIsForbidden,
+                        format!(
+                            "ALTER of key column {} from type {before} to type {after} is not safe because it can change the representation of primary key.",
+                            def.name
+                        ),
+                    ));
+                }
+                modified.insert(def.name.to_ascii_lowercase());
+                let text = format_column_def(&merged);
+                out.sql = match position {
+                    Some(position) if columns.len() > 1 => {
+                        let without =
+                            alter_rewrite::remove_column_from_create(&out.sql, &def.name)?;
+                        let left = parse_create(&without)?;
+                        splice(&without, columns_of(&left)?, &[text], Some(position))?
+                    }
+                    _ => alter_rewrite::replace_column_in_create(&out.sql, &def.name, &text)?,
+                };
+                if before != after {
+                    out.changes.push(ColumnChange::Modify {
+                        name: merged.name.clone(),
+                        ty: after,
+                    });
+                    let mut mutation_def = def.clone();
+                    mutation_def.name = merged.name.clone();
+                    out.texts
+                        .push(format_change_command(&ChangeCommand::ModifyColumn {
+                            def: mutation_def,
+                            if_exists: false,
+                            position: None,
+                        }));
+                }
+                out.columns_changed = true;
+            }
+            ChangeCommand::ModifySetting(settings) => {
+                out.sql = alter_rewrite::modify_settings_in_create(&out.sql, settings)?;
+                out.settings_changed = true;
+            }
+            ChangeCommand::ModifyTtl(rules) => {
+                if rules.is_empty() {
+                    return Err(Error::new(
+                        ErrorCode::InvalidDefinition,
+                        "MODIFY TTL requires at least one rule",
+                    ));
+                }
+                let mut create = parse_create(&out.sql)?;
+                create.storage.get_or_insert_with(Default::default).ttl = rules.clone();
+                out.sql = format_create_table(&create, Layout::MultiLine);
+            }
+            ChangeCommand::RemoveTtl => {
+                let mut create = parse_create(&out.sql)?;
+                if let Some(storage) = &mut create.storage {
+                    storage.ttl.clear();
+                    if *storage == Default::default() {
+                        create.storage = None;
+                    }
+                }
+                out.sql = format_create_table(&create, Layout::MultiLine);
+            }
+            ChangeCommand::RemoveColumnTtl { name, if_exists } => {
+                let mut create = parse_create(&out.sql)?;
+                let CreateTableBody::Columns { columns, .. } = &mut create.body else {
+                    return Err(Error::internal("a stored CREATE TABLE has no column list"));
+                };
+                let Some(column) = columns
+                    .iter_mut()
+                    .find(|column| column.name.eq_ignore_ascii_case(name))
+                else {
+                    if *if_exists {
+                        continue;
+                    }
+                    return Err(Error::new(
+                        ErrorCode::NotFoundColumnInBlock,
+                        format!("Wrong column. Cannot find column `{name}` to modify."),
+                    ));
+                };
+                column
+                    .constraints
+                    .retain(|constraint| !matches!(constraint.kind, ColumnConstraintKind::Ttl(_)));
+                out.sql = format_create_table(&create, Layout::MultiLine);
+            }
+            ChangeCommand::Delete { .. }
+            | ChangeCommand::Update { .. }
+            | ChangeCommand::ClearIndex { .. }
+            | ChangeCommand::RealizeProjection { .. }
+            | ChangeCommand::RealizeIndex { .. }
+            | ChangeCommand::RealizeTtl => {
+                return Err(Error::internal(
+                    "a batch of column commands holds another command",
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/** Find a per-part definition in its own SQL namespace. Its UUID is absent only in user DDL. */
+fn part_object(kind: &TableConstraintKind, projection: bool, name: &str) -> Option<Option<u128>> {
+    match kind {
+        TableConstraintKind::Index(i) if !projection && i.name.eq_ignore_ascii_case(name) => {
+            Some(i.id)
+        }
+        TableConstraintKind::Projection(p) if projection && p.name.eq_ignore_ascii_case(name) => {
+            Some(p.id)
+        }
+        _ => None,
+    }
+}
+
+/** Rewrite index expressions structurally so an index or a function can share the column's name. */
+fn rename_table_column(
+    create: &CreateTable,
+    sql: &str,
+    owner: &str,
+    types: &ColumnTypes<'_>,
+    from: &str,
+    to: &str,
+) -> Result<String> {
+    let mut create = create.clone();
+    if !matches!(&create.body, CreateTableBody::Columns { constraints, .. } if constraints.iter()
+        .any(|c| matches!(c.kind, TableConstraintKind::Index(_) | TableConstraintKind::Projection(_))))
+    {
+        return alter_rewrite::rename_column_in_create(sql, from, to);
+    }
+    let mut checked = create.clone();
+    checked.name.name = owner.to_owned();
+    let table = crate::table_def_from_ast(&checked, types.inference)?;
+    let inference = types
+        .inference
+        .ok_or_else(|| Error::internal("Index keys require expression type inference"))?;
+    let CreateTableBody::Columns { constraints, .. } = &mut create.body else {
+        unreachable!()
+    };
+    let (mut indexes, others): (Vec<_>, _) =
+        std::mem::take(constraints).into_iter().partition(|c| {
+            matches!(
+                c.kind,
+                TableConstraintKind::Index(_) | TableConstraintKind::Projection(_)
+            )
+        });
+    *constraints = others;
+    for constraint in &mut indexes {
+        if let TableConstraintKind::Projection(p) = &mut constraint.kind {
+            for column in p.keys.iter_mut().chain(
+                p.aggregates
+                    .iter_mut()
+                    .filter_map(|(_, column)| column.as_mut()),
+            ) {
+                if column.eq_ignore_ascii_case(from) {
+                    *column = to.to_owned();
+                }
+            }
+        }
+        if let TableConstraintKind::Index(index) = &mut constraint.kind {
+            crate::drop_checks::rename_index_column(&mut index.expr, &table, inference, from, to)?;
+        }
+    }
+    let sql = alter_rewrite::rename_column_in_create(
+        &format_create_table(&create, Layout::MultiLine),
+        from,
+        to,
+    )?;
+    let mut create = parse_create(&sql)?;
+    let CreateTableBody::Columns { constraints, .. } = &mut create.body else {
+        unreachable!()
+    };
+    constraints.extend(indexes);
+    Ok(format_create_table(&create, Layout::MultiLine))
+}
+
+/**
+ * Refuse a column command written without `COLUMN`, which a table of an engine with mutations
+ * does not take.
+ *
+ * # Errors
+ *
+ * `SYNTAX_ERROR` when it was left out.
+ */
+fn require_keyword(keyword: bool, command: &str) -> Result<()> {
+    if keyword {
+        return Ok(());
+    }
+    Err(Error::new(
+        ErrorCode::SyntaxError,
+        format!("expected COLUMN after {command} in CHANGE TABLE"),
+    ))
+}
+
+/** `UNSUPPORTED_FEATURE` for one batch that renames and modifies one column. */
+fn rename_and_modify(name: &str) -> Error {
+    Error::new(
+        ErrorCode::UnsupportedFeature,
+        format!("Cannot rename and modify the same column `{name}` in a single ALTER query."),
+    )
+}

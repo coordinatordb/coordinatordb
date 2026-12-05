@@ -1,0 +1,103 @@
+---
+title: "VALUES Clause"
+description: "Construct inline constant result sets with standalone VALUES queries."
+---
+
+The `VALUES` clause constructs an inline table of rows directly in SQL without reading from a stored table. Use it as the row source of `INSERT INTO`, as a subquery in `FROM (VALUES ...) AS t(...)`, inside a CTE, or inside a set operation wrapped in `SELECT ... FROM (VALUES ...)`.
+
+> Bare top-level `VALUES (...)` queries are accepted only as `INSERT` input. To query inline rows directly, wrap `VALUES` in `SELECT * FROM (VALUES ...) AS t(...)` or use the [`values()`](../functions/table_functions.mdx) table function.
+
+## Syntax
+
+```sql
+SELECT ...
+FROM (
+    VALUES (expr1, expr2, ...) [, (expr1, expr2, ...), ...]
+) AS alias(col1, col2, ...)
+```
+
+## Examples
+
+### Querying Inline Rows with `FROM (VALUES ...)`
+
+```sql
+SELECT id, name, active
+FROM (
+    VALUES
+        (1, 'alice', true),
+        (2, 'bob', false),
+        (3, 'carol', true)
+) AS t(id, name, active)
+ORDER BY name ASC
+LIMIT 2;
+```
+
+| id | name | active |
+| ---: | --- | --- |
+| 1 | alice | true |
+| 2 | bob | false |
+
+### Joining a Table Against Inline `VALUES`
+
+Combine `VALUES` with derived-table column aliases `AS t(col1, col2, ...)` to join a stored table against small inline lookup rows:
+
+```sql
+CREATE TABLE users (
+    id UInt64,
+    name String,
+    status_id UInt8
+)
+ENGINE = MergeColumns
+ORDER BY id;
+
+INSERT INTO users VALUES
+    (1, 'Alice', 1),
+    (2, 'Bob',   2),
+    (3, 'Carol', 3);
+
+SELECT u.id, u.name, s.label
+FROM users AS u
+INNER JOIN (
+    VALUES
+        (1, 'new'),
+        (2, 'active'),
+        (3, 'archived')
+) AS s(status_id, label)
+    ON u.status_id = s.status_id
+ORDER BY u.id;
+```
+
+| id | name | label |
+| ---: | --- | --- |
+| 1 | Alice | new |
+| 2 | Bob | active |
+| 3 | Carol | archived |
+
+### Combining `VALUES` with Set Operations
+
+```sql
+SELECT id, country
+FROM (VALUES (1, 'US'), (2, 'DE')) AS a(id, country)
+UNION ALL
+SELECT id, country
+FROM (VALUES (3, 'JP')) AS b(id, country);
+```
+
+| id | country |
+| ---: | --- |
+| 1 | US |
+| 2 | DE |
+| 3 | JP |
+
+## Type Resolution and Rules
+
+- **Equal row width**: Every tuple in a `VALUES` list must have the exact same number of expressions as the first row; otherwise CoordinatorDB raises `COLUMN_COUNT_MISMATCH`.
+- **Strict common column types**: Each column's static type is the **strict** least supertype of the expressions in that column across all rows (for example, `1` as `UInt8` and `300` as `UInt16` widen to `UInt16`; `1` and `NULL` widen to `Nullable(UInt8)`). Incompatible column types (such as an integer and a string in the same column) fail with `NO_COMMON_TYPE` — cast explicitly if needed.
+- **Arbitrary expressions**: Row entries can be literals, function calls, expressions, or correlated column references when `VALUES` appears inside a correlated subquery.
+
+## See Also
+
+- [FROM and JOIN Clauses](./from.mdx)
+- [INSERT Statement](../statements/insert.mdx)
+- [Type Conversion and Supertypes](../data_types/typecasting.mdx)
+- [Set Operations](./setops.mdx)

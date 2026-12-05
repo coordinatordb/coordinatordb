@@ -1,0 +1,3488 @@
+abs	UInt8	UInt8
+abs	UInt16	UInt16
+abs	UInt32	UInt32
+abs	UInt64	UInt64
+abs	UInt128	UInt128
+abs	UInt256	UInt256
+abs	Int8	UInt8
+abs	Int16	UInt16
+abs	Int32	UInt32
+abs	Int64	UInt64
+abs	Int128	UInt128
+abs	Int256	UInt256
+abs	BFloat16	!ILLEGAL_TYPE_OF_ARGUMENT
+abs	Float32	Float32
+abs	Float64	Float64
+abs	Decimal(9, 2)	Decimal(9, 2)
+abs	Decimal(18, 4)	Decimal(18, 4)
+abs	Decimal(38, 10)	Decimal(38, 10)
+abs	Decimal(76, 20)	Decimal(76, 20)
+abs	Bool	UInt8
+abs	Nullable(Int32)	Nullable(UInt32)
+abs	Nullable(Float64)	Nullable(Float64)
+abs	Nullable(Nothing)	Nullable(Nothing)
+abs	LowCardinality(Int32)	LowCardinality(UInt32)
+abs	LowCardinality(Nullable(Float64))	LowCardinality(Nullable(Float64))
+abs	Dynamic	Dynamic
+abs	Variant(Int8, String)	Nullable(UInt8)
+abs	String	!ILLEGAL_TYPE_OF_ARGUMENT
+abs	Date	!ILLEGAL_TYPE_OF_ARGUMENT
+abs	DateTime	!ILLEGAL_TYPE_OF_ARGUMENT
+abs	Array(UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+abs	IntervalDay	!ILLEGAL_TYPE_OF_ARGUMENT
+sign	UInt8	Int8
+sign	UInt16	Int8
+sign	UInt32	Int8
+sign	UInt64	Int8
+sign	UInt128	Int8
+sign	UInt256	Int8
+sign	Int8	Int8
+sign	Int16	Int8
+sign	Int32	Int8
+sign	Int64	Int8
+sign	Int128	Int8
+sign	Int256	Int8
+sign	BFloat16	!ILLEGAL_TYPE_OF_ARGUMENT
+sign	Float32	Int8
+sign	Float64	Int8
+sign	Decimal(9, 2)	Int8
+sign	Decimal(18, 4)	Int8
+sign	Decimal(38, 10)	Int8
+sign	Decimal(76, 20)	Int8
+sign	Bool	Int8
+sign	Nullable(Int32)	Nullable(Int8)
+sign	Nullable(Float64)	Nullable(Int8)
+sign	Nullable(Nothing)	Nullable(Nothing)
+sign	LowCardinality(Int32)	LowCardinality(Int8)
+sign	LowCardinality(Nullable(Float64))	LowCardinality(Nullable(Int8))
+sign	Dynamic	Dynamic
+sign	Variant(Int8, String)	Nullable(Int8)
+sign	String	!ILLEGAL_TYPE_OF_ARGUMENT
+sign	Date	!ILLEGAL_TYPE_OF_ARGUMENT
+sign	DateTime	!ILLEGAL_TYPE_OF_ARGUMENT
+sign	Array(UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+sign	IntervalDay	!ILLEGAL_TYPE_OF_ARGUMENT
+ceil	UInt8	UInt8
+ceil	UInt16	UInt16
+ceil	UInt32	UInt32
+ceil	UInt64	UInt64
+ceil	UInt128	UInt128
+ceil	UInt256	UInt256
+ceil	Int8	Int8
+ceil	Int16	Int16
+ceil	Int32	Int32
+ceil	Int64	Int64
+ceil	Int128	Int128
+ceil	Int256	Int256
+ceil	BFloat16	BFloat16
+ceil	Float32	Float32
+ceil	Float64	Float64
+ceil	Decimal(9, 2)	Decimal(9, 2)
+ceil	Decimal(18, 4)	Decimal(18, 4)
+ceil	Decimal(38, 10)	Decimal(38, 10)
+ceil	Decimal(76, 20)	Decimal(76, 20)
+ceil	Bool	Bool
+ceil	Nullable(Int32)	Nullable(Int32)
+ceil	Nullable(Float64)	Nullable(Float64)
+ceil	Nullable(Nothing)	Nullable(Nothing)
+ceil	LowCardinality(Int32)	LowCardinality(Int32)
+ceil	LowCardinality(Nullable(Float64))	LowCardinality(Nullable(Float64))
+ceil	Dynamic	Dynamic
+ceil	Variant(Int8, String)	Nullable(Int8)
+ceil	String	!ILLEGAL_TYPE_OF_ARGUMENT
+ceil	Date	!ILLEGAL_TYPE_OF_ARGUMENT
+ceil	DateTime	!ILLEGAL_TYPE_OF_ARGUMENT
+ceil	Array(UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+ceil	IntervalDay	!ILLEGAL_TYPE_OF_ARGUMENT
+ceiling	UInt8	UInt8
+ceiling	UInt16	UInt16
+ceiling	UInt32	UInt32
+ceiling	UInt64	UInt64
+ceiling	UInt128	UInt128
+ceiling	UInt256	UInt256
+ceiling	Int8	Int8
+ceiling	Int16	Int16
+ceiling	Int32	Int32
+ceiling	Int64	Int64
+ceiling	Int128	Int128
+ceiling	Int256	Int256
+ceiling	BFloat16	BFloat16
+ceiling	Float32	Float32
+ceiling	Float64	Float64
+ceiling	Decimal(9, 2)	Decimal(9, 2)
+ceiling	Decimal(18, 4)	Decimal(18, 4)
+ceiling	Decimal(38, 10)	Decimal(38, 10)
+ceiling	Decimal(76, 20)	Decimal(76, 20)
+ceiling	Bool	Bool
+ceiling	Nullable(Int32)	Nullable(Int32)
+ceiling	Nullable(Float64)	Nullable(Float64)
+ceiling	Nullable(Nothing)	Nullable(Nothing)
+ceiling	LowCardinality(Int32)	LowCardinality(Int32)
+ceiling	LowCardinality(Nullable(Float64))	LowCardinality(Nullable(Float64))
+ceiling	Dynamic	Dynamic
+ceiling	Variant(Int8, String)	Nullable(Int8)
+ceiling	String	!ILLEGAL_TYPE_OF_ARGUMENT
+ceiling	Date	!ILLEGAL_TYPE_OF_ARGUMENT
+ceiling	DateTime	!ILLEGAL_TYPE_OF_ARGUMENT
+ceiling	Array(UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+ceiling	IntervalDay	!ILLEGAL_TYPE_OF_ARGUMENT
+floor	UInt8	UInt8
+floor	UInt16	UInt16
+floor	UInt32	UInt32
+floor	UInt64	UInt64
+floor	UInt128	UInt128
+floor	UInt256	UInt256
+floor	Int8	Int8
+floor	Int16	Int16
+floor	Int32	Int32
+floor	Int64	Int64
+floor	Int128	Int128
+floor	Int256	Int256
+floor	BFloat16	BFloat16
+floor	Float32	Float32
+floor	Float64	Float64
+floor	Decimal(9, 2)	Decimal(9, 2)
+floor	Decimal(18, 4)	Decimal(18, 4)
+floor	Decimal(38, 10)	Decimal(38, 10)
+floor	Decimal(76, 20)	Decimal(76, 20)
+floor	Bool	Bool
+floor	Nullable(Int32)	Nullable(Int32)
+floor	Nullable(Float64)	Nullable(Float64)
+floor	Nullable(Nothing)	Nullable(Nothing)
+floor	LowCardinality(Int32)	LowCardinality(Int32)
+floor	LowCardinality(Nullable(Float64))	LowCardinality(Nullable(Float64))
+floor	Dynamic	Dynamic
+floor	Variant(Int8, String)	Nullable(Int8)
+floor	String	!ILLEGAL_TYPE_OF_ARGUMENT
+floor	Date	!ILLEGAL_TYPE_OF_ARGUMENT
+floor	DateTime	!ILLEGAL_TYPE_OF_ARGUMENT
+floor	Array(UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+floor	IntervalDay	!ILLEGAL_TYPE_OF_ARGUMENT
+trunc	UInt8	UInt8
+trunc	UInt16	UInt16
+trunc	UInt32	UInt32
+trunc	UInt64	UInt64
+trunc	UInt128	UInt128
+trunc	UInt256	UInt256
+trunc	Int8	Int8
+trunc	Int16	Int16
+trunc	Int32	Int32
+trunc	Int64	Int64
+trunc	Int128	Int128
+trunc	Int256	Int256
+trunc	BFloat16	BFloat16
+trunc	Float32	Float32
+trunc	Float64	Float64
+trunc	Decimal(9, 2)	Decimal(9, 2)
+trunc	Decimal(18, 4)	Decimal(18, 4)
+trunc	Decimal(38, 10)	Decimal(38, 10)
+trunc	Decimal(76, 20)	Decimal(76, 20)
+trunc	Bool	Bool
+trunc	Nullable(Int32)	Nullable(Int32)
+trunc	Nullable(Float64)	Nullable(Float64)
+trunc	Nullable(Nothing)	Nullable(Nothing)
+trunc	LowCardinality(Int32)	LowCardinality(Int32)
+trunc	LowCardinality(Nullable(Float64))	LowCardinality(Nullable(Float64))
+trunc	Dynamic	Dynamic
+trunc	Variant(Int8, String)	Nullable(Int8)
+trunc	String	!ILLEGAL_TYPE_OF_ARGUMENT
+trunc	Date	!ILLEGAL_TYPE_OF_ARGUMENT
+trunc	DateTime	!ILLEGAL_TYPE_OF_ARGUMENT
+trunc	Array(UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+trunc	IntervalDay	!ILLEGAL_TYPE_OF_ARGUMENT
+exp	UInt8	Float64
+exp	UInt16	Float64
+exp	UInt32	Float64
+exp	UInt64	Float64
+exp	UInt128	Float64
+exp	UInt256	Float64
+exp	Int8	Float64
+exp	Int16	Float64
+exp	Int32	Float64
+exp	Int64	Float64
+exp	Int128	Float64
+exp	Int256	Float64
+exp	BFloat16	BFloat16
+exp	Float32	Float32
+exp	Float64	Float64
+exp	Decimal(9, 2)	Float64
+exp	Decimal(18, 4)	Float64
+exp	Decimal(38, 10)	Float64
+exp	Decimal(76, 20)	Float64
+exp	Bool	Float64
+exp	Nullable(Int32)	Nullable(Float64)
+exp	Nullable(Float64)	Nullable(Float64)
+exp	Nullable(Nothing)	Nullable(Nothing)
+exp	LowCardinality(Int32)	LowCardinality(Float64)
+exp	LowCardinality(Nullable(Float64))	LowCardinality(Nullable(Float64))
+exp	Dynamic	Dynamic
+exp	Variant(Int8, String)	Nullable(Float64)
+exp	String	!ILLEGAL_TYPE_OF_ARGUMENT
+exp	Date	!ILLEGAL_TYPE_OF_ARGUMENT
+exp	DateTime	!ILLEGAL_TYPE_OF_ARGUMENT
+exp	Array(UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+exp	IntervalDay	!ILLEGAL_TYPE_OF_ARGUMENT
+ln	UInt8	Float64
+ln	UInt16	Float64
+ln	UInt32	Float64
+ln	UInt64	Float64
+ln	UInt128	Float64
+ln	UInt256	Float64
+ln	Int8	Float64
+ln	Int16	Float64
+ln	Int32	Float64
+ln	Int64	Float64
+ln	Int128	Float64
+ln	Int256	Float64
+ln	BFloat16	BFloat16
+ln	Float32	Float32
+ln	Float64	Float64
+ln	Decimal(9, 2)	Float64
+ln	Decimal(18, 4)	Float64
+ln	Decimal(38, 10)	Float64
+ln	Decimal(76, 20)	Float64
+ln	Bool	Float64
+ln	Nullable(Int32)	Nullable(Float64)
+ln	Nullable(Float64)	Nullable(Float64)
+ln	Nullable(Nothing)	Nullable(Nothing)
+ln	LowCardinality(Int32)	LowCardinality(Float64)
+ln	LowCardinality(Nullable(Float64))	LowCardinality(Nullable(Float64))
+ln	Dynamic	Dynamic
+ln	Variant(Int8, String)	Nullable(Float64)
+ln	String	!ILLEGAL_TYPE_OF_ARGUMENT
+ln	Date	!ILLEGAL_TYPE_OF_ARGUMENT
+ln	DateTime	!ILLEGAL_TYPE_OF_ARGUMENT
+ln	Array(UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+ln	IntervalDay	!ILLEGAL_TYPE_OF_ARGUMENT
+log	UInt8	Float64
+log	UInt16	Float64
+log	UInt32	Float64
+log	UInt64	Float64
+log	UInt128	Float64
+log	UInt256	Float64
+log	Int8	Float64
+log	Int16	Float64
+log	Int32	Float64
+log	Int64	Float64
+log	Int128	Float64
+log	Int256	Float64
+log	BFloat16	BFloat16
+log	Float32	Float32
+log	Float64	Float64
+log	Decimal(9, 2)	Float64
+log	Decimal(18, 4)	Float64
+log	Decimal(38, 10)	Float64
+log	Decimal(76, 20)	Float64
+log	Bool	Float64
+log	Nullable(Int32)	Nullable(Float64)
+log	Nullable(Float64)	Nullable(Float64)
+log	Nullable(Nothing)	Nullable(Nothing)
+log	LowCardinality(Int32)	LowCardinality(Float64)
+log	LowCardinality(Nullable(Float64))	LowCardinality(Nullable(Float64))
+log	Dynamic	Dynamic
+log	Variant(Int8, String)	Nullable(Float64)
+log	String	!ILLEGAL_TYPE_OF_ARGUMENT
+log	Date	!ILLEGAL_TYPE_OF_ARGUMENT
+log	DateTime	!ILLEGAL_TYPE_OF_ARGUMENT
+log	Array(UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+log	IntervalDay	!ILLEGAL_TYPE_OF_ARGUMENT
+log10	UInt8	Float64
+log10	UInt16	Float64
+log10	UInt32	Float64
+log10	UInt64	Float64
+log10	UInt128	Float64
+log10	UInt256	Float64
+log10	Int8	Float64
+log10	Int16	Float64
+log10	Int32	Float64
+log10	Int64	Float64
+log10	Int128	Float64
+log10	Int256	Float64
+log10	BFloat16	Float64
+log10	Float32	Float64
+log10	Float64	Float64
+log10	Decimal(9, 2)	Float64
+log10	Decimal(18, 4)	Float64
+log10	Decimal(38, 10)	Float64
+log10	Decimal(76, 20)	Float64
+log10	Bool	Float64
+log10	Nullable(Int32)	Nullable(Float64)
+log10	Nullable(Float64)	Nullable(Float64)
+log10	Nullable(Nothing)	Nullable(Nothing)
+log10	LowCardinality(Int32)	LowCardinality(Float64)
+log10	LowCardinality(Nullable(Float64))	LowCardinality(Nullable(Float64))
+log10	Dynamic	Nullable(Float64)
+log10	Variant(Int8, String)	Nullable(Float64)
+log10	String	!ILLEGAL_TYPE_OF_ARGUMENT
+log10	Date	!ILLEGAL_TYPE_OF_ARGUMENT
+log10	DateTime	!ILLEGAL_TYPE_OF_ARGUMENT
+log10	Array(UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+log10	IntervalDay	!ILLEGAL_TYPE_OF_ARGUMENT
+log2	UInt8	Float64
+log2	UInt16	Float64
+log2	UInt32	Float64
+log2	UInt64	Float64
+log2	UInt128	Float64
+log2	UInt256	Float64
+log2	Int8	Float64
+log2	Int16	Float64
+log2	Int32	Float64
+log2	Int64	Float64
+log2	Int128	Float64
+log2	Int256	Float64
+log2	BFloat16	Float64
+log2	Float32	Float64
+log2	Float64	Float64
+log2	Decimal(9, 2)	Float64
+log2	Decimal(18, 4)	Float64
+log2	Decimal(38, 10)	Float64
+log2	Decimal(76, 20)	Float64
+log2	Bool	Float64
+log2	Nullable(Int32)	Nullable(Float64)
+log2	Nullable(Float64)	Nullable(Float64)
+log2	Nullable(Nothing)	Nullable(Nothing)
+log2	LowCardinality(Int32)	LowCardinality(Float64)
+log2	LowCardinality(Nullable(Float64))	LowCardinality(Nullable(Float64))
+log2	Dynamic	Nullable(Float64)
+log2	Variant(Int8, String)	Nullable(Float64)
+log2	String	!ILLEGAL_TYPE_OF_ARGUMENT
+log2	Date	!ILLEGAL_TYPE_OF_ARGUMENT
+log2	DateTime	!ILLEGAL_TYPE_OF_ARGUMENT
+log2	Array(UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+log2	IntervalDay	!ILLEGAL_TYPE_OF_ARGUMENT
+sqrt	UInt8	Float64
+sqrt	UInt16	Float64
+sqrt	UInt32	Float64
+sqrt	UInt64	Float64
+sqrt	UInt128	Float64
+sqrt	UInt256	Float64
+sqrt	Int8	Float64
+sqrt	Int16	Float64
+sqrt	Int32	Float64
+sqrt	Int64	Float64
+sqrt	Int128	Float64
+sqrt	Int256	Float64
+sqrt	BFloat16	Float64
+sqrt	Float32	Float64
+sqrt	Float64	Float64
+sqrt	Decimal(9, 2)	Float64
+sqrt	Decimal(18, 4)	Float64
+sqrt	Decimal(38, 10)	Float64
+sqrt	Decimal(76, 20)	Float64
+sqrt	Bool	Float64
+sqrt	Nullable(Int32)	Nullable(Float64)
+sqrt	Nullable(Float64)	Nullable(Float64)
+sqrt	Nullable(Nothing)	Nullable(Nothing)
+sqrt	LowCardinality(Int32)	LowCardinality(Float64)
+sqrt	LowCardinality(Nullable(Float64))	LowCardinality(Nullable(Float64))
+sqrt	Dynamic	Nullable(Float64)
+sqrt	Variant(Int8, String)	Nullable(Float64)
+sqrt	String	!ILLEGAL_TYPE_OF_ARGUMENT
+sqrt	Date	!ILLEGAL_TYPE_OF_ARGUMENT
+sqrt	DateTime	!ILLEGAL_TYPE_OF_ARGUMENT
+sqrt	Array(UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+sqrt	IntervalDay	!ILLEGAL_TYPE_OF_ARGUMENT
+degrees	UInt8	Float64
+degrees	UInt16	Float64
+degrees	UInt32	Float64
+degrees	UInt64	Float64
+degrees	UInt128	Float64
+degrees	UInt256	Float64
+degrees	Int8	Float64
+degrees	Int16	Float64
+degrees	Int32	Float64
+degrees	Int64	Float64
+degrees	Int128	Float64
+degrees	Int256	Float64
+degrees	BFloat16	Float64
+degrees	Float32	Float64
+degrees	Float64	Float64
+degrees	Decimal(9, 2)	Float64
+degrees	Decimal(18, 4)	Float64
+degrees	Decimal(38, 10)	Float64
+degrees	Decimal(76, 20)	Float64
+degrees	Bool	Float64
+degrees	Nullable(Int32)	Nullable(Float64)
+degrees	Nullable(Float64)	Nullable(Float64)
+degrees	Nullable(Nothing)	Nullable(Nothing)
+degrees	LowCardinality(Int32)	LowCardinality(Float64)
+degrees	LowCardinality(Nullable(Float64))	LowCardinality(Nullable(Float64))
+degrees	Dynamic	Nullable(Float64)
+degrees	Variant(Int8, String)	Nullable(Float64)
+degrees	String	!ILLEGAL_TYPE_OF_ARGUMENT
+degrees	Date	!ILLEGAL_TYPE_OF_ARGUMENT
+degrees	DateTime	!ILLEGAL_TYPE_OF_ARGUMENT
+degrees	Array(UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+degrees	IntervalDay	!ILLEGAL_TYPE_OF_ARGUMENT
+radians	UInt8	Float64
+radians	UInt16	Float64
+radians	UInt32	Float64
+radians	UInt64	Float64
+radians	UInt128	Float64
+radians	UInt256	Float64
+radians	Int8	Float64
+radians	Int16	Float64
+radians	Int32	Float64
+radians	Int64	Float64
+radians	Int128	Float64
+radians	Int256	Float64
+radians	BFloat16	Float64
+radians	Float32	Float64
+radians	Float64	Float64
+radians	Decimal(9, 2)	Float64
+radians	Decimal(18, 4)	Float64
+radians	Decimal(38, 10)	Float64
+radians	Decimal(76, 20)	Float64
+radians	Bool	Float64
+radians	Nullable(Int32)	Nullable(Float64)
+radians	Nullable(Float64)	Nullable(Float64)
+radians	Nullable(Nothing)	Nullable(Nothing)
+radians	LowCardinality(Int32)	LowCardinality(Float64)
+radians	LowCardinality(Nullable(Float64))	LowCardinality(Nullable(Float64))
+radians	Dynamic	Nullable(Float64)
+radians	Variant(Int8, String)	Nullable(Float64)
+radians	String	!ILLEGAL_TYPE_OF_ARGUMENT
+radians	Date	!ILLEGAL_TYPE_OF_ARGUMENT
+radians	DateTime	!ILLEGAL_TYPE_OF_ARGUMENT
+radians	Array(UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+radians	IntervalDay	!ILLEGAL_TYPE_OF_ARGUMENT
+sin	UInt8	Float64
+sin	UInt16	Float64
+sin	UInt32	Float64
+sin	UInt64	Float64
+sin	UInt128	Float64
+sin	UInt256	Float64
+sin	Int8	Float64
+sin	Int16	Float64
+sin	Int32	Float64
+sin	Int64	Float64
+sin	Int128	Float64
+sin	Int256	Float64
+sin	BFloat16	Float64
+sin	Float32	Float64
+sin	Float64	Float64
+sin	Decimal(9, 2)	Float64
+sin	Decimal(18, 4)	Float64
+sin	Decimal(38, 10)	Float64
+sin	Decimal(76, 20)	Float64
+sin	Bool	Float64
+sin	Nullable(Int32)	Nullable(Float64)
+sin	Nullable(Float64)	Nullable(Float64)
+sin	Nullable(Nothing)	Nullable(Nothing)
+sin	LowCardinality(Int32)	LowCardinality(Float64)
+sin	LowCardinality(Nullable(Float64))	LowCardinality(Nullable(Float64))
+sin	Dynamic	Nullable(Float64)
+sin	Variant(Int8, String)	Nullable(Float64)
+sin	String	!ILLEGAL_TYPE_OF_ARGUMENT
+sin	Date	!ILLEGAL_TYPE_OF_ARGUMENT
+sin	DateTime	!ILLEGAL_TYPE_OF_ARGUMENT
+sin	Array(UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+sin	IntervalDay	!ILLEGAL_TYPE_OF_ARGUMENT
+cos	UInt8	Float64
+cos	UInt16	Float64
+cos	UInt32	Float64
+cos	UInt64	Float64
+cos	UInt128	Float64
+cos	UInt256	Float64
+cos	Int8	Float64
+cos	Int16	Float64
+cos	Int32	Float64
+cos	Int64	Float64
+cos	Int128	Float64
+cos	Int256	Float64
+cos	BFloat16	Float64
+cos	Float32	Float64
+cos	Float64	Float64
+cos	Decimal(9, 2)	Float64
+cos	Decimal(18, 4)	Float64
+cos	Decimal(38, 10)	Float64
+cos	Decimal(76, 20)	Float64
+cos	Bool	Float64
+cos	Nullable(Int32)	Nullable(Float64)
+cos	Nullable(Float64)	Nullable(Float64)
+cos	Nullable(Nothing)	Nullable(Nothing)
+cos	LowCardinality(Int32)	LowCardinality(Float64)
+cos	LowCardinality(Nullable(Float64))	LowCardinality(Nullable(Float64))
+cos	Dynamic	Nullable(Float64)
+cos	Variant(Int8, String)	Nullable(Float64)
+cos	String	!ILLEGAL_TYPE_OF_ARGUMENT
+cos	Date	!ILLEGAL_TYPE_OF_ARGUMENT
+cos	DateTime	!ILLEGAL_TYPE_OF_ARGUMENT
+cos	Array(UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+cos	IntervalDay	!ILLEGAL_TYPE_OF_ARGUMENT
+tan	UInt8	Float64
+tan	UInt16	Float64
+tan	UInt32	Float64
+tan	UInt64	Float64
+tan	UInt128	Float64
+tan	UInt256	Float64
+tan	Int8	Float64
+tan	Int16	Float64
+tan	Int32	Float64
+tan	Int64	Float64
+tan	Int128	Float64
+tan	Int256	Float64
+tan	BFloat16	Float64
+tan	Float32	Float64
+tan	Float64	Float64
+tan	Decimal(9, 2)	Float64
+tan	Decimal(18, 4)	Float64
+tan	Decimal(38, 10)	Float64
+tan	Decimal(76, 20)	Float64
+tan	Bool	Float64
+tan	Nullable(Int32)	Nullable(Float64)
+tan	Nullable(Float64)	Nullable(Float64)
+tan	Nullable(Nothing)	Nullable(Nothing)
+tan	LowCardinality(Int32)	LowCardinality(Float64)
+tan	LowCardinality(Nullable(Float64))	LowCardinality(Nullable(Float64))
+tan	Dynamic	Nullable(Float64)
+tan	Variant(Int8, String)	Nullable(Float64)
+tan	String	!ILLEGAL_TYPE_OF_ARGUMENT
+tan	Date	!ILLEGAL_TYPE_OF_ARGUMENT
+tan	DateTime	!ILLEGAL_TYPE_OF_ARGUMENT
+tan	Array(UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+tan	IntervalDay	!ILLEGAL_TYPE_OF_ARGUMENT
+asin	UInt8	Float64
+asin	UInt16	Float64
+asin	UInt32	Float64
+asin	UInt64	Float64
+asin	UInt128	Float64
+asin	UInt256	Float64
+asin	Int8	Float64
+asin	Int16	Float64
+asin	Int32	Float64
+asin	Int64	Float64
+asin	Int128	Float64
+asin	Int256	Float64
+asin	BFloat16	Float64
+asin	Float32	Float64
+asin	Float64	Float64
+asin	Decimal(9, 2)	Float64
+asin	Decimal(18, 4)	Float64
+asin	Decimal(38, 10)	Float64
+asin	Decimal(76, 20)	Float64
+asin	Bool	Float64
+asin	Nullable(Int32)	Nullable(Float64)
+asin	Nullable(Float64)	Nullable(Float64)
+asin	Nullable(Nothing)	Nullable(Nothing)
+asin	LowCardinality(Int32)	LowCardinality(Float64)
+asin	LowCardinality(Nullable(Float64))	LowCardinality(Nullable(Float64))
+asin	Dynamic	Nullable(Float64)
+asin	Variant(Int8, String)	Nullable(Float64)
+asin	String	!ILLEGAL_TYPE_OF_ARGUMENT
+asin	Date	!ILLEGAL_TYPE_OF_ARGUMENT
+asin	DateTime	!ILLEGAL_TYPE_OF_ARGUMENT
+asin	Array(UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+asin	IntervalDay	!ILLEGAL_TYPE_OF_ARGUMENT
+acos	UInt8	Float64
+acos	UInt16	Float64
+acos	UInt32	Float64
+acos	UInt64	Float64
+acos	UInt128	Float64
+acos	UInt256	Float64
+acos	Int8	Float64
+acos	Int16	Float64
+acos	Int32	Float64
+acos	Int64	Float64
+acos	Int128	Float64
+acos	Int256	Float64
+acos	BFloat16	Float64
+acos	Float32	Float64
+acos	Float64	Float64
+acos	Decimal(9, 2)	Float64
+acos	Decimal(18, 4)	Float64
+acos	Decimal(38, 10)	Float64
+acos	Decimal(76, 20)	Float64
+acos	Bool	Float64
+acos	Nullable(Int32)	Nullable(Float64)
+acos	Nullable(Float64)	Nullable(Float64)
+acos	Nullable(Nothing)	Nullable(Nothing)
+acos	LowCardinality(Int32)	LowCardinality(Float64)
+acos	LowCardinality(Nullable(Float64))	LowCardinality(Nullable(Float64))
+acos	Dynamic	Nullable(Float64)
+acos	Variant(Int8, String)	Nullable(Float64)
+acos	String	!ILLEGAL_TYPE_OF_ARGUMENT
+acos	Date	!ILLEGAL_TYPE_OF_ARGUMENT
+acos	DateTime	!ILLEGAL_TYPE_OF_ARGUMENT
+acos	Array(UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+acos	IntervalDay	!ILLEGAL_TYPE_OF_ARGUMENT
+atan	UInt8	Float64
+atan	UInt16	Float64
+atan	UInt32	Float64
+atan	UInt64	Float64
+atan	UInt128	Float64
+atan	UInt256	Float64
+atan	Int8	Float64
+atan	Int16	Float64
+atan	Int32	Float64
+atan	Int64	Float64
+atan	Int128	Float64
+atan	Int256	Float64
+atan	BFloat16	Float64
+atan	Float32	Float64
+atan	Float64	Float64
+atan	Decimal(9, 2)	Float64
+atan	Decimal(18, 4)	Float64
+atan	Decimal(38, 10)	Float64
+atan	Decimal(76, 20)	Float64
+atan	Bool	Float64
+atan	Nullable(Int32)	Nullable(Float64)
+atan	Nullable(Float64)	Nullable(Float64)
+atan	Nullable(Nothing)	Nullable(Nothing)
+atan	LowCardinality(Int32)	LowCardinality(Float64)
+atan	LowCardinality(Nullable(Float64))	LowCardinality(Nullable(Float64))
+atan	Dynamic	Nullable(Float64)
+atan	Variant(Int8, String)	Nullable(Float64)
+atan	String	!ILLEGAL_TYPE_OF_ARGUMENT
+atan	Date	!ILLEGAL_TYPE_OF_ARGUMENT
+atan	DateTime	!ILLEGAL_TYPE_OF_ARGUMENT
+atan	Array(UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+atan	IntervalDay	!ILLEGAL_TYPE_OF_ARGUMENT
+sinh	UInt8	Float64
+sinh	UInt16	Float64
+sinh	UInt32	Float64
+sinh	UInt64	Float64
+sinh	UInt128	Float64
+sinh	UInt256	Float64
+sinh	Int8	Float64
+sinh	Int16	Float64
+sinh	Int32	Float64
+sinh	Int64	Float64
+sinh	Int128	Float64
+sinh	Int256	Float64
+sinh	BFloat16	Float64
+sinh	Float32	Float64
+sinh	Float64	Float64
+sinh	Decimal(9, 2)	Float64
+sinh	Decimal(18, 4)	Float64
+sinh	Decimal(38, 10)	Float64
+sinh	Decimal(76, 20)	Float64
+sinh	Bool	Float64
+sinh	Nullable(Int32)	Nullable(Float64)
+sinh	Nullable(Float64)	Nullable(Float64)
+sinh	Nullable(Nothing)	Nullable(Nothing)
+sinh	LowCardinality(Int32)	LowCardinality(Float64)
+sinh	LowCardinality(Nullable(Float64))	LowCardinality(Nullable(Float64))
+sinh	Dynamic	Nullable(Float64)
+sinh	Variant(Int8, String)	Nullable(Float64)
+sinh	String	!ILLEGAL_TYPE_OF_ARGUMENT
+sinh	Date	!ILLEGAL_TYPE_OF_ARGUMENT
+sinh	DateTime	!ILLEGAL_TYPE_OF_ARGUMENT
+sinh	Array(UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+sinh	IntervalDay	!ILLEGAL_TYPE_OF_ARGUMENT
+cosh	UInt8	Float64
+cosh	UInt16	Float64
+cosh	UInt32	Float64
+cosh	UInt64	Float64
+cosh	UInt128	Float64
+cosh	UInt256	Float64
+cosh	Int8	Float64
+cosh	Int16	Float64
+cosh	Int32	Float64
+cosh	Int64	Float64
+cosh	Int128	Float64
+cosh	Int256	Float64
+cosh	BFloat16	Float64
+cosh	Float32	Float64
+cosh	Float64	Float64
+cosh	Decimal(9, 2)	Float64
+cosh	Decimal(18, 4)	Float64
+cosh	Decimal(38, 10)	Float64
+cosh	Decimal(76, 20)	Float64
+cosh	Bool	Float64
+cosh	Nullable(Int32)	Nullable(Float64)
+cosh	Nullable(Float64)	Nullable(Float64)
+cosh	Nullable(Nothing)	Nullable(Nothing)
+cosh	LowCardinality(Int32)	LowCardinality(Float64)
+cosh	LowCardinality(Nullable(Float64))	LowCardinality(Nullable(Float64))
+cosh	Dynamic	Nullable(Float64)
+cosh	Variant(Int8, String)	Nullable(Float64)
+cosh	String	!ILLEGAL_TYPE_OF_ARGUMENT
+cosh	Date	!ILLEGAL_TYPE_OF_ARGUMENT
+cosh	DateTime	!ILLEGAL_TYPE_OF_ARGUMENT
+cosh	Array(UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+cosh	IntervalDay	!ILLEGAL_TYPE_OF_ARGUMENT
+tanh	UInt8	Float64
+tanh	UInt16	Float64
+tanh	UInt32	Float64
+tanh	UInt64	Float64
+tanh	UInt128	Float64
+tanh	UInt256	Float64
+tanh	Int8	Float64
+tanh	Int16	Float64
+tanh	Int32	Float64
+tanh	Int64	Float64
+tanh	Int128	Float64
+tanh	Int256	Float64
+tanh	BFloat16	BFloat16
+tanh	Float32	Float32
+tanh	Float64	Float64
+tanh	Decimal(9, 2)	Float64
+tanh	Decimal(18, 4)	Float64
+tanh	Decimal(38, 10)	Float64
+tanh	Decimal(76, 20)	Float64
+tanh	Bool	Float64
+tanh	Nullable(Int32)	Nullable(Float64)
+tanh	Nullable(Float64)	Nullable(Float64)
+tanh	Nullable(Nothing)	Nullable(Nothing)
+tanh	LowCardinality(Int32)	LowCardinality(Float64)
+tanh	LowCardinality(Nullable(Float64))	LowCardinality(Nullable(Float64))
+tanh	Dynamic	Dynamic
+tanh	Variant(Int8, String)	Nullable(Float64)
+tanh	String	!ILLEGAL_TYPE_OF_ARGUMENT
+tanh	Date	!ILLEGAL_TYPE_OF_ARGUMENT
+tanh	DateTime	!ILLEGAL_TYPE_OF_ARGUMENT
+tanh	Array(UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+tanh	IntervalDay	!ILLEGAL_TYPE_OF_ARGUMENT
+asinh	UInt8	Float64
+asinh	UInt16	Float64
+asinh	UInt32	Float64
+asinh	UInt64	Float64
+asinh	UInt128	Float64
+asinh	UInt256	Float64
+asinh	Int8	Float64
+asinh	Int16	Float64
+asinh	Int32	Float64
+asinh	Int64	Float64
+asinh	Int128	Float64
+asinh	Int256	Float64
+asinh	BFloat16	Float64
+asinh	Float32	Float64
+asinh	Float64	Float64
+asinh	Decimal(9, 2)	Float64
+asinh	Decimal(18, 4)	Float64
+asinh	Decimal(38, 10)	Float64
+asinh	Decimal(76, 20)	Float64
+asinh	Bool	Float64
+asinh	Nullable(Int32)	Nullable(Float64)
+asinh	Nullable(Float64)	Nullable(Float64)
+asinh	Nullable(Nothing)	Nullable(Nothing)
+asinh	LowCardinality(Int32)	LowCardinality(Float64)
+asinh	LowCardinality(Nullable(Float64))	LowCardinality(Nullable(Float64))
+asinh	Dynamic	Nullable(Float64)
+asinh	Variant(Int8, String)	Nullable(Float64)
+asinh	String	!ILLEGAL_TYPE_OF_ARGUMENT
+asinh	Date	!ILLEGAL_TYPE_OF_ARGUMENT
+asinh	DateTime	!ILLEGAL_TYPE_OF_ARGUMENT
+asinh	Array(UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+asinh	IntervalDay	!ILLEGAL_TYPE_OF_ARGUMENT
+acosh	UInt8	Float64
+acosh	UInt16	Float64
+acosh	UInt32	Float64
+acosh	UInt64	Float64
+acosh	UInt128	Float64
+acosh	UInt256	Float64
+acosh	Int8	Float64
+acosh	Int16	Float64
+acosh	Int32	Float64
+acosh	Int64	Float64
+acosh	Int128	Float64
+acosh	Int256	Float64
+acosh	BFloat16	Float64
+acosh	Float32	Float64
+acosh	Float64	Float64
+acosh	Decimal(9, 2)	Float64
+acosh	Decimal(18, 4)	Float64
+acosh	Decimal(38, 10)	Float64
+acosh	Decimal(76, 20)	Float64
+acosh	Bool	Float64
+acosh	Nullable(Int32)	Nullable(Float64)
+acosh	Nullable(Float64)	Nullable(Float64)
+acosh	Nullable(Nothing)	Nullable(Nothing)
+acosh	LowCardinality(Int32)	LowCardinality(Float64)
+acosh	LowCardinality(Nullable(Float64))	LowCardinality(Nullable(Float64))
+acosh	Dynamic	Nullable(Float64)
+acosh	Variant(Int8, String)	Nullable(Float64)
+acosh	String	!ILLEGAL_TYPE_OF_ARGUMENT
+acosh	Date	!ILLEGAL_TYPE_OF_ARGUMENT
+acosh	DateTime	!ILLEGAL_TYPE_OF_ARGUMENT
+acosh	Array(UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+acosh	IntervalDay	!ILLEGAL_TYPE_OF_ARGUMENT
+atanh	UInt8	Float64
+atanh	UInt16	Float64
+atanh	UInt32	Float64
+atanh	UInt64	Float64
+atanh	UInt128	Float64
+atanh	UInt256	Float64
+atanh	Int8	Float64
+atanh	Int16	Float64
+atanh	Int32	Float64
+atanh	Int64	Float64
+atanh	Int128	Float64
+atanh	Int256	Float64
+atanh	BFloat16	Float64
+atanh	Float32	Float64
+atanh	Float64	Float64
+atanh	Decimal(9, 2)	Float64
+atanh	Decimal(18, 4)	Float64
+atanh	Decimal(38, 10)	Float64
+atanh	Decimal(76, 20)	Float64
+atanh	Bool	Float64
+atanh	Nullable(Int32)	Nullable(Float64)
+atanh	Nullable(Float64)	Nullable(Float64)
+atanh	Nullable(Nothing)	Nullable(Nothing)
+atanh	LowCardinality(Int32)	LowCardinality(Float64)
+atanh	LowCardinality(Nullable(Float64))	LowCardinality(Nullable(Float64))
+atanh	Dynamic	Nullable(Float64)
+atanh	Variant(Int8, String)	Nullable(Float64)
+atanh	String	!ILLEGAL_TYPE_OF_ARGUMENT
+atanh	Date	!ILLEGAL_TYPE_OF_ARGUMENT
+atanh	DateTime	!ILLEGAL_TYPE_OF_ARGUMENT
+atanh	Array(UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+atanh	IntervalDay	!ILLEGAL_TYPE_OF_ARGUMENT
+round	UInt8	UInt8
+round	UInt16	UInt16
+round	UInt32	UInt32
+round	UInt64	UInt64
+round	UInt128	UInt128
+round	UInt256	UInt256
+round	Int8	Int8
+round	Int16	Int16
+round	Int32	Int32
+round	Int64	Int64
+round	Int128	Int128
+round	Int256	Int256
+round	BFloat16	BFloat16
+round	Float32	Float32
+round	Float64	Float64
+round	Decimal(9, 2)	Decimal(9, 2)
+round	Decimal(18, 4)	Decimal(18, 4)
+round	Decimal(38, 10)	Decimal(38, 10)
+round	Decimal(76, 20)	Decimal(76, 20)
+round	Bool	Bool
+round	Nullable(Int32)	Nullable(Int32)
+round	Nullable(Float64)	Nullable(Float64)
+round	Nullable(Nothing)	Nullable(Nothing)
+round	LowCardinality(Int32)	LowCardinality(Int32)
+round	LowCardinality(Nullable(Float64))	LowCardinality(Nullable(Float64))
+round	Dynamic	Dynamic
+round	Variant(Int8, String)	Nullable(Int8)
+round	String	!ILLEGAL_TYPE_OF_ARGUMENT
+round	Date	!ILLEGAL_TYPE_OF_ARGUMENT
+round	DateTime	!ILLEGAL_TYPE_OF_ARGUMENT
+round	Array(UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+round	IntervalDay	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	UInt8	UInt8	Float64
+pow	UInt8	Int64	Float64
+pow	UInt8	Float32	Float64
+pow	UInt8	Float64	Float64
+pow	UInt8	Decimal(9, 2)	Float64
+pow	UInt8	Nullable(Float64)	Nullable(Float64)
+pow	UInt16	UInt8	Float64
+pow	UInt16	Int64	Float64
+pow	UInt16	Float32	Float64
+pow	UInt16	Float64	Float64
+pow	UInt16	Decimal(9, 2)	Float64
+pow	UInt16	Nullable(Float64)	Nullable(Float64)
+pow	UInt32	UInt8	Float64
+pow	UInt32	Int64	Float64
+pow	UInt32	Float32	Float64
+pow	UInt32	Float64	Float64
+pow	UInt32	Decimal(9, 2)	Float64
+pow	UInt32	Nullable(Float64)	Nullable(Float64)
+pow	UInt64	UInt8	Float64
+pow	UInt64	Int64	Float64
+pow	UInt64	Float32	Float64
+pow	UInt64	Float64	Float64
+pow	UInt64	Decimal(9, 2)	Float64
+pow	UInt64	Nullable(Float64)	Nullable(Float64)
+pow	UInt128	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	UInt128	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	UInt128	Float32	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	UInt128	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	UInt128	Decimal(9, 2)	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	UInt128	Nullable(Float64)	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	UInt256	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	UInt256	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	UInt256	Float32	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	UInt256	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	UInt256	Decimal(9, 2)	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	UInt256	Nullable(Float64)	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	Int8	UInt8	Float64
+pow	Int8	Int64	Float64
+pow	Int8	Float32	Float64
+pow	Int8	Float64	Float64
+pow	Int8	Decimal(9, 2)	Float64
+pow	Int8	Nullable(Float64)	Nullable(Float64)
+pow	Int16	UInt8	Float64
+pow	Int16	Int64	Float64
+pow	Int16	Float32	Float64
+pow	Int16	Float64	Float64
+pow	Int16	Decimal(9, 2)	Float64
+pow	Int16	Nullable(Float64)	Nullable(Float64)
+pow	Int32	UInt8	Float64
+pow	Int32	Int64	Float64
+pow	Int32	Float32	Float64
+pow	Int32	Float64	Float64
+pow	Int32	Decimal(9, 2)	Float64
+pow	Int32	Nullable(Float64)	Nullable(Float64)
+pow	Int64	UInt8	Float64
+pow	Int64	Int64	Float64
+pow	Int64	Float32	Float64
+pow	Int64	Float64	Float64
+pow	Int64	Decimal(9, 2)	Float64
+pow	Int64	Nullable(Float64)	Nullable(Float64)
+pow	Int128	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	Int128	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	Int128	Float32	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	Int128	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	Int128	Decimal(9, 2)	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	Int128	Nullable(Float64)	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	Int256	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	Int256	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	Int256	Float32	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	Int256	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	Int256	Decimal(9, 2)	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	Int256	Nullable(Float64)	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	BFloat16	UInt8	Float64
+pow	BFloat16	Int64	Float64
+pow	BFloat16	Float32	Float64
+pow	BFloat16	Float64	Float64
+pow	BFloat16	Decimal(9, 2)	Float64
+pow	BFloat16	Nullable(Float64)	Nullable(Float64)
+pow	Float32	UInt8	Float64
+pow	Float32	Int64	Float64
+pow	Float32	Float32	Float64
+pow	Float32	Float64	Float64
+pow	Float32	Decimal(9, 2)	Float64
+pow	Float32	Nullable(Float64)	Nullable(Float64)
+pow	Float64	UInt8	Float64
+pow	Float64	Int64	Float64
+pow	Float64	Float32	Float64
+pow	Float64	Float64	Float64
+pow	Float64	Decimal(9, 2)	Float64
+pow	Float64	Nullable(Float64)	Nullable(Float64)
+pow	Decimal(9, 2)	UInt8	Float64
+pow	Decimal(9, 2)	Int64	Float64
+pow	Decimal(9, 2)	Float32	Float64
+pow	Decimal(9, 2)	Float64	Float64
+pow	Decimal(9, 2)	Decimal(9, 2)	Float64
+pow	Decimal(9, 2)	Nullable(Float64)	Nullable(Float64)
+pow	Decimal(18, 4)	UInt8	Float64
+pow	Decimal(18, 4)	Int64	Float64
+pow	Decimal(18, 4)	Float32	Float64
+pow	Decimal(18, 4)	Float64	Float64
+pow	Decimal(18, 4)	Decimal(9, 2)	Float64
+pow	Decimal(18, 4)	Nullable(Float64)	Nullable(Float64)
+pow	Decimal(38, 10)	UInt8	Float64
+pow	Decimal(38, 10)	Int64	Float64
+pow	Decimal(38, 10)	Float32	Float64
+pow	Decimal(38, 10)	Float64	Float64
+pow	Decimal(38, 10)	Decimal(9, 2)	Float64
+pow	Decimal(38, 10)	Nullable(Float64)	Nullable(Float64)
+pow	Decimal(76, 20)	UInt8	Float64
+pow	Decimal(76, 20)	Int64	Float64
+pow	Decimal(76, 20)	Float32	Float64
+pow	Decimal(76, 20)	Float64	Float64
+pow	Decimal(76, 20)	Decimal(9, 2)	Float64
+pow	Decimal(76, 20)	Nullable(Float64)	Nullable(Float64)
+pow	Bool	UInt8	Float64
+pow	Bool	Int64	Float64
+pow	Bool	Float32	Float64
+pow	Bool	Float64	Float64
+pow	Bool	Decimal(9, 2)	Float64
+pow	Bool	Nullable(Float64)	Nullable(Float64)
+pow	Nullable(Int32)	UInt8	Nullable(Float64)
+pow	Nullable(Int32)	Int64	Nullable(Float64)
+pow	Nullable(Int32)	Float32	Nullable(Float64)
+pow	Nullable(Int32)	Float64	Nullable(Float64)
+pow	Nullable(Int32)	Decimal(9, 2)	Nullable(Float64)
+pow	Nullable(Int32)	Nullable(Float64)	Nullable(Float64)
+pow	Nullable(Float64)	UInt8	Nullable(Float64)
+pow	Nullable(Float64)	Int64	Nullable(Float64)
+pow	Nullable(Float64)	Float32	Nullable(Float64)
+pow	Nullable(Float64)	Float64	Nullable(Float64)
+pow	Nullable(Float64)	Decimal(9, 2)	Nullable(Float64)
+pow	Nullable(Float64)	Nullable(Float64)	Nullable(Float64)
+pow	Nullable(Nothing)	UInt8	Nullable(Nothing)
+pow	Nullable(Nothing)	Int64	Nullable(Nothing)
+pow	Nullable(Nothing)	Float32	Nullable(Nothing)
+pow	Nullable(Nothing)	Float64	Nullable(Nothing)
+pow	Nullable(Nothing)	Decimal(9, 2)	Nullable(Nothing)
+pow	Nullable(Nothing)	Nullable(Float64)	Nullable(Nothing)
+pow	LowCardinality(Int32)	UInt8	Float64
+pow	LowCardinality(Int32)	Int64	Float64
+pow	LowCardinality(Int32)	Float32	Float64
+pow	LowCardinality(Int32)	Float64	Float64
+pow	LowCardinality(Int32)	Decimal(9, 2)	Float64
+pow	LowCardinality(Int32)	Nullable(Float64)	Nullable(Float64)
+pow	LowCardinality(Nullable(Float64))	UInt8	Nullable(Float64)
+pow	LowCardinality(Nullable(Float64))	Int64	Nullable(Float64)
+pow	LowCardinality(Nullable(Float64))	Float32	Nullable(Float64)
+pow	LowCardinality(Nullable(Float64))	Float64	Nullable(Float64)
+pow	LowCardinality(Nullable(Float64))	Decimal(9, 2)	Nullable(Float64)
+pow	LowCardinality(Nullable(Float64))	Nullable(Float64)	Nullable(Float64)
+pow	Dynamic	UInt8	Nullable(Float64)
+pow	Dynamic	Int64	Nullable(Float64)
+pow	Dynamic	Float32	Nullable(Float64)
+pow	Dynamic	Float64	Nullable(Float64)
+pow	Dynamic	Decimal(9, 2)	Nullable(Float64)
+pow	Dynamic	Nullable(Float64)	Nullable(Float64)
+pow	Variant(Int8, String)	UInt8	Nullable(Float64)
+pow	Variant(Int8, String)	Int64	Nullable(Float64)
+pow	Variant(Int8, String)	Float32	Nullable(Float64)
+pow	Variant(Int8, String)	Float64	Nullable(Float64)
+pow	Variant(Int8, String)	Decimal(9, 2)	Nullable(Float64)
+pow	Variant(Int8, String)	Nullable(Float64)	Nullable(Float64)
+pow	String	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	String	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	String	Float32	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	String	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	String	Decimal(9, 2)	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	String	Nullable(Float64)	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	Date	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	Date	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	Date	Float32	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	Date	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	Date	Decimal(9, 2)	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	Date	Nullable(Float64)	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	DateTime	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	DateTime	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	DateTime	Float32	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	DateTime	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	DateTime	Decimal(9, 2)	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	DateTime	Nullable(Float64)	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	Array(UInt8)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	Array(UInt8)	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	Array(UInt8)	Float32	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	Array(UInt8)	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	Array(UInt8)	Decimal(9, 2)	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	Array(UInt8)	Nullable(Float64)	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	IntervalDay	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	IntervalDay	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	IntervalDay	Float32	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	IntervalDay	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	IntervalDay	Decimal(9, 2)	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	IntervalDay	Nullable(Float64)	!ILLEGAL_TYPE_OF_ARGUMENT
+power	UInt8	UInt8	Float64
+power	UInt8	Int64	Float64
+power	UInt8	Float32	Float64
+power	UInt8	Float64	Float64
+power	UInt8	Decimal(9, 2)	Float64
+power	UInt8	Nullable(Float64)	Nullable(Float64)
+power	UInt16	UInt8	Float64
+power	UInt16	Int64	Float64
+power	UInt16	Float32	Float64
+power	UInt16	Float64	Float64
+power	UInt16	Decimal(9, 2)	Float64
+power	UInt16	Nullable(Float64)	Nullable(Float64)
+power	UInt32	UInt8	Float64
+power	UInt32	Int64	Float64
+power	UInt32	Float32	Float64
+power	UInt32	Float64	Float64
+power	UInt32	Decimal(9, 2)	Float64
+power	UInt32	Nullable(Float64)	Nullable(Float64)
+power	UInt64	UInt8	Float64
+power	UInt64	Int64	Float64
+power	UInt64	Float32	Float64
+power	UInt64	Float64	Float64
+power	UInt64	Decimal(9, 2)	Float64
+power	UInt64	Nullable(Float64)	Nullable(Float64)
+power	UInt128	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+power	UInt128	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+power	UInt128	Float32	!ILLEGAL_TYPE_OF_ARGUMENT
+power	UInt128	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+power	UInt128	Decimal(9, 2)	!ILLEGAL_TYPE_OF_ARGUMENT
+power	UInt128	Nullable(Float64)	!ILLEGAL_TYPE_OF_ARGUMENT
+power	UInt256	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+power	UInt256	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+power	UInt256	Float32	!ILLEGAL_TYPE_OF_ARGUMENT
+power	UInt256	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+power	UInt256	Decimal(9, 2)	!ILLEGAL_TYPE_OF_ARGUMENT
+power	UInt256	Nullable(Float64)	!ILLEGAL_TYPE_OF_ARGUMENT
+power	Int8	UInt8	Float64
+power	Int8	Int64	Float64
+power	Int8	Float32	Float64
+power	Int8	Float64	Float64
+power	Int8	Decimal(9, 2)	Float64
+power	Int8	Nullable(Float64)	Nullable(Float64)
+power	Int16	UInt8	Float64
+power	Int16	Int64	Float64
+power	Int16	Float32	Float64
+power	Int16	Float64	Float64
+power	Int16	Decimal(9, 2)	Float64
+power	Int16	Nullable(Float64)	Nullable(Float64)
+power	Int32	UInt8	Float64
+power	Int32	Int64	Float64
+power	Int32	Float32	Float64
+power	Int32	Float64	Float64
+power	Int32	Decimal(9, 2)	Float64
+power	Int32	Nullable(Float64)	Nullable(Float64)
+power	Int64	UInt8	Float64
+power	Int64	Int64	Float64
+power	Int64	Float32	Float64
+power	Int64	Float64	Float64
+power	Int64	Decimal(9, 2)	Float64
+power	Int64	Nullable(Float64)	Nullable(Float64)
+power	Int128	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+power	Int128	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+power	Int128	Float32	!ILLEGAL_TYPE_OF_ARGUMENT
+power	Int128	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+power	Int128	Decimal(9, 2)	!ILLEGAL_TYPE_OF_ARGUMENT
+power	Int128	Nullable(Float64)	!ILLEGAL_TYPE_OF_ARGUMENT
+power	Int256	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+power	Int256	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+power	Int256	Float32	!ILLEGAL_TYPE_OF_ARGUMENT
+power	Int256	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+power	Int256	Decimal(9, 2)	!ILLEGAL_TYPE_OF_ARGUMENT
+power	Int256	Nullable(Float64)	!ILLEGAL_TYPE_OF_ARGUMENT
+power	BFloat16	UInt8	Float64
+power	BFloat16	Int64	Float64
+power	BFloat16	Float32	Float64
+power	BFloat16	Float64	Float64
+power	BFloat16	Decimal(9, 2)	Float64
+power	BFloat16	Nullable(Float64)	Nullable(Float64)
+power	Float32	UInt8	Float64
+power	Float32	Int64	Float64
+power	Float32	Float32	Float64
+power	Float32	Float64	Float64
+power	Float32	Decimal(9, 2)	Float64
+power	Float32	Nullable(Float64)	Nullable(Float64)
+power	Float64	UInt8	Float64
+power	Float64	Int64	Float64
+power	Float64	Float32	Float64
+power	Float64	Float64	Float64
+power	Float64	Decimal(9, 2)	Float64
+power	Float64	Nullable(Float64)	Nullable(Float64)
+power	Decimal(9, 2)	UInt8	Float64
+power	Decimal(9, 2)	Int64	Float64
+power	Decimal(9, 2)	Float32	Float64
+power	Decimal(9, 2)	Float64	Float64
+power	Decimal(9, 2)	Decimal(9, 2)	Float64
+power	Decimal(9, 2)	Nullable(Float64)	Nullable(Float64)
+power	Decimal(18, 4)	UInt8	Float64
+power	Decimal(18, 4)	Int64	Float64
+power	Decimal(18, 4)	Float32	Float64
+power	Decimal(18, 4)	Float64	Float64
+power	Decimal(18, 4)	Decimal(9, 2)	Float64
+power	Decimal(18, 4)	Nullable(Float64)	Nullable(Float64)
+power	Decimal(38, 10)	UInt8	Float64
+power	Decimal(38, 10)	Int64	Float64
+power	Decimal(38, 10)	Float32	Float64
+power	Decimal(38, 10)	Float64	Float64
+power	Decimal(38, 10)	Decimal(9, 2)	Float64
+power	Decimal(38, 10)	Nullable(Float64)	Nullable(Float64)
+power	Decimal(76, 20)	UInt8	Float64
+power	Decimal(76, 20)	Int64	Float64
+power	Decimal(76, 20)	Float32	Float64
+power	Decimal(76, 20)	Float64	Float64
+power	Decimal(76, 20)	Decimal(9, 2)	Float64
+power	Decimal(76, 20)	Nullable(Float64)	Nullable(Float64)
+power	Bool	UInt8	Float64
+power	Bool	Int64	Float64
+power	Bool	Float32	Float64
+power	Bool	Float64	Float64
+power	Bool	Decimal(9, 2)	Float64
+power	Bool	Nullable(Float64)	Nullable(Float64)
+power	Nullable(Int32)	UInt8	Nullable(Float64)
+power	Nullable(Int32)	Int64	Nullable(Float64)
+power	Nullable(Int32)	Float32	Nullable(Float64)
+power	Nullable(Int32)	Float64	Nullable(Float64)
+power	Nullable(Int32)	Decimal(9, 2)	Nullable(Float64)
+power	Nullable(Int32)	Nullable(Float64)	Nullable(Float64)
+power	Nullable(Float64)	UInt8	Nullable(Float64)
+power	Nullable(Float64)	Int64	Nullable(Float64)
+power	Nullable(Float64)	Float32	Nullable(Float64)
+power	Nullable(Float64)	Float64	Nullable(Float64)
+power	Nullable(Float64)	Decimal(9, 2)	Nullable(Float64)
+power	Nullable(Float64)	Nullable(Float64)	Nullable(Float64)
+power	Nullable(Nothing)	UInt8	Nullable(Nothing)
+power	Nullable(Nothing)	Int64	Nullable(Nothing)
+power	Nullable(Nothing)	Float32	Nullable(Nothing)
+power	Nullable(Nothing)	Float64	Nullable(Nothing)
+power	Nullable(Nothing)	Decimal(9, 2)	Nullable(Nothing)
+power	Nullable(Nothing)	Nullable(Float64)	Nullable(Nothing)
+power	LowCardinality(Int32)	UInt8	Float64
+power	LowCardinality(Int32)	Int64	Float64
+power	LowCardinality(Int32)	Float32	Float64
+power	LowCardinality(Int32)	Float64	Float64
+power	LowCardinality(Int32)	Decimal(9, 2)	Float64
+power	LowCardinality(Int32)	Nullable(Float64)	Nullable(Float64)
+power	LowCardinality(Nullable(Float64))	UInt8	Nullable(Float64)
+power	LowCardinality(Nullable(Float64))	Int64	Nullable(Float64)
+power	LowCardinality(Nullable(Float64))	Float32	Nullable(Float64)
+power	LowCardinality(Nullable(Float64))	Float64	Nullable(Float64)
+power	LowCardinality(Nullable(Float64))	Decimal(9, 2)	Nullable(Float64)
+power	LowCardinality(Nullable(Float64))	Nullable(Float64)	Nullable(Float64)
+power	Dynamic	UInt8	Nullable(Float64)
+power	Dynamic	Int64	Nullable(Float64)
+power	Dynamic	Float32	Nullable(Float64)
+power	Dynamic	Float64	Nullable(Float64)
+power	Dynamic	Decimal(9, 2)	Nullable(Float64)
+power	Dynamic	Nullable(Float64)	Nullable(Float64)
+power	Variant(Int8, String)	UInt8	Nullable(Float64)
+power	Variant(Int8, String)	Int64	Nullable(Float64)
+power	Variant(Int8, String)	Float32	Nullable(Float64)
+power	Variant(Int8, String)	Float64	Nullable(Float64)
+power	Variant(Int8, String)	Decimal(9, 2)	Nullable(Float64)
+power	Variant(Int8, String)	Nullable(Float64)	Nullable(Float64)
+power	String	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+power	String	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+power	String	Float32	!ILLEGAL_TYPE_OF_ARGUMENT
+power	String	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+power	String	Decimal(9, 2)	!ILLEGAL_TYPE_OF_ARGUMENT
+power	String	Nullable(Float64)	!ILLEGAL_TYPE_OF_ARGUMENT
+power	Date	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+power	Date	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+power	Date	Float32	!ILLEGAL_TYPE_OF_ARGUMENT
+power	Date	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+power	Date	Decimal(9, 2)	!ILLEGAL_TYPE_OF_ARGUMENT
+power	Date	Nullable(Float64)	!ILLEGAL_TYPE_OF_ARGUMENT
+power	DateTime	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+power	DateTime	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+power	DateTime	Float32	!ILLEGAL_TYPE_OF_ARGUMENT
+power	DateTime	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+power	DateTime	Decimal(9, 2)	!ILLEGAL_TYPE_OF_ARGUMENT
+power	DateTime	Nullable(Float64)	!ILLEGAL_TYPE_OF_ARGUMENT
+power	Array(UInt8)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+power	Array(UInt8)	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+power	Array(UInt8)	Float32	!ILLEGAL_TYPE_OF_ARGUMENT
+power	Array(UInt8)	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+power	Array(UInt8)	Decimal(9, 2)	!ILLEGAL_TYPE_OF_ARGUMENT
+power	Array(UInt8)	Nullable(Float64)	!ILLEGAL_TYPE_OF_ARGUMENT
+power	IntervalDay	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+power	IntervalDay	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+power	IntervalDay	Float32	!ILLEGAL_TYPE_OF_ARGUMENT
+power	IntervalDay	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+power	IntervalDay	Decimal(9, 2)	!ILLEGAL_TYPE_OF_ARGUMENT
+power	IntervalDay	Nullable(Float64)	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	UInt8	UInt8	Float64
+atan2	UInt8	Int64	Float64
+atan2	UInt8	Float32	Float64
+atan2	UInt8	Float64	Float64
+atan2	UInt8	Decimal(9, 2)	Float64
+atan2	UInt8	Nullable(Float64)	Nullable(Float64)
+atan2	UInt16	UInt8	Float64
+atan2	UInt16	Int64	Float64
+atan2	UInt16	Float32	Float64
+atan2	UInt16	Float64	Float64
+atan2	UInt16	Decimal(9, 2)	Float64
+atan2	UInt16	Nullable(Float64)	Nullable(Float64)
+atan2	UInt32	UInt8	Float64
+atan2	UInt32	Int64	Float64
+atan2	UInt32	Float32	Float64
+atan2	UInt32	Float64	Float64
+atan2	UInt32	Decimal(9, 2)	Float64
+atan2	UInt32	Nullable(Float64)	Nullable(Float64)
+atan2	UInt64	UInt8	Float64
+atan2	UInt64	Int64	Float64
+atan2	UInt64	Float32	Float64
+atan2	UInt64	Float64	Float64
+atan2	UInt64	Decimal(9, 2)	Float64
+atan2	UInt64	Nullable(Float64)	Nullable(Float64)
+atan2	UInt128	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	UInt128	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	UInt128	Float32	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	UInt128	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	UInt128	Decimal(9, 2)	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	UInt128	Nullable(Float64)	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	UInt256	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	UInt256	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	UInt256	Float32	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	UInt256	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	UInt256	Decimal(9, 2)	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	UInt256	Nullable(Float64)	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	Int8	UInt8	Float64
+atan2	Int8	Int64	Float64
+atan2	Int8	Float32	Float64
+atan2	Int8	Float64	Float64
+atan2	Int8	Decimal(9, 2)	Float64
+atan2	Int8	Nullable(Float64)	Nullable(Float64)
+atan2	Int16	UInt8	Float64
+atan2	Int16	Int64	Float64
+atan2	Int16	Float32	Float64
+atan2	Int16	Float64	Float64
+atan2	Int16	Decimal(9, 2)	Float64
+atan2	Int16	Nullable(Float64)	Nullable(Float64)
+atan2	Int32	UInt8	Float64
+atan2	Int32	Int64	Float64
+atan2	Int32	Float32	Float64
+atan2	Int32	Float64	Float64
+atan2	Int32	Decimal(9, 2)	Float64
+atan2	Int32	Nullable(Float64)	Nullable(Float64)
+atan2	Int64	UInt8	Float64
+atan2	Int64	Int64	Float64
+atan2	Int64	Float32	Float64
+atan2	Int64	Float64	Float64
+atan2	Int64	Decimal(9, 2)	Float64
+atan2	Int64	Nullable(Float64)	Nullable(Float64)
+atan2	Int128	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	Int128	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	Int128	Float32	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	Int128	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	Int128	Decimal(9, 2)	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	Int128	Nullable(Float64)	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	Int256	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	Int256	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	Int256	Float32	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	Int256	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	Int256	Decimal(9, 2)	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	Int256	Nullable(Float64)	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	BFloat16	UInt8	Float64
+atan2	BFloat16	Int64	Float64
+atan2	BFloat16	Float32	Float64
+atan2	BFloat16	Float64	Float64
+atan2	BFloat16	Decimal(9, 2)	Float64
+atan2	BFloat16	Nullable(Float64)	Nullable(Float64)
+atan2	Float32	UInt8	Float64
+atan2	Float32	Int64	Float64
+atan2	Float32	Float32	Float64
+atan2	Float32	Float64	Float64
+atan2	Float32	Decimal(9, 2)	Float64
+atan2	Float32	Nullable(Float64)	Nullable(Float64)
+atan2	Float64	UInt8	Float64
+atan2	Float64	Int64	Float64
+atan2	Float64	Float32	Float64
+atan2	Float64	Float64	Float64
+atan2	Float64	Decimal(9, 2)	Float64
+atan2	Float64	Nullable(Float64)	Nullable(Float64)
+atan2	Decimal(9, 2)	UInt8	Float64
+atan2	Decimal(9, 2)	Int64	Float64
+atan2	Decimal(9, 2)	Float32	Float64
+atan2	Decimal(9, 2)	Float64	Float64
+atan2	Decimal(9, 2)	Decimal(9, 2)	Float64
+atan2	Decimal(9, 2)	Nullable(Float64)	Nullable(Float64)
+atan2	Decimal(18, 4)	UInt8	Float64
+atan2	Decimal(18, 4)	Int64	Float64
+atan2	Decimal(18, 4)	Float32	Float64
+atan2	Decimal(18, 4)	Float64	Float64
+atan2	Decimal(18, 4)	Decimal(9, 2)	Float64
+atan2	Decimal(18, 4)	Nullable(Float64)	Nullable(Float64)
+atan2	Decimal(38, 10)	UInt8	Float64
+atan2	Decimal(38, 10)	Int64	Float64
+atan2	Decimal(38, 10)	Float32	Float64
+atan2	Decimal(38, 10)	Float64	Float64
+atan2	Decimal(38, 10)	Decimal(9, 2)	Float64
+atan2	Decimal(38, 10)	Nullable(Float64)	Nullable(Float64)
+atan2	Decimal(76, 20)	UInt8	Float64
+atan2	Decimal(76, 20)	Int64	Float64
+atan2	Decimal(76, 20)	Float32	Float64
+atan2	Decimal(76, 20)	Float64	Float64
+atan2	Decimal(76, 20)	Decimal(9, 2)	Float64
+atan2	Decimal(76, 20)	Nullable(Float64)	Nullable(Float64)
+atan2	Bool	UInt8	Float64
+atan2	Bool	Int64	Float64
+atan2	Bool	Float32	Float64
+atan2	Bool	Float64	Float64
+atan2	Bool	Decimal(9, 2)	Float64
+atan2	Bool	Nullable(Float64)	Nullable(Float64)
+atan2	Nullable(Int32)	UInt8	Nullable(Float64)
+atan2	Nullable(Int32)	Int64	Nullable(Float64)
+atan2	Nullable(Int32)	Float32	Nullable(Float64)
+atan2	Nullable(Int32)	Float64	Nullable(Float64)
+atan2	Nullable(Int32)	Decimal(9, 2)	Nullable(Float64)
+atan2	Nullable(Int32)	Nullable(Float64)	Nullable(Float64)
+atan2	Nullable(Float64)	UInt8	Nullable(Float64)
+atan2	Nullable(Float64)	Int64	Nullable(Float64)
+atan2	Nullable(Float64)	Float32	Nullable(Float64)
+atan2	Nullable(Float64)	Float64	Nullable(Float64)
+atan2	Nullable(Float64)	Decimal(9, 2)	Nullable(Float64)
+atan2	Nullable(Float64)	Nullable(Float64)	Nullable(Float64)
+atan2	Nullable(Nothing)	UInt8	Nullable(Nothing)
+atan2	Nullable(Nothing)	Int64	Nullable(Nothing)
+atan2	Nullable(Nothing)	Float32	Nullable(Nothing)
+atan2	Nullable(Nothing)	Float64	Nullable(Nothing)
+atan2	Nullable(Nothing)	Decimal(9, 2)	Nullable(Nothing)
+atan2	Nullable(Nothing)	Nullable(Float64)	Nullable(Nothing)
+atan2	LowCardinality(Int32)	UInt8	Float64
+atan2	LowCardinality(Int32)	Int64	Float64
+atan2	LowCardinality(Int32)	Float32	Float64
+atan2	LowCardinality(Int32)	Float64	Float64
+atan2	LowCardinality(Int32)	Decimal(9, 2)	Float64
+atan2	LowCardinality(Int32)	Nullable(Float64)	Nullable(Float64)
+atan2	LowCardinality(Nullable(Float64))	UInt8	Nullable(Float64)
+atan2	LowCardinality(Nullable(Float64))	Int64	Nullable(Float64)
+atan2	LowCardinality(Nullable(Float64))	Float32	Nullable(Float64)
+atan2	LowCardinality(Nullable(Float64))	Float64	Nullable(Float64)
+atan2	LowCardinality(Nullable(Float64))	Decimal(9, 2)	Nullable(Float64)
+atan2	LowCardinality(Nullable(Float64))	Nullable(Float64)	Nullable(Float64)
+atan2	Dynamic	UInt8	Nullable(Float64)
+atan2	Dynamic	Int64	Nullable(Float64)
+atan2	Dynamic	Float32	Nullable(Float64)
+atan2	Dynamic	Float64	Nullable(Float64)
+atan2	Dynamic	Decimal(9, 2)	Nullable(Float64)
+atan2	Dynamic	Nullable(Float64)	Nullable(Float64)
+atan2	Variant(Int8, String)	UInt8	Nullable(Float64)
+atan2	Variant(Int8, String)	Int64	Nullable(Float64)
+atan2	Variant(Int8, String)	Float32	Nullable(Float64)
+atan2	Variant(Int8, String)	Float64	Nullable(Float64)
+atan2	Variant(Int8, String)	Decimal(9, 2)	Nullable(Float64)
+atan2	Variant(Int8, String)	Nullable(Float64)	Nullable(Float64)
+atan2	String	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	String	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	String	Float32	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	String	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	String	Decimal(9, 2)	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	String	Nullable(Float64)	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	Date	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	Date	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	Date	Float32	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	Date	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	Date	Decimal(9, 2)	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	Date	Nullable(Float64)	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	DateTime	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	DateTime	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	DateTime	Float32	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	DateTime	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	DateTime	Decimal(9, 2)	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	DateTime	Nullable(Float64)	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	Array(UInt8)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	Array(UInt8)	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	Array(UInt8)	Float32	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	Array(UInt8)	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	Array(UInt8)	Decimal(9, 2)	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	Array(UInt8)	Nullable(Float64)	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	IntervalDay	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	IntervalDay	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	IntervalDay	Float32	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	IntervalDay	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	IntervalDay	Decimal(9, 2)	!ILLEGAL_TYPE_OF_ARGUMENT
+atan2	IntervalDay	Nullable(Float64)	!ILLEGAL_TYPE_OF_ARGUMENT
+round	UInt8	UInt8	UInt8
+round	UInt8	Int8	UInt8
+round	UInt8	Int64	UInt8
+round	UInt8	Nullable(Int8)	Nullable(UInt8)
+round	UInt16	UInt8	UInt16
+round	UInt16	Int8	UInt16
+round	UInt16	Int64	UInt16
+round	UInt16	Nullable(Int8)	Nullable(UInt16)
+round	UInt32	UInt8	UInt32
+round	UInt32	Int8	UInt32
+round	UInt32	Int64	UInt32
+round	UInt32	Nullable(Int8)	Nullable(UInt32)
+round	UInt64	UInt8	UInt64
+round	UInt64	Int8	UInt64
+round	UInt64	Int64	UInt64
+round	UInt64	Nullable(Int8)	Nullable(UInt64)
+round	UInt128	UInt8	UInt128
+round	UInt128	Int8	UInt128
+round	UInt128	Int64	UInt128
+round	UInt128	Nullable(Int8)	Nullable(UInt128)
+round	UInt256	UInt8	UInt256
+round	UInt256	Int8	UInt256
+round	UInt256	Int64	UInt256
+round	UInt256	Nullable(Int8)	Nullable(UInt256)
+round	Int8	UInt8	Int8
+round	Int8	Int8	Int8
+round	Int8	Int64	Int8
+round	Int8	Nullable(Int8)	Nullable(Int8)
+round	Int16	UInt8	Int16
+round	Int16	Int8	Int16
+round	Int16	Int64	Int16
+round	Int16	Nullable(Int8)	Nullable(Int16)
+round	Int32	UInt8	Int32
+round	Int32	Int8	Int32
+round	Int32	Int64	Int32
+round	Int32	Nullable(Int8)	Nullable(Int32)
+round	Int64	UInt8	Int64
+round	Int64	Int8	Int64
+round	Int64	Int64	Int64
+round	Int64	Nullable(Int8)	Nullable(Int64)
+round	Int128	UInt8	Int128
+round	Int128	Int8	Int128
+round	Int128	Int64	Int128
+round	Int128	Nullable(Int8)	Nullable(Int128)
+round	Int256	UInt8	Int256
+round	Int256	Int8	Int256
+round	Int256	Int64	Int256
+round	Int256	Nullable(Int8)	Nullable(Int256)
+round	BFloat16	UInt8	BFloat16
+round	BFloat16	Int8	BFloat16
+round	BFloat16	Int64	BFloat16
+round	BFloat16	Nullable(Int8)	Nullable(BFloat16)
+round	Float32	UInt8	Float32
+round	Float32	Int8	Float32
+round	Float32	Int64	Float32
+round	Float32	Nullable(Int8)	Nullable(Float32)
+round	Float64	UInt8	Float64
+round	Float64	Int8	Float64
+round	Float64	Int64	Float64
+round	Float64	Nullable(Int8)	Nullable(Float64)
+round	Decimal(9, 2)	UInt8	Decimal(9, 2)
+round	Decimal(9, 2)	Int8	Decimal(9, 2)
+round	Decimal(9, 2)	Int64	Decimal(9, 2)
+round	Decimal(9, 2)	Nullable(Int8)	Nullable(Decimal(9, 2))
+round	Decimal(18, 4)	UInt8	Decimal(18, 4)
+round	Decimal(18, 4)	Int8	Decimal(18, 4)
+round	Decimal(18, 4)	Int64	Decimal(18, 4)
+round	Decimal(18, 4)	Nullable(Int8)	Nullable(Decimal(18, 4))
+round	Decimal(38, 10)	UInt8	Decimal(38, 10)
+round	Decimal(38, 10)	Int8	Decimal(38, 10)
+round	Decimal(38, 10)	Int64	Decimal(38, 10)
+round	Decimal(38, 10)	Nullable(Int8)	Nullable(Decimal(38, 10))
+round	Decimal(76, 20)	UInt8	Decimal(76, 20)
+round	Decimal(76, 20)	Int8	Decimal(76, 20)
+round	Decimal(76, 20)	Int64	Decimal(76, 20)
+round	Decimal(76, 20)	Nullable(Int8)	Nullable(Decimal(76, 20))
+round	Bool	UInt8	Bool
+round	Bool	Int8	Bool
+round	Bool	Int64	Bool
+round	Bool	Nullable(Int8)	Nullable(Bool)
+round	Nullable(Int32)	UInt8	Nullable(Int32)
+round	Nullable(Int32)	Int8	Nullable(Int32)
+round	Nullable(Int32)	Int64	Nullable(Int32)
+round	Nullable(Int32)	Nullable(Int8)	Nullable(Int32)
+round	Nullable(Float64)	UInt8	Nullable(Float64)
+round	Nullable(Float64)	Int8	Nullable(Float64)
+round	Nullable(Float64)	Int64	Nullable(Float64)
+round	Nullable(Float64)	Nullable(Int8)	Nullable(Float64)
+round	Nullable(Nothing)	UInt8	Nullable(Nothing)
+round	Nullable(Nothing)	Int8	Nullable(Nothing)
+round	Nullable(Nothing)	Int64	Nullable(Nothing)
+round	Nullable(Nothing)	Nullable(Int8)	Nullable(Nothing)
+round	LowCardinality(Int32)	UInt8	Int32
+round	LowCardinality(Int32)	Int8	Int32
+round	LowCardinality(Int32)	Int64	Int32
+round	LowCardinality(Int32)	Nullable(Int8)	Nullable(Int32)
+round	LowCardinality(Nullable(Float64))	UInt8	Nullable(Float64)
+round	LowCardinality(Nullable(Float64))	Int8	Nullable(Float64)
+round	LowCardinality(Nullable(Float64))	Int64	Nullable(Float64)
+round	LowCardinality(Nullable(Float64))	Nullable(Int8)	Nullable(Float64)
+round	Dynamic	UInt8	Dynamic
+round	Dynamic	Int8	Dynamic
+round	Dynamic	Int64	Dynamic
+round	Dynamic	Nullable(Int8)	Dynamic
+round	Variant(Int8, String)	UInt8	Nullable(Int8)
+round	Variant(Int8, String)	Int8	Nullable(Int8)
+round	Variant(Int8, String)	Int64	Nullable(Int8)
+round	Variant(Int8, String)	Nullable(Int8)	Nullable(Int8)
+round	String	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+round	String	Int8	!ILLEGAL_TYPE_OF_ARGUMENT
+round	String	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+round	String	Nullable(Int8)	!ILLEGAL_TYPE_OF_ARGUMENT
+round	Date	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+round	Date	Int8	!ILLEGAL_TYPE_OF_ARGUMENT
+round	Date	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+round	Date	Nullable(Int8)	!ILLEGAL_TYPE_OF_ARGUMENT
+round	DateTime	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+round	DateTime	Int8	!ILLEGAL_TYPE_OF_ARGUMENT
+round	DateTime	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+round	DateTime	Nullable(Int8)	!ILLEGAL_TYPE_OF_ARGUMENT
+round	Array(UInt8)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+round	Array(UInt8)	Int8	!ILLEGAL_TYPE_OF_ARGUMENT
+round	Array(UInt8)	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+round	Array(UInt8)	Nullable(Int8)	!ILLEGAL_TYPE_OF_ARGUMENT
+round	IntervalDay	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+round	IntervalDay	Int8	!ILLEGAL_TYPE_OF_ARGUMENT
+round	IntervalDay	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+round	IntervalDay	Nullable(Int8)	!ILLEGAL_TYPE_OF_ARGUMENT
+least	UInt8	UInt8	UInt8
+least	UInt8	Int64	Int64
+least	UInt8	Float64	Float64
+least	UInt8	Decimal(9, 2)	Decimal(9, 2)
+least	UInt8	String	!NO_COMMON_TYPE
+least	UInt8	Nullable(UInt8)	Nullable(UInt8)
+least	UInt8	Date	!NO_COMMON_TYPE
+least	UInt8	DateTime64(3)	!NO_COMMON_TYPE
+least	UInt8	Array(Int8)	!NO_COMMON_TYPE
+least	UInt16	UInt8	UInt16
+least	UInt16	Int64	Int64
+least	UInt16	Float64	Float64
+least	UInt16	Decimal(9, 2)	Decimal(9, 2)
+least	UInt16	String	!NO_COMMON_TYPE
+least	UInt16	Nullable(UInt8)	Nullable(UInt16)
+least	UInt16	Date	!NO_COMMON_TYPE
+least	UInt16	DateTime64(3)	!NO_COMMON_TYPE
+least	UInt16	Array(Int8)	!NO_COMMON_TYPE
+least	UInt32	UInt8	UInt32
+least	UInt32	Int64	Int64
+least	UInt32	Float64	Float64
+least	UInt32	Decimal(9, 2)	Decimal(9, 2)
+least	UInt32	String	!NO_COMMON_TYPE
+least	UInt32	Nullable(UInt8)	Nullable(UInt32)
+least	UInt32	Date	!NO_COMMON_TYPE
+least	UInt32	DateTime64(3)	!NO_COMMON_TYPE
+least	UInt32	Array(Int8)	!NO_COMMON_TYPE
+least	UInt64	UInt8	UInt64
+least	UInt64	Int64	Int64
+least	UInt64	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+least	UInt64	Decimal(9, 2)	Decimal(9, 2)
+least	UInt64	String	!NO_COMMON_TYPE
+least	UInt64	Nullable(UInt8)	Nullable(UInt64)
+least	UInt64	Date	!NO_COMMON_TYPE
+least	UInt64	DateTime64(3)	!NO_COMMON_TYPE
+least	UInt64	Array(Int8)	!NO_COMMON_TYPE
+least	UInt128	UInt8	UInt128
+least	UInt128	Int64	Int256
+least	UInt128	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+least	UInt128	Decimal(9, 2)	Decimal(9, 2)
+least	UInt128	String	!NO_COMMON_TYPE
+least	UInt128	Nullable(UInt8)	Nullable(UInt128)
+least	UInt128	Date	!NO_COMMON_TYPE
+least	UInt128	DateTime64(3)	!NO_COMMON_TYPE
+least	UInt128	Array(Int8)	!NO_COMMON_TYPE
+least	UInt256	UInt8	UInt256
+least	UInt256	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+least	UInt256	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+least	UInt256	Decimal(9, 2)	Decimal(9, 2)
+least	UInt256	String	!NO_COMMON_TYPE
+least	UInt256	Nullable(UInt8)	Nullable(UInt256)
+least	UInt256	Date	!NO_COMMON_TYPE
+least	UInt256	DateTime64(3)	!NO_COMMON_TYPE
+least	UInt256	Array(Int8)	!NO_COMMON_TYPE
+least	Int8	UInt8	Int16
+least	Int8	Int64	Int64
+least	Int8	Float64	Float64
+least	Int8	Decimal(9, 2)	Decimal(9, 2)
+least	Int8	String	!NO_COMMON_TYPE
+least	Int8	Nullable(UInt8)	Nullable(Int16)
+least	Int8	Date	!NO_COMMON_TYPE
+least	Int8	DateTime64(3)	!NO_COMMON_TYPE
+least	Int8	Array(Int8)	!NO_COMMON_TYPE
+least	Int16	UInt8	Int16
+least	Int16	Int64	Int64
+least	Int16	Float64	Float64
+least	Int16	Decimal(9, 2)	Decimal(9, 2)
+least	Int16	String	!NO_COMMON_TYPE
+least	Int16	Nullable(UInt8)	Nullable(Int16)
+least	Int16	Date	!NO_COMMON_TYPE
+least	Int16	DateTime64(3)	!NO_COMMON_TYPE
+least	Int16	Array(Int8)	!NO_COMMON_TYPE
+least	Int32	UInt8	Int32
+least	Int32	Int64	Int64
+least	Int32	Float64	Float64
+least	Int32	Decimal(9, 2)	Decimal(9, 2)
+least	Int32	String	!NO_COMMON_TYPE
+least	Int32	Nullable(UInt8)	Nullable(Int32)
+least	Int32	Date	!NO_COMMON_TYPE
+least	Int32	DateTime64(3)	!NO_COMMON_TYPE
+least	Int32	Array(Int8)	!NO_COMMON_TYPE
+least	Int64	UInt8	Int64
+least	Int64	Int64	Int64
+least	Int64	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+least	Int64	Decimal(9, 2)	Decimal(9, 2)
+least	Int64	String	!NO_COMMON_TYPE
+least	Int64	Nullable(UInt8)	Nullable(Int64)
+least	Int64	Date	!NO_COMMON_TYPE
+least	Int64	DateTime64(3)	!NO_COMMON_TYPE
+least	Int64	Array(Int8)	!NO_COMMON_TYPE
+least	Int128	UInt8	Int128
+least	Int128	Int64	Int128
+least	Int128	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+least	Int128	Decimal(9, 2)	Decimal(9, 2)
+least	Int128	String	!NO_COMMON_TYPE
+least	Int128	Nullable(UInt8)	Nullable(Int128)
+least	Int128	Date	!NO_COMMON_TYPE
+least	Int128	DateTime64(3)	!NO_COMMON_TYPE
+least	Int128	Array(Int8)	!NO_COMMON_TYPE
+least	Int256	UInt8	Int256
+least	Int256	Int64	Int256
+least	Int256	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+least	Int256	Decimal(9, 2)	Decimal(9, 2)
+least	Int256	String	!NO_COMMON_TYPE
+least	Int256	Nullable(UInt8)	Nullable(Int256)
+least	Int256	Date	!NO_COMMON_TYPE
+least	Int256	DateTime64(3)	!NO_COMMON_TYPE
+least	Int256	Array(Int8)	!NO_COMMON_TYPE
+least	BFloat16	UInt8	BFloat16
+least	BFloat16	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+least	BFloat16	Float64	Float64
+least	BFloat16	Decimal(9, 2)	Float64
+least	BFloat16	String	!NO_COMMON_TYPE
+least	BFloat16	Nullable(UInt8)	Nullable(BFloat16)
+least	BFloat16	Date	!NO_COMMON_TYPE
+least	BFloat16	DateTime64(3)	!NO_COMMON_TYPE
+least	BFloat16	Array(Int8)	!NO_COMMON_TYPE
+least	Float32	UInt8	Float32
+least	Float32	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+least	Float32	Float64	Float64
+least	Float32	Decimal(9, 2)	Float64
+least	Float32	String	!NO_COMMON_TYPE
+least	Float32	Nullable(UInt8)	Nullable(Float32)
+least	Float32	Date	!NO_COMMON_TYPE
+least	Float32	DateTime64(3)	!NO_COMMON_TYPE
+least	Float32	Array(Int8)	!NO_COMMON_TYPE
+least	Float64	UInt8	Float64
+least	Float64	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+least	Float64	Float64	Float64
+least	Float64	Decimal(9, 2)	Float64
+least	Float64	String	!NO_COMMON_TYPE
+least	Float64	Nullable(UInt8)	Nullable(Float64)
+least	Float64	Date	!NO_COMMON_TYPE
+least	Float64	DateTime64(3)	!NO_COMMON_TYPE
+least	Float64	Array(Int8)	!NO_COMMON_TYPE
+least	Decimal(9, 2)	UInt8	Decimal(9, 2)
+least	Decimal(9, 2)	Int64	Decimal(9, 2)
+least	Decimal(9, 2)	Float64	Float64
+least	Decimal(9, 2)	Decimal(9, 2)	Decimal(9, 2)
+least	Decimal(9, 2)	String	!NO_COMMON_TYPE
+least	Decimal(9, 2)	Nullable(UInt8)	Nullable(Decimal(9, 2))
+least	Decimal(9, 2)	Date	!NO_COMMON_TYPE
+least	Decimal(9, 2)	DateTime64(3)	!NO_COMMON_TYPE
+least	Decimal(9, 2)	Array(Int8)	!NO_COMMON_TYPE
+least	Decimal(18, 4)	UInt8	Decimal(18, 4)
+least	Decimal(18, 4)	Int64	Decimal(18, 4)
+least	Decimal(18, 4)	Float64	Float64
+least	Decimal(18, 4)	Decimal(9, 2)	Decimal(18, 4)
+least	Decimal(18, 4)	String	!NO_COMMON_TYPE
+least	Decimal(18, 4)	Nullable(UInt8)	Nullable(Decimal(18, 4))
+least	Decimal(18, 4)	Date	!NO_COMMON_TYPE
+least	Decimal(18, 4)	DateTime64(3)	!NO_COMMON_TYPE
+least	Decimal(18, 4)	Array(Int8)	!NO_COMMON_TYPE
+least	Decimal(38, 10)	UInt8	Decimal(38, 10)
+least	Decimal(38, 10)	Int64	Decimal(38, 10)
+least	Decimal(38, 10)	Float64	Float64
+least	Decimal(38, 10)	Decimal(9, 2)	Decimal(38, 10)
+least	Decimal(38, 10)	String	!NO_COMMON_TYPE
+least	Decimal(38, 10)	Nullable(UInt8)	Nullable(Decimal(38, 10))
+least	Decimal(38, 10)	Date	!NO_COMMON_TYPE
+least	Decimal(38, 10)	DateTime64(3)	!NO_COMMON_TYPE
+least	Decimal(38, 10)	Array(Int8)	!NO_COMMON_TYPE
+least	Decimal(76, 20)	UInt8	Decimal(76, 20)
+least	Decimal(76, 20)	Int64	Decimal(76, 20)
+least	Decimal(76, 20)	Float64	Float64
+least	Decimal(76, 20)	Decimal(9, 2)	Decimal(76, 20)
+least	Decimal(76, 20)	String	!NO_COMMON_TYPE
+least	Decimal(76, 20)	Nullable(UInt8)	Nullable(Decimal(76, 20))
+least	Decimal(76, 20)	Date	!NO_COMMON_TYPE
+least	Decimal(76, 20)	DateTime64(3)	!NO_COMMON_TYPE
+least	Decimal(76, 20)	Array(Int8)	!NO_COMMON_TYPE
+least	Bool	UInt8	UInt8
+least	Bool	Int64	Int64
+least	Bool	Float64	Float64
+least	Bool	Decimal(9, 2)	Decimal(9, 2)
+least	Bool	String	!NO_COMMON_TYPE
+least	Bool	Nullable(UInt8)	Nullable(Bool)
+least	Bool	Date	!NO_COMMON_TYPE
+least	Bool	DateTime64(3)	!NO_COMMON_TYPE
+least	Bool	Array(Int8)	!NO_COMMON_TYPE
+least	String	UInt8	!NO_COMMON_TYPE
+least	String	Int64	!NO_COMMON_TYPE
+least	String	Float64	!NO_COMMON_TYPE
+least	String	Decimal(9, 2)	!NO_COMMON_TYPE
+least	String	String	String
+least	String	Nullable(UInt8)	!NO_COMMON_TYPE
+least	String	Date	!NO_COMMON_TYPE
+least	String	DateTime64(3)	!NO_COMMON_TYPE
+least	String	Array(Int8)	!NO_COMMON_TYPE
+least	Nullable(Int32)	UInt8	Nullable(Int32)
+least	Nullable(Int32)	Int64	Nullable(Int64)
+least	Nullable(Int32)	Float64	Nullable(Float64)
+least	Nullable(Int32)	Decimal(9, 2)	Nullable(Decimal(18, 2))
+least	Nullable(Int32)	String	!NO_COMMON_TYPE
+least	Nullable(Int32)	Nullable(UInt8)	Nullable(Int32)
+least	Nullable(Int32)	Date	!NO_COMMON_TYPE
+least	Nullable(Int32)	DateTime64(3)	!NO_COMMON_TYPE
+least	Nullable(Int32)	Array(Int8)	!NO_COMMON_TYPE
+least	Nullable(Nothing)	UInt8	Nullable(UInt8)
+least	Nullable(Nothing)	Int64	Nullable(Int64)
+least	Nullable(Nothing)	Float64	Nullable(Float64)
+least	Nullable(Nothing)	Decimal(9, 2)	Nullable(Decimal(9, 2))
+least	Nullable(Nothing)	String	Nullable(String)
+least	Nullable(Nothing)	Nullable(UInt8)	Nullable(UInt8)
+least	Nullable(Nothing)	Date	Nullable(Date)
+least	Nullable(Nothing)	DateTime64(3)	Nullable(DateTime64(3))
+least	Nullable(Nothing)	Array(Int8)	!NO_COMMON_TYPE
+least	Date	UInt8	!NO_COMMON_TYPE
+least	Date	Int64	!NO_COMMON_TYPE
+least	Date	Float64	!NO_COMMON_TYPE
+least	Date	Decimal(9, 2)	!NO_COMMON_TYPE
+least	Date	String	!NO_COMMON_TYPE
+least	Date	Nullable(UInt8)	!NO_COMMON_TYPE
+least	Date	Date	Date
+least	Date	DateTime64(3)	DateTime64(3)
+least	Date	Array(Int8)	!NO_COMMON_TYPE
+least	DateTime	UInt8	!NO_COMMON_TYPE
+least	DateTime	Int64	!NO_COMMON_TYPE
+least	DateTime	Float64	!NO_COMMON_TYPE
+least	DateTime	Decimal(9, 2)	!NO_COMMON_TYPE
+least	DateTime	String	!NO_COMMON_TYPE
+least	DateTime	Nullable(UInt8)	!NO_COMMON_TYPE
+least	DateTime	Date	DateTime
+least	DateTime	DateTime64(3)	DateTime64(3)
+least	DateTime	Array(Int8)	!NO_COMMON_TYPE
+least	LowCardinality(String)	UInt8	!NO_COMMON_TYPE
+least	LowCardinality(String)	Int64	!NO_COMMON_TYPE
+least	LowCardinality(String)	Float64	!NO_COMMON_TYPE
+least	LowCardinality(String)	Decimal(9, 2)	!NO_COMMON_TYPE
+least	LowCardinality(String)	String	String
+least	LowCardinality(String)	Nullable(UInt8)	!NO_COMMON_TYPE
+least	LowCardinality(String)	Date	!NO_COMMON_TYPE
+least	LowCardinality(String)	DateTime64(3)	!NO_COMMON_TYPE
+least	LowCardinality(String)	Array(Int8)	!NO_COMMON_TYPE
+least	Dynamic	UInt8	Dynamic
+least	Dynamic	Int64	Dynamic
+least	Dynamic	Float64	Dynamic
+least	Dynamic	Decimal(9, 2)	Dynamic
+least	Dynamic	String	Dynamic
+least	Dynamic	Nullable(UInt8)	Dynamic
+least	Dynamic	Date	Dynamic
+least	Dynamic	DateTime64(3)	Dynamic
+least	Dynamic	Array(Int8)	Dynamic
+least	Array(UInt8)	UInt8	!NO_COMMON_TYPE
+least	Array(UInt8)	Int64	!NO_COMMON_TYPE
+least	Array(UInt8)	Float64	!NO_COMMON_TYPE
+least	Array(UInt8)	Decimal(9, 2)	!NO_COMMON_TYPE
+least	Array(UInt8)	String	!NO_COMMON_TYPE
+least	Array(UInt8)	Nullable(UInt8)	!NO_COMMON_TYPE
+least	Array(UInt8)	Date	!NO_COMMON_TYPE
+least	Array(UInt8)	DateTime64(3)	!NO_COMMON_TYPE
+least	Array(UInt8)	Array(Int8)	Array(Int16)
+greatest	UInt8	UInt8	UInt8
+greatest	UInt8	Int64	Int64
+greatest	UInt8	Float64	Float64
+greatest	UInt8	Decimal(9, 2)	Decimal(9, 2)
+greatest	UInt8	String	!NO_COMMON_TYPE
+greatest	UInt8	Nullable(UInt8)	Nullable(UInt8)
+greatest	UInt8	Date	!NO_COMMON_TYPE
+greatest	UInt8	DateTime64(3)	!NO_COMMON_TYPE
+greatest	UInt8	Array(Int8)	!NO_COMMON_TYPE
+greatest	UInt16	UInt8	UInt16
+greatest	UInt16	Int64	Int64
+greatest	UInt16	Float64	Float64
+greatest	UInt16	Decimal(9, 2)	Decimal(9, 2)
+greatest	UInt16	String	!NO_COMMON_TYPE
+greatest	UInt16	Nullable(UInt8)	Nullable(UInt16)
+greatest	UInt16	Date	!NO_COMMON_TYPE
+greatest	UInt16	DateTime64(3)	!NO_COMMON_TYPE
+greatest	UInt16	Array(Int8)	!NO_COMMON_TYPE
+greatest	UInt32	UInt8	UInt32
+greatest	UInt32	Int64	Int64
+greatest	UInt32	Float64	Float64
+greatest	UInt32	Decimal(9, 2)	Decimal(9, 2)
+greatest	UInt32	String	!NO_COMMON_TYPE
+greatest	UInt32	Nullable(UInt8)	Nullable(UInt32)
+greatest	UInt32	Date	!NO_COMMON_TYPE
+greatest	UInt32	DateTime64(3)	!NO_COMMON_TYPE
+greatest	UInt32	Array(Int8)	!NO_COMMON_TYPE
+greatest	UInt64	UInt8	UInt64
+greatest	UInt64	Int64	UInt64
+greatest	UInt64	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+greatest	UInt64	Decimal(9, 2)	Decimal(9, 2)
+greatest	UInt64	String	!NO_COMMON_TYPE
+greatest	UInt64	Nullable(UInt8)	Nullable(UInt64)
+greatest	UInt64	Date	!NO_COMMON_TYPE
+greatest	UInt64	DateTime64(3)	!NO_COMMON_TYPE
+greatest	UInt64	Array(Int8)	!NO_COMMON_TYPE
+greatest	UInt128	UInt8	UInt128
+greatest	UInt128	Int64	Int256
+greatest	UInt128	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+greatest	UInt128	Decimal(9, 2)	Decimal(9, 2)
+greatest	UInt128	String	!NO_COMMON_TYPE
+greatest	UInt128	Nullable(UInt8)	Nullable(UInt128)
+greatest	UInt128	Date	!NO_COMMON_TYPE
+greatest	UInt128	DateTime64(3)	!NO_COMMON_TYPE
+greatest	UInt128	Array(Int8)	!NO_COMMON_TYPE
+greatest	UInt256	UInt8	UInt256
+greatest	UInt256	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+greatest	UInt256	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+greatest	UInt256	Decimal(9, 2)	Decimal(9, 2)
+greatest	UInt256	String	!NO_COMMON_TYPE
+greatest	UInt256	Nullable(UInt8)	Nullable(UInt256)
+greatest	UInt256	Date	!NO_COMMON_TYPE
+greatest	UInt256	DateTime64(3)	!NO_COMMON_TYPE
+greatest	UInt256	Array(Int8)	!NO_COMMON_TYPE
+greatest	Int8	UInt8	Int16
+greatest	Int8	Int64	Int64
+greatest	Int8	Float64	Float64
+greatest	Int8	Decimal(9, 2)	Decimal(9, 2)
+greatest	Int8	String	!NO_COMMON_TYPE
+greatest	Int8	Nullable(UInt8)	Nullable(Int16)
+greatest	Int8	Date	!NO_COMMON_TYPE
+greatest	Int8	DateTime64(3)	!NO_COMMON_TYPE
+greatest	Int8	Array(Int8)	!NO_COMMON_TYPE
+greatest	Int16	UInt8	Int16
+greatest	Int16	Int64	Int64
+greatest	Int16	Float64	Float64
+greatest	Int16	Decimal(9, 2)	Decimal(9, 2)
+greatest	Int16	String	!NO_COMMON_TYPE
+greatest	Int16	Nullable(UInt8)	Nullable(Int16)
+greatest	Int16	Date	!NO_COMMON_TYPE
+greatest	Int16	DateTime64(3)	!NO_COMMON_TYPE
+greatest	Int16	Array(Int8)	!NO_COMMON_TYPE
+greatest	Int32	UInt8	Int32
+greatest	Int32	Int64	Int64
+greatest	Int32	Float64	Float64
+greatest	Int32	Decimal(9, 2)	Decimal(9, 2)
+greatest	Int32	String	!NO_COMMON_TYPE
+greatest	Int32	Nullable(UInt8)	Nullable(Int32)
+greatest	Int32	Date	!NO_COMMON_TYPE
+greatest	Int32	DateTime64(3)	!NO_COMMON_TYPE
+greatest	Int32	Array(Int8)	!NO_COMMON_TYPE
+greatest	Int64	UInt8	Int64
+greatest	Int64	Int64	Int64
+greatest	Int64	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+greatest	Int64	Decimal(9, 2)	Decimal(9, 2)
+greatest	Int64	String	!NO_COMMON_TYPE
+greatest	Int64	Nullable(UInt8)	Nullable(Int64)
+greatest	Int64	Date	!NO_COMMON_TYPE
+greatest	Int64	DateTime64(3)	!NO_COMMON_TYPE
+greatest	Int64	Array(Int8)	!NO_COMMON_TYPE
+greatest	Int128	UInt8	Int128
+greatest	Int128	Int64	Int128
+greatest	Int128	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+greatest	Int128	Decimal(9, 2)	Decimal(9, 2)
+greatest	Int128	String	!NO_COMMON_TYPE
+greatest	Int128	Nullable(UInt8)	Nullable(Int128)
+greatest	Int128	Date	!NO_COMMON_TYPE
+greatest	Int128	DateTime64(3)	!NO_COMMON_TYPE
+greatest	Int128	Array(Int8)	!NO_COMMON_TYPE
+greatest	Int256	UInt8	Int256
+greatest	Int256	Int64	Int256
+greatest	Int256	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+greatest	Int256	Decimal(9, 2)	Decimal(9, 2)
+greatest	Int256	String	!NO_COMMON_TYPE
+greatest	Int256	Nullable(UInt8)	Nullable(Int256)
+greatest	Int256	Date	!NO_COMMON_TYPE
+greatest	Int256	DateTime64(3)	!NO_COMMON_TYPE
+greatest	Int256	Array(Int8)	!NO_COMMON_TYPE
+greatest	BFloat16	UInt8	BFloat16
+greatest	BFloat16	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+greatest	BFloat16	Float64	Float64
+greatest	BFloat16	Decimal(9, 2)	Float64
+greatest	BFloat16	String	!NO_COMMON_TYPE
+greatest	BFloat16	Nullable(UInt8)	Nullable(BFloat16)
+greatest	BFloat16	Date	!NO_COMMON_TYPE
+greatest	BFloat16	DateTime64(3)	!NO_COMMON_TYPE
+greatest	BFloat16	Array(Int8)	!NO_COMMON_TYPE
+greatest	Float32	UInt8	Float32
+greatest	Float32	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+greatest	Float32	Float64	Float64
+greatest	Float32	Decimal(9, 2)	Float64
+greatest	Float32	String	!NO_COMMON_TYPE
+greatest	Float32	Nullable(UInt8)	Nullable(Float32)
+greatest	Float32	Date	!NO_COMMON_TYPE
+greatest	Float32	DateTime64(3)	!NO_COMMON_TYPE
+greatest	Float32	Array(Int8)	!NO_COMMON_TYPE
+greatest	Float64	UInt8	Float64
+greatest	Float64	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+greatest	Float64	Float64	Float64
+greatest	Float64	Decimal(9, 2)	Float64
+greatest	Float64	String	!NO_COMMON_TYPE
+greatest	Float64	Nullable(UInt8)	Nullable(Float64)
+greatest	Float64	Date	!NO_COMMON_TYPE
+greatest	Float64	DateTime64(3)	!NO_COMMON_TYPE
+greatest	Float64	Array(Int8)	!NO_COMMON_TYPE
+greatest	Decimal(9, 2)	UInt8	Decimal(9, 2)
+greatest	Decimal(9, 2)	Int64	Decimal(9, 2)
+greatest	Decimal(9, 2)	Float64	Float64
+greatest	Decimal(9, 2)	Decimal(9, 2)	Decimal(9, 2)
+greatest	Decimal(9, 2)	String	!NO_COMMON_TYPE
+greatest	Decimal(9, 2)	Nullable(UInt8)	Nullable(Decimal(9, 2))
+greatest	Decimal(9, 2)	Date	!NO_COMMON_TYPE
+greatest	Decimal(9, 2)	DateTime64(3)	!NO_COMMON_TYPE
+greatest	Decimal(9, 2)	Array(Int8)	!NO_COMMON_TYPE
+greatest	Decimal(18, 4)	UInt8	Decimal(18, 4)
+greatest	Decimal(18, 4)	Int64	Decimal(18, 4)
+greatest	Decimal(18, 4)	Float64	Float64
+greatest	Decimal(18, 4)	Decimal(9, 2)	Decimal(18, 4)
+greatest	Decimal(18, 4)	String	!NO_COMMON_TYPE
+greatest	Decimal(18, 4)	Nullable(UInt8)	Nullable(Decimal(18, 4))
+greatest	Decimal(18, 4)	Date	!NO_COMMON_TYPE
+greatest	Decimal(18, 4)	DateTime64(3)	!NO_COMMON_TYPE
+greatest	Decimal(18, 4)	Array(Int8)	!NO_COMMON_TYPE
+greatest	Decimal(38, 10)	UInt8	Decimal(38, 10)
+greatest	Decimal(38, 10)	Int64	Decimal(38, 10)
+greatest	Decimal(38, 10)	Float64	Float64
+greatest	Decimal(38, 10)	Decimal(9, 2)	Decimal(38, 10)
+greatest	Decimal(38, 10)	String	!NO_COMMON_TYPE
+greatest	Decimal(38, 10)	Nullable(UInt8)	Nullable(Decimal(38, 10))
+greatest	Decimal(38, 10)	Date	!NO_COMMON_TYPE
+greatest	Decimal(38, 10)	DateTime64(3)	!NO_COMMON_TYPE
+greatest	Decimal(38, 10)	Array(Int8)	!NO_COMMON_TYPE
+greatest	Decimal(76, 20)	UInt8	Decimal(76, 20)
+greatest	Decimal(76, 20)	Int64	Decimal(76, 20)
+greatest	Decimal(76, 20)	Float64	Float64
+greatest	Decimal(76, 20)	Decimal(9, 2)	Decimal(76, 20)
+greatest	Decimal(76, 20)	String	!NO_COMMON_TYPE
+greatest	Decimal(76, 20)	Nullable(UInt8)	Nullable(Decimal(76, 20))
+greatest	Decimal(76, 20)	Date	!NO_COMMON_TYPE
+greatest	Decimal(76, 20)	DateTime64(3)	!NO_COMMON_TYPE
+greatest	Decimal(76, 20)	Array(Int8)	!NO_COMMON_TYPE
+greatest	Bool	UInt8	UInt8
+greatest	Bool	Int64	Int64
+greatest	Bool	Float64	Float64
+greatest	Bool	Decimal(9, 2)	Decimal(9, 2)
+greatest	Bool	String	!NO_COMMON_TYPE
+greatest	Bool	Nullable(UInt8)	Nullable(Bool)
+greatest	Bool	Date	!NO_COMMON_TYPE
+greatest	Bool	DateTime64(3)	!NO_COMMON_TYPE
+greatest	Bool	Array(Int8)	!NO_COMMON_TYPE
+greatest	String	UInt8	!NO_COMMON_TYPE
+greatest	String	Int64	!NO_COMMON_TYPE
+greatest	String	Float64	!NO_COMMON_TYPE
+greatest	String	Decimal(9, 2)	!NO_COMMON_TYPE
+greatest	String	String	String
+greatest	String	Nullable(UInt8)	!NO_COMMON_TYPE
+greatest	String	Date	!NO_COMMON_TYPE
+greatest	String	DateTime64(3)	!NO_COMMON_TYPE
+greatest	String	Array(Int8)	!NO_COMMON_TYPE
+greatest	Nullable(Int32)	UInt8	Nullable(Int32)
+greatest	Nullable(Int32)	Int64	Nullable(Int64)
+greatest	Nullable(Int32)	Float64	Nullable(Float64)
+greatest	Nullable(Int32)	Decimal(9, 2)	Nullable(Decimal(18, 2))
+greatest	Nullable(Int32)	String	!NO_COMMON_TYPE
+greatest	Nullable(Int32)	Nullable(UInt8)	Nullable(Int32)
+greatest	Nullable(Int32)	Date	!NO_COMMON_TYPE
+greatest	Nullable(Int32)	DateTime64(3)	!NO_COMMON_TYPE
+greatest	Nullable(Int32)	Array(Int8)	!NO_COMMON_TYPE
+greatest	Nullable(Nothing)	UInt8	Nullable(UInt8)
+greatest	Nullable(Nothing)	Int64	Nullable(Int64)
+greatest	Nullable(Nothing)	Float64	Nullable(Float64)
+greatest	Nullable(Nothing)	Decimal(9, 2)	Nullable(Decimal(9, 2))
+greatest	Nullable(Nothing)	String	Nullable(String)
+greatest	Nullable(Nothing)	Nullable(UInt8)	Nullable(UInt8)
+greatest	Nullable(Nothing)	Date	Nullable(Date)
+greatest	Nullable(Nothing)	DateTime64(3)	Nullable(DateTime64(3))
+greatest	Nullable(Nothing)	Array(Int8)	!NO_COMMON_TYPE
+greatest	Date	UInt8	!NO_COMMON_TYPE
+greatest	Date	Int64	!NO_COMMON_TYPE
+greatest	Date	Float64	!NO_COMMON_TYPE
+greatest	Date	Decimal(9, 2)	!NO_COMMON_TYPE
+greatest	Date	String	!NO_COMMON_TYPE
+greatest	Date	Nullable(UInt8)	!NO_COMMON_TYPE
+greatest	Date	Date	Date
+greatest	Date	DateTime64(3)	DateTime64(3)
+greatest	Date	Array(Int8)	!NO_COMMON_TYPE
+greatest	DateTime	UInt8	!NO_COMMON_TYPE
+greatest	DateTime	Int64	!NO_COMMON_TYPE
+greatest	DateTime	Float64	!NO_COMMON_TYPE
+greatest	DateTime	Decimal(9, 2)	!NO_COMMON_TYPE
+greatest	DateTime	String	!NO_COMMON_TYPE
+greatest	DateTime	Nullable(UInt8)	!NO_COMMON_TYPE
+greatest	DateTime	Date	DateTime
+greatest	DateTime	DateTime64(3)	DateTime64(3)
+greatest	DateTime	Array(Int8)	!NO_COMMON_TYPE
+greatest	LowCardinality(String)	UInt8	!NO_COMMON_TYPE
+greatest	LowCardinality(String)	Int64	!NO_COMMON_TYPE
+greatest	LowCardinality(String)	Float64	!NO_COMMON_TYPE
+greatest	LowCardinality(String)	Decimal(9, 2)	!NO_COMMON_TYPE
+greatest	LowCardinality(String)	String	String
+greatest	LowCardinality(String)	Nullable(UInt8)	!NO_COMMON_TYPE
+greatest	LowCardinality(String)	Date	!NO_COMMON_TYPE
+greatest	LowCardinality(String)	DateTime64(3)	!NO_COMMON_TYPE
+greatest	LowCardinality(String)	Array(Int8)	!NO_COMMON_TYPE
+greatest	Dynamic	UInt8	Dynamic
+greatest	Dynamic	Int64	Dynamic
+greatest	Dynamic	Float64	Dynamic
+greatest	Dynamic	Decimal(9, 2)	Dynamic
+greatest	Dynamic	String	Dynamic
+greatest	Dynamic	Nullable(UInt8)	Dynamic
+greatest	Dynamic	Date	Dynamic
+greatest	Dynamic	DateTime64(3)	Dynamic
+greatest	Dynamic	Array(Int8)	Dynamic
+greatest	Array(UInt8)	UInt8	!NO_COMMON_TYPE
+greatest	Array(UInt8)	Int64	!NO_COMMON_TYPE
+greatest	Array(UInt8)	Float64	!NO_COMMON_TYPE
+greatest	Array(UInt8)	Decimal(9, 2)	!NO_COMMON_TYPE
+greatest	Array(UInt8)	String	!NO_COMMON_TYPE
+greatest	Array(UInt8)	Nullable(UInt8)	!NO_COMMON_TYPE
+greatest	Array(UInt8)	Date	!NO_COMMON_TYPE
+greatest	Array(UInt8)	DateTime64(3)	!NO_COMMON_TYPE
+greatest	Array(UInt8)	Array(Int8)	Array(Int16)
+length	String	UInt64
+length	FixedString(3)	UInt64
+length	Nullable(String)	Nullable(UInt64)
+length	LowCardinality(String)	LowCardinality(UInt64)
+length	LowCardinality(Nullable(String))	LowCardinality(Nullable(UInt64))
+length	Nullable(Nothing)	Nullable(Nothing)
+length	Dynamic	Nullable(UInt64)
+length	Variant(String, UInt8)	Nullable(UInt64)
+length	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+length	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+length	Array(String)	UInt64
+length	Array(UInt8)	UInt64
+length	Map(String, UInt8)	UInt64
+length	Enum8('a' = 1)	!ILLEGAL_TYPE_OF_ARGUMENT
+length	UUID	UInt64
+length	Date	!ILLEGAL_TYPE_OF_ARGUMENT
+length	Tuple(String)	!ILLEGAL_TYPE_OF_ARGUMENT
+length	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+length	UInt16	!ILLEGAL_TYPE_OF_ARGUMENT
+length	UInt32	!ILLEGAL_TYPE_OF_ARGUMENT
+length	UInt64	!ILLEGAL_TYPE_OF_ARGUMENT
+length	UInt128	!ILLEGAL_TYPE_OF_ARGUMENT
+length	UInt256	!ILLEGAL_TYPE_OF_ARGUMENT
+length	Int8	!ILLEGAL_TYPE_OF_ARGUMENT
+length	Int16	!ILLEGAL_TYPE_OF_ARGUMENT
+length	Int32	!ILLEGAL_TYPE_OF_ARGUMENT
+length	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+length	Int128	!ILLEGAL_TYPE_OF_ARGUMENT
+length	Int256	!ILLEGAL_TYPE_OF_ARGUMENT
+length	BFloat16	!ILLEGAL_TYPE_OF_ARGUMENT
+length	Float32	!ILLEGAL_TYPE_OF_ARGUMENT
+length	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+length	Decimal(9, 2)	!ILLEGAL_TYPE_OF_ARGUMENT
+octet_length	String	UInt64
+octet_length	FixedString(3)	UInt64
+octet_length	Nullable(String)	Nullable(UInt64)
+octet_length	LowCardinality(String)	LowCardinality(UInt64)
+octet_length	LowCardinality(Nullable(String))	LowCardinality(Nullable(UInt64))
+octet_length	Nullable(Nothing)	Nullable(Nothing)
+octet_length	Dynamic	Nullable(UInt64)
+octet_length	Variant(String, UInt8)	Nullable(UInt64)
+octet_length	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+octet_length	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+octet_length	Array(String)	UInt64
+octet_length	Array(UInt8)	UInt64
+octet_length	Map(String, UInt8)	UInt64
+octet_length	Enum8('a' = 1)	!ILLEGAL_TYPE_OF_ARGUMENT
+octet_length	UUID	UInt64
+octet_length	Date	!ILLEGAL_TYPE_OF_ARGUMENT
+octet_length	Tuple(String)	!ILLEGAL_TYPE_OF_ARGUMENT
+octet_length	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+octet_length	UInt16	!ILLEGAL_TYPE_OF_ARGUMENT
+octet_length	UInt32	!ILLEGAL_TYPE_OF_ARGUMENT
+octet_length	UInt64	!ILLEGAL_TYPE_OF_ARGUMENT
+octet_length	UInt128	!ILLEGAL_TYPE_OF_ARGUMENT
+octet_length	UInt256	!ILLEGAL_TYPE_OF_ARGUMENT
+octet_length	Int8	!ILLEGAL_TYPE_OF_ARGUMENT
+octet_length	Int16	!ILLEGAL_TYPE_OF_ARGUMENT
+octet_length	Int32	!ILLEGAL_TYPE_OF_ARGUMENT
+octet_length	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+octet_length	Int128	!ILLEGAL_TYPE_OF_ARGUMENT
+octet_length	Int256	!ILLEGAL_TYPE_OF_ARGUMENT
+octet_length	BFloat16	!ILLEGAL_TYPE_OF_ARGUMENT
+octet_length	Float32	!ILLEGAL_TYPE_OF_ARGUMENT
+octet_length	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+octet_length	Decimal(9, 2)	!ILLEGAL_TYPE_OF_ARGUMENT
+upper	String	String
+upper	FixedString(3)	FixedString(3)
+upper	Nullable(String)	Nullable(String)
+upper	LowCardinality(String)	LowCardinality(String)
+upper	LowCardinality(Nullable(String))	LowCardinality(Nullable(String))
+upper	Nullable(Nothing)	Nullable(Nothing)
+upper	Dynamic	Nullable(String)
+upper	Variant(String, UInt8)	Nullable(String)
+upper	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+upper	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+upper	Array(String)	!ILLEGAL_TYPE_OF_ARGUMENT
+upper	Array(UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+upper	Map(String, UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+upper	Enum8('a' = 1)	!ILLEGAL_TYPE_OF_ARGUMENT
+upper	UUID	!ILLEGAL_TYPE_OF_ARGUMENT
+upper	Date	!ILLEGAL_TYPE_OF_ARGUMENT
+upper	Tuple(String)	!ILLEGAL_TYPE_OF_ARGUMENT
+upper	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+upper	UInt16	!ILLEGAL_TYPE_OF_ARGUMENT
+upper	UInt32	!ILLEGAL_TYPE_OF_ARGUMENT
+upper	UInt64	!ILLEGAL_TYPE_OF_ARGUMENT
+upper	UInt128	!ILLEGAL_TYPE_OF_ARGUMENT
+upper	UInt256	!ILLEGAL_TYPE_OF_ARGUMENT
+upper	Int8	!ILLEGAL_TYPE_OF_ARGUMENT
+upper	Int16	!ILLEGAL_TYPE_OF_ARGUMENT
+upper	Int32	!ILLEGAL_TYPE_OF_ARGUMENT
+upper	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+upper	Int128	!ILLEGAL_TYPE_OF_ARGUMENT
+upper	Int256	!ILLEGAL_TYPE_OF_ARGUMENT
+upper	BFloat16	!ILLEGAL_TYPE_OF_ARGUMENT
+upper	Float32	!ILLEGAL_TYPE_OF_ARGUMENT
+upper	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+upper	Decimal(9, 2)	!ILLEGAL_TYPE_OF_ARGUMENT
+lower	String	String
+lower	FixedString(3)	FixedString(3)
+lower	Nullable(String)	Nullable(String)
+lower	LowCardinality(String)	LowCardinality(String)
+lower	LowCardinality(Nullable(String))	LowCardinality(Nullable(String))
+lower	Nullable(Nothing)	Nullable(Nothing)
+lower	Dynamic	Nullable(String)
+lower	Variant(String, UInt8)	Nullable(String)
+lower	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+lower	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+lower	Array(String)	!ILLEGAL_TYPE_OF_ARGUMENT
+lower	Array(UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+lower	Map(String, UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+lower	Enum8('a' = 1)	!ILLEGAL_TYPE_OF_ARGUMENT
+lower	UUID	!ILLEGAL_TYPE_OF_ARGUMENT
+lower	Date	!ILLEGAL_TYPE_OF_ARGUMENT
+lower	Tuple(String)	!ILLEGAL_TYPE_OF_ARGUMENT
+lower	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+lower	UInt16	!ILLEGAL_TYPE_OF_ARGUMENT
+lower	UInt32	!ILLEGAL_TYPE_OF_ARGUMENT
+lower	UInt64	!ILLEGAL_TYPE_OF_ARGUMENT
+lower	UInt128	!ILLEGAL_TYPE_OF_ARGUMENT
+lower	UInt256	!ILLEGAL_TYPE_OF_ARGUMENT
+lower	Int8	!ILLEGAL_TYPE_OF_ARGUMENT
+lower	Int16	!ILLEGAL_TYPE_OF_ARGUMENT
+lower	Int32	!ILLEGAL_TYPE_OF_ARGUMENT
+lower	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+lower	Int128	!ILLEGAL_TYPE_OF_ARGUMENT
+lower	Int256	!ILLEGAL_TYPE_OF_ARGUMENT
+lower	BFloat16	!ILLEGAL_TYPE_OF_ARGUMENT
+lower	Float32	!ILLEGAL_TYPE_OF_ARGUMENT
+lower	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+lower	Decimal(9, 2)	!ILLEGAL_TYPE_OF_ARGUMENT
+hex	String	String
+hex	FixedString(3)	String
+hex	Nullable(String)	Nullable(String)
+hex	LowCardinality(String)	LowCardinality(String)
+hex	LowCardinality(Nullable(String))	LowCardinality(Nullable(String))
+hex	Nullable(Nothing)	Nullable(Nothing)
+hex	Dynamic	Nullable(String)
+hex	Variant(String, UInt8)	Nullable(String)
+hex	UInt8	String
+hex	Float64	String
+hex	Array(String)	!ILLEGAL_TYPE_OF_ARGUMENT
+hex	Array(UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+hex	Map(String, UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+hex	Enum8('a' = 1)	!ILLEGAL_TYPE_OF_ARGUMENT
+hex	UUID	String
+hex	Date	String
+hex	Tuple(String)	!ILLEGAL_TYPE_OF_ARGUMENT
+hex	UInt8	String
+hex	UInt16	String
+hex	UInt32	String
+hex	UInt64	String
+hex	UInt128	String
+hex	UInt256	String
+hex	Int8	String
+hex	Int16	String
+hex	Int32	String
+hex	Int64	String
+hex	Int128	String
+hex	Int256	String
+hex	BFloat16	String
+hex	Float32	String
+hex	Float64	String
+hex	Decimal(9, 2)	String
+unhex	String	String
+unhex	FixedString(3)	String
+unhex	Nullable(String)	Nullable(String)
+unhex	LowCardinality(String)	LowCardinality(String)
+unhex	LowCardinality(Nullable(String))	LowCardinality(Nullable(String))
+unhex	Nullable(Nothing)	Nullable(Nothing)
+unhex	Dynamic	Nullable(String)
+unhex	Variant(String, UInt8)	Nullable(String)
+unhex	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+unhex	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+unhex	Array(String)	!ILLEGAL_TYPE_OF_ARGUMENT
+unhex	Array(UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+unhex	Map(String, UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+unhex	Enum8('a' = 1)	!ILLEGAL_TYPE_OF_ARGUMENT
+unhex	UUID	!ILLEGAL_TYPE_OF_ARGUMENT
+unhex	Date	!ILLEGAL_TYPE_OF_ARGUMENT
+unhex	Tuple(String)	!ILLEGAL_TYPE_OF_ARGUMENT
+unhex	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+unhex	UInt16	!ILLEGAL_TYPE_OF_ARGUMENT
+unhex	UInt32	!ILLEGAL_TYPE_OF_ARGUMENT
+unhex	UInt64	!ILLEGAL_TYPE_OF_ARGUMENT
+unhex	UInt128	!ILLEGAL_TYPE_OF_ARGUMENT
+unhex	UInt256	!ILLEGAL_TYPE_OF_ARGUMENT
+unhex	Int8	!ILLEGAL_TYPE_OF_ARGUMENT
+unhex	Int16	!ILLEGAL_TYPE_OF_ARGUMENT
+unhex	Int32	!ILLEGAL_TYPE_OF_ARGUMENT
+unhex	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+unhex	Int128	!ILLEGAL_TYPE_OF_ARGUMENT
+unhex	Int256	!ILLEGAL_TYPE_OF_ARGUMENT
+unhex	BFloat16	!ILLEGAL_TYPE_OF_ARGUMENT
+unhex	Float32	!ILLEGAL_TYPE_OF_ARGUMENT
+unhex	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+unhex	Decimal(9, 2)	!ILLEGAL_TYPE_OF_ARGUMENT
+trim	String	String
+trim	FixedString(3)	String
+trim	Nullable(String)	Nullable(String)
+trim	LowCardinality(String)	LowCardinality(String)
+trim	LowCardinality(Nullable(String))	LowCardinality(Nullable(String))
+trim	Nullable(Nothing)	Nullable(Nothing)
+trim	Dynamic	Dynamic
+trim	Variant(String, UInt8)	Nullable(String)
+trim	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+trim	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+trim	Array(String)	!ILLEGAL_TYPE_OF_ARGUMENT
+trim	Array(UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+trim	Map(String, UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+trim	Enum8('a' = 1)	!ILLEGAL_TYPE_OF_ARGUMENT
+trim	UUID	!ILLEGAL_TYPE_OF_ARGUMENT
+trim	Date	!ILLEGAL_TYPE_OF_ARGUMENT
+trim	Tuple(String)	!ILLEGAL_TYPE_OF_ARGUMENT
+trim	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+trim	UInt16	!ILLEGAL_TYPE_OF_ARGUMENT
+trim	UInt32	!ILLEGAL_TYPE_OF_ARGUMENT
+trim	UInt64	!ILLEGAL_TYPE_OF_ARGUMENT
+trim	UInt128	!ILLEGAL_TYPE_OF_ARGUMENT
+trim	UInt256	!ILLEGAL_TYPE_OF_ARGUMENT
+trim	Int8	!ILLEGAL_TYPE_OF_ARGUMENT
+trim	Int16	!ILLEGAL_TYPE_OF_ARGUMENT
+trim	Int32	!ILLEGAL_TYPE_OF_ARGUMENT
+trim	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+trim	Int128	!ILLEGAL_TYPE_OF_ARGUMENT
+trim	Int256	!ILLEGAL_TYPE_OF_ARGUMENT
+trim	BFloat16	!ILLEGAL_TYPE_OF_ARGUMENT
+trim	Float32	!ILLEGAL_TYPE_OF_ARGUMENT
+trim	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+trim	Decimal(9, 2)	!ILLEGAL_TYPE_OF_ARGUMENT
+ltrim	String	String
+ltrim	FixedString(3)	String
+ltrim	Nullable(String)	Nullable(String)
+ltrim	LowCardinality(String)	LowCardinality(String)
+ltrim	LowCardinality(Nullable(String))	LowCardinality(Nullable(String))
+ltrim	Nullable(Nothing)	Nullable(Nothing)
+ltrim	Dynamic	Dynamic
+ltrim	Variant(String, UInt8)	Nullable(String)
+ltrim	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+ltrim	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+ltrim	Array(String)	!ILLEGAL_TYPE_OF_ARGUMENT
+ltrim	Array(UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+ltrim	Map(String, UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+ltrim	Enum8('a' = 1)	!ILLEGAL_TYPE_OF_ARGUMENT
+ltrim	UUID	!ILLEGAL_TYPE_OF_ARGUMENT
+ltrim	Date	!ILLEGAL_TYPE_OF_ARGUMENT
+ltrim	Tuple(String)	!ILLEGAL_TYPE_OF_ARGUMENT
+ltrim	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+ltrim	UInt16	!ILLEGAL_TYPE_OF_ARGUMENT
+ltrim	UInt32	!ILLEGAL_TYPE_OF_ARGUMENT
+ltrim	UInt64	!ILLEGAL_TYPE_OF_ARGUMENT
+ltrim	UInt128	!ILLEGAL_TYPE_OF_ARGUMENT
+ltrim	UInt256	!ILLEGAL_TYPE_OF_ARGUMENT
+ltrim	Int8	!ILLEGAL_TYPE_OF_ARGUMENT
+ltrim	Int16	!ILLEGAL_TYPE_OF_ARGUMENT
+ltrim	Int32	!ILLEGAL_TYPE_OF_ARGUMENT
+ltrim	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+ltrim	Int128	!ILLEGAL_TYPE_OF_ARGUMENT
+ltrim	Int256	!ILLEGAL_TYPE_OF_ARGUMENT
+ltrim	BFloat16	!ILLEGAL_TYPE_OF_ARGUMENT
+ltrim	Float32	!ILLEGAL_TYPE_OF_ARGUMENT
+ltrim	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+ltrim	Decimal(9, 2)	!ILLEGAL_TYPE_OF_ARGUMENT
+rtrim	String	String
+rtrim	FixedString(3)	String
+rtrim	Nullable(String)	Nullable(String)
+rtrim	LowCardinality(String)	LowCardinality(String)
+rtrim	LowCardinality(Nullable(String))	LowCardinality(Nullable(String))
+rtrim	Nullable(Nothing)	Nullable(Nothing)
+rtrim	Dynamic	Dynamic
+rtrim	Variant(String, UInt8)	Nullable(String)
+rtrim	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+rtrim	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+rtrim	Array(String)	!ILLEGAL_TYPE_OF_ARGUMENT
+rtrim	Array(UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+rtrim	Map(String, UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+rtrim	Enum8('a' = 1)	!ILLEGAL_TYPE_OF_ARGUMENT
+rtrim	UUID	!ILLEGAL_TYPE_OF_ARGUMENT
+rtrim	Date	!ILLEGAL_TYPE_OF_ARGUMENT
+rtrim	Tuple(String)	!ILLEGAL_TYPE_OF_ARGUMENT
+rtrim	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+rtrim	UInt16	!ILLEGAL_TYPE_OF_ARGUMENT
+rtrim	UInt32	!ILLEGAL_TYPE_OF_ARGUMENT
+rtrim	UInt64	!ILLEGAL_TYPE_OF_ARGUMENT
+rtrim	UInt128	!ILLEGAL_TYPE_OF_ARGUMENT
+rtrim	UInt256	!ILLEGAL_TYPE_OF_ARGUMENT
+rtrim	Int8	!ILLEGAL_TYPE_OF_ARGUMENT
+rtrim	Int16	!ILLEGAL_TYPE_OF_ARGUMENT
+rtrim	Int32	!ILLEGAL_TYPE_OF_ARGUMENT
+rtrim	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+rtrim	Int128	!ILLEGAL_TYPE_OF_ARGUMENT
+rtrim	Int256	!ILLEGAL_TYPE_OF_ARGUMENT
+rtrim	BFloat16	!ILLEGAL_TYPE_OF_ARGUMENT
+rtrim	Float32	!ILLEGAL_TYPE_OF_ARGUMENT
+rtrim	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+rtrim	Decimal(9, 2)	!ILLEGAL_TYPE_OF_ARGUMENT
+char	String	!ILLEGAL_TYPE_OF_ARGUMENT
+char	FixedString(3)	!ILLEGAL_TYPE_OF_ARGUMENT
+char	Nullable(String)	!ILLEGAL_TYPE_OF_ARGUMENT
+char	LowCardinality(String)	!ILLEGAL_TYPE_OF_ARGUMENT
+char	LowCardinality(Nullable(String))	!ILLEGAL_TYPE_OF_ARGUMENT
+char	Nullable(Nothing)	Nullable(Nothing)
+char	Dynamic	Nullable(String)
+char	Variant(String, UInt8)	Nullable(String)
+char	UInt8	String
+char	Float64	String
+char	Array(String)	!ILLEGAL_TYPE_OF_ARGUMENT
+char	Array(UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+char	Map(String, UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+char	Enum8('a' = 1)	!ILLEGAL_TYPE_OF_ARGUMENT
+char	UUID	!ILLEGAL_TYPE_OF_ARGUMENT
+char	Date	!ILLEGAL_TYPE_OF_ARGUMENT
+char	Tuple(String)	!ILLEGAL_TYPE_OF_ARGUMENT
+char	UInt8	String
+char	UInt16	String
+char	UInt32	String
+char	UInt64	String
+char	UInt128	String
+char	UInt256	String
+char	Int8	String
+char	Int16	String
+char	Int32	String
+char	Int64	String
+char	Int128	String
+char	Int256	String
+char	BFloat16	String
+char	Float32	String
+char	Float64	String
+char	Decimal(9, 2)	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	String	UInt8	String
+substr	String	UInt8	UInt8	String
+substr	String	Int64	String
+substr	String	Int64	UInt8	String
+substr	String	Nullable(Int32)	Nullable(String)
+substr	String	Nullable(Int32)	UInt8	Nullable(String)
+substr	String	Float64	String
+substr	String	Float64	UInt8	String
+substr	String	String	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	String	String	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	FixedString(3)	UInt8	String
+substr	FixedString(3)	UInt8	UInt8	String
+substr	FixedString(3)	Int64	String
+substr	FixedString(3)	Int64	UInt8	String
+substr	FixedString(3)	Nullable(Int32)	Nullable(String)
+substr	FixedString(3)	Nullable(Int32)	UInt8	Nullable(String)
+substr	FixedString(3)	Float64	String
+substr	FixedString(3)	Float64	UInt8	String
+substr	FixedString(3)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	FixedString(3)	String	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Nullable(String)	UInt8	Nullable(String)
+substr	Nullable(String)	UInt8	UInt8	Nullable(String)
+substr	Nullable(String)	Int64	Nullable(String)
+substr	Nullable(String)	Int64	UInt8	Nullable(String)
+substr	Nullable(String)	Nullable(Int32)	Nullable(String)
+substr	Nullable(String)	Nullable(Int32)	UInt8	Nullable(String)
+substr	Nullable(String)	Float64	Nullable(String)
+substr	Nullable(String)	Float64	UInt8	Nullable(String)
+substr	Nullable(String)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Nullable(String)	String	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	LowCardinality(String)	UInt8	String
+substr	LowCardinality(String)	UInt8	UInt8	String
+substr	LowCardinality(String)	Int64	String
+substr	LowCardinality(String)	Int64	UInt8	String
+substr	LowCardinality(String)	Nullable(Int32)	Nullable(String)
+substr	LowCardinality(String)	Nullable(Int32)	UInt8	Nullable(String)
+substr	LowCardinality(String)	Float64	String
+substr	LowCardinality(String)	Float64	UInt8	String
+substr	LowCardinality(String)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	LowCardinality(String)	String	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	LowCardinality(Nullable(String))	UInt8	Nullable(String)
+substr	LowCardinality(Nullable(String))	UInt8	UInt8	Nullable(String)
+substr	LowCardinality(Nullable(String))	Int64	Nullable(String)
+substr	LowCardinality(Nullable(String))	Int64	UInt8	Nullable(String)
+substr	LowCardinality(Nullable(String))	Nullable(Int32)	Nullable(String)
+substr	LowCardinality(Nullable(String))	Nullable(Int32)	UInt8	Nullable(String)
+substr	LowCardinality(Nullable(String))	Float64	Nullable(String)
+substr	LowCardinality(Nullable(String))	Float64	UInt8	Nullable(String)
+substr	LowCardinality(Nullable(String))	String	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	LowCardinality(Nullable(String))	String	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Nullable(Nothing)	UInt8	Nullable(Nothing)
+substr	Nullable(Nothing)	UInt8	UInt8	Nullable(Nothing)
+substr	Nullable(Nothing)	Int64	Nullable(Nothing)
+substr	Nullable(Nothing)	Int64	UInt8	Nullable(Nothing)
+substr	Nullable(Nothing)	Nullable(Int32)	Nullable(Nothing)
+substr	Nullable(Nothing)	Nullable(Int32)	UInt8	Nullable(Nothing)
+substr	Nullable(Nothing)	Float64	Nullable(Nothing)
+substr	Nullable(Nothing)	Float64	UInt8	Nullable(Nothing)
+substr	Nullable(Nothing)	String	Nullable(Nothing)
+substr	Nullable(Nothing)	String	UInt8	Nullable(Nothing)
+substr	Dynamic	UInt8	Nullable(String)
+substr	Dynamic	UInt8	UInt8	Nullable(String)
+substr	Dynamic	Int64	Nullable(String)
+substr	Dynamic	Int64	UInt8	Nullable(String)
+substr	Dynamic	Nullable(Int32)	Nullable(String)
+substr	Dynamic	Nullable(Int32)	UInt8	Nullable(String)
+substr	Dynamic	Float64	Nullable(String)
+substr	Dynamic	Float64	UInt8	Nullable(String)
+substr	Dynamic	String	Nullable(String)
+substr	Dynamic	String	UInt8	Nullable(String)
+substr	Variant(String, UInt8)	UInt8	Nullable(String)
+substr	Variant(String, UInt8)	UInt8	UInt8	Nullable(String)
+substr	Variant(String, UInt8)	Int64	Nullable(String)
+substr	Variant(String, UInt8)	Int64	UInt8	Nullable(String)
+substr	Variant(String, UInt8)	Nullable(Int32)	Nullable(String)
+substr	Variant(String, UInt8)	Nullable(Int32)	UInt8	Nullable(String)
+substr	Variant(String, UInt8)	Float64	Nullable(String)
+substr	Variant(String, UInt8)	Float64	UInt8	Nullable(String)
+substr	Variant(String, UInt8)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Variant(String, UInt8)	String	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	UInt8	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	UInt8	UInt8	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	UInt8	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	UInt8	Int64	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	UInt8	Nullable(Int32)	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	UInt8	Nullable(Int32)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	UInt8	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	UInt8	Float64	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	UInt8	String	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	UInt8	String	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Float64	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Float64	UInt8	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Float64	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Float64	Int64	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Float64	Nullable(Int32)	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Float64	Nullable(Int32)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Float64	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Float64	Float64	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Float64	String	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Float64	String	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Array(String)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Array(String)	UInt8	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Array(String)	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Array(String)	Int64	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Array(String)	Nullable(Int32)	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Array(String)	Nullable(Int32)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Array(String)	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Array(String)	Float64	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Array(String)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Array(String)	String	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Array(UInt8)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Array(UInt8)	UInt8	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Array(UInt8)	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Array(UInt8)	Int64	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Array(UInt8)	Nullable(Int32)	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Array(UInt8)	Nullable(Int32)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Array(UInt8)	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Array(UInt8)	Float64	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Array(UInt8)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Array(UInt8)	String	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Map(String, UInt8)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Map(String, UInt8)	UInt8	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Map(String, UInt8)	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Map(String, UInt8)	Int64	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Map(String, UInt8)	Nullable(Int32)	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Map(String, UInt8)	Nullable(Int32)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Map(String, UInt8)	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Map(String, UInt8)	Float64	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Map(String, UInt8)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Map(String, UInt8)	String	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Enum8('a' = 1)	UInt8	String
+substr	Enum8('a' = 1)	UInt8	UInt8	String
+substr	Enum8('a' = 1)	Int64	String
+substr	Enum8('a' = 1)	Int64	UInt8	String
+substr	Enum8('a' = 1)	Nullable(Int32)	Nullable(String)
+substr	Enum8('a' = 1)	Nullable(Int32)	UInt8	Nullable(String)
+substr	Enum8('a' = 1)	Float64	String
+substr	Enum8('a' = 1)	Float64	UInt8	String
+substr	Enum8('a' = 1)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Enum8('a' = 1)	String	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	UUID	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	UUID	UInt8	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	UUID	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	UUID	Int64	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	UUID	Nullable(Int32)	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	UUID	Nullable(Int32)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	UUID	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	UUID	Float64	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	UUID	String	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	UUID	String	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Date	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Date	UInt8	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Date	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Date	Int64	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Date	Nullable(Int32)	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Date	Nullable(Int32)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Date	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Date	Float64	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Date	String	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Date	String	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Tuple(String)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Tuple(String)	UInt8	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Tuple(String)	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Tuple(String)	Int64	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Tuple(String)	Nullable(Int32)	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Tuple(String)	Nullable(Int32)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Tuple(String)	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Tuple(String)	Float64	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Tuple(String)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	Tuple(String)	String	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	String	UInt8	String
+substring	String	UInt8	UInt8	String
+substring	String	Int64	String
+substring	String	Int64	UInt8	String
+substring	String	Nullable(Int32)	Nullable(String)
+substring	String	Nullable(Int32)	UInt8	Nullable(String)
+substring	String	Float64	String
+substring	String	Float64	UInt8	String
+substring	String	String	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	String	String	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	FixedString(3)	UInt8	String
+substring	FixedString(3)	UInt8	UInt8	String
+substring	FixedString(3)	Int64	String
+substring	FixedString(3)	Int64	UInt8	String
+substring	FixedString(3)	Nullable(Int32)	Nullable(String)
+substring	FixedString(3)	Nullable(Int32)	UInt8	Nullable(String)
+substring	FixedString(3)	Float64	String
+substring	FixedString(3)	Float64	UInt8	String
+substring	FixedString(3)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	FixedString(3)	String	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Nullable(String)	UInt8	Nullable(String)
+substring	Nullable(String)	UInt8	UInt8	Nullable(String)
+substring	Nullable(String)	Int64	Nullable(String)
+substring	Nullable(String)	Int64	UInt8	Nullable(String)
+substring	Nullable(String)	Nullable(Int32)	Nullable(String)
+substring	Nullable(String)	Nullable(Int32)	UInt8	Nullable(String)
+substring	Nullable(String)	Float64	Nullable(String)
+substring	Nullable(String)	Float64	UInt8	Nullable(String)
+substring	Nullable(String)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Nullable(String)	String	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	LowCardinality(String)	UInt8	String
+substring	LowCardinality(String)	UInt8	UInt8	String
+substring	LowCardinality(String)	Int64	String
+substring	LowCardinality(String)	Int64	UInt8	String
+substring	LowCardinality(String)	Nullable(Int32)	Nullable(String)
+substring	LowCardinality(String)	Nullable(Int32)	UInt8	Nullable(String)
+substring	LowCardinality(String)	Float64	String
+substring	LowCardinality(String)	Float64	UInt8	String
+substring	LowCardinality(String)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	LowCardinality(String)	String	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	LowCardinality(Nullable(String))	UInt8	Nullable(String)
+substring	LowCardinality(Nullable(String))	UInt8	UInt8	Nullable(String)
+substring	LowCardinality(Nullable(String))	Int64	Nullable(String)
+substring	LowCardinality(Nullable(String))	Int64	UInt8	Nullable(String)
+substring	LowCardinality(Nullable(String))	Nullable(Int32)	Nullable(String)
+substring	LowCardinality(Nullable(String))	Nullable(Int32)	UInt8	Nullable(String)
+substring	LowCardinality(Nullable(String))	Float64	Nullable(String)
+substring	LowCardinality(Nullable(String))	Float64	UInt8	Nullable(String)
+substring	LowCardinality(Nullable(String))	String	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	LowCardinality(Nullable(String))	String	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Nullable(Nothing)	UInt8	Nullable(Nothing)
+substring	Nullable(Nothing)	UInt8	UInt8	Nullable(Nothing)
+substring	Nullable(Nothing)	Int64	Nullable(Nothing)
+substring	Nullable(Nothing)	Int64	UInt8	Nullable(Nothing)
+substring	Nullable(Nothing)	Nullable(Int32)	Nullable(Nothing)
+substring	Nullable(Nothing)	Nullable(Int32)	UInt8	Nullable(Nothing)
+substring	Nullable(Nothing)	Float64	Nullable(Nothing)
+substring	Nullable(Nothing)	Float64	UInt8	Nullable(Nothing)
+substring	Nullable(Nothing)	String	Nullable(Nothing)
+substring	Nullable(Nothing)	String	UInt8	Nullable(Nothing)
+substring	Dynamic	UInt8	Nullable(String)
+substring	Dynamic	UInt8	UInt8	Nullable(String)
+substring	Dynamic	Int64	Nullable(String)
+substring	Dynamic	Int64	UInt8	Nullable(String)
+substring	Dynamic	Nullable(Int32)	Nullable(String)
+substring	Dynamic	Nullable(Int32)	UInt8	Nullable(String)
+substring	Dynamic	Float64	Nullable(String)
+substring	Dynamic	Float64	UInt8	Nullable(String)
+substring	Dynamic	String	Nullable(String)
+substring	Dynamic	String	UInt8	Nullable(String)
+substring	Variant(String, UInt8)	UInt8	Nullable(String)
+substring	Variant(String, UInt8)	UInt8	UInt8	Nullable(String)
+substring	Variant(String, UInt8)	Int64	Nullable(String)
+substring	Variant(String, UInt8)	Int64	UInt8	Nullable(String)
+substring	Variant(String, UInt8)	Nullable(Int32)	Nullable(String)
+substring	Variant(String, UInt8)	Nullable(Int32)	UInt8	Nullable(String)
+substring	Variant(String, UInt8)	Float64	Nullable(String)
+substring	Variant(String, UInt8)	Float64	UInt8	Nullable(String)
+substring	Variant(String, UInt8)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Variant(String, UInt8)	String	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	UInt8	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	UInt8	UInt8	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	UInt8	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	UInt8	Int64	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	UInt8	Nullable(Int32)	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	UInt8	Nullable(Int32)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	UInt8	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	UInt8	Float64	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	UInt8	String	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	UInt8	String	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Float64	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Float64	UInt8	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Float64	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Float64	Int64	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Float64	Nullable(Int32)	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Float64	Nullable(Int32)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Float64	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Float64	Float64	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Float64	String	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Float64	String	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Array(String)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Array(String)	UInt8	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Array(String)	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Array(String)	Int64	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Array(String)	Nullable(Int32)	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Array(String)	Nullable(Int32)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Array(String)	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Array(String)	Float64	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Array(String)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Array(String)	String	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Array(UInt8)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Array(UInt8)	UInt8	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Array(UInt8)	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Array(UInt8)	Int64	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Array(UInt8)	Nullable(Int32)	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Array(UInt8)	Nullable(Int32)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Array(UInt8)	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Array(UInt8)	Float64	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Array(UInt8)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Array(UInt8)	String	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Map(String, UInt8)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Map(String, UInt8)	UInt8	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Map(String, UInt8)	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Map(String, UInt8)	Int64	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Map(String, UInt8)	Nullable(Int32)	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Map(String, UInt8)	Nullable(Int32)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Map(String, UInt8)	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Map(String, UInt8)	Float64	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Map(String, UInt8)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Map(String, UInt8)	String	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Enum8('a' = 1)	UInt8	String
+substring	Enum8('a' = 1)	UInt8	UInt8	String
+substring	Enum8('a' = 1)	Int64	String
+substring	Enum8('a' = 1)	Int64	UInt8	String
+substring	Enum8('a' = 1)	Nullable(Int32)	Nullable(String)
+substring	Enum8('a' = 1)	Nullable(Int32)	UInt8	Nullable(String)
+substring	Enum8('a' = 1)	Float64	String
+substring	Enum8('a' = 1)	Float64	UInt8	String
+substring	Enum8('a' = 1)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Enum8('a' = 1)	String	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	UUID	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	UUID	UInt8	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	UUID	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	UUID	Int64	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	UUID	Nullable(Int32)	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	UUID	Nullable(Int32)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	UUID	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	UUID	Float64	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	UUID	String	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	UUID	String	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Date	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Date	UInt8	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Date	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Date	Int64	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Date	Nullable(Int32)	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Date	Nullable(Int32)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Date	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Date	Float64	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Date	String	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Date	String	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Tuple(String)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Tuple(String)	UInt8	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Tuple(String)	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Tuple(String)	Int64	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Tuple(String)	Nullable(Int32)	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Tuple(String)	Nullable(Int32)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Tuple(String)	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Tuple(String)	Float64	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Tuple(String)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+substring	Tuple(String)	String	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	String	String	UInt64
+instr	String	FixedString(3)	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	String	Nullable(String)	Nullable(UInt64)
+instr	String	LowCardinality(String)	UInt64
+instr	String	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	String	Nullable(Nothing)	Nullable(Nothing)
+instr	FixedString(3)	String	UInt64
+instr	FixedString(3)	FixedString(3)	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	FixedString(3)	Nullable(String)	Nullable(UInt64)
+instr	FixedString(3)	LowCardinality(String)	UInt64
+instr	FixedString(3)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	FixedString(3)	Nullable(Nothing)	Nullable(Nothing)
+instr	Nullable(String)	String	Nullable(UInt64)
+instr	Nullable(String)	FixedString(3)	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	Nullable(String)	Nullable(String)	Nullable(UInt64)
+instr	Nullable(String)	LowCardinality(String)	Nullable(UInt64)
+instr	Nullable(String)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	Nullable(String)	Nullable(Nothing)	Nullable(Nothing)
+instr	LowCardinality(String)	String	UInt64
+instr	LowCardinality(String)	FixedString(3)	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	LowCardinality(String)	Nullable(String)	Nullable(UInt64)
+instr	LowCardinality(String)	LowCardinality(String)	UInt64
+instr	LowCardinality(String)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	LowCardinality(String)	Nullable(Nothing)	Nullable(Nothing)
+instr	LowCardinality(Nullable(String))	String	Nullable(UInt64)
+instr	LowCardinality(Nullable(String))	FixedString(3)	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	LowCardinality(Nullable(String))	Nullable(String)	Nullable(UInt64)
+instr	LowCardinality(Nullable(String))	LowCardinality(String)	Nullable(UInt64)
+instr	LowCardinality(Nullable(String))	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	LowCardinality(Nullable(String))	Nullable(Nothing)	Nullable(Nothing)
+instr	Nullable(Nothing)	String	Nullable(Nothing)
+instr	Nullable(Nothing)	FixedString(3)	Nullable(Nothing)
+instr	Nullable(Nothing)	Nullable(String)	Nullable(Nothing)
+instr	Nullable(Nothing)	LowCardinality(String)	Nullable(Nothing)
+instr	Nullable(Nothing)	UInt8	Nullable(Nothing)
+instr	Nullable(Nothing)	Nullable(Nothing)	Nullable(Nothing)
+instr	Dynamic	String	Nullable(UInt64)
+instr	Dynamic	FixedString(3)	Nullable(UInt64)
+instr	Dynamic	Nullable(String)	Nullable(UInt64)
+instr	Dynamic	LowCardinality(String)	Nullable(UInt64)
+instr	Dynamic	UInt8	Nullable(UInt64)
+instr	Dynamic	Nullable(Nothing)	Nullable(UInt64)
+instr	Variant(String, UInt8)	String	Nullable(UInt64)
+instr	Variant(String, UInt8)	FixedString(3)	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	Variant(String, UInt8)	Nullable(String)	Nullable(UInt64)
+instr	Variant(String, UInt8)	LowCardinality(String)	Nullable(UInt64)
+instr	Variant(String, UInt8)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	Variant(String, UInt8)	Nullable(Nothing)	Nullable(Nothing)
+instr	UInt8	String	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	UInt8	FixedString(3)	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	UInt8	Nullable(String)	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	UInt8	LowCardinality(String)	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	UInt8	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	UInt8	Nullable(Nothing)	Nullable(Nothing)
+instr	Float64	String	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	Float64	FixedString(3)	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	Float64	Nullable(String)	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	Float64	LowCardinality(String)	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	Float64	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	Float64	Nullable(Nothing)	Nullable(Nothing)
+instr	Array(String)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	Array(String)	FixedString(3)	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	Array(String)	Nullable(String)	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	Array(String)	LowCardinality(String)	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	Array(String)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	Array(String)	Nullable(Nothing)	Nullable(Nothing)
+instr	Array(UInt8)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	Array(UInt8)	FixedString(3)	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	Array(UInt8)	Nullable(String)	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	Array(UInt8)	LowCardinality(String)	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	Array(UInt8)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	Array(UInt8)	Nullable(Nothing)	Nullable(Nothing)
+instr	Map(String, UInt8)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	Map(String, UInt8)	FixedString(3)	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	Map(String, UInt8)	Nullable(String)	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	Map(String, UInt8)	LowCardinality(String)	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	Map(String, UInt8)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	Map(String, UInt8)	Nullable(Nothing)	Nullable(Nothing)
+instr	Enum8('a' = 1)	String	UInt64
+instr	Enum8('a' = 1)	FixedString(3)	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	Enum8('a' = 1)	Nullable(String)	Nullable(UInt64)
+instr	Enum8('a' = 1)	LowCardinality(String)	UInt64
+instr	Enum8('a' = 1)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	Enum8('a' = 1)	Nullable(Nothing)	Nullable(Nothing)
+instr	UUID	String	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	UUID	FixedString(3)	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	UUID	Nullable(String)	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	UUID	LowCardinality(String)	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	UUID	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	UUID	Nullable(Nothing)	Nullable(Nothing)
+instr	Date	String	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	Date	FixedString(3)	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	Date	Nullable(String)	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	Date	LowCardinality(String)	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	Date	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	Date	Nullable(Nothing)	Nullable(Nothing)
+instr	Tuple(String)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	Tuple(String)	FixedString(3)	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	Tuple(String)	Nullable(String)	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	Tuple(String)	LowCardinality(String)	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	Tuple(String)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	Tuple(String)	Nullable(Nothing)	Nullable(Nothing)
+concat	String	String	String
+concat	String	FixedString(3)	String
+concat	String	Nullable(String)	Nullable(String)
+concat	String	LowCardinality(String)	String
+concat	String	UInt8	String
+concat	String	Nullable(Nothing)	Nullable(Nothing)
+concat	FixedString(3)	String	String
+concat	FixedString(3)	FixedString(3)	String
+concat	FixedString(3)	Nullable(String)	Nullable(String)
+concat	FixedString(3)	LowCardinality(String)	String
+concat	FixedString(3)	UInt8	String
+concat	FixedString(3)	Nullable(Nothing)	Nullable(Nothing)
+concat	Nullable(String)	String	Nullable(String)
+concat	Nullable(String)	FixedString(3)	Nullable(String)
+concat	Nullable(String)	Nullable(String)	Nullable(String)
+concat	Nullable(String)	LowCardinality(String)	Nullable(String)
+concat	Nullable(String)	UInt8	Nullable(String)
+concat	Nullable(String)	Nullable(Nothing)	Nullable(Nothing)
+concat	LowCardinality(String)	String	String
+concat	LowCardinality(String)	FixedString(3)	String
+concat	LowCardinality(String)	Nullable(String)	Nullable(String)
+concat	LowCardinality(String)	LowCardinality(String)	String
+concat	LowCardinality(String)	UInt8	String
+concat	LowCardinality(String)	Nullable(Nothing)	Nullable(Nothing)
+concat	LowCardinality(Nullable(String))	String	Nullable(String)
+concat	LowCardinality(Nullable(String))	FixedString(3)	Nullable(String)
+concat	LowCardinality(Nullable(String))	Nullable(String)	Nullable(String)
+concat	LowCardinality(Nullable(String))	LowCardinality(String)	Nullable(String)
+concat	LowCardinality(Nullable(String))	UInt8	Nullable(String)
+concat	LowCardinality(Nullable(String))	Nullable(Nothing)	Nullable(Nothing)
+concat	Nullable(Nothing)	String	Nullable(Nothing)
+concat	Nullable(Nothing)	FixedString(3)	Nullable(Nothing)
+concat	Nullable(Nothing)	Nullable(String)	Nullable(Nothing)
+concat	Nullable(Nothing)	LowCardinality(String)	Nullable(Nothing)
+concat	Nullable(Nothing)	UInt8	Nullable(Nothing)
+concat	Nullable(Nothing)	Nullable(Nothing)	Nullable(Nothing)
+concat	Dynamic	String	Nullable(String)
+concat	Dynamic	FixedString(3)	Nullable(String)
+concat	Dynamic	Nullable(String)	Nullable(String)
+concat	Dynamic	LowCardinality(String)	Nullable(String)
+concat	Dynamic	UInt8	Nullable(String)
+concat	Dynamic	Nullable(Nothing)	Nullable(String)
+concat	Variant(String, UInt8)	String	Nullable(String)
+concat	Variant(String, UInt8)	FixedString(3)	Nullable(String)
+concat	Variant(String, UInt8)	Nullable(String)	Nullable(String)
+concat	Variant(String, UInt8)	LowCardinality(String)	Nullable(String)
+concat	Variant(String, UInt8)	UInt8	Nullable(String)
+concat	Variant(String, UInt8)	Nullable(Nothing)	Nullable(Nothing)
+concat	UInt8	String	String
+concat	UInt8	FixedString(3)	String
+concat	UInt8	Nullable(String)	Nullable(String)
+concat	UInt8	LowCardinality(String)	String
+concat	UInt8	UInt8	String
+concat	UInt8	Nullable(Nothing)	Nullable(Nothing)
+concat	Float64	String	String
+concat	Float64	FixedString(3)	String
+concat	Float64	Nullable(String)	Nullable(String)
+concat	Float64	LowCardinality(String)	String
+concat	Float64	UInt8	String
+concat	Float64	Nullable(Nothing)	Nullable(Nothing)
+concat	Array(String)	String	String
+concat	Array(String)	FixedString(3)	String
+concat	Array(String)	Nullable(String)	Nullable(String)
+concat	Array(String)	LowCardinality(String)	String
+concat	Array(String)	UInt8	String
+concat	Array(String)	Nullable(Nothing)	Nullable(Nothing)
+concat	Array(UInt8)	String	String
+concat	Array(UInt8)	FixedString(3)	String
+concat	Array(UInt8)	Nullable(String)	Nullable(String)
+concat	Array(UInt8)	LowCardinality(String)	String
+concat	Array(UInt8)	UInt8	String
+concat	Array(UInt8)	Nullable(Nothing)	Nullable(Nothing)
+concat	Map(String, UInt8)	String	String
+concat	Map(String, UInt8)	FixedString(3)	String
+concat	Map(String, UInt8)	Nullable(String)	Nullable(String)
+concat	Map(String, UInt8)	LowCardinality(String)	String
+concat	Map(String, UInt8)	UInt8	String
+concat	Map(String, UInt8)	Nullable(Nothing)	Nullable(Nothing)
+concat	Enum8('a' = 1)	String	String
+concat	Enum8('a' = 1)	FixedString(3)	String
+concat	Enum8('a' = 1)	Nullable(String)	Nullable(String)
+concat	Enum8('a' = 1)	LowCardinality(String)	String
+concat	Enum8('a' = 1)	UInt8	String
+concat	Enum8('a' = 1)	Nullable(Nothing)	Nullable(Nothing)
+concat	UUID	String	String
+concat	UUID	FixedString(3)	String
+concat	UUID	Nullable(String)	Nullable(String)
+concat	UUID	LowCardinality(String)	String
+concat	UUID	UInt8	String
+concat	UUID	Nullable(Nothing)	Nullable(Nothing)
+concat	Date	String	String
+concat	Date	FixedString(3)	String
+concat	Date	Nullable(String)	Nullable(String)
+concat	Date	LowCardinality(String)	String
+concat	Date	UInt8	String
+concat	Date	Nullable(Nothing)	Nullable(Nothing)
+concat	Tuple(String)	String	String
+concat	Tuple(String)	FixedString(3)	String
+concat	Tuple(String)	Nullable(String)	Nullable(String)
+concat	Tuple(String)	LowCardinality(String)	String
+concat	Tuple(String)	UInt8	String
+concat	Tuple(String)	Nullable(Nothing)	Nullable(Nothing)
+replace	String	String	String	String
+replace	String	FixedString(3)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	String	Nullable(String)	String	Nullable(String)
+replace	String	LowCardinality(String)	String	String
+replace	String	UInt8	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	String	Nullable(Nothing)	String	Nullable(Nothing)
+replace	FixedString(3)	String	String	String
+replace	FixedString(3)	FixedString(3)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	FixedString(3)	Nullable(String)	String	Nullable(String)
+replace	FixedString(3)	LowCardinality(String)	String	String
+replace	FixedString(3)	UInt8	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	FixedString(3)	Nullable(Nothing)	String	Nullable(Nothing)
+replace	Nullable(String)	String	String	Nullable(String)
+replace	Nullable(String)	FixedString(3)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	Nullable(String)	Nullable(String)	String	Nullable(String)
+replace	Nullable(String)	LowCardinality(String)	String	Nullable(String)
+replace	Nullable(String)	UInt8	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	Nullable(String)	Nullable(Nothing)	String	Nullable(Nothing)
+replace	LowCardinality(String)	String	String	String
+replace	LowCardinality(String)	FixedString(3)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	LowCardinality(String)	Nullable(String)	String	Nullable(String)
+replace	LowCardinality(String)	LowCardinality(String)	String	String
+replace	LowCardinality(String)	UInt8	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	LowCardinality(String)	Nullable(Nothing)	String	Nullable(Nothing)
+replace	LowCardinality(Nullable(String))	String	String	Nullable(String)
+replace	LowCardinality(Nullable(String))	FixedString(3)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	LowCardinality(Nullable(String))	Nullable(String)	String	Nullable(String)
+replace	LowCardinality(Nullable(String))	LowCardinality(String)	String	Nullable(String)
+replace	LowCardinality(Nullable(String))	UInt8	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	LowCardinality(Nullable(String))	Nullable(Nothing)	String	Nullable(Nothing)
+replace	Nullable(Nothing)	String	String	Nullable(Nothing)
+replace	Nullable(Nothing)	FixedString(3)	String	Nullable(Nothing)
+replace	Nullable(Nothing)	Nullable(String)	String	Nullable(Nothing)
+replace	Nullable(Nothing)	LowCardinality(String)	String	Nullable(Nothing)
+replace	Nullable(Nothing)	UInt8	String	Nullable(Nothing)
+replace	Nullable(Nothing)	Nullable(Nothing)	String	Nullable(Nothing)
+replace	Dynamic	String	String	Nullable(String)
+replace	Dynamic	FixedString(3)	String	Nullable(String)
+replace	Dynamic	Nullable(String)	String	Nullable(String)
+replace	Dynamic	LowCardinality(String)	String	Nullable(String)
+replace	Dynamic	UInt8	String	Nullable(String)
+replace	Dynamic	Nullable(Nothing)	String	Nullable(String)
+replace	Variant(String, UInt8)	String	String	Nullable(String)
+replace	Variant(String, UInt8)	FixedString(3)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	Variant(String, UInt8)	Nullable(String)	String	Nullable(String)
+replace	Variant(String, UInt8)	LowCardinality(String)	String	Nullable(String)
+replace	Variant(String, UInt8)	UInt8	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	Variant(String, UInt8)	Nullable(Nothing)	String	Nullable(Nothing)
+replace	UInt8	String	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	UInt8	FixedString(3)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	UInt8	Nullable(String)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	UInt8	LowCardinality(String)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	UInt8	UInt8	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	UInt8	Nullable(Nothing)	String	Nullable(Nothing)
+replace	Float64	String	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	Float64	FixedString(3)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	Float64	Nullable(String)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	Float64	LowCardinality(String)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	Float64	UInt8	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	Float64	Nullable(Nothing)	String	Nullable(Nothing)
+replace	Array(String)	String	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	Array(String)	FixedString(3)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	Array(String)	Nullable(String)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	Array(String)	LowCardinality(String)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	Array(String)	UInt8	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	Array(String)	Nullable(Nothing)	String	Nullable(Nothing)
+replace	Array(UInt8)	String	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	Array(UInt8)	FixedString(3)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	Array(UInt8)	Nullable(String)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	Array(UInt8)	LowCardinality(String)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	Array(UInt8)	UInt8	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	Array(UInt8)	Nullable(Nothing)	String	Nullable(Nothing)
+replace	Map(String, UInt8)	String	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	Map(String, UInt8)	FixedString(3)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	Map(String, UInt8)	Nullable(String)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	Map(String, UInt8)	LowCardinality(String)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	Map(String, UInt8)	UInt8	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	Map(String, UInt8)	Nullable(Nothing)	String	Nullable(Nothing)
+replace	Enum8('a' = 1)	String	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	Enum8('a' = 1)	FixedString(3)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	Enum8('a' = 1)	Nullable(String)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	Enum8('a' = 1)	LowCardinality(String)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	Enum8('a' = 1)	UInt8	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	Enum8('a' = 1)	Nullable(Nothing)	String	Nullable(Nothing)
+replace	UUID	String	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	UUID	FixedString(3)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	UUID	Nullable(String)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	UUID	LowCardinality(String)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	UUID	UInt8	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	UUID	Nullable(Nothing)	String	Nullable(Nothing)
+replace	Date	String	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	Date	FixedString(3)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	Date	Nullable(String)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	Date	LowCardinality(String)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	Date	UInt8	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	Date	Nullable(Nothing)	String	Nullable(Nothing)
+replace	Tuple(String)	String	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	Tuple(String)	FixedString(3)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	Tuple(String)	Nullable(String)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	Tuple(String)	LowCardinality(String)	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	Tuple(String)	UInt8	String	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	Tuple(String)	Nullable(Nothing)	String	Nullable(Nothing)
+concat	String	String
+concat_ws	String	String	String	String
+char	String	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+concat	FixedString(3)	String
+concat_ws	String	FixedString(3)	String	String
+char	FixedString(3)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+concat	Nullable(String)	Nullable(String)
+concat_ws	String	Nullable(String)	String	Nullable(String)
+char	Nullable(String)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+concat	LowCardinality(String)	LowCardinality(String)
+concat_ws	String	LowCardinality(String)	String	String
+char	LowCardinality(String)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+concat	LowCardinality(Nullable(String))	LowCardinality(Nullable(String))
+concat_ws	String	LowCardinality(Nullable(String))	String	Nullable(String)
+char	LowCardinality(Nullable(String))	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+concat	Nullable(Nothing)	Nullable(Nothing)
+concat_ws	String	Nullable(Nothing)	String	Nullable(Nothing)
+char	Nullable(Nothing)	UInt8	Nullable(Nothing)
+concat	Dynamic	Nullable(String)
+concat_ws	String	Dynamic	String	Nullable(String)
+char	Dynamic	UInt8	Nullable(String)
+concat	Variant(String, UInt8)	Nullable(String)
+concat_ws	String	Variant(String, UInt8)	String	Nullable(String)
+char	Variant(String, UInt8)	UInt8	Nullable(String)
+concat	UInt8	String
+concat_ws	String	UInt8	String	String
+char	UInt8	UInt8	String
+concat	Float64	String
+concat_ws	String	Float64	String	String
+char	Float64	UInt8	String
+concat	Array(String)	String
+concat_ws	String	Array(String)	String	String
+char	Array(String)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+concat	Array(UInt8)	String
+concat_ws	String	Array(UInt8)	String	String
+char	Array(UInt8)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+concat	Map(String, UInt8)	String
+concat_ws	String	Map(String, UInt8)	String	String
+char	Map(String, UInt8)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+concat	Enum8('a' = 1)	String
+concat_ws	String	Enum8('a' = 1)	String	String
+char	Enum8('a' = 1)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+concat	UUID	String
+concat_ws	String	UUID	String	String
+char	UUID	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+concat	Date	String
+concat_ws	String	Date	String	String
+char	Date	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+concat	Tuple(String)	String
+concat_ws	String	Tuple(String)	String	String
+char	Tuple(String)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+greatest	UInt8	Int8	UInt64	!NO_COMMON_TYPE
+greatest	UInt8	Decimal(9, 2)	UInt64	Decimal(38, 2)
+greatest	UInt8	Int8	Int16	Int16
+greatest	Float32	UInt8	Int8	Float32
+greatest	String	LowCardinality(String)	Nullable(String)	Nullable(String)
+greatest	Variant(Int8, String)	UInt8	!NO_COMMON_TYPE
+greatest	UInt8	Variant(Int8, String)	!NO_COMMON_TYPE
+greatest	Dynamic	UInt8	String	Dynamic
+greatest	Nullable(Int32)	Nullable(Int64)	Nullable(Int64)
+greatest	Nullable(UInt64)	Nullable(Int64)	!NO_COMMON_TYPE
+greatest	Nullable(Int32)	Decimal(9, 2)	Nullable(Decimal(18, 2))
+greatest	LowCardinality(Int32)	UInt8	Int32
+greatest	Decimal(18, 2)	Decimal(9, 4)	Decimal(18, 4)
+greatest	Decimal(10, 2)	Decimal(9, 4)	Decimal(18, 4)
+greatest	Decimal(38, 2)	Decimal(76, 4)	Decimal(76, 4)
+greatest	Date	DateTime	Date32	DateTime64(0)
+greatest	UUID	UUID	UUID
+greatest	Array(UInt8)	Array(Nullable(Int8))	Array(Nullable(Int16))
+greatest	Tuple(UInt8, String)	Tuple(Int8, String)	Tuple(Int16, String)
+least	UInt8	Int8	UInt64	!NO_COMMON_TYPE
+least	UInt8	Decimal(9, 2)	UInt64	Decimal(38, 2)
+least	Float32	UInt8	Int8	Float32
+least	String	LowCardinality(String)	Nullable(String)	Nullable(String)
+least	Variant(Int8, String)	UInt8	!NO_COMMON_TYPE
+least	Dynamic	UInt8	String	Dynamic
+least	Nullable(UInt64)	Nullable(Int64)	!NO_COMMON_TYPE
+least	Decimal(18, 2)	Decimal(9, 4)	Decimal(18, 4)
+least	Date	DateTime	Date32	DateTime64(0)
+substr	String	Decimal(9, 2)	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	String	Int128	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	String	BFloat16	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	String	Bool	String
+substr	String	Float32	String
+substr	String	UInt8	Float64	String
+substr	String	UInt8	String	!ILLEGAL_TYPE_OF_ARGUMENT
+substr	String	UInt8	Nullable(Int64)	Nullable(String)
+substr	String	UInt8	LowCardinality(UInt8)	String
+substr	LowCardinality(String)	Int64	Int64	String
+round	Float64	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+round	Float64	Decimal(9, 2)	!ILLEGAL_TYPE_OF_ARGUMENT
+round	Float64	String	!ILLEGAL_TYPE_OF_ARGUMENT
+round	Float64	Int128	!ILLEGAL_TYPE_OF_ARGUMENT
+round	Float64	Bool	Float64
+round	Float64	UInt64	Float64
+round	Decimal(9, 2)	Int32	Decimal(9, 2)
+round	Nullable(Nothing)	Int32	Nullable(Nothing)
+concat_ws	String	String
+concat_ws	UInt8	String	!ILLEGAL_TYPE_OF_ARGUMENT
+concat_ws	FixedString(2)	String	String
+concat_ws	Nullable(String)	String	Nullable(String)
+concat_ws	LowCardinality(String)	String	String
+concat_ws	Nullable(Nothing)	String	Nullable(Nothing)
+concat_ws	Dynamic	String	Nullable(String)
+concat_ws	String	UInt8	Array(String)	Nullable(Int8)	Nullable(String)
+char	Bool	String
+char	Nullable(UInt8)	Nullable(String)
+char	LowCardinality(UInt8)	LowCardinality(String)
+char	UInt8	Float64	Int64	String
+char	UInt8	String	!ILLEGAL_TYPE_OF_ARGUMENT
+char	UInt8	Nullable(Nothing)	Nullable(Nothing)
+hex	DateTime	String
+hex	Bool	String
+hex	IPv4	String
+hex	IPv6	String
+hex	DateTime64(3)	String
+hex	Date32	!ILLEGAL_TYPE_OF_ARGUMENT
+hex	Int128	String
+hex	BFloat16	String
+hex	Time	!ILLEGAL_TYPE_OF_ARGUMENT
+hex	Nullable(UInt8)	Nullable(String)
+hex	LowCardinality(UInt8)	LowCardinality(String)
+unhex	LowCardinality(String)	LowCardinality(String)
+upper	Nullable(FixedString(3))	Nullable(FixedString(3))
+lower	LowCardinality(FixedString(3))	LowCardinality(FixedString(3))
+abs	Nullable(Bool)	Nullable(UInt8)
+abs	LowCardinality(Int8)	LowCardinality(UInt8)
+length	IPv6	UInt64
+length	IPv4	UInt64
+length	Nullable(FixedString(3))	Nullable(UInt64)
+length	Array(Nullable(String))	UInt64
+octet_length	Map(String, String)	UInt64
+replace	String	String	FixedString(2)	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	String	String	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+replace	String	String	LowCardinality(String)	String
+replace	String	String	Nullable(String)	Nullable(String)
+replace	String	LowCardinality(String)	LowCardinality(String)	String
+replace	Nullable(Nothing)	String	String	Nullable(Nothing)
+instr	String	Enum8('a' = 1)	!ILLEGAL_TYPE_OF_ARGUMENT
+instr	LowCardinality(String)	Nullable(Nothing)	Nullable(Nothing)
+exp	Nullable(BFloat16)	Nullable(BFloat16)
+exp	LowCardinality(Float32)	LowCardinality(Float32)
+ln	Float32	Float32
+log	BFloat16	BFloat16
+sqrt	Float32	Float64
+pow	BFloat16	BFloat16	Float64
+pow	UInt8	Int128	!ILLEGAL_TYPE_OF_ARGUMENT
+pow	Bool	Bool	Float64
+pow	Nullable(Nothing)	Float64	Nullable(Nothing)
+atan2	LowCardinality(Float64)	Float64	Float64
+atan2	Float32	Float32	Float64
+concat	String	String	String	String
+concat	LowCardinality(String)	LowCardinality(String)	String
+concat	Nullable(Nothing)	Nullable(Nothing)	Nullable(Nothing)
+mod	UInt8	UInt8	UInt8
+mod	Int64	Float64	Float64
+mod	Float32	Float32	Float64
+mod	Decimal(9, 2)	Int32	Decimal(9, 2)
+mod	UInt64	Int8	UInt8
+mod	String	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+mod	Nullable(Int32)	UInt8	Nullable(Int16)
+mod	LowCardinality(UInt8)	UInt8	UInt8
+mod	Dynamic	UInt8	Dynamic
+pi	Float64
+sign	Nullable(Nothing)	Nullable(Nothing)
+ceil	Variant(Float32, String)	Nullable(Float32)
+trunc	Decimal(76, 20)	Decimal(76, 20)
+isNull	Int64	UInt8
+isNull	Nullable(Int64)	UInt8
+isNull	Nullable(Nothing)	UInt8
+isNull	String	UInt8
+isNull	Dynamic	UInt8
+isNotNull	Int64	UInt8
+isNotNull	Nullable(Int64)	UInt8
+isNotNull	Nullable(Nothing)	UInt8
+isNotNull	String	UInt8
+isNotNull	Dynamic	UInt8
+identity	Int64	Int64
+identity	Nullable(Int64)	Nullable(Int64)
+ignore	UInt8
+ignore	Int64	String	UInt8
+materialize	Int64	Int64
+materialize	Nullable(Int64)	Nullable(Int64)
+throwIf	UInt8	UInt8
+throwIf	UInt8	String	UInt8
+throwIf	String	!ILLEGAL_TYPE_OF_ARGUMENT
+isConstant	Int64	UInt8
+defaultValueOfTypeName	String	!ILLEGAL_COLUMN
+toStringCutToZero	String	String
+assumeNotNull	Nullable(Int64)	Int64
+assumeNotNull	Nullable(Nothing)	Nothing
+toNullable	Int32	Nullable(Int32)
+toNullable	Nullable(Int32)	Nullable(Int32)
+isNullable	Int32	UInt8
+isNullable	Nullable(Int32)	UInt8
+isNullable	Nullable(Nothing)	UInt8
+isZeroOrNull	Int32	UInt8
+isZeroOrNull	Nullable(Int32)	UInt8
+isZeroOrNull	Nullable(Nothing)	UInt8
+isFinite	Float64	UInt8
+isFinite	Int64	UInt8
+isInfinite	Float64	UInt8
+isInfinite	Int64	UInt8
+isNaN	Float64	UInt8
+isNaN	Int64	UInt8
+empty	String	UInt8
+empty	FixedString(3)	UInt8
+empty	Array(UInt8)	UInt8
+empty	Map(String, UInt8)	UInt8
+empty	Tuple(UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+notEmpty	String	UInt8
+notEmpty	Array(UInt8)	UInt8
+lengthUTF8	String	UInt64
+lengthUTF8	FixedString(3)	UInt64
+lowerUTF8	String	String
+upperUTF8	String	String
+position	String	String	UInt64
+position	String	String	UInt8	UInt64
+positionUTF8	String	String	UInt64
+positionCaseInsensitive	String	String	UInt64
+startsWith	String	String	UInt8
+endsWith	String	String	UInt8
+left	String	Int64	String
+right	String	Int64	String
+leftPad	String	UInt8	String
+leftPad	String	UInt8	String	!ILLEGAL_COLUMN
+rightPad	String	UInt8	String
+rightPad	String	UInt8	String	!ILLEGAL_COLUMN
+repeat	String	UInt8	String
+reverse	String	String
+reverseUTF8	String	String
+splitByChar	String	String	!ILLEGAL_COLUMN
+splitByChar	String	String	UInt8	!ILLEGAL_COLUMN
+splitByString	String	String	!ILLEGAL_COLUMN
+splitByString	String	String	UInt8	!ILLEGAL_COLUMN
+splitByRegexp	String	String	!ILLEGAL_COLUMN
+splitByRegexp	String	String	UInt8	!ILLEGAL_COLUMN
+splitByWhitespace	String	Array(String)
+splitByWhitespace	String	UInt8	!ILLEGAL_COLUMN
+extract	String	String	String
+extractAll	String	String	!ILLEGAL_COLUMN
+extractGroups	String	String	!ILLEGAL_COLUMN
+extractAllGroups	String	String	!ILLEGAL_COLUMN
+base64Encode	String	String
+base64Decode	String	String
+tryBase64Decode	String	String
+bitAnd	Int64	Int64	Int64
+bitAnd	UInt8	UInt16	UInt16
+bitOr	Int64	Int64	Int64
+bitXor	Int64	Int64	Int64
+bitNot	Int64	Int64
+bitShiftLeft	Int64	Int64	Int64
+bitShiftLeft	String	Int64	String
+bitShiftRight	Int64	Int64	Int64
+bitShiftRight	String	Int64	String
+bitCount	Int64	UInt8
+bitCount	Int128	UInt8
+bitCount	Int256	UInt16
+cityHash64	String	UInt64
+cityHash64	UInt64	UInt64
+cityHash64	Float64	UInt64
+cityHash64	Array(UInt8)	UInt64
+sipHash64	String	UInt64
+sipHash64	UInt64	UInt64
+sipHash64	Array(UInt8)	UInt64
+xxHash64	String	UInt64
+xxHash64	UInt64	UInt64
+xxHash64	Array(UInt8)	UInt64
+MD5	String	FixedString(16)
+MD5	IPv6	FixedString(16)
+MD5	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+SHA1	String	FixedString(20)
+SHA256	String	FixedString(32)
+SHA512	String	FixedString(64)
+rand	UInt32
+rand	UInt64	UInt32
+rand64	UInt64
+rand64	UInt64	UInt64
+randomString	Int64	String
+randomString	UInt64	String
+randomFixedString	UInt8	!ILLEGAL_COLUMN
+randomPrintableASCII	Int64	String
+randomPrintableASCII	UInt64	String
+generateUUIDv4	UUID
+generateUUIDv4	Nullable(Nothing)	UUID
+arrayConcat	Array(Int8)	Array(Int16)	Array(Int16)
+arrayEnumerate	Array(Int8)	Array(UInt32)
+arrayReverse	Array(Int8)	Array(Int8)
+arraySlice	Array(Int8)	Int64	Int64	Array(Int8)
+arraySlice	Array(Int8)	Nullable(Int64)	Nullable(Int64)	Array(Int8)
+arraySlice	Array(Int8)	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+arrayPushBack	Array(Int8)	Int16	Array(Int16)
+arrayPushFront	Array(Int8)	Int16	Array(Int16)
+arrayPopBack	Array(Int8)	Array(Int8)
+arrayPopFront	Array(Int8)	Array(Int8)
+arrayResize	Array(Int8)	UInt64	Array(Int8)
+arrayResize	Array(Int8)	Float64	Array(Int8)
+arrayResize	Array(Int8)	Decimal(2, 1)	Array(Int8)
+arrayResize	Array(Int8)	Nullable(Int64)	!ILLEGAL_TYPE_OF_ARGUMENT
+arrayDistinct	Array(Int8)	Array(Int8)
+arrayUniq	Array(Int8)	UInt32
+arrayUniq	Array(Int8)	Array(String)	UInt32
+arrayJoin	Array(String)	SET_RETURNING
+arrayZip	Array(Int8)	Array(String)	Array(Tuple(Int8, String))
+arrayDifference	Array(Int8)	Array(Int16)
+arrayStringConcat	Array(String)	String	!ILLEGAL_COLUMN
+arrayStringConcat	Array(String)	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+arrayIntersect	Array(Int8)	Array(Int8)	Array(Int8)
+arrayIntersect	Array(UInt8)	Array(Int16)	Array(UInt8)
+arrayIntersect	Array(Int16)	Array(UInt8)	Array(UInt8)
+arrayIntersect	Array(LowCardinality(String))	Array(String)	Array(String)
+arrayIntersect	Array(LowCardinality(String))	Array(LowCardinality(String))	Array(String)
+arrayIntersect	Array(UInt8)	Array(String)	!NO_COMMON_TYPE
+arrayUnion	Array(Int8)	Array(Int8)	Array(Int8)
+arrayUnion	Array(UInt8)	Array(Int16)	Array(Int16)
+arrayUnion	Array(UInt8)	Array(String)	!NO_COMMON_TYPE
+arrayUnion	Array(Decimal(9, 1))	Array(UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+arrayExcept	Array(Int8)	Array(Int8)	Array(Int8)
+arrayExcept	Array(UInt8)	Array(Int16)	!ILLEGAL_TYPE_OF_ARGUMENT
+arrayRemove	Array(Int8)	Int8	Array(Int8)
+arrayShuffle	Array(Int8)	UInt64	Array(Int8)
+arrayShuffle	Array(Int8)	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+indexOf	Array(Int8)	Int8	UInt64
+countEqual	Array(Int8)	Int8	UInt64
+has	Array(Int8)	Int8	UInt8
+hasAll	Array(Int8)	Array(Int8)	UInt8
+hasAll	Array(Int8)	Array(String)	UInt8
+hasAny	Array(Int8)	Array(Int8)	UInt8
+hasAny	Array(Int8)	Array(String)	UInt8
+hasSubstr	Array(String)	Array(String)	UInt8
+hasSubstr	Array(Int8)	Array(String)	UInt8
+arraySort	Array(Int8)	Array(Int8)
+arrayReverseSort	Array(Int8)	Array(Int8)
+arrayCumSum	Array(Int8)	Array(Int64)
+arrayMin	Array(Int8)	Int8
+arrayMax	Array(Int8)	Int8
+arraySum	Array(Int8)	Int64
+arrayAvg	Array(Int8)	Float64
+arrayProduct	Array(Int8)	Float64
+arrayCount	Array(Int8)	!ILLEGAL_TYPE_OF_ARGUMENT
+mapAdd	Map(String, Int8)	Map(String, Int8)	Map(String, Int64)
+mapSubtract	Map(String, Int8)	Map(String, Int8)	Map(String, Int64)
+mapKeys	Map(String, Int8)	Array(String)
+mapValues	Map(String, Int8)	Array(Int8)
+mapContainsKey	Map(String, Int8)	String	UInt8
+mapContainsKey	Map(LowCardinality(String), UInt8)	String	UInt8
+mapContains	Map(String, Int8)	String	UInt8
+mapContains	Map(LowCardinality(String), UInt8)	String	UInt8
+mapFromArrays	Array(String)	Array(Int8)	Map(String, Int8)
+mapFromArrays	Array(Nullable(String))	Array(Int8)	Map(String, Int8)
+mapFromArrays	Array(LowCardinality(Nullable(String)))	Array(Int8)	Map(LowCardinality(String), Int8)
+extractKeyValuePairs	String	Map(String, String)
+mapFromString	String	Map(String, String)
+mapExtractKeyLike	Map(String, Int8)	String	Map(String, Int8)
+mapExtractKeyLike	Map(LowCardinality(String), UInt8)	String	Map(String, UInt8)
+mapConcat	Map(String, Int8)	Map(String, Int8)	Map(String, Int8)
+mapUpdate	Map(String, Int8)	Map(String, Int8)	Map(String, Int8)
+mapUpdate	Map(String, UInt8)	Map(String, Int16)	!ILLEGAL_TYPE_OF_ARGUMENT
+today	Date
+yesterday	Date
+now	DateTime
+now64	DateTime64(3)
+now64	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+now64	String	!ILLEGAL_TYPE_OF_ARGUMENT
+toYear	DateTime	UInt16
+toQuarter	DateTime	UInt8
+toMonth	DateTime	UInt8
+toDayOfMonth	DateTime	UInt8
+toDayOfWeek	DateTime	UInt8
+toDayOfWeek	DateTime	UInt8	UInt8
+toDayOfWeek	DateTime	UInt8	String	UInt8
+toDayOfWeek	DateTime	UInt16	!ILLEGAL_TYPE_OF_ARGUMENT
+toDayOfWeek	DateTime	String	!ILLEGAL_TYPE_OF_ARGUMENT
+toDayOfYear	DateTime	UInt16
+toHour	DateTime	UInt8
+toMinute	DateTime	UInt8
+toSecond	DateTime	UInt8
+toStartOfDay	DateTime	DateTime
+toStartOfWeek	DateTime	Date
+toStartOfMonth	DateTime	Date
+toStartOfQuarter	DateTime	Date
+toStartOfYear	DateTime	Date
+toStartOfInterval	DateTime	IntervalDay	DateTime
+toStartOfInterval	Float64	IntervalDay	!ILLEGAL_TYPE_OF_ARGUMENT
+toStartOfInterval	Decimal(9, 0)	IntervalDay	!ILLEGAL_TYPE_OF_ARGUMENT
+toStartOfInterval	DateTime	IntervalWeek	Date
+toStartOfInterval	DateTime64(9)	IntervalNanosecond	DateTime64(9)
+toStartOfInterval	DateTime64(9)	IntervalMicrosecond	DateTime64(6)
+toStartOfInterval	DateTime64(9)	IntervalMillisecond	DateTime64(3)
+toStartOfInterval	DateTime64(9)	IntervalSecond	DateTime
+toStartOfInterval	DateTime64(9)	IntervalWeek	Date
+addDays	Date	Int64	Date
+addWeeks	Date	Int64	Date
+addMonths	Date	Int64	Date
+addQuarters	Date	Int64	Date
+addYears	Date	Int64	Date
+subtractDays	Date	Int64	Date
+subtractWeeks	Date	Int64	Date
+subtractMonths	Date	Int64	Date
+subtractQuarters	Date	Int64	Date
+subtractYears	Date	Int64	Date
+dateDiff	String	Date	Date	Int64
+age	String	Date	Date	Int64
+toTimeZone	DateTime	String	!ILLEGAL_COLUMN
+toTimezone	DateTime	String	!ILLEGAL_COLUMN
+timeZone	String
+timezone	String
+timeZoneOffset	!NUMBER_OF_ARGUMENTS_DOESNT_MATCH
+timezoneOffset	DateTime	Int32
+toYYYYMM	DateTime	UInt32
+toYYYYMMDD	DateTime	UInt32
+toYYYYMMDDhhmmss	DateTime	UInt64
+toUnixTimestamp	DateTime	UInt32
+fromUnixTimestamp	Int64	DateTime
+fromUnixTimestamp	Int64	String	String
+fromUnixTimestamp	Int64	String	String	String
+isValidJSON	String	UInt8
+toJSONString	Array(Int8)	String
+JSONExtract	String	String	!ILLEGAL_COLUMN
+JSONExtractString	String	String
+JSONExtractInt	String	Int64
+JSONExtractFloat	String	Float64
+JSONExtractBool	String	UInt8
+JSONExtractRaw	String	String
+JSONExtractArrayRaw	String	Array(String)
+JSONLength	String	UInt64
+JSONHas	String	UInt8
+JSONType	String	Enum8(\'Null\' = 0, \'String\' = 34, \'Array\' = 91, \'Bool\' = 98, \'Double\' = 100, \'Int64\' = 105, \'UInt64\' = 117, \'Object\' = 123)
+JSONExtractKeys	String	Array(String)
+JSONExtractKeysAndValues	String	String	!ILLEGAL_COLUMN
+JSONMergePatch	String	String	String
+jsonMergePatch	String	String	String
+parseDateTimeBestEffort	String	DateTime
+parseDateTimeBestEffortOrNull	String	Nullable(DateTime)
+parseDateTimeBestEffortOrZero	String	DateTime
+parseDateTimeBestEffortUS	String	DateTime
+parseDateTimeBestEffortUSOrNull	String	Nullable(DateTime)
+parseDateTimeBestEffortUSOrZero	String	DateTime
+formatDateTime	DateTime	String	String
+formatDateTime	DateTime	String	String	String

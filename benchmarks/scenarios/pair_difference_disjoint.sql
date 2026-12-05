@@ -1,0 +1,7 @@
+-- ordered: false
+SELECT count() AS pair_count
+FROM (
+    SELECT user_id, event_type FROM events WHERE user_id BETWEEN 1 AND 4000
+    EXCEPT DISTINCT
+    SELECT user_id, event_type FROM events WHERE user_id BETWEEN 4001 AND 8000
+) AS selected_pairs

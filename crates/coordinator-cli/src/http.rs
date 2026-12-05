@@ -1,0 +1,1838 @@
+/*!
+ * The server's independent HTTP listener and synchronous SQL exchange.
+ *
+ * Blocking engine work runs on a persistent pool of OS threads with one reusable SQL
+ * session per worker. Each request resets that session over the shared server context.
+ * Bounded channels carry request input
+ * and encoded output, so neither a slow upload nor a slow download fills memory or blocks
+ * the asynchronous runtime. Response headers wait for the first output chunk or clean EOF;
+ * a later execution failure terminates the body without finalizing a partial document.
+ * Playground uses separate native console processes on pseudo-terminals; its WebSocket
+ * carries raw terminal bytes, while file uploads and downloads use bounded HTTP channels.
+ */
+
+use crate::CliResult;
+use crate::connections::{
+    ConnectionGuard, Connections, QueryGuard, http_client_info, unix_seconds,
+};
+use crate::error_line::{KeepLines, OneLine};
+use crate::log::{Level, Logger, QueryId};
+use crate::playground::{
+    ConsoleConnection, ConsoleCredentials, PlaygroundManager, SESSION_COOKIE, session_token,
+};
+use crate::server::{
+    Admission, EXECUTE_QUERY, InsertDecoder, Permit, append_insert_rows, flush_insert_rows,
+};
+use crate::summary::summary;
+use crate::users::Users;
+use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, Extension, Path as UrlPath, Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::Response;
+use axum::routing::{delete, get, post};
+use axum::serve::ListenerExt;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use coordinator::{
+    ClientInfo, Connection, Error, ErrorCode, ErrorQueryContext, QueryCancellation, ServerContext,
+};
+use coordinator_output::{FnBatchSource, Format, OwnedBatch, Style, schema};
+use coordinator_sql::{StatementPrefix, parse, parse_statement_prefix};
+use futures_util::{StreamExt, stream};
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpListener};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+use tokio::sync::{broadcast, mpsc as async_mpsc, oneshot};
+
+/** The source of HTTP request errors outside SQL execution. */
+const HTTP_HANDLER: Logger = Logger::new("HTTPHandler");
+/** The source of HTTP listener state records. */
+const HTTP_SERVER: Logger = Logger::new("HTTPServer");
+/** Bytes per encoded channel message and output buffer. */
+const HTTP_CHUNK_BYTES: usize = 64 * 1024;
+/** Encoded chunks retained between the worker and a slow client. */
+const OUTPUT_CHUNKS: usize = 2;
+/** Input chunks retained between the HTTP body and an INSERT worker. */
+const INPUT_CHUNKS: usize = 2;
+
+/** Persistent query threads, each owning one independent SQL session. */
+struct HttpWorkerPool {
+    jobs: Arc<HttpJobs>,
+    threads: Vec<thread::JoinHandle<()>>,
+}
+
+/** Reuse the most recently idle session first. Bursts beyond the idle capacity
+ * enter the FIFO backlog, so a busy server still serves queued requests in order. */
+struct HttpJobs {
+    queue: std::sync::Mutex<HttpQueue>,
+    ready: Vec<std::sync::Condvar>,
+}
+
+struct HttpQueue {
+    idle: Vec<usize>,
+    assigned: Vec<Option<WorkerJob>>,
+    pending: std::collections::VecDeque<WorkerJob>,
+    closed: bool,
+}
+
+impl HttpJobs {
+    fn new(count: usize) -> Self {
+        Self {
+            queue: std::sync::Mutex::new(HttpQueue {
+                idle: Vec::with_capacity(count),
+                assigned: (0..count).map(|_| None).collect(),
+                pending: Default::default(),
+                closed: false,
+            }),
+            ready: (0..count).map(|_| Default::default()).collect(),
+        }
+    }
+
+    fn take(&self, id: usize) -> Option<WorkerJob> {
+        let mut queue = self.queue.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(job) = queue.pending.pop_front() {
+            return Some(job);
+        }
+        if queue.closed {
+            return None;
+        }
+        queue.idle.push(id);
+        let mut queue = self.ready[id]
+            .wait_while(queue, |q| !q.closed && q.assigned[id].is_none())
+            .unwrap_or_else(|p| p.into_inner());
+        queue.assigned[id].take()
+    }
+
+    fn send(&self, job: WorkerJob) -> coordinator::Result<()> {
+        let mut queue = self.queue.lock().unwrap_or_else(|p| p.into_inner());
+        if queue.closed {
+            return Err(Error::new(
+                ErrorCode::IoError,
+                "HTTP query workers have stopped",
+            ));
+        }
+        if let Some(id) = queue.idle.pop() {
+            queue.assigned[id] = Some(job);
+            self.ready[id].notify_one();
+        } else {
+            queue.pending.push_back(job);
+        }
+        Ok(())
+    }
+
+    fn close(&self) {
+        self.queue.lock().unwrap_or_else(|p| p.into_inner()).closed = true;
+        for ready in &self.ready {
+            ready.notify_one();
+        }
+    }
+}
+
+impl HttpWorkerPool {
+    fn start(context: &Arc<ServerContext>, limit: usize) -> coordinator::Result<Arc<Self>> {
+        let available = thread::available_parallelism().map_or(1, usize::from);
+        let count = if limit == 0 {
+            available
+        } else {
+            available.min(limit)
+        }
+        .max(1);
+        let jobs = Arc::new(HttpJobs::new(count));
+        let (ready, initialized) = mpsc::channel::<Result<(), String>>();
+        let mut threads = Vec::with_capacity(count);
+        for id in 0..count {
+            let context = Arc::clone(context);
+            let work = Arc::clone(&jobs);
+            let ready = ready.clone();
+            let worker = thread::Builder::new()
+                .name(format!("http-query-{id}"))
+                .spawn(move || {
+                    let mut db = match Connection::open_with_context(&context) {
+                        Ok(db) => db,
+                        Err(error) => {
+                            let _ = ready.send(Err(error.to_string()));
+                            return;
+                        }
+                    };
+                    if ready.send(Ok(())).is_err() {
+                        return;
+                    }
+                    while let Some(job) = work.take(id) {
+                        let failed = job
+                            .output
+                            .as_ref()
+                            .expect("worker output is installed")
+                            .clone();
+                        if catch_unwind(AssertUnwindSafe(|| run_worker(job, &mut db))).is_err() {
+                            let _ = failed.blocking_send(OutputEvent::Failed(Error::internal(
+                                "HTTP query worker panicked",
+                            )));
+                        }
+                    }
+                });
+            match worker {
+                Ok(worker) => threads.push(worker),
+                Err(error) => {
+                    jobs.close();
+                    for worker in threads {
+                        let _ = worker.join();
+                    }
+                    return Err(Error::from(error).with_context("Cannot start HTTP query worker"));
+                }
+            }
+        }
+        drop(ready);
+        for _ in 0..count {
+            match initialized.recv() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    jobs.close();
+                    for worker in threads {
+                        let _ = worker.join();
+                    }
+                    return Err(Error::new(ErrorCode::IoError, error)
+                        .with_context("Cannot initialize HTTP query worker"));
+                }
+                Err(error) => {
+                    jobs.close();
+                    for worker in threads {
+                        let _ = worker.join();
+                    }
+                    return Err(Error::new(
+                        ErrorCode::IoError,
+                        format!("HTTP query worker stopped during initialization: {error}"),
+                    ));
+                }
+            }
+        }
+        Ok(Arc::new(Self { jobs, threads }))
+    }
+}
+
+impl Drop for HttpWorkerPool {
+    fn drop(&mut self) {
+        self.jobs.close();
+        let current = thread::current().id();
+        for worker in self.threads.drain(..) {
+            if worker.thread().id() != current {
+                let _ = worker.join();
+            }
+        }
+    }
+}
+
+/** Data shared by the handlers of one HTTP listener. */
+struct HttpState {
+    users: Arc<Users>,
+    connections: Arc<Connections>,
+    admission: Admission,
+    workers: Arc<HttpWorkerPool>,
+    playground: Arc<PlaygroundManager>,
+    local: SocketAddr,
+}
+
+/** Live HTTP request resources; dropping the last owner cancels its statement. */
+struct RequestResources {
+    _permit: Permit,
+    connection: Option<ConnectionGuard>,
+    cancellation: QueryCancellation,
+}
+
+impl Drop for RequestResources {
+    fn drop(&mut self) {
+        self.cancellation.cancel();
+    }
+}
+
+/** Runs until server shutdown; dropping it stops the runtime and joins its thread. */
+pub(crate) struct HttpServer {
+    shutdown: Option<oneshot::Sender<()>>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl HttpServer {
+    /**
+     * Start HTTP on an already bound loopback socket and wait for runtime readiness.
+     * This object owns the socket, so a startup error cannot leave a listener behind.
+     *
+     * # Errors
+     *
+     * Returns `IO_ERROR` when the runtime, thread, or async listener cannot be created.
+     */
+    pub(crate) fn start(
+        listener: TcpListener,
+        users: Arc<Users>,
+        connections: Arc<Connections>,
+        admission: Admission,
+        context: Arc<ServerContext>,
+        playground_sessions: Arc<PlaygroundManager>,
+        playground_enabled: bool,
+    ) -> CliResult<Self> {
+        let local = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .map_err(|error| Error::from(error).with_context("cannot create HTTP runtime"))?;
+        let (ready, started) = mpsc::sync_channel::<Result<(), String>>(0);
+        let (shutdown, stopped) = oneshot::channel();
+        let thread = thread::Builder::new()
+            .name(format!("http {local}"))
+            .spawn(move || {
+                runtime.block_on(async move {
+                    let listener = match tokio::net::TcpListener::from_std(listener) {
+                        Ok(listener) => listener,
+                        Err(error) => {
+                            let _ = ready.send(Err(error.to_string()));
+                            return;
+                        }
+                    };
+                    let workers = match HttpWorkerPool::start(&context, admission.queries.limit()) {
+                        Ok(workers) => workers,
+                        Err(error) => {
+                            let _ = ready.send(Err(error.to_string()));
+                            return;
+                        }
+                    };
+                    let state = Arc::new(HttpState {
+                        users,
+                        connections,
+                        admission,
+                        workers,
+                        playground: playground_sessions,
+                        local,
+                    });
+                    let sql = Router::new().route("/", get(root).post(root));
+                    let playground = Router::new()
+                        .route("/play", get(playground))
+                        .route("/play/app.js", get(playground_javascript))
+                        .route("/play/style.css", get(playground_stylesheet))
+                        .route("/play/session", post(create_playground_session))
+                        .route("/play/session/{id}", delete(close_playground_session))
+                        .route(
+                            "/play/files",
+                            get(list_playground_files)
+                                .post(upload_playground_file)
+                                .delete(delete_all_playground_files),
+                        )
+                        .route("/play/files/content", get(download_playground_file));
+                    let protected = if playground_enabled {
+                        sql.merge(playground)
+                    } else {
+                        sql
+                    }
+                    .route_layer(middleware::from_fn_with_state(
+                        Arc::clone(&state),
+                        authenticate,
+                    ));
+                    let terminal = Router::new()
+                        .route("/play/session/{id}/terminal", get(playground_terminal))
+                        .route_layer(middleware::from_fn_with_state(
+                            Arc::clone(&state),
+                            authenticate_playground_terminal,
+                        ));
+                    let app = Router::new().route("/ping", get(ping)).merge(protected);
+                    let app = if playground_enabled {
+                        app.merge(terminal)
+                    } else {
+                        app
+                    }
+                    .with_state(state)
+                    .layer(middleware::from_fn(cors));
+                    if ready.send(Ok(())).is_err() {
+                        return;
+                    }
+                    let server = axum::serve(
+                        listener.tap_io(|stream| {
+                            if let Err(error) = stream.set_nodelay(true) {
+                                HTTP_SERVER.write(
+                                    Level::Warning,
+                                    None,
+                                    format_args!("Cannot set TCP_NODELAY: {error}"),
+                                );
+                            }
+                        }),
+                        app.into_make_service_with_connect_info::<SocketAddr>(),
+                    )
+                    .with_graceful_shutdown(async move {
+                        let _ = stopped.await;
+                    });
+                    if let Err(error) = server.await {
+                        HTTP_SERVER.error(format_args!("HTTP listener failed: {error}"));
+                    }
+                });
+            })?;
+        match started.recv() {
+            Ok(Ok(())) => Ok(Self {
+                shutdown: Some(shutdown),
+                thread: Some(thread),
+            }),
+            Ok(Err(error)) => {
+                let _ = shutdown.send(());
+                let _ = thread.join();
+                Err(Error::new(ErrorCode::IoError, error)
+                    .with_context("cannot start HTTP listener"))
+            }
+            Err(_) => {
+                let _ = shutdown.send(());
+                let _ = thread.join();
+                Err(Error::new(
+                    ErrorCode::IoError,
+                    "HTTP server stopped before reporting readiness",
+                ))
+            }
+        }
+    }
+}
+
+impl Drop for HttpServer {
+    fn drop(&mut self) {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/** Public health check without authentication or server details. */
+async fn ping() -> Response {
+    text_response(StatusCode::OK, "Ok.\n")
+}
+
+/** The self-contained Playground connected to the real console of this server. */
+async fn playground() -> Response {
+    playground_response(
+        coordinator_playground::INDEX_HTML,
+        "text/html; charset=utf-8",
+        Some(
+            "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+             connect-src 'self'; img-src 'self' data: blob:; font-src 'self' data:; \
+             base-uri 'none'; form-action 'none'; frame-ancestors 'self'",
+        ),
+    )
+}
+
+/** The bundled browser script. */
+async fn playground_javascript() -> Response {
+    playground_response(
+        coordinator_playground::JAVASCRIPT,
+        "text/javascript; charset=utf-8",
+        None,
+    )
+}
+
+/** The bundled browser stylesheet. */
+async fn playground_stylesheet() -> Response {
+    playground_response(
+        coordinator_playground::STYLESHEET,
+        "text/css; charset=utf-8",
+        None,
+    )
+}
+
+/** Serve one immutable asset compiled into the executable. */
+fn playground_response(
+    content: impl Into<Body>,
+    content_type: &'static str,
+    csp: Option<&str>,
+) -> Response {
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    if let Some(csp) = csp {
+        builder = builder.header(header::CONTENT_SECURITY_POLICY, csp);
+    }
+    builder
+        .body(content.into())
+        .expect("static Playground response headers are valid")
+}
+
+/** Create the real client process and return its tab-scoped WebSocket address. */
+async fn create_playground_session(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Extension(credentials): Extension<ConsoleCredentials>,
+    headers: HeaderMap,
+) -> Response {
+    let existing = headers
+        .get("x-coordinatordb-session")
+        .and_then(|value| value.to_str().ok());
+    let ticket = existing
+        .and_then(|id| state.playground.attach(id, &credentials.username))
+        .map(Ok)
+        .unwrap_or_else(|| state.playground.create(credentials));
+    match ticket {
+        Ok(ticket) => {
+            let cookie = format!(
+                "{SESSION_COOKIE}={}; HttpOnly; SameSite=Strict; Path=/play/session/{}",
+                ticket.token, ticket.id
+            );
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CACHE_CONTROL, "no-store")
+                .header(header::SET_COOKIE, cookie)
+                .body(Body::from(format!("{{\"id\":\"{}\"}}", ticket.id)))
+                .expect("generated Playground session headers are valid")
+        }
+        Err(error) => request_error(&peer, error),
+    }
+}
+
+/** Close one console without deleting its imported files or tables. */
+async fn close_playground_session(
+    State(state): State<Arc<HttpState>>,
+    UrlPath(id): UrlPath<String>,
+    Extension(credentials): Extension<ConsoleCredentials>,
+) -> Response {
+    if state.playground.close(&id, &credentials.username) {
+        Response::new(Body::empty())
+    } else {
+        text_response(StatusCode::NOT_FOUND, "Playground session not found\n")
+    }
+}
+
+/** Authenticate the WebSocket with the HttpOnly cookie issued after Basic authentication. */
+async fn authenticate_playground_terminal(
+    State(state): State<Arc<HttpState>>,
+    UrlPath(id): UrlPath<String>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let Some(token) = session_token(request.headers()).map(str::to_owned) else {
+        return text_response(StatusCode::UNAUTHORIZED, "Playground session required\n");
+    };
+    let Some(session) = state.playground.authorize(&id, &token) else {
+        return text_response(StatusCode::UNAUTHORIZED, "Playground session expired\n");
+    };
+    request
+        .extensions_mut()
+        .insert(ConsoleConnection::new(session));
+    next.run(request).await
+}
+
+/** Upgrade one authenticated browser tab to its real console's ordered byte stream. */
+async fn playground_terminal(
+    Extension(connection): Extension<ConsoleConnection>,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    upgrade.on_upgrade(move |socket| serve_playground_terminal(connection, socket))
+}
+
+async fn serve_playground_terminal(connection: ConsoleConnection, mut socket: WebSocket) {
+    let (replay, mut output) = connection.subscribe();
+    for chunk in replay.chunks(HTTP_CHUNK_BYTES) {
+        if socket
+            .send(Message::Binary(Bytes::copy_from_slice(chunk)))
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                if !connection.is_alive() { break; }
+            }
+            received = socket.recv() => {
+                match received {
+                    Some(Ok(Message::Binary(bytes))) => {
+                        let console = connection.clone();
+                        match tokio::task::spawn_blocking(move || console.input(&bytes)).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) | Err(_) => break,
+                        }
+                    }
+                    Some(Ok(Message::Text(text))) => {
+                        let mut fields = text.split(':');
+                        if matches!(fields.next(), Some("resize"))
+                            && let (Some(columns), Some(rows), None) = (fields.next(), fields.next(), fields.next())
+                            && let (Ok(columns), Ok(rows)) = (columns.parse(), rows.parse())
+                        {
+                            if connection.resize(columns, rows).is_err() { break; }
+                        }
+                    }
+                    Some(Ok(Message::Ping(bytes))) => {
+                        if socket.send(Message::Pong(bytes)).await.is_err() { break; }
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+            chunk = output.recv() => {
+                match chunk {
+                    Ok(chunk) => {
+                        if socket.send(Message::Binary(chunk.into())).await.is_err() { break; }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) | Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+}
+
+/** List the authenticated user's uploaded files, never another user's namespace. */
+async fn list_playground_files(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Extension(credentials): Extension<ConsoleCredentials>,
+) -> Response {
+    match state.playground.files(&credentials.username) {
+        Ok(files) => {
+            let entries = files
+                .into_iter()
+                .map(|file| {
+                    format!(
+                        "{{\"fileName\":{},\"size\":{}}}",
+                        json_string(&file.file_name),
+                        file.size
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            json_response(&format!("[{entries}]"))
+        }
+        Err(error) => request_error(&peer, error),
+    }
+}
+
+/** Stream one upload to disk and return the native import command for this console. */
+async fn upload_playground_file(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Extension(credentials): Extension<ConsoleCredentials>,
+    request: Request,
+) -> Response {
+    let Some(name) = query_parameter(request.uri().query(), "name") else {
+        return request_error(
+            &peer,
+            Error::new(ErrorCode::InvalidArgument, "Upload requires a file name"),
+        );
+    };
+    let target = match state.playground.begin_upload(&credentials.username, &name) {
+        Ok(target) => target,
+        Err(error) => return request_error(&peer, error),
+    };
+    let temporary = target.temporary.clone();
+    let max_file_size = target.max_file_size;
+    let (input, received) = async_mpsc::channel(INPUT_CHUNKS);
+    let (finished, result) = oneshot::channel();
+    let writer = thread::Builder::new()
+        .name("playground-upload".to_owned())
+        .spawn(move || {
+            let _ = finished.send(write_upload(&temporary, received, max_file_size));
+        });
+    if let Err(error) = writer {
+        return request_error(&peer, error.into());
+    }
+    tokio::spawn(feed_input(request.into_body(), Vec::new(), input));
+    match result.await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => return request_error(&peer, error),
+        Err(_) => return request_error(&peer, Error::internal("Playground upload writer stopped")),
+    }
+    let temporary = target.temporary.clone();
+    match state.playground.finish_upload(target, &name) {
+        Ok(file) => {
+            let command = format!("import {}", file.id);
+            json_response(&format!(
+                "{{\"id\":{},\"fileName\":{},\"tableName\":{},\"command\":{}}}",
+                json_string(&file.id),
+                json_string(&file.file_name),
+                json_string(&file.table_base),
+                json_string(&command),
+            ))
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(temporary);
+            request_error(&peer, error)
+        }
+    }
+}
+
+/** Remove one named file, or all files when no name is supplied; tables are untouched. */
+async fn delete_all_playground_files(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Extension(credentials): Extension<ConsoleCredentials>,
+    request: Request,
+) -> Response {
+    let name = query_parameter(request.uri().query(), "name");
+    let result = match name {
+        Some(name) => state.playground.delete_file(&credentials.username, &name),
+        None => state.playground.delete_files(&credentials.username),
+    };
+    match result {
+        Ok(()) => Response::new(Body::empty()),
+        Err(error) => request_error(&peer, error),
+    }
+}
+
+/** Stream a download through bounded chunks rather than materializing a large file. */
+async fn download_playground_file(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Extension(credentials): Extension<ConsoleCredentials>,
+    request: Request,
+) -> Response {
+    let Some(name) = query_parameter(request.uri().query(), "name") else {
+        return request_error(
+            &peer,
+            Error::new(ErrorCode::InvalidArgument, "Download requires a file name"),
+        );
+    };
+    let path = match state.playground.file(&credentials.username, &name) {
+        Ok(path) => path,
+        Err(error) => return request_error(&peer, error),
+    };
+    let size = match std::fs::metadata(&path) {
+        Ok(metadata) => metadata.len(),
+        Err(error) => return request_error(&peer, error.into()),
+    };
+    let (sender, receiver) = async_mpsc::channel::<io::Result<Bytes>>(OUTPUT_CHUNKS);
+    if let Err(error) = thread::Builder::new()
+        .name("playground-download".to_owned())
+        .spawn(move || {
+            let mut file = match std::fs::File::open(path) {
+                Ok(file) => file,
+                Err(error) => {
+                    let _ = sender.blocking_send(Err(error));
+                    return;
+                }
+            };
+            let mut buffer = [0; HTTP_CHUNK_BYTES];
+            loop {
+                match file.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        if sender
+                            .blocking_send(Ok(Bytes::copy_from_slice(&buffer[..read])))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = sender.blocking_send(Err(error));
+                        break;
+                    }
+                }
+            }
+        })
+    {
+        return request_error(&peer, error.into());
+    }
+    let body = stream::unfold(receiver, |mut receiver| async move {
+        receiver.recv().await.map(|chunk| (chunk, receiver))
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::CONTENT_LENGTH, size)
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from_stream(body))
+        .expect("file download headers are valid")
+}
+
+/** Write an upload to its unique temporary file and enforce the one-file limit. */
+fn write_upload(
+    path: &std::path::Path,
+    mut input: async_mpsc::Receiver<InputEvent>,
+    max_file_size: u64,
+) -> Result<(), Error> {
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        let mut size = 0u64;
+        while let Some(event) = input.blocking_recv() {
+            match event {
+                InputEvent::Data(bytes) => {
+                    size += bytes.len() as u64;
+                    if size > max_file_size {
+                        return Err(Error::new(
+                            ErrorCode::RequestTooLarge,
+                            format!("Playground file exceeds the {max_file_size}-byte limit"),
+                        ));
+                    }
+                    file.write_all(&bytes)?;
+                }
+                InputEvent::End => {
+                    file.flush()?;
+                    return Ok(());
+                }
+                InputEvent::Failed(error) => return Err(error),
+            }
+        }
+        Err(Error::new(
+            ErrorCode::IoError,
+            "Playground upload ended unexpectedly",
+        ))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    result
+}
+
+fn query_parameter(query: Option<&str>, expected: &str) -> Option<String> {
+    form_urlencoded::parse(query.unwrap_or("").as_bytes())
+        .find_map(|(name, value)| (name == expected).then(|| value.into_owned()))
+}
+
+fn json_string(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len() + 2);
+    escaped.push('"');
+    for character in text.chars() {
+        match character {
+            '"' => escaped.push_str("\\\""),
+            '\\' => escaped.push_str("\\\\"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            character if character < ' ' => {
+                use std::fmt::Write as _;
+                let _ = write!(escaped, "\\u{:04x}", character as u32);
+            }
+            character => escaped.push(character),
+        }
+    }
+    escaped.push('"');
+    escaped
+}
+
+/** SQL and its optional formatted INSERT payload. */
+enum RequestWork {
+    Query {
+        sql: String,
+        prefix: Option<StatementPrefix>,
+        read_only: bool,
+    },
+    Insert {
+        prefix: String,
+        format: String,
+    },
+}
+
+/** Successful execution and the actual MIME metadata selected by its SQL FORMAT. */
+struct WorkerSuccess {
+    rows: usize,
+    content_type: &'static str,
+    tail: Bytes,
+}
+
+impl WorkerSuccess {
+    /** Deliver the encoder's last buffered bytes together with its completion.
+     * Larger writes have already passed through the bounded output channel. */
+    fn finish(rows: usize, content_type: &'static str, writer: io::BufWriter<ChannelSink>) -> Self {
+        let (_, tail) = writer.into_parts();
+        Self {
+            rows,
+            content_type,
+            tail: tail.expect("successful HTTP encoder").into(),
+        }
+    }
+}
+
+/** The worker's response events, ordered exactly as the encoder produced them. */
+enum OutputEvent {
+    Started {
+        content_type: &'static str,
+        chunk: Bytes,
+    },
+    Chunk(Bytes),
+    Finished {
+        content_type: &'static str,
+        tail: Bytes,
+    },
+    Failed(Error),
+}
+
+/** A worker channel and the acknowledgement that releases its process registration. */
+struct WorkerHandle {
+    events: async_mpsc::Receiver<OutputEvent>,
+    completion: oneshot::Sender<()>,
+}
+
+/** Streaming body state; dropping it acknowledges completion and cancels unfinished work. */
+struct ResponseStream {
+    events: async_mpsc::Receiver<OutputEvent>,
+    first: Option<Bytes>,
+    done: bool,
+    completion: Option<oneshot::Sender<()>>,
+    _resources: Arc<RequestResources>,
+}
+
+impl Drop for ResponseStream {
+    fn drop(&mut self) {
+        if let Some(completion) = self.completion.take() {
+            let _ = completion.send(());
+        }
+    }
+}
+
+/** Fixed response bodies use the same completion acknowledgement as streamed bodies. */
+#[derive(Clone)]
+struct ResponseCompletion {
+    _state: Arc<ResponseCompletionState>,
+}
+
+struct ResponseCompletionState(std::sync::Mutex<Option<oneshot::Sender<()>>>);
+
+impl Drop for ResponseCompletionState {
+    fn drop(&mut self) {
+        let completion = self
+            .0
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(completion) = completion {
+            let _ = completion.send(());
+        }
+    }
+}
+
+fn completion_extension(completion: oneshot::Sender<()>) -> ResponseCompletion {
+    ResponseCompletion {
+        _state: Arc::new(ResponseCompletionState(std::sync::Mutex::new(Some(
+            completion,
+        )))),
+    }
+}
+
+/** Parse and execute the root endpoint's single statement. */
+async fn root(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Extension(resources): Extension<Arc<RequestResources>>,
+    request: Request,
+) -> Response {
+    let client = request
+        .extensions()
+        .get::<ClientInfo>()
+        .cloned()
+        .unwrap_or_default();
+    let method = request.method().clone();
+    let raw_query = request.uri().query().map(str::to_owned);
+    let parameters = match parameters(raw_query.as_deref()) {
+        Ok(parameters) => parameters,
+        Err(error) => return request_error(&peer, error),
+    };
+    let read_only = method == Method::GET;
+    let request_database = parameters.database.clone();
+    let body = request.into_body();
+    if read_only && parameters.query.is_none() {
+        if let Err(error) = ensure_empty_body(body).await {
+            return request_error(&peer, error);
+        }
+        return text_response(StatusCode::OK, "Ok.\n");
+    }
+
+    let (work, inline, body) = if read_only {
+        let sql = parameters.query.expect("GET query was checked");
+        if let Err(error) = ensure_empty_body(body).await {
+            return request_error(&peer, error);
+        }
+        match parse_request_sql(sql, true) {
+            Ok((work, inline)) => (work, inline, Body::empty()),
+            Err(error) => return request_error(&peer, error),
+        }
+    } else if let Some(sql) = parameters.query {
+        match parse_request_sql(sql, false) {
+            Ok((work @ RequestWork::Query { .. }, inline)) => {
+                if let Err(error) = ensure_empty_body(body).await {
+                    return request_error(&peer, error);
+                }
+                (work, inline, Body::empty())
+            }
+            Ok((work, inline)) => (work, inline, body),
+            Err(error) => return request_error(&peer, error),
+        }
+    } else {
+        let bytes = match collect_body(body).await {
+            Ok(bytes) => bytes,
+            Err(error) => return request_error(&peer, error),
+        };
+        let sql = match String::from_utf8(bytes) {
+            Ok(sql) => sql,
+            Err(_) => {
+                return request_error(
+                    &peer,
+                    Error::new(ErrorCode::SyntaxError, "HTTP SQL body is not valid UTF-8"),
+                );
+            }
+        };
+        match parse_request_sql(sql, false) {
+            Ok((work, inline)) => (work, inline, Body::empty()),
+            Err(error) => return request_error(&peer, error),
+        }
+    };
+
+    let permit = match state.admission.queries.acquire() {
+        Some(permit) => permit,
+        None => {
+            return request_error(
+                &peer,
+                Error::new(
+                    ErrorCode::TooManyQueries,
+                    format!(
+                        "Too many simultaneous queries. Maximum: {}",
+                        state.admission.queries.limit()
+                    ),
+                ),
+            );
+        }
+    };
+    let id = QueryId::random();
+    let activity = resources
+        .connection
+        .as_ref()
+        .map(|connection| connection.start_query(id));
+    let cancellation = resources.cancellation.clone();
+    let (input, receiver) = if matches!(work, RequestWork::Insert { .. }) {
+        let (sender, receiver) = async_mpsc::channel(INPUT_CHUNKS);
+        (Some(sender), Some(receiver))
+    } else {
+        (None, None)
+    };
+    let worker = match spawn_worker(WorkerJob {
+        state,
+        peer,
+        client,
+        id,
+        _activity: activity,
+        _permit: permit,
+        cancellation,
+        database: request_database,
+        work,
+        input: receiver,
+        output: None,
+        finished: None,
+    }) {
+        Ok(worker) => worker,
+        Err(error) => return request_error(&peer, error),
+    };
+    if let Some(input) = input {
+        tokio::spawn(feed_input(body, inline, input));
+    }
+    streaming_response(worker, resources).await
+}
+
+/** URL parameters accepted by the SQL endpoint. */
+#[derive(Default)]
+struct Parameters {
+    query: Option<String>,
+    database: Option<String>,
+}
+
+/** Decode parameters and reject repeated or unsupported names. */
+fn parameters(raw: Option<&str>) -> coordinator::Result<Parameters> {
+    let mut parsed = Parameters::default();
+    for (name, value) in form_urlencoded::parse(raw.unwrap_or("").as_bytes()) {
+        let name = name.into_owned();
+        let value = value.into_owned();
+        let slot = match name.as_str() {
+            "query" => &mut parsed.query,
+            "database" => &mut parsed.database,
+            _ => {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    format!("Unknown HTTP parameter {name}"),
+                ));
+            }
+        };
+        if slot.replace(value).is_some() {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                format!("HTTP parameter {name} is repeated"),
+            ));
+        }
+    }
+    Ok(parsed)
+}
+
+/** Validate one statement and separate only POST's formatted INSERT payload. */
+fn parse_request_sql(sql: String, read_only: bool) -> coordinator::Result<(RequestWork, Vec<u8>)> {
+    let Some(prefix) = parse_statement_prefix(&sql)? else {
+        return Ok((
+            RequestWork::Query {
+                sql,
+                prefix: None,
+                read_only,
+            },
+            Vec::new(),
+        ));
+    };
+    let StatementPrefix::Statement {
+        consumed,
+        formatted_insert,
+        ..
+    } = &prefix
+    else {
+        return Ok((
+            RequestWork::Query {
+                sql,
+                prefix: Some(prefix),
+                read_only,
+            },
+            Vec::new(),
+        ));
+    };
+    if !parse(&sql[*consumed..])?.statements.is_empty() {
+        return Err(Error::new(
+            ErrorCode::SyntaxError,
+            "Multi-statements are not allowed",
+        ));
+    }
+    if !read_only && let Some(insert) = formatted_insert {
+        return Ok((
+            RequestWork::Insert {
+                prefix: insert.prefix.clone(),
+                format: insert.format.clone(),
+            },
+            insert.data.clone().into_bytes(),
+        ));
+    }
+    Ok((
+        RequestWork::Query {
+            sql,
+            prefix: Some(prefix),
+            read_only,
+        },
+        Vec::new(),
+    ))
+}
+
+/** Read a non-streaming SQL body without applying the native frame limit. */
+async fn collect_body(body: Body) -> coordinator::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut input = body.into_data_stream();
+    while let Some(frame) = input.next().await {
+        let frame = frame.map_err(body_error)?;
+        bytes.extend_from_slice(&frame);
+    }
+    Ok(bytes)
+}
+
+/** Reject a body that would otherwise be silently ignored. */
+async fn ensure_empty_body(body: Body) -> coordinator::Result<()> {
+    let mut input = body.into_data_stream();
+    while let Some(frame) = input.next().await {
+        if !frame.map_err(body_error)?.is_empty() {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "HTTP body is only accepted for POST SQL or formatted INSERT data",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/** Preserve an HTTP body transport failure as a server I/O error. */
+fn body_error(error: axum::Error) -> Error {
+    Error::new(
+        ErrorCode::IoError,
+        format!("Failed to read HTTP request body: {error}"),
+    )
+}
+
+/** Forward inline and streamed INSERT data through a bounded channel. */
+async fn feed_input(body: Body, inline: Vec<u8>, input: async_mpsc::Sender<InputEvent>) {
+    for chunk in inline.chunks(HTTP_CHUNK_BYTES) {
+        if input
+            .send(InputEvent::Data(Bytes::copy_from_slice(chunk)))
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+    let mut body = body.into_data_stream();
+    while let Some(frame) = body.next().await {
+        match frame {
+            Ok(frame) => {
+                for chunk in frame.chunks(HTTP_CHUNK_BYTES) {
+                    if input
+                        .send(InputEvent::Data(Bytes::copy_from_slice(chunk)))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+            Err(error) => {
+                let _ = input.send(InputEvent::Failed(body_error(error))).await;
+                return;
+            }
+        }
+    }
+    let _ = input.send(InputEvent::End).await;
+}
+
+/** One formatted INSERT input notification. */
+enum InputEvent {
+    Data(Bytes),
+    End,
+    Failed(Error),
+}
+
+/** Everything owned by one blocking SQL worker for its complete response lifetime. */
+struct WorkerJob {
+    state: Arc<HttpState>,
+    peer: SocketAddr,
+    client: ClientInfo,
+    id: QueryId,
+    _activity: Option<QueryGuard>,
+    _permit: Permit,
+    cancellation: QueryCancellation,
+    database: Option<String>,
+    work: RequestWork,
+    input: Option<async_mpsc::Receiver<InputEvent>>,
+    output: Option<async_mpsc::Sender<OutputEvent>>,
+    finished: Option<oneshot::Receiver<()>>,
+}
+
+/** Queue blocking execution on a persistent worker and its independent session. */
+fn spawn_worker(mut job: WorkerJob) -> coordinator::Result<WorkerHandle> {
+    let (output, events) = async_mpsc::channel(OUTPUT_CHUNKS);
+    let (completion, finished) = oneshot::channel();
+    job.output = Some(output);
+    job.finished = Some(finished);
+    let jobs = Arc::clone(&job.state.workers.jobs);
+    jobs.send(job)?;
+    Ok(WorkerHandle { events, completion })
+}
+
+/** Execute and log one request, then wait until its response lifetime ends. */
+fn run_worker(job: WorkerJob, db: &mut Connection) {
+    let WorkerJob {
+        state,
+        peer,
+        client,
+        id,
+        _activity,
+        _permit,
+        cancellation,
+        database,
+        work,
+        input,
+        output,
+        finished,
+    } = job;
+    let output = output.expect("worker output is installed");
+    let finished = finished.expect("worker completion is installed");
+    let user = client.user.clone();
+    let _query_context = ErrorQueryContext::enter(id.to_string());
+    let logged = match &work {
+        RequestWork::Query { sql, .. } => sql.trim_end().to_owned(),
+        RequestWork::Insert { prefix, format } => format!("{prefix} FORMAT {format}"),
+    };
+    let statement = match &work {
+        RequestWork::Query {
+            prefix: Some(coordinator_sql::StatementPrefix::Statement { statement, .. }),
+            ..
+        } => coordinator_sql::query_kind(statement),
+        RequestWork::Query { sql, .. } => coordinator_sql::parse(sql)
+            .ok()
+            .and_then(|ast| ast.statements.first().map(coordinator_sql::query_kind))
+            .unwrap_or("Unknown"),
+        RequestWork::Insert { .. } => "Insert",
+    };
+    EXECUTE_QUERY.write(
+        Level::Debug,
+        Some(&id),
+        format_args!("(from {peer})\n{}", KeepLines(&logged)),
+    );
+    let started = Instant::now();
+    let access: Arc<dyn coordinator::SelectAccess> = state.users.clone();
+    if let Err(error) = db.reset_for_request(database.as_deref(), access) {
+        send_outcome(&output, id, &peer, &user, statement, &logged, started, Err(error));
+        return;
+    }
+    db.begin_query(id, client, cancellation.clone());
+    let outcome = match work {
+        RequestWork::Query {
+            sql: _,
+            prefix,
+            read_only,
+        } => execute_query(db, prefix, read_only, &output),
+        RequestWork::Insert { prefix, format } => execute_insert(
+            db,
+            &prefix,
+            &format,
+            input.expect("formatted INSERT has an input channel"),
+            &cancellation,
+        ),
+    };
+    let outcome = match outcome {
+        Err(error) if cancellation.is_cancelled() && error.error_code() == ErrorCode::IoError => {
+            Err(cancelled_error())
+        }
+        outcome => outcome,
+    };
+    send_outcome(&output, id, &peer, &user, statement, &logged, started, outcome);
+    let _ = finished.blocking_recv();
+    db.finish_query();
+}
+
+/** Stream one query through the shared output renderer. */
+fn execute_query(
+    db: &mut Connection,
+    prefix: Option<StatementPrefix>,
+    read_only: bool,
+    output: &async_mpsc::Sender<OutputEvent>,
+) -> coordinator::Result<WorkerSuccess> {
+    let mut query = db.query_stream_prefix(prefix, read_only)?;
+    let metadata = query.metadata().clone();
+    let format = metadata
+        .output_format
+        .as_deref()
+        .map(Format::resolve)
+        .transpose()?
+        .unwrap_or(Format::TSV);
+    let columns = schema(&metadata.columns, &metadata.types);
+    if format.name() == Format::JSON_LINES.name() {
+        let writer = coordinator_output::JsonLinesWriter::new(&columns);
+        let sink = ChannelSink::new(output.clone(), format.content_type());
+        let mut out = io::BufWriter::with_capacity(HTTP_CHUNK_BYTES, sink);
+        let mut rows = 0;
+        while let Some(batch) = query.next_block_batch()? {
+            rows += batch.block.rows();
+            writer.write_block(&batch.block, &mut out)?;
+        }
+        return Ok(WorkerSuccess::finish(rows, format.content_type(), out));
+    }
+    let mut source = FnBatchSource::new(columns, || {
+        query.next_batch().map(|batch| {
+            batch.map(|batch| OwnedBatch {
+                first_row: batch.first_row,
+                rows: batch.rows,
+            })
+        })
+    });
+    let sink = ChannelSink::new(output.clone(), format.content_type());
+    let mut out = io::BufWriter::with_capacity(HTTP_CHUNK_BYTES, sink);
+    let rendered = coordinator_output::render(
+        &mut source,
+        format,
+        Style::Plain,
+        &metadata.format_options,
+        &mut out,
+    )?;
+    Ok(WorkerSuccess::finish(
+        rendered.rows,
+        format.content_type(),
+        out,
+    ))
+}
+
+/** Consume formatted input and publish it through the existing batch API. */
+fn execute_insert(
+    db: &mut Connection,
+    prefix: &str,
+    format: &str,
+    mut input: async_mpsc::Receiver<InputEvent>,
+    cancellation: &QueryCancellation,
+) -> coordinator::Result<WorkerSuccess> {
+    let result = insert_inner(db, prefix, format, &mut input, cancellation);
+    if result.is_err() {
+        db.abort_batch();
+    }
+    result?;
+    Ok(WorkerSuccess {
+        rows: 0,
+        content_type: Format::TSV.content_type(),
+        tail: Bytes::new(),
+    })
+}
+
+/** The fallible INSERT loop, separated so every failure aborts unpublished state. */
+fn insert_inner(
+    db: &mut Connection,
+    prefix: &str,
+    format: &str,
+    input: &mut async_mpsc::Receiver<InputEvent>,
+    cancellation: &QueryCancellation,
+) -> coordinator::Result<()> {
+    let mut decoder = InsertDecoder::new(format)?;
+    let initial = if decoder.is_binary() {
+        db.query_batch_bytes_with_settings(prefix, format, &[], &[], false)
+    } else {
+        db.query_batch_raw_records_with_settings(prefix, format, &[], &[], false)
+    };
+    match initial {
+        Err(error) if error.error_code() == ErrorCode::UnsupportedFeature => {}
+        Err(error) => return Err(error),
+        Ok(_) => {}
+    }
+    let mut rows = Vec::new();
+    let mut batch_bytes = 0usize;
+    loop {
+        if cancellation.is_cancelled() {
+            return Err(cancelled_error());
+        }
+        match input.blocking_recv() {
+            Some(InputEvent::Data(data)) => {
+                if decoder.is_binary() {
+                    db.query_batch_bytes_with_settings(prefix, format, &data, &[], false)?;
+                } else {
+                    let decoded = decoder.push(&data)?;
+                    append_insert_rows(
+                        db,
+                        prefix,
+                        format,
+                        &[],
+                        &mut rows,
+                        &mut batch_bytes,
+                        decoded,
+                    )?;
+                }
+            }
+            Some(InputEvent::End) => {
+                if decoder.is_binary() {
+                    db.query_batch_bytes_with_settings(prefix, format, &[], &[], true)?;
+                } else {
+                    let decoded = decoder.finish()?;
+                    append_insert_rows(
+                        db,
+                        prefix,
+                        format,
+                        &[],
+                        &mut rows,
+                        &mut batch_bytes,
+                        decoded,
+                    )?;
+                    flush_insert_rows(db, prefix, format, &[], &mut rows, true)?;
+                }
+                return Ok(());
+            }
+            Some(InputEvent::Failed(error)) => return Err(error),
+            None => return Err(cancelled_error()),
+        }
+    }
+}
+
+/** Error shared by explicit cancellation and a disconnected request body. */
+fn cancelled_error() -> Error {
+    Error::new(ErrorCode::QueryWasCancelled, "Query was cancelled")
+}
+
+/** A bounded `Write` destination that marks the first encoded chunk. */
+struct ChannelSink {
+    output: async_mpsc::Sender<OutputEvent>,
+    content_type: &'static str,
+    started: bool,
+}
+
+impl ChannelSink {
+    fn new(output: async_mpsc::Sender<OutputEvent>, content_type: &'static str) -> Self {
+        Self {
+            output,
+            content_type,
+            started: false,
+        }
+    }
+}
+
+impl Write for ChannelSink {
+    fn write(&mut self, mut bytes: &[u8]) -> io::Result<usize> {
+        let len = bytes.len();
+        while !bytes.is_empty() {
+            let size = bytes.len().min(HTTP_CHUNK_BYTES);
+            let chunk = Bytes::copy_from_slice(&bytes[..size]);
+            let event = if self.started {
+                OutputEvent::Chunk(chunk)
+            } else {
+                self.started = true;
+                OutputEvent::Started {
+                    content_type: self.content_type,
+                    chunk,
+                }
+            };
+            self.output
+                .blocking_send(event)
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "HTTP response closed"))?;
+            bytes = &bytes[size..];
+        }
+        Ok(len)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/** Log and send the terminal worker event without replacing its original error. */
+fn send_outcome(
+    output: &async_mpsc::Sender<OutputEvent>,
+    id: QueryId,
+    peer: &SocketAddr,
+    user: &str,
+    statement: &str,
+    logged: &str,
+    started: Instant,
+    outcome: coordinator::Result<WorkerSuccess>,
+) {
+    let elapsed = started.elapsed();
+    let (succeeded, error_code) = match &outcome {
+        Ok(_) => (true, None),
+        Err(error) => (false, Some(error.error_code())),
+    };
+    crate::audit::query(
+        "http",
+        user,
+        &peer.to_string(),
+        id,
+        statement,
+        succeeded,
+        error_code,
+        elapsed,
+    );
+    match outcome {
+        Ok(success) => {
+            EXECUTE_QUERY.write(
+                Level::Debug,
+                Some(&id),
+                format_args!(
+                    "Query finished: {} (from {peer})",
+                    summary(success.rows, elapsed)
+                ),
+            );
+            let _ = output.blocking_send(OutputEvent::Finished {
+                content_type: success.content_type,
+                tail: success.tail,
+            });
+        }
+        Err(error) => {
+            EXECUTE_QUERY.write(
+                Level::Error,
+                Some(&id),
+                format_args!(
+                    "{} (from {peer}) (in query: {}) (elapsed: {:.3} sec)",
+                    OneLine(&error),
+                    OneLine(logged),
+                    elapsed.as_secs_f64()
+                ),
+            );
+            let _ = output.blocking_send(OutputEvent::Failed(error));
+        }
+    }
+}
+
+/** Wait for early completion, then stream chunks until clean EOF or a late failure. */
+async fn streaming_response(worker: WorkerHandle, resources: Arc<RequestResources>) -> Response {
+    let WorkerHandle {
+        mut events,
+        completion,
+    } = worker;
+    let first = events.recv().await;
+    let (status, content_type, first, done) = match first {
+        Some(OutputEvent::Started {
+            content_type,
+            chunk,
+        }) => (StatusCode::OK, content_type, Some(chunk), false),
+        Some(OutputEvent::Finished { content_type, tail }) => (
+            StatusCode::OK,
+            content_type,
+            (!tail.is_empty()).then_some(tail),
+            true,
+        ),
+        Some(OutputEvent::Failed(error)) => {
+            let mut response = query_error_response(error);
+            response
+                .extensions_mut()
+                .insert(completion_extension(completion));
+            return response;
+        }
+        Some(OutputEvent::Chunk(_)) => {
+            let error = Error::internal("HTTP worker sent a chunk before starting the response");
+            let mut response = query_error_response(error);
+            response
+                .extensions_mut()
+                .insert(completion_extension(completion));
+            return response;
+        }
+        None => {
+            let mut response = query_error_response(Error::internal(
+                "HTTP query worker ended without a response",
+            ));
+            response
+                .extensions_mut()
+                .insert(completion_extension(completion));
+            return response;
+        }
+    };
+    let length = done.then(|| first.as_ref().map_or(0, Bytes::len));
+    let state = ResponseStream {
+        events,
+        first,
+        done,
+        completion: Some(completion),
+        _resources: resources,
+    };
+    let body = stream::unfold(state, |mut state| async move {
+        if let Some(first) = state.first.take() {
+            return Some((Ok(first), state));
+        }
+        if state.done {
+            return None;
+        }
+        let event = state.events.recv().await;
+        match event {
+            Some(OutputEvent::Chunk(chunk)) | Some(OutputEvent::Started { chunk, .. }) => {
+                Some((Ok(chunk), state))
+            }
+            Some(OutputEvent::Finished { tail, .. }) => {
+                state.done = true;
+                (!tail.is_empty()).then_some((Ok(tail), state))
+            }
+            Some(OutputEvent::Failed(error)) => {
+                state.done = true;
+                Some((Err(error), state))
+            }
+            None => {
+                state.done = true;
+                Some((
+                    Err(Error::internal("HTTP response ended without completion")),
+                    state,
+                ))
+            }
+        }
+    });
+    let mut response = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    if let Some(length) = length {
+        response = response.header(header::CONTENT_LENGTH, length);
+    }
+    response
+        .body(Body::from_stream(body))
+        .expect("format metadata supplies valid response headers")
+}
+
+/**
+ * Allow browser SQL requests from any origin without cookies.
+ * Preflight bypasses authentication; actual requests keep the existing Basic policy.
+ */
+async fn cors(request: Request, next: Next) -> Response {
+    if request.uri().path() != "/" {
+        return next.run(request).await;
+    }
+    if request.method() == Method::OPTIONS {
+        let mut response = Response::new(Body::empty());
+        *response.status_mut() = StatusCode::NO_CONTENT;
+        add_cors_headers(response.headers_mut());
+        return response;
+    }
+    let mut response = next.run(request).await;
+    add_cors_headers(response.headers_mut());
+    response
+}
+
+fn add_cors_headers(headers: &mut HeaderMap) {
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, OPTIONS"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("Authorization, Content-Type"),
+    );
+}
+
+/**
+ * Verify Basic credentials and register request resources before calling the handler.
+ * `/ping` bypasses this middleware; with no configured users, the identity is `default`.
+ */
+async fn authenticate(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let credentials = if state.users.is_empty() {
+        ConsoleCredentials {
+            username: "default".to_owned(),
+            password: String::new(),
+        }
+    } else {
+        match authenticate_user(&state.users, request.headers(), &peer.to_string()) {
+            Ok(credentials) => credentials,
+            Err(error) => {
+                return error_response(&peer.to_string(), StatusCode::UNAUTHORIZED, error, true);
+            }
+        }
+    };
+    let user = credentials.username.clone();
+    let permit = if request.uri().path().starts_with("/play") {
+        state.admission.connections.uncounted()
+    } else {
+        let Some(permit) = state.admission.connections.acquire() else {
+            let error = Error::new(
+                ErrorCode::TooManyConnections,
+                format!(
+                    "Too many simultaneous connections. Maximum: {}",
+                    state.admission.connections.limit()
+                ),
+            );
+            return error_response(
+                &peer.to_string(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                error,
+                false,
+            );
+        };
+        permit
+    };
+    let connection = state
+        .connections
+        .register_http(peer, state.local, &user, unix_seconds());
+    let method = match *request.method() {
+        Method::GET => 1,
+        Method::POST => 2,
+        _ => 0,
+    };
+    let user_agent = request
+        .headers()
+        .get(header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    request.extensions_mut().insert(http_client_info(
+        peer,
+        state.local,
+        &user,
+        method,
+        &user_agent,
+    ));
+    request.extensions_mut().insert(credentials);
+    let resources = Arc::new(RequestResources {
+        _permit: permit,
+        connection,
+        cancellation: QueryCancellation::default(),
+    });
+    request.extensions_mut().insert(Arc::clone(&resources));
+    let mut response = next.run(request).await;
+    response.extensions_mut().insert(resources);
+    response
+}
+
+/** Verify one Authorization header; URL parameters are never a credential source. */
+fn authenticate_user(
+    users: &Users,
+    headers: &HeaderMap,
+    peer: &str,
+) -> Result<ConsoleCredentials, Error> {
+    let required = || {
+        Error::new(
+            ErrorCode::AuthenticationRequired,
+            "HTTP access requires Basic authentication",
+        )
+    };
+    let failed = || {
+        Error::new(
+            ErrorCode::AuthenticationFailed,
+            "HTTP Basic authentication failed",
+        )
+    };
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let value = values.next().ok_or_else(required)?;
+    if values.next().is_some() {
+        return Err(failed());
+    }
+    let value = value.to_str().map_err(|_| required())?;
+    let (scheme, encoded) = value.split_once(' ').ok_or_else(required)?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return Err(required());
+    }
+    let decoded = BASE64.decode(encoded).map_err(|_| failed())?;
+    let decoded = String::from_utf8(decoded).map_err(|_| failed())?;
+    let (username, password) = decoded.split_once(':').ok_or_else(failed)?;
+    let authentication = users.authenticate(username, password);
+    crate::audit::authentication(
+        "http",
+        username,
+        peer,
+        authentication.is_ok(),
+        authentication.as_ref().err().map(Error::error_code),
+    );
+    authentication?;
+    Ok(ConsoleCredentials {
+        username: username.to_owned(),
+        password: password.to_owned(),
+    })
+}
+
+/** Map a known error cause to its early HTTP status without inspecting message text. */
+fn error_status(error: &Error) -> StatusCode {
+    match error.error_code() {
+        ErrorCode::ReadOnly | ErrorCode::AccessDenied => StatusCode::FORBIDDEN,
+        ErrorCode::TooManyConnections | ErrorCode::TooManyQueries => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+        ErrorCode::TimeoutExceeded => StatusCode::GATEWAY_TIMEOUT,
+        ErrorCode::IoError | ErrorCode::InternalError => StatusCode::INTERNAL_SERVER_ERROR,
+        _ => StatusCode::BAD_REQUEST,
+    }
+}
+
+/** Log a request-layer error and return its complete line. */
+fn request_error(peer: &SocketAddr, error: Error) -> Response {
+    let status = error_status(&error);
+    error_response(&peer.to_string(), status, error, false)
+}
+
+/** Return an already logged SQL error without duplicate HTTPHandler logging. */
+fn query_error_response(error: Error) -> Response {
+    text_response(error_status(&error), &format!("{}\n", OneLine(&error)))
+}
+
+/** Return and log the complete error line without credentials or forwarding headers. */
+fn error_response(peer: &str, status: StatusCode, error: Error, challenge: bool) -> Response {
+    HTTP_HANDLER.error(format_args!("{} (from {peer})", OneLine(&error)));
+    let mut response = text_response(status, &format!("{}\n", OneLine(&error)));
+    if challenge {
+        response.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Basic realm=\"CoordinatorDB\""),
+        );
+    }
+    response
+}
+
+/** A generated JSON response without reflection of untrusted markup. */
+fn json_response(text: &str) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from(text.to_owned()))
+        .expect("JSON response headers are valid")
+}
+
+/** A UTF-8 text response with no additional buffering. */
+fn text_response(status: StatusCode, text: &str) -> Response {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .body(Body::from(text.to_owned()))
+        .expect("static response headers are valid")
+}

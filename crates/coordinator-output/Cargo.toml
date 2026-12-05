@@ -1,0 +1,18 @@
+[package]
+name = "coordinator-output"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+coordinator-types = { path = "../coordinator-types" }
+coordinator-fileformat = { path = "../coordinator-fileformat" }
+coordinator-columns = { path = "../coordinator-columns" }
+coordinator-arrow = { path = "../coordinator-arrow" }
+unicode-width = { version = "0.2.2", default-features = false }
+tempfile = "=3.27.0"
+itoa = "1"
+ryu = "1"

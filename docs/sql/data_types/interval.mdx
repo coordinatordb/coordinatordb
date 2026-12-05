@@ -1,0 +1,110 @@
+---
+title: "Interval Types"
+description: "Represent calendar and fixed-duration intervals from IntervalNanosecond to IntervalYear."
+---
+
+Interval types represent signed 64-bit durations in a specific time unit, used for date and timestamp arithmetic, TTL expiration rules, and time-series window intervals.
+
+## Interval Families
+
+CoordinatorDB defines 11 interval types, grouped into **fixed-length** intervals (exact nanosecond multiples) and **calendar** intervals (month-based durations whose length varies by month or leap year):
+
+| Type | Category | Unit Length | Literal Keyword | Constructor Function |
+| --- | --- | --- | --- | --- |
+| `IntervalNanosecond` | Fixed | 1 ns | `INTERVAL n NANOSECOND` | `to_interval_nanosecond(n)` |
+| `IntervalMicrosecond` | Fixed | 1,000 ns | `INTERVAL n MICROSECOND` | `to_interval_microsecond(n)` |
+| `IntervalMillisecond` | Fixed | 1,000,000 ns | `INTERVAL n MILLISECOND` | `to_interval_millisecond(n)` |
+| `IntervalSecond` | Fixed | 1 second | `INTERVAL n SECOND` | `to_interval_second(n)` |
+| `IntervalMinute` | Fixed | 60 seconds | `INTERVAL n MINUTE` | `to_interval_minute(n)` |
+| `IntervalHour` | Fixed | 3,600 seconds | `INTERVAL n HOUR` | `to_interval_hour(n)` |
+| `IntervalDay` | Fixed | 86,400 seconds | `INTERVAL n DAY` | `to_interval_day(n)` |
+| `IntervalWeek` | Fixed | 7 days | `INTERVAL n WEEK` | `to_interval_week(n)` |
+| `IntervalMonth` | Calendar | 1 calendar month | `INTERVAL n MONTH` | `to_interval_month(n)` |
+| `IntervalQuarter` | Calendar | 3 calendar months | `INTERVAL n QUARTER` | `to_interval_quarter(n)` |
+| `IntervalYear` | Calendar | 12 calendar months | `INTERVAL n YEAR` | `to_interval_year(n)` |
+
+All 11 type names are **case-sensitive**, take no arguments, store a signed 64-bit count (`Int64`), and default to `0`.
+
+## Examples
+
+### Date and Timestamp Arithmetic
+
+```sql
+SELECT
+    to_date('2026-01-31') + INTERVAL 1 MONTH AS next_month,
+    to_datetime('2026-03-15 10:00:00') - INTERVAL 2 HOUR AS two_hours_earlier,
+    to_datetime64('2026-03-15 10:00:00.000', 3) + INTERVAL 250 MILLISECOND AS plus_ms;
+```
+
+| next_month | two_hours_earlier | plus_ms |
+| --- | --- | --- |
+| 2026-02-28 | 2026-03-15 08:00:00 | 2026-03-15 10:00:00.250 |
+
+You can also use the string literal form `INTERVAL 'n unit'` or the `to_interval_*` constructor functions:
+
+```sql
+CREATE TABLE orders (
+    id UInt64,
+    created_at DateTime,
+    retention_days UInt16
+) ENGINE = MergeColumns
+ORDER BY id;
+
+INSERT INTO orders VALUES
+    (1, '2026-03-15 10:00:00', 30),
+    (2, '2026-03-16 14:30:00', 90);
+
+SELECT
+    id,
+    created_at + to_interval_day(retention_days) AS expires_at
+FROM orders
+ORDER BY id;
+```
+
+| id | expires_at |
+| ---: | --- |
+| 1 | 2026-04-14 10:00:00 |
+| 2 | 2026-06-14 14:30:00 |
+
+### Storing Intervals and Using TTL
+
+Intervals can be used in expressions, table columns, and `MergeColumns` TTL rules:
+
+```sql
+CREATE TABLE events (
+    id UInt64,
+    created_at DateTime,
+    timeout IntervalSecond
+) ENGINE = MergeColumns
+ORDER BY (created_at, id)
+TTL created_at + INTERVAL 30 DAY;
+
+INSERT INTO events VALUES
+    (1, now(), to_interval_second(30)),
+    (2, now(), to_interval_second(90));
+
+SELECT
+    id,
+    created_at + timeout AS deadline
+FROM events
+ORDER BY id;
+```
+
+| id | deadline |
+| ---: | --- |
+| 1 | 2026-12-04 06:17:46 |
+| 2 | 2026-12-04 06:18:46 |
+
+## Supertypes and Restrictions
+
+- **Combining fixed intervals**: Fixed-length intervals (`IntervalNanosecond` through `IntervalWeek`) combine to the finest unit present (for example, `IntervalHour` and `IntervalMinute` widen to `IntervalMinute`).
+- **Combining calendar intervals**: Calendar intervals (`IntervalMonth`, `IntervalQuarter`, `IntervalYear`) combine to the finest calendar unit present (for example, `IntervalYear` and `IntervalMonth` widen to `IntervalMonth`).
+- **Fixed vs. calendar intervals**: Because months and years do not have a fixed number of days, mixing a fixed interval (such as `IntervalDay`) with a calendar interval (such as `IntervalMonth`) has no common supertype (`NO_COMMON_TYPE`).
+- **JSON typed paths**: Interval types cannot be declared as typed paths inside a `JSON(...)` type definition.
+
+## See Also
+
+- [Date Types](./date.mdx)
+- [DateTime Types and Time Zones](./datetime.mdx)
+- [TTL (Time-To-Live)](../../storage/ttl.mdx)
+- [Date and Time Functions](../functions/date_and_time.mdx)

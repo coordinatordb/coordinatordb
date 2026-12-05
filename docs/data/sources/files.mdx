@@ -1,0 +1,126 @@
+---
+title: "Files and Filesystem"
+description: "Read local files, globs, and compressed archives under user_files with file(), fileCluster(), and filesystem()."
+---
+
+CoordinatorDB reads local files and inspects directory trees through three table functions confined to the server's `user_files` directory (located inside the configured `data_dir`): `file()`, `fileCluster()`, and `filesystem()`.
+
+## Quick Examples
+
+Query a single compressed CSV file:
+
+```sql
+SELECT id, customer, amount
+FROM file('orders.csv.gz', 'csv_with_column_names')
+WHERE amount >= 50;
+```
+
+Query multiple Parquet files matched by a glob:
+
+```sql
+SELECT count(*), sum(amount)
+FROM file('exports/orders_2026_*.parquet');
+```
+
+List files under `user_files` without reading their contents:
+
+```sql
+SELECT name, type, size, modification_time
+FROM filesystem('exports')
+WHERE type = 'regular'
+ORDER BY name;
+```
+
+## `file()`
+
+### Syntax
+
+```sql
+file(path [, format] [, structure] [, compression])
+```
+
+| Argument | Required | Description |
+|---|:---:|---|
+| `path` | Yes | Relative path string, glob pattern, or constant `Array(String)` of paths/patterns inside `user_files`. |
+| `format` | No | Built-in input format name (identifier or string literal). When omitted, inferred from the filename extension after stripping any compression suffix. |
+| `structure` | No | Explicit SQL schema (`'col1 Type1, col2 Type2'`). When omitted, inferred from the first matching file. |
+| `compression` | No | `'auto'` (default), `'none'`, `'gzip'`/`'gz'`, or `'zstd'`/`'zst'`. `'auto'` detects `.gz`, `.gzip`, `.zst`, and `.zstd` from the path suffix. |
+
+### Path Patterns and Globs
+
+`file()` supports multiple files through either an array of paths or shell-style globs:
+
+- `*` — Matches any characters within a single path segment (does not cross `/`).
+- `**` — Matches across directories recursively.
+- `?` — Matches a single character (other than `/`).
+- `{a,b}` — Alternation between comma-separated patterns.
+- `{start..end}` — Numeric range expansion (up to 100,000 values, e.g., `part_{1..10}.csv`).
+
+```sql
+-- Array of explicit files
+SELECT * FROM file(['jan.parquet', 'feb.parquet']);
+
+-- Brace expansion and recursive glob
+SELECT count(*) FROM file('logs/2026/{01..03}/**/*.jsonl.zst', 'json_lines');
+```
+
+Matched glob paths are processed in sorted lexicographical order.
+
+### Path Confinement and Security
+
+- Every path must stay inside the configured `user_files` directory. Absolute paths, `..` traversal, and symlinks pointing outside `user_files` fail with `INVALID_ARGUMENT`.
+- Local file sources require a persistent database directory (`data_dir`); in-memory connections without a configured data directory fail with `CONFIGURATION_ERROR`.
+- Private `.playground` upload directories are excluded from ordinary globs and isolated per authenticated user.
+
+## `fileCluster()`
+
+`fileCluster()` reads local files through the built-in `'default'` cluster (the current server):
+
+```sql
+fileCluster('default', path, format, structure [, compression])
+```
+
+```sql
+SELECT id, name
+FROM fileCluster('default', 'users.csv', 'csv_with_column_names', 'id UInt64, name String')
+ORDER BY id;
+```
+
+Only the `'default'` cluster is supported; any other cluster name fails with `CLUSTER_DOESNT_EXIST`.
+
+## `filesystem()`
+
+`filesystem([path])` recursively lists directory entries inside `user_files` (starting at `user_files` itself when `path` is omitted, or at a relative subdirectory/file path):
+
+```sql
+SELECT path, name, type, size
+FROM filesystem()
+WHERE type = 'regular'
+ORDER BY size DESC;
+```
+
+### Returned Columns
+
+| Column | Type | Notes |
+|---|---|---|
+| `path` | `String` | Parent directory path of the entry |
+| `name` | `String` | Entry filename |
+| `type` | `Enum8('none' = 0, 'not_found' = 1, 'regular' = 2, 'directory' = 3, 'symlink' = 4, 'block' = 5, 'character' = 6, 'fifo' = 7, 'socket' = 8, 'unknown' = 9)` | Filesystem entry kind |
+| `size` | `Nullable(UInt64)` | File size in bytes for regular files; `NULL` otherwise |
+| `depth` | `UInt16` | Nesting depth from the requested root (`0` for the root itself) |
+| `modification_time` | `Nullable(DateTime64(6))` | Last modification timestamp (microsecond precision) |
+| `is_symlink` | `Bool` | Whether the entry is a symbolic link |
+| `content` | `Nullable(String)` | Raw file contents for regular files; read lazily **only when selected** |
+| `owner_read`, `owner_write`, `owner_exec` | `Bool` | Owner Unix permission bits |
+| `group_read`, `group_write`, `group_exec` | `Bool` | Group Unix permission bits |
+| `others_read`, `others_write`, `others_exec` | `Bool` | Others Unix permission bits |
+| `set_gid`, `set_uid`, `sticky_bit` | `Bool` | Special Unix mode bits |
+
+> A hidden alias column `file` (`String`) maps to `name` when referenced explicitly (`SELECT file FROM filesystem()`), and is omitted from `SELECT *`.
+
+## See Also
+
+- [Data Sources](overview.mdx)
+- [Data Formats](../formats/overview.mdx)
+- [HTTP and HTTPS URLs](urls.mdx)
+- [Playground Import](../../clients/playground/import.mdx)

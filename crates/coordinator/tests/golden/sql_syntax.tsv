@@ -1,0 +1,6 @@
+SELECT hex('\a\b\e\f\n\r\t\v\0\xFF'),hex('\q'),hex('\='),hex('\%'),hex('\_')	String	String	String	String	String\n07081B0C0A0D090B00FF	5C71	3D	5C25	5C5F
+SELECT hex(x'F'),hex(x'ABC'),hex(b'101'),hex(b'111111111')	String	String	String	String\n0F	0ABC	05	01FF
+SELECT 1 AS $id,2 AS `a\`b`,3 AS "a\"b"	UInt8	UInt8	UInt8\n1	2	3
+SELECT 1 IN tuple(),1 IN tuple(1,2),3 NOT IN array(1,2),1 IN abs(1)	UInt8	UInt8	UInt8	UInt8\n0	1	1	1
+SELECT (1,2) IN tuple((1,2),(2,3)),(1,2) IN tuple(1,2)	UInt8	UInt8\n1	1
+SELECT NULL IS NULL,NULL IS NOT NULL,1 IS TRUE,0 IS FALSE	UInt8	UInt8	UInt8	UInt8\n1	0	1	1

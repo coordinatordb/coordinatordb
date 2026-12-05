@@ -1,0 +1,143 @@
+# TYPE<TAB>EXPR: the value of EXPR cast to TYPE, or along the chain `T1>T2`.
+# Unsigned integers
+UInt8	0
+UInt8	255
+UInt16	65535
+UInt32	4294967295
+UInt64	18446744073709551615
+UInt128	'340282366920938463463374607431768211455'
+UInt128	'18446744073709551616'
+UInt256	'115792089237316195423570985008687907853269984665640564039457584007913129639935'
+UInt256	'340282366920938463463374607431768211456'
+Bool	true
+Bool	false
+# Signed integers
+Int8	-128
+Int16	-32768
+Int32	-2147483648
+Int64	-9223372036854775808
+Int128	'-170141183460469231731687303715884105728'
+Int128	-1
+Int256	'-57896044618658097711785492504343953926634992332820282019728792003956564819968'
+Int256	'12345678901234567890123456789012345678901234567890'
+# Floats
+BFloat16	1.5
+BFloat16	-0.0078125
+Float32	-0.1
+Float32	'inf'
+Float64	1e308
+Float64	-0.
+Float64	'-inf'
+Float64	5e-324
+# Decimals
+Decimal(9, 2)	'-1234567.89'
+Decimal(18, 4)	'99999999999999.9999'
+Decimal(38, 10)	'-1234567890123456789012345678.0123456789'
+Decimal(76, 3)	'-1.5'
+Decimal(76, 0)	'9999999999999999999999999999999999999999999999999999999999999999999999999999'
+# Text
+String	''
+String	'a\tb\\c\'d\n'
+String	'café'
+FixedString(3)	'ab'
+FixedString(1)	'\0'
+# Dates and times
+Date	'1970-01-01'
+Date	'2149-06-06'
+Date32	'1900-01-01'
+Date32	'2299-12-31'
+DateTime	'2106-02-07 06:28:15'
+DateTime('Asia/Kolkata')	'2020-01-01 00:00:00'
+DateTime64(3, 'Asia/Kolkata')	'2020-01-01 00:00:00.123'
+DateTime64(9, 'UTC')	'2262-04-11 23:47:16.854775807'
+DateTime64(0)	'1900-01-01 00:00:00'
+DateTime64(6)	'1969-12-31 23:59:59.5'
+Time	'-999:59:59'
+Time	'12:34:56'
+Time64(3)	'12:34:56.789'
+Time64(9)	'-1:00:00.000000001'
+IntervalSecond	toIntervalSecond(-5)
+IntervalYear	toIntervalYear(3)
+# Identifiers and addresses
+UUID	'61f0c404-5cb3-11e7-907b-a6006ad3dba0'
+UUID	'00000000-0000-0000-0000-000000000001'
+IPv4	'1.2.3.4'
+IPv4	'255.255.255.255'
+IPv6	'2001:db8::1'
+IPv6	'::ffff:1.2.3.4'
+# Enums
+Enum8('a' = -1, 'b' = 2)	'a'
+Enum8('a' = -128, 'b' = 127)	'b'
+Enum16('x' = -1000, 'y' = 1000)	'x'
+# Wrappers
+Nullable(UInt8)	NULL
+Nullable(UInt8)	7
+Nullable(String)	NULL
+Nullable(Decimal(76, 2))	'1.25'
+LowCardinality(String)	'x'
+LowCardinality(Nullable(String))	NULL
+LowCardinality(Nullable(String))	'y'
+LowCardinality(FixedString(2))	'ab'
+LowCardinality(UInt8)	9
+SimpleAggregateFunction(sum, UInt64)	5
+SimpleAggregateFunction(anyLast, Nullable(String))	NULL
+# Arrays
+Array(UInt8)	[]
+Array(Nullable(String))	['a', NULL]
+Array(Array(Int32))	[[1], [], [-1, 2]]
+Array(UUID)	['61f0c404-5cb3-11e7-907b-a6006ad3dba0']
+Array(Tuple())	[(), ()]
+Array(LowCardinality(Nullable(String)))	['a', NULL, 'a']
+# Tuples
+Tuple(UInt8, String)	(1, 'x')
+Tuple(a Nullable(Int8), b Array(UInt8))	(NULL, [1, 2])
+Tuple(Decimal(18, 2), UUID, IPv6)	('1.5', '61f0c404-5cb3-11e7-907b-a6006ad3dba0', '::1')
+Tuple(Tuple(String, Nullable(Float64)))	(('a', NULL),)
+# Maps
+Map(String, UInt64)	map('a', 1, 'b', 2)
+Map(String, UInt64)	map()
+Map(UInt8, Array(Nullable(String)))	map(1, ['x', NULL])
+Map(LowCardinality(String), Nullable(UInt8))	map('k', NULL)
+# Nested
+Nested(a UInt8, b String)	[(1, 'x'), (2, 'y')]
+# Variants
+UInt64>Variant(String, UInt64)	42
+String>Variant(String, UInt64)	'42'
+Array(UInt8)>Variant(Array(UInt8), String)	[1, 2]
+Nullable(String)>Variant(String, UInt64)	NULL
+Int8>Variant(Int8, Map(String, UInt8))	-1
+# Dynamic
+UInt64>Dynamic	42
+Nullable(String)>Dynamic	NULL
+Array(Nullable(Int8))>Dynamic	[1, NULL]
+Map(String, UInt8)>Dynamic	map('a', 1)
+Tuple(a UInt8, b String)>Dynamic	(1, 'x')
+DateTime64(3, 'Asia/Kolkata')>Dynamic	'2020-01-01 00:00:00.123'
+Decimal(38, 5)>Dynamic	'1.5'
+Enum8('a' = 1)>Dynamic	'a'
+LowCardinality(String)>Dynamic	'z'
+Variant(String, UInt64)>Dynamic	42::UInt64
+Array(Variant(String, UInt64))>Array(Dynamic)	['a', 1::UInt64]
+UInt8>Dynamic(max_types = 0)	1
+# JSON
+JSON	'{}'
+JSON	'{"a":1}'
+JSON	'{"a":{"b":"x"}}'
+JSON	'{"arr":[1,2,3]}'
+JSON(a UInt8)	'{"a":1}'
+JSON(a UInt8)	'{}'
+JSON(a Nullable(String), SKIP z)	'{"a":null,"z":1}'
+# QBit
+QBit(Float32, 3)	[0.5, 1, 2]
+QBit(BFloat16, 2)	[1.5, -2]
+QBit(Float64, 1)	[1e300]
+# Geometry
+Point	(1.5, -2)
+Ring	[(0, 0), (1, 1)]
+LineString	[(0, 0), (1, 0)]
+MultiLineString	[[(0, 0)], [(1, 1), (2, 2)]]
+Polygon	[[(0, 0), (1, 0), (1, 1)]]
+MultiPolygon	[[[(0, 0), (1, 0), (1, 1)]], []]
+MultiPoint	[(0, 0), (3, 4)]
+Point>Geometry	(1.5, -2)
+Polygon>Geometry	[[(0, 0), (1, 0)]]

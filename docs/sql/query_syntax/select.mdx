@@ -1,0 +1,134 @@
+---
+title: "SELECT Clause"
+description: "Project expressions, aliases, wildcards, and DISTINCT rows in a SELECT list."
+---
+
+The `SELECT` clause defines the output columns of a query. Each entry in the select list is an expression with an optional alias, a `*` wildcard, or a table-qualified `table.*` wildcard.
+
+## Syntax
+
+```sql
+SELECT [DISTINCT | ALL] select_item [, ...]
+```
+
+Each `select_item` has one of three forms:
+
+- `expr [[AS] alias]`
+- `*`
+- `table.*`
+
+## Sample Data
+
+The examples below reuse these `users` and `orders` tables:
+
+```sql
+CREATE TABLE users (
+    id UInt64,
+    name String,
+    email String,
+    country String,
+    plan String
+)
+ENGINE = MergeColumns
+ORDER BY id;
+
+INSERT INTO users VALUES
+    (1, 'Alice', 'alice@example.com', 'US', 'pro'),
+    (2, 'Bob',   'bob@example.com',   'US', 'pro'),
+    (3, 'Carol', 'carol@example.com', 'DE', 'free');
+
+CREATE TABLE orders (
+    id UInt64,
+    user_id UInt64,
+    amount Int64
+)
+ENGINE = MergeColumns
+ORDER BY id;
+
+INSERT INTO orders VALUES
+    (101, 1, 100),
+    (102, 2, 250),
+    (103, 3,  50);
+```
+
+## Examples
+
+### Projecting Expressions and Aliases
+
+```sql
+SELECT
+    id,
+    user_id,
+    amount * 1.2 AS gross_amount,
+    'active' status
+FROM orders;
+```
+
+| id | user_id | gross_amount | status |
+| ---: | ---: | ---: | --- |
+| 101 | 1 | 120 | active |
+| 102 | 2 | 300 | active |
+| 103 | 3 | 60 | active |
+
+Queries do not require a `FROM` clause when evaluating scalar expressions:
+
+```sql
+SELECT 1 + 2 AS total, CURRENT_DATE AS today;
+```
+
+| total | today |
+| ---: | --- |
+| 3 | 2026-12-04 |
+
+*Example output (runtime values vary per run).*
+
+### Selecting All Columns with Wildcards
+
+Use `*` to project every column from every source in `FROM`, or `table.*` to project only the columns of one table or alias:
+
+```sql
+SELECT u.*, o.id AS order_id, o.amount
+FROM users AS u
+INNER JOIN orders AS o ON u.id = o.user_id;
+```
+
+| id | name | email | country | plan | order_id | amount |
+| ---: | --- | --- | --- | --- | ---: | ---: |
+| 1 | Alice | alice@example.com | US | pro | 101 | 100 |
+| 2 | Bob | bob@example.com | US | pro | 102 | 250 |
+| 3 | Carol | carol@example.com | DE | free | 103 | 50 |
+
+> In a `USING` or `NATURAL` join, `*` emits each shared join column once as its coalesced value (`coalesce(left_col, right_col)`), matching unqualified column lookup.
+
+> Columns declared as `ALIAS` (including hidden alias columns on `system.*` tables) are omitted by `SELECT *` and must be named explicitly when you want them in the result.
+
+### Removing Duplicates with `DISTINCT`
+
+`SELECT ALL` (the default) keeps duplicate rows. `SELECT DISTINCT` removes duplicate output rows across all projected columns:
+
+```sql
+SELECT DISTINCT country, plan
+FROM users
+ORDER BY country, plan;
+```
+
+| country | plan |
+| --- | --- |
+| DE | free |
+| US | pro |
+
+> When `SELECT DISTINCT` is combined with `ORDER BY`, every `ORDER BY` expression must appear in the `SELECT` output list. Ordering by a non-projected expression raises `UNSUPPORTED_FEATURE`.
+
+## Aliases and Naming Rules
+
+- `AS` is optional for plain identifiers (`SELECT id user_id`), except where a context-sensitive clause keyword follows (such as `OFFSET`, `ORDER BY`, `SETTINGS`, `FORMAT`, `WINDOW`, or a join keyword).
+- With `AS`, the alias may also be a single-quoted string literal (`SELECT count() AS 'total rows'`) or a non-reserved keyword.
+- If an expression has no explicit alias, CoordinatorDB derives a deterministic output column name from the expression text or referenced column name.
+- `SELECT`-list aliases can be referenced in `GROUP BY`, `HAVING`, `ORDER BY`, and window expressions. When an alias has the same name as a real column from `FROM`, the input column takes precedence in `GROUP BY`, `HAVING`, and window clauses.
+
+## See Also
+
+- [Star Expressions](../expressions/star.mdx)
+- [FROM and JOIN Clauses](./from.mdx)
+- [ORDER BY Clause](./orderby.mdx)
+- [Keywords and Identifiers](../dialect/keywords_and_identifiers.mdx)

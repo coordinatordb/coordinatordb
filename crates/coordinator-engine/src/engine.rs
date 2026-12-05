@@ -1,0 +1,999 @@
+/*! A connection over the server's shared Atomic catalog and independent table handles. */
+use crate::background::MaintenanceUser;
+use crate::context::ServerContext;
+use crate::{Engine, builtin_registry};
+use coordinator_catalog::{
+    AtomicCatalog, Catalog, CatalogSnapshot, StorageBinder, TemporaryCatalog,
+};
+use coordinator_exec::{
+    Executor, PlannedFills, PlannedTtls, Reservation, Runtime, StreamingExecutor, row_bytes,
+};
+use coordinator_fileformat::input::InputRecord;
+use coordinator_files::{DatabaseDir, DiskFiles, DiskRegistry, FileStore, MemFiles, RecoveryFiles};
+use coordinator_plan::{AllowAll, Plan, QueryPlanner, SelectAccess, StatementAccess};
+use coordinator_sql::{StatementPrefix, parse};
+use coordinator_storage::{
+    EngineRegistry, FillCompilerSlot, StorageSession, StorageSet, TtlCompilerSlot,
+};
+use coordinator_types::{DatabaseId, Error, ErrorCode, QueryResult, Result, Row};
+use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+
+/** Session state. Catalog snapshots cost one Arc clone; inserts take no catalog writer lock. */
+pub struct SqlEngine {
+    pub(crate) catalog: Arc<AtomicCatalog>,
+    pub(crate) snapshot: CatalogSnapshot,
+    pub(crate) temporary: TemporaryCatalog,
+    pub(crate) current: DatabaseId,
+    pub(crate) current_name: Arc<str>,
+    pub(crate) session: StorageSession,
+    pub(crate) registry: Arc<EngineRegistry>,
+    pub(crate) planner: QueryPlanner,
+    pub(crate) access: Arc<dyn SelectAccess>,
+    pub(crate) executor: StreamingExecutor,
+    pub(crate) rt: Runtime,
+    pub(crate) request_defaults: coordinator_exec::QuerySettings,
+    pub(crate) overridden_settings: HashSet<String>,
+    pub(crate) maintenance: Vec<MaintenanceUser>,
+    input_batch: Option<InputBatch>,
+    /** Keeps a SELECT plan alive while its externally pulled cursor borrows it. */
+    pub(crate) stream_plan: Option<Plan>,
+    /** External-input services shared by every planning probe of the running statement. */
+    pub(crate) statement_input: Option<Arc<coordinator_functions::TableFunctionBindResources>>,
+}
+
+struct InputBatch {
+    prefix: String,
+    format: String,
+    plan: Plan,
+    decoder: coordinator_functions::NativeInputDecoder,
+}
+
+enum BatchRecords<'a> {
+    Text(&'a [String]),
+    Raw(&'a [InputRecord]),
+}
+
+fn binary_input(format: &str) -> Result<bool> {
+    Ok(coordinator_fileformat::format::InputFormat::resolve(format)?.uses_binary_input())
+}
+
+impl SqlEngine {
+    pub fn open_in_memory() -> Result<Self> {
+        Self::open_in_memory_with(Arc::new(builtin_registry()))
+    }
+    pub fn open_in_memory_with(registry: Arc<EngineRegistry>) -> Result<Self> {
+        let config = crate::EngineConfig::default();
+        Self::configure(&config)?;
+        Self::open_files(Arc::new(MemFiles::new()), None, registry, config)
+    }
+    pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with(path, Arc::new(builtin_registry()))
+    }
+    pub fn open_with_config(path: &Path, config: crate::EngineConfig) -> Result<Self> {
+        Self::configure(&config)?;
+        Self::open_directory(
+            path,
+            Arc::new(crate::builtin_registry_with_config(config.clone())),
+            config,
+        )
+    }
+    pub fn open_with_config_and_connections(
+        path: &Path,
+        config: crate::EngineConfig,
+        connections: Option<Arc<dyn coordinator_system::ConnectionSource>>,
+    ) -> Result<Self> {
+        let mut engine = Self::open_with_config(path, config)?;
+        engine.rt.set_connection_source(connections);
+        Ok(engine)
+    }
+    pub fn open_with(path: &Path, registry: Arc<EngineRegistry>) -> Result<Self> {
+        let config = crate::EngineConfig::default();
+        Self::configure(&config)?;
+        Self::open_directory(path, registry, config)
+    }
+    fn configure(config: &crate::EngineConfig) -> Result<()> {
+        crate::background::configure_pool(
+            config.background_threads,
+            config.background_tasks_per_thread,
+        )?;
+        crate::memory::configure(config.max_server_memory)
+    }
+    fn open_directory(
+        path: &Path,
+        registry: Arc<EngineRegistry>,
+        config: crate::EngineConfig,
+    ) -> Result<Self> {
+        config.storage.validate()?;
+        let directory = Arc::new(DatabaseDir::open(path)?);
+        let mut additional = BTreeMap::new();
+        let mut disk_paths = BTreeMap::new();
+        for disk in &config.storage.disks {
+            std::fs::create_dir_all(&disk.path).map_err(|error| {
+                Error::new(
+                    ErrorCode::IoError,
+                    format!(
+                        "cannot create disk directory {}: {error}",
+                        disk.path.display()
+                    ),
+                )
+            })?;
+            disk_paths.insert(disk.name.clone(), disk.path.clone());
+            additional.insert(
+                disk.name.clone(),
+                Arc::new(DiskFiles::sharing(
+                    &disk.path,
+                    Arc::clone(directory.snapshots()),
+                    Arc::clone(directory.caches()),
+                )) as Arc<dyn FileStore>,
+            );
+        }
+        let files = Arc::new(
+            DiskRegistry::new(Arc::clone(&directory) as Arc<dyn FileStore>, additional)?
+                .with_disk_paths(directory.dir().to_path_buf(), disk_paths)
+                .with_volumes(config.storage.volumes())?
+                .with_policies(config.storage.policies())?,
+        );
+        let mut engine = Self::open_files(
+            files as Arc<dyn FileStore>,
+            Some(directory.dir().to_path_buf()),
+            registry,
+            config,
+        )?;
+        directory.recover_once(|| {
+            let scratch = directory.dir().join("tmp");
+            if scratch.exists() {
+                std::fs::remove_dir_all(scratch)?;
+            }
+            crate::database::recover(&engine.snapshot, &engine.session)
+        })?;
+        engine.join_maintenance();
+        Ok(engine)
+    }
+    fn open_files(
+        files: Arc<dyn FileStore>,
+        root: Option<std::path::PathBuf>,
+        registry: Arc<EngineRegistry>,
+        config: crate::EngineConfig,
+    ) -> Result<Self> {
+        let planner = QueryPlanner::new();
+        let files = RecoveryFiles::new(files, root.clone()) as Arc<dyn FileStore>;
+        files.caches().get_with(|| crate::memory::server_memory());
+        let catalog = AtomicCatalog::open(
+            Arc::clone(&files),
+            root.clone(),
+            Arc::clone(&registry) as Arc<dyn StorageBinder>,
+            planner.column_type_inference(),
+        )?;
+        let temporary = TemporaryCatalog::default();
+        let snapshot = catalog.snapshot(DatabaseId::DEFAULT, &temporary);
+        let current = snapshot
+            .db_of_schema("default")?
+            .unwrap_or(DatabaseId::DEFAULT);
+        let current_name: Arc<str> = Arc::from("default");
+        let snapshot = snapshot.in_database(current, Arc::clone(&current_name));
+        let session = StorageSession::new(Arc::clone(&registry), files);
+        let request_defaults = coordinator_exec::QuerySettings {
+            max_query_time: config.max_query_time,
+            max_sort_memory: config.max_sort_memory,
+            max_group_by_memory: config.max_group_by_memory,
+            ..coordinator_exec::QuerySettings::default()
+        };
+        let mut rt = Runtime::with_config(crate::memory::server_memory(), request_defaults.clone());
+        if let Some(root) = &root {
+            rt.set_spill_root(&root.join("tmp"));
+        }
+        let mut engine = Self {
+            catalog,
+            snapshot,
+            temporary,
+            current,
+            current_name,
+            session,
+            registry,
+            planner,
+            access: Arc::new(AllowAll),
+            executor: StreamingExecutor,
+            rt,
+            request_defaults,
+            overridden_settings: HashSet::new(),
+            maintenance: Vec::new(),
+            input_batch: None,
+            stream_plan: None,
+            statement_input: None,
+        };
+        engine.install_compilers();
+        if root.is_none() {
+            engine.join_maintenance();
+        }
+        Ok(engine)
+    }
+
+    pub(crate) fn from_context(context: &ServerContext) -> Result<Self> {
+        let shared = context.shared.as_ref();
+        let temporary = TemporaryCatalog::default();
+        let snapshot = shared.catalog.snapshot(DatabaseId::DEFAULT, &temporary);
+        let current = snapshot
+            .db_of_schema("default")?
+            .unwrap_or(DatabaseId::DEFAULT);
+        let current_name: Arc<str> = Arc::from("default");
+        let snapshot = snapshot.in_database(current, Arc::clone(&current_name));
+        let session = StorageSession::new(Arc::clone(&shared.registry), Arc::clone(&shared.files));
+        let mut rt = Runtime::with_config(crate::memory::server_memory(), shared.settings.clone());
+        if let Some(root) = &shared.spill_root {
+            rt.set_spill_root(root);
+        }
+        rt.set_connection_source(shared.connections.clone());
+        Ok(Self {
+            catalog: Arc::clone(&shared.catalog),
+            snapshot,
+            temporary,
+            current,
+            current_name,
+            session,
+            registry: Arc::clone(&shared.registry),
+            planner: shared.planner.clone(),
+            access: Arc::new(AllowAll),
+            executor: StreamingExecutor,
+            rt,
+            request_defaults: shared.settings.clone(),
+            overridden_settings: HashSet::new(),
+            maintenance: Vec::new(),
+            input_batch: None,
+            stream_plan: None,
+            statement_input: None,
+        })
+    }
+
+    pub(crate) fn refresh_snapshot(&mut self) {
+        let snapshot = self.catalog.snapshot(self.current, &self.temporary);
+        if let Some(database) = snapshot.resolve_database(&self.current_name) {
+            self.current = database;
+        }
+        self.snapshot = snapshot.in_database(self.current, Arc::clone(&self.current_name));
+    }
+    pub(crate) fn current_name(&self) -> &str {
+        &self.current_name
+    }
+
+    pub(crate) fn statement_access(&self) -> StatementAccess<'_> {
+        StatementAccess {
+            user: self.rt.user(),
+            policy: self.access.as_ref(),
+        }
+    }
+
+    pub(crate) fn statement_input_resources(
+        &self,
+    ) -> Arc<coordinator_functions::TableFunctionBindResources> {
+        self.statement_input.clone().unwrap_or_else(|| {
+            Arc::new(coordinator_functions::TableFunctionBindResources {
+                format_options: self.rt.query_settings().format_options.clone(),
+                spool_root: self.rt.temporary_root(),
+                memory: self.rt.memory().clone(),
+                check: Some(self.rt.statement_check()),
+                ..Default::default()
+            })
+        })
+    }
+    pub(crate) fn db_of_schema(&self, name: &str) -> Option<DatabaseId> {
+        self.snapshot.db_of_schema(name).ok().flatten()
+    }
+    pub(crate) fn begin_statement_read(&mut self) -> Result<()> {
+        self.refresh_snapshot();
+        Ok(())
+    }
+    pub(crate) fn run_program(&mut self, sql: &str) -> Result<Option<QueryResult>> {
+        self.run_program_with_settings(sql, &[])
+    }
+
+    pub(crate) fn run_program_with_settings(
+        &mut self,
+        sql: &str,
+        settings: &[coordinator_sql::Setting],
+    ) -> Result<Option<QueryResult>> {
+        let ast = parse(sql)?;
+        let mut last = None;
+        for (statement, source) in ast.statements.iter().zip(&ast.statement_sources) {
+            if let Some(result) =
+                self.run_parsed_statement_with_settings(statement, source, settings)?
+            {
+                last = Some(result);
+            }
+        }
+        Ok(last)
+    }
+
+    pub(crate) fn run_parsed_statement_with_settings(
+        &mut self,
+        statement: &coordinator_sql::Statement,
+        source: &str,
+        settings: &[coordinator_sql::Setting],
+    ) -> Result<Option<QueryResult>> {
+        let session_settings = self.rt.query_settings().clone();
+        let request: Vec<_> = settings
+            .iter()
+            .filter(|setting| !self.overridden_settings.contains(&setting.name))
+            .cloned()
+            .collect();
+        let request_settings = crate::settings::with_settings(session_settings.clone(), &request)?;
+        self.session.end_statement();
+        self.session.pin_snapshot();
+        self.refresh_snapshot();
+        self.rt.set_current_database(&self.current_name);
+        if !request.is_empty() {
+            self.rt.set_query_settings(request_settings);
+        }
+        let ran = self.run_with_statement_settings(statement, source, &request, |engine| {
+            let result = engine.run_statement(statement, source)?;
+            engine.rt.check_deadline()?;
+            Ok(result)
+        });
+        if !settings.is_empty() {
+            match statement {
+                coordinator_sql::Statement::Set(changes) if ran.is_ok() => {
+                    self.rt.set_query_settings(crate::settings::with_settings(
+                        session_settings,
+                        changes,
+                    )?);
+                }
+                _ if !request.is_empty() => self.rt.set_query_settings(session_settings),
+                _ => {}
+            }
+        }
+        if let coordinator_sql::Statement::Set(changes) = statement
+            && ran.is_ok()
+        {
+            self.overridden_settings
+                .extend(changes.iter().map(|setting| setting.name.clone()));
+        }
+        self.session.abort_statement();
+        self.settle_maintenance();
+        self.session.end_statement();
+        self.session.unpin_snapshot();
+        let cleanup = self.catalog.collect_dropped();
+        let result = ran?;
+        cleanup?;
+        Ok(result)
+    }
+    fn run_batch_with_settings(
+        &mut self,
+        sql: &str,
+        settings: &[coordinator_sql::Setting],
+        finish: bool,
+    ) -> Result<QueryResult> {
+        let ast = parse(sql)?;
+        if ast.statements.len() != 1 {
+            return Err(Error::new(
+                ErrorCode::SyntaxError,
+                "Multi-statements are not allowed",
+            ));
+        }
+        let statement = &ast.statements[0];
+        let source = &ast.statement_sources[0];
+        let session_settings = self.rt.query_settings().clone();
+        let request_settings = crate::settings::with_settings(session_settings.clone(), settings)?;
+        self.session.pin_snapshot();
+        self.refresh_snapshot();
+        self.rt.set_current_database(&self.current_name);
+        if !settings.is_empty() {
+            self.rt.set_query_settings(request_settings);
+        }
+        self.rt.defer_query_completion(!finish);
+        let ran = self.run_with_statement_settings(statement, source, settings, |engine| {
+            engine.run_statement_with_finish(statement, source, finish)
+        });
+        if ran.is_err() || finish {
+            self.rt.finish_batch_query();
+        }
+        if !settings.is_empty() {
+            self.rt.set_query_settings(session_settings);
+        }
+        if ran.is_err() || finish {
+            self.session.abort_statement();
+            self.settle_maintenance();
+            self.session.end_statement();
+        }
+        self.session.unpin_snapshot();
+        let cleanup = self.catalog.collect_dropped();
+        let result = ran?;
+        cleanup?;
+        Ok(result.unwrap_or_else(|| QueryResult {
+            columns: Vec::new(),
+            types: Vec::new(),
+            rows: Vec::new(),
+        }))
+    }
+
+    fn run_batch_records_with_settings(
+        &mut self,
+        prefix: &str,
+        format: &str,
+        records: &[String],
+        settings: &[coordinator_sql::Setting],
+        finish: bool,
+    ) -> Result<QueryResult> {
+        self.run_batch_records(
+            prefix,
+            format,
+            BatchRecords::Text(records),
+            settings,
+            finish,
+        )
+    }
+
+    fn run_batch_raw_records_with_settings(
+        &mut self,
+        prefix: &str,
+        format: &str,
+        records: &[InputRecord],
+        settings: &[coordinator_sql::Setting],
+        finish: bool,
+    ) -> Result<QueryResult> {
+        self.run_batch_records(prefix, format, BatchRecords::Raw(records), settings, finish)
+    }
+
+    fn run_batch_records(
+        &mut self,
+        prefix: &str,
+        format: &str,
+        records: BatchRecords<'_>,
+        settings: &[coordinator_sql::Setting],
+        finish: bool,
+    ) -> Result<QueryResult> {
+        let sql = format!("{prefix} FORMAT {format}");
+        let ast = parse(&sql)?;
+        if ast.statements.len() != 1 {
+            return Err(Error::new(
+                ErrorCode::SyntaxError,
+                "Multi-statements are not allowed",
+            ));
+        }
+        let statement = &ast.statements[0];
+        if matches!(
+            statement,
+            coordinator_sql::Statement::Insert(insert)
+                if matches!(&insert.source, coordinator_sql::InsertSource::SelectWithFormat(_, _))
+        ) {
+            self.run_input_batch(statement, prefix, format, records, None, settings, finish)
+        } else {
+            if format.eq_ignore_ascii_case("sql_values") {
+                self.input_batch = None;
+                let records = match records {
+                    BatchRecords::Text(records) => records.to_vec(),
+                    BatchRecords::Raw(records) => records
+                        .iter()
+                        .map(|record| match record {
+                            InputRecord::Text(record) => Ok(record.clone()),
+                            InputRecord::Fields(_) => Err(Error::internal(
+                                "delimited fields reached the sql_values protocol adapter",
+                            )),
+                            InputRecord::Line(_) => Err(Error::internal(
+                                "line records reached the sql_values protocol adapter",
+                            )),
+                        })
+                        .collect::<Result<Vec<_>>>()?,
+                };
+                if records.is_empty() {
+                    return self.run_batch_with_settings(&sql, settings, finish);
+                }
+                let values = format!("{prefix} VALUES {}", records.join(","));
+                return self.run_batch_with_settings(&values, settings, finish);
+            }
+            let statement = self.native_input_statement(statement, prefix, format)?;
+            self.run_input_batch(&statement, prefix, format, records, None, settings, finish)
+        }
+    }
+
+    fn native_input_statement(
+        &self,
+        statement: &coordinator_sql::Statement,
+        prefix: &str,
+        format: &str,
+    ) -> Result<coordinator_sql::Statement> {
+        let coordinator_sql::Statement::Insert(insert) = statement else {
+            return Err(Error::new(
+                ErrorCode::UnsupportedFeature,
+                "Formatted batches require an INSERT statement",
+            ));
+        };
+        let database = match &insert.table.schema {
+            Some(name) => self.snapshot.resolve_database(name).ok_or_else(|| {
+                Error::new(
+                    ErrorCode::UnknownDatabase,
+                    format!("Unknown database {name}"),
+                )
+            })?,
+            None => self.current,
+        };
+        let table = self
+            .snapshot
+            .table_in(database, &insert.table.name)?
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::UnknownTable,
+                    format!("Unknown table {}", insert.table.name),
+                )
+            })?;
+        let columns = if let Some(columns) = &insert.columns {
+            columns
+                .iter()
+                .map(|name| {
+                    table
+                        .columns
+                        .iter()
+                        .find(|column| column.name == *name)
+                        .map(|column| (column.name.clone(), column.data_type.clone()))
+                        .ok_or_else(|| {
+                            Error::new(ErrorCode::UnknownColumn, format!("Unknown column {name}"))
+                        })
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            table
+                .columns
+                .iter()
+                .filter(|column| column.generated.is_none())
+                .map(|column| (column.name.clone(), column.data_type.clone()))
+                .collect::<Vec<_>>()
+        };
+        let structure = columns
+            .iter()
+            .map(|(name, ty)| format!("`{}` {ty}", name.replace('`', "``")))
+            .collect::<Vec<_>>()
+            .join(", ")
+            .replace('\'', "''");
+        let sql = format!("{prefix} SELECT * FROM input('{structure}') FORMAT {format}");
+        let mut ast = parse(&sql)?;
+        Ok(ast.statements.remove(0))
+    }
+
+    fn run_batch_bytes_with_settings(
+        &mut self,
+        prefix: &str,
+        format: &str,
+        data: &[u8],
+        settings: &[coordinator_sql::Setting],
+        finish: bool,
+    ) -> Result<QueryResult> {
+        let sql = format!("{prefix} FORMAT {format}");
+        let ast = parse(&sql)?;
+        if ast.statements.len() != 1 {
+            return Err(Error::new(
+                ErrorCode::SyntaxError,
+                "Multi-statements are not allowed",
+            ));
+        }
+        let statement = &ast.statements[0];
+        if matches!(
+            statement,
+            coordinator_sql::Statement::Insert(insert)
+                if matches!(&insert.source, coordinator_sql::InsertSource::SelectWithFormat(_, _))
+        ) {
+            self.run_input_batch(
+                statement,
+                prefix,
+                format,
+                BatchRecords::Text(&[]),
+                Some(data),
+                settings,
+                finish,
+            )
+        } else {
+            let statement = self.native_input_statement(statement, prefix, format)?;
+            self.run_input_batch(
+                &statement,
+                prefix,
+                format,
+                BatchRecords::Text(&[]),
+                Some(data),
+                settings,
+                finish,
+            )
+        }
+    }
+
+    fn run_input_batch(
+        &mut self,
+        statement: &coordinator_sql::Statement,
+        prefix: &str,
+        format: &str,
+        records: BatchRecords<'_>,
+        data: Option<&[u8]>,
+        settings: &[coordinator_sql::Setting],
+        finish: bool,
+    ) -> Result<QueryResult> {
+        if let Some(batch) = &self.input_batch {
+            if batch.prefix != prefix || !batch.format.eq_ignore_ascii_case(format) {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    "Cannot change the statement or format during a streaming INSERT",
+                ));
+            }
+        }
+        let session_settings = self.rt.query_settings().clone();
+        let request_settings = crate::settings::with_settings(session_settings.clone(), settings)?;
+        self.session.pin_snapshot();
+        self.refresh_snapshot();
+        self.rt.set_current_database(&self.current_name);
+        if !settings.is_empty() {
+            self.rt.set_query_settings(request_settings);
+        }
+        let mut batch = self.input_batch.take();
+        let source = format!("{prefix} FORMAT {format}");
+        self.rt.defer_query_completion(!finish);
+        let ran = self.run_with_statement_settings(statement, &source, settings, |engine| {
+            if batch.is_none() {
+                engine.refresh_snapshot();
+                let plan = engine.planner.plan_for_snapshot(
+                    statement,
+                    &engine.snapshot,
+                    engine.statement_input_resources(),
+                    engine.statement_access(),
+                    Some(StorageSet { session: &engine.session }.view()),
+                )?;
+                if plan.input_columns().is_none() {
+                    return Err(Error::new(
+                        ErrorCode::FunctionMisuse,
+                        "Formatted INSERT SELECT has no input source",
+                    ));
+                }
+                if !plan.input_supports_batches() {
+                    return Err(Error::new(
+                        ErrorCode::UnsupportedFeature,
+                        "Streaming input currently supports row-wise INSERT SELECT only",
+                    ));
+                }
+                let decoder = coordinator_functions::NativeInputDecoder::with_resources(
+                    format,
+                    plan.input_columns().expect("input plan was checked"),
+                    &engine.statement_input_resources(),
+                )?;
+                batch = Some(InputBatch {
+                    prefix: prefix.to_owned(),
+                    format: format.to_owned(),
+                    plan,
+                    decoder,
+                });
+            }
+            let batch = batch.as_mut().expect("input batch was just initialized");
+            let mut output_rows = Vec::new();
+            let mut execute = |rows: Vec<Row>| -> Result<()> {
+                engine.rt.check_deadline()?;
+                let bytes = rows.iter().map(|row| row_bytes(row)).sum::<u64>();
+                let mut held = Reservation::new(engine.rt.memory());
+                held.grow(bytes)?;
+                engine.rt.set_input_rows(rows);
+                let result = engine.execute_plan_collect(&batch.plan);
+                engine.rt.set_input_rows(Vec::new());
+                drop(held);
+                output_rows.extend(result?);
+                Ok(())
+            };
+            if let Some(data) = data {
+                if !binary_input(format)? {
+                    return Err(Error::new(
+                        ErrorCode::UnsupportedFeature,
+                        "Binary batches require a registered binary input format",
+                    ));
+                }
+                let mut remaining = data;
+                while !remaining.is_empty() {
+                    let (rows, consumed) = batch.decoder.push_binary(remaining)?;
+                    execute(rows)?;
+                    remaining = &remaining[consumed..];
+                }
+                if finish {
+                    loop {
+                        let rows = batch.decoder.finish_binary()?;
+                        let done = rows.is_empty();
+                        execute(rows)?;
+                        if done {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                let rows = match records {
+                    BatchRecords::Text(records) => batch.decoder.decode_text_records(records)?,
+                    BatchRecords::Raw(records) => batch.decoder.decode_records(records)?,
+                };
+                execute(rows)?;
+            }
+            if data.is_none() && finish {
+                batch.decoder.finish_framed()?;
+            }
+            if batch.plan.mutates && finish {
+                engine.session.finish_statement()?;
+            }
+            Ok(Some(QueryResult {
+                columns: batch.plan.result_columns.clone(),
+                types: batch.plan.result_types.clone(),
+                rows: output_rows,
+            }))
+        });
+        if !settings.is_empty() {
+            self.rt.set_query_settings(session_settings);
+        }
+        if ran.is_ok() && !finish {
+            self.input_batch = batch;
+        }
+        if ran.is_err() || finish {
+            self.rt.finish_batch_query();
+            self.session.abort_statement();
+            self.settle_maintenance();
+            self.session.end_statement();
+        }
+        self.session.unpin_snapshot();
+        let cleanup = self.catalog.collect_dropped();
+        let result = ran?;
+        cleanup?;
+        Ok(result.unwrap_or_else(|| QueryResult {
+            columns: Vec::new(),
+            types: Vec::new(),
+            rows: Vec::new(),
+        }))
+    }
+
+    fn finish_batch(&mut self) -> Result<()> {
+        if let Some(batch) = &self.input_batch {
+            let prefix = batch.prefix.clone();
+            let format = batch.format.clone();
+            if binary_input(&format)? {
+                return self
+                    .run_batch_bytes_with_settings(&prefix, &format, &[], &[], true)
+                    .map(|_| ());
+            }
+            return self
+                .run_batch_records_with_settings(&prefix, &format, &[], &[], true)
+                .map(|_| ());
+        }
+        self.input_batch = None;
+        let result = self.session.finish_statement();
+        self.rt.finish_batch_query();
+        self.session.abort_statement();
+        self.settle_maintenance();
+        self.session.end_statement();
+        self.session.unpin_snapshot();
+        result
+    }
+
+    fn abort_batch(&mut self) {
+        self.input_batch = None;
+        self.rt.finish_batch_query();
+        self.session.abort_statement();
+        self.settle_maintenance();
+        self.session.end_statement();
+        self.session.unpin_snapshot();
+    }
+
+    pub(crate) fn execute_plan_collect(&mut self, plan: &Plan) -> Result<Vec<Row>> {
+        let mut cursor = self.executor.execute(
+            plan,
+            &self.snapshot,
+            StorageSet {
+                session: &self.session,
+            },
+        )?;
+        let mut rows = Vec::new();
+        let mut held = Reservation::new(self.rt.memory());
+        while let Some(row) = cursor.next_row(&mut self.rt)? {
+            held.grow(row_bytes(&row))?;
+            rows.push(row);
+        }
+        Ok(rows)
+    }
+    fn install_compilers(&self) {
+        let fills = Arc::new(PlannedFills::new(self.planner.clone()));
+        let caches = self.session.files().caches();
+        caches.get::<FillCompilerSlot>().set(fills.clone());
+        caches
+            .get::<coordinator_storage::SkipCompilerSlot>()
+            .set(fills);
+        self.session
+            .files()
+            .caches()
+            .get::<TtlCompilerSlot>()
+            .set(Arc::new(PlannedTtls::new(self.planner.clone())));
+    }
+    pub(crate) fn use_database(&mut self, name: &str) -> Result<()> {
+        self.current = self.db_of_schema(name).ok_or_else(|| {
+            Error::new(
+                ErrorCode::UnknownDatabase,
+                format!("Unknown database {name}"),
+            )
+        })?;
+        self.current_name = Arc::from(name);
+        self.refresh_snapshot();
+        Ok(())
+    }
+}
+impl SqlEngine {
+    fn clear_temporary_tables(&mut self) {
+        if let Ok(tables) = self.snapshot.tables_in(DatabaseId::TEMPORARY) {
+            for table in tables {
+                if let Ok(engine) = self.registry.engine_of(&table.storage) {
+                    engine.table_gone(self.session.files(), table.storage.table_id);
+                }
+                self.catalog.retire_temporary(table.storage.table_id);
+                // An engine may create session files after the binding was initialized.
+                let _ = self.session.files().remove_after_readers(vec![
+                    coordinator_types::table_data_path(table.storage.table_id),
+                ]);
+            }
+        }
+    }
+
+    pub(crate) fn reset_for_request(
+        &mut self,
+        database: Option<&str>,
+        access: Arc<dyn SelectAccess>,
+    ) -> Result<()> {
+        self.session.abort_statement();
+        self.session.end_statement();
+        self.session.unpin_snapshot();
+        self.rt.reset_for_request(self.request_defaults.clone());
+        self.input_batch = None;
+        self.stream_plan = None;
+        self.statement_input = None;
+        self.overridden_settings.clear();
+        self.clear_temporary_tables();
+        self.temporary = TemporaryCatalog::default();
+        self.current = DatabaseId::DEFAULT;
+        self.current_name = Arc::from("default");
+        self.refresh_snapshot();
+        if let Some(database) = database {
+            self.use_database(database)?;
+        }
+        self.access = access;
+        Ok(())
+    }
+}
+
+impl Drop for SqlEngine {
+    fn drop(&mut self) {
+        self.session.abort_statement();
+        self.session.end_statement();
+        self.session.unpin_snapshot();
+        self.clear_temporary_tables();
+    }
+}
+impl Engine for SqlEngine {
+    fn server_context(&self) -> Option<ServerContext> {
+        Some(ServerContext::of(self))
+    }
+
+    fn set_select_access(&mut self, access: Arc<dyn SelectAccess>) {
+        self.access = access;
+    }
+
+    fn reset_for_request(
+        &mut self,
+        database: Option<&str>,
+        access: Arc<dyn SelectAccess>,
+    ) -> Result<()> {
+        SqlEngine::reset_for_request(self, database, access)
+    }
+
+    fn begin_query(
+        &mut self,
+        id: coordinator_system::QueryId,
+        client: coordinator_system::ClientInfo,
+        cancellation: coordinator_system::QueryCancellation,
+    ) {
+        self.rt.set_query_context(id, client, cancellation);
+        self.rt.defer_query_completion(true);
+    }
+
+    fn finish_query(&mut self) {
+        self.rt.finish_query();
+    }
+
+    fn cancel_query(&mut self, id: coordinator_system::QueryId) -> bool {
+        self.rt.cancel_query(id)
+    }
+
+    fn execute(&mut self, sql: &str) -> Result<()> {
+        self.run_program(sql).map(|_| ())
+    }
+    fn query(&mut self, sql: &str) -> Result<QueryResult> {
+        self.query_with_settings(sql, &[])
+    }
+
+    fn query_with_settings(
+        &mut self,
+        sql: &str,
+        settings: &[coordinator_sql::Setting],
+    ) -> Result<QueryResult> {
+        self.run_program_with_settings(sql, settings).map(|result| {
+            result.unwrap_or_else(|| QueryResult {
+                columns: Vec::new(),
+                types: Vec::new(),
+                rows: Vec::new(),
+            })
+        })
+    }
+
+    fn query_stream_with_settings<'a>(
+        &'a mut self,
+        sql: &str,
+        settings: &[coordinator_sql::Setting],
+    ) -> Result<Box<dyn crate::QueryStream + 'a>> {
+        SqlEngine::query_stream_with_settings(self, sql, settings, false)
+    }
+
+    fn query_stream_readonly<'a>(
+        &'a mut self,
+        sql: &str,
+    ) -> Result<Box<dyn crate::QueryStream + 'a>> {
+        SqlEngine::query_stream_with_settings(self, sql, &[], true)
+    }
+
+    fn query_stream_parsed<'a>(
+        &'a mut self,
+        prefix: Option<StatementPrefix>,
+        sql: &str,
+        read_only: bool,
+    ) -> Result<Box<dyn crate::QueryStream + 'a>> {
+        SqlEngine::query_stream_parsed(self, prefix, sql, &[], read_only)
+    }
+
+    fn query_stream_prefix<'a>(
+        &'a mut self,
+        prefix: Option<StatementPrefix>,
+        read_only: bool,
+    ) -> Result<Box<dyn crate::QueryStream + 'a>> {
+        SqlEngine::query_stream_prefix(self, prefix, &[], read_only)
+    }
+
+    fn query_batch_with_settings(
+        &mut self,
+        sql: &str,
+        settings: &[coordinator_sql::Setting],
+        finish: bool,
+    ) -> Result<QueryResult> {
+        self.run_batch_with_settings(sql, settings, finish)
+    }
+
+    fn query_batch_records_with_settings(
+        &mut self,
+        prefix: &str,
+        format: &str,
+        records: &[String],
+        settings: &[coordinator_sql::Setting],
+        finish: bool,
+    ) -> Result<QueryResult> {
+        self.run_batch_records_with_settings(prefix, format, records, settings, finish)
+    }
+
+    fn query_batch_raw_records_with_settings(
+        &mut self,
+        prefix: &str,
+        format: &str,
+        records: &[InputRecord],
+        settings: &[coordinator_sql::Setting],
+        finish: bool,
+    ) -> Result<QueryResult> {
+        self.run_batch_raw_records_with_settings(prefix, format, records, settings, finish)
+    }
+
+    fn query_batch_bytes_with_settings(
+        &mut self,
+        prefix: &str,
+        format: &str,
+        data: &[u8],
+        settings: &[coordinator_sql::Setting],
+        finish: bool,
+    ) -> Result<QueryResult> {
+        self.run_batch_bytes_with_settings(prefix, format, data, settings, finish)
+    }
+
+    fn finish_batch(&mut self) -> Result<()> {
+        self.finish_batch()
+    }
+
+    fn abort_batch(&mut self) {
+        self.abort_batch();
+    }
+}

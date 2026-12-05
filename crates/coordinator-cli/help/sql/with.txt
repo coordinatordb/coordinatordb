@@ -1,0 +1,71 @@
+name: WITH
+summary: name subqueries for one statement, including recursion
+see-also: SELECT, INSERT, DELETE
+
+SYNOPSIS
+       WITH [RECURSIVE] cte [, ...]
+           { select-stmt | insert-stmt }
+
+       cte:
+           cte-name [(column-name [, ...])] AS [REALIZED]
+               (select-stmt)
+
+       Body of a recursive cte:
+           initial-select UNION ALL recursive-select [UNION ALL ...]
+
+DESCRIPTION
+       WITH defines common table expressions (CTEs): named queries that the
+       statement after the WITH reads like tables. A CTE can use the CTEs
+       listed before it. The names exist only for that one statement. WITH
+       can start a SELECT or INSERT, and a subquery or a
+       view body.
+
+       The optional column list renames the columns of the CTE; it must
+       have as many names as the query has columns.
+
+       Under WITH RECURSIVE, a CTE may name itself in the selects after its
+       first one: in their FROM, in a subquery, or more than once. The
+       initial-select runs once and cannot name the CTE. The other selects
+       then run again and again on the rows the previous round produced,
+       until a round adds no rows. The selects are joined
+       by UNION ALL and every row is kept, so a cycle does not end: more than
+       1000 rounds fail with TOO_DEEP_RECURSION. Without RECURSIVE, a CTE
+       cannot name itself.
+
+       Each select of the body has its own ORDER BY and
+       LIMIT: those of the recursive-select apply to the rows of each round,
+       so they do not stop the recursion. A LIMIT in the outer query does:
+       the rounds run only until it has its rows.
+
+NOTES
+       REALIZED is accepted.
+
+EXAMPLES
+       -- Name a subquery, then aggregate it.
+       WITH paid AS (SELECT * FROM orders WHERE status = 'paid')
+       SELECT user_id, sum(amount) FROM paid GROUP BY user_id;
+
+       -- A later CTE reads an earlier one.
+       WITH a(n) AS (SELECT 1), b(n) AS (SELECT n + 1 FROM a)
+       SELECT a.n, b.n FROM a, b;
+
+       -- Count from 1 to 5.
+       WITH RECURSIVE cnt(n) AS
+           (SELECT 1 UNION ALL SELECT n + 1 FROM cnt WHERE n < 5)
+       SELECT n FROM cnt;
+
+       -- The same, with the outer LIMIT ending the recursion.
+       WITH RECURSIVE cnt(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM cnt)
+       SELECT n FROM cnt LIMIT 5;
+
+       -- Every employee under the root, with the depth in the tree.
+       WITH RECURSIVE sub(id, name, depth) AS (
+           SELECT id, name, 0 FROM emp WHERE boss IS NULL
+           UNION ALL
+           SELECT e.id, e.name, sub.depth + 1
+           FROM emp AS e JOIN sub ON e.boss = sub.id)
+       SELECT * FROM sub ORDER BY depth, name;
+
+       -- Filter orders by the users named in a CTE.
+       WITH old AS (SELECT id FROM users WHERE age > 90)
+       SELECT user_id FROM orders WHERE user_id IN (SELECT id FROM old);

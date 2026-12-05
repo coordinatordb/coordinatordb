@@ -1,0 +1,577 @@
+/*! Command-line arguments for the server, interactive client, and batch queries. */
+
+use crate::connection_string::{ConnectionString, DEFAULT_PORT};
+use coordinator::{Error, ErrorCode};
+use std::borrow::Cow;
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+pub const HELP: &str = "Usage:
+  coordinator-db serve [--addr HOST:PORT] [--path PATH] [--config PATH]
+  coordinator-db backup [--path PATH] [--config PATH] --to DIRECTORY
+  coordinator-db restore --from DIRECTORY [--path PATH] [--config PATH] [--journal DIRECTORY] [--at TIME]
+  coordinator-db client [--tcp] [CONNECTION_STRING] [--ask-password] [client options]
+  coordinator-db [--tcp] [CONNECTION_STRING] [--query SQL | --queries-file PATH | SQL] [client options]
+
+Options:
+  --tcp               Use native TCP (the default)
+  --ask-password      Prompt for a password on the terminal without echoing it
+  --addr HOST:PORT    Native listen address for serve (port 0 picks a free port)
+  --path PATH         Database directory for serve
+  --config PATH       XML server configuration
+  --to DIRECTORY      New backup destination (required for backup)
+  --from DIRECTORY    Existing backup image (required for restore)
+  --journal DIRECTORY Committed recovery journal; defaults to the backup's journal
+  --at TIME           Restore time: Unix nanoseconds or RFC 3339; defaults to now
+  -q, --query SQL     Run SQL; may be repeated and may contain multiple statements
+  --queries-file PATH Read SQL from a file; may be repeated
+  -n, --multiquery    Obsolete no-op: multiple statements are always supported
+  -m, --multiline     Wait for ;, \\G, or \\G; before executing interactive input
+  --interactive       Process batch inputs, then enter the interactive console
+  --ignore-error      Report batch errors, continue, and exit successfully
+  --format NAME       Output format (table, tsv, one_field_per_line, csv,
+                      csv_with_column_names, csv_with_column_names_and_types,
+                      tsv_with_column_names, tsv_with_column_names_and_types,
+                      binary_rows_with_column_names,
+                      binary_rows_with_column_names_and_types, json_lines,
+                      arrow_stream, arrow_file, parquet, binary_column_blocks,
+                      numpy, message_pack, protobuf)
+  --output-format NAME  Alias for --format
+  --vertical          Use one_field_per_line output
+  -v, --version       Print the database version
+  -h, --help          Print this help
+
+Without CONNECTION_STRING, the client connects to default@127.0.0.1:7400/default.
+CONNECTION_STRING is coordinatordb://user:password@host:port/database.
+User and database default to default, password to empty, and native port to 7400.
+Percent-encode URI components. Use tls=true for native TLS and optionally tls_ca=PATH
+for a PEM root certificate chain; public WebPKI roots are used without tls_ca.
+Prefer --ask-password: a password in process arguments may be saved in shell history.
+
+Without --multiline, Enter submits interactive SQL without requiring a semicolon.
+In batch mode the first error stops execution and gives a nonzero exit status.
+
+Serve listens on native TCP at 127.0.0.1:7400 and HTTP at 127.0.0.1:7402 by default.
+--addr overrides only native TCP; <http> in the XML configures HTTP independently.
+HTTP SQL is at / and Playground is at /play. See config.xml and users.xml.example.";
+
+/** Options shared by batch and interactive query processing. */
+#[derive(Debug, Default)]
+pub struct ConsoleOptions {
+    pub interactive: bool,
+    pub multiline: bool,
+    pub ignore_error: bool,
+    pub format: Option<String>,
+    pub settings: Vec<coordinator_sql::Setting>,
+}
+
+#[derive(Debug)]
+pub enum Command {
+    Help,
+    Version,
+    Serve {
+        addr: Option<String>,
+        db: Option<PathBuf>,
+        config: Option<PathBuf>,
+    },
+    Backup {
+        db: Option<PathBuf>,
+        config: Option<PathBuf>,
+        to: PathBuf,
+    },
+    Restore {
+        db: Option<PathBuf>,
+        config: Option<PathBuf>,
+        from: PathBuf,
+        journal: Option<PathBuf>,
+        at: Option<String>,
+    },
+    Client {
+        connection: ConnectionString,
+        ask_password: bool,
+        options: ConsoleOptions,
+    },
+    Query {
+        connection: ConnectionString,
+        ask_password: bool,
+        queries: Vec<String>,
+        files: Vec<PathBuf>,
+        options: ConsoleOptions,
+    },
+}
+
+#[derive(Debug)]
+pub struct UsageError {
+    pub error: Error,
+    pub show_help: bool,
+}
+
+fn usage(message: impl Into<Cow<'static, str>>, show_help: bool) -> UsageError {
+    UsageError {
+        error: Error::new(ErrorCode::ConfigurationError, message),
+        show_help,
+    }
+}
+
+#[derive(PartialEq)]
+enum Mode {
+    Serve,
+    Backup,
+    Restore,
+    Client,
+    Query,
+}
+
+/** Parse command-line arguments while preserving repeated query order. */
+pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, UsageError> {
+    let mut args = args.peekable();
+    let Some(first) = args.peek() else {
+        return Ok(Command::Help);
+    };
+    let mode = match first.to_str() {
+        Some("-h" | "--help") => return Ok(Command::Help),
+        Some("-v" | "--version") => return Ok(Command::Version),
+        Some("serve") => Mode::Serve,
+        Some("backup") => Mode::Backup,
+        Some("restore") => Mode::Restore,
+        Some("client") => Mode::Client,
+        _ => Mode::Query,
+    };
+    if mode != Mode::Query {
+        args.next();
+    }
+    let mut addr = None;
+    let mut db = None;
+    let mut config = None;
+    let mut to = None;
+    let mut from = None;
+    let mut journal = None;
+    let mut at = None;
+    let mut queries = Vec::new();
+    let mut files = Vec::new();
+    let mut positional = None;
+    let mut connection = None;
+    let mut ask_password = false;
+    let mut options = ConsoleOptions::default();
+    while let Some(option) = args.next() {
+        let text = option.to_str();
+        match text {
+            Some("-h" | "--help") => return Ok(Command::Help),
+            Some("-v" | "--version") => return Ok(Command::Version),
+            Some("--addr") if mode == Mode::Serve => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| usage("--addr requires HOST:PORT", false))?
+                    .into_string()
+                    .map_err(|_| usage("--addr must be UTF-8", false))?;
+                check_addr(&value)?;
+                addr = Some(value);
+            }
+            Some("--tcp") if mode != Mode::Serve => {},
+            Some("--ask-password") if mode != Mode::Serve => ask_password = true,
+            Some("--path") if mode != Mode::Client && mode != Mode::Query => {
+                db = Some(PathBuf::from(
+                    args.next()
+                        .ok_or_else(|| usage("--path requires a path", false))?,
+                ));
+            }
+            Some("--config") if mode != Mode::Client && mode != Mode::Query => {
+                config = Some(PathBuf::from(
+                    args.next()
+                        .ok_or_else(|| usage("--config requires a path", false))?,
+                ));
+            }
+            Some("--to") if mode == Mode::Backup => {
+                to = Some(PathBuf::from(
+                    args.next().ok_or_else(|| usage("--to requires a path", false))?,
+                ));
+            }
+            Some("--from") if mode == Mode::Restore => {
+                from = Some(PathBuf::from(
+                    args.next().ok_or_else(|| usage("--from requires a path", false))?,
+                ));
+            }
+            Some("--journal") if mode == Mode::Restore => {
+                journal = Some(PathBuf::from(
+                    args.next().ok_or_else(|| usage("--journal requires a path", false))?,
+                ));
+            }
+            Some("--at") if mode == Mode::Restore => {
+                at = Some(
+                    args.next()
+                        .ok_or_else(|| usage("--at requires a time", false))?
+                        .into_string()
+                        .map_err(|_| usage("--at must be UTF-8", false))?,
+                );
+            }
+            Some("-q" | "--query") if mode == Mode::Query => {
+                queries.push(
+                    args.next()
+                        .ok_or_else(|| usage("--query requires SQL", false))?
+                        .into_string()
+                        .map_err(|_| usage("--query must be UTF-8", false))?,
+                );
+            }
+            Some("--queries-file") if mode == Mode::Query => {
+                files
+                    .push(PathBuf::from(args.next().ok_or_else(|| {
+                        usage("--queries-file requires a path", false)
+                    })?));
+            }
+            Some("-n" | "--multiquery") if mode != Mode::Serve => {}
+            Some("-m" | "--multiline") if mode != Mode::Serve => options.multiline = true,
+            Some("--interactive") if mode != Mode::Serve => options.interactive = true,
+            Some("--ignore-error") if mode != Mode::Serve => options.ignore_error = true,
+            Some("--vertical") if mode != Mode::Serve => {
+                options.format = Some("one_field_per_line".to_owned());
+            }
+            Some("--format" | "--output-format") if mode != Mode::Serve => {
+                options.format = Some(
+                    args.next()
+                        .ok_or_else(|| usage("--format requires a name", false))?
+                        .into_string()
+                        .map_err(|_| usage("--format must be UTF-8", false))?,
+                );
+            }
+            Some(name)
+                if mode != Mode::Serve
+                    && name.starts_with("--")
+                    && coordinator::is_query_setting(&name[2..]) =>
+            {
+                let value = args
+                    .next()
+                    .ok_or_else(|| usage(format!("--{} requires a value", &name[2..]), false))?
+                    .into_string()
+                    .map_err(|_| usage("query setting value must be UTF-8", false))?;
+                let setting =
+                    coordinator::parse_query_setting(&name[2..], &value).map_err(|error| {
+                        UsageError {
+                            error,
+                            show_help: false,
+                        }
+                    })?;
+                options.settings.push(setting);
+            }
+            _ if mode != Mode::Serve && !option.to_string_lossy().starts_with('-') => {
+                let value = option
+                    .into_string()
+                    .map_err(|_| usage("positional argument must be UTF-8", false))?;
+                let looks_like_uri = value.split_once("://").is_some_and(|(scheme, _)| {
+                    scheme
+                        .chars()
+                        .next()
+                        .is_some_and(|first| first.is_ascii_alphabetic())
+                        && scheme.chars().all(|character| {
+                            character.is_ascii_alphanumeric()
+                                || matches!(character, '+' | '-' | '.')
+                        })
+                });
+                let is_connection =
+                    mode == Mode::Client || looks_like_uri || value.starts_with("coordinatordb:");
+                if is_connection {
+                    if connection.replace(value).is_some() {
+                        return Err(usage("only one connection string is allowed", false));
+                    }
+                } else if mode == Mode::Query {
+                    if positional.replace(value).is_some() {
+                        return Err(usage("only one positional SQL string is allowed", false));
+                    }
+                } else {
+                    return Err(usage(
+                        "expected a coordinatordb:// connection string",
+                        false,
+                    ));
+                }
+            }
+            _ => {
+                return Err(usage(
+                    format!("unknown option: {}", option.to_string_lossy()),
+                    false,
+                ));
+            }
+        }
+    }
+    if let Some(sql) = positional {
+        if !queries.is_empty() || !files.is_empty() {
+            return Err(usage(
+                "positional SQL cannot be combined with --query or --queries-file",
+                false,
+            ));
+        }
+        queries.push(sql);
+    }
+    if !queries.is_empty() && !files.is_empty() {
+        return Err(usage(
+            "--query and --queries-file cannot be used together",
+            false,
+        ));
+    }
+    let connection = if matches!(mode, Mode::Client | Mode::Query) {
+        let input = connection.unwrap_or_else(|| "coordinatordb://127.0.0.1".to_owned());
+        let parsed = ConnectionString::parse(&input, DEFAULT_PORT).map_err(|error| UsageError {
+            error,
+            show_help: false,
+        })?;
+        if ask_password && parsed.has_password() {
+            return Err(usage(
+                "--ask-password cannot be combined with a password in the connection string",
+                false,
+            ));
+        }
+        Some(parsed)
+    } else {
+        None
+    };
+    Ok(match mode {
+        Mode::Serve => Command::Serve { addr, db, config },
+        Mode::Backup => Command::Backup {
+            db,
+            config,
+            to: to.ok_or_else(|| usage("backup requires --to DIRECTORY", false))?,
+        },
+        Mode::Restore => Command::Restore {
+            db,
+            config,
+            from: from.ok_or_else(|| usage("restore requires --from DIRECTORY", false))?,
+            journal,
+            at,
+        },
+        Mode::Client => Command::Client {
+            connection: connection.expect("client connection was validated"),
+            ask_password,
+            options,
+        },
+        Mode::Query => Command::Query {
+            connection: connection.expect("query connection was validated"),
+            ask_password,
+            queries,
+            files,
+            options,
+        },
+    })
+}
+
+/** Validate a bracketed-IPv6-aware HOST:PORT address without resolving it. */
+fn check_addr(addr: &str) -> Result<(), UsageError> {
+    let valid = addr.rsplit_once(':').is_some_and(|(host, port)| {
+        let host_ok = match host
+            .strip_prefix('[')
+            .and_then(|inner| inner.strip_suffix(']'))
+        {
+            Some(inner) => !inner.is_empty(),
+            None => !host.is_empty() && !host.contains([':', '[', ']']),
+        };
+        host_ok && port.parse::<u16>().is_ok()
+    });
+    if valid {
+        Ok(())
+    } else {
+        Err(usage(
+            format!("invalid --addr {addr}: expected HOST:PORT with a port from 0 to 65535"),
+            false,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_client_args(args: &[&str]) -> Result<Command, UsageError> {
+        parse_args(
+            ["--tcp", "coordinatordb://localhost"]
+                .into_iter()
+                .chain(args.iter().copied())
+                .map(OsString::from),
+        )
+    }
+
+    #[test]
+    fn addresses_must_be_host_and_port() {
+        for addr in [
+            "127.0.0.1:7400",
+            "0.0.0.0:0",
+            "[::1]:0",
+            "[::1]:65535",
+            "localhost:7400",
+            "db.example.com:1",
+        ] {
+            assert!(check_addr(addr).is_ok(), "{addr}");
+        }
+        let invalid = [
+            "",
+            "7400",
+            ":7400",
+            "localhost",
+            "localhost:",
+            "localhost:-1",
+            "localhost:65536",
+            "localhost:70000",
+            "::1:7400",
+            "[]:1",
+            "[::1:1",
+        ];
+        for addr in invalid {
+            let error = check_addr(addr).unwrap_err().error;
+            assert_eq!(error.error_code(), ErrorCode::ConfigurationError, "{addr}");
+        }
+    }
+
+    #[test]
+    fn repeated_queries_keep_their_order_and_multiquery_is_a_noop() {
+        let command = parse_client_args(&["-n", "-q", "SELECT 1", "--query", "SELECT 2"]).unwrap();
+        let Command::Query { queries, .. } = command else {
+            panic!("expected query mode")
+        };
+        assert_eq!(queries, ["SELECT 1", "SELECT 2"]);
+    }
+
+    #[test]
+    fn query_setting_flags_follow_the_shared_names() {
+        for name in [
+            "max_workers",
+            "max_query_memory",
+            "max_query_time",
+            "max_sort_memory",
+            "max_group_by_memory",
+            "merge_min_rows_per_task",
+            "wait_for_mutations",
+            "wait_for_deletes",
+            "wait_for_alter",
+        ] {
+            let flag = format!("--{name}");
+            let command = parse_client_args(&["--query", "SELECT 1", flag.as_str(), "1"]).unwrap();
+            let Command::Query { options, .. } = command else {
+                panic!("expected query mode")
+            };
+            assert_eq!(options.settings.len(), 1);
+            assert_eq!(options.settings[0].name, name);
+        }
+    }
+
+    #[test]
+    fn format_setting_flags_use_the_renamed_typed_options() {
+        for (name, value) in [
+            ("regexp_value_format", "JSON"),
+            ("regexp_skip_unmatched_lines", "1"),
+            ("protobuf_schema", "event.proto:Event"),
+            ("protobuf_schema_directory", "schemas"),
+            ("protobuf_generate_schema", "0"),
+            ("messagepack_columns_per_row", "2"),
+            ("messagepack_uuid_format", "STRING"),
+            ("parquet_rows_per_group", "10"),
+            ("parquet_bytes_per_group", "1024"),
+            ("max_input_temp_file_bytes", "2048"),
+        ] {
+            let flag = format!("--{name}");
+            let command = parse_client_args(&["--query", "SELECT 1", &flag, value]).unwrap();
+            let Command::Query { options, .. } = command else {
+                panic!("expected query mode")
+            };
+            assert_eq!(options.settings.len(), 1);
+            assert_eq!(options.settings[0].name, name);
+        }
+    }
+
+    #[test]
+    fn client_and_query_default_to_a_local_native_connection() {
+        for args in [
+            &["client"][..],
+            &["client", "--tcp"][..],
+            &["--query", "SELECT 1"][..],
+        ] {
+            let command = parse_args(args.iter().copied().map(OsString::from)).unwrap();
+            let connection = match command {
+                Command::Client { connection, .. } | Command::Query { connection, .. } => {
+                    connection
+                }
+                _ => panic!("expected client or query mode"),
+            };
+            assert_eq!(connection.address, "127.0.0.1:7400");
+            assert_eq!(connection.user, "default");
+            assert_eq!(connection.password(), "");
+            assert_eq!(connection.database, "default");
+            assert!(!connection.tls);
+        }
+    }
+
+    #[test]
+    fn positional_sql_and_password_rules_are_checked_before_connecting() {
+        let command = parse_args(
+            ["--tcp", "coordinatordb://localhost", "SELECT 1"]
+                .into_iter()
+                .map(OsString::from),
+        )
+        .unwrap();
+        let Command::Query { queries, .. } = command else {
+            panic!("expected query mode")
+        };
+        assert_eq!(queries, ["SELECT 1"]);
+        let command = parse_args(
+            [
+                "--tcp",
+                "coordinatordb://localhost",
+                "SELECT 'https://example.com'",
+            ]
+            .into_iter()
+            .map(OsString::from),
+        )
+        .unwrap();
+        let Command::Query { queries, .. } = command else {
+            panic!("expected query mode")
+        };
+        assert_eq!(queries, ["SELECT 'https://example.com'"]);
+
+        let error = parse_args(
+            ["--tcp", "--ask-password", "coordinatordb://user:@localhost"]
+                .into_iter()
+                .map(OsString::from),
+        )
+        .unwrap_err();
+        assert!(error.error.message().contains("cannot be combined"));
+        assert!(!error.error.message().contains("user:@"));
+
+        let command = parse_args(
+            ["--tcp", "coordinatordb://localhost?tls=true&tls_ca=ca.pem"]
+                .into_iter()
+                .map(OsString::from),
+        )
+        .unwrap();
+        let Command::Client { connection, .. } = command else {
+            panic!("expected TLS client mode")
+        };
+        assert!(connection.tls);
+        assert_eq!(connection.tls_ca, Some(PathBuf::from("ca.pem")));
+    }
+
+    #[test]
+    fn old_query_setting_flags_are_unknown_options() {
+        for old in [
+            "regexp_escaping",
+            "regexp_skip_unmatched",
+            "format_schema",
+            "format_schema_path",
+            "protobuf_auto_schema",
+            "msgpack_columns",
+            "msgpack_uuid",
+            "parquet_row_group_rows",
+            "parquet_row_group_bytes",
+            "max_input_spool_bytes",
+            "max_threads",
+            "max_memory_usage",
+            "max_execution_time",
+            "max_bytes_before_external_sort",
+            "max_bytes_before_external_group_by",
+            "merge_tree_min_rows_for_concurrent_read",
+            "mutations_sync",
+            "lightweight_deletes_sync",
+            "alter_sync",
+        ] {
+            let flag = format!("--{old}");
+            let error =
+                parse_client_args(&["--query", "SELECT 1", flag.as_str(), "1"]).unwrap_err();
+            assert_eq!(error.error.error_code(), ErrorCode::ConfigurationError);
+            assert!(error.error.message().contains(&flag), "{error:?}");
+        }
+    }
+}

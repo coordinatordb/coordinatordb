@@ -1,0 +1,29 @@
+# Build and dependencies
+**/target/
+**/Cargo.lock
+
+# Local server data, backups, logs, and credentials
+/data/
+/data-cold/
+/data-restored/
+/backups/
+/logs/
+/users.xml
+*.log
+*.log.[0-9]*
+*.pem
+*.key
+.env
+.env.*
+
+# Benchmarks and profiling
+benchmarks/results/
+*.profraw
+*.profdata
+flamegraph.svg
+
+# OS and editor files
+.DS_Store
+.vscode/
+.idea/
+*.swp

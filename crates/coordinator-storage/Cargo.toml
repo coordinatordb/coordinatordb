@@ -1,0 +1,19 @@
+[package]
+name = "coordinator-storage"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+coordinator-types = { path = "../coordinator-types" }
+coordinator-columns = { path = "../coordinator-columns" }
+coordinator-expr = { path = "../coordinator-expr" }
+coordinator-catalog = { path = "../coordinator-catalog" }
+coordinator-files = { path = "../coordinator-files" }
+coordinator-snapshot = { path = "../coordinator-snapshot" }
+coordinator-sql = { path = "../coordinator-sql" }
+coordinator-memory = { path = "../coordinator-memory" }
+elsa = "1.11"

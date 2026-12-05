@@ -1,0 +1,118 @@
+---
+title: "system.column_catalog"
+description: "Inspect columns, data types, defaults, codecs, TTL expressions, and key membership across tables and views."
+---
+
+`system.column_catalog` lists one row per column of every persistent table, temporary table, view, and `system.*` table, ordered by database, table, and ordinal position.
+
+## Examples
+
+Create and populate sample `orders` and `events` tables:
+
+```sql
+CREATE TABLE orders (
+    id UInt64,
+    customer String,
+    amount Decimal(10, 2) DEFAULT 0
+) ENGINE = MergeColumns ORDER BY id;
+
+CREATE TABLE events (
+    id UInt64,
+    event_type String,
+    payload String
+) ENGINE = MergeColumns ORDER BY id;
+
+INSERT INTO events VALUES
+    (1, 'click', 'homepage banner'),
+    (2, 'purchase', 'order confirmation');
+```
+
+```sql
+-- Inspect all columns of the orders table
+SELECT
+    ordinal,
+    column_name,
+    data_type,
+    default_clause_kind,
+    default_sql,
+    used_in_primary_key,
+    used_in_sort_key
+FROM system.column_catalog
+WHERE database_name = 'default'
+  AND table_name = 'orders'
+ORDER BY ordinal;
+```
+
+| ordinal | column_name | data_type | default_clause_kind | default_sql | used_in_primary_key | used_in_sort_key |
+| ---: | --- | --- | --- | --- | ---: | ---: |
+| 1 | id | UInt64 |  |  | 1 | 1 |
+| 2 | customer | String |  |  | 0 | 0 |
+| 3 | amount | Decimal(10, 2) | DEFAULT | 0 | 0 | 0 |
+
+```sql
+-- Find the largest compressed columns across a table
+SELECT
+    column_name,
+    data_type,
+    compressed_bytes,
+    uncompressed_bytes,
+    mark_file_bytes
+FROM system.column_catalog
+WHERE database_name = 'default'
+  AND table_name = 'events'
+ORDER BY compressed_bytes DESC;
+```
+
+| column_name | data_type | compressed_bytes | uncompressed_bytes | mark_file_bytes |
+| --- | --- | ---: | ---: | ---: |
+| payload | String | 48 | 35 | 29 |
+| event_type | String | 28 | 15 | 29 |
+| id | UInt64 | 27 | 16 | 29 |
+
+## Columns
+
+| Column | Type | Description |
+| --- | --- | --- |
+| `database_name` | `String` | Database name (empty string `''` for session-scoped temporary tables). Key filter column. |
+| `table_name` | `String` | Table or view name. Key filter column. |
+| `column_name` | `String` | Column name. |
+| `data_type` | `String` | Canonical data type name (for example, `Nullable(Decimal(10, 2))`). |
+| `ordinal` | `UInt64` | 1-based ordinal position of the column in the table or view. |
+| `default_clause_kind` | `String` | Default kind (`DEFAULT`, `REALIZED`, `ALIAS`), or `''` if none is defined. |
+| `default_sql` | `String` | Expression for the default/generated/alias column, or `''` if none is defined. |
+| `compressed_bytes` | `UInt64` | Sum of compressed column data file sizes across active parts, in bytes. |
+| `uncompressed_bytes` | `UInt64` | Sum of decompressed column data sizes across active parts, in bytes. |
+| `mark_file_bytes` | `UInt64` | Sum of mark file sizes for the column across active parts, in bytes. |
+| `column_comment` | `String` | Column comment (populated for `system.*` columns; `''` when undefined). |
+| `used_in_partition_key` | `UInt8` | `1` if the column is part of the partition key expression, else `0`. |
+| `used_in_sort_key` | `UInt8` | `1` if the column is part of the `ORDER BY` sorting key, else `0`. |
+| `used_in_primary_key` | `UInt8` | `1` if the column is part of the `PRIMARY KEY`, else `0`. |
+| `used_in_sample_key` | `UInt8` | `1` if the column is part of the sampling key, else `0`. |
+| `codec_name` | `String` | Column compression codec name (`''` when using the default codec). |
+| `expiry_expression` | `String` | Column-level TTL expiration expression, or `''` when no column TTL is defined. |
+| `fixed_string_bytes` | `Nullable(UInt64)` | Byte length for `FixedString(N)` columns; `NULL` for other types. |
+| `precision_digits` | `Nullable(UInt64)` | Bit width for integer types or decimal precision for `Decimal` types; `NULL` otherwise. |
+| `precision_base` | `Nullable(UInt64)` | Numeric precision radix: `2` for integer types, `10` for `Decimal` types, `NULL` otherwise. |
+| `decimal_scale` | `Nullable(UInt64)` | Scale for `Decimal` types; `NULL` for other types. |
+| `fractional_second_digits` | `Nullable(UInt64)` | Subsecond precision `P` for `DateTime64(P)` columns; `NULL` for other types. |
+| `serialization_preference` | `Nullable(String)` | `'Default'` for stored columns of part-based tables (`MergeColumns`); `NULL` for virtual columns, views, `Memory`, and `system.*` tables. |
+| `statistic_types` | `String` | Column statistics types, or `''` if none are configured. |
+
+### Alias Columns (Hidden from `SELECT *`)
+
+| Alias Column | Type | Definition |
+| --- | --- | --- |
+| `field_name` | `String` | `ALIAS column_name` |
+
+## Performance Notes
+
+- Filtering by `database_name` and `table_name` narrows which tables are inspected.
+- `compressed_bytes`, `uncompressed_bytes`, and `mark_file_bytes` read part metadata on disk **only when selected**. Omit them for fast schema-only lookups.
+- Views whose underlying `SELECT` query no longer compiles (for example, after a referenced table was dropped) emit zero rows in `system.column_catalog`.
+
+## See Also
+
+- [system.table_catalog](./table_catalog.mdx)
+- [system.data_parts](./data_parts.mdx)
+- [DESCRIBE Statement](../statements/describe.mdx)
+- [Data Types Overview](../data_types/overview.mdx)

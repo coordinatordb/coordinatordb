@@ -1,0 +1,297 @@
+/*!
+ * Top-level statement AST and shared names, common-table expressions, database
+ * operations, transactions, and maintenance commands.
+ */
+
+use crate::ast_ddl::{ChangeTable, CreateDictionary, CreateIndex, CreateTable, CreateView, Drop, Setting};
+use crate::ast_dml::{Delete, Insert, Update};
+use crate::ast_expr::Expr;
+use crate::ast_select::Select;
+
+/** How `KILL MUTATION` runs. */
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KillMode {
+    /** `SYNC`: wait until the mutations have stopped. */
+    Sync,
+    /** `ASYNC`, or nothing written: return once they are told to. */
+    Async,
+    /** `TEST`: list them and kill nothing. */
+    Test,
+}
+
+/**
+ * A parsed SQL program: the statements of the input, in order.
+ *
+ * `statement_sources` runs parallel to `statements`: `statement_sources[i]` is the
+ * exact verbatim source text of `statements[i]` — the substring from the first token
+ * of the statement through its last token, so it excludes any surrounding whitespace
+ * and comments and the terminating `;`, and preserves everything between (internal
+ * whitespace, newlines, comments, and case) byte-for-byte. This retains source locations
+ * and diagnostics independently of canonical formatting, so
+ * it is stored owned (not a byte range) to keep the `Ast` self-contained: a caller need
+ * not retain the original input buffer to recover a statement's source.
+ *
+ * Invariant: `statement_sources.len() == statements.len()`.
+ */
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Ast {
+    /** The statements in source order; empty statements (`;;`) produce no entry. */
+    pub statements: Vec<Statement>,
+    /** The verbatim source of each statement, index-aligned with `statements`. */
+    pub statement_sources: Vec<String>,
+}
+
+/** A formatted INSERT prefix and its raw inline payload. */
+#[derive(Debug, Clone, PartialEq)]
+pub struct FormattedInsert {
+    pub prefix: String,
+    pub format: String,
+    pub data: String,
+}
+
+/** The first statement or empty statement of a script, with its byte boundary. */
+#[derive(Debug, Clone, PartialEq)]
+pub enum StatementPrefix {
+    Statement {
+        statement: Statement,
+        /** Verbatim SQL without surrounding trivia or the terminating semicolon. */
+        source: String,
+        /** Bytes the client may consume before looking for the next statement. */
+        consumed: usize,
+        /** Client-side output format written after the statement, if any. */
+        output_format: Option<String>,
+        /** Raw payload when this is INSERT FORMAT rather than an ordinary query. */
+        formatted_insert: Option<FormattedInsert>,
+    },
+    /** A leading or standalone semicolon, which the engine reports as `Empty query`. */
+    Empty { consumed: usize },
+}
+
+/**
+ * One top-level SQL statement. The parser builds every variant; a statement kind
+ * with no variant here (`CREATE VIRTUAL TABLE`) fails to parse with
+ * `UNSUPPORTED_FEATURE`.
+ */
+#[derive(Debug, Clone, PartialEq)]
+pub enum Statement {
+    /** Create an Atomic database. */
+    CreateDatabase(crate::CreateDatabase),
+    /** Remove a database and its tables. */
+    DropDatabase(crate::DropDatabase),
+    /** Select the session's current database. */
+    UseDatabase(String),
+    /** Rename one table, including across databases. */
+    RenameTable {
+        from: QualifiedName,
+        to: QualifiedName,
+    },
+    /** A `SELECT` or `VALUES` query, including its own optional `WITH`. */
+    Select(Box<Select>),
+    /** `INSERT` or `REPLACE`. */
+    Insert(Box<Insert>),
+    /** Remove every row while preserving the table definition. */
+    Truncate {
+        table: QualifiedName,
+        if_exists: bool,
+    },
+    /** Lightweight `UPDATE`. */
+    Update(Box<Update>),
+    /** Lightweight `DELETE`. */
+    Delete(Box<Delete>),
+    /** `CREATE [TEMP] TABLE`. */
+    CreateTable(Box<CreateTable>),
+    /** `CREATE [UNIQUE] INDEX`. */
+    CreateIndex(Box<CreateIndex>),
+    /** `CREATE [TEMP] VIEW`. */
+    CreateView(Box<CreateView>),
+    /** `CREATE DICTIONARY`. */
+    CreateDictionary(CreateDictionary),
+    /** `DROP {TABLE|INDEX|VIEW|TRIGGER}`. */
+    Drop(Drop),
+    /** `CHANGE TABLE`. */
+    ChangeTable(Box<ChangeTable>),
+    /**
+     * `KILL MUTATION WHERE selection [SYNC | ASYNC | TEST]`: forget the
+     * mutations of `system.table_changes` the selection holds for. It parses `kill` by spelling.
+     */
+    KillMutation {
+        /** Which rows of `system.table_changes`. */
+        selection: Expr,
+        /** How it runs. */
+        mode: KillMode,
+    },
+    /**
+     * `BEGIN TRANSACTION` / `START TRANSACTION`. Parsed so the statement gets the engine's
+     * error: every statement autocommits, and there are no transactions to start.
+     */
+    Begin,
+    /** `COMMIT`. Parsed for the engine's error: no transaction is ever open. */
+    Commit,
+    /** `ROLLBACK`. Parsed for the engine's error: no transaction is ever open. */
+    Rollback,
+    /**
+     * `OPTIMIZE TABLE [schema.]name [FINAL]`: run the table engine's maintenance on the
+     * table now (merge its parts, for an engine that keeps them). `final_` is whether
+     * `FINAL` was written: finish the maintenance even when there is little to do.
+     */
+    Optimize { table: QualifiedName, final_: bool },
+    /**
+     * `SYSTEM {STOP | START} MERGES [[schema.]name]`: stop the
+     * background maintenance of a table (its merges, and every step its engine runs in
+     * the background), or let it run again; of every table of the connection's databases
+     * when `table` is `None`.
+     */
+    System {
+        action: SystemAction,
+        table: Option<QualifiedName>,
+    },
+    /**
+     * `SET name = value[, ...]`: set query settings for the
+     * rest of the connection's session (a `SELECT`'s own `SETTINGS` still override
+     * them for that statement). Never empty.
+     */
+    Set(Vec<Setting>),
+    /**
+     * `SHOW [TEMPORARY] TABLES [{FROM | IN} database] [[NOT] LIKE 'pattern'] [LIMIT n]`,
+     *: the names of the tables and views of a database, or of the
+     * temporary objects.
+     */
+    ShowTables(Box<ShowTables>),
+    /**
+     * `SHOW DATABASES [[NOT] LIKE 'pattern'] [LIMIT n]`: the
+     * names of the databases.
+     */
+    ShowDatabases(Box<ShowDatabases>),
+    /**
+     * `SHOW CREATE [TEMPORARY] [TABLE | VIEW] name` or `SHOW CREATE DATABASE name`, as
+     * The engine writes them: the statement that creates the object. A database's name
+     * is `name.name`, with no `schema`.
+     */
+    ShowCreate(ObjectRef),
+    /**
+     * `DESCRIBE [TABLE] name` or `DESC [TABLE] name`: the
+     * columns of a table or view.
+     */
+    Describe(QualifiedName),
+    /**
+     * `EXISTS [TEMPORARY] [TABLE | VIEW | DATABASE] name`:
+     * whether the object exists. A database's name is `name.name`, with no `schema`.
+     */
+    Exists(ObjectRef),
+    /** `EXPLAIN stmt`. */
+    Explain(Box<Statement>),
+}
+
+/** `SHOW [TEMPORARY] TABLES ...`: see [`Statement::ShowTables`]. */
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShowTables {
+    /** `TEMPORARY`: list the temporary objects instead of a database's. */
+    pub temporary: bool,
+    /** The database of `FROM` or `IN`; `None` for the current one (`main`). */
+    pub database: Option<String>,
+    /** The `[NOT] LIKE` filter on the names, if any. */
+    pub like: Option<LikeFilter>,
+    /** The `LIMIT` expression, if any. */
+    pub limit: Option<Expr>,
+}
+
+/** `SHOW DATABASES ...`: see [`Statement::ShowDatabases`]. */
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShowDatabases {
+    /** The `[NOT] LIKE` filter on the names, if any. */
+    pub like: Option<LikeFilter>,
+    /** The `LIMIT` expression, if any. */
+    pub limit: Option<Expr>,
+}
+
+/**
+ * The `[NOT] LIKE 'pattern'` of a `SHOW` statement. the engine takes only a string
+ * literal here, not an expression.
+ */
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LikeFilter {
+    /** `NOT LIKE`: keep the names that do not match. */
+    pub negated: bool,
+    /** The pattern. */
+    pub pattern: String,
+}
+
+/**
+ * The object `SHOW CREATE` and `EXISTS` name: its kind, whether `TEMPORARY` was
+ * written, and its name.
+ */
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectRef {
+    /** What the statement asks for. */
+    pub kind: ObjectKind,
+    /** `TEMPORARY`: a temporary table or view, never a database's. */
+    pub temporary: bool,
+    /** The name; for a database, `name` alone. */
+    pub name: QualifiedName,
+}
+
+/** The kind of object `SHOW CREATE` or `EXISTS` asks for. */
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectKind {
+    /** `TABLE` or no keyword: a table, a view, or a system table. */
+    Table,
+    /** `VIEW`: a view only. */
+    View,
+    /** `DICTIONARY`: a dictionary only. */
+    Dictionary,
+    /** `DATABASE`. */
+    Database,
+}
+
+/** What a `SYSTEM` statement does. */
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemAction {
+    /** `STOP MERGES`. */
+    StopMerges,
+    /** `START MERGES`. */
+    StartMerges,
+}
+
+/**
+ * A possibly schema-qualified object name (`schema.name` or just `name`). Both parts
+ * keep the spelling the user wrote: original case, quotes removed.
+ */
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QualifiedName {
+    /** The database qualifier, or `None` when absent. */
+    pub schema: Option<String>,
+    /** The object name. */
+    pub name: String,
+}
+
+impl QualifiedName {
+    /** A name with no schema qualifier. */
+    pub fn bare(name: impl Into<String>) -> Self {
+        QualifiedName {
+            schema: None,
+            name: name.into(),
+        }
+    }
+}
+
+/** A leading `WITH [RECURSIVE] ...` clause. */
+#[derive(Debug, Clone, PartialEq)]
+pub struct With {
+    /** Whether the clause was written `WITH RECURSIVE`. */
+    pub recursive: bool,
+    /** The common table expressions in source order; never empty. */
+    pub ctes: Vec<Cte>,
+}
+
+/** One common table expression within a `WITH` clause. */
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cte {
+    /** The CTE's table name. */
+    pub name: String,
+    /** The optional column-name list `name(a, b)`; `None` when omitted. */
+    pub columns: Option<Vec<String>>,
+    /** `Some(true)` for an explicit REALIZED clause; `None` when omitted. */
+    pub materialized: Option<bool>,
+    /** The CTE body. */
+    pub select: Box<Select>,
+}

@@ -1,0 +1,69 @@
+---
+title: "Terminal Output Formats"
+description: "Format query results for human reading using the output-only table and one_field_per_line formats."
+---
+
+CoordinatorDB includes two output-only, terminal-friendly formats designed for human inspection: `table` for aligned box-drawn grids, and `one_field_per_line` for wide rows printed vertically.
+
+| Format | Layout | Terminal-Friendly | HTTP `Content-Type` | CLI Shortcut |
+|---|---|---:|---|---|
+| `table` | Unicode box-drawing grid with header row | Yes | `text/plain; charset=UTF-8` | Interactive default |
+| `one_field_per_line` | Numbered `Row N:` blocks with aligned `column: value` lines | Yes | `text/plain; charset=UTF-8` | `--vertical` or trailing `\G` |
+
+## `table` Format
+
+`table` draws a compact Unicode grid sized to the widest value or column name in each column (accounting for terminal display width, including double-width CJK characters).
+
+```sql
+SELECT 1000 AS id, 'Alice' AS name, NULL AS note
+FORMAT table;
+```
+
+```text
+┌───id─┬─name──┬─note─┐
+│ 1000 │ Alice │ ᴺᵁᴸᴸ │
+└──────┴───────┴──────┘
+```
+
+### `table` Formatting Details
+
+- **Alignment**: Numeric types, `Decimal`, `Date`/`Date32`, `DateTime`/`DateTime64`, and `Time`/`Time64` columns (and their headers) are right-aligned. Strings and other types are left-aligned.
+- **NULL display**: `NULL` renders as `ᴺᵁᴸᴸ` so it is visually distinct from the string `'NULL'`.
+- **Single-line cells**: Control characters, escape sequences, and embedded newlines are escaped so every row occupies a single terminal line.
+- **Empty results**: In the interactive console, a result set with zero rows prints `Ok.` without an empty box.
+
+## `one_field_per_line` Format
+
+`one_field_per_line` prints one numbered block per row, with every column name right-padded to a shared width followed by `: value`. It is ideal for system tables (such as `system.data_parts` or `system.table_changes`) and wide analytical rows.
+
+```sql
+SELECT 1000 AS id, 'Alice' AS name, NULL AS note
+FORMAT one_field_per_line;
+```
+
+```text
+Row 1:
+──────
+id  : 1000
+name: Alice
+note: NULL
+```
+
+In the interactive CLI, you can end any query with `\G` instead of writing `FORMAT one_field_per_line`, or pass `--vertical` on the command line:
+
+```console
+coordinator-db --vertical --query "SELECT * FROM system.data_parts LIMIT 1"
+```
+
+### `one_field_per_line` Formatting Details
+
+- **Streaming output**: Unlike `table` (which makes a measuring pass over results before printing borders), `one_field_per_line` streams each row immediately as batches arrive.
+- **NULL display**: `NULL` prints as `NULL`.
+- **Terminal safety**: Both column names and values escape control bytes and ANSI escape sequences so output stays safe on any terminal.
+
+## See Also
+
+- [Data Formats](overview.mdx)
+- [TSV Formats](tsv.mdx)
+- [CLI Output Formats](../../clients/cli/output_formats.mdx)
+- [CLI Arguments](../../clients/cli/arguments.mdx)

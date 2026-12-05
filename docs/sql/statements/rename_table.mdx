@@ -1,0 +1,51 @@
+---
+title: "RENAME TABLE Statement"
+description: "Rename a table or move it across databases atomically without moving its underlying UUID data directory."
+---
+
+The `RENAME TABLE` statement changes a table's name or moves it to another database by updating catalog metadata only.
+
+## Examples
+
+Rename a table within the current database:
+
+```sql
+CREATE TABLE events_staging (
+    id UInt64,
+    event_type String
+) ENGINE = MergeColumns ORDER BY id;
+
+RENAME TABLE events_staging TO events;
+```
+
+Move a table to another database:
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics;
+CREATE TABLE IF NOT EXISTS default.users (
+    id UInt64,
+    name String
+) ENGINE = MergeColumns ORDER BY id;
+
+RENAME TABLE default.users TO analytics.users;
+```
+
+## Syntax
+
+```sql
+RENAME TABLE [database.]source_table TO [database.]target_table
+```
+
+## Behavior
+
+- Every persistent table is identified internally by its immutable UUID under `store/<uuid-prefix>/<uuid>/`.
+- `RENAME TABLE` updates only the metadata path under `metadata/<database>/<table>.sql`, so no table data files are copied or moved.
+- Persistent references that bind by UUID — such as dictionaries (`CREATE DICTIONARY`) and `Memory` `FOREIGN KEY` relationships — remain valid across renames.
+- Active readers pinned to an earlier catalog snapshot continue reading without interruption.
+
+## See Also
+
+- [`CREATE TABLE`](create_table.mdx)
+- [`CREATE DATABASE`](create_database.mdx)
+- [`CHANGE TABLE`](change_table.mdx)
+- [Data Directory Layout](../../operations_manual/footprint.mdx)

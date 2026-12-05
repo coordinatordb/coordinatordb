@@ -1,0 +1,515 @@
+Nothing	Nothing
+Bool	Bool
+UInt8	UInt8
+UInt16	UInt16
+UInt32	UInt32
+UInt64	UInt64
+UInt128	UInt128
+UInt256	UInt256
+Int8	Int8
+Int16	Int16
+Int32	Int32
+Int64	Int64
+Int128	Int128
+Int256	Int256
+BFloat16	BFloat16
+Float32	Float32
+Float64	Float64
+String	String
+Date	Date
+Date32	Date32
+DateTime	DateTime
+DateTime32	DateTime
+DateTime64	DateTime64(3)
+Time	Time
+Time64	Time64(3)
+UUID	UUID
+IPv4	IPv4
+IPv6	IPv6
+Point	Point
+Ring	Ring
+LineString	LineString
+MultiLineString	MultiLineString
+Polygon	Polygon
+MultiPolygon	MultiPolygon
+MultiPoint	MultiPoint
+Geometry	Geometry
+Dynamic	Dynamic
+JSON	JSON
+IntervalNanosecond	IntervalNanosecond
+IntervalMicrosecond	IntervalMicrosecond
+IntervalMillisecond	IntervalMillisecond
+IntervalSecond	IntervalSecond
+IntervalMinute	IntervalMinute
+IntervalHour	IntervalHour
+IntervalDay	IntervalDay
+IntervalWeek	IntervalWeek
+IntervalMonth	IntervalMonth
+IntervalQuarter	IntervalQuarter
+IntervalYear	IntervalYear
+int32	!UNKNOWN_TYPE
+INT32	!UNKNOWN_TYPE
+uint8	!UNKNOWN_TYPE
+string	!UNKNOWN_TYPE
+STRING	!UNKNOWN_TYPE
+bool	Bool
+BOOL	Bool
+Bool	Bool
+date	Date
+DATE	Date
+datetime	DateTime
+DATETIME64	DateTime64(3)
+dateTime64(3)	DateTime64(3)
+decimal(10, 2)	Decimal(10, 2)
+DECIMAL32(2)	Decimal(9, 2)
+enum('a')	Enum8(\'a\' = 1)
+json	JSON
+time	Time
+TIME64	Time64(3)
+uuid	!UNKNOWN_TYPE
+ipv4	!UNKNOWN_TYPE
+float64	!UNKNOWN_TYPE
+nothing	!UNKNOWN_TYPE
+nullable(Int8)	!UNKNOWN_TYPE
+array(Int8)	Array(Int8)
+Decimal	Decimal(10, 0)
+Decimal(5)	Decimal(5, 0)
+Decimal(9, 2)	Decimal(9, 2)
+Decimal(10, 2)	Decimal(10, 2)
+Decimal(18, 18)	Decimal(18, 18)
+Decimal(19, 0)	Decimal(19, 0)
+Decimal(38, 0)	Decimal(38, 0)
+Decimal(39, 5)	Decimal(39, 5)
+Decimal(76, 10)	Decimal(76, 10)
+Decimal(76, 76)	Decimal(76, 76)
+Decimal(77, 0)	!ARGUMENT_OUT_OF_BOUND
+Decimal(0, 0)	!ARGUMENT_OUT_OF_BOUND
+Decimal(5, 6)	!ARGUMENT_OUT_OF_BOUND
+Decimal(5, -1)	!ARGUMENT_OUT_OF_BOUND
+Decimal(1, 2, 3)	!NUMBER_OF_ARGUMENTS_DOESNT_MATCH
+Decimal32(0)	Decimal(9, 0)
+Decimal32(2)	Decimal(9, 2)
+Decimal32(9)	Decimal(9, 9)
+Decimal32(10)	!ARGUMENT_OUT_OF_BOUND
+Decimal64(4)	Decimal(18, 4)
+Decimal64(18)	Decimal(18, 18)
+Decimal128(10)	Decimal(38, 10)
+Decimal128(38)	Decimal(38, 38)
+Decimal256(20)	Decimal(76, 20)
+Decimal256(76)	Decimal(76, 76)
+Decimal256(77)	!ARGUMENT_OUT_OF_BOUND
+Decimal32	!NUMBER_OF_ARGUMENTS_DOESNT_MATCH
+FixedString(1)	FixedString(1)
+FixedString(16)	FixedString(16)
+FixedString(0)	!UNEXPECTED_AST_STRUCTURE
+FixedString	!NUMBER_OF_ARGUMENTS_DOESNT_MATCH
+FixedString(1, 2)	!NUMBER_OF_ARGUMENTS_DOESNT_MATCH
+FixedString('a')	!UNEXPECTED_AST_STRUCTURE
+DateTime('UTC')	DateTime(\'UTC\')
+DateTime('Europe/Moscow')	DateTime(\'Europe/Moscow\')
+DateTime('America/New_York')	DateTime(\'America/New_York\')
+DateTime('Asia/Kolkata')	DateTime(\'Asia/Kolkata\')
+DateTime('Etc/GMT+5')	DateTime(\'Etc/GMT+5\')
+DateTime('Nowhere/Zone')	!BAD_ARGUMENTS
+DateTime(3)	DateTime64(3)
+DateTime('UTC', 'UTC')	DateTime(\'UTC\')
+DateTime32('UTC')	DateTime(\'UTC\')
+DateTime64(0)	DateTime64(0)
+DateTime64(3)	DateTime64(3)
+DateTime64(6)	DateTime64(6)
+DateTime64(9)	DateTime64(9)
+DateTime64(10)	!ARGUMENT_OUT_OF_BOUND
+DateTime64(3, 'UTC')	DateTime64(3, \'UTC\')
+DateTime64(6, 'America/New_York')	DateTime64(6, \'America/New_York\')
+DateTime64('UTC')	!ILLEGAL_TYPE_OF_ARGUMENT
+DateTime64(3, 'Nowhere/Zone')	!BAD_ARGUMENTS
+Time64(0)	Time64(0)
+Time64(3)	Time64(3)
+Time64(6)	Time64(6)
+Time64(9)	Time64(9)
+Time64(10)	!BAD_ARGUMENTS
+Time('UTC')	!ILLEGAL_TYPE_OF_ARGUMENT
+Time64(3, 'UTC')	!ILLEGAL_TYPE_OF_ARGUMENT
+String(10)	String
+UInt8(3)	UInt8
+Float32(10)	Float32
+Float64(10, 2)	Float64
+Date(1)	!DATA_TYPE_CANNOT_HAVE_ARGUMENTS
+UUID(1)	!DATA_TYPE_CANNOT_HAVE_ARGUMENTS
+IntervalDay(1)	!DATA_TYPE_CANNOT_HAVE_ARGUMENTS
+Bool(1)	!DATA_TYPE_CANNOT_HAVE_ARGUMENTS
+Enum8('a' = 1, 'b' = 2)	Enum8(\'a\' = 1, \'b\' = 2)
+Enum8('b' = 2, 'a' = 1)	Enum8(\'a\' = 1, \'b\' = 2)
+Enum8('a' = -128, 'b' = 127)	Enum8(\'a\' = -128, \'b\' = 127)
+Enum8('a' = -129)	!ARGUMENT_OUT_OF_BOUND
+Enum8('a' = 128)	!ARGUMENT_OUT_OF_BOUND
+Enum8('a' = 1, 'a' = 2)	!SYNTAX_ERROR
+Enum8('a' = 1, 'b' = 1)	!SYNTAX_ERROR
+Enum8()	!EMPTY_DATA_PASSED
+Enum8('x')	Enum8(\'x\' = 1)
+Enum8('x', 'y')	Enum8(\'x\' = 1, \'y\' = 2)
+Enum8('x' = 5, 'y')	Enum8(\'x\' = 5, \'y\' = 6)
+Enum8('x', 'y' = 5)	Enum8(\'x\' = 1, \'y\' = 5)
+Enum16('a' = -1000, 'b' = 1000)	Enum16(\'a\' = -1000, \'b\' = 1000)
+Enum16('a' = 40000)	!ARGUMENT_OUT_OF_BOUND
+Enum('a', 'b')	Enum8(\'a\' = 1, \'b\' = 2)
+Enum('a' = 1000)	Enum16(\'a\' = 1000)
+Enum('a' = -1, 'b' = 127)	Enum8(\'a\' = -1, \'b\' = 127)
+Enum('a' = 1, 'b' = 128)	Enum16(\'a\' = 1, \'b\' = 128)
+Enum8('a\'b' = 1)	Enum8(\'a\\\'b\' = 1)
+Enum8('' = 1)	Enum8(\'\' = 1)
+Enum8('a' = 1.5)	!UNEXPECTED_AST_STRUCTURE
+Enum8(1)	!UNEXPECTED_AST_STRUCTURE
+Nullable(Int8)	Nullable(Int8)
+Nullable(String)	Nullable(String)
+Nullable(Nothing)	Nullable(Nothing)
+Nullable(Decimal(9, 2))	Nullable(Decimal(9, 2))
+Nullable(DateTime64(3, 'UTC'))	Nullable(DateTime64(3, \'UTC\'))
+Nullable(Enum8('a' = 1))	Nullable(Enum8(\'a\' = 1))
+Nullable(UUID)	Nullable(UUID)
+Nullable(IPv6)	Nullable(IPv6)
+Nullable(IntervalDay)	Nullable(IntervalDay)
+Nullable(Bool)	Nullable(Bool)
+Nullable(FixedString(2))	Nullable(FixedString(2))
+Nullable(Nullable(Int8))	!ILLEGAL_TYPE_OF_ARGUMENT
+Nullable(Array(Int8))	!ILLEGAL_TYPE_OF_ARGUMENT
+Nullable(Tuple(Int8))	Nullable(Tuple(Int8))
+Nullable(Map(String, Int8))	!ILLEGAL_TYPE_OF_ARGUMENT
+Nullable(LowCardinality(String))	!ILLEGAL_TYPE_OF_ARGUMENT
+Nullable(Variant(Int8, String))	!ILLEGAL_TYPE_OF_ARGUMENT
+Nullable(Dynamic)	!ILLEGAL_TYPE_OF_ARGUMENT
+Nullable(JSON)	Nullable(JSON)
+Nullable(Point)	Nullable(Point)
+Nullable(AggregateFunction(sum, UInt64))	!ILLEGAL_TYPE_OF_ARGUMENT
+Nullable(QBit(Float32, 2))	Nullable(QBit(Float32, 2))
+Nullable()	!NUMBER_OF_ARGUMENTS_DOESNT_MATCH
+Nullable(Int8, Int16)	!NUMBER_OF_ARGUMENTS_DOESNT_MATCH
+LowCardinality(String)	LowCardinality(String)
+LowCardinality(Nullable(String))	LowCardinality(Nullable(String))
+LowCardinality(FixedString(2))	LowCardinality(FixedString(2))
+LowCardinality(Int8)	LowCardinality(Int8)
+LowCardinality(UInt64)	LowCardinality(UInt64)
+LowCardinality(Float32)	LowCardinality(Float32)
+LowCardinality(Date)	LowCardinality(Date)
+LowCardinality(DateTime)	LowCardinality(DateTime)
+LowCardinality(UUID)	LowCardinality(UUID)
+LowCardinality(Decimal(9, 2))	!ILLEGAL_TYPE_OF_ARGUMENT
+LowCardinality(Nullable(Int32))	LowCardinality(Nullable(Int32))
+LowCardinality(Array(String))	!ILLEGAL_TYPE_OF_ARGUMENT
+LowCardinality(LowCardinality(String))	!ILLEGAL_TYPE_OF_ARGUMENT
+LowCardinality(Tuple(String))	!ILLEGAL_TYPE_OF_ARGUMENT
+LowCardinality(Enum8('a' = 1))	!ILLEGAL_TYPE_OF_ARGUMENT
+LowCardinality(Bool)	LowCardinality(Bool)
+LowCardinality(IPv4)	LowCardinality(IPv4)
+LowCardinality(Nothing)	!ILLEGAL_TYPE_OF_ARGUMENT
+LowCardinality(Nullable(Nothing))	!ILLEGAL_TYPE_OF_ARGUMENT
+Array(Int8)	Array(Int8)
+Array(Nullable(String))	Array(Nullable(String))
+Array(Array(Int8))	Array(Array(Int8))
+Array(Nothing)	Array(Nothing)
+Array(LowCardinality(String))	Array(LowCardinality(String))
+Array(Tuple(Int8, String))	Array(Tuple(Int8, String))
+Array()	!NUMBER_OF_ARGUMENTS_DOESNT_MATCH
+Array(Int8, Int8)	!NUMBER_OF_ARGUMENTS_DOESNT_MATCH
+Tuple(Int8)	Tuple(Int8)
+Tuple(Int8, String)	Tuple(Int8, String)
+Tuple(a Int8, b String)	Tuple(a Int8, b String)
+Tuple(b Int8, a String)	Tuple(b Int8, a String)
+Tuple(a Int8, String)	!BAD_ARGUMENTS
+Tuple()	Tuple()
+Tuple(a Int8, a String)	!DUPLICATE_COLUMN
+Tuple(`a b` Int8)	Tuple(`a b` Int8)
+Tuple(x DOUBLE PRECISION)	Tuple(x Float64)
+Tuple(DOUBLE PRECISION)	!UNKNOWN_TYPE
+Tuple(a Array(Int8), b Nullable(String))	Tuple(a Array(Int8), b Nullable(String))
+Tuple(a Tuple(b Int8))	Tuple(a Tuple(b Int8))
+Tuple(Nothing)	Nothing
+Tuple(1 Int8)	!SYNTAX_ERROR
+Tuple(`1` Int8)	Tuple(`1` Int8)
+Tuple(a.b Int8)	!SYNTAX_ERROR
+Map(String, UInt64)	Map(String, UInt64)
+Map(Nullable(String), Int8)	!BAD_ARGUMENTS
+Map(LowCardinality(String), Int8)	Map(LowCardinality(String), Int8)
+Map(LowCardinality(Nullable(String)), Int8)	!BAD_ARGUMENTS
+Map(Float64, Int8)	Map(Float64, Int8)
+Map(Array(Int8), Int8)	Map(Array(Int8), Int8)
+Map(String, Nullable(Int8))	Map(String, Nullable(Int8))
+Map(UUID, String)	Map(UUID, String)
+Map(Tuple(Int8), Int8)	Map(Tuple(Int8), Int8)
+Map(Date, Int8)	Map(Date, Int8)
+Map(Enum8('a' = 1), Int8)	Map(Enum8(\'a\' = 1), Int8)
+Map(Map(String, Int8), Int8)	Map(Map(String, Int8), Int8)
+Map(Nothing, Int8)	Map(Nothing, Int8)
+Map(String, Nothing)	Map(String, Nothing)
+Map(String)	!NUMBER_OF_ARGUMENTS_DOESNT_MATCH
+Map(String, Int8, Int8)	!NUMBER_OF_ARGUMENTS_DOESNT_MATCH
+Map(Decimal(9, 2), Int8)	Map(Decimal(9, 2), Int8)
+Map(Bool, Int8)	Map(Bool, Int8)
+Map(IPv4, Int8)	Map(IPv4, Int8)
+Map(FixedString(2), Int8)	Map(FixedString(2), Int8)
+Map(Variant(Int8, String), Int8)	Map(Variant(Int8, String), Int8)
+Map(Dynamic, Int8)	Map(Dynamic, Int8)
+Map(String, Map(String, Int8))	Map(String, Map(String, Int8))
+Variant(String, UInt64)	Variant(String, UInt64)
+Variant(UInt64, String)	Variant(String, UInt64)
+Variant(Int8)	Variant(Int8)
+Variant()	!BAD_ARGUMENTS
+Variant(Int8, Nullable(String))	!BAD_ARGUMENTS
+Variant(Variant(Int8))	!BAD_ARGUMENTS
+Variant(Int8, Int8)	Variant(Int8)
+Variant(Int32, Int64)	Variant(Int32, Int64)
+Variant(Int32, UInt32)	Variant(Int32, UInt32)
+Variant(Float32, Float64)	Variant(Float32, Float64)
+Variant(String, FixedString(3))	Variant(FixedString(3), String)
+Variant(Date, DateTime)	Variant(Date, DateTime)
+Variant(Array(Int8), String)	Variant(Array(Int8), String)
+Variant(Array(Int8), Array(String))	Variant(Array(Int8), Array(String))
+Variant(Dynamic)	!BAD_ARGUMENTS
+Variant(JSON)	Variant(JSON)
+Variant(LowCardinality(String))	Variant(LowCardinality(String))
+Variant(LowCardinality(String), String)	Variant(LowCardinality(String), String)
+Variant(Nothing)	!BAD_ARGUMENTS
+Variant(Tuple(a Int8), Map(String, Int8))	Variant(Map(String, Int8), Tuple(a Int8))
+Variant(Decimal(9, 2), Decimal(10, 2))	Variant(Decimal(10, 2), Decimal(9, 2))
+Variant(DateTime64(3), DateTime64(6))	Variant(DateTime64(3), DateTime64(6))
+Variant(Enum8('a' = 1), String)	Variant(Enum8(\'a\' = 1), String)
+Dynamic(max_types=10)	Dynamic(max_types=10)
+Dynamic(max_types=0)	Dynamic(max_types=0)
+Dynamic(max_types=254)	Dynamic(max_types=254)
+Dynamic(max_types=255)	!UNEXPECTED_AST_STRUCTURE
+Dynamic(max_types=300)	!UNEXPECTED_AST_STRUCTURE
+Dynamic(10)	!SYNTAX_ERROR
+Dynamic(max_types = 5)	Dynamic(max_types=5)
+Dynamic(foo=1)	!UNEXPECTED_AST_STRUCTURE
+JSON()	JSON
+JSON(max_dynamic_paths=10)	JSON(max_dynamic_paths=10)
+JSON(max_dynamic_types=4)	JSON(max_dynamic_types=4)
+JSON(max_dynamic_paths=0, max_dynamic_types=0)	JSON(max_dynamic_types=0, max_dynamic_paths=0)
+JSON(a.b UInt32)	JSON(`a.b` UInt32)
+JSON(`a.b` UInt32)	JSON(`a.b` UInt32)
+JSON(a UInt32, b String)	JSON(a UInt32, b String)
+JSON(a.b UInt32, a.c Array(String))	JSON(`a.b` UInt32, `a.c` Array(String))
+JSON(max_dynamic_types=4, a.b UInt32, SKIP a.c, SKIP REGEXP 'x.*')	JSON(max_dynamic_types=4, `a.b` UInt32, SKIP `a.c`, SKIP REGEXP \'x.*\')
+JSON(SKIP a)	JSON(SKIP a)
+JSON(SKIP REGEXP '^a')	JSON(SKIP REGEXP \'^a\')
+JSON(a Nullable(UInt32))	JSON(a Nullable(UInt32))
+JSON(a LowCardinality(String))	JSON(a LowCardinality(String))
+JSON(a Dynamic)	JSON(a Dynamic)
+JSON(a JSON)	JSON(a JSON)
+JSON(a UInt32, a String)	!BAD_ARGUMENTS
+JSON(a UInt32, a.b String)	JSON(a UInt32, `a.b` String)
+JSON(max_dynamic_paths=-1)	!UNEXPECTED_AST_STRUCTURE
+JSON(foo=1)	!UNEXPECTED_AST_STRUCTURE
+Object('json')	!UNKNOWN_TYPE
+AggregateFunction(sum, UInt64)	AggregateFunction(sum, UInt64)
+AggregateFunction(count)	AggregateFunction(count)
+AggregateFunction(count, UInt8)	AggregateFunction(count, UInt8)
+AggregateFunction(avg, Float64)	AggregateFunction(avg, Float64)
+AggregateFunction(min, String)	AggregateFunction(min, String)
+AggregateFunction(max, Nullable(Int32))	AggregateFunction(max, Nullable(Int32))
+AggregateFunction(quantiles(0.5, 0.9), UInt64)	AggregateFunction(quantiles(0.5, 0.9), UInt64)
+AggregateFunction(sumIf, UInt64, UInt8)	AggregateFunction(sumIf, UInt64, UInt8)
+AggregateFunction(groupConcat, String)	AggregateFunction(groupConcat, String)
+AggregateFunction(nosuchfn, UInt8)	!UNKNOWN_AGGREGATE_FUNCTION
+AggregateFunction(sum)	!NUMBER_OF_ARGUMENTS_DOESNT_MATCH
+AggregateFunction(sum, String)	!ILLEGAL_TYPE_OF_ARGUMENT
+AggregateFunction(1, sum, UInt64)	AggregateFunction(1, sum, UInt64)
+AggregateFunction(0, sum, UInt64)	AggregateFunction(sum, UInt64)
+AggregateFunction()	!NUMBER_OF_ARGUMENTS_DOESNT_MATCH
+SimpleAggregateFunction(sum, UInt64)	SimpleAggregateFunction(sum, UInt64)
+SimpleAggregateFunction(any, String)	SimpleAggregateFunction(any, String)
+SimpleAggregateFunction(max, Nullable(Int32))	SimpleAggregateFunction(max, Nullable(Int32))
+SimpleAggregateFunction(min, DateTime)	SimpleAggregateFunction(min, DateTime)
+SimpleAggregateFunction(avg, Float64)	!BAD_ARGUMENTS
+SimpleAggregateFunction(count, UInt64)	!BAD_ARGUMENTS
+SimpleAggregateFunction(sum, String)	!ILLEGAL_TYPE_OF_ARGUMENT
+SimpleAggregateFunction(nosuchfn, UInt8)	!UNKNOWN_AGGREGATE_FUNCTION
+SimpleAggregateFunction(sum)	!NUMBER_OF_ARGUMENTS_DOESNT_MATCH
+SimpleAggregateFunction(sum, UInt64, UInt64)	!NUMBER_OF_ARGUMENTS_DOESNT_MATCH
+QBit(Float32, 8)	QBit(Float32, 8)
+QBit(Float64, 1)	QBit(Float64, 1)
+QBit(BFloat16, 16)	QBit(BFloat16, 16)
+QBit(Int8, 8)	QBit(Int8, 8)
+QBit(Float32, 0)	!UNEXPECTED_AST_STRUCTURE
+QBit(Float32)	!NUMBER_OF_ARGUMENTS_DOESNT_MATCH
+QBit(Float32, 8, 1)	!UNEXPECTED_AST_STRUCTURE
+Nested(a UInt8, b String)	Nested(a UInt8, b String)
+Nested(a Nested(b Int8))	Nested(a Nested(b Int8))
+Nested(UInt8)	!SYNTAX_ERROR
+Nested()	!EMPTY_DATA_PASSED
+Array(Nested(a UInt8))	Array(Nested(a UInt8))
+Point(1)	!DATA_TYPE_CANNOT_HAVE_ARGUMENTS
+TIMESTAMP	DateTime
+DEC	Decimal(10, 0)
+FIXED	Decimal(10, 0)
+NUMERIC	Decimal(10, 0)
+ENUM('a')	Enum8(\'a\' = 1)
+BINARY(3)	FixedString(3)
+FLOAT	Float32
+REAL	Float32
+SINGLE	Float32
+DOUBLE	Float64
+DOUBLE PRECISION	Float64
+GEOMETRY	Geometry
+INET4	IPv4
+INET6	IPv6
+SMALLINT	Int16
+SMALLINT SIGNED	Int16
+INT	Int32
+INT SIGNED	Int32
+INTEGER	Int32
+INTEGER SIGNED	Int32
+MEDIUMINT	Int32
+MEDIUMINT SIGNED	Int32
+BIGINT	Int64
+BIGINT SIGNED	Int64
+SIGNED	Int64
+BYTE	Int8
+INT1	Int8
+INT1 SIGNED	Int8
+TINYINT	Int8
+TINYINT SIGNED	Int8
+BINARY LARGE OBJECT	String
+BINARY VARYING	String
+BLOB	String
+BYTEA	String
+CHAR	String
+CHAR LARGE OBJECT	String
+CHAR VARYING	String
+CHARACTER	String
+CHARACTER LARGE OBJECT	String
+CHARACTER VARYING	String
+CLOB	String
+LONGBLOB	String
+LONGTEXT	String
+MEDIUMBLOB	String
+MEDIUMTEXT	String
+NATIONAL CHAR	String
+NATIONAL CHAR VARYING	String
+NATIONAL CHARACTER	String
+NATIONAL CHARACTER LARGE OBJECT	String
+NATIONAL CHARACTER VARYING	String
+NCHAR	String
+NCHAR LARGE OBJECT	String
+NCHAR VARYING	String
+NVARCHAR	String
+TEXT	String
+TINYBLOB	String
+TINYTEXT	String
+VARBINARY	String
+VARCHAR	String
+VARCHAR2	String
+SMALLINT UNSIGNED	UInt16
+YEAR	UInt16
+INT UNSIGNED	UInt32
+INTEGER UNSIGNED	UInt32
+MEDIUMINT UNSIGNED	UInt32
+BIGINT UNSIGNED	UInt64
+BIT	UInt64
+SET	UInt64
+UNSIGNED	UInt64
+INT1 UNSIGNED	UInt8
+TINYINT UNSIGNED	UInt8
+boolean	Bool
+BOOLEAN	Bool
+Boolean	Bool
+integer	Int32
+Integer	Int32
+text	String
+varchar(255)	String
+VARCHAR(255)	String
+CHAR(10)	String
+CHARACTER VARYING(10)	String
+NATIONAL CHARACTER VARYING(10)	String
+INT(11)	Int32
+INT(11) UNSIGNED	UInt32
+INT UNSIGNED(11)	UInt32
+TINYINT(1)	Int8
+BIGINT(20) UNSIGNED	UInt64
+FLOAT(8)	Float32
+FLOAT(53)	Float32
+DOUBLE(10, 2)	Float64
+DOUBLE PRECISION(10)	Float64
+REAL(10)	Float32
+DECIMAL(10, 2)	Decimal(10, 2)
+NUMERIC(10, 2)	Decimal(10, 2)
+DEC(5)	Decimal(5, 0)
+FIXED(5, 2)	Decimal(5, 2)
+TIMESTAMP(3)	DateTime64(3)
+TIMESTAMP('UTC')	DateTime(\'UTC\')
+BINARY	!NUMBER_OF_ARGUMENTS_DOESNT_MATCH
+BINARY(0)	!UNEXPECTED_AST_STRUCTURE
+VARBINARY(10)	String
+BLOB(10)	String
+TEXT(10)	String
+BIT(1)	UInt64
+BIT(64)	UInt64
+YEAR(4)	UInt16
+SET('a', 'b')	!NUMBER_OF_ARGUMENTS_DOESNT_MATCH
+INET4(1)	!DATA_TYPE_CANNOT_HAVE_ARGUMENTS
+GEOMETRY(1)	!DATA_TYPE_CANNOT_HAVE_ARGUMENTS
+geometry	!UNKNOWN_TYPE
+inet4	IPv4
+Inet6	IPv6
+signed	Int64
+unsigned	UInt64
+UNSIGNED SIGNED	!SYNTAX_ERROR
+SIGNED UNSIGNED	!SYNTAX_ERROR
+INT SIGNED UNSIGNED	!SYNTAX_ERROR
+DOUBLE  PRECISION	Float64
+NATIONAL	!UNKNOWN_TYPE
+LARGE OBJECT	!SYNTAX_ERROR
+VARYING	!UNKNOWN_TYPE
+PRECISION	!UNKNOWN_TYPE
+UInt8(1, 2, 3)	!SYNTAX_ERROR
+UInt8('a')	!SYNTAX_ERROR
+Int64(x)	!SYNTAX_ERROR
+String('a')	!UNEXPECTED_AST_STRUCTURE
+String(1, 2)	!NUMBER_OF_ARGUMENTS_DOESNT_MATCH
+Float32('a')	Float32
+Float64(-1)	Float64
+BFloat16(1)	BFloat16
+UInt256(1)	UInt256
+JSON(b UInt32, a String)	JSON(a String, b UInt32)
+JSON(max_dynamic_paths=10, max_dynamic_types=4)	JSON(max_dynamic_types=4, max_dynamic_paths=10)
+JSON(a.b UInt32, SKIP REGEXP 'b', SKIP c, d String)	JSON(`a.b` UInt32, d String, SKIP c, SKIP REGEXP \'b\')
+Tuple(Tuple())	Tuple(Tuple())
+Tuple(a Tuple())	Tuple(a Tuple())
+Array(Tuple())	Array(Tuple())
+Variant(Point, Ring)	Variant(Point, Ring)
+Variant(Int8, String, Int8)	Variant(Int8, String)
+Variant(Nullable(Nothing))	!BAD_ARGUMENTS
+Variant(LowCardinality(Nullable(String)))	!BAD_ARGUMENTS
+Map(String, Variant(Int8, String))	Map(String, Variant(Int8, String))
+Enum8('a' = 1, 'b')	Enum8(\'a\' = 1, \'b\' = 2)
+Enum16('a', 'b')	Enum16(\'a\' = 1, \'b\' = 2)
+Enum('a' = 127, 'b')	Enum16(\'a\' = 127, \'b\' = 128)
+Enum('a' = -128, 'b' = -129)	Enum16(\'b\' = -129, \'a\' = -128)
+Enum8('a' = '1')	!UNEXPECTED_AST_STRUCTURE
+Enum8('a' = -1, 'b' = -2)	Enum8(\'b\' = -2, \'a\' = -1)
+Enum8('z' = 1, 'y' = 2, 'x' = 3)	Enum8(\'z\' = 1, \'y\' = 2, \'x\' = 3)
+Enum8('b' = 1, 'a' = 1)	!SYNTAX_ERROR
+QBit(Float32, 100000)	QBit(Float32, 100000)
+QBit(Nullable(Float32), 8)	!ILLEGAL_TYPE_OF_ARGUMENT
+QBit(String, 8)	!ILLEGAL_TYPE_OF_ARGUMENT
+DateTime64(3, 'UTC', 1)	!NUMBER_OF_ARGUMENTS_DOESNT_MATCH
+DateTime64(-1)	!ILLEGAL_TYPE_OF_ARGUMENT
+DateTime('')	DateTime
+DateTime('utc')	!BAD_ARGUMENTS
+DateTime('Etc/UTC')	DateTime(\'Etc/UTC\')
+DateTime('Z')	!BAD_ARGUMENTS
+DateTime('+03:00')	!BAD_ARGUMENTS
+DateTime('UTC+3')	!BAD_ARGUMENTS
+DateTime('GMT')	DateTime(\'GMT\')
+DateTime('Europe/Kyiv')	DateTime(\'Europe/Kyiv\')
+DateTime('Asia/Kathmandu')	DateTime(\'Asia/Kathmandu\')
+DateTime('Australia/Lord_Howe')	DateTime(\'Australia/Lord_Howe\')
+DateTime('Africa/Casablanca')	DateTime(\'Africa/Casablanca\')
+DateTime('Pacific/Chatham')	DateTime(\'Pacific/Chatham\')
+DateTime('America/Sao_Paulo')	DateTime(\'America/Sao_Paulo\')
+DateTime('America/St_Johns')	DateTime(\'America/St_Johns\')
+DateTime('Asia/Tehran')	DateTime(\'Asia/Tehran\')
+DateTime('Antarctica/Troll')	DateTime(\'Antarctica/Troll\')
+DateTime('EST5EDT')	DateTime(\'EST5EDT\')
+DateTime('PST8PDT')	DateTime(\'PST8PDT\')
+DateTime('W-SU')	DateTime(\'W-SU\')

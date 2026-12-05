@@ -1,0 +1,120 @@
+---
+title: "CREATE DICTIONARY Statement"
+description: "Create a persistent UUID-bound dictionary backed by a Memory table with a UNIQUE key."
+---
+
+The `CREATE DICTIONARY` statement registers a persistent, UUID-bound read-only dictionary backed by a persistent `Memory` table that declares a matching `UNIQUE` key. Dictionaries expose fast, schema-checked reference lookups through the `dictionary('name')` table function while remaining linked to their source table across renames.
+
+## Examples
+
+Create a persistent `Memory` source table with a `UNIQUE` key, declare a dictionary over it, and query it:
+
+```sql
+CREATE TABLE country_codes (
+    code String UNIQUE,
+    country_name String,
+    currency String
+)
+ENGINE = Memory;
+
+INSERT INTO country_codes VALUES
+    ('US', 'United States', 'USD'),
+    ('DE', 'Germany', 'EUR'),
+    ('JP', 'Japan', 'JPY');
+
+CREATE DICTIONARY IF NOT EXISTS countries
+SOURCE country_codes
+KEY (code);
+
+-- Read directly via the dictionary() table function
+SELECT code, country_name, currency
+FROM dictionary('countries')
+ORDER BY code;
+
+-- Enrich an analytical query by joining against the dictionary
+CREATE TABLE orders (
+    id UInt64,
+    country_code String,
+    amount Int64
+)
+ENGINE = MergeColumns
+ORDER BY id;
+
+INSERT INTO orders VALUES
+    (1, 'US', 120),
+    (2, 'DE', 250),
+    (3, 'JP',  90);
+
+SELECT o.id, c.country_name, o.amount
+FROM orders AS o
+LEFT JOIN dictionary('countries') AS c ON o.country_code = c.code
+ORDER BY o.id;
+```
+
+Create a dictionary with a composite key across databases:
+
+```sql
+CREATE DATABASE IF NOT EXISTS ref;
+CREATE DATABASE IF NOT EXISTS analytics;
+
+CREATE TABLE ref.exchange_rates (
+    base_currency String,
+    quote_currency String,
+    rate Float64,
+    CONSTRAINT pair_uq UNIQUE (base_currency, quote_currency)
+)
+ENGINE = Memory;
+
+CREATE DICTIONARY analytics.fx_rates
+SOURCE ref.exchange_rates
+KEY (base_currency, quote_currency);
+```
+
+## Syntax
+
+```sql
+CREATE DICTIONARY [IF NOT EXISTS] [database.]dictionary_name
+SOURCE [source_database.]source_table
+KEY (key_column1 [, key_column2, ...])
+```
+
+| Clause | Description |
+|---|---|
+| `IF NOT EXISTS` | Succeeds without error if a dictionary with the same name already exists in the target database (`OBJECT_ALREADY_EXISTS` otherwise). |
+| `[database.]dictionary_name` | Name of the persistent dictionary. Uses the current database when unqualified. |
+| `SOURCE [db.]source_table` | Persistent `Memory` table providing the dictionary's rows and columns. If unqualified, resolves in the dictionary's target database. |
+| `KEY (col1 [, col2, ...])` | Key columns. Must match an explicit `UNIQUE` constraint on `source_table` in the exact same column order. |
+
+## Validation and Lifecycle Rules
+
+- **Persistent `Memory` source with `UNIQUE` key**: Only `Memory` tables support `UNIQUE` constraints, and `KEY (...)` must match a declared `UNIQUE` constraint on the source table in exact column order (`INVALID_DEFINITION` otherwise).
+- **No temporary dictionaries or temporary sources**: `CREATE TEMPORARY DICTIONARY` fails with `SYNTAX_ERROR`, and pointing `SOURCE` at a temporary table fails with `UNSUPPORTED_FEATURE`.
+- **UUID-bound source identity**: The catalog stores the source table's UUID inside the dictionary definition. Renaming or moving the source table with `RENAME TABLE` preserves the dictionary link automatically.
+- **Protected source table**: Attempting to `DROP TABLE` on a table still referenced by a dictionary fails with `DEPENDENT_OBJECTS_EXIST`. Drop the dictionary first with `DROP DICTIONARY [IF EXISTS] name [SYNC]`.
+- **Read-only live view**: Writes go to the underlying source table (`INSERT`, `UPDATE`, `DELETE`), and reads through `dictionary('name')` reflect the statement's current snapshot immediately.
+- **Privileges**: Creating a dictionary requires `CREATE` on the dictionary and `SELECT` on the source table.
+
+## Inspecting and Removing Dictionaries
+
+```sql
+EXISTS DICTIONARY countries;
+```
+
+| result |
+| ---: |
+| 0 |
+
+```sql
+SHOW CREATE DICTIONARY countries;
+
+DROP DICTIONARY IF EXISTS countries SYNC;
+```
+
+## See Also
+
+- [Dictionaries](../../storage/dictionaries.mdx)
+- [Memory Storage Engine](../../storage/engines/memory.mdx)
+- [Constraints](../constraints.mdx)
+- [Table Functions](../functions/table_functions.mdx)
+- [DROP Statement](./drop.mdx)
+- [SHOW Statements](./show.mdx)

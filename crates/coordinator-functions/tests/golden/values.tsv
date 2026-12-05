@@ -1,0 +1,948 @@
+abs	Int8	-128	UInt8	128
+abs	Int8	-5	UInt8	5
+abs	Int16	-32768	UInt16	32768
+abs	Int32	-7	UInt32	7
+abs	Int64	-9223372036854775808	UInt64	9223372036854775808
+abs	Int128	-170141183460469231731687303715884105728	UInt128	170141183460469231731687303715884105728
+abs	Int256	-3	UInt256	3
+abs	UInt8	5	UInt8	5
+abs	UInt64	18446744073709551615	UInt64	18446744073709551615
+abs	Bool	true	UInt8	1
+abs	Float32	-1.5	Float32	1.5
+abs	Float64	-0	Float64	0
+abs	Float64	-inf	Float64	inf
+abs	Decimal(9, 2)	-1.50	Decimal(9, 2)	1.5
+abs	Decimal(38, 5)	-12345.67891	Decimal(38, 5)	12345.67891
+abs	Nullable(Int32)	\N	Nullable(UInt32)	\N
+round	Float64	2.5	Float64	2
+round	Float64	-2.5	Float64	-2
+round	Float64	3.5	Float64	4
+round	Float64	1.005	UInt8	2	Float64	1
+round	Float64	0.15	UInt8	1	Float64	0.2
+round	Float64	1234.5678	Int8	-2	Float64	1200
+round	Float64	-0.4	Float64	-0
+round	Float64	1e300	UInt8	20	Float64	inf
+round	Float64	nan	Float64	nan
+round	Float32	1.25	UInt8	1	Float32	1.2
+round	Float32	2.5	Float32	2
+round	Decimal(9, 2)	2.45	UInt8	1	Decimal(9, 2)	2.5
+round	Decimal(9, 2)	-2.45	UInt8	1	Decimal(9, 2)	-2.5
+round	Decimal(9, 2)	2.45	Decimal(9, 2)	2
+round	Decimal(9, 2)	2.45	UInt8	5	Decimal(9, 2)	2.45
+round	Decimal(18, 4)	-1234.5678	Int8	-2	Decimal(18, 4)	-1200
+round	Decimal(38, 10)	1.5000000000	Decimal(38, 10)	2
+round	Int32	1250	Int8	-2	Int32	1300
+round	Int32	-1250	Int8	-2	Int32	-1300
+round	Int32	1350	Int8	-2	Int32	1400
+round	UInt8	255	Int8	-1	UInt8	4
+round	UInt8	200	Int8	-3	UInt8	0
+round	Int64	123	UInt8	2	Int64	123
+round	Int64	9223372036854775807	Int8	-1	Int64	-9223372036854775800
+round	UInt64	18446744073709551615	Int8	-1	UInt64	0
+round	Int128	12345	Int8	-2	Int128	12300
+round	Nullable(Float64)	\N	Nullable(Float64)	\N
+round	Float64	2.567	Nullable(Int32)	\N	Nullable(Float64)	\N
+ceil	Float64	-1.5	Float64	-1
+ceil	Float64	1.234	UInt8	2	Float64	1.24
+ceil	Float64	1234	Int8	-2	Float64	1300
+ceil	Decimal(9, 2)	-1.25	UInt8	1	Decimal(9, 2)	-1.2
+ceil	Decimal(9, 2)	1.21	UInt8	1	Decimal(9, 2)	1.3
+ceil	Int32	1234	Int8	-2	Int32	1300
+ceil	Int32	-1234	Int8	-2	Int32	-1200
+ceil	UInt16	65535	Int8	-1	UInt16	0
+floor	Float64	-1.5	Float64	-2
+floor	Float32	2.7	Float32	2
+floor	Decimal(9, 2)	-1.25	UInt8	1	Decimal(9, 2)	-1.3
+floor	Int32	-1234	Int8	-2	Int32	-1300
+floor	Int32	1234	Int8	-2	Int32	1200
+trunc	Float64	-1.5	Float64	-1
+trunc	Float64	-1.789	UInt8	2	Float64	-1.78
+trunc	Decimal(9, 2)	-1.29	UInt8	1	Decimal(9, 2)	-1.2
+trunc	Int32	-1299	Int8	-2	Int32	-1200
+trunc	UInt64	1999	Int8	-3	UInt64	1000
+sign	Int8	-5	Int8	-1
+sign	UInt64	0	Int8	0
+sign	UInt64	7	Int8	1
+sign	Float64	nan	Int8	1
+sign	Float64	-0	Int8	0
+sign	Float64	-inf	Int8	-1
+sign	Decimal(9, 2)	-0.01	Int8	-1
+sign	Int256	-1	Int8	-1
+sign	Bool	true	Int8	1
+exp	Float64	0	Float64	1
+exp	Int8	0	Float64	1
+exp	Float32	0	Float32	1
+exp	Decimal(9, 2)	0.00	Float64	1
+log	Float64	1	Float64	0
+log	Float64	0	Float64	-inf
+log	Float64	-1	Float64	nan
+log	Float32	1	Float32	0
+log	UInt8	0	Float64	-inf
+ln	Float64	1	Float64	0
+tanh	Float64	0	Float64	0
+tanh	Float32	0	Float32	0
+log10	Int32	100	Float64	2
+log10	Float64	0	Float64	-inf
+log10	Float64	-1	Float64	nan
+log10	Decimal(9, 2)	1000.00	Float64	3
+log10	Float64	1e-5	Float64	-5
+log2	UInt64	1024	Float64	10
+log2	Float64	0.125	Float64	-3
+log2	Float32	3	Float64	1.584962500721156
+pow	Int8	2	Int8	10	Float64	1024
+pow	Float64	-8	Float64	0.3333333333333333	Float64	nan
+pow	Float64	0	Float64	0	Float64	1
+pow	Float64	2	Float64	-1	Float64	0.5
+pow	Decimal(9, 2)	1.50	UInt8	2	Float64	2.25
+pow	Float32	1.5	Float32	2	Float64	2.25
+power	Int32	3	Int32	3	Float64	27
+sqrt	Int32	-1	Float64	nan
+sqrt	UInt64	16	Float64	4
+sqrt	Decimal(9, 2)	2.25	Float64	1.5
+sqrt	Float32	2	Float64	1.4142135623730951
+sqrt	Float64	2	Float64	1.4142135623730951
+sqrt	Float64	-0	Float64	-0
+modulo	Int32	-7	Int32	3	Int64	-1
+modulo	Float64	5.5	Float64	2	Float64	1.5
+modulo	Int32	1	Int32	0	!ILLEGAL_DIVISION
+mod	UInt8	200	Int8	-7	UInt8	4
+pi	Float64	3.141592653589793
+degrees	Float64	3.141592653589793	Float64	180
+degrees	Int32	1	Float64	57.29577951308232
+radians	Float64	180	Float64	3.141592653589793
+radians	Float32	90	Float64	1.5707963267948966
+sin	Int8	0	Float64	0
+sin	Float64	1	Float64	0.8414709848078965
+cos	Float64	0	Float64	1
+cos	Float64	1	Float64	0.5403023058681398
+tan	Float64	1	Float64	1.5574077246549023
+asin	Float64	2	Float64	nan
+asin	Float64	1	Float64	1.5707963267948966
+acos	Float64	1	Float64	0
+acos	Float64	0.5	Float64	1.0471975511965974
+atan	Float64	1	Float64	0.7853981633974483
+atan2	Float64	1	Float64	1	Float64	0.7853981633974483
+atan2	Int32	-1	Int32	0	Float64	-1.5707963267948966
+atan2	Float64	0	Float64	-0	Float64	3.141592653589793
+sinh	Float64	1	Float64	1.1752011936438014
+cosh	Float64	1	Float64	1.5430806348152437
+asinh	Float64	1	Float64	0.881373587019543
+acosh	Float64	0.5	Float64	nan
+acosh	Float64	2	Float64	1.3169578969248166
+atanh	Float64	1	Float64	inf
+atanh	Float64	0.5	Float64	0.5493061443340548
+greatest	UInt8	1	Int8	-1	Int16	1
+greatest	Int8	-1	UInt8	1	Int16	1
+greatest	String	a	String	b	String	62
+greatest	Float64	nan	Int32	1	Float64	1
+greatest	Int32	1	Float64	nan	Float64	nan
+least	Float64	nan	Int32	1	Float64	1
+least	Int32	1	Float64	nan	Float64	nan
+greatest	Nullable(Int32)	\N	Int32	1	Nullable(Int32)	1
+least	Nullable(Int32)	\N	Nullable(Int32)	\N	Nullable(Int32)	\N
+least	Nullable(Int32)	3	Nullable(Int32)	\N	Int32	2	Nullable(Int32)	2
+greatest	UInt128	21474836	Decimal(9, 2)	1.5	Decimal(9, 2)	21474836
+greatest	UInt128	21474837	Decimal(9, 2)	1.5	!DECIMAL_OVERFLOW
+greatest	UInt128	1267650600228229401496703205376	Decimal(9, 2)	1.5	Decimal(9, 2)	1.5
+greatest	Int128	-5	Decimal(9, 2)	-7.25	Decimal(9, 2)	-5
+least	Int256	-5	Decimal(18, 2)	-7.25	Decimal(18, 2)	-7.25
+least	UInt256	3	Decimal(38, 4)	2.5	Decimal(38, 4)	2.5
+greatest	Int256	-1	Decimal(76, 3)	-0.5	Decimal(76, 3)	-0.5
+least	UInt64	18446744073709551615	Int64	-1	Int64	-1
+greatest	UInt64	18446744073709551615	Int64	-1	UInt64	18446744073709551615
+greatest	Date	2020-01-01	Date32	1900-01-01	Date32	2020-01-01
+greatest	DateTime('UTC')	2020-01-01 00:00:00	Date	2021-01-01	DateTime(\'UTC\')	2021-01-01 00:00:00
+least	Decimal(9, 2)	1.50	Decimal(18, 3)	1.499	Decimal(18, 3)	1.499
+greatest	Decimal(9, 2)	1.50	Float64	1.6	Float64	1.6
+greatest	Array(UInt8)	[1,2]	Array(UInt8)	[1,3]	Array(UInt8)	[1,3]
+least	Tuple(UInt8, String)	(1,'b')	Tuple(UInt8, String)	(1,'a')	Tuple(UInt8, String)	28312C27612729
+greatest	UInt8	1	UInt8	2	UInt8	3	UInt8	3
+least	Float64	-0	Float64	0	Float64	0
+greatest	Float64	-0	Float64	0	Float64	0
+length	String	café	UInt64	5
+length	String		UInt64	0
+length	String	a\0b	UInt64	3
+length	FixedString(4)	ab	UInt64	4
+length	Array(UInt8)	[1,2,3]	UInt64	3
+length	Nullable(String)	\N	Nullable(UInt64)	\N
+length	UUID	00000000-0000-0000-0000-000000000001	!ILLEGAL_TYPE_OF_ARGUMENT
+length	IPv4	1.2.3.4	!ILLEGAL_TYPE_OF_ARGUMENT
+octet_length	String	café	UInt64	5
+octet_length	Array(String)	['a']	UInt64	1
+substring	String	abcde	Int64	2	Int64	3	String	626364
+substring	String	abcde	Int64	-2	String	6465
+substring	String	abcde	Int64	-2	Int64	1	String	64
+substring	String	abcde	Int64	2	Int64	-1	String	626364
+substring	String	abcde	Int64	0	Int64	2	String	
+substring	String	abcde	Int64	0	String	
+substring	String	abcde	Int64	-10	Int64	5	String	
+substring	String	abcde	Int64	-10	Int64	8	String	616263
+substring	String	abcde	Int64	3	Int64	-5	String	
+substring	String	abcde	Int64	-3	Int64	-1	String	6364
+substring	String	abcde	Int64	-1	Int64	-3	String	
+substring	String	abcde	Int64	6	String	
+substring	String	abcde	Int64	-6	Int64	2	String	61
+substring	String	abcde	Int64	-6	String	6162636465
+substring	String	abcde	Int64	1	Int64	0	String	
+substring	String	abcde	UInt64	18446744073709551615	String	65
+substring	String	abcde	Int64	1	UInt64	18446744073709551615	String	61626364
+substring	String	abcde	Float64	1.9	String	6162636465
+substring	String	abcde	Float64	-1.5	String	65
+substring	String	abcde	Int64	2	Float64	2.7	String	6263
+substring	String	abcde	Float64	nan	String	
+substring	String	abcde	Float64	1e20	String	
+substring	String	abcde	Float64	-1e20	String	6162636465
+substring	String	abcde	Int64	2	Float64	1e20	String	62636465
+substring	String	abcde	Bool	true	String	6162636465
+substring	String	abcde	Int64	-9223372036854775808	Int64	-1	!ARGUMENT_OUT_OF_BOUND
+substring	String	abcde	Int64	2	Int64	-9223372036854775808	!ARGUMENT_OUT_OF_BOUND
+substring	String	abcde	Int64	9223372036854775807	Int64	-9223372036854775807	!ARGUMENT_OUT_OF_BOUND
+substring	String	héllo	Int64	2	Int64	2	String	C3A9
+substring	FixedString(4)	ab	Int64	2	String	620000
+substring	Enum8('a' = 1, 'bcd' = 2)	bcd	Int64	2	String	6364
+substring	Nullable(String)	abc	Nullable(Int64)	\N	Nullable(String)	\N
+substr	String	abcde	Int32	2	UInt8	3	String	626364
+upper	String	abcñ	String	414243C3B1
+upper	FixedString(3)	ab	FixedString(3)	4142
+upper	LowCardinality(String)	x	LowCardinality(String)	58
+lower	String	ABCÑ	String	616263C391
+lower	Nullable(String)	\N	Nullable(String)	\N
+trim	String	  hi  	String	6869
+ltrim	String	  hi  	String	68692020
+rtrim	String	  hi  	String	20206869
+trim	String	\thi\t	String	09686909
+trim	FixedString(4)	 a	String	610000
+trim	String		String	
+replace	String	abcabc	String	bc	String	X	String	61586158
+replace	String	abc	String		String	Z	String	616263
+replace	String	aaaa	String	aa	String	b	String	6262
+replace	String	abc	String	c	String		String	6162
+instr	String	abcabc	String	ca	UInt64	3
+instr	String	ABCABC	String	ca	UInt64	3
+instr	String	héllo	String	L	UInt64	4
+instr	String	ABCÉ	String	é	UInt64	0
+instr	String	abc	String		UInt64	1
+instr	String		String		UInt64	1
+instr	String	abc	String	abcd	UInt64	0
+instr	Enum8('a' = 1, 'bcd' = 2)	bcd	String	c	UInt64	2
+concat	String	a	String	b	String	6162
+concat	String	a	UInt8	1	Float64	2.5	String	6131322E35
+concat	String	a	Nullable(String)	\N	Nullable(String)	\N
+concat	String	a	FixedString(3)	b	String	61620000
+concat	Float32	1.5	Date	2020-01-02	Bool	true	String	312E35323032302D30312D303274727565
+concat	UUID	00000000-0000-0000-0000-000000000001	Decimal(9, 2)	1.50	Float64	-0	String	30303030303030302D303030302D303030302D303030302D303030303030303030303031312E352D30
+concat	DateTime64(3, 'UTC')	2020-01-01 00:00:00.5	Int8	-1	String	323032302D30312D30312030303A30303A30302E3530302D31
+concat	Enum8('a' = 1)	a	IPv6	::1	Int128	-5	String	613A3A312D35
+concat	Array(String)	['x','y']	Tuple(UInt8, String)	(1,'x')	String	5B2778272C2779275D28312C27782729
+concat	Int64	7	String	37
+hex	String	abc	String	363136323633
+hex	String		String	
+hex	FixedString(3)	a	String	363130303030
+hex	UInt8	0	String	3030
+hex	UInt8	1	String	3031
+hex	UInt16	256	String	30313030
+hex	UInt32	1	String	3031
+hex	UInt64	18446744073709551615	String	46464646464646464646464646464646
+hex	Int8	-1	String	4646
+hex	Int8	0	String	3030
+hex	Int16	1	String	3031
+hex	Int32	-2	String	4646464646464645
+hex	Int64	-9223372036854775808	String	38303030303030303030303030303030
+hex	Int128	-1	String	4646464646464646464646464646464646464646464646464646464646464646
+hex	UInt128	0	String	3030
+hex	UInt256	1	String	3031
+hex	Int256	-1	String	46464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646
+hex	Float64	1	String	30303030303030303030303046303346
+hex	Float64	-0	String	30303030303030303030303030303830
+hex	Float32	1	String	3030303038303346
+hex	BFloat16	1	String	38303346
+hex	Decimal(9, 2)	1.5	String	3936303030303030
+hex	Decimal(18, 3)	0	String	30303030303030303030303030303030
+hex	Decimal(38, 2)	-1	String	3943464646464646464646464646464646464646464646464646464646464646
+hex	Decimal(76, 0)	1	String	30313030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030
+hex	Date	1970-01-02	String	3031
+hex	DateTime('UTC')	1970-01-01 00:00:01	String	3031
+hex	DateTime64(3, 'UTC')	1970-01-01 00:00:01.5	!ILLEGAL_COLUMN
+hex	UUID	00112233-4455-6677-8899-aabbccddeeff	String	3030313132323333343435353636373738383939414142424343444445454646
+hex	IPv4	0.0.0.1	String	3031
+hex	IPv4	1.2.3.4	String	3031303230333034
+hex	IPv6	::1	String	3030303030303030303030303030303030303030303030303030303030303031
+hex	Bool	true	String	3031
+hex	Bool	false	String	3030
+hex	Nullable(String)	\N	Nullable(String)	\N
+hex	LowCardinality(String)	ab	LowCardinality(String)	36313632
+unhex	String	4142	String	4142
+unhex	String	414	String	0414
+unhex	String	41g2	String	41F2
+unhex	String	zz	String	EF
+unhex	String	a	String	0A
+unhex	String		String	
+unhex	String	0x41	String	FF41
+unhex	String	 41	String	FF41
+unhex	String	4G	String	3F
+unhex	String	AbCd	String	ABCD
+unhex	FixedString(4)	41	String	41EF
+char	UInt8	65	UInt8	66	String	4142
+char	Int64	256	String	00
+char	Int64	-1	String	FF
+char	Float64	65.7	String	41
+char	Int64	321	String	41
+char	UInt64	18446744073709551615	String	FF
+char	Float32	66.9	String	42
+char	Float64	-0.5	String	00
+char	Float64	-1.5	String	FF
+char	Float64	300.5	String	2C
+char	Float64	-300.5	String	D4
+char	Float64	1e20	String	FF
+char	Float64	inf	String	FF
+char	Float64	-inf	String	00
+char	Float64	nan	String	00
+char	Float64	255.9	String	FF
+char	Bool	true	String	01
+char	Int16	-255	String	01
+char	Int8	-1	UInt16	65	String	FF41
+char	Nullable(UInt8)	\N	Nullable(String)	\N
+toInt8	String	12	Int8	12
+toInt8	String	300	Int8	44
+toInt8	String	x	!CANNOT_PARSE_TEXT
+toInt8	Float64	-1.9	Int8	-1
+toInt8	Float64	nan	!CANNOT_CONVERT_TYPE
+toUInt8	Int64	-1	UInt8	255
+toInt8	Nullable(String)	\N	Nullable(Int8)	\N
+toInt8	Nullable(String)	7	Nullable(Int8)	7
+toInt8	LowCardinality(String)	7	LowCardinality(Int8)	7
+toInt8	LowCardinality(Nullable(String))	\N	LowCardinality(Nullable(Int8))	\N
+toInt8	Variant(UInt8, String)	\N	Int8	0
+toInt8	Variant(UInt8, String)	5	Int8	5
+toInt8	Variant(UInt16, String)	300	Int8	44
+toInt8	String>Dynamic	5	Int8	5
+toInt8	Nullable(Nothing)	\N	Nullable(Nothing)	\N
+toInt64	Float64	1e30	Int64	9223372036854775807
+toUInt256	String	115792089237316195423570985008687907853269984665640564039457584007913129639935	UInt256	115792089237316195423570985008687907853269984665640564039457584007913129639935
+toInt128	Float64	-1.5	Int128	-1
+toFloat32	String	1.5	Float32	1.5
+toFloat32	Float64	0.1	Float32	0.1
+toFloat64	Decimal(9, 2)	-1.25	Float64	-1.25
+toBFloat16	Float64	1.2345	BFloat16	1.234375
+toBool	String	true	Bool	true
+toBool	Int64	5	Bool	true
+toBool	Float64	0	Bool	false
+toDate	String	2024-01-31	Date	2024-01-31
+toDate	UInt32	1704139200	Date	2024-01-01
+toDate	UInt32	1704139200	=String	Asia/Tokyo	Date	2024-01-02
+toDate	UInt16	19723	=String	Asia/Tokyo	Date	2024-01-01
+toDate	DateTime('UTC')	2024-01-01 20:00:00	=String	Asia/Tokyo	Date	2024-01-02
+toDate	DateTime64(3, 'UTC')	2024-01-01 20:00:00.5	=String	Asia/Tokyo	Date	2024-01-02
+toDate	String	2024-01-01 20:00:00	=String	Asia/Tokyo	Date	2024-01-01
+toDate32	Int64	-1	Date32	1969-12-31
+toDate32	DateTime('UTC')	2024-01-01 20:00:00	=String	Asia/Tokyo	Date32	2024-01-02
+toDateTime	String	2024-01-01 20:00:00	=String	Asia/Tokyo	DateTime(\'Asia/Tokyo\')	2024-01-01 20:00:00
+toDateTime	Int64	1704139200	DateTime	2024-01-01 20:00:00
+toDateTime	DateTime('UTC')	2024-01-01 20:00:00	=String	Asia/Tokyo	DateTime(\'Asia/Tokyo\')	2024-01-02 05:00:00
+toDateTime	Date	2024-01-01	=String	Asia/Tokyo	DateTime(\'Asia/Tokyo\')	2024-01-01 00:00:00
+toDateTime	Int64	1	=String		DateTime	1970-01-01 00:00:01
+toDateTime32	String	2024-01-01 20:00:00	DateTime	2024-01-01 20:00:00
+toDateTime64	String	2024-01-01 20:00:00.123456	=UInt8	3	DateTime64(3)	2024-01-01 20:00:00.123
+toDateTime64	Float64	1.5	=UInt8	3	=String	Asia/Tokyo	DateTime64(3, \'Asia/Tokyo\')	1970-01-01 09:00:01.500
+toDateTime64	Int64	1	=UInt64	9	DateTime64(9)	1970-01-01 00:00:01.000000000
+toDateTime64	Int64	1	=String	3	!ILLEGAL_TYPE_OF_ARGUMENT
+toDateTime64	Int64	1	=UInt8	3	=UInt8	5	!ILLEGAL_TYPE_OF_ARGUMENT
+toTime	String	12:34:56	Time	12:34:56
+toTime64	String	12:34:56.789	=UInt8	6	Time64(6)	12:34:56.789000
+toDecimal32	String	1.555	=UInt8	2	Decimal(9, 2)	1.55
+toDecimal32	Int64	1	=Bool	true	Decimal(9, 1)	1
+toDecimal64	Float64	-1.555	=UInt8	2	Decimal(18, 2)	-1.55
+toDecimal128	Int64	5	=UInt8	30	Decimal(38, 30)	5
+toDecimal256	String	1e5	=UInt8	3	Decimal(76, 3)	100000
+toDecimal32	Int64	100000000	=UInt8	2	!DECIMAL_OVERFLOW
+toDecimal32	Int64	1	=Int8	2	!ILLEGAL_TYPE_OF_ARGUMENT
+toDecimal32	Int64	1	=String	2	!ILLEGAL_TYPE_OF_ARGUMENT
+toDecimal32	Variant(UInt8, String)	3	=UInt8	2	Decimal(9, 2)	3
+toString	Float64	0.1	String	302E31
+toString	Date	2024-01-31	String	323032342D30312D3331
+toString	Bool	true	String	74727565
+toString	DateTime('UTC')	2024-01-01 20:00:00	=String	Asia/Tokyo	String	323032342D30312D30322030353A30303A3030
+toString	DateTime64(3, 'UTC')	2024-01-01 20:00:00.5	=String	Asia/Tokyo	String	323032342D30312D30322030353A30303A30302E353030
+toString	FixedString(4)	ab	String	6162
+toString	Array(Nullable(String))	['a',NULL]	String	5B2761272C4E554C4C5D
+toString	Nullable(Int64)	\N	Nullable(String)	\N
+toString	Variant(UInt8, String)	\N	String	
+toString	Variant(UInt8, String)	x	String	78
+toString	LowCardinality(String)	ab	LowCardinality(String)	6162
+toFixedString	String	ab	=UInt8	3	FixedString(3)	6162
+toFixedString	String	abcd	=UInt8	3	!TOO_LARGE_STRING_SIZE
+toFixedString	FixedString(2)	ab	=UInt8	4	FixedString(4)	6162
+toFixedString	Nullable(String)	\N	=UInt8	3	Nullable(FixedString(3))	\N
+toFixedString	String	a	=Int8	2	!ILLEGAL_COLUMN
+toUUID	String	61f0c404-5cb3-11e7-907b-a6006ad3dba0	UUID	61f0c404-5cb3-11e7-907b-a6006ad3dba0
+toIPv4	String	1.2.3.4	IPv4	1.2.3.4
+toIPv4	UInt32	16909060	IPv4	1.2.3.4
+toIPv6	String	::1	IPv6	::1
+toIPv6	IPv4	1.2.3.4	IPv6	::ffff:1.2.3.4
+toIntervalDay	Float64	1.5	IntervalDay	1
+toIntervalDay	String	5	IntervalDay	5
+toIntervalDay	UInt64	18446744073709551615	IntervalDay	-1
+toIntervalDay	Bool	true	IntervalDay	1
+toIntervalDay	Date	2024-01-01	IntervalDay	19723
+toIntervalDay	Float64	nan	!CANNOT_CONVERT_TYPE
+toIntervalNanosecond	Int64	-3	IntervalNanosecond	-3
+toIntervalYear	Nullable(Int64)	\N	Nullable(IntervalYear)	\N
+toIntervalHour	LowCardinality(String)	2	LowCardinality(IntervalHour)	2
+toInterval	Int64	5	=String	day	IntervalDay	5
+toInterval	Int64	5	=String	QUARTER	IntervalQuarter	5
+toInterval	Float64	1.5	=String	Second	IntervalSecond	1
+toInt8OrNull	String	x	Nullable(Int8)	\N
+toInt8OrNull	String	12	Nullable(Int8)	12
+toInt8OrNull	String	300	Nullable(Int8)	\N
+toInt8OrNull	String	 5	Nullable(Int8)	\N
+toInt8OrNull	Nullable(String)	\N	Nullable(Int8)	\N
+toInt8OrNull	LowCardinality(String)	3	LowCardinality(Nullable(Int8))	3
+toInt8OrNull	Int64	1	!ILLEGAL_TYPE_OF_ARGUMENT
+toInt8OrZero	String	x	Int8	0
+toInt8OrZero	FixedString(3)	12	Int8	12
+toInt8OrZero	Nullable(String)	x	Nullable(Int8)	0
+toInt8OrZero	LowCardinality(Nullable(String))	\N	LowCardinality(Nullable(Int8))	\N
+toUInt8OrZero	String	-1	UInt8	0
+toUInt64OrNull	String	18446744073709551616	Nullable(UInt64)	\N
+toInt256OrNull	String	-57896044618658097711785492504343953926634992332820282019728792003956564819968	Nullable(Int256)	-57896044618658097711785492504343953926634992332820282019728792003956564819968
+toFloat64OrNull	String	1e400	Nullable(Float64)	inf
+toFloat32OrZero	String	x	Float32	0
+toFloat64OrNull	String	nan	Nullable(Float64)	nan
+toBFloat16OrNull	String	1.5	Nullable(BFloat16)	1.5
+toDateOrNull	String	2024-02-30	Nullable(Date)	2024-03-01
+toDateOrNull	String	2024-02-29	Nullable(Date)	2024-02-29
+toDate32OrZero	String	x	Date32	1900-01-01
+toDateTimeOrNull	String	2024-01-01 20:00:00	=String	Asia/Tokyo	Nullable(DateTime(\'Asia/Tokyo\'))	2024-01-01 20:00:00
+toDateTimeOrZero	String	x	DateTime	1970-01-01 00:00:00
+toDateTime64OrNull	String	2024-01-01 20:00:00.123	Nullable(DateTime64(3))	2024-01-01 20:00:00.123
+toDateTime64OrNull	String	2024-01-01 20:00:00.123456	=UInt8	6	Nullable(DateTime64(6))	2024-01-01 20:00:00.123456
+toDateTime64OrZero	String	x	=UInt8	6	=String	Asia/Tokyo	DateTime64(6, \'Asia/Tokyo\')	1970-01-01 09:00:00.000000
+toTimeOrNull	String	25:00:00	Nullable(Time)	25:00:00
+toTimeOrZero	String	12:00:00	Time	12:00:00
+toTime64OrNull	String	12:00:00.5	Nullable(Time64(3))	12:00:00.500
+toTime64OrZero	String	x	=UInt8	2	Time64(2)	00:00:00.00
+toDecimal32OrNull	String	1.555	=UInt8	2	Nullable(Decimal(9, 2))	1.55
+toDecimal32OrNull	String	x	=UInt8	2	Nullable(Decimal(9, 2))	\N
+toDecimal64OrZero	String	99999999999999999999	=UInt8	2	Decimal(18, 2)	0
+toDecimal32OrNull	Float64	1.5	=UInt8	2	!ILLEGAL_TYPE_OF_ARGUMENT
+toUUIDOrNull	String	x	Nullable(UUID)	\N
+toUUIDOrZero	String	61f0c404-5cb3-11e7-907b-a6006ad3dba0	UUID	61f0c404-5cb3-11e7-907b-a6006ad3dba0
+toIPv4OrNull	String	1.2.3.256	Nullable(IPv4)	\N
+toIPv4OrZero	String	x	IPv4	0.0.0.0
+toIPv6OrNull	String	::ffff:1.2.3.4	Nullable(IPv6)	::ffff:1.2.3.4
+toInt8OrDefault	String	300	Int8	0
+toInt8OrDefault	String	12	Int8	12
+toInt8OrDefault	String	 5	Int8	0
+toInt8OrDefault	String	x	Int8	7	Int8	7
+toInt8OrDefault	Float64	1.5	Int8	0
+toInt8OrDefault	Float64	1	Int8	1
+toInt8OrDefault	Nullable(String)	\N	Int8	0
+toInt8OrDefault	Nullable(String)	\N	Int8	5	Int8	5
+toInt8OrDefault	Nullable(Nothing)	\N	Int8	0
+toInt8OrDefault	LowCardinality(String)	1	LowCardinality(Int8)	1
+toInt8OrDefault	LowCardinality(Nullable(String))	\N	LowCardinality(Int8)	0
+toInt8OrDefault	String>Dynamic	1	Int8	1
+toInt8OrDefault	Variant(UInt16, String)	300	Int8	0
+toUInt8OrDefault	Int64	-1	UInt8	0
+toUInt64OrDefault	Float64	1e30	UInt64	0
+toFloat32OrDefault	String	x	Float32	1.5	Float32	1.5
+toFloat64OrDefault	Int64	9007199254740993	Float64	0
+toDateOrDefault	String	x	Date	2024-01-01	Date	2024-01-01
+toDateOrDefault	String	2024-02-29	Date	2024-02-29
+toDate32OrDefault	Int64	-100000	Date32	1696-03-17
+toDateTimeOrDefault	String	x	=String	UTC	DateTime('Asia/Tokyo')	2024-01-01 00:00:00	DateTime(\'UTC\')	2023-12-31 15:00:00
+toDateTimeOrDefault	String	2024-01-01 20:00:00	=String	Asia/Tokyo	DateTime(\'Asia/Tokyo\')	2024-01-01 20:00:00
+toDateTimeOrDefault	String	x	DateTime	2024-01-01 00:00:00	!ILLEGAL_TYPE_OF_ARGUMENT
+toDateTime64OrDefault	String	x	=UInt8	3	DateTime64(3)	1970-01-01 00:00:00.000
+toDateTime64OrDefault	String	x	=UInt8	3	=String	UTC	DateTime64(3, 'Asia/Tokyo')	2024-01-01 00:00:00.5	DateTime64(3, \'UTC\')	2023-12-31 15:00:00.500
+toDecimal32OrDefault	String	x	=UInt8	2	Decimal(9, 2)	1.5	Decimal(9, 2)	1.5
+toDecimal32OrDefault	Float64	1.555	=UInt8	2	Decimal(9, 2)	1.55
+toDecimal32OrDefault	String	1.555	=UInt8	2	Decimal(9, 2)	1.55
+toDecimal64OrDefault	Int64	100000000000000000	=UInt8	2	Decimal(18, 2)	0
+toUUIDOrDefault	String	x	UUID	00000000-0000-0000-0000-000000000000
+toUUIDOrDefault	String	x	UUID	61f0c404-5cb3-11e7-907b-a6006ad3dba0	UUID	61f0c404-5cb3-11e7-907b-a6006ad3dba0
+toIPv4OrDefault	String	x	IPv4	0.0.0.0
+toIPv6OrDefault	String	::1	IPv6	::1
+accurateCast	Int64	300	=String	UInt8	!CANNOT_CONVERT_TYPE
+accurateCast	Int64	255	=String	UInt8	UInt8	255
+accurateCast	Float64	1.5	=String	Int8	!CANNOT_CONVERT_TYPE
+accurateCast	Float64	-0	=String	UInt8	UInt8	0
+accurateCast	String	12	=String	Int8	Int8	12
+accurateCast	String	300	=String	Int8	!CANNOT_PARSE_TEXT
+accurateCast	Nullable(Int64)	\N	=String	Int8	!CANNOT_INSERT_NULL_IN_ORDINARY_COLUMN
+accurateCast	Nullable(Int64)	\N	=String	Nullable(Int8)	Nullable(Int8)	\N
+accurateCast	LowCardinality(String)	1	=String	Int8	Int8	1
+accurateCast	Variant(UInt16, String)	300	=String	Int8	!CANNOT_CONVERT_TYPE
+accurateCast	Variant(UInt16, String)	\N	=String	Int8	Int8	0
+accurateCast	Int64	1	=String	LowCardinality(Int8)	!SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY
+accurateCast	Int64	1	=String	Int8(	!SYNTAX_ERROR
+accurateCast	Int64	1	=String	int32	!UNKNOWN_TYPE
+accurateCast	Int64	1	=Int64	5	!ILLEGAL_TYPE_OF_ARGUMENT
+accurateCast	Int64	1	=FixedString(4)	Int8	!ILLEGAL_TYPE_OF_ARGUMENT
+accurateCast	Int64	1	=String	DateTime('Asia/Tokyo')	DateTime(\'Asia/Tokyo\')	1970-01-01 09:00:01
+accurateCast	String	2024-01-01 20:00:00	=String	DateTime('Asia/Tokyo')	DateTime(\'Asia/Tokyo\')	2024-01-01 20:00:00
+accurateCast	Float64	1e10	=String	Date	!CANNOT_CONVERT_TYPE
+accurateCastOrNull	Int64	300	=String	UInt8	Nullable(UInt8)	\N
+accurateCastOrNull	String	x	=String	Date	Nullable(Date)	\N
+accurateCastOrNull	Float64	nan	=String	Int32	Nullable(Int32)	\N
+accurateCastOrNull	Nullable(Int64)	\N	=String	Int8	Nullable(Int8)	\N
+accurateCastOrNull	LowCardinality(String)	1	=String	Int8	Nullable(Int8)	1
+accurateCastOrNull	Int64	1	=String	Array(Int8)	!ILLEGAL_TYPE_OF_ARGUMENT
+accurateCastOrNull	Int64	1	=String	UUID	Nullable(UUID)	\N
+accurateCastOrDefault	Int64	300	=String	UInt8	UInt8	0
+accurateCastOrDefault	Int64	300	=String	UInt8	UInt8	7	UInt8	7
+accurateCastOrDefault	String	2024-13-01	=String	Date	Date	1970-01-01
+accurateCastOrDefault	Nullable(Int64)	\N	=String	Int8	Int8	0
+accurateCastOrDefault	LowCardinality(String)	1	=String	Int8	LowCardinality(Int8)	1
+accurateCastOrDefault	Int64	1	=String	Array(Int8)	!ILLEGAL_TYPE_OF_ARGUMENT
+array	Array(Nothing)	[]
+array	UInt8	1	UInt8	2	Array(UInt8)	[1,2]
+array	UInt8	1	Int8	-1	Array(Int16)	[1,-1]
+array	UInt8	1	Nullable(UInt8)	\N	Array(Nullable(UInt8))	[1,NULL]
+array	Nullable(Nothing)	\N	Array(Nullable(Nothing))	[NULL]
+array	UInt8	1	String	a	Array(Variant(String, UInt8))	5B312C2761275D
+array	LowCardinality(String)	a	Array(LowCardinality(String))	5B2761275D
+array	LowCardinality(String)	a	String	b	Array(String)	5B2761272C2762275D
+array	UInt8	1	Float64	1.5	Array(Float64)	[1,1.5]
+array	Array(UInt8)	[1]	Array(UInt8)	[2,3]	Array(Array(UInt8))	[[1],[2,3]]
+array	Array(UInt8)	[1]	Array(String)	['a']	Array(Variant(Array(String), Array(UInt8)))	5B5B315D2C5B2761275D5D
+array	Date	2024-01-01	DateTime('UTC')	2024-01-01 00:00:00	Array(DateTime(\'UTC\'))	[\'2024-01-01 00:00:00\',\'2024-01-01 00:00:00\']
+array	Variant(UInt8, String)	1	UInt8	2	Array(Variant(String, UInt8))	5B312C325D
+array	String>Dynamic	1	UInt8	2	Array(Dynamic)	[\'1\',2]
+array	Tuple(UInt8, String)	(1,'a')	Tuple(UInt8, String)	(2,'b')	Array(Tuple(UInt8, String))	5B28312C276127292C28322C276227295D
+tuple	Tuple()	()
+tuple	UInt8	1	String	a	Nullable(Nothing)	\N	Tuple(UInt8, String, Nullable(Nothing))	28312C2761272C4E554C4C29
+tuple	LowCardinality(String)	a	Tuple(LowCardinality(String))	2827612729
+tuple	Nullable(UInt8)	1	Tuple(Nullable(UInt8))	(1)
+map	Map(Nothing, Nothing)	{}
+map	UInt8	1	String	a	UInt8	2	String	b	Map(UInt8, String)	7B313A2761272C323A2762277D
+map	String	a	UInt8	1	String	b	Nullable(Nothing)	\N	Map(String, Nullable(UInt8))	7B2761273A312C2762273A4E554C4C7D
+map	Float64	1.5	UInt8	1	Map(Float64, UInt8)	{1.5:1}
+map	Array(UInt8)	[1]	UInt8	1	Map(Array(UInt8), UInt8)	{[1]:1}
+map	LowCardinality(String)	a	UInt8	1	Map(LowCardinality(String), UInt8)	7B2761273A317D
+map	UInt8	1	String	a	String	x	UInt8	2	Map(Variant(String, UInt8), Variant(String, UInt8))	7B313A2761272C2778273A327D
+map	UInt8	1	String	a	UInt8	1	String	b	Map(UInt8, String)	7B313A2761272C313A2762277D
+map	UInt8	1	String	a	UInt8	2	!NUMBER_OF_ARGUMENTS_DOESNT_MATCH
+tupleElement	Tuple(UInt8, String)	(1,'a')	=UInt8	2	String	61
+tupleElement	Tuple(UInt8, String)	(1,'a')	=UInt8	3	!ARGUMENT_OUT_OF_BOUND
+tupleElement	Tuple(UInt8, String)	(1,'a')	=UInt8	0	!ARGUMENT_OUT_OF_BOUND
+tupleElement	Tuple(UInt8, String)	(1,'a')	=Int8	-1	String	61
+tupleElement	Tuple(UInt8, String)	(1,'a')	=Int8	-2	UInt8	1
+tupleElement	Tuple(UInt8, String)	(1,'a')	=Int8	-3	!ARGUMENT_OUT_OF_BOUND
+tupleElement	Tuple(UInt8, String)	(1,'a')	=UInt8	3	=String	d	String	64
+tupleElement	Tuple(UInt8, String)	(1,'a')	=String	x	=String	d	String	64
+tupleElement	Tuple(x UInt8, y String)	(1,'a')	=String	y	String	61
+tupleElement	Tuple(x UInt8, y String)	(1,'a')	=String	Y	!BAD_ARGUMENTS
+tupleElement	Tuple(x UInt8, y String)	(1,'a')	=String	1	!BAD_ARGUMENTS
+tupleElement	Tuple(UInt8, String)	(1,'a')	=String	1	UInt8	1
+tupleElement	Tuple(UInt8, String)	(1,'a')	=String	3	!BAD_ARGUMENTS
+tupleElement	Tuple(UInt8, String)	(1,'a')	=Float64	1	!ILLEGAL_TYPE_OF_ARGUMENT
+tupleElement	Tuple(UInt8, String)	(1,'a')	=UInt64	2	String	61
+tupleElement	Tuple(UInt8, String)	(1,'a')	=Int128	1	!ILLEGAL_TYPE_OF_ARGUMENT
+tupleElement	Array(Tuple(UInt8, String))	[(1,'a'),(2,'b')]	=UInt8	2	Array(String)	5B2761272C2762275D
+tupleElement	Array(Array(Tuple(UInt8, String)))	[[(1,'a')]]	=UInt8	1	Array(Array(UInt8))	[[1]]
+tupleElement	UInt8	1	=UInt8	1	!ILLEGAL_TYPE_OF_ARGUMENT
+tupleElement	Tuple(UInt8, String)	(1,'a')	=UInt8	1	UInt8	5	UInt8	1
+tupleElement	Tuple(UInt8, String)	(1,'a')	=UInt8	3	UInt8	5	UInt8	5
+tupleElement	Array(Tuple(UInt8, String))	[(1,'a')]	=UInt8	3	=String	d	String	64
+tupleElement	Tuple(Nullable(UInt8), Array(String))	(NULL,['x'])	=UInt8	1	Nullable(UInt8)	\N
+arrayElement	Array(UInt8)	[1,2,3]	UInt8	1	UInt8	1
+arrayElement	Array(UInt8)	[1,2,3]	UInt8	0	UInt8	0
+arrayElement	Array(UInt8)	[1,2,3]	UInt8	4	UInt8	0
+arrayElement	Array(UInt8)	[1,2,3]	Int8	-1	UInt8	3
+arrayElement	Array(UInt8)	[1,2,3]	Int8	-3	UInt8	1
+arrayElement	Array(UInt8)	[1,2,3]	Int8	-4	UInt8	0
+arrayElement	Array(UInt8)	[1,2,3]	Nullable(UInt8)	2	Nullable(UInt8)	2
+arrayElement	Array(UInt8)	[1,2,3]	Nullable(UInt8)	\N	Nullable(UInt8)	\N
+arrayElement	Array(UInt8)	[1,2,3]	Nullable(Nothing)	\N	Nullable(Nothing)	\N
+arrayElement	Array(Nullable(UInt8))	[1,NULL]	UInt8	5	Nullable(UInt8)	\N
+arrayElement	Array(Nullable(UInt8))	[1,NULL]	UInt8	2	Nullable(UInt8)	\N
+arrayElement	Array(String)	['a']	UInt8	5	String	
+arrayElement	Array(Array(UInt8))	[[1]]	UInt8	5	Array(UInt8)	[]
+arrayElement	Array(Nothing)	[]	UInt8	1	!ILLEGAL_TYPE_OF_ARGUMENT
+arrayElement	Array(UInt8)	[1,2,3]	Float64	1.5	!ILLEGAL_TYPE_OF_ARGUMENT
+arrayElement	Array(UInt8)	[1,2,3]	String	1	!ILLEGAL_TYPE_OF_ARGUMENT
+arrayElement	Array(UInt8)	[1,2,3]	UInt64	18446744073709551615	UInt8	0
+arrayElement	Array(UInt8)	[1,2,3]	Int64	-9223372036854775808	UInt8	0
+arrayElement	Array(UInt8)	[1,2,3]	Int128	2	!ILLEGAL_TYPE_OF_ARGUMENT
+arrayElement	Array(UInt8)	[1,2,3]	Bool	true	UInt8	1
+arrayElement	Array(LowCardinality(String))	['a']	UInt8	1	String	61
+arrayElement	Array(LowCardinality(String))	['a']	UInt8	5	String	
+arrayElement	Array(LowCardinality(Nullable(String)))	['a']	UInt8	5	Nullable(String)	\N
+arrayElement	Array(Date)	['2024-01-01']	UInt8	5	Date	1970-01-01
+arrayElement	Array(Tuple(UInt8, String))	[(1,'a')]	UInt8	2	Tuple(UInt8, String)	28302C272729
+arrayElement	Array(Tuple(UInt8, String))>Map(UInt8, String)	[(1,'a'),(2,'b')]	UInt8	2	String	62
+arrayElement	Array(Tuple(UInt8, String))>Map(UInt8, String)	[(1,'a'),(2,'b')]	UInt8	3	String	
+arrayElement	Array(Tuple(UInt8, String))>Map(UInt8, String)	[(1,'a'),(2,'b')]	String	x	!ILLEGAL_TYPE_OF_ARGUMENT
+arrayElement	Array(Tuple(String, UInt8))>Map(String, UInt8)	[('a',1)]	String	a	UInt8	1
+arrayElement	Array(Tuple(String, UInt8))>Map(String, UInt8)	[('a',1)]	FixedString(1)	a	UInt8	1
+arrayElement	Array(Tuple(FixedString(2), UInt8))>Map(FixedString(2), UInt8)	[('a',1)]	String	a	UInt8	0
+arrayElement	Array(Tuple(UInt8, UInt8))>Map(UInt8, UInt8)	[(1,1)]	Float64	1	!ILLEGAL_TYPE_OF_ARGUMENT
+arrayElement	Array(Tuple(UInt8, UInt8))>Map(UInt8, UInt8)	[(1,1)]	UInt16	256	UInt8	0
+arrayElement	Array(Tuple(UInt8, UInt8))>Map(UInt8, UInt8)	[(1,1)]	Int8	-1	UInt8	0
+arrayElement	Array(Tuple(UInt8, UInt8))>Map(UInt8, UInt8)	[(1,1)]	Nullable(UInt8)	1	Nullable(UInt8)	1
+arrayElement	Array(Tuple(UInt8, UInt8))>Map(UInt8, UInt8)	[(1,1)]	Nullable(UInt8)	\N	Nullable(UInt8)	\N
+arrayElement	Array(Tuple(UInt8, UInt8))>Map(UInt8, UInt8)	[(1,1)]	Nullable(Nothing)	\N	Nullable(Nothing)	\N
+arrayElement	Array(Tuple(Float64, UInt8))>Map(Float64, UInt8)	[(1.5,1)]	Float64	1.5	!ILLEGAL_TYPE_OF_ARGUMENT
+arrayElement	Array(Tuple(UInt8, UInt8))>Map(UInt8, UInt8)	[(1,1)]	UInt64	1	UInt8	1
+arrayElement	Array(Tuple(UInt8, UInt8))>Map(UInt8, UInt8)	[(1,1)]	Int128	1	!ILLEGAL_TYPE_OF_ARGUMENT
+arrayElement	Array(Tuple(Int128, UInt8))>Map(Int128, UInt8)	[(1,1)]	UInt8	1	UInt8	1
+arrayElement	Array(Tuple(Int128, UInt8))>Map(Int128, UInt8)	[(-1,1)]	Int8	-1	UInt8	1
+arrayElement	Array(Tuple(UInt256, UInt8))>Map(UInt256, UInt8)	[(115792089237316195423570985008687907853269984665640564039457584007913129639935,1)]	Int8	-1	UInt8	1
+arrayElement	Array(Tuple(Date, UInt8))>Map(Date, UInt8)	[('2024-01-01',1)]	Date	2024-01-01	UInt8	1
+arrayElement	Array(Tuple(Date, UInt8))>Map(Date, UInt8)	[('2024-01-01',1)]	String	2024-01-01	!ILLEGAL_TYPE_OF_ARGUMENT
+arrayElement	Array(Tuple(Date, UInt8))>Map(Date, UInt8)	[('2024-01-01',1)]	UInt16	19723	UInt8	1
+arrayElement	Array(Tuple(Date, UInt8))>Map(Date, UInt8)	[('2024-01-01',1)]	Date32	2024-01-01	UInt8	1
+arrayElement	Array(Tuple(DateTime('UTC'), UInt8))>Map(DateTime('UTC'), UInt8)	[('2024-01-01 00:00:00',1)]	DateTime('Asia/Tokyo')	2024-01-01 09:00:00	UInt8	1
+arrayElement	Array(Tuple(UUID, UInt8))>Map(UUID, UInt8)	[('61f0c404-5cb3-11e7-907b-a6006ad3dba0',1)]	String	61f0c404-5cb3-11e7-907b-a6006ad3dba0	!ILLEGAL_TYPE_OF_ARGUMENT
+arrayElement	Array(Tuple(UUID, UInt8))>Map(UUID, UInt8)	[('61f0c404-5cb3-11e7-907b-a6006ad3dba0',1)]	UUID	61f0c404-5cb3-11e7-907b-a6006ad3dba0	UInt8	1
+arrayElement	Array(Tuple(Array(UInt8), UInt8))>Map(Array(UInt8), UInt8)	[([1],1)]	Array(UInt8)	[1]	!ILLEGAL_TYPE_OF_ARGUMENT
+arrayElement	Array(Tuple(LowCardinality(String), UInt8))>Map(LowCardinality(String), UInt8)	[('a',1)]	String	a	UInt8	1
+arrayElement	Array(Tuple(String, UInt8))>Map(String, UInt8)	[('a',1)]	LowCardinality(String)	a	UInt8	1
+arrayElement	Array(Tuple(Bool, UInt8))>Map(Bool, UInt8)	[(true,1)]	UInt8	1	UInt8	1
+arrayElement	Array(Tuple(UInt8, UInt8))>Map(UInt8, UInt8)	[(1,1)]	Bool	true	UInt8	1
+arrayElement	Array(Tuple(Decimal(9, 2), UInt8))>Map(Decimal(9, 2), UInt8)	[(1,1)]	Decimal(9, 2)	1	!ILLEGAL_TYPE_OF_ARGUMENT
+arrayElement	Array(Tuple(IPv4, UInt8))>Map(IPv4, UInt8)	[('1.2.3.4',1)]	String	1.2.3.4	!ILLEGAL_TYPE_OF_ARGUMENT
+arrayElement	Array(Tuple(Enum8('a' = 1), UInt8))>Map(Enum8('a' = 1), UInt8)	[('a',1)]	String	a	UInt8	1
+arrayElement	Array(Tuple(Enum8('a' = 1), UInt8))>Map(Enum8('a' = 1), UInt8)	[('a',1)]	UInt8	1	UInt8	1
+arrayElement	Array(Tuple(Enum8('a' = 1), UInt8))>Map(Enum8('a' = 1), UInt8)	[('a',1)]	String	b	!UNKNOWN_ELEMENT_OF_ENUM
+arrayElement	Array(Tuple(UInt8, String))>Map(UInt8, String)	[(1,'a'),(1,'b')]	UInt8	1	String	61
+arrayElement	Array(Tuple(String, LowCardinality(String)))>Map(String, LowCardinality(String))	[('a','x')]	String	b	String	
+arrayElement	Array(Tuple(String, Nullable(UInt8)))>Map(String, Nullable(UInt8))	[('a',1)]	String	b	Nullable(UInt8)	\N
+arrayElement	Array(Tuple(String, Array(UInt8)))>Map(String, Array(UInt8))	[('a',[1])]	String	b	Array(UInt8)	[]
+arrayElement	Array(Tuple(UInt8, UInt8))>Map(UInt8, UInt8)	[(255,1)]	Int8	-1	UInt8	1
+arrayElement	Array(Tuple(UInt8, UInt8))>Map(UInt8, UInt8)	[(0,1)]	UInt16	256	UInt8	1
+arrayElement	Array(Tuple(UInt8, UInt8))>Map(UInt8, UInt8)	[(1,1)]	UInt64	257	UInt8	1
+arrayElement	Array(Tuple(Int8, UInt8))>Map(Int8, UInt8)	[(-1,1)]	UInt8	255	UInt8	1
+arrayElement	Array(Tuple(Int16, UInt8))>Map(Int16, UInt8)	[(-1,1)]	UInt8	255	UInt8	0
+arrayElement	Array(Tuple(Int64, UInt8))>Map(Int64, UInt8)	[(-1,1)]	UInt64	18446744073709551615	UInt8	1
+arrayElement	Array(Tuple(Int128, UInt8))>Map(Int128, UInt8)	[(-1,1)]	UInt64	18446744073709551615	UInt8	0
+arrayElement	Array(Tuple(UInt128, UInt8))>Map(UInt128, UInt8)	[(340282366920938463463374607431768211455,1)]	Int128	-1	UInt8	1
+arrayElement	Array(Tuple(UInt256, UInt8))>Map(UInt256, UInt8)	[(115792089237316195423570985008687907853269984665640564039457584007913129639935,1)]	Int64	-1	UInt8	1
+arrayElement	Array(Tuple(Int256, UInt8))>Map(Int256, UInt8)	[(-1,1)]	Int128	-1	UInt8	1
+arrayElement	Array(Tuple(UInt64, UInt8))>Map(UInt64, UInt8)	[(1,1)]	UInt128	1	!ILLEGAL_TYPE_OF_ARGUMENT
+arrayElement	Array(Tuple(Bool, UInt8))>Map(Bool, UInt8)	[(true,1)]	UInt8	2	UInt8	0
+arrayElement	Array(Tuple(Date, UInt8))>Map(Date, UInt8)	[('2149-06-06',1)]	Int32	-1	UInt8	1
+arrayElement	Array(Tuple(Date, UInt8))>Map(Date, UInt8)	[('1970-01-01',1)]	Date32	1969-12-31	UInt8	0
+arrayElement	Array(Tuple(Date32, UInt8))>Map(Date32, UInt8)	[('2024-01-01',1)]	Date	2024-01-01	UInt8	1
+arrayElement	Array(Tuple(DateTime('UTC'), UInt8))>Map(DateTime('UTC'), UInt8)	[('2024-01-01 00:00:00',1)]	Date	2024-01-01	UInt8	0
+arrayElement	Array(Tuple(UInt32, UInt8))>Map(UInt32, UInt8)	[(1704067200,1)]	DateTime('UTC')	2024-01-01 00:00:00	UInt8	1
+arrayElement	Array(Tuple(Enum8('a' = 1), UInt8))>Map(Enum8('a' = 1), UInt8)	[('a',1)]	Int16	257	UInt8	1
+arrayElement	Array(Tuple(Enum8('a' = 1), UInt8))>Map(Enum8('a' = 1), UInt8)	[('a',1)]	Enum16('a' = 1)	a	UInt8	1
+arrayElement	Array(Tuple(Enum8('a' = 1), UInt8))>Map(Enum8('a' = 1), UInt8)	[('a',1)]	FixedString(1)	a	UInt8	1
+arrayElement	Array(Tuple(Enum8('a' = 1), UInt8))>Map(Enum8('a' = 1), UInt8)	[('a',1)]	Nullable(String)	b	!UNKNOWN_ELEMENT_OF_ENUM
+arrayElement	Array(Tuple(Date, UInt8))>Map(Date, UInt8)	[('1970-01-02',1)]	Enum8('a' = 1)	a	UInt8	1
+arrayElement	Array(Tuple(IntervalDay, UInt8))>Map(IntervalDay, UInt8)	[(1,1)]	UInt8	1	UInt8	1
+arrayElement	Array(Tuple(UInt8, UInt8))>Map(UInt8, UInt8)	[(1,1)]	IntervalDay	1	UInt8	1
+arrayElement	Array(Tuple(IntervalDay, UInt8))>Map(IntervalDay, UInt8)	[(1,1)]	IntervalHour	1	UInt8	1
+arrayElement	Array(Tuple(Time, UInt8))>Map(Time, UInt8)	[('000:00:01',1)]	Date	1970-01-02	UInt8	1
+arrayElement	Array(Tuple(IPv4, UInt8))>Map(IPv4, UInt8)	[('1.2.3.4',1)]	IPv4	1.2.3.4	UInt8	1
+arrayElement	Array(Tuple(IPv4, UInt8))>Map(IPv4, UInt8)	[('0.0.0.1',1)]	UInt32	1	!ILLEGAL_TYPE_OF_ARGUMENT
+arrayElement	Array(Tuple(IPv6, UInt8))>Map(IPv6, UInt8)	[('::1',1)]	IPv6	::1	UInt8	1
+arrayElement	Array(Tuple(IPv6, UInt8))>Map(IPv6, UInt8)	[('::1',1)]	UUID	00000000-0000-0000-0000-000000000001	!ILLEGAL_TYPE_OF_ARGUMENT
+arrayElement	Array(Tuple(UUID, UInt8))>Map(UUID, UInt8)	[('00000000-0000-0000-0000-000000000001',1)]	UInt128	1	!ILLEGAL_TYPE_OF_ARGUMENT
+arrayElement	Array(Tuple(FixedString(2), UInt8))>Map(FixedString(2), UInt8)	[('a',1)]	FixedString(2)	a	UInt8	1
+arrayElement	Array(Tuple(FixedString(2), UInt8))>Map(FixedString(2), UInt8)	[('a',1)]	FixedString(3)	a	UInt8	0
+arrayElement	Array(Tuple(String, UInt8))>Map(String, UInt8)	[('a',1)]	FixedString(1)	a	UInt8	1
+arrayElement	Array(Tuple(DateTime64(3, 'UTC'), UInt8))>Map(DateTime64(3, 'UTC'), UInt8)	[('2024-01-01 00:00:00.000',1)]	DateTime64(3, 'UTC')	2024-01-01 00:00:00.000	!ILLEGAL_TYPE_OF_ARGUMENT
+arrayElement	Array(Tuple(Time64(3), UInt8))>Map(Time64(3), UInt8)	[('000:00:01.000',1)]	Time64(3)	000:00:01.000	!ILLEGAL_TYPE_OF_ARGUMENT
+arrayElement	Array(Tuple(BFloat16, UInt8))>Map(BFloat16, UInt8)	[(1,1)]	BFloat16	1	!ILLEGAL_TYPE_OF_ARGUMENT
+arrayElement	Array(Tuple(Tuple(UInt8), UInt8))>Map(Tuple(UInt8), UInt8)	[((1),1)]	Tuple(UInt8)	(1)	!ILLEGAL_TYPE_OF_ARGUMENT
+arrayElement	Nullable(UInt8)	1	UInt8	1	!ILLEGAL_TYPE_OF_ARGUMENT
+arrayElement	LowCardinality(String)	a	UInt8	1	!ILLEGAL_TYPE_OF_ARGUMENT
+arrayElement	String	abc	UInt8	1	!ILLEGAL_TYPE_OF_ARGUMENT
+arrayElement	Variant(UInt8, Array(UInt8))	1	UInt8	1	!ILLEGAL_TYPE_OF_ARGUMENT
+dynamicType	UInt8>Dynamic	1	LowCardinality(String)	55496E7438
+dynamicType	Nullable(UInt8)>Dynamic	\N	LowCardinality(String)	4E6F6E65
+dynamicType	Nullable(UInt8)>Dynamic	1	LowCardinality(String)	55496E7438
+dynamicType	Array(UInt8)>Dynamic	[1]	LowCardinality(String)	41727261792855496E743829
+dynamicType	LowCardinality(String)>Dynamic	a	LowCardinality(String)	4C6F7743617264696E616C69747928537472696E6729
+dynamicType	LowCardinality(Nullable(String))>Dynamic	a	LowCardinality(String)	4C6F7743617264696E616C69747928537472696E6729
+dynamicType	DateTime('Asia/Tokyo')>Dynamic	2024-01-01 00:00:00	LowCardinality(String)	4461746554696D652827417369612F546F6B796F2729
+dynamicType	Variant(UInt8, String)>Dynamic	1	LowCardinality(String)	55496E7438
+dynamicType	UInt8>Dynamic(max_types=3)	1	LowCardinality(String)	55496E7438
+dynamicType	UInt8	1	!ILLEGAL_TYPE_OF_ARGUMENT
+dynamicType	Nullable(Nothing)	\N	!ILLEGAL_TYPE_OF_ARGUMENT
+variantType	Variant(UInt8, String)	1	Enum8(\'None\' = -1, \'String\' = 0, \'UInt8\' = 1)	55496E7438
+variantType	Variant(UInt8, String)	\N	Enum8(\'None\' = -1, \'String\' = 0, \'UInt8\' = 1)	4E6F6E65
+variantType	Variant(UInt8, String)	a	Enum8(\'None\' = -1, \'String\' = 0, \'UInt8\' = 1)	537472696E67
+variantType	UInt8	1	!ILLEGAL_TYPE_OF_ARGUMENT
+variantType	Nullable(Nothing)	\N	!ILLEGAL_TYPE_OF_ARGUMENT
+variantType	Variant(UInt8, Array(Nullable(String)), Tuple(a UInt8, b String))	1	Enum8(\'None\' = -1, \'Array(Nullable(String))\' = 0, \'Tuple(a UInt8, b String)\' = 1, \'UInt8\' = 2)	55496E7438
+variantType	LowCardinality(String)>Variant(LowCardinality(String), UInt8)	a	Enum8(\'None\' = -1, \'LowCardinality(String)\' = 0, \'UInt8\' = 1)	4C6F7743617264696E616C69747928537472696E6729
+variantElement	Variant(UInt8, String)	1	=String	UInt8	Nullable(UInt8)	1
+variantElement	Variant(UInt8, String)	1	=String	String	Nullable(String)	\N
+variantElement	Variant(UInt8, String)	1	=String	Int8	!ILLEGAL_TYPE_OF_ARGUMENT
+variantElement	Variant(UInt8, String)	1	=String	Int8	UInt8	5	UInt8	5
+variantElement	Variant(UInt8, String)	1	=String	String	=String	d	Nullable(String)	\N
+variantElement	Variant(UInt8, String)	\N	=String	UInt8	Nullable(UInt8)	\N
+variantElement	Variant(UInt8, String)	1	=String	uint8	!ILLEGAL_TYPE_OF_ARGUMENT
+variantElement	Variant(UInt8, String)	1	=String	UInt8 	Nullable(UInt8)	1
+variantElement	Variant(UInt8, String)	1	=Int8	1	!ILLEGAL_TYPE_OF_ARGUMENT
+variantElement	Variant(Array(UInt8), String)	[1]	=String	Array(UInt8)	Array(UInt8)	[1]
+variantElement	Variant(Array(UInt8), String)	a	=String	Array(UInt8)	Array(UInt8)	[]
+variantElement	Variant(UInt8, Tuple(UInt8))	1	=String	Tuple(UInt8)	Tuple(UInt8)	(0)
+variantElement	Variant(UInt8, Map(String, UInt8))	1	=String	Map(String, UInt8)	Map(String, UInt8)	7B7D
+variantElement	Variant(DateTime('UTC'), String)	1970-01-01 00:00:19	=String	DateTime('UTC')	Nullable(DateTime(\'UTC\'))	1970-01-01 00:00:19
+variantElement	Variant(DateTime('UTC'), String)	1970-01-01 00:00:19	=String	DateTime	!ILLEGAL_TYPE_OF_ARGUMENT
+variantElement	Variant(Bool, String)	true	=String	Bool	Nullable(Bool)	true
+variantElement	Array(Variant(UInt8, String))	[1,'a']	=String	UInt8	Array(Nullable(UInt8))	[1,NULL]
+variantElement	LowCardinality(String)>Variant(LowCardinality(String), UInt8)	a	=String	LowCardinality(String)	LowCardinality(Nullable(String))	61
+variantElement	UInt8	1	=String	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+variantElement	Nullable(Nothing)	\N	=String	UInt8	!ILLEGAL_TYPE_OF_ARGUMENT
+isNull	Int64	0	UInt8	0
+isNull	Nullable(Int64)	\N	UInt8	1
+isNull	Nullable(Int64)	7	UInt8	0
+isNull	Nullable(Nothing)	\N	UInt8	1
+isNull	String	x	UInt8	0
+isNotNull	Int64	0	UInt8	1
+isNotNull	Nullable(Int64)	\N	UInt8	0
+isNotNull	Nullable(Int64)	7	UInt8	1
+isNotNull	Nullable(Nothing)	\N	UInt8	0
+isNotNull	String	x	UInt8	1
+identity	Int64	-5	Int64	-5
+identity	Nullable(Int64)	\N	Nullable(Int64)	\N
+ignore	UInt8	0
+ignore	Int64	1	String	x	UInt8	0
+materialize	UInt8	5	UInt8	5
+throwIf	UInt8	0	UInt8	0
+throwIf	UInt8	1	String	failure	!ILLEGAL_COLUMN
+isConstant	UInt8	5	UInt8	0
+defaultValueOfTypeName	=String	Int32	Int32	0
+defaultValueOfTypeName	=String	Nullable(Int32)	Nullable(Int32)	\N
+toStringCutToZero	String	a\0b	String	61
+assumeNotNull	Nullable(Int32)	5	Int32	5
+assumeNotNull	Nullable(Nothing)	\N	!ILLEGAL_TYPE_OF_ARGUMENT
+toNullable	Int32	5	Nullable(Int32)	5
+isNullable	Int32	0	UInt8	0
+isNullable	Nullable(Int32)	0	UInt8	1
+isNullable	Nullable(Nothing)	\N	UInt8	1
+isZeroOrNull	Int32	0	UInt8	1
+isZeroOrNull	Int32	1	UInt8	0
+isZeroOrNull	Nullable(Int32)	\N	UInt8	1
+isFinite	Float64	1.5	UInt8	1
+isFinite	Float64	inf	UInt8	0
+isFinite	Float64	nan	UInt8	0
+isInfinite	Float64	1.5	UInt8	0
+isInfinite	Float64	inf	UInt8	1
+isInfinite	Float64	nan	UInt8	0
+isNaN	Float64	1.5	UInt8	0
+isNaN	Float64	nan	UInt8	1
+empty	String	x	UInt8	0
+empty	Array(UInt8)	[]	UInt8	1
+empty	Array(UInt8)	[1]	UInt8	0
+notEmpty	String	x	UInt8	1
+notEmpty	Array(UInt8)	[1]	UInt8	1
+lengthUTF8	String	café	UInt64	4
+lengthUTF8	String	résumé	UInt64	6
+lowerUTF8	String	ABCñRÉSUMÉ	String	616263C3B172C3A973756DC3A9
+upperUTF8	String	abcñrésumé	String	414243C39152C38953554DC389
+position	String	abcabc	String	bc	UInt64	2
+position	String	abc	String	d	UInt64	0
+position	String	abcabc	String	bc	UInt8	4	UInt64	5
+positionUTF8	String	ééabc	String	abc	UInt64	3
+positionCaseInsensitive	String	ABCabc	String	bca	UInt64	2
+startsWith	String	abc	String	ab	UInt8	1
+startsWith	String	abc	String	b	UInt8	0
+endsWith	String	abc	String	bc	UInt8	1
+endsWith	String	abc	String	b	UInt8	0
+left	String	abcdef	Int64	3	String	616263
+left	String	abcdef	Int64	-3	String	616263
+right	String	abcdef	Int64	3	String	646566
+right	String	abcdef	Int64	-3	String	646566
+leftPad	String	abc	UInt8	6	String	202020616263
+leftPad	String	abc	UInt8	6	String	xy	!ILLEGAL_COLUMN
+leftPad	String	abc	UInt8	2	String	6162
+rightPad	String	abc	UInt8	6	String	616263202020
+rightPad	String	abc	UInt8	6	String	xy	!ILLEGAL_COLUMN
+rightPad	String	abc	UInt8	2	String	6162
+repeat	String	ab	UInt8	3	String	616261626162
+reverse	String	abc	String	636261
+reverse	String	a\0b	String	620061
+reverseUTF8	String	abcrésumé	String	C3A96D7573C3A972636261
+splitByChar	=String	,	String	a,b,,c	Array(String)	5B2761272C2762272C27272C2763275D
+splitByChar	=String	,	String	a,b,c	=UInt8	2	Array(String)	5B2761272C2762275D
+splitByChar	=String	,	String	a,b	=UInt8	1	Array(String)	5B2761275D
+splitByString	=String	::	String	a::b::::c	Array(String)	5B2761272C2762272C27272C2763275D
+splitByString	=String		String	abc	Array(String)	5B2761272C2762272C2763275D
+splitByRegexp	=String	[ ,]+	String	a,b  c	Array(String)	5B2761272C2762272C2763275D
+splitByRegexp	=String		String	abc	Array(String)	5B2761272C2762272C2763275D
+splitByWhitespace	String	  a\tb\n c	Array(String)	5B2761272C2762272C2763275D
+splitByWhitespace	String	a b	=UInt8	1	Array(String)	5B2761275D
+extract	String	abc123def	String	[0-9]+	!ILLEGAL_COLUMN
+extract	String	abc	String	([a-z])(b)	!ILLEGAL_COLUMN
+extract	String	abc	String	x	!ILLEGAL_COLUMN
+extractAll	String	a1b22	String	[0-9]+	!ILLEGAL_COLUMN
+extractAll	String	abc	String	x	!ILLEGAL_COLUMN
+extractGroups	String	abc123	String	([a-z]+)([0-9]+)	!ILLEGAL_COLUMN
+extractGroups	String	abc	String	(x)?(a)	!ILLEGAL_COLUMN
+extractAllGroups	String	a1b22	String	([a-z])([0-9]+)	!ILLEGAL_COLUMN
+base64Encode	String	hello	String	614756736247383D
+base64Encode	String	\0ÿ	String	414D4F2F
+base64Decode	String	aGVsbG8=	String	68656C6C6F
+base64Decode	String	aGVsbG8	!INCORRECT_DATA
+tryBase64Decode	String	aGVsbG8=	String	68656C6C6F
+bitAnd	Int64	12	Int64	10	Int64	8
+bitAnd	Int64	-1	Int64	3	Int64	3
+bitOr	Int64	12	Int64	10	Int64	14
+bitXor	Int64	12	Int64	10	Int64	6
+bitNot	Int64	12	Int64	-13
+bitNot	UInt8	12	UInt8	243
+bitShiftLeft	Int64	1	Int64	3	Int64	8
+bitShiftLeft	UInt8	1	UInt8	9	UInt8	0
+bitShiftLeft	Int64	1	Int64	-1	!ARGUMENT_OUT_OF_BOUND
+bitShiftRight	Int64	8	Int64	3	Int64	1
+bitShiftRight	Int64	-8	Int64	1	Int64	-4
+bitCount	Int64	255	UInt8	8
+bitCount	Int8	-1	UInt8	8
+bitCount	Int16	-1	UInt8	16
+bitCount	Int64	-1	UInt8	64
+cityHash64	String	Moscow	UInt64	12507901496292878638
+cityHash64	String	a	String	b	UInt64	7468329322676821011
+cityHash64	UInt64	1	UInt64	10577349846663553072
+sipHash64	String	x	UInt64	6982149393400456965
+sipHash64	String	a	String	b	UInt64	1193743241355087095
+sipHash64	UInt64	1	UInt64	9224715256000962398
+xxHash64	String	x	UInt64	6665539201184043299
+xxHash64	String	a	String	b	UInt64	14756808377901732262
+xxHash64	UInt64	1	UInt64	11468921228449061269
+MD5	String	x	FixedString(16)	9DD4E461268C8034F5C8564E155C67A6
+MD5	UInt8	1	!ILLEGAL_TYPE_OF_ARGUMENT
+SHA1	String	x	FixedString(20)	11F6AD8EC52A2984ABAAFD7C3B516503785C2072
+SHA256	String	x	FixedString(32)	2D711642B726B04401627CA9FBAC32F5C8530FB1903CC4DB02258717921A4881
+SHA512	String	x	FixedString(64)	A4ABD4448C49562D828115D13A1FCCEA927F52B4D5459297F8B43E42DA89238BC13626E43DCB38DDB082488927EC904FB42057443983E88585179D50551AFE62
+randomString	Int64	-1	!TOO_LARGE_STRING_SIZE
+randomPrintableASCII	Int64	-1	!TOO_LARGE_STRING_SIZE
+arrayConcat	=Array(Int8)	[1,2]	=Array(Int16)	[3]	Array(Int16)	[1,2,3]
+arrayEnumerate	=Array(Int8)	[10,20,30]	Array(UInt32)	[1,2,3]
+arrayReverse	=Array(Int8)	[1,2,3]	Array(Int8)	[3,2,1]
+arraySlice	=Array(Int8)	[1,2,3,4]	Int64	2	Int64	2	Array(Int8)	[2,3]
+arraySlice	=Array(Int8)	[1,2,3,4]	Int64	2	Int64	-1	Array(Int8)	[2,3]
+arrayResize	=Array(Int8)	[1,2,3]	Float64	1.5	Array(Int8)	[1]
+arrayPushBack	=Array(Int8)	[1,2]	Int16	3	Array(Int16)	[1,2,3]
+arrayPushFront	=Array(Int8)	[1,2]	Int16	3	Array(Int16)	[3,1,2]
+arrayPopBack	=Array(Int8)	[1,2]	Array(Int8)	[1]
+arrayPopFront	=Array(Int8)	[1,2]	Array(Int8)	[2]
+arrayResize	=Array(Int8)	[1,2]	UInt64	4	Array(Int8)	[1,2,0,0]
+arrayDistinct	=Array(Int8)	[1,2,1,3,2]	Array(Int8)	[1,2,3]
+arrayUniq	=Array(Int8)	[1,2,1,3,2]	UInt32	3
+arrayUniq	=Array(Int8)	[1,1,2]	=Array(String)	['a','a','b']	UInt32	2
+arrayUniq	=Array(Int8)	[1,2]	=Array(String)	['a']	!SIZES_OF_ARRAYS_DONT_MATCH
+arrayJoin	=Array(String)	['a','b','c']	String	61\nString	62\nString	63
+arrayZip	=Array(Int8)	[1,2]	=Array(String)	['a','b']	Array(Tuple(Int8, String))	5B28312C276127292C28322C276227295D
+arrayDifference	=Array(Int8)	[1,4,9]	Array(Int16)	[0,3,5]
+arrayStringConcat	=Array(String)	['a','b']	=String	,	String	612C62
+arrayIntersect	=Array(Int8)	[1,2,2,3]	=Array(Int8)	[2,4]	Array(Int8)	[2]
+arrayIntersect	=Array(UInt8)	[1,2]	=Array(Int16)	[2,3]	Array(UInt8)	[2]
+arrayIntersect	=Array(Nullable(UInt8))	[NULL,1]	=Array(Nullable(UInt8))	[1,NULL]	Array(Nullable(UInt8))	[NULL,1]
+arrayIntersect	=Array(LowCardinality(String))	['a','b']	=Array(String)	['b']	Array(String)	5B2762275D
+arrayUnion	=Array(Int8)	[1,2,2]	=Array(Int8)	[2,3]	Array(Int8)	[3,2,1]
+arrayUnion	=Array(UInt8)	[1]	=Array(Int16)	[2]	Array(Int16)	[2,1]
+arrayExcept	=Array(Int8)	[1,2,2,3]	=Array(Int8)	[2]	Array(Int8)	[1,3]
+arrayRemove	=Array(Int8)	[1,2,1,3]	Int8	1	Array(Int8)	[2,3]
+arrayShuffle	=Array(Int8)	[1,2,3,4]	UInt64	41	!ILLEGAL_COLUMN
+indexOf	=Array(Int8)	[1,2,1]	Int8	2	UInt64	2
+countEqual	=Array(Int8)	[1,2,1]	Int8	1	UInt64	2
+has	=Array(Int8)	[1,2]	Int8	2	UInt8	1
+hasAll	=Array(Int8)	[1,2,3]	=Array(Int8)	[1,3]	UInt8	1
+hasAll	=Array(UInt8)	[1]	=Array(Int8)	[1]	UInt8	1
+hasAll	=Array(UInt8)	[1]	=Array(String)	['a']	!NO_COMMON_TYPE
+hasAny	=Array(Int8)	[1,2,3]	=Array(Int8)	[3,4]	UInt8	1
+hasSubstr	=Array(String)	['abc','def']	=Array(String)	['bc','x']	UInt8	0
+hasSubstr	=Array(UInt8)	[1,2]	=Array(Int8)	[1,2]	UInt8	1
+arraySort	=Array(Int8)	[3,1,2]	Array(Int8)	[1,2,3]
+arrayReverseSort	=Array(Int8)	[3,1,2]	Array(Int8)	[3,2,1]
+arrayCumSum	=Array(Int8)	[1,2,3]	Array(Int64)	[1,3,6]
+arrayMin	=Array(Int8)	[3,1,2]	Int8	1
+arrayMax	=Array(Int8)	[3,1,2]	Int8	3
+arrayMax	=Array(Nullable(Int8))	[1,NULL]	Nullable(Int8)	1
+arrayMin	=Array(Nullable(Int8))	[1,NULL]	Nullable(Int8)	1
+arraySum	=Array(Int8)	[1,2,3]	Int64	6
+arrayAvg	=Array(Int8)	[1,2,3]	Float64	2
+arrayAvg	=Array(Float64)	[]	Float64	0
+arrayProduct	=Array(Int8)	[2,3,4]	Float64	24
+arrayProduct	=Array(Float64)	[]	Float64	0
+arrayCount	=Array(Int8)	[0,1,2]	!ILLEGAL_TYPE_OF_ARGUMENT
+mapAdd	Map(String, Int8)	{'a':1}	Map(String, Int8)	{'a':2,'b':3}	!TYPE_MISMATCH
+mapSubtract	Map(String, Int8)	{'a':3,'b':2}	Map(String, Int8)	{'a':1}	!TYPE_MISMATCH
+mapKeys	Map(String, Int8)	{'a':1,'b':2}	!TYPE_MISMATCH
+mapValues	Map(String, Int8)	{'a':1,'b':2}	!TYPE_MISMATCH
+mapContainsKey	Map(String, Int8)	{'a':1}	=String	a	!TYPE_MISMATCH
+mapContains	Map(String, Int8)	{'a':1}	=String	b	!TYPE_MISMATCH
+mapFromArrays	=Array(String)	['a','b']	=Array(Int8)	[1,2]	Map(String, Int8)	7B2761273A312C2762273A327D
+extractKeyValuePairs	=String	name:neymar, age:31 team:psg	Map(String, String)	7B276E616D65273A276E65796D6172272C27616765273A273331272C277465616D273A27707367277D
+mapFromString	=String	a:1,b:2	Map(String, String)	7B2761273A2731272C2762273A2732277D
+mapExtractKeyLike	Map(String, Int8)	{'abc':1,'def':2}	=String	a%	!TYPE_MISMATCH
+mapConcat	Map(String, Int8)	{'a':1}	Map(String, Int8)	{'b':2}	!TYPE_MISMATCH
+mapUpdate	Map(String, Int8)	{'a':1,'c':3}	Map(String, Int8)	{'a':4,'b':2}	!TYPE_MISMATCH
+toYear	DateTime	2024-05-06 07:08:09	UInt16	2024
+toQuarter	DateTime	2024-05-06 07:08:09	UInt8	2
+toMonth	DateTime	2024-05-06 07:08:09	UInt8	5
+toDayOfMonth	DateTime	2024-05-06 07:08:09	UInt8	6
+toDayOfWeek	DateTime	2024-05-06 07:08:09	UInt8	1
+toDayOfWeek	Date	2024-01-07	=UInt8	1	UInt8	6
+toDayOfWeek	Date	2024-01-07	=UInt8	2	UInt8	0
+toDayOfWeek	Date	2024-01-07	=UInt8	3	UInt8	1
+toDayOfYear	DateTime	2024-05-06 07:08:09	UInt16	127
+toHour	DateTime	2024-05-06 07:08:09	UInt8	7
+toHour	DateTime('Europe/Moscow')	2024-01-01 12:00:00	UInt8	12
+toMinute	DateTime	2024-05-06 07:08:09	UInt8	8
+toSecond	DateTime	2024-05-06 07:08:09	UInt8	9
+toStartOfDay	DateTime	2024-05-06 07:08:09	DateTime	2024-05-06 00:00:00
+toStartOfWeek	DateTime	2024-05-06 07:08:09	=UInt8	1	Date	2024-05-06
+toStartOfMonth	DateTime	2024-05-06 07:08:09	Date	2024-05-01
+toStartOfQuarter	DateTime	2024-05-06 07:08:09	Date	2024-04-01
+toStartOfYear	DateTime	2024-05-06 07:08:09	Date	2024-01-01
+toStartOfInterval	DateTime	2024-05-06 07:08:09	IntervalDay	2	!ILLEGAL_COLUMN
+toStartOfInterval	DateTime	2024-05-06 07:08:09	IntervalWeek	1	!ILLEGAL_COLUMN
+toStartOfInterval	DateTime64(9)	2024-05-06 07:08:09.123456789	IntervalNanosecond	1	!ILLEGAL_COLUMN
+addDays	Date	2024-01-31	Int64	1	Date	2024-02-01
+addWeeks	Date	2024-01-31	Int64	1	Date	2024-02-07
+addMonths	Date	2024-01-31	Int64	1	Date	2024-02-29
+addQuarters	Date	2024-01-31	Int64	1	Date	2024-04-30
+addYears	Date	2024-01-31	Int64	1	Date	2025-01-31
+subtractDays	Date	2024-01-31	Int64	1	Date	2024-01-30
+subtractWeeks	Date	2024-01-31	Int64	1	Date	2024-01-24
+subtractMonths	Date	2024-01-31	Int64	1	Date	2023-12-31
+subtractQuarters	Date	2024-01-31	Int64	1	Date	2023-10-31
+subtractYears	Date	2024-01-31	Int64	1	Date	2023-01-31
+dateDiff	=String	day	Date	2024-01-01	Date	2024-01-03	Int64	2
+dateDiff	=String	week	Date	2024-01-07	Date	2024-01-08	Int64	1
+age	=String	month	Date	2021-12-29	Date	2022-01-01	Int64	0
+toTimeZone	DateTime	2024-05-06 07:08:09	=String	Europe/Moscow	DateTime(\'Europe/Moscow\')	2024-05-06 10:08:09
+toTimezone	DateTime	2024-05-06 07:08:09	=String	Europe/Moscow	DateTime(\'Europe/Moscow\')	2024-05-06 10:08:09
+timeZoneOffset	DateTime	2024-05-06 07:08:09	Int32	0
+toYYYYMM	DateTime	2024-05-06 07:08:09	UInt32	202405
+toYYYYMMDD	DateTime	2024-05-06 07:08:09	UInt32	20240506
+toYYYYMMDDhhmmss	DateTime	2024-05-06 07:08:09	UInt64	20240506070809
+toUnixTimestamp	DateTime	2024-05-06 07:08:09	UInt32	1714979289
+fromUnixTimestamp	Int64	1714978089	DateTime	2024-05-06 06:48:09
+isValidJSON	=String	{"a":1}	UInt8	1
+toJSONString	=Tuple(Int8, String)	(1,'a')	String	5B312C2261225D
+JSONExtract	=String	{"a":1}	=String	a	=String	Int64	Int64	1
+JSONExtractString	=String	{"a":"x"}	=String	a	String	78
+JSONExtractString	=String	{"a":"x","b":"y"}	Int64	-1	String	79
+JSONExtractInt	=String	{"a":1}	=String	a	Int64	1
+JSONExtractInt	=String	[10,20]	Int64	-1	Int64	20
+JSONExtractFloat	=String	{"a":1.5}	=String	a	Float64	1.5
+JSONExtractBool	=String	{"a":true}	=String	a	UInt8	1
+JSONExtractRaw	=String	{"a":[1,true]}	=String	a	String	5B312C747275655D
+JSONExtractArrayRaw	=String	{"a":[1,true]}	=String	a	Array(String)	5B2731272C2774727565275D
+JSONLength	=String	{"a":1,"b":2}	UInt64	2
+JSONHas	=String	{"a":1}	=String	a	UInt8	1
+JSONHas	=String	{"a":1,"b":2}	Int64	-1	UInt8	1
+JSONHas	=String	[1,2]	Int64	0	UInt8	0
+JSONType	=String	{"a":1}	=String	a	Enum8(\'Null\' = 0, \'String\' = 34, \'Array\' = 91, \'Bool\' = 98, \'Double\' = 100, \'Int64\' = 105, \'UInt64\' = 117, \'Object\' = 123)	496E743634
+JSONType	=String	[1]	Int64	1	Enum8(\'Null\' = 0, \'String\' = 34, \'Array\' = 91, \'Bool\' = 98, \'Double\' = 100, \'Int64\' = 105, \'UInt64\' = 117, \'Object\' = 123)	496E743634
+JSONExtractKeys	=String	{"a":1,"b":2}	Array(String)	5B2761272C2762275D
+JSONExtractKeysAndValues	=String	{"a":1,"b":2}	=String	Int64	Array(Tuple(String, Int64))	5B282761272C31292C282762272C32295D
+JSONMergePatch	=String	{"a":1,"b":2}	=String	{"b":null,"c":3}	String	7B2261223A312C2262223A6E756C6C2C2263223A337D
+jsonMergePatch	=String	{"a":1}	=String	{"a":2}	String	7B2261223A327D
+parseDateTimeBestEffort	=String	2024-01-05 10:20:30	DateTime	2024-01-05 10:20:30
+parseDateTimeBestEffortOrNull	=String	bad	Nullable(DateTime)	\N
+parseDateTimeBestEffortOrZero	=String	bad	DateTime	1970-01-01 00:00:00
+parseDateTimeBestEffortUS	=String	01/05/2024 10:20:30	DateTime	2024-01-05 10:20:30
+parseDateTimeBestEffortUSOrNull	=String	bad	Nullable(DateTime)	\N
+parseDateTimeBestEffortUSOrZero	=String	bad	DateTime	1970-01-01 00:00:00
+formatDateTime	DateTime	2024-05-06 07:08:09	=String	%F %T	String	323032342D30352D30362030373A30383A3039
+formatDateTime	DateTime('Europe/Moscow')	2024-01-01 12:34:56	=String	%F %T	String	323032342D30312D30312031323A33343A3536

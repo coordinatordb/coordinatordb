@@ -1,0 +1,23 @@
+[package]
+name = "coordinator-plan"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+coordinator-storage = { path = "../coordinator-storage" }
+coordinator-types = { path = "../coordinator-types" }
+coordinator-sql = { path = "../coordinator-sql" }
+coordinator-catalog = { path = "../coordinator-catalog" }
+# The binder lowers the SQL AST into `coordinator-expr`'s
+# `EvalExpr`; wired in now so the IR crate is a live part of the route.
+coordinator-expr = { path = "../coordinator-expr" }
+# The binder resolves function names to concrete handles via the built-in
+# function registry; wired in now so the functions crate is a live part of the route.
+coordinator-functions = { path = "../coordinator-functions" }
+# The schemas of the `system` database's tables, which a `system.<table>` reference
+# binds against; the rows come from the executor.
+coordinator-system = { path = "../coordinator-system" }

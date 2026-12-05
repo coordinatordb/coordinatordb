@@ -1,0 +1,91 @@
+@import "@xterm/xterm/css/xterm.css";
+
+@font-face {
+  font-family: "Suisse Intl";
+  src: url("../assets/fonts/SuisseIntl-Regular.woff2") format("woff2");
+  font-weight: 400;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Suisse Intl";
+  src: url("../assets/fonts/SuisseIntl-Book.woff2") format("woff2");
+  font-weight: 450;
+  font-display: swap;
+}
+
+@layer reset {
+  *, ::before, ::after { box-sizing: border-box; margin: 0; padding: 0; border: 0 solid; }
+  html { -webkit-text-size-adjust: 100%; -webkit-tap-highlight-color: transparent; }
+  button, input, textarea { font: inherit; color: inherit; letter-spacing: inherit; background: transparent; border-radius: 0; }
+  img, svg { display: block; vertical-align: middle; }
+  img { max-width: 100%; height: auto; }
+  a { color: inherit; text-decoration: inherit; }
+}
+
+:root {
+  --font-suisse: "Suisse Intl";
+  --background: #f3f5f7;
+  --foreground: #0d0d0d;
+  --shell-background: #ffffff;
+  --shell-text: #1e1e1e;
+  --header-background: #e7ecf0;
+  --tabbar-background: #edf1f4;
+  --tab-background: #f4f6f8;
+  --chrome-border: #cfd6dd;
+  --menu-surface: #fafafad9;
+  --menu-border: #d9d9d999;
+  --menu-text: #1a1a1a;
+  --menu-hover: #c85200;
+  --menu-popup: #f2f2f2;
+  --item-hover: #e6e6e680;
+  --control: #e36002;
+  --control-hover: #c85200;
+  --cli-keyword: #005fff;
+  --cli-functions: #008700;
+  --cli-number: #d700af;
+  --cli-string: #875f00;
+  --cli-error: #d70000;
+  --cli-secondary: #626262;
+}
+
+.dark {
+  color-scheme: dark;
+  --background: #141a21;
+  --foreground: #f2f2f2;
+  --shell-background: #242e38;
+  --shell-text: #d4d4d4;
+  --header-background: #1a222b;
+  --tabbar-background: #11171e;
+  --tab-background: #1c252f;
+  --chrome-border: #35414d;
+  --menu-surface: #1a1a1ad9;
+  --menu-border: #33333399;
+  --menu-text: #fafafa;
+  --menu-hover: #ff9c24;
+  --menu-popup: #0d0d0d;
+  --item-hover: #26262680;
+  --control: #ff861d;
+  --control-hover: #ff9c24;
+  --cli-keyword: #5fafff;
+  --cli-functions: #00af00;
+  --cli-number: #ff00ff;
+  --cli-string: #ffd700;
+  --cli-error: #ff6a6a;
+  --cli-secondary: #888888;
+}
+
+html, body { height: 100%; overflow: hidden; }
+#root { display: flex; flex-direction: column; height: 100%; }
+body {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  color: var(--foreground);
+  background: var(--background);
+  -webkit-font-smoothing: antialiased;
+  letter-spacing: 0.0375px;
+  font: 400 15px/1.5 var(--font-suisse), Helvetica, Arial, sans-serif;
+}
+
+html.switching-theme * { transition: none !important; }

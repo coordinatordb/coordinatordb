@@ -1,0 +1,75 @@
+# One case per line: NAME<TAB>QUERY, a query that selects one column `c`.
+# gen.sh writes the result to NAME.native (Native format) and NAME.tsv (TabSeparated).
+uint8	SELECT arrayJoin([0, 1, 255]::Array(UInt8)) AS c
+uint16	SELECT arrayJoin([0, 1, 65535]::Array(UInt16)) AS c
+uint32	SELECT arrayJoin([0, 1, 4294967295]::Array(UInt32)) AS c
+uint64	SELECT arrayJoin([0, 1, 18446744073709551615]::Array(UInt64)) AS c
+uint128	SELECT arrayJoin([0, 1, 340282366920938463463374607431768211455]::Array(UInt128)) AS c
+uint256	SELECT arrayJoin([0, 1, 115792089237316195423570985008687907853269984665640564039457584007913129639935]::Array(UInt256)) AS c
+int8	SELECT arrayJoin([-128, -1, 0, 127]::Array(Int8)) AS c
+int16	SELECT arrayJoin([-32768, -1, 0, 32767]::Array(Int16)) AS c
+int32	SELECT arrayJoin([-2147483648, -1, 0, 2147483647]::Array(Int32)) AS c
+int64	SELECT arrayJoin([-9223372036854775808, -1, 0, 9223372036854775807]::Array(Int64)) AS c
+int128	SELECT arrayJoin([-170141183460469231731687303715884105728, -1, 0, 170141183460469231731687303715884105727]::Array(Int128)) AS c
+int256	SELECT arrayJoin([-57896044618658097711785492504343953926634992332820282019728792003956564819968, -1, 0, 57896044618658097711785492504343953926634992332820282019728792003956564819967]::Array(Int256)) AS c
+float32	SELECT arrayJoin([0, -0., 1.5, -2.25, nan, inf, -inf, 3.4028235e38, 1e-45]::Array(Float32)) AS c
+float64	SELECT arrayJoin([0, -0., 0.1, -2.25, nan, inf, -inf, 1.7976931348623157e308, 5e-324]::Array(Float64)) AS c
+bfloat16	SELECT arrayJoin([0, 1.5, -2, 3.140625]::Array(BFloat16)) AS c
+bool	SELECT arrayJoin([true, false, true]::Array(Bool)) AS c
+decimal32	SELECT arrayJoin([-9999999.99, 0, 1.5]::Array(Decimal(9, 2))) AS c
+decimal64	SELECT arrayJoin([-99999999999999.9999, 0, 1.0001]::Array(Decimal(18, 4))) AS c
+decimal128	SELECT arrayJoin([-9999999999999999999999999999.9999999999, 0, 1.5]::Array(Decimal(38, 10))) AS c
+decimal256	SELECT arrayJoin([-99999999999999999999999999999999999999999999999999999.99999999999999999999, 0, 1.5]::Array(Decimal(76, 20))) AS c
+string	SELECT arrayJoin(['', 'abc', 'a\tb\nc\\d', unhex('00FF7F')]) AS c
+fixedstring	SELECT arrayJoin(['ab', 'c', '']::Array(FixedString(2))) AS c
+date	SELECT arrayJoin(['1970-01-01', '2149-06-06', '2024-02-29']::Array(Date)) AS c
+date32	SELECT arrayJoin(['1900-01-01', '2299-12-31', '1970-01-01']::Array(Date32)) AS c
+datetime	SELECT arrayJoin(['1970-01-01 00:00:00', '2106-02-07 06:28:15', '2024-01-02 03:04:05']::Array(DateTime('UTC'))) AS c
+datetime64	SELECT arrayJoin(['1900-01-01 00:00:00.000', '2299-12-31 23:59:59.999', '2024-01-02 03:04:05.678']::Array(DateTime64(3, 'UTC'))) AS c
+time	SELECT arrayJoin(['-999:59:59', '000:00:00', '12:34:56']::Array(Time)) AS c SETTINGS enable_time_time64_type = 1
+time64	SELECT arrayJoin(['-999:59:59.999', '000:00:00.000', '12:34:56.789']::Array(Time64(3))) AS c SETTINGS enable_time_time64_type = 1
+uuid	SELECT arrayJoin(['00000000-0000-0000-0000-000000000000', '61f0c404-5cb3-11e7-907b-a6006ad3dba0']::Array(UUID)) AS c
+ipv4	SELECT arrayJoin(['0.0.0.0', '1.2.3.4', '255.255.255.255']::Array(IPv4)) AS c
+ipv6	SELECT arrayJoin(['::', '2001:db8::1', '::ffff:1.2.3.4']::Array(IPv6)) AS c
+enum8	SELECT arrayJoin(['a', 'b', 'a']::Array(Enum8('a' = -1, 'b' = 5))) AS c
+enum16	SELECT arrayJoin(['x', 'y']::Array(Enum16('x' = -1000, 'y' = 1000))) AS c
+nullable_uint32	SELECT arrayJoin([1, NULL, 3]::Array(Nullable(UInt32))) AS c
+nullable_string	SELECT arrayJoin([NULL, 'x', '', NULL]::Array(Nullable(String))) AS c
+nullable_decimal	SELECT arrayJoin([1.25, NULL]::Array(Nullable(Decimal(9, 2)))) AS c
+nullable_fixedstring	SELECT arrayJoin(['ab', NULL]::Array(Nullable(FixedString(2)))) AS c
+nullable_uuid	SELECT arrayJoin([NULL, '61f0c404-5cb3-11e7-907b-a6006ad3dba0']::Array(Nullable(UUID))) AS c
+lc_string	SELECT toLowCardinality(arrayJoin(['b', '', 'b', 'c', 'a'])) AS c
+lc_nullable_string	SELECT arrayJoin(['b', NULL, '', 'b']::Array(LowCardinality(Nullable(String)))) AS c
+lc_all_null	SELECT CAST(NULL AS LowCardinality(Nullable(String))) AS c FROM numbers(3)
+lc_u16_indexes	SELECT toLowCardinality(toString(number % 300)) AS c FROM numbers(600)
+lc_uint32	SELECT CAST(number % 5, 'LowCardinality(UInt32)') AS c FROM numbers(10) SETTINGS allow_suspicious_low_cardinality_types = 1
+lc_fixedstring	SELECT arrayJoin(['ab', 'cd', 'ab']::Array(LowCardinality(FixedString(2)))) AS c
+lc_nullable_date	SELECT arrayJoin(['2024-01-01', NULL, '1970-01-01']::Array(LowCardinality(Nullable(Date)))) AS c SETTINGS allow_suspicious_low_cardinality_types = 1
+simple_aggregate	SELECT arrayJoin([1, 2]::Array(SimpleAggregateFunction(sum, UInt64))) AS c
+# Composite types. (AggregateFunction is left out: its states carry a length here, see the crate documentation.)
+array_nullable_string	SELECT arrayJoin([['a', NULL], [], [NULL, '', 'bc']]::Array(Array(Nullable(String)))) AS c
+array_array	SELECT arrayJoin([[[1, 2], []], [], [[3]]]::Array(Array(Array(UInt8)))) AS c
+array_lc	SELECT arrayJoin([['a', 'b', 'a'], [], ['c']]::Array(Array(LowCardinality(String)))) AS c
+array_nothing	SELECT [] AS c FROM numbers(2)
+map	SELECT arrayJoin([map('a', [1, -2], 'b', []), map(), map('c', [3])]::Array(Map(String, Array(Int32)))) AS c
+map_lc	SELECT arrayJoin([map('a', 1, 'b', 2), map(), map('a', 3)]::Array(Map(LowCardinality(String), UInt8))) AS c
+tuple_named	SELECT arrayJoin([(1, 'x', [1, 2]), (-1, NULL, [])]::Array(Tuple(a Int8, b Nullable(String), c Array(UInt16)))) AS c
+tuple_unnamed	SELECT arrayJoin([(1, 'x'), (2, 'y')]::Array(Tuple(UInt8, String))) AS c
+tuple_empty	SELECT tuple() AS c FROM numbers(2)
+variant	SELECT c FROM format(JSONEachRow, 'c Variant(String, UInt64, Array(UInt8))', '{"c":"a"}\n{"c":null}\n{"c":7}\n{"c":[1,2]}\n{"c":"b"}')
+dynamic	SELECT c FROM format(JSONEachRow, 'c Dynamic', '{"c":1}\n{"c":"a"}\n{"c":null}\n{"c":[1,2]}\n{"c":-5}')
+dynamic_shared	SELECT c FROM format(JSONEachRow, 'c Dynamic(max_types=2)', '{"c":1}\n{"c":"a"}\n{"c":null}\n{"c":[1,2]}\n{"c":-5}\n{"c":{"x":1}}')
+dynamic_none	SELECT c FROM format(JSONEachRow, 'c Dynamic(max_types=0)', '{"c":1}\n{"c":"a"}\n{"c":null}')
+json	SELECT c FROM format(JSONEachRow, 'c JSON(max_dynamic_paths=1, a UInt8)', '{"c":{"a":1,"b":"x","c":[1,2]}}\n{"c":{"c":3.5,"d":{"e":true}}}\n{"c":{}}')
+json_plain	SELECT c FROM format(JSONEachRow, 'c JSON', '{"c":{"k":[1,"x"],"n":{"m":2}}}\n{"c":{}}')
+point	SELECT arrayJoin([(1.5, -2), (0, 0)]::Array(Point)) AS c
+polygon	SELECT arrayJoin([[[(0, 0), (1, 0), (1, 1)], []], []]::Array(Polygon)) AS c
+multipolygon	SELECT arrayJoin([[[[(0, 0), (1, 0)]]], []]::Array(MultiPolygon)) AS c
+geometry	SELECT arrayJoin([(1, 2)::Point::Geometry, [(1, 2), (3, 4)]::Ring::Geometry, NULL]) AS c
+qbit_float32	SELECT arrayJoin([[1, -2, 3.5, 0, 0, 0, 0, 0, 9], [0, 0, 0, 0, 0, 0, 0, 0, -1]]::Array(QBit(Float32, 9))) AS c SETTINGS allow_experimental_qbit_type = 1
+qbit_bfloat16	SELECT arrayJoin([[1, -2, 3.5], [0, 0.5, -1]]::Array(QBit(BFloat16, 3))) AS c SETTINGS allow_experimental_qbit_type = 1
+qbit_float64	SELECT arrayJoin([[1, -2], [0, 1e300]]::Array(QBit(Float64, 2))) AS c SETTINGS allow_experimental_qbit_type = 1
+qbit_int8	SELECT arrayJoin([[-128, 127, 1], [0, -1, 5]]::Array(QBit(Int8, 3))) AS c SETTINGS allow_experimental_qbit_type = 1
+nullable_nothing	SELECT NULL AS c FROM numbers(2)
+interval	SELECT toIntervalDay(arrayJoin([3, -1])) AS c
+nested	SELECT arrayJoin([[(1, 'x'), (2, 'y')], []]::Array(Nested(a Int8, b String))) AS c

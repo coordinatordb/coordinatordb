@@ -1,0 +1,28 @@
+[package]
+name = "coordinator-system"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+# The `system` database: the schemas of its tables (which the planner binds against)
+# and the rows they show, read from the catalog and from a `SystemContext` the executor
+# implements over the connection's storage. No storage or engine crate: what the tables
+# need of storage comes through the context as plain structs of this crate.
+[dependencies]
+coordinator-types = { path = "../coordinator-types" }
+coordinator-memory = { path = "../coordinator-memory" }
+coordinator-sql = { path = "../coordinator-sql" }
+coordinator-catalog = { path = "../coordinator-catalog" }
+coordinator-functions = { path = "../coordinator-functions" }
+# The shared format catalog behind input/output resolution and system.data_formats.
+coordinator-fileformat = { path = "../coordinator-fileformat" }
+# The name of a database's `tables/` directory, which the paths of tables and parts show.
+coordinator-files = { path = "../coordinator-files" }
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2.191", default-features = false }
+
+[dev-dependencies]

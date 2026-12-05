@@ -1,0 +1,10 @@
+[package]
+name = "coordinator-playground"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]

@@ -1,0 +1,111 @@
+SELECT 1, -1, 0x1F, 1.5, 1e3, 1.0, .5, 2.5e-3, 1e-7, 1e20, 1e21, -0.0, 18446744073709551615	SELECT 1, -1, 31, 1.5, 1000., 1., 0.5, 0.0025, 1e-7, 100000000000000000000., 1e21, -0., 18446744073709551615	SELECT\n    1,\n    -1,\n    31,\n    1.5,\n    1000.,\n    1.,\n    0.5,\n    0.0025,\n    1e-7,\n    100000000000000000000.,\n    1e21,\n    -0.,\n    18446744073709551615
+SELECT 'a', 'it''s', NULL, true, false, x'4142'	SELECT \'a\', \'it\\\'s\', NULL, true, false, \'AB\'	SELECT\n    \'a\',\n    \'it\\\'s\',\n    NULL,\n    true,\n    false,\n    \'AB\'
+SELECT -(1), - -1, -a, -(a + b), +1, +a	SELECT -(1), -(-1), -a, -(a + b), 1, a	SELECT\n    -(1),\n    -(-1),\n    -a,\n    -(a + b),\n    1,\n    a
+SELECT a, a_1, `a b`, "c", `from`, `select`, `order`, `1a`, t.a, db.t.a, `x``y`	SELECT a, a_1, `a b`, c, `from`, `select`, order, `1a`, t.a, db.t.a, `x\\`y`	SELECT\n    a,\n    a_1,\n    `a b`,\n    c,\n    `from`,\n    `select`,\n    order,\n    `1a`,\n    t.a,\n    db.t.a,\n    `x\\`y`
+SELECT a AS x, b AS `from`, c AS "y z"	SELECT a AS x, b AS `from`, c AS `y z`	SELECT\n    a AS x,\n    b AS `from`,\n    c AS `y z`
+SELECT a + b * c, (a + b) * c, a - b - c, a - (b - c), a * b / c % d	SELECT a + (b * c), (a + b) * c, (a - b) - c, a - (b - c), ((a * b) / c) % d	SELECT\n    a + (b * c),\n    (a + b) * c,\n    (a - b) - c,\n    a - (b - c),\n    ((a * b) / c) % d
+SELECT a = b, a == b, a != b, a <> b, a < b, a <= b, a > b, a >= b	SELECT a = b, a = b, a != b, a != b, a < b, a <= b, a > b, a >= b	SELECT\n    a = b,\n    a = b,\n    a != b,\n    a != b,\n    a < b,\n    a <= b,\n    a > b,\n    a >= b
+SELECT (1 = 1) = 1, NOT a, NOT NOT a, NOT (a = b), a = (NOT b)	SELECT (1 = 1) = 1, NOT a, NOT (NOT a), NOT (a = b), a = (NOT b)	SELECT\n    (1 = 1) = 1,\n    NOT a,\n    NOT (NOT a),\n    NOT (a = b),\n    a = (NOT b)
+SELECT a AND b AND c, a OR b OR c, (a OR b) AND c, a AND (b OR c), (a AND b) OR (c AND d)	SELECT a AND b AND c, a OR b OR c, (a OR b) AND c, a AND (b OR c), (a AND b) OR (c AND d)	SELECT\n    a AND b AND c,\n    a OR b OR c,\n    (a OR b) AND c,\n    a AND (b OR c),\n    (a AND b) OR (c AND d)
+SELECT a IS NULL, a IS NOT NULL, (x IS NULL) IS NULL, a + 1 IS NULL	SELECT a IS NULL, a IS NOT NULL, (x IS NULL) IS NULL, (a + 1) IS NULL	SELECT\n    a IS NULL,\n    a IS NOT NULL,\n    (x IS NULL) IS NULL,\n    (a + 1) IS NULL
+SELECT a IS NOT DISTINCT FROM b, a IS DISTINCT FROM b, a <=> b	SELECT a <=> b, a IS DISTINCT FROM b, a <=> b	SELECT\n    a <=> b,\n    a IS DISTINCT FROM b,\n    a <=> b
+SELECT a || b, a || b || c, concat(a, b)	SELECT concat(a, b), concat(a, b, c), concat(a, b)	SELECT\n    concat(a, b),\n    concat(a, b, c),\n    concat(a, b)
+SELECT a LIKE 'x%', a NOT LIKE 'x%', a REGEXP 'x', a LIKE 'x' AND b	SELECT a LIKE \'x%\', a NOT LIKE \'x%\', match(a, \'x\'), (a LIKE \'x\') AND b	SELECT\n    a LIKE \'x%\',\n    a NOT LIKE \'x%\',\n    match(a, \'x\'),\n    (a LIKE \'x\') AND b
+SELECT a BETWEEN 1 AND 2, a NOT BETWEEN 1 AND 2, a + 1 BETWEEN b AND c * 2	SELECT (a >= 1) AND (a <= 2), (a < 1) OR (a > 2), ((a + 1) >= b) AND ((a + 1) <= (c * 2))	SELECT\n    (a >= 1) AND (a <= 2),\n    (a < 1) OR (a > 2),\n    ((a + 1) >= b) AND ((a + 1) <= (c * 2))
+SELECT a IN (1, 2), a NOT IN (1, 2), a IN (1), a IN (), (a, b) IN ((1, 2)), a IN t, a IN db.t	SELECT a IN (1, 2), a NOT IN (1, 2), a IN (1), a IN tuple(), (a, b) IN (1, 2), a IN (t), a IN (db.t)	SELECT\n    a IN (1, 2),\n    a NOT IN (1, 2),\n    a IN (1),\n    a IN tuple(),\n    (a, b) IN (1, 2),\n    a IN (t),\n    a IN (db.t)
+SELECT a IN (SELECT 1), exists(SELECT 1), NOT EXISTS (SELECT 1)	SELECT a IN (SELECT 1), exists((SELECT 1)), NOT exists((SELECT 1))	SELECT\n    a IN (\n        SELECT 1\n    ),\n    exists((\n        SELECT 1\n    )),\n    NOT exists((\n        SELECT 1\n    ))
+SELECT f(), f(a), f(a, b), count(*), count(), count(DISTINCT a), sum(a) FILTER (WHERE a > 1), count(DISTINCT a) FILTER (WHERE b)	SELECT f(), f(a), f(a, b), count(*), count(), countDistinct(a), sumIf(a, a > 1), countDistinctIf(a, b)	SELECT\n    f(),\n    f(a),\n    f(a, b),\n    count(*),\n    count(),\n    countDistinct(a),\n    sumIf(a, a > 1),\n    countDistinctIf(a, b)
+SELECT toUInt8(a), lower(s), CoUnT(a), dateDiff('day', a, b)	SELECT toUInt8(a), lower(s), CoUnT(a), dateDiff(\'day\', a, b)	SELECT\n    toUInt8(a),\n    lower(s),\n    CoUnT(a),\n    dateDiff(\'day\', a, b)
+SELECT CAST(a AS Int32), CAST(a AS Nullable(String)), a::UInt8, CAST(a AS Decimal(10, 2)), CAST(a AS DateTime('UTC')), -1::UInt8	SELECT CAST(a, \'Int32\'), CAST(a, \'Nullable(String)\'), CAST(a, \'UInt8\'), CAST(a, \'Decimal(10, 2)\'), CAST(a, \'DateTime(\\\'UTC\\\')\'), CAST(\'-1\', \'UInt8\')	SELECT\n    CAST(a, \'Int32\'),\n    CAST(a, \'Nullable(String)\'),\n    CAST(a, \'UInt8\'),\n    CAST(a, \'Decimal(10, 2)\'),\n    CAST(a, \'DateTime(\\\'UTC\\\')\'),\n    CAST(\'-1\', \'UInt8\')
+SELECT CAST(a AS Enum8('a' = 1, 'b' = 2)), CAST(a AS Tuple(x Int8, `y z` String)), CAST(a AS Array(Nullable(Int32)))	SELECT CAST(a, \'Enum8(\\\'a\\\' = 1, \\\'b\\\' = 2)\'), CAST(a, \'Tuple(x Int8, `y z` String)\'), CAST(a, \'Array(Nullable(Int32))\')	SELECT\n    CAST(a, \'Enum8(\\\'a\\\' = 1, \\\'b\\\' = 2)\'),\n    CAST(a, \'Tuple(x Int8, `y z` String)\'),\n    CAST(a, \'Array(Nullable(Int32))\')
+SELECT CASE WHEN a THEN 1 END, CASE WHEN a THEN 1 WHEN b THEN 2 ELSE 3 END, CASE a WHEN 1 THEN 'x' ELSE 'y' END	SELECT multiIf(a, 1, NULL), multiIf(a, 1, b, 2, 3), caseWithExpression(a, 1, \'x\', \'y\')	SELECT\n    multiIf(a, 1, NULL),\n    multiIf(a, 1, b, 2, 3),\n    caseWithExpression(a, 1, \'x\', \'y\')
+SELECT INTERVAL 1 DAY, INTERVAL a HOUR, d + INTERVAL 2 MONTH	SELECT toIntervalDay(1), toIntervalHour(a), d + toIntervalMonth(2)	SELECT\n    toIntervalDay(1),\n    toIntervalHour(a),\n    d + toIntervalMonth(2)
+SELECT (1, 2), (1,), (), [1, 2], [], [[1], [2]], (1, 'a').2, t.1, f(x).1, x.1.2, a[1], (a + b)[1], m['k']	SELECT (1, 2), tuple(1), tuple(), [1, 2], [], [[1], [2]], (1, \'a\').2, t.1, (f(x)).1, (x.1).2, a[1], (a + b)[1], m[\'k\']	SELECT\n    (1, 2),\n    tuple(1),\n    tuple(),\n    [1, 2],\n    [],\n    [[1], [2]],\n    (1, \'a\').2,\n    t.1,\n    (f(x)).1,\n    (x.1).2,\n    a[1],\n    (a + b)[1],\n    m[\'k\']
+SELECT sum(a) OVER (), sum(a) OVER (PARTITION BY b), sum(a) OVER (PARTITION BY b, c ORDER BY d DESC)	SELECT sum(a) OVER (), sum(a) OVER (PARTITION BY b), sum(a) OVER (PARTITION BY b, c ORDER BY d DESC)	SELECT\n    sum(a) OVER (),\n    sum(a) OVER (PARTITION BY b),\n    sum(a) OVER (PARTITION BY b, c ORDER BY d DESC)
+SELECT sum(a) OVER (ORDER BY b ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), sum(a) OVER (ROWS UNBOUNDED PRECEDING)	SELECT sum(a) OVER (ORDER BY b ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), sum(a) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)	SELECT\n    sum(a) OVER (ORDER BY b ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW),\n    sum(a) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+SELECT sum(a) OVER (RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), sum(a) OVER (ORDER BY a GROUPS BETWEEN 1 PRECEDING AND 2 FOLLOWING)	SELECT sum(a) OVER (RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), sum(a) OVER (ORDER BY a ASC GROUPS BETWEEN 1 PRECEDING AND 2 FOLLOWING)	SELECT\n    sum(a) OVER (RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING),\n    sum(a) OVER (ORDER BY a ASC GROUPS BETWEEN 1 PRECEDING AND 2 FOLLOWING)
+SELECT sum(a) OVER w FROM t WINDOW w AS (PARTITION BY b)	SELECT sum(a) OVER w FROM t WINDOW w AS (PARTITION BY b)	SELECT sum(a) OVER w\nFROM t\nWINDOW w AS (PARTITION BY b)
+SELECT sum(a) OVER (w ORDER BY c) FROM t WINDOW w AS (PARTITION BY b), v AS (ORDER BY a)	SELECT sum(a) OVER (w ORDER BY c ASC) FROM t WINDOW w AS (PARTITION BY b), v AS (ORDER BY a ASC)	SELECT sum(a) OVER (w ORDER BY c ASC)\nFROM t\nWINDOW\n    w AS (PARTITION BY b),\n    v AS (ORDER BY a ASC)
+SELECT * FROM t	SELECT * FROM t	SELECT *\nFROM t
+SELECT t.* FROM t	SELECT t.* FROM t	SELECT t.*\nFROM t
+SELECT DISTINCT a FROM t	SELECT DISTINCT a FROM t	SELECT DISTINCT a\nFROM t
+SELECT DISTINCT a, b FROM t	SELECT DISTINCT a, b FROM t	SELECT DISTINCT\n    a,\n    b\nFROM t
+SELECT a FROM t WHERE a > 1 GROUP BY a HAVING count() > 1 ORDER BY a LIMIT 10	SELECT a FROM t WHERE a > 1 GROUP BY a HAVING count() > 1 ORDER BY a ASC LIMIT 10	SELECT a\nFROM t\nWHERE a > 1\nGROUP BY a\nHAVING count() > 1\nORDER BY a ASC\nLIMIT 10
+SELECT a, b FROM t GROUP BY a, b ORDER BY a, b DESC NULLS FIRST, c NULLS LAST	SELECT a, b FROM t GROUP BY a, b ORDER BY a ASC, b DESC NULLS FIRST, c ASC NULLS LAST	SELECT\n    a,\n    b\nFROM t\nGROUP BY\n    a,\n    b\nORDER BY\n    a ASC,\n    b DESC NULLS FIRST,\n    c ASC NULLS LAST
+SELECT a FROM t ORDER BY a COLLATE 'tr', b DESC COLLATE 'de'	SELECT a FROM t ORDER BY a ASC COLLATE \'tr\', b DESC COLLATE \'de\'	SELECT a\nFROM t\nORDER BY\n    a ASC COLLATE \'tr\',\n    b DESC COLLATE \'de\'
+SELECT a FROM t LIMIT 5 OFFSET 2	SELECT a FROM t LIMIT 2, 5	SELECT a\nFROM t\nLIMIT 2, 5
+SELECT a FROM t LIMIT 2, 5	SELECT a FROM t LIMIT 2, 5	SELECT a\nFROM t\nLIMIT 2, 5
+SELECT a FROM t OFFSET 3	SELECT a FROM t OFFSET 3	SELECT a\nFROM t\nOFFSET 3
+SELECT a FROM t SETTINGS max_threads = 1, x = 'y'	SELECT a FROM t SETTINGS max_threads = 1, x = \'y\'	SELECT a\nFROM t\nSETTINGS max_threads = 1, x = \'y\'
+SELECT 1 AS x SETTINGS a = 1	SELECT 1 AS x SETTINGS a = 1	SELECT 1 AS x\nSETTINGS a = 1
+SELECT (SELECT 1)	SELECT (SELECT 1)	SELECT (\n        SELECT 1\n    )
+SELECT a, (SELECT 1) AS s FROM t	SELECT a, (SELECT 1) AS s FROM t	SELECT\n    a,\n    (\n        SELECT 1\n    ) AS s\nFROM t
+SELECT (SELECT 1) + 1	SELECT (SELECT 1) + 1	SELECT (\n        SELECT 1\n    ) + 1
+SELECT * FROM t WHERE a IN (SELECT 1)	SELECT * FROM t WHERE a IN (SELECT 1)	SELECT *\nFROM t\nWHERE a IN (\n    SELECT 1\n)
+SELECT * FROM t WHERE exists(SELECT 1) AND a IN (1, 2)	SELECT * FROM t WHERE exists((SELECT 1)) AND (a IN (1, 2))	SELECT *\nFROM t\nWHERE exists((\n    SELECT 1\n)) AND (a IN (1, 2))
+SELECT * FROM t ORDER BY (SELECT 1)	SELECT * FROM t ORDER BY (SELECT 1) ASC	SELECT *\nFROM t\nORDER BY (\n        SELECT 1\n    ) ASC
+SELECT * FROM t GROUP BY (SELECT 1)	SELECT * FROM t GROUP BY (SELECT 1)	SELECT *\nFROM t\nGROUP BY (\n        SELECT 1\n    )
+SELECT * FROM (SELECT (SELECT 1) AS x, y FROM t WHERE z IN (SELECT 2)) AS s	SELECT * FROM (SELECT (SELECT 1) AS x, y FROM t WHERE z IN (SELECT 2)) AS s	SELECT *\nFROM\n(\n    SELECT\n        (\n            SELECT 1\n        ) AS x,\n        y\n    FROM t\n    WHERE z IN (\n        SELECT 2\n    )\n) AS s
+SELECT * FROM t AS t1	SELECT * FROM t AS t1	SELECT *\nFROM t AS t1
+SELECT * FROM db.t	SELECT * FROM db.t	SELECT *\nFROM db.t
+SELECT * FROM numbers(10)	SELECT * FROM numbers(10)	SELECT *\nFROM numbers(10)
+SELECT * FROM numbers(10) AS n	SELECT * FROM numbers(10) AS n	SELECT *\nFROM numbers(10) AS n
+SELECT * FROM t1, t2, t3	SELECT * FROM t1, t2, t3	SELECT *\nFROM t1, t2, t3
+SELECT * FROM (SELECT 1 AS x) AS s, t	SELECT * FROM (SELECT 1 AS x) AS s, t	SELECT *\nFROM\n(\n    SELECT 1 AS x\n) AS s, t
+SELECT * FROM t1, (SELECT 1) AS s	SELECT * FROM t1, (SELECT 1) AS s	SELECT *\nFROM t1,\n(\n    SELECT 1\n) AS s
+SELECT * FROM (SELECT 1)	SELECT * FROM (SELECT 1)	SELECT *\nFROM\n(\n    SELECT 1\n)
+SELECT * FROM t1 JOIN t2 ON t1.a = t2.a, t3	SELECT * FROM t1 INNER JOIN t2 ON t1.a = t2.a, t3	SELECT *\nFROM t1\nINNER JOIN t2 ON t1.a = t2.a, t3
+SELECT * FROM t1 INNER JOIN t2 ON t1.a = t2.a AND t1.b = t2.b	SELECT * FROM t1 INNER JOIN t2 ON (t1.a = t2.a) AND (t1.b = t2.b)	SELECT *\nFROM t1\nINNER JOIN t2 ON (t1.a = t2.a) AND (t1.b = t2.b)
+SELECT * FROM t1 LEFT JOIN t2 USING (a) CROSS JOIN t3	SELECT * FROM t1 LEFT JOIN t2 USING (a) CROSS JOIN t3	SELECT *\nFROM t1\nLEFT JOIN t2 USING (a)\nCROSS JOIN t3
+SELECT * FROM t1 LEFT OUTER JOIN t2 USING (a, b)	SELECT * FROM t1 LEFT JOIN t2 USING (a, b)	SELECT *\nFROM t1\nLEFT JOIN t2 USING (a, b)
+SELECT * FROM t1 RIGHT JOIN t2 ON 1 FULL JOIN t3 ON 1	SELECT * FROM t1 RIGHT JOIN t2 ON 1 FULL OUTER JOIN t3 ON 1	SELECT *\nFROM t1\nRIGHT JOIN t2 ON 1\nFULL OUTER JOIN t3 ON 1
+SELECT * FROM t1 NATURAL JOIN t2	SELECT * FROM t1 NATURAL INNER JOIN t2	SELECT *\nFROM t1\nNATURAL INNER JOIN t2
+SELECT * FROM t1 CROSS JOIN t2, t3 JOIN t4 ON 1	SELECT * FROM t1 CROSS JOIN t2, t3 INNER JOIN t4 ON 1	SELECT *\nFROM t1\nCROSS JOIN t2, t3\nINNER JOIN t4 ON 1
+SELECT * FROM t1 JOIN (SELECT 1 AS x) AS s ON 1	SELECT * FROM t1 INNER JOIN (SELECT 1 AS x) AS s ON 1	SELECT *\nFROM t1\nINNER JOIN\n(\n    SELECT 1 AS x\n) AS s ON 1
+SELECT * FROM (SELECT 1) AS s INNER JOIN (SELECT 2) AS u ON 1	SELECT * FROM (SELECT 1) AS s INNER JOIN (SELECT 2) AS u ON 1	SELECT *\nFROM\n(\n    SELECT 1\n) AS s\nINNER JOIN\n(\n    SELECT 2\n) AS u ON 1
+SELECT * FROM (t1 JOIN t2 ON 1)	SELECT * FROM (SELECT * FROM t1 INNER JOIN t2 ON 1)	SELECT *\nFROM\n(\n    SELECT *\n    FROM t1\n    INNER JOIN t2 ON 1\n)
+SELECT * FROM t1 JOIN (t2 JOIN t3 ON 1) ON 1	SELECT * FROM t1 INNER JOIN (SELECT * FROM t2 INNER JOIN t3 ON 1) ON 1	SELECT *\nFROM t1\nINNER JOIN\n(\n    SELECT *\n    FROM t2\n    INNER JOIN t3 ON 1\n) ON 1
+SELECT * FROM t1 AS a JOIN t2 AS b ON a.x = b.x WHERE a.y = 1	SELECT * FROM t1 AS a INNER JOIN t2 AS b ON a.x = b.x WHERE a.y = 1	SELECT *\nFROM t1 AS a\nINNER JOIN t2 AS b ON a.x = b.x\nWHERE a.y = 1
+WITH x AS (SELECT 1) SELECT * FROM x	WITH x AS (SELECT 1) SELECT * FROM x	WITH\n    x AS\n    (\n        SELECT 1\n    )\nSELECT *\nFROM x
+WITH x AS (SELECT 1), y AS (SELECT 2) SELECT * FROM x, y	WITH x AS (SELECT 1), y AS (SELECT 2) SELECT * FROM x, y	WITH\n    x AS\n    (\n        SELECT 1\n    ),\n    y AS\n    (\n        SELECT 2\n    )\nSELECT *\nFROM x, y
+WITH RECURSIVE x AS (SELECT 1) SELECT * FROM x	WITH RECURSIVE x AS (SELECT 1) SELECT * FROM x	WITH RECURSIVE\n    x AS\n    (\n        SELECT 1\n    )\nSELECT *\nFROM x
+WITH x AS (SELECT 1) SELECT * FROM x UNION ALL SELECT 2	WITH x AS (SELECT 1) SELECT * FROM x UNION ALL SELECT 2	WITH\n    x AS\n    (\n        SELECT 1\n    )\nSELECT *\nFROM x\nUNION ALL\nSELECT 2
+SELECT 1 UNION ALL SELECT 2	SELECT 1 UNION ALL SELECT 2	SELECT 1\nUNION ALL\nSELECT 2
+SELECT 1 UNION ALL SELECT 2 UNION DISTINCT SELECT 3	SELECT 1 UNION ALL SELECT 2 UNION DISTINCT SELECT 3	SELECT 1\nUNION ALL\nSELECT 2\nUNION DISTINCT\nSELECT 3
+SELECT 1 INTERSECT ALL SELECT 2	SELECT 1 INTERSECT ALL SELECT 2	SELECT 1\nINTERSECT ALL\nSELECT 2
+SELECT 1 INTERSECT DISTINCT SELECT 2	SELECT 1 INTERSECT DISTINCT SELECT 2	SELECT 1\nINTERSECT DISTINCT\nSELECT 2
+SELECT 1 EXCEPT ALL SELECT 2	(SELECT 1) EXCEPT ALL (SELECT 2)	(\n    SELECT 1\n)\nEXCEPT ALL\n(\n    SELECT 2\n)
+SELECT 1 EXCEPT DISTINCT SELECT 2	(SELECT 1) EXCEPT DISTINCT (SELECT 2)	(\n    SELECT 1\n)\nEXCEPT DISTINCT\n(\n    SELECT 2\n)
+SELECT 1 EXCEPT ALL SELECT 2 EXCEPT ALL SELECT 3	(SELECT 1) EXCEPT ALL (SELECT 2) EXCEPT ALL (SELECT 3)	(\n    SELECT 1\n)\nEXCEPT ALL\n(\n    SELECT 2\n)\nEXCEPT ALL\n(\n    SELECT 3\n)
+SELECT 1 INTERSECT ALL SELECT 2 EXCEPT ALL SELECT 3	SELECT 1 INTERSECT ALL (SELECT 2) EXCEPT ALL (SELECT 3)	SELECT 1\nINTERSECT ALL\n(\n    SELECT 2\n)\nEXCEPT ALL\n(\n    SELECT 3\n)
+SELECT 1 UNION ALL SELECT 2 INTERSECT ALL SELECT 3	SELECT 1 UNION ALL SELECT 2 INTERSECT ALL SELECT 3	SELECT 1\nUNION ALL\nSELECT 2\nINTERSECT ALL\nSELECT 3
+SELECT 1 UNION ALL SELECT 2 EXCEPT ALL SELECT 3	SELECT 1 UNION ALL (SELECT 2) EXCEPT ALL (SELECT 3)	SELECT 1\nUNION ALL\n(\n    SELECT 2\n)\nEXCEPT ALL\n(\n    SELECT 3\n)
+(SELECT 1 UNION ALL SELECT 2) EXCEPT ALL SELECT 3	(SELECT 1 UNION ALL SELECT 2) EXCEPT ALL (SELECT 3)	(\n    SELECT 1\n    UNION ALL\n    SELECT 2\n)\nEXCEPT ALL\n(\n    SELECT 3\n)
+SELECT 1 EXCEPT ALL (SELECT 2 UNION ALL SELECT 3)	(SELECT 1) EXCEPT ALL (SELECT 2 UNION ALL SELECT 3)	(\n    SELECT 1\n)\nEXCEPT ALL\n(\n    SELECT 2\n    UNION ALL\n    SELECT 3\n)
+SELECT 1 UNION ALL (SELECT 2 UNION ALL SELECT 3)	SELECT 1 UNION ALL (SELECT 2 UNION ALL SELECT 3)	SELECT 1\nUNION ALL\n(\n    SELECT 2\n    UNION ALL\n    SELECT 3\n)
+(SELECT 1 UNION ALL SELECT 2) UNION ALL SELECT 3	(SELECT 1 UNION ALL SELECT 2) UNION ALL SELECT 3	(\n    SELECT 1\n    UNION ALL\n    SELECT 2\n)\nUNION ALL\nSELECT 3
+SELECT 1 UNION ALL (SELECT 2 EXCEPT ALL SELECT 3)	SELECT 1 UNION ALL ((SELECT 2) EXCEPT ALL (SELECT 3))	SELECT 1\nUNION ALL\n(\n    (\n        SELECT 2\n    )\n    EXCEPT ALL\n    (\n        SELECT 3\n    )\n)
+(SELECT 1) UNION ALL (SELECT 2)	SELECT 1 UNION ALL SELECT 2	SELECT 1\nUNION ALL\nSELECT 2
+(SELECT 1)	SELECT 1	SELECT 1
+((SELECT 1))	SELECT 1	SELECT 1
+SELECT * FROM ((SELECT 1))	SELECT * FROM (SELECT 1)	SELECT *\nFROM\n(\n    SELECT 1\n)
+SELECT * FROM (SELECT 1 UNION ALL SELECT 2)	SELECT * FROM (SELECT 1 UNION ALL SELECT 2)	SELECT *\nFROM\n(\n    SELECT 1\n    UNION ALL\n    SELECT 2\n)
+SELECT a FROM t LIMIT 1 UNION ALL SELECT b FROM u	SELECT a FROM t LIMIT 1 UNION ALL SELECT b FROM u	SELECT a\nFROM t\nLIMIT 1\nUNION ALL\nSELECT b\nFROM u
+CREATE TABLE t (a Int32, b String) ENGINE = Memory	CREATE TABLE t (`a` Int32, `b` String) ENGINE = Memory	CREATE TABLE t\n(\n    `a` Int32,\n    `b` String\n)\nENGINE = Memory
+CREATE TABLE t (a decimal(10,2), b int, c Nullable(String), d DateTime('UTC'), e Array(Int32)) ENGINE = Memory	CREATE TABLE t (`a` decimal(10, 2), `b` int, `c` Nullable(String), `d` DateTime(\'UTC\'), `e` Array(Int32)) ENGINE = Memory	CREATE TABLE t\n(\n    `a` decimal(10, 2),\n    `b` int,\n    `c` Nullable(String),\n    `d` DateTime(\'UTC\'),\n    `e` Array(Int32)\n)\nENGINE = Memory
+CREATE TABLE t (a Int32 NULL, b Int32 NOT NULL, c Int32 DEFAULT 1 + 2, d Int32 DEFAULT -1, e Float64 DEFAULT 1e3, f String DEFAULT 'x') ENGINE = Memory	CREATE TABLE t (`a` Int32 NULL, `b` Int32 NOT NULL, `c` Int32 DEFAULT 1 + 2, `d` Int32 DEFAULT -1, `e` Float64 DEFAULT 1000., `f` String DEFAULT \'x\') ENGINE = Memory	CREATE TABLE t\n(\n    `a` Int32 NULL,\n    `b` Int32 NOT NULL,\n    `c` Int32 DEFAULT 1 + 2,\n    `d` Int32 DEFAULT -1,\n    `e` Float64 DEFAULT 1000.,\n    `f` String DEFAULT \'x\'\n)\nENGINE = Memory
+CREATE TABLE t (a Int32, b String, CONSTRAINT c1 CHECK (a > 0 AND a < 10)) ENGINE = MergeTree ORDER BY a	CREATE TABLE t (`a` Int32, `b` String, CONSTRAINT c1 CHECK ((a > 0) AND (a < 10))) ENGINE = MergeTree ORDER BY a	CREATE TABLE t\n(\n    `a` Int32,\n    `b` String,\n    CONSTRAINT c1 CHECK ((a > 0) AND (a < 10))\n)\nENGINE = MergeTree\nORDER BY a
+CREATE TABLE t (a Int32) ENGINE = MergeTree() PRIMARY KEY a ORDER BY (a, b) SETTINGS index_granularity = 1024	CREATE TABLE t (`a` Int32) ENGINE = MergeTree PRIMARY KEY a ORDER BY (a, b) SETTINGS index_granularity = 1024	CREATE TABLE t\n(\n    `a` Int32\n)\nENGINE = MergeTree\nPRIMARY KEY a\nORDER BY (a, b)\nSETTINGS index_granularity = 1024
+CREATE TABLE t (a Int32) ENGINE = MergeTree ORDER BY tuple()	CREATE TABLE t (`a` Int32) ENGINE = MergeTree ORDER BY tuple()	CREATE TABLE t\n(\n    `a` Int32\n)\nENGINE = MergeTree\nORDER BY tuple()
+CREATE TABLE t (a Int32) ENGINE = MergeTree ORDER BY () PRIMARY KEY ()	CREATE TABLE t (`a` Int32) ENGINE = MergeTree PRIMARY KEY tuple() ORDER BY tuple()	CREATE TABLE t\n(\n    `a` Int32\n)\nENGINE = MergeTree\nPRIMARY KEY tuple()\nORDER BY tuple()
+CREATE TABLE t (a Int32) ENGINE = MergeTree ORDER BY a SETTINGS x = true, y = -1, z = 1.5, w = 'v'	CREATE TABLE t (`a` Int32) ENGINE = MergeTree ORDER BY a SETTINGS x = true, y = -1, z = 1.5, w = \'v\'	CREATE TABLE t\n(\n    `a` Int32\n)\nENGINE = MergeTree\nORDER BY a\nSETTINGS x = true, y = -1, z = 1.5, w = \'v\'
+CREATE TABLE IF NOT EXISTS db.t (a Int32) ENGINE = Memory	CREATE TABLE IF NOT EXISTS db.t (`a` Int32) ENGINE = Memory	CREATE TABLE IF NOT EXISTS db.t\n(\n    `a` Int32\n)\nENGINE = Memory
+CREATE TEMPORARY TABLE t (a Int32)	CREATE TEMPORARY TABLE t (`a` Int32)	CREATE TEMPORARY TABLE t\n(\n    `a` Int32\n)
+CREATE TABLE t (`a b` Int32, `from` Int32, `select` Int32, `x``y` Int32)	CREATE TABLE t (`a b` Int32, `from` Int32, `select` Int32, `x\\`y` Int32)	CREATE TABLE t\n(\n    `a b` Int32,\n    `from` Int32,\n    `select` Int32,\n    `x\\`y` Int32\n)
+CREATE TABLE t ENGINE = Memory AS SELECT 1 AS a	CREATE TABLE t ENGINE = Memory AS SELECT 1 AS a	CREATE TABLE t\nENGINE = Memory\nAS SELECT 1 AS a
+CREATE TABLE t ENGINE = MergeTree ORDER BY a AS SELECT a, count() AS c FROM u GROUP BY a	CREATE TABLE t ENGINE = MergeTree ORDER BY a AS SELECT a, count() AS c FROM u GROUP BY a	CREATE TABLE t\nENGINE = MergeTree\nORDER BY a\nAS SELECT\n    a,\n    count() AS c\nFROM u\nGROUP BY a
+CREATE TABLE t (a Int32) ENGINE = Log('x', 1)	CREATE TABLE t (`a` Int32) ENGINE = Log(\'x\', 1)	CREATE TABLE t\n(\n    `a` Int32\n)\nENGINE = Log(\'x\', 1)
+CREATE VIEW v AS SELECT a, count() AS c FROM t GROUP BY a	CREATE VIEW v AS SELECT a, count() AS c FROM t GROUP BY a	CREATE VIEW v\nAS SELECT\n    a,\n    count() AS c\nFROM t\nGROUP BY a
+CREATE VIEW v (x, y) AS SELECT 1, 2	CREATE VIEW v (x, y) AS SELECT 1, 2	CREATE VIEW v\n(x, y\n)\nAS SELECT\n    1,\n    2
+CREATE VIEW IF NOT EXISTS db.v AS SELECT 1	CREATE VIEW IF NOT EXISTS db.v AS SELECT 1	CREATE VIEW IF NOT EXISTS db.v\nAS SELECT 1
+CREATE VIEW v AS SELECT 1 UNION ALL SELECT 2	CREATE VIEW v AS SELECT 1 UNION ALL SELECT 2	CREATE VIEW v\nAS SELECT 1\nUNION ALL\nSELECT 2

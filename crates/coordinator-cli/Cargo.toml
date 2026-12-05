@@ -1,0 +1,73 @@
+[package]
+name = "coordinator-cli"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+# The `coordinator-db` executable: `serve` (native TCP and HTTP over a data directory),
+# `client` (an interactive SQL client), and the one-shot `--query`. It is a crate
+# of its own so its terminal dependencies stay out of the `coordinator` library.
+[[bin]]
+name = "coordinator-db"
+path = "src/main.rs"
+
+[dependencies]
+mimalloc = "0.1.52"
+coordinator = { path = "../coordinator" }
+# The engine's own tokenizer, parser, and keyword table: the client finds
+# statement boundaries with them, and the server analyzes the text it completes.
+coordinator-sql = { path = "../coordinator-sql" }
+coordinator-types = { path = "../coordinator-types" }
+coordinator-files = { path = "../coordinator-files" }
+# RowBinary values and LEB128 lengths: query results travel from
+# the server to the client as length-prefixed rows encoded by their column types
+# (see `protocol`).
+coordinator-fileformat = { path = "../coordinator-fileformat" }
+coordinator-output = { path = "../coordinator-output" }
+coordinator-playground = { path = "../coordinator-playground" }
+coordinator-columns = { path = "../coordinator-columns" }
+coordinator-arrow = { path = "../coordinator-arrow" }
+tempfile = "=3.27.0"
+# Line editing, Tab completion, and the history file (see `history`) of the
+# interactive client. Of the default features only `with-file-history` is on, and it
+# adds no crate (it uses only rustyline's own dependencies: memchr, and nix on
+# Unix): no custom key bindings, no regex-based helpers, no derive macros.
+rustyline = { version = "18.0.1", default-features = false, features = ["with-file-history"] }
+# The XML parser of the server configuration (see `config`): a read-only tree that
+# borrows the text, rejects DTDs (so no entity expansion), and reports line and
+# column. Its only dependency, memchr, is already in the build. `positions` keeps
+# each node's byte range, so a bad value is reported where it is written.
+roxmltree = { version = "0.21.1", default-features = false, features = ["std", "positions"] }
+# axum/tokio accept and serve HTTP connections; bounded channels keep blocking
+# queries and encoded output outside asynchronous executor threads.
+axum = { version = "0.8.8", default-features = false, features = ["http1", "tokio", "ws"] }
+tokio = { version = "1.48.0", features = ["net", "rt", "sync", "time"] }
+# Real consoles for the browser run on pseudo-terminals through the maintained
+# cross-platform PTY implementation; no terminal behavior is reimplemented in JavaScript.
+portable-pty = "0.9.0"
+# Strict URL form decoding and adaptation of bounded channels to HTTP body streams.
+form_urlencoded = "1.2.2"
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+# Basic credentials and SHA-256 comparison without an early exit.
+base64 = "0.22.1"
+sha2 = "0.10.9"
+subtle = { version = "2.6.1", default-features = false }
+# Shared connection-string parsing, strict component decoding, and TTY-only password input.
+url = "2.5.8"
+percent-encoding = "2.3.2"
+rpassword = "7.4.0"
+# TLS for the blocking native protocol; PEM parsing covers operator-provided certificates.
+rustls = { version = "0.23.46", default-features = false, features = ["std", "ring", "tls12"] }
+rustls-pemfile = "2.2.0"
+webpki-roots = "1.0.11"
+time = { version = "0.3.47", features = ["parsing"] }
+
+# The C library calls behind the server log (see `system`): the local time zone,
+# the kernel thread id, the OS name, and the physical memory. rustyline already
+# depends on it on Unix, so it adds no new crate to the build.
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2.191", default-features = false }
+
+[dev-dependencies]
+bytes = "=1.12.1"
+parquet = { version = "=60.1.0", default-features = false, features = ["arrow", "flate2-rust_backend", "zstd"] }

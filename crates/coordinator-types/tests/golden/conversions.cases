@@ -1,0 +1,190 @@
+# Conversions between types: every source value cast to every target type, by CAST,
+# accurateCast, accurateCastOrNull, and accurateCastOrDefault.
+#
+# `from TYPE<TAB>TEXT` is a source value: the TSV-escaped text read as TYPE, or NULL for
+# the text `\N`. TYPE may be a chain `T1>T2`: the text read as T1, then cast to T2.
+# `to TYPE` is a target type. Every source is cast to every target.
+from	UInt8	0
+from	UInt8	1
+from	UInt8	200
+from	UInt8	255
+from	UInt16	300
+from	UInt16	65535
+from	UInt32	70000
+from	UInt32	4294967295
+from	UInt64	4294967296
+from	UInt64	18446744073709551615
+from	UInt128	18446744073709551616
+from	UInt128	340282366920938463463374607431768211455
+from	UInt256	340282366920938463463374607431768211456
+from	UInt256	115792089237316195423570985008687907853269984665640564039457584007913129639935
+from	Int8	-1
+from	Int8	-128
+from	Int8	127
+from	Int16	-300
+from	Int16	32767
+from	Int32	-2147483648
+from	Int32	100000
+from	Int64	-1
+from	Int64	-9223372036854775808
+from	Int64	9223372036854775807
+from	Int64	1704448800
+from	Int128	-170141183460469231731687303715884105728
+from	Int128	-5
+from	Int256	-57896044618658097711785492504343953926634992332820282019728792003956564819968
+from	Int256	-5
+from	BFloat16	1.5
+from	BFloat16	-2
+from	Float32	0.1
+from	Float32	-1.5
+from	Float32	3e9
+from	Float32	16777217
+from	Float32	nan
+from	Float32	inf
+from	Float64	0.1
+from	Float64	-1.5
+from	Float64	300.7
+from	Float64	-300.7
+from	Float64	1e20
+from	Float64	-1e20
+from	Float64	1e300
+from	Float64	nan
+from	Float64	-inf
+from	Float64	1704448800.5
+from	Float64	-0
+from	Float64	2.5
+from	Float64	65535.9
+from	Bool	true
+from	Bool	false
+from	Decimal(9, 2)	1234567.89
+from	Decimal(9, 2)	-0.5
+from	Decimal(9, 2)	1.25
+from	Decimal(9, 2)	255.99
+from	Decimal(18, 4)	92233720368547.7580
+from	Int64>Decimal(18, 4)	-922337203685477
+from	Decimal(18, 4)	-1.0001
+from	Decimal(38, 10)	1234567890123456789012345678.0123456789
+from	Decimal(38, 10)	-3.5
+from	Decimal(76, 20)	12345678901234567890123456789012345678901234567890.12345678901234567890
+from	Decimal(76, 20)	7.5
+from	String	1
+from	String	-1.5
+from	String	abc
+from	String	
+from	String	2024-01-05
+from	String	2024-01-05 10:20:30
+from	String	61f0c404-5cb3-11e7-907b-a6006ad3dba0
+from	String	1.2.3.4
+from	String	::1
+from	String	a
+from	String	x
+from	String	[1, 2]
+from	String	(1, 'a')
+from	String	{'a': 1}
+from	String	true
+from	String	10:20:30
+from	FixedString(4)	ab
+from	FixedString(4)	abcd
+from	FixedString(4)	1
+from	FixedString(4)	a
+from	Date	1970-01-01
+from	Date	2024-01-05
+from	Date	2149-06-06
+from	Date32	1900-01-01
+from	Date32	1969-12-31
+from	Date32	2024-01-05
+from	Date32	2299-12-31
+from	DateTime('UTC')	1970-01-01 00:00:00
+from	DateTime('UTC')	2024-01-05 10:20:30
+from	DateTime('UTC')	2106-02-07 06:28:15
+from	DateTime('Asia/Kolkata')	2024-01-05 03:20:30
+from	DateTime64(3, 'UTC')	2024-01-05 10:20:30.123
+from	DateTime64(3, 'UTC')	1900-01-01 00:00:00
+from	DateTime64(3, 'UTC')	1969-12-31 23:59:59.5
+from	DateTime64(3, 'UTC')	2299-12-31 23:59:59.999
+from	DateTime64(9, 'America/New_York')	2024-07-05 10:20:30.123456789
+from	Time	10:20:30
+from	Time	-1:00:00
+from	Time	999:59:59
+from	Time64(3)	10:20:30.5
+from	Time64(3)	-0:00:01.25
+from	UUID	61f0c404-5cb3-11e7-907b-a6006ad3dba0
+from	IPv4	1.2.3.4
+from	IPv4	255.255.255.255
+from	IPv6	::ffff:1.2.3.4
+from	IPv6	2001:db8::1
+from	Enum8('a' = 1, 'b' = 2, 'c' = -3)	a
+from	Enum8('a' = 1, 'b' = 2, 'c' = -3)	c
+from	Enum16('x' = 1000, 'a' = 1)	x
+from	Enum16('x' = 1000, 'a' = 1)	a
+from	IntervalDay	5
+from	IntervalSecond	86400
+from	IntervalMonth	14
+from	Nullable(Int32)	\N
+from	Nullable(Int32)	7
+from	Nullable(String)	\N
+from	LowCardinality(String)	a
+from	LowCardinality(String)	1
+from	LowCardinality(Nullable(String))	\N
+from	FixedString(16)	\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01
+from	FixedString(16)	0123456789abcdef
+from	Array(Int32)	[1, -2]
+from	Array(Int32)	[]
+from	Array(Nullable(Float64))	[1.5, NULL]
+from	Array(String)	['1', 'a']
+from	Array(Tuple(String, Int32))	[('a', 1), ('b', 2)]
+from	Tuple(Int32, String)	(1, '2')
+from	Tuple(a Int32, b String)	(1, 'x')
+from	Array(Tuple(String, Int32))>Map(String, Int32)	[('a', 1), ('b', -2)]
+from	Variant(Int64, String)	1
+from	Variant(Int64, String)	a
+from	Int64>Dynamic	5
+from	String>Dynamic	abc
+from	Array(Int64)>Dynamic	[1, 2]
+to	UInt8
+to	UInt16
+to	UInt32
+to	UInt64
+to	UInt128
+to	UInt256
+to	Int8
+to	Int16
+to	Int32
+to	Int64
+to	Int128
+to	Int256
+to	BFloat16
+to	Float32
+to	Float64
+to	Bool
+to	Decimal(9, 2)
+to	Decimal(18, 4)
+to	Decimal(38, 10)
+to	Decimal(76, 20)
+to	String
+to	FixedString(4)
+to	Date
+to	Date32
+to	DateTime('UTC')
+to	DateTime('Asia/Kolkata')
+to	DateTime64(3, 'UTC')
+to	DateTime64(9, 'UTC')
+to	Time
+to	Time64(3)
+to	UUID
+to	IPv4
+to	IPv6
+to	Enum8('a' = 1, 'b' = 2, 'c' = -3)
+to	Enum16('x' = 1000, 'a' = 1)
+to	IntervalDay
+to	IntervalSecond
+to	Nullable(Int32)
+to	Nullable(String)
+to	LowCardinality(String)
+to	Array(Int64)
+to	Array(String)
+to	Tuple(Int64, String)
+to	Tuple(a Int64, b String)
+to	Map(String, Int64)
+to	Variant(Int64, String)
+to	Dynamic

@@ -1,0 +1,19 @@
+# One collation name per line. gen.sh writes collations_stress.tsv: the 1-based positions
+# of the strings of stress.txt in the order ORDER BY w COLLATE <name> gives them, ties
+# broken by position, or the error. Read by tests/reference_collations.rs.
+en
+de-u-co-phonebk
+sv
+fr_CA
+ja
+ko-u-co-search
+zh
+zh-u-co-stroke
+th
+ar
+en-u-ka-shifted-ks-identic
+en-u-kn
+en-u-kf-upper-kc
+en-u-kr-grek-latn-digit
+vi-u-kk
+hi-u-kk-ks-identic

@@ -1,0 +1,28 @@
+name: EXISTS
+summary: check whether a table, view, or database exists
+see-also: SHOW, DESCRIBE
+
+SYNOPSIS
+       EXISTS [TEMPORARY] [TABLE | VIEW] [schema.]name
+
+       EXISTS DATABASE database
+
+DESCRIPTION
+       Returns one row of one column, result, of type UInt8: 1 when the
+       object exists, else 0. A missing object is not an error.
+
+       EXISTS TABLE, the default when no word is given, finds a table, a
+       view, or a system table. EXISTS VIEW finds only a view. A name
+       without a database is looked up in the session's current database.
+       It does not find a temporary object, which EXISTS TEMPORARY finds,
+       and only that. A name that specifies a missing database gives 0.
+       EXISTS DATABASE checks the named databases, including default and system.
+
+EXAMPLES
+       -- Is there a table or view events?
+       EXISTS TABLE events;
+
+       -- A view, a temporary table, and a database.
+       EXISTS VIEW paid_orders;
+       EXISTS TEMPORARY TABLE scratch;
+       EXISTS DATABASE archive;

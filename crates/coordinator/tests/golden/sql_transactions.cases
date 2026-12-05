@@ -1,0 +1,11 @@
+# The transaction statements, checked against the reference engine (26.8) on the same SQL: there are no
+# transactions, so every statement commits on its own, and a rejected ROLLBACK undoes
+# nothing. The messages are in tests/conformance_transactions.rs.
+setup	CREATE TABLE t (k Int64) ENGINE = MergeTree ORDER BY k	=>	setup	CREATE TABLE t (k Int64) ENGINE = MergeColumns ORDER BY k
+setup	BEGIN TRANSACTION
+setup	START TRANSACTION
+setup	COMMIT
+setup	ROLLBACK
+setup	INSERT INTO t VALUES (1)
+setup	ROLLBACK
+SELECT k FROM t

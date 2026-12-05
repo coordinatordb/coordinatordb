@@ -1,0 +1,3845 @@
+# Least supertype of two types: [a, b] with use_variant_as_common_type = 1, then = 0.
+UInt8	UInt8
+UInt8	UInt16
+UInt8	UInt32
+UInt8	UInt64
+UInt8	UInt128
+UInt8	UInt256
+UInt8	Int8
+UInt8	Int16
+UInt8	Int32
+UInt8	Int64
+UInt8	Int128
+UInt8	Int256
+UInt8	BFloat16
+UInt8	Float32
+UInt8	Float64
+UInt8	Decimal(9, 2)
+UInt8	Decimal(18, 4)
+UInt8	Decimal(38, 10)
+UInt8	Decimal(76, 20)
+UInt8	Bool
+UInt8	String
+UInt8	FixedString(3)
+UInt8	FixedString(5)
+UInt8	Date
+UInt8	Date32
+UInt8	DateTime
+UInt8	DateTime('UTC')
+UInt8	DateTime64(3)
+UInt8	DateTime64(6, 'UTC')
+UInt8	Time
+UInt8	Time64(3)
+UInt8	UUID
+UInt8	IPv4
+UInt8	IPv6
+UInt8	Enum8('a' = 1)
+UInt8	Enum8('b' = 2)
+UInt8	Enum16('a' = 1)
+UInt8	IntervalDay
+UInt8	IntervalSecond
+UInt8	Nullable(Int8)
+UInt8	Nullable(String)
+UInt8	Nullable(Nothing)
+UInt8	Array(Int8)
+UInt8	Array(String)
+UInt8	Array(Nothing)
+UInt8	Array(Nullable(Int8))
+UInt8	Tuple(Int8)
+UInt8	Tuple(Int8, String)
+UInt8	Tuple(a Int8)
+UInt8	Tuple(b Int8)
+UInt8	Map(String, Int8)
+UInt8	Map(String, Int16)
+UInt8	LowCardinality(String)
+UInt8	LowCardinality(Nullable(String))
+UInt8	LowCardinality(FixedString(3))
+UInt8	Variant(Int8, String)
+UInt8	Variant(Array(Int8), UInt64)
+UInt8	Dynamic
+UInt8	JSON
+UInt8	Point
+UInt8	Ring
+UInt8	LineString
+UInt16	UInt8
+UInt16	UInt16
+UInt16	UInt32
+UInt16	UInt64
+UInt16	UInt128
+UInt16	UInt256
+UInt16	Int8
+UInt16	Int16
+UInt16	Int32
+UInt16	Int64
+UInt16	Int128
+UInt16	Int256
+UInt16	BFloat16
+UInt16	Float32
+UInt16	Float64
+UInt16	Decimal(9, 2)
+UInt16	Decimal(18, 4)
+UInt16	Decimal(38, 10)
+UInt16	Decimal(76, 20)
+UInt16	Bool
+UInt16	String
+UInt16	FixedString(3)
+UInt16	FixedString(5)
+UInt16	Date
+UInt16	Date32
+UInt16	DateTime
+UInt16	DateTime('UTC')
+UInt16	DateTime64(3)
+UInt16	DateTime64(6, 'UTC')
+UInt16	Time
+UInt16	Time64(3)
+UInt16	UUID
+UInt16	IPv4
+UInt16	IPv6
+UInt16	Enum8('a' = 1)
+UInt16	Enum8('b' = 2)
+UInt16	Enum16('a' = 1)
+UInt16	IntervalDay
+UInt16	IntervalSecond
+UInt16	Nullable(Int8)
+UInt16	Nullable(String)
+UInt16	Nullable(Nothing)
+UInt16	Array(Int8)
+UInt16	Array(String)
+UInt16	Array(Nothing)
+UInt16	Array(Nullable(Int8))
+UInt16	Tuple(Int8)
+UInt16	Tuple(Int8, String)
+UInt16	Tuple(a Int8)
+UInt16	Tuple(b Int8)
+UInt16	Map(String, Int8)
+UInt16	Map(String, Int16)
+UInt16	LowCardinality(String)
+UInt16	LowCardinality(Nullable(String))
+UInt16	LowCardinality(FixedString(3))
+UInt16	Variant(Int8, String)
+UInt16	Variant(Array(Int8), UInt64)
+UInt16	Dynamic
+UInt16	JSON
+UInt16	Point
+UInt16	Ring
+UInt16	LineString
+UInt32	UInt8
+UInt32	UInt16
+UInt32	UInt32
+UInt32	UInt64
+UInt32	UInt128
+UInt32	UInt256
+UInt32	Int8
+UInt32	Int16
+UInt32	Int32
+UInt32	Int64
+UInt32	Int128
+UInt32	Int256
+UInt32	BFloat16
+UInt32	Float32
+UInt32	Float64
+UInt32	Decimal(9, 2)
+UInt32	Decimal(18, 4)
+UInt32	Decimal(38, 10)
+UInt32	Decimal(76, 20)
+UInt32	Bool
+UInt32	String
+UInt32	FixedString(3)
+UInt32	FixedString(5)
+UInt32	Date
+UInt32	Date32
+UInt32	DateTime
+UInt32	DateTime('UTC')
+UInt32	DateTime64(3)
+UInt32	DateTime64(6, 'UTC')
+UInt32	Time
+UInt32	Time64(3)
+UInt32	UUID
+UInt32	IPv4
+UInt32	IPv6
+UInt32	Enum8('a' = 1)
+UInt32	Enum8('b' = 2)
+UInt32	Enum16('a' = 1)
+UInt32	IntervalDay
+UInt32	IntervalSecond
+UInt32	Nullable(Int8)
+UInt32	Nullable(String)
+UInt32	Nullable(Nothing)
+UInt32	Array(Int8)
+UInt32	Array(String)
+UInt32	Array(Nothing)
+UInt32	Array(Nullable(Int8))
+UInt32	Tuple(Int8)
+UInt32	Tuple(Int8, String)
+UInt32	Tuple(a Int8)
+UInt32	Tuple(b Int8)
+UInt32	Map(String, Int8)
+UInt32	Map(String, Int16)
+UInt32	LowCardinality(String)
+UInt32	LowCardinality(Nullable(String))
+UInt32	LowCardinality(FixedString(3))
+UInt32	Variant(Int8, String)
+UInt32	Variant(Array(Int8), UInt64)
+UInt32	Dynamic
+UInt32	JSON
+UInt32	Point
+UInt32	Ring
+UInt32	LineString
+UInt64	UInt8
+UInt64	UInt16
+UInt64	UInt32
+UInt64	UInt64
+UInt64	UInt128
+UInt64	UInt256
+UInt64	Int8
+UInt64	Int16
+UInt64	Int32
+UInt64	Int64
+UInt64	Int128
+UInt64	Int256
+UInt64	BFloat16
+UInt64	Float32
+UInt64	Float64
+UInt64	Decimal(9, 2)
+UInt64	Decimal(18, 4)
+UInt64	Decimal(38, 10)
+UInt64	Decimal(76, 20)
+UInt64	Bool
+UInt64	String
+UInt64	FixedString(3)
+UInt64	FixedString(5)
+UInt64	Date
+UInt64	Date32
+UInt64	DateTime
+UInt64	DateTime('UTC')
+UInt64	DateTime64(3)
+UInt64	DateTime64(6, 'UTC')
+UInt64	Time
+UInt64	Time64(3)
+UInt64	UUID
+UInt64	IPv4
+UInt64	IPv6
+UInt64	Enum8('a' = 1)
+UInt64	Enum8('b' = 2)
+UInt64	Enum16('a' = 1)
+UInt64	IntervalDay
+UInt64	IntervalSecond
+UInt64	Nullable(Int8)
+UInt64	Nullable(String)
+UInt64	Nullable(Nothing)
+UInt64	Array(Int8)
+UInt64	Array(String)
+UInt64	Array(Nothing)
+UInt64	Array(Nullable(Int8))
+UInt64	Tuple(Int8)
+UInt64	Tuple(Int8, String)
+UInt64	Tuple(a Int8)
+UInt64	Tuple(b Int8)
+UInt64	Map(String, Int8)
+UInt64	Map(String, Int16)
+UInt64	LowCardinality(String)
+UInt64	LowCardinality(Nullable(String))
+UInt64	LowCardinality(FixedString(3))
+UInt64	Variant(Int8, String)
+UInt64	Variant(Array(Int8), UInt64)
+UInt64	Dynamic
+UInt64	JSON
+UInt64	Point
+UInt64	Ring
+UInt64	LineString
+UInt128	UInt8
+UInt128	UInt16
+UInt128	UInt32
+UInt128	UInt64
+UInt128	UInt128
+UInt128	UInt256
+UInt128	Int8
+UInt128	Int16
+UInt128	Int32
+UInt128	Int64
+UInt128	Int128
+UInt128	Int256
+UInt128	BFloat16
+UInt128	Float32
+UInt128	Float64
+UInt128	Decimal(9, 2)
+UInt128	Decimal(18, 4)
+UInt128	Decimal(38, 10)
+UInt128	Decimal(76, 20)
+UInt128	Bool
+UInt128	String
+UInt128	FixedString(3)
+UInt128	FixedString(5)
+UInt128	Date
+UInt128	Date32
+UInt128	DateTime
+UInt128	DateTime('UTC')
+UInt128	DateTime64(3)
+UInt128	DateTime64(6, 'UTC')
+UInt128	Time
+UInt128	Time64(3)
+UInt128	UUID
+UInt128	IPv4
+UInt128	IPv6
+UInt128	Enum8('a' = 1)
+UInt128	Enum8('b' = 2)
+UInt128	Enum16('a' = 1)
+UInt128	IntervalDay
+UInt128	IntervalSecond
+UInt128	Nullable(Int8)
+UInt128	Nullable(String)
+UInt128	Nullable(Nothing)
+UInt128	Array(Int8)
+UInt128	Array(String)
+UInt128	Array(Nothing)
+UInt128	Array(Nullable(Int8))
+UInt128	Tuple(Int8)
+UInt128	Tuple(Int8, String)
+UInt128	Tuple(a Int8)
+UInt128	Tuple(b Int8)
+UInt128	Map(String, Int8)
+UInt128	Map(String, Int16)
+UInt128	LowCardinality(String)
+UInt128	LowCardinality(Nullable(String))
+UInt128	LowCardinality(FixedString(3))
+UInt128	Variant(Int8, String)
+UInt128	Variant(Array(Int8), UInt64)
+UInt128	Dynamic
+UInt128	JSON
+UInt128	Point
+UInt128	Ring
+UInt128	LineString
+UInt256	UInt8
+UInt256	UInt16
+UInt256	UInt32
+UInt256	UInt64
+UInt256	UInt128
+UInt256	UInt256
+UInt256	Int8
+UInt256	Int16
+UInt256	Int32
+UInt256	Int64
+UInt256	Int128
+UInt256	Int256
+UInt256	BFloat16
+UInt256	Float32
+UInt256	Float64
+UInt256	Decimal(9, 2)
+UInt256	Decimal(18, 4)
+UInt256	Decimal(38, 10)
+UInt256	Decimal(76, 20)
+UInt256	Bool
+UInt256	String
+UInt256	FixedString(3)
+UInt256	FixedString(5)
+UInt256	Date
+UInt256	Date32
+UInt256	DateTime
+UInt256	DateTime('UTC')
+UInt256	DateTime64(3)
+UInt256	DateTime64(6, 'UTC')
+UInt256	Time
+UInt256	Time64(3)
+UInt256	UUID
+UInt256	IPv4
+UInt256	IPv6
+UInt256	Enum8('a' = 1)
+UInt256	Enum8('b' = 2)
+UInt256	Enum16('a' = 1)
+UInt256	IntervalDay
+UInt256	IntervalSecond
+UInt256	Nullable(Int8)
+UInt256	Nullable(String)
+UInt256	Nullable(Nothing)
+UInt256	Array(Int8)
+UInt256	Array(String)
+UInt256	Array(Nothing)
+UInt256	Array(Nullable(Int8))
+UInt256	Tuple(Int8)
+UInt256	Tuple(Int8, String)
+UInt256	Tuple(a Int8)
+UInt256	Tuple(b Int8)
+UInt256	Map(String, Int8)
+UInt256	Map(String, Int16)
+UInt256	LowCardinality(String)
+UInt256	LowCardinality(Nullable(String))
+UInt256	LowCardinality(FixedString(3))
+UInt256	Variant(Int8, String)
+UInt256	Variant(Array(Int8), UInt64)
+UInt256	Dynamic
+UInt256	JSON
+UInt256	Point
+UInt256	Ring
+UInt256	LineString
+Int8	UInt8
+Int8	UInt16
+Int8	UInt32
+Int8	UInt64
+Int8	UInt128
+Int8	UInt256
+Int8	Int8
+Int8	Int16
+Int8	Int32
+Int8	Int64
+Int8	Int128
+Int8	Int256
+Int8	BFloat16
+Int8	Float32
+Int8	Float64
+Int8	Decimal(9, 2)
+Int8	Decimal(18, 4)
+Int8	Decimal(38, 10)
+Int8	Decimal(76, 20)
+Int8	Bool
+Int8	String
+Int8	FixedString(3)
+Int8	FixedString(5)
+Int8	Date
+Int8	Date32
+Int8	DateTime
+Int8	DateTime('UTC')
+Int8	DateTime64(3)
+Int8	DateTime64(6, 'UTC')
+Int8	Time
+Int8	Time64(3)
+Int8	UUID
+Int8	IPv4
+Int8	IPv6
+Int8	Enum8('a' = 1)
+Int8	Enum8('b' = 2)
+Int8	Enum16('a' = 1)
+Int8	IntervalDay
+Int8	IntervalSecond
+Int8	Nullable(Int8)
+Int8	Nullable(String)
+Int8	Nullable(Nothing)
+Int8	Array(Int8)
+Int8	Array(String)
+Int8	Array(Nothing)
+Int8	Array(Nullable(Int8))
+Int8	Tuple(Int8)
+Int8	Tuple(Int8, String)
+Int8	Tuple(a Int8)
+Int8	Tuple(b Int8)
+Int8	Map(String, Int8)
+Int8	Map(String, Int16)
+Int8	LowCardinality(String)
+Int8	LowCardinality(Nullable(String))
+Int8	LowCardinality(FixedString(3))
+Int8	Variant(Int8, String)
+Int8	Variant(Array(Int8), UInt64)
+Int8	Dynamic
+Int8	JSON
+Int8	Point
+Int8	Ring
+Int8	LineString
+Int16	UInt8
+Int16	UInt16
+Int16	UInt32
+Int16	UInt64
+Int16	UInt128
+Int16	UInt256
+Int16	Int8
+Int16	Int16
+Int16	Int32
+Int16	Int64
+Int16	Int128
+Int16	Int256
+Int16	BFloat16
+Int16	Float32
+Int16	Float64
+Int16	Decimal(9, 2)
+Int16	Decimal(18, 4)
+Int16	Decimal(38, 10)
+Int16	Decimal(76, 20)
+Int16	Bool
+Int16	String
+Int16	FixedString(3)
+Int16	FixedString(5)
+Int16	Date
+Int16	Date32
+Int16	DateTime
+Int16	DateTime('UTC')
+Int16	DateTime64(3)
+Int16	DateTime64(6, 'UTC')
+Int16	Time
+Int16	Time64(3)
+Int16	UUID
+Int16	IPv4
+Int16	IPv6
+Int16	Enum8('a' = 1)
+Int16	Enum8('b' = 2)
+Int16	Enum16('a' = 1)
+Int16	IntervalDay
+Int16	IntervalSecond
+Int16	Nullable(Int8)
+Int16	Nullable(String)
+Int16	Nullable(Nothing)
+Int16	Array(Int8)
+Int16	Array(String)
+Int16	Array(Nothing)
+Int16	Array(Nullable(Int8))
+Int16	Tuple(Int8)
+Int16	Tuple(Int8, String)
+Int16	Tuple(a Int8)
+Int16	Tuple(b Int8)
+Int16	Map(String, Int8)
+Int16	Map(String, Int16)
+Int16	LowCardinality(String)
+Int16	LowCardinality(Nullable(String))
+Int16	LowCardinality(FixedString(3))
+Int16	Variant(Int8, String)
+Int16	Variant(Array(Int8), UInt64)
+Int16	Dynamic
+Int16	JSON
+Int16	Point
+Int16	Ring
+Int16	LineString
+Int32	UInt8
+Int32	UInt16
+Int32	UInt32
+Int32	UInt64
+Int32	UInt128
+Int32	UInt256
+Int32	Int8
+Int32	Int16
+Int32	Int32
+Int32	Int64
+Int32	Int128
+Int32	Int256
+Int32	BFloat16
+Int32	Float32
+Int32	Float64
+Int32	Decimal(9, 2)
+Int32	Decimal(18, 4)
+Int32	Decimal(38, 10)
+Int32	Decimal(76, 20)
+Int32	Bool
+Int32	String
+Int32	FixedString(3)
+Int32	FixedString(5)
+Int32	Date
+Int32	Date32
+Int32	DateTime
+Int32	DateTime('UTC')
+Int32	DateTime64(3)
+Int32	DateTime64(6, 'UTC')
+Int32	Time
+Int32	Time64(3)
+Int32	UUID
+Int32	IPv4
+Int32	IPv6
+Int32	Enum8('a' = 1)
+Int32	Enum8('b' = 2)
+Int32	Enum16('a' = 1)
+Int32	IntervalDay
+Int32	IntervalSecond
+Int32	Nullable(Int8)
+Int32	Nullable(String)
+Int32	Nullable(Nothing)
+Int32	Array(Int8)
+Int32	Array(String)
+Int32	Array(Nothing)
+Int32	Array(Nullable(Int8))
+Int32	Tuple(Int8)
+Int32	Tuple(Int8, String)
+Int32	Tuple(a Int8)
+Int32	Tuple(b Int8)
+Int32	Map(String, Int8)
+Int32	Map(String, Int16)
+Int32	LowCardinality(String)
+Int32	LowCardinality(Nullable(String))
+Int32	LowCardinality(FixedString(3))
+Int32	Variant(Int8, String)
+Int32	Variant(Array(Int8), UInt64)
+Int32	Dynamic
+Int32	JSON
+Int32	Point
+Int32	Ring
+Int32	LineString
+Int64	UInt8
+Int64	UInt16
+Int64	UInt32
+Int64	UInt64
+Int64	UInt128
+Int64	UInt256
+Int64	Int8
+Int64	Int16
+Int64	Int32
+Int64	Int64
+Int64	Int128
+Int64	Int256
+Int64	BFloat16
+Int64	Float32
+Int64	Float64
+Int64	Decimal(9, 2)
+Int64	Decimal(18, 4)
+Int64	Decimal(38, 10)
+Int64	Decimal(76, 20)
+Int64	Bool
+Int64	String
+Int64	FixedString(3)
+Int64	FixedString(5)
+Int64	Date
+Int64	Date32
+Int64	DateTime
+Int64	DateTime('UTC')
+Int64	DateTime64(3)
+Int64	DateTime64(6, 'UTC')
+Int64	Time
+Int64	Time64(3)
+Int64	UUID
+Int64	IPv4
+Int64	IPv6
+Int64	Enum8('a' = 1)
+Int64	Enum8('b' = 2)
+Int64	Enum16('a' = 1)
+Int64	IntervalDay
+Int64	IntervalSecond
+Int64	Nullable(Int8)
+Int64	Nullable(String)
+Int64	Nullable(Nothing)
+Int64	Array(Int8)
+Int64	Array(String)
+Int64	Array(Nothing)
+Int64	Array(Nullable(Int8))
+Int64	Tuple(Int8)
+Int64	Tuple(Int8, String)
+Int64	Tuple(a Int8)
+Int64	Tuple(b Int8)
+Int64	Map(String, Int8)
+Int64	Map(String, Int16)
+Int64	LowCardinality(String)
+Int64	LowCardinality(Nullable(String))
+Int64	LowCardinality(FixedString(3))
+Int64	Variant(Int8, String)
+Int64	Variant(Array(Int8), UInt64)
+Int64	Dynamic
+Int64	JSON
+Int64	Point
+Int64	Ring
+Int64	LineString
+Int128	UInt8
+Int128	UInt16
+Int128	UInt32
+Int128	UInt64
+Int128	UInt128
+Int128	UInt256
+Int128	Int8
+Int128	Int16
+Int128	Int32
+Int128	Int64
+Int128	Int128
+Int128	Int256
+Int128	BFloat16
+Int128	Float32
+Int128	Float64
+Int128	Decimal(9, 2)
+Int128	Decimal(18, 4)
+Int128	Decimal(38, 10)
+Int128	Decimal(76, 20)
+Int128	Bool
+Int128	String
+Int128	FixedString(3)
+Int128	FixedString(5)
+Int128	Date
+Int128	Date32
+Int128	DateTime
+Int128	DateTime('UTC')
+Int128	DateTime64(3)
+Int128	DateTime64(6, 'UTC')
+Int128	Time
+Int128	Time64(3)
+Int128	UUID
+Int128	IPv4
+Int128	IPv6
+Int128	Enum8('a' = 1)
+Int128	Enum8('b' = 2)
+Int128	Enum16('a' = 1)
+Int128	IntervalDay
+Int128	IntervalSecond
+Int128	Nullable(Int8)
+Int128	Nullable(String)
+Int128	Nullable(Nothing)
+Int128	Array(Int8)
+Int128	Array(String)
+Int128	Array(Nothing)
+Int128	Array(Nullable(Int8))
+Int128	Tuple(Int8)
+Int128	Tuple(Int8, String)
+Int128	Tuple(a Int8)
+Int128	Tuple(b Int8)
+Int128	Map(String, Int8)
+Int128	Map(String, Int16)
+Int128	LowCardinality(String)
+Int128	LowCardinality(Nullable(String))
+Int128	LowCardinality(FixedString(3))
+Int128	Variant(Int8, String)
+Int128	Variant(Array(Int8), UInt64)
+Int128	Dynamic
+Int128	JSON
+Int128	Point
+Int128	Ring
+Int128	LineString
+Int256	UInt8
+Int256	UInt16
+Int256	UInt32
+Int256	UInt64
+Int256	UInt128
+Int256	UInt256
+Int256	Int8
+Int256	Int16
+Int256	Int32
+Int256	Int64
+Int256	Int128
+Int256	Int256
+Int256	BFloat16
+Int256	Float32
+Int256	Float64
+Int256	Decimal(9, 2)
+Int256	Decimal(18, 4)
+Int256	Decimal(38, 10)
+Int256	Decimal(76, 20)
+Int256	Bool
+Int256	String
+Int256	FixedString(3)
+Int256	FixedString(5)
+Int256	Date
+Int256	Date32
+Int256	DateTime
+Int256	DateTime('UTC')
+Int256	DateTime64(3)
+Int256	DateTime64(6, 'UTC')
+Int256	Time
+Int256	Time64(3)
+Int256	UUID
+Int256	IPv4
+Int256	IPv6
+Int256	Enum8('a' = 1)
+Int256	Enum8('b' = 2)
+Int256	Enum16('a' = 1)
+Int256	IntervalDay
+Int256	IntervalSecond
+Int256	Nullable(Int8)
+Int256	Nullable(String)
+Int256	Nullable(Nothing)
+Int256	Array(Int8)
+Int256	Array(String)
+Int256	Array(Nothing)
+Int256	Array(Nullable(Int8))
+Int256	Tuple(Int8)
+Int256	Tuple(Int8, String)
+Int256	Tuple(a Int8)
+Int256	Tuple(b Int8)
+Int256	Map(String, Int8)
+Int256	Map(String, Int16)
+Int256	LowCardinality(String)
+Int256	LowCardinality(Nullable(String))
+Int256	LowCardinality(FixedString(3))
+Int256	Variant(Int8, String)
+Int256	Variant(Array(Int8), UInt64)
+Int256	Dynamic
+Int256	JSON
+Int256	Point
+Int256	Ring
+Int256	LineString
+BFloat16	UInt8
+BFloat16	UInt16
+BFloat16	UInt32
+BFloat16	UInt64
+BFloat16	UInt128
+BFloat16	UInt256
+BFloat16	Int8
+BFloat16	Int16
+BFloat16	Int32
+BFloat16	Int64
+BFloat16	Int128
+BFloat16	Int256
+BFloat16	BFloat16
+BFloat16	Float32
+BFloat16	Float64
+BFloat16	Decimal(9, 2)
+BFloat16	Decimal(18, 4)
+BFloat16	Decimal(38, 10)
+BFloat16	Decimal(76, 20)
+BFloat16	Bool
+BFloat16	String
+BFloat16	FixedString(3)
+BFloat16	FixedString(5)
+BFloat16	Date
+BFloat16	Date32
+BFloat16	DateTime
+BFloat16	DateTime('UTC')
+BFloat16	DateTime64(3)
+BFloat16	DateTime64(6, 'UTC')
+BFloat16	Time
+BFloat16	Time64(3)
+BFloat16	UUID
+BFloat16	IPv4
+BFloat16	IPv6
+BFloat16	Enum8('a' = 1)
+BFloat16	Enum8('b' = 2)
+BFloat16	Enum16('a' = 1)
+BFloat16	IntervalDay
+BFloat16	IntervalSecond
+BFloat16	Nullable(Int8)
+BFloat16	Nullable(String)
+BFloat16	Nullable(Nothing)
+BFloat16	Array(Int8)
+BFloat16	Array(String)
+BFloat16	Array(Nothing)
+BFloat16	Array(Nullable(Int8))
+BFloat16	Tuple(Int8)
+BFloat16	Tuple(Int8, String)
+BFloat16	Tuple(a Int8)
+BFloat16	Tuple(b Int8)
+BFloat16	Map(String, Int8)
+BFloat16	Map(String, Int16)
+BFloat16	LowCardinality(String)
+BFloat16	LowCardinality(Nullable(String))
+BFloat16	LowCardinality(FixedString(3))
+BFloat16	Variant(Int8, String)
+BFloat16	Variant(Array(Int8), UInt64)
+BFloat16	Dynamic
+BFloat16	JSON
+BFloat16	Point
+BFloat16	Ring
+BFloat16	LineString
+Float32	UInt8
+Float32	UInt16
+Float32	UInt32
+Float32	UInt64
+Float32	UInt128
+Float32	UInt256
+Float32	Int8
+Float32	Int16
+Float32	Int32
+Float32	Int64
+Float32	Int128
+Float32	Int256
+Float32	BFloat16
+Float32	Float32
+Float32	Float64
+Float32	Decimal(9, 2)
+Float32	Decimal(18, 4)
+Float32	Decimal(38, 10)
+Float32	Decimal(76, 20)
+Float32	Bool
+Float32	String
+Float32	FixedString(3)
+Float32	FixedString(5)
+Float32	Date
+Float32	Date32
+Float32	DateTime
+Float32	DateTime('UTC')
+Float32	DateTime64(3)
+Float32	DateTime64(6, 'UTC')
+Float32	Time
+Float32	Time64(3)
+Float32	UUID
+Float32	IPv4
+Float32	IPv6
+Float32	Enum8('a' = 1)
+Float32	Enum8('b' = 2)
+Float32	Enum16('a' = 1)
+Float32	IntervalDay
+Float32	IntervalSecond
+Float32	Nullable(Int8)
+Float32	Nullable(String)
+Float32	Nullable(Nothing)
+Float32	Array(Int8)
+Float32	Array(String)
+Float32	Array(Nothing)
+Float32	Array(Nullable(Int8))
+Float32	Tuple(Int8)
+Float32	Tuple(Int8, String)
+Float32	Tuple(a Int8)
+Float32	Tuple(b Int8)
+Float32	Map(String, Int8)
+Float32	Map(String, Int16)
+Float32	LowCardinality(String)
+Float32	LowCardinality(Nullable(String))
+Float32	LowCardinality(FixedString(3))
+Float32	Variant(Int8, String)
+Float32	Variant(Array(Int8), UInt64)
+Float32	Dynamic
+Float32	JSON
+Float32	Point
+Float32	Ring
+Float32	LineString
+Float64	UInt8
+Float64	UInt16
+Float64	UInt32
+Float64	UInt64
+Float64	UInt128
+Float64	UInt256
+Float64	Int8
+Float64	Int16
+Float64	Int32
+Float64	Int64
+Float64	Int128
+Float64	Int256
+Float64	BFloat16
+Float64	Float32
+Float64	Float64
+Float64	Decimal(9, 2)
+Float64	Decimal(18, 4)
+Float64	Decimal(38, 10)
+Float64	Decimal(76, 20)
+Float64	Bool
+Float64	String
+Float64	FixedString(3)
+Float64	FixedString(5)
+Float64	Date
+Float64	Date32
+Float64	DateTime
+Float64	DateTime('UTC')
+Float64	DateTime64(3)
+Float64	DateTime64(6, 'UTC')
+Float64	Time
+Float64	Time64(3)
+Float64	UUID
+Float64	IPv4
+Float64	IPv6
+Float64	Enum8('a' = 1)
+Float64	Enum8('b' = 2)
+Float64	Enum16('a' = 1)
+Float64	IntervalDay
+Float64	IntervalSecond
+Float64	Nullable(Int8)
+Float64	Nullable(String)
+Float64	Nullable(Nothing)
+Float64	Array(Int8)
+Float64	Array(String)
+Float64	Array(Nothing)
+Float64	Array(Nullable(Int8))
+Float64	Tuple(Int8)
+Float64	Tuple(Int8, String)
+Float64	Tuple(a Int8)
+Float64	Tuple(b Int8)
+Float64	Map(String, Int8)
+Float64	Map(String, Int16)
+Float64	LowCardinality(String)
+Float64	LowCardinality(Nullable(String))
+Float64	LowCardinality(FixedString(3))
+Float64	Variant(Int8, String)
+Float64	Variant(Array(Int8), UInt64)
+Float64	Dynamic
+Float64	JSON
+Float64	Point
+Float64	Ring
+Float64	LineString
+Decimal(9, 2)	UInt8
+Decimal(9, 2)	UInt16
+Decimal(9, 2)	UInt32
+Decimal(9, 2)	UInt64
+Decimal(9, 2)	UInt128
+Decimal(9, 2)	UInt256
+Decimal(9, 2)	Int8
+Decimal(9, 2)	Int16
+Decimal(9, 2)	Int32
+Decimal(9, 2)	Int64
+Decimal(9, 2)	Int128
+Decimal(9, 2)	Int256
+Decimal(9, 2)	BFloat16
+Decimal(9, 2)	Float32
+Decimal(9, 2)	Float64
+Decimal(9, 2)	Decimal(9, 2)
+Decimal(9, 2)	Decimal(18, 4)
+Decimal(9, 2)	Decimal(38, 10)
+Decimal(9, 2)	Decimal(76, 20)
+Decimal(9, 2)	Bool
+Decimal(9, 2)	String
+Decimal(9, 2)	FixedString(3)
+Decimal(9, 2)	FixedString(5)
+Decimal(9, 2)	Date
+Decimal(9, 2)	Date32
+Decimal(9, 2)	DateTime
+Decimal(9, 2)	DateTime('UTC')
+Decimal(9, 2)	DateTime64(3)
+Decimal(9, 2)	DateTime64(6, 'UTC')
+Decimal(9, 2)	Time
+Decimal(9, 2)	Time64(3)
+Decimal(9, 2)	UUID
+Decimal(9, 2)	IPv4
+Decimal(9, 2)	IPv6
+Decimal(9, 2)	Enum8('a' = 1)
+Decimal(9, 2)	Enum8('b' = 2)
+Decimal(9, 2)	Enum16('a' = 1)
+Decimal(9, 2)	IntervalDay
+Decimal(9, 2)	IntervalSecond
+Decimal(9, 2)	Nullable(Int8)
+Decimal(9, 2)	Nullable(String)
+Decimal(9, 2)	Nullable(Nothing)
+Decimal(9, 2)	Array(Int8)
+Decimal(9, 2)	Array(String)
+Decimal(9, 2)	Array(Nothing)
+Decimal(9, 2)	Array(Nullable(Int8))
+Decimal(9, 2)	Tuple(Int8)
+Decimal(9, 2)	Tuple(Int8, String)
+Decimal(9, 2)	Tuple(a Int8)
+Decimal(9, 2)	Tuple(b Int8)
+Decimal(9, 2)	Map(String, Int8)
+Decimal(9, 2)	Map(String, Int16)
+Decimal(9, 2)	LowCardinality(String)
+Decimal(9, 2)	LowCardinality(Nullable(String))
+Decimal(9, 2)	LowCardinality(FixedString(3))
+Decimal(9, 2)	Variant(Int8, String)
+Decimal(9, 2)	Variant(Array(Int8), UInt64)
+Decimal(9, 2)	Dynamic
+Decimal(9, 2)	JSON
+Decimal(9, 2)	Point
+Decimal(9, 2)	Ring
+Decimal(9, 2)	LineString
+Decimal(18, 4)	UInt8
+Decimal(18, 4)	UInt16
+Decimal(18, 4)	UInt32
+Decimal(18, 4)	UInt64
+Decimal(18, 4)	UInt128
+Decimal(18, 4)	UInt256
+Decimal(18, 4)	Int8
+Decimal(18, 4)	Int16
+Decimal(18, 4)	Int32
+Decimal(18, 4)	Int64
+Decimal(18, 4)	Int128
+Decimal(18, 4)	Int256
+Decimal(18, 4)	BFloat16
+Decimal(18, 4)	Float32
+Decimal(18, 4)	Float64
+Decimal(18, 4)	Decimal(9, 2)
+Decimal(18, 4)	Decimal(18, 4)
+Decimal(18, 4)	Decimal(38, 10)
+Decimal(18, 4)	Decimal(76, 20)
+Decimal(18, 4)	Bool
+Decimal(18, 4)	String
+Decimal(18, 4)	FixedString(3)
+Decimal(18, 4)	FixedString(5)
+Decimal(18, 4)	Date
+Decimal(18, 4)	Date32
+Decimal(18, 4)	DateTime
+Decimal(18, 4)	DateTime('UTC')
+Decimal(18, 4)	DateTime64(3)
+Decimal(18, 4)	DateTime64(6, 'UTC')
+Decimal(18, 4)	Time
+Decimal(18, 4)	Time64(3)
+Decimal(18, 4)	UUID
+Decimal(18, 4)	IPv4
+Decimal(18, 4)	IPv6
+Decimal(18, 4)	Enum8('a' = 1)
+Decimal(18, 4)	Enum8('b' = 2)
+Decimal(18, 4)	Enum16('a' = 1)
+Decimal(18, 4)	IntervalDay
+Decimal(18, 4)	IntervalSecond
+Decimal(18, 4)	Nullable(Int8)
+Decimal(18, 4)	Nullable(String)
+Decimal(18, 4)	Nullable(Nothing)
+Decimal(18, 4)	Array(Int8)
+Decimal(18, 4)	Array(String)
+Decimal(18, 4)	Array(Nothing)
+Decimal(18, 4)	Array(Nullable(Int8))
+Decimal(18, 4)	Tuple(Int8)
+Decimal(18, 4)	Tuple(Int8, String)
+Decimal(18, 4)	Tuple(a Int8)
+Decimal(18, 4)	Tuple(b Int8)
+Decimal(18, 4)	Map(String, Int8)
+Decimal(18, 4)	Map(String, Int16)
+Decimal(18, 4)	LowCardinality(String)
+Decimal(18, 4)	LowCardinality(Nullable(String))
+Decimal(18, 4)	LowCardinality(FixedString(3))
+Decimal(18, 4)	Variant(Int8, String)
+Decimal(18, 4)	Variant(Array(Int8), UInt64)
+Decimal(18, 4)	Dynamic
+Decimal(18, 4)	JSON
+Decimal(18, 4)	Point
+Decimal(18, 4)	Ring
+Decimal(18, 4)	LineString
+Decimal(38, 10)	UInt8
+Decimal(38, 10)	UInt16
+Decimal(38, 10)	UInt32
+Decimal(38, 10)	UInt64
+Decimal(38, 10)	UInt128
+Decimal(38, 10)	UInt256
+Decimal(38, 10)	Int8
+Decimal(38, 10)	Int16
+Decimal(38, 10)	Int32
+Decimal(38, 10)	Int64
+Decimal(38, 10)	Int128
+Decimal(38, 10)	Int256
+Decimal(38, 10)	BFloat16
+Decimal(38, 10)	Float32
+Decimal(38, 10)	Float64
+Decimal(38, 10)	Decimal(9, 2)
+Decimal(38, 10)	Decimal(18, 4)
+Decimal(38, 10)	Decimal(38, 10)
+Decimal(38, 10)	Decimal(76, 20)
+Decimal(38, 10)	Bool
+Decimal(38, 10)	String
+Decimal(38, 10)	FixedString(3)
+Decimal(38, 10)	FixedString(5)
+Decimal(38, 10)	Date
+Decimal(38, 10)	Date32
+Decimal(38, 10)	DateTime
+Decimal(38, 10)	DateTime('UTC')
+Decimal(38, 10)	DateTime64(3)
+Decimal(38, 10)	DateTime64(6, 'UTC')
+Decimal(38, 10)	Time
+Decimal(38, 10)	Time64(3)
+Decimal(38, 10)	UUID
+Decimal(38, 10)	IPv4
+Decimal(38, 10)	IPv6
+Decimal(38, 10)	Enum8('a' = 1)
+Decimal(38, 10)	Enum8('b' = 2)
+Decimal(38, 10)	Enum16('a' = 1)
+Decimal(38, 10)	IntervalDay
+Decimal(38, 10)	IntervalSecond
+Decimal(38, 10)	Nullable(Int8)
+Decimal(38, 10)	Nullable(String)
+Decimal(38, 10)	Nullable(Nothing)
+Decimal(38, 10)	Array(Int8)
+Decimal(38, 10)	Array(String)
+Decimal(38, 10)	Array(Nothing)
+Decimal(38, 10)	Array(Nullable(Int8))
+Decimal(38, 10)	Tuple(Int8)
+Decimal(38, 10)	Tuple(Int8, String)
+Decimal(38, 10)	Tuple(a Int8)
+Decimal(38, 10)	Tuple(b Int8)
+Decimal(38, 10)	Map(String, Int8)
+Decimal(38, 10)	Map(String, Int16)
+Decimal(38, 10)	LowCardinality(String)
+Decimal(38, 10)	LowCardinality(Nullable(String))
+Decimal(38, 10)	LowCardinality(FixedString(3))
+Decimal(38, 10)	Variant(Int8, String)
+Decimal(38, 10)	Variant(Array(Int8), UInt64)
+Decimal(38, 10)	Dynamic
+Decimal(38, 10)	JSON
+Decimal(38, 10)	Point
+Decimal(38, 10)	Ring
+Decimal(38, 10)	LineString
+Decimal(76, 20)	UInt8
+Decimal(76, 20)	UInt16
+Decimal(76, 20)	UInt32
+Decimal(76, 20)	UInt64
+Decimal(76, 20)	UInt128
+Decimal(76, 20)	UInt256
+Decimal(76, 20)	Int8
+Decimal(76, 20)	Int16
+Decimal(76, 20)	Int32
+Decimal(76, 20)	Int64
+Decimal(76, 20)	Int128
+Decimal(76, 20)	Int256
+Decimal(76, 20)	BFloat16
+Decimal(76, 20)	Float32
+Decimal(76, 20)	Float64
+Decimal(76, 20)	Decimal(9, 2)
+Decimal(76, 20)	Decimal(18, 4)
+Decimal(76, 20)	Decimal(38, 10)
+Decimal(76, 20)	Decimal(76, 20)
+Decimal(76, 20)	Bool
+Decimal(76, 20)	String
+Decimal(76, 20)	FixedString(3)
+Decimal(76, 20)	FixedString(5)
+Decimal(76, 20)	Date
+Decimal(76, 20)	Date32
+Decimal(76, 20)	DateTime
+Decimal(76, 20)	DateTime('UTC')
+Decimal(76, 20)	DateTime64(3)
+Decimal(76, 20)	DateTime64(6, 'UTC')
+Decimal(76, 20)	Time
+Decimal(76, 20)	Time64(3)
+Decimal(76, 20)	UUID
+Decimal(76, 20)	IPv4
+Decimal(76, 20)	IPv6
+Decimal(76, 20)	Enum8('a' = 1)
+Decimal(76, 20)	Enum8('b' = 2)
+Decimal(76, 20)	Enum16('a' = 1)
+Decimal(76, 20)	IntervalDay
+Decimal(76, 20)	IntervalSecond
+Decimal(76, 20)	Nullable(Int8)
+Decimal(76, 20)	Nullable(String)
+Decimal(76, 20)	Nullable(Nothing)
+Decimal(76, 20)	Array(Int8)
+Decimal(76, 20)	Array(String)
+Decimal(76, 20)	Array(Nothing)
+Decimal(76, 20)	Array(Nullable(Int8))
+Decimal(76, 20)	Tuple(Int8)
+Decimal(76, 20)	Tuple(Int8, String)
+Decimal(76, 20)	Tuple(a Int8)
+Decimal(76, 20)	Tuple(b Int8)
+Decimal(76, 20)	Map(String, Int8)
+Decimal(76, 20)	Map(String, Int16)
+Decimal(76, 20)	LowCardinality(String)
+Decimal(76, 20)	LowCardinality(Nullable(String))
+Decimal(76, 20)	LowCardinality(FixedString(3))
+Decimal(76, 20)	Variant(Int8, String)
+Decimal(76, 20)	Variant(Array(Int8), UInt64)
+Decimal(76, 20)	Dynamic
+Decimal(76, 20)	JSON
+Decimal(76, 20)	Point
+Decimal(76, 20)	Ring
+Decimal(76, 20)	LineString
+Bool	UInt8
+Bool	UInt16
+Bool	UInt32
+Bool	UInt64
+Bool	UInt128
+Bool	UInt256
+Bool	Int8
+Bool	Int16
+Bool	Int32
+Bool	Int64
+Bool	Int128
+Bool	Int256
+Bool	BFloat16
+Bool	Float32
+Bool	Float64
+Bool	Decimal(9, 2)
+Bool	Decimal(18, 4)
+Bool	Decimal(38, 10)
+Bool	Decimal(76, 20)
+Bool	Bool
+Bool	String
+Bool	FixedString(3)
+Bool	FixedString(5)
+Bool	Date
+Bool	Date32
+Bool	DateTime
+Bool	DateTime('UTC')
+Bool	DateTime64(3)
+Bool	DateTime64(6, 'UTC')
+Bool	Time
+Bool	Time64(3)
+Bool	UUID
+Bool	IPv4
+Bool	IPv6
+Bool	Enum8('a' = 1)
+Bool	Enum8('b' = 2)
+Bool	Enum16('a' = 1)
+Bool	IntervalDay
+Bool	IntervalSecond
+Bool	Nullable(Int8)
+Bool	Nullable(String)
+Bool	Nullable(Nothing)
+Bool	Array(Int8)
+Bool	Array(String)
+Bool	Array(Nothing)
+Bool	Array(Nullable(Int8))
+Bool	Tuple(Int8)
+Bool	Tuple(Int8, String)
+Bool	Tuple(a Int8)
+Bool	Tuple(b Int8)
+Bool	Map(String, Int8)
+Bool	Map(String, Int16)
+Bool	LowCardinality(String)
+Bool	LowCardinality(Nullable(String))
+Bool	LowCardinality(FixedString(3))
+Bool	Variant(Int8, String)
+Bool	Variant(Array(Int8), UInt64)
+Bool	Dynamic
+Bool	JSON
+Bool	Point
+Bool	Ring
+Bool	LineString
+String	UInt8
+String	UInt16
+String	UInt32
+String	UInt64
+String	UInt128
+String	UInt256
+String	Int8
+String	Int16
+String	Int32
+String	Int64
+String	Int128
+String	Int256
+String	BFloat16
+String	Float32
+String	Float64
+String	Decimal(9, 2)
+String	Decimal(18, 4)
+String	Decimal(38, 10)
+String	Decimal(76, 20)
+String	Bool
+String	String
+String	FixedString(3)
+String	FixedString(5)
+String	Date
+String	Date32
+String	DateTime
+String	DateTime('UTC')
+String	DateTime64(3)
+String	DateTime64(6, 'UTC')
+String	Time
+String	Time64(3)
+String	UUID
+String	IPv4
+String	IPv6
+String	Enum8('a' = 1)
+String	Enum8('b' = 2)
+String	Enum16('a' = 1)
+String	IntervalDay
+String	IntervalSecond
+String	Nullable(Int8)
+String	Nullable(String)
+String	Nullable(Nothing)
+String	Array(Int8)
+String	Array(String)
+String	Array(Nothing)
+String	Array(Nullable(Int8))
+String	Tuple(Int8)
+String	Tuple(Int8, String)
+String	Tuple(a Int8)
+String	Tuple(b Int8)
+String	Map(String, Int8)
+String	Map(String, Int16)
+String	LowCardinality(String)
+String	LowCardinality(Nullable(String))
+String	LowCardinality(FixedString(3))
+String	Variant(Int8, String)
+String	Variant(Array(Int8), UInt64)
+String	Dynamic
+String	JSON
+String	Point
+String	Ring
+String	LineString
+FixedString(3)	UInt8
+FixedString(3)	UInt16
+FixedString(3)	UInt32
+FixedString(3)	UInt64
+FixedString(3)	UInt128
+FixedString(3)	UInt256
+FixedString(3)	Int8
+FixedString(3)	Int16
+FixedString(3)	Int32
+FixedString(3)	Int64
+FixedString(3)	Int128
+FixedString(3)	Int256
+FixedString(3)	BFloat16
+FixedString(3)	Float32
+FixedString(3)	Float64
+FixedString(3)	Decimal(9, 2)
+FixedString(3)	Decimal(18, 4)
+FixedString(3)	Decimal(38, 10)
+FixedString(3)	Decimal(76, 20)
+FixedString(3)	Bool
+FixedString(3)	String
+FixedString(3)	FixedString(3)
+FixedString(3)	FixedString(5)
+FixedString(3)	Date
+FixedString(3)	Date32
+FixedString(3)	DateTime
+FixedString(3)	DateTime('UTC')
+FixedString(3)	DateTime64(3)
+FixedString(3)	DateTime64(6, 'UTC')
+FixedString(3)	Time
+FixedString(3)	Time64(3)
+FixedString(3)	UUID
+FixedString(3)	IPv4
+FixedString(3)	IPv6
+FixedString(3)	Enum8('a' = 1)
+FixedString(3)	Enum8('b' = 2)
+FixedString(3)	Enum16('a' = 1)
+FixedString(3)	IntervalDay
+FixedString(3)	IntervalSecond
+FixedString(3)	Nullable(Int8)
+FixedString(3)	Nullable(String)
+FixedString(3)	Nullable(Nothing)
+FixedString(3)	Array(Int8)
+FixedString(3)	Array(String)
+FixedString(3)	Array(Nothing)
+FixedString(3)	Array(Nullable(Int8))
+FixedString(3)	Tuple(Int8)
+FixedString(3)	Tuple(Int8, String)
+FixedString(3)	Tuple(a Int8)
+FixedString(3)	Tuple(b Int8)
+FixedString(3)	Map(String, Int8)
+FixedString(3)	Map(String, Int16)
+FixedString(3)	LowCardinality(String)
+FixedString(3)	LowCardinality(Nullable(String))
+FixedString(3)	LowCardinality(FixedString(3))
+FixedString(3)	Variant(Int8, String)
+FixedString(3)	Variant(Array(Int8), UInt64)
+FixedString(3)	Dynamic
+FixedString(3)	JSON
+FixedString(3)	Point
+FixedString(3)	Ring
+FixedString(3)	LineString
+FixedString(5)	UInt8
+FixedString(5)	UInt16
+FixedString(5)	UInt32
+FixedString(5)	UInt64
+FixedString(5)	UInt128
+FixedString(5)	UInt256
+FixedString(5)	Int8
+FixedString(5)	Int16
+FixedString(5)	Int32
+FixedString(5)	Int64
+FixedString(5)	Int128
+FixedString(5)	Int256
+FixedString(5)	BFloat16
+FixedString(5)	Float32
+FixedString(5)	Float64
+FixedString(5)	Decimal(9, 2)
+FixedString(5)	Decimal(18, 4)
+FixedString(5)	Decimal(38, 10)
+FixedString(5)	Decimal(76, 20)
+FixedString(5)	Bool
+FixedString(5)	String
+FixedString(5)	FixedString(3)
+FixedString(5)	FixedString(5)
+FixedString(5)	Date
+FixedString(5)	Date32
+FixedString(5)	DateTime
+FixedString(5)	DateTime('UTC')
+FixedString(5)	DateTime64(3)
+FixedString(5)	DateTime64(6, 'UTC')
+FixedString(5)	Time
+FixedString(5)	Time64(3)
+FixedString(5)	UUID
+FixedString(5)	IPv4
+FixedString(5)	IPv6
+FixedString(5)	Enum8('a' = 1)
+FixedString(5)	Enum8('b' = 2)
+FixedString(5)	Enum16('a' = 1)
+FixedString(5)	IntervalDay
+FixedString(5)	IntervalSecond
+FixedString(5)	Nullable(Int8)
+FixedString(5)	Nullable(String)
+FixedString(5)	Nullable(Nothing)
+FixedString(5)	Array(Int8)
+FixedString(5)	Array(String)
+FixedString(5)	Array(Nothing)
+FixedString(5)	Array(Nullable(Int8))
+FixedString(5)	Tuple(Int8)
+FixedString(5)	Tuple(Int8, String)
+FixedString(5)	Tuple(a Int8)
+FixedString(5)	Tuple(b Int8)
+FixedString(5)	Map(String, Int8)
+FixedString(5)	Map(String, Int16)
+FixedString(5)	LowCardinality(String)
+FixedString(5)	LowCardinality(Nullable(String))
+FixedString(5)	LowCardinality(FixedString(3))
+FixedString(5)	Variant(Int8, String)
+FixedString(5)	Variant(Array(Int8), UInt64)
+FixedString(5)	Dynamic
+FixedString(5)	JSON
+FixedString(5)	Point
+FixedString(5)	Ring
+FixedString(5)	LineString
+Date	UInt8
+Date	UInt16
+Date	UInt32
+Date	UInt64
+Date	UInt128
+Date	UInt256
+Date	Int8
+Date	Int16
+Date	Int32
+Date	Int64
+Date	Int128
+Date	Int256
+Date	BFloat16
+Date	Float32
+Date	Float64
+Date	Decimal(9, 2)
+Date	Decimal(18, 4)
+Date	Decimal(38, 10)
+Date	Decimal(76, 20)
+Date	Bool
+Date	String
+Date	FixedString(3)
+Date	FixedString(5)
+Date	Date
+Date	Date32
+Date	DateTime
+Date	DateTime('UTC')
+Date	DateTime64(3)
+Date	DateTime64(6, 'UTC')
+Date	Time
+Date	Time64(3)
+Date	UUID
+Date	IPv4
+Date	IPv6
+Date	Enum8('a' = 1)
+Date	Enum8('b' = 2)
+Date	Enum16('a' = 1)
+Date	IntervalDay
+Date	IntervalSecond
+Date	Nullable(Int8)
+Date	Nullable(String)
+Date	Nullable(Nothing)
+Date	Array(Int8)
+Date	Array(String)
+Date	Array(Nothing)
+Date	Array(Nullable(Int8))
+Date	Tuple(Int8)
+Date	Tuple(Int8, String)
+Date	Tuple(a Int8)
+Date	Tuple(b Int8)
+Date	Map(String, Int8)
+Date	Map(String, Int16)
+Date	LowCardinality(String)
+Date	LowCardinality(Nullable(String))
+Date	LowCardinality(FixedString(3))
+Date	Variant(Int8, String)
+Date	Variant(Array(Int8), UInt64)
+Date	Dynamic
+Date	JSON
+Date	Point
+Date	Ring
+Date	LineString
+Date32	UInt8
+Date32	UInt16
+Date32	UInt32
+Date32	UInt64
+Date32	UInt128
+Date32	UInt256
+Date32	Int8
+Date32	Int16
+Date32	Int32
+Date32	Int64
+Date32	Int128
+Date32	Int256
+Date32	BFloat16
+Date32	Float32
+Date32	Float64
+Date32	Decimal(9, 2)
+Date32	Decimal(18, 4)
+Date32	Decimal(38, 10)
+Date32	Decimal(76, 20)
+Date32	Bool
+Date32	String
+Date32	FixedString(3)
+Date32	FixedString(5)
+Date32	Date
+Date32	Date32
+Date32	DateTime
+Date32	DateTime('UTC')
+Date32	DateTime64(3)
+Date32	DateTime64(6, 'UTC')
+Date32	Time
+Date32	Time64(3)
+Date32	UUID
+Date32	IPv4
+Date32	IPv6
+Date32	Enum8('a' = 1)
+Date32	Enum8('b' = 2)
+Date32	Enum16('a' = 1)
+Date32	IntervalDay
+Date32	IntervalSecond
+Date32	Nullable(Int8)
+Date32	Nullable(String)
+Date32	Nullable(Nothing)
+Date32	Array(Int8)
+Date32	Array(String)
+Date32	Array(Nothing)
+Date32	Array(Nullable(Int8))
+Date32	Tuple(Int8)
+Date32	Tuple(Int8, String)
+Date32	Tuple(a Int8)
+Date32	Tuple(b Int8)
+Date32	Map(String, Int8)
+Date32	Map(String, Int16)
+Date32	LowCardinality(String)
+Date32	LowCardinality(Nullable(String))
+Date32	LowCardinality(FixedString(3))
+Date32	Variant(Int8, String)
+Date32	Variant(Array(Int8), UInt64)
+Date32	Dynamic
+Date32	JSON
+Date32	Point
+Date32	Ring
+Date32	LineString
+DateTime	UInt8
+DateTime	UInt16
+DateTime	UInt32
+DateTime	UInt64
+DateTime	UInt128
+DateTime	UInt256
+DateTime	Int8
+DateTime	Int16
+DateTime	Int32
+DateTime	Int64
+DateTime	Int128
+DateTime	Int256
+DateTime	BFloat16
+DateTime	Float32
+DateTime	Float64
+DateTime	Decimal(9, 2)
+DateTime	Decimal(18, 4)
+DateTime	Decimal(38, 10)
+DateTime	Decimal(76, 20)
+DateTime	Bool
+DateTime	String
+DateTime	FixedString(3)
+DateTime	FixedString(5)
+DateTime	Date
+DateTime	Date32
+DateTime	DateTime
+DateTime	DateTime('UTC')
+DateTime	DateTime64(3)
+DateTime	DateTime64(6, 'UTC')
+DateTime	Time
+DateTime	Time64(3)
+DateTime	UUID
+DateTime	IPv4
+DateTime	IPv6
+DateTime	Enum8('a' = 1)
+DateTime	Enum8('b' = 2)
+DateTime	Enum16('a' = 1)
+DateTime	IntervalDay
+DateTime	IntervalSecond
+DateTime	Nullable(Int8)
+DateTime	Nullable(String)
+DateTime	Nullable(Nothing)
+DateTime	Array(Int8)
+DateTime	Array(String)
+DateTime	Array(Nothing)
+DateTime	Array(Nullable(Int8))
+DateTime	Tuple(Int8)
+DateTime	Tuple(Int8, String)
+DateTime	Tuple(a Int8)
+DateTime	Tuple(b Int8)
+DateTime	Map(String, Int8)
+DateTime	Map(String, Int16)
+DateTime	LowCardinality(String)
+DateTime	LowCardinality(Nullable(String))
+DateTime	LowCardinality(FixedString(3))
+DateTime	Variant(Int8, String)
+DateTime	Variant(Array(Int8), UInt64)
+DateTime	Dynamic
+DateTime	JSON
+DateTime	Point
+DateTime	Ring
+DateTime	LineString
+DateTime('UTC')	UInt8
+DateTime('UTC')	UInt16
+DateTime('UTC')	UInt32
+DateTime('UTC')	UInt64
+DateTime('UTC')	UInt128
+DateTime('UTC')	UInt256
+DateTime('UTC')	Int8
+DateTime('UTC')	Int16
+DateTime('UTC')	Int32
+DateTime('UTC')	Int64
+DateTime('UTC')	Int128
+DateTime('UTC')	Int256
+DateTime('UTC')	BFloat16
+DateTime('UTC')	Float32
+DateTime('UTC')	Float64
+DateTime('UTC')	Decimal(9, 2)
+DateTime('UTC')	Decimal(18, 4)
+DateTime('UTC')	Decimal(38, 10)
+DateTime('UTC')	Decimal(76, 20)
+DateTime('UTC')	Bool
+DateTime('UTC')	String
+DateTime('UTC')	FixedString(3)
+DateTime('UTC')	FixedString(5)
+DateTime('UTC')	Date
+DateTime('UTC')	Date32
+DateTime('UTC')	DateTime
+DateTime('UTC')	DateTime('UTC')
+DateTime('UTC')	DateTime64(3)
+DateTime('UTC')	DateTime64(6, 'UTC')
+DateTime('UTC')	Time
+DateTime('UTC')	Time64(3)
+DateTime('UTC')	UUID
+DateTime('UTC')	IPv4
+DateTime('UTC')	IPv6
+DateTime('UTC')	Enum8('a' = 1)
+DateTime('UTC')	Enum8('b' = 2)
+DateTime('UTC')	Enum16('a' = 1)
+DateTime('UTC')	IntervalDay
+DateTime('UTC')	IntervalSecond
+DateTime('UTC')	Nullable(Int8)
+DateTime('UTC')	Nullable(String)
+DateTime('UTC')	Nullable(Nothing)
+DateTime('UTC')	Array(Int8)
+DateTime('UTC')	Array(String)
+DateTime('UTC')	Array(Nothing)
+DateTime('UTC')	Array(Nullable(Int8))
+DateTime('UTC')	Tuple(Int8)
+DateTime('UTC')	Tuple(Int8, String)
+DateTime('UTC')	Tuple(a Int8)
+DateTime('UTC')	Tuple(b Int8)
+DateTime('UTC')	Map(String, Int8)
+DateTime('UTC')	Map(String, Int16)
+DateTime('UTC')	LowCardinality(String)
+DateTime('UTC')	LowCardinality(Nullable(String))
+DateTime('UTC')	LowCardinality(FixedString(3))
+DateTime('UTC')	Variant(Int8, String)
+DateTime('UTC')	Variant(Array(Int8), UInt64)
+DateTime('UTC')	Dynamic
+DateTime('UTC')	JSON
+DateTime('UTC')	Point
+DateTime('UTC')	Ring
+DateTime('UTC')	LineString
+DateTime64(3)	UInt8
+DateTime64(3)	UInt16
+DateTime64(3)	UInt32
+DateTime64(3)	UInt64
+DateTime64(3)	UInt128
+DateTime64(3)	UInt256
+DateTime64(3)	Int8
+DateTime64(3)	Int16
+DateTime64(3)	Int32
+DateTime64(3)	Int64
+DateTime64(3)	Int128
+DateTime64(3)	Int256
+DateTime64(3)	BFloat16
+DateTime64(3)	Float32
+DateTime64(3)	Float64
+DateTime64(3)	Decimal(9, 2)
+DateTime64(3)	Decimal(18, 4)
+DateTime64(3)	Decimal(38, 10)
+DateTime64(3)	Decimal(76, 20)
+DateTime64(3)	Bool
+DateTime64(3)	String
+DateTime64(3)	FixedString(3)
+DateTime64(3)	FixedString(5)
+DateTime64(3)	Date
+DateTime64(3)	Date32
+DateTime64(3)	DateTime
+DateTime64(3)	DateTime('UTC')
+DateTime64(3)	DateTime64(3)
+DateTime64(3)	DateTime64(6, 'UTC')
+DateTime64(3)	Time
+DateTime64(3)	Time64(3)
+DateTime64(3)	UUID
+DateTime64(3)	IPv4
+DateTime64(3)	IPv6
+DateTime64(3)	Enum8('a' = 1)
+DateTime64(3)	Enum8('b' = 2)
+DateTime64(3)	Enum16('a' = 1)
+DateTime64(3)	IntervalDay
+DateTime64(3)	IntervalSecond
+DateTime64(3)	Nullable(Int8)
+DateTime64(3)	Nullable(String)
+DateTime64(3)	Nullable(Nothing)
+DateTime64(3)	Array(Int8)
+DateTime64(3)	Array(String)
+DateTime64(3)	Array(Nothing)
+DateTime64(3)	Array(Nullable(Int8))
+DateTime64(3)	Tuple(Int8)
+DateTime64(3)	Tuple(Int8, String)
+DateTime64(3)	Tuple(a Int8)
+DateTime64(3)	Tuple(b Int8)
+DateTime64(3)	Map(String, Int8)
+DateTime64(3)	Map(String, Int16)
+DateTime64(3)	LowCardinality(String)
+DateTime64(3)	LowCardinality(Nullable(String))
+DateTime64(3)	LowCardinality(FixedString(3))
+DateTime64(3)	Variant(Int8, String)
+DateTime64(3)	Variant(Array(Int8), UInt64)
+DateTime64(3)	Dynamic
+DateTime64(3)	JSON
+DateTime64(3)	Point
+DateTime64(3)	Ring
+DateTime64(3)	LineString
+DateTime64(6, 'UTC')	UInt8
+DateTime64(6, 'UTC')	UInt16
+DateTime64(6, 'UTC')	UInt32
+DateTime64(6, 'UTC')	UInt64
+DateTime64(6, 'UTC')	UInt128
+DateTime64(6, 'UTC')	UInt256
+DateTime64(6, 'UTC')	Int8
+DateTime64(6, 'UTC')	Int16
+DateTime64(6, 'UTC')	Int32
+DateTime64(6, 'UTC')	Int64
+DateTime64(6, 'UTC')	Int128
+DateTime64(6, 'UTC')	Int256
+DateTime64(6, 'UTC')	BFloat16
+DateTime64(6, 'UTC')	Float32
+DateTime64(6, 'UTC')	Float64
+DateTime64(6, 'UTC')	Decimal(9, 2)
+DateTime64(6, 'UTC')	Decimal(18, 4)
+DateTime64(6, 'UTC')	Decimal(38, 10)
+DateTime64(6, 'UTC')	Decimal(76, 20)
+DateTime64(6, 'UTC')	Bool
+DateTime64(6, 'UTC')	String
+DateTime64(6, 'UTC')	FixedString(3)
+DateTime64(6, 'UTC')	FixedString(5)
+DateTime64(6, 'UTC')	Date
+DateTime64(6, 'UTC')	Date32
+DateTime64(6, 'UTC')	DateTime
+DateTime64(6, 'UTC')	DateTime('UTC')
+DateTime64(6, 'UTC')	DateTime64(3)
+DateTime64(6, 'UTC')	DateTime64(6, 'UTC')
+DateTime64(6, 'UTC')	Time
+DateTime64(6, 'UTC')	Time64(3)
+DateTime64(6, 'UTC')	UUID
+DateTime64(6, 'UTC')	IPv4
+DateTime64(6, 'UTC')	IPv6
+DateTime64(6, 'UTC')	Enum8('a' = 1)
+DateTime64(6, 'UTC')	Enum8('b' = 2)
+DateTime64(6, 'UTC')	Enum16('a' = 1)
+DateTime64(6, 'UTC')	IntervalDay
+DateTime64(6, 'UTC')	IntervalSecond
+DateTime64(6, 'UTC')	Nullable(Int8)
+DateTime64(6, 'UTC')	Nullable(String)
+DateTime64(6, 'UTC')	Nullable(Nothing)
+DateTime64(6, 'UTC')	Array(Int8)
+DateTime64(6, 'UTC')	Array(String)
+DateTime64(6, 'UTC')	Array(Nothing)
+DateTime64(6, 'UTC')	Array(Nullable(Int8))
+DateTime64(6, 'UTC')	Tuple(Int8)
+DateTime64(6, 'UTC')	Tuple(Int8, String)
+DateTime64(6, 'UTC')	Tuple(a Int8)
+DateTime64(6, 'UTC')	Tuple(b Int8)
+DateTime64(6, 'UTC')	Map(String, Int8)
+DateTime64(6, 'UTC')	Map(String, Int16)
+DateTime64(6, 'UTC')	LowCardinality(String)
+DateTime64(6, 'UTC')	LowCardinality(Nullable(String))
+DateTime64(6, 'UTC')	LowCardinality(FixedString(3))
+DateTime64(6, 'UTC')	Variant(Int8, String)
+DateTime64(6, 'UTC')	Variant(Array(Int8), UInt64)
+DateTime64(6, 'UTC')	Dynamic
+DateTime64(6, 'UTC')	JSON
+DateTime64(6, 'UTC')	Point
+DateTime64(6, 'UTC')	Ring
+DateTime64(6, 'UTC')	LineString
+Time	UInt8
+Time	UInt16
+Time	UInt32
+Time	UInt64
+Time	UInt128
+Time	UInt256
+Time	Int8
+Time	Int16
+Time	Int32
+Time	Int64
+Time	Int128
+Time	Int256
+Time	BFloat16
+Time	Float32
+Time	Float64
+Time	Decimal(9, 2)
+Time	Decimal(18, 4)
+Time	Decimal(38, 10)
+Time	Decimal(76, 20)
+Time	Bool
+Time	String
+Time	FixedString(3)
+Time	FixedString(5)
+Time	Date
+Time	Date32
+Time	DateTime
+Time	DateTime('UTC')
+Time	DateTime64(3)
+Time	DateTime64(6, 'UTC')
+Time	Time
+Time	Time64(3)
+Time	UUID
+Time	IPv4
+Time	IPv6
+Time	Enum8('a' = 1)
+Time	Enum8('b' = 2)
+Time	Enum16('a' = 1)
+Time	IntervalDay
+Time	IntervalSecond
+Time	Nullable(Int8)
+Time	Nullable(String)
+Time	Nullable(Nothing)
+Time	Array(Int8)
+Time	Array(String)
+Time	Array(Nothing)
+Time	Array(Nullable(Int8))
+Time	Tuple(Int8)
+Time	Tuple(Int8, String)
+Time	Tuple(a Int8)
+Time	Tuple(b Int8)
+Time	Map(String, Int8)
+Time	Map(String, Int16)
+Time	LowCardinality(String)
+Time	LowCardinality(Nullable(String))
+Time	LowCardinality(FixedString(3))
+Time	Variant(Int8, String)
+Time	Variant(Array(Int8), UInt64)
+Time	Dynamic
+Time	JSON
+Time	Point
+Time	Ring
+Time	LineString
+Time64(3)	UInt8
+Time64(3)	UInt16
+Time64(3)	UInt32
+Time64(3)	UInt64
+Time64(3)	UInt128
+Time64(3)	UInt256
+Time64(3)	Int8
+Time64(3)	Int16
+Time64(3)	Int32
+Time64(3)	Int64
+Time64(3)	Int128
+Time64(3)	Int256
+Time64(3)	BFloat16
+Time64(3)	Float32
+Time64(3)	Float64
+Time64(3)	Decimal(9, 2)
+Time64(3)	Decimal(18, 4)
+Time64(3)	Decimal(38, 10)
+Time64(3)	Decimal(76, 20)
+Time64(3)	Bool
+Time64(3)	String
+Time64(3)	FixedString(3)
+Time64(3)	FixedString(5)
+Time64(3)	Date
+Time64(3)	Date32
+Time64(3)	DateTime
+Time64(3)	DateTime('UTC')
+Time64(3)	DateTime64(3)
+Time64(3)	DateTime64(6, 'UTC')
+Time64(3)	Time
+Time64(3)	Time64(3)
+Time64(3)	UUID
+Time64(3)	IPv4
+Time64(3)	IPv6
+Time64(3)	Enum8('a' = 1)
+Time64(3)	Enum8('b' = 2)
+Time64(3)	Enum16('a' = 1)
+Time64(3)	IntervalDay
+Time64(3)	IntervalSecond
+Time64(3)	Nullable(Int8)
+Time64(3)	Nullable(String)
+Time64(3)	Nullable(Nothing)
+Time64(3)	Array(Int8)
+Time64(3)	Array(String)
+Time64(3)	Array(Nothing)
+Time64(3)	Array(Nullable(Int8))
+Time64(3)	Tuple(Int8)
+Time64(3)	Tuple(Int8, String)
+Time64(3)	Tuple(a Int8)
+Time64(3)	Tuple(b Int8)
+Time64(3)	Map(String, Int8)
+Time64(3)	Map(String, Int16)
+Time64(3)	LowCardinality(String)
+Time64(3)	LowCardinality(Nullable(String))
+Time64(3)	LowCardinality(FixedString(3))
+Time64(3)	Variant(Int8, String)
+Time64(3)	Variant(Array(Int8), UInt64)
+Time64(3)	Dynamic
+Time64(3)	JSON
+Time64(3)	Point
+Time64(3)	Ring
+Time64(3)	LineString
+UUID	UInt8
+UUID	UInt16
+UUID	UInt32
+UUID	UInt64
+UUID	UInt128
+UUID	UInt256
+UUID	Int8
+UUID	Int16
+UUID	Int32
+UUID	Int64
+UUID	Int128
+UUID	Int256
+UUID	BFloat16
+UUID	Float32
+UUID	Float64
+UUID	Decimal(9, 2)
+UUID	Decimal(18, 4)
+UUID	Decimal(38, 10)
+UUID	Decimal(76, 20)
+UUID	Bool
+UUID	String
+UUID	FixedString(3)
+UUID	FixedString(5)
+UUID	Date
+UUID	Date32
+UUID	DateTime
+UUID	DateTime('UTC')
+UUID	DateTime64(3)
+UUID	DateTime64(6, 'UTC')
+UUID	Time
+UUID	Time64(3)
+UUID	UUID
+UUID	IPv4
+UUID	IPv6
+UUID	Enum8('a' = 1)
+UUID	Enum8('b' = 2)
+UUID	Enum16('a' = 1)
+UUID	IntervalDay
+UUID	IntervalSecond
+UUID	Nullable(Int8)
+UUID	Nullable(String)
+UUID	Nullable(Nothing)
+UUID	Array(Int8)
+UUID	Array(String)
+UUID	Array(Nothing)
+UUID	Array(Nullable(Int8))
+UUID	Tuple(Int8)
+UUID	Tuple(Int8, String)
+UUID	Tuple(a Int8)
+UUID	Tuple(b Int8)
+UUID	Map(String, Int8)
+UUID	Map(String, Int16)
+UUID	LowCardinality(String)
+UUID	LowCardinality(Nullable(String))
+UUID	LowCardinality(FixedString(3))
+UUID	Variant(Int8, String)
+UUID	Variant(Array(Int8), UInt64)
+UUID	Dynamic
+UUID	JSON
+UUID	Point
+UUID	Ring
+UUID	LineString
+IPv4	UInt8
+IPv4	UInt16
+IPv4	UInt32
+IPv4	UInt64
+IPv4	UInt128
+IPv4	UInt256
+IPv4	Int8
+IPv4	Int16
+IPv4	Int32
+IPv4	Int64
+IPv4	Int128
+IPv4	Int256
+IPv4	BFloat16
+IPv4	Float32
+IPv4	Float64
+IPv4	Decimal(9, 2)
+IPv4	Decimal(18, 4)
+IPv4	Decimal(38, 10)
+IPv4	Decimal(76, 20)
+IPv4	Bool
+IPv4	String
+IPv4	FixedString(3)
+IPv4	FixedString(5)
+IPv4	Date
+IPv4	Date32
+IPv4	DateTime
+IPv4	DateTime('UTC')
+IPv4	DateTime64(3)
+IPv4	DateTime64(6, 'UTC')
+IPv4	Time
+IPv4	Time64(3)
+IPv4	UUID
+IPv4	IPv4
+IPv4	IPv6
+IPv4	Enum8('a' = 1)
+IPv4	Enum8('b' = 2)
+IPv4	Enum16('a' = 1)
+IPv4	IntervalDay
+IPv4	IntervalSecond
+IPv4	Nullable(Int8)
+IPv4	Nullable(String)
+IPv4	Nullable(Nothing)
+IPv4	Array(Int8)
+IPv4	Array(String)
+IPv4	Array(Nothing)
+IPv4	Array(Nullable(Int8))
+IPv4	Tuple(Int8)
+IPv4	Tuple(Int8, String)
+IPv4	Tuple(a Int8)
+IPv4	Tuple(b Int8)
+IPv4	Map(String, Int8)
+IPv4	Map(String, Int16)
+IPv4	LowCardinality(String)
+IPv4	LowCardinality(Nullable(String))
+IPv4	LowCardinality(FixedString(3))
+IPv4	Variant(Int8, String)
+IPv4	Variant(Array(Int8), UInt64)
+IPv4	Dynamic
+IPv4	JSON
+IPv4	Point
+IPv4	Ring
+IPv4	LineString
+IPv6	UInt8
+IPv6	UInt16
+IPv6	UInt32
+IPv6	UInt64
+IPv6	UInt128
+IPv6	UInt256
+IPv6	Int8
+IPv6	Int16
+IPv6	Int32
+IPv6	Int64
+IPv6	Int128
+IPv6	Int256
+IPv6	BFloat16
+IPv6	Float32
+IPv6	Float64
+IPv6	Decimal(9, 2)
+IPv6	Decimal(18, 4)
+IPv6	Decimal(38, 10)
+IPv6	Decimal(76, 20)
+IPv6	Bool
+IPv6	String
+IPv6	FixedString(3)
+IPv6	FixedString(5)
+IPv6	Date
+IPv6	Date32
+IPv6	DateTime
+IPv6	DateTime('UTC')
+IPv6	DateTime64(3)
+IPv6	DateTime64(6, 'UTC')
+IPv6	Time
+IPv6	Time64(3)
+IPv6	UUID
+IPv6	IPv4
+IPv6	IPv6
+IPv6	Enum8('a' = 1)
+IPv6	Enum8('b' = 2)
+IPv6	Enum16('a' = 1)
+IPv6	IntervalDay
+IPv6	IntervalSecond
+IPv6	Nullable(Int8)
+IPv6	Nullable(String)
+IPv6	Nullable(Nothing)
+IPv6	Array(Int8)
+IPv6	Array(String)
+IPv6	Array(Nothing)
+IPv6	Array(Nullable(Int8))
+IPv6	Tuple(Int8)
+IPv6	Tuple(Int8, String)
+IPv6	Tuple(a Int8)
+IPv6	Tuple(b Int8)
+IPv6	Map(String, Int8)
+IPv6	Map(String, Int16)
+IPv6	LowCardinality(String)
+IPv6	LowCardinality(Nullable(String))
+IPv6	LowCardinality(FixedString(3))
+IPv6	Variant(Int8, String)
+IPv6	Variant(Array(Int8), UInt64)
+IPv6	Dynamic
+IPv6	JSON
+IPv6	Point
+IPv6	Ring
+IPv6	LineString
+Enum8('a' = 1)	UInt8
+Enum8('a' = 1)	UInt16
+Enum8('a' = 1)	UInt32
+Enum8('a' = 1)	UInt64
+Enum8('a' = 1)	UInt128
+Enum8('a' = 1)	UInt256
+Enum8('a' = 1)	Int8
+Enum8('a' = 1)	Int16
+Enum8('a' = 1)	Int32
+Enum8('a' = 1)	Int64
+Enum8('a' = 1)	Int128
+Enum8('a' = 1)	Int256
+Enum8('a' = 1)	BFloat16
+Enum8('a' = 1)	Float32
+Enum8('a' = 1)	Float64
+Enum8('a' = 1)	Decimal(9, 2)
+Enum8('a' = 1)	Decimal(18, 4)
+Enum8('a' = 1)	Decimal(38, 10)
+Enum8('a' = 1)	Decimal(76, 20)
+Enum8('a' = 1)	Bool
+Enum8('a' = 1)	String
+Enum8('a' = 1)	FixedString(3)
+Enum8('a' = 1)	FixedString(5)
+Enum8('a' = 1)	Date
+Enum8('a' = 1)	Date32
+Enum8('a' = 1)	DateTime
+Enum8('a' = 1)	DateTime('UTC')
+Enum8('a' = 1)	DateTime64(3)
+Enum8('a' = 1)	DateTime64(6, 'UTC')
+Enum8('a' = 1)	Time
+Enum8('a' = 1)	Time64(3)
+Enum8('a' = 1)	UUID
+Enum8('a' = 1)	IPv4
+Enum8('a' = 1)	IPv6
+Enum8('a' = 1)	Enum8('a' = 1)
+Enum8('a' = 1)	Enum8('b' = 2)
+Enum8('a' = 1)	Enum16('a' = 1)
+Enum8('a' = 1)	IntervalDay
+Enum8('a' = 1)	IntervalSecond
+Enum8('a' = 1)	Nullable(Int8)
+Enum8('a' = 1)	Nullable(String)
+Enum8('a' = 1)	Nullable(Nothing)
+Enum8('a' = 1)	Array(Int8)
+Enum8('a' = 1)	Array(String)
+Enum8('a' = 1)	Array(Nothing)
+Enum8('a' = 1)	Array(Nullable(Int8))
+Enum8('a' = 1)	Tuple(Int8)
+Enum8('a' = 1)	Tuple(Int8, String)
+Enum8('a' = 1)	Tuple(a Int8)
+Enum8('a' = 1)	Tuple(b Int8)
+Enum8('a' = 1)	Map(String, Int8)
+Enum8('a' = 1)	Map(String, Int16)
+Enum8('a' = 1)	LowCardinality(String)
+Enum8('a' = 1)	LowCardinality(Nullable(String))
+Enum8('a' = 1)	LowCardinality(FixedString(3))
+Enum8('a' = 1)	Variant(Int8, String)
+Enum8('a' = 1)	Variant(Array(Int8), UInt64)
+Enum8('a' = 1)	Dynamic
+Enum8('a' = 1)	JSON
+Enum8('a' = 1)	Point
+Enum8('a' = 1)	Ring
+Enum8('a' = 1)	LineString
+Enum8('b' = 2)	UInt8
+Enum8('b' = 2)	UInt16
+Enum8('b' = 2)	UInt32
+Enum8('b' = 2)	UInt64
+Enum8('b' = 2)	UInt128
+Enum8('b' = 2)	UInt256
+Enum8('b' = 2)	Int8
+Enum8('b' = 2)	Int16
+Enum8('b' = 2)	Int32
+Enum8('b' = 2)	Int64
+Enum8('b' = 2)	Int128
+Enum8('b' = 2)	Int256
+Enum8('b' = 2)	BFloat16
+Enum8('b' = 2)	Float32
+Enum8('b' = 2)	Float64
+Enum8('b' = 2)	Decimal(9, 2)
+Enum8('b' = 2)	Decimal(18, 4)
+Enum8('b' = 2)	Decimal(38, 10)
+Enum8('b' = 2)	Decimal(76, 20)
+Enum8('b' = 2)	Bool
+Enum8('b' = 2)	String
+Enum8('b' = 2)	FixedString(3)
+Enum8('b' = 2)	FixedString(5)
+Enum8('b' = 2)	Date
+Enum8('b' = 2)	Date32
+Enum8('b' = 2)	DateTime
+Enum8('b' = 2)	DateTime('UTC')
+Enum8('b' = 2)	DateTime64(3)
+Enum8('b' = 2)	DateTime64(6, 'UTC')
+Enum8('b' = 2)	Time
+Enum8('b' = 2)	Time64(3)
+Enum8('b' = 2)	UUID
+Enum8('b' = 2)	IPv4
+Enum8('b' = 2)	IPv6
+Enum8('b' = 2)	Enum8('a' = 1)
+Enum8('b' = 2)	Enum8('b' = 2)
+Enum8('b' = 2)	Enum16('a' = 1)
+Enum8('b' = 2)	IntervalDay
+Enum8('b' = 2)	IntervalSecond
+Enum8('b' = 2)	Nullable(Int8)
+Enum8('b' = 2)	Nullable(String)
+Enum8('b' = 2)	Nullable(Nothing)
+Enum8('b' = 2)	Array(Int8)
+Enum8('b' = 2)	Array(String)
+Enum8('b' = 2)	Array(Nothing)
+Enum8('b' = 2)	Array(Nullable(Int8))
+Enum8('b' = 2)	Tuple(Int8)
+Enum8('b' = 2)	Tuple(Int8, String)
+Enum8('b' = 2)	Tuple(a Int8)
+Enum8('b' = 2)	Tuple(b Int8)
+Enum8('b' = 2)	Map(String, Int8)
+Enum8('b' = 2)	Map(String, Int16)
+Enum8('b' = 2)	LowCardinality(String)
+Enum8('b' = 2)	LowCardinality(Nullable(String))
+Enum8('b' = 2)	LowCardinality(FixedString(3))
+Enum8('b' = 2)	Variant(Int8, String)
+Enum8('b' = 2)	Variant(Array(Int8), UInt64)
+Enum8('b' = 2)	Dynamic
+Enum8('b' = 2)	JSON
+Enum8('b' = 2)	Point
+Enum8('b' = 2)	Ring
+Enum8('b' = 2)	LineString
+Enum16('a' = 1)	UInt8
+Enum16('a' = 1)	UInt16
+Enum16('a' = 1)	UInt32
+Enum16('a' = 1)	UInt64
+Enum16('a' = 1)	UInt128
+Enum16('a' = 1)	UInt256
+Enum16('a' = 1)	Int8
+Enum16('a' = 1)	Int16
+Enum16('a' = 1)	Int32
+Enum16('a' = 1)	Int64
+Enum16('a' = 1)	Int128
+Enum16('a' = 1)	Int256
+Enum16('a' = 1)	BFloat16
+Enum16('a' = 1)	Float32
+Enum16('a' = 1)	Float64
+Enum16('a' = 1)	Decimal(9, 2)
+Enum16('a' = 1)	Decimal(18, 4)
+Enum16('a' = 1)	Decimal(38, 10)
+Enum16('a' = 1)	Decimal(76, 20)
+Enum16('a' = 1)	Bool
+Enum16('a' = 1)	String
+Enum16('a' = 1)	FixedString(3)
+Enum16('a' = 1)	FixedString(5)
+Enum16('a' = 1)	Date
+Enum16('a' = 1)	Date32
+Enum16('a' = 1)	DateTime
+Enum16('a' = 1)	DateTime('UTC')
+Enum16('a' = 1)	DateTime64(3)
+Enum16('a' = 1)	DateTime64(6, 'UTC')
+Enum16('a' = 1)	Time
+Enum16('a' = 1)	Time64(3)
+Enum16('a' = 1)	UUID
+Enum16('a' = 1)	IPv4
+Enum16('a' = 1)	IPv6
+Enum16('a' = 1)	Enum8('a' = 1)
+Enum16('a' = 1)	Enum8('b' = 2)
+Enum16('a' = 1)	Enum16('a' = 1)
+Enum16('a' = 1)	IntervalDay
+Enum16('a' = 1)	IntervalSecond
+Enum16('a' = 1)	Nullable(Int8)
+Enum16('a' = 1)	Nullable(String)
+Enum16('a' = 1)	Nullable(Nothing)
+Enum16('a' = 1)	Array(Int8)
+Enum16('a' = 1)	Array(String)
+Enum16('a' = 1)	Array(Nothing)
+Enum16('a' = 1)	Array(Nullable(Int8))
+Enum16('a' = 1)	Tuple(Int8)
+Enum16('a' = 1)	Tuple(Int8, String)
+Enum16('a' = 1)	Tuple(a Int8)
+Enum16('a' = 1)	Tuple(b Int8)
+Enum16('a' = 1)	Map(String, Int8)
+Enum16('a' = 1)	Map(String, Int16)
+Enum16('a' = 1)	LowCardinality(String)
+Enum16('a' = 1)	LowCardinality(Nullable(String))
+Enum16('a' = 1)	LowCardinality(FixedString(3))
+Enum16('a' = 1)	Variant(Int8, String)
+Enum16('a' = 1)	Variant(Array(Int8), UInt64)
+Enum16('a' = 1)	Dynamic
+Enum16('a' = 1)	JSON
+Enum16('a' = 1)	Point
+Enum16('a' = 1)	Ring
+Enum16('a' = 1)	LineString
+IntervalDay	UInt8
+IntervalDay	UInt16
+IntervalDay	UInt32
+IntervalDay	UInt64
+IntervalDay	UInt128
+IntervalDay	UInt256
+IntervalDay	Int8
+IntervalDay	Int16
+IntervalDay	Int32
+IntervalDay	Int64
+IntervalDay	Int128
+IntervalDay	Int256
+IntervalDay	BFloat16
+IntervalDay	Float32
+IntervalDay	Float64
+IntervalDay	Decimal(9, 2)
+IntervalDay	Decimal(18, 4)
+IntervalDay	Decimal(38, 10)
+IntervalDay	Decimal(76, 20)
+IntervalDay	Bool
+IntervalDay	String
+IntervalDay	FixedString(3)
+IntervalDay	FixedString(5)
+IntervalDay	Date
+IntervalDay	Date32
+IntervalDay	DateTime
+IntervalDay	DateTime('UTC')
+IntervalDay	DateTime64(3)
+IntervalDay	DateTime64(6, 'UTC')
+IntervalDay	Time
+IntervalDay	Time64(3)
+IntervalDay	UUID
+IntervalDay	IPv4
+IntervalDay	IPv6
+IntervalDay	Enum8('a' = 1)
+IntervalDay	Enum8('b' = 2)
+IntervalDay	Enum16('a' = 1)
+IntervalDay	IntervalDay
+IntervalDay	IntervalSecond
+IntervalDay	Nullable(Int8)
+IntervalDay	Nullable(String)
+IntervalDay	Nullable(Nothing)
+IntervalDay	Array(Int8)
+IntervalDay	Array(String)
+IntervalDay	Array(Nothing)
+IntervalDay	Array(Nullable(Int8))
+IntervalDay	Tuple(Int8)
+IntervalDay	Tuple(Int8, String)
+IntervalDay	Tuple(a Int8)
+IntervalDay	Tuple(b Int8)
+IntervalDay	Map(String, Int8)
+IntervalDay	Map(String, Int16)
+IntervalDay	LowCardinality(String)
+IntervalDay	LowCardinality(Nullable(String))
+IntervalDay	LowCardinality(FixedString(3))
+IntervalDay	Variant(Int8, String)
+IntervalDay	Variant(Array(Int8), UInt64)
+IntervalDay	Dynamic
+IntervalDay	JSON
+IntervalDay	Point
+IntervalDay	Ring
+IntervalDay	LineString
+IntervalSecond	UInt8
+IntervalSecond	UInt16
+IntervalSecond	UInt32
+IntervalSecond	UInt64
+IntervalSecond	UInt128
+IntervalSecond	UInt256
+IntervalSecond	Int8
+IntervalSecond	Int16
+IntervalSecond	Int32
+IntervalSecond	Int64
+IntervalSecond	Int128
+IntervalSecond	Int256
+IntervalSecond	BFloat16
+IntervalSecond	Float32
+IntervalSecond	Float64
+IntervalSecond	Decimal(9, 2)
+IntervalSecond	Decimal(18, 4)
+IntervalSecond	Decimal(38, 10)
+IntervalSecond	Decimal(76, 20)
+IntervalSecond	Bool
+IntervalSecond	String
+IntervalSecond	FixedString(3)
+IntervalSecond	FixedString(5)
+IntervalSecond	Date
+IntervalSecond	Date32
+IntervalSecond	DateTime
+IntervalSecond	DateTime('UTC')
+IntervalSecond	DateTime64(3)
+IntervalSecond	DateTime64(6, 'UTC')
+IntervalSecond	Time
+IntervalSecond	Time64(3)
+IntervalSecond	UUID
+IntervalSecond	IPv4
+IntervalSecond	IPv6
+IntervalSecond	Enum8('a' = 1)
+IntervalSecond	Enum8('b' = 2)
+IntervalSecond	Enum16('a' = 1)
+IntervalSecond	IntervalDay
+IntervalSecond	IntervalSecond
+IntervalSecond	Nullable(Int8)
+IntervalSecond	Nullable(String)
+IntervalSecond	Nullable(Nothing)
+IntervalSecond	Array(Int8)
+IntervalSecond	Array(String)
+IntervalSecond	Array(Nothing)
+IntervalSecond	Array(Nullable(Int8))
+IntervalSecond	Tuple(Int8)
+IntervalSecond	Tuple(Int8, String)
+IntervalSecond	Tuple(a Int8)
+IntervalSecond	Tuple(b Int8)
+IntervalSecond	Map(String, Int8)
+IntervalSecond	Map(String, Int16)
+IntervalSecond	LowCardinality(String)
+IntervalSecond	LowCardinality(Nullable(String))
+IntervalSecond	LowCardinality(FixedString(3))
+IntervalSecond	Variant(Int8, String)
+IntervalSecond	Variant(Array(Int8), UInt64)
+IntervalSecond	Dynamic
+IntervalSecond	JSON
+IntervalSecond	Point
+IntervalSecond	Ring
+IntervalSecond	LineString
+Nullable(Int8)	UInt8
+Nullable(Int8)	UInt16
+Nullable(Int8)	UInt32
+Nullable(Int8)	UInt64
+Nullable(Int8)	UInt128
+Nullable(Int8)	UInt256
+Nullable(Int8)	Int8
+Nullable(Int8)	Int16
+Nullable(Int8)	Int32
+Nullable(Int8)	Int64
+Nullable(Int8)	Int128
+Nullable(Int8)	Int256
+Nullable(Int8)	BFloat16
+Nullable(Int8)	Float32
+Nullable(Int8)	Float64
+Nullable(Int8)	Decimal(9, 2)
+Nullable(Int8)	Decimal(18, 4)
+Nullable(Int8)	Decimal(38, 10)
+Nullable(Int8)	Decimal(76, 20)
+Nullable(Int8)	Bool
+Nullable(Int8)	String
+Nullable(Int8)	FixedString(3)
+Nullable(Int8)	FixedString(5)
+Nullable(Int8)	Date
+Nullable(Int8)	Date32
+Nullable(Int8)	DateTime
+Nullable(Int8)	DateTime('UTC')
+Nullable(Int8)	DateTime64(3)
+Nullable(Int8)	DateTime64(6, 'UTC')
+Nullable(Int8)	Time
+Nullable(Int8)	Time64(3)
+Nullable(Int8)	UUID
+Nullable(Int8)	IPv4
+Nullable(Int8)	IPv6
+Nullable(Int8)	Enum8('a' = 1)
+Nullable(Int8)	Enum8('b' = 2)
+Nullable(Int8)	Enum16('a' = 1)
+Nullable(Int8)	IntervalDay
+Nullable(Int8)	IntervalSecond
+Nullable(Int8)	Nullable(Int8)
+Nullable(Int8)	Nullable(String)
+Nullable(Int8)	Nullable(Nothing)
+Nullable(Int8)	Array(Int8)
+Nullable(Int8)	Array(String)
+Nullable(Int8)	Array(Nothing)
+Nullable(Int8)	Array(Nullable(Int8))
+Nullable(Int8)	Tuple(Int8)
+Nullable(Int8)	Tuple(Int8, String)
+Nullable(Int8)	Tuple(a Int8)
+Nullable(Int8)	Tuple(b Int8)
+Nullable(Int8)	Map(String, Int8)
+Nullable(Int8)	Map(String, Int16)
+Nullable(Int8)	LowCardinality(String)
+Nullable(Int8)	LowCardinality(Nullable(String))
+Nullable(Int8)	LowCardinality(FixedString(3))
+Nullable(Int8)	Variant(Int8, String)
+Nullable(Int8)	Variant(Array(Int8), UInt64)
+Nullable(Int8)	Dynamic
+Nullable(Int8)	JSON
+Nullable(Int8)	Point
+Nullable(Int8)	Ring
+Nullable(Int8)	LineString
+Nullable(String)	UInt8
+Nullable(String)	UInt16
+Nullable(String)	UInt32
+Nullable(String)	UInt64
+Nullable(String)	UInt128
+Nullable(String)	UInt256
+Nullable(String)	Int8
+Nullable(String)	Int16
+Nullable(String)	Int32
+Nullable(String)	Int64
+Nullable(String)	Int128
+Nullable(String)	Int256
+Nullable(String)	BFloat16
+Nullable(String)	Float32
+Nullable(String)	Float64
+Nullable(String)	Decimal(9, 2)
+Nullable(String)	Decimal(18, 4)
+Nullable(String)	Decimal(38, 10)
+Nullable(String)	Decimal(76, 20)
+Nullable(String)	Bool
+Nullable(String)	String
+Nullable(String)	FixedString(3)
+Nullable(String)	FixedString(5)
+Nullable(String)	Date
+Nullable(String)	Date32
+Nullable(String)	DateTime
+Nullable(String)	DateTime('UTC')
+Nullable(String)	DateTime64(3)
+Nullable(String)	DateTime64(6, 'UTC')
+Nullable(String)	Time
+Nullable(String)	Time64(3)
+Nullable(String)	UUID
+Nullable(String)	IPv4
+Nullable(String)	IPv6
+Nullable(String)	Enum8('a' = 1)
+Nullable(String)	Enum8('b' = 2)
+Nullable(String)	Enum16('a' = 1)
+Nullable(String)	IntervalDay
+Nullable(String)	IntervalSecond
+Nullable(String)	Nullable(Int8)
+Nullable(String)	Nullable(String)
+Nullable(String)	Nullable(Nothing)
+Nullable(String)	Array(Int8)
+Nullable(String)	Array(String)
+Nullable(String)	Array(Nothing)
+Nullable(String)	Array(Nullable(Int8))
+Nullable(String)	Tuple(Int8)
+Nullable(String)	Tuple(Int8, String)
+Nullable(String)	Tuple(a Int8)
+Nullable(String)	Tuple(b Int8)
+Nullable(String)	Map(String, Int8)
+Nullable(String)	Map(String, Int16)
+Nullable(String)	LowCardinality(String)
+Nullable(String)	LowCardinality(Nullable(String))
+Nullable(String)	LowCardinality(FixedString(3))
+Nullable(String)	Variant(Int8, String)
+Nullable(String)	Variant(Array(Int8), UInt64)
+Nullable(String)	Dynamic
+Nullable(String)	JSON
+Nullable(String)	Point
+Nullable(String)	Ring
+Nullable(String)	LineString
+Nullable(Nothing)	UInt8
+Nullable(Nothing)	UInt16
+Nullable(Nothing)	UInt32
+Nullable(Nothing)	UInt64
+Nullable(Nothing)	UInt128
+Nullable(Nothing)	UInt256
+Nullable(Nothing)	Int8
+Nullable(Nothing)	Int16
+Nullable(Nothing)	Int32
+Nullable(Nothing)	Int64
+Nullable(Nothing)	Int128
+Nullable(Nothing)	Int256
+Nullable(Nothing)	BFloat16
+Nullable(Nothing)	Float32
+Nullable(Nothing)	Float64
+Nullable(Nothing)	Decimal(9, 2)
+Nullable(Nothing)	Decimal(18, 4)
+Nullable(Nothing)	Decimal(38, 10)
+Nullable(Nothing)	Decimal(76, 20)
+Nullable(Nothing)	Bool
+Nullable(Nothing)	String
+Nullable(Nothing)	FixedString(3)
+Nullable(Nothing)	FixedString(5)
+Nullable(Nothing)	Date
+Nullable(Nothing)	Date32
+Nullable(Nothing)	DateTime
+Nullable(Nothing)	DateTime('UTC')
+Nullable(Nothing)	DateTime64(3)
+Nullable(Nothing)	DateTime64(6, 'UTC')
+Nullable(Nothing)	Time
+Nullable(Nothing)	Time64(3)
+Nullable(Nothing)	UUID
+Nullable(Nothing)	IPv4
+Nullable(Nothing)	IPv6
+Nullable(Nothing)	Enum8('a' = 1)
+Nullable(Nothing)	Enum8('b' = 2)
+Nullable(Nothing)	Enum16('a' = 1)
+Nullable(Nothing)	IntervalDay
+Nullable(Nothing)	IntervalSecond
+Nullable(Nothing)	Nullable(Int8)
+Nullable(Nothing)	Nullable(String)
+Nullable(Nothing)	Nullable(Nothing)
+Nullable(Nothing)	Array(Int8)
+Nullable(Nothing)	Array(String)
+Nullable(Nothing)	Array(Nothing)
+Nullable(Nothing)	Array(Nullable(Int8))
+Nullable(Nothing)	Tuple(Int8)
+Nullable(Nothing)	Tuple(Int8, String)
+Nullable(Nothing)	Tuple(a Int8)
+Nullable(Nothing)	Tuple(b Int8)
+Nullable(Nothing)	Map(String, Int8)
+Nullable(Nothing)	Map(String, Int16)
+Nullable(Nothing)	LowCardinality(String)
+Nullable(Nothing)	LowCardinality(Nullable(String))
+Nullable(Nothing)	LowCardinality(FixedString(3))
+Nullable(Nothing)	Variant(Int8, String)
+Nullable(Nothing)	Variant(Array(Int8), UInt64)
+Nullable(Nothing)	Dynamic
+Nullable(Nothing)	JSON
+Nullable(Nothing)	Point
+Nullable(Nothing)	Ring
+Nullable(Nothing)	LineString
+Array(Int8)	UInt8
+Array(Int8)	UInt16
+Array(Int8)	UInt32
+Array(Int8)	UInt64
+Array(Int8)	UInt128
+Array(Int8)	UInt256
+Array(Int8)	Int8
+Array(Int8)	Int16
+Array(Int8)	Int32
+Array(Int8)	Int64
+Array(Int8)	Int128
+Array(Int8)	Int256
+Array(Int8)	BFloat16
+Array(Int8)	Float32
+Array(Int8)	Float64
+Array(Int8)	Decimal(9, 2)
+Array(Int8)	Decimal(18, 4)
+Array(Int8)	Decimal(38, 10)
+Array(Int8)	Decimal(76, 20)
+Array(Int8)	Bool
+Array(Int8)	String
+Array(Int8)	FixedString(3)
+Array(Int8)	FixedString(5)
+Array(Int8)	Date
+Array(Int8)	Date32
+Array(Int8)	DateTime
+Array(Int8)	DateTime('UTC')
+Array(Int8)	DateTime64(3)
+Array(Int8)	DateTime64(6, 'UTC')
+Array(Int8)	Time
+Array(Int8)	Time64(3)
+Array(Int8)	UUID
+Array(Int8)	IPv4
+Array(Int8)	IPv6
+Array(Int8)	Enum8('a' = 1)
+Array(Int8)	Enum8('b' = 2)
+Array(Int8)	Enum16('a' = 1)
+Array(Int8)	IntervalDay
+Array(Int8)	IntervalSecond
+Array(Int8)	Nullable(Int8)
+Array(Int8)	Nullable(String)
+Array(Int8)	Nullable(Nothing)
+Array(Int8)	Array(Int8)
+Array(Int8)	Array(String)
+Array(Int8)	Array(Nothing)
+Array(Int8)	Array(Nullable(Int8))
+Array(Int8)	Tuple(Int8)
+Array(Int8)	Tuple(Int8, String)
+Array(Int8)	Tuple(a Int8)
+Array(Int8)	Tuple(b Int8)
+Array(Int8)	Map(String, Int8)
+Array(Int8)	Map(String, Int16)
+Array(Int8)	LowCardinality(String)
+Array(Int8)	LowCardinality(Nullable(String))
+Array(Int8)	LowCardinality(FixedString(3))
+Array(Int8)	Variant(Int8, String)
+Array(Int8)	Variant(Array(Int8), UInt64)
+Array(Int8)	Dynamic
+Array(Int8)	JSON
+Array(Int8)	Point
+Array(Int8)	Ring
+Array(Int8)	LineString
+Array(String)	UInt8
+Array(String)	UInt16
+Array(String)	UInt32
+Array(String)	UInt64
+Array(String)	UInt128
+Array(String)	UInt256
+Array(String)	Int8
+Array(String)	Int16
+Array(String)	Int32
+Array(String)	Int64
+Array(String)	Int128
+Array(String)	Int256
+Array(String)	BFloat16
+Array(String)	Float32
+Array(String)	Float64
+Array(String)	Decimal(9, 2)
+Array(String)	Decimal(18, 4)
+Array(String)	Decimal(38, 10)
+Array(String)	Decimal(76, 20)
+Array(String)	Bool
+Array(String)	String
+Array(String)	FixedString(3)
+Array(String)	FixedString(5)
+Array(String)	Date
+Array(String)	Date32
+Array(String)	DateTime
+Array(String)	DateTime('UTC')
+Array(String)	DateTime64(3)
+Array(String)	DateTime64(6, 'UTC')
+Array(String)	Time
+Array(String)	Time64(3)
+Array(String)	UUID
+Array(String)	IPv4
+Array(String)	IPv6
+Array(String)	Enum8('a' = 1)
+Array(String)	Enum8('b' = 2)
+Array(String)	Enum16('a' = 1)
+Array(String)	IntervalDay
+Array(String)	IntervalSecond
+Array(String)	Nullable(Int8)
+Array(String)	Nullable(String)
+Array(String)	Nullable(Nothing)
+Array(String)	Array(Int8)
+Array(String)	Array(String)
+Array(String)	Array(Nothing)
+Array(String)	Array(Nullable(Int8))
+Array(String)	Tuple(Int8)
+Array(String)	Tuple(Int8, String)
+Array(String)	Tuple(a Int8)
+Array(String)	Tuple(b Int8)
+Array(String)	Map(String, Int8)
+Array(String)	Map(String, Int16)
+Array(String)	LowCardinality(String)
+Array(String)	LowCardinality(Nullable(String))
+Array(String)	LowCardinality(FixedString(3))
+Array(String)	Variant(Int8, String)
+Array(String)	Variant(Array(Int8), UInt64)
+Array(String)	Dynamic
+Array(String)	JSON
+Array(String)	Point
+Array(String)	Ring
+Array(String)	LineString
+Array(Nothing)	UInt8
+Array(Nothing)	UInt16
+Array(Nothing)	UInt32
+Array(Nothing)	UInt64
+Array(Nothing)	UInt128
+Array(Nothing)	UInt256
+Array(Nothing)	Int8
+Array(Nothing)	Int16
+Array(Nothing)	Int32
+Array(Nothing)	Int64
+Array(Nothing)	Int128
+Array(Nothing)	Int256
+Array(Nothing)	BFloat16
+Array(Nothing)	Float32
+Array(Nothing)	Float64
+Array(Nothing)	Decimal(9, 2)
+Array(Nothing)	Decimal(18, 4)
+Array(Nothing)	Decimal(38, 10)
+Array(Nothing)	Decimal(76, 20)
+Array(Nothing)	Bool
+Array(Nothing)	String
+Array(Nothing)	FixedString(3)
+Array(Nothing)	FixedString(5)
+Array(Nothing)	Date
+Array(Nothing)	Date32
+Array(Nothing)	DateTime
+Array(Nothing)	DateTime('UTC')
+Array(Nothing)	DateTime64(3)
+Array(Nothing)	DateTime64(6, 'UTC')
+Array(Nothing)	Time
+Array(Nothing)	Time64(3)
+Array(Nothing)	UUID
+Array(Nothing)	IPv4
+Array(Nothing)	IPv6
+Array(Nothing)	Enum8('a' = 1)
+Array(Nothing)	Enum8('b' = 2)
+Array(Nothing)	Enum16('a' = 1)
+Array(Nothing)	IntervalDay
+Array(Nothing)	IntervalSecond
+Array(Nothing)	Nullable(Int8)
+Array(Nothing)	Nullable(String)
+Array(Nothing)	Nullable(Nothing)
+Array(Nothing)	Array(Int8)
+Array(Nothing)	Array(String)
+Array(Nothing)	Array(Nothing)
+Array(Nothing)	Array(Nullable(Int8))
+Array(Nothing)	Tuple(Int8)
+Array(Nothing)	Tuple(Int8, String)
+Array(Nothing)	Tuple(a Int8)
+Array(Nothing)	Tuple(b Int8)
+Array(Nothing)	Map(String, Int8)
+Array(Nothing)	Map(String, Int16)
+Array(Nothing)	LowCardinality(String)
+Array(Nothing)	LowCardinality(Nullable(String))
+Array(Nothing)	LowCardinality(FixedString(3))
+Array(Nothing)	Variant(Int8, String)
+Array(Nothing)	Variant(Array(Int8), UInt64)
+Array(Nothing)	Dynamic
+Array(Nothing)	JSON
+Array(Nothing)	Point
+Array(Nothing)	Ring
+Array(Nothing)	LineString
+Array(Nullable(Int8))	UInt8
+Array(Nullable(Int8))	UInt16
+Array(Nullable(Int8))	UInt32
+Array(Nullable(Int8))	UInt64
+Array(Nullable(Int8))	UInt128
+Array(Nullable(Int8))	UInt256
+Array(Nullable(Int8))	Int8
+Array(Nullable(Int8))	Int16
+Array(Nullable(Int8))	Int32
+Array(Nullable(Int8))	Int64
+Array(Nullable(Int8))	Int128
+Array(Nullable(Int8))	Int256
+Array(Nullable(Int8))	BFloat16
+Array(Nullable(Int8))	Float32
+Array(Nullable(Int8))	Float64
+Array(Nullable(Int8))	Decimal(9, 2)
+Array(Nullable(Int8))	Decimal(18, 4)
+Array(Nullable(Int8))	Decimal(38, 10)
+Array(Nullable(Int8))	Decimal(76, 20)
+Array(Nullable(Int8))	Bool
+Array(Nullable(Int8))	String
+Array(Nullable(Int8))	FixedString(3)
+Array(Nullable(Int8))	FixedString(5)
+Array(Nullable(Int8))	Date
+Array(Nullable(Int8))	Date32
+Array(Nullable(Int8))	DateTime
+Array(Nullable(Int8))	DateTime('UTC')
+Array(Nullable(Int8))	DateTime64(3)
+Array(Nullable(Int8))	DateTime64(6, 'UTC')
+Array(Nullable(Int8))	Time
+Array(Nullable(Int8))	Time64(3)
+Array(Nullable(Int8))	UUID
+Array(Nullable(Int8))	IPv4
+Array(Nullable(Int8))	IPv6
+Array(Nullable(Int8))	Enum8('a' = 1)
+Array(Nullable(Int8))	Enum8('b' = 2)
+Array(Nullable(Int8))	Enum16('a' = 1)
+Array(Nullable(Int8))	IntervalDay
+Array(Nullable(Int8))	IntervalSecond
+Array(Nullable(Int8))	Nullable(Int8)
+Array(Nullable(Int8))	Nullable(String)
+Array(Nullable(Int8))	Nullable(Nothing)
+Array(Nullable(Int8))	Array(Int8)
+Array(Nullable(Int8))	Array(String)
+Array(Nullable(Int8))	Array(Nothing)
+Array(Nullable(Int8))	Array(Nullable(Int8))
+Array(Nullable(Int8))	Tuple(Int8)
+Array(Nullable(Int8))	Tuple(Int8, String)
+Array(Nullable(Int8))	Tuple(a Int8)
+Array(Nullable(Int8))	Tuple(b Int8)
+Array(Nullable(Int8))	Map(String, Int8)
+Array(Nullable(Int8))	Map(String, Int16)
+Array(Nullable(Int8))	LowCardinality(String)
+Array(Nullable(Int8))	LowCardinality(Nullable(String))
+Array(Nullable(Int8))	LowCardinality(FixedString(3))
+Array(Nullable(Int8))	Variant(Int8, String)
+Array(Nullable(Int8))	Variant(Array(Int8), UInt64)
+Array(Nullable(Int8))	Dynamic
+Array(Nullable(Int8))	JSON
+Array(Nullable(Int8))	Point
+Array(Nullable(Int8))	Ring
+Array(Nullable(Int8))	LineString
+Tuple(Int8)	UInt8
+Tuple(Int8)	UInt16
+Tuple(Int8)	UInt32
+Tuple(Int8)	UInt64
+Tuple(Int8)	UInt128
+Tuple(Int8)	UInt256
+Tuple(Int8)	Int8
+Tuple(Int8)	Int16
+Tuple(Int8)	Int32
+Tuple(Int8)	Int64
+Tuple(Int8)	Int128
+Tuple(Int8)	Int256
+Tuple(Int8)	BFloat16
+Tuple(Int8)	Float32
+Tuple(Int8)	Float64
+Tuple(Int8)	Decimal(9, 2)
+Tuple(Int8)	Decimal(18, 4)
+Tuple(Int8)	Decimal(38, 10)
+Tuple(Int8)	Decimal(76, 20)
+Tuple(Int8)	Bool
+Tuple(Int8)	String
+Tuple(Int8)	FixedString(3)
+Tuple(Int8)	FixedString(5)
+Tuple(Int8)	Date
+Tuple(Int8)	Date32
+Tuple(Int8)	DateTime
+Tuple(Int8)	DateTime('UTC')
+Tuple(Int8)	DateTime64(3)
+Tuple(Int8)	DateTime64(6, 'UTC')
+Tuple(Int8)	Time
+Tuple(Int8)	Time64(3)
+Tuple(Int8)	UUID
+Tuple(Int8)	IPv4
+Tuple(Int8)	IPv6
+Tuple(Int8)	Enum8('a' = 1)
+Tuple(Int8)	Enum8('b' = 2)
+Tuple(Int8)	Enum16('a' = 1)
+Tuple(Int8)	IntervalDay
+Tuple(Int8)	IntervalSecond
+Tuple(Int8)	Nullable(Int8)
+Tuple(Int8)	Nullable(String)
+Tuple(Int8)	Nullable(Nothing)
+Tuple(Int8)	Array(Int8)
+Tuple(Int8)	Array(String)
+Tuple(Int8)	Array(Nothing)
+Tuple(Int8)	Array(Nullable(Int8))
+Tuple(Int8)	Tuple(Int8)
+Tuple(Int8)	Tuple(Int8, String)
+Tuple(Int8)	Tuple(a Int8)
+Tuple(Int8)	Tuple(b Int8)
+Tuple(Int8)	Map(String, Int8)
+Tuple(Int8)	Map(String, Int16)
+Tuple(Int8)	LowCardinality(String)
+Tuple(Int8)	LowCardinality(Nullable(String))
+Tuple(Int8)	LowCardinality(FixedString(3))
+Tuple(Int8)	Variant(Int8, String)
+Tuple(Int8)	Variant(Array(Int8), UInt64)
+Tuple(Int8)	Dynamic
+Tuple(Int8)	JSON
+Tuple(Int8)	Point
+Tuple(Int8)	Ring
+Tuple(Int8)	LineString
+Tuple(Int8, String)	UInt8
+Tuple(Int8, String)	UInt16
+Tuple(Int8, String)	UInt32
+Tuple(Int8, String)	UInt64
+Tuple(Int8, String)	UInt128
+Tuple(Int8, String)	UInt256
+Tuple(Int8, String)	Int8
+Tuple(Int8, String)	Int16
+Tuple(Int8, String)	Int32
+Tuple(Int8, String)	Int64
+Tuple(Int8, String)	Int128
+Tuple(Int8, String)	Int256
+Tuple(Int8, String)	BFloat16
+Tuple(Int8, String)	Float32
+Tuple(Int8, String)	Float64
+Tuple(Int8, String)	Decimal(9, 2)
+Tuple(Int8, String)	Decimal(18, 4)
+Tuple(Int8, String)	Decimal(38, 10)
+Tuple(Int8, String)	Decimal(76, 20)
+Tuple(Int8, String)	Bool
+Tuple(Int8, String)	String
+Tuple(Int8, String)	FixedString(3)
+Tuple(Int8, String)	FixedString(5)
+Tuple(Int8, String)	Date
+Tuple(Int8, String)	Date32
+Tuple(Int8, String)	DateTime
+Tuple(Int8, String)	DateTime('UTC')
+Tuple(Int8, String)	DateTime64(3)
+Tuple(Int8, String)	DateTime64(6, 'UTC')
+Tuple(Int8, String)	Time
+Tuple(Int8, String)	Time64(3)
+Tuple(Int8, String)	UUID
+Tuple(Int8, String)	IPv4
+Tuple(Int8, String)	IPv6
+Tuple(Int8, String)	Enum8('a' = 1)
+Tuple(Int8, String)	Enum8('b' = 2)
+Tuple(Int8, String)	Enum16('a' = 1)
+Tuple(Int8, String)	IntervalDay
+Tuple(Int8, String)	IntervalSecond
+Tuple(Int8, String)	Nullable(Int8)
+Tuple(Int8, String)	Nullable(String)
+Tuple(Int8, String)	Nullable(Nothing)
+Tuple(Int8, String)	Array(Int8)
+Tuple(Int8, String)	Array(String)
+Tuple(Int8, String)	Array(Nothing)
+Tuple(Int8, String)	Array(Nullable(Int8))
+Tuple(Int8, String)	Tuple(Int8)
+Tuple(Int8, String)	Tuple(Int8, String)
+Tuple(Int8, String)	Tuple(a Int8)
+Tuple(Int8, String)	Tuple(b Int8)
+Tuple(Int8, String)	Map(String, Int8)
+Tuple(Int8, String)	Map(String, Int16)
+Tuple(Int8, String)	LowCardinality(String)
+Tuple(Int8, String)	LowCardinality(Nullable(String))
+Tuple(Int8, String)	LowCardinality(FixedString(3))
+Tuple(Int8, String)	Variant(Int8, String)
+Tuple(Int8, String)	Variant(Array(Int8), UInt64)
+Tuple(Int8, String)	Dynamic
+Tuple(Int8, String)	JSON
+Tuple(Int8, String)	Point
+Tuple(Int8, String)	Ring
+Tuple(Int8, String)	LineString
+Tuple(a Int8)	UInt8
+Tuple(a Int8)	UInt16
+Tuple(a Int8)	UInt32
+Tuple(a Int8)	UInt64
+Tuple(a Int8)	UInt128
+Tuple(a Int8)	UInt256
+Tuple(a Int8)	Int8
+Tuple(a Int8)	Int16
+Tuple(a Int8)	Int32
+Tuple(a Int8)	Int64
+Tuple(a Int8)	Int128
+Tuple(a Int8)	Int256
+Tuple(a Int8)	BFloat16
+Tuple(a Int8)	Float32
+Tuple(a Int8)	Float64
+Tuple(a Int8)	Decimal(9, 2)
+Tuple(a Int8)	Decimal(18, 4)
+Tuple(a Int8)	Decimal(38, 10)
+Tuple(a Int8)	Decimal(76, 20)
+Tuple(a Int8)	Bool
+Tuple(a Int8)	String
+Tuple(a Int8)	FixedString(3)
+Tuple(a Int8)	FixedString(5)
+Tuple(a Int8)	Date
+Tuple(a Int8)	Date32
+Tuple(a Int8)	DateTime
+Tuple(a Int8)	DateTime('UTC')
+Tuple(a Int8)	DateTime64(3)
+Tuple(a Int8)	DateTime64(6, 'UTC')
+Tuple(a Int8)	Time
+Tuple(a Int8)	Time64(3)
+Tuple(a Int8)	UUID
+Tuple(a Int8)	IPv4
+Tuple(a Int8)	IPv6
+Tuple(a Int8)	Enum8('a' = 1)
+Tuple(a Int8)	Enum8('b' = 2)
+Tuple(a Int8)	Enum16('a' = 1)
+Tuple(a Int8)	IntervalDay
+Tuple(a Int8)	IntervalSecond
+Tuple(a Int8)	Nullable(Int8)
+Tuple(a Int8)	Nullable(String)
+Tuple(a Int8)	Nullable(Nothing)
+Tuple(a Int8)	Array(Int8)
+Tuple(a Int8)	Array(String)
+Tuple(a Int8)	Array(Nothing)
+Tuple(a Int8)	Array(Nullable(Int8))
+Tuple(a Int8)	Tuple(Int8)
+Tuple(a Int8)	Tuple(Int8, String)
+Tuple(a Int8)	Tuple(a Int8)
+Tuple(a Int8)	Tuple(b Int8)
+Tuple(a Int8)	Map(String, Int8)
+Tuple(a Int8)	Map(String, Int16)
+Tuple(a Int8)	LowCardinality(String)
+Tuple(a Int8)	LowCardinality(Nullable(String))
+Tuple(a Int8)	LowCardinality(FixedString(3))
+Tuple(a Int8)	Variant(Int8, String)
+Tuple(a Int8)	Variant(Array(Int8), UInt64)
+Tuple(a Int8)	Dynamic
+Tuple(a Int8)	JSON
+Tuple(a Int8)	Point
+Tuple(a Int8)	Ring
+Tuple(a Int8)	LineString
+Tuple(b Int8)	UInt8
+Tuple(b Int8)	UInt16
+Tuple(b Int8)	UInt32
+Tuple(b Int8)	UInt64
+Tuple(b Int8)	UInt128
+Tuple(b Int8)	UInt256
+Tuple(b Int8)	Int8
+Tuple(b Int8)	Int16
+Tuple(b Int8)	Int32
+Tuple(b Int8)	Int64
+Tuple(b Int8)	Int128
+Tuple(b Int8)	Int256
+Tuple(b Int8)	BFloat16
+Tuple(b Int8)	Float32
+Tuple(b Int8)	Float64
+Tuple(b Int8)	Decimal(9, 2)
+Tuple(b Int8)	Decimal(18, 4)
+Tuple(b Int8)	Decimal(38, 10)
+Tuple(b Int8)	Decimal(76, 20)
+Tuple(b Int8)	Bool
+Tuple(b Int8)	String
+Tuple(b Int8)	FixedString(3)
+Tuple(b Int8)	FixedString(5)
+Tuple(b Int8)	Date
+Tuple(b Int8)	Date32
+Tuple(b Int8)	DateTime
+Tuple(b Int8)	DateTime('UTC')
+Tuple(b Int8)	DateTime64(3)
+Tuple(b Int8)	DateTime64(6, 'UTC')
+Tuple(b Int8)	Time
+Tuple(b Int8)	Time64(3)
+Tuple(b Int8)	UUID
+Tuple(b Int8)	IPv4
+Tuple(b Int8)	IPv6
+Tuple(b Int8)	Enum8('a' = 1)
+Tuple(b Int8)	Enum8('b' = 2)
+Tuple(b Int8)	Enum16('a' = 1)
+Tuple(b Int8)	IntervalDay
+Tuple(b Int8)	IntervalSecond
+Tuple(b Int8)	Nullable(Int8)
+Tuple(b Int8)	Nullable(String)
+Tuple(b Int8)	Nullable(Nothing)
+Tuple(b Int8)	Array(Int8)
+Tuple(b Int8)	Array(String)
+Tuple(b Int8)	Array(Nothing)
+Tuple(b Int8)	Array(Nullable(Int8))
+Tuple(b Int8)	Tuple(Int8)
+Tuple(b Int8)	Tuple(Int8, String)
+Tuple(b Int8)	Tuple(a Int8)
+Tuple(b Int8)	Tuple(b Int8)
+Tuple(b Int8)	Map(String, Int8)
+Tuple(b Int8)	Map(String, Int16)
+Tuple(b Int8)	LowCardinality(String)
+Tuple(b Int8)	LowCardinality(Nullable(String))
+Tuple(b Int8)	LowCardinality(FixedString(3))
+Tuple(b Int8)	Variant(Int8, String)
+Tuple(b Int8)	Variant(Array(Int8), UInt64)
+Tuple(b Int8)	Dynamic
+Tuple(b Int8)	JSON
+Tuple(b Int8)	Point
+Tuple(b Int8)	Ring
+Tuple(b Int8)	LineString
+Map(String, Int8)	UInt8
+Map(String, Int8)	UInt16
+Map(String, Int8)	UInt32
+Map(String, Int8)	UInt64
+Map(String, Int8)	UInt128
+Map(String, Int8)	UInt256
+Map(String, Int8)	Int8
+Map(String, Int8)	Int16
+Map(String, Int8)	Int32
+Map(String, Int8)	Int64
+Map(String, Int8)	Int128
+Map(String, Int8)	Int256
+Map(String, Int8)	BFloat16
+Map(String, Int8)	Float32
+Map(String, Int8)	Float64
+Map(String, Int8)	Decimal(9, 2)
+Map(String, Int8)	Decimal(18, 4)
+Map(String, Int8)	Decimal(38, 10)
+Map(String, Int8)	Decimal(76, 20)
+Map(String, Int8)	Bool
+Map(String, Int8)	String
+Map(String, Int8)	FixedString(3)
+Map(String, Int8)	FixedString(5)
+Map(String, Int8)	Date
+Map(String, Int8)	Date32
+Map(String, Int8)	DateTime
+Map(String, Int8)	DateTime('UTC')
+Map(String, Int8)	DateTime64(3)
+Map(String, Int8)	DateTime64(6, 'UTC')
+Map(String, Int8)	Time
+Map(String, Int8)	Time64(3)
+Map(String, Int8)	UUID
+Map(String, Int8)	IPv4
+Map(String, Int8)	IPv6
+Map(String, Int8)	Enum8('a' = 1)
+Map(String, Int8)	Enum8('b' = 2)
+Map(String, Int8)	Enum16('a' = 1)
+Map(String, Int8)	IntervalDay
+Map(String, Int8)	IntervalSecond
+Map(String, Int8)	Nullable(Int8)
+Map(String, Int8)	Nullable(String)
+Map(String, Int8)	Nullable(Nothing)
+Map(String, Int8)	Array(Int8)
+Map(String, Int8)	Array(String)
+Map(String, Int8)	Array(Nothing)
+Map(String, Int8)	Array(Nullable(Int8))
+Map(String, Int8)	Tuple(Int8)
+Map(String, Int8)	Tuple(Int8, String)
+Map(String, Int8)	Tuple(a Int8)
+Map(String, Int8)	Tuple(b Int8)
+Map(String, Int8)	Map(String, Int8)
+Map(String, Int8)	Map(String, Int16)
+Map(String, Int8)	LowCardinality(String)
+Map(String, Int8)	LowCardinality(Nullable(String))
+Map(String, Int8)	LowCardinality(FixedString(3))
+Map(String, Int8)	Variant(Int8, String)
+Map(String, Int8)	Variant(Array(Int8), UInt64)
+Map(String, Int8)	Dynamic
+Map(String, Int8)	JSON
+Map(String, Int8)	Point
+Map(String, Int8)	Ring
+Map(String, Int8)	LineString
+Map(String, Int16)	UInt8
+Map(String, Int16)	UInt16
+Map(String, Int16)	UInt32
+Map(String, Int16)	UInt64
+Map(String, Int16)	UInt128
+Map(String, Int16)	UInt256
+Map(String, Int16)	Int8
+Map(String, Int16)	Int16
+Map(String, Int16)	Int32
+Map(String, Int16)	Int64
+Map(String, Int16)	Int128
+Map(String, Int16)	Int256
+Map(String, Int16)	BFloat16
+Map(String, Int16)	Float32
+Map(String, Int16)	Float64
+Map(String, Int16)	Decimal(9, 2)
+Map(String, Int16)	Decimal(18, 4)
+Map(String, Int16)	Decimal(38, 10)
+Map(String, Int16)	Decimal(76, 20)
+Map(String, Int16)	Bool
+Map(String, Int16)	String
+Map(String, Int16)	FixedString(3)
+Map(String, Int16)	FixedString(5)
+Map(String, Int16)	Date
+Map(String, Int16)	Date32
+Map(String, Int16)	DateTime
+Map(String, Int16)	DateTime('UTC')
+Map(String, Int16)	DateTime64(3)
+Map(String, Int16)	DateTime64(6, 'UTC')
+Map(String, Int16)	Time
+Map(String, Int16)	Time64(3)
+Map(String, Int16)	UUID
+Map(String, Int16)	IPv4
+Map(String, Int16)	IPv6
+Map(String, Int16)	Enum8('a' = 1)
+Map(String, Int16)	Enum8('b' = 2)
+Map(String, Int16)	Enum16('a' = 1)
+Map(String, Int16)	IntervalDay
+Map(String, Int16)	IntervalSecond
+Map(String, Int16)	Nullable(Int8)
+Map(String, Int16)	Nullable(String)
+Map(String, Int16)	Nullable(Nothing)
+Map(String, Int16)	Array(Int8)
+Map(String, Int16)	Array(String)
+Map(String, Int16)	Array(Nothing)
+Map(String, Int16)	Array(Nullable(Int8))
+Map(String, Int16)	Tuple(Int8)
+Map(String, Int16)	Tuple(Int8, String)
+Map(String, Int16)	Tuple(a Int8)
+Map(String, Int16)	Tuple(b Int8)
+Map(String, Int16)	Map(String, Int8)
+Map(String, Int16)	Map(String, Int16)
+Map(String, Int16)	LowCardinality(String)
+Map(String, Int16)	LowCardinality(Nullable(String))
+Map(String, Int16)	LowCardinality(FixedString(3))
+Map(String, Int16)	Variant(Int8, String)
+Map(String, Int16)	Variant(Array(Int8), UInt64)
+Map(String, Int16)	Dynamic
+Map(String, Int16)	JSON
+Map(String, Int16)	Point
+Map(String, Int16)	Ring
+Map(String, Int16)	LineString
+LowCardinality(String)	UInt8
+LowCardinality(String)	UInt16
+LowCardinality(String)	UInt32
+LowCardinality(String)	UInt64
+LowCardinality(String)	UInt128
+LowCardinality(String)	UInt256
+LowCardinality(String)	Int8
+LowCardinality(String)	Int16
+LowCardinality(String)	Int32
+LowCardinality(String)	Int64
+LowCardinality(String)	Int128
+LowCardinality(String)	Int256
+LowCardinality(String)	BFloat16
+LowCardinality(String)	Float32
+LowCardinality(String)	Float64
+LowCardinality(String)	Decimal(9, 2)
+LowCardinality(String)	Decimal(18, 4)
+LowCardinality(String)	Decimal(38, 10)
+LowCardinality(String)	Decimal(76, 20)
+LowCardinality(String)	Bool
+LowCardinality(String)	String
+LowCardinality(String)	FixedString(3)
+LowCardinality(String)	FixedString(5)
+LowCardinality(String)	Date
+LowCardinality(String)	Date32
+LowCardinality(String)	DateTime
+LowCardinality(String)	DateTime('UTC')
+LowCardinality(String)	DateTime64(3)
+LowCardinality(String)	DateTime64(6, 'UTC')
+LowCardinality(String)	Time
+LowCardinality(String)	Time64(3)
+LowCardinality(String)	UUID
+LowCardinality(String)	IPv4
+LowCardinality(String)	IPv6
+LowCardinality(String)	Enum8('a' = 1)
+LowCardinality(String)	Enum8('b' = 2)
+LowCardinality(String)	Enum16('a' = 1)
+LowCardinality(String)	IntervalDay
+LowCardinality(String)	IntervalSecond
+LowCardinality(String)	Nullable(Int8)
+LowCardinality(String)	Nullable(String)
+LowCardinality(String)	Nullable(Nothing)
+LowCardinality(String)	Array(Int8)
+LowCardinality(String)	Array(String)
+LowCardinality(String)	Array(Nothing)
+LowCardinality(String)	Array(Nullable(Int8))
+LowCardinality(String)	Tuple(Int8)
+LowCardinality(String)	Tuple(Int8, String)
+LowCardinality(String)	Tuple(a Int8)
+LowCardinality(String)	Tuple(b Int8)
+LowCardinality(String)	Map(String, Int8)
+LowCardinality(String)	Map(String, Int16)
+LowCardinality(String)	LowCardinality(String)
+LowCardinality(String)	LowCardinality(Nullable(String))
+LowCardinality(String)	LowCardinality(FixedString(3))
+LowCardinality(String)	Variant(Int8, String)
+LowCardinality(String)	Variant(Array(Int8), UInt64)
+LowCardinality(String)	Dynamic
+LowCardinality(String)	JSON
+LowCardinality(String)	Point
+LowCardinality(String)	Ring
+LowCardinality(String)	LineString
+LowCardinality(Nullable(String))	UInt8
+LowCardinality(Nullable(String))	UInt16
+LowCardinality(Nullable(String))	UInt32
+LowCardinality(Nullable(String))	UInt64
+LowCardinality(Nullable(String))	UInt128
+LowCardinality(Nullable(String))	UInt256
+LowCardinality(Nullable(String))	Int8
+LowCardinality(Nullable(String))	Int16
+LowCardinality(Nullable(String))	Int32
+LowCardinality(Nullable(String))	Int64
+LowCardinality(Nullable(String))	Int128
+LowCardinality(Nullable(String))	Int256
+LowCardinality(Nullable(String))	BFloat16
+LowCardinality(Nullable(String))	Float32
+LowCardinality(Nullable(String))	Float64
+LowCardinality(Nullable(String))	Decimal(9, 2)
+LowCardinality(Nullable(String))	Decimal(18, 4)
+LowCardinality(Nullable(String))	Decimal(38, 10)
+LowCardinality(Nullable(String))	Decimal(76, 20)
+LowCardinality(Nullable(String))	Bool
+LowCardinality(Nullable(String))	String
+LowCardinality(Nullable(String))	FixedString(3)
+LowCardinality(Nullable(String))	FixedString(5)
+LowCardinality(Nullable(String))	Date
+LowCardinality(Nullable(String))	Date32
+LowCardinality(Nullable(String))	DateTime
+LowCardinality(Nullable(String))	DateTime('UTC')
+LowCardinality(Nullable(String))	DateTime64(3)
+LowCardinality(Nullable(String))	DateTime64(6, 'UTC')
+LowCardinality(Nullable(String))	Time
+LowCardinality(Nullable(String))	Time64(3)
+LowCardinality(Nullable(String))	UUID
+LowCardinality(Nullable(String))	IPv4
+LowCardinality(Nullable(String))	IPv6
+LowCardinality(Nullable(String))	Enum8('a' = 1)
+LowCardinality(Nullable(String))	Enum8('b' = 2)
+LowCardinality(Nullable(String))	Enum16('a' = 1)
+LowCardinality(Nullable(String))	IntervalDay
+LowCardinality(Nullable(String))	IntervalSecond
+LowCardinality(Nullable(String))	Nullable(Int8)
+LowCardinality(Nullable(String))	Nullable(String)
+LowCardinality(Nullable(String))	Nullable(Nothing)
+LowCardinality(Nullable(String))	Array(Int8)
+LowCardinality(Nullable(String))	Array(String)
+LowCardinality(Nullable(String))	Array(Nothing)
+LowCardinality(Nullable(String))	Array(Nullable(Int8))
+LowCardinality(Nullable(String))	Tuple(Int8)
+LowCardinality(Nullable(String))	Tuple(Int8, String)
+LowCardinality(Nullable(String))	Tuple(a Int8)
+LowCardinality(Nullable(String))	Tuple(b Int8)
+LowCardinality(Nullable(String))	Map(String, Int8)
+LowCardinality(Nullable(String))	Map(String, Int16)
+LowCardinality(Nullable(String))	LowCardinality(String)
+LowCardinality(Nullable(String))	LowCardinality(Nullable(String))
+LowCardinality(Nullable(String))	LowCardinality(FixedString(3))
+LowCardinality(Nullable(String))	Variant(Int8, String)
+LowCardinality(Nullable(String))	Variant(Array(Int8), UInt64)
+LowCardinality(Nullable(String))	Dynamic
+LowCardinality(Nullable(String))	JSON
+LowCardinality(Nullable(String))	Point
+LowCardinality(Nullable(String))	Ring
+LowCardinality(Nullable(String))	LineString
+LowCardinality(FixedString(3))	UInt8
+LowCardinality(FixedString(3))	UInt16
+LowCardinality(FixedString(3))	UInt32
+LowCardinality(FixedString(3))	UInt64
+LowCardinality(FixedString(3))	UInt128
+LowCardinality(FixedString(3))	UInt256
+LowCardinality(FixedString(3))	Int8
+LowCardinality(FixedString(3))	Int16
+LowCardinality(FixedString(3))	Int32
+LowCardinality(FixedString(3))	Int64
+LowCardinality(FixedString(3))	Int128
+LowCardinality(FixedString(3))	Int256
+LowCardinality(FixedString(3))	BFloat16
+LowCardinality(FixedString(3))	Float32
+LowCardinality(FixedString(3))	Float64
+LowCardinality(FixedString(3))	Decimal(9, 2)
+LowCardinality(FixedString(3))	Decimal(18, 4)
+LowCardinality(FixedString(3))	Decimal(38, 10)
+LowCardinality(FixedString(3))	Decimal(76, 20)
+LowCardinality(FixedString(3))	Bool
+LowCardinality(FixedString(3))	String
+LowCardinality(FixedString(3))	FixedString(3)
+LowCardinality(FixedString(3))	FixedString(5)
+LowCardinality(FixedString(3))	Date
+LowCardinality(FixedString(3))	Date32
+LowCardinality(FixedString(3))	DateTime
+LowCardinality(FixedString(3))	DateTime('UTC')
+LowCardinality(FixedString(3))	DateTime64(3)
+LowCardinality(FixedString(3))	DateTime64(6, 'UTC')
+LowCardinality(FixedString(3))	Time
+LowCardinality(FixedString(3))	Time64(3)
+LowCardinality(FixedString(3))	UUID
+LowCardinality(FixedString(3))	IPv4
+LowCardinality(FixedString(3))	IPv6
+LowCardinality(FixedString(3))	Enum8('a' = 1)
+LowCardinality(FixedString(3))	Enum8('b' = 2)
+LowCardinality(FixedString(3))	Enum16('a' = 1)
+LowCardinality(FixedString(3))	IntervalDay
+LowCardinality(FixedString(3))	IntervalSecond
+LowCardinality(FixedString(3))	Nullable(Int8)
+LowCardinality(FixedString(3))	Nullable(String)
+LowCardinality(FixedString(3))	Nullable(Nothing)
+LowCardinality(FixedString(3))	Array(Int8)
+LowCardinality(FixedString(3))	Array(String)
+LowCardinality(FixedString(3))	Array(Nothing)
+LowCardinality(FixedString(3))	Array(Nullable(Int8))
+LowCardinality(FixedString(3))	Tuple(Int8)
+LowCardinality(FixedString(3))	Tuple(Int8, String)
+LowCardinality(FixedString(3))	Tuple(a Int8)
+LowCardinality(FixedString(3))	Tuple(b Int8)
+LowCardinality(FixedString(3))	Map(String, Int8)
+LowCardinality(FixedString(3))	Map(String, Int16)
+LowCardinality(FixedString(3))	LowCardinality(String)
+LowCardinality(FixedString(3))	LowCardinality(Nullable(String))
+LowCardinality(FixedString(3))	LowCardinality(FixedString(3))
+LowCardinality(FixedString(3))	Variant(Int8, String)
+LowCardinality(FixedString(3))	Variant(Array(Int8), UInt64)
+LowCardinality(FixedString(3))	Dynamic
+LowCardinality(FixedString(3))	JSON
+LowCardinality(FixedString(3))	Point
+LowCardinality(FixedString(3))	Ring
+LowCardinality(FixedString(3))	LineString
+Variant(Int8, String)	UInt8
+Variant(Int8, String)	UInt16
+Variant(Int8, String)	UInt32
+Variant(Int8, String)	UInt64
+Variant(Int8, String)	UInt128
+Variant(Int8, String)	UInt256
+Variant(Int8, String)	Int8
+Variant(Int8, String)	Int16
+Variant(Int8, String)	Int32
+Variant(Int8, String)	Int64
+Variant(Int8, String)	Int128
+Variant(Int8, String)	Int256
+Variant(Int8, String)	BFloat16
+Variant(Int8, String)	Float32
+Variant(Int8, String)	Float64
+Variant(Int8, String)	Decimal(9, 2)
+Variant(Int8, String)	Decimal(18, 4)
+Variant(Int8, String)	Decimal(38, 10)
+Variant(Int8, String)	Decimal(76, 20)
+Variant(Int8, String)	Bool
+Variant(Int8, String)	String
+Variant(Int8, String)	FixedString(3)
+Variant(Int8, String)	FixedString(5)
+Variant(Int8, String)	Date
+Variant(Int8, String)	Date32
+Variant(Int8, String)	DateTime
+Variant(Int8, String)	DateTime('UTC')
+Variant(Int8, String)	DateTime64(3)
+Variant(Int8, String)	DateTime64(6, 'UTC')
+Variant(Int8, String)	Time
+Variant(Int8, String)	Time64(3)
+Variant(Int8, String)	UUID
+Variant(Int8, String)	IPv4
+Variant(Int8, String)	IPv6
+Variant(Int8, String)	Enum8('a' = 1)
+Variant(Int8, String)	Enum8('b' = 2)
+Variant(Int8, String)	Enum16('a' = 1)
+Variant(Int8, String)	IntervalDay
+Variant(Int8, String)	IntervalSecond
+Variant(Int8, String)	Nullable(Int8)
+Variant(Int8, String)	Nullable(String)
+Variant(Int8, String)	Nullable(Nothing)
+Variant(Int8, String)	Array(Int8)
+Variant(Int8, String)	Array(String)
+Variant(Int8, String)	Array(Nothing)
+Variant(Int8, String)	Array(Nullable(Int8))
+Variant(Int8, String)	Tuple(Int8)
+Variant(Int8, String)	Tuple(Int8, String)
+Variant(Int8, String)	Tuple(a Int8)
+Variant(Int8, String)	Tuple(b Int8)
+Variant(Int8, String)	Map(String, Int8)
+Variant(Int8, String)	Map(String, Int16)
+Variant(Int8, String)	LowCardinality(String)
+Variant(Int8, String)	LowCardinality(Nullable(String))
+Variant(Int8, String)	LowCardinality(FixedString(3))
+Variant(Int8, String)	Variant(Int8, String)
+Variant(Int8, String)	Variant(Array(Int8), UInt64)
+Variant(Int8, String)	Dynamic
+Variant(Int8, String)	JSON
+Variant(Int8, String)	Point
+Variant(Int8, String)	Ring
+Variant(Int8, String)	LineString
+Variant(Array(Int8), UInt64)	UInt8
+Variant(Array(Int8), UInt64)	UInt16
+Variant(Array(Int8), UInt64)	UInt32
+Variant(Array(Int8), UInt64)	UInt64
+Variant(Array(Int8), UInt64)	UInt128
+Variant(Array(Int8), UInt64)	UInt256
+Variant(Array(Int8), UInt64)	Int8
+Variant(Array(Int8), UInt64)	Int16
+Variant(Array(Int8), UInt64)	Int32
+Variant(Array(Int8), UInt64)	Int64
+Variant(Array(Int8), UInt64)	Int128
+Variant(Array(Int8), UInt64)	Int256
+Variant(Array(Int8), UInt64)	BFloat16
+Variant(Array(Int8), UInt64)	Float32
+Variant(Array(Int8), UInt64)	Float64
+Variant(Array(Int8), UInt64)	Decimal(9, 2)
+Variant(Array(Int8), UInt64)	Decimal(18, 4)
+Variant(Array(Int8), UInt64)	Decimal(38, 10)
+Variant(Array(Int8), UInt64)	Decimal(76, 20)
+Variant(Array(Int8), UInt64)	Bool
+Variant(Array(Int8), UInt64)	String
+Variant(Array(Int8), UInt64)	FixedString(3)
+Variant(Array(Int8), UInt64)	FixedString(5)
+Variant(Array(Int8), UInt64)	Date
+Variant(Array(Int8), UInt64)	Date32
+Variant(Array(Int8), UInt64)	DateTime
+Variant(Array(Int8), UInt64)	DateTime('UTC')
+Variant(Array(Int8), UInt64)	DateTime64(3)
+Variant(Array(Int8), UInt64)	DateTime64(6, 'UTC')
+Variant(Array(Int8), UInt64)	Time
+Variant(Array(Int8), UInt64)	Time64(3)
+Variant(Array(Int8), UInt64)	UUID
+Variant(Array(Int8), UInt64)	IPv4
+Variant(Array(Int8), UInt64)	IPv6
+Variant(Array(Int8), UInt64)	Enum8('a' = 1)
+Variant(Array(Int8), UInt64)	Enum8('b' = 2)
+Variant(Array(Int8), UInt64)	Enum16('a' = 1)
+Variant(Array(Int8), UInt64)	IntervalDay
+Variant(Array(Int8), UInt64)	IntervalSecond
+Variant(Array(Int8), UInt64)	Nullable(Int8)
+Variant(Array(Int8), UInt64)	Nullable(String)
+Variant(Array(Int8), UInt64)	Nullable(Nothing)
+Variant(Array(Int8), UInt64)	Array(Int8)
+Variant(Array(Int8), UInt64)	Array(String)
+Variant(Array(Int8), UInt64)	Array(Nothing)
+Variant(Array(Int8), UInt64)	Array(Nullable(Int8))
+Variant(Array(Int8), UInt64)	Tuple(Int8)
+Variant(Array(Int8), UInt64)	Tuple(Int8, String)
+Variant(Array(Int8), UInt64)	Tuple(a Int8)
+Variant(Array(Int8), UInt64)	Tuple(b Int8)
+Variant(Array(Int8), UInt64)	Map(String, Int8)
+Variant(Array(Int8), UInt64)	Map(String, Int16)
+Variant(Array(Int8), UInt64)	LowCardinality(String)
+Variant(Array(Int8), UInt64)	LowCardinality(Nullable(String))
+Variant(Array(Int8), UInt64)	LowCardinality(FixedString(3))
+Variant(Array(Int8), UInt64)	Variant(Int8, String)
+Variant(Array(Int8), UInt64)	Variant(Array(Int8), UInt64)
+Variant(Array(Int8), UInt64)	Dynamic
+Variant(Array(Int8), UInt64)	JSON
+Variant(Array(Int8), UInt64)	Point
+Variant(Array(Int8), UInt64)	Ring
+Variant(Array(Int8), UInt64)	LineString
+Dynamic	UInt8
+Dynamic	UInt16
+Dynamic	UInt32
+Dynamic	UInt64
+Dynamic	UInt128
+Dynamic	UInt256
+Dynamic	Int8
+Dynamic	Int16
+Dynamic	Int32
+Dynamic	Int64
+Dynamic	Int128
+Dynamic	Int256
+Dynamic	BFloat16
+Dynamic	Float32
+Dynamic	Float64
+Dynamic	Decimal(9, 2)
+Dynamic	Decimal(18, 4)
+Dynamic	Decimal(38, 10)
+Dynamic	Decimal(76, 20)
+Dynamic	Bool
+Dynamic	String
+Dynamic	FixedString(3)
+Dynamic	FixedString(5)
+Dynamic	Date
+Dynamic	Date32
+Dynamic	DateTime
+Dynamic	DateTime('UTC')
+Dynamic	DateTime64(3)
+Dynamic	DateTime64(6, 'UTC')
+Dynamic	Time
+Dynamic	Time64(3)
+Dynamic	UUID
+Dynamic	IPv4
+Dynamic	IPv6
+Dynamic	Enum8('a' = 1)
+Dynamic	Enum8('b' = 2)
+Dynamic	Enum16('a' = 1)
+Dynamic	IntervalDay
+Dynamic	IntervalSecond
+Dynamic	Nullable(Int8)
+Dynamic	Nullable(String)
+Dynamic	Nullable(Nothing)
+Dynamic	Array(Int8)
+Dynamic	Array(String)
+Dynamic	Array(Nothing)
+Dynamic	Array(Nullable(Int8))
+Dynamic	Tuple(Int8)
+Dynamic	Tuple(Int8, String)
+Dynamic	Tuple(a Int8)
+Dynamic	Tuple(b Int8)
+Dynamic	Map(String, Int8)
+Dynamic	Map(String, Int16)
+Dynamic	LowCardinality(String)
+Dynamic	LowCardinality(Nullable(String))
+Dynamic	LowCardinality(FixedString(3))
+Dynamic	Variant(Int8, String)
+Dynamic	Variant(Array(Int8), UInt64)
+Dynamic	Dynamic
+Dynamic	JSON
+Dynamic	Point
+Dynamic	Ring
+Dynamic	LineString
+JSON	UInt8
+JSON	UInt16
+JSON	UInt32
+JSON	UInt64
+JSON	UInt128
+JSON	UInt256
+JSON	Int8
+JSON	Int16
+JSON	Int32
+JSON	Int64
+JSON	Int128
+JSON	Int256
+JSON	BFloat16
+JSON	Float32
+JSON	Float64
+JSON	Decimal(9, 2)
+JSON	Decimal(18, 4)
+JSON	Decimal(38, 10)
+JSON	Decimal(76, 20)
+JSON	Bool
+JSON	String
+JSON	FixedString(3)
+JSON	FixedString(5)
+JSON	Date
+JSON	Date32
+JSON	DateTime
+JSON	DateTime('UTC')
+JSON	DateTime64(3)
+JSON	DateTime64(6, 'UTC')
+JSON	Time
+JSON	Time64(3)
+JSON	UUID
+JSON	IPv4
+JSON	IPv6
+JSON	Enum8('a' = 1)
+JSON	Enum8('b' = 2)
+JSON	Enum16('a' = 1)
+JSON	IntervalDay
+JSON	IntervalSecond
+JSON	Nullable(Int8)
+JSON	Nullable(String)
+JSON	Nullable(Nothing)
+JSON	Array(Int8)
+JSON	Array(String)
+JSON	Array(Nothing)
+JSON	Array(Nullable(Int8))
+JSON	Tuple(Int8)
+JSON	Tuple(Int8, String)
+JSON	Tuple(a Int8)
+JSON	Tuple(b Int8)
+JSON	Map(String, Int8)
+JSON	Map(String, Int16)
+JSON	LowCardinality(String)
+JSON	LowCardinality(Nullable(String))
+JSON	LowCardinality(FixedString(3))
+JSON	Variant(Int8, String)
+JSON	Variant(Array(Int8), UInt64)
+JSON	Dynamic
+JSON	JSON
+JSON	Point
+JSON	Ring
+JSON	LineString
+Point	UInt8
+Point	UInt16
+Point	UInt32
+Point	UInt64
+Point	UInt128
+Point	UInt256
+Point	Int8
+Point	Int16
+Point	Int32
+Point	Int64
+Point	Int128
+Point	Int256
+Point	BFloat16
+Point	Float32
+Point	Float64
+Point	Decimal(9, 2)
+Point	Decimal(18, 4)
+Point	Decimal(38, 10)
+Point	Decimal(76, 20)
+Point	Bool
+Point	String
+Point	FixedString(3)
+Point	FixedString(5)
+Point	Date
+Point	Date32
+Point	DateTime
+Point	DateTime('UTC')
+Point	DateTime64(3)
+Point	DateTime64(6, 'UTC')
+Point	Time
+Point	Time64(3)
+Point	UUID
+Point	IPv4
+Point	IPv6
+Point	Enum8('a' = 1)
+Point	Enum8('b' = 2)
+Point	Enum16('a' = 1)
+Point	IntervalDay
+Point	IntervalSecond
+Point	Nullable(Int8)
+Point	Nullable(String)
+Point	Nullable(Nothing)
+Point	Array(Int8)
+Point	Array(String)
+Point	Array(Nothing)
+Point	Array(Nullable(Int8))
+Point	Tuple(Int8)
+Point	Tuple(Int8, String)
+Point	Tuple(a Int8)
+Point	Tuple(b Int8)
+Point	Map(String, Int8)
+Point	Map(String, Int16)
+Point	LowCardinality(String)
+Point	LowCardinality(Nullable(String))
+Point	LowCardinality(FixedString(3))
+Point	Variant(Int8, String)
+Point	Variant(Array(Int8), UInt64)
+Point	Dynamic
+Point	JSON
+Point	Point
+Point	Ring
+Point	LineString
+Ring	UInt8
+Ring	UInt16
+Ring	UInt32
+Ring	UInt64
+Ring	UInt128
+Ring	UInt256
+Ring	Int8
+Ring	Int16
+Ring	Int32
+Ring	Int64
+Ring	Int128
+Ring	Int256
+Ring	BFloat16
+Ring	Float32
+Ring	Float64
+Ring	Decimal(9, 2)
+Ring	Decimal(18, 4)
+Ring	Decimal(38, 10)
+Ring	Decimal(76, 20)
+Ring	Bool
+Ring	String
+Ring	FixedString(3)
+Ring	FixedString(5)
+Ring	Date
+Ring	Date32
+Ring	DateTime
+Ring	DateTime('UTC')
+Ring	DateTime64(3)
+Ring	DateTime64(6, 'UTC')
+Ring	Time
+Ring	Time64(3)
+Ring	UUID
+Ring	IPv4
+Ring	IPv6
+Ring	Enum8('a' = 1)
+Ring	Enum8('b' = 2)
+Ring	Enum16('a' = 1)
+Ring	IntervalDay
+Ring	IntervalSecond
+Ring	Nullable(Int8)
+Ring	Nullable(String)
+Ring	Nullable(Nothing)
+Ring	Array(Int8)
+Ring	Array(String)
+Ring	Array(Nothing)
+Ring	Array(Nullable(Int8))
+Ring	Tuple(Int8)
+Ring	Tuple(Int8, String)
+Ring	Tuple(a Int8)
+Ring	Tuple(b Int8)
+Ring	Map(String, Int8)
+Ring	Map(String, Int16)
+Ring	LowCardinality(String)
+Ring	LowCardinality(Nullable(String))
+Ring	LowCardinality(FixedString(3))
+Ring	Variant(Int8, String)
+Ring	Variant(Array(Int8), UInt64)
+Ring	Dynamic
+Ring	JSON
+Ring	Point
+Ring	Ring
+Ring	LineString
+LineString	UInt8
+LineString	UInt16
+LineString	UInt32
+LineString	UInt64
+LineString	UInt128
+LineString	UInt256
+LineString	Int8
+LineString	Int16
+LineString	Int32
+LineString	Int64
+LineString	Int128
+LineString	Int256
+LineString	BFloat16
+LineString	Float32
+LineString	Float64
+LineString	Decimal(9, 2)
+LineString	Decimal(18, 4)
+LineString	Decimal(38, 10)
+LineString	Decimal(76, 20)
+LineString	Bool
+LineString	String
+LineString	FixedString(3)
+LineString	FixedString(5)
+LineString	Date
+LineString	Date32
+LineString	DateTime
+LineString	DateTime('UTC')
+LineString	DateTime64(3)
+LineString	DateTime64(6, 'UTC')
+LineString	Time
+LineString	Time64(3)
+LineString	UUID
+LineString	IPv4
+LineString	IPv6
+LineString	Enum8('a' = 1)
+LineString	Enum8('b' = 2)
+LineString	Enum16('a' = 1)
+LineString	IntervalDay
+LineString	IntervalSecond
+LineString	Nullable(Int8)
+LineString	Nullable(String)
+LineString	Nullable(Nothing)
+LineString	Array(Int8)
+LineString	Array(String)
+LineString	Array(Nothing)
+LineString	Array(Nullable(Int8))
+LineString	Tuple(Int8)
+LineString	Tuple(Int8, String)
+LineString	Tuple(a Int8)
+LineString	Tuple(b Int8)
+LineString	Map(String, Int8)
+LineString	Map(String, Int16)
+LineString	LowCardinality(String)
+LineString	LowCardinality(Nullable(String))
+LineString	LowCardinality(FixedString(3))
+LineString	Variant(Int8, String)
+LineString	Variant(Array(Int8), UInt64)
+LineString	Dynamic
+LineString	JSON
+LineString	Point
+LineString	Ring
+LineString	LineString

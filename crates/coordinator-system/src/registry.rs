@@ -1,0 +1,79 @@
+/*!
+ * The tables of the `system` database, found by name ([`lookup`]) and named in a plan by
+ * a [`SystemTableId`].
+ */
+
+use crate::columns::Columns;
+use crate::connections::Connections;
+use crate::databases::Databases;
+use crate::disks::Disks;
+use crate::errors::Errors;
+use crate::formats::Formats;
+use crate::functions::Functions;
+use crate::mutations::Mutations;
+use crate::parts::Parts;
+use crate::processes::Processes;
+use crate::storage_policies::StoragePolicies;
+use crate::table::SystemTable;
+use crate::table_functions::TableFunctions;
+use crate::tables::Tables;
+
+/** The name of the `system` database. Names in the engine are case-sensitive, so it matches only in lower case. */
+pub const DATABASE: &str = "system";
+
+/** Every system table, by name (bytes), the order `system.table_catalog` lists them in. */
+static TABLES: [&dyn SystemTable; 13] = [
+    &Connections,
+    &Columns,
+    &Formats,
+    &Parts,
+    &Databases,
+    &Errors,
+    &StoragePolicies,
+    &Processes,
+    &TableFunctions,
+    &Functions,
+    &Disks,
+    &Tables,
+    &Mutations,
+];
+
+/**
+ * A table of the `system` database, as a plan names it: `Copy`, comparable, and stable
+ * for the life of the process.
+ *
+ * # Examples
+ *
+ * ```
+ * use coordinator_system::lookup;
+ *
+ * let id = lookup("data_parts").expect("system.data_parts");
+ * assert_eq!(id.table().name(), "data_parts");
+ * assert_eq!(lookup("DATA_PARTS"), None);
+ * ```
+ */
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SystemTableId(u8);
+
+impl SystemTableId {
+    /** The table the id names. */
+    pub fn table(self) -> &'static dyn SystemTable {
+        TABLES[usize::from(self.0)]
+    }
+}
+
+/**
+ * The system table named `name`, matched exactly (the engine's names are
+ * case-sensitive: `system.TABLE_CATALOG` names no table); `None` for any other name.
+ */
+pub fn lookup(name: &str) -> Option<SystemTableId> {
+    TABLES
+        .iter()
+        .position(|t| t.name() == name)
+        .map(|i| SystemTableId(i as u8))
+}
+
+/** Every system table, by name. */
+pub fn all() -> impl Iterator<Item = SystemTableId> {
+    (0..TABLES.len()).map(|i| SystemTableId(i as u8))
+}

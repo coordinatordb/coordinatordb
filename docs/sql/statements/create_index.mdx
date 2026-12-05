@@ -1,0 +1,125 @@
+---
+title: "CREATE INDEX Statement"
+description: "Add a data skipping, full-text, or vector similarity index to an existing MergeColumns table."
+---
+
+The `CREATE INDEX` statement declares a data skipping index, full-text search index, or vector similarity index on an existing `MergeColumns` table. It is equivalent to `CHANGE TABLE table_name ADD INDEX ...`.
+
+## Examples
+
+Create sample tables used in the examples below:
+
+```sql
+CREATE TABLE events (
+    id UInt64,
+    message String
+) ENGINE = MergeColumns ORDER BY id;
+
+CREATE TABLE orders (
+    id UInt64,
+    status String,
+    created_at DateTime
+) ENGINE = MergeColumns ORDER BY id;
+
+CREATE TABLE documents (
+    id UInt64,
+    content String,
+    embedding Array(Float32)
+) ENGINE = MergeColumns ORDER BY id;
+```
+
+Add a Bloom filter index on an expression and materialize it over existing parts:
+
+```sql
+CREATE INDEX IF NOT EXISTS events_message_bf
+    ON events (lower(message))
+    TYPE bloom_filter(0.01)
+    GRANULARITY 4;
+
+CHANGE TABLE events REALIZE INDEX events_message_bf
+SETTINGS wait_for_mutations = 2;
+```
+
+Add `minmax`, `set`, and `full_text` indexes with `CREATE INDEX`, or add a `vector_similarity` index with `CHANGE TABLE ... ADD INDEX`:
+
+```sql
+CREATE INDEX orders_created_mm
+    ON orders (created_at)
+    TYPE minmax
+    GRANULARITY 4;
+
+CREATE INDEX orders_status_set
+    ON orders (status)
+    TYPE set(32)
+    GRANULARITY 4;
+
+CREATE INDEX docs_content_ft
+    ON documents (content)
+    TYPE full_text('simple');
+
+CHANGE TABLE documents
+    ADD INDEX docs_embedding_hnsw embedding
+    TYPE vector_similarity('hnsw', 'cosine_distance', 3, 'bf16', 32, 128);
+```
+
+## Syntax
+
+```sql
+CREATE INDEX [IF NOT EXISTS] [database.]index_name
+    ON [database.]table_name (expression)
+    TYPE index_type
+    [GRANULARITY N]
+```
+
+| Clause | Description |
+|---|---|
+| `IF NOT EXISTS` | Succeeds without error if an index with the same name already exists on the table. |
+| `[database.]index_name` | Name of the index (unique per table, case-insensitive). If schema-qualified, its database must match the table's database (`INVALID_DEFINITION` otherwise). |
+| `[database.]table_name` | Target `MergeColumns` table. `Memory` tables do not support `CREATE INDEX`. |
+| `(expression)` | Deterministic expression over table columns (no subqueries). `full_text` requires one stored `String` column; `vector_similarity` requires one stored `Array(Float32)`, `Array(Float64)`, or `Array(BFloat16)` column. |
+| `TYPE index_type` | Required. One of the five supported index kinds below. |
+| `GRANULARITY N` | Positive integer number of table granules per index block. Defaults to `1` for `minmax`, `set`, `bloom_filter`, and `full_text`, and `100000000` for `vector_similarity`. |
+
+## Supported Index Types
+
+| `TYPE` Clause | Default Granularity | Detailed Reference |
+|---|---|---|
+| `TYPE minmax` | `1` | [MinMax Data Skipping Index](../indexes/minmax.mdx) |
+| `TYPE set(N)` | `1` | [Set Data Skipping Index](../indexes/set.mdx) |
+| `TYPE bloom_filter[(p)]` | `1` | [Bloom Filter Data Skipping Index](../indexes/bloom_filter.mdx) |
+| `TYPE full_text('simple'[, k1, b])` | `1` | [Full-Text Index](../indexes/full_text.mdx) |
+| `TYPE vector_similarity('hnsw', metric, dimensions[, quantization, connectivity, expansion_add])` | `100000000` | [Vector Similarity Index](../indexes/vector_similarity.mdx) |
+
+## Restrictions
+
+- **`UNIQUE` is not supported**: `CREATE UNIQUE INDEX` fails with `UNSUPPORTED_FEATURE`. To enforce uniqueness, declare a `UNIQUE` constraint on a `Memory` table in `CREATE TABLE`.
+- **No partial `WHERE` filter**: Data skipping indexes cover every row in a part; `WHERE` clauses are not permitted on data skipping indexes (`INVALID_DEFINITION`).
+- **Deterministic expressions only**: Non-deterministic functions and subqueries are rejected (`INVALID_DEFINITION`).
+
+## Building on Existing Parts (`REALIZE INDEX`)
+
+`CREATE INDEX` updates table metadata immediately without rescanning existing parts. Newly inserted and merged parts build the index automatically. To build index blocks for existing parts right away, run `CHANGE TABLE ... REALIZE INDEX`:
+
+```sql
+-- Build asynchronously (returns immediately; monitor via system.table_changes)
+CHANGE TABLE documents REALIZE INDEX docs_embedding_hnsw
+SETTINGS wait_for_mutations = 0;
+
+-- Or wait until all existing parts finish building
+CHANGE TABLE documents REALIZE INDEX docs_embedding_hnsw
+SETTINGS wait_for_mutations = 2;
+```
+
+If an older part computes a missing column from a non-constant `DEFAULT` on read, merge the table (`OPTIMIZE TABLE ... FINAL`) so the values are stored before realizing the index on that part.
+
+## Removing or Clearing Indexes
+
+- **Discard stored blocks only (keep definition)**: `CHANGE TABLE t CLEAR INDEX idx_name;`
+- **Remove definition and blocks**: `DROP INDEX [IF EXISTS] idx_name ON t [SYNC];` or `CHANGE TABLE t DROP INDEX [IF EXISTS] idx_name;`
+
+## See Also
+
+- [Indexes Overview](../indexes/overview.mdx)
+- [CHANGE TABLE Statement](./change_table.mdx)
+- [DROP Statement](./drop.mdx)
+- [EXPLAIN Statement](./explain.mdx)

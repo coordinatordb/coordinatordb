@@ -1,0 +1,187 @@
+/*!
+ * `coordinator` — the command-line executable: a database server with native TCP
+ * and HTTP listeners, and an interactive SQL client that talks to it over native TCP.
+ *
+ * - `coordinator-db serve [--addr HOST:PORT] [--path PATH] [--config PATH]` opens one
+ *   server data directory and serves every client on its own connection (see
+ *   [`server`]).
+ *   It logs its startup, every client that connects and leaves, every query, and
+ *   every failure in the engine log format, to stderr and to the log files the
+ *   configuration file names (see [`config`] and [`log`], with the host facts from
+ *   [`system`]).
+ * - `coordinator-db client [--tcp] [CONNECTION_STRING] [--ask-password]` reads SQL from a terminal or a pipe,
+ *   sends each finished statement to the server, and prints the result (see
+ *   [`client`]). In a terminal, Tab completes keywords and names; the server
+ *   computes the candidates on the client's session (see [`complete`]). Up and
+ *   Down recall the statements of this and earlier sessions from
+ *   a per-user history (see [`history`]). Lines such as `help`, `exit`, and
+ *   `import` are console commands (see [`console`]); `help` shows the built-in manual
+ *   (see [`help`]).
+ * - `coordinator-db [--tcp] [CONNECTION_STRING] --query SQL` executes each
+ *   statement in order, prints every result, and exits (see [`client::run_query`]).
+ *
+ * Native clients speak the length-prefixed protocol in [`protocol`]; the server sends
+ * typed rows and the client renders them. HTTP serves the same SQL engine through [`http`],
+ * including the embedded Playground at `/play`. Streaming INSERT payloads use bounded
+ * native frames or HTTP body chunks. This file parses arguments, dispatches, and maps
+ * the outcome to an exit code.
+ *
+ * Every error the executable prints, on either side, is one stderr line with the
+ * error's permanent code and name (see `knowledge/errors.md`), with any control
+ * character of its text escaped (see [`error_line`]):
+ *
+ * ```text
+ * CoordinatorDB::Exception [code=1002 name=UNKNOWN_TABLE]: Unknown table nope
+ * ```
+ *
+ * # Exit codes
+ *
+ * * `0` - help or the version was printed, interactive input ended, or batch SQL
+ *   succeeded; batch errors ignored by `--ignore-error` also return success.
+ * * `1` - bad arguments or configuration, a fatal I/O or protocol error, a refused
+ *   session, or the first unignored batch SQL error.
+ *
+ * # Examples
+ *
+ * ```text
+ * $ coordinator-db serve
+ * 2026.10.22 18:44:22.729326 [ 37071306 ] {} <Information> Application: Starting CoordinatorDB 0.1.0
+ * 2026.10.22 18:44:22.729784 [ 37071306 ] {} <Information> Application: OS name: Darwin
+ * 2026.10.22 18:44:22.729878 [ 37071306 ] {} <Information> Application: Available RAM: 16.00 GiB (17179869184 bytes)
+ * 2026.10.22 18:44:22.729896 [ 37071306 ] {} <Information> Application: Opening database /path/to/target/release/data
+ * 2026.10.22 18:44:22.772438 [ 37071306 ] {} <Information> Application: Listening for native protocol (tcp): 127.0.0.1:7400
+ * 2026.10.22 18:44:22.772922 [ 37071306 ] {} <Information> Application: Ready for connections.
+ *
+ * $ echo "SELECT 1 + 1 AS two;" | coordinator-db client
+ * 2
+ *
+ * $ coordinator-db --query "SELECT 1"
+ * 1
+ *
+ * $ coordinator-db --tcp 'coordinatordb://default@127.0.0.1:1/default' --query "SELECT 1"
+ * CoordinatorDB::Exception [code=3000 name=IO_ERROR]: cannot connect to 127.0.0.1:1: Connection refused (os error 61)
+ * ```
+ */
+
+mod args;
+mod audit;
+mod backup;
+mod client;
+mod complete;
+mod config;
+mod connection_string;
+mod connections;
+mod console;
+mod error_line;
+mod help;
+mod history;
+mod http;
+mod input;
+mod log;
+mod playground;
+mod protocol;
+mod render;
+mod script;
+mod server;
+mod summary;
+mod system;
+mod tls;
+mod users;
+
+use args::Command;
+use coordinator::Error;
+use error_line::OneLine;
+use std::process::ExitCode;
+
+/** Query workers frequently release column buffers allocated on another thread. */
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/** The product name in the client banner and the manual pages. */
+pub const PRODUCT: &str = "coordinator-db";
+
+/**
+ * The release of this build, from the workspace version. The client reports it in
+ * its hello and banner, the server in its hello response, the manual in its page
+ * footers.
+ */
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/**
+ * The result type of the fallible top-level steps. Any error is fatal: [`main`]
+ * prints its line and exits with code 1. Errors of other types become an [`Error`]
+ * where they occur, with a code chosen there or by `Error::report`.
+ */
+type CliResult<T> = Result<T, Error>;
+
+/**
+ * Parse the arguments, run the chosen command, and map the outcome to an exit code.
+ *
+ * # Returns
+ *
+ * [`ExitCode::SUCCESS`] when the command succeeded, [`ExitCode::FAILURE`] when the
+ * arguments are invalid, a fatal error occurred, or `--query` hit an SQL error.
+ */
+fn main() -> ExitCode {
+    let command = match args::parse_args(std::env::args_os().skip(1)) {
+        Ok(command) => command,
+        Err(usage) => {
+            eprintln!("{}", OneLine(&usage.error));
+            if usage.show_help {
+                eprintln!("\n{}", args::HELP);
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+    // `Ok(false)` is a failure already reported to stderr: an SQL error in `--query`,
+    // a server that refused the session, or a server whose startup failed after
+    // its log was set up (logged as a `Fatal` record).
+    let outcome = match command {
+        Command::Help => {
+            println!("{}", args::HELP);
+            Ok(true)
+        }
+        Command::Version => {
+            println!("{PRODUCT} {VERSION}");
+            Ok(true)
+        }
+        Command::Serve { addr, db, config } => server::serve(addr.as_deref(), db, config),
+        Command::Backup { db, config, to } => (|| {
+            let database = backup::database(db, config.as_deref())?;
+            let storage = backup::storage(config.as_deref())?;
+            backup::backup(&database, &to, &storage).map(|()| true)
+        })(),
+        Command::Restore {
+            db,
+            config,
+            from,
+            journal,
+            at,
+        } => (|| {
+            let database = backup::database(db, config.as_deref())?;
+            let storage = backup::storage(config.as_deref())?;
+            let at = at.as_deref().map(backup::timestamp).transpose()?;
+            backup::restore(&from, &database, journal.as_deref(), at, storage).map(|()| true)
+        })(),
+        Command::Client {
+            connection,
+            ask_password,
+            options,
+        } => client::run(&connection, ask_password, &options),
+        Command::Query {
+            connection,
+            ask_password,
+            queries,
+            files,
+            options,
+        } => client::run_query(&connection, ask_password, &queries, &files, &options),
+    };
+    match outcome {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(error) => {
+            eprintln!("{}", OneLine(&error));
+            ExitCode::FAILURE
+        }
+    }
+}

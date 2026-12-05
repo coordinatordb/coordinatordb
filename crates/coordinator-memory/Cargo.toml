@@ -1,0 +1,8 @@
+[package]
+name = "coordinator-memory"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+coordinator-types = { path = "../coordinator-types" }

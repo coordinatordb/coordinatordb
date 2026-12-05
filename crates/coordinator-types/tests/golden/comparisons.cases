@@ -1,0 +1,258 @@
+# A comparison over values: fn<TAB>A<TAB>a<TAB>B<TAB>b, the format of `operators`.
+# Numbers compare by their exact values across types.
+equals	UInt8	1	UInt8	1
+less	Int64	-1	UInt64	18446744073709551615
+greater	Int64	-1	UInt64	18446744073709551615
+equals	Int64	-1	UInt64	18446744073709551615
+less	Int8	-1	UInt8	0
+equals	Int64	9007199254740993	Float64	9007199254740992
+less	Float64	9007199254740992	Int64	9007199254740993
+equals	UInt64	18446744073709551615	Float64	18446744073709551616
+less	UInt64	18446744073709551615	Float64	18446744073709551616
+equals	Float32	0.1	Float64	0.1
+equals	Float32	0.5	Float64	0.5
+equals	BFloat16	0.1	Float32	0.1
+equals	Int128	-1	UInt128	340282366920938463463374607431768211455
+less	Int256	-1	UInt256	1
+greater	UInt256	115792089237316195423570985008687907853269984665640564039457584007913129639935	Int8	-1
+equals	Int128	170141183460469231731687303715884105727	Float64	1.7014118346046923e38
+less	Float64	-inf	Int256	-57896044618658097711785492504343953926634992332820282019728792003956564819968
+equals	Bool	true	UInt8	1
+less	Bool	false	Int8	1
+equals	UInt8	1	Int8	1
+lessOrEquals	UInt16	300	UInt8	255
+greaterOrEquals	UInt16	300	UInt8	255
+notEquals	UInt16	300	UInt8	255
+# NaN is unequal to everything, itself included.
+equals	Float64	nan	Float64	nan
+notEquals	Float64	nan	Float64	nan
+less	Float64	nan	Float64	1
+greater	Float64	nan	Float64	1
+lessOrEquals	Float64	nan	Float64	nan
+greaterOrEquals	Float32	nan	Int8	1
+equals	Float64	0	Float64	-0
+less	Float64	-0	Float64	0
+# Decimals compare by value; with a float, as Float64.
+equals	Decimal(9, 2)	1.10	Decimal(18, 1)	1.1
+less	Decimal(9, 2)	1.10	Decimal(18, 3)	1.101
+equals	Decimal(9, 1)	0.1	Float64	0.1
+equals	Decimal(9, 1)	0.1	Float32	0.1
+less	Decimal(9, 1)	0.1	Float32	0.1
+equals	Decimal(9, 2)	3	Int64	3
+less	Decimal(9, 2)	-0.01	UInt64	0
+greater	Decimal(18, 0)	999999999999999999	Int8	-1
+equals	Decimal(76, 0)	1	Decimal(76, 40)	1
+less	Decimal(76, 0)	9999999999999999999999999999999999999999999999999999999999999999999999999999	Decimal(76, 40)	1
+equals	Decimal(76, 0)	9999999999999999999999999999999999999999999999999999999999999999999999999999	Decimal(76, 40)	1
+equals	Decimal(38, 0)	99999999999999999999999999999999999999	Decimal(38, 10)	1
+equals	Decimal(9, 0)	999999999	Decimal(9, 9)	0.5
+less	Decimal(9, 0)	999999999	Decimal(9, 9)	0.5
+equals	Decimal(18, 2)	1	UInt64	18446744073709551615
+less	Decimal(18, 2)	1	UInt64	18446744073709551615
+less	Decimal(76, 2)	1	UInt256	115792089237316195423570985008687907853269984665640564039457584007913129639935
+equals	Decimal(9, 2)	1	Bool	true
+# Strings compare by bytes; a FixedString keeps its zero padding.
+less	String	a	String	b
+less	String	a	String	ab
+equals	String	a	FixedString(2)	a
+less	String	a	FixedString(2)	a
+equals	FixedString(1)	a	FixedString(2)	a
+less	FixedString(1)	a	FixedString(2)	a
+less	String	\xff	String	a
+equals	LowCardinality(String)	a	String	a
+less	String	1	UInt8	2
+equals	String	1	UInt8	1
+equals	UInt8	1	String	1
+equals	String	2020-01-01	Date	2020-01-01
+less	String	2020-01-01	Date	2020-01-02
+equals	String	abc	Date	2020-01-01
+equals	String	1.5	Float64	1.5
+equals	String	300	UInt8	44
+equals	FixedString(1)	1	UInt8	1
+equals	String	a	Enum8('a' = 1, 'b' = 2)	a
+less	String	a	Enum8('a' = 1, 'b' = 2)	b
+equals	String	c	Enum8('a' = 1, 'b' = 2)	a
+equals	String	1	Enum8('a' = 1, 'b' = 2)	a
+equals	String	00000000-0000-0000-0000-000000000001	UUID	00000000-0000-0000-0000-000000000001
+equals	String	1.2.3.4	IPv4	1.2.3.4
+equals	String	::1	IPv6	::1
+equals	String	true	Bool	true
+equals	String	[1,2]	Array(UInt8)	[1,2]
+equals	String	(1,'a')	Tuple(UInt8, String)	(1,'a')
+# Dates and times compare as instants, after conversion to the wider type.
+equals	Date	2020-01-01	DateTime('UTC')	2020-01-01 00:00:00
+equals	Date	2020-01-01	DateTime('America/New_York')	2020-01-01 00:00:00
+equals	Date	2020-01-01	DateTime('Asia/Kolkata')	2020-01-01 00:00:00
+less	Date	2020-01-01	DateTime('UTC')	2020-01-01 00:00:01
+equals	Date	2020-01-01	Date32	2020-01-01
+less	Date32	1900-01-01	Date	1970-01-01
+equals	DateTime('UTC')	2020-01-01 00:00:00	DateTime64(3, 'UTC')	2020-01-01 00:00:00.000
+less	DateTime('UTC')	2020-01-01 00:00:00	DateTime64(3, 'UTC')	2020-01-01 00:00:00.001
+equals	DateTime('UTC')	2020-01-01 00:00:00	DateTime('Asia/Kolkata')	2020-01-01 05:30:00
+equals	DateTime64(3, 'UTC')	2020-01-01 00:00:00.100	DateTime64(6, 'UTC')	2020-01-01 00:00:00.100000
+less	DateTime64(3, 'UTC')	1900-01-01 00:00:00.000	DateTime('UTC')	1970-01-01 00:00:00
+equals	Date	2020-01-01	DateTime64(3, 'UTC')	2020-01-01 00:00:00.000
+equals	Date32	1950-01-01	DateTime64(0, 'UTC')	1950-01-01 00:00:00
+equals	Time	01:00:00	Time64(3)	01:00:00.000
+less	Time	01:00:00	Time64(3)	01:00:00.001
+equals	Date	2020-01-01	UInt16	18262
+equals	Date	2020-01-01	Int32	18262
+equals	DateTime('UTC')	2020-01-01 00:00:00	UInt32	1577836800
+equals	DateTime64(3, 'UTC')	2020-01-01 00:00:00.000	Int64	1577836800
+equals	DateTime64(3, 'UTC')	2020-01-01 00:00:00.000	Float64	1577836800
+less	Date	2020-01-01	Time	01:00:00
+equals	DateTime('UTC')	1970-01-01 01:00:00	Time	01:00:00
+# Other types of one kind.
+equals	UUID	00000000-0000-0000-0000-000000000001	UUID	00000000-0000-0000-0000-000000000001
+less	UUID	00000000-0000-0001-0000-000000000000	UUID	00000000-0000-0000-0000-000000000001
+less	UUID	00000000-0000-0000-0000-000000000001	UUID	00000001-0000-0000-0000-000000000000
+less	IPv4	1.2.3.4	IPv4	10.0.0.1
+equals	IPv4	1.2.3.4	UInt32	16909060
+less	IPv4	1.2.3.4	Int64	16909061
+equals	IPv4	1.2.3.4	IPv6	::ffff:1.2.3.4
+less	IPv4	1.2.3.4	IPv6	::1
+less	IPv6	::1	IPv6	::2
+less	IPv6	::ffff:1.2.3.4	IPv6	1::
+equals	IPv6	::1	FixedString(16)	\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01
+less	Enum8('a' = 1, 'b' = 2)	b	Enum8('a' = 1, 'b' = 2)	a
+greater	Enum8('a' = 1, 'b' = 2)	b	Enum8('a' = 1, 'b' = 2)	a
+equals	Enum8('a' = 1, 'b' = 2)	a	Int8	1
+less	Enum8('a' = 1, 'b' = 2)	a	Enum16('a' = 1, 'b' = 300)	b
+equals	Enum8('a' = 1, 'b' = 2)	a	Enum8('a' = 1, 'c' = 3)	a
+equals	Enum8('a' = 1)	a	Enum8('b' = 1)	b
+equals	IntervalDay	1	IntervalDay	1
+less	IntervalDay	1	IntervalDay	2
+equals	IntervalDay	1	IntervalHour	24
+equals	IntervalDay	1	Int64	1
+less	IntervalSecond	1	Float64	1.5
+# Arrays compare element by element, then by length.
+equals	Array(UInt8)	[1,2]	Array(UInt8)	[1,2]
+less	Array(UInt8)	[1,2]	Array(UInt8)	[1,2,3]
+less	Array(UInt8)	[1,3]	Array(UInt8)	[1,2,3]
+less	Array(UInt8)	[]	Array(UInt8)	[0]
+equals	Array(UInt8)	[1,2]	Array(Int64)	[1,2]
+less	Array(Int8)	[-1]	Array(UInt8)	[1]
+less	Array(Int64)	[-1]	Array(UInt64)	[1]
+equals	Array(Float64)	[nan]	Array(Float64)	[nan]
+less	Array(Float64)	[nan]	Array(Float64)	[1]
+less	Array(Float64)	[1]	Array(Float64)	[nan]
+equals	Array(Nullable(UInt8))	[NULL]	Array(Nullable(UInt8))	[NULL]
+less	Array(Nullable(UInt8))	[NULL]	Array(Nullable(UInt8))	[1]
+less	Array(Nullable(UInt8))	[1]	Array(Nullable(UInt8))	[NULL]
+equals	Array(String)	['a']	Array(String)	['a']
+less	Array(String)	['a']	Array(FixedString(1))	['b']
+equals	Array(Array(UInt8))	[[1],[2]]	Array(Array(UInt8))	[[1],[2]]
+less	Array(Array(UInt8))	[[1],[2]]	Array(Array(UInt8))	[[1,0]]
+equals	Array(UInt8)	[1]	Array(String)	['1']
+equals	Array(Decimal(9, 2))	[1.5]	Array(Float64)	[1.5]
+equals	Array(Date)	['2020-01-01']	Array(DateTime('UTC'))	['2020-01-01 00:00:00']
+equals	Array(UInt8)	[1]	Array(Nullable(UInt8))	[1]
+less	Array(UInt8)	[1]	Array(Nullable(UInt8))	[NULL]
+# Tuples compare element by element; a NULL element can make the result NULL.
+equals	Tuple(UInt8, String)	(1,'a')	Tuple(UInt8, String)	(1,'a')
+less	Tuple(UInt8, String)	(1,'a')	Tuple(UInt8, String)	(1,'b')
+less	Tuple(UInt8, String)	(2,'a')	Tuple(UInt8, String)	(1,'b')
+equals	Tuple(UInt8, String)	(1,'a')	Tuple(Int64, String)	(1,'a')
+less	Tuple(Int8, String)	(-1,'a')	Tuple(UInt64, String)	(1,'a')
+equals	Tuple(Float64)	(nan)	Tuple(Float64)	(nan)
+notEquals	Tuple(Float64)	(nan)	Tuple(Float64)	(nan)
+less	Tuple(Float64, UInt8)	(nan,1)	Tuple(Float64, UInt8)	(nan,2)
+equals	Tuple(Nullable(UInt8), UInt8)	(NULL,1)	Tuple(Nullable(UInt8), UInt8)	(1,1)
+equals	Tuple(Nullable(UInt8), UInt8)	(NULL,1)	Tuple(Nullable(UInt8), UInt8)	(1,2)
+equals	Tuple(Nullable(UInt8), UInt8)	(NULL,1)	Tuple(Nullable(UInt8), UInt8)	(NULL,1)
+less	Tuple(Nullable(UInt8), UInt8)	(NULL,1)	Tuple(Nullable(UInt8), UInt8)	(1,1)
+less	Tuple(UInt8, Nullable(UInt8))	(1,NULL)	Tuple(UInt8, Nullable(UInt8))	(2,1)
+less	Tuple(UInt8, Nullable(UInt8))	(2,NULL)	Tuple(UInt8, Nullable(UInt8))	(1,1)
+less	Tuple(UInt8, Nullable(UInt8))	(1,NULL)	Tuple(UInt8, Nullable(UInt8))	(1,1)
+notEquals	Tuple(Nullable(UInt8), UInt8)	(NULL,1)	Tuple(Nullable(UInt8), UInt8)	(1,2)
+lessOrEquals	Tuple(UInt8, UInt8)	(1,2)	Tuple(UInt8, UInt8)	(1,2)
+greaterOrEquals	Tuple(UInt8, UInt8)	(1,1)	Tuple(UInt8, UInt8)	(1,2)
+equals	Tuple(Date, String)	('2020-01-01','a')	Tuple(DateTime('UTC'), String)	('2020-01-01 00:00:00','a')
+equals	Tuple(Array(UInt8))	([1])	Tuple(Array(UInt8))	([1])
+# Maps, Variants, and Dynamic.
+equals	Array(Tuple(String, UInt8))>Map(String, UInt8)	[('a',1)]	Array(Tuple(String, UInt8))>Map(String, UInt8)	[('a',1)]
+less	Array(Tuple(String, UInt8))>Map(String, UInt8)	[('a',1)]	Array(Tuple(String, UInt8))>Map(String, UInt8)	[('a',2)]
+less	Array(Tuple(String, UInt8))>Map(String, UInt8)	[('a',1)]	Array(Tuple(String, UInt8))>Map(String, UInt8)	[('a',1),('b',0)]
+equals	Array(Tuple(String, UInt8))>Map(String, UInt8)	[('a',1)]	Array(Tuple(String, Int64))>Map(String, Int64)	[('a',1)]
+less	Array(Tuple(String, UInt8))>Map(String, UInt8)	[('b',1)]	Array(Tuple(String, UInt8))>Map(String, UInt8)	[('a',2)]
+equals	Variant(String, UInt8)	1	UInt8	1
+equals	Variant(String, UInt8)	a	UInt8	1
+equals	Variant(String, UInt8)	a	String	a
+equals	Variant(String, UInt8)	\N	UInt8	1
+equals	Variant(String, UInt8)	1	Variant(String, UInt8)	1
+less	Variant(String, UInt8)	1	Variant(String, UInt8)	a
+less	Variant(String, UInt8)	a	Variant(String, UInt8)	1
+equals	Variant(String, UInt8)	\N	Variant(String, UInt8)	\N
+less	Variant(String, UInt8)	\N	Variant(String, UInt8)	1
+equals	Int64>Dynamic	1	UInt8	1
+equals	String>Dynamic	a	UInt8	1
+equals	String>Dynamic	a	String	a
+less	Int64>Dynamic	1	Float64	1.5
+equals	Dynamic	\N	UInt8	1
+equals	Int64>Dynamic	1	Int64>Dynamic	1
+less	Int64>Dynamic	1	String>Dynamic	a
+# Nullable and LowCardinality.
+equals	Nullable(UInt8)	\N	UInt8	1
+equals	Nullable(UInt8)	\N	Nullable(UInt8)	\N
+less	Nullable(UInt8)	1	Nullable(Int64)	2
+equals	LowCardinality(Nullable(String))	\N	String	a
+equals	LowCardinality(Nullable(String))	a	LowCardinality(String)	a
+# Collations do not exist in the engine; these pin the binary order the reference's default is.
+less	String	B	String	a
+less	FixedString(3)	ab	String	ab\x01
+greater	FixedString(3)	ab\x01	String	ab
+equals	FixedString(3)	ab	FixedString(2)	ab
+# Numbers stored in other ways.
+equals	Enum8('a' = 1)	a	Float64	1
+equals	Enum8('a' = 1)	a	IntervalDay	1
+equals	DateTime('UTC')	1970-01-01 00:00:01	IntervalDay	1
+equals	DateTime('UTC')	2020-01-01 00:00:00	Enum8('a' = 1)	a
+equals	Time	00:00:01	IntervalDay	1
+equals	Time	00:00:01	DateTime64(3, 'UTC')	1970-01-01 00:00:01.000
+equals	IPv4	0.0.0.1	DateTime('UTC')	1970-01-01 00:00:01
+equals	IPv4	1.2.3.4	UInt8	4
+equals	IPv4	1.2.3.4	UInt64	16909060
+equals	IPv4	1.2.3.4	Int32	16909060
+equals	String	a	IntervalDay	1
+equals	Decimal(9, 2)	1	IntervalDay	1
+equals	Decimal(9, 2)	1	Date	1970-01-02
+less	Decimal(9, 2)	1	Int64	3000000000
+greater	Int64	3000000000	Decimal(9, 2)	1
+equals	UInt256	1	Decimal(9, 2)	1
+equals	Decimal(9, 2)	1	UInt256	1
+equals	Decimal(9, 2)	1	UInt256	100000000000
+equals	DateTime64(3, 'UTC')	2020-01-01 00:00:00.000	Decimal(18, 3)	1577836800
+equals	Time64(3)	00:00:01.000	Decimal(9, 0)	1
+equals	DateTime64(3, 'UTC')	1970-01-01 00:00:01.000	BFloat16	1
+equals	Float32	1.5	Decimal(9, 1)	1.5
+equals	UInt8	1	Bool	true
+equals	Array(Int64)	[-1,2]	Array(UInt64)	[18446744073709551615,2]
+less	Array(Int64)	[1]	Array(UInt64)	[1,2]
+lessOrEquals	Array(Int64)	[1,2]	Array(UInt64)	[1,2]
+greater	Array(Int64)	[3]	Array(UInt64)	[1,2]
+less	Array(Nullable(Int64))	[NULL]	Array(UInt64)	[1]
+greater	Array(Nullable(Int64))	[NULL]	Array(UInt64)	[1]
+equals	Array(Nullable(Int64))	[NULL]	Array(Nullable(UInt64))	[NULL]
+less	Array(Array(Int64))	[[1]]	Array(Array(UInt64))	[[2]]
+equals	Array(Float64)	[nan]	Array(UInt64)	[1]
+less	Tuple(Int64, Array(Int64))	(1,[1])	Tuple(UInt64, Array(UInt64))	(1,[2])
+# Array elements without a common type are equal NULL-safe at every depth; an order
+# needs element comparisons that cannot be NULL, and a string never pairs with a non-string.
+equals	Array(Tuple(Int64, Nullable(UInt8)))	[(1,NULL)]	Array(Tuple(UInt64, Nullable(UInt8)))	[(1,NULL)]
+equals	Array(Tuple(Int64, Nullable(UInt8)))	[(1,NULL)]	Array(Tuple(UInt64, Nullable(UInt8)))	[(1,1)]
+notEquals	Array(Tuple(Int64, Nullable(UInt8)))	[(1,NULL)]	Array(Tuple(UInt64, Nullable(UInt8)))	[(1,NULL)]
+less	Array(Tuple(Int64, Nullable(UInt8)))	[(1,NULL)]	Array(Tuple(UInt64, Nullable(UInt8)))	[(1,1)]
+greater	Array(Tuple(Int64, UInt8))	[(1,2)]	Array(Tuple(UInt64, UInt8))	[(1,1)]
+equals	Array(Array(Nullable(Int64)))	[[1,NULL]]	Array(Array(Nullable(UInt64)))	[[1,NULL]]
+less	Array(Nullable(Int64))	[NULL,2]	Array(UInt64)	[1]
+equals	Array(Int64)	[1]	Array(String)	['1']
+equals	Array(IPv6)	['::1']	Array(Int64)	[1]
+equals	Array(Int64)	[1]	Array(Nullable(UInt64))	[1]
+# A typed NULL element of a tuple is NULL in three-valued logic; a NULL-only element makes the tuple's comparison NULL.
+equals	Tuple(Nullable(UInt8), UInt8)	(NULL,2)	Tuple(UInt8, UInt8)	(1,3)
+notEquals	Tuple(Nullable(UInt8), UInt8)	(NULL,2)	Tuple(UInt8, UInt8)	(1,3)
+less	Tuple(UInt8, Nullable(UInt8))	(1,NULL)	Tuple(UInt8, UInt8)	(2,3)
+less	Tuple(UInt8, Nullable(UInt8))	(1,NULL)	Tuple(UInt8, UInt8)	(1,3)
+equals	Tuple(UInt8, UInt8)	(1,2)	String	(1,2)
+# A FixedString(16) is the bytes of an IPv6 address.
+less	FixedString(16)	\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01	IPv6	::2

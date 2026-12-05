@@ -1,0 +1,13 @@
+name: USE
+summary: set the current database
+see-also: CREATE DATABASE, SHOW, SELECT
+
+SYNOPSIS
+       USE database
+
+DESCRIPTION
+       Changes unqualified name resolution for this session. Temporary
+       tables are resolved before persistent tables in the current database.
+
+EXAMPLES
+       USE default;

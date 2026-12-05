@@ -1,0 +1,832 @@
+/*!
+ * Physical point-in-time recovery. A statement or maintenance task records file operations in
+ * one in-memory group; a successful commit atomically publishes that group with its final file
+ * snapshots. Uncommitted work never reaches the recovery journal.
+ */
+
+use crate::{DiskSpace, FileStore, QueryIo, StoragePolicyInfo, StoreCaches, StoreFile};
+use coordinator_snapshot::SnapshotPins;
+use coordinator_types::{Error, ErrorCode, Result};
+use std::collections::{BTreeSet, HashMap};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const MAGIC: &[u8; 8] = b"CDBREC01";
+const MAX_GROUP_BYTES: u64 = 64 << 30;
+
+#[derive(Debug)]
+enum Operation {
+    CreateFile(String),
+    CreateDir(String),
+    RemoveFile(String),
+    RemoveDir(String),
+    Rename(String, String),
+    RenameNew(String, String),
+    RenameDir(String, String),
+    HardLink(String, String),
+    Write(String, u64, Vec<u8>),
+    SetLen(String, u64),
+    MoveDir(String, String),
+    FinishMove(String),
+}
+
+#[derive(Debug, Default)]
+struct Group {
+    operations: Vec<Operation>,
+    created: BTreeSet<String>,
+    snapshots: Vec<(String, u32)>,
+}
+
+impl Group {
+    fn record(&mut self, operation: Operation) {
+        if let Operation::SetLen(path, _) = &operation
+            && self.created.contains(path)
+        {
+            return;
+        }
+        match &operation {
+            Operation::CreateFile(path) => {
+                self.created.insert(path.clone());
+            }
+            Operation::RemoveFile(path) => {
+                self.created.remove(path);
+            }
+            Operation::RemoveDir(path) => {
+                self.created.retain(|created| !inside(created, path));
+            }
+            Operation::Rename(from, to) | Operation::RenameNew(from, to) => {
+                if self.created.remove(from) {
+                    self.created.insert(to.clone());
+                }
+            }
+            Operation::HardLink(from, to) => {
+                if self.created.contains(from) {
+                    self.created.insert(to.clone());
+                }
+            }
+            Operation::RenameDir(from, to) => {
+                let moved: Vec<String> = self
+                    .created
+                    .iter()
+                    .filter(|path| inside(path, from))
+                    .cloned()
+                    .collect();
+                for path in moved {
+                    self.created.remove(&path);
+                    self.created.insert(format!("{to}{}", &path[from.len()..]));
+                }
+            }
+            _ => {}
+        }
+        self.operations.push(operation);
+    }
+}
+
+/** Committed recovery groups and the next process-local group id. */
+pub struct RecoveryJournal {
+    root: Option<PathBuf>,
+    next: AtomicU64,
+    commit_order: AtomicU64,
+    groups: Mutex<HashMap<u64, Group>>,
+}
+
+impl Default for RecoveryJournal {
+    fn default() -> Self {
+        Self {
+            root: None,
+            next: AtomicU64::new(1),
+            commit_order: AtomicU64::new(1),
+            groups: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl RecoveryJournal {
+    /** Open a journal rooted in the database directory, or a disabled in-memory one. */
+    pub fn new(root: Option<PathBuf>) -> Self {
+        if let Some(root) = &root {
+            cleanup_staging(root);
+        }
+        let next = root.as_ref().and_then(|root| {
+            let groups = root.join("recovery").join("groups");
+            let latest = std::fs::read_dir(groups)
+                .ok()?
+                .filter_map(|entry| entry.ok()?.file_name().to_string_lossy().parse::<u64>().ok())
+                .max()?;
+            Some(latest.saturating_add(1).max(1))
+        });
+        let commit_order = root
+            .as_ref()
+            .and_then(|root| latest_commit_order(&root.join("recovery").join("groups")))
+            .unwrap_or(1);
+        Self {
+            root,
+            next: AtomicU64::new(next.unwrap_or(1)),
+            commit_order: AtomicU64::new(commit_order),
+            groups: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /** Start one statement/task group. Zero means recovery is disabled. */
+    pub fn begin(&self) -> u64 {
+        if self.root.is_none() {
+            return 0;
+        }
+        self.next.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /** Copy a newly created file when its writer closes it, before another group can change it. */
+    fn snapshot(&self, id: u64, path: &str, source: &Path) {
+        let Some(root) = &self.root else {
+            return;
+        };
+        let destination = {
+            let mut groups = self.groups.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(group) = groups.get_mut(&id) else {
+                return;
+            };
+            if !group.created.contains(path)
+                || group.snapshots.iter().any(|(snapshot, _)| snapshot == path)
+            {
+                return;
+            }
+            let index = group.snapshots.len() as u32;
+            let destination = root
+                .join("recovery")
+                .join("groups")
+                .join(format!("tmp_{id}"))
+                .join("blobs")
+                .join(index.to_string());
+            group.snapshots.push((path.to_string(), index));
+            destination
+        };
+        if let Some(parent) = destination.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if snapshot_file(source, &destination, path).is_err() {
+            let mut groups = self.groups.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(group) = groups.get_mut(&id) {
+                group.snapshots.retain(|(snapshot, _)| snapshot != path);
+            }
+        }
+    }
+
+    /** Discard every operation of a failed statement/task. */
+    pub fn abort(&self, id: u64) {
+        if id != 0 {
+            self.groups
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&id);
+            if let Some(root) = &self.root {
+                let _ = std::fs::remove_dir_all(
+                    root.join("recovery").join("groups").join(format!("tmp_{id}")),
+                );
+            }
+        }
+    }
+
+    /** Atomically publish a successful group and all files created by it. */
+    pub fn commit(&self, files: &dyn FileStore, id: u64, sync: bool) -> Result<()> {
+        if id == 0 {
+            return Ok(());
+        }
+        let Some(root) = &self.root else {
+            return Ok(());
+        };
+        let mut group = self
+            .groups
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id)
+            .unwrap_or_default();
+        if group.operations.is_empty() {
+            return Ok(());
+        }
+        let commit_order = self.commit_order.fetch_add(1, Ordering::Relaxed);
+        let parent = root.join("recovery").join("groups");
+        std::fs::create_dir_all(&parent)?;
+        let temporary = parent.join(format!("tmp_{id}"));
+        let final_dir = parent.join(format!("{id:020}"));
+        let blobs = temporary.join("blobs");
+        std::fs::create_dir_all(&blobs)?;
+        for path in &group.created {
+            if group.snapshots.iter().any(|(snapshot, _)| snapshot == path) {
+                continue;
+            }
+            if !files.exists(path)? || files.is_dir(path)? {
+                continue;
+            }
+            let disk = files.disk_of(path)?;
+            let source = PathBuf::from(files.disk_path(&disk)?).join(path);
+            let index = group.snapshots.len() as u32;
+            let destination = blobs.join(index.to_string());
+            snapshot_file(&source, &destination, path)?;
+            group.snapshots.push((path.clone(), index));
+        }
+        let snapshots = group.snapshots;
+        let mut manifest = Vec::new();
+        manifest.extend_from_slice(MAGIC);
+        put_u64(&mut manifest, now_ns());
+        put_u64(&mut manifest, commit_order);
+        put_u32(&mut manifest, group.operations.len() as u32);
+        for operation in &group.operations {
+            write_operation(&mut manifest, operation);
+        }
+        put_u32(&mut manifest, snapshots.len() as u32);
+        for (path, index) in &snapshots {
+            put_u32(&mut manifest, *index as u32);
+            put_string(&mut manifest, path);
+        }
+        let manifest_path = temporary.join("manifest");
+        let mut file = std::fs::File::create(&manifest_path)?;
+        file.write_all(&manifest)?;
+        if sync {
+            file.sync_all()?;
+            sync_directory(&blobs)?;
+            sync_directory(&temporary)?;
+        }
+        std::fs::rename(&temporary, &final_dir)?;
+        if sync {
+            sync_directory(&parent)?;
+        }
+        Ok(())
+    }
+
+    fn record(&self, id: u64, operation: Operation) {
+        if id == 0 || self.root.is_none() {
+            return;
+        }
+        self.groups
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(id)
+            .or_default()
+            .record(operation);
+    }
+
+    /** Avoid cloning bytes of newly created files: their final snapshot replaces every write. */
+    fn write(&self, id: u64, path: &str, offset: u64, data: &[u8]) {
+        if id == 0 || self.root.is_none() {
+            return;
+        }
+        let mut groups = self.groups.lock().unwrap_or_else(PoisonError::into_inner);
+        let group = groups.entry(id).or_default();
+        if group.created.contains(path) {
+            return;
+        }
+        group.record(Operation::Write(path.to_string(), offset, data.to_vec()));
+    }
+}
+
+/** A file store that adds physical recovery recording to every mutation. */
+pub struct RecoveryFiles {
+    inner: Arc<dyn FileStore>,
+    journal: Arc<RecoveryJournal>,
+}
+
+impl RecoveryFiles {
+    /** Wrap `inner` and install its one shared journal in the existing store caches. */
+    pub fn new(inner: Arc<dyn FileStore>, root: Option<PathBuf>) -> Arc<Self> {
+        let journal = inner
+            .caches()
+            .get_with(|| RecoveryJournal::new(root));
+        Arc::new(Self { inner, journal })
+    }
+
+    fn record(&self, operation: Operation) {
+        let Some(io) = QueryIo::current() else {
+            return;
+        };
+        let group = io.recovery_group();
+        if group == 0 {
+            return;
+        }
+        io.mark_recovery_dirty();
+        self.journal.record(group, operation);
+    }
+
+    fn file(&self, path: &str, inner: Box<dyn StoreFile>) -> Box<dyn StoreFile> {
+        let source = self
+            .inner
+            .disk_of(path)
+            .and_then(|disk| self.inner.disk_path(&disk))
+            .ok()
+            .map(|root| PathBuf::from(root).join(path));
+        Box::new(RecoveryFile {
+            path: path.to_string(),
+            source,
+            inner,
+            journal: Arc::clone(&self.journal),
+        })
+    }
+}
+
+struct RecoveryFile {
+    path: String,
+    source: Option<PathBuf>,
+    inner: Box<dyn StoreFile>,
+    journal: Arc<RecoveryJournal>,
+}
+
+impl RecoveryFile {
+    fn group(&self) -> u64 {
+        QueryIo::current().map_or(0, |io| io.recovery_group())
+    }
+}
+
+impl StoreFile for RecoveryFile {
+    fn len(&self) -> Result<u64> {
+        self.inner.len()
+    }
+    fn read_exact_at(&self, buffer: &mut [u8], offset: u64) -> Result<()> {
+        self.inner.read_exact_at(buffer, offset)
+    }
+    fn read_at(&self, buffer: &mut [u8], offset: u64) -> Result<usize> {
+        self.inner.read_at(buffer, offset)
+    }
+    fn write_all_at(&self, data: &[u8], offset: u64) -> Result<()> {
+        self.inner.write_all_at(data, offset)?;
+        if let Some(io) = QueryIo::current() {
+            let group = io.recovery_group();
+            if group != 0 {
+                io.mark_recovery_dirty();
+                self.journal.write(group, &self.path, offset, data);
+            }
+        }
+        Ok(())
+    }
+    fn set_len(&self, length: u64) -> Result<()> {
+        self.inner.set_len(length)?;
+        if let Some(io) = QueryIo::current() {
+            let group = io.recovery_group();
+            if group != 0 {
+                io.mark_recovery_dirty();
+                self.journal
+                    .record(group, Operation::SetLen(self.path.clone(), length));
+            }
+        }
+        Ok(())
+    }
+    fn sync(&self) -> Result<()> {
+        self.inner.sync()
+    }
+}
+
+impl Drop for RecoveryFile {
+    fn drop(&mut self) {
+        if let Some(source) = &self.source {
+            self.journal
+                .snapshot(self.group(), &self.path, source);
+        }
+    }
+}
+
+impl FileStore for RecoveryFiles {
+    fn open(&self, path: &str) -> Result<Box<dyn StoreFile>> {
+        Ok(self.file(path, self.inner.open(path)?))
+    }
+    fn open_read(&self, path: &str) -> Result<Arc<dyn StoreFile>> {
+        self.inner.open_read(path)
+    }
+    fn create(&self, path: &str) -> Result<Box<dyn StoreFile>> {
+        let file = self.inner.create(path)?;
+        self.record(Operation::CreateFile(path.to_string()));
+        Ok(self.file(path, file))
+    }
+    fn exists(&self, path: &str) -> Result<bool> {
+        self.inner.exists(path)
+    }
+    fn is_dir(&self, path: &str) -> Result<bool> {
+        self.inner.is_dir(path)
+    }
+    fn create_dir(&self, path: &str) -> Result<()> {
+        self.inner.create_dir(path)?;
+        self.record(Operation::CreateDir(path.to_string()));
+        Ok(())
+    }
+    fn remove_file(&self, path: &str) -> Result<()> {
+        self.inner.remove_file(path)?;
+        self.record(Operation::RemoveFile(path.to_string()));
+        Ok(())
+    }
+    fn remove_dir(&self, path: &str) -> Result<()> {
+        self.inner.remove_dir(path)?;
+        self.record(Operation::RemoveDir(path.to_string()));
+        Ok(())
+    }
+    fn list(&self, path: &str) -> Result<Vec<String>> {
+        self.inner.list(path)
+    }
+    fn rename(&self, from: &str, to: &str) -> Result<()> {
+        self.inner.rename(from, to)?;
+        self.record(Operation::Rename(from.to_string(), to.to_string()));
+        Ok(())
+    }
+    fn rename_new(&self, from: &str, to: &str) -> Result<()> {
+        self.inner.rename_new(from, to)?;
+        self.record(Operation::RenameNew(from.to_string(), to.to_string()));
+        Ok(())
+    }
+    fn hard_link(&self, from: &str, to: &str) -> Result<()> {
+        self.inner.hard_link(from, to)?;
+        self.record(Operation::HardLink(from.to_string(), to.to_string()));
+        Ok(())
+    }
+    fn rename_dir(&self, from: &str, to: &str) -> Result<()> {
+        self.inner.rename_dir(from, to)?;
+        self.record(Operation::RenameDir(from.to_string(), to.to_string()));
+        Ok(())
+    }
+    fn sync_dir(&self, path: &str) -> Result<()> {
+        self.inner.sync_dir(path)
+    }
+    fn durable(&self) -> bool {
+        self.inner.durable()
+    }
+    fn space(&self) -> Result<Option<DiskSpace>> {
+        self.inner.space()
+    }
+    fn snapshots(&self) -> &Arc<SnapshotPins> {
+        self.inner.snapshots()
+    }
+    fn caches(&self) -> &Arc<StoreCaches> {
+        self.inner.caches()
+    }
+    fn remove_after_readers(&self, paths: Vec<String>) -> Result<()> {
+        let removals = paths
+            .iter()
+            .map(|path| {
+                Ok(if self.inner.is_dir(path)? {
+                    Operation::RemoveDir(path.clone())
+                } else {
+                    Operation::RemoveFile(path.clone())
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.inner.remove_after_readers(paths)?;
+        for removal in removals {
+            self.record(removal);
+        }
+        Ok(())
+    }
+    fn disk_of(&self, path: &str) -> Result<String> {
+        self.inner.disk_of(path)
+    }
+    fn disk_names(&self) -> Vec<String> {
+        self.inner.disk_names()
+    }
+    fn storage_policies(&self) -> Vec<StoragePolicyInfo> {
+        self.inner.storage_policies()
+    }
+    fn disk_path(&self, disk: &str) -> Result<String> {
+        self.inner.disk_path(disk)
+    }
+    fn disk_space(&self, disk: &str) -> Result<Option<DiskSpace>> {
+        self.inner.disk_space(disk)
+    }
+    fn disk_for_volume(&self, volume: &str) -> Result<String> {
+        self.inner.disk_for_volume(volume)
+    }
+    fn disk_for_policy(&self, policy: &str) -> Result<String> {
+        self.inner.disk_for_policy(policy)
+    }
+    fn place_on_disk(&self, disk: &str, dir: &str) -> Result<()> {
+        self.inner.place_on_disk(disk, dir)
+    }
+    fn move_dir_to_disk(&self, disk: &str, dir: &str) -> Result<()> {
+        self.inner.move_dir_to_disk(disk, dir)?;
+        self.record(Operation::MoveDir(disk.to_string(), dir.to_string()));
+        Ok(())
+    }
+    fn finish_move(&self, dir: &str) -> Result<()> {
+        self.inner.finish_move(dir)?;
+        self.record(Operation::FinishMove(dir.to_string()));
+        Ok(())
+    }
+}
+
+/** Apply every committed group in `(after_ns, at_ns]` to a restored base image. */
+pub fn restore_groups(
+    files: &dyn FileStore,
+    journal: &Path,
+    after_ns: u64,
+    at_ns: u64,
+) -> Result<u64> {
+    let groups = journal.join("groups");
+    let mut applied = 0;
+    let directories: Vec<PathBuf> = match std::fs::read_dir(groups) {
+        Ok(entries) => entries
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| !name.to_string_lossy().starts_with("tmp_"))
+            })
+            .collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error.into()),
+    };
+    let mut selected = Vec::new();
+    for directory in directories {
+        let bytes = std::fs::read(directory.join("manifest"))?;
+        if bytes.len() as u64 > MAX_GROUP_BYTES {
+            return Err(Error::new(
+                ErrorCode::FormatError,
+                format!("Recovery manifest {} is too large", directory.display()),
+            ));
+        }
+        let mut reader = Reader::new(&bytes);
+        if reader.take(8)? != MAGIC {
+            return Err(Error::new(
+                ErrorCode::FormatError,
+                format!("Recovery manifest {} has an unknown format", directory.display()),
+            ));
+        }
+        let committed = reader.u64()?;
+        let order = reader.u64()?;
+        if committed > after_ns && committed <= at_ns {
+            selected.push((order, directory, bytes));
+        }
+    }
+    selected.sort_by_key(|(order, _, _)| *order);
+    for (_, directory, bytes) in selected {
+        let mut reader = Reader::new(&bytes);
+        reader.take(24)?;
+        let operations = reader.u32()?;
+        for _ in 0..operations {
+            apply_operation(files, &mut reader)?;
+        }
+        let snapshots = reader.u32()?;
+        for _ in 0..snapshots {
+            let index = reader.u32()?;
+            let path = reader.string()?;
+            let source = directory.join("blobs").join(index.to_string());
+            let disk = files.disk_of(&path)?;
+            let destination = PathBuf::from(files.disk_path(&disk)?).join(&path);
+            if let Some(parent) = destination.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            snapshot_file(&source, &destination, &path)?;
+        }
+        applied += 1;
+    }
+    Ok(applied)
+}
+
+fn apply_operation(files: &dyn FileStore, reader: &mut Reader<'_>) -> Result<()> {
+    match reader.u8()? {
+        1 => {
+            let path = reader.string()?;
+            files.create(&path)?;
+        }
+        2 => files.create_dir(&reader.string()?)?,
+        3 => files.remove_file(&reader.string()?)?,
+        4 => files.remove_dir(&reader.string()?)?,
+        5 => files.rename(&reader.string()?, &reader.string()?)?,
+        6 => files.rename_new(&reader.string()?, &reader.string()?)?,
+        7 => files.rename_dir(&reader.string()?, &reader.string()?)?,
+        8 => files.hard_link(&reader.string()?, &reader.string()?)?,
+        9 => {
+            let path = reader.string()?;
+            let offset = reader.u64()?;
+            let length = reader.u64()? as usize;
+            let data = reader.take(length)?;
+            files.open(&path)?.write_all_at(data, offset)?;
+        }
+        10 => {
+            let path = reader.string()?;
+            let length = reader.u64()?;
+            files.open(&path)?.set_len(length)?;
+        }
+        11 => {
+            let disk = reader.string()?;
+            let dir = reader.string()?;
+            files.move_dir_to_disk(&disk, &dir)?;
+        }
+        12 => files.finish_move(&reader.string()?)?,
+        kind => {
+            return Err(Error::new(
+                ErrorCode::FormatError,
+                format!("Unknown recovery operation {kind}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn write_operation(out: &mut Vec<u8>, operation: &Operation) {
+    match operation {
+        Operation::CreateFile(path) => write_path_operation(out, 1, path),
+        Operation::CreateDir(path) => write_path_operation(out, 2, path),
+        Operation::RemoveFile(path) => write_path_operation(out, 3, path),
+        Operation::RemoveDir(path) => write_path_operation(out, 4, path),
+        Operation::Rename(from, to) => write_pair_operation(out, 5, from, to),
+        Operation::RenameNew(from, to) => write_pair_operation(out, 6, from, to),
+        Operation::RenameDir(from, to) => write_pair_operation(out, 7, from, to),
+        Operation::HardLink(from, to) => write_pair_operation(out, 8, from, to),
+        Operation::Write(path, offset, data) => {
+            out.push(9);
+            put_string(out, path);
+            put_u64(out, *offset);
+            put_u64(out, data.len() as u64);
+            out.extend_from_slice(data);
+        }
+        Operation::SetLen(path, length) => {
+            out.push(10);
+            put_string(out, path);
+            put_u64(out, *length);
+        }
+        Operation::MoveDir(disk, dir) => write_pair_operation(out, 11, disk, dir),
+        Operation::FinishMove(dir) => write_path_operation(out, 12, dir),
+    }
+}
+
+fn write_path_operation(out: &mut Vec<u8>, kind: u8, path: &str) {
+    out.push(kind);
+    put_string(out, path);
+}
+fn write_pair_operation(out: &mut Vec<u8>, kind: u8, first: &str, second: &str) {
+    out.push(kind);
+    put_string(out, first);
+    put_string(out, second);
+}
+fn put_string(out: &mut Vec<u8>, value: &str) {
+    put_u32(out, value.len() as u32);
+    out.extend_from_slice(value.as_bytes());
+}
+fn put_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+fn put_u64(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+impl<'a> Reader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, at: 0 }
+    }
+    fn take(&mut self, count: usize) -> Result<&'a [u8]> {
+        let end = self.at.checked_add(count).ok_or_else(|| {
+            Error::new(ErrorCode::FormatError, "Recovery manifest is truncated")
+        })?;
+        let value = self.bytes.get(self.at..end).ok_or_else(|| {
+            Error::new(ErrorCode::FormatError, "Recovery manifest is truncated")
+        })?;
+        self.at = end;
+        Ok(value)
+    }
+    fn u8(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().expect("four bytes")))
+    }
+    fn u64(&mut self) -> Result<u64> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().expect("eight bytes")))
+    }
+    fn string(&mut self) -> Result<String> {
+        let length = self.u32()? as usize;
+        String::from_utf8(self.take(length)?.to_vec())
+            .map_err(|_| Error::new(ErrorCode::FormatError, "Recovery path is not UTF-8"))
+    }
+}
+
+/** Copy a final snapshot; the platform may use a copy-on-write clone for this call. */
+fn snapshot_file(source: &Path, destination: &Path, _path: &str) -> Result<()> {
+    std::fs::copy(source, destination)?;
+    Ok(())
+}
+
+/** Remove abandoned pre-snapshot directories once at startup, not on every statement. */
+fn cleanup_staging(root: &Path) {
+    let groups = root.join("recovery").join("groups");
+    let Ok(entries) = std::fs::read_dir(groups) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with("tmp_") {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/** Find the next commit sequence without loading large operation payloads. */
+fn latest_commit_order(groups: &Path) -> Option<u64> {
+    let latest = std::fs::read_dir(groups)
+        .ok()?
+        .filter_map(|entry| {
+            let path = entry.ok()?.path().join("manifest");
+            let mut file = std::fs::File::open(path).ok()?;
+            let mut header = [0u8; 24];
+            std::io::Read::read_exact(&mut file, &mut header).ok()?;
+            (header[..8] == *MAGIC).then(|| {
+                u64::from_le_bytes(header[16..24].try_into().expect("eight bytes"))
+            })
+        })
+        .max()?;
+    Some(latest.saturating_add(1).max(1))
+}
+
+fn inside(path: &str, parent: &str) -> bool {
+    path == parent || path.starts_with(&format!("{parent}/"))
+}
+fn now_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+        .min(u128::from(u64::MAX)) as u64
+}
+fn sync_directory(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(path)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DiskFiles;
+
+    fn directory(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "coordinator_recovery_{name}_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        path
+    }
+
+    fn contents(files: &dyn FileStore, path: &str) -> Vec<u8> {
+        let file = files.open(path).unwrap();
+        let mut bytes = vec![0; file.len().unwrap() as usize];
+        file.read_exact_at(&mut bytes, 0).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn a_committed_group_replays_new_and_modified_files() {
+        let root = directory("source");
+        let target = directory("target");
+        let source = RecoveryFiles::new(
+            Arc::new(DiskFiles::new(&root)),
+            Some(root.clone()),
+        );
+        source.create_dir("base").unwrap();
+        source.create("base/existing").unwrap().write_all_at(b"old", 0).unwrap();
+        let group = source.journal.begin();
+        let io = Arc::new(QueryIo::default());
+        io.set_recovery_group(group);
+        let scope = io.enter();
+        source.create("base/new").unwrap().write_all_at(b"new", 0).unwrap();
+        source.open("base/existing").unwrap().write_all_at(b"!", 3).unwrap();
+        drop(scope);
+        source.journal.commit(source.as_ref(), group, true).unwrap();
+
+        let target_files = DiskFiles::new(&target);
+        target_files.create_dir("base").unwrap();
+        target_files.create("base/existing").unwrap().write_all_at(b"old", 0).unwrap();
+        assert_eq!(
+            restore_groups(&target_files, &root.join("recovery"), 0, u64::MAX).unwrap(),
+            1
+        );
+        assert_eq!(contents(&target_files, "base/new"), b"new");
+        assert_eq!(contents(&target_files, "base/existing"), b"old!");
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(target);
+    }
+
+    #[test]
+    fn an_aborted_group_has_no_recovery_record() {
+        let root = directory("aborted");
+        let source = RecoveryFiles::new(
+            Arc::new(DiskFiles::new(&root)),
+            Some(root.clone()),
+        );
+        let group = source.journal.begin();
+        let io = Arc::new(QueryIo::default());
+        io.set_recovery_group(group);
+        let scope = io.enter();
+        source.create_dir("base").unwrap();
+        source.create("base/new").unwrap();
+        drop(scope);
+        source.journal.abort(group);
+        let target = DiskFiles::new(directory("aborted_target"));
+        assert_eq!(
+            restore_groups(&target, &root.join("recovery"), 0, u64::MAX).unwrap(),
+            0
+        );
+        assert!(!target.exists("base/new").unwrap());
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(target.root());
+    }
+}

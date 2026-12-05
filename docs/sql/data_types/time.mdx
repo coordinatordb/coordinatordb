@@ -1,0 +1,60 @@
+---
+title: "Time Types"
+description: "Store time-of-day values with second precision in Time and subsecond precision in Time64(P)."
+---
+
+The `Time` and `Time64(P)` types store signed time-of-day or elapsed clock values without a calendar date or time zone. They support values from `-999:59:59` to `999:59:59` (with optional fractional seconds in `Time64`).
+
+## Type Variants
+
+| Type | Width | Precision | Range | Default Value |
+| --- | --- | --- | --- | --- |
+| `Time` | 4 bytes (`Int32`) | Whole seconds | `-999:59:59` to `999:59:59` | `00:00:00` |
+| `Time64(P)` | 8 bytes (`Int64`) | `10^-P` seconds (`0 <= P <= 9`; default `P = 3`) | `-999:59:59.999...` to `999:59:59.999...` | `00:00:00[.000...]` |
+
+Both `Time` and `Time64` are matched **case-insensitively**.
+
+- Writing bare `Time64` without arguments defaults to `Time64(3)` (millisecond precision).
+- Writing `Time(P)` with a non-zero precision `P` (`1..=9`) resolves to `Time64(P)`. `Time(0)` resolves to `Time`.
+- Specifying a time zone for `Time` or `Time64` is not allowed and raises `INVALID_TYPE_DEFINITION`.
+
+## Examples
+
+```sql
+CREATE TABLE races (
+    id UInt64,
+    start_time Time,
+    split_duration Time64(3),
+    exact_delta Time64(6)
+) ENGINE = MergeColumns
+ORDER BY id;
+
+INSERT INTO races VALUES
+    (1, '09:30:00', '00:12:45.320', '-00:00:00.500000'),
+    (2, to_time('14:05:10'), to_time64('01:02:03.456', 3), to_time64('00:00:15.125000', 6));
+
+SELECT id, start_time, split_duration, exact_delta
+FROM races
+ORDER BY id;
+```
+
+| id | start_time | split_duration | exact_delta |
+| ---: | --- | --- | --- |
+| 1 | 09:30:00 | 00:12:45.320 | -00:00:00.500000 |
+| 2 | 14:05:10 | 01:02:03.456 | 00:00:15.125000 |
+
+## Parsing and Formatting Rules
+
+- **Formatting**:
+  - `Time` formats as `[-]hh:mm:ss` (at least two hour digits, clamped to `999:59:59`).
+  - `Time64(P)` formats as `[-]hh:mm:ss.fff` with exactly `P` fractional digits (and no decimal point when `P = 0`). Negative values print a leading `-` before the magnitude (for example, `-00:00:00.500` is minus half a second).
+- **Accepted text inputs**: `[-](HHH:MM:SS | HH:MM:SS | H:MM:SS | MM:SS | M:SS | SS | S)` with an optional `.fraction` for `Time64`. Minutes and seconds up to `99` roll over (for example, `'25:61:61'` becomes `26:02:01`), and magnitudes above `999:59:59` saturate.
+- **Safe parsing**: Use `to_time_or_null`, `to_time_or_zero`, `to_time64_or_null`, or `to_time64_or_zero` when parsing untrusted strings.
+- **Supertypes**: Mixing `Time` and `Time64(P)` widens to `Time64(P)`; mixing two `Time64` precisions takes the higher precision. `Time` and `Time64` have no common supertype with `Date` or `Date32`.
+
+## See Also
+
+- [Date Types](./date.mdx)
+- [DateTime Types and Time Zones](./datetime.mdx)
+- [Interval Types](./interval.mdx)
+- [Date and Time Functions](../functions/date_and_time.mdx)

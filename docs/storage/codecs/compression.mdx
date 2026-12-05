@@ -1,0 +1,98 @@
+---
+title: "Compression Codecs"
+description: "Configure NONE, LZ4, and ZSTD block compression with CRC32C checksums."
+---
+
+Every `MergeColumns` column file is stored as a sequence of self-contained, CRC32C-checksummed blocks. You can select the compression codec per fixed-width column with `CODEC(...)`, or recompress entire parts (all column types) over time using `TTL ... RECOMPRESS CODEC(...)`.
+
+## Supported Compression Codecs
+
+| Codec | Arguments | Default Level | Best For |
+|---|---|---:|---|
+| `NONE` | None | — | Already compressed or random data (such as `UUID`s) or maximum read throughput |
+| `LZ4` | None | — | General-purpose default; very fast compression and decompression |
+| `ZSTD` / `ZSTD(level)` | Optional integer `-5` to `22` | `3` | High compression ratios, cold storage, and I/O-bound analytical scans |
+
+Codec names are case-insensitive (`lz4`, `LZ4`, `zstd(5)`, `ZSTD(5)`, `none`).
+
+## Quick Examples
+
+Per-column block compression on fixed-width columns:
+
+```sql
+CREATE TABLE measurements (
+    id UInt64 CODEC(NONE),
+    ts DateTime CODEC(ZSTD(3)),
+    value Float64 CODEC(LZ4)
+)
+ENGINE = MergeColumns
+ORDER BY (id, ts);
+```
+
+Part-wide recompression across all columns (including `String` columns) via `TTL`:
+
+```sql
+CREATE TABLE logs (
+    ts DateTime,
+    service String,
+    payload String
+)
+ENGINE = MergeColumns
+ORDER BY (service, ts)
+TTL ts + INTERVAL 7 DAY RECOMPRESS CODEC(ZSTD(6));
+
+INSERT INTO logs VALUES
+    ('2026-01-10 09:00:00', 'api', 'request completed in 12ms'),
+    ('2026-01-10 09:01:00', 'worker', 'processed batch of 500 events');
+```
+
+Check the active default codec of each part in `system.data_parts`:
+
+```sql
+SELECT data_part_name, default_codec, compressed_bytes, uncompressed_bytes
+FROM system.data_parts
+WHERE database_name = current_database() AND table_name = 'logs' AND is_active = 1;
+```
+
+| data_part_name | default_codec | compressed_bytes | uncompressed_bytes |
+| --- | --- | ---: | ---: |
+| all_1_1_0 | LZ4 | 114 | 75 |
+
+*Example output (runtime values vary per run).*
+
+## Block Framing and Integrity
+
+Every compressed block begins with a 13-byte little-endian header:
+
+| Offset | Size | Field | Description |
+|---:|---:|---|---|
+| `0` | 4 bytes | `checksum` | CRC32C (Castagnoli) over the remaining header bytes and payload |
+| `4` | 1 byte | `method` | Block encoding method (`0x02` NONE, `0x82` LZ4, `0x90` ZSTD, `0x91` transform chain, `0x92` packed numeric) |
+| `5` | 4 bytes | `compressed` | Payload byte length |
+| `9` | 4 bytes | `decompressed` | Original uncompressed byte length |
+
+Key runtime guarantees:
+
+- **Automatic incompressible fallback**: If `LZ4` or `ZSTD` produces output that is not strictly smaller than the input block, CoordinatorDB stores the block as `NONE` automatically so readers never waste CPU decompressing incompressible data.
+- **Integrity verification**: Every block read verifies the CRC32C checksum before trusting lengths or decompressing bytes. Any flipped bit fails with `CHECKSUM_DOESNT_MATCH`; truncated blocks fail with `FORMAT_ERROR`; invalid compressed streams fail with `CANNOT_DECOMPRESS`.
+
+## Block Size Settings
+
+Two `MergeColumns` table settings control compressed block sizes:
+
+| Setting | Default | Meaning |
+|---|---:|---|
+| `min_compression_block_size` | `262144` (256 KiB) | Once the open uncompressed buffer reaches this size, the next granule flushes a new compressed block. |
+| `max_compression_block_size` | `1048576` (1 MiB) | Hard upper bound at which a compressed block is cut, even within a single large granule. |
+
+Smaller blocks reduce read amplification on point lookups; larger blocks improve compression ratios on sequential scans.
+
+You can also enable the server-wide decompressed block cache via `<uncompressed_cache_bytes>` in `config.xml` to avoid re-decompressing hot blocks across repeated queries.
+
+## See Also
+
+- [Column Codecs Overview](overview.mdx)
+- [Pre-Compression Transforms](transforms.mdx)
+- [TTL and Data Lifecycle](../ttl.mdx)
+- [MergeColumns Engine](../engines/mergecolumns.mdx)
+- [Server Configuration](../../operations_manual/configuration/server.mdx)

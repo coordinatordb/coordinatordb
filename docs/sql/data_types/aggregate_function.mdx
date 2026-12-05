@@ -1,0 +1,137 @@
+---
+title: "AggregateFunction Types"
+description: "Persist intermediate mergeable aggregate states with AggregateFunction and SimpleAggregateFunction."
+---
+
+CoordinatorDB provides two types for storing pre-aggregated, mergeable values in tables: `AggregateFunction(...)` for arbitrary binary aggregate states (such as `avg`, `uniq`, `quantiles`, or `groupConcat`) and `SimpleAggregateFunction(...)` for aggregates whose intermediate state is identical to their plain scalar or array result (such as `sum`, `min`, or `max`).
+
+## `AggregateFunction`
+
+### Syntax
+
+```sql
+AggregateFunction([version, ]agg_func[(param, ...)], arg_type1 [, arg_type2, ...])
+```
+
+- `AggregateFunction` is **case-sensitive**.
+- `agg_func` is an unquoted aggregate function name (aliases are normalized to canonical names, such as `SUM` to `sum` and `string_agg` to `groupConcat`).
+- Optional literal parameters follow the function name (for example, `AggregateFunction(quantile(0.95), Float64)`).
+- Optional leading integer `version` specifies the binary state format version (omitted in canonical printing when `0` or unspecified).
+- **Default value**: Empty aggregate state (equivalent to aggregating zero rows).
+
+### Combinators: `-State`, `-Merge`, `-MergeState`, and `finalize_aggregation`
+
+Use aggregate combinators to create, combine, and finalize stored states:
+
+| Form | Input | Output |
+| --- | --- | --- |
+| `fState(x)` | Raw column values of type `T` | `AggregateFunction(f, T)` binary state |
+| `fMerge(s)` | `AggregateFunction(f, T)` states | Final result of `f` across all merged states |
+| `fMergeState(s)` | `AggregateFunction(f, T)` states | Merged `AggregateFunction(f, T)` state |
+| `finalize_aggregation(s)` | Single `AggregateFunction(f, T)` state | Final scalar/array result of that one state |
+
+> Combinators cannot be chained — only `-State`, `-Merge`, and `-MergeState` are supported.
+
+### Example
+
+```sql
+CREATE TABLE orders (
+    id UInt64,
+    created_at DateTime,
+    country String,
+    user_id UInt64,
+    amount UInt64
+) ENGINE = MergeColumns
+ORDER BY (created_at, id);
+
+INSERT INTO orders VALUES
+    (1, '2026-03-01 10:00:00', 'US', 101, 120),
+    (2, '2026-03-01 12:30:00', 'US', 102, 200),
+    (3, '2026-03-02 09:15:00', 'US', 101, 150),
+    (4, '2026-03-02 14:45:00', 'DE', 201, 300);
+
+CREATE TABLE daily_metrics (
+    day Date,
+    country String,
+    total_amount AggregateFunction(sum, UInt64),
+    avg_amount AggregateFunction(avg, UInt64),
+    unique_users AggregateFunction(uniq, UInt64),
+    max_amount SimpleAggregateFunction(max, UInt64)
+) ENGINE = MergeColumns
+ORDER BY (day, country);
+
+INSERT INTO daily_metrics
+SELECT
+    to_date(created_at) AS day,
+    country,
+    sumState(amount),
+    avgState(amount),
+    uniqState(user_id),
+    max(amount)
+FROM orders
+GROUP BY day, country;
+
+-- Merge across multiple days per country
+SELECT
+    country,
+    sumMerge(total_amount) AS revenue,
+    avgMerge(avg_amount) AS mean_order,
+    uniqMerge(unique_users) AS buyers,
+    max(max_amount) AS largest_order
+FROM daily_metrics
+GROUP BY country
+ORDER BY revenue DESC;
+```
+
+| country | revenue | mean_order | buyers | largest_order |
+| --- | ---: | ---: | ---: | ---: |
+| US | 470 | 156.66666666666666 | 2 | 200 |
+| DE | 300 | 300 | 1 | 300 |
+
+```sql
+-- Combine states into a higher-level rollup state, then finalize
+SELECT
+    country,
+    finalize_aggregation(sumMergeState(total_amount)) AS revenue
+FROM daily_metrics
+GROUP BY country;
+```
+
+| country | revenue |
+| --- | ---: |
+| US | 470 |
+| DE | 300 |
+
+## `SimpleAggregateFunction`
+
+### Syntax
+
+```sql
+SimpleAggregateFunction(agg_func, ValueType)
+```
+
+`SimpleAggregateFunction` stores plain values of `ValueType` directly without binary state serialization overhead. It takes exactly one argument type (`ValueType`) and supports only functions whose state equals their result:
+
+- `any`, `any_respect_nulls`, `anyLast`, `anyLast_respect_nulls`
+- `min`, `max`
+- `sum`, `sumWithOverflow`
+- `groupBitAnd`, `groupBitOr`, `groupBitXor`
+- `sumMap`, `minMap`, `maxMap`
+- `groupArrayArray`, `groupArrayLastArray`, `groupUniqArrayArray`, `groupUniqArrayArrayMap`
+- `sumMappedArrays`, `minMappedArrays`, `maxMappedArrays`
+
+Write plain values into a `SimpleAggregateFunction(f, T)` column (no `-State` suffix) and read or re-aggregate them with the normal aggregate function `f(...)` (no `-Merge` suffix). Its default value is `T`'s default value.
+
+## Restrictions and Caveats
+
+- **Not comparable**: `AggregateFunction` states cannot be compared with `=`, `!=`, `<`, `>`, or used in `ORDER BY` (`ILLEGAL_TYPE_OF_ARGUMENT`).
+- **Not allowed in index keys**: Neither `AggregateFunction` nor `SimpleAggregateFunction` can be used in `PRIMARY KEY`, `UNIQUE`, or index keys.
+- **Nullability**: `AggregateFunction` cannot be wrapped in `Nullable(...)` (instead, wrap its argument type, such as `AggregateFunction(sum, Nullable(UInt64))`). `SimpleAggregateFunction(f, T)` inherits the nullability rules of `T`.
+- **JSON typed paths**: `AggregateFunction` is not allowed inside `JSON` typed paths; `SimpleAggregateFunction` over a JSON-compatible type is allowed.
+
+## See Also
+
+- [Aggregate Functions](../functions/aggregates.mdx)
+- [GROUP BY Clause](../query_syntax/groupby.mdx)
+- [MergeColumns Engine](../../storage/engines/mergecolumns.mdx)
+- [Projections](../../storage/projections.mdx)

@@ -1,0 +1,143 @@
+---
+title: "Comparison Operators"
+description: "Compare values with =, !=, <, <=, >, >=, BETWEEN, IS [NOT] NULL, and null-safe <=> / IS [NOT] DISTINCT FROM."
+---
+
+Comparison operators compare two expressions (or test a single expression for `NULL`, boolean truth, range membership, or string pattern matching) and return `UInt8` (`1` for true, `0` for false) or `Nullable(UInt8)` when null-propagating operands can be `NULL`.
+
+## Examples
+
+Create and populate a sample `orders` table used across the examples below:
+
+```sql
+CREATE TABLE orders (
+    id UInt64,
+    status String,
+    amount UInt64,
+    coupon_code Nullable(String),
+    region Nullable(String),
+    email String,
+    path String,
+    created_at DateTime
+)
+ENGINE = MergeColumns
+ORDER BY id;
+
+INSERT INTO orders VALUES
+    (1, 'paid', 120, 'SAVE10', 'us-east', 'alice@example.com', '/api/v1/users/1', '2026-01-10 09:00:00'),
+    (2, 'paid', 45, NULL, 'eu-west', 'bob@corp.org', '/api/v1/users_test', '2026-01-20 14:30:00'),
+    (3, 'shipped', 200, NULL, NULL, 'carol@example.com', '/api/v2/users/3', '2026-02-05 18:15:00'),
+    (4, 'cancelled', 80, 'PROMO', 'us-east', 'dave@example.com', '/api/v1/orders/4', '2026-01-15 12:00:00');
+
+SELECT
+    id,
+    amount >= 100 AS is_large,
+    amount BETWEEN 50 AND 200 AS in_range,
+    coupon_code IS NOT NULL AS has_coupon,
+    region <=> 'us-east' AS is_us_east,
+    email LIKE '%@example.com' AS is_example_domain
+FROM orders
+WHERE status != 'cancelled'
+ORDER BY id;
+```
+
+| id | is_large | in_range | has_coupon | is_us_east | is_example_domain |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | 1 | 1 | 1 | 1 |
+| 2 | 0 | 0 | 0 | 0 | 0 |
+| 3 | 1 | 1 | 0 | 0 | 1 |
+
+## Standard Comparison Operators
+
+| Operator | Meaning | Returns `NULL` on `NULL`? |
+|---|---|---|
+| `=` / `==` | Equal | Yes |
+| `!=` / `<>` | Not equal | Yes |
+| `<` | Less than | Yes |
+| `<=` | Less than or equal | Yes |
+| `>` | Greater than | Yes |
+| `>=` | Greater than or equal | Yes |
+
+- `==` is a synonym for `=`, and `<>` is a synonym for `!=`.
+- If either operand is `NULL`, the result is `NULL` (`Nullable(UInt8)`).
+
+## Null-Safe Comparison and `NULL` / Boolean Predicates
+
+| Operator | Meaning | Return Type |
+|---|---|---|
+| `a <=> b` | Null-safe equal (`NULL <=> NULL` is `1`; `NULL <=> 1` is `0`) | `UInt8` |
+| `a IS NOT DISTINCT FROM b` | Synonym for `a <=> b` | `UInt8` |
+| `a IS DISTINCT FROM b` | Null-safe not equal (`NULL IS DISTINCT FROM NULL` is `0`; `NULL IS DISTINCT FROM 1` is `1`) | `UInt8` |
+| `x IS NULL` | `1` when `x` is `NULL`, else `0` | `UInt8` |
+| `x IS NOT NULL` | `1` when `x` is not `NULL`, else `0` | `UInt8` |
+| `x IS [NOT] TRUE` | Null-safe boolean equality/inequality against `true` | `UInt8` |
+| `x IS [NOT] FALSE` | Null-safe boolean equality/inequality against `false` | `UInt8` |
+
+```sql
+SELECT
+    NULL <=> NULL AS eq_nulls,                     -- 1
+    NULL IS DISTINCT FROM 1 AS diff_null_one,      -- 1
+    NULL IS NOT DISTINCT FROM NULL AS same_nulls,  -- 1
+    NULL IS TRUE AS null_is_true,                  -- 0
+    NULL IS NOT TRUE AS null_is_not_true;          -- 1
+```
+
+| eq_nulls | diff_null_one | same_nulls | null_is_true | null_is_not_true |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | 1 | 0 | 1 |
+
+## Range Test (`BETWEEN`)
+
+`expr [NOT] BETWEEN low AND high` tests whether `expr` falls within the inclusive range `[low, high]`:
+
+- `expr BETWEEN low AND high` is equivalent to `(expr >= low) AND (expr <= high)`.
+- `expr NOT BETWEEN low AND high` is equivalent to `(expr < low) OR (expr > high)`.
+
+```sql
+SELECT id, created_at
+FROM orders
+WHERE created_at BETWEEN '2026-01-01 00:00:00' AND '2026-01-31 23:59:59'
+ORDER BY id;
+```
+
+| id | created_at |
+| ---: | --- |
+| 1 | 2026-01-10 09:00:00 |
+| 2 | 2026-01-20 14:30:00 |
+| 4 | 2026-01-15 12:00:00 |
+
+## Pattern Matching (`LIKE` and `REGEXP`)
+
+| Operator | Description | Negated Form |
+|---|---|---|
+| `s LIKE pattern [ESCAPE char]` | SQL wildcard match (`%` matches zero or more bytes/characters, `_` matches one). Default escape character is `\`. | `s NOT LIKE pattern [ESCAPE char]` |
+| `s REGEXP pattern` | Regular expression match. | Write `NOT (s REGEXP pattern)` (`NOT REGEXP` is not supported as an infix operator). |
+
+```sql
+SELECT path
+FROM orders
+WHERE path LIKE '/api/v1/%'
+  AND path NOT LIKE '%\_test' ESCAPE '\\'
+  AND path REGEXP '^/api/v[0-9]+/users';
+```
+
+| path |
+| --- |
+| /api/v1/users/1 |
+
+> `GLOB` and `MATCH` are not supported operators and fail with `SYNTAX_ERROR`. For case-insensitive matching or advanced regex extraction, see [Regular Expression Functions](../functions/regular_expressions.mdx) and [String Functions](../functions/string.mdx).
+
+## Type Compatibility and Special Rules
+
+- **Compatible pairs**: Numbers compare across signed/unsigned/float/decimal types; strings compare with strings or constant-parsed target types; `Date`, `Date32`, `DateTime`, and `DateTime64` compare within their family; `UUID`, `IPv4`/`IPv6`, and matching `Enum` types compare directly.
+- **Constant string parsing**: Comparing a typed column against a constant string literal (such as `event_date >= '2026-01-01'` or `user_id = '42'`) parses the string into the column's type during planning. An unparseable string fails with `TYPE_MISMATCH`; an out-of-range integer constant (such as `uint8_col = 300`) folds deterministically to false (or `NULL` if the column is `NULL`).
+- **Tuples and arrays**: Tuples of equal arity compare element by element lexicographically (`(a, b) < (1, 2)`). Arrays compare lexicographically element by element.
+- **Incomparable types**: Incompatible type pairs fail at bind time with `ILLEGAL_TYPE_OF_ARGUMENT`.
+
+## See Also
+
+- [Expressions Overview](./overview.mdx)
+- [Logical Operators](./logical_operators.mdx)
+- [IN Operator](./in.mdx)
+- [NULL Handling](../data_types/nulls.mdx)
+- [Regular Expression Functions](../functions/regular_expressions.mdx)

@@ -1,0 +1,35 @@
+---
+title: "How-to Guides"
+description: "Task-oriented guides for search workloads, query tuning, and working with large datasets in CoordinatorDB."
+---
+
+These practical guides show how to design tables, run search workloads, control memory, and tune queries for high speed and low memory usage in CoordinatorDB.
+
+## Search Workloads
+
+Build semantic, keyword, and combined retrieval pipelines directly in SQL on `MergeColumns` tables:
+
+- [Search Guides Overview](search/overview.mdx) — Compare vector similarity, full-text BM25, and hybrid search.
+- [Vector Similarity Search](search/vector_search.mdx) — Create HNSW `vector_similarity` indexes, tune quantization and filter strategies (`auto`, `prefilter`, `postfilter`), and use `QBit` bit-plane search.
+- [Full-Text Search with BM25](search/full_text_search.mdx) — Index `String` columns with `full_text('simple')` and rank documents with `bm25()`.
+- [Hybrid Search with Reciprocal Rank Fusion](search/hybrid_search.mdx) — Merge keyword and vector rankings in a single SQL query using `rrf_score()`.
+
+## Performance Tuning
+
+Scale from millions to trillions of rows while keeping query latency and memory predictable:
+
+- [Performance Tuning Overview](performance/overview.mdx) — How columnar block execution, pruning, and caching work together.
+- [Schema Design and Indexing Best Practices](performance/indexing.mdx) — Pick sorting keys, data skipping indexes, column codecs, `LowCardinality`, and projections.
+- [Memory Limits, Caches, and External Spilling](performance/memory_and_spilling.mdx) — Configure `max_server_memory`, `max_query_memory`, part and block caches, and disk spilling for `ORDER BY` and `GROUP BY`.
+- [Reading EXPLAIN Output](performance/explain.mdx) — Verify granule pruning, projection hits, and search execution rounds.
+
+## Terminology
+
+- [Glossary](glossary.mdx) — Plain-English definitions of core CoordinatorDB terms.
+
+## See Also
+
+- [Quickstart](../quickstart.mdx)
+- [Operations Manual Overview](../operations_manual/overview.mdx)
+- [Storage Overview](../storage/overview.mdx)
+- [Indexes Overview](../sql/indexes/overview.mdx)

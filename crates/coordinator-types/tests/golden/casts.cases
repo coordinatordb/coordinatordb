@@ -1,0 +1,546 @@
+# CAST(text AS T): the text read as each type, TYPE<TAB>TEXT with the text TSV-escaped.
+# Integers: readIntText, wrapping modulo 2^N
+UInt8	0
+UInt8	1
+UInt8	+1
+UInt8	-1
+UInt8	-0
+UInt8	01
+UInt8	007
+UInt8	 1
+UInt8	1 
+UInt8	1.5
+UInt8	1e3
+UInt8	0x10
+UInt8	
+UInt8	+
+UInt8	-
+UInt8	+-1
+UInt8	--1
+UInt8	1+
+UInt8	abc
+UInt8	255
+UInt8	256
+UInt8	300
+UInt8	99999999999999999999999
+UInt16	65535
+UInt16	65536
+UInt16	-1
+UInt32	4294967295
+UInt32	4294967296
+UInt64	18446744073709551615
+UInt64	18446744073709551616
+UInt64	99999999999999999999999
+UInt128	340282366920938463463374607431768211455
+UInt128	340282366920938463463374607431768211456
+UInt128	-1
+UInt128	+1
+UInt256	115792089237316195423570985008687907853269984665640564039457584007913129639935
+UInt256	115792089237316195423570985008687907853269984665640564039457584007913129639936
+UInt256	1e3
+Int8	0
+Int8	1
+Int8	+1
+Int8	-1
+Int8	-0
+Int8	01
+Int8	007
+Int8	 1
+Int8	1 
+Int8	1.5
+Int8	1e3
+Int8	0x10
+Int8	
+Int8	+
+Int8	-
+Int8	+-1
+Int8	--1
+Int8	1+
+Int8	abc
+Int8	127
+Int8	128
+Int8	-128
+Int8	-129
+Int8	255
+Int8	256
+Int16	32767
+Int16	32768
+Int16	-32769
+Int32	2147483647
+Int32	2147483648
+Int32	-2147483649
+Int64	9223372036854775807
+Int64	9223372036854775808
+Int64	-9223372036854775808
+Int64	-9223372036854775809
+Int64	99999999999999999999999
+Int128	170141183460469231731687303715884105728
+Int128	-170141183460469231731687303715884105729
+Int128	-5
+Int256	-5
+Int256	1e3
+Int256	57896044618658097711785492504343953926634992332820282019728792003956564819968
+# Intervals read as Int64
+IntervalDay	5
+IntervalDay	-5
+IntervalDay	+5
+IntervalDay	5 day
+IntervalDay	
+IntervalSecond	9223372036854775808
+# Bool
+Bool	true
+Bool	false
+Bool	TRUE
+Bool	True
+Bool	tRuE
+Bool	FALSE
+Bool	1
+Bool	0
+Bool	2
+Bool	yes
+Bool	no
+Bool	Yes
+Bool	YES
+Bool	y
+Bool	n
+Bool	Y
+Bool	N
+Bool	t
+Bool	f
+Bool	T
+Bool	F
+Bool	on
+Bool	off
+Bool	On
+Bool	OFF
+Bool	enable
+Bool	disable
+Bool	enabled
+Bool	disabled
+Bool	Enabled
+Bool	true 
+Bool	 true
+Bool	
+Bool	01
+Bool	-1
+Bool	tr
+Bool	fa
+Bool	ye
+Bool	o
+Bool	of
+# Floats
+Float64	1
+Float64	+1
+Float64	-1
+Float64	.5
+Float64	5.
+Float64	1e5
+Float64	1E5
+Float64	1e+5
+Float64	1e-5
+Float64	inf
+Float64	-inf
+Float64	+inf
+Float64	nan
+Float64	NaN
+Float64	-nan
+Float64	+nan
+Float64	Infinity
+Float64	-Infinity
+Float64	INF
+Float64	infinity
+Float64	0x10
+Float64	1 
+Float64	
+Float64	.
+Float64	e5
+Float64	1e
+Float64	1e+
+Float64	1.5.5
+Float64	1,5
+Float64	00001
+Float64	1_000
+Float64	1e400
+Float64	-1e400
+Float64	1e-400
+Float64	0.1
+Float64	-0
+Float64	123456789012345678901234567890
+Float64	4.9e-324
+Float64	2.2250738585072014e-308
+Float32	1
+Float32	0.1
+Float32	3.4028235e38
+Float32	3.5e38
+Float32	1e-46
+Float32	nan
+Float32	-inf
+Float32	16777217
+Float32	1.00000005960464477539
+BFloat16	1.3
+BFloat16	1.00390625
+BFloat16	1.005859375
+BFloat16	1.01171875
+BFloat16	3.4e38
+BFloat16	1e39
+BFloat16	-0
+BFloat16	nan
+BFloat16	0.1
+BFloat16	65504
+# Decimals: digits counted against the width's precision
+Decimal(5, 2)	1234567.89
+Decimal(5, 2)	123.456
+Decimal(5, 2)	1e
+Decimal(5, 2)	1x
+Decimal(5, 2)	1.555
+Decimal(5, 2)	-1.555
+Decimal(5, 2)	.5
+Decimal(5, 2)	-.5
+Decimal(5, 2)	+.5
+Decimal(5, 2)	1.
+Decimal(5, 2)	1.2.3
+Decimal(5, 2)	1e2
+Decimal(5, 2)	1e-2
+Decimal(5, 2)	1e-100
+Decimal(5, 2)	123e-5
+Decimal(5, 2)	-
+Decimal(5, 2)	
+Decimal(5, 2)	abc
+Decimal(5, 2)	 1
+Decimal(5, 2)	1 
+Decimal(5, 2)	21474836.47
+Decimal(5, 2)	21474836.48
+Decimal(5, 2)	1e7
+Decimal(5, 2)	1e8
+Decimal(5, 2)	00000000000001
+Decimal(18, 4)	92233720368547.7580
+Decimal(18, 4)	922337203685477.5808
+Decimal(18, 4)	1.23456789
+Decimal(38, 10)	1234567890123456789012345678.123456789012345
+Decimal(38, 10)	12345678901234567890123456789.1
+Decimal(76, 0)	9999999999999999999999999999999999999999999999999999999999999999999999999999
+Decimal(76, 0)	99999999999999999999999999999999999999999999999999999999999999999999999999999
+Decimal(76, 0)	-9999999999999999999999999999999999999999999999999999999999999999999999999999
+# Strings
+String	
+String	abc
+String	a\tb
+String	a\\nb
+String	it's
+String	NULL
+String	\\N
+FixedString(3)	
+FixedString(3)	ab
+FixedString(3)	abc
+FixedString(3)	abcd
+# Dates
+Date	2024-01-05
+Date	2024/1/5
+Date	2024-1-5
+Date	20240105
+Date	2024-01-05 10:20:30
+Date	2024-01-05T10:20:30
+Date	2024-01-05 10:20:30.123
+Date	2024-01-05 10:20
+Date	2024-01-05 
+Date	1969-12-31
+Date	1970-01-01
+Date	2149-06-06
+Date	2149-06-07
+Date	2299-12-31
+Date	2024-13-01
+Date	2024-00-05
+Date	2024-01-00
+Date	2024-01-32
+Date	2024-02-30
+Date	2024-01-0
+Date	2024-01-5x
+Date	
+Date	2024
+Date	abc
+Date	19000
+Date32	1899-12-31
+Date32	1900-01-01
+Date32	0000-01-01
+Date32	9999-12-31
+Date32	2024-00-05
+Date32	2024-01-05 10:20:30
+Date32	1969-12-31
+# Date-times: parseDateTimeBestEffort
+DateTime('UTC')	2024-01-05 10:20:30
+DateTime('UTC')	2024-01-05T10:20:30Z
+DateTime('UTC')	2024-01-05T10:20:30+03:00
+DateTime('UTC')	2024-01-05
+DateTime('UTC')	1704448800
+DateTime('UTC')	2024-01-05 10:20
+DateTime('UTC')	2024-01-05 10:20:30.5
+DateTime('UTC')	20240105102030
+DateTime('UTC')	2024-01-05 10:20:30 +0100
+DateTime('UTC')	Fri, 05 Jan 2024 10:20:30 GMT
+DateTime('UTC')	05 Jan 2024 10:20:30
+DateTime('UTC')	2024-01-05T10:20:30.123456Z
+DateTime('UTC')	1969-12-31 23:59:59
+DateTime('UTC')	2106-02-07 06:28:15
+DateTime('UTC')	2106-02-07 06:28:16
+DateTime('UTC')	abc
+DateTime('UTC')	
+DateTime('UTC')	2024-01-05 25:00:00
+DateTime('America/New_York')	2024-03-10 02:30:00
+DateTime('America/New_York')	2024-11-03 01:30:00
+DateTime('America/New_York')	2024-01-05 10:20:30
+DateTime('America/New_York')	2024-01-05T10:20:30Z
+DateTime64(3, 'UTC')	2024-01-05 10:20:30.123
+DateTime64(3, 'UTC')	2024-01-05 10:20:30.123456
+DateTime64(3, 'UTC')	2024-01-05 10:20:30
+DateTime64(3, 'UTC')	1704448800.5
+DateTime64(3, 'UTC')	1704448800
+DateTime64(3, 'UTC')	1900-01-01 00:00:00
+DateTime64(3, 'UTC')	9999-12-31 23:59:59.999
+DateTime64(3, 'UTC')	2024-01-05T10:20:30.5+01:00
+DateTime64(9, 'UTC')	2262-04-11 23:47:16.854775807
+DateTime64(9, 'UTC')	2262-04-11 23:47:16.854775808
+DateTime64(9, 'UTC')	1677-09-21 00:12:43.145224192
+DateTime64(9, 'UTC')	2024-01-05 10:20:30.123456789
+# Times
+Time	10:20:30
+Time	-10:20:30
+Time	10:20
+Time	1:02
+Time	5
+Time	25:61:61
+Time	999:59:59
+Time	1000:00:00
+Time	999:99:99
+Time	10:20:30.5
+Time	4000000
+Time	
+Time	abc
+Time	-0:01
+Time64(3)	10:20:30.5
+Time64(3)	-00:00:00.5
+Time64(3)	5.123456
+Time64(3)	10:20:30.
+Time64(3)	10:20:30
+Time64(3)	999:59:59.999
+# UUID
+UUID	61f0c404-5cb3-11e7-907b-a6006ad3dba0
+UUID	61F0C404-5CB3-11E7-907B-A6006AD3DBA0
+UUID	61f0c4045cb311e7907ba6006ad3dba0
+UUID	{61f0c404-5cb3-11e7-907b-a6006ad3dba0}
+UUID	61f0c404
+UUID	
+UUID	61f0c404-5cb3-11e7-907b-a6006ad3dbag
+UUID	00000000-0000-0000-0000-000000000000
+# IP addresses
+IPv4	1.2.3.4
+IPv4	01.2.3.4
+IPv4	001.002.003.004
+IPv4	0001.2.3.4
+IPv4	00001.2.3.4
+IPv4	1.2.3.256
+IPv4	1.2.3
+IPv4	1.2.3.4.5
+IPv4	
+IPv4	1.2.3.4.
+IPv4	 1.2.3.4
+IPv4	16909060
+IPv4	255.255.255.255
+IPv4	0.0.0.0
+IPv6	::1
+IPv6	::
+IPv6	1::
+IPv6	::ffff:1.2.3.4
+IPv6	1.2.3.4
+IPv6	01.2.3.4
+IPv6	1:2:3:4:5:6:7:8
+IPv6	1:2:3:4:5:6:1.2.3.4
+IPv6	2001:DB8::1
+IPv6	2001:db8:0:0:1:0:0:1
+IPv6	:1
+IPv6	::1:
+IPv6	12345::
+IPv6	1::2::3
+IPv6	1:2:3:4:5:6:7:8:9
+IPv6	g::
+IPv6	[::1]
+IPv6	
+IPv6	0::
+IPv6	::0.0.0.0
+IPv6	::1.2.3.4
+IPv6	1:2:3:4:5:6:7::
+# Enums
+Enum8('a' = 1, 'b' = 2, 'c' = -3)	a
+Enum8('a' = 1, 'b' = 2, 'c' = -3)	b
+Enum8('a' = 1, 'b' = 2, 'c' = -3)	c
+Enum8('a' = 1, 'b' = 2, 'c' = -3)	1
+Enum8('a' = 1, 'b' = 2, 'c' = -3)	2
+Enum8('a' = 1, 'b' = 2, 'c' = -3)	-3
+Enum8('a' = 1, 'b' = 2, 'c' = -3)	+1
+Enum8('a' = 1, 'b' = 2, 'c' = -3)	01
+Enum8('a' = 1, 'b' = 2, 'c' = -3)	3
+Enum8('a' = 1, 'b' = 2, 'c' = -3)	 a
+Enum8('a' = 1, 'b' = 2, 'c' = -3)	A
+Enum8('a' = 1, 'b' = 2, 'c' = -3)	
+Enum16('x' = 1000)	x
+Enum16('x' = 1000)	1000
+Enum16('x' = 1000)	1001
+# Nullable and LowCardinality read the inner type
+Nullable(String)	NULL
+Nullable(String)	abc
+Nullable(String)	
+LowCardinality(String)	abc
+LowCardinality(String)	NULL
+LowCardinality(Nullable(String))	abc
+LowCardinality(Nullable(String))	NULL
+Array(LowCardinality(Nullable(String)))	['a', NULL]
+# Nothing and Dynamic
+Nothing	a
+Dynamic	1
+Dynamic	[1]
+Dynamic	abc
+# Arrays of integers: readIntTextUnsafe inside
+Array(Int32)	[]
+Array(Int32)	[ ]
+Array(Int32)	[1,2]
+Array(Int32)	[ 1 , 2 ]
+Array(Int32)	[1, 2,]
+Array(Int32)	[1,]
+Array(Int32)	[,]
+Array(Int32)	[-]
+Array(Int32)	[1,,2]
+Array(Int32)	[-0]
+Array(Int32)	[2147483648]
+Array(Int32)	[NULL, null, Null]
+Array(Int32)	[+1]
+Array(Int32)	[01]
+Array(Int32)	[1
+Array(Int32)	1]
+Array(Int32)	['1']
+Array(Int32)	 [1]
+Array(Int32)	[1] 
+Array(Int32)	[1.5]
+Array(Int32)	
+Array(Int32)	1
+Array(Int32)	[1 2]
+Array(Int32)	[1;2]
+Array(Int32)	[\t1\n]
+Array(UInt8)	[256]
+Array(UInt8)	[-1]
+Array(UInt8)	[1.5]
+Array(UInt8)	[300]
+Array(Int64)	[9223372036854775808]
+Array(Int64)	[-9223372036854775809]
+Array(Int128)	[-5]
+Array(Int128)	[+5]
+Array(Int128)	[05]
+Array(Nullable(UInt8))	[300, NULL]
+Array(Nullable(UInt8))	[x]
+Array(Nullable(UInt8))	[nan]
+# Arrays of other scalars
+Array(Float64)	[+.5, -inf, infinity, NaN, 1e5]
+Array(Float64)	[,]
+Array(Float64)	[-]
+Array(Float64)	[.]
+Array(Float64)	[1e]
+Array(Float64)	[1e+]
+Array(Float64)	[0x10]
+Array(Float64)	[1.5.5]
+Array(Float64)	[1E-2]
+Array(Float64)	['1']
+Array(Float64)	[nul]
+Array(Float32)	[0.1, 1e39]
+Array(Decimal(5, 2))	[1.555, 1e2, 1e, ., -, 1.2.3]
+Array(Decimal(5, 2))	[1234.5]
+Array(Decimal(5, 2))	[1234567.89]
+Array(Decimal(5, 2))	['1.5']
+Array(Decimal(5, 2))	[,]
+Array(Decimal(5, 2))	[1e+]
+Array(Bool)	[TRUE, 'yes', 'Y', '1', 0, false, 'Off']
+Array(Bool)	[yes]
+Array(Bool)	[t]
+Array(Bool)	[2]
+Array(Bool)	[,]
+Array(Bool)	[01]
+Array(Bool)	['maybe']
+Array(String)	['a\\'b', 'c''d', NULL, '\\x41\\N\\%']
+Array(String)	['\\a\\b\\e\\f\\n\\r\\t\\v\\0']
+Array(String)	['\\\\', '\\"', '\\`', '\\/', '\\=', '\\q']
+Array(String)	[a]
+Array(String)	['abc]
+Array(String)	['a' 'b']
+Array(String)	["a"]
+Array(Nullable(String))	['NULL', NULL]
+Array(FixedString(2))	['a']
+Array(FixedString(2))	['abc']
+Array(FixedString(2))	['ab', NULL]
+Array(Date)	['2024-01-01', '20240101', '2024-1-1', '2024-13-01']
+Array(Date)	['2024-01-01 00:00:00']
+Array(Date)	[19000]
+Array(Date)	['\\x32024-01-01']
+Array(Date32)	['1900-01-01']
+Array(DateTime('UTC'))	['2024-01-05T10:00:00Z', '1704448800', 1704448800, 01704448800, 1.7e9, -5, 99999999999, 1e]
+Array(DateTime('UTC'))	[.]
+Array(DateTime('UTC'))	['2024-01-05 10:00:00.5']
+Array(DateTime('UTC'))	['2024-01-05 10:00']
+Array(DateTime('UTC'))	[ 1]
+Array(DateTime64(3, 'UTC'))	[1704448800.5, '1704448800.5', 1.7e9, -5, 1.23456]
+Array(DateTime64(3, 'UTC'))	[99999999999999999]
+Array(DateTime64(3, 'UTC'))	['2024-01-05T10:00:00.5Z']
+Array(Time)	[1, 4000000, '1:02', 01]
+Array(Time)	[1.5]
+Array(Time)	['4000000']
+Array(Time64(3))	[1, '1.5', -1, '01:02:03.5']
+Array(Time64(3))	[1.5]
+Array(Enum8('a' = 1, 'b' = 2))	['a', 'b', '1']
+Array(Enum8('a' = 1, 'b' = 2))	[1]
+Array(Enum8('a' = 1, 'b' = 2))	['c']
+Array(UUID)	['61f0c404-5cb3-11e7-907b-a6006ad3dba0', '61f0c4045cb311e7907ba6006ad3dba0']
+Array(UUID)	['x']
+Array(IPv4)	['1.2.3.4']
+Array(IPv4)	[1.2.3.4]
+Array(IPv6)	['1.2.3.4', '::1']
+Array(Array(Int8))	[[1], [], NULL]
+Array(Array(Int8))	[[1],[2,3]]
+Array(Array(Int8))	[[1]
+Array(Array(Int8))	[[1]]]
+Array(LowCardinality(String))	['a', 'b', NULL]
+# Tuples
+Tuple(Int32, String)	( 1 , 'a' )
+Tuple(Int32, String)	(NULL, NULL)
+Tuple(Int32, String)	(1, 'a',)
+Tuple(Int32, String)	(1)
+Tuple(Int32, String)	(1, 'a', 2)
+Tuple(Int32, String)	1, 'a'
+Tuple(Int32, String)	(1 'a')
+Tuple(Int32, String)	()
+Tuple(Int32)	(1,)
+Tuple(Int32)	(1)
+Tuple(Int32)	( 1 , )
+Tuple(a Int32, b Nullable(String))	(1, NULL)
+Tuple(Array(UInt8), Tuple(String, Date))	([1, 2], ('x', '2024-01-01'))
+# Maps inside arrays (the engine refuses a top-level CAST(String AS Map))
+Array(Map(String, UInt8))	[{'a':1}, {}]
+Array(Map(String, UInt8))	[{'a': 1, 'b' :2 , }]
+Array(Map(String, UInt8))	[{'a' 1}]
+Array(Map(String, UInt8))	[{NULL: NULL}]
+Array(Map(UInt8, Array(String)))	[{1: ['x'], 2: []}]
+# Domains
+QBit(Float32, 3)	[1, 2, 3]
+QBit(Float32, 3)	[1, 2]
+Point	(1.5, 2)
+Point	(1, 2, 3)
+Ring	[(0, 0), (1, 0)]
+Ring	[]
+Polygon	[[(0, 0)], []]
+MultiPolygon	[[[(0, 0)]]]
+SimpleAggregateFunction(sum, UInt64)	7
+# Variants inside composites read a quoted field first
+Array(Variant(Int64, String, Array(Int64)))	['a', 1, NULL, [2]]
+Array(Variant(Int64, String, Array(Int64)))	['x''y']
+Array(Variant(Int64, String, Array(Int64)))	[x]
+Array(Variant(Int64, String, Array(Int64)))	[[1, 'a']]
+Array(Variant(Bool, Float64, String))	[true, 1.5, nan, TRUE]
+Array(Variant(Bool, Float64, String))	['true']
+Tuple(Variant(UInt8, String), UInt8)	(300, 1)
+Tuple(Variant(UInt8, String), UInt8)	('a', 1)
+Tuple(Variant(UInt8, String), UInt8)	(NULL, NULL)

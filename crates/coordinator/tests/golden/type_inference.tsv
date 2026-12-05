@@ -1,0 +1,210 @@
+setup	CREATE TABLE t (i8 Int8, i16 Int16, i32 Int32, i64 Int64, u8 UInt8, u16 UInt16, u32 UInt32, u64 UInt64, f32 Float32, f64 Float64, d Decimal(10, 2), d2 Decimal(5, 3), s String, fs FixedString(3), b Bool, dt Date, dtm DateTime, ni Nullable(Int32), ns Nullable(String), lc LowCardinality(String), lcn LowCardinality(Nullable(String)), e Enum8('a' = 1, 'b' = 2))	
+setup	INSERT INTO t VALUES (1, 2, 3, 4, 5, 6, 7, 8, 1.5, 2.5, 3.25, 1.125, 'x', 'abc', true, '2024-01-02', '2024-01-02 03:04:05', NULL, 'y', 'z', NULL, 'a')	
+setup	CREATE TABLE u (k Int32, v Nullable(String), w UInt8)	
+setup	INSERT INTO u VALUES (3, 'p', 9)	
+setup	CREATE TABLE w (k Int64, x Float64)	
+setup	INSERT INTO w VALUES (3, 0.5)	
+setup	CREATE VIEW vw AS SELECT i8 + 1 AS x, ns, sum(u8) OVER () AS y FROM t	
+SELECT toTypeName(0)	UInt8
+SELECT toTypeName(255)	UInt8
+SELECT toTypeName(256)	UInt16
+SELECT toTypeName(65536)	UInt32
+SELECT toTypeName(4294967296)	UInt64
+SELECT toTypeName(18446744073709551615)	UInt64
+SELECT toTypeName(18446744073709551616)	Float64
+SELECT toTypeName(-1)	Int8
+SELECT toTypeName(-129)	Int16
+SELECT toTypeName(-32769)	Int32
+SELECT toTypeName(-2147483649)	Int64
+SELECT toTypeName(1.5)	Float64
+SELECT toTypeName(1e3)	Float64
+SELECT toTypeName('a')	String
+SELECT toTypeName(x'4142')	String
+SELECT toTypeName(NULL)	Nullable(Nothing)
+SELECT toTypeName(true)	Bool
+SELECT toTypeName(false)	Bool
+SELECT toTypeName(i8), toTypeName(u64), toTypeName(f32), toTypeName(d), toTypeName(fs), toTypeName(b) FROM t	Int8	UInt64	Float32	Decimal(10, 2)	FixedString(3)	Bool
+SELECT toTypeName(dt), toTypeName(dtm), toTypeName(ni), toTypeName(ns), toTypeName(lc), toTypeName(lcn), toTypeName(e) FROM t	Date	DateTime	Nullable(Int32)	Nullable(String)	LowCardinality(String)	LowCardinality(Nullable(String))	Enum8(\'a\' = 1, \'b\' = 2)
+SELECT toTypeName(t.s) FROM t	String
+SELECT toTypeName(1 + 1)	UInt16
+SELECT toTypeName(1 + 300)	UInt32
+SELECT toTypeName(1 - 1)	Int16
+SELECT toTypeName(2 * 3)	UInt16
+SELECT toTypeName(1 / 2)	Float64
+SELECT toTypeName(7 % 3)	UInt8
+SELECT toTypeName(-(1))	Int16
+SELECT toTypeName(1 + 1.5)	Float64
+SELECT toTypeName(i8 + u8) FROM t	Int16
+SELECT toTypeName(i32 + u8) FROM t	Int64
+SELECT toTypeName(u32 - u32) FROM t	Int64
+SELECT toTypeName(i64 * u64) FROM t	Int64
+SELECT toTypeName(u64 + u64) FROM t	UInt64
+SELECT toTypeName(f32 + f32) FROM t	Float64
+SELECT toTypeName(f32 * i8) FROM t	Float64
+SELECT toTypeName(i16 / u8) FROM t	Float64
+SELECT toTypeName(i32 % u8) FROM t	Int16
+SELECT toTypeName(u8 % i32) FROM t	UInt32
+SELECT toTypeName(-u8) FROM t	Int16
+SELECT toTypeName(-u64) FROM t	Int64
+SELECT toTypeName(-f32) FROM t	Float32
+SELECT toTypeName(d + d2) FROM t	Decimal(18, 3)
+SELECT toTypeName(d * d2) FROM t	Decimal(18, 5)
+SELECT toTypeName(d / d2) FROM t	Decimal(18, 2)
+SELECT toTypeName(d + i32) FROM t	Decimal(10, 2)
+SELECT toTypeName(d + f64) FROM t	Float64
+SELECT toTypeName(ni + 1) FROM t	Nullable(Int64)
+SELECT toTypeName(ni + NULL) FROM t	Nullable(Nothing)
+SELECT toTypeName(dt + 1) FROM t	Date
+SELECT toTypeName(dtm - 1) FROM t	DateTime
+SELECT toTypeName(s + 1) FROM t	!ILLEGAL_TYPE_OF_ARGUMENT
+SELECT toTypeName(b + 1) FROM t	UInt16
+SELECT toTypeName(1 = 1)	UInt8
+SELECT toTypeName(i8 < u64) FROM t	UInt8
+SELECT toTypeName(ni = 1) FROM t	Nullable(UInt8)
+SELECT toTypeName(lc = 'a') FROM t	LowCardinality(UInt8)
+SELECT toTypeName(s <> 'a') FROM t	UInt8
+SELECT toTypeName(dt >= '2024-01-01') FROM t	UInt8
+SELECT toTypeName(1 AND 0)	UInt8
+SELECT toTypeName(u8 AND ni) FROM t	Nullable(UInt8)
+SELECT toTypeName(u8 OR i32) FROM t	UInt8
+SELECT toTypeName(NOT u8) FROM t	UInt8
+SELECT toTypeName(NOT ni) FROM t	Nullable(UInt8)
+SELECT toTypeName(NULL AND 1)	Nullable(UInt8)
+SELECT toTypeName(ni IS NULL) FROM t	UInt8
+SELECT toTypeName(i8 IS NOT NULL) FROM t	UInt8
+SELECT toTypeName(i32 BETWEEN 1 AND 5) FROM t	UInt8
+SELECT toTypeName(ni BETWEEN 1 AND 5) FROM t	Nullable(UInt8)
+SELECT toTypeName(i32 IN (1, 2)) FROM t	UInt8
+SELECT toTypeName(ni IN (1, 2)) FROM t	Nullable(UInt8)
+SELECT toTypeName(lc IN ('a', 'b')) FROM t	LowCardinality(UInt8)
+SELECT toTypeName(i32 NOT IN (1, 2)) FROM t	UInt8
+SELECT toTypeName(s LIKE 'a%') FROM t	UInt8
+SELECT toTypeName(ns LIKE 'a%') FROM t	Nullable(UInt8)
+SELECT toTypeName(s NOT LIKE 'a%') FROM t	UInt8
+SELECT toTypeName('a' || 'b')	String
+SELECT toTypeName(s || fs) FROM t	String
+SELECT toTypeName(ns || 'a') FROM t	Nullable(String)
+SELECT toTypeName(lc || 'a') FROM t	LowCardinality(String)
+SELECT toTypeName(NULL || 'a')	Nullable(Nothing)
+SELECT toTypeName(CASE WHEN u8 > 1 THEN 1 ELSE 300 END) FROM t	UInt16
+SELECT toTypeName(CASE WHEN u8 > 1 THEN 1 END) FROM t	Nullable(UInt8)
+SELECT toTypeName(CASE WHEN u8 > 1 THEN i8 ELSE u8 END) FROM t	Int16
+SELECT toTypeName(CASE WHEN u8 > 1 THEN s ELSE ns END) FROM t	Nullable(String)
+SELECT toTypeName(CASE WHEN u8 > 1 THEN 1 ELSE 'a' END) FROM t	Variant(String, UInt8)
+SELECT toTypeName(CASE u8 WHEN 1 THEN 'a' WHEN 2 THEN 'b' ELSE 'c' END) FROM t	String
+SELECT toTypeName(CASE u8 WHEN 1 THEN 'a' END) FROM t	Nullable(String)
+SELECT toTypeName(if(u8 > 1, i8, u16)) FROM t	Int32
+SELECT toTypeName(if(u8 > 1, NULL, u16)) FROM t	Nullable(UInt16)
+SELECT toTypeName(coalesce(ni, 1)) FROM t	Int32
+SELECT toTypeName(coalesce(ni, i64)) FROM t	Int64
+SELECT toTypeName(coalesce(ns, ns)) FROM t	Nullable(String)
+SELECT toTypeName(coalesce(NULL, 1))	UInt8
+SELECT toTypeName(ifnull(ni, 0)) FROM t	Int32
+SELECT toTypeName(ifnull(ns, 'z')) FROM t	String
+SELECT toTypeName(nullif(i32, 1)) FROM t	Nullable(Int32)
+SELECT toTypeName(nullif(ni, 1)) FROM t	Nullable(Int32)
+SELECT toTypeName(nullif(s, 'x')) FROM t	Nullable(String)
+SELECT toTypeName(CAST(1 AS Int64))	Int64
+SELECT toTypeName(CAST(s AS Nullable(String))) FROM t	Nullable(String)
+SELECT toTypeName(CAST(i8 AS Float32)) FROM t	Float32
+SELECT toTypeName(CAST(ni AS Int64)) FROM t	Int64
+SELECT toTypeName(CAST('1' AS Decimal(10, 3)))	Decimal(10, 3)
+SELECT toTypeName(CAST(s AS LowCardinality(String))) FROM t	LowCardinality(String)
+SELECT toTypeName(CAST(dtm AS Date)) FROM t	Date
+SELECT toTypeName(abs(i8)) FROM t	UInt8
+SELECT toTypeName(abs(ni)) FROM t	Nullable(UInt32)
+SELECT toTypeName(length(s)) FROM t	UInt64
+SELECT toTypeName(length(ns)) FROM t	Nullable(UInt64)
+SELECT toTypeName(lower(s)) FROM t	String
+SELECT toTypeName(upper(lc)) FROM t	LowCardinality(String)
+SELECT toTypeName(substring(s, 1, 2)) FROM t	String
+SELECT toTypeName(round(f64)) FROM t	Float64
+SELECT toTypeName(round(d, 1)) FROM t	Decimal(10, 2)
+SELECT toTypeName(greatest(i8, u8)) FROM t	Int16
+SELECT toTypeName(least(i32, f32)) FROM t	Float64
+SELECT toTypeName(sqrt(u8)) FROM t	Float64
+SELECT toTypeName(count(*)) FROM t	UInt64
+SELECT toTypeName(count(ni)) FROM t	UInt64
+SELECT toTypeName(sum(i8)) FROM t	Int64
+SELECT toTypeName(sum(u32)) FROM t	UInt64
+SELECT toTypeName(sum(f32)) FROM t	Float64
+SELECT toTypeName(sum(d)) FROM t	Decimal(38, 2)
+SELECT toTypeName(sum(ni)) FROM t	Nullable(Int64)
+SELECT toTypeName(avg(i32)) FROM t	Float64
+SELECT toTypeName(avg(d)) FROM t	Float64
+SELECT toTypeName(avg(ni)) FROM t	Nullable(Float64)
+SELECT toTypeName(min(s)) FROM t	String
+SELECT toTypeName(max(lc)) FROM t	String
+SELECT toTypeName(max(ns)) FROM t	Nullable(String)
+SELECT toTypeName(min(dt)) FROM t	Date
+SELECT toTypeName(sum(i8) + 1) FROM t	Int64
+SELECT toTypeName(count(*) + sum(u8)) FROM t	UInt64
+SELECT toTypeName(sum(NULL)) FROM t	Nullable(Nothing)
+SELECT toTypeName(u8) FROM t GROUP BY u8	UInt8
+SELECT toTypeName(u8 + 1) FROM t GROUP BY u8	UInt16
+SELECT toTypeName(ni), toTypeName(count(*)) FROM t GROUP BY ni	Nullable(Int32)	UInt64
+SELECT toTypeName(s) FROM t GROUP BY s HAVING count(*) > 0	String
+SELECT toTypeName(i8 + 1) FROM t GROUP BY i8 + 1	Int16
+SELECT toTypeName(max(ni) + 1) FROM t GROUP BY s	Nullable(Int64)
+SELECT toTypeName(row_number() OVER ()) FROM t	UInt64
+SELECT toTypeName(rank() OVER (ORDER BY i8)) FROM t	UInt64
+SELECT toTypeName(dense_rank() OVER (ORDER BY i8)) FROM t	UInt64
+SELECT toTypeName(percent_rank() OVER (ORDER BY i8)) FROM t	Float64
+SELECT toTypeName(cume_dist() OVER (ORDER BY i8)) FROM t	Float64
+SELECT toTypeName(ntile(2) OVER (ORDER BY i8)) FROM t	UInt64
+SELECT toTypeName(first_value(s) OVER (ORDER BY i8)) FROM t	String
+SELECT toTypeName(last_value(ni) OVER (ORDER BY i8)) FROM t	Nullable(Int32)
+SELECT toTypeName(nth_value(u16, 1) OVER (ORDER BY i8)) FROM t	UInt16
+SELECT toTypeName(sum(i8) OVER ()) FROM t	Int64
+SELECT toTypeName(count(*) OVER (PARTITION BY s)) FROM t	UInt64
+SELECT toTypeName(avg(f32) OVER (ORDER BY i8)) FROM t	Float64
+SELECT toTypeName((SELECT 1))	Nullable(UInt8)
+SELECT toTypeName((SELECT s FROM t))	Nullable(String)
+SELECT toTypeName((SELECT ns FROM t))	Nullable(String)
+SELECT toTypeName((SELECT count(*) FROM t))	Nullable(UInt64)
+SELECT toTypeName(1 IN (SELECT 1))	UInt8
+SELECT toTypeName(ni IN (SELECT k FROM u)) FROM t	Nullable(UInt8)
+SELECT toTypeName(EXISTS (SELECT 1))	UInt8
+SELECT toTypeName(x) FROM (SELECT 1 AS x)	UInt8
+SELECT toTypeName(x), toTypeName(y) FROM (SELECT i8 + 1 AS x, ns AS y FROM t)	Int16	Nullable(String)
+SELECT toTypeName(x) FROM (SELECT sum(u8) AS x FROM t)	UInt64
+SELECT toTypeName(x) FROM (SELECT * FROM (SELECT 300 AS x))	UInt16
+SELECT toTypeName(q.x) FROM (SELECT 1.5 AS x) AS q	Float64
+SELECT toTypeName((SELECT x FROM (SELECT 1 AS x)))	Nullable(UInt8)
+SELECT toTypeName((SELECT max(w.x) FROM w WHERE w.k = u.k)) FROM u	Nullable(Float64)
+SELECT toTypeName(x), toTypeName(ns), toTypeName(y) FROM vw	Int16	Nullable(String)	UInt64
+SELECT toTypeName(vw.x), toTypeName(u.w) FROM vw RIGHT JOIN u ON vw.x = u.k	Nullable(Int16)	UInt8
+SELECT toTypeName(x) FROM (SELECT 1 AS x UNION ALL SELECT 300)	UInt16\nUInt16
+SELECT toTypeName(x) FROM (SELECT 1 AS x UNION ALL SELECT -1)	Int16\nInt16
+SELECT toTypeName(x) FROM (SELECT 1 AS x UNION ALL SELECT 'a')	Variant(String, UInt8)\nVariant(String, UInt8)
+SELECT toTypeName(x) FROM (SELECT 1 AS x UNION ALL SELECT NULL)	Nullable(UInt8)\nNullable(UInt8)
+SELECT toTypeName(x) FROM (SELECT 1 AS x UNION ALL SELECT 'a' UNION ALL SELECT NULL)	Variant(String, UInt8)\nVariant(String, UInt8)\nVariant(String, UInt8)
+SELECT toTypeName(x) FROM (SELECT 1 AS x UNION DISTINCT SELECT 1.5)	Float64\nFloat64
+SELECT toTypeName(x) FROM (SELECT 1 AS x EXCEPT SELECT -1)	Int16
+SELECT toTypeName(x) FROM (SELECT s AS x FROM t UNION ALL SELECT v FROM u)	Nullable(String)\nNullable(String)
+SELECT toTypeName(x) FROM (SELECT ni AS x FROM t UNION ALL SELECT 1)	Nullable(Int32)\nNullable(Int32)
+SELECT toTypeName(x) FROM (SELECT 1 AS x INTERSECT SELECT 1)	UInt8
+SELECT toTypeName(x), toTypeName(y) FROM (SELECT 1 AS x, 'a' AS y UNION ALL SELECT 2.5, NULL)	Float64	Nullable(String)\nFloat64	Nullable(String)
+WITH c AS (SELECT 1 AS x) SELECT toTypeName(x) FROM c	UInt8
+WITH c AS (SELECT ns AS x FROM t) SELECT toTypeName(x) FROM c	Nullable(String)
+WITH c AS (SELECT 1 AS x), d AS (SELECT x + 1 AS y FROM c) SELECT toTypeName(y) FROM d	UInt16
+WITH RECURSIVE r AS (SELECT 1 AS x UNION ALL SELECT x + 1 FROM r WHERE x < 3) SELECT toTypeName(x) FROM r LIMIT 1	UInt64
+WITH RECURSIVE r AS (SELECT 1 AS x UNION ALL SELECT -x FROM r WHERE x < 0) SELECT toTypeName(x) FROM r LIMIT 1	Int16
+WITH RECURSIVE r AS (SELECT 1 AS x UNION ALL SELECT x * 2.5 FROM r WHERE x < 3) SELECT toTypeName(x) FROM r LIMIT 1	Float64
+WITH RECURSIVE r AS (SELECT 1 AS x, 'a' AS y UNION ALL SELECT x + 1, y || 'b' FROM r WHERE x < 3) SELECT toTypeName(x), toTypeName(y) FROM r LIMIT 1	UInt64	String
+WITH RECURSIVE r AS (SELECT 1 AS x UNION ALL SELECT 'a' FROM r WHERE x < 0) SELECT toTypeName(x) FROM r LIMIT 1	!NO_COMMON_TYPE
+WITH c AS (SELECT 1 AS k) SELECT toTypeName(c.k) FROM u LEFT JOIN c ON u.k = c.k	Nullable(UInt8)
+SELECT toTypeName(i32), toTypeName(v) FROM t JOIN u ON t.i32 = u.k	Int32	Nullable(String)
+SELECT toTypeName(i32), toTypeName(v), toTypeName(w) FROM t LEFT JOIN u ON t.i32 = u.k	Int32	Nullable(String)	Nullable(UInt8)
+SELECT toTypeName(i32), toTypeName(w) FROM t RIGHT JOIN u ON t.i32 = u.k	Nullable(Int32)	UInt8
+SELECT toTypeName(i32), toTypeName(w) FROM t FULL JOIN u ON t.i32 = u.k	Nullable(Int32)	Nullable(UInt8)
+SELECT toTypeName(k), toTypeName(u.k), toTypeName(w.k) FROM u JOIN w USING (k)	Int64	Int64	Int64
+SELECT toTypeName(k), toTypeName(u.k), toTypeName(w.k) FROM u LEFT JOIN w USING (k)	Int64	Int64	Nullable(Int64)
+SELECT toTypeName(k), toTypeName(u.k), toTypeName(w.k) FROM u RIGHT JOIN w USING (k)	Int64	Nullable(Int64)	Int64
+SELECT toTypeName(k), toTypeName(u.k), toTypeName(w.k) FROM u FULL JOIN w USING (k)	Nullable(Int64)	Nullable(Int64)	Nullable(Int64)
+SELECT toTypeName(x) FROM u LEFT JOIN w ON u.k = w.k	Nullable(Float64)
+SELECT toTypeName(q.y) FROM u LEFT JOIN (SELECT 1 AS y) AS q ON u.k = q.y	Nullable(UInt8)
+SELECT toTypeName(count(w.x)) FROM u LEFT JOIN w ON u.k = w.k	UInt64
+SELECT toTypeName(k), toTypeName(z.k) FROM u JOIN w USING (k) LEFT JOIN (SELECT 3 AS k) AS z USING (k)	Int64	Nullable(Int64)
+SELECT toTypeName(k), toTypeName(u.k) FROM (SELECT 3 AS k) AS z RIGHT JOIN u USING (k)	Int32	Int32
+SELECT toTypeName(k) FROM u JOIN (SELECT 'a' AS k) AS z USING (k)	!NO_COMMON_TYPE

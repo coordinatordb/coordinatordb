@@ -1,0 +1,35 @@
+name: CHANGE TABLE
+summary: change columns, settings or stored rows
+see-also: CREATE TABLE, RENAME TABLE, DELETE, KILL MUTATION
+
+SYNOPSIS
+       CHANGE TABLE [database.]name command [, ...] [SETTINGS name = value]
+       command:
+           ADD COLUMN [IF NOT EXISTS] name type [DEFAULT expr] [FIRST | AFTER c]
+           DROP COLUMN [IF EXISTS] name
+           RENAME COLUMN [IF EXISTS] old TO new
+           MODIFY COLUMN [IF EXISTS] name type [DEFAULT expr]
+           ADD INDEX [IF NOT EXISTS] name expression TYPE kind [GRANULARITY N]
+           REALIZE INDEX [IF EXISTS] name
+           CLEAR INDEX [IF EXISTS] name
+           DROP INDEX [IF EXISTS] name
+           REALIZE TTL
+           MODIFY SETTING name = value
+           UPDATE column = expr [, ...] WHERE predicate
+           DELETE WHERE predicate
+
+DESCRIPTION
+       Column changes are immediately visible. MergeColumns rewrites old
+       parts in the background; Memory applies row changes before returning.
+       Use wait_for_mutations for row changes and wait_for_alter for column
+       changes. For MergeColumns, REALIZE INDEX builds summaries on
+       existing parts, and CLEAR INDEX discards them. REALIZE TTL applies
+       the current expiration rules to existing data. system.table_changes
+       reports the progress of these mutations.
+
+EXAMPLES
+       CHANGE TABLE users ADD COLUMN active Bool DEFAULT true;
+       CHANGE TABLE users RENAME COLUMN name TO full_name;
+       CHANGE TABLE hits UPDATE visits = visits + 1
+           WHERE page = 'home' SETTINGS wait_for_mutations = 2;
+       CHANGE TABLE hits DELETE WHERE day < '2026-01-01';

@@ -1,0 +1,193 @@
+/*!
+ * [`StreamingExecutor`] — the concrete [`Executor`] and the plan-tree dispatch it
+ * runs on. [`build_cursor`] turns a read `PlanNode` into a streaming [`RowCursor`];
+ * [`build_dml`] turns a DML `PlanNode` into the cursor that applies the write.
+ *
+ * Both matches are exhaustive over `PlanNode`: every node either builds its operator's
+ * cursor or, when it does not belong on that path (DML on the read path, DDL anywhere),
+ * returns an `INTERNAL_ERROR` — never a silent empty result or a panic — so a misrouted
+ * plan node fails visibly rather than quietly producing the wrong answer.
+ */
+
+use coordinator_catalog::Catalog;
+use coordinator_plan::{Plan, PlanNode};
+use coordinator_storage::StorageSet;
+use coordinator_types::{Error, Result, Value};
+
+use crate::env::Env;
+use crate::executor::{BlockRowsCursor, Executor, RowCursor};
+use crate::ops::{
+    aggregate, cte, distinct, expand, filter, insert, join, limit, parallel, project, scan, setop,
+    sort, system_scan, table_function, values, window,
+};
+use crate::statement::{CheckedCursor, StatementRoot};
+
+/**
+ * The top-level `outer` row: empty, with `'static` lifetime so it coerces to any
+ * cursor lifetime. A `&[]` temporary would not live long enough for the returned
+ * cursor; a `'static` const does.
+ */
+const EMPTY_OUTER: &[Value] = &[];
+
+pub struct StreamingExecutor;
+
+impl StreamingExecutor {
+    /** Execute a read statement without converting its result blocks back to rows. */
+    pub fn execute_blocks<'a>(
+        &'a mut self,
+        plan: &'a Plan,
+        catalog: &'a dyn Catalog,
+        storage: StorageSet<'a>,
+    ) -> Result<Box<dyn crate::BlockCursor + 'a>> {
+        let env = Env {
+            catalog,
+            storage: storage.into_view(),
+            plan,
+        };
+        let blocks = if let Some(blocks) = crate::ops::block::build(&plan.root, env, EMPTY_OUTER)? {
+            blocks
+        } else {
+            let rows = build_cursor(&plan.root, env, EMPTY_OUTER)?;
+            Box::new(crate::executor::RowBlocksCursor::new(
+                rows,
+                std::sync::Arc::new(coordinator_columns::BlockSchema::new(
+                    plan.result_types.clone(),
+                )),
+            ))
+        };
+        Ok(Box::new(crate::statement::StatementBlockRoot::new(blocks)))
+    }
+}
+
+impl Executor for StreamingExecutor {
+    fn execute<'a>(
+        &'a mut self,
+        plan: &'a Plan,
+        catalog: &'a dyn Catalog,
+        storage: StorageSet<'a>,
+    ) -> Result<Box<dyn RowCursor + 'a>> {
+        if matches!(plan.root, PlanNode::Insert(_)) {
+            let inner = build_dml(&plan.root, catalog, storage, plan, EMPTY_OUTER)?;
+            return Ok(Box::new(StatementRoot::new(inner)));
+        }
+        Ok(Box::new(BlockRowsCursor::new(
+            self.execute_blocks(plan, catalog, storage)?,
+        )))
+    }
+}
+
+pub(crate) fn build_cursor<'e>(
+    node: &'e PlanNode,
+    env: Env<'e>,
+    outer: &'e [Value],
+) -> Result<Box<dyn RowCursor + 'e>> {
+    if outer.is_empty()
+        && let Some(blocks) = crate::ops::block::build(node, env, outer)?
+    {
+        let rows: Box<dyn RowCursor + 'e> = Box::new(BlockRowsCursor::new(blocks));
+        return Ok(Box::new(CheckedCursor::new(rows)));
+    }
+    let cursor = match node {
+        PlanNode::Explain {
+            text,
+            scans,
+            probes,
+        } => Ok(crate::ops::explain::rows(text, scans, probes, env, outer)),
+        // --- access leaves ---
+        PlanNode::SeqScan(s) => scan::seq_scan(s, env, outer),
+
+        PlanNode::SortingKeyScan(s) => scan::sorting_key_scan(s, env, outer),
+        PlanNode::SystemTableScan(s) => system_scan::system_table_scan(s, env, outer),
+        PlanNode::TableFunctionScan(s) => table_function::table_function(s, env, outer),
+        PlanNode::Loop {
+            input,
+            column_count,
+        } => table_function::repeat(input, env, outer, *column_count),
+        PlanNode::Input { columns } => Ok(table_function::input(columns.len(), outer)),
+
+        // --- interior read operators (build input, wrap) ---
+        PlanNode::Filter { input, predicate } => {
+            let input = build_cursor(input, env, outer)?;
+            Ok(filter::filter(env, predicate, input))
+        }
+        PlanNode::Expand {
+            input,
+            expr,
+            array_type: _,
+        } => {
+            let input = build_cursor(input, env, outer)?;
+            Ok(expand::expand(env, expr, input))
+        }
+        PlanNode::Project { input, exprs, .. } => {
+            let input = build_cursor(input, env, outer)?;
+            Ok(project::project(env, exprs, input))
+        }
+        PlanNode::Sort {
+            input,
+            input_types,
+            keys,
+            limit,
+        } => {
+            let input = build_cursor(input, env, outer)?;
+            Ok(sort::sort(env, input_types, keys, limit.as_ref(), input))
+        }
+        PlanNode::Limit {
+            input,
+            limit: limit_expr,
+            offset,
+        } => {
+            let input = build_cursor(input, env, outer)?;
+            Ok(limit::limit(
+                env,
+                limit_expr.as_ref(),
+                offset.as_ref(),
+                input,
+            ))
+        }
+        // Values of one type are equal exactly when they are the same value, so the
+        // row key needs no type (`keys::row_key`).
+        PlanNode::Distinct {
+            input,
+            column_types: _,
+            column_collations,
+        } => {
+            let input = build_cursor(input, env, outer)?;
+            Ok(distinct::distinct(input, column_collations))
+        }
+
+        // --- literal / no-table leaves ---
+        PlanNode::Values { rows } => Ok(values::values(env, rows, outer)),
+        PlanNode::SingleRow => Ok(values::single_row(outer)),
+
+        // --- read operators (build input, wrap) ---
+        PlanNode::Aggregate(a) => aggregate::aggregate(a, env, outer),
+        PlanNode::Join(j) => join::join(j, env, outer),
+        PlanNode::SetOp(s) => setop::set_op(s, env, outer),
+        PlanNode::CteScan { id, column_count } => cte::cte_scan(*id, *column_count, env, outer),
+        PlanNode::RecursiveScan { column_count } => Ok(cte::recursive_scan(*column_count)),
+
+        PlanNode::Window(w) => window::window(w, env, outer),
+
+        // --- a part the statement may run on several threads ---
+        PlanNode::Parallel { input } => Ok(parallel::parallel(input, env, outer)),
+
+        // --- nodes that never belong on the read path ---
+        PlanNode::Insert(_) => Err(Error::internal("DML node reached read dispatch")),
+    };
+    Ok(Box::new(CheckedCursor::new(cursor?)))
+}
+
+pub(crate) fn build_dml<'e>(
+    node: &'e PlanNode,
+    catalog: &'e dyn Catalog,
+    storage: StorageSet<'e>,
+    plan: &'e Plan,
+    outer: &'e [Value],
+) -> Result<Box<dyn RowCursor + 'e>> {
+    let cursor = match node {
+        PlanNode::Insert(i) => insert::insert(i, catalog, storage, plan, outer),
+
+        _ => Err(Error::internal("build_dml received a non-DML node")),
+    };
+    Ok(Box::new(CheckedCursor::new(cursor?)))
+}

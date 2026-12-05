@@ -1,0 +1,140 @@
+---
+title: "Server Setup and Deployment"
+description: "Configure addresses, ports, data directories, worker pools, and startup options for coordinator-db serve."
+---
+
+Use `coordinator-db serve` with `config.xml` and optional command-line overrides to deploy CoordinatorDB cleanly on a workstation, VM, or container.
+
+## Command-Line Options
+
+```console
+coordinator-db serve [--addr HOST:PORT] [--path PATH] [--config PATH]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--config PATH` | Auto-discovered `config.xml` | Explicit XML configuration file. Without `--config`, the server looks for `config.xml` in the current working directory first, then next to the `coordinator-db` executable. |
+| `--path PATH` | `<data_dir>` in XML, or `data` next to the binary | Root data directory. Created automatically if missing (its parent directory must exist). Overrides `<data_dir>` from `config.xml`. |
+| `--addr HOST:PORT` | `<host>` and `<port>` in XML (`127.0.0.1:7400`) | Native TCP listen address. Use `[::1]:7400` for IPv6 or port `0` to let the OS choose an ephemeral port. Overrides only native TCP; HTTP is configured independently under `<http>`. |
+
+> Relative paths inside `config.xml` (`<data_dir>`, `<log>`, `<errorlog>`, `<audit_log>`, `<users_file>`, `<tls>` PEM files, and `<storage_configuration>` disk paths) resolve relative to the directory containing `config.xml`, not the shell's current working directory.
+
+## Recommended Production `config.xml`
+
+Create a dedicated configuration directory (for example, `/etc/coordinatordb/`), place `config.xml` and `users.xml` inside it, and start the server with `--config`:
+
+```xml
+<coordinator>
+  <data_dir>/var/lib/coordinatordb/data</data_dir>
+
+  <host>0.0.0.0</host>
+  <port>7400</port>
+
+  <tls>
+    <enabled>true</enabled>
+    <certificate>/etc/coordinatordb/certs/server-cert.pem</certificate>
+    <private_key>/etc/coordinatordb/certs/server-key.pem</private_key>
+  </tls>
+
+  <http>
+    <enabled>true</enabled>
+    <playground_enabled>false</playground_enabled>
+    <host>127.0.0.1</host>
+    <port>7402</port>
+    <users_file>/etc/coordinatordb/users.xml</users_file>
+    <max_playground_file_size>1G</max_playground_file_size>
+  </http>
+
+  <background_threads>16</background_threads>
+  <background_tasks_per_thread>2</background_tasks_per_thread>
+
+  <part_cache_bytes>256M</part_cache_bytes>
+  <uncompressed_cache_bytes>1G</uncompressed_cache_bytes>
+  <max_message_size>16M</max_message_size>
+
+  <max_server_memory>24G</max_server_memory>
+  <max_running_queries>64</max_running_queries>
+  <max_clients>4096</max_clients>
+  <collect_connection_metrics>true</collect_connection_metrics>
+
+  <max_query_time>300</max_query_time>
+  <max_sort_memory>2G</max_sort_memory>
+  <max_group_by_memory>2G</max_group_by_memory>
+
+  <audit_log>/var/log/coordinatordb/audit.jsonl</audit_log>
+
+  <logger>
+    <level>information</level>
+    <log>/var/log/coordinatordb/server.log</log>
+    <errorlog>/var/log/coordinatordb/server.err.log</errorlog>
+    <size>500M</size>
+    <count>10</count>
+  </logger>
+</coordinator>
+```
+
+Start the server:
+
+```console
+coordinator-db serve --config /etc/coordinatordb/config.xml
+```
+
+## Sizing Key Server Settings
+
+### Background Maintenance Pool
+
+- `<background_threads>` (default `16`) sets the process-wide worker thread count for MergeColumns merges, mutations, TTL processing, and Memory compactions.
+- `<background_tasks_per_thread>` (default `2`) sets how many tasks can be scheduled per worker thread (`16 * 2 = 32` total slots by default).
+- When fewer than `merge_min_free_slots` (default `8`) slots remain free, MergeColumns automatically scales down background merge sizes toward `max_merge_bytes_when_busy` (`1 MiB`) so small parts keep merging quickly.
+
+### Admission and Resource Limits
+
+- `<max_clients>` (default `4096`, must be positive) caps simultaneous native TCP connections and concurrent HTTP SQL requests. Excess clients receive `TOO_MANY_CONNECTIONS` (`6004`, HTTP `503`).
+- `<max_running_queries>` (default `0`, unlimited) caps concurrent running queries across native TCP and HTTP. Excess queries receive `TOO_MANY_QUERIES` (`6003`, HTTP `503`).
+- `<max_server_memory>` (default `0`, unlimited) caps process-wide tracked memory (query buffers, part/index caches, and uncompressed block cache). Leave headroom for OS page cache and untracked allocations (such as 70–80% of host RAM).
+- `<max_query_time>` (default `0`, unlimited) sets the default per-statement timeout in seconds.
+- `<collect_connection_metrics>` (default `true`) populates `system.client_connections`. Set it to `false` if you want to skip per-query connection registry synchronization on ultra-high-QPS workloads.
+
+## Health Checks and Process Supervision
+
+Use `/ping` for liveness and readiness probes. It requires no authentication and returns HTTP `200 OK` with body `Ok.`:
+
+```console
+curl -s http://127.0.0.1:7402/ping
+```
+
+Example `systemd` unit file (`/etc/systemd/system/coordinatordb.service`):
+
+```ini
+[Unit]
+Description=CoordinatorDB Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=coordinatordb
+Group=coordinatordb
+ExecStart=/usr/local/bin/coordinator-db serve --config /etc/coordinatordb/config.xml
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+```
+
+> Raise `LimitNOFILE` (open file descriptors) on servers with many tables or data parts. Each MergeColumns part stores column streams and index files on disk.
+
+## Startup Error Exit Codes
+
+- If configuration parsing (`config.xml`, `users.xml`, or TLS files) fails before the logger starts, `coordinator-db serve` prints one `CoordinatorDB::Exception` line to stderr and exits with code `1`.
+- If binding a socket or opening/locking `<data_dir>` fails after the logger starts, the server writes a `Fatal` log record (`Application`) and exits with code `1`.
+
+## See Also
+
+- [Server Configuration (config.xml)](../configuration/server.mdx)
+- [Authentication, RBAC, and TLS](security.mdx)
+- [HTTPS Reverse Proxy](reverse_proxy.mdx)
+- [Logging and Audit Trail](../logging.mdx)
+- [Memory Limits, Caches, and External Spilling](../../guides/performance/memory_and_spilling.mdx)

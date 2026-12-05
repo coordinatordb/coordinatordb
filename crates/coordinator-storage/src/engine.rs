@@ -1,0 +1,362 @@
+/*!
+ * The engine side of the storage interface: [`StorageEngine`], one per kind of table
+ * storage; [`IndexKind`], one per kind of index `CREATE INDEX ... TYPE` names; and
+ * [`EngineState`], what an engine keeps per connection.
+ */
+
+use std::any::{Any, TypeId};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use coordinator_catalog::{Capabilities, Capability, IndexDef, TableDef};
+use coordinator_files::FileStore;
+use coordinator_sql::{CreateIndex, Setting, StorageClause};
+use coordinator_types::{DataType, Error, ErrorCode, Result};
+
+use crate::ctx::{ReadCtx, WriteCtx};
+use crate::table::StorageTable;
+
+pub trait StorageEngine: Send + Sync + 'static {
+    /**
+     * The engine's name as `ENGINE = <name>` spells it, case-sensitive.
+     * Unique within a registry.
+     */
+    fn name(&self) -> &'static str;
+    /** Observe a column definition before the catalog lock is acquired. */
+    fn before_column_change(&self, _table: &TableDef) {}
+
+    /** What the engine's tables support. */
+    fn capabilities(&self) -> Capabilities;
+
+    /** Whether this engine atomically enforces UNIQUE and FOREIGN KEY constraints. */
+    fn relational_constraints(&self) -> bool {
+        false
+    }
+
+    /**
+     * Whether the engine stores columns of type `ty`; a table with a column of any other
+     * type is refused with `COLUMN_TYPE_NOT_SUPPORTED_BY_ENGINE`. The default stores every
+     * type.
+     */
+    fn stores_type(&self, ty: &DataType) -> bool {
+        let _ = ty;
+        true
+    }
+
+    fn own_files(&self) -> bool {
+        true
+    }
+
+    /**
+     * Check the storage clause of a table being created with this engine: the arguments
+     * of `ENGINE = name(...)` and the `SETTINGS`. The registry has already checked what the
+     * definition needs of the engine's capabilities (a sorting key among them), and that
+     * the engine stores each column's type. The default takes no arguments and no
+     * settings ([`no_arguments`], [`unknown_setting`]).
+     *
+     * # Errors
+     *
+     * * `INVALID_ENGINE_ARGUMENTS` - arguments the engine does not take.
+     * * `UNKNOWN_SETTING` - a setting the engine does not have.
+     * * `INVALID_SETTING_VALUE` - a value a setting does not take.
+     */
+    fn validate(&self, table: &TableDef, clause: Option<&StorageClause>) -> Result<()> {
+        let Some(clause) = clause else { return Ok(()) };
+        no_arguments(self.name(), table, clause)?;
+        match clause.settings.first() {
+            Some(setting) => Err(unknown_setting(self.name(), table, setting)),
+            None => Ok(()),
+        }
+    }
+
+    /**
+     * Check the storage clause `after` that `CHANGE TABLE ... MODIFY SETTING` gives the
+     * table, whose clause was `before`. Called only for an engine with
+     * [`Capability::AlterSettings`], before the catalog records the change, so a refusal
+     * changes nothing. The default checks `after` as a new table's ([`validate`]); an
+     * engine that fixes a setting when the table is created also compares it with `before`
+     * ([`readonly_setting`]).
+     *
+     * [`validate`]: StorageEngine::validate
+     *
+     * # Errors
+     *
+     * Those of [`validate`](StorageEngine::validate), and `READONLY_SETTING` for a setting
+     * the engine does not let change.
+     */
+    fn validate_settings_change(
+        &self,
+        table: &TableDef,
+        before: Option<&StorageClause>,
+        after: Option<&StorageClause>,
+    ) -> Result<()> {
+        let _ = before;
+        self.validate(table, after)
+    }
+
+    /**
+     * The settings every table of the engine shows in its storage clause when its
+     * `CREATE TABLE` does not give them, with their values: `SHOW CREATE` and
+     * `system.table_catalog.engine_clause` append them, as `MergeColumns` records
+     * `index_step` in each table's definition. None by default.
+     *
+     * # Examples
+     *
+     * ```ignore
+     * // MergeColumns: [Setting { name: "index_step", value: 8192 }]
+     * let shown = engine.recorded_settings();
+     * ```
+     */
+    fn recorded_settings(&self) -> Vec<Setting> {
+        Vec::new()
+    }
+
+    /**
+     * Initialize a table before publishing its metadata. An engine with its own files gets
+     * an empty, durably created UUID directory in `ctx.files()`. Make initialization durable
+     * here: no later hook runs unless the statement writes rows. Failure leaves the table
+     * unpublished and removes its directory. The default creates nothing.
+     *
+     * # Errors
+     *
+     * The engine's write errors; the catalog leaves the table absent.
+     */
+    fn create_table(&self, ctx: &mut WriteCtx<'_>, table: &TableDef) -> Result<()> {
+        let _ = (ctx, table);
+        Ok(())
+    }
+
+    /**
+     * Prepare to drop `table` before removing its metadata. Existing readers must remain
+     * able to read its files, and a failure must leave it usable under its old name.
+     * The catalog retires storage after committing the metadata removal and delays file
+     * deletion until earlier readers and the configured drop lifetime have ended.
+     *
+     * # Errors
+     *
+     * The engine's write errors; the catalog leaves the table present.
+     */
+    fn drop_table(&self, ctx: &mut WriteCtx<'_>, table: &TableDef) -> Result<()> {
+        let _ = (ctx, table);
+        Ok(())
+    }
+
+    /**
+     * The table `table_id` is gone: its metadata was dropped, or its creation failed before
+     * publication. The catalog calls this for an engine that keeps table state apart from its
+     * files (rows in memory, a list of parts). A statement or a task that still holds the
+     * table reads on; nothing may be published to it any more. The default does nothing.
+     *
+     * Infallible: what cannot be freed is the engine's to forget.
+     */
+    fn table_gone(&self, files: &dyn FileStore, table_id: u128) {
+        let _ = (files, table_id);
+    }
+
+    fn recover(&self, ctx: ReadCtx<'_>, tables: &[&TableDef]) -> Result<()> {
+        let _ = (ctx, tables);
+        Ok(())
+    }
+
+    /**
+     * Settle an interrupted change that couples engine files to a table metadata revision.
+     * Called after the catalog recovers, before loading table parts, and under its
+     * writer lock before every new catalog transaction, so a later version cannot hide
+     * whether the preceding transaction committed. The default has nothing to settle.
+     *
+     * # Errors
+     *
+     * `IO_ERROR` when the decision cannot be made durable; `FORMAT_ERROR` when its
+     * recorded version is inconsistent. No later catalog write may run on an error.
+     */
+    fn prepare_catalog_change(
+        &self,
+        files: &dyn FileStore,
+        catalog: &dyn coordinator_catalog::Catalog,
+    ) -> Result<()> {
+        let _ = (files, catalog);
+        Ok(())
+    }
+
+    /**
+     * Open a table for a connection.
+     *
+     * # Arguments
+     *
+     * * `state` - The connection's state of this engine, and its files.
+     * * `table` - The table's definition.
+     * * `indexes` - The table's indexes, in the catalog's order: the positions every index
+     *   is named by in the table's calls.
+     *
+     * # Errors
+     *
+     * `FORMAT_ERROR` for a definition the engine cannot lay out (a corrupt catalog).
+     */
+    fn open_table(
+        &self,
+        state: &EngineState,
+        table: &TableDef,
+        indexes: &[&IndexDef],
+    ) -> Result<Rc<dyn StorageTable>>;
+}
+
+/**
+ * A kind of index that `CREATE INDEX ... TYPE <name>(args)` creates (a text index), for
+ * the engines whose tables support the capability the kind requires. Registered with
+ * [`EngineRegistry::register_index_kind`](crate::EngineRegistry::register_index_kind).
+ */
+pub trait IndexKind: Send + Sync + 'static {
+    /** The kind's name as `TYPE <name>` spells it, case-sensitive. */
+    fn name(&self) -> &'static str;
+    /** Observe a column definition before the catalog lock is acquired. */
+    fn before_column_change(&self, _table: &TableDef) {}
+
+    /** The capability a table's engine needs to keep an index of this kind. */
+    fn requires(&self) -> Capability;
+
+    /**
+     * Check `index`, a `CREATE INDEX` of this kind on `table`: its key columns and the
+     * arguments of `TYPE name(...)`.
+     *
+     * # Errors
+     *
+     * The kind's own errors for a key or an argument it does not take.
+     */
+    fn validate(&self, table: &TableDef, index: &CreateIndex) -> Result<()>;
+}
+
+pub fn no_arguments(engine: &str, table: &TableDef, clause: &StorageClause) -> Result<()> {
+    match &clause.engine {
+        Some(spec) if !spec.args.is_empty() => Err(Error::new(
+            ErrorCode::InvalidEngineArguments,
+            format!("table engine {engine} takes no arguments: {}", table.name),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/**
+ * The error for `setting`, which the engine `engine` does not have.
+ *
+ * # Returns
+ *
+ * `UNKNOWN_SETTING` `unknown setting <name> of table engine <engine>: <table>`.
+ */
+pub fn unknown_setting(engine: &str, table: &TableDef, setting: &Setting) -> Error {
+    Error::new(
+        ErrorCode::UnknownSetting,
+        format!(
+            "unknown setting {} of table engine {engine}: {}",
+            setting.name, table.name
+        ),
+    )
+}
+
+pub fn invalid_setting_value(
+    engine: &str,
+    table: &TableDef,
+    setting: &Setting,
+    takes: &str,
+) -> Error {
+    Error::new(
+        ErrorCode::InvalidSettingValue,
+        format!(
+            "setting {} of table engine {engine} takes {takes}, not {}: {}",
+            setting.name,
+            setting.value.sql(),
+            table.name
+        ),
+    )
+}
+
+pub fn readonly_setting(engine: &str, table: &TableDef, setting: &str) -> Error {
+    Error::new(
+        ErrorCode::ReadonlySetting,
+        format!(
+            "setting {setting} of table engine {engine} is readonly: {}",
+            table.name
+        ),
+    )
+}
+
+pub fn setting_constraint(
+    engine: &str,
+    table: &TableDef,
+    min: (&str, u64),
+    max: (&str, u64),
+) -> Error {
+    Error::new(
+        ErrorCode::SettingConstraintViolation,
+        format!(
+            "setting {} of table engine {engine} cannot be higher than {} ({} > {}): {}",
+            min.0, max.0, min.1, max.1, table.name
+        ),
+    )
+}
+
+/**
+ * What the engines keep per connection: the server's files, which reach process-wide
+ * state ([`FileStore::caches`]), and one value of each type
+ * an engine asks for, made on first use and kept until the connection closes.
+ *
+ * # Examples
+ *
+ * ```
+ * use std::cell::Cell;
+ * use std::sync::Arc;
+ * use coordinator_files::MemFiles;
+ * use coordinator_storage::EngineState;
+ *
+ * let state = EngineState::new(Arc::new(MemFiles::new()));
+ * state.get::<Cell<u32>>().set(7);
+ * assert_eq!(state.get::<Cell<u32>>().get(), 7); // the same value
+ * ```
+ */
+pub struct EngineState {
+    files: Arc<dyn FileStore>,
+    slots: RefCell<Vec<(TypeId, Rc<dyn Any>)>>,
+}
+
+impl EngineState {
+    /** The state of a connection whose server files are `files`. */
+    pub fn new(files: Arc<dyn FileStore>) -> EngineState {
+        EngineState {
+            files,
+            slots: RefCell::new(Vec::new()),
+        }
+    }
+
+    /** The server's files. */
+    pub fn files(&self) -> &dyn FileStore {
+        &*self.files
+    }
+
+    /**
+     * The connection's value of type `T`, made with `T::default()` on first use. An engine
+     * keys its state by a type of its own, so engines never share a value.
+     */
+    pub fn get<T: Default + 'static>(&self) -> Rc<T> {
+        let id = TypeId::of::<T>();
+        let mut slots = self.slots.borrow_mut();
+        let any = match slots.iter().find(|(t, _)| *t == id) {
+            Some((_, any)) => Rc::clone(any),
+            None => {
+                let any: Rc<dyn Any> = Rc::new(T::default());
+                slots.push((id, Rc::clone(&any)));
+                any
+            }
+        };
+        // The slot of `TypeId::of::<T>()` holds a `T`.
+        any.downcast::<T>()
+            .unwrap_or_else(|_| unreachable!("the slot of a type holds that type"))
+    }
+}
+
+impl std::fmt::Debug for EngineState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngineState")
+            .field("slots", &self.slots.borrow().len())
+            .finish()
+    }
+}

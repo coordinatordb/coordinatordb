@@ -1,0 +1,1163 @@
+/*! Active error codes are asserted through SQL at the cause, with every registered code accounted for. */
+
+use coordinator::{Connection, Error, ErrorCategory, ErrorCode, Value};
+use coordinator_catalog::{Capabilities, Capability, IndexDef, TableDef};
+use coordinator_engine::{EngineRegistry, builtin_registry};
+use coordinator_sql::{CreateIndex, Literal, NumberValue, StorageClause};
+use coordinator_storage::{
+    EngineState, IndexKind, ReadCtx, ScanCursor, ScanRequest, StorageEngine, StorageTable,
+    invalid_setting_value, no_arguments, unknown_setting,
+};
+use coordinator_types::DataType;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const FIXTURE: &str = "
+    SET wait_for_mutations = 2;
+    CREATE TABLE t(id Int64, name String, qty Nullable(Int64), CONSTRAINT qty_valid CHECK qty >= 0) ENGINE = Memory;
+    INSERT INTO t VALUES (1, 'a', 1), (2, 'b', 2);
+    CREATE TABLE r(x String) ENGINE = Memory;
+    INSERT INTO r VALUES ('one'), ('two');
+    CREATE TABLE c(id Int64, pid Nullable(Int64)) ENGINE = Memory;
+    INSERT INTO c VALUES (1, 1);
+    CREATE TABLE g(a Int64, b Int64 ALIAS (a + 1)) ENGINE = Memory;
+    INSERT INTO g(a) VALUES (1);
+    CREATE TABLE ga(a Int64, b Int64 REALIZED (a + 1)) ENGINE = Memory;
+    CREATE TABLE w(k String PRIMARY KEY, v Nullable(Int64));
+    INSERT INTO w VALUES ('k', 1);
+    CREATE VIEW v AS SELECT id, name FROM t;
+    CREATE TABLE nest(id Int64, n Nested(a UInt8, b String)) ENGINE = Memory;
+    INSERT INTO nest VALUES (1, [1], ['x']);
+    CREATE TABLE st(k Nullable(Int64), s AggregateFunction(sum, UInt64)) ENGINE = Memory;
+    INSERT INTO st SELECT 1, sumState(to_uint64(id)) FROM t;
+    CREATE TABLE mc(k Int64, v String) ENGINE = MergeColumns ORDER BY k SETTINGS part_limit = 1;
+    SYSTEM STOP MERGES mc;
+    INSERT INTO mc VALUES (1, 'a');
+    CREATE TABLE mcfail(k Int64, v String) ENGINE = MergeColumns ORDER BY k;
+    INSERT INTO mcfail VALUES (1, 'bad');
+    CREATE TABLE mem(k Int64) ENGINE = Memory SETTINGS max_rows = 10;
+    INSERT INTO mem VALUES (1), (2);
+    CREATE TABLE mcg(k Int64, a Int64, f Int64 REALIZED (a * 2)) ENGINE = MergeColumns ORDER BY k;
+    CREATE TABLE mck(a Int64, k Int64 REALIZED (a * 2)) ENGINE = MergeColumns ORDER BY k;
+    CREATE TABLE memb(k Int64) ENGINE = Memory;
+    INSERT INTO memb VALUES (1);
+    CHANGE TABLE memb ADD COLUMN b Int64;
+    CREATE TABLE uk(id UInt64 UNIQUE, name String) ENGINE = Memory;
+    INSERT INTO uk VALUES (1, 'one');
+    CREATE TABLE fk(pid UInt64, FOREIGN KEY (pid) REFERENCES uk(id)) ENGINE = Memory;
+    CREATE TABLE secret(id UInt64) ENGINE = Memory;
+";
+
+const FIXTURE_ROWS: &[&str] = &[
+    "SELECT * FROM t ORDER BY id",
+    "SELECT * FROM r ORDER BY x",
+    "SELECT * FROM c ORDER BY id",
+    "SELECT a, b FROM g ORDER BY a",
+    "SELECT * FROM w ORDER BY k",
+    "SELECT * FROM nest ORDER BY id",
+    "SELECT * FROM mc ORDER BY k",
+    "SELECT * FROM mem ORDER BY k",
+    "SELECT * FROM memb ORDER BY k",
+    "SELECT * FROM uk ORDER BY id",
+    "SELECT * FROM fk ORDER BY pid",
+];
+
+struct ExceptSecret;
+
+impl coordinator_engine::SelectAccess for ExceptSecret {
+    fn table_allowed(&self, _user: &str, _database: &str, object: &str) -> bool {
+        object != "secret"
+    }
+
+    fn dictionary_allowed(&self, _user: &str, _database: &str, _object: &str) -> bool {
+        true
+    }
+}
+
+struct Case {
+    code: ErrorCode,
+    sql: String,
+    cleanup: &'static str,
+}
+
+fn case(code: ErrorCode, sql: impl Into<String>) -> Case {
+    Case {
+        code,
+        sql: sql.into(),
+        cleanup: "",
+    }
+}
+
+fn cases() -> Vec<Case> {
+    use ErrorCode::*;
+    let deep_expr = format!(
+        "CHANGE TABLE t UPDATE qty = {}1{} WHERE 1",
+        "(".repeat(1001),
+        ")".repeat(1001)
+    );
+    let many_terms = format!("SELECT 1{}", " UNION ALL SELECT 1".repeat(500));
+    let many_tables = format!(
+        "CHANGE TABLE t DELETE WHERE id IN (SELECT 1 FROM {})",
+        (0..65)
+            .map(|i| format!("t AS j{i}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    vec![
+        case(NotAnAggregate, "SELECT id, max(qty) FROM t"),
+        case(NotAnAggregate, "SELECT name FROM t GROUP BY qty"),
+
+        case(AccessDenied, "SELECT * FROM secret"),
+        case(UniqueViolation, "INSERT INTO uk VALUES (1, 'again')"),
+        case(ForeignKeyViolation, "INSERT INTO fk VALUES (999)"),
+
+        case(TypeMismatch, "SELECT 1 = 'x'"),
+        case(TypeMismatch, "SELECT array_expand_rows(NULL)"),
+        case(IllegalTypeOfArgument, "SELECT array_expand_rows([])"),
+        case(StringTooLong, "SELECT printf('%1000000000d', 1)"),
+        case(StringTooLong, "SELECT printf('%1000000000s', 'x')"),
+        case(UnknownDictionary, "SELECT * FROM dictionary('missing')"),
+        case(UnknownProjection, "CHANGE TABLE mc DROP PROJECTION absent"),
+        case(UnknownProjection, "CHANGE TABLE mc REALIZE PROJECTION absent"),
+        case(UnknownIndex, "DROP INDEX absent ON w"),
+        case(UnknownIndex, "DROP INDEX another ON mcg"),
+        case(InvalidArgument, "CHANGE TABLE t ADD COLUMN key Int64 PRIMARY KEY"),
+        case(FunctionThrowIfValueIsNonZero, "SELECT throw_if(1)"),
+        case(FunctionThrowIfValueIsNonZero, "SELECT throw_if(1, 'custom')"),
+        case(TooLargeArraySize, "SELECT groupArrayInsertAt(number, 16777215) FROM numbers(2)"),
+        case(TooLargeArraySize, "SELECT groupArrayInsertAtState(number, 16777215) FROM numbers(2)"),
+        case(TooManyRetriesToFetchParts, "SELECT * FROM loop(numbers(0)) LIMIT 1"),
+        case(TooManyRetriesToFetchParts, "SELECT * FROM loop(null('x UInt8')) LIMIT 1"),
+        case(CannotExtractTableStructure, "SELECT * FROM merge('default', 'absent_merge_table')"),
+        case(CannotExtractTableStructure, "SELECT * FROM format(csv, '')"),
+        case(DuplicateColumn, "SELECT * FROM format(csv_with_column_names, 'a,a\\n1,2')"),
+        case(IncorrectData, "SELECT * FROM format(csv_with_column_names, 'a,\\n1,2')"),
+        case(ColumnCountMismatch, "SELECT * FROM format(csv_with_column_names, 'a,b\\n1')"),
+        case(FormatError, "SELECT * FROM format(csv_with_column_names, 'a String', 'a\\n\"x')"),
+        case(FormatError, "SELECT * FROM format(binary_rows, 't Tuple()', x'00')"),
+        case(CannotExtractTableStructure, "SELECT * FROM format(binary_column_blocks, x'')"),
+        case(DuplicateColumn, "SELECT * FROM format(binary_column_blocks, x'020001610555496e743801610555496e7438')"),
+        case(IncorrectData, "SELECT * FROM format(binary_column_blocks, 'other UInt8', x'010001610555496e7438')"),
+        case(FormatError, "SELECT * FROM format(binary_column_blocks, x'ffffffffffffffffffff')"),
+        case(FormatError, "SELECT * FROM format(binary_column_blocks, x'0100016103626164')"),
+        case(AttemptToReadAfterEof, "SELECT * FROM format(binary_column_blocks, 'id UInt8', x'01')"),
+        case(UnsupportedFeature, "SELECT * FROM format(binary_column_blocks, x'01000573746174651e41676772656761746546756e6374696f6e2873756d2c2055496e74363429')"),
+        case(ClusterDoesntExist, "SELECT * FROM fileCluster('absent_cluster', 'x.csv', 'csv', 'a UInt8')"),
+        case(ClusterDoesntExist, "SELECT * FROM fileCluster('another_absent_cluster', 'x.csv', 'csv', 'a UInt8')"),
+        case(InvalidArgument, "SELECT * FROM url('file:///tmp/events.csv', 'csv', 'a UInt8')"),
+        case(InvalidArgument, "SELECT groupArraySorted(0)(id) FROM t"),
+        case(InvalidArgument, "SELECT groupArrayLast(id) FROM t"),
+        case(InvalidArgument, "SELECT sumMapWithOverflow(['a'], [1, 2])"),
+        case(
+            InvalidArgument,
+            "SELECT sumMapWithOverflowMerge(CAST(hex_decode('010161FA') AS AggregateFunction(2, sumMapWithOverflow, Array(String), Array(UInt8))))",
+        ),
+        case(
+            InvalidArgument,
+            "SELECT quantileDeterministicMerge(CAST(hex_decode('0100000000000000010000000000000005000000000000002CCBC2340000000000') AS AggregateFunction(2, quantileDeterministic, UInt64, UInt64)))",
+        ),
+        case(
+            InvalidArgument,
+            "SELECT nonNegativeDerivative(id, to_date(id)) OVER (ORDER BY id) FROM t",
+        ),
+        case(IllegalTypeOfArgument, "SELECT throw_if(1, x) FROM r"),
+        case(IllegalTypeOfArgument, "SELECT regex_extract('abc', x) FROM r"),
+        case(IllegalTypeOfArgument, "SELECT regex_extract_groups('abc', x) FROM r"),
+        case(IllegalTypeOfArgument, "SELECT left_pad('a', 3, x) FROM r"),
+        case(ArgumentOutOfBound, "SELECT bit_shift_left(1, -1)"),
+        case(IncorrectData, "SELECT base64_decode('aGVsbG8')"),
+        case(ArgumentOutOfBound, "SELECT uniqCombined(11)(id) FROM t"),
+        case(WrongArgumentCount, "SELECT quantiles(id) FROM t"),
+        case(ArgumentOutOfBound, "SELECT topK(0)(id) FROM t"),
+        case(IllegalTypeOfArgument, "SELECT topKWeighted(2)('x', 1.5)"),
+        case(InvalidArgument, "SELECT topK(1, 1, 'wrong')(id) FROM t"),
+        case(FormatError, "SELECT CAST(hex_decode('01') AS AggregateFunction(uniqTheta, UInt64))"),
+        case(InvalidArgument, "CHANGE TABLE t MODIFY COLUMN id Int64 PRIMARY KEY"),
+        case(InvalidDefinition, "CREATE TABLE x(a Int64, PRIMARY KEY (a), PRIMARY KEY (a))"),
+        case(InvalidDefinition, "CREATE TABLE x(a Int64 PRIMARY KEY) PRIMARY KEY a"),
+        case(DependentObjectsExist, "CHANGE TABLE g DROP COLUMN a"),
+        case(UnknownColumn, "CHANGE TABLE t DROP COLUMN qty"),
+        case(DependentObjectsExist, "CHANGE TABLE ga DROP COLUMN a"),
+        case(UnknownStorage, "CREATE TABLE x(a Int64) ENGINE = UnknownEngine"),
+        case(InvalidEngineArguments, "CREATE TABLE x(a Int64) ENGINE = Memory(1)"),
+        case(InvalidEngineArguments, "CREATE TABLE x(a Int64) ENGINE = Memory('x')"),
+        case(SortingKeyNotSupportedByEngine, "CREATE TABLE x(a Int64) ENGINE = Memory PRIMARY KEY a"),
+        case(SortingKeyNotSupportedByEngine, "CREATE TABLE x(a Int64) ENGINE = Memory ORDER BY a"),
+        case(UnknownSetting, "CREATE TABLE x(a Int64) ENGINE = Memory SETTINGS absent = 1"),
+        case(CheckViolation, "INSERT INTO t VALUES (3, 'c', NULL)"),
+        case(ReadOnly, "INSERT INTO mcg(k, a, f) VALUES (1, 2, 4)"),
+        case(ReadOnly, "INSERT INTO mck(a, k) VALUES (1, 2)"),
+
+        case(SyntaxError, "SELEC 1"),
+        case(SyntaxError, "DELETE t"),
+        case(SyntaxError, "CREATE TABLE typed(a Int8 NULL NOT NULL)"),
+        case(SyntaxError, "SELECT CAST(1 AS 'Int8')"),
+
+        case(SyntaxError, "SHOW TEMPORARY TABLES FROM default"),
+        case(UnknownTable, "SELECT * FROM nope"),
+        case(UnknownTable, "INSERT INTO nope VALUES (1)"),
+        case(UnknownTable, "DROP TABLE nope"),
+
+        case(UnknownTable, "SELECT * FROM system.nope"),
+        case(UnknownTable, "SELECT * FROM system.Table_catalog"),
+        case(UnknownTable, "INSERT INTO system.nope VALUES (1)"),
+        case(UnknownTable, "DESCRIBE nope"),
+        case(UnknownTable, "SHOW CREATE TABLE nope"),
+        case(UnknownTable, "SHOW CREATE TEMPORARY TABLE t"),
+        case(UnknownColumn, "SELECT nope FROM t"),
+        case(UnknownColumn, "CHANGE TABLE t UPDATE nope = 1 WHERE 1"),
+        case(UnknownColumn, "INSERT INTO t(nope) VALUES (1)"),
+        case(UnknownColumn, "SELECT name.zz FROM t"),
+        case(UnknownColumn, "CHANGE TABLE t UPDATE qty = 1 WHERE qty.size0 = 1"),
+        case(UnknownColumn, "CREATE TABLE x(a Int64) ENGINE = MergeColumns ORDER BY (a, nope)"),
+        case(UnknownDatabase, "SELECT * FROM aux.t"),
+
+        case(UnknownDatabase, "CREATE TABLE aux.created(a Int64 NULL)"),
+
+        case(UnknownDatabase, "SELECT * FROM SYSTEM.table_catalog"),
+        case(UnknownDatabase, "SHOW TABLES FROM aux"),
+        case(UnknownDatabase, "SHOW CREATE DATABASE aux"),
+        case(UnknownDatabase, "DESCRIBE aux.t"),
+        case(UnknownView, "DROP VIEW nope"),
+        case(UnknownView, "DROP VIEW default.nope"),
+        case(UnknownView, "SHOW CREATE VIEW t"),
+        case(UnknownView, "DROP VIEW system.nope"),
+
+        case(UnknownFunction, "SELECT nope(1)"),
+        case(UnknownFunction, "SELECT * FROM nope_tvf(1)"),
+        case(UnknownFunction, "CHANGE TABLE t UPDATE name = nope(name) WHERE 1"),
+        case(UnknownFunction, "CREATE TABLE typed(a AggregateFunction(nope, UInt8))"),
+        case(UnknownFunction, "SELECT nopeState(qty) FROM t"),
+
+        case(ObjectAlreadyExists, "CREATE TABLE t(a Int64 NULL)"),
+
+        case(ObjectAlreadyExists, "CREATE VIEW v AS SELECT 1"),
+
+        case(AmbiguousColumn, "SELECT id FROM t, c"),
+        case(AmbiguousColumn, "CHANGE TABLE t DELETE WHERE id IN (SELECT id FROM t, c)"),
+
+        case(NotAnAggregate, "SELECT name, row_number() OVER () FROM t GROUP BY qty"),
+
+        case(InvalidTransactionState, "COMMIT"),
+        case(InvalidTransactionState, "ROLLBACK"),
+        case(UnsupportedFeature, "BEGIN TRANSACTION"),
+        case(UnsupportedFeature, "START TRANSACTION"),
+        case(UnsupportedFeature, "INSERT INTO v VALUES (9, 'z')"),
+        case(UnsupportedFeature, "CHANGE TABLE v DELETE WHERE 1"),
+
+        case(ReadOnly, "INSERT INTO system.table_catalog(object_name) VALUES ('x')"),
+        case(ReadOnly, "CHANGE TABLE system.data_parts UPDATE row_count = 0 WHERE 1"),
+        case(ReadOnly, "CHANGE TABLE system.column_catalog DELETE WHERE 1"),
+        case(ReadOnly, "CHANGE TABLE system.table_catalog ADD COLUMN q UInt8"),
+        case(ReadOnly, "RENAME TABLE system.table_catalog TO t2"),
+        case(ReadOnly, "OPTIMIZE TABLE system.data_parts"),
+        case(ReadOnly, "DROP TABLE system.table_catalog"),
+
+
+        case(TypeMismatch, "SELECT id FROM t WHERE id = 'x'"),
+
+        case(IncorrectData, "SELECT CAST('{\"a\":' AS JSON)"),
+        case(IncorrectData, "CHANGE TABLE t UPDATE name = to_string(CAST('{\"a\":\"x\"}' AS JSON(a UInt8))) WHERE id = 1"),
+        case(IncompleteInput, "SELECT 'abc"),
+        case(IncompleteInput, "SELECT * FROM"),
+        case(IncompleteInput, "INSERT INTO t VALUES ("),
+        case(ColumnCountMismatch, "INSERT INTO t VALUES (1, 2)"),
+        case(ColumnCountMismatch, "SELECT 1 UNION ALL SELECT 1, 2"),
+        case(WrongArgumentCount, "SELECT abs()"),
+
+        case(WrongArgumentCount, "CHANGE TABLE t UPDATE name = upper() WHERE 1"),
+        case(FunctionMisuse, "SELECT * FROM t WHERE count(*) > 0"),
+        case(FunctionMisuse, "CHANGE TABLE t UPDATE qty = sum(qty) WHERE 1"),
+
+        case(FunctionMisuse, "SELECT sumStateState(qty) FROM t"),
+
+        case(UnknownWindow, "SELECT sum(qty) OVER nope FROM t"),
+        case(UnknownWindow, "SELECT row_number() OVER (nope ORDER BY id) FROM t"),
+        case(CircularReference, "CREATE TABLE x(a Int32, b ALIAS (b + 1))"),
+        case(CircularReference, "CREATE TABLE x(a Int64 DEFAULT b, b Int64 DEFAULT a)"),
+        case(SqlLimitExceeded, deep_expr),
+        case(SqlLimitExceeded, many_terms),
+        case(SqlLimitExceeded, many_tables),
+
+        case(DuplicateColumn, "CREATE TABLE twice(a Int64 NULL,  a Int64 NULL)"),
+        case(DuplicateColumn, "INSERT INTO t(name, name) VALUES ('x', 'y')"),
+        case(DuplicateColumn, "CHANGE TABLE t ADD COLUMN name Int64 NULL"),
+        case(UnknownType, "CREATE TABLE typed(a int32 NULL)"),
+        case(UnknownType, "CHANGE TABLE t ADD COLUMN u Nope NULL"),
+        case(UnknownType, "SELECT CAST(1 AS Nope)"),
+        case(InvalidTypeDefinition, "CREATE TABLE typed(a Decimal(77, 2) NULL)"),
+        case(InvalidTypeDefinition, "CREATE TABLE typed(a Nullable(Int8) NULL)"),
+        case(InvalidTypeDefinition, "CREATE TABLE typed(a Array(Int8) NULL)"),
+        case(InvalidTypeDefinition, "CREATE TABLE typed(a LowCardinality(Decimal(9, 2)))"),
+        case(InvalidTypeDefinition, "SELECT CAST('a' AS LowCardinality(Array(String)))"),
+        case(InvalidTypeDefinition, "CHANGE TABLE t UPDATE name = CAST(name AS FixedString(0)) WHERE 1"),
+        case(InvalidTypeDefinition, "CREATE TABLE typed(a SimpleAggregateFunction(sum, UInt8))"),
+        case(InvalidArgument, "SELECT CAST('' AS AggregateFunction(sum(1), UInt64))"),
+        case(InvalidTypeDefinition, "CREATE TABLE typed(j JSON(SKIP REGEXP '['))"),
+        case(InvalidTypeDefinition, "SELECT CAST('{}' AS JSON(a.b UInt8, SKIP a))"),
+        case(DataTypeCannotBeUsedInTables, "CREATE TABLE typed(a Nothing NULL)"),
+        case(DataTypeCannotBeUsedInTables, "CHANGE TABLE t ADD COLUMN u Array(Nullable(Nothing))"),
+        case(IllegalTypeOfArgument, "CREATE TABLE typed(a Nullable(Int64) PRIMARY KEY)"),
+        case(IllegalTypeOfArgument, "CREATE TABLE typed(a Int64 NULL,  PRIMARY KEY(a))"),
+
+        case(IllegalTypeOfArgument, "CREATE TABLE typed(a Nullable(Int64)) ENGINE = MergeColumns ORDER BY a"),
+
+        case(IllegalTypeOfArgument, "SELECT toTypeName(name + 1) FROM t"),
+        case(IllegalTypeOfArgument, "CREATE TABLE typed(a AggregateFunction(sum, String))"),
+        case(IllegalTypeOfArgument, "SELECT sumMerge(qty) FROM t"),
+        case(IllegalTypeOfArgument, "SELECT finalize_aggregation(qty) FROM t"),
+        case(IllegalTypeOfArgument, "SELECT k FROM st ORDER BY s"),
+        case(IllegalTypeOfArgument, "SELECT max(s) FROM st"),
+        case(IllegalTypeOfArgument, "SELECT (id, name).:Int64 FROM t"),
+        case(IllegalTypeOfArgument, "SELECT [id].size0 FROM t"),
+        case(NoCommonType, "SELECT toTypeName(k) FROM w JOIN (SELECT 1 AS k) AS z USING (k)"),
+        case(
+            NoCommonType,
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT 'a' FROM n WHERE x < 0) SELECT toTypeName(x) FROM n",
+        ),
+        case(UnknownTimezone, "CREATE TABLE typed(a DateTime('Mars/Olympus') NULL)"),
+        case(UnknownTimezone, "SELECT CAST(1 AS DateTime64(3, 'Nope/Zone'))"),
+        case(SuspiciousTypeForLowCardinality, "CREATE TABLE typed(a LowCardinality(Int8))"),
+        case(SuspiciousTypeForLowCardinality, "CHANGE TABLE t ADD COLUMN u LowCardinality(Float32)"),
+        case(SuspiciousTypeForLowCardinality, "CREATE TABLE typed(a LowCardinality(Nullable(Date)))"),
+        case(IncorrectResultOfScalarSubquery, "SELECT (SELECT [1] WHERE 0)"),
+        case(IncorrectResultOfScalarSubquery, "SELECT id FROM t WHERE (SELECT [id] FROM t WHERE id < 0) = [1]"),
+        case(CannotParseNumber, "SELECT CAST('x' AS Float64)"),
+        case(CannotParseNumber, "SELECT CAST('-1' AS UInt8)"),
+        case(CannotParseNumber, "SELECT CAST(name AS Float64) FROM t"),
+        case(CannotParseNumber, "CHANGE TABLE t UPDATE id = '+' WHERE id = 1"),
+        case(CannotParseBool, "SELECT CAST('x' AS Bool)"),
+        case(CannotParseBool, "SELECT CAST('[2]' AS Array(Bool))"),
+        case(CannotParseBool, "SELECT CAST(name AS Bool) FROM t"),
+        case(CannotParseDate, "SELECT CAST('x' AS Date)"),
+        case(CannotParseDate, "SELECT CAST('x' AS Date32)"),
+        case(CannotParseDate, "SELECT CAST(name AS Date) FROM t"),
+        case(CannotParseDatetime, "SELECT CAST('x' AS DateTime)"),
+        case(CannotParseDatetime, "SELECT CAST('2024-02-30' AS DateTime64(3))"),
+        case(CannotParseDatetime, "SELECT CAST('x' AS Time)"),
+        case(CannotParseDatetime, "SELECT CAST(name AS DateTime) FROM t"),
+        case(CannotParseUuid, "SELECT CAST('x' AS UUID)"),
+        case(CannotParseUuid, "SELECT to_uuid('61f0c404')"),
+        case(CannotParseUuid, "SELECT CAST(name AS UUID) FROM t"),
+        case(CannotParseIpv4, "SELECT CAST('1.2.3' AS IPv4)"),
+        case(CannotParseIpv4, "SELECT to_ipv4('x')"),
+        case(CannotParseIpv4, "SELECT CAST(name AS IPv4) FROM t"),
+        case(CannotParseIpv6, "SELECT CAST('g::' AS IPv6)"),
+        case(CannotParseIpv6, "SELECT to_ipv6('1::2::3')"),
+        case(CannotParseIpv6, "SELECT CAST(name AS IPv6) FROM t"),
+        case(CannotReadArrayFromText, "SELECT CAST('x' AS Array(UInt8))"),
+        case(CannotReadArrayFromText, "SELECT CAST('[1 2]' AS Array(UInt8))"),
+        case(CannotReadArrayFromText, "SELECT CAST(name AS Array(String)) FROM t"),
+        case(CannotReadMapFromText, "SELECT CAST('[{1:2 3:4}]' AS Array(Map(UInt8, UInt8)))"),
+        case(CannotReadMapFromText, "SELECT CAST('[{''a'': 1; ''b'': 2}]' AS Array(Map(String, UInt8)))"),
+        case(CannotReadMapFromText, "SELECT CAST('[{1:2 ' || name || '}]' AS Array(Map(UInt8, UInt8))) FROM t"),
+        case(CannotParseInputAssertionFailed, "SELECT CAST('(1' AS Tuple(UInt8, UInt8))"),
+        case(CannotParseInputAssertionFailed, "SELECT CAST('[1' AS Array(UInt8))"),
+        case(CannotParseInputAssertionFailed, "SELECT CAST('[''2024-01-01x'']' AS Array(Date))"),
+        case(CannotParseInputAssertionFailed, "SELECT CAST(name AS Tuple(String)) FROM t"),
+        case(CannotParseQuotedString, "SELECT CAST('[x]' AS Array(String))"),
+        case(CannotParseQuotedString, "SELECT CAST('[''a' AS Array(String))"),
+        case(CannotParseQuotedString, "SELECT CAST('[' || name || ']' AS Array(String)) FROM t"),
+        case(UnexpectedDataAfterParsedValue, "SELECT CAST('[1]x' AS Array(UInt8))"),
+        case(UnexpectedDataAfterParsedValue, "SELECT CAST('(1, 2) ' AS Tuple(UInt8, UInt8))"),
+        case(UnexpectedDataAfterParsedValue, "SELECT CAST('[1]' || name AS Array(UInt8)) FROM t"),
+        case(ArgumentOutOfBound, "SELECT tuple_element((1, 2), 3)"),
+        case(ArgumentOutOfBound, "SELECT (id, name).3 FROM t"),
+        case(ArgumentOutOfBound, "SELECT substring(name, 2, -9223372036854775807 - id) FROM t"),
+        case(AttemptToReadAfterEof, "SELECT CAST('' AS Int32)"),
+        case(AttemptToReadAfterEof, "SELECT CAST('' AS Decimal(9, 2))"),
+        case(AttemptToReadAfterEof, "SELECT id FROM t WHERE id = ''"),
+        case(AttemptToReadAfterEof, "CHANGE TABLE t UPDATE id = '' WHERE id = 1"),
+        case(UnsupportedCollationLocale, "SELECT name FROM t ORDER BY name COLLATE 'xx'"),
+        case(UnsupportedCollationLocale, "SELECT nosuch FROM nosuch ORDER BY 1 COLLATE 'de-u-ks-foo'"),
+        case(UnsupportedCollationLocale, "INSERT INTO r SELECT name FROM t ORDER BY name COLLATE 'de_DE'"),
+        case(UnsupportedCollationLocale, "SELECT row_number() OVER (ORDER BY name COLLATE 'root') FROM t"),
+        case(UnsupportedCollationLocale, "SELECT name FROM t ORDER BY name COLLATE 'en-u-kr-hira-kana'"),
+        case(UnsupportedCollationLocale, "SELECT name FROM t ORDER BY name COLLATE 'en-u-kr-latn-latn'"),
+        case(UnsupportedCollationLocale, "SELECT name FROM t ORDER BY name COLLATE 'en-u-kr-others'"),
+        case(BadCollation, "SELECT id FROM t ORDER BY id COLLATE 'de'"),
+        case(BadCollation, "SELECT name FROM t ORDER BY [qty] DESC COLLATE 'de'"),
+        case(BadCollation, "INSERT INTO r SELECT name FROM t ORDER BY CAST(name AS FixedString(1)) COLLATE 'de'"),
+
+        case(BadCollation, "SELECT count() OVER (ORDER BY qty COLLATE 'sv') FROM t"),
+        case(ExpectedAllOrDistinct, "SELECT 1 UNION SELECT 2"),
+        case(ExpectedAllOrDistinct, "INSERT INTO r SELECT name FROM t UNION SELECT 'z'"),
+        case(ExpectedAllOrDistinct, "CHANGE TABLE t DELETE WHERE id IN (SELECT 1 UNION SELECT 2)"),
+        case(TooDeepRecursion, "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n) SELECT count() FROM n"),
+        case(
+            TooDeepRecursion,
+            "CHANGE TABLE t UPDATE qty = (WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x FROM n) SELECT max(x) FROM n) WHERE 1",
+        ),
+        case(InvalidLimitExpression, "SELECT * FROM t LIMIT 'x'"),
+        case(InvalidLimitExpression, "SELECT id FROM t LIMIT qty"),
+        case(InvalidLimitExpression, "SELECT id FROM t LIMIT 1.5"),
+        case(InvalidLimitExpression, "CHANGE TABLE t DELETE WHERE id IN (SELECT id FROM t LIMIT 1 OFFSET NULL)"),
+        case(UnknownStorage, "CREATE TABLE x(a Int64) ENGINE = Nope"),
+
+        case(UnknownIndexType, "CREATE INDEX i ON t(name) TYPE nope"),
+        case(UnknownIndexType, "CREATE INDEX i ON t(qty) TYPE Text(3)"),
+
+        case(UnknownSetting, "CREATE TABLE x SETTINGS a = 'b' AS SELECT 1 AS a"),
+        case(UnknownSetting, "CREATE TABLE x(a Int64) ENGINE = MergeColumns SETTINGS index_step_bytes = 1"),
+        case(UnknownSetting, "CREATE TABLE x(a Int64) ENGINE = Memory SETTINGS compress = 1"),
+        case(
+            UnknownSetting,
+            "CHANGE TABLE mem MODIFY SETTING max_rows_to_keep = 1",
+        ),
+        case(UnknownSetting, "SET max_threadz = 4"),
+        case(UnknownSetting, "SELECT id FROM t SETTINGS Max_Workers = 1"),
+
+        case(InvalidEngineArguments, "CREATE TABLE x(a Int64) ENGINE = MergeColumns(a) ORDER BY a"),
+        case(SortingKeyNotSupportedByEngine, "CREATE TABLE x(a Int64) ENGINE = Memory ORDER BY a"),
+
+        case(SortingKeyElementNotAStoredColumn, "CREATE TABLE x(a Int64) ENGINE = MergeColumns ORDER BY a + 1"),
+        case(
+            SortingKeyElementNotAStoredColumn,
+            "CREATE TABLE x(a Int64,  b Int64 ALIAS (a * 2)) ENGINE = MergeColumns ORDER BY (a, b)",
+        ),
+        case(SortingKeyElementNotAStoredColumn, "CREATE TABLE x ENGINE = MergeColumns ORDER BY tuple(1) AS SELECT 1 AS a"),
+        case(DuplicateSortingKeyColumn, "CREATE TABLE x(a Int64,  b Int64) ENGINE = MergeColumns ORDER BY (a, b, a)"),
+        case(DuplicateSortingKeyColumn, "CREATE TABLE x(a Int64) ENGINE = MergeColumns PRIMARY KEY (a, A)"),
+        case(DuplicateSortingKeyColumn, "CREATE TABLE x ENGINE = MergeColumns ORDER BY (a,  a) AS SELECT 1 AS a"),
+        case(
+            PrimaryKeyNotPrefixOfSortingKey,
+            "CREATE TABLE x(a Int64,  b Int64) ENGINE = MergeColumns ORDER BY (a, b) PRIMARY KEY b",
+        ),
+        case(
+            PrimaryKeyNotPrefixOfSortingKey,
+            "CREATE TABLE x ENGINE = MergeColumns ORDER BY a PRIMARY KEY (a,  b) AS SELECT 1 AS a, 2 AS b",
+        ),
+        case(TooManyParts, "INSERT INTO mc VALUES (2, 'b')"),
+        case(TooManyParts, "INSERT INTO mc SELECT id, name FROM t"),
+        case(AlterOfColumnIsForbidden, "CHANGE TABLE mc DROP COLUMN k"),
+        case(AlterOfColumnIsForbidden, "CHANGE TABLE mc RENAME COLUMN k TO z"),
+        case(AlterOfColumnIsForbidden, "CHANGE TABLE mc MODIFY COLUMN k String"),
+        case(CannotUpdateColumn, "CHANGE TABLE mc UPDATE k = 5 WHERE 1"),
+        case(CannotUpdateColumn, "CHANGE TABLE mcg UPDATE f = 5 WHERE 1"),
+        case(CannotUpdateColumn, "CHANGE TABLE mck UPDATE a = 5 WHERE 1"),
+        Case {
+            code: Unfinished,
+            sql: "CHANGE TABLE mcfail DELETE WHERE CAST(v AS UInt8) > 1 SETTINGS wait_for_mutations = 2".to_string(),
+            cleanup: "KILL MUTATION WHERE table_name = 'mcfail' AND is_complete = 0",
+        },
+        Case {
+            code: Unfinished,
+            sql: "CHANGE TABLE mcfail UPDATE v = 'z' WHERE CAST(v AS UInt8) > 1 SETTINGS wait_for_mutations = 2".to_string(),
+            cleanup: "KILL MUTATION WHERE table_name = 'mcfail' AND is_complete = 0",
+        },
+        case(MultipleAssignmentsToColumn, "CHANGE TABLE mc UPDATE v = 'a', v = 'b' WHERE 1"),
+        case(MultipleAssignmentsToColumn, "CHANGE TABLE mem UPDATE k = 1, k = 2 WHERE 1"),
+        case(NotFoundColumnInBlock, "CHANGE TABLE mc DROP COLUMN nope"),
+        case(NotFoundColumnInBlock, "CHANGE TABLE mc RENAME COLUMN nope TO z"),
+        case(NotFoundColumnInBlock, "CHANGE TABLE mc MODIFY COLUMN nope Int64"),
+        case(NotFoundColumnInBlock, "CHANGE TABLE t RENAME COLUMN nope TO z"),
+        case(NotFoundColumnInBlock, "CHANGE TABLE t DROP COLUMN nope"),
+        case(IncompleteInput, "CHANGE TABLE mc DELETE"),
+        case(IncompleteInput, "CHANGE TABLE mc UPDATE v = 'x'"),
+        case(IncompleteInput, "KILL MUTATION"),
+        case(IncompleteInput, "KILL MUTATION WHERE"),
+
+        case(ReadonlySetting, "CHANGE TABLE mc MODIFY SETTING index_step = 64"),
+        case(ReadonlySetting, "CHANGE TABLE mc MODIFY SETTING part_limit = 5, index_step = 4096"),
+        case(SettingConstraintViolation, "CHANGE TABLE mem MODIFY SETTING min_rows = 20"),
+        case(SettingConstraintViolation, "CREATE TABLE x(a Int64) ENGINE = Memory SETTINGS min_bytes = 1"),
+        case(
+            SettingConstraintViolation,
+            "CREATE TABLE x ENGINE = Memory SETTINGS min_rows = 2, max_rows = 1 AS SELECT 1 AS a",
+        ),
+
+        Case {
+            code: MergesStopped,
+            sql: "SYSTEM STOP MERGES mc; OPTIMIZE TABLE mc FINAL".into(),
+            cleanup: "SYSTEM START MERGES mc",
+        },
+        Case {
+            code: MergesStopped,
+            sql: "SYSTEM STOP MERGES; OPTIMIZE TABLE default.mc".into(),
+            cleanup: "SYSTEM START MERGES",
+        },
+        case(InvalidSettingValue, "CREATE TABLE x(a Int64) ENGINE = MergeColumns SETTINGS index_step = 0"),
+        case(
+            InvalidSettingValue,
+            "CREATE TABLE x ENGINE = MergeColumns SETTINGS max_merge_parts = 1 AS SELECT 1 AS a",
+        ),
+        case(InvalidSettingValue, "CHANGE TABLE mem MODIFY SETTING max_rows = -1"),
+        case(InvalidSettingValue, "CHANGE TABLE mc MODIFY SETTING part_limit = 'many'"),
+        case(InvalidSettingValue, "SET max_workers = -1"),
+        case(InvalidSettingValue, "SET max_workers = 2, merge_min_rows_per_task = 0"),
+        case(InvalidSettingValue, "SELECT id FROM t SETTINGS max_query_memory = 'x'"),
+        case(CannotConvertType, "CHANGE TABLE t UPDATE name = NULL WHERE 1"),
+        case(CannotConvertType, "SELECT CAST(NULL AS Int8)"),
+        case(CannotConvertType, "SELECT CAST([1] AS Int8)"),
+        case(CannotParseText, "INSERT INTO t(id, name) VALUES ('x', 'q')"),
+        case(CannotParseText, "SELECT CAST('x' AS Int8)"),
+        case(CannotParseText, "CHANGE TABLE t UPDATE id = 'x' WHERE id = 1"),
+        case(UnknownElementOfEnum, "SELECT CAST('z' AS Enum8('a' = 1))"),
+        case(UnknownElementOfEnum, "SELECT CAST(5 AS Enum8('a' = 1))"),
+        case(DecimalOverflow, "SELECT to_decimal32(1, 2) * to_decimal32(100000000, 0)"),
+        case(DecimalOverflow, "SELECT CAST(1e20 AS Decimal(9, 0))"),
+        case(TooLargeStringSize, "SELECT CAST('abc' AS FixedString(2))"),
+        case(TooLargeStringSize, "CHANGE TABLE t UPDATE name = CAST(name || 'xyz' AS FixedString(2)) WHERE 1"),
+        case(IllegalDivision, "SELECT 1 % 0"),
+        case(IllegalDivision, "CHANGE TABLE t UPDATE qty = qty % 0 WHERE 1"),
+        case(SizesOfArraysDontMatch, "INSERT INTO nest VALUES (2, [1, 2], ['x'])"),
+        case(SizesOfArraysDontMatch, "CHANGE TABLE nest UPDATE n.a = [1, 2] WHERE 1"),
+        case(SizesOfArraysDontMatch, "SELECT nested(['a', 'b'], [1], [1, 2])"),
+        case(SizesOfArraysDontMatch, "SELECT CAST([1, 2] AS QBit(Float32, 3))"),
+
+        case(CheckViolation, "INSERT INTO t VALUES (3, 'c', -1)"),
+
+        case(FormatError, "SELECT CAST(hex_decode('05') AS AggregateFunction(sum, UInt64))"),
+        case(FormatError, "INSERT INTO st VALUES (2, hex_decode('05'))"),
+        case(FormatError, "CHANGE TABLE st UPDATE s = hex_decode('0500') WHERE 1"),
+        case(QueryMemoryLimitExceeded, "SELECT id, name FROM t ORDER BY name SETTINGS max_query_memory = 1"),
+        case(QueryMemoryLimitExceeded, "SELECT name, count() FROM t GROUP BY name SETTINGS max_query_memory = 1"),
+        case(QueryMemoryLimitExceeded, "SELECT DISTINCT qty FROM t SETTINGS max_query_memory = 1"),
+        case(QueryMemoryLimitExceeded, "SELECT x.id FROM t AS x JOIN t AS y ON x.qty = y.qty SETTINGS max_query_memory = 1"),
+
+        Case {
+            code: QueryMemoryLimitExceeded,
+            sql: "SET max_query_memory = 1; CHANGE TABLE t UPDATE qty = qty WHERE id IN (SELECT id FROM t GROUP BY id)".into(),
+            cleanup: "SET max_query_memory = 0",
+        },
+        Case {
+            code: QueryMemoryLimitExceeded,
+            sql: "SET max_query_memory = 1; INSERT INTO r SELECT name FROM t ORDER BY name".into(),
+            cleanup: "SET max_query_memory = 0",
+        },
+    ]
+}
+
+struct Bare;
+
+struct Keyed;
+
+struct TextIndex;
+
+struct Empty(TableDef);
+
+struct NoRows;
+
+impl ScanCursor for NoRows {
+    fn next_row(&mut self) -> coordinator::Result<Option<coordinator_types::Row>> {
+        Ok(None)
+    }
+}
+
+impl StorageTable for Empty {
+    fn def(&self) -> &TableDef {
+        &self.0
+    }
+
+    fn scan<'a>(
+        &'a self,
+        _: ReadCtx<'a>,
+        _: &ScanRequest,
+    ) -> coordinator::Result<Box<dyn ScanCursor + 'a>> {
+        Ok(Box::new(NoRows))
+    }
+
+    fn append(&self, _: ReadCtx<'_>, _: coordinator_types::Row) -> coordinator::Result<()> {
+        Ok(())
+    }
+}
+
+fn stub_stores(ty: &DataType) -> bool {
+    !matches!(ty.base(), DataType::Array(_))
+}
+
+impl StorageEngine for Bare {
+    fn name(&self) -> &'static str {
+        "Bare"
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::from(Capability::Persistence)
+    }
+
+    fn stores_type(&self, ty: &DataType) -> bool {
+        stub_stores(ty)
+    }
+
+    fn validate(
+        &self,
+        table: &TableDef,
+        clause: Option<&StorageClause>,
+    ) -> coordinator::Result<()> {
+        let Some(clause) = clause else { return Ok(()) };
+        no_arguments(self.name(), table, clause)?;
+        for setting in &clause.settings {
+            if setting.name != "max_rows" {
+                return Err(unknown_setting(self.name(), table, setting));
+            }
+            if !matches!(&setting.value, Literal::Number(n) if matches!(n.value, NumberValue::UInt64(_)))
+            {
+                return Err(invalid_setting_value(
+                    self.name(),
+                    table,
+                    setting,
+                    "a count",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn open_table(
+        &self,
+        _: &EngineState,
+        table: &TableDef,
+        _: &[&IndexDef],
+    ) -> coordinator::Result<Rc<dyn StorageTable>> {
+        Ok(Rc::new(Empty(table.clone())))
+    }
+}
+
+impl StorageEngine for Keyed {
+    fn name(&self) -> &'static str {
+        "Keyed"
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capability::Persistence | Capability::AlterColumns
+    }
+
+    fn stores_type(&self, ty: &DataType) -> bool {
+        stub_stores(ty)
+    }
+
+    fn open_table(
+        &self,
+        _: &EngineState,
+        table: &TableDef,
+        _: &[&IndexDef],
+    ) -> coordinator::Result<Rc<dyn StorageTable>> {
+        Ok(Rc::new(Empty(table.clone())))
+    }
+}
+
+impl IndexKind for TextIndex {
+    fn name(&self) -> &'static str {
+        "Text"
+    }
+
+    fn requires(&self) -> Capability {
+        Capability::TextIndex
+    }
+
+    fn validate(&self, _: &TableDef, _: &CreateIndex) -> coordinator::Result<()> {
+        Ok(())
+    }
+}
+
+fn stub_registry() -> Arc<EngineRegistry> {
+    let mut registry = builtin_registry();
+    registry.register(Arc::new(Bare)).unwrap();
+    registry.register(Arc::new(Keyed)).unwrap();
+    registry.register_index_kind(Arc::new(TextIndex)).unwrap();
+    Arc::new(registry)
+}
+
+const ENGINE_FIXTURE: &str = "
+    CREATE TABLE bt(id Int64,  name String) ENGINE = Memory;
+    CREATE TABLE ln(a Int64, b String) ENGINE = Bare;
+    CREATE TABLE keyed(id Int64) ENGINE = Keyed;
+
+";
+
+fn engine_cases() -> Vec<Case> {
+    use ErrorCode::*;
+    vec![
+        case(
+            UpdateDeleteNotSupportedByEngine,
+            "DELETE FROM ln WHERE a = 1",
+        ),
+        case(
+            UpdateDeleteNotSupportedByEngine,
+            "UPDATE ln SET b = 'x' WHERE a = 1",
+        ),
+        case(
+            SortingKeyNotSupportedByEngine,
+            "CREATE TABLE x(a Int64) ENGINE = Bare ORDER BY a",
+        ),
+        case(
+            SortingKeyNotSupportedByEngine,
+            "CREATE TABLE x(a Int64) ENGINE = Bare PRIMARY KEY a",
+        ),
+        case(
+            AlterSettingsNotSupportedByEngine,
+            "CHANGE TABLE log MODIFY SETTING max_rows = 1",
+        ),
+        case(
+            AlterSettingsNotSupportedByEngine,
+            "CHANGE TABLE keyed MODIFY SETTING max_rows = 1",
+        ),
+        case(
+            InvalidSettingValue,
+            "CREATE TABLE x(a Int64) ENGINE = Bare SETTINGS max_rows = 'many'",
+        ),
+        case(
+            InvalidSettingValue,
+            "CREATE TABLE x ENGINE = Bare SETTINGS max_rows = -1 AS SELECT 1 AS a",
+        ),
+        case(
+            TextIndexNotSupportedByEngine,
+            "CREATE INDEX i ON bt(name) TYPE Text",
+        ),
+        case(
+            TextIndexNotSupportedByEngine,
+            "CREATE INDEX i ON keyed(id) TYPE Text(2)",
+        ),
+        case(
+            ColumnTypeNotSupportedByEngine,
+            "CREATE TABLE x(a Int64,  b Array(Int64)) ENGINE = Bare",
+        ),
+        case(
+            ColumnTypeNotSupportedByEngine,
+            "CHANGE TABLE keyed ADD COLUMN tags Array(String)",
+        ),
+        case(UnsupportedFeature, "CHANGE TABLE log ADD COLUMN c Int64"),
+        case(UnsupportedFeature, "CHANGE TABLE log RENAME COLUMN a TO z"),
+        case(UnsupportedFeature, "CHANGE TABLE log DROP COLUMN b"),
+    ]
+}
+
+#[test]
+fn every_engine_code_is_raised_where_the_engine_refuses() {
+    let mut db = coordinator_engine::open_in_memory_with(stub_registry())
+        .expect("open with the stub engines");
+    db.execute(ENGINE_FIXTURE).expect("engine fixture");
+    let schema = "SELECT object_name, engine_name, create_statement FROM system.table_catalog WHERE database_name = 'default' ORDER BY object_name";
+    let before = format!("{:?}", db.query(schema).expect("schema").rows);
+
+    let mut failures = Vec::new();
+    for case in engine_cases() {
+        match db.query(&case.sql) {
+            Ok(_) => failures.push(format!("{}: succeeded\n    sql: {}", case.code, case.sql)),
+            Err(e) if e.error_code() != case.code => {
+                failures.push(format!("{}: got {e}\n    sql: {}", case.code, case.sql));
+            }
+            Err(_) => {}
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "wrong codes:\n  {}",
+        failures.join("\n  ")
+    );
+    assert_eq!(
+        format!("{:?}", db.query(schema).expect("schema").rows),
+        before,
+        "a failed statement changed the schema"
+    );
+}
+
+#[test]
+fn a_capability_refusal_names_the_engine_and_the_table() {
+    let mut db =
+        coordinator_engine::open_in_memory_with(stub_registry()).expect("open stub engines");
+    db.execute(ENGINE_FIXTURE).expect("engine fixture");
+    for sql in [
+        "CHANGE TABLE log ADD COLUMN c Int64",
+        "CHANGE TABLE log DELETE WHERE a = 1",
+    ] {
+        let err = db.execute(sql).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::UnsupportedFeature);
+        assert!(err.message().contains("Bare"), "{err}");
+        if sql == "CHANGE TABLE log ADD COLUMN c Int64" {
+            assert!(err.message().contains("log"), "{err}");
+        }
+    }
+    let err = db
+        .execute("CREATE TABLE x(a Array(Int64)) ENGINE = Bare")
+        .unwrap_err();
+    assert_eq!(err.error_code(), ErrorCode::ColumnTypeNotSupportedByEngine);
+    assert!(err.message().contains("Bare"));
+    assert!(err.message().contains("x.a"));
+}
+
+const NOT_REACHABLE_FROM_SQL: &[(ErrorCode, &str)] = &[
+    (
+        ErrorCode::SqlError,
+        "fallback only; `seams.rs` forbids raising it",
+    ),
+    (ErrorCode::IoError, "`io_error_*` below: an unusable path"),
+    (
+        ErrorCode::ConstraintViolation,
+        "fallback only; every constraint has its own code",
+    ),
+    (
+        ErrorCode::UnknownError,
+        "`report_maps_foreign_io_and_other_errors` in `coordinator-types`",
+    ),
+    (
+        ErrorCode::ProtocolError,
+        "`server_refuses_sessions_without_a_matching_hello` in `coordinator-cli`",
+    ),
+    (
+        ErrorCode::ConfigurationError,
+        "`query_option_runs_sql_once_and_reports_errors_by_exit_code` in `coordinator-cli`",
+    ),
+    (
+        ErrorCode::ResponseTooLarge,
+        "`oversized_responses_are_response_too_large` in `coordinator-cli`",
+    ),
+    (
+        ErrorCode::InternalError,
+        "engine unit tests; an engine bug, never a user error",
+    ),
+    (
+        ErrorCode::RequestTooLarge,
+        "`oversized_sql_is_request_too_large_and_not_sent` in `coordinator-cli`",
+    ),
+    (
+        ErrorCode::AuthenticationRequired,
+        "`http_routes_require_basic_credentials_when_users_exist` in `coordinator-cli`",
+    ),
+    (
+        ErrorCode::AuthenticationFailed,
+        "`http_routes_require_basic_credentials_when_users_exist` in `coordinator-cli`",
+    ),
+    (
+        ErrorCode::ServerMemoryLimitExceeded,
+        "`server_memory_limit_is_distinct_from_the_query_limit` in `coordinator-cli`: process-wide memory configuration",
+    ),
+    (
+        ErrorCode::TooManyQueries,
+        "`concurrent_query_limit_refuses_new_work_and_releases_its_permit` in `coordinator-cli`: server admission",
+    ),
+    (
+        ErrorCode::TooManyConnections,
+        "`connection_limit_refuses_a_second_session_until_the_first_closes` in `coordinator-cli`: server admission",
+    ),
+    (
+        ErrorCode::QueryWasCancelled,
+        "`processes_cancel_running_queries_with_the_dedicated_error_code` in `system_tables`: cancellation through the public query API",
+    ),
+    (
+        ErrorCode::TimeoutExceeded,
+        "`a_query_deadline_stops_long_execution_and_resets_for_the_next_statement` in `external_execution`: query deadlines",
+    ),
+    (
+        ErrorCode::ChecksumDoesntMatch,
+        "`every_flipped_byte_is_caught_by_the_checksum` in `coordinator-blocks`: a corrupt data file of a table engine",
+    ),
+    (
+        ErrorCode::CannotDecompress,
+        "`wrong_recorded_size_cannot_be_decompressed` in `coordinator-blocks`: a corrupt data file of a table engine",
+    ),
+    (
+        ErrorCode::TooManyUnexpectedDataParts,
+        "`too_many_broken_parts_refuse_the_table_until_a_setting_lets_it_load` in `mergecolumns_files`: damaged files of a table",
+    ),
+    (
+        ErrorCode::ConcurrentDdl,
+        "`an_insert_started_before_column_rename_refuses_stale_publication` in `mergecolumns_transactions`: concurrent DDL during a streaming INSERT",
+    ),
+    (
+        ErrorCode::DatabaseInUse,
+        "`database_in_use_when_another_process_has_it_open` below: a second process",
+    ),
+];
+
+fn snapshot(db: &mut Connection) -> Vec<String> {
+    let mut out = Vec::new();
+    for sql in FIXTURE_ROWS {
+        let rows = db
+            .query(sql)
+            .unwrap_or_else(|e| panic!("snapshot `{sql}` failed: {e}"));
+        out.push(format!("{sql}: {:?}", rows.rows));
+    }
+    let schema = db.query("SELECT object_name, engine_name, create_statement FROM system.table_catalog WHERE database_name = 'default' ORDER BY object_name");
+    out.push(format!(
+        "schema: {:?}",
+        schema.expect("schema snapshot").rows
+    ));
+    out
+}
+
+#[test]
+fn every_sql_reachable_code_is_raised_where_its_cause_is_detected() {
+    let mut db = Connection::open_in_memory().expect("open in-memory database");
+    db.execute(FIXTURE).expect("fixture");
+    db.set_select_access(Arc::new(ExceptSecret));
+    let before = snapshot(&mut db);
+
+    let mut failures = Vec::new();
+    for case in cases() {
+        match db.query(&case.sql) {
+            Ok(_) => failures.push(format!("{}: succeeded\n    sql: {}", case.code, case.sql)),
+            Err(e) if e.error_code() != case.code => {
+                failures.push(format!("{}: got {e}\n    sql: {}", case.code, case.sql));
+            }
+            Err(_) => {}
+        }
+        if !case.cleanup.is_empty() {
+            db.execute(case.cleanup)
+                .unwrap_or_else(|e| panic!("cleanup `{}`: {e}", case.cleanup));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "wrong codes:\n  {}",
+        failures.join("\n  ")
+    );
+
+    assert_eq!(
+        snapshot(&mut db),
+        before,
+        "a failed statement changed the database"
+    );
+    db.execute("INSERT INTO t VALUES (3, 'c', 3); CHANGE TABLE t DELETE WHERE id = 3")
+        .expect("the connection still writes after the failures");
+}
+
+#[test]
+fn every_code_is_covered_by_sql_or_listed_as_unreachable() {
+    let mut per_code = std::collections::BTreeMap::<ErrorCode, usize>::new();
+    for case in cases().into_iter().chain(engine_cases()) {
+        *per_code.entry(case.code).or_default() += 1;
+    }
+    let unreachable: BTreeSet<ErrorCode> = NOT_REACHABLE_FROM_SQL.iter().map(|(c, _)| *c).collect();
+    for &code in ErrorCode::ALL {
+        let count = per_code.get(&code).copied().unwrap_or(0);
+        if unreachable.contains(&code) {
+            assert_eq!(
+                count, 0,
+                "{code} is listed as unreachable but has SQL cases"
+            );
+        } else {
+            assert!(
+                count >= 2,
+                "{code} needs at least two SQL cases, has {count}"
+            );
+        }
+    }
+}
+
+#[test]
+fn display_is_the_permanent_one_line_format() {
+    let err = Error::new(ErrorCode::UnknownTable, "Unknown table users");
+    assert_eq!(
+        err.to_string(),
+        "CoordinatorDB::Exception [code=1002 name=UNKNOWN_TABLE]: Unknown table users"
+    );
+    assert_eq!((err.code(), err.name()), (1002, "UNKNOWN_TABLE"));
+    assert_eq!(err.category(), ErrorCategory::Sql);
+    assert_eq!(err.message(), "Unknown table users");
+}
+
+#[test]
+fn one_cause_has_one_code_whatever_the_wording() {
+    let mut db = Connection::open_in_memory().expect("open in-memory database");
+    let statements = [
+        "SELECT * FROM aux.t",
+        "INSERT INTO aux.t VALUES (1)",
+        "CHANGE TABLE aux.t DELETE WHERE 1",
+        "CHANGE TABLE aux.t UPDATE a = 1 WHERE 1",
+    ];
+    for sql in statements {
+        let err = db.execute(sql).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::UnknownDatabase, "{sql}: {err}");
+        assert!(err.message().contains("aux"), "{sql}: {err}");
+    }
+}
+
+struct TempDb {
+    path: PathBuf,
+}
+
+impl TempDb {
+    fn new() -> TempDb {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "coordinator_error_codes_{}_{n}_{nanos}.db",
+            std::process::id()
+        ));
+        TempDb { path }
+    }
+
+    fn open(&self) -> Connection {
+        Connection::open(&self.path).unwrap_or_else(|e| panic!("open {:?}: {e}", self.path))
+    }
+}
+
+impl Drop for TempDb {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn open_error(path: &Path) -> Error {
+    match Connection::open(path) {
+        Ok(_) => panic!("opening {path:?} succeeded"),
+        Err(e) => e,
+    }
+}
+
+#[test]
+fn format_error_for_a_path_that_is_not_a_database_directory() {
+    let tmp = TempDb::new();
+    std::fs::write(&tmp.path, b"unrelated file").expect("write regular file");
+    let err = open_error(&tmp.path);
+    assert_eq!(err.error_code(), ErrorCode::FormatError, "{err}");
+}
+
+#[test]
+fn io_error_for_an_unusable_parent_directory() {
+    let tmp = TempDb::new();
+    std::fs::write(&tmp.path, b"regular file").expect("write parent file");
+    let err = open_error(&tmp.path.join("child"));
+    assert_eq!(err.error_code(), ErrorCode::IoError, "{err}");
+}
+
+const CHILD_DATABASE: &str = "COORDINATOR_ERROR_CODES_CHILD_DATABASE";
+
+#[test]
+fn database_in_use_when_another_process_has_it_open() {
+    let tmp = TempDb::new();
+    let mut held = tmp.open();
+    held.execute("CREATE TABLE t(a Int64)")
+        .expect("create the table");
+    let child = |db: &Path| {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "database_in_use_child",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD_DATABASE, db)
+            .output()
+            .expect("run the child");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let canonical = tmp.path.canonicalize().unwrap();
+    let expected = format!(
+        "child: CoordinatorDB::Exception [code=3002 name=DATABASE_IN_USE]: database is in use by another process: {}",
+        canonical.display()
+    );
+
+    let stderr = child(&tmp.path);
+    assert_eq!(
+        stderr.lines().filter(|l| *l == expected).count(),
+        1,
+        "child output:\n{stderr}"
+    );
+
+    tmp.open()
+        .query("SELECT count(*) FROM t")
+        .expect("the same process opens it again");
+    drop(held);
+    let stderr = child(&tmp.path);
+    assert!(
+        stderr.lines().any(|l| l == "child: opened"),
+        "child output:\n{stderr}"
+    );
+}
+
+#[test]
+#[ignore = "run by database_in_use_when_another_process_has_it_open in a child process"]
+fn database_in_use_child() {
+    let Some(path) = std::env::var_os(CHILD_DATABASE) else {
+        return;
+    };
+    match Connection::open(Path::new(&path)) {
+        Ok(_) => eprintln!("child: opened"),
+        Err(e) => eprintln!("child: {e}"),
+    }
+}
+
+#[test]
+fn unknown_storage_when_a_table_names_an_unregistered_engine() {
+    let tmp = TempDb::new();
+    {
+        let mut db = coordinator_engine::open_with(&tmp.path, stub_registry())
+            .expect("open with the stub engines");
+        db.execute("CREATE TABLE bt(a Int64); CREATE TABLE ln(a Int64) ENGINE = Bare")
+            .expect("create the tables");
+    }
+    let err = open_error(&tmp.path);
+    assert_eq!(
+        (err.error_code(), err.message()),
+        (ErrorCode::UnknownStorage, "unknown table engine: Bare")
+    );
+    let mut db = coordinator_engine::open_with(&tmp.path, stub_registry())
+        .expect("reopen with the stub engines");
+    let rows = db
+        .query("SELECT object_name, engine_name FROM system.table_catalog WHERE database_name = 'default' ORDER BY object_name")
+        .expect("schema")
+        .rows;
+    assert_eq!(
+        format!("{rows:?}"),
+        format!(
+            "{:?}",
+            [
+                [Value::string("bt"), Value::string("MergeColumns")],
+                [Value::string("log"), Value::string("Bare")]
+            ]
+        )
+    );
+}
+
+fn errors_doc() -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../knowledge/errors.md");
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path:?}: {e}"))
+}
+
+fn doc_rows(doc: &str, heading: &str) -> BTreeSet<(u16, String, String)> {
+    let start = doc
+        .find(heading)
+        .unwrap_or_else(|| panic!("knowledge/errors.md has no {heading:?}"));
+    let section = &doc[start + heading.len()..];
+    let section = &section[..section.find("\n## ").unwrap_or(section.len())];
+    section
+        .lines()
+        .filter_map(|line| {
+            let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+            let number = cells.get(1)?.parse::<u16>().ok()?;
+            let name = cells.get(2)?.trim_matches('`').to_owned();
+            Some((number, name, cells.get(3)?.to_string()))
+        })
+        .collect()
+}
+
+#[test]
+fn docs_list_exactly_the_registry() {
+    let doc = errors_doc();
+    let category = |code: ErrorCode| match code.category() {
+        ErrorCategory::Sql => "SQL",
+        ErrorCategory::Format => "Format",
+        ErrorCategory::Io => "I/O",
+        ErrorCategory::Constraint => "Constraint",
+        ErrorCategory::Server => "Server",
+        ErrorCategory::ResourceLimit => "Resource limit",
+        _ => unreachable!("a category the documentation does not know"),
+    };
+    let registry: BTreeSet<_> = ErrorCode::ALL
+        .iter()
+        .map(|&code| {
+            (
+                code.number(),
+                code.name().to_owned(),
+                category(code).to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        doc_rows(&doc, "\n## Registry\n"),
+        registry,
+        "knowledge/errors.md registry table"
+    );
+}

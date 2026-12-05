@@ -1,0 +1,199 @@
+.navigation {
+  display: flex;
+  align-items: center;
+  gap: 28px;
+  height: 100%;
+  z-index: 20;
+  color: var(--menu-text);
+  font-size: 13px;
+  font-weight: 450;
+  line-height: 1;
+  letter-spacing: 0.0375px;
+}
+
+.navigation > div {
+  position: relative;
+}
+
+.navigation > div > a,
+.trigger span {
+  font-size: 14.5px;
+  line-height: 62px;
+}
+
+.navigation a,
+.trigger {
+  color: inherit;
+  text-decoration: none;
+  transition: color 0.3s;
+}
+
+.navigation > div > a:hover,
+.trigger:hover {
+  color: var(--menu-hover);
+}
+
+.trigger {
+  display: block;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+  line-height: inherit;
+}
+
+.chevron {
+  display: inline-block;
+  width: 16px;
+  height: 16px;
+  margin-left: 3px;
+  vertical-align: middle;
+  stroke-width: 1.6;
+}
+
+.popup {
+  position: absolute;
+  top: 52px;
+  left: -15px;
+  width: max-content;
+  max-height: calc(100vh - 110px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  opacity: 0;
+  visibility: hidden;
+}
+
+.list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 8px;
+  border: 1px solid var(--menu-border);
+  border-radius: 10px;
+  background: var(--menu-surface);
+  backdrop-filter: blur(15px);
+  list-style: none;
+  transform: scale(0.9);
+  transition: transform 0.1s ease;
+}
+
+.list button {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 33px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 0.2s, background-color 0.2s;
+}
+
+.list button:hover {
+  color: var(--menu-hover);
+  background: var(--item-hover);
+}
+
+.list button:focus-visible {
+  outline: 2px solid var(--foreground);
+  outline-offset: -2px;
+}
+
+.datasets[data-expanded="true"] .popup {
+  opacity: 1;
+  visibility: visible;
+}
+
+.datasets[data-expanded="true"] .list {
+  transform: scale(1);
+}
+
+:global(html.embed) .navigation {
+  display: none;
+}
+
+@media (max-width: 900px) {
+  .navigation {
+    position: fixed;
+    top: 90px;
+    inset-inline: 15px;
+    display: block;
+    height: auto;
+    max-height: calc(100svh - 110px);
+    overflow: auto;
+    padding: 10px 0;
+    border: 1px solid var(--menu-border);
+    border-radius: 10px;
+    background: var(--menu-popup);
+    backdrop-filter: blur(5px);
+    opacity: 0;
+    visibility: hidden;
+    transform: translateY(10px);
+    transition: opacity 0.2s, transform 0.2s, visibility 0.2s;
+  }
+
+  :global(header[data-menu-open="true"]) .navigation {
+    visibility: visible;
+    opacity: 1;
+    transform: translateY(0);
+  }
+
+  .navigation > div {
+    margin-left: 30px;
+    line-height: 20px;
+  }
+
+  .navigation > div > a,
+  .trigger span {
+    color: var(--foreground);
+    font-size: 13px;
+    line-height: 39px;
+  }
+
+  .trigger {
+    width: 100%;
+  }
+
+  .trigger:hover span {
+    color: var(--menu-hover);
+  }
+
+  .popup {
+    position: static;
+    display: none;
+    width: auto;
+  }
+
+  .datasets[data-expanded="true"] .popup {
+    display: block;
+    visibility: inherit;
+  }
+
+  .list {
+    padding: 0;
+    border: 0;
+    background: transparent;
+    transform: none;
+  }
+
+  .list button {
+    padding: 10px 15px;
+    line-height: 13px;
+  }
+
+}
+
+@media (max-width: 720px) {
+  .navigation, .list { border-radius: 8px; }
+
+  .navigation {
+    top: 75px;
+  }
+}

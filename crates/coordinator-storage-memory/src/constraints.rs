@@ -1,0 +1,897 @@
+/*! Shared UNIQUE/FOREIGN KEY enforcement and atomic multi-table Memory commits. */
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::ThreadId;
+
+use crate::block::{Block, BlockRef};
+use crate::format;
+use crate::mutate::Mutated;
+use crate::persistence::{GroupCommit, Persistence};
+use crate::store::{GroupWrite, MemTable, MemoryStore};
+use crate::version::{Version, VersionChange};
+use coordinator_catalog::TableDef;
+use coordinator_fileformat::leb128::{read_var_uint, write_var_uint};
+use coordinator_files::{FileStore, StoreFile};
+use coordinator_sql::ReferentialAction;
+use coordinator_types::{Error, ErrorCode, Result, Value};
+
+const GROUP_FILE: &str = "memory_groups.bin";
+const GROUP_MAGIC: &[u8; 8] = b"CMEMGRP\0";
+const GROUP_VERSION: u32 = 1;
+const GROUP_BASE: u64 = 16;
+const GROUP_FRAME_HEADER: usize = 16;
+
+#[derive(Default)]
+struct GateState {
+    readers: HashMap<ThreadId, usize>,
+    waiting: usize,
+    writer: Option<(ThreadId, usize)>,
+}
+
+/** A statement-wide read/write gate that permits re-entrant acquisition by one thread. */
+#[derive(Default)]
+pub(crate) struct Gate {
+    state: Mutex<GateState>,
+    changed: Condvar,
+}
+
+impl Gate {
+    fn state(&self) -> MutexGuard<'_, GateState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn read(self: &Arc<Self>) -> GateGuard {
+        let current = std::thread::current().id();
+        let mut state = self.state();
+        while state.writer.is_some_and(|(writer, _)| writer != current)
+            || (state.waiting != 0
+                && !state.readers.contains_key(&current)
+                && state.writer.is_none_or(|(writer, _)| writer != current))
+        {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        *state.readers.entry(current).or_default() += 1;
+        GateGuard {
+            gate: Arc::clone(self),
+            write: false,
+        }
+    }
+
+    pub(crate) fn write(self: &Arc<Self>) -> GateGuard {
+        let current = std::thread::current().id();
+        let mut state = self.state();
+        if state.writer == Some((current, 1)) {
+            state.writer = Some((current, 2));
+        } else if let Some((writer, depth)) = state.writer
+            && writer == current
+        {
+            state.writer = Some((current, depth + 1));
+        } else {
+            state.waiting += 1;
+            while state.writer.is_some()
+                || state
+                    .readers
+                    .iter()
+                    .any(|(reader, count)| *reader != current && *count != 0)
+            {
+                state = self
+                    .changed
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            state.waiting -= 1;
+            state.writer = Some((current, 1));
+        }
+        GateGuard {
+            gate: Arc::clone(self),
+            write: true,
+        }
+    }
+}
+
+pub(crate) struct GateGuard {
+    gate: Arc<Gate>,
+    write: bool,
+}
+
+impl Drop for GateGuard {
+    fn drop(&mut self) {
+        let current = std::thread::current().id();
+        let mut state = self.gate.state();
+        if self.write {
+            if let Some((writer, depth)) = state.writer
+                && writer == current
+            {
+                state.writer = (depth > 1).then_some((current, depth - 1));
+            }
+        } else if let Some(count) = state.readers.get_mut(&current) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                state.readers.remove(&current);
+            }
+        }
+        drop(state);
+        self.gate.changed.notify_all();
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct PendingWrite {
+    pub table: Arc<MemTable>,
+    pub base: Arc<Version>,
+    pub version: Version,
+}
+
+#[derive(Clone)]
+struct RowId {
+    block: u64,
+    row: u64,
+}
+
+impl PartialEq for RowId {
+    fn eq(&self, other: &Self) -> bool {
+        self.block == other.block && self.row == other.row
+    }
+}
+impl Eq for RowId {}
+impl std::hash::Hash for RowId {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.block.hash(state);
+        self.row.hash(state);
+    }
+}
+impl PartialOrd for RowId {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for RowId {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.block, self.row).cmp(&(other.block, other.row))
+    }
+}
+
+type Key = Vec<Value>;
+
+#[derive(Default)]
+struct TableIndex {
+    unique: Vec<HashMap<Key, RowId>>,
+    unique_rows: Vec<HashMap<RowId, Key>>,
+    foreign: Vec<HashMap<Key, Vec<RowId>>>,
+}
+
+impl TableIndex {
+    fn build(def: &TableDef, version: &Version) -> Result<Arc<Self>> {
+        let mut index = TableIndex {
+            unique: vec![HashMap::new(); def.constraints.uniques.len()],
+            unique_rows: vec![HashMap::new(); def.constraints.uniques.len()],
+            foreign: vec![HashMap::new(); def.constraints.foreign_keys.len()],
+        };
+        for block in version.blocks.iter() {
+            for row in 0..block.block.rows {
+                if block
+                    .removed
+                    .as_ref()
+                    .is_some_and(|mask| mask.contains(row))
+                {
+                    continue;
+                }
+                let id = RowId {
+                    block: block.id(),
+                    row,
+                };
+                for (position, unique) in def.constraints.uniques.iter().enumerate() {
+                    let Some(key) = row_key(def, block, row, &unique.columns)? else {
+                        continue;
+                    };
+                    if index.unique[position]
+                        .insert(key.clone(), id.clone())
+                        .is_some()
+                    {
+                        return Err(Error::new(
+                            ErrorCode::UniqueViolation,
+                            format!("UNIQUE constraint on table {} is violated", def.name),
+                        ));
+                    }
+                    index.unique_rows[position].insert(id.clone(), key);
+                }
+                for (position, foreign) in def.constraints.foreign_keys.iter().enumerate() {
+                    let Some(key) = row_key(def, block, row, &foreign.columns)? else {
+                        continue;
+                    };
+                    index.foreign[position]
+                        .entry(key)
+                        .or_default()
+                        .push(id.clone());
+                }
+            }
+        }
+        Ok(Arc::new(index))
+    }
+}
+
+fn row_key(def: &TableDef, block: &BlockRef, row: u64, columns: &[usize]) -> Result<Option<Key>> {
+    let mut key = Vec::with_capacity(columns.len());
+    for &position in columns {
+        let column = &def.columns[position];
+        let physical = block.block.schema.index_of(&column.name).ok_or_else(|| {
+            Error::format(format!("Memory block has no key column {}", column.name))
+        })?;
+        let value = block.block.columns[physical].value(row as usize)?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        key.push(value);
+    }
+    Ok(Some(key))
+}
+
+#[derive(Clone)]
+enum RowAction {
+    Set(Vec<(usize, Value)>),
+    Delete,
+}
+
+fn apply_actions(
+    def: &TableDef,
+    version: &mut Version,
+    actions: &BTreeMap<RowId, RowAction>,
+) -> Result<()> {
+    let mut blocks: BTreeMap<u64, Vec<(&RowId, &RowAction)>> = BTreeMap::new();
+    for (id, action) in actions {
+        blocks.entry(id.block).or_default().push((id, action));
+    }
+    for (block_id, actions) in blocks {
+        let Some(old) = version.blocks.get(block_id).cloned() else {
+            continue;
+        };
+        let mut updates: HashMap<usize, BTreeMap<u64, Value>> = HashMap::new();
+        let mut removed = old.removed.as_deref().cloned().unwrap_or_default();
+        let mut deleted = false;
+        for (id, action) in actions {
+            match action {
+                RowAction::Delete => {
+                    deleted |= removed.insert(id.row);
+                }
+                RowAction::Set(values) => {
+                    for (position, value) in values {
+                        let name = &def.columns[*position].name;
+                        let physical = old.block.schema.index_of(name).ok_or_else(|| {
+                            Error::format(format!("Memory block has no column {name}"))
+                        })?;
+                        updates
+                            .entry(physical)
+                            .or_default()
+                            .insert(id.row, value.clone());
+                    }
+                }
+            }
+        }
+        let columns = if updates.is_empty() {
+            None
+        } else {
+            let mut columns = Vec::with_capacity(old.block.columns.len());
+            for (physical, column) in old.block.columns.iter().enumerate() {
+                let mut buffer = coordinator_columns::ColumnBuffer::new(column.data_type());
+                for row in 0..old.block.rows {
+                    if let Some(value) = updates.get(&physical).and_then(|rows| rows.get(&row)) {
+                        buffer.push(value.clone())?;
+                    } else {
+                        buffer.push_from(column, row as usize)?;
+                    }
+                }
+                columns.push(Arc::new(buffer));
+            }
+            Some(Block::of_shared(
+                old.id(),
+                Arc::clone(&old.block.schema),
+                columns,
+            ))
+        };
+        if deleted || columns.is_some() {
+            version.apply_mutated(Mutated {
+                old,
+                block: columns,
+                removed,
+            });
+        }
+    }
+    Ok(())
+}
+
+/** Rebuild a valid physical delta after inserts and cascading row changes. */
+fn rebuild_change(base: &Version, version: &Version) -> Result<(Version, VersionChange)> {
+    let mut normalized = Version {
+        next_block: base.next_block,
+        ..Version::default()
+    };
+    let mut change = VersionChange::new(base);
+    for block in version.blocks.iter() {
+        if block.id() < base.next_block {
+            normalized.blocks.push(block.clone());
+            let old = base
+                .blocks
+                .get(block.id())
+                .ok_or_else(|| Error::internal("a constraint version has an unknown old block"))?;
+            if !Arc::ptr_eq(&old.block, &block.block)
+                || !match (&old.removed, &block.removed) {
+                    (None, None) => true,
+                    (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                    _ => false,
+                }
+            {
+                change.replacements.push(block.clone());
+            }
+        } else {
+            let id = normalized.next_block;
+            normalized.next_block += 1;
+            let added = BlockRef {
+                block: Arc::new(Block::of_shared(
+                    id,
+                    Arc::clone(&block.block.schema),
+                    block.block.columns.clone(),
+                )),
+                removed: block.removed.clone(),
+                deleted: block.deleted,
+            };
+            normalized.blocks.push(added.clone());
+            change.adds.push(added);
+        }
+    }
+    for old in base.blocks.iter() {
+        if version.blocks.get(old.id()).is_none() {
+            change.removals.push(old.id());
+        }
+    }
+    normalized.recount()?;
+    change.next_block = normalized.next_block;
+    Ok((normalized, change))
+}
+
+struct GroupJournal {
+    persistence: Persistence,
+    sequence: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct ConstraintManager {
+    gate: Arc<Gate>,
+    defs: Mutex<BTreeMap<u128, TableDef>>,
+    indexes: Mutex<BTreeMap<u128, Arc<TableIndex>>>,
+    pending: Mutex<HashMap<ThreadId, BTreeMap<u128, PendingWrite>>>,
+    journal: Mutex<Option<GroupJournal>>,
+}
+
+impl ConstraintManager {
+    fn pending(&self) -> MutexGuard<'_, HashMap<ThreadId, BTreeMap<u128, PendingWrite>>> {
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn register(&self, def: &TableDef, table: &Arc<MemTable>) {
+        let _guard = self.gate.write();
+        self.defs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(def.storage.table_id, def.clone());
+        table.set_gate(Arc::clone(&self.gate));
+        self.indexes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&def.storage.table_id);
+    }
+
+    pub(crate) fn unregister(&self, uuid: u128) {
+        let _guard = self.gate.write();
+        self.defs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&uuid);
+        self.indexes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&uuid);
+    }
+
+    pub(crate) fn related(&self, uuid: u128) -> bool {
+        let defs = self.defs.lock().unwrap_or_else(PoisonError::into_inner);
+        defs.get(&uuid).is_some_and(|def| {
+            !def.constraints.uniques.is_empty()
+                || !def.constraints.foreign_keys.is_empty()
+                || defs.values().any(|child| {
+                    child
+                        .constraints
+                        .foreign_keys
+                        .iter()
+                        .any(|key| key.parent_uuid == Some(uuid))
+                })
+        })
+    }
+
+    pub(crate) fn read(&self) -> GateGuard {
+        self.gate.read()
+    }
+
+    pub(crate) fn write(&self) -> GateGuard {
+        self.gate.write()
+    }
+
+    pub(crate) fn prepare(&self, uuid: u128, write: PendingWrite) -> Result<()> {
+        let current = std::thread::current().id();
+        let mut pending = self.pending();
+        let group = pending.entry(current).or_default();
+        if group.insert(uuid, write).is_some() {
+            return Err(Error::internal("a Memory table was prepared twice"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn discard(&self, uuid: u128) {
+        let current = std::thread::current().id();
+        let mut pending = self.pending();
+        if let Some(group) = pending.get_mut(&current) {
+            group.remove(&uuid);
+            if group.is_empty() {
+                pending.remove(&current);
+            }
+        }
+    }
+
+    pub(crate) fn commit(&self, files: &dyn FileStore) -> Result<()> {
+        let current = std::thread::current().id();
+        let prepared = self.pending().remove(&current).unwrap_or_default();
+        if prepared.is_empty() {
+            return Ok(());
+        }
+        let defs = self
+            .defs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let mut old_indexes = BTreeMap::new();
+        let mut new_indexes = BTreeMap::new();
+        let mut base_versions = BTreeMap::new();
+        let cache = self.indexes.lock().unwrap_or_else(PoisonError::into_inner);
+        for (uuid, def) in &defs {
+            let base = prepared.get(uuid).map_or_else(
+                || self.table_version(files, *uuid),
+                |write| Ok(write.base.clone()),
+            )?;
+            let old = match cache.get(uuid) {
+                Some(index) => Arc::clone(index),
+                None => TableIndex::build(def, &base)?,
+            };
+            old_indexes.insert(*uuid, old);
+            let new = match prepared.get(uuid) {
+                Some(write) => TableIndex::build(def, &write.version)?,
+                None => Arc::clone(&old_indexes[uuid]),
+            };
+            new_indexes.insert(*uuid, new);
+            base_versions.insert(*uuid, base);
+        }
+        let mut versions: BTreeMap<u128, Version> = base_versions
+            .iter()
+            .map(|(uuid, version)| (*uuid, (**version).clone()))
+            .collect();
+        for (uuid, write) in &prepared {
+            versions.insert(*uuid, write.version.clone());
+        }
+        let mut changed: BTreeSet<u128> = prepared.keys().copied().collect();
+        apply_referential_actions(
+            &defs,
+            &old_indexes,
+            &mut new_indexes,
+            &mut versions,
+            &mut changed,
+        )?;
+        validate_foreign_keys(&defs, &new_indexes)?;
+        let mut entries = Vec::new();
+        let mut final_indexes = BTreeMap::new();
+        for uuid in changed {
+            let def = defs.get(&uuid).ok_or_else(|| {
+                Error::new(ErrorCode::UnknownTable, "constrained table was dropped")
+            })?;
+            let base = base_versions[&uuid].clone();
+            let version = versions
+                .remove(&uuid)
+                .expect("every changed table has a version");
+            let (version, change) = rebuild_change(&base, &version)?;
+            final_indexes.insert(uuid, TableIndex::build(def, &version)?);
+            let table = match prepared.get(&uuid) {
+                Some(write) => Arc::clone(&write.table),
+                None => files
+                    .caches()
+                    .get::<MemoryStore>()
+                    .existing(uuid)
+                    .ok_or_else(|| {
+                        Error::new(ErrorCode::UnknownTable, "Memory table is unavailable")
+                    })?,
+            };
+            entries.push(GroupWrite {
+                table_id: uuid,
+                name: def.name.clone(),
+                table,
+                base,
+                version: Arc::new(version),
+                change,
+                observer: None,
+            });
+        }
+        drop(cache);
+        MemTable::commit_group(entries, |records| self.append(files, records))?;
+        let mut cache = self.indexes.lock().unwrap_or_else(PoisonError::into_inner);
+        cache.extend(final_indexes);
+        Ok(())
+    }
+
+    fn table_version(&self, files: &dyn FileStore, uuid: u128) -> Result<Arc<Version>> {
+        files
+            .caches()
+            .get::<MemoryStore>()
+            .existing(uuid)
+            .map(|table| table.current())
+            .ok_or_else(|| Error::new(ErrorCode::UnknownTable, "Memory table is unavailable"))
+    }
+
+    fn append(&self, files: &dyn FileStore, records: &[(u128, u64, VersionChange)]) -> Result<()> {
+        if !files.durable() {
+            return Ok(());
+        }
+        let mut slot = self.journal.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some(open_group_journal(files)?);
+        }
+        let journal = slot.as_mut().expect("journal initialized above");
+        let sequence = journal
+            .sequence
+            .checked_add(1)
+            .ok_or_else(|| Error::internal("Memory constraint group sequence exhausted"))?;
+        let frame = encode_group(sequence, records)?;
+        journal
+            .persistence
+            .append(&frame, "constraint group", &None, || ())?;
+        journal.sequence = sequence;
+        Ok(())
+    }
+}
+
+/** Apply parent-key changes through the acyclic relation graph until it reaches a fixed point. */
+fn apply_referential_actions(
+    defs: &BTreeMap<u128, TableDef>,
+    old_indexes: &BTreeMap<u128, Arc<TableIndex>>,
+    new_indexes: &mut BTreeMap<u128, Arc<TableIndex>>,
+    versions: &mut BTreeMap<u128, Version>,
+    changed: &mut BTreeSet<u128>,
+) -> Result<()> {
+    let mut dirty: VecDeque<u128> = changed.iter().copied().collect();
+    while let Some(parent_uuid) = dirty.pop_front() {
+        let parent = &defs[&parent_uuid];
+        let old = &old_indexes[&parent_uuid];
+        let new = Arc::clone(&new_indexes[&parent_uuid]);
+        for (unique_position, unique) in parent.constraints.uniques.iter().enumerate() {
+            for (old_key, row_id) in &old.unique[unique_position] {
+                let new_key = new.unique_rows[unique_position].get(row_id);
+                if new_key == Some(old_key) {
+                    continue;
+                }
+                for (child_uuid, child) in defs {
+                    for (foreign_position, foreign) in
+                        child.constraints.foreign_keys.iter().enumerate()
+                    {
+                        if foreign.parent_uuid != Some(parent_uuid)
+                            || !same_parent_key(
+                                parent,
+                                unique.columns.as_slice(),
+                                &foreign.parent_columns,
+                            )
+                        {
+                            continue;
+                        }
+                        let rows = new_indexes[child_uuid].foreign[foreign_position]
+                            .get(old_key)
+                            .cloned()
+                            .unwrap_or_default();
+                        if rows.is_empty() {
+                            continue;
+                        }
+                        let action = if new_key.is_some() {
+                            foreign.on_update
+                        } else {
+                            foreign.on_delete
+                        };
+                        let mut changes = BTreeMap::new();
+                        for child_row in rows {
+                            let change = match (action, new_key) {
+                                (ReferentialAction::NoAction | ReferentialAction::Restrict, _) => {
+                                    return Err(Error::new(
+                                        ErrorCode::ForeignKeyViolation,
+                                        format!(
+                                            "FOREIGN KEY constraint on table {} is violated",
+                                            child.name
+                                        ),
+                                    ));
+                                }
+                                (ReferentialAction::Cascade, Some(key)) => RowAction::Set(
+                                    foreign.columns.iter().copied().zip(key.clone()).collect(),
+                                ),
+                                (ReferentialAction::Cascade, None) => RowAction::Delete,
+                                (ReferentialAction::SetNull, _) => RowAction::Set(
+                                    foreign
+                                        .columns
+                                        .iter()
+                                        .map(|&position| (position, Value::Null))
+                                        .collect(),
+                                ),
+                                (ReferentialAction::SetDefault, _) => RowAction::Set(
+                                    foreign
+                                        .columns
+                                        .iter()
+                                        .map(|&position| {
+                                            (position, child.columns[position].missing_value())
+                                        })
+                                        .collect(),
+                                ),
+                            };
+                            match changes.get_mut(&child_row) {
+                                Some(RowAction::Delete) => {}
+                                Some(RowAction::Set(values)) => match change {
+                                    RowAction::Delete => {
+                                        changes.insert(child_row, RowAction::Delete);
+                                    }
+                                    RowAction::Set(more) => values.extend(more),
+                                },
+                                None => {
+                                    changes.insert(child_row, change);
+                                }
+                            }
+                        }
+                        let version = versions.get_mut(child_uuid).ok_or_else(|| {
+                            Error::internal("cascade reached a table without a prepared version")
+                        })?;
+                        apply_actions(child, version, &changes)?;
+                        new_indexes.insert(*child_uuid, TableIndex::build(child, version)?);
+                        if !changes.is_empty() {
+                            changed.insert(*child_uuid);
+                            if !dirty.contains(child_uuid) {
+                                dirty.push_back(*child_uuid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    validate_foreign_keys(defs, new_indexes)
+}
+
+fn same_parent_key(parent: &TableDef, columns: &[usize], names: &[String]) -> bool {
+    columns.len() == names.len()
+        && columns
+            .iter()
+            .zip(names)
+            .all(|(&position, name)| parent.columns[position].name.eq_ignore_ascii_case(name))
+}
+
+fn validate_foreign_keys(
+    defs: &BTreeMap<u128, TableDef>,
+    indexes: &BTreeMap<u128, Arc<TableIndex>>,
+) -> Result<()> {
+    for (uuid, child) in defs {
+        for (foreign_position, foreign) in child.constraints.foreign_keys.iter().enumerate() {
+            let Some(parent_uuid) = foreign.parent_uuid else {
+                return Err(Error::format("FOREIGN KEY has no bound parent"));
+            };
+            let parent = defs.get(&parent_uuid).ok_or_else(|| {
+                Error::new(ErrorCode::UnknownTable, "parent table is unavailable")
+            })?;
+            let unique_position = parent
+                .constraints
+                .uniques
+                .iter()
+                .position(|unique| {
+                    same_parent_key(parent, &unique.columns, &foreign.parent_columns)
+                })
+                .ok_or_else(|| Error::format("parent UNIQUE constraint is unavailable"))?;
+            for key in indexes[uuid].foreign[foreign_position].keys() {
+                if !indexes[&parent_uuid].unique[unique_position].contains_key(key) {
+                    return Err(Error::new(
+                        ErrorCode::ForeignKeyViolation,
+                        format!("FOREIGN KEY constraint on table {} is violated", child.name),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn encode_group(sequence: u64, records: &[(u128, u64, VersionChange)]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&0u64.to_le_bytes());
+    out.extend_from_slice(&sequence.to_le_bytes());
+    write_var_uint(records.len() as u64, &mut out);
+    for (uuid, commit, change) in records {
+        out.extend_from_slice(&uuid.to_le_bytes());
+        let frame = format::encode_frame(*commit, change)?;
+        out.extend_from_slice(&(frame.len() as u64).to_le_bytes());
+        out.extend_from_slice(&frame);
+    }
+    let len = out.len() as u64;
+    out[..8].copy_from_slice(&len.to_le_bytes());
+    Ok(out)
+}
+
+fn decode_group(
+    mut bytes: &[u8],
+    expected_sequence: u64,
+) -> Result<Vec<(u128, u64, VersionChange)>> {
+    if bytes.len() < GROUP_FRAME_HEADER {
+        return Err(Error::format("Memory constraint group header is truncated"));
+    }
+    let sequence = u64::from_le_bytes(bytes[8..16].try_into().expect("header checked"));
+    if sequence != expected_sequence {
+        return Err(Error::format("Memory constraint group sequence is invalid"));
+    }
+    bytes = &bytes[GROUP_FRAME_HEADER..];
+    let count = read_var_uint(&mut bytes)?;
+    if count > bytes.len() as u64 {
+        return Err(Error::format("Memory constraint group count is invalid"));
+    }
+    let mut records = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        if bytes.len() < 24 {
+            return Err(Error::format(
+                "Memory constraint group record header is truncated",
+            ));
+        }
+        let (uuid, rest) = bytes.split_at(16);
+        bytes = rest;
+        let uuid = u128::from_le_bytes(uuid.try_into().expect("16-byte UUID"));
+        let (len, rest) = bytes.split_at(8);
+        bytes = rest;
+        let len = u64::from_le_bytes(len.try_into().expect("8-byte length"));
+        let len =
+            usize::try_from(len).map_err(|_| Error::format("Memory group frame is too large"))?;
+        if bytes.len() < len {
+            return Err(Error::format("Memory constraint group record is truncated"));
+        }
+        let (frame, rest) = bytes.split_at(len);
+        bytes = rest;
+        let commit = u64::from_le_bytes(frame[8..16].try_into().expect("frame header"));
+        let format::Frame::Complete(change) = format::decode_frame(frame, commit)? else {
+            return Err(Error::format(
+                "Memory constraint group record is incomplete",
+            ));
+        };
+        records.push((uuid, commit, change));
+    }
+    if !bytes.is_empty() {
+        return Err(Error::format("bytes follow a Memory constraint group"));
+    }
+    Ok(records)
+}
+
+fn read_at(file: &dyn StoreFile, offset: u64, bytes: &mut [u8]) -> Result<()> {
+    file.read_exact_at(bytes, offset)
+}
+
+/** Apply every complete group record not already represented by a table snapshot. */
+pub(crate) fn recover(files: &dyn FileStore) -> Result<()> {
+    if !files.durable() {
+        return Ok(());
+    }
+    let store = files.caches().get::<MemoryStore>();
+    let manager = files.caches().get::<ConstraintManager>();
+    let mut slot = manager
+        .journal
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if slot.is_some() {
+        return Ok(());
+    }
+    if !files.exists(GROUP_FILE)? {
+        let file = files.create(GROUP_FILE)?;
+        file.write_all_at(&group_base(), 0)?;
+        file.sync()?;
+    }
+    let file = files.open(GROUP_FILE)?;
+    let mut header = [0u8; GROUP_BASE as usize];
+    read_at(&*file, 0, &mut header)?;
+    if &header[..8] != GROUP_MAGIC
+        || u32::from_le_bytes(header[8..12].try_into().expect("version")) != GROUP_VERSION
+        || header[12..16] != [0; 4]
+    {
+        return Err(Error::format("invalid Memory constraint group header"));
+    }
+    let len = file.len()?;
+    let mut offset = GROUP_BASE;
+    let mut sequence = 0u64;
+    while offset < len {
+        if len - offset < GROUP_FRAME_HEADER as u64 {
+            break;
+        }
+        let mut prefix = [0u8; GROUP_FRAME_HEADER];
+        read_at(&*file, offset, &mut prefix)?;
+        let frame_len = u64::from_le_bytes(prefix[..8].try_into().expect("length"));
+        if frame_len < GROUP_FRAME_HEADER as u64 || frame_len > len - offset {
+            break;
+        }
+        let size =
+            usize::try_from(frame_len).map_err(|_| Error::format("Memory group is too large"))?;
+        let mut bytes = vec![0u8; size];
+        read_at(&*file, offset, &mut bytes)?;
+        for (uuid, commit, change) in decode_group(&bytes, sequence + 1)? {
+            if let Some(table) = store.existing(uuid) {
+                table.recover_group_change(commit, &change)?;
+            }
+        }
+        sequence += 1;
+        offset += frame_len;
+    }
+    if offset != len {
+        file.set_len(offset)?;
+        file.sync()?;
+    }
+    *slot = Some(GroupJournal {
+        persistence: Persistence::recovered(
+            file,
+            GROUP_FILE.to_string(),
+            0,
+            offset,
+            files.caches().get::<GroupCommit>(),
+        ),
+        sequence,
+    });
+    Ok(())
+}
+
+fn group_base() -> Vec<u8> {
+    let mut out = Vec::with_capacity(GROUP_BASE as usize);
+    out.extend_from_slice(GROUP_MAGIC);
+    out.extend_from_slice(&GROUP_VERSION.to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+    out
+}
+
+fn open_group_journal(files: &dyn FileStore) -> Result<GroupJournal> {
+    if !files.exists(GROUP_FILE)? {
+        let file = files.create(GROUP_FILE)?;
+        file.write_all_at(&group_base(), 0)?;
+        file.sync()?;
+    }
+    let file = files.open(GROUP_FILE)?;
+    let offset = file.len()?;
+    Ok(GroupJournal {
+        persistence: Persistence::recovered(
+            file,
+            GROUP_FILE.to_string(),
+            0,
+            offset,
+            files.caches().get::<GroupCommit>(),
+        ),
+        sequence: 0,
+    })
+}
+
+/** Install the process-wide constraint manager in a database cache. */
+pub(crate) fn manager(files: &dyn FileStore) -> Arc<ConstraintManager> {
+    files.caches().get::<ConstraintManager>()
+}
+
+/** Recover group journals after every individual Memory table was restored. */
+pub(crate) fn recover_groups(files: &dyn FileStore) -> Result<()> {
+    recover(files)
+}
+
+/** Register a table definition and its gate in the shared coordinator. */
+pub(crate) fn register(files: &dyn FileStore, def: &TableDef, table: &Arc<MemTable>) {
+    manager(files).register(def, table);
+}
+
+/** Remove a dropped table from the shared coordinator. */
+pub(crate) fn unregister(files: &dyn FileStore, uuid: u128) {
+    manager(files).unregister(uuid);
+}

@@ -1,0 +1,139 @@
+---
+title: "ORDER BY Clause"
+description: "Sort query results with ASC, DESC, NULLS FIRST/LAST, locale COLLATE rules, and Top-N optimization."
+---
+
+The `ORDER BY` clause sorts the rows produced by a query core (`SELECT` or `VALUES`). Without `ORDER BY`, CoordinatorDB does not guarantee row order across parallel workers, merges, or joins.
+
+## Syntax
+
+```sql
+ORDER BY sort_expr [ASC | DESC] [NULLS FIRST | NULLS LAST] [COLLATE 'locale'] [, ...]
+```
+
+Each ordering term must place its modifiers in that exact order: direction (`ASC` or `DESC`), then `NULLS FIRST` or `NULLS LAST`, then `COLLATE 'locale'`. Writing `COLLATE` before `ASC`/`DESC` is a syntax error.
+
+## Sample Data
+
+The examples below query the following `users` table:
+
+```sql
+CREATE TABLE users (
+    id UInt64,
+    name String,
+    country String,
+    score Nullable(Int64)
+)
+ENGINE = MergeColumns
+ORDER BY id;
+
+INSERT INTO users VALUES
+    (1, 'Anna',  'DE', 95),
+    (2, 'Änne',  'DE', 80),
+    (3, 'Bruno', 'US', NULL),
+    (4, 'Clara', 'US', 95);
+```
+
+## Examples
+
+### Multi-Column Sorting and `NULLS` Placement
+
+```sql
+SELECT id, name, score
+FROM users
+ORDER BY score DESC NULLS LAST, name ASC;
+```
+
+| id | name | score |
+| ---: | --- | ---: |
+| 1 | Anna | 95 |
+| 4 | Clara | 95 |
+| 2 | Änne | 80 |
+| 3 | Bruno | NULL |
+
+By default, `ORDER BY` sorts ascending (`ASC`), and **`NULL` values sort last (`NULLS LAST`) for both `ASC` and `DESC`** unless `NULLS FIRST` is specified explicitly:
+
+```sql
+-- Place rows with NULL scores at the top
+SELECT id, score
+FROM users
+ORDER BY score ASC NULLS FIRST, id ASC;
+```
+
+| id | score |
+| ---: | ---: |
+| 3 | NULL |
+| 2 | 80 |
+| 1 | 95 |
+| 4 | 95 |
+
+### Ordering by Aliases and Positional Ordinals
+
+An ordering term can be:
+
+1. A 1-based positive integer ordinal referencing a `SELECT` output column (`ORDER BY 2 DESC`).
+2. An output column alias or name (`ORDER BY total_score DESC`).
+3. Any expression valid in the query scope (including grouping keys or aggregate calls not projected in the `SELECT` list, unless `SELECT DISTINCT` is used).
+
+```sql
+SELECT country, sum(score) AS total_score
+FROM users
+GROUP BY country
+ORDER BY total_score DESC, 1 ASC;
+```
+
+| country | total_score |
+| --- | ---: |
+| DE | 175 |
+| US | 95 |
+
+### Locale-Aware String Sorting with `COLLATE`
+
+Append `COLLATE 'locale'` to sort string expressions according to a Unicode locale (BCP 47 tag, such as `'de'`, `'sv'`, `'en-u-kn'` for natural numeric ordering, or `'tr'`):
+
+```sql
+SELECT id, name
+FROM users
+ORDER BY name ASC COLLATE 'de', id ASC;
+```
+
+| id | name |
+| ---: | --- |
+| 1 | Anna |
+| 2 | Änne |
+| 3 | Bruno |
+| 4 | Clara |
+
+`DESC` reverses the locale order while keeping `NULL` values last unless `NULLS FIRST` is specified.
+
+## Top-N Optimization and External Sorting
+
+- **Top-N optimization**: When `ORDER BY` is combined with a non-negative `LIMIT` (and optional non-negative `OFFSET`), CoordinatorDB uses a bounded Top-N heap instead of sorting the entire input, dramatically reducing memory and CPU usage.
+- **External sort spilling**: When sorting large datasets that do not fit in memory, configure `max_sort_memory` so the sort operator spills runs to temporary disk files and merges them:
+
+```sql
+SELECT id, name, score
+FROM users
+ORDER BY score DESC
+SETTINGS max_sort_memory = 134217728;
+```
+
+| id | name | score |
+| ---: | --- | ---: |
+| 1 | Anna | 95 |
+| 4 | Clara | 95 |
+| 2 | Änne | 80 |
+| 3 | Bruno | NULL |
+
+## Restrictions and Caveats
+
+- Every sort key must be comparable. Types containing `AggregateFunction` or `QBit` at any depth cannot be sorted directly (`ILLEGAL_TYPE_OF_ARGUMENT`).
+- In a `SELECT DISTINCT` query, every `ORDER BY` term must resolve to an expression in the `SELECT` list.
+- In compound queries (`UNION ALL`, `UNION DISTINCT`, `INTERSECT`, `EXCEPT`), `ORDER BY` applies only to the arm immediately preceding it. Wrap the compound query in a subquery (`SELECT * FROM (... UNION ALL ...) ORDER BY ...`) to sort the combined rows.
+
+## See Also
+
+- [LIMIT and OFFSET Clauses](./limit.mdx)
+- [Collations](../expressions/collations.mdx)
+- [Order Preservation](../dialect/order_preservation.mdx)
+- [Memory Management and Spilling](../../guides/performance/memory_and_spilling.mdx)

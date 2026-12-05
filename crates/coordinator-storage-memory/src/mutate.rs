@@ -1,0 +1,291 @@
+/*!
+ * `ALTER TABLE ... DELETE|UPDATE` of a `Memory` table: applied at once, block by block, under the
+ * table's DML lock. A `DELETE` adds to a block's mask
+ * of removed rows; an `UPDATE` makes new columns for the block and shares the others with the block
+ * it replaces. A command that reaches no row of a block leaves the block alone.
+ */
+
+use std::sync::Arc;
+
+use coordinator_catalog::TableDef;
+use coordinator_columns::ColumnBuffer;
+use coordinator_storage::{DataCommand, DataProgram, RowExpr};
+use coordinator_types::{CastMode, Caster, Error, ErrorCode, Result, Value};
+use roaring::RoaringTreemap;
+
+use crate::block::{Block, BlockRef, BlockSchema};
+use crate::columns::ColumnSource;
+use crate::store::MemTable;
+use crate::version::Version;
+
+/**
+ * `NOT_FOUND_COLUMN_IN_BLOCK` for a column a block of `schema` does not hold, in the engine's words.
+ */
+fn not_in_block(name: &str, schema: &BlockSchema) -> Error {
+    let message = format!(
+        "Not found column {name} in block. There are only columns: {}.",
+        schema.names.join(", ")
+    );
+    Error::new(ErrorCode::NotFoundColumnInBlock, message)
+}
+
+/** What a mutation made of one block. */
+pub struct Mutated {
+    /** The block, as the mutation read it. */
+    pub old: BlockRef,
+    /** The block with its new columns; `None` when they are the old ones. */
+    pub block: Option<Block>,
+    /** Every row removed from it now, those removed before included. */
+    pub removed: RoaringTreemap,
+}
+
+/**
+ * What the commands of `program` make of the blocks of `version`, in order; the blocks they
+ * reach only.
+ *
+ * # Errors
+ *
+ * * `NOT_FOUND_COLUMN_IN_BLOCK` - a command changes a column a block does not hold, as the engine
+ *   finds when it puts the new values in the block: `RENAME COLUMN` changes no block.
+ * * An expression's evaluation errors, and those of a conversion to the column's type.
+ */
+pub fn run(table: &MemTable, version: &Version, program: &DataProgram) -> Result<Vec<Mutated>> {
+    let mut out = Vec::new();
+    for block in version.blocks.iter() {
+        if let Some(mutated) = run_block(table, block, program)? {
+            out.push(mutated);
+        }
+    }
+    Ok(out)
+}
+
+/** A block as the commands before the running one left it. */
+struct Working {
+    schema: Arc<BlockSchema>,
+    columns: Vec<Arc<ColumnBuffer>>,
+    rows: u64,
+    removed: RoaringTreemap,
+}
+
+impl Working {
+    /**
+     * Where the block gives each column of `reads`, by its position in a row.
+     *
+     * # Errors
+     *
+     * As [`ColumnSource::of`].
+     */
+    fn sources(&self, def: &TableDef, reads: &[usize]) -> Result<Vec<(usize, ColumnSource)>> {
+        reads
+            .iter()
+            .map(|&position| {
+                let column = &def.columns[position];
+                Ok((
+                    position,
+                    ColumnSource::of(&self.schema, &column.name, &column.data_type)?,
+                ))
+            })
+            .collect()
+    }
+
+    /**
+     * Fill `out`, a row of the table, with the values of `sources` in row `row`.
+     *
+     * # Errors
+     *
+     * As [`ColumnSource::value`].
+     */
+    fn read(&self, sources: &[(usize, ColumnSource)], row: u64, out: &mut [Value]) -> Result<()> {
+        for (position, source) in sources {
+            out[*position] = source.value(&self.columns, row as usize)?;
+        }
+        Ok(())
+    }
+
+    /**
+     * The rows in place `predicate` holds for.
+     *
+     * # Errors
+     *
+     * The errors of reading the rows and of the expression.
+     */
+    fn matching(&self, def: &TableDef, predicate: &dyn RowExpr) -> Result<RoaringTreemap> {
+        let sources = self.sources(def, predicate.reads())?;
+        let mut row = vec![Value::Null; def.columns.len()];
+        let mut hits = RoaringTreemap::new();
+        for at in 0..self.rows {
+            if self.removed.contains(at) {
+                continue;
+            }
+            self.read(&sources, at, &mut row)?;
+            if predicate.holds(&row)? {
+                hits.insert(at);
+            }
+        }
+        Ok(hits)
+    }
+
+    /**
+     * Give the rows `hits` the new values of `assignments`, and the generated columns of
+     * `derived` their values over the changed row. The columns they change get the type the
+     * table gives them; the other rows keep their values.
+     *
+     * # Errors
+     *
+     * As [`run`].
+     */
+    fn update(
+        &mut self,
+        table: &MemTable,
+        def: &TableDef,
+        hits: &RoaringTreemap,
+        assignments: &[(usize, Arc<dyn RowExpr>)],
+        derived: &[(usize, Arc<dyn RowExpr>)],
+    ) -> Result<()> {
+        let mut targets = Vec::with_capacity(assignments.len() + derived.len());
+        let nested: Vec<_> = def
+            .nested_groups()
+            .into_iter()
+            .filter(|group| {
+                assignments
+                    .iter()
+                    .chain(derived)
+                    .any(|(position, _)| group.columns.contains(position))
+            })
+            .collect();
+        let mut reads: Vec<usize> = Vec::new();
+        reads.extend(
+            nested
+                .iter()
+                .flat_map(|group| group.columns.iter().copied()),
+        );
+        for (position, expr) in assignments.iter().chain(derived) {
+            let name = &def.columns[*position].name;
+            let index = self
+                .schema
+                .index_of(name)
+                .ok_or_else(|| not_in_block(name, &self.schema))?;
+            targets.push((*position, index));
+            reads.extend_from_slice(expr.reads());
+        }
+        reads.sort_unstable();
+        reads.dedup();
+        let sources = self.sources(def, &reads)?;
+        let mut casts = Vec::with_capacity(targets.len());
+        let mut buffers = Vec::with_capacity(targets.len());
+        for &(position, index) in &targets {
+            let ty = &def.columns[position].data_type;
+            casts.push(if self.schema.types[index] == *ty {
+                None
+            } else {
+                Some(Caster::new(&self.schema.types[index], ty, CastMode::Cast)?)
+            });
+            buffers.push(ColumnBuffer::new(ty));
+        }
+        let mut row = vec![Value::Null; def.columns.len()];
+        for at in 0..self.rows {
+            if hits.contains(at) {
+                self.read(&sources, at, &mut row)?;
+                // Every value sees the row as it was, so a swap of two columns swaps them.
+                let values = assignments
+                    .iter()
+                    .map(|(_, expr)| expr.eval(&row))
+                    .collect::<Result<Vec<Value>>>()?;
+                for ((position, _), value) in assignments.iter().zip(values) {
+                    row[*position] = value;
+                }
+                for (position, expr) in derived {
+                    row[*position] = expr.eval(&row)?;
+                }
+                for group in &nested {
+                    group.check_row(&def.columns, &row)?;
+                }
+                for (buffer, (position, _)) in buffers.iter_mut().zip(&targets) {
+                    buffer.push(row[*position].clone())?;
+                }
+                continue;
+            }
+            for ((buffer, (_, index)), cast) in buffers.iter_mut().zip(&targets).zip(&casts) {
+                match cast {
+                    None => buffer.push_from(&self.columns[*index], at as usize)?,
+                    Some(cast) => {
+                        buffer.push(cast.cast(self.columns[*index].value(at as usize)?)?)?
+                    }
+                }
+            }
+        }
+        let mut types = self.schema.types.clone();
+        for (mut buffer, (position, index)) in buffers.into_iter().zip(targets) {
+            buffer.shrink_to_fit();
+            self.columns[index] = Arc::new(buffer);
+            types[index] = def.columns[position].data_type.clone();
+        }
+        if types != self.schema.types {
+            self.schema = table.schema(&self.schema.names, &types);
+        }
+        Ok(())
+    }
+}
+
+/**
+ * What the commands of `program` make of `block`; `None` when they reach none of its rows.
+ *
+ * # Errors
+ *
+ * As [`run`].
+ */
+fn run_block(table: &MemTable, block: &BlockRef, program: &DataProgram) -> Result<Option<Mutated>> {
+    let def = &*program.def;
+    let mut working = Working {
+        schema: Arc::clone(&block.block.schema),
+        columns: block.block.columns.clone(),
+        rows: block.block.rows,
+        removed: block.removed.as_deref().cloned().unwrap_or_default(),
+    };
+    let (mut changed, mut removed) = (false, false);
+    for command in &program.commands {
+        match command {
+            DataCommand::Delete { predicate, .. } => {
+                let hits = working.matching(def, &**predicate)?;
+                removed |= !hits.is_empty();
+                working.removed |= hits;
+            }
+            DataCommand::Update {
+                predicate,
+                assignments,
+                derived,
+                ..
+            } => {
+                // The engine puts the new values of every block in place, so a block that holds
+                // no such column fails whether or not a row matches.
+                for (position, _) in assignments.iter().chain(derived) {
+                    let name = &def.columns[*position].name;
+                    if working.schema.index_of(name).is_none() {
+                        return Err(not_in_block(name, &working.schema));
+                    }
+                }
+                let hits = working.matching(def, &**predicate)?;
+                if !hits.is_empty() {
+                    working.update(table, def, &hits, assignments, derived)?;
+                    changed = true;
+                }
+            }
+            DataCommand::Nothing => {}
+        }
+    }
+    if !changed && !removed {
+        return Ok(None);
+    }
+    let Working {
+        schema,
+        columns,
+        removed: mask,
+        ..
+    } = working;
+    let new = changed.then(|| Block::of_shared(block.id(), schema, columns));
+    Ok(Some(Mutated {
+        old: block.clone(),
+        block: new,
+        removed: mask,
+    }))
+}

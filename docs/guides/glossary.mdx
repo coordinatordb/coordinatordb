@@ -1,0 +1,73 @@
+---
+title: "Glossary"
+description: "Definitions of core CoordinatorDB terms including Playground, data skipping index, granule, index block, and execution block."
+---
+
+This glossary defines the core terms used across CoordinatorDB documentation, SQL syntax, and operational tooling.
+
+## Architecture and Interfaces
+
+**Connection string**
+A `coordinatordb://` URI carrying the host, port, optional user/password, database name, and TLS query parameters (`tls=true`, `tls_ca=PATH`) needed by a native client to connect to a server.
+
+**Database**
+A named namespace of tables, views, and dictionaries selected for a SQL session via `USE` or the connection string.
+
+**Data directory**
+The local filesystem directory (`<data_dir>` or `--path`) where a CoordinatorDB server stores its catalog metadata (`metadata/`), table data (`store/`), recovery journal (`recovery/`), temporary spill files (`tmp/`), and process `LOCK`.
+
+**Playground**
+The built-in web interface served at `/play` for working with a real interactive CoordinatorDB console directly in a browser.
+
+**Playground session**
+Interactive state belonging to one Playground browser tab (backed by a real `coordinator-db client` session on a pseudo-terminal) that keeps the selected database, `SET` settings, and temporary tables between commands.
+
+**Playground import**
+Uploading a tabular file through Playground so the server stores the file and automatically creates a CoordinatorDB table from it.
+
+## Storage and Indexing
+
+**Data part**
+An immutable, sorted directory of column files inside a `MergeColumns` table (named `all_<min>_<max>_<level>[_<mutation>]`). Inserts create new parts; background merges combine smaller parts into larger ones.
+
+**Data skipping index**
+An auxiliary index declared on a `MergeColumns` table (`minmax`, `set`, `bloom_filter`, `full_text`, or `vector_similarity`) that summarizes values across blocks of granules so queries can skip blocks that cannot contain matching rows or retrieve top-k search candidates directly.
+
+**Granule**
+The smallest group of consecutive rows in a `MergeColumns` data part that a scan can skip as a unit using the sparse primary key index. Controlled by `index_step` (default `8,192` rows) and optionally `max_granule_bytes`.
+
+**Index block**
+A group of consecutive granules within one data part described by a single entry of a data skipping index. The index's `GRANULARITY` parameter sets the maximum number of granules per index block.
+
+**Projection**
+An additional physical layout stored inside each `MergeColumns` data part—either re-sorted by a different `ORDER BY` key or pre-aggregated by a `GROUP BY` query—that the planner selects automatically to accelerate matching `SELECT` statements.
+
+**REALIZED column**
+A generated column whose expression is computed at write time and stored on disk (`column Type REALIZED expr`). Unlike a `DEFAULT` column, a `REALIZED` column cannot be written directly by `INSERT` or `UPDATE`.
+
+**Storage policy**
+A named placement rule in `config.xml` that maps a `MergeColumns` table's `storage_policy` setting to a local volume of one or more disks.
+
+**TTL (Time-To-Live)**
+Lifecycle rules on a table or column that expire old rows (`DELETE`), clear column values, roll up rows (`GROUP BY ... SET`), recompress parts (`RECOMPRESS`), or move parts to another disk or volume (`TO DISK` / `TO VOLUME`) during merges or `REALIZE TTL`.
+
+## Query Execution and Memory
+
+**Execution block**
+A bounded batch of rows stored in columnar memory buffers and passed between query operators. Columns are shared without copying every row into generic values.
+
+**Observed peak query memory**
+The highest tracked memory usage recorded during a statement's execution (shown as `peak_memory_bytes` in `system.running_queries`). It measures explicitly tracked query buffers and states rather than total OS process RSS.
+
+**Selection**
+A compact range or array of row indexes identifying active rows within an execution block. Operators such as `Filter`, `Project`, and `Join` pass selections along without copying underlying column buffers.
+
+**Snapshot**
+An immutable point-in-time view of the catalog and table versions pinned at the start of a statement so concurrent writes, merges, and drops never interfere with in-progress reads.
+
+## See Also
+
+- [Operations Manual Overview](../operations_manual/overview.mdx)
+- [Storage Overview](../storage/overview.mdx)
+- [Indexes Overview](../sql/indexes/overview.mdx)
+- [Performance Tuning Overview](performance/overview.mdx)

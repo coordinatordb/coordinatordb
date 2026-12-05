@@ -1,0 +1,144 @@
+system.data_type_families	AggregateFunction,Array,BFloat16,BIGINT,BIGINT SIGNED,BIGINT UNSIGNED,BINARY,BINARY LARGE OBJECT,BINARY VARYING,BIT,BLOB,BYTE,BYTEA,Bool,CHAR,CHAR LARGE OBJECT,CHAR VARYING,CHARACTER,CHARACTER LARGE OBJECT,CHARACTER VARYING,CLOB,DEC,DOUBLE,DOUBLE PRECISION,Date,Date32,DateTime,DateTime32,DateTime64,Decimal,Decimal128,Decimal256,Decimal32,Decimal64,Dynamic,ENUM,Enum,Enum16,Enum8,FIXED,FLOAT,FixedString,Float32,Float64,GEOMETRY,Geometry,INET4,INET6,INT,INT SIGNED,INT UNSIGNED,INT1,INT1 SIGNED,INT1 UNSIGNED,INTEGER,INTEGER SIGNED,INTEGER UNSIGNED,IPv4,IPv6,Int128,Int16,Int256,Int32,Int64,Int8,IntervalDay,IntervalHour,IntervalMicrosecond,IntervalMillisecond,IntervalMinute,IntervalMonth,IntervalNanosecond,IntervalQuarter,IntervalSecond,IntervalWeek,IntervalYear,JSON,LONGBLOB,LONGTEXT,LineString,LowCardinality,MEDIUMBLOB,MEDIUMINT,MEDIUMINT SIGNED,MEDIUMINT UNSIGNED,MEDIUMTEXT,Map,MultiLineString,MultiPoint,MultiPolygon,NATIONAL CHAR,NATIONAL CHAR VARYING,NATIONAL CHARACTER,NATIONAL CHARACTER LARGE OBJECT,NATIONAL CHARACTER VARYING,NCHAR,NCHAR LARGE OBJECT,NCHAR VARYING,NUMERIC,NVARCHAR,Nested,Nothing,Nullable,Point,Polygon,QBit,REAL,Ring,SET,SIGNED,SINGLE,SMALLINT,SMALLINT SIGNED,SMALLINT UNSIGNED,SimpleAggregateFunction,String,TEXT,TIMESTAMP,TINYBLOB,TINYINT,TINYINT SIGNED,TINYINT UNSIGNED,TINYTEXT,Time,Time64,Tuple,UInt128,UInt16,UInt256,UInt32,UInt64,UInt8,UNSIGNED,UUID,VARBINARY,VARCHAR,VARCHAR2,Variant,YEAR,bool,boolean
+AggregateFunction(sum, UInt64)	SELECT sumState(toUInt64(5))	toString(finalizeAggregation(c))	AggregateFunction(sum, UInt64)	5
+Array(UInt8)	VALUES ([1, 2])	Array(UInt8)	[1,2]
+BFloat16	VALUES (1.5)	BFloat16	1.5
+Bool	VALUES (true)	Bool	true
+Date	VALUES ('2024-01-05')	Date	2024-01-05
+Date32	VALUES ('1950-01-05')	Date32	1950-01-05
+DateTime	VALUES ('2024-01-05 10:20:30')	DateTime	2024-01-05 10:20:30
+DateTime('Asia/Tokyo')	VALUES ('2024-01-05 10:20:30')	DateTime(\'Asia/Tokyo\')	2024-01-05 10:20:30
+DateTime32	VALUES ('2024-01-05 10:20:30')	DateTime	2024-01-05 10:20:30
+DateTime64(3)	VALUES ('2024-01-05 10:20:30.123')	DateTime64(3)	2024-01-05 10:20:30.123
+Decimal(10, 2)	VALUES (12.345)	Decimal(10, 2)	12.34
+Decimal128(5)	VALUES (1.5)	Decimal(38, 5)	1.5
+Decimal256(5)	VALUES (-1.5)	Decimal(76, 5)	-1.5
+Decimal32(2)	VALUES (3.14)	Decimal(9, 2)	3.14
+Decimal64(4)	VALUES (2.5)	Decimal(18, 4)	2.5
+Dynamic	VALUES (42)	Dynamic	42
+Enum('a' = 1, 'b' = 2)	VALUES ('b')	Enum8(\'a\' = 1, \'b\' = 2)	b
+Enum16('a' = 1000)	VALUES ('a')	Enum16(\'a\' = 1000)	a
+Enum8('a' = -1, 'b' = 2)	VALUES ('a')	Enum8(\'a\' = -1, \'b\' = 2)	a
+FixedString(3)	VALUES ('ab')	FixedString(3)	ab
+Float32	VALUES (0.1)	Float32	0.1
+Float64	VALUES (0.1)	Float64	0.1
+Geometry	VALUES ((1, 2))	Geometry	(1,2)
+IPv4	VALUES ('127.0.0.1')	IPv4	127.0.0.1
+IPv6	VALUES ('::1')	IPv6	::1
+Int128	VALUES (-5)	Int128	-5
+Int16	VALUES (-300)	Int16	-300
+Int256	VALUES (-7)	Int256	-7
+Int32	VALUES (-70000)	Int32	-70000
+Int64	VALUES (-5000000000)	Int64	-5000000000
+Int8	VALUES (-128)	Int8	-128
+IntervalDay	VALUES (INTERVAL 3 DAY)	IntervalDay	3
+IntervalHour	VALUES (INTERVAL 3 HOUR)	IntervalHour	3
+IntervalMicrosecond	VALUES (INTERVAL 3 MICROSECOND)	IntervalMicrosecond	3
+IntervalMillisecond	VALUES (INTERVAL 3 MILLISECOND)	IntervalMillisecond	3
+IntervalMinute	VALUES (INTERVAL 3 MINUTE)	IntervalMinute	3
+IntervalMonth	VALUES (INTERVAL 3 MONTH)	IntervalMonth	3
+IntervalNanosecond	VALUES (INTERVAL 3 NANOSECOND)	IntervalNanosecond	3
+IntervalQuarter	VALUES (INTERVAL 3 QUARTER)	IntervalQuarter	3
+IntervalSecond	VALUES (INTERVAL 3 SECOND)	IntervalSecond	3
+IntervalWeek	VALUES (INTERVAL 3 WEEK)	IntervalWeek	3
+IntervalYear	VALUES (INTERVAL 3 YEAR)	IntervalYear	3
+JSON	VALUES ('{"a": {"b": 1}, "c": [1, 2]}')	JSON	{"a":{"b":1},"c":[1,2]}
+LineString	VALUES ([(1, 2), (3, 4)])	LineString	[(1,2),(3,4)]
+LowCardinality(String)	VALUES ('x')	LowCardinality(String)	x
+Map(String, UInt8)	VALUES (map('a', 1, 'b', 2))	Map(String, UInt8)	{\'a\':1,\'b\':2}
+MultiLineString	VALUES ([[(1, 2)], [(3, 4)]])	MultiLineString	[[(1,2)],[(3,4)]]
+MultiPoint	VALUES ([(1, 2), (3, 4)])	MultiPoint	[(1,2),(3,4)]
+MultiPolygon	VALUES ([[[(1, 2)]]])	MultiPolygon	[[[(1,2)]]]
+Nested(a UInt8, b String)	VALUES ([1, 2], ['x', 'y'])	Array(Tuple(a UInt8, b String))	[(1,\'x\'),(2,\'y\')]
+Nothing	VALUES (NULL)	!DATA_TYPE_CANNOT_BE_USED_IN_TABLES
+Nullable(UInt8)	VALUES (NULL)	toString(c)	Nullable(UInt8)	\N
+Nullable(UInt8)	VALUES (7)	Nullable(UInt8)	7
+Point	VALUES ((1.5, 2))	Point	(1.5,2)
+Polygon	VALUES ([[(0, 0), (1, 0), (1, 1)]])	Polygon	[[(0,0),(1,0),(1,1)]]
+QBit(Float32, 2)	VALUES ([1, 2])	QBit(Float32, 2)	[1,2]
+Ring	VALUES ([(0, 0), (1, 0)])	Ring	[(0,0),(1,0)]
+SimpleAggregateFunction(sum, UInt64)	VALUES (5)	SimpleAggregateFunction(sum, UInt64)	5
+String	VALUES ('it''s')	String	it\'s
+Time	VALUES ('10:20:30')	Time	10:20:30
+Time64(3)	VALUES ('10:20:30.5')	Time64(3)	10:20:30.500
+Tuple(a UInt8, b String)	VALUES ((1, 'x'))	Tuple(a UInt8, b String)	(1,\'x\')
+UInt128	VALUES (5)	UInt128	5
+UInt16	VALUES (65535)	UInt16	65535
+UInt256	VALUES (7)	UInt256	7
+UInt32	VALUES (4294967295)	UInt32	4294967295
+UInt64	VALUES (18446744073709551615)	UInt64	18446744073709551615
+UInt8	VALUES (255)	UInt8	255
+UUID	VALUES ('61f0c404-5cb3-11e7-907b-a6006ad3dba0')	UUID	61f0c404-5cb3-11e7-907b-a6006ad3dba0
+Variant(UInt8, String)	VALUES ('x')	Variant(String, UInt8)	x
+bool	VALUES (false)	Bool	false
+boolean	VALUES (true)	Bool	true
+TIMESTAMP	VALUES ('2024-01-05 10:20:30')	DateTime	2024-01-05 10:20:30
+DEC(10, 2)	VALUES (1.5)	Decimal(10, 2)	1.5
+FIXED(10, 2)	VALUES (1.5)	Decimal(10, 2)	1.5
+NUMERIC(10, 2)	VALUES (1.5)	Decimal(10, 2)	1.5
+ENUM('a' = 1)	VALUES ('a')	Enum8(\'a\' = 1)	a
+BINARY(2)	VALUES ('ab')	FixedString(2)	ab
+FLOAT	VALUES (0.5)	Float32	0.5
+REAL	VALUES (0.5)	Float32	0.5
+SINGLE	VALUES (0.5)	Float32	0.5
+DOUBLE	VALUES (0.5)	Float64	0.5
+DOUBLE PRECISION	VALUES (0.5)	Float64	0.5
+GEOMETRY	VALUES ((1, 2))	Geometry	(1,2)
+INET4	VALUES ('10.0.0.1')	IPv4	10.0.0.1
+INET6	VALUES ('2001:db8::1')	IPv6	2001:db8::1
+SMALLINT	VALUES (-5)	Int16	-5
+SMALLINT SIGNED	VALUES (-5)	Int16	-5
+INT	VALUES (-5)	Int32	-5
+INT SIGNED	VALUES (-5)	Int32	-5
+INTEGER	VALUES (-5)	Int32	-5
+INTEGER SIGNED	VALUES (-5)	Int32	-5
+MEDIUMINT	VALUES (-5)	Int32	-5
+MEDIUMINT SIGNED	VALUES (-5)	Int32	-5
+BIGINT	VALUES (-5)	Int64	-5
+BIGINT SIGNED	VALUES (-5)	Int64	-5
+SIGNED	VALUES (-5)	Int64	-5
+BYTE	VALUES (-5)	Int8	-5
+INT1	VALUES (-5)	Int8	-5
+INT1 SIGNED	VALUES (-5)	Int8	-5
+TINYINT	VALUES (-5)	Int8	-5
+TINYINT SIGNED	VALUES (-5)	Int8	-5
+BINARY LARGE OBJECT	VALUES ('s')	String	s
+BINARY VARYING	VALUES ('s')	String	s
+BLOB	VALUES ('s')	String	s
+BYTEA	VALUES ('s')	String	s
+CHAR	VALUES ('s')	String	s
+CHAR LARGE OBJECT	VALUES ('s')	String	s
+CHAR VARYING	VALUES ('s')	String	s
+CHARACTER	VALUES ('s')	String	s
+CHARACTER LARGE OBJECT	VALUES ('s')	String	s
+CHARACTER VARYING	VALUES ('s')	String	s
+CLOB	VALUES ('s')	String	s
+LONGBLOB	VALUES ('s')	String	s
+LONGTEXT	VALUES ('s')	String	s
+MEDIUMBLOB	VALUES ('s')	String	s
+MEDIUMTEXT	VALUES ('s')	String	s
+NATIONAL CHAR	VALUES ('s')	String	s
+NATIONAL CHAR VARYING	VALUES ('s')	String	s
+NATIONAL CHARACTER	VALUES ('s')	String	s
+NATIONAL CHARACTER LARGE OBJECT	VALUES ('s')	String	s
+NATIONAL CHARACTER VARYING	VALUES ('s')	String	s
+NCHAR	VALUES ('s')	String	s
+NCHAR LARGE OBJECT	VALUES ('s')	String	s
+NCHAR VARYING	VALUES ('s')	String	s
+NVARCHAR	VALUES ('s')	String	s
+TEXT	VALUES ('s')	String	s
+TINYBLOB	VALUES ('s')	String	s
+TINYTEXT	VALUES ('s')	String	s
+VARBINARY	VALUES ('s')	String	s
+VARCHAR	VALUES ('s')	String	s
+VARCHAR2	VALUES ('s')	String	s
+SMALLINT UNSIGNED	VALUES (5)	UInt16	5
+YEAR	VALUES (2024)	UInt16	2024
+INT UNSIGNED	VALUES (5)	UInt32	5
+INTEGER UNSIGNED	VALUES (5)	UInt32	5
+MEDIUMINT UNSIGNED	VALUES (5)	UInt32	5
+BIGINT UNSIGNED	VALUES (5)	UInt64	5
+BIT	VALUES (5)	UInt64	5
+SET	VALUES (5)	UInt64	5
+UNSIGNED	VALUES (5)	UInt64	5
+INT1 UNSIGNED	VALUES (5)	UInt8	5
+TINYINT UNSIGNED	VALUES (5)	UInt8	5

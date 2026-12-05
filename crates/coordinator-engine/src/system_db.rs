@@ -1,0 +1,151 @@
+use coordinator_catalog::{Catalog, CatalogSnapshot};
+use coordinator_sql::{DropKind, QualifiedName, Statement};
+use coordinator_system::{DATABASE, SystemWrite, lookup, read_only_database, write_refusal};
+use coordinator_types::{DatabaseId, Error, ErrorCode, Result};
+
+/**
+ * What the `system` database makes of the DDL statement `stmt`.
+ *
+ * # Returns
+ *
+ * * `None` - `stmt` does not name the `system` database; it runs as usual.
+ * * `Some(Ok(()))` - `stmt` does nothing there and succeeds: `CREATE
+ *   TABLE|VIEW IF NOT EXISTS` of a name a system table has, `DROP ... IF EXISTS` of an
+ *   object `system` does not have, or `SYSTEM {STOP | START} MERGES` of a system table
+ *   (which has no merges).
+ * * `Some(Err(_))` - `stmt` is refused (see Errors).
+ *
+ * # Errors
+ *
+ * * `READ_ONLY` - a write to a built-in system table, with the engine's text
+ *   ([`write_refusal`]), or `Database system is read-only` for a dropped built-in.
+ * * `UNKNOWN_TABLE` `Unknown table system.<name>` - the statement names a table the
+ *   `system` database does not have.
+ * * `UNKNOWN_VIEW` / `UNKNOWN_INDEX` - the built-in is not an object of that kind.
+ *
+ * # Examples
+ *
+ * ```ignore
+ * let ast = coordinator_sql::parse("CHANGE TABLE system.data_parts ADD COLUMN q UInt8")?;
+ * let refused = system_ddl(&ast.statements[0], &snapshot).unwrap().unwrap_err();
+ * assert_eq!(refused.message(), "Alter of type 'ADD_COLUMN' is not supported by storage SystemParts");
+ * ```
+ */
+pub(crate) fn system_ddl(stmt: &Statement, catalog: &CatalogSnapshot) -> Option<Result<()>> {
+    let system_target = |name: &QualifiedName| match name.schema.as_deref() {
+        Some(database) => database == DATABASE,
+        None => catalog.current_database() == DatabaseId::SYSTEM,
+    };
+    let in_system = |name: &QualifiedName| {
+        system_target(name) && (name.schema.is_some() || !catalog.owns_temporary_name(&name.name))
+    };
+    let refused = |name: &QualifiedName, write| Some(Err(write_refusal(&name.name, write)));
+    // `CREATE ... IF NOT EXISTS` of a name a system table has finds it there: nothing to do.
+    let exists =
+        |if_not_exists: bool, name: &QualifiedName| if_not_exists && lookup(&name.name).is_some();
+    match stmt {
+        Statement::Truncate { table, .. } if in_system(table) && lookup(&table.name).is_some() => {
+            refused(table, SystemWrite::Alter("TRUNCATE"))
+        }
+        Statement::Update(update)
+            if in_system(&update.table) && lookup(&update.table.name).is_some() =>
+        {
+            refused(&update.table, SystemWrite::Alter("UPDATE"))
+        }
+        Statement::Delete(delete)
+            if in_system(&delete.table) && lookup(&delete.table.name).is_some() =>
+        {
+            refused(&delete.table, SystemWrite::Delete)
+        }
+        Statement::CreateTable(ct)
+            if !ct.temp && system_target(&ct.name) && exists(ct.if_not_exists, &ct.name) =>
+        {
+            Some(Ok(()))
+        }
+        Statement::CreateView(cv)
+            if !cv.temp && system_target(&cv.name) && exists(cv.if_not_exists, &cv.name) =>
+        {
+            Some(Ok(()))
+        }
+        Statement::CreateTable(ct)
+            if !ct.temp && system_target(&ct.name) && lookup(&ct.name.name).is_some() =>
+        {
+            Some(Err(Error::new(
+                ErrorCode::ObjectAlreadyExists,
+                "System table already exists",
+            )))
+        }
+        Statement::CreateView(cv)
+            if !cv.temp && system_target(&cv.name) && lookup(&cv.name.name).is_some() =>
+        {
+            Some(Err(Error::new(
+                ErrorCode::ObjectAlreadyExists,
+                "System table already exists",
+            )))
+        }
+        // An index lives in its table's database, so `system.i` would index a system table.
+        Statement::CreateIndex(ci) if in_system(&ci.table) && lookup(&ci.table.name).is_some() => {
+            Some(Err(write_refusal(
+                &ci.table.name,
+                SystemWrite::Alter("ADD_INDEX"),
+            )))
+        }
+        Statement::RenameTable { from, .. } if in_system(from) && lookup(&from.name).is_some() => {
+            refused(from, SystemWrite::Rename)
+        }
+        Statement::RenameTable { to, .. } if system_target(to) && lookup(&to.name).is_some() => {
+            Some(Err(Error::new(
+                ErrorCode::ObjectAlreadyExists,
+                "System table already exists",
+            )))
+        }
+        Statement::Drop(drop)
+            if drop.kind == DropKind::Index
+                && let Some(table) = &drop.table
+                && in_system(table)
+                && lookup(&table.name).is_some() =>
+        {
+            refused(table, SystemWrite::Alter("DROP_INDEX"))
+        }
+        Statement::Drop(drop)
+            if !drop.temporary
+                && drop.kind != DropKind::Index
+                && in_system(&drop.name)
+                && lookup(&drop.name.name).is_some() =>
+        {
+            let name = &drop.name.name;
+            let missing =
+                |code, kind: &str| Error::new(code, format!("no such {kind}: {DATABASE}.{name}"));
+            match drop.kind {
+                DropKind::Table if lookup(name).is_some() => Some(Err(read_only_database())),
+                _ if drop.if_exists => Some(Ok(())),
+                DropKind::Table => Some(Err(missing(ErrorCode::UnknownTable, "table"))),
+                DropKind::View => Some(Err(missing(ErrorCode::UnknownView, "view"))),
+                DropKind::Index => Some(Err(missing(ErrorCode::UnknownIndex, "index"))),
+                DropKind::Dictionary => Some(Err(missing(ErrorCode::UnknownDictionary, "dictionary"))),
+            }
+        }
+        Statement::ChangeTable(at) if in_system(&at.name) && lookup(&at.name.name).is_some() => {
+            // The first command is the one a storage refuses.
+            let write = match at.commands.first() {
+                Some(command) if command.changes_rows() => SystemWrite::Mutation,
+                Some(command) => SystemWrite::Alter(command.kind()),
+                None => return None,
+            };
+            refused(&at.name, write)
+        }
+        Statement::Optimize { table, .. } if in_system(table) && lookup(&table.name).is_some() => {
+            refused(table, SystemWrite::Optimize)
+        }
+        Statement::System {
+            table: Some(table), ..
+        } if in_system(table) && lookup(&table.name).is_some() => match lookup(&table.name) {
+            Some(_) => Some(Ok(())),
+            None => Some(Err(Error::new(
+                ErrorCode::UnknownTable,
+                format!("Unknown table {DATABASE}.{}", table.name),
+            ))),
+        },
+        _ => None,
+    }
+}

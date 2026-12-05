@@ -1,0 +1,359 @@
+/*! Validation and binding of table and column lifecycle definitions. */
+
+use std::cell::Cell;
+use std::collections::HashSet;
+
+use coordinator_catalog::TableDef;
+use coordinator_expr::AggregateCall;
+use coordinator_sql::{CodecSpec, Expr, Literal, NumberValue, TtlAction, format_expr};
+use coordinator_types::{CastMode, Caster, DataType, Error, ErrorCode, Result};
+
+use crate::bind::expr::bind_ttl_aggregate;
+use crate::bind::{Scope, Source, bind_condition, bind_typed};
+use crate::compile::mutation::PlannedRowExpr;
+use crate::plan_ctx::PlanCtx;
+
+/** A complete lifecycle definition bound over the table's logical row. */
+#[derive(Debug, Clone)]
+pub struct PlannedTtl {
+    /** Ordered table rules. */
+    pub rules: Vec<PlannedTtlRule>,
+    /** Column expiration rules by stored column position. */
+    pub columns: Vec<PlannedColumnTtl>,
+}
+
+/** A bound temporal expression and the physical type needed to decode its values. */
+#[derive(Debug, Clone)]
+pub struct PlannedTemporal {
+    /** The expression bound over the logical row. */
+    pub expr: PlannedRowExpr,
+    /** Its possibly nullable temporal result type. */
+    pub ty: DataType,
+}
+
+/** One bound table lifecycle rule. */
+#[derive(Debug, Clone)]
+pub struct PlannedTtlRule {
+    /** The expiration expression. */
+    pub expr: PlannedTemporal,
+    /** Its bound operation. */
+    pub action: PlannedTtlAction,
+}
+
+/** A bound table lifecycle operation. */
+#[derive(Debug, Clone)]
+pub enum PlannedTtlAction {
+    /** Remove matching expired rows. */
+    Delete {
+        /** An optional additional row condition. */
+        predicate: Option<PlannedRowExpr>,
+    },
+    /** Fold expired rows into key-prefix groups. */
+    Rollup {
+        /** Stored primary-key positions forming each group. */
+        group_by: Vec<usize>,
+        /** Aggregate assignments by output column position. */
+        set: Vec<(usize, AggregateCall)>,
+    },
+    /** Move a fully expired part to a disk. */
+    MoveDisk(String),
+    /** Move a fully expired part to a volume. */
+    MoveVolume(String),
+    /** Rewrite a fully expired part with this codec. */
+    Recompress(coordinator_sql::CodecSpec),
+}
+
+/** One bound column expiration rule. */
+#[derive(Debug, Clone)]
+pub struct PlannedColumnTtl {
+    /** The output column replaced by its type default. */
+    pub position: usize,
+    /** The expiration expression. */
+    pub expr: PlannedTemporal,
+}
+
+/** Validate and bind every lifecycle expression in `def`. */
+pub(crate) fn compile_ttl(ctx: &mut PlanCtx, def: &TableDef) -> Result<PlannedTtl> {
+    let sources = [Source::base_table(
+        def.name.clone(),
+        def,
+        coordinator_types::DatabaseId::DEFAULT,
+        0,
+    )];
+    let scope = Scope::new(&sources);
+    let nondeterministic = Cell::new(false);
+    let scope = Scope {
+        nondeterministic: Some(&nondeterministic),
+        ..scope
+    };
+    let mut rules = Vec::new();
+    let mut has_rollup = false;
+    if let Some(storage) = &def.storage.clause {
+        for rule in &storage.ttl {
+            let expr = temporal(&scope, ctx, def, &rule.expr, "table TTL")?;
+            let action = match &rule.action {
+                TtlAction::Delete { predicate } => PlannedTtlAction::Delete {
+                    predicate: predicate
+                        .as_ref()
+                        .map(|expr| self::predicate(&scope, ctx, expr))
+                        .transpose()?,
+                },
+                TtlAction::Rollup { group_by, set } => {
+                    if has_rollup {
+                        return Err(invalid("a table takes at most one TTL GROUP BY rule"));
+                    }
+                    has_rollup = true;
+                    PlannedTtlAction::Rollup {
+                        group_by: rollup_keys(def, group_by)?,
+                        set: rollup_assignments(&scope, ctx, def, set)?,
+                    }
+                }
+                TtlAction::MoveDisk(disk) => PlannedTtlAction::MoveDisk(disk.clone()),
+                TtlAction::MoveVolume(volume) => PlannedTtlAction::MoveVolume(volume.clone()),
+                TtlAction::Recompress(codec) => {
+                    validate_codec(codec)?;
+                    PlannedTtlAction::Recompress(codec.clone())
+                }
+            };
+            rules.push(PlannedTtlRule { expr, action });
+        }
+    }
+
+    let key = def.storage.sorting_key.as_ref();
+    let mut columns = Vec::new();
+    let mut seen = HashSet::new();
+    for (position, column) in def.columns.iter().enumerate() {
+        let Some(expr) = &column.ttl else {
+            continue;
+        };
+        if !seen.insert(position) {
+            return Err(invalid(format!(
+                "column {} has more than one TTL rule",
+                column.name
+            )));
+        }
+        if !def.stores_column(position) {
+            return Err(invalid(format!(
+                "virtual column {} cannot have TTL",
+                column.name
+            )));
+        }
+        if key.is_some_and(|key| key.columns.contains(&position)) {
+            return Err(invalid(format!(
+                "sorting key column {} cannot have TTL",
+                column.name
+            )));
+        }
+        columns.push(PlannedColumnTtl {
+            position,
+            expr: temporal(
+                &scope,
+                ctx,
+                def,
+                expr,
+                &format!("TTL of column {}", column.name),
+            )?,
+        });
+    }
+    Ok(PlannedTtl { rules, columns })
+}
+
+/** Bind a deterministic, row-dependent temporal expiration expression. */
+fn temporal(
+    scope: &Scope,
+    ctx: &mut PlanCtx,
+    def: &TableDef,
+    expr: &Expr,
+    owner: &str,
+) -> Result<PlannedTemporal> {
+    let bound = bind_typed(scope, ctx, expr)?;
+    reject_subqueries(ctx, owner)?;
+    reject_nondeterministic(scope, owner)?;
+    if !bound.ty.remove_nullable().is_date_or_date_time() {
+        return Err(Error::new(
+            ErrorCode::IllegalTypeOfArgument,
+            format!(
+                "{owner} expiration expression must return Date, Date32, DateTime or DateTime64, not {}",
+                bound.ty
+            ),
+        ));
+    }
+    let planned = PlannedRowExpr::of(bound.expr);
+    if planned.reads.is_empty() {
+        return Err(invalid(format!(
+            "{owner} expiration expression must read a table column"
+        )));
+    }
+    if planned
+        .reads
+        .iter()
+        .any(|&position| !def.stores_column(position))
+    {
+        return Err(invalid(format!(
+            "{owner} expiration expression cannot read a virtual column"
+        )));
+    }
+    Ok(PlannedTemporal {
+        expr: planned,
+        ty: bound.ty,
+    })
+}
+
+/** Bind an optional deterministic row predicate. */
+fn predicate(scope: &Scope, ctx: &mut PlanCtx, expr: &Expr) -> Result<PlannedRowExpr> {
+    let expr = bind_condition(scope, ctx, expr, "TTL WHERE")?;
+    reject_subqueries(ctx, "TTL WHERE")?;
+    reject_nondeterministic(scope, "TTL WHERE")?;
+    Ok(PlannedRowExpr::of(expr))
+}
+
+/** Reject a lifecycle expression that would need an external subquery result. */
+fn reject_subqueries(ctx: &PlanCtx, owner: &str) -> Result<()> {
+    if ctx.subqueries.is_empty() {
+        return Ok(());
+    }
+    Err(invalid(format!("{owner} cannot contain a subquery")))
+}
+
+/** Reject clock- or RNG-dependent lifecycle decisions. */
+fn reject_nondeterministic(scope: &Scope, owner: &str) -> Result<()> {
+    if !scope.nondeterministic.is_some_and(|flag| flag.get()) {
+        return Ok(());
+    }
+    Err(invalid(format!(
+        "{owner} must be deterministic; clock and random functions are not allowed"
+    )))
+}
+
+/** Resolve the required stored primary-key prefix for a rollup. */
+fn rollup_keys(def: &TableDef, group_by: &[Expr]) -> Result<Vec<usize>> {
+    if group_by.is_empty() {
+        return Err(invalid("TTL GROUP BY requires at least one key"));
+    }
+    let primary = def
+        .storage
+        .sorting_key
+        .as_ref()
+        .map(|key| key.primary())
+        .filter(|key| !key.is_empty())
+        .ok_or_else(|| invalid("TTL GROUP BY requires a nonempty primary key"))?;
+    if group_by.len() > primary.len() {
+        return Err(invalid("TTL GROUP BY is longer than the primary key"));
+    }
+    let mut keys = Vec::with_capacity(group_by.len());
+    for (index, expr) in group_by.iter().enumerate() {
+        let Expr::Column {
+            schema: None,
+            table: None,
+            name,
+        } = expr
+        else {
+            return Err(invalid(
+                "TTL GROUP BY currently requires stored primary-key columns, not expressions",
+            ));
+        };
+        let position = def
+            .columns
+            .iter()
+            .position(|column| column.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::UnknownColumn,
+                    format!("TTL GROUP BY references unknown column {name}"),
+                )
+            })?;
+        if position != primary[index] {
+            return Err(invalid(format!(
+                "TTL GROUP BY key {} is not the primary-key prefix column {}",
+                format_expr(expr),
+                def.columns[primary[index]].name
+            )));
+        }
+        keys.push(position);
+    }
+    Ok(keys)
+}
+
+/** Bind aggregate assignments and check their output contracts. */
+fn rollup_assignments(
+    scope: &Scope,
+    ctx: &mut PlanCtx,
+    def: &TableDef,
+    assignments: &[(String, Expr)],
+) -> Result<Vec<(usize, AggregateCall)>> {
+    if assignments.is_empty() {
+        return Err(invalid("TTL GROUP BY requires at least one SET assignment"));
+    }
+    let primary = def
+        .storage
+        .sorting_key
+        .as_ref()
+        .map(|key| key.primary())
+        .unwrap_or(&[]);
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(assignments.len());
+    for (name, expr) in assignments {
+        let position = def
+            .columns
+            .iter()
+            .position(|column| column.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::UnknownColumn,
+                    format!("TTL SET references unknown column {name}"),
+                )
+            })?;
+        if !seen.insert(position) {
+            return Err(invalid(format!(
+                "TTL SET assigns column {name} more than once"
+            )));
+        }
+        if primary.contains(&position) {
+            return Err(invalid(format!(
+                "TTL SET cannot assign primary-key column {name}"
+            )));
+        }
+        if !def.stores_column(position) {
+            return Err(invalid(format!(
+                "TTL SET cannot assign virtual column {name}"
+            )));
+        }
+        let (call, result) = bind_ttl_aggregate(scope, ctx, expr)?;
+        reject_subqueries(ctx, "TTL SET")?;
+        reject_nondeterministic(scope, "TTL SET")?;
+        Caster::new(&result, &def.columns[position].data_type, CastMode::Cast)?;
+        out.push((position, call));
+    }
+    Ok(out)
+}
+
+/** Validate a codec before its definition reaches storage. */
+fn validate_codec(codec: &CodecSpec) -> Result<()> {
+    let name = codec.name.to_ascii_uppercase();
+    if matches!(name.as_str(), "NONE" | "LZ4") {
+        if codec.args.is_empty() {
+            return Ok(());
+        }
+        return Err(invalid(format!("{name} takes no arguments")));
+    }
+    if name != "ZSTD" {
+        return Err(Error::new(
+            ErrorCode::UnsupportedFeature,
+            format!("unsupported block codec {}", codec.name),
+        ));
+    }
+    match codec.args.as_slice() {
+        [] => Ok(()),
+        [Literal::Number(number)] => match number.value {
+            NumberValue::UInt64(level) if level <= 22 => Ok(()),
+            NumberValue::Int64(level) if (-5..=22).contains(&level) => Ok(()),
+            _ => Err(invalid("ZSTD level must be an integer from -5 to 22")),
+        },
+        _ => Err(invalid("ZSTD takes at most one integer level")),
+    }
+}
+
+/** Construct an invalid lifecycle definition error. */
+fn invalid(message: impl Into<String>) -> Error {
+    Error::new(ErrorCode::InvalidDefinition, message.into())
+}

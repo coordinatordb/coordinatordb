@@ -1,0 +1,102 @@
+# One type per line; the result is the hex of its binary encoding.
+# Numbers
+UInt8
+UInt16
+UInt32
+UInt64
+UInt128
+UInt256
+Int8
+Int16
+Int32
+Int64
+Int128
+Int256
+BFloat16
+Float32
+Float64
+Bool
+Decimal(9, 2)
+Decimal(18, 0)
+Decimal(38, 10)
+Decimal(76, 76)
+INTEGER
+DOUBLE PRECISION
+# Text
+String
+FixedString(1)
+FixedString(300)
+LONGTEXT
+# Dates and times
+Date
+Date32
+DateTime
+DateTime('Asia/Kolkata')
+DateTime64(0)
+DateTime64(9, 'America/New_York')
+Time
+Time64(3)
+IntervalNanosecond
+IntervalMicrosecond
+IntervalMillisecond
+IntervalSecond
+IntervalMinute
+IntervalHour
+IntervalDay
+IntervalWeek
+IntervalMonth
+IntervalQuarter
+IntervalYear
+# Identifiers and addresses
+UUID
+IPv4
+IPv6
+# Enums
+Enum8('a' = -128, 'b' = 127)
+Enum16('x' = -32768, 'y' = 0, 'z' = 32767)
+Enum('a' = 1, 'b' = 300)
+Enum8('it''s' = 1)
+# Wrappers
+Nullable(UInt8)
+Nullable(Nothing)
+LowCardinality(String)
+LowCardinality(Nullable(FixedString(4)))
+LowCardinality(Int8)
+# Containers
+Array(Nothing)
+Array(Array(Nullable(String)))
+Tuple(UInt8, String)
+Tuple(a UInt8, `b c` Array(Int16))
+Tuple()
+Map(String, UInt64)
+Map(LowCardinality(String), Map(UInt8, Array(UUID)))
+Nested(a UInt8, b String)
+Variant(String, UInt64, Array(UInt8))
+Dynamic
+Dynamic(max_types = 10)
+Dynamic(max_types = 0)
+QBit(BFloat16, 3)
+QBit(Float64, 1000)
+# JSON
+JSON
+JSON(max_dynamic_paths = 10, max_dynamic_types = 2)
+JSON(a UInt8, b.c Array(String))
+JSON(a UInt8, SKIP b, SKIP REGEXP '^x.*')
+# Aggregate functions
+AggregateFunction(sum, UInt64)
+AggregateFunction(uniq, String, UInt8)
+AggregateFunction(quantiles(0.5, 0.9), Float64)
+AggregateFunction(groupArray(10), Nullable(String))
+AggregateFunction(count)
+AggregateFunction(1, sumMap, Array(UInt8), Array(UInt64))
+SimpleAggregateFunction(sum, UInt64)
+SimpleAggregateFunction(anyLast, Nullable(String))
+# Geometry
+Point
+Ring
+LineString
+MultiLineString
+Polygon
+MultiPolygon
+MultiPoint
+Geometry

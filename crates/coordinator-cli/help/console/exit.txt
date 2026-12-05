@@ -1,0 +1,15 @@
+name: exit
+summary: leave the console
+see-also: console
+
+SYNOPSIS
+       exit
+
+DESCRIPTION
+       Closes the connection and leaves the console. exit may be written in
+       any case and may end with ; (exit;). It also works inside an
+       unfinished statement; that statement is discarded, not run.
+
+       Ctrl+C also leaves at once. Ctrl+D on an empty line leaves like the
+       end of piped input: it first sends an unfinished statement, then
+       leaves.

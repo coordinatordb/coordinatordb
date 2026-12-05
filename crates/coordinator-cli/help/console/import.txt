@@ -1,0 +1,24 @@
+name: import
+summary: create a table from a Playground upload
+see-also: SELECT, CREATE TABLE
+
+SYNOPSIS
+       import UPLOAD
+
+DESCRIPTION
+       Imports a file previously uploaded through Playground into a new table.
+       UPLOAD is the opaque identifier returned by the upload operation. The
+       command runs CREATE TABLE AS SELECT from file() on the same native SQL
+       session, so the current database, settings, and access rules apply.
+
+       The table name comes from the file name. A numeric suffix avoids every
+       existing table; existing data is never overwritten. The console prints
+       the actual table name after success. An empty or unsupported file, an
+       inference error, or an input error produces the ordinary error line.
+
+       A failed import removes its newly uploaded file and incomplete table.
+       After success the file and table are independent: deleting one does not
+       delete the other. Files belong to the authenticated CoordinatorDB user.
+
+EXAMPLES
+       import 4ca8d4f30b304f6ea5b20d43fd2e49d8

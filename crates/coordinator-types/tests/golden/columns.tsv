@@ -1,0 +1,159 @@
+Int32	Int32
+String	String
+Nothing	!DATA_TYPE_CANNOT_BE_USED_IN_TABLES
+Nullable(Nothing)	!DATA_TYPE_CANNOT_BE_USED_IN_TABLES
+Array(Nothing)	!DATA_TYPE_CANNOT_BE_USED_IN_TABLES
+Tuple(Nothing)	Tuple(Nothing)
+Tuple(Int8, Nothing)	Tuple(Int8, Nothing)
+Map(String, Nothing)	Map(String, Nothing)
+Array(Nullable(Nothing))	!DATA_TYPE_CANNOT_BE_USED_IN_TABLES
+LowCardinality(Nullable(Nothing))	!ILLEGAL_TYPE_OF_ARGUMENT
+Variant(Nothing)	!BAD_ARGUMENTS
+Variant(Int8, Nothing)	Variant(Int8)
+LowCardinality(String)	LowCardinality(String)
+LowCardinality(Nullable(String))	LowCardinality(Nullable(String))
+LowCardinality(FixedString(2))	LowCardinality(FixedString(2))
+LowCardinality(FixedString(8))	LowCardinality(FixedString(8))
+LowCardinality(FixedString(16))	LowCardinality(FixedString(16))
+LowCardinality(FixedString(100))	LowCardinality(FixedString(100))
+LowCardinality(Int8)	!SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY
+LowCardinality(UInt8)	!SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY
+LowCardinality(Int16)	!SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY
+LowCardinality(Int32)	!SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY
+LowCardinality(Int64)	!SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY
+LowCardinality(UInt64)	!SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY
+LowCardinality(Int128)	!SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY
+LowCardinality(UInt256)	!SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY
+LowCardinality(Float32)	!SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY
+LowCardinality(Float64)	!SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY
+LowCardinality(BFloat16)	!SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY
+LowCardinality(Bool)	!SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY
+LowCardinality(Date)	!SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY
+LowCardinality(Date32)	!SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY
+LowCardinality(DateTime)	!SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY
+LowCardinality(DateTime64(3))	!ILLEGAL_TYPE_OF_ARGUMENT
+LowCardinality(Time)	!SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY
+LowCardinality(UUID)	LowCardinality(UUID)
+LowCardinality(IPv4)	!SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY
+LowCardinality(IPv6)	!SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY
+LowCardinality(Decimal(9, 2))	!ILLEGAL_TYPE_OF_ARGUMENT
+LowCardinality(Decimal(38, 2))	!ILLEGAL_TYPE_OF_ARGUMENT
+LowCardinality(Enum8('a' = 1))	!ILLEGAL_TYPE_OF_ARGUMENT
+LowCardinality(IntervalDay)	!SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY
+LowCardinality(Nullable(Int8))	!SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY
+LowCardinality(Nullable(Int64))	!SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY
+LowCardinality(Nullable(Date))	!SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY
+LowCardinality(Nullable(UUID))	LowCardinality(Nullable(UUID))
+Array(LowCardinality(Int8))	!SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY
+Map(LowCardinality(Int8), Int8)	!SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY
+Variant(Int32, Int64)	!ILLEGAL_COLUMN
+Variant(Int32, UInt32)	!ILLEGAL_COLUMN
+Variant(Int64, Float64)	Variant(Float64, Int64)
+Variant(Float32, Float64)	!ILLEGAL_COLUMN
+Variant(String, FixedString(3))	!ILLEGAL_COLUMN
+Variant(Date, DateTime)	!ILLEGAL_COLUMN
+Variant(Date, Date32)	!ILLEGAL_COLUMN
+Variant(DateTime64(3), DateTime64(6))	!ILLEGAL_COLUMN
+Variant(Decimal(9, 2), Decimal(10, 2))	!ILLEGAL_COLUMN
+Variant(Int8, String)	Variant(Int8, String)
+Variant(Array(Int8), Array(String))	Variant(Array(Int8), Array(String))
+Variant(Array(Int32), Array(Int64))	!ILLEGAL_COLUMN
+Variant(Enum8('a' = 1), String)	!ILLEGAL_COLUMN
+Variant(Enum8('a' = 1), Enum16('a' = 1))	!ILLEGAL_COLUMN
+Variant(IPv4, UInt32)	!ILLEGAL_COLUMN
+Variant(UUID, String)	Variant(String, UUID)
+Variant(Bool, UInt8)	Variant(Bool, UInt8)
+Variant(LowCardinality(String), Int8)	Variant(Int8, LowCardinality(String))
+Variant(Tuple(Int8), Tuple(Int16))	!ILLEGAL_COLUMN
+IntervalDay	IntervalDay
+Nullable(IntervalDay)	Nullable(IntervalDay)
+Array(IntervalSecond)	Array(IntervalSecond)
+Dynamic	Dynamic
+Dynamic(max_types=3)	Dynamic(max_types=3)
+JSON	JSON
+JSON(a.b UInt32)	JSON(`a.b` UInt32)
+QBit(Float32, 4)	QBit(Float32, 4)
+AggregateFunction(sum, UInt64)	AggregateFunction(sum, UInt64)
+SimpleAggregateFunction(sum, UInt64)	SimpleAggregateFunction(sum, UInt64)
+Nested(a UInt8, b String)	Array(UInt8)\nArray(String)
+Point	Point
+Ring	Ring
+Polygon	Polygon
+MultiPolygon	MultiPolygon
+LineString	LineString
+MultiLineString	MultiLineString
+Geometry	Geometry
+Bool	Bool
+Enum8('b' = 2, 'a' = 1)	Enum8(\'a\' = 1, \'b\' = 2)
+DateTime('UTC')	DateTime(\'UTC\')
+DateTime64(3, 'Europe/Moscow')	DateTime64(3, \'Europe/Moscow\')
+Time	Time
+Time64(6)	Time64(6)
+Map(String, Array(Nullable(Int8)))	Map(String, Array(Nullable(Int8)))
+Array(Map(String, Array(Tuple(a Int8, b Nullable(String)))))	Array(Map(String, Array(Tuple(a Int8, b Nullable(String)))))
+Variant(Int8, Int16)	!ILLEGAL_COLUMN
+Variant(Int8, UInt8)	!ILLEGAL_COLUMN
+Variant(UInt64, Int128)	!ILLEGAL_COLUMN
+Variant(Int8, Float32)	!ILLEGAL_COLUMN
+Variant(Int64, Float64)	Variant(Float64, Int64)
+Variant(Int8, BFloat16)	!ILLEGAL_COLUMN
+Variant(Float64, Decimal(9, 2))	Variant(Decimal(9, 2), Float64)
+Variant(Int8, Decimal(9, 2))	!ILLEGAL_COLUMN
+Variant(Int8, Bool)	Variant(Bool, Int8)
+Variant(Bool, String)	Variant(Bool, String)
+Variant(Int8, Date)	Variant(Date, Int8)
+Variant(UInt16, Date)	Variant(Date, UInt16)
+Variant(Int32, Date32)	Variant(Date32, Int32)
+Variant(UInt32, DateTime)	Variant(DateTime, UInt32)
+Variant(Int64, DateTime64(3))	Variant(DateTime64(3), Int64)
+Variant(Date, Time)	Variant(Date, Time)
+Variant(Time, Time64(3))	!ILLEGAL_COLUMN
+Variant(DateTime, Time)	!ILLEGAL_COLUMN
+Variant(Int32, Time)	Variant(Int32, Time)
+Variant(Int8, IntervalDay)	!ILLEGAL_COLUMN
+Variant(IntervalDay, IntervalSecond)	!ILLEGAL_COLUMN
+Variant(IntervalDay, Int64)	!ILLEGAL_COLUMN
+Variant(Int8, Enum8('a' = 1))	!ILLEGAL_COLUMN
+Variant(Enum8('a' = 1), Enum8('b' = 1))	!ILLEGAL_COLUMN
+Variant(String, IPv4)	Variant(IPv4, String)
+Variant(IPv4, IPv6)	Variant(IPv4, IPv6)
+Variant(IPv6, UInt128)	Variant(IPv6, UInt128)
+Variant(IPv6, String)	Variant(IPv6, String)
+Variant(UUID, UInt128)	Variant(UInt128, UUID)
+Variant(UUID, FixedString(16))	Variant(FixedString(16), UUID)
+Variant(FixedString(2), FixedString(3))	!ILLEGAL_COLUMN
+Variant(Array(Int8), String)	Variant(Array(Int8), String)
+Variant(Array(Int8), Map(String, Int8))	Variant(Array(Int8), Map(String, Int8))
+Variant(Map(String, Int8), Map(String, Int16))	!ILLEGAL_COLUMN
+Variant(Map(String, Int8), Map(Int8, Int8))	Variant(Map(Int8, Int8), Map(String, Int8))
+Variant(Tuple(Int8), Tuple(String))	Variant(Tuple(Int8), Tuple(String))
+Variant(Tuple(a Int8), Tuple(b Int8))	!ILLEGAL_COLUMN
+Variant(Tuple(Int8), Array(Int8))	Variant(Array(Int8), Tuple(Int8))
+Variant(Array(Nullable(Int8)), Array(Int8))	!ILLEGAL_COLUMN
+Variant(Array(Array(Int8)), Array(Int8))	Variant(Array(Array(Int8)), Array(Int8))
+Variant(LowCardinality(String), String)	!ILLEGAL_COLUMN
+Variant(LowCardinality(String), FixedString(2))	!ILLEGAL_COLUMN
+Variant(JSON, String)	Variant(JSON, String)
+Variant(JSON, Map(String, String))	Variant(JSON, Map(String, String))
+Variant(Point, Tuple(Float64, Float64))	!ILLEGAL_COLUMN
+Variant(Ring, LineString)	!ILLEGAL_COLUMN
+Variant(Point, Ring)	Variant(Point, Ring)
+Variant(QBit(Float32, 2), Array(Float32))	Variant(Array(Float32), QBit(Float32, 2))
+Variant(AggregateFunction(sum, UInt64), UInt64)	Variant(AggregateFunction(sum, UInt64), UInt64)
+Variant(String, Bool, Int64, Float64, Array(String), Date)	Variant(Array(String), Bool, Date, Float64, Int64, String)
+Tuple(a Nothing)	Tuple(a Nothing)
+Map(Nothing, Int8)	Map(Nothing, Int8)
+QBit(Int8, 8)	QBit(Int8, 8)
+QBit(Float64, 3)	QBit(Float64, 3)
+LowCardinality(Nullable(FixedString(4)))	LowCardinality(Nullable(FixedString(4)))
+LowCardinality(Nullable(IPv4))	!SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY
+Array(Variant(Int8, String))	Array(Variant(Int8, String))
+Nullable(Tuple(Int8, String))	!ILLEGAL_COLUMN
+Nullable(Tuple(a Nullable(Int8)))	!ILLEGAL_COLUMN
+Nullable(JSON)	Nullable(JSON)
+Nullable(Point)	!ILLEGAL_COLUMN
+Nested(a Nested(b Int8))	Array(Nested(b Int8))
+Nested(`a.b` UInt8)	Array(UInt8)
+Tuple()	Tuple()
+Array(Tuple())	Array(Tuple())
+Enum8('x' = 5, 'y' = 7)	Enum8(\'x\' = 5, \'y\' = 7)

@@ -1,0 +1,96 @@
+---
+title: "Logical Operators"
+description: "Combine Boolean predicates with AND, OR, and NOT using three-valued NULL logic."
+---
+
+Logical operators combine truth values using three-valued SQL logic (`true`, `false`, and `NULL`). CoordinatorDB supports prefix `NOT` and binary `AND` and `OR` with short-circuit evaluation.
+
+## Examples
+
+```sql
+CREATE TABLE orders (
+    id UInt64,
+    status String,
+    amount UInt64,
+    is_test Bool
+)
+ENGINE = MergeColumns
+ORDER BY id;
+
+INSERT INTO orders VALUES
+    (1, 'paid', 120, false),
+    (2, 'shipped', 75, true),
+    (3, 'shipped', 90, false),
+    (4, 'pending', 200, false);
+
+SELECT id, status, amount
+FROM orders
+WHERE (status = 'paid' OR status = 'shipped')
+  AND amount >= 50
+  AND NOT is_test
+ORDER BY id;
+```
+
+| id | status | amount |
+| ---: | --- | ---: |
+| 1 | paid | 120 |
+| 3 | shipped | 90 |
+
+## Precedence
+
+From highest (tightest) to lowest (loosest):
+
+1. `NOT` (binds looser than comparisons, so `NOT a = b` parses as `NOT (a = b)`, and tighter than `AND`, so `NOT a AND b` parses as `(NOT a) AND b`)
+2. `AND`
+3. `OR`
+
+Use parentheses whenever mixing `AND` and `OR` to make intent explicit.
+
+## Three-Valued Truth Table
+
+| `a` | `b` | `a AND b` | `a OR b` | `NOT a` |
+|---|---|---|---|---|
+| `true` (`1`) | `true` (`1`) | `true` (`1`) | `true` (`1`) | `false` (`0`) |
+| `true` (`1`) | `false` (`0`) | `false` (`0`) | `true` (`1`) | `false` (`0`) |
+| `true` (`1`) | `NULL` | `NULL` | `true` (`1`) | `false` (`0`) |
+| `false` (`0`) | `true` (`1`) | `false` (`0`) | `true` (`1`) | `true` (`1`) |
+| `false` (`0`) | `false` (`0`) | `false` (`0`) | `false` (`0`) | `true` (`1`) |
+| `false` (`0`) | `NULL` | `false` (`0`) | `NULL` | `true` (`1`) |
+| `NULL` | `true` (`1`) | `NULL` | `true` (`1`) | `NULL` |
+| `NULL` | `false` (`0`) | `false` (`0`) | `NULL` | `NULL` |
+| `NULL` | `NULL` | `NULL` | `NULL` | `NULL` |
+
+Notice how `AND` and `OR` absorb `NULL` when the outcome is already determined:
+
+- `false AND NULL` evaluates to `false` (`0`), not `NULL`.
+- `true OR NULL` evaluates to `true` (`1`), not `NULL`.
+- In a `WHERE` or `HAVING` filter, only rows where the predicate evaluates to `true` (non-zero, non-NULL) pass; both `false` and `NULL` are filtered out.
+
+## Accepted Operand Types and Result Types
+
+- **Accepted operand types**: `Bool`, integers up to 64 bits (`Int8`–`Int64`, `UInt8`–`UInt64`), `Float32`, `Float64`, and their `Nullable` / `LowCardinality` wrappers (plus bare `NULL` for `AND` and `OR`). Zero is `false`; any non-zero value is `true`.
+- **Rejected operand types**: `String`, `Date`, `DateTime`, `Decimal`, 128/256-bit integers (`Int128`, `UInt128`, `Int256`, `UInt256`), `Array`, `Tuple`, `Map`, `Variant`, `Dynamic`, and `JSON` fail at bind time with `ILLEGAL_TYPE_OF_ARGUMENT`.
+- **Result type**:
+  - `Bool` if any operand has base type `Bool`; otherwise `UInt8`.
+  - Wrapped in `Nullable(...)` if any operand is `Nullable`.
+
+```sql
+SELECT
+    true AND false AS bool_result,         -- Bool (false)
+    (1 = 1) AND (2 = 2) AS uint8_result,   -- UInt8 (1)
+    false AND NULL AS nullable_false;      -- Nullable(Bool) (false)
+```
+
+| bool_result | uint8_result | nullable_false |
+| --- | ---: | --- |
+| false | 1 | false |
+
+> CoordinatorDB also provides the functional forms `and(...)`, `or(...)`, `not(...)`, and `xor(...)`. Note that `XOR` is available as a function call `xor(a, b)` rather than an infix keyword operator.
+
+## See Also
+
+- [Expressions Overview](./overview.mdx)
+- [Comparison Operators](./comparison_operators.mdx)
+- [Boolean Data Type](../data_types/boolean.mdx)
+- [NULL Handling](../data_types/nulls.mdx)
+- [WHERE Clause](../query_syntax/where.mdx)

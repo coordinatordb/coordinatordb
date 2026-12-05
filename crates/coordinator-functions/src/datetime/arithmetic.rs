@@ -1,0 +1,793 @@
+/*! Interval movement and alignment, date differences, and Unix timestamp construction. */
+
+use coordinator_types::time::{TimeZone, days_from_civil, ticks_per_second};
+use coordinator_types::{
+    ArithKernel, ArithmeticOp, DataType, Error, ErrorCode, IntervalKind, Result, Value,
+};
+
+use super::{civil, declared_zone, integer, optional_zone, parts, parts_number, zone_of};
+use crate::builtin::{Body, Call, body, standard_scalar};
+use crate::registry::{Arity, FunctionRegistry};
+use crate::signature::{check_args, is_native_integer};
+
+pub(super) fn register(reg: &mut FunctionRegistry) {
+    macro_rules! movement {
+        ($name:literal, $build:ident, $unit:expr, $subtract:expr) => {
+            fn $build(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
+                move_date(call, args, $unit, $subtract)
+            }
+            reg.add_scalar($name, Arity::Exact(2), standard_scalar($build));
+        };
+    }
+    movement!("add_days", add_days, IntervalKind::Day, false);
+    movement!("add_weeks", add_weeks, IntervalKind::Week, false);
+    movement!("add_months", add_months, IntervalKind::Month, false);
+    movement!("add_quarters", add_quarters, IntervalKind::Quarter, false);
+    movement!("add_years", add_years, IntervalKind::Year, false);
+    movement!("subtract_days", subtract_days, IntervalKind::Day, true);
+    movement!("subtract_weeks", subtract_weeks, IntervalKind::Week, true);
+    movement!("subtract_months", subtract_months, IntervalKind::Month, true);
+    movement!(
+        "subtract_quarters",
+        subtract_quarters,
+        IntervalKind::Quarter,
+        true
+    );
+    movement!("subtract_years", subtract_years, IntervalKind::Year, true);
+    reg.add_scalar(
+        "start_of_interval",
+        Arity::Range(2, 4),
+        standard_scalar(start_interval),
+    );
+    reg.add_scalar("date_diff", Arity::Range(3, 4), standard_scalar(date_diff));
+    reg.add_scalar("age", Arity::Range(3, 4), standard_scalar(age));
+    reg.add_scalar(
+        "from_unix_timestamp",
+        Arity::Range(1, 3),
+        standard_scalar(from_unix),
+    );
+}
+
+fn move_date(
+    call: &Call,
+    args: &[DataType],
+    unit: IntervalKind,
+    subtract: bool,
+) -> Result<(Body, DataType)> {
+    check_args(&call.name, &args[..1], |_, ty| ty.is_date_or_date_time())?;
+    let (kernel, output) = ArithKernel::new(
+        if subtract {
+            ArithmeticOp::Minus
+        } else {
+            ArithmeticOp::Plus
+        },
+        &args[0],
+        &DataType::Interval(unit),
+    )?;
+    Ok((
+        body(move |values| kernel.apply(&values[0], &values[1])),
+        output,
+    ))
+}
+
+fn start_interval(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
+    let DataType::Interval(unit) = &args[1] else {
+        return Err(crate::signature::illegal_argument(&call.name, 1, &args[1]));
+    };
+    let unit = *unit;
+    if is_native_integer(&args[0]) {
+        if args.len() > 3 {
+            return Err(crate::signature::illegal_argument(&call.name, 3, &args[3]));
+        }
+        let output = args[0].clone();
+        return Ok((
+            body(move |values| {
+                let step = numeric_step(integer(&values[1]))?;
+                let origin = values.get(2).map_or(0, integer);
+                let aligned = align_number(integer(&values[0]), step, origin);
+                Ok(match values[0] {
+                    Value::UInt64(_) => Value::UInt64(aligned as u64),
+                    _ => Value::Int64(aligned as i64),
+                })
+            }),
+            output,
+        ));
+    }
+    check_args(&call.name, &args[..1], |_, ty| ty.is_date_or_date_time())?;
+    if matches!(args[0], DataType::Date | DataType::Date32)
+        && !matches!(
+            unit,
+            IntervalKind::Day
+                | IntervalKind::Week
+                | IntervalKind::Month
+                | IntervalKind::Quarter
+                | IntervalKind::Year
+        )
+    {
+        return Err(crate::signature::illegal_argument(&call.name, 1, &args[1]));
+    }
+    let origin = match (args.len(), args.get(2), args.get(3)) {
+        (3, Some(ty), _) if ty.is_date_or_date_time() => Some(2),
+        (4, Some(ty), _) if ty.is_date_or_date_time() => Some(2),
+        (2..=4, ..) => None,
+        _ => return Err(Error::internal("arity checked by the registry")),
+    };
+    if args.len() == 4 && origin != Some(2) {
+        return Err(crate::signature::illegal_argument(&call.name, 3, &args[3]));
+    }
+    if let Some(index) = origin
+        && args[index] != args[0]
+    {
+        return Err(crate::signature::illegal_argument(
+            &call.name,
+            index,
+            &args[index],
+        ));
+    }
+    let zone_index = match (origin, args.len()) {
+        (Some(2), 4) => Some(3),
+        (None, 3) => Some(2),
+        _ => None,
+    };
+    let source = args[0].clone();
+    let zone = match zone_index {
+        Some(index) => optional_zone(call, args, index)?,
+        None => zone_of(&source),
+    };
+    let output_zone = zone_index
+        .map(|_| zone.clone())
+        .or_else(|| declared_zone(&source));
+    let calendar_date = origin.is_none()
+        && matches!(
+            unit,
+            IntervalKind::Week | IntervalKind::Month | IntervalKind::Quarter | IntervalKind::Year
+        );
+    let output = if calendar_date {
+        DataType::Date
+    } else {
+        match &source {
+            DataType::DateTime(_) => DataType::DateTime(output_zone),
+            DataType::DateTime64(precision, _) if origin.is_some() => {
+                DataType::DateTime64(*precision, output_zone)
+            }
+            DataType::DateTime64(_, _) => match unit {
+                IntervalKind::Nanosecond => DataType::DateTime64(9, output_zone),
+                IntervalKind::Microsecond => DataType::DateTime64(6, output_zone),
+                IntervalKind::Millisecond => DataType::DateTime64(3, output_zone),
+                _ => DataType::DateTime(output_zone),
+            },
+            ty => ty.clone(),
+        }
+    };
+    let round = IntervalRound {
+        source,
+        unit,
+        zone,
+        calendar_date,
+    };
+    let signed = signed_interval_result(&output);
+    Ok((
+        body(move |values| {
+            let count = temporal_step(integer(&values[1]))?;
+            let value = integer(&values[0]) as i64;
+            let origin = origin.map(|index| integer(&values[index]) as i64);
+            let aligned = round.align(value, count, origin)?;
+            Ok(if signed {
+                Value::Int64(aligned)
+            } else {
+                Value::UInt64(aligned as u64)
+            })
+        }),
+        output,
+    ))
+}
+
+fn numeric_step(step: i128) -> Result<i128> {
+    if step <= 0 {
+        return Err(Error::new(
+            ErrorCode::IllegalTypeOfArgument,
+            "interval step must be positive",
+        ));
+    }
+    Ok(step)
+}
+
+fn align_number(value: i128, step: i128, origin: i128) -> i128 {
+    (value - origin).div_euclid(step) * step + origin
+}
+
+fn temporal_step(count: i128) -> Result<i64> {
+    if count <= 0 || count > i128::from(i64::MAX) {
+        return Err(Error::new(
+            ErrorCode::ArgumentOutOfBound,
+            "interval step must be positive",
+        ));
+    }
+    Ok(count as i64)
+}
+
+fn signed_interval_result(ty: &DataType) -> bool {
+    matches!(ty, DataType::Date32 | DataType::DateTime64(..))
+}
+
+struct IntervalRound {
+    source: DataType,
+    unit: IntervalKind,
+    zone: TimeZone,
+    calendar_date: bool,
+}
+
+impl IntervalRound {
+    /** Align a timestamp or date in its native representation. */
+    fn align(&self, value: i64, count: i64, origin: Option<i64>) -> Result<i64> {
+        let Self {
+            source,
+            unit,
+            zone,
+            calendar_date,
+        } = self;
+        let (unit, calendar_date) = (*unit, *calendar_date);
+        if origin.is_some_and(|origin| origin > value) {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "start_of_interval origin must not be after its value",
+            ));
+        }
+        // UTC second and minute intervals need neither calendar fields nor a zone conversion.
+        if origin.is_none()
+            && zone.is_utc()
+            && matches!(unit, IntervalKind::Second | IntervalKind::Minute)
+        {
+            let seconds = match *source {
+                DataType::DateTime(_) => value,
+                DataType::DateTime64(precision, _) => value.div_euclid(ticks_per_second(precision)),
+                _ => unreachable!("subday intervals require a timestamp"),
+            };
+            return Ok(align_epoch_seconds(seconds, unit, count).clamp(0, i64::from(u32::MAX)));
+        }
+        let parts = parts_number(source, value, zone)?;
+        let origin_parts = origin
+            .map(|value| parts_number(source, value, zone))
+            .transpose()?;
+        let aligned = match *source {
+            DataType::Date | DataType::Date32 => {
+                let days = align_days(&parts, unit, count, origin_parts.as_ref());
+                if matches!(source, DataType::Date) {
+                    days.clamp(0, i64::from(u16::MAX))
+                } else {
+                    days
+                }
+            }
+            _ if calendar_date => {
+                align_days(&parts, unit, count, origin_parts.as_ref()).clamp(0, i64::from(u16::MAX))
+            }
+            DataType::DateTime(_) => {
+                let local = align_seconds(&parts, unit, count, &zone, origin_parts.as_ref());
+                zone.local_to_utc(local).clamp(0, i64::from(u32::MAX))
+            }
+            DataType::DateTime64(_, _)
+                if origin.is_none()
+                    && !matches!(
+                        unit,
+                        IntervalKind::Nanosecond
+                            | IntervalKind::Microsecond
+                            | IntervalKind::Millisecond
+                    ) =>
+            {
+                let local = align_seconds(&parts, unit, count, &zone, origin_parts.as_ref());
+                zone.local_to_utc(local).clamp(0, i64::from(u32::MAX))
+            }
+            DataType::DateTime64(precision, _) => {
+                let output_precision = if origin.is_some() {
+                    precision
+                } else {
+                    match unit {
+                        IntervalKind::Nanosecond => 9,
+                        IntervalKind::Microsecond => 6,
+                        IntervalKind::Millisecond => 3,
+                        _ => unreachable!("whole-second intervals return DateTime"),
+                    }
+                };
+                let scale = i128::from(ticks_per_second(output_precision));
+                let nanos_per_second = i128::from(ticks_per_second(9));
+                let nanos_per_tick = i128::from(ticks_per_second(9 - precision));
+                let origin_nanos = origin.map(|ticks| i128::from(ticks) * nanos_per_tick);
+                let (local, remainder) = if matches!(
+                    unit,
+                    IntervalKind::Nanosecond
+                        | IntervalKind::Microsecond
+                        | IntervalKind::Millisecond
+                ) {
+                    let local = i128::from(value) * nanos_per_tick
+                        + i128::from(zone.offset_at(parts.seconds)) * nanos_per_second;
+                    let origin_local = origin_nanos.map(|nanos| {
+                        let seconds = (nanos / nanos_per_second) as i64;
+                        nanos + i128::from(zone.offset_at(seconds)) * nanos_per_second
+                    });
+                    let unit_nanos = match unit {
+                        IntervalKind::Nanosecond => 1,
+                        IntervalKind::Microsecond => 1_000,
+                        _ => 1_000_000,
+                    } * i128::from(count);
+                    let origin = origin_local.unwrap_or(0);
+                    let aligned = (local - origin).div_euclid(unit_nanos) * unit_nanos + origin;
+                    (
+                        aligned.div_euclid(nanos_per_second),
+                        aligned.rem_euclid(nanos_per_second),
+                    )
+                } else {
+                    let local = align_seconds(&parts, unit, count, &zone, origin_parts.as_ref());
+                    let remainder =
+                        origin_nanos.map_or(0, |nanos| nanos.rem_euclid(nanos_per_second));
+                    (i128::from(local), remainder)
+                };
+                let utc = zone.local_to_utc(local as i64);
+                let ticks = i128::from(utc) * scale + remainder / (nanos_per_second / scale);
+                ticks.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+            }
+            _ => return Err(Error::internal("checked temporal source")),
+        };
+        Ok(aligned)
+    }
+}
+
+/** Evaluate a constant interval directly over native date and timestamp columns. */
+pub(crate) fn start_interval_block(
+    call: &Call,
+    types: &[DataType],
+    args: &[coordinator_columns::Column],
+    result: &DataType,
+) -> Result<Option<coordinator_columns::Column>> {
+    use coordinator_columns::{Column, ColumnBuffer};
+    let source = &types[0];
+    let (DataType::Interval(unit), Some(step)) = (
+        &types[1],
+        call.constant(1).or_else(|| args[1].constant_value()),
+    ) else {
+        return Ok(None);
+    };
+    if is_native_integer(source) {
+        if types.get(2).is_some_and(|ty| !is_native_integer(ty)) {
+            return Ok(None);
+        }
+        let step = numeric_step(integer(step));
+        let signed = |ty: &DataType| {
+            matches!(
+                ty,
+                DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64
+            )
+        };
+        let integer = |column: &Column, ty: &DataType, row| {
+            if signed(ty) {
+                i128::from(column.as_i64(row).expect("signed interval argument"))
+            } else {
+                i128::from(column.as_u64(row).expect("unsigned interval argument"))
+            }
+        };
+        let mut output = ColumnBuffer::new(result);
+        output.reserve(args[0].len());
+        for row in 0..args[0].len() {
+            if args.iter().any(|arg| arg.is_null(row)) {
+                output.push_default();
+                continue;
+            }
+            let origin = args
+                .get(2)
+                .map_or(0, |column| integer(column, &types[2], row));
+            let aligned = align_number(
+                integer(&args[0], source, row),
+                *step.as_ref().map_err(Clone::clone)?,
+                origin,
+            );
+            if signed(source) {
+                output.push_i64(aligned as i64)?;
+            } else {
+                output.push_u64(aligned as u64)?;
+            }
+        }
+        return Ok(Some(Column::new(std::sync::Arc::new(output))));
+    }
+    if !source.is_date_or_date_time() {
+        return Ok(None);
+    }
+    let origin = (args.len() >= 3 && types[2].is_date_or_date_time()).then_some(2);
+    let zone_index = match (origin, args.len()) {
+        (Some(_), 4) => Some(3),
+        (None, 3) => Some(2),
+        _ => None,
+    };
+    let zone = match zone_index {
+        Some(index) => optional_zone(call, types, index)?,
+        None => zone_of(source),
+    };
+    let round = IntervalRound {
+        source: source.clone(),
+        unit: *unit,
+        zone,
+        calendar_date: origin.is_none()
+            && matches!(
+                unit,
+                IntervalKind::Week
+                    | IntervalKind::Month
+                    | IntervalKind::Quarter
+                    | IntervalKind::Year
+            ),
+    };
+    let count = temporal_step(integer(step));
+    let signed = signed_interval_result(result.remove_nullable());
+    let physical = |column: &Column, row| {
+        column
+            .as_i64(row)
+            .or_else(|| column.as_u64(row).map(|v| v as i64))
+            .expect("temporal argument is stored as an integer")
+    };
+    // An hour interval starts at midnight. When its width divides a UTC day,
+    // rounding from the epoch yields the same boundary for every timestamp.
+    let epoch_unit_seconds = match unit {
+        IntervalKind::Second => Some(1),
+        IntervalKind::Minute => Some(60),
+        IntervalKind::Hour if count.as_ref().is_ok_and(|hours| 24 % hours == 0) => Some(3600),
+        _ => None,
+    };
+    if args.len() == 2
+        && !args[0].is_empty()
+        && !step.is_null()
+        && matches!(source, DataType::DateTime(_))
+        && let DataType::DateTime(zone) = result
+        && round.zone.is_utc()
+        && let Some(unit_seconds) = epoch_unit_seconds
+        && let Some((buffer, selection)) = args[0].buffer()
+        && let coordinator_columns::ColumnView::UInt32(seconds) = buffer.view().values
+        && buffer.view().nulls.is_none()
+    {
+        // A positive step wider than the timestamp domain aligns every row to the epoch.
+        let width = (count? as u64).saturating_mul(unit_seconds);
+        let aligned = if let Ok(step) = u32::try_from(width) {
+            // The reciprocal is shared by the block. Its rounded-down quotient
+            // can be one short, so correct the boundary before returning it.
+            let reciprocal = (1u64 << 32) / u64::from(step);
+            let floor = |&second: &u32| {
+                let quotient = ((u64::from(second) * reciprocal) >> 32) as u32;
+                let boundary = quotient * step;
+                if second - boundary >= step { boundary + step } else { boundary }
+            };
+            if let Some(seconds) = selection.contiguous(seconds) {
+                match step {
+                    60 => seconds.iter().map(|s| s / 60 * 60).collect(),
+                    3600 => seconds.iter().map(|s| s / 3600 * 3600).collect(),
+                    86400 => seconds.iter().map(|s| s / 86400 * 86400).collect(),
+                    step if step.is_power_of_two() => seconds.iter().map(|s| s & !(step - 1)).collect(),
+                    _ => seconds.iter().map(floor).collect(),
+                }
+            } else {
+                (0..args[0].len()).map(|row| floor(&seconds[selection.source_row(row)])).collect()
+            }
+        } else {
+            vec![0; args[0].len()]
+        };
+        return Ok(Some(Column::new(std::sync::Arc::new(
+            ColumnBuffer::from_datetime(aligned, zone.clone()),
+        ))));
+    }
+    let mut output = ColumnBuffer::new(result);
+    output.reserve(args[0].len());
+    for row in 0..args[0].len() {
+        if args.iter().any(|arg| arg.is_null(row)) {
+            output.push_default();
+            continue;
+        }
+        let aligned = round.align(
+            physical(&args[0], row),
+            *count.as_ref().map_err(Clone::clone)?,
+            origin.map(|index| physical(&args[index], row)),
+        )?;
+        if signed {
+            output.push_i64(aligned)?;
+        } else {
+            output.push_u64(aligned as u64)?;
+        }
+    }
+    Ok(Some(Column::new(std::sync::Arc::new(output))))
+}
+
+fn align_days(
+    parts: &super::Parts,
+    unit: IntervalKind,
+    count: i64,
+    origin: Option<&super::Parts>,
+) -> i64 {
+    let origin_days = origin.map_or(if unit == IntervalKind::Week { 4 } else { 0 }, |parts| {
+        parts.days
+    });
+    match unit {
+        IntervalKind::Day | IntervalKind::Week => {
+            let step = count * if unit == IntervalKind::Week { 7 } else { 1 };
+            (parts.days - origin_days).div_euclid(step) * step + origin_days
+        }
+        IntervalKind::Month | IntervalKind::Quarter | IntervalKind::Year => {
+            let date = civil(parts);
+            let months = match unit {
+                IntervalKind::Month => count,
+                IntervalKind::Quarter => count * 3,
+                _ => count * 12,
+            };
+            let index = i64::from(date.year) * 12 + i64::from(date.month) - 1;
+            let origin_index = origin.map_or(
+                if unit == IntervalKind::Year {
+                    0
+                } else {
+                    1900 * 12
+                },
+                |parts| {
+                    let date = civil(parts);
+                    i64::from(date.year) * 12 + i64::from(date.month) - 1
+                },
+            );
+            let aligned = (index - origin_index).div_euclid(months) * months + origin_index;
+            let day = origin.map_or(1, |parts| civil(parts).day);
+            days_from_civil(
+                aligned.div_euclid(12),
+                aligned.rem_euclid(12) + 1,
+                i64::from(day),
+            )
+        }
+        _ => unreachable!("subday intervals require DateTime input"),
+    }
+}
+
+fn align_seconds(
+    parts: &super::Parts,
+    unit: IntervalKind,
+    count: i64,
+    zone: &TimeZone,
+    origin: Option<&super::Parts>,
+) -> i64 {
+    let local = parts.seconds + i64::from(zone.offset_at(parts.seconds));
+    let origin_local = origin.map_or(0, |parts| {
+        parts.seconds + i64::from(zone.offset_at(parts.seconds))
+    });
+    match unit {
+        IntervalKind::Second | IntervalKind::Minute if origin.is_none() => {
+            align_epoch_seconds(parts.seconds, unit, count)
+        }
+        IntervalKind::Hour if origin.is_none() => {
+            let day = parts.days * 86_400;
+            (local - day).div_euclid(3600 * count) * (3600 * count) + day
+        }
+        IntervalKind::Second | IntervalKind::Minute | IntervalKind::Hour => {
+            let seconds = match unit {
+                IntervalKind::Second => 1,
+                IntervalKind::Minute => 60,
+                _ => 3600,
+            } * count;
+            (local - origin_local).div_euclid(seconds) * seconds + origin_local
+        }
+        _ => {
+            align_days(parts, unit, count, origin) * 86_400
+                + origin.map_or(0, |parts| i64::from(parts.second_of_day))
+        }
+    }
+}
+
+fn align_epoch_seconds(seconds: i64, unit: IntervalKind, count: i64) -> i64 {
+    let step = if unit == IntervalKind::Second {
+        count
+    } else {
+        count.saturating_mul(60)
+    };
+    seconds.div_euclid(step) * step
+}
+
+fn date_diff(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
+    difference(call, args, false)
+}
+
+fn age(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
+    difference(call, args, true)
+}
+
+fn difference(call: &Call, args: &[DataType], age: bool) -> Result<(Body, DataType)> {
+    if !args[0].is_string_or_fixed_string()
+        || !args[1].is_date_or_date_time()
+        || !args[2].is_date_or_date_time()
+    {
+        return Err(crate::signature::illegal_argument(&call.name, 0, &args[0]));
+    }
+    let constant_unit = match call.constant(0) {
+        Some(Value::String(unit)) => Some(parse_unit(&String::from_utf8_lossy(unit))?),
+        _ => None,
+    };
+    let start = args[1].clone();
+    let end = args[2].clone();
+    let zone = if args.len() > 3 {
+        optional_zone(call, args, 3)?
+    } else {
+        declared_zone(&start)
+            .or_else(|| declared_zone(&end))
+            .unwrap_or_else(TimeZone::utc)
+    };
+    Ok((
+        body(move |values| {
+            let unit = match constant_unit {
+                Some(unit) => unit,
+                None => parse_unit(&String::from_utf8_lossy(
+                    values[0].as_bytes().unwrap_or_default(),
+                ))?,
+            };
+            let a = parts(&start, &values[1], &zone)?;
+            let b = parts(&end, &values[2], &zone)?;
+            let raw = if matches!(
+                unit,
+                IntervalKind::Nanosecond | IntervalKind::Microsecond | IntervalKind::Millisecond
+            ) {
+                let scale = match unit {
+                    IntervalKind::Nanosecond => 1,
+                    IntervalKind::Microsecond => 1_000,
+                    _ => 1_000_000,
+                };
+                ((timestamp_nanos(&end, &values[2]) - timestamp_nanos(&start, &values[1])) / scale)
+                    as i64
+            } else {
+                unit_difference(&a, &b, unit, age)
+            };
+            let adjusted = if age {
+                adjust_age(&a, &b, unit, raw)
+            } else {
+                raw
+            };
+            Ok(Value::Int64(adjusted))
+        }),
+        DataType::Int64,
+    ))
+}
+
+fn unit_difference(start: &super::Parts, end: &super::Parts, unit: IntervalKind, age: bool) -> i64 {
+    match unit {
+        IntervalKind::Second | IntervalKind::Minute | IntervalKind::Hour => {
+            let scale = match unit {
+                IntervalKind::Second => 1,
+                IntervalKind::Minute => 60,
+                _ => 3_600,
+            };
+            (end.seconds - start.seconds) / scale
+        }
+        IntervalKind::Day => end.days - start.days,
+        IntervalKind::Week if age => (end.days - start.days) / 7,
+        IntervalKind::Week => (end.days - 4).div_euclid(7) - (start.days - 4).div_euclid(7),
+        IntervalKind::Month | IntervalKind::Quarter | IntervalKind::Year => {
+            let a = civil(start);
+            let b = civil(end);
+            let months = (i64::from(b.year) - i64::from(a.year)) * 12 + i64::from(b.month)
+                - i64::from(a.month);
+            match unit {
+                IntervalKind::Month => months,
+                IntervalKind::Quarter => months / 3,
+                _ => months / 12,
+            }
+        }
+        IntervalKind::Nanosecond | IntervalKind::Microsecond | IntervalKind::Millisecond => {
+            unreachable!("subsecond differences use the original temporal ticks")
+        }
+    }
+}
+
+/** Exact timestamp in nanoseconds, retaining a DateTime64 value's fractional ticks. */
+fn timestamp_nanos(ty: &DataType, value: &Value) -> i128 {
+    let precision = match ty {
+        DataType::DateTime64(precision, _) => *precision,
+        _ => 0,
+    };
+    integer(value) * i128::from(ticks_per_second(9 - precision))
+}
+
+fn adjust_age(start: &super::Parts, end: &super::Parts, unit: IntervalKind, raw: i64) -> i64 {
+    let a = civil(start);
+    let b = civil(end);
+    let (before, after) = match unit {
+        IntervalKind::Year => (
+            (b.month, b.day, end.second_of_day) < (a.month, a.day, start.second_of_day),
+            (b.month, b.day, end.second_of_day) > (a.month, a.day, start.second_of_day),
+        ),
+        IntervalKind::Month | IntervalKind::Quarter => (
+            (b.day, end.second_of_day) < (a.day, start.second_of_day),
+            (b.day, end.second_of_day) > (a.day, start.second_of_day),
+        ),
+        IntervalKind::Day | IntervalKind::Week => (
+            end.second_of_day < start.second_of_day,
+            end.second_of_day > start.second_of_day,
+        ),
+        _ => return raw,
+    };
+    if raw > 0 && before {
+        raw - 1
+    } else if raw < 0 && after {
+        raw + 1
+    } else {
+        raw
+    }
+}
+
+fn parse_unit(text: &str) -> Result<IntervalKind> {
+    let unit = match text.to_ascii_lowercase().as_str() {
+        "nanosecond" | "nanoseconds" | "ns" => IntervalKind::Nanosecond,
+        "microsecond" | "microseconds" | "us" | "u" => IntervalKind::Microsecond,
+        "millisecond" | "milliseconds" | "ms" => IntervalKind::Millisecond,
+        "second" | "seconds" | "ss" | "s" => IntervalKind::Second,
+        "minute" | "minutes" | "mi" | "n" => IntervalKind::Minute,
+        "hour" | "hours" | "hh" | "h" => IntervalKind::Hour,
+        "day" | "days" | "dd" | "d" => IntervalKind::Day,
+        "week" | "weeks" | "wk" | "ww" => IntervalKind::Week,
+        "month" | "months" | "mm" | "m" => IntervalKind::Month,
+        "quarter" | "quarters" | "qq" | "q" => IntervalKind::Quarter,
+        "year" | "years" | "yyyy" | "yy" => IntervalKind::Year,
+        _ => {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                format!("unknown date difference unit {text}"),
+            ));
+        }
+    };
+    Ok(unit)
+}
+
+fn from_unix(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
+    let integer_source = is_native_integer(&args[0]);
+    if args.len() == 1 {
+        check_args(&call.name, &args[..1], |_, ty| is_native_integer(ty))?;
+    } else {
+        check_args(&call.name, &args[..1], |_, ty| {
+            is_native_integer(ty) || ty.is_date_or_date_time()
+        })?;
+        if !args[1].is_string_or_fixed_string() {
+            return Err(crate::signature::illegal_argument(&call.name, 1, &args[1]));
+        }
+    }
+    let dynamic_zone = args.len() > 2 && call.constant(2).is_none();
+    if dynamic_zone && !args[2].is_string_or_fixed_string() {
+        return Err(crate::signature::illegal_argument(&call.name, 2, &args[2]));
+    }
+    let source = if integer_source {
+        DataType::DateTime(None)
+    } else {
+        args[0].clone()
+    };
+    let zone = if dynamic_zone {
+        TimeZone::utc()
+    } else if args.len() > 2 {
+        optional_zone(call, args, 2)?
+    } else {
+        zone_of(&source)
+    };
+    Ok((
+        body(move |values| {
+            let seconds = integer(&values[0]).clamp(0, i128::from(u32::MAX)) as u64;
+            if values.len() == 1 {
+                return Ok(Value::UInt64(seconds));
+            }
+            let value = if integer_source {
+                Value::UInt64(seconds)
+            } else {
+                values[0].clone()
+            };
+            let row_zone = if dynamic_zone {
+                TimeZone::get(&String::from_utf8_lossy(
+                    values[2].as_bytes().unwrap_or_default(),
+                ))?
+            } else {
+                zone.clone()
+            };
+            let text = super::format::write_temporal(
+                &source,
+                &value,
+                values[1].as_bytes().unwrap_or_default(),
+                &row_zone,
+            )?;
+            Ok(Value::String(text.into_boxed_slice()))
+        }),
+        if args.len() == 1 {
+            DataType::DateTime(None)
+        } else {
+            DataType::String
+        },
+    ))
+}

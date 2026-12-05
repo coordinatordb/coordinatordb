@@ -1,0 +1,55 @@
+# CAST(text AS Nullable(T)): the text read as T, NULL when it is not one. TYPE<TAB>TEXT.
+# Integers must fit their type
+UInt8	200
+UInt8	255
+UInt8	256
+UInt8	300
+UInt8	+1
+UInt8	01
+UInt8	 1
+UInt8	-1
+UInt8	
+Int8	-128
+Int8	128
+Int8	-129
+Int64	9223372036854775808
+Int64	-9223372036854775808
+UInt64	18446744073709551616
+# 128- and 256-bit integers wrap
+Int128	170141183460469231731687303715884105728
+UInt256	-1
+# Other scalars; Bool, Enum, and Interval fail instead of being NULL
+Bool	yes
+Bool	2
+Bool	x
+Enum8('a' = 1)	a
+Enum8('a' = 1)	1
+Enum8('a' = 1)	x
+IntervalDay	5
+IntervalDay	x
+UUID	x
+IPv6	x
+IPv6	1.2.3.4
+Time	2
+Time	x
+Time64(3)	2
+Time64(3)	x
+BFloat16	2
+BFloat16	x
+Date	2024-01-01 10:00:00
+Date	x
+Date32	2024-01-01 10:00:00
+Decimal(9, 2)	1e
+Decimal(9, 2)	1.2.3
+Decimal(9, 2)	1e99999999999
+Decimal(9, 2)	1234567.89
+Decimal(5, 2)	1234567.89
+Decimal(5, 2)	12345678901.1
+DateTime('UTC')	99999999999
+DateTime('UTC')	abc
+FixedString(2)	abc
+FixedString(2)	ab
+IPv4	1.2.3.4.
+Float32	nan
+Float32	1e
+String	NULL

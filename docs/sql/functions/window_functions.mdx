@@ -1,0 +1,149 @@
+---
+title: "Window Functions"
+description: "Reference for row_number, rank, denseRank, percentRank, cume_dist, ntile, lag, lead, lagInFrame, leadInFrame, nth_value, and nonNegativeDerivative."
+---
+
+Window functions compute a value for every row using a partition and ordering defined by an `OVER (...)` clause, without collapsing rows like `GROUP BY`. In addition to the 14 dedicated window functions (including aliases) listed below, any built-in [aggregate function](./aggregates.mdx) can be evaluated as a window function with `OVER (...)`.
+
+## Quick Examples
+
+```sql
+-- Ranking rows within each department
+SELECT
+    dept,
+    score,
+    row_number() OVER (PARTITION BY dept ORDER BY score DESC) AS rn,
+    dense_rank() OVER (PARTITION BY dept ORDER BY score DESC) AS dr
+FROM VALUES(
+    'dept String, score UInt32',
+    ('eng', 100), ('eng', 100), ('eng', 90), ('ops', 80)
+)
+ORDER BY dept, score DESC;
+```
+
+| dept | score | rn | dr |
+| --- | ---: | ---: | ---: |
+| eng | 100 | 1 | 1 |
+| eng | 100 | 2 | 1 |
+| eng | 90 | 3 | 2 |
+| ops | 80 | 1 | 1 |
+
+```sql
+-- ('eng', 100, 1, 1)
+-- ('eng', 100, 2, 1)
+-- ('eng', 90,  3, 2)
+-- ('ops', 80,  1, 1)
+
+-- Running sum and previous-row comparison
+SELECT
+    number AS n,
+    sum(number) OVER (ORDER BY number ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_sum,
+    lag(number, 1, 0) OVER (ORDER BY number) AS prev_n
+FROM numbers(1, 4);
+```
+
+| n | running_sum | prev_n |
+| ---: | ---: | ---: |
+| 1 | 1 | 0 |
+| 2 | 3 | 1 |
+| 3 | 6 | 2 |
+| 4 | 10 | 3 |
+
+```sql
+-- Non-negative rate of change per second
+SELECT
+    ts,
+    counter,
+    nonNegativeDerivative(counter, ts) OVER (ORDER BY ts) AS rate_per_sec
+FROM VALUES(
+    'ts DateTime, counter Float64',
+    ('2025-01-01 00:00:00', 10),
+    ('2025-01-01 00:00:10', 35),
+    ('2025-01-01 00:00:20', 20)
+);
+```
+
+| ts | counter | rate_per_sec |
+| --- | ---: | ---: |
+| 2025-01-01 00:00:00 | 10 | 0 |
+| 2025-01-01 00:00:10 | 35 | 2.5 |
+| 2025-01-01 00:00:20 | 20 | 0 |
+
+## Dedicated Window Functions Reference
+
+Dedicated window functions are case-sensitive unless marked *(case-insensitive)*. They do not accept `DISTINCT`, `FILTER`, or aggregate parameters.
+
+| Function | Syntax | Description |
+|---|---|---|
+| `row_number` | `row_number() OVER (...)` | *(case-insensitive)* Assigns a unique sequential `UInt64` starting at `1` to each row in the partition. |
+| `rank` | `rank() OVER (...)` | *(case-insensitive)* Assigns a `UInt64` rank with gaps after ties (for example, `1, 1, 3`). |
+| `denseRank` | `denseRank() OVER (...)` | Assigns a `UInt64` rank without gaps after ties (for example, `1, 1, 2`). |
+| `dense_rank` | `dense_rank() OVER (...)` | *(case-insensitive)* Alias of `denseRank`. |
+| `percentRank` | `percentRank() OVER (...)` | Returns the relative rank `(rank - 1) / (partition_rows - 1)` as `Float64` in `[0, 1]` (returns `0` for single-row partitions). |
+| `percent_rank` | `percent_rank() OVER (...)` | *(case-insensitive)* Alias of `percentRank`. |
+| `cume_dist` | `cume_dist() OVER (...)` | Returns the cumulative distribution (fraction of partition rows with ordering values less than or equal to the current row) as `Float64`. |
+| `ntile` | `ntile(n) OVER (...)` | *(case-insensitive)* Splits ordered partition rows into `n` buckets as evenly as possible and returns the 1-based bucket number (`UInt64`). |
+| `lag` | `lag(expr[, offset[, default]]) OVER (...)` | *(case-insensitive)* Returns `expr` from `offset` rows (default `1`) before the current row in the partition, or `default` (defaulting to the type's default value) when out of bounds. |
+| `lead` | `lead(expr[, offset[, default]]) OVER (...)` | *(case-insensitive)* Returns `expr` from `offset` rows (default `1`) after the current row in the partition, or `default` when out of bounds. |
+| `lagInFrame` | `lagInFrame(expr[, offset[, default]]) OVER (...)` | Like `lag`, but bounded to the active window frame rather than the entire partition. |
+| `leadInFrame` | `leadInFrame(expr[, offset[, default]]) OVER (...)` | Like `lead`, but bounded to the active window frame rather than the entire partition. |
+| `nth_value` | `nth_value(expr, n) OVER (...)` | *(case-insensitive)* Returns `expr` evaluated at the 1-based `n`-th row of the window frame, or the type's default value if the frame has fewer than `n` rows. |
+| `nonNegativeDerivative` | `nonNegativeDerivative(metric, timestamp[, interval]) OVER (...)` | Computes `max(0, (metric - prev_metric) / elapsed)` as `Float64` over a numeric `metric` and `DateTime`/`DateTime64` `timestamp`. Optional `interval` (1 week or shorter; default 1 second) scales the denominator unit. |
+
+## Aggregate Functions as Window Functions
+
+Any built-in aggregate function — including `sum`, `avg`, `count`, `min`, `max`, `first_value`, `last_value`, `groupArray`, and quantile functions — can be used with `OVER (...)`. Aggregate window calls also support `FILTER (WHERE condition)` and `DISTINCT`:
+
+```sql
+SELECT
+    number AS n,
+    first_value(number) OVER (ORDER BY number ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS win_first,
+    last_value(number) OVER (ORDER BY number ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS win_last,
+    sum(number) FILTER (WHERE number % 2 = 0) OVER (ORDER BY number) AS even_running
+FROM numbers(1, 4);
+```
+
+| n | win_first | win_last | even_running |
+| ---: | ---: | ---: | ---: |
+| 1 | 1 | 2 | 0 |
+| 2 | 1 | 3 | 2 |
+| 3 | 2 | 4 | 2 |
+| 4 | 3 | 4 | 6 |
+
+## Offset Default Type Rules
+
+For `lag`, `lead`, `lagInFrame`, and `leadInFrame`, the optional `default` expression must convert to `expr`'s exact type without widening it. For example, passing `NULL` as `default` requires `expr` to be `Nullable` (wrap with `to_nullable(expr)` if needed).
+
+## Window Frames and Named Windows
+
+Window frames support `ROWS`, `RANGE`, and `GROUPS` units with `BETWEEN start AND end` (or short form `start`, which defaults `end` to `CURRENT ROW`).
+
+- **Default frame**: `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` when `ORDER BY` is present (and the full partition when `ORDER BY` is omitted).
+- **Boundary order**: `UNBOUNDED PRECEDING`, `expr PRECEDING`, `CURRENT ROW`, `expr FOLLOWING`, `UNBOUNDED FOLLOWING`. A frame cannot start at `UNBOUNDED FOLLOWING`, end at `UNBOUNDED PRECEDING`, or have its end precede its start.
+- **Offset `RANGE` frames**: `RANGE` with an `expr PRECEDING` or `expr FOLLOWING` boundary requires exactly one `ORDER BY` expression.
+- **Named `WINDOW` clauses**: define reusable specs in `WINDOW w AS (PARTITION BY ... ORDER BY ...)` and extend them via `OVER (w ROWS ...)`. A child window cannot override `PARTITION BY`, cannot override an inherited `ORDER BY`, and cannot inherit from a base window that already defines a frame.
+- **Allowed clauses**: window functions are valid in `SELECT` and `ORDER BY` (including after `GROUP BY`), and are rejected in `WHERE`, `GROUP BY`, `HAVING`, and `ON`.
+
+```sql
+SELECT
+    number AS n,
+    avg(number) OVER (w ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS moving_avg,
+    sum(number) OVER (w ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS cum_sum
+FROM numbers(1, 5)
+WINDOW w AS (ORDER BY number);
+```
+
+| n | moving_avg | cum_sum |
+| ---: | ---: | ---: |
+| 1 | 1.5 | 1 |
+| 2 | 2 | 3 |
+| 3 | 3 | 6 |
+| 4 | 4 | 10 |
+| 5 | 4.5 | 15 |
+
+## See Also
+
+- [WINDOW Clause](../query_syntax/window.mdx)
+- [Aggregate Functions](./aggregates.mdx)
+- [FILTER Clause](../query_syntax/filter.mdx)
+- [ORDER BY Clause](../query_syntax/orderby.mdx)

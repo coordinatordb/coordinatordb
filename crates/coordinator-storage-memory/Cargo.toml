@@ -1,0 +1,25 @@
+[package]
+name = "coordinator-storage-memory"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+coordinator-types = { path = "../coordinator-types" }
+coordinator-catalog = { path = "../coordinator-catalog" }
+coordinator-sql = { path = "../coordinator-sql" }
+coordinator-storage = { path = "../coordinator-storage" }
+# The database's process-wide state (`FileStore::caches`), where the tables' rows live.
+coordinator-files = { path = "../coordinator-files" }
+# The statements that began before a drop, which keep the table's rows.
+coordinator-snapshot = { path = "../coordinator-snapshot" }
+# The column buffers a block holds, in each column's own encoding, and their byte count.
+coordinator-columns = { path = "../coordinator-columns" }
+# LEB128 framing and independently compressed, checksummed column payloads.
+coordinator-fileformat = { path = "../coordinator-fileformat" }
+coordinator-blocks = { path = "../coordinator-blocks" }
+# The delete masks of blocks: 64-bit Roaring bitmaps, as in MergeColumns.
+roaring = "0.11.5"

@@ -1,0 +1,75 @@
+setup	CREATE TABLE t (a Int64, b String, c Int64 DEFAULT a + 1) ENGINE = MergeColumns ORDER BY a	
+setup	INSERT INTO t (a, b) VALUES (1, 'x'), (2, 'y'), (3, 'z')	
+setup	INSERT INTO t (a, b) VALUES (4, 'p')	
+SELECT data_part_name, row_count, is_active, mutation_version FROM system.data_parts WHERE table_name = 't' ORDER BY data_part_name	String	UInt64	UInt8	UInt64\nall_1_1_0	3	1	1\nall_2_2_0	1	1	2
+setup	CHANGE TABLE t DELETE WHERE a = 2 SETTINGS mutations_sync = 2	
+SELECT a, b, c FROM t ORDER BY a	Int64	String	Int64\n1	x	2\n3	z	4\n4	p	5
+SELECT data_part_name, row_count, is_active, mutation_version FROM system.data_parts WHERE table_name = 't' AND is_active ORDER BY data_part_name	String	UInt64	UInt8	UInt64\nall_1_1_0_3	2	1	3\nall_2_2_0_3	1	1	3
+SELECT mutation_id, change_command, block_numbers.partition_id, partition_block_numbers, pending_part_names, pending_part_count, is_complete, was_cancelled, last_failed_part_name, last_error_message FROM system.table_changes WHERE table_name = 't'	String	String	Array(String)	Array(Int64)	Array(String)	Int64	UInt8	UInt8	String	String\nmutation_3.txt	(DELETE WHERE a = 2)	['']	[3]	[]	0	1	0		
+setup	CHANGE TABLE t UPDATE b = 'q', c = c * 2 WHERE a = 3 SETTINGS mutations_sync = 2	
+SELECT a, b, c FROM t ORDER BY a	Int64	String	Int64\n1	x	2\n3	q	8\n4	p	5
+SELECT data_part_name, row_count FROM system.data_parts WHERE table_name = 't' AND is_active ORDER BY data_part_name	String	UInt64\nall_1_1_0_4	2\nall_2_2_0_4	1
+SELECT mutation_id, change_command FROM system.table_changes WHERE table_name = 't' ORDER BY mutation_id	String	String\nmutation_3.txt	(DELETE WHERE a = 2)\nmutation_4.txt	(UPDATE b = \'q\', c = c * 2 WHERE a = 3)
+setup	CHANGE TABLE t DELETE WHERE a = 1, UPDATE b = 'k' WHERE a = 4 SETTINGS mutations_sync = 2	
+SELECT a, b, c FROM t ORDER BY a	Int64	String	Int64\n3	q	8\n4	k	5
+SELECT mutation_id, change_command, is_complete FROM system.table_changes WHERE table_name = 't' ORDER BY mutation_id, change_command	String	String	UInt8\nmutation_3.txt	(DELETE WHERE a = 2)	1\nmutation_4.txt	(UPDATE b = \'q\', c = c * 2 WHERE a = 3)	1\nmutation_5.txt	(DELETE WHERE a = 1)	1\nmutation_5.txt	(UPDATE b = \'k\' WHERE a = 4)	1
+setup	DELETE FROM t WHERE a = 4	
+SELECT a, b FROM t ORDER BY a	Int64	String\n3	q
+SELECT data_part_name, row_count, has_delete_mask FROM system.data_parts WHERE table_name = 't' AND is_active ORDER BY data_part_name	String	UInt64	UInt8\nall_1_1_0_6	1	0\nall_2_2_0_6	1	1
+SELECT mutation_id, change_command, is_complete FROM system.table_changes WHERE table_name = 't' ORDER BY mutation_id, change_command	String	String	UInt8\nmutation_3.txt	(DELETE WHERE a = 2)	1\nmutation_4.txt	(UPDATE b = \'q\', c = c * 2 WHERE a = 3)	1\nmutation_5.txt	(DELETE WHERE a = 1)	1\nmutation_5.txt	(UPDATE b = \'k\' WHERE a = 4)	1\nmutation_6.txt	(UPDATE _row_exists = 0 WHERE a = 4)	1
+SELECT count() FROM t	UInt64\n1
+setup	OPTIMIZE TABLE t FINAL	
+SELECT data_part_name, row_count, has_delete_mask FROM system.data_parts WHERE table_name = 't' AND is_active ORDER BY data_part_name	String	UInt64	UInt8\nall_1_2_1_6	1	0
+SELECT a, b FROM t ORDER BY a	Int64	String\n3	q
+setup	CHANGE TABLE t DELETE WHERE 1 SETTINGS mutations_sync = 2	
+SELECT count() FROM t	UInt64\n0
+SELECT data_part_name, row_count FROM system.data_parts WHERE table_name = 't' AND is_active ORDER BY data_part_name	String	UInt64\nall_1_2_1_7	0
+setup	INSERT INTO t (a, b) VALUES (9, 'n')	
+SELECT a, b, c FROM t	Int64	String	Int64\n9	n	10
+SELECT data_part_name, row_count FROM system.data_parts WHERE table_name = 't' AND is_active ORDER BY data_part_name	String	UInt64\nall_1_2_1_7	0\nall_8_8_0	1
+setup	CREATE TABLE e (a Int64, b String, c Int64 DEFAULT a + 1) ENGINE = MergeColumns ORDER BY a	
+setup	INSERT INTO e (a, b) VALUES (1, 'x'), (2, 'y')	
+setup	CHANGE TABLE e UPDATE a = 5 WHERE a = 1	!CANNOT_UPDATE_COLUMN
+setup	CHANGE TABLE e UPDATE nope = 5 WHERE a = 1	!NO_SUCH_COLUMN_IN_TABLE
+setup	CHANGE TABLE e UPDATE b = 'n' WHERE nope = 1	!UNKNOWN_IDENTIFIER
+setup	CHANGE TABLE e DELETE WHERE nope = 1	!UNKNOWN_IDENTIFIER
+setup	CHANGE TABLE e UPDATE c = 1, c = 2 WHERE 1	!MULTIPLE_ASSIGNMENTS_TO_COLUMN
+setup	CHANGE TABLE e DELETE WHERE 1 SETTINGS nope = 3	!UNKNOWN_SETTING
+setup	DELETE FROM e	!SYNTAX_ERROR
+setup	DELETE FROM e WHERE nope = 1	!UNKNOWN_IDENTIFIER
+setup	DELETE FROM nope WHERE 1	!UNKNOWN_TABLE
+SELECT a, b, c FROM e ORDER BY a	Int64	String	Int64\n1	x	2\n2	y	3
+SELECT count() FROM system.table_changes WHERE table_name = 'e'	UInt64\n0
+setup	CREATE TABLE s (x Int64) ENGINE = Memory	
+setup	INSERT INTO s VALUES (1), (2)	
+setup	CREATE TABLE q (a Int64, c Int64) ENGINE = MergeColumns ORDER BY a	
+setup	INSERT INTO q VALUES (1, 0), (2, 0), (3, 0)	
+setup	CHANGE TABLE q DELETE WHERE a IN (SELECT x FROM s WHERE x = 1) SETTINGS mutations_sync = 2	
+setup	CHANGE TABLE q UPDATE c = (SELECT max(x) FROM s) WHERE a = 2 SETTINGS mutations_sync = 2	
+SELECT a, c FROM q ORDER BY a	Int64	Int64\n2	2\n3	0
+setup	CHANGE TABLE q DELETE WHERE a IN (SELECT x FROM s WHERE x = q.a)	!NOT_IMPLEMENTED
+setup	CREATE TABLE f (a Int64, c String) ENGINE = MergeColumns ORDER BY a	
+setup	INSERT INTO f VALUES (1, 'x'), (2, 'y')	
+setup	CHANGE TABLE f DELETE WHERE CAST(c AS UInt8) > 1 SETTINGS mutations_sync = 2	!UNFINISHED
+SELECT mutation_id, change_command, is_complete, last_failed_part_name, last_error_name, pending_part_count, pending_part_names FROM system.table_changes WHERE table_name = 'f'	String	String	UInt8	String	String	Int64	Array(String)\nmutation_2.txt	(DELETE WHERE CAST(c, \'UInt8\') > 1)	0	all_1_1_0	CANNOT_PARSE_TEXT	1	['all_1_1_0']
+SELECT count() FROM system.table_changes WHERE table_name = 'f' AND is_complete = 0	UInt64\n1
+KILL MUTATION WHERE table_name = 'f' AND is_complete = 0 TEST	String	String	String	String	String\nunknown_status	default	f	mutation_2.txt	(DELETE WHERE CAST(c, \'UInt8\') > 1)
+KILL MUTATION WHERE table_name = 'f' AND is_complete = 0	String	String	String	String	String\nwaiting	default	f	mutation_2.txt	(DELETE WHERE CAST(c, \'UInt8\') > 1)
+KILL MUTATION WHERE table_name = 'f' AND is_complete = 0	
+SELECT count() FROM system.table_changes WHERE table_name = 'f'	UInt64\n0
+setup	CHANGE TABLE f DELETE WHERE a = 1 SETTINGS mutations_sync = 2	
+SELECT a, c FROM f	Int64	String\n2	y
+setup	KILL MUTATION WHERE nope = 1	!UNKNOWN_IDENTIFIER
+setup	KILL MUTATION WHERE 1 ASYNC TEST	!SYNTAX_ERROR
+setup	CREATE TABLE m (a Int64, b String, z Int64) ENGINE = Memory	
+setup	INSERT INTO m VALUES (1, 'x', 3), (2, 'y', 6)	
+setup	INSERT INTO m VALUES (3, 'w', 9)	
+setup	CHANGE TABLE m UPDATE z = a * 3, b = 'u' WHERE a = 3	
+SELECT a, b, z FROM m ORDER BY a	Int64	String	Int64\n1	x	3\n2	y	6\n3	u	9
+setup	CHANGE TABLE m DELETE WHERE z = 3	
+SELECT a, b, z FROM m ORDER BY a	Int64	String	Int64\n2	y	6\n3	u	9
+SELECT count() FROM system.table_changes WHERE table_name = 'm'	UInt64\n0
+setup	CHANGE TABLE m UPDATE nope = 1 WHERE 1	!NO_SUCH_COLUMN_IN_TABLE
+setup	CREATE VIEW v AS SELECT 1 AS x	
+setup	CHANGE TABLE v DELETE WHERE 1	!NOT_IMPLEMENTED
+setup	CHANGE TABLE v ADD COLUMN y Int64	!NOT_IMPLEMENTED

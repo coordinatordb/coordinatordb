@@ -1,0 +1,17 @@
+[package]
+name = "coordinator-files"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+coordinator-types = { path = "../coordinator-types" }
+# The snapshot pins of a database live with its files: one set per database, shared by
+# the connections of the process (see `FileStore::snapshots`).
+coordinator-snapshot = { path = "../coordinator-snapshot" }
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2.191", default-features = false }

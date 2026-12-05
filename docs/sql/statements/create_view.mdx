@@ -1,0 +1,109 @@
+---
+title: "CREATE VIEW Statement"
+description: "Create a stored SQL view with preserved creation-database name resolution."
+---
+
+The `CREATE VIEW` statement registers a named `SELECT` query in the catalog. Views store no data rows of their own; querying a view runs its stored definition against the statement's current snapshot.
+
+## Examples
+
+Create a view over a filtered table:
+
+```sql
+CREATE TABLE users (
+    id UInt64,
+    name String,
+    email String,
+    active Bool
+)
+ENGINE = MergeColumns
+ORDER BY id;
+
+INSERT INTO users VALUES
+    (1, 'Alice', 'alice@example.com', true),
+    (2, 'Bob',   'bob@example.com',   false),
+    (3, 'Carol', 'carol@example.com', true);
+
+CREATE VIEW active_users AS
+SELECT id, name, email
+FROM users
+WHERE active = true;
+
+SELECT * FROM active_users ORDER BY id;
+```
+
+| id | name | email |
+| ---: | --- | --- |
+| 1 | Alice | alice@example.com |
+| 3 | Carol | carol@example.com |
+
+Create a view with explicit output column names and `IF NOT EXISTS`:
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics;
+
+CREATE TABLE orders (
+    id UInt64,
+    amount Int64,
+    created_at DateTime
+)
+ENGINE = MergeColumns
+ORDER BY id;
+
+INSERT INTO orders VALUES
+    (1, 120, '2026-01-01 10:00:00'),
+    (2,  80, '2026-01-01 15:30:00'),
+    (3, 250, '2026-01-02 09:45:00');
+
+CREATE VIEW IF NOT EXISTS analytics.daily_revenue (day, order_count, total_amount) AS
+SELECT
+    to_date(created_at),
+    count(),
+    sum(amount)
+FROM orders
+GROUP BY to_date(created_at);
+
+SELECT * FROM analytics.daily_revenue ORDER BY day;
+```
+
+| day | order_count | total_amount |
+| --- | ---: | ---: |
+| 2026-01-01 | 2 | 200 |
+| 2026-01-02 | 1 | 250 |
+
+## Syntax
+
+```sql
+CREATE VIEW [IF NOT EXISTS] [database.]view_name [(column1 [, column2, ...])]
+AS SELECT ...
+```
+
+| Clause | Description |
+|---|---|
+| `IF NOT EXISTS` | Succeeds silently if a table or view with the same name already exists in the target database. Without it, a collision fails with `OBJECT_ALREADY_EXISTS`. |
+| `[database.]view_name` | Name of the view. Cannot collide with an existing table or view in the same database. |
+| `(column1, ...)` | Optional list of output column names. When provided, its length must match the number of columns produced by the `SELECT` query. |
+| `AS SELECT ...` | Any valid `SELECT` query, including `WITH` CTEs, joins, aggregations, window functions, and set operations. Trailing `SETTINGS` clauses are not accepted inside a view body. |
+
+## Name Resolution and Lifecycle Rules
+
+- **Validated on creation**: `CREATE VIEW` binds and validates the query before persisting metadata, so referencing nonexistent tables or columns fails immediately.
+- **Preserved creation-database context**: Unqualified table references inside the view bind to the session's **current database at the time `CREATE VIEW` runs** — even if the view itself is created in another database (for example, `USE app; CREATE VIEW reporting.v AS SELECT * FROM users;`) or later moved to another database with `RENAME TABLE`.
+- **Constant views**: A view whose query reads no tables (for example, `CREATE VIEW one AS SELECT 1 AS n`) continues to work even if its creation database is later dropped.
+- **No temporary views**: `CREATE TEMPORARY VIEW` is not supported and returns `SYNTAX_ERROR`.
+- **No direct mutations or `CHANGE TABLE`**: Views are read-only; `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `OPTIMIZE`, and `CHANGE TABLE` on a view are refused.
+- **Broken dependencies**: If a table referenced by a view is dropped later, querying or running `DESCRIBE` on the view fails with the underlying query's error (`UNKNOWN_TABLE`).
+
+## Inspecting Views
+
+- Use `SHOW CREATE VIEW [database.]view_name` to print the stored definition.
+- Use `DESCRIBE [database.]view_name` to list the view's inferred output columns and types.
+- Use `EXISTS VIEW [database.]view_name` to check whether a view exists.
+
+## See Also
+
+- [SELECT Statement](./select.mdx)
+- [DROP Statement](./drop.mdx)
+- [SHOW Statements](./show.mdx)
+- [DESCRIBE Statement](./describe.mdx)
+- [RENAME TABLE Statement](./rename_table.mdx)

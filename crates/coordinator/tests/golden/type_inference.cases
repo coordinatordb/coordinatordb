@@ -1,0 +1,229 @@
+# The static types the planner gives expressions, checked against the engine with
+# toTypeName. A `setup` line runs once, in order, before the queries; every other line
+# is a query whose rows are the expected output. The tables hold one row each, so a
+# toTypeName over a table column prints one line.
+setup	CREATE TABLE t (i8 Int8, i16 Int16, i32 Int32, i64 Int64, u8 UInt8, u16 UInt16, u32 UInt32, u64 UInt64, f32 Float32, f64 Float64, d Decimal(10, 2), d2 Decimal(5, 3), s String, fs FixedString(3), b Bool, dt Date, dtm DateTime, ni Nullable(Int32), ns Nullable(String), lc LowCardinality(String), lcn LowCardinality(Nullable(String)), e Enum8('a' = 1, 'b' = 2))
+setup	INSERT INTO t VALUES (1, 2, 3, 4, 5, 6, 7, 8, 1.5, 2.5, 3.25, 1.125, 'x', 'abc', true, '2024-01-02', '2024-01-02 03:04:05', NULL, 'y', 'z', NULL, 'a')
+setup	CREATE TABLE u (k Int32, v Nullable(String), w UInt8)
+setup	INSERT INTO u VALUES (3, 'p', 9)
+setup	CREATE TABLE w (k Int64, x Float64)
+setup	INSERT INTO w VALUES (3, 0.5)
+setup	CREATE VIEW vw AS SELECT i8 + 1 AS x, ns, sum(u8) OVER () AS y FROM t
+# Literals.
+SELECT toTypeName(0)
+SELECT toTypeName(255)
+SELECT toTypeName(256)
+SELECT toTypeName(65536)
+SELECT toTypeName(4294967296)
+SELECT toTypeName(18446744073709551615)
+SELECT toTypeName(18446744073709551616)
+SELECT toTypeName(-1)
+SELECT toTypeName(-129)
+SELECT toTypeName(-32769)
+SELECT toTypeName(-2147483649)
+SELECT toTypeName(1.5)
+SELECT toTypeName(1e3)
+SELECT toTypeName('a')
+SELECT toTypeName(x'4142')
+SELECT toTypeName(NULL)
+SELECT toTypeName(true)
+SELECT toTypeName(false)
+# Columns.
+SELECT toTypeName(i8), toTypeName(u64), toTypeName(f32), toTypeName(d), toTypeName(fs), toTypeName(b) FROM t
+SELECT toTypeName(dt), toTypeName(dtm), toTypeName(ni), toTypeName(ns), toTypeName(lc), toTypeName(lcn), toTypeName(e) FROM t
+SELECT toTypeName(t.s) FROM t
+# Arithmetic.
+SELECT toTypeName(1 + 1)
+SELECT toTypeName(1 + 300)
+SELECT toTypeName(1 - 1)
+SELECT toTypeName(2 * 3)
+SELECT toTypeName(1 / 2)
+SELECT toTypeName(7 % 3)
+SELECT toTypeName(-(1))
+SELECT toTypeName(1 + 1.5)
+SELECT toTypeName(i8 + u8) FROM t
+SELECT toTypeName(i32 + u8) FROM t
+SELECT toTypeName(u32 - u32) FROM t
+SELECT toTypeName(i64 * u64) FROM t
+SELECT toTypeName(u64 + u64) FROM t
+SELECT toTypeName(f32 + f32) FROM t
+SELECT toTypeName(f32 * i8) FROM t
+SELECT toTypeName(i16 / u8) FROM t
+SELECT toTypeName(i32 % u8) FROM t
+SELECT toTypeName(u8 % i32) FROM t
+SELECT toTypeName(-u8) FROM t
+SELECT toTypeName(-u64) FROM t
+SELECT toTypeName(-f32) FROM t
+SELECT toTypeName(d + d2) FROM t
+SELECT toTypeName(d * d2) FROM t
+SELECT toTypeName(d / d2) FROM t
+SELECT toTypeName(d + i32) FROM t
+SELECT toTypeName(d + f64) FROM t
+SELECT toTypeName(ni + 1) FROM t
+SELECT toTypeName(ni + NULL) FROM t
+SELECT toTypeName(dt + 1) FROM t
+SELECT toTypeName(dtm - 1) FROM t
+SELECT toTypeName(s + 1) FROM t
+SELECT toTypeName(b + 1) FROM t
+# Comparisons and logic.
+SELECT toTypeName(1 = 1)
+SELECT toTypeName(i8 < u64) FROM t
+SELECT toTypeName(ni = 1) FROM t
+SELECT toTypeName(lc = 'a') FROM t
+SELECT toTypeName(s <> 'a') FROM t
+SELECT toTypeName(dt >= '2024-01-01') FROM t
+SELECT toTypeName(1 AND 0)
+SELECT toTypeName(u8 AND ni) FROM t
+SELECT toTypeName(u8 OR i32) FROM t
+SELECT toTypeName(NOT u8) FROM t
+SELECT toTypeName(NOT ni) FROM t
+SELECT toTypeName(NULL AND 1)
+SELECT toTypeName(ni IS NULL) FROM t
+SELECT toTypeName(i8 IS NOT NULL) FROM t
+SELECT toTypeName(i32 BETWEEN 1 AND 5) FROM t
+SELECT toTypeName(ni BETWEEN 1 AND 5) FROM t
+SELECT toTypeName(i32 IN (1, 2)) FROM t
+SELECT toTypeName(ni IN (1, 2)) FROM t
+SELECT toTypeName(lc IN ('a', 'b')) FROM t
+SELECT toTypeName(i32 NOT IN (1, 2)) FROM t
+SELECT toTypeName(s LIKE 'a%') FROM t
+SELECT toTypeName(ns LIKE 'a%') FROM t
+SELECT toTypeName(s NOT LIKE 'a%') FROM t
+# Strings.
+SELECT toTypeName('a' || 'b')
+SELECT toTypeName(s || fs) FROM t
+SELECT toTypeName(ns || 'a') FROM t
+SELECT toTypeName(lc || 'a') FROM t
+SELECT toTypeName(NULL || 'a')
+# Conditionals.
+SELECT toTypeName(CASE WHEN u8 > 1 THEN 1 ELSE 300 END) FROM t
+SELECT toTypeName(CASE WHEN u8 > 1 THEN 1 END) FROM t
+SELECT toTypeName(CASE WHEN u8 > 1 THEN i8 ELSE u8 END) FROM t
+SELECT toTypeName(CASE WHEN u8 > 1 THEN s ELSE ns END) FROM t
+SELECT toTypeName(CASE WHEN u8 > 1 THEN 1 ELSE 'a' END) FROM t
+SELECT toTypeName(CASE u8 WHEN 1 THEN 'a' WHEN 2 THEN 'b' ELSE 'c' END) FROM t
+SELECT toTypeName(CASE u8 WHEN 1 THEN 'a' END) FROM t
+SELECT toTypeName(if(u8 > 1, i8, u16)) FROM t
+SELECT toTypeName(if(u8 > 1, NULL, u16)) FROM t
+SELECT toTypeName(coalesce(ni, 1)) FROM t
+SELECT toTypeName(coalesce(ni, i64)) FROM t
+SELECT toTypeName(coalesce(ns, ns)) FROM t
+SELECT toTypeName(coalesce(NULL, 1))
+SELECT toTypeName(ifnull(ni, 0)) FROM t
+SELECT toTypeName(ifnull(ns, 'z')) FROM t
+SELECT toTypeName(nullif(i32, 1)) FROM t
+SELECT toTypeName(nullif(ni, 1)) FROM t
+SELECT toTypeName(nullif(s, 'x')) FROM t
+# Casts.
+SELECT toTypeName(CAST(1 AS Int64))
+SELECT toTypeName(CAST(s AS Nullable(String))) FROM t
+SELECT toTypeName(CAST(i8 AS Float32)) FROM t
+SELECT toTypeName(CAST(ni AS Int64)) FROM t
+SELECT toTypeName(CAST('1' AS Decimal(10, 3)))
+SELECT toTypeName(CAST(s AS LowCardinality(String))) FROM t
+SELECT toTypeName(CAST(dtm AS Date)) FROM t
+# Functions.
+SELECT toTypeName(abs(i8)) FROM t
+SELECT toTypeName(abs(ni)) FROM t
+SELECT toTypeName(length(s)) FROM t
+SELECT toTypeName(length(ns)) FROM t
+SELECT toTypeName(lower(s)) FROM t
+SELECT toTypeName(upper(lc)) FROM t
+SELECT toTypeName(substring(s, 1, 2)) FROM t
+SELECT toTypeName(round(f64)) FROM t
+SELECT toTypeName(round(d, 1)) FROM t
+SELECT toTypeName(greatest(i8, u8)) FROM t
+SELECT toTypeName(least(i32, f32)) FROM t
+SELECT toTypeName(sqrt(u8)) FROM t
+# Aggregates.
+SELECT toTypeName(count(*)) FROM t
+SELECT toTypeName(count(ni)) FROM t
+SELECT toTypeName(sum(i8)) FROM t
+SELECT toTypeName(sum(u32)) FROM t
+SELECT toTypeName(sum(f32)) FROM t
+SELECT toTypeName(sum(d)) FROM t
+SELECT toTypeName(sum(ni)) FROM t
+SELECT toTypeName(avg(i32)) FROM t
+SELECT toTypeName(avg(d)) FROM t
+SELECT toTypeName(avg(ni)) FROM t
+SELECT toTypeName(min(s)) FROM t
+SELECT toTypeName(max(lc)) FROM t
+SELECT toTypeName(max(ns)) FROM t
+SELECT toTypeName(min(dt)) FROM t
+SELECT toTypeName(sum(i8) + 1) FROM t
+SELECT toTypeName(count(*) + sum(u8)) FROM t
+SELECT toTypeName(sum(NULL)) FROM t
+# GROUP BY.
+SELECT toTypeName(u8) FROM t GROUP BY u8
+SELECT toTypeName(u8 + 1) FROM t GROUP BY u8
+SELECT toTypeName(ni), toTypeName(count(*)) FROM t GROUP BY ni
+SELECT toTypeName(s) FROM t GROUP BY s HAVING count(*) > 0
+SELECT toTypeName(i8 + 1) FROM t GROUP BY i8 + 1
+SELECT toTypeName(max(ni) + 1) FROM t GROUP BY s
+# Windows.
+SELECT toTypeName(row_number() OVER ()) FROM t
+SELECT toTypeName(rank() OVER (ORDER BY i8)) FROM t
+SELECT toTypeName(dense_rank() OVER (ORDER BY i8)) FROM t
+SELECT toTypeName(percent_rank() OVER (ORDER BY i8)) FROM t
+SELECT toTypeName(cume_dist() OVER (ORDER BY i8)) FROM t
+SELECT toTypeName(ntile(2) OVER (ORDER BY i8)) FROM t
+SELECT toTypeName(first_value(s) OVER (ORDER BY i8)) FROM t
+SELECT toTypeName(last_value(ni) OVER (ORDER BY i8)) FROM t
+SELECT toTypeName(nth_value(u16, 1) OVER (ORDER BY i8)) FROM t
+SELECT toTypeName(sum(i8) OVER ()) FROM t
+SELECT toTypeName(count(*) OVER (PARTITION BY s)) FROM t
+SELECT toTypeName(avg(f32) OVER (ORDER BY i8)) FROM t
+# Subqueries.
+SELECT toTypeName((SELECT 1))
+SELECT toTypeName((SELECT s FROM t))
+SELECT toTypeName((SELECT ns FROM t))
+SELECT toTypeName((SELECT count(*) FROM t))
+SELECT toTypeName(1 IN (SELECT 1))
+SELECT toTypeName(ni IN (SELECT k FROM u)) FROM t
+SELECT toTypeName(EXISTS (SELECT 1))
+SELECT toTypeName(x) FROM (SELECT 1 AS x)
+SELECT toTypeName(x), toTypeName(y) FROM (SELECT i8 + 1 AS x, ns AS y FROM t)
+SELECT toTypeName(x) FROM (SELECT sum(u8) AS x FROM t)
+SELECT toTypeName(x) FROM (SELECT * FROM (SELECT 300 AS x))
+SELECT toTypeName(q.x) FROM (SELECT 1.5 AS x) AS q
+SELECT toTypeName((SELECT x FROM (SELECT 1 AS x)))
+SELECT toTypeName((SELECT max(w.x) FROM w WHERE w.k = u.k)) FROM u
+SELECT toTypeName(x), toTypeName(ns), toTypeName(y) FROM vw
+SELECT toTypeName(vw.x), toTypeName(u.w) FROM vw RIGHT JOIN u ON vw.x = u.k
+# Set operations.
+SELECT toTypeName(x) FROM (SELECT 1 AS x UNION ALL SELECT 300)
+SELECT toTypeName(x) FROM (SELECT 1 AS x UNION ALL SELECT -1)
+SELECT toTypeName(x) FROM (SELECT 1 AS x UNION ALL SELECT 'a')
+SELECT toTypeName(x) FROM (SELECT 1 AS x UNION ALL SELECT NULL)
+SELECT toTypeName(x) FROM (SELECT 1 AS x UNION ALL SELECT 'a' UNION ALL SELECT NULL)
+SELECT toTypeName(x) FROM (SELECT 1 AS x UNION DISTINCT SELECT 1.5)
+SELECT toTypeName(x) FROM (SELECT 1 AS x EXCEPT SELECT -1)
+SELECT toTypeName(x) FROM (SELECT s AS x FROM t UNION ALL SELECT v FROM u)
+SELECT toTypeName(x) FROM (SELECT ni AS x FROM t UNION ALL SELECT 1)
+SELECT toTypeName(x) FROM (SELECT 1 AS x INTERSECT SELECT 1)
+SELECT toTypeName(x), toTypeName(y) FROM (SELECT 1 AS x, 'a' AS y UNION ALL SELECT 2.5, NULL)
+# Common table expressions.
+WITH c AS (SELECT 1 AS x) SELECT toTypeName(x) FROM c
+WITH c AS (SELECT ns AS x FROM t) SELECT toTypeName(x) FROM c
+WITH c AS (SELECT 1 AS x), d AS (SELECT x + 1 AS y FROM c) SELECT toTypeName(y) FROM d
+WITH RECURSIVE r AS (SELECT 1 AS x UNION ALL SELECT x + 1 FROM r WHERE x < 3) SELECT toTypeName(x) FROM r LIMIT 1
+WITH RECURSIVE r AS (SELECT 1 AS x UNION ALL SELECT -x FROM r WHERE x < 0) SELECT toTypeName(x) FROM r LIMIT 1
+WITH RECURSIVE r AS (SELECT 1 AS x UNION ALL SELECT x * 2.5 FROM r WHERE x < 3) SELECT toTypeName(x) FROM r LIMIT 1
+WITH RECURSIVE r AS (SELECT 1 AS x, 'a' AS y UNION ALL SELECT x + 1, y || 'b' FROM r WHERE x < 3) SELECT toTypeName(x), toTypeName(y) FROM r LIMIT 1
+WITH RECURSIVE r AS (SELECT 1 AS x UNION ALL SELECT 'a' FROM r WHERE x < 0) SELECT toTypeName(x) FROM r LIMIT 1
+WITH c AS (SELECT 1 AS k) SELECT toTypeName(c.k) FROM u LEFT JOIN c ON u.k = c.k
+# Joins.
+SELECT toTypeName(i32), toTypeName(v) FROM t JOIN u ON t.i32 = u.k
+SELECT toTypeName(i32), toTypeName(v), toTypeName(w) FROM t LEFT JOIN u ON t.i32 = u.k
+SELECT toTypeName(i32), toTypeName(w) FROM t RIGHT JOIN u ON t.i32 = u.k
+SELECT toTypeName(i32), toTypeName(w) FROM t FULL JOIN u ON t.i32 = u.k
+SELECT toTypeName(k), toTypeName(u.k), toTypeName(w.k) FROM u JOIN w USING (k)
+SELECT toTypeName(k), toTypeName(u.k), toTypeName(w.k) FROM u LEFT JOIN w USING (k)
+SELECT toTypeName(k), toTypeName(u.k), toTypeName(w.k) FROM u RIGHT JOIN w USING (k)
+SELECT toTypeName(k), toTypeName(u.k), toTypeName(w.k) FROM u FULL JOIN w USING (k)
+SELECT toTypeName(x) FROM u LEFT JOIN w ON u.k = w.k
+SELECT toTypeName(q.y) FROM u LEFT JOIN (SELECT 1 AS y) AS q ON u.k = q.y
+SELECT toTypeName(count(w.x)) FROM u LEFT JOIN w ON u.k = w.k
+SELECT toTypeName(k), toTypeName(z.k) FROM u JOIN w USING (k) LEFT JOIN (SELECT 3 AS k) AS z USING (k)
+SELECT toTypeName(k), toTypeName(u.k) FROM (SELECT 3 AS k) AS z RIGHT JOIN u USING (k)
+SELECT toTypeName(k) FROM u JOIN (SELECT 'a' AS k) AS z USING (k)

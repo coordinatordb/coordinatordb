@@ -1,0 +1,66 @@
+---
+title: "Array Type"
+description: "Store typed homogeneous arrays and nested multi-dimensional arrays using Array(T)."
+---
+
+`Array(T)` stores an ordered, variable-length sequence of elements of type `T`. Arrays can hold scalars, `Nullable` elements, tuples, maps, or other arrays (`Array(Array(T))`) up to the maximum type nesting depth.
+
+## Syntax and Literals
+
+The family name `Array` is matched **case-insensitively**. Construct array literals using square brackets `[...]` or the `array(...)` function:
+
+```sql
+CREATE TABLE events (
+    id UInt64,
+    tags Array(String),
+    scores Array(Float32),
+    matrix Array(Array(Int32))
+) ENGINE = MergeColumns
+ORDER BY id;
+
+INSERT INTO events VALUES
+    (1, ['web', 'checkout'], [0.9, 0.75], [[1, 2], [3, 4]]),
+    (2, [], [1.0], []);
+
+SELECT
+    id,
+    tags[1] AS first_tag,
+    tags.size0 AS tag_count,
+    array_map(x -> x * 100, scores) AS pct_scores
+FROM events
+ORDER BY id;
+```
+
+| id | first_tag | tag_count | pct_scores |
+| ---: | --- | ---: | --- |
+| 1 | web | 2 | `[89.99999761581421,75]` |
+| 2 |  | 0 | `[100]` |
+
+> **1-based indexing:** Array indexing `arr[i]` and `array_element(arr, i)` are **1-based** (`arr[1]` is the first element). Negative indexes count from the end (`arr[-1]` is the last element). An out-of-bounds index returns the element type's default value (`0`, `''`, `NULL`, etc.).
+
+## Default Values, Nullability, and Empty Arrays
+
+- **Default value**: `[]` (empty array).
+- **Empty array literal**: `[]` has type `Array(Nothing)`. When inserted into a typed column or combined with a typed array (for example, in `CASE` or `UNION ALL`), `Array(Nothing)` widens automatically to `Array(T)`.
+- **No `Nullable(Array(T))`**: An `Array` itself cannot be placed inside `Nullable` (`INVALID_TYPE_DEFINITION`). Instead, make the elements nullable (`Array(Nullable(T))`), or use an empty array `[]` to represent absence.
+- **Element supertype**: An array literal `[1, 300, NULL]` infers its element type as the least supertype of all items (`Array(Nullable(UInt16))`). If items have no lossless common supertype (for example, `[1, 'a']`), the element type becomes a `Variant` (`Array(Variant(String, UInt8))`).
+
+## Array Subcolumns
+
+Arrays expose length and element subcolumns using dot notation:
+
+- `arr.size0`: Number of elements in the outermost array (`UInt64`).
+- `matrix.size1`: Lengths of inner arrays in an `Array(Array(T))` (`Array(UInt64)`). In general, `sizeN` counts the length at nesting depth `N` (0-based across arrays and maps).
+- **Element subcolumns**: Accessing a subcolumn of `T` on `Array(T)` lifts it over every element — for example, `tags.size` on `Array(String)` returns `Array(UInt64)`, and `opt.null` on `Array(Nullable(Int64))` returns `Array(UInt8)`.
+
+## Comparisons and Functions
+
+- Arrays compare lexicographically element by element when their element types are comparable.
+- Use higher-order and utility functions such as `array_map`, `array_filter`, `array_fold`, `array_distinct`, `array_sort`, `array_contains`, `array_slice`, `array_concat`, `array_intersect`, and `array_expand_rows` to transform arrays.
+
+## See Also
+
+- [Array Functions](../functions/array.mdx)
+- [Lambda Functions](../functions/lambda.mdx)
+- [Nested Type](./nested.mdx)
+- [Subcolumns](../expressions/subcolumns.mdx)

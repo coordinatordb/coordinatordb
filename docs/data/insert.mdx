@@ -1,0 +1,134 @@
+---
+title: "Inserting Data"
+description: "Load rows into tables using INSERT INTO ... VALUES, INSERT INTO ... SELECT, and streaming formatted INSERT statements."
+---
+
+CoordinatorDB supports appending rows to tables with `INSERT INTO ... VALUES`, `INSERT INTO ... SELECT`, and streaming `INSERT INTO ... FORMAT`. All three paths enforce column types, `DEFAULT` expressions, generated columns, and table constraints before publishing data.
+
+## Quick Examples
+
+```sql
+CREATE TABLE orders (
+    id UInt64,
+    customer String,
+    amount Decimal(10, 2),
+    created_at DateTime DEFAULT now()
+) ENGINE = MergeColumns ORDER BY id;
+
+-- Insert explicit rows
+INSERT INTO orders (id, customer, amount)
+VALUES (1, 'Alice', 49.95), (2, 'Bob', 120.00);
+```
+
+Insert from an external CSV file:
+
+```sql
+INSERT INTO orders (id, customer, amount)
+SELECT id, customer, amount
+FROM file('orders.csv', 'csv_with_column_names');
+```
+
+## INSERT Forms
+
+### `INSERT INTO ... VALUES`
+
+Use `VALUES` for small batches or SQL expressions:
+
+```sql
+INSERT INTO orders (id, customer, amount)
+VALUES (3, 'Carol', 85.50), (4, 'Dave', 19.99);
+```
+
+You can omit the column list when supplying values for every non-generated stored column in table definition order.
+
+### `INSERT INTO ... SELECT`
+
+Use `SELECT` to load from another table, a view, a dictionary, `numbers()`, `file()`, `url()`, or `format()`:
+
+```sql
+CREATE TABLE archive_orders (
+    id UInt64,
+    customer String,
+    amount Decimal(10, 2)
+) ENGINE = MergeColumns ORDER BY id;
+
+INSERT INTO archive_orders
+SELECT id, customer, amount
+FROM orders
+WHERE amount >= 50.00;
+```
+
+Reading and inserting into the same table is safe: the `SELECT` reads a pinned snapshot taken before the `INSERT` starts, so newly inserted rows are never re-read by the same statement.
+
+### `INSERT INTO ... FORMAT`
+
+Stream data directly into a table in any supported input format (`csv`, `tsv`, `json_lines`, `parquet`, `arrow_stream`, `arrow_file`, `binary_column_blocks`, `binary_rows`, `message_pack`, `protobuf`, `numpy`, `regexp`, `sql_values`, and header variants).
+
+Inline in SQL (text formats):
+
+```sql
+INSERT INTO orders (id, customer, amount) FORMAT json_lines
+{"id": 5, "customer": "Eve", "amount": 64.00}
+{"id": 6, "customer": "Frank", "amount": 12.50}
+```
+
+From stdin via the CLI (text or binary formats):
+
+```console
+cat orders.parquet | coordinator-db --query "INSERT INTO orders (id, customer, amount) FORMAT parquet"
+```
+
+Over the HTTP API:
+
+```console
+curl -X POST --data-binary @orders.jsonl \
+  "http://127.0.0.1:7402/?query=INSERT%20INTO%20orders%20(id,%20customer,%20amount)%20FORMAT%20json_lines"
+```
+
+To reshape or filter incoming formatted rows before storing them, combine `INSERT INTO ... SELECT ... FROM input(...) FORMAT ...`. See [Streaming Input](sources/streaming_input.mdx).
+
+## Omitted, Default, and Generated Columns
+
+When an `INSERT` specifies a subset of columns, or a format omits optional fields (such as `json_lines` or `protobuf`):
+
+- Columns with a `DEFAULT expr` evaluate that expression for each row.
+- Columns without a `DEFAULT` receive their data type's default value (`0`, `''`, `NULL` for `Nullable`, empty array `[]`, etc.).
+- `REALIZED` generated columns are computed automatically during `INSERT` and stored on disk; do not list them as target columns.
+- `ALIAS` columns are virtual and computed on read; do not insert into them.
+- Named `CHECK` constraints are validated for every row before append (`false` or `NULL` fails the check).
+
+## Engine Publication and Atomicity
+
+How rows become visible and what happens on error depends on the target table engine:
+
+| Aspect | `MergeColumns` | `Memory` |
+|---|---|---|
+| Buffering | Buffers up to `max_insert_batch_rows` (default `1,048,449`) per part, sorts each block by `ORDER BY`, and writes temporary parts | Buffers all columns for the statement privately in RAM |
+| Visibility | Publishes all staged parts of a single `INSERT` together in one snapshot swap at statement end | Publishes the new block version atomically at statement end after durable journal sync |
+| Failure behavior | Unpublished staged parts are discarded; committed intents ensure recovery either keeps or removes a multi-part insert atomically | Failed statements discard all unpublished rows; constraint violations roll back the entire statement |
+| Part limit | Fails with `TOO_MANY_PARTS` if active parts reach `part_limit` (default `3000`) | No part limit; optional `max_rows` / `max_bytes` caps trim oldest blocks after publication |
+| Constraints | Enforces `CHECK` constraints | Enforces `CHECK`, `UNIQUE`, and `FOREIGN KEY` (when no row/byte caps or TTL are active) |
+
+> Prefer larger batches (tens of thousands to hundreds of thousands of rows per `INSERT`) when loading into `MergeColumns`. Many tiny single-row inserts create many small parts and increase background merge work.
+
+## Formatting and Format Options
+
+Statement-level `SETTINGS` or session `SET` commands configure format-specific options (such as `regexp_pattern`, `protobuf_schema`, or `max_input_temp_file_bytes`):
+
+```console
+coordinator-db --query "CREATE TABLE logs (level String, msg String) ENGINE = MergeColumns ORDER BY level"
+cat app.log | coordinator-db \
+  --regexp_pattern 'level=(\w+) msg=(.*)' \
+  --query "INSERT INTO logs FORMAT regexp"
+```
+
+For seekable formats streamed over stdin or HTTP (`arrow_file`, `parquet`, and Fortran-order `numpy`), CoordinatorDB spools the incoming stream to a bounded temporary file limited by `max_input_temp_file_bytes` (default `1 GiB`; set `0` to disable spooling).
+
+## See Also
+
+- [INSERT Statement Reference](../sql/statements/insert.mdx)
+- [Streaming Input](sources/streaming_input.mdx)
+- [Data Formats](formats/overview.mdx)
+- [MergeColumns Engine](../storage/engines/mergecolumns.mdx)
+- [Memory Engine](../storage/engines/memory.mdx)
+- [HTTP Streaming](../clients/http/streaming.mdx)

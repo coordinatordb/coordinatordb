@@ -1,0 +1,294 @@
+/*! Route parsed statements through the catalog, planner, and storage interfaces. */
+use crate::engine::SqlEngine;
+use coordinator_catalog::{Catalog, flatten_nested_columns};
+use coordinator_sql::{CreateTableBody, Statement, parse};
+use coordinator_types::{Error, ErrorCode, QueryResult, Result};
+impl SqlEngine {
+    pub(crate) fn run_statement(
+        &mut self,
+        statement: &Statement,
+        source: &str,
+    ) -> Result<Option<QueryResult>> {
+        if let Some(outcome) = crate::system_db::system_ddl(statement, &self.snapshot) {
+            return outcome.map(|()| None);
+        }
+        self.authorize_statement(statement)?;
+        match statement {
+            Statement::CreateDatabase(create) => {
+                self.catalog.create_database(create)?;
+                self.refresh_snapshot();
+                Ok(None)
+            }
+            Statement::DropDatabase(drop) => {
+                let Some(db) = self.db_of_schema(&drop.name) else {
+                    return if drop.if_exists {
+                        Ok(None)
+                    } else {
+                        Err(Error::new(
+                            ErrorCode::UnknownDatabase,
+                            format!("Unknown database {}", drop.name),
+                        ))
+                    };
+                };
+                let removed: std::collections::BTreeSet<u128> = self
+                    .snapshot
+                    .tables_in(db)?
+                    .into_iter()
+                    .map(|table| table.storage.table_id)
+                    .collect();
+                if let Some(child) = self.snapshot.tables()?.into_iter().find(|table| {
+                    !removed.contains(&table.storage.table_id)
+                        && table.constraints.foreign_keys.iter().any(|key| {
+                            key.parent_uuid.is_some_and(|parent| removed.contains(&parent))
+                        })
+                }) {
+                    return Err(Error::new(
+                        ErrorCode::DependentObjectsExist,
+                        format!("Table {} has a FOREIGN KEY dependent on this database", child.name),
+                    ));
+                }
+                // DROP SYNC must not wait for its own statement pin.
+                for table in self.snapshot.tables_in(db)? {
+                    crate::background::cancel_table_maintenance(
+                        &self.session,
+                        table.storage.table_id,
+                    );
+                }
+                self.session.unpin_snapshot();
+                self.catalog.drop_database(db, drop.sync)?;
+                self.refresh_snapshot();
+                Ok(None)
+            }
+            Statement::UseDatabase(name) => {
+                self.use_database(name)?;
+                Ok(None)
+            }
+            Statement::RenameTable { from, to } => {
+                let from_db = self.alter_target_db(from)?;
+                let to_db = self.explicit_target(to)?;
+                self.catalog.rename_table_with_validation(
+                    from_db,
+                    &from.name,
+                    to_db,
+                    &to.name,
+                    |snapshot, view| {
+                        // The binder resolves ambiguous IN names column-first. Check
+                        // those cycles against the proposed identity, while preserving
+                        // native RENAME of views with unrelated missing dependencies.
+                        match self.planner.view_columns_with_resources(
+                            snapshot,
+                            view,
+                            self.statement_input_resources(),
+                        ) {
+                            Err(error) if error.error_code() == ErrorCode::CircularReference => {
+                                Err(error)
+                            }
+                            _ => Ok(()),
+                        }
+                    },
+                )?;
+                self.refresh_snapshot();
+                Ok(None)
+            }
+            Statement::CreateTable(create) => match &create.body {
+                CreateTableBody::AsSelect(select) => self.exec_ctas(create, select, source),
+                _ => {
+                    if let Some(flat) = flatten_nested_columns(source)? {
+                        let parsed = parse(&flat)?;
+                        let Statement::CreateTable(create) = &parsed.statements[0] else {
+                            return Err(Error::internal("Invalid flattened table definition"));
+                        };
+                        self.create_table(create)?;
+                    } else {
+                        self.create_table(create)?;
+                    }
+                    Ok(None)
+                }
+            },
+            Statement::CreateView(create) => {
+                self.create_view(create)?;
+                Ok(None)
+            }
+            Statement::CreateDictionary(create) => {
+                let db = self.explicit_target(&create.name)?;
+                self.catalog.create_dictionary(db, create)?;
+                self.refresh_snapshot();
+                Ok(None)
+            }
+            Statement::CreateIndex(create) => {
+                self.create_index(create)?;
+                Ok(None)
+            }
+            Statement::Drop(drop) => {
+                self.exec_drop(drop)?;
+                Ok(None)
+            }
+            Statement::ChangeTable(alter) => {
+                let db = self.alter_target_db(&alter.name)?;
+                self.refuse_view_alter(db, alter)?;
+                self.exec_change(db, alter)?;
+                Ok(None)
+            }
+            Statement::Truncate { table, if_exists } => {
+                self.exec_truncate(table, *if_exists)?;
+                Ok(None)
+            }
+            Statement::Update(update) => {
+                self.exec_lightweight_update(update)?;
+                Ok(None)
+            }
+            Statement::Delete(delete) => {
+                self.exec_lightweight_delete(delete)?;
+                Ok(None)
+            }
+            Statement::Optimize { table, final_ } => {
+                self.exec_optimize(table, *final_)?;
+                Ok(None)
+            }
+            Statement::System { action, table } => {
+                self.exec_system(*action, table.as_ref())?;
+                Ok(None)
+            }
+            Statement::Set(settings) => {
+                self.exec_set(settings)?;
+                Ok(None)
+            }
+            Statement::ShowTables(show) => self.exec_show_tables(show),
+            Statement::ShowDatabases(show) => self.exec_show_databases(show),
+            Statement::ShowCreate(object) => self.exec_show_create(object),
+            Statement::Describe(name) => self.exec_describe(name),
+            Statement::Exists(object) => self.exec_exists(object),
+            Statement::KillMutation { selection, mode } => {
+                self.exec_kill_mutation(selection, *mode).map(Some)
+            }
+            Statement::Select(_) | Statement::Insert(_) | Statement::Explain(_) => {
+                self.plan_and_collect(statement)
+            }
+            Statement::Begin => Err(Error::new(
+                ErrorCode::UnsupportedFeature,
+                "Transactions are not supported.",
+            )),
+            Statement::Commit | Statement::Rollback => Err(Error::new(
+                ErrorCode::InvalidTransactionState,
+                "There is no current transaction.",
+            )),
+        }
+    }
+    /** Check the write or administrative right before any catalog or storage change begins. */
+    fn authorize_statement(&self, statement: &Statement) -> Result<()> {
+        use coordinator_plan::Privilege;
+        let check = |privilege, name: &coordinator_sql::QualifiedName| {
+            self.statement_access().check_statement(
+                privilege,
+                target_database(&self.current_name, name),
+                &name.name,
+            )
+        };
+        match statement {
+            Statement::Insert(insert) => check(Privilege::Insert, &insert.table)?,
+            Statement::Update(update) => check(Privilege::Update, &update.table)?,
+            Statement::Delete(delete) => check(Privilege::Delete, &delete.table)?,
+            Statement::Truncate { table, .. } => check(Privilege::Delete, table)?,
+            Statement::CreateTable(create) => check(Privilege::Create, &create.name)?,
+            Statement::CreateView(create) => check(Privilege::Create, &create.name)?,
+            Statement::CreateDictionary(create) => {
+                check(Privilege::Create, &create.name)?;
+                check(Privilege::Select, &create.source)?;
+            }
+            Statement::CreateIndex(create) => check(Privilege::Create, &create.table)?,
+            Statement::CreateDatabase(create) => self.statement_access().check_statement(
+                Privilege::Create,
+                &create.name,
+                &create.name,
+            )?,
+            Statement::DropDatabase(drop) => self.statement_access().check_statement(
+                Privilege::Drop,
+                &drop.name,
+                &drop.name,
+            )?,
+            Statement::Drop(drop) => check(Privilege::Drop, drop.table.as_ref().unwrap_or(&drop.name))?,
+            Statement::RenameTable { from, to } => {
+                check(Privilege::Change, from)?;
+                check(Privilege::Create, to)?;
+            }
+            Statement::ChangeTable(change) => check(Privilege::Change, &change.name)?,
+            Statement::Optimize { table, .. } => check(Privilege::Optimize, table)?,
+            Statement::System { table, .. } => {
+                if let Some(table) = table {
+                    check(Privilege::System, table)?;
+                } else {
+                    self.statement_access().check_statement(
+                        Privilege::System,
+                        &self.current_name,
+                        "*",
+                    )?;
+                }
+            }
+            Statement::KillMutation { .. } => self.statement_access().check_statement(
+                Privilege::System,
+                &self.current_name,
+                "*",
+            )?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub(crate) fn run_statement_with_finish(
+        &mut self,
+        statement: &Statement,
+        source: &str,
+        finish: bool,
+    ) -> Result<Option<QueryResult>> {
+        if matches!(statement, Statement::Insert(_)) {
+            self.authorize_statement(statement)?;
+            self.plan_and_collect_with_finish(statement, finish)
+        } else {
+            self.run_statement(statement, source)
+        }
+    }
+
+    pub(crate) fn plan_and_collect(
+        &mut self,
+        statement: &Statement,
+    ) -> Result<Option<QueryResult>> {
+        self.plan_and_collect_with_finish(statement, true)
+    }
+
+    fn plan_and_collect_with_finish(
+        &mut self,
+        statement: &Statement,
+        finish: bool,
+    ) -> Result<Option<QueryResult>> {
+        let plan = self.planner.plan_for_snapshot(
+            statement,
+            &self.snapshot,
+            self.statement_input_resources(),
+            self.statement_access(),
+            Some(coordinator_storage::StorageView { session: &self.session }),
+        )?;
+        let result = self.execute_plan_collect(&plan);
+        let rows = match result {
+            Ok(rows) => {
+                if plan.mutates && finish {
+                    self.session.finish_statement()?;
+                }
+                rows
+            }
+            Err(error) => {
+                self.session.abort_statement();
+                return Err(error);
+            }
+        };
+        Ok(Some(QueryResult {
+            columns: plan.result_columns,
+            types: plan.result_types,
+            rows,
+        }))
+    }
+}
+
+/** Resolve an ACL target without allocating a database name for every statement. */
+fn target_database<'a>(current: &'a str, name: &'a coordinator_sql::QualifiedName) -> &'a str {
+    name.schema.as_deref().unwrap_or(current)
+}

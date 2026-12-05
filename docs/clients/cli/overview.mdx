@@ -1,0 +1,114 @@
+---
+title: "CLI Client Overview"
+description: "Run interactive SQL sessions and batch scripts using coordinator-db client and query mode."
+---
+
+The `coordinator-db` executable provides both an interactive SQL console (`coordinator-db client`) and a non-interactive batch mode (`coordinator-db --query`, `--queries-file`, positional SQL, or piped stdin). Both modes talk to a running server over CoordinatorDB's native TCP protocol.
+
+## Interactive Console
+
+Start an interactive session against the default local server (`coordinatordb://default@127.0.0.1:7400/default`):
+
+```bash
+coordinator-db client
+```
+
+Or pass an explicit `coordinatordb://` connection string:
+
+```bash
+coordinator-db client 'coordinatordb://analyst@127.0.0.1:7400/analytics' --ask-password
+```
+
+The client prints its connection banner to `stderr`, keeping `stdout` clean for query output:
+
+```text
+coordinator-db client version 0.1.0 (official build).
+Connecting to 127.0.0.1:7400.
+Connected to coordinator-db server version 0.1.0.
+coordinator-db SQL console. Type help for commands.
+analytics> SELECT 1 + 1 AS two
+┌─two─┐
+│   2 │
+└─────┘
+
+1 row in set. Elapsed: 0.001 sec.
+
+analytics> exit
+```
+
+Key interactive behaviors:
+
+- **Stateful session:** `USE`, `SET`, and `TEMPORARY` tables persist for the lifetime of the connection.
+- **Default output:** Compact `table` format followed by the row count and round-trip elapsed time.
+- **Error recovery:** SQL errors print one coded line to `stderr` and return immediately to the prompt.
+- **Built-in tooling:** Server-backed Tab completion, persistent history in `~/cdb-client-history`, built-in `help` manual, and `\G` vertical output.
+
+## Batch Mode
+
+Run SQL non-interactively from the command line, files, or standard input:
+
+```bash
+# Create and populate a sample table
+coordinator-db \
+  -q "CREATE TABLE users (id UInt64, name String) ENGINE = MergeColumns ORDER BY id" \
+  -q "INSERT INTO users VALUES (1, 'Alice'), (2, 'Bob')"
+
+# Single or repeated --query flags (run in order on one session)
+coordinator-db -q "CREATE TEMPORARY TABLE nums (n UInt64)" -q "INSERT INTO nums VALUES (1), (2)" -q "SELECT sum(n) FROM nums"
+
+# Positional SQL string
+coordinator-db "SELECT count() FROM users"
+
+# One or more SQL script files (run in argument order)
+coordinator-db --queries-file schema.sql --queries-file seed.sql
+
+# Piped standard input
+printf 'SELECT 1;\nSELECT 2;\n' | coordinator-db client
+```
+
+Key batch behaviors:
+
+- **Multiple statements:** Semicolon-separated statements execute sequentially on one connection, sharing session state.
+- **Default output:** Undecorated `tsv` with no banner, prompt, header, or elapsed-time summary.
+- **Error handling:** Execution stops at the first SQL error and exits with status `1`. Earlier completed statements keep their effects. Pass `--ignore-error` to report errors to `stderr`, skip to the next statement, continue executing, and exit with status `0`.
+
+## Running a Batch Prelude Before Interactive Mode
+
+Pass `--interactive` to execute batch SQL first and then enter the interactive console on the same connection:
+
+```bash
+coordinator-db --queries-file setup_temp.sql --interactive
+```
+
+Piped input also works with `--interactive` on Unix: after executing stdin, `coordinator-db` reopens `/dev/tty` and starts the interactive prompt with the session state intact.
+
+## Streaming Formatted Inserts from Stdin
+
+In batch mode, formatted `INSERT` statements automatically stream raw data from piped stdin in 64 KiB frames without hitting the single-statement `max_message_size` limit:
+
+```bash
+cat users.csv | coordinator-db --query "INSERT INTO users FORMAT csv"
+cat users.parquet | coordinator-db --query "INSERT INTO users FORMAT parquet"
+```
+
+## Error Format and Exit Codes
+
+Every CLI and server error prints as a single line on `stderr` with its permanent numeric code and name, with control characters escaped:
+
+```text
+CoordinatorDB::Exception [code=1002 name=UNKNOWN_TABLE]: Unknown table nope
+```
+
+| Exit Code | Meaning |
+| --- | --- |
+| `0` | Help or version printed, interactive session ended normally, batch SQL succeeded, or batch errors were ignored with `--ignore-error`. |
+| `1` | Invalid arguments or configuration, connection/I/O/protocol failure, refused authentication/hello, or the first unignored batch SQL error. |
+
+## See Also
+
+- [CLI Arguments and Options](./arguments.mdx)
+- [Interactive Console Commands](./commands.mdx)
+- [CLI Output Formats](./output_formats.mdx)
+- [Multiline Editing and History](./editing.mdx)
+- [Autocomplete and Syntax Highlighting](./autocomplete.mdx)
+- [Connecting to CoordinatorDB](../connecting.mdx)

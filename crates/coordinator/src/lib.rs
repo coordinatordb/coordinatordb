@@ -1,0 +1,407 @@
+/*!
+ * CoordinatorDB's public facade: typed query results and one connection API.
+ *
+ * A data directory contains several named databases. Each connection starts in
+ * `default`; `CREATE DATABASE` adds a database and `USE` selects one for that connection.
+ * Every statement executes independently. Table definitions persist as SQL metadata;
+ * MergeColumns stores column parts and Memory keeps RAM blocks with a durable journal.
+ *
+ * # Examples
+ *
+ * ```
+ * use coordinator::{Connection, DataType, ErrorCode, Value};
+ * # fn main() -> coordinator::Result<()> {
+ * let mut db = Connection::open_in_memory()?;
+ * db.execute("CREATE TABLE users(id Int64, name String) ORDER BY id;
+ *             INSERT INTO users VALUES (1, 'ada'), (2, 'grace');")?;
+ * let result = db.query("SELECT id, name FROM users ORDER BY id")?;
+ * assert_eq!(result.columns, ["id", "name"]);
+ * assert_eq!(result.types, [DataType::Int64, DataType::String]);
+ * assert_eq!(result.rows[1], [Value::Int64(2), Value::string("grace")]);
+ * let error = db.query("SELECT * FROM missing").unwrap_err();
+ * assert_eq!(error.error_code(), ErrorCode::UnknownTable);
+ * # Ok(())
+ * # }
+ * ```
+ */
+
+pub use coordinator_engine::{
+    ClientInfo, ConnectionSource, EngineConfig, INTERFACE_HTTP, INTERFACE_TCP, QUERY_SETTINGS,
+    Privilege, QueryCancellation, QueryId, QueryStream, SelectAccess, ServerContext, StatementPrefix,
+    StreamBatch, StreamBlock, StreamMetadata, SystemConnection, format_options_with_settings, is_query_setting,
+    parse_query_setting, thread_id,
+};
+pub use coordinator_fileformat::options::{
+    ArrowCompression, FormatOptions, MessagePackUuidFormat, ParquetCompression, RegexpValueFormat,
+};
+pub use coordinator_types::{
+    DataType, Error, ErrorCategory, ErrorCode, ErrorQueryContext, QueryResult, Result, Row, Value,
+};
+
+use coordinator_engine::Engine;
+use std::path::Path;
+
+/**
+ * One SQL session over a shared data directory or an isolated in-memory catalog.
+ *
+ * Calls require mutable access, so a connection executes one statement at a time.
+ * Connections to the same directory share its catalog and persistent table engines;
+ * the current database, temporary tables and statement settings belong to the session.
+ */
+pub struct Connection {
+    engine: Box<dyn Engine>,
+}
+
+impl Connection {
+    /**
+     * Open or create a data directory and load its database and table metadata.
+     *
+     * Definitions reside under `metadata/`; table UUIDs select directories under
+     * `store/`. The process holds `LOCK` while any connection uses the directory.
+     *
+     * # Errors
+     *
+     * Returns `IO_ERROR` for filesystem failures, `DATABASE_IN_USE` when another
+     * process owns the directory, or a format or definition error for corrupt metadata
+     * or parts. An unknown table engine returns `UNKNOWN_STORAGE`.
+     * `CONFIGURATION_ERROR` means the process maintenance pool or server-memory
+     * budget was already configured with non-default settings by
+     * [`open_with_config`](Connection::open_with_config).
+     *
+     * # Examples
+     *
+     * ```no_run
+     * use coordinator::Connection;
+     * let mut session = Connection::open(std::path::Path::new("data"))?;
+     * session.execute("CREATE DATABASE IF NOT EXISTS analytics")?;
+     * # Ok::<(), coordinator::Error>(())
+     * ```
+     */
+    pub fn open(path: &Path) -> Result<Connection> {
+        Ok(Connection {
+            engine: coordinator_engine::open(path)?,
+        })
+    }
+
+    /**
+     * Open `path` with process maintenance, memory, cache, and query-default `config`.
+     *
+     * The first open fixes the process-wide maintenance pool and server-memory budget.
+     * Later opens must use the same process settings; the part-cache capacity applies
+     * to each database's cache. External thresholds and query timeout are defaults for
+     * new connections and can be overridden through SQL `SET` and `SETTINGS`.
+     *
+     * # Errors
+     *
+     * Those of [`open`](Connection::open), or `CONFIGURATION_ERROR` when the pool or
+     * server-memory budget was already initialized with different settings.
+     */
+    pub fn open_with_config(path: &Path, config: EngineConfig) -> Result<Connection> {
+        Ok(Connection {
+            engine: coordinator_engine::open_with_config(path, config)?,
+        })
+    }
+
+    /**
+     * Open `path` with `config` and expose the server's live `connections` registry
+     * through `system.client_connections`. Embedded callers should use [`open_with_config`](Self::open_with_config).
+     *
+     * # Errors
+     *
+     * The same errors as [`open_with_config`](Self::open_with_config).
+     */
+    pub fn open_with_config_and_connections(
+        path: &Path,
+        config: EngineConfig,
+        connections: std::sync::Arc<dyn ConnectionSource>,
+    ) -> Result<Connection> {
+        Ok(Connection {
+            engine: coordinator_engine::open_with_config_and_connections(
+                path,
+                config,
+                connections,
+            )?,
+        })
+    }
+
+    /** Return the shared server state for creating lightweight independent sessions. */
+    pub fn server_context(&self) -> Result<ServerContext> {
+        self.engine
+            .server_context()
+            .ok_or_else(|| Error::internal("this engine does not provide a shared server context"))
+    }
+
+    /** Open an isolated session over shared server state without reopening the database. */
+    pub fn open_with_context(context: &ServerContext) -> Result<Connection> {
+        Ok(Connection {
+            engine: Box::new(context.connect()?),
+        })
+    }
+
+    /**
+     * Create an isolated in-memory data directory, with `default` selected.
+     *
+     * MergeColumns remains the default engine and uses memory-backed files. Explicit
+     * `ENGINE = Memory` tables use the Memory engine. Nothing survives the session.
+     *
+     * # Errors
+     *
+     * Returns initialization errors from the catalog or built-in engine registry, or
+     * `CONFIGURATION_ERROR` when the process maintenance pool already has non-default
+     * settings from [`open_with_config`](Connection::open_with_config).
+     *
+     * # Examples
+     *
+     * ```
+     * let mut session = coordinator::Connection::open_in_memory()?;
+     * assert_eq!(session.query("SELECT current_database()")?.rows[0][0], coordinator::Value::string("default"));
+     * # Ok::<(), coordinator::Error>(())
+     * ```
+     */
+    pub fn open_in_memory() -> Result<Connection> {
+        Ok(Connection {
+            engine: coordinator_engine::open_in_memory()?,
+        })
+    }
+
+    /** Install the SELECT authorization policy used by later statements. */
+    pub fn set_select_access(
+        &mut self,
+        access: std::sync::Arc<dyn coordinator_engine::SelectAccess>,
+    ) {
+        self.engine.set_select_access(access);
+    }
+
+    /** Restore independent request state without reopening shared server state. */
+    pub fn reset_for_request(
+        &mut self,
+        database: Option<&str>,
+        access: std::sync::Arc<dyn coordinator_engine::SelectAccess>,
+    ) -> Result<()> {
+        self.engine.reset_for_request(database, access)
+    }
+
+    /**
+     * Execute a SQL program and discard any result rows.
+     *
+     * The program is parsed before execution. Statements run in order and earlier
+     * successful statements keep their effects if a later one fails. MergeColumns
+     * and Memory publish INSERT at statement completion. A failure discards the
+     * unpublished statement parts or buffer, respectively.
+     *
+     * # Errors
+     *
+     * Returns the permanent code chosen where parsing, binding, constraint checking or
+     * storage fails. Use `error_code()` to identify the cause; messages are descriptive.
+     *
+     * # Examples
+     *
+     * ```
+     * let mut session = coordinator::Connection::open_in_memory()?;
+     * session.execute("CREATE TABLE t(n Int64); INSERT INTO t VALUES (1), (2)")?;
+     * let error = session.execute("INSERT INTO missing VALUES (3)").unwrap_err();
+     * assert_eq!(error.error_code(), coordinator::ErrorCode::UnknownTable);
+     * # Ok::<(), coordinator::Error>(())
+     * ```
+     */
+    pub fn execute(&mut self, sql: &str) -> Result<()> {
+        self.engine.execute(sql)
+    }
+
+    /**
+     * Execute a SQL program and return its last query result, including column types.
+     *
+     * Rows have a specified order only when the query uses `ORDER BY`.
+     *
+     * # Returns
+     *
+     * The last statement that produces a query result, even if a later statement
+     * produces none. A program without a query result returns empty column and row
+     * vectors. Read `Value` representations using the matching type.
+     *
+     * # Errors
+     *
+     * The same parsing, binding, evaluation, constraint and storage errors as `execute`.
+     *
+     * # Examples
+     *
+     * ```
+     * use coordinator::{Connection, DataType, Value};
+     * # fn main() -> coordinator::Result<()> {
+     * let mut session = Connection::open_in_memory()?;
+     * let result = session.query("CREATE TABLE t(n Int32);
+     *                             INSERT INTO t VALUES (3), (1), (2);
+     *                             SELECT n FROM t ORDER BY n DESC")?;
+     * assert_eq!(result.types, [DataType::Int32]);
+     * assert_eq!(result.rows, [[Value::Int64(3)], [Value::Int64(2)], [Value::Int64(1)]]);
+     * # Ok(())
+     * # }
+     * ```
+     */
+    pub fn query(&mut self, sql: &str) -> Result<QueryResult> {
+        self.engine.query(sql)
+    }
+
+    /** Run SQL with request-level settings below the statement's own `SETTINGS`. */
+    pub fn query_with_settings(
+        &mut self,
+        sql: &str,
+        settings: &[coordinator_engine::Setting],
+    ) -> Result<QueryResult> {
+        self.engine.query_with_settings(sql, settings)
+    }
+
+    /**
+     * Execute one statement with default request settings and pull owned result batches.
+     *
+     * # Errors
+     *
+     * Returns `SYNTAX_ERROR` for empty or multi-statement input and preserves the engine's
+     * code for planning, execution, memory, deadline, and cancellation failures.
+     *
+     * # Examples
+     *
+     * ```
+     * let mut db = coordinator::Connection::open_in_memory()?;
+     * let mut rows = db.query_stream("SELECT number FROM numbers(3)")?;
+     * assert_eq!(rows.metadata().columns, ["number"]);
+     * assert_eq!(rows.next_batch()?.unwrap().rows.len(), 3);
+     * assert!(rows.next_batch()?.is_none());
+     * # Ok::<(), coordinator::Error>(())
+     * ```
+     */
+    pub fn query_stream(&mut self, sql: &str) -> Result<Box<dyn QueryStream + '_>> {
+        self.query_stream_with_settings(sql, &[])
+    }
+
+    /**
+     * Execute exactly one statement with request settings and expose its schema before
+     * pulling bounded batches. A trailing `FORMAT` and its effective format options are
+     * returned in the metadata. Dropping an unfinished SELECT cleans up its statement state.
+     *
+     * # Errors
+     *
+     * The same errors as [`query_stream`](Self::query_stream), plus invalid request settings.
+     */
+    pub fn query_stream_with_settings(
+        &mut self,
+        sql: &str,
+        settings: &[coordinator_engine::Setting],
+    ) -> Result<Box<dyn QueryStream + '_>> {
+        self.engine.query_stream_with_settings(sql, settings)
+    }
+
+    /**
+     * Execute one read-only statement and pull owned result batches.
+     * The parsed statement kind enforces the restriction before dispatch.
+     *
+     * # Errors
+     *
+     * Returns `READ_ONLY` for a statement outside the read-only query surface and preserves
+     * all parsing, planning, execution, deadline, and cancellation errors of `query_stream`.
+     */
+    pub fn query_stream_readonly(&mut self, sql: &str) -> Result<Box<dyn QueryStream + '_>> {
+        self.engine.query_stream_readonly(sql)
+    }
+
+    /** Execute an already parsed statement and pull owned result batches. */
+    pub fn query_stream_parsed(
+        &mut self,
+        prefix: Option<StatementPrefix>,
+        sql: &str,
+        read_only: bool,
+    ) -> Result<Box<dyn QueryStream + '_>> {
+        self.engine.query_stream_parsed(prefix, sql, read_only)
+    }
+
+    /** Execute a statement prefix whose trailing input was already validated. */
+    pub fn query_stream_prefix(
+        &mut self,
+        prefix: Option<StatementPrefix>,
+        read_only: bool,
+    ) -> Result<Box<dyn QueryStream + '_>> {
+        self.engine.query_stream_prefix(prefix, read_only)
+    }
+
+    /** Execute one streaming INSERT batch and finish its statement only when asked. */
+    pub fn query_batch_with_settings(
+        &mut self,
+        sql: &str,
+        settings: &[coordinator_engine::Setting],
+        finish: bool,
+    ) -> Result<QueryResult> {
+        self.engine.query_batch_with_settings(sql, settings, finish)
+    }
+
+    /** Execute one decoded formatted INSERT batch without assembling a temporary table. */
+    pub fn query_batch_records_with_settings(
+        &mut self,
+        prefix: &str,
+        format: &str,
+        records: &[String],
+        settings: &[coordinator_engine::Setting],
+        finish: bool,
+    ) -> Result<QueryResult> {
+        self.engine
+            .query_batch_records_with_settings(prefix, format, records, settings, finish)
+    }
+
+    /** Execute one raw-record INSERT batch without generating SQL text. */
+    pub fn query_batch_raw_records_with_settings(
+        &mut self,
+        prefix: &str,
+        format: &str,
+        records: &[coordinator_fileformat::input::InputRecord],
+        settings: &[coordinator_engine::Setting],
+        finish: bool,
+    ) -> Result<QueryResult> {
+        self.engine
+            .query_batch_raw_records_with_settings(prefix, format, records, settings, finish)
+    }
+
+    /** Execute one binary `input(...)` batch without buffering the whole payload. */
+    pub fn query_batch_bytes_with_settings(
+        &mut self,
+        prefix: &str,
+        format: &str,
+        data: &[u8],
+        settings: &[coordinator_engine::Setting],
+        finish: bool,
+    ) -> Result<QueryResult> {
+        self.engine
+            .query_batch_bytes_with_settings(prefix, format, data, settings, finish)
+    }
+
+    /**
+     * Start a server query whose process row outlives execution until the response ends.
+     * The transport cancellation remains effective even if it is set before statement registration.
+     */
+    pub fn begin_query(
+        &mut self,
+        id: QueryId,
+        client: ClientInfo,
+        cancellation: QueryCancellation,
+    ) {
+        self.engine.begin_query(id, client, cancellation);
+    }
+
+    /** Mark the current server response sent and remove its process row. */
+    pub fn finish_query(&mut self) {
+        self.engine.finish_query();
+    }
+
+    /** Request cancellation of a running query in this process. */
+    pub fn cancel_query(&mut self, id: QueryId) -> bool {
+        self.engine.cancel_query(id)
+    }
+
+    /** Publish all batches of the current streaming statement. */
+    pub fn finish_batch(&mut self) -> Result<()> {
+        self.engine.finish_batch()
+    }
+
+    /** Discard all unpublished batches of the current streaming statement. */
+    pub fn abort_batch(&mut self) {
+        self.engine.abort_batch();
+    }
+}

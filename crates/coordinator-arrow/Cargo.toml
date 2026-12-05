@@ -1,0 +1,20 @@
+[package]
+name = "coordinator-arrow"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+coordinator-fileformat = { path = "../coordinator-fileformat" }
+coordinator-types = { path = "../coordinator-types" }
+coordinator-memory = { path = "../coordinator-memory" }
+arrow = { version = "=60.1.0", default-features = false, features = ["ipc", "ipc_compression"] }
+parquet = { version = "=60.1.0", default-features = false, features = ["arrow", "flate2-rust_backend", "zstd"] }
+bytes = "=1.12.1"
+
+[dev-dependencies]
+tempfile = "=3.27.0"
+flatbuffers = "=25.12.19"

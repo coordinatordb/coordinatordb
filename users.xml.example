@@ -1,0 +1,38 @@
+<coordinator>
+  <!-- Copy this file to users.xml beside config.xml. Replace the username and the
+       placeholder with a lowercase SHA-256 hash of a strong random password.
+       The file is read once at startup; restart the server after changing it. -->
+  <!-- Optional named roles. A role grants only the privileges listed in it.
+       Each privilege contains qualified table names; *.* grants every table.
+       SELECT also accepts <dictionary>database.name</dictionary>. -->
+  <roles>
+    <reader>
+      <select>
+        <table>default.events</table>
+      </select>
+    </reader>
+    <writer>
+      <select><table>*.*</table></select>
+      <insert><table>default.events</table></insert>
+      <update><table>default.events</table></update>
+      <delete><table>default.events</table></delete>
+    </writer>
+  </roles>
+  <users>
+    <default>
+      <password_sha256_hex>replace_with_64_lowercase_hex_characters</password_sha256_hex>
+      <!-- Optional SELECT allow-list. Omit <select> for full SELECT authority.
+      <select>
+        <table>default.events</table>
+        <table>analytics.public_view</table>
+        <dictionary>default.people</dictionary>
+      </select>
+      -->
+      <!-- Optional role assignments. When present, only roles and an explicit
+           legacy <select> list determine object access. Other privileges come
+           exclusively from roles. An empty <roles/> denies every object privilege.
+      <roles><role>reader</role><role>writer</role></roles>
+      -->
+    </default>
+  </users>
+</coordinator>

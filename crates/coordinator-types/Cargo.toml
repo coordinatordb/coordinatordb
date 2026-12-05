@@ -1,0 +1,13 @@
+[package]
+name = "coordinator-types"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+# Native stack capture behind system.errors; symbolization stays on its read path.
+[dependencies]
+backtrace = "0.3"
+uuid-simd = { version = "0.8", default-features = false, features = ["detect"] }

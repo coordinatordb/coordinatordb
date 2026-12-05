@@ -1,0 +1,26 @@
+SELECT * FROM VALUES('id UInt8, name String', (1, 'a'), (2, 'b')) ORDER BY id	UInt8	String\n1	a\n2	b
+SELECT * FROM SQLStandardValues((1, 'a'), (2, 'b')) ORDER BY c1	UInt8	String\n1	a\n2	b
+SELECT id, val FROM (VALUES (1, 'x'), (2, 'y')) AS t(id, val) ORDER BY id	UInt8	String\n1	x\n2	y
+unordered	SELECT * FROM numbers_mt(4)	UInt64\n0\n1\n2\n3
+SELECT * FROM zeros(3)	UInt8\n0\n0\n0
+unordered	SELECT * FROM zeros_mt(3)	UInt8\n0\n0\n0
+SELECT * FROM generateRandom('a UInt8', 1, 2, 3) LIMIT 3	UInt8\n168\n204\n213
+SELECT * FROM generateRandom('a Array(Int8)', 1, 10, 2) LIMIT 3	Array(Int8)\n[-37]\n[-33]\n[71]
+SELECT * FROM generateRandom(11) LIMIT 1	Int128	Decimal(76, 55)	Int256	UInt32	UInt256	Float64	Map(DateTime, Int128)	IPv6	Date32\n-77422512305044606600216318673365695785	-178276798036269625488.0220515892112491429818466547307797481494678716313923193	36368120999598076422295038178490120194013353260138466872851513353522727275230	2299358810	12701207658267404852859640589581641341858007661085134086312689265075880787713	-9.78063876538428e-227	{'2063-09-16 00:40:36':166979754159728572703419507823025932071}	8eff:8d3c:5a2c:fa5f:b2bf:2b0e:ff23:beb2	2143-03-03
+SELECT number FROM loop(numbers(3)) LIMIT 7	UInt64\n0\n1\n2\n0\n1\n2\n0
+SELECT * FROM null('x UInt8')	UInt8
+SELECT x FROM view(SELECT 3 AS x)	UInt8\n3
+SELECT number FROM viewIfPermitted(SELECT * FROM absent ELSE numbers(2)) ORDER BY number	!UNKNOWN_TABLE
+SELECT * FROM format(CSV, '1,2.5,true,2024-01-01,x\n')	Nullable(Int64)	Nullable(Float64)	Nullable(Bool)	Nullable(Date)	Nullable(String)\n1	2.5	true	2024-01-01	x
+SELECT * FROM format(JSONEachRow, '{"a":1,"b":"x"}\n{"a":2,"b":null}') ORDER BY a	Nullable(Int64)	Nullable(String)\n1	x\n2	\N
+SELECT * FROM format(JSONEachRow, '{"a":[1,2],"b":{"x":true}}')	Array(Nullable(Int64))	Tuple(x Nullable(Bool))\n[1,2]	(true)
+SELECT * FROM format(Values, 'a UInt8, b String', '(1,\'x\'),(2,\'y\')')	UInt8	String\n1	x\n2	y
+SELECT * FROM format(RowBinary, 'a UInt16, b UInt8', unhex('010002'))	UInt16	UInt8\n1	2
+SELECT * FROM loop(numbers(0)) LIMIT 1	!TOO_MANY_RETRIES_TO_FETCH_PARTS
+SELECT * FROM merge('absent_merge_table')	!CANNOT_EXTRACT_TABLE_STRUCTURE
+SELECT * FROM fileCluster('absent_cluster', 'x.csv', 'CSV', 'a UInt8')	!CLUSTER_DOESNT_EXIST
+SELECT * FROM viewExplain('EXPLAIN', '', (SELECT 1))	String\nOutput: 1\n\nReadFromSystemOne
+SELECT * FROM dictionary('absent')	!BAD_ARGUMENTS
+SELECT * FROM input('a UInt8')	!INVALID_USAGE_OF_INPUT
+SELECT * FROM file('a.csv', 'CSV', 'a Int64, b String') ORDER BY a	Int64	String\n1	x\n2	y
+SELECT name, size, type, content FROM filesystem('a.csv')	String	Nullable(UInt64)	Enum8(\'none\' = 0, \'not_found\' = 1, \'regular\' = 2, \'directory\' = 3, \'symlink\' = 4, \'block\' = 5, \'character\' = 6, \'fifo\' = 7, \'socket\' = 8, \'unknown\' = 9)	Nullable(String)\na.csv	8	regular	1,x\n2,y\n

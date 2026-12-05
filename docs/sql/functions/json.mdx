@@ -1,0 +1,94 @@
+---
+title: "JSON Functions"
+description: "Validate JSON strings, extract typed values and keys, apply merge patches, and serialize values with to_json_string."
+---
+
+JSON functions validate JSON text, inspect structure and types, extract scalar or composite values by nested keys and 1-based array indexes, merge JSON objects (RFC 7396), and serialize any CoordinatorDB value to JSON text.
+
+## Quick Examples
+
+```sql
+-- Validate and extract typed fields from a JSON string
+SELECT
+    is_valid_json('{"user": {"name": "Ada", "age": 36}}') AS valid,
+    json_extract_string('{"user": {"name": "Ada", "age": 36}}', 'user', 'name') AS name,
+    json_extract_int('{"user": {"name": "Ada", "age": 36}}', 'user', 'age') AS age;
+```
+
+| valid | name | age |
+| ---: | --- | ---: |
+| 1 | Ada | 36 |
+
+```sql
+-- Extract arbitrary types, keys, and lengths
+SELECT
+    json_extract('{"tags": ["sql", "fast"]}', 'tags', 'Array(String)') AS tags,
+    json_length('{"tags": ["sql", "fast"]}', 'tags') AS tag_count,
+    json_extract_keys('{"a": 1, "b": 2}') AS keys;
+```
+
+| tags | tag_count | keys |
+| --- | ---: | --- |
+| `['sql','fast']` | 2 | `['a','b']` |
+
+```sql
+-- Apply RFC 7396 JSON Merge Patch and serialize values to JSON
+SELECT
+    json_merge_patch('{"a": 1, "b": 2}', '{"b": 3, "c": 4}') AS merged,
+    to_json_string(map('k', [1, 2, 3])) AS encoded;
+```
+
+| merged | encoded |
+| --- | --- |
+| `{"a":1,"b":3,"c":4}` | `{"k":[1,2,3]}` |
+
+## Complete Reference
+
+All JSON functions are case-sensitive except `json_array_length` *(case-insensitive)*.
+
+| Function | Syntax | Description |
+|---|---|---|
+| `is_valid_json` | `is_valid_json(json)` | Returns `1` (`UInt8`) if `json` is valid JSON, otherwise `0`. |
+| `json_has_path` | `json_has_path(json[, key_or_idx, ...])` | Returns `1` (`UInt8`) if the path exists in `json`, otherwise `0`. |
+| `json_type` | `json_type(json[, key_or_idx, ...])` | Returns the JSON value kind as an `Enum8` (`Null`, `String`, `Array`, `Bool`, `Double`, `Int64`, `UInt64`, `Object`). Missing paths return `'Null'`. |
+| `json_length` | `json_length(json[, key_or_idx, ...])` | Returns the number of elements in a JSON array or keys in a JSON object as `UInt64`, or `0` for scalars/missing paths. |
+| `json_array_length` | `json_array_length(json)` | *(case-insensitive)* Returns the element count of a top-level JSON array as `Nullable(UInt64)`, or `NULL` if invalid or not a JSON array. |
+| `json_extract` | `json_extract(json[, key_or_idx, ...], return_type)` | Extracts a value converted to the constant type string `return_type` (for example, `'Array(Int64)'` or `'Nullable(String)'`). Returns `return_type`'s default when missing or incompatible. |
+| `json_extract_string` | `json_extract_string(json[, key_or_idx, ...])` | Extracts a JSON string value as `String`, or `''` if missing or not a string. |
+| `json_extract_int` | `json_extract_int(json[, key_or_idx, ...])` | Extracts an integer value as `Int64`, or `0` if missing or incompatible. |
+| `json_extract_float` | `json_extract_float(json[, key_or_idx, ...])` | Extracts a numeric value as `Float64`, or `0.0` if missing or incompatible. |
+| `json_extract_bool` | `json_extract_bool(json[, key_or_idx, ...])` | Extracts a boolean value as `UInt8` (`1` or `0`), or `0` if missing or incompatible. |
+| `json_extract_raw` | `json_extract_raw(json[, key_or_idx, ...])` | Returns the matched JSON node as unparsed JSON text (`String`), or `''` if missing. |
+| `json_extract_array_raw` | `json_extract_array_raw(json[, key_or_idx, ...])` | Returns each element of a JSON array as an unparsed JSON string (`Array(String)`), or `[]` if missing or not an array. |
+| `json_extract_keys` | `json_extract_keys(json[, key_or_idx, ...])` | Returns the keys of a JSON object as `Array(String)`, or `[]` if missing or not an object. |
+| `json_extract_keys_and_values` | `json_extract_keys_and_values(json[, key_or_idx, ...], value_type)` | Extracts `(key, value)` pairs from a JSON object as `Array(Tuple(String, value_type))`, skipping entries that cannot convert to `value_type`. |
+| `json_merge_patch` | `json_merge_patch(json1, json2[, ...])` | Merges two or more JSON objects sequentially using RFC 7396 merge patch rules and returns the resulting JSON `String`. |
+| `to_json_string` | `to_json_string(value)` | Serializes any CoordinatorDB value (numbers, strings, enums, arrays, tuples, maps, `NULL`, `JSON`, `Dynamic`) into a JSON `String`. Non-finite floats become `null`. |
+| `dynamic_type` | `dynamic_type(dynamic)` | Returns the active runtime type name for each row of a `Dynamic` column as `LowCardinality(String)` (`'None'` for `NULL`). |
+
+## Path Navigation Rules
+
+Functions that accept `[, key_or_idx, ...]` walk nested JSON structures step by step:
+
+- **Object keys**: pass a `String` argument (for example, `'user'`, `'email'`).
+- **Array positions**: pass an integer index. Indexes are **1-based**, and negative integers index backward from the end of the array (`-1` is the last element).
+- **Missing or invalid input**: `json_extract_*` functions return the target type's default value (`''`, `0`, `0.0`, `[]`, or `NULL` when `return_type` is `Nullable(...)`) rather than raising an error.
+
+```sql
+-- Navigate nested object keys and 1-based / negative array indexes
+SELECT
+    json_extract_string('{"items": [{"sku": "A1"}, {"sku": "B2"}]}', 'items', 1, 'sku') AS first_sku,
+    json_extract_string('{"items": [{"sku": "A1"}, {"sku": "B2"}]}', 'items', -1, 'sku') AS last_sku;
+```
+
+| first_sku | last_sku |
+| --- | --- |
+| A1 | B2 |
+
+## See Also
+
+- [JSON Data Type](../data_types/json.mdx)
+- [Dynamic Data Type](../data_types/dynamic.mdx)
+- [Variant Data Type](../data_types/variant.mdx)
+- [Tuple Functions](./tuple.mdx)
+- [Subcolumns](../expressions/subcolumns.mdx)

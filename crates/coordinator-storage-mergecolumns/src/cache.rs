@@ -1,0 +1,1328 @@
+/*!
+ * [`PartCache`]: the `meta` record, the primary index, and the delete mask of the parts a
+ * database's tables read, kept in memory so that a scan, a count, or a merge does not read
+ * and decode them again for every part (the engine holds the first two in memory for every
+ * part it has loaded). [`PartSource`] reads through it.
+ *
+ * A part's files never change once it has its name, and a name never names another part:
+ * block numbers and versions are not given out twice, a merge is one level above its inputs,
+ * and a table's entries leave when its id may be given out again
+ * ([`evict_table`](PartCache::evict_table)). So an entry, keyed by table id and part name,
+ * stays true for as long as the database is open in the process, which is as long as the
+ * cache lives ([`StoreCaches`](coordinator_files::StoreCaches)).
+ */
+
+use std::collections::{BTreeMap, HashMap};
+use std::mem::size_of;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use coordinator_catalog::TableDef;
+use coordinator_columns::value_bytes;
+use coordinator_files::{FileStore, StoreFile};
+use coordinator_memory::MemoryTracker;
+use coordinator_types::{Result, Value};
+use roaring::RoaringTreemap;
+
+use crate::key::Key;
+use crate::mask::read_mask;
+use crate::part::meta::{ColumnMeta, PartMeta, StreamMeta};
+use crate::part::reader::{PartReader, SharedFiles};
+use crate::part::{MASK_FILE, Mark, PartName, part_dir};
+use crate::parts::PartEntry;
+use crate::text_index::LoadedTextIndex;
+use crate::vector_index::LoadedVectorIndex;
+
+/**
+ * The bytes the records of one database's parts may take in each metadata or search-index
+ * partition of its [`PartCache`]: 64 MiB. Search blocks use four larger LRU shards so a
+ * block is not evicted merely for exceeding the small metadata-shard limit. Past each
+ * capacity, the least recently used entries are dropped; a part whose records alone take
+ * more, or a mask that takes more than a quarter of it ([`MASK_SHARE`]), is read from its
+ * files every time.
+ */
+pub const PART_CACHE_BYTES: usize = 64 << 20;
+
+/**
+ * The largest share of the capacity one mask may take in the cache: a quarter. A mask
+ * that takes more (one of scattered rows of a part of billions) is read for each scan
+ * instead: kept, it would push out the records of thousands of parts for the rows of one.
+ */
+pub const MASK_SHARE: usize = 4;
+
+/** A part in the cache: its table's id and its name. */
+pub type PartKey = (u128, PartName);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct BlockKey {
+    part: PartKey,
+    column: u32,
+    stream: u32,
+    offset: u64,
+}
+
+pub(crate) struct CachedBlock {
+    pub(crate) data: Arc<[u8]>,
+    pub(crate) compressed: u64,
+}
+
+struct BlockEntry {
+    block: CachedBlock,
+    used: u64,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct BlockLru {
+    entries: HashMap<BlockKey, BlockEntry>,
+    by_use: BTreeMap<u64, BlockKey>,
+    clock: u64,
+    bytes: usize,
+}
+
+/** What an entry of the cache holds: a part's records, its mask, or a search index block. */
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum EntryKey {
+    Part(PartKey),
+    Mask(PartKey),
+    Page(PartKey, Option<u32>, u64),
+    Stream(PartKey, u32, u32),
+    Packed(PartKey, u32, u32),
+    Projection(PartKey, u128),
+    Vector(PartKey, u128, u64),
+    Text(PartKey, u128, u64),
+}
+
+impl EntryKey {
+    /** The table whose part the entry is of. */
+    fn table(&self) -> u128 {
+        self.part().0
+    }
+
+    fn part(&self) -> PartKey {
+        match *self {
+            EntryKey::Part(part)
+            | EntryKey::Mask(part)
+            | EntryKey::Projection(part, _)
+            | EntryKey::Packed(part, _, _)
+            | EntryKey::Stream(part, _, _)
+            | EntryKey::Page(part, _, _)
+            | EntryKey::Vector(part, _, _)
+            | EntryKey::Text(part, _, _) => part,
+        }
+    }
+}
+
+/**
+ * The `meta` records, primary indexes, masks, and search index blocks of a database's parts, by table id and
+ * part name, least recently used dropped first once they take more than the capacity ([`PART_CACHE_BYTES`] by default). One per database,
+ * shared by the connections of the process (`files.caches().get::<PartCache>()`); see the
+ * [module documentation](self) for why an entry stays true.
+ *
+ * A record is loaded outside the cache's lock, so connections reading other parts do not
+ * wait for the files; two that miss the same part at once both load it and the first
+ * one kept wins.
+ *
+ * # Examples
+ *
+ * ```ignore
+ * let cache = PartCache::with_capacity(1 << 20);
+ * let meta = cache.meta((7, name), || PartMeta::read(files, "store/000/00000000-0000-0000-0000-000000000007/all_1_1_0"))?; // read
+ * let again = cache.meta((7, name), || unreachable!())?; // kept
+ * assert!(Arc::ptr_eq(&meta, &again));
+ * ```
+ */
+pub struct PartCache {
+    capacity: usize,
+    shards: usize,
+    server: MemoryTracker,
+    lru: Vec<Mutex<Lru>>,
+    search: Vec<Mutex<Lru>>,
+    block_capacity: usize,
+    blocks: Vec<Mutex<BlockLru>>,
+}
+
+#[derive(Clone)]
+pub(crate) enum IndexPage {
+    Stream(Arc<dyn StoreFile>, usize),
+    Packed(Option<Arc<[u8]>>),
+    Marks(Arc<[Mark]>),
+    Projection(Arc<crate::part::projection::Directory>),
+    Keys(Arc<[Value]>),
+}
+
+impl IndexPage {
+    fn bytes(&self) -> usize {
+        size_of::<Entry>()
+            + match self {
+                Self::Stream(_, path_bytes) => *path_bytes + size_of::<std::fs::File>(),
+                Self::Packed(image) => image.as_ref().map_or(0, |bytes| bytes.len()),
+                Self::Marks(marks) => std::mem::size_of_val(&**marks),
+                Self::Keys(keys) => index_bytes(keys),
+                Self::Projection(dir) => dir.bytes(),
+            }
+    }
+}
+
+/** The entries of a [`PartCache`] and the order of their last use. */
+#[derive(Default)]
+struct Lru {
+    /** Keep at most one immutable stream descriptor per shard. */
+    stream: Option<EntryKey>,
+    entries: HashMap<EntryKey, Entry>,
+    loading: HashMap<EntryKey, Arc<std::sync::OnceLock<Result<IndexPage>>>>,
+    /** The entries by the tick of their last use, least recent first. */
+    by_use: BTreeMap<u64, EntryKey>,
+    /** The tick of the last use. */
+    clock: u64,
+    /** The bytes of every entry. */
+    bytes: usize,
+}
+
+/** One entry: what it holds, and when it was last used. */
+struct Entry {
+    held: Held,
+    /** The estimated record bytes or the search index block's reported memory usage. */
+    bytes: usize,
+    /** The tick of its last use, its key in `by_use`. */
+    used: u64,
+}
+
+/** What an entry holds. */
+enum Held {
+    /** A part's records. */
+    Part {
+        meta: Arc<PartMeta>,
+        /** The primary index, once a reader asked for it. */
+        primary: Option<Arc<[Value]>>,
+    },
+    /** A part's mask. */
+    Mask(Arc<RoaringTreemap>),
+    Page(IndexPage),
+    Vector(Arc<LoadedVectorIndex>),
+    Text(Arc<LoadedTextIndex>),
+}
+
+impl Default for PartCache {
+    fn default() -> PartCache {
+        PartCache::with_capacity(PART_CACHE_BYTES)
+    }
+}
+
+impl Lru {
+    /** Promote a hit. Consecutive readers of the newest entry already agree on its position. */
+    fn get(&mut self, key: EntryKey) -> Option<&mut Entry> {
+        let entry = self.entries.get_mut(&key)?;
+        if entry.used != self.clock {
+            self.clock += 1;
+            self.by_use.remove(&entry.used);
+            entry.used = self.clock;
+            self.by_use.insert(self.clock, key);
+        }
+        Some(entry)
+    }
+
+    fn touch(&mut self, key: EntryKey) -> &mut Entry {
+        self.get(key).expect("the caller found the entry")
+    }
+
+    /** Add the entry of `key`, which does not exist, holding `held`, as used now. */
+    fn insert(&mut self, key: EntryKey, held: Held) {
+        self.clock += 1;
+        let bytes = match &held {
+            Held::Part { meta, primary } => {
+                meta_bytes(meta) + primary.as_deref().map_or(0, index_bytes)
+            }
+            Held::Mask(mask) => mask_bytes(mask),
+            Held::Page(page) => page.bytes(),
+            Held::Vector(index) => size_of::<Entry>() + index.memory_usage(),
+            Held::Text(index) => size_of::<Entry>() + index.memory_usage(),
+        };
+        self.bytes += bytes;
+        self.by_use.insert(self.clock, key);
+        self.entries.insert(
+            key,
+            Entry {
+                held,
+                bytes,
+                used: self.clock,
+            },
+        );
+    }
+
+    /** The records of the part `key`, which has an entry, marked as used now. */
+    fn touch_part(&mut self, key: PartKey) -> (&Arc<PartMeta>, &mut Option<Arc<[Value]>>) {
+        match &mut self.touch(EntryKey::Part(key)).held {
+            Held::Part { meta, primary } => (meta, primary),
+            Held::Mask(_) | Held::Page(_) | Held::Vector(_) | Held::Text(_) => {
+                unreachable!("a part's key holds its records")
+            }
+        }
+    }
+
+    fn remove(&mut self, key: &EntryKey) -> usize {
+        let Some(entry) = self.entries.remove(key) else {
+            return 0;
+        };
+        self.by_use.remove(&entry.used);
+        self.bytes -= entry.bytes;
+        entry.bytes
+    }
+
+    /** Drop least-recently-used entries and return their bytes to the process budget. */
+    fn shrink(&mut self, capacity: usize) -> usize {
+        let mut freed = 0;
+        while self.bytes > capacity {
+            let Some((_, key)) = self.by_use.pop_first() else {
+                break;
+            };
+            if let Some(entry) = self.entries.remove(&key) {
+                self.bytes -= entry.bytes;
+                freed += entry.bytes;
+            }
+        }
+        freed
+    }
+}
+
+impl PartCache {
+    /** An empty cache whose entries may take `capacity` bytes. */
+    pub fn with_capacity(capacity: usize) -> PartCache {
+        Self::with_memory(capacity, MemoryTracker::unlimited())
+    }
+
+    /** An empty cache that also charges retained bytes to the process `server` budget. */
+    pub fn with_memory(capacity: usize, server: MemoryTracker) -> PartCache {
+        Self::with_blocks(capacity, 0, server)
+    }
+
+    pub fn with_blocks(
+        capacity: usize,
+        block_capacity: usize,
+        server: MemoryTracker,
+    ) -> PartCache {
+        let shards = if capacity < (1 << 20) { 1 } else { 32 };
+        PartCache {
+            capacity,
+            shards,
+            server,
+            lru: (0..shards).map(|_| Mutex::default()).collect(),
+            search: (0..4).map(|_| Mutex::default()).collect(),
+            block_capacity,
+            blocks: (0..32).map(|_| Mutex::default()).collect(),
+        }
+    }
+
+    pub(crate) fn memory(&self) -> MemoryTracker {
+        self.server.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /**
+     * The entries, locked. Each change of them is complete before the lock is let go, so
+     * a panic elsewhere cannot leave them half-updated: a poisoned lock is taken over.
+     */
+    fn lru(&self, key: EntryKey) -> MutexGuard<'_, Lru> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut hasher);
+        let shards = if matches!(key, EntryKey::Vector(..) | EntryKey::Text(..)) {
+            &self.search
+        } else {
+            &self.lru
+        };
+        let shard = hasher.finish() as usize % shards.len();
+        shards[shard].lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn shard_capacity(&self) -> usize {
+        self.capacity / self.shards
+    }
+
+    fn search_shard_capacity(&self) -> usize {
+        self.capacity / self.search.len()
+    }
+
+    /** Reserve cache bytes, evicting old entries or refusing the optional insertion. */
+    fn reserve(&self, lru: &mut Lru, bytes: usize) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        while self.server.reserve(bytes as u64).is_err() {
+            let Some((_, key)) = lru.by_use.pop_first() else {
+                return false;
+            };
+            if let Some(entry) = lru.entries.remove(&key) {
+                lru.bytes -= entry.bytes;
+                self.server.release(entry.bytes as u64);
+            }
+        }
+        true
+    }
+
+    fn shrink_and_release(&self, lru: &mut Lru) {
+        let freed = lru.shrink(self.shard_capacity());
+        self.server.release(freed as u64);
+    }
+
+    fn shrink_search_and_release(&self, lru: &mut Lru) {
+        let freed = lru.shrink(self.search_shard_capacity());
+        self.server.release(freed as u64);
+    }
+
+    /**
+     * The `meta` record of the part `key`: the cached one, or what `load` reads, which is
+     * kept.
+     *
+     * # Errors
+     *
+     * The errors of `load`; nothing is kept then.
+     */
+    pub fn meta(
+        &self,
+        key: PartKey,
+        load: impl FnOnce() -> Result<PartMeta>,
+    ) -> Result<Arc<PartMeta>> {
+        {
+            let mut lru = self.lru(EntryKey::Part(key));
+            if let Some(entry) = lru.get(EntryKey::Part(key)) {
+                let Held::Part { meta, .. } = &entry.held else { unreachable!() };
+                return Ok(Arc::clone(meta));
+            }
+        }
+        let meta = Arc::new(load()?);
+        let mut lru = self.lru(EntryKey::Part(key));
+        if let Some(entry) = lru.get(EntryKey::Part(key)) {
+            let Held::Part { meta, .. } = &entry.held else { unreachable!() };
+            return Ok(Arc::clone(meta));
+        }
+        if !self.reserve(&mut lru, meta_bytes(&meta)) {
+            return Ok(meta);
+        }
+        lru.insert(
+            EntryKey::Part(key),
+            Held::Part {
+                meta: Arc::clone(&meta),
+                primary: None,
+            },
+        );
+        self.shrink_and_release(&mut lru);
+        Ok(meta)
+    }
+
+    /**
+     * The primary index of the part `key`, whose `meta` record is `meta`: the cached one,
+     * or what `load` reads, which is kept with the record.
+     *
+     * # Errors
+     *
+     * The errors of `load`; nothing is kept then.
+     */
+    pub fn primary_index(
+        &self,
+        key: PartKey,
+        meta: &Arc<PartMeta>,
+        load: impl FnOnce() -> Result<Vec<Value>>,
+    ) -> Result<Arc<[Value]>> {
+        let has_index = |lru: &Lru| match lru
+            .entries
+            .get(&EntryKey::Part(key))
+            .map(|entry| &entry.held)
+        {
+            Some(Held::Part { primary, .. }) => Some(primary.is_some()),
+            _ => None,
+        };
+        {
+            let mut lru = self.lru(EntryKey::Part(key));
+            if has_index(&lru) == Some(true) {
+                return Ok(Arc::clone(
+                    lru.touch_part(key).1.as_ref().expect("checked above"),
+                ));
+            }
+        }
+        let index: Arc<[Value]> = load()?.into();
+        let mut lru = self.lru(EntryKey::Part(key));
+        match has_index(&lru) {
+            Some(true) => {
+                return Ok(Arc::clone(
+                    lru.touch_part(key).1.as_ref().expect("checked above"),
+                ));
+            }
+            Some(false) => {
+                let added = index_bytes(&index);
+                if !self.reserve(&mut lru, added) {
+                    return Ok(index);
+                }
+                if !lru.entries.contains_key(&EntryKey::Part(key)) {
+                    // Making room for the index can evict its metadata.
+                    self.server.release(added as u64);
+                    return Ok(index);
+                }
+                *lru.touch_part(key).1 = Some(Arc::clone(&index));
+                let entry = lru
+                    .entries
+                    .get_mut(&EntryKey::Part(key))
+                    .expect("touched above");
+                entry.bytes += added;
+                lru.bytes += added;
+            }
+            // Dropped since its record was read: kept anew, with that record.
+            None => {
+                if !self.reserve(&mut lru, meta_bytes(meta) + index_bytes(&index)) {
+                    return Ok(index);
+                }
+                lru.insert(
+                    EntryKey::Part(key),
+                    Held::Part {
+                        meta: Arc::clone(meta),
+                        primary: Some(Arc::clone(&index)),
+                    },
+                );
+            }
+        }
+        self.shrink_and_release(&mut lru);
+        Ok(index)
+    }
+
+    /**
+     * The mask of the part `key`: the cached one, or what `load` reads, which is kept
+     * unless it takes more than `1 / MASK_SHARE` of the capacity.
+     *
+     * # Errors
+     *
+     * The errors of `load`; nothing is kept then.
+     */
+    pub fn mask(
+        &self,
+        key: PartKey,
+        load: impl FnOnce() -> Result<RoaringTreemap>,
+    ) -> Result<Arc<RoaringTreemap>> {
+        let entry = EntryKey::Mask(key);
+        let held = |lru: &mut Lru| match &lru.touch(entry).held {
+            Held::Mask(mask) => Arc::clone(mask),
+            Held::Part { .. } | Held::Page(_) | Held::Vector(_) | Held::Text(_) => unreachable!("a mask's key holds the mask"),
+        };
+        {
+            let mut lru = self.lru(EntryKey::Part(key));
+            if lru.entries.contains_key(&entry) {
+                return Ok(held(&mut lru));
+            }
+        }
+        let mask = Arc::new(load()?);
+        if mask_bytes(&mask) > self.shard_capacity() / MASK_SHARE {
+            return Ok(mask);
+        }
+        let mut lru = self.lru(EntryKey::Part(key));
+        if lru.entries.contains_key(&entry) {
+            return Ok(held(&mut lru));
+        }
+        if !self.reserve(&mut lru, mask_bytes(&mask)) {
+            return Ok(mask);
+        }
+        lru.insert(entry, Held::Mask(Arc::clone(&mask)));
+        self.shrink_and_release(&mut lru);
+        Ok(mask)
+    }
+
+    /** Share one in-flight decode per immutable page. Failed loads may be retried. */
+    pub(crate) fn page(
+        &self,
+        part: PartKey,
+        column: Option<u32>,
+        page: u64,
+        load: impl FnOnce() -> Result<IndexPage>,
+    ) -> Result<IndexPage> {
+        self.load_page(EntryKey::Page(part, column, page), load)
+    }
+
+    /** Reuse the read-only file of a published part across scans until eviction. */
+    pub(crate) fn stream(
+        &self, part: PartKey, column: u32, stream: u32, files: &dyn FileStore, path: &str,
+    ) -> Result<Arc<dyn StoreFile>> {
+        let page = self.load_page(EntryKey::Stream(part, column, stream), || {
+            Ok(IndexPage::Stream(files.open_read(path)?, path.len()))
+        })?;
+        let IndexPage::Stream(file, _) = page else { unreachable!("stream cache key") };
+        Ok(file)
+    }
+
+    /** Keep compact seekable block parameters in the bounded metadata cache. */
+    pub(crate) fn packed_stream(
+        &self,
+        part: PartKey,
+        column: u32,
+        stream: u32,
+        load: impl FnOnce() -> Result<Option<Arc<[u8]>>>,
+    ) -> Result<Option<Arc<[u8]>>> {
+        let page = self.load_page(EntryKey::Packed(part, column, stream), || {
+            Ok(IndexPage::Packed(load()?))
+        })?;
+        let IndexPage::Packed(image) = page else { unreachable!("packed stream cache key") };
+        Ok(image)
+    }
+
+    pub(crate) fn projection_directory(
+        &self,
+        part: PartKey,
+        id: u128,
+        load: impl FnOnce() -> Result<crate::part::projection::Directory>,
+    ) -> Result<Arc<crate::part::projection::Directory>> {
+        let page = self.load_page(EntryKey::Projection(part, id), || {
+            Ok(IndexPage::Projection(Arc::new(load()?)))
+        })?;
+        let IndexPage::Projection(dir) = page else {
+            unreachable!("a projection key holds a directory")
+        };
+        Ok(dir)
+    }
+
+    fn load_page(
+        &self,
+        key: EntryKey,
+        load: impl FnOnce() -> Result<IndexPage>,
+    ) -> Result<IndexPage> {
+        let slot = {
+            let mut lru = self.lru(key);
+            if let Some(entry) = lru.get(key) {
+                let Held::Page(value) = &entry.held else {
+                    unreachable!()
+                };
+                return Ok(value.clone());
+            }
+            Arc::clone(lru.loading.entry(key).or_default())
+        };
+        slot.get_or_init(|| {
+            let result = load();
+            let mut lru = self.lru(key);
+            // Eviction may have invalidated this load and started one for a new part.
+            if !lru
+                .loading
+                .get(&key)
+                .is_some_and(|current| Arc::ptr_eq(current, &slot))
+            {
+                return result;
+            }
+            lru.loading.remove(&key);
+            if let Ok(value) = &result {
+                let bytes = value.bytes();
+                if bytes <= self.shard_capacity() && self.reserve(&mut lru, bytes) {
+                    if matches!(key, EntryKey::Stream(..)) && let Some(old) = lru.stream.replace(key) {
+                        self.server.release(lru.remove(&old) as u64);
+                    }
+                    lru.insert(key, Held::Page(value.clone()));
+                    self.shrink_and_release(&mut lru);
+                }
+            }
+            result
+        })
+        .clone()
+    }
+
+    /** Load and cache one immutable HNSW block without holding the cache lock during I/O. */
+    pub fn vector(
+        &self,
+        key: PartKey,
+        index: u128,
+        ordinal: u64,
+        load: impl FnOnce() -> Result<LoadedVectorIndex>,
+    ) -> Result<Arc<LoadedVectorIndex>> {
+        let entry = EntryKey::Vector(key, index, ordinal);
+        let held = |lru: &mut Lru| match &lru.touch(entry).held {
+            Held::Vector(index) => Arc::clone(index),
+            Held::Part { .. } | Held::Mask(_) | Held::Page(_) | Held::Text(_) => unreachable!("a vector key holds a vector index"),
+        };
+        {
+            let mut lru = self.lru(EntryKey::Part(key));
+            if lru.entries.contains_key(&entry) {
+                return Ok(held(&mut lru));
+            }
+        }
+        let index = Arc::new(load()?);
+        let mut lru = self.lru(EntryKey::Part(key));
+        if lru.entries.contains_key(&entry) {
+            return Ok(held(&mut lru));
+        }
+        let bytes = size_of::<Entry>() + index.memory_usage();
+        if !self.reserve(&mut lru, bytes) {
+            return Ok(index);
+        }
+        lru.insert(entry, Held::Vector(Arc::clone(&index)));
+        self.shrink_search_and_release(&mut lru);
+        Ok(index)
+    }
+
+    /** Load and cache one immutable full-text block without holding the cache lock during I/O. */
+    pub fn text(
+        &self,
+        key: PartKey,
+        index: u128,
+        ordinal: u64,
+        load: impl FnOnce() -> Result<LoadedTextIndex>,
+    ) -> Result<Arc<LoadedTextIndex>> {
+        let entry = EntryKey::Text(key, index, ordinal);
+        let held = |lru: &mut Lru| match &lru.touch(entry).held {
+            Held::Text(index) => Arc::clone(index),
+            _ => unreachable!("a full-text key holds a full-text index"),
+        };
+        {
+            let mut lru = self.lru(EntryKey::Part(key));
+            if lru.entries.contains_key(&entry) {
+                return Ok(held(&mut lru));
+            }
+        }
+        let index = Arc::new(load()?);
+        let mut lru = self.lru(EntryKey::Part(key));
+        if lru.entries.contains_key(&entry) {
+            return Ok(held(&mut lru));
+        }
+        let bytes = size_of::<Entry>() + index.memory_usage();
+        if !self.reserve(&mut lru, bytes) {
+            return Ok(index);
+        }
+        lru.insert(entry, Held::Text(Arc::clone(&index)));
+        self.shrink_search_and_release(&mut lru);
+        Ok(index)
+    }
+
+    fn block_lock(&self, key: BlockKey) -> MutexGuard<'_, BlockLru> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut hasher);
+        let shard = hasher.finish() as usize % self.blocks.len();
+        self.blocks[shard]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /** Whether decompressed blocks are cached at all; without it readers skip the block-cache path. */
+    pub(crate) fn blocks_enabled(&self) -> bool {
+        self.block_capacity > 0
+    }
+
+    /** Return a hot decompressed block and its compressed length without touching the file. */
+    pub(crate) fn cached_block(
+        &self,
+        part: PartKey,
+        column: usize,
+        stream: usize,
+        offset: u64,
+    ) -> Option<CachedBlock> {
+        if self.block_capacity == 0 {
+            return None;
+        }
+        let key = BlockKey {
+            part,
+            column: column as u32,
+            stream: stream as u32,
+            offset,
+        };
+        let mut lru = self.block_lock(key);
+        let used = lru.clock.wrapping_add(1);
+        lru.clock = used;
+        let (previous, block) = {
+            let entry = lru.entries.get_mut(&key)?;
+            let block = CachedBlock {
+                data: Arc::clone(&entry.block.data),
+                compressed: entry.block.compressed,
+            };
+            let previous = entry.used;
+            entry.used = used;
+            (previous, block)
+        };
+        lru.by_use.remove(&previous);
+        lru.by_use.insert(used, key);
+        Some(block)
+    }
+
+    /** Keep one decompressed block, bounded independently of metadata and full-scan rows. */
+    pub(crate) fn cache_block(
+        &self,
+        part: PartKey,
+        column: usize,
+        stream: usize,
+        offset: u64,
+        compressed: u64,
+        data: Arc<[u8]>,
+    ) {
+        let shard_capacity = self.block_capacity / self.blocks.len();
+        let bytes = size_of::<BlockEntry>() + data.len();
+        if shard_capacity == 0 || bytes > shard_capacity / 4 {
+            return;
+        }
+        let key = BlockKey {
+            part,
+            column: column as u32,
+            stream: stream as u32,
+            offset,
+        };
+        let mut lru = self.block_lock(key);
+        if lru.entries.contains_key(&key) {
+            return;
+        }
+        while lru.bytes + bytes > shard_capacity {
+            let Some((_, oldest)) = lru.by_use.pop_first() else {
+                break;
+            };
+            if let Some(entry) = lru.entries.remove(&oldest) {
+                lru.bytes -= entry.bytes;
+                self.server.release(entry.bytes as u64);
+            }
+        }
+        if self.server.reserve(bytes as u64).is_err() {
+            return;
+        }
+        lru.clock += 1;
+        let used = lru.clock;
+        lru.by_use.insert(used, key);
+        lru.bytes += bytes;
+        lru.entries.insert(
+            key,
+            BlockEntry {
+                block: CachedBlock { data, compressed },
+                used,
+                bytes,
+            },
+        );
+    }
+
+    /** Drop the entries of the part `name` of table `table_id`, a part no longer on disk. */
+    pub fn evict(&self, table_id: u128, name: PartName) {
+        let mut freed = 0;
+        for shard in &self.lru {
+            let mut lru = shard.lock().unwrap_or_else(PoisonError::into_inner);
+            lru.loading.retain(|key, _| key.part() != (table_id, name));
+            let keys: Vec<_> = lru
+                .entries
+                .keys()
+                .copied()
+                .filter(|key| key.part() == (table_id, name))
+                .collect();
+            for key in keys {
+                freed += lru.remove(&key);
+            }
+        }
+        for shard in &self.search {
+            let mut lru = shard.lock().unwrap_or_else(PoisonError::into_inner);
+            lru.loading.retain(|key, _| key.part() != (table_id, name));
+            let keys: Vec<_> = lru
+                .entries
+                .keys()
+                .copied()
+                .filter(|key| key.part() == (table_id, name))
+                .collect();
+            for key in keys {
+                freed += lru.remove(&key);
+            }
+        }
+        for shard in &self.blocks {
+            let mut lru = shard.lock().unwrap_or_else(PoisonError::into_inner);
+            let keys: Vec<BlockKey> = lru
+                .entries
+                .keys()
+                .copied()
+                .filter(|key| key.part == (table_id, name))
+                .collect();
+            for key in keys {
+                if let Some(entry) = lru.entries.remove(&key) {
+                    lru.by_use.remove(&entry.used);
+                    lru.bytes -= entry.bytes;
+                    freed += entry.bytes;
+                }
+            }
+        }
+        self.server.release(freed as u64);
+    }
+
+    /**
+     * Drop every entry of table `table_id`: the table is gone, and its id may be given out
+     * again. A pass over the cache, for a `DROP TABLE`.
+     */
+    pub fn evict_table(&self, table_id: u128) {
+        let mut freed = 0;
+        for shard in &self.lru {
+            let mut lru = shard.lock().unwrap_or_else(PoisonError::into_inner);
+            lru.loading.retain(|key, _| key.table() != table_id);
+            let keys: Vec<EntryKey> = lru
+                .entries
+                .keys()
+                .copied()
+                .filter(|key| key.table() == table_id)
+                .collect();
+            for key in keys {
+                freed += lru.remove(&key);
+            }
+        }
+        for shard in &self.search {
+            let mut lru = shard.lock().unwrap_or_else(PoisonError::into_inner);
+            lru.loading.retain(|key, _| key.table() != table_id);
+            let keys: Vec<_> = lru
+                .entries
+                .keys()
+                .copied()
+                .filter(|key| key.table() == table_id)
+                .collect();
+            for key in keys {
+                freed += lru.remove(&key);
+            }
+        }
+        for shard in &self.blocks {
+            let mut lru = shard.lock().unwrap_or_else(PoisonError::into_inner);
+            let keys: Vec<BlockKey> = lru
+                .entries
+                .keys()
+                .copied()
+                .filter(|key| key.part.0 == table_id)
+                .collect();
+            for key in keys {
+                if let Some(entry) = lru.entries.remove(&key) {
+                    lru.by_use.remove(&entry.used);
+                    lru.bytes -= entry.bytes;
+                    freed += entry.bytes;
+                }
+            }
+        }
+        self.server.release(freed as u64);
+    }
+
+    /** The number of parts held, and the bytes their records take. */
+    #[cfg(test)]
+    pub fn usage(&self) -> (usize, usize) {
+        self.lru.iter().chain(self.search.iter()).fold((0, 0), |(entries, bytes), shard| {
+            let lru = shard.lock().unwrap_or_else(PoisonError::into_inner);
+            (entries + lru.entries.len(), bytes + lru.bytes)
+        })
+    }
+}
+
+impl Drop for PartCache {
+    fn drop(&mut self) {
+        self.server.release(
+            self.lru
+                .iter_mut()
+                .map(|shard| {
+                    shard
+                        .get_mut()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .bytes as u64
+                })
+                .sum::<u64>()
+                + self
+                    .search
+                    .iter_mut()
+                    .map(|shard| {
+                        shard
+                            .get_mut()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .bytes as u64
+                    })
+                    .sum::<u64>()
+                + self
+                    .blocks
+                    .iter_mut()
+                    .map(|shard| {
+                        shard
+                            .get_mut()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .bytes as u64
+                    })
+                    .sum::<u64>(),
+        );
+    }
+}
+
+/**
+ * The bytes a decoded `meta` record holds: its fields, its column and stream lists, and
+ * their names. The types are not counted: a type takes a few words.
+ */
+fn meta_bytes(meta: &PartMeta) -> usize {
+    let column = |c: &ColumnMeta| {
+        size_of::<ColumnMeta>()
+            + c.name.len()
+            + c.string_cycle.capacity() * size_of::<Vec<u8>>()
+            + c.string_cycle.iter().map(Vec::capacity).sum::<usize>()
+            + c.string_marks.iter()
+                .map(|mark| size_of_val(mark) + size_of_val(mark.offsets.as_slice()))
+                .sum::<usize>()
+            + c.streams
+                .iter()
+                .map(|s| size_of::<StreamMeta>() + s.path.len())
+                .sum::<usize>()
+    };
+    size_of::<Entry>()
+        + size_of::<PartMeta>()
+        + size_of_val(meta.granule_ends.as_deref().unwrap_or_default())
+        + meta
+            .primary_pages
+            .iter()
+            .map(|page| std::mem::size_of_val(page) + index_bytes(&page.first))
+            .sum::<usize>()
+        + meta
+            .indexes
+            .iter()
+            .map(|index| std::mem::size_of_val(index) + index.invalid.capacity() * size_of::<u64>())
+            .sum::<usize>()
+        + meta
+            .key_columns
+            .iter()
+            .map(|name| size_of::<String>() + name.len())
+            .sum::<usize>()
+        + meta.columns.iter().map(column).sum::<usize>()
+}
+
+/** The bytes a mask holds: about its serialized size, which is how Roaring keeps it. */
+fn mask_bytes(mask: &RoaringTreemap) -> usize {
+    size_of::<Entry>() + size_of::<RoaringTreemap>() + mask.serialized_size()
+}
+
+/** The bytes a primary index holds: its values, and what they hold on the heap. */
+fn index_bytes(index: &[Value]) -> usize {
+    index.iter().map(value_bytes).sum()
+}
+
+/**
+ * Where the parts of one table are read from: its files, with their records and masks
+ * through the database's [`PartCache`].
+ *
+ * # Examples
+ *
+ * ```ignore
+ * let source = PartSource::new(ctx.files(), table_id);
+ * let part = source.open(entry.name, &table, &key)?;
+ * let mask = source.mask(&entry)?;
+ * ```
+ */
+pub struct PartSource<'f> {
+    files: &'f dyn FileStore,
+    cache: Arc<PartCache>,
+    table_id: u128,
+}
+
+impl<'f> PartSource<'f> {
+    /** The parts of table `table_id` in `files`, the database's. */
+    pub fn new(files: &'f dyn FileStore, table_id: u128) -> PartSource<'f> {
+        PartSource {
+            files,
+            cache: files.caches().get::<PartCache>(),
+            table_id,
+        }
+    }
+
+    /** The files the parts are in: the database's. */
+    pub fn files(&self) -> &'f dyn FileStore {
+        self.files
+    }
+
+    /** The process budget shared by this database's part cache and maintenance work. */
+    pub fn memory(&self) -> MemoryTracker {
+        self.cache.memory()
+    }
+
+    /**
+     * The `meta` record of the part `name`, through the cache.
+     *
+     * # Errors
+     *
+     * Those of [`PartMeta::read`].
+     */
+    pub fn meta(&self, name: PartName) -> Result<Arc<PartMeta>> {
+        let dir = part_dir(self.table_id, &name.to_string());
+        self.cache
+            .meta((self.table_id, name), || PartMeta::read(self.files, &dir))
+    }
+
+    /**
+     * Open the part `name` of `table`, whose sorting key is `key`.
+     *
+     * # Errors
+     *
+     * The errors of reading the metadata or checking it against the table.
+     */
+    pub fn open(&self, name: PartName, table: &TableDef, key: &Key) -> Result<PartReader<'f>> {
+        let (dir, meta) = self.checked(name, table, key)?;
+        Ok(PartReader::from_checked(self.files, dir, meta, self.cache.clone(), (self.table_id, name)))
+    }
+
+    /** Tasks in one span share both the immutable part and the table definition used to check it. */
+    pub(crate) fn open_shared(
+        &self, name: PartName, table: &TableDef, key: &Key, shared: &SharedFiles, span: usize,
+    ) -> Result<PartReader<'f>> {
+        let (dir, meta) = shared.spans[span].header.get_or_init(|| self.checked(name, table, key)).clone()?;
+        Ok(PartReader::from_checked(self.files, dir, meta, self.cache.clone(), (self.table_id, name)))
+    }
+
+    fn checked(&self, name: PartName, table: &TableDef, key: &Key) -> Result<(Arc<str>, Arc<PartMeta>)> {
+        let dir = part_dir(self.table_id, &name.to_string());
+        let meta = self.cache.meta((self.table_id, name), || PartMeta::read(self.files, &dir))?;
+        meta.check(table, key, &dir)?;
+        Ok((Arc::from(dir), meta))
+    }
+
+    /**
+     * The delete mask of `part`; `None` when no row of it is removed.
+     *
+     * # Errors
+     *
+     * Those of [`read_mask`]: the file is missing or damaged, or does not hold what the
+     * entry says.
+     */
+    pub fn mask(&self, part: &PartEntry) -> Result<Option<Arc<RoaringTreemap>>> {
+        if part.deleted == 0 {
+            return Ok(None);
+        }
+        let path = format!(
+            "{}/{MASK_FILE}",
+            part_dir(self.table_id, &part.name.to_string())
+        );
+        self.cache
+            .mask((self.table_id, part.name), || {
+                read_mask(self.files, &path, part.rows, part.deleted)
+            })
+            .map(Some)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /** A record of `columns` columns with no streams. */
+    fn meta(columns: usize) -> PartMeta {
+        PartMeta {
+            rows: 1,
+            key_stats: Default::default(),
+            granularity: 1,
+            granule_ends: None,
+            granules: 1,
+            deleted: 0,
+            bytes: 0,
+            modified: 0,
+            patch_bytes: 0,
+            indexes: Vec::new(),
+            key_columns: vec!["k".to_string()],
+            primary_len: 1,
+            primary_bytes: 1,
+            primary_pages: Vec::new(),
+            min_key: vec![Value::Int64(1)],
+            max_key: vec![Value::Int64(1)],
+            columns: (0..columns)
+                .map(|position| ColumnMeta {
+                    name: format!("c{position}"),
+                    ty: coordinator_types::DataType::Int64,
+                    expired: false,
+                    marks_bytes: 0,
+                    bounds: None,
+                    bound_rows: None,
+                    string_cycle: Vec::new(),
+                    string_marks: Vec::new(),
+                    streams: Vec::new(),
+                })
+                .collect(),
+            ttl: Default::default(),
+        }
+    }
+
+    fn part(block: u64) -> PartKey {
+        (7, PartName::new_block(block))
+    }
+
+    #[test]
+    fn records_are_read_once_and_kept() {
+        let cache = PartCache::default();
+        let first = cache.meta(part(1), || Ok(meta(2))).unwrap();
+        let again = cache.meta(part(1), || panic!("read again")).unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
+        let index = cache
+            .primary_index(part(1), &first, || Ok(vec![Value::Int64(5)]))
+            .unwrap();
+        let again = cache
+            .primary_index(part(1), &first, || panic!("read again"))
+            .unwrap();
+        assert!(Arc::ptr_eq(&index, &again));
+        assert_eq!(cache.usage(), (1, meta_bytes(&first) + index_bytes(&index)));
+    }
+
+    #[test]
+    fn an_evicted_page_load_cannot_overwrite_its_replacement() {
+        let cache = PartCache::default();
+        let key = part(1);
+        let page = |n| IndexPage::Keys(Arc::from([Value::Int64(n)]));
+        cache
+            .page(key, None, 0, || {
+                cache.evict(key.0, key.1);
+                cache.page(key, None, 0, || Ok(page(2)))?;
+                Ok(page(1))
+            })
+            .unwrap();
+        let IndexPage::Keys(keys) = cache.page(key, None, 0, || panic!("read again")).unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(keys.as_ref(), &[Value::Int64(2)]);
+    }
+
+    #[test]
+    fn a_failed_read_keeps_nothing() {
+        let cache = PartCache::default();
+        let err = cache
+            .meta(part(1), || Err(coordinator_types::Error::format("bad")))
+            .unwrap_err();
+        assert_eq!(err.error_code(), coordinator_types::ErrorCode::FormatError);
+        assert_eq!(cache.usage(), (0, 0));
+        let record = cache.meta(part(1), || Ok(meta(1))).unwrap();
+        assert!(
+            cache
+                .primary_index(part(1), &record, || Err(coordinator_types::Error::format(
+                    "bad"
+                )))
+                .is_err()
+        );
+        assert_eq!(cache.usage(), (1, meta_bytes(&record)));
+    }
+
+    #[test]
+    fn the_least_recently_used_parts_go_first() {
+        let size = meta_bytes(&meta(1));
+        let files = coordinator_files::MemFiles::new();
+        let engine = crate::MergeColumnsEngine::with_part_cache_bytes(3 * size);
+        let cache = engine.part_cache(&files);
+        for block in 1..=3 {
+            cache.meta(part(block), || Ok(meta(1))).unwrap();
+        }
+        cache.meta(part(1), || panic!("held")).unwrap(); // 2 is now the least recent
+        cache.meta(part(4), || Ok(meta(1))).unwrap();
+        assert_eq!(cache.usage(), (3, 3 * size));
+        let mut read = false;
+        cache
+            .meta(part(2), || {
+                read = true;
+                Ok(meta(1))
+            })
+            .unwrap();
+        assert!(read, "part 2 was dropped");
+        for block in [1, 4] {
+            cache
+                .meta(part(block), || panic!("part {block} is held"))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn the_process_budget_bypasses_or_releases_cached_records() {
+        let tiny = MemoryTracker::new_server(1);
+        let cache = PartCache::with_memory(usize::MAX, tiny.clone());
+        cache.meta(part(1), || Ok(meta(1))).unwrap();
+        assert_eq!(cache.usage().0, 0, "an optional cache is bypassed");
+        assert_eq!(tiny.used(), 0);
+
+        let server = MemoryTracker::new_server(100_000);
+        let cache = PartCache::with_memory(usize::MAX, server.clone());
+        cache.meta(part(1), || Ok(meta(1))).unwrap();
+        assert_eq!(cache.usage().0, 1);
+        assert_eq!(server.used(), meta_bytes(&meta(1)) as u64);
+        cache.evict_table(7);
+        assert_eq!(server.used(), 0);
+    }
+
+    #[test]
+    fn a_record_larger_than_the_cache_is_not_kept() {
+        let cache = PartCache::with_capacity(meta_bytes(&meta(1)));
+        cache.meta(part(1), || Ok(meta(1))).unwrap();
+        let big = cache.meta(part(2), || Ok(meta(50))).unwrap();
+        assert_eq!(big.columns.len(), 50, "returned all the same");
+        assert_eq!(
+            cache.usage().0,
+            0,
+            "the large record pushed out the small one and itself"
+        );
+        let record = cache.meta(part(3), || Ok(meta(1))).unwrap();
+        let index = cache
+            .primary_index(part(3), &record, || {
+                Ok(vec![Value::string("x".repeat(1000))])
+            })
+            .unwrap();
+        assert_eq!(index.len(), 1);
+        assert_eq!(cache.usage(), (0, 0));
+    }
+
+    #[test]
+    fn evicted_parts_are_read_again() {
+        let cache = PartCache::default();
+        let record = cache.meta(part(1), || Ok(meta(1))).unwrap();
+        cache.meta(part(2), || Ok(meta(1))).unwrap();
+        cache.evict(7, PartName::new_block(1));
+        assert_eq!(cache.usage(), (1, meta_bytes(&record)));
+        // An index asked for after its record left is kept with that record.
+        cache
+            .primary_index(part(1), &record, || Ok(vec![Value::Int64(1)]))
+            .unwrap();
+        cache
+            .meta(part(1), || panic!("held with its index"))
+            .unwrap();
+        cache.evict(8, PartName::new_block(2));
+        assert_eq!(cache.usage().0, 2, "another table's part is another part");
+        cache.evict_table(7);
+        assert_eq!(cache.usage(), (0, 0));
+    }
+
+    #[test]
+    fn masks_are_kept_by_part() {
+        let cache = PartCache::default();
+        let v1 = cache
+            .mask(part(1), || Ok(RoaringTreemap::from_iter([3u64])))
+            .unwrap();
+        let again = cache.mask(part(1), || panic!("read again")).unwrap();
+        assert!(Arc::ptr_eq(&v1, &again));
+        let v2 = cache
+            .mask(
+                (
+                    7,
+                    PartName {
+                        mutation: 2,
+                        ..PartName::new_block(1)
+                    },
+                ),
+                || Ok(RoaringTreemap::from_iter([3u64, 4])),
+            )
+            .unwrap();
+        assert_eq!(v2.len(), 2, "another version is another part");
+        // A part's records and its mask are separate entries.
+        cache.meta(part(1), || Ok(meta(1))).unwrap();
+        assert_eq!(cache.usage().0, 3);
+        cache.evict(7, PartName::new_block(1));
+        assert_eq!(cache.usage(), (1, mask_bytes(&v2)));
+        let mut read = false;
+        cache
+            .mask(part(1), || {
+                read = true;
+                Ok(RoaringTreemap::new())
+            })
+            .unwrap();
+        assert!(read, "an evicted mask is read again");
+    }
+
+    #[test]
+    fn a_mask_larger_than_its_share_is_not_kept() {
+        let mask = RoaringTreemap::from_iter((0..100_000u64).step_by(2));
+        let cache = PartCache::with_capacity(4 * mask_bytes(&mask));
+        cache.mask(part(1), || Ok(mask.clone())).unwrap();
+        assert_eq!(cache.usage().0, 1, "a mask of exactly its share is kept");
+        let larger: RoaringTreemap = mask.iter().chain([1 << 40]).collect();
+        cache.mask(part(2), || Ok(larger.clone())).unwrap();
+        assert_eq!(
+            cache.usage(),
+            (1, mask_bytes(&mask)),
+            "a larger one pushes nothing out"
+        );
+        let mut read = false;
+        cache
+            .mask(part(2), || {
+                read = true;
+                Ok(larger)
+            })
+            .unwrap();
+        assert!(read, "and is read again");
+    }
+}

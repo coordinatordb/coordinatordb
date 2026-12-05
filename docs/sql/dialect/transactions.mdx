@@ -1,0 +1,51 @@
+---
+title: "Statement Autocommit Model"
+description: "Understand per-statement autocommit publication, failure rollback semantics, and why multi-statement transactions are unsupported."
+---
+
+CoordinatorDB uses a **per-statement autocommit** model. Every SQL statement runs against its own pinned snapshot and publishes its changes automatically without explicit transaction boundaries. Multi-statement transactions are not supported.
+
+## Transaction Statements Are Rejected
+
+The SQL parser recognizes `BEGIN TRANSACTION`, `START TRANSACTION`, `COMMIT`, and `ROLLBACK` so they produce clear, consistent error codes instead of generic syntax errors:
+
+| Statement | Error Code | Message |
+|---|---|---|
+| `BEGIN TRANSACTION` / `START TRANSACTION` | `UNSUPPORTED_FEATURE` | `Transactions are not supported.` |
+| `COMMIT` | `INVALID_TRANSACTION_STATE` | `There is no current transaction.` |
+| `ROLLBACK` | `INVALID_TRANSACTION_STATE` | `There is no current transaction.` |
+
+## Read Snapshot Isolation
+
+- Every `SELECT`, `SHOW`, `DESCRIBE`, and `EXISTS` statement pins an immutable catalog snapshot and storage version when it starts.
+- Concurrent inserts, mutations, merges, or DDL changes published by other sessions are not visible to an already running read statement.
+- Replaced parts and dropped objects remain readable until every pinned reader finishes.
+- An `INSERT INTO t SELECT ... FROM t` reads its own initial snapshot, so rows inserted by the statement are never re-read by the same statement.
+
+## Write Publication and Failure Semantics
+
+Publication and partial-failure behavior depend on the table engine:
+
+| Operation / Engine | Publication Behavior | Behavior on Statement Failure |
+|---|---|---|
+| `INSERT` into `MergeColumns` | Publishes each full part block (up to `max_insert_batch_rows`, default `1048449` rows) atomically via directory publication as blocks complete. | Discards the pending unpublished block; any earlier blocks already published during the same large `INSERT` remain committed. |
+| `INSERT` into `Memory` | Buffers all inserted columns privately in RAM and persists a journal record on completion. | Discards all buffered rows; no rows become visible. |
+| Constrained writes on `Memory` (`UNIQUE` / `FOREIGN KEY` cascades) | Prepares and validates every affected table version before publication, then commits one atomic group record (`memory_groups.bin`) before updating RAM. | If any constraint check fails (including on a cascaded child table), **none** of the tables change. |
+| `CREATE TABLE ... AS SELECT` (CTAS) | Creates the table, then runs `INSERT INTO ... SELECT`. | If the `SELECT` or `INSERT` fails, CoordinatorDB automatically drops the incomplete table synchronously. |
+| `CHANGE TABLE` column / setting DDL | Validates all definitions and settings before atomically replacing metadata via write-sync-rename. | Leaves the catalog metadata unchanged if validation fails. |
+| `CHANGE TABLE` row mutations (`UPDATE`, `DELETE`) | Records a durable mutation program and applies it per part (`MergeColumns`) or before returning (`Memory`). | Failed background mutations on `MergeColumns` remain visible in `system.table_changes` and can be cancelled with `KILL MUTATION`. |
+| `SET` | Validates every setting in the statement before updating session state. | If any setting name or value is invalid, no session settings change. |
+
+## Concurrency Model
+
+- **Independent table writers**: Publication is table-local, so concurrent `INSERT` statements into different tables do not block each other behind a server-wide writer lock.
+- **Catalog DDL**: Schema changes coordinate via catalog locks and metadata revision checks. If concurrent DDL modifies a table while a column change waits on pending mutations, CoordinatorDB refreshes the snapshot and retries safely against the latest revision.
+- **Durability**: Metadata files always sync to disk before atomic rename. For `MergeColumns` data parts and mutations, `sync_on_insert` and `sync_on_rename` table settings control fsync behavior, and the physical recovery journal records completed statements for point-in-time recovery (PITR).
+
+## See Also
+
+- [Concurrency](../../operations_manual/concurrency.mdx)
+- [Backup and Restore](../../operations_manual/backup_and_restore.mdx)
+- [MergeColumns Storage Engine](../../storage/engines/mergecolumns.mdx)
+- [Memory Storage Engine](../../storage/engines/memory.mdx)
+- [Constraints](../constraints.mdx)

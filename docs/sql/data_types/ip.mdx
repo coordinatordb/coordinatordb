@@ -1,0 +1,72 @@
+---
+title: "IPv4 and IPv6 Types"
+description: "Store compact binary network addresses with IPv4 (INET4) and IPv6 (INET6)."
+---
+
+CoordinatorDB provides native binary types for network addresses: `IPv4` (4 bytes) and `IPv6` (16 bytes). Storing IP addresses in native types uses far less space than text, validates input format on write, and enables fast range and equality queries.
+
+## Type Comparison
+
+| Canonical Type | Alias (case-insensitive) | Width | Default Value | Text Format Example |
+| --- | --- | --- | --- | --- |
+| `IPv4` | `INET4` | 4 bytes (`UInt32`) | `0.0.0.0` | `'192.0.2.42'` |
+| `IPv6` | `INET6` | 16 bytes (128-bit) | `::` | `'2001:db8::1'` |
+
+`IPv4` and `IPv6` are **case-sensitive**; their aliases `INET4` and `INET6` are **case-insensitive**. Neither type takes arguments.
+
+## Examples
+
+### Creating Tables and Parsing Addresses
+
+```sql
+CREATE TABLE access_logs (
+    id UInt64,
+    client_v4 IPv4,
+    client_v6 IPv6,
+    proxy_ip INET6
+) ENGINE = MergeColumns
+ORDER BY (client_v4, id);
+
+INSERT INTO access_logs VALUES
+    (1, '192.0.2.10', '2001:db8::1', '::ffff:192.0.2.10'),
+    (2, to_ipv4('198.51.100.7'), to_ipv6('::1'), to_ipv6('198.51.100.7'));
+
+SELECT id, client_v4, client_v6
+FROM access_logs
+WHERE client_v4 >= to_ipv4('192.0.2.0')
+  AND client_v4 <= to_ipv4('192.0.2.255')
+ORDER BY id;
+```
+
+| id | client_v4 | client_v6 |
+| ---: | --- | --- |
+| 1 | 192.0.2.10 | 2001:db8::1 |
+
+### Handling Invalid Input Strings
+
+Use the `_or_null`, `_or_zero`, and `_or_default` helpers when ingesting untrusted text:
+
+```sql
+SELECT
+    to_ipv4_or_null('999.0.0.1') AS bad_v4_null,
+    to_ipv4_or_zero('999.0.0.1') AS bad_v4_zero,
+    to_ipv6_or_null('not-an-ip') AS bad_v6_null;
+```
+
+| bad_v4_null | bad_v4_zero | bad_v6_null |
+| --- | --- | --- |
+| NULL | 0.0.0.0 | NULL |
+
+## Conversions and Compatibility
+
+- **`IPv4` and `IPv6` comparisons**: `IPv4` and `IPv6` values can be compared with each other, with strings, and with matching binary widths (`IPv6` compares with `FixedString(16)` as raw 16-byte addresses).
+- **Numeric interop**: `IPv4` is represented by a 32-bit unsigned integer; in numeric supertype resolution it participates as `UInt32`.
+- **IPv4-mapped IPv6**: Converting an `IPv4` address to `IPv6` (or passing an IPv4 string to `to_ipv6`) produces an IPv4-mapped IPv6 address (such as `::ffff:192.0.2.10`). System tables like `system.client_connections` and `system.running_queries` report peer addresses as `IPv6` so both IPv4 and IPv6 clients fit in one column.
+- **Wrappers**: `Nullable(IPv4)` and `Nullable(IPv6)` are supported.
+
+## See Also
+
+- [IP Functions](../functions/ip.mdx)
+- [system.client_connections](../meta/client_connections.mdx)
+- [system.running_queries](../meta/running_queries.mdx)
+- [Type Conversion and Supertypes](./typecasting.mdx)

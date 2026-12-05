@@ -1,0 +1,112 @@
+---
+title: "Connecting to CoordinatorDB"
+description: "Connect to CoordinatorDB using coordinatordb:// connection strings, native TCP with optional TLS, HTTP, and Playground."
+---
+
+Clients connect to CoordinatorDB over native TCP using a `coordinatordb://` connection string, or over HTTP using standard `http://` URLs for the SQL API and Playground.
+
+## Connection String Syntax
+
+Native TCP clients accept a URI in the following format:
+
+```text
+coordinatordb://[user[:password]@]host[:port][/database][?tls=true[&tls_ca=PATH]]
+```
+
+| Component | Default | Notes |
+| --- | --- | --- |
+| Scheme | `coordinatordb://` | Required. No other scheme is accepted. |
+| `user` | `default` | Percent-encoded UTF-8. |
+| `password` | Empty string | Percent-encoded UTF-8. Prefer `--ask-password` on the CLI. |
+| `host` | `127.0.0.1` (when URI is omitted) | Hostname, IPv4, or bracketed IPv6 (`[::1]`). Required when a URI is provided. |
+| `port` | `7400` | Integer from `1` to `65535`. Port `0` is rejected. |
+| `database` | `default` | Single percent-encoded database name (no extra `/` segments). |
+| `tls` | Disabled | Optional. Only accepts `tls=true`; `tls=false` is rejected. |
+| `tls_ca` | Public WebPKI roots | Optional PEM root certificate chain path. Requires `tls=true`. |
+
+When no connection string is passed to `coordinator-db client` or query mode, it connects to `coordinatordb://default@127.0.0.1:7400/default`.
+
+### Connection String Examples
+
+```bash
+# Default local server (default@127.0.0.1:7400/default)
+coordinator-db client
+
+# Connect to a specific host, port, and database
+coordinator-db client 'coordinatordb://analyst@db.example.com:7400/analytics' --ask-password
+
+# IPv6 loopback with percent-encoded username and database name
+coordinator-db client 'coordinatordb://us%40er@[::1]:7410/data%20base' --ask-password
+
+# Native TLS verified against public WebPKI roots
+coordinator-db client 'coordinatordb://analyst@db.example.com:7400/analytics?tls=true' --ask-password
+
+# Native TLS verified against a custom PEM CA bundle
+coordinator-db client 'coordinatordb://analyst@127.0.0.1:7400/default?tls=true&tls_ca=/etc/coordinator/ca.pem' --ask-password
+```
+
+### Strict URI Validation Rules
+
+CoordinatorDB validates connection strings strictly before opening a socket:
+
+- Special characters in `user`, `password`, and `database` must be percent-encoded (for example, `%40` for `@` and `%20` for a space). `+` is treated literally, not decoded as a space.
+- Only one database path segment is allowed; paths such as `/a/b`, `/default/`, `/..`, `/%2E%2E`, and `#fragment` are rejected.
+- Ambiguous credentials (such as `@host`, `:password@host`, or an unencoded `@` inside credentials) are rejected.
+- Unknown or repeated query parameters are rejected.
+- Validation errors return `CONFIGURATION_ERROR` and never echo the input URI or password.
+
+## Authentication and Passwords
+
+Both native TCP and HTTP authenticate against the same `users.xml` file loaded at server startup:
+
+- **No configured users:** Only anonymous `default` with an empty password is accepted.
+- **Configured `users.xml`:** Clients must supply a configured username and password.
+
+> Prefer `--ask-password` over putting a password inside the connection string. Command-line arguments can be saved in shell history or inspected in process listings. `--ask-password` reads directly from `/dev/tty` with echo disabled and cannot be combined with a password (even an empty `user:@`) in the connection string.
+
+## Native TCP with TLS
+
+To require TLS on the native TCP listener, configure `<tls>` in `config.xml`:
+
+```xml
+<coordinator>
+  <host>0.0.0.0</host>
+  <port>7400</port>
+  <tls>
+    <enabled>true</enabled>
+    <certificate>server-cert.pem</certificate>
+    <private_key>server-key.pem</private_key>
+  </tls>
+</coordinator>
+```
+
+When `<tls>` is enabled:
+
+- Every native client completes a TLS handshake before `HELLO`, so credentials never cross plaintext TCP.
+- Clients pass `?tls=true` (verifying against public WebPKI roots) or `?tls=true&tls_ca=<path>` (verifying against the PEM certificate chain in `<path>`). Both hostnames and IP addresses (IPv4 and IPv6) are verified against the server certificate.
+- The built-in Playground automatically connects over native TLS and trusts the server's configured `<certificate>`.
+
+## Connecting over HTTP and Playground
+
+By default, the HTTP listener binds to `127.0.0.1:7402`:
+
+- **SQL API:** `http://127.0.0.1:7402/`
+- **Health check:** `http://127.0.0.1:7402/ping`
+- **Playground:** `http://127.0.0.1:7402/play`
+
+HTTP listeners accept loopback addresses only (`127.0.0.1`, `::1`, or `localhost`). When `users.xml` is configured, pass HTTP Basic credentials in the `Authorization` header (never in URL query parameters):
+
+```bash
+curl -u analyst "http://127.0.0.1:7402/?database=analytics&query=SELECT+1"
+```
+
+For remote HTTP or Playground access, place a TLS-terminating reverse proxy in front of the loopback listener.
+
+## See Also
+
+- [CLI Client Overview](./cli/overview.mdx)
+- [CLI Arguments and Options](./cli/arguments.mdx)
+- [HTTP Interface Overview](./http/overview.mdx)
+- [Playground Overview](./playground/overview.mdx)
+- [Server Security](../operations_manual/server/security.mdx)
+- [Reverse Proxy Setup](../operations_manual/server/reverse_proxy.mdx)

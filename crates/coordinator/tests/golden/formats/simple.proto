@@ -1,0 +1,1 @@
+syntax = "proto3"; message Event { int32 id = 1; string name = 2; }

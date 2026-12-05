@@ -1,0 +1,175 @@
+---
+title: "IN Operator"
+description: "Test set membership against value lists, subqueries, tables, and table functions with [NOT] IN."
+---
+
+The `IN` and `NOT IN` operators test whether a value (or tuple of values) matches any element in a value list, a subquery result, a table, or a table function. `IN` returns `UInt8` (`1` or `0`), or `Nullable(UInt8)` when the left-hand subject is `Nullable`.
+
+## Examples
+
+Create and populate sample `users` and `orders` tables:
+
+```sql
+CREATE TABLE users (
+    id UInt64,
+    tenant_id UInt64,
+    active Bool,
+    status String
+)
+ENGINE = MergeColumns
+ORDER BY id;
+
+CREATE TABLE orders (
+    id UInt64,
+    tenant_id UInt64,
+    user_id UInt64,
+    region String,
+    status String
+)
+ENGINE = MergeColumns
+ORDER BY id;
+
+INSERT INTO users VALUES
+    (10, 1, true,  'active'),
+    (20, 2, true,  'active'),
+    (30, 1, false, 'blocked');
+
+INSERT INTO orders VALUES
+    (1, 1, 10, 'us', 'paid'),
+    (2, 2, 20, 'eu', 'shipped'),
+    (3, 1, 30, 'us', 'cancelled'),
+    (4, 3, 20, 'ap', 'delivered');
+```
+
+Test against a literal list, an empty list, or a tuple list:
+
+```sql
+SELECT id, status
+FROM orders
+WHERE status IN ('paid', 'shipped', 'delivered')
+ORDER BY id;
+```
+
+| id | status |
+| ---: | --- |
+| 1 | paid |
+| 2 | shipped |
+| 4 | delivered |
+
+```sql
+-- Empty IN list is valid and evaluates to 0 (or NULL for a NULL subject)
+SELECT 1 IN () AS in_empty, 1 NOT IN () AS not_in_empty;
+```
+
+| in_empty | not_in_empty |
+| ---: | ---: |
+| 0 | 1 |
+
+```sql
+-- Multi-column tuple membership
+SELECT id
+FROM orders
+WHERE (tenant_id, region) IN ((1, 'us'), (2, 'eu'))
+ORDER BY id;
+```
+
+| id |
+| ---: |
+| 1 |
+| 2 |
+| 3 |
+
+Test against a subquery, a bare table name, or a CTE:
+
+```sql
+-- Subquery
+SELECT id, user_id
+FROM orders
+WHERE user_id IN (SELECT id FROM users WHERE active = true)
+ORDER BY id;
+```
+
+| id | user_id |
+| ---: | ---: |
+| 1 | 10 |
+| 2 | 20 |
+| 4 | 20 |
+
+```sql
+-- Multi-column subquery
+SELECT id
+FROM orders
+WHERE (tenant_id, user_id) IN (SELECT tenant_id, id FROM users WHERE active = true)
+ORDER BY id;
+```
+
+| id |
+| ---: |
+| 1 |
+| 2 |
+
+```sql
+-- Bare table or CTE name (equivalent to IN (SELECT * FROM name))
+WITH blocked_ids AS (
+    SELECT id FROM users WHERE status = 'blocked'
+)
+SELECT id
+FROM orders
+WHERE user_id NOT IN blocked_ids
+ORDER BY id;
+```
+
+| id |
+| ---: |
+| 1 |
+| 2 |
+| 4 |
+
+## Syntax
+
+```sql
+expr [NOT] IN (value1 [, value2, ...])
+expr [NOT] IN ()
+expr [NOT] IN (SELECT ...)
+expr [NOT] IN [database.]table_name
+expr [NOT] IN tuple_or_array_expr
+(expr1, expr2, ...) [NOT] IN ((v1, v2), ...)
+(expr1, expr2, ...) [NOT] IN (SELECT col1, col2, ...)
+(expr1, expr2, ...) [NOT] IN [database.]table_name
+```
+
+## Right-Hand Side Forms
+
+| Right-Hand Side | Behavior |
+|---|---|
+| Value list `(v1, v2, ...)` | Constant elements are converted to the subject's base type at plan time, deduplicated, and sorted for binary search. Non-constant elements are converted per row. |
+| Empty list `()` | Valid; never matches a non-NULL subject (`IN ()` returns `0`, `NOT IN ()` returns `1`). |
+| Single array or tuple expression | `x IN arr_col` or `x IN tuple_col` tests membership in the array or tuple value (`is_in` / `is_not_in`). |
+| Subquery `(SELECT ...)` | Must return the exact number of columns matching the subject (1 for a scalar subject, `N` for an `N`-element tuple subject); otherwise fails with `COLUMN_COUNT_MISMATCH`. Uncorrelated subqueries are materialized into a hash set once per statement. |
+| Table / CTE name `IN t` | Shorthand for `IN (SELECT * FROM t)`. When an unqualified identifier is ambiguous, CoordinatorDB checks in-scope columns first, then CTEs, then tables/views. |
+
+> For a tuple subject with a flat list of scalar values of the same arity — such as `(a, b) IN (1, 2)` — CoordinatorDB treats `(1, 2)` as a single two-element tuple. To test against multiple tuples, nest parentheses: `(a, b) IN ((1, 2), (3, 4))`.
+
+## `NULL` and Type Conversion Semantics
+
+CoordinatorDB evaluates `IN` with strict type conversion and non-matching `NULL` entries in the right-hand set:
+
+- **Subject is `NULL`**: If the left-hand subject is `NULL`, both `NULL IN (...)` and `NULL NOT IN (...)` return `NULL` — even against an empty list `()`.
+- **`NULL` in the right-hand set**: `NULL` values inside the right-hand list or subquery are ignored (dropped from the candidate set). As a result:
+  - `1 IN (1, NULL)` returns `1`.
+  - `1 IN (2, NULL)` returns `0`.
+  - `1 NOT IN (2, NULL)` returns `1` (note: this differs from ANSI three-valued `NOT IN`, which returns `NULL`).
+- **Tuple subjects with `NULL` elements**: A tuple containing a `NULL` component matches no row in a row-value `IN (subquery)`.
+- **Out-of-range constants**: A constant value in the list or subquery that cannot equal any value of the subject's type (such as `300` for a `UInt8` subject) is dropped from the set rather than failing the query.
+- **Incompatible types**: If an element's type cannot convert to the subject's type, planning fails with `CANNOT_CONVERT_TYPE` (or `TYPE_MISMATCH` for an invalid string literal). A `Dynamic` subject fails with `ILLEGAL_TYPE_OF_ARGUMENT`.
+
+## Index Acceleration
+
+When a `WHERE` clause filters an indexed expression with `expr IN (c1, c2, ...)` using a constant list under binary collation, `MergeColumns` can prune granules using the primary key, `minmax`, `set(N)`, and `bloom_filter` indexes.
+
+## See Also
+
+- [Comparison Operators](./comparison_operators.mdx)
+- [Subqueries](./subqueries.mdx)
+- [Set Data Skipping Index](../indexes/set.mdx)
+- [Bloom Filter Data Skipping Index](../indexes/bloom_filter.mdx)

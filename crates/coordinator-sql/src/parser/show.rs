@@ -1,0 +1,217 @@
+/*!
+ * The introspection statements: `SHOW TABLES`,
+ * `SHOW DATABASES`, `SHOW CREATE`, `DESCRIBE` / `DESC`, and `EXISTS`.
+ *
+ * `SHOW`, `DESCRIBE`, `TABLES`, and `DATABASES` are not keywords (a column may be named
+ * so); they are matched by spelling, as `OPTIMIZE` and `SYSTEM` are. An object word
+ * (`TABLE`, `VIEW`, `DATABASE`) is read as one only when a name follows it, so
+ * `DESCRIBE table` describes a table named `table`.
+ */
+
+use crate::ast_stmt::{
+    LikeFilter, ObjectKind, ObjectRef, QualifiedName, ShowDatabases, ShowTables, Statement,
+};
+use crate::keyword::Keyword;
+use crate::token::TokenKind;
+use coordinator_types::Result;
+
+use super::Parser;
+
+impl Parser<'_> {
+    /**
+     * `SHOW [TEMPORARY] TABLES [{FROM | IN} database] [[NOT] LIKE 'pattern'] [LIMIT n]`,
+     * `SHOW DATABASES [[NOT] LIKE 'pattern'] [LIMIT n]`, or `SHOW CREATE ...` (see
+     * [`Parser::parse_object_ref`]), the cursor on `SHOW`.
+     *
+     * # Errors
+     *
+     * A parse error for any other word after `SHOW`, a `LIKE` without a string literal,
+     * and `FROM` or `IN` with `TEMPORARY` (`The FROM and TEMPORARY cannot be used
+     * together in SHOW TABLES`).
+     *
+     * # Examples
+     *
+     * ```
+     * use coordinator_sql::{parse, Statement};
+     *
+     * let ast = parse("SHOW TABLES FROM aux NOT LIKE 'tmp%' LIMIT 10").unwrap();
+     * let Statement::ShowTables(show) = &ast.statements[0] else { unreachable!() };
+     * assert_eq!(show.database.as_deref(), Some("aux"));
+     * assert!(show.like.as_ref().unwrap().negated);
+     * ```
+     */
+    pub(crate) fn parse_show(&mut self) -> Result<Statement> {
+        self.bump();
+        if self.eat_kw(Keyword::Create) {
+            return Ok(Statement::ShowCreate(self.parse_object_ref()?));
+        }
+        let temporary = self.eat_kw(Keyword::Temporary);
+        if self.at_ident_eq("tables") {
+            self.bump();
+            let from = self.pos;
+            let database = match self.eat_kw(Keyword::From) || self.eat_kw(Keyword::In) {
+                true => Some(self.parse_ident()?),
+                false => None,
+            };
+            if temporary && database.is_some() {
+                return self.error_at(
+                    from,
+                    "The `FROM` and `TEMPORARY` cannot be used together in `SHOW TABLES`",
+                );
+            }
+            let like = self.parse_like_filter()?;
+            let limit = self.parse_show_limit()?;
+            return Ok(Statement::ShowTables(Box::new(ShowTables {
+                temporary,
+                database,
+                like,
+                limit,
+            })));
+        }
+        if !temporary && self.at_ident_eq("databases") {
+            self.bump();
+            let like = self.parse_like_filter()?;
+            let limit = self.parse_show_limit()?;
+            return Ok(Statement::ShowDatabases(Box::new(ShowDatabases {
+                like,
+                limit,
+            })));
+        }
+        match temporary {
+            true => self.error("expected TABLES after SHOW TEMPORARY"),
+            false => self.error("expected TABLES, DATABASES or CREATE after SHOW"),
+        }
+    }
+
+    /**
+     * `DESCRIBE [TABLE] name` or `DESC [TABLE] name`, the cursor on `DESCRIBE` or `DESC`.
+     *
+     * # Errors
+     *
+     * A parse error when the name is missing.
+     *
+     * # Examples
+     *
+     * ```
+     * use coordinator_sql::{parse, QualifiedName, Statement};
+     *
+     * let ast = parse("DESC TABLE system.data_parts").unwrap();
+     * let Statement::Describe(name) = &ast.statements[0] else { unreachable!() };
+     * assert_eq!(name, &QualifiedName { schema: Some("system".into()), name: "data_parts".into() });
+     * ```
+     */
+    pub(crate) fn parse_describe(&mut self) -> Result<Statement> {
+        self.bump();
+        self.eat_object_word(Keyword::Table);
+        Ok(Statement::Describe(self.parse_qualified_name()?))
+    }
+
+    /**
+     * `EXISTS [TEMPORARY] [TABLE | VIEW | DATABASE] name`, the cursor on `EXISTS`.
+     *
+     * # Errors
+     *
+     * A parse error when the name is missing.
+     *
+     * # Examples
+     *
+     * ```
+     * use coordinator_sql::{parse, ObjectKind, Statement};
+     *
+     * let ast = parse("EXISTS TEMPORARY VIEW v").unwrap();
+     * let Statement::Exists(object) = &ast.statements[0] else { unreachable!() };
+     * assert_eq!(object.kind, ObjectKind::View);
+     * assert!(object.temporary);
+     * ```
+     */
+    pub(crate) fn parse_exists(&mut self) -> Result<Statement> {
+        self.bump();
+        Ok(Statement::Exists(self.parse_object_ref()?))
+    }
+
+    /**
+     * `[TEMPORARY] [TABLE | VIEW] [schema.]name` or `DATABASE name`, the object of
+     * `SHOW CREATE` and `EXISTS`. No word means a table, and a temporary
+     * object is never a database.
+     *
+     * # Errors
+     *
+     * A parse error when the name is missing, or when a database's name is qualified.
+     */
+    fn parse_object_ref(&mut self) -> Result<ObjectRef> {
+        let temporary = self.eat_kw(Keyword::Temporary);
+        let kind = if self.eat_object_word(Keyword::Table) {
+            ObjectKind::Table
+        } else if self.eat_object_word(Keyword::View) {
+            ObjectKind::View
+        } else if !temporary && self.at_ident_eq("dictionary") {
+            self.bump();
+            ObjectKind::Dictionary
+        } else if !temporary && self.eat_object_word(Keyword::Database) {
+            ObjectKind::Database
+        } else {
+            ObjectKind::Table
+        };
+        let name = match kind {
+            ObjectKind::Database => QualifiedName::bare(self.parse_ident()?),
+            ObjectKind::Table | ObjectKind::View | ObjectKind::Dictionary => {
+                self.parse_qualified_name()?
+            }
+        };
+        Ok(ObjectRef {
+            kind,
+            temporary,
+            name,
+        })
+    }
+
+    /**
+     * Consume the object word `kw` when a name follows it; whether it did. Before
+     * anything else the word is the name itself (`DESCRIBE table`).
+     */
+    fn eat_object_word(&mut self, kw: Keyword) -> bool {
+        let name_follows = match self.kind_at(1) {
+            TokenKind::Ident | TokenKind::QuotedIdent { .. } => true,
+            TokenKind::Keyword(next) => next.can_be_identifier(),
+            _ => false,
+        };
+        name_follows && self.eat_kw(kw)
+    }
+
+    /**
+     * An optional `[NOT] LIKE 'pattern'`.
+     *
+     * # Errors
+     *
+     * A parse error when `LIKE` is not followed by a string literal (the engine takes no
+     * expression here).
+     */
+    fn parse_like_filter(&mut self) -> Result<Option<LikeFilter>> {
+        let negated = self.check_kw(Keyword::Not) && self.kw_at(1) == Some(Keyword::Like);
+        if negated {
+            self.bump();
+        }
+        if !self.eat_kw(Keyword::Like) {
+            return Ok(None);
+        }
+        let TokenKind::Str(pattern) = self.kind().clone() else {
+            return self.error("expected a string literal after LIKE");
+        };
+        self.bump();
+        Ok(Some(LikeFilter { negated, pattern }))
+    }
+
+    /**
+     * An optional `LIMIT n`, `n` an expression.
+     *
+     * # Errors
+     *
+     * The errors of parsing the expression.
+     */
+    fn parse_show_limit(&mut self) -> Result<Option<crate::ast_expr::Expr>> {
+        match self.eat_kw(Keyword::Limit) {
+            true => Ok(Some(self.parse_expr()?)),
+            false => Ok(None),
+        }
+    }
+}

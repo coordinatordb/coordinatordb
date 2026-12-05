@@ -1,0 +1,24 @@
+[package]
+name = "coordinator-fileformat"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+coordinator-types = { path = "../coordinator-types" }
+coordinator-sql = { path = "../coordinator-sql" }
+coordinator-memory = { path = "../coordinator-memory" }
+flate2 = "1"
+zstd = "0.13"
+rmp = "=0.8.15"
+protobuf = "=3.7.2"
+protobuf-parse = "=3.7.2"
+tempfile = "=3.27.0"
+
+# RowBinary encode/decode throughput; std only, a plain `fn main`.
+[[bench]]
+name = "codecs"
+harness = false

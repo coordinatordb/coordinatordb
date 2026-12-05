@@ -1,0 +1,125 @@
+---
+title: "TTL and Data Lifecycle"
+description: "Automate row deletion, column expiration, primary-key rollups, disk moves, and recompression with TTL rules."
+---
+
+Time-to-live (`TTL`) rules automate data expiration, column clearing, historical aggregation rollups, storage tier moves, and block recompression based on deterministic date or timestamp expressions. `MergeColumns` supports all five TTL actions; `Memory` supports row deletion and column expiration.
+
+## Quick Example
+
+```sql
+CREATE TABLE events (
+    happened DateTime,
+    tenant UInt64,
+    kind String,
+    payload String TTL happened + INTERVAL 7 DAY,
+    total Int64 DEFAULT 1
+)
+ENGINE = MergeColumns
+ORDER BY (tenant, happened)
+TTL
+    happened + INTERVAL 7 DAY DELETE WHERE kind = 'debug',
+    happened + INTERVAL 30 DAY GROUP BY tenant SET total = sum(total),
+    happened + INTERVAL 90 DAY TO VOLUME 'cold_volume',
+    happened + INTERVAL 180 DAY RECOMPRESS CODEC(ZSTD(5))
+SETTINGS
+    merge_ttl_delay = 14400,
+    merge_recompress_delay = 14400,
+    storage_policy = 'default';
+
+INSERT INTO events (happened, tenant, kind, payload, total) VALUES
+    ('2026-01-10 09:00:00', 1, 'purchase', 'order-101', 1),
+    ('2026-01-12 14:30:00', 2, 'click', 'home-banner', 1);
+```
+
+## Supported TTL Rules
+
+### Table-Level Rules
+
+Multiple table rules can be comma-separated after `TTL` and execute in declaration order:
+
+| Action | Syntax | `MergeColumns` | `Memory` | Behavior |
+|---|---|:---:|:---:|---|
+| Row deletion | `expr [DELETE] [WHERE predicate]` | Yes | Yes | Deletes expired rows (`DELETE` is optional; optional deterministic `WHERE` filters which expired rows are removed). |
+| Rollup aggregation | `expr GROUP BY pk_prefix SET col = agg(...) [, ...]` | Yes | No | Folds expired rows sharing a primary-key prefix into aggregated summary rows. At most one `GROUP BY` rule per table. |
+| Move to disk | `expr TO DISK 'disk_name'` | Yes | No | Moves a part to the named disk once **every visible row** in the part has expired. |
+| Move to volume | `expr TO VOLUME 'volume_name'` | Yes | No | Moves a part to the disk with the most free space in the named volume once **every visible row** has expired. |
+| Recompress | `expr RECOMPRESS CODEC(codec)` | Yes | No | Rewrites all column blocks of a part with `NONE`, `LZ4`, or `ZSTD[(level)]` (`-5` to `22`) once **every visible row** has expired. |
+
+### Column-Level Rules
+
+Attach `TTL expr` directly to any stored, non-sorting-key column:
+
+```sql
+payload String TTL happened + INTERVAL 7 DAY
+```
+
+When a row's column TTL expires, its value is replaced with the column's **data-type default** (`''`, `0`, `NULL` for `Nullable`, etc.). In `MergeColumns`, when every value in a part expires, the column's data files are eliminated from that part.
+
+## Expression and Rollup Rules
+
+- **Allowed temporal types**: Every TTL expiration expression must evaluate to `Date`, `Date32`, `DateTime`, or `DateTime64` (optionally `Nullable`; `NULL` values never expire).
+- **Deterministic and stored-column only**: TTL expressions, `WHERE` predicates, and rollup `SET` assignments must be deterministic (no clock functions like `now()`, no random functions, no subqueries) and must reference stored columns (not `ALIAS` virtual columns).
+- **Rollup constraints**: `GROUP BY` must be a nonempty prefix of the table's stored `PRIMARY KEY` columns in order. `SET` requires at least one aggregate assignment targeting a stored non-primary-key column; aggregate `FILTER` and `DISTINCT` are supported.
+- **`Memory` restrictions**: `Memory` tables cannot combine `TTL` with `UNIQUE` or `FOREIGN KEY` constraints, and reject `GROUP BY`, `TO DISK`, `TO VOLUME`, and `RECOMPRESS`.
+
+## When TTL Executes
+
+TTL expiration is **asynchronous** — it runs during physical merges (in `MergeColumns`) or background maintenance (in `Memory`), not on a per-row timer.
+
+> Ordinary `SELECT` queries may continue to return expired rows or column values until their part or block is rewritten. Add an explicit time filter in `WHERE` when reads must exclude expired data immediately.
+
+You can trigger TTL processing on demand in two ways:
+
+```sql
+-- Run as a waitable, cancellable durable mutation (uses wait_for_mutations)
+CHANGE TABLE events REALIZE TTL SETTINGS wait_for_mutations = 2;
+
+-- Or force full part merge + lifecycle evaluation
+OPTIMIZE TABLE events FINAL;
+```
+
+In `MergeColumns`, automatic background TTL rewrites are throttled per part by `merge_ttl_delay` (default `14400` seconds) and `merge_recompress_delay` (default `14400` seconds).
+
+## Modifying and Removing TTL
+
+```sql
+-- Replace all table-level TTL rules
+CHANGE TABLE events MODIFY TTL happened + INTERVAL 30 DAY DELETE;
+
+-- Stop all future table-level TTL processing (does not restore previously removed data)
+CHANGE TABLE events REMOVE TTL;
+
+-- Remove a column-level TTL rule
+CHANGE TABLE events MODIFY COLUMN payload REMOVE TTL;
+```
+
+## Inspecting TTL State
+
+Check per-part TTL bounds, active disks, and current codecs in `system.data_parts`:
+
+```sql
+SELECT
+    data_part_name,
+    storage_disk,
+    default_codec,
+    earliest_delete_at,
+    latest_delete_at
+FROM system.data_parts
+WHERE table_name = 'events' AND is_active = 1;
+```
+
+| data_part_name | storage_disk | default_codec | earliest_delete_at | latest_delete_at |
+| --- | --- | --- | --- | --- |
+| all_1_1_1_2 | default | LZ4 | 1970-01-01 00:00:00 | 1970-01-01 00:00:00 |
+
+*Example output (runtime values vary per run).*
+
+## See Also
+
+- [Disks and Placement Policies](../operations_manual/disks_and_policies.mdx)
+- [Compression Codecs](codecs/compression.mdx)
+- [MergeColumns Engine](engines/mergecolumns.mdx)
+- [Memory Engine](engines/memory.mdx)
+- [CHANGE TABLE Statement](../sql/statements/change_table.mdx)
+- [OPTIMIZE Statement](../sql/statements/optimize.mdx)

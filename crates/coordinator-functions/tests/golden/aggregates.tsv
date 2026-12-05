@@ -1,0 +1,537 @@
+count	UInt64
+count	UInt8	UInt64
+count	UInt16	UInt64
+count	UInt32	UInt64
+count	UInt64	UInt64
+count	UInt128	UInt64
+count	UInt256	UInt64
+count	Int8	UInt64
+count	Int16	UInt64
+count	Int32	UInt64
+count	Int64	UInt64
+count	Int128	UInt64
+count	Int256	UInt64
+count	BFloat16	UInt64
+count	Float32	UInt64
+count	Float64	UInt64
+count	Decimal(9, 2)	UInt64
+count	Decimal(18, 4)	UInt64
+count	Decimal(38, 10)	UInt64
+count	Decimal(76, 20)	UInt64
+count	Bool	UInt64
+count	String	UInt64
+count	FixedString(3)	UInt64
+count	Date	UInt64
+count	Date32	UInt64
+count	DateTime	UInt64
+count	DateTime64(3)	UInt64
+count	Time	UInt64
+count	UUID	UInt64
+count	IPv4	UInt64
+count	IPv6	UInt64
+count	Enum8('a' = 1)	UInt64
+count	Enum16('a' = 1)	UInt64
+count	IntervalDay	UInt64
+count	Array(UInt8)	UInt64
+count	Tuple(UInt8, String)	UInt64
+count	Map(String, UInt8)	UInt64
+count	Nullable(Int32)	UInt64
+count	Nullable(UInt8)	UInt64
+count	Nullable(Float64)	UInt64
+count	Nullable(String)	UInt64
+count	Nullable(Decimal(9, 2))	UInt64
+count	Nullable(Date)	UInt64
+count	Nullable(Nothing)	UInt64
+count	LowCardinality(String)	UInt64
+count	LowCardinality(Nullable(String))	UInt64
+count	LowCardinality(UInt32)	UInt64
+count	LowCardinality(Nullable(Int8))	UInt64
+count	Dynamic	UInt64
+count	Variant(Int8, String)	UInt64
+count	Array(Nullable(String))	UInt64
+sum	UInt8	UInt64
+sum	UInt16	UInt64
+sum	UInt32	UInt64
+sum	UInt64	UInt64
+sum	UInt128	UInt128
+sum	UInt256	UInt256
+sum	Int8	Int64
+sum	Int16	Int64
+sum	Int32	Int64
+sum	Int64	Int64
+sum	Int128	Int128
+sum	Int256	Int256
+sum	BFloat16	Float64
+sum	Float32	Float64
+sum	Float64	Float64
+sum	Decimal(9, 2)	Decimal(38, 2)
+sum	Decimal(18, 4)	Decimal(38, 4)
+sum	Decimal(38, 10)	Decimal(38, 10)
+sum	Decimal(76, 20)	Decimal(76, 20)
+sum	Bool	UInt64
+sum	String	!ILLEGAL_TYPE_OF_ARGUMENT
+sum	FixedString(3)	!ILLEGAL_TYPE_OF_ARGUMENT
+sum	Date	!ILLEGAL_TYPE_OF_ARGUMENT
+sum	Date32	!ILLEGAL_TYPE_OF_ARGUMENT
+sum	DateTime	!ILLEGAL_TYPE_OF_ARGUMENT
+sum	DateTime64(3)	!ILLEGAL_TYPE_OF_ARGUMENT
+sum	Time	!ILLEGAL_TYPE_OF_ARGUMENT
+sum	UUID	!ILLEGAL_TYPE_OF_ARGUMENT
+sum	IPv4	!ILLEGAL_TYPE_OF_ARGUMENT
+sum	IPv6	!ILLEGAL_TYPE_OF_ARGUMENT
+sum	Enum8('a' = 1)	Int64
+sum	Enum16('a' = 1)	Int64
+sum	IntervalDay	!ILLEGAL_TYPE_OF_ARGUMENT
+sum	Array(UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+sum	Tuple(UInt8, String)	!ILLEGAL_TYPE_OF_ARGUMENT
+sum	Map(String, UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+sum	Nullable(Int32)	Nullable(Int64)
+sum	Nullable(UInt8)	Nullable(UInt64)
+sum	Nullable(Float64)	Nullable(Float64)
+sum	Nullable(String)	!ILLEGAL_TYPE_OF_ARGUMENT
+sum	Nullable(Decimal(9, 2))	Nullable(Decimal(38, 2))
+sum	Nullable(Date)	!ILLEGAL_TYPE_OF_ARGUMENT
+sum	Nullable(Nothing)	Nullable(Nothing)
+sum	LowCardinality(String)	!ILLEGAL_TYPE_OF_ARGUMENT
+sum	LowCardinality(Nullable(String))	!ILLEGAL_TYPE_OF_ARGUMENT
+sum	LowCardinality(UInt32)	UInt64
+sum	LowCardinality(Nullable(Int8))	Nullable(Int64)
+sum	Dynamic	!ILLEGAL_TYPE_OF_ARGUMENT
+sum	Variant(Int8, String)	!ILLEGAL_TYPE_OF_ARGUMENT
+sum	Array(Nullable(String))	!ILLEGAL_TYPE_OF_ARGUMENT
+sumWithOverflow	UInt8	UInt8
+sumWithOverflow	UInt16	UInt16
+sumWithOverflow	UInt32	UInt32
+sumWithOverflow	UInt64	UInt64
+sumWithOverflow	UInt128	UInt128
+sumWithOverflow	UInt256	UInt256
+sumWithOverflow	Int8	Int8
+sumWithOverflow	Int16	Int16
+sumWithOverflow	Int32	Int32
+sumWithOverflow	Int64	Int64
+sumWithOverflow	Int128	Int128
+sumWithOverflow	Int256	Int256
+sumWithOverflow	BFloat16	BFloat16
+sumWithOverflow	Float32	Float32
+sumWithOverflow	Float64	Float64
+sumWithOverflow	Decimal(9, 2)	Decimal(9, 2)
+sumWithOverflow	Decimal(18, 4)	Decimal(18, 4)
+sumWithOverflow	Decimal(38, 10)	Decimal(38, 10)
+sumWithOverflow	Decimal(76, 20)	Decimal(76, 20)
+sumWithOverflow	Bool	UInt8
+sumWithOverflow	String	!ILLEGAL_TYPE_OF_ARGUMENT
+sumWithOverflow	FixedString(3)	!ILLEGAL_TYPE_OF_ARGUMENT
+sumWithOverflow	Date	!ILLEGAL_TYPE_OF_ARGUMENT
+sumWithOverflow	Date32	!ILLEGAL_TYPE_OF_ARGUMENT
+sumWithOverflow	DateTime	!ILLEGAL_TYPE_OF_ARGUMENT
+sumWithOverflow	DateTime64(3)	!ILLEGAL_TYPE_OF_ARGUMENT
+sumWithOverflow	Time	!ILLEGAL_TYPE_OF_ARGUMENT
+sumWithOverflow	UUID	!ILLEGAL_TYPE_OF_ARGUMENT
+sumWithOverflow	IPv4	!ILLEGAL_TYPE_OF_ARGUMENT
+sumWithOverflow	IPv6	!ILLEGAL_TYPE_OF_ARGUMENT
+sumWithOverflow	Enum8('a' = 1)	Int8
+sumWithOverflow	Enum16('a' = 1)	Int16
+sumWithOverflow	IntervalDay	!ILLEGAL_TYPE_OF_ARGUMENT
+sumWithOverflow	Array(UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+sumWithOverflow	Tuple(UInt8, String)	!ILLEGAL_TYPE_OF_ARGUMENT
+sumWithOverflow	Map(String, UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+sumWithOverflow	Nullable(Int32)	Nullable(Int32)
+sumWithOverflow	Nullable(UInt8)	Nullable(UInt8)
+sumWithOverflow	Nullable(Float64)	Nullable(Float64)
+sumWithOverflow	Nullable(String)	!ILLEGAL_TYPE_OF_ARGUMENT
+sumWithOverflow	Nullable(Decimal(9, 2))	Nullable(Decimal(9, 2))
+sumWithOverflow	Nullable(Date)	!ILLEGAL_TYPE_OF_ARGUMENT
+sumWithOverflow	Nullable(Nothing)	Nullable(Nothing)
+sumWithOverflow	LowCardinality(String)	!ILLEGAL_TYPE_OF_ARGUMENT
+sumWithOverflow	LowCardinality(Nullable(String))	!ILLEGAL_TYPE_OF_ARGUMENT
+sumWithOverflow	LowCardinality(UInt32)	UInt32
+sumWithOverflow	LowCardinality(Nullable(Int8))	Nullable(Int8)
+sumWithOverflow	Dynamic	!ILLEGAL_TYPE_OF_ARGUMENT
+sumWithOverflow	Variant(Int8, String)	!ILLEGAL_TYPE_OF_ARGUMENT
+sumWithOverflow	Array(Nullable(String))	!ILLEGAL_TYPE_OF_ARGUMENT
+avg	UInt8	Float64
+avg	UInt16	Float64
+avg	UInt32	Float64
+avg	UInt64	Float64
+avg	UInt128	Float64
+avg	UInt256	Float64
+avg	Int8	Float64
+avg	Int16	Float64
+avg	Int32	Float64
+avg	Int64	Float64
+avg	Int128	Float64
+avg	Int256	Float64
+avg	BFloat16	Float64
+avg	Float32	Float64
+avg	Float64	Float64
+avg	Decimal(9, 2)	Float64
+avg	Decimal(18, 4)	Float64
+avg	Decimal(38, 10)	Float64
+avg	Decimal(76, 20)	Float64
+avg	Bool	Float64
+avg	String	!ILLEGAL_TYPE_OF_ARGUMENT
+avg	FixedString(3)	!ILLEGAL_TYPE_OF_ARGUMENT
+avg	Date	Date
+avg	Date32	Date32
+avg	DateTime	DateTime
+avg	DateTime64(3)	DateTime64(3)
+avg	Time	Time
+avg	UUID	!ILLEGAL_TYPE_OF_ARGUMENT
+avg	IPv4	!ILLEGAL_TYPE_OF_ARGUMENT
+avg	IPv6	!ILLEGAL_TYPE_OF_ARGUMENT
+avg	Enum8('a' = 1)	!ILLEGAL_TYPE_OF_ARGUMENT
+avg	Enum16('a' = 1)	!ILLEGAL_TYPE_OF_ARGUMENT
+avg	IntervalDay	!ILLEGAL_TYPE_OF_ARGUMENT
+avg	Array(UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+avg	Tuple(UInt8, String)	!ILLEGAL_TYPE_OF_ARGUMENT
+avg	Map(String, UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+avg	Nullable(Int32)	Nullable(Float64)
+avg	Nullable(UInt8)	Nullable(Float64)
+avg	Nullable(Float64)	Nullable(Float64)
+avg	Nullable(String)	!ILLEGAL_TYPE_OF_ARGUMENT
+avg	Nullable(Decimal(9, 2))	Nullable(Float64)
+avg	Nullable(Date)	Nullable(Date)
+avg	Nullable(Nothing)	Nullable(Nothing)
+avg	LowCardinality(String)	!ILLEGAL_TYPE_OF_ARGUMENT
+avg	LowCardinality(Nullable(String))	!ILLEGAL_TYPE_OF_ARGUMENT
+avg	LowCardinality(UInt32)	Float64
+avg	LowCardinality(Nullable(Int8))	Nullable(Float64)
+avg	Dynamic	!ILLEGAL_TYPE_OF_ARGUMENT
+avg	Variant(Int8, String)	!ILLEGAL_TYPE_OF_ARGUMENT
+avg	Array(Nullable(String))	!ILLEGAL_TYPE_OF_ARGUMENT
+min	UInt8	UInt8
+min	UInt16	UInt16
+min	UInt32	UInt32
+min	UInt64	UInt64
+min	UInt128	UInt128
+min	UInt256	UInt256
+min	Int8	Int8
+min	Int16	Int16
+min	Int32	Int32
+min	Int64	Int64
+min	Int128	Int128
+min	Int256	Int256
+min	BFloat16	BFloat16
+min	Float32	Float32
+min	Float64	Float64
+min	Decimal(9, 2)	Decimal(9, 2)
+min	Decimal(18, 4)	Decimal(18, 4)
+min	Decimal(38, 10)	Decimal(38, 10)
+min	Decimal(76, 20)	Decimal(76, 20)
+min	Bool	Bool
+min	String	String
+min	FixedString(3)	FixedString(3)
+min	Date	Date
+min	Date32	Date32
+min	DateTime	DateTime
+min	DateTime64(3)	DateTime64(3)
+min	Time	Time
+min	UUID	UUID
+min	IPv4	IPv4
+min	IPv6	IPv6
+min	Enum8('a' = 1)	Enum8(\'a\' = 1)
+min	Enum16('a' = 1)	Enum16(\'a\' = 1)
+min	IntervalDay	IntervalDay
+min	Array(UInt8)	Array(UInt8)
+min	Tuple(UInt8, String)	Tuple(UInt8, String)
+min	Map(String, UInt8)	Map(String, UInt8)
+min	Nullable(Int32)	Nullable(Int32)
+min	Nullable(UInt8)	Nullable(UInt8)
+min	Nullable(Float64)	Nullable(Float64)
+min	Nullable(String)	Nullable(String)
+min	Nullable(Decimal(9, 2))	Nullable(Decimal(9, 2))
+min	Nullable(Date)	Nullable(Date)
+min	Nullable(Nothing)	Nullable(Nothing)
+min	LowCardinality(String)	String
+min	LowCardinality(Nullable(String))	Nullable(String)
+min	LowCardinality(UInt32)	UInt32
+min	LowCardinality(Nullable(Int8))	Nullable(Int8)
+min	Dynamic	!ILLEGAL_TYPE_OF_ARGUMENT
+min	Variant(Int8, String)	!ILLEGAL_TYPE_OF_ARGUMENT
+min	Array(Nullable(String))	Array(Nullable(String))
+max	UInt8	UInt8
+max	UInt16	UInt16
+max	UInt32	UInt32
+max	UInt64	UInt64
+max	UInt128	UInt128
+max	UInt256	UInt256
+max	Int8	Int8
+max	Int16	Int16
+max	Int32	Int32
+max	Int64	Int64
+max	Int128	Int128
+max	Int256	Int256
+max	BFloat16	BFloat16
+max	Float32	Float32
+max	Float64	Float64
+max	Decimal(9, 2)	Decimal(9, 2)
+max	Decimal(18, 4)	Decimal(18, 4)
+max	Decimal(38, 10)	Decimal(38, 10)
+max	Decimal(76, 20)	Decimal(76, 20)
+max	Bool	Bool
+max	String	String
+max	FixedString(3)	FixedString(3)
+max	Date	Date
+max	Date32	Date32
+max	DateTime	DateTime
+max	DateTime64(3)	DateTime64(3)
+max	Time	Time
+max	UUID	UUID
+max	IPv4	IPv4
+max	IPv6	IPv6
+max	Enum8('a' = 1)	Enum8(\'a\' = 1)
+max	Enum16('a' = 1)	Enum16(\'a\' = 1)
+max	IntervalDay	IntervalDay
+max	Array(UInt8)	Array(UInt8)
+max	Tuple(UInt8, String)	Tuple(UInt8, String)
+max	Map(String, UInt8)	Map(String, UInt8)
+max	Nullable(Int32)	Nullable(Int32)
+max	Nullable(UInt8)	Nullable(UInt8)
+max	Nullable(Float64)	Nullable(Float64)
+max	Nullable(String)	Nullable(String)
+max	Nullable(Decimal(9, 2))	Nullable(Decimal(9, 2))
+max	Nullable(Date)	Nullable(Date)
+max	Nullable(Nothing)	Nullable(Nothing)
+max	LowCardinality(String)	String
+max	LowCardinality(Nullable(String))	Nullable(String)
+max	LowCardinality(UInt32)	UInt32
+max	LowCardinality(Nullable(Int8))	Nullable(Int8)
+max	Dynamic	!ILLEGAL_TYPE_OF_ARGUMENT
+max	Variant(Int8, String)	!ILLEGAL_TYPE_OF_ARGUMENT
+max	Array(Nullable(String))	Array(Nullable(String))
+groupConcat	UInt8	String
+groupConcat	UInt16	String
+groupConcat	UInt32	String
+groupConcat	UInt64	String
+groupConcat	UInt128	String
+groupConcat	UInt256	String
+groupConcat	Int8	String
+groupConcat	Int16	String
+groupConcat	Int32	String
+groupConcat	Int64	String
+groupConcat	Int128	String
+groupConcat	Int256	String
+groupConcat	BFloat16	String
+groupConcat	Float32	String
+groupConcat	Float64	String
+groupConcat	Decimal(9, 2)	String
+groupConcat	Decimal(18, 4)	String
+groupConcat	Decimal(38, 10)	String
+groupConcat	Decimal(76, 20)	String
+groupConcat	Bool	String
+groupConcat	String	String
+groupConcat	FixedString(3)	String
+groupConcat	Date	String
+groupConcat	Date32	String
+groupConcat	DateTime	String
+groupConcat	DateTime64(3)	String
+groupConcat	Time	String
+groupConcat	UUID	String
+groupConcat	IPv4	String
+groupConcat	IPv6	String
+groupConcat	Enum8('a' = 1)	String
+groupConcat	Enum16('a' = 1)	String
+groupConcat	IntervalDay	String
+groupConcat	Array(UInt8)	String
+groupConcat	Tuple(UInt8, String)	String
+groupConcat	Map(String, UInt8)	String
+groupConcat	Nullable(Int32)	Nullable(String)
+groupConcat	Nullable(UInt8)	Nullable(String)
+groupConcat	Nullable(Float64)	Nullable(String)
+groupConcat	Nullable(String)	Nullable(String)
+groupConcat	Nullable(Decimal(9, 2))	Nullable(String)
+groupConcat	Nullable(Date)	Nullable(String)
+groupConcat	Nullable(Nothing)	Nullable(Nothing)
+groupConcat	LowCardinality(String)	String
+groupConcat	LowCardinality(Nullable(String))	Nullable(String)
+groupConcat	LowCardinality(UInt32)	String
+groupConcat	LowCardinality(Nullable(Int8))	Nullable(String)
+groupConcat	Dynamic	String
+groupConcat	Variant(Int8, String)	String
+groupConcat	Array(Nullable(String))	String
+groupArray	UInt8	Array(UInt8)
+groupArray	String	Array(String)
+groupArray	Nullable(Int32)	Array(Int32)
+groupArray	Array(UInt8)	Array(Array(UInt8))
+groupArray	Tuple(UInt8, String)	Array(Tuple(UInt8, String))
+groupArray(3)	UInt8	Array(UInt8)
+groupArray(0)	UInt8	!BAD_ARGUMENTS
+groupUniqArray	UInt8	Array(UInt8)
+groupUniqArray	String	Array(String)
+groupUniqArray	Nullable(Int32)	Array(Int32)
+groupUniqArray	Array(UInt8)	Array(Array(UInt8))
+groupUniqArray(2)	UInt8	Array(UInt8)
+argMin	UInt8	Int64	UInt8
+argMin	String	Float64	String
+argMin	Nullable(UInt8)	UInt8	Nullable(UInt8)
+argMax	UInt8	Int64	UInt8
+argMax	String	Float64	String
+argMax	Nullable(UInt8)	UInt8	Nullable(UInt8)
+uniq	UInt8	UInt64
+uniq	Int64	UInt64
+uniq	Float64	UInt64
+uniq	String	UInt64
+uniq	UUID	UInt64
+uniq	Nullable(UInt8)	UInt64
+uniq	UInt8	String	UInt64
+uniqExact	UInt8	UInt64
+uniqExact	Int64	UInt64
+uniqExact	Float64	UInt64
+uniqExact	String	UInt64
+uniqExact	UUID	UInt64
+uniqExact	Nullable(UInt8)	UInt64
+uniqExact	UInt8	String	UInt64
+uniqCombined	UInt8	UInt64
+uniqCombined	Int64	UInt64
+uniqCombined	Float64	UInt64
+uniqCombined	String	UInt64
+uniqCombined	UUID	UInt64
+uniqCombined	Nullable(UInt8)	Nullable(UInt64)
+uniqCombined	UInt8	String	UInt64
+uniqCombined(12)	UInt64	UInt64
+uniqCombined(20)	UInt64	UInt64
+uniqCombined(11)	UInt64	!ARGUMENT_OUT_OF_BOUND
+uniqHLL12	UInt8	UInt64
+uniqHLL12	Int64	UInt64
+uniqHLL12	Float64	UInt64
+uniqHLL12	String	UInt64
+uniqHLL12	UUID	UInt64
+uniqHLL12	Nullable(UInt8)	UInt64
+uniqHLL12	UInt8	String	UInt64
+uniqTheta	UInt8	UInt64
+uniqTheta	Int64	UInt64
+uniqTheta	Float64	UInt64
+uniqTheta	String	UInt64
+uniqTheta	UUID	UInt64
+uniqTheta	Nullable(UInt8)	UInt64
+uniqTheta	UInt8	String	UInt64
+quantile	UInt8	Float64
+quantile	Int64	Float64
+quantile	Float64	Float64
+quantile	Nullable(Float64)	Nullable(Float64)
+quantile	Date	Date
+quantile	DateTime	DateTime
+quantile	String	!ILLEGAL_TYPE_OF_ARGUMENT
+quantile(0.25)	UInt8	Float64
+quantiles	UInt8	!NUMBER_OF_ARGUMENTS_DOESNT_MATCH
+quantiles(0, 0.5, 1)	UInt8	Array(Float64)
+quantiles()	UInt8	!NUMBER_OF_ARGUMENTS_DOESNT_MATCH
+median	UInt8	Float64
+median	Float64	Float64
+quantileExact	UInt8	UInt8
+quantileExact	Int64	Int64
+quantileExact	Float64	Float64
+quantileExact	Nullable(Float64)	Nullable(Float64)
+quantileExact	Date	Date
+quantileExact	String	!ILLEGAL_TYPE_OF_ARGUMENT
+quantileExact(0.25)	UInt8	UInt8
+quantilesExact	UInt8	!NUMBER_OF_ARGUMENTS_DOESNT_MATCH
+quantilesExact(0, 0.5, 1)	UInt8	Array(UInt8)
+quantileTDigest	UInt8	Float32
+quantileTDigest	Int64	Float32
+quantileTDigest	Float64	Float32
+quantileTDigest	Nullable(Float64)	Nullable(Float32)
+quantileTDigest	Date	Date
+quantileTDigest	String	!ILLEGAL_TYPE_OF_ARGUMENT
+quantileTDigest(0.25)	UInt8	Float32
+quantilesTDigest	UInt8	!NUMBER_OF_ARGUMENTS_DOESNT_MATCH
+quantilesTDigest(0, 0.5, 1)	UInt8	Array(Float32)
+medianTDigest	UInt8	Float32
+medianTDigest	Float64	Float32
+topK	UInt8	Array(UInt8)
+topK	String	Array(String)
+topK	Float64	Array(Float64)
+topK	Nullable(UInt8)	Array(UInt8)
+topK	Tuple(UInt8, String)	Array(Tuple(UInt8, String))
+topK(2)	UInt8	Array(UInt8)
+topK(2, 1, 'counts')	String	Array(Tuple(item String, count UInt64, error UInt64))
+topK(0)	UInt8	!ARGUMENT_OUT_OF_BOUND
+topK(1, 0)	UInt8	!ARGUMENT_OUT_OF_BOUND
+topKWeighted	UInt8	UInt64	Array(UInt8)
+topKWeighted	String	Int64	Array(String)
+topKWeighted	String	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+topKWeighted(2)	UInt8	UInt64	Array(UInt8)
+topKWeighted(2, 1, 'counts')	String	UInt64	Array(Tuple(item String, count UInt64, error UInt64))
+groupArrayInsertAt	String	UInt32	Array(String)
+groupArrayInsertAt('-', 5)	String	UInt32	Array(String)
+groupArrayInsertAt	Int64	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+groupArrayInsertAt(0, 0)	Int64	UInt32	Array(Int64)
+groupArrayIntersect	Array(Int64)	Array(Int64)
+groupArrayIntersect	Array(Nullable(String))	Array(Nullable(String))
+groupArrayIntersect	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+groupArrayLast(3)	Int64	Array(Int64)
+groupArrayLast	Int64	!BAD_ARGUMENTS
+groupArraySample(3, 42)	Int64	Array(Int64)
+groupArraySample	Int64	!NUMBER_OF_ARGUMENTS_DOESNT_MATCH
+groupArraySorted(3)	Int64	Array(Int64)
+groupArraySorted(0)	Int64	!BAD_ARGUMENTS
+sumMapWithOverflow	Array(String)	Array(UInt8)	Tuple(Array(String), Array(UInt8))
+sumMapWithOverflow	Array(String)	Array(Nullable(Int64))	Tuple(Array(String), Array(Int64))
+sumMapWithOverflow	Tuple(Array(String), Array(UInt8))	Tuple(Array(String), Array(UInt8))
+sumMapWithOverflow	Map(String, UInt8)	!ILLEGAL_TYPE_OF_ARGUMENT
+sumMapWithOverflow	Array(String)	Array(String)	!ILLEGAL_TYPE_OF_ARGUMENT
+anyHeavy	String	String
+anyHeavy	Nullable(Int64)	Nullable(Int64)
+avgWeighted	Int32	Int32	Float64
+avgWeighted	Float32	Float32	Float64
+avgWeighted	Float64	UInt64	Float64
+avgWeighted	Decimal(18, 2)	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+avgWeighted	Float64	Decimal(18, 2)	!ILLEGAL_TYPE_OF_ARGUMENT
+sumCount	Int16	Tuple(Int64, UInt64)
+sumCount	Nullable(Int16)	Tuple(Int64, UInt64)
+sumCount	Float32	Tuple(Float64, UInt64)
+sumCount	Decimal(18, 2)	Tuple(Decimal(38, 2), UInt64)
+sumCount	String	!ILLEGAL_TYPE_OF_ARGUMENT
+corr	Float64	Float64	Float64
+corr	Float32	Float32	Float32
+corr	Decimal(18, 2)	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+covarPop	Int64	Int64	Float64
+covarPop	Decimal(18, 2)	Decimal(18, 2)	!ILLEGAL_TYPE_OF_ARGUMENT
+covarSamp	Float32	Float32	Float32
+covarSamp	String	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+stddevPop	Int64	Float64
+stddevPop	Float32	Float32
+stddevSamp	Decimal(18, 2)	Float64
+varPop	Int64	Float64
+varPop	Float32	Float32
+varSamp	Decimal(18, 2)	Float64
+varSamp	String	!ILLEGAL_TYPE_OF_ARGUMENT
+quantileDeterministic	UInt64	UInt64	Float64
+quantileDeterministic	Date	UInt64	Date
+quantileDeterministic	Float64	Float64	!ILLEGAL_TYPE_OF_ARGUMENT
+quantileDeterministic(0.25)	Int64	UInt64	Float64
+quantilesDeterministic(0, 0.5, 1)	Int64	UInt64	Array(Float64)
+medianDeterministic	Int64	UInt64	Float64
+quantileExactWeighted	UInt64	UInt64	UInt64
+quantileExactWeighted	Decimal(18, 2)	UInt64	Decimal(18, 2)
+quantileExactWeighted	DateTime64(3)	UInt64	DateTime64(3)
+quantileExactWeighted	Int64	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+quantilesExactWeighted(0, 0.5, 1)	Int64	UInt64	Array(Int64)
+medianExactWeighted	Int64	UInt64	Int64
+quantileTDigestWeighted	Float64	UInt64	Float32
+quantileTDigestWeighted	DateTime	UInt64	DateTime
+quantileTDigestWeighted	Decimal(18, 2)	UInt64	!ILLEGAL_TYPE_OF_ARGUMENT
+quantilesTDigestWeighted(0, 0.5, 1)	Int64	UInt64	Array(Float32)
+medianTDigestWeighted	Int64	UInt64	Float32
+quantileTiming	UInt64	Float32
+quantileTiming	Float32	Float32
+quantileTiming	DateTime	Float32
+quantileTiming	DateTime64(3)	!ILLEGAL_TYPE_OF_ARGUMENT
+quantileTiming	Decimal(18, 2)	!ILLEGAL_TYPE_OF_ARGUMENT
+quantilesTiming(0, 0.5, 1)	Int64	Array(Float32)
+medianTiming	Int64	Float32
+quantileTimingWeighted	UInt64	UInt64	Float32
+quantileTimingWeighted	Float32	UInt64	Float32
+quantileTimingWeighted	Int64	Int64	!ILLEGAL_TYPE_OF_ARGUMENT
+quantilesTimingWeighted(0, 0.5, 1)	Int64	UInt64	Array(Float32)
+medianTimingWeighted	Int64	UInt64	Float32
+uniqCombined64	UInt64	UInt64
+uniqCombined64	String	UInt64
+uniqCombined64	Int64	String	UInt64
+uniqCombined64(12)	UInt64	UInt64
+uniqCombined64(11)	UInt64	!ARGUMENT_OUT_OF_BOUND
+uniqUpTo	UInt64	UInt64
+uniqUpTo	String	UInt64
+uniqUpTo(4)	UInt64	UInt64
+uniqUpTo(101)	UInt64	!ARGUMENT_OUT_OF_BOUND
+groupArrayInsertAt(NULL, 0)	String	UInt32	Array(String)

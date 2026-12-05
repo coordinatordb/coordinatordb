@@ -1,0 +1,61 @@
+---
+title: "Boolean Type"
+description: "Store true and false values using the Bool data type and its BOOLEAN alias."
+---
+
+The `Bool` type stores logical truth values (`true` and `false`) in 1 byte. Both `Bool` and its alias `BOOLEAN` are matched case-insensitively and canonicalize to `Bool`.
+
+## Declaration and Literals
+
+```sql
+CREATE TABLE users (
+    id UInt64,
+    email String,
+    is_active Bool DEFAULT true,
+    email_verified BOOLEAN DEFAULT false
+) ENGINE = MergeColumns
+ORDER BY id;
+
+INSERT INTO users VALUES
+    (1, 'alice@example.com', true, true),
+    (2, 'bob@example.com', false, false);
+
+SELECT id, email
+FROM users
+WHERE is_active AND email_verified;
+```
+
+| id | email |
+| ---: | --- |
+| 1 | alice@example.com |
+
+## Behavior and Conversion Rules
+
+- **Default value**: `false` (stored internally as `0`).
+- **Storage**: 1 byte (`0` for `false`, `1` for `true`).
+- **Comparisons and logical operators**:
+  - Comparison operators (`=`, `!=`, `<`, `<=`, `>`, `>=`), `LIKE`, `IN`, `IS NULL`, and `IS NOT NULL` return `UInt8` (`0` or `1`), or `Nullable(UInt8)` when a `Nullable` operand makes the result nullable.
+  - Logical operators `AND`, `OR`, `XOR`, and `NOT` accept `Bool`, integers up to 64 bits, `Float32`, and `Float64`. They return `Bool` if any operand is `Bool`, and `UInt8` otherwise.
+- **Explicit conversion**: Use `to_bool(x)`, `CAST(x AS Bool)`, or `x::Bool`. Any non-zero integer converts to `true`; `0` converts to `false`:
+
+```sql
+SELECT
+    to_bool(1) AS one_is_true,
+    to_bool(0) AS zero_is_false,
+    CAST('true' AS Bool) AS parsed_true,
+    toTypeName(true AND false) AS logic_type;
+```
+
+| one_is_true | zero_is_false | parsed_true | logic_type |
+| --- | --- | --- | --- |
+| true | false | true | Bool |
+
+- **Supertype behavior**: When mixed with `UInt8` in expressions such as `CASE` or arrays, `Bool` shares storage compatibility with `UInt8`. Inside `Variant`, `Bool` is treated as distinct from numeric types (so `Variant(Bool, Int64)` is allowed).
+- **Wrappers**: `Nullable(Bool)` is supported for three-valued boolean columns (`true`, `false`, `NULL`).
+
+## See Also
+
+- [Logical Operators](../expressions/logical_operators.mdx)
+- [Comparison Operators](../expressions/comparison_operators.mdx)
+- [Nullable and Nothing Types](./nulls.mdx)
+- [Numeric Types](./numeric.mdx)

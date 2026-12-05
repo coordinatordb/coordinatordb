@@ -1,0 +1,22 @@
+[package]
+name = "coordinator-blocks"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+bytemuck = "1.25"
+coordinator-types = { path = "../coordinator-types" }
+# CRC32C (Castagnoli) with the SSE4.2 / ARMv8 CRC instructions and a software
+# fallback: the checksum of every block.
+crc32c = "0.6"
+# LZ4 block compression in safe Rust. `safe-encode` / `safe-decode` keep it free of
+# `unsafe`, and `checked-decode` turns a damaged block into an error, never a panic.
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
+# The bounded native LZ4 decoder can write directly into spare output capacity.
+lz4-sys = "1.11"
+# ZSTD block compression for lifecycle recompression.
+zstd = "0.13"

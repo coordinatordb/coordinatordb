@@ -1,0 +1,64 @@
+---
+title: "Storage Architecture Overview"
+description: "Overview of CoordinatorDB table engines, columnar compression, projections, TTL rules, mutations, and dictionaries."
+---
+
+CoordinatorDB organizes every persistent database around immutable snapshots, UUID-addressed directories, and columnar storage engines. The SQL planner binds schemas, defaults, and constraints once, while each table engine owns how rows are stored, compacted, mutated, and recovered.
+
+## On-Disk Directory Layout
+
+Every persistent table, view, and dictionary has a permanent UUID independent of its current database or name:
+
+```text
+<data_dir>/
+  metadata/
+    <database>.sql
+    <database>/
+      <table>.sql
+      dictionaries/<dictionary>.sql
+  metadata_dropped/
+  store/
+    <uuid-prefix>/<uuid>/
+  recovery/
+```
+
+- **Atomic metadata**: Catalog files store canonical SQL (`CREATE TABLE ... UUID ...`). Updates write a temporary file, sync it, and publish via atomic rename.
+- **UUID-based storage**: Table data lives under `store/<uuid-prefix>/<uuid>/`, where `<uuid-prefix>` is the first three characters of the table UUID. `RENAME TABLE` updates metadata only and leaves data directories untouched.
+- **Safe snapshot cleanup**: Active readers pin their snapshot version. Dropped tables, views, and replaced data parts remain readable until existing queries finish and retention expires; `DROP ... SYNC` waits for physical removal.
+- **Point-in-time recovery (PITR)**: Completed statements and background tasks record physical file operations in `recovery/` for offline `coordinator-db backup` and `coordinator-db restore --at`.
+
+## Storage Components
+
+| Component | Purpose | Guide |
+|---|---|---|
+| Table engines | Choose between sorted disk-backed `MergeColumns` (default) and RAM-resident durable `Memory` | [Table Engines Overview](engines/overview.mdx) |
+| Column codecs | Combine lossless pre-compression transforms (`Delta`, `DoubleDelta`, `Gorilla`, `T64`) with `NONE`, `LZ4`, or `ZSTD` block compression | [Column Codecs Overview](codecs/overview.mdx) |
+| Projections | Maintain alternate sort orders or pre-aggregated summaries inside `MergeColumns` parts | [Projections](projections.mdx) |
+| TTL and lifecycle | Automatically delete expired rows, clear columns, roll up aggregates, recompress blocks, or move parts across disks/volumes | [TTL and Data Lifecycle](ttl.mdx) |
+| Mutations | Update or delete stored rows asynchronously or synchronously with `CHANGE TABLE`, `UPDATE`, `DELETE FROM`, and `KILL MUTATION` | [Mutations and Lightweight Updates](mutations.mdx) |
+| Dictionaries | Expose persistent `UNIQUE` `Memory` tables as UUID-bound lookup objects queried via `dictionary()` | [Dictionaries](dictionaries.mdx) |
+
+## Quick Example
+
+```sql
+CREATE TABLE events (
+    happened DateTime CODEC(DoubleDelta, ZSTD(3)),
+    tenant UInt64,
+    kind String,
+    amount Int64 CODEC(T64, LZ4),
+    PROJECTION by_kind (SELECT * ORDER BY kind, happened),
+    PROJECTION daily_totals (SELECT tenant, sum(amount), count(*) GROUP BY tenant)
+)
+ENGINE = MergeColumns
+ORDER BY (tenant, happened)
+TTL happened + INTERVAL 90 DAY DELETE
+SETTINGS storage_policy = 'default';
+```
+
+## See Also
+
+- [Table Engines Overview](engines/overview.mdx)
+- [Disks and Placement Policies](../operations_manual/disks_and_policies.mdx)
+- [Backup and Restore](../operations_manual/backup_and_restore.mdx)
+- [Concurrency](../operations_manual/concurrency.mdx)
+- [Indexes Overview](../sql/indexes/overview.mdx)

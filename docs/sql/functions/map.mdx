@@ -1,0 +1,77 @@
+---
+title: "Map Functions"
+description: "Create, query, filter, concatenate, merge, and update Map values."
+---
+
+Map functions construct, inspect, filter, transform, and combine `Map(K, V)` key-value collections. Individual values can also be looked up with bracket syntax `m[key]` (or [`array_element(m, key)`](./array.mdx)), and map size can be checked with `length(m)`, `is_empty(m)`, and `is_not_empty(m)`.
+
+## Quick Examples
+
+```sql
+-- Create maps and inspect keys, values, and membership
+SELECT
+    map('a', 1, 'b', 2) AS m,
+    map_keys(map('a', 1, 'b', 2)) AS ks,
+    map_values(map('a', 1, 'b', 2)) AS vs,
+    map_contains_key(map('a', 1, 'b', 2), 'a') AS has_a;
+```
+
+| m | ks | vs | has_a |
+| --- | --- | --- | ---: |
+| `{'a':1,'b':2}` | `['a','b']` | `[1,2]` | 1 |
+
+```sql
+-- Build a map from arrays or from a delimited string
+SELECT
+    map_from_arrays(['x', 'y'], [10, 20]) AS from_arr,
+    map_from_string('env=prod,region=eu') AS from_str;
+```
+
+| from_arr | from_str |
+| --- | --- |
+| `{'x':10,'y':20}` | `{}` |
+
+```sql
+-- Update, add, and filter maps
+SELECT
+    map_update(map('a', 1, 'b', 2), map('b', 20, 'c', 30)) AS updated,
+    map_add(map('a', 1, 'b', 2), map('b', 3, 'c', 4)) AS summed,
+    map_filter_keys_like(map('app_id', 1, 'app_env', 2, 'host', 3), 'app_%') AS app_only;
+```
+
+| updated | summed | app_only |
+| --- | --- | --- |
+| `{'a':1,'b':20,'c':30}` | `{'a':1,'b':5,'c':4}` | `{'app_id':1,'app_env':2}` |
+
+## Complete Reference
+
+All map functions are case-sensitive.
+
+| Function | Syntax | Description |
+|---|---|---|
+| `map` | `map(k1, v1[, k2, v2, ...])` | Creates a `Map(K, V)` from an even number of alternating key and value arguments (keys and values widen to their respective common types). |
+| `map_from_arrays` | `map_from_arrays(keys, values)` | Creates a `Map` from equal-length key and value arrays (or maps). |
+| `map_from_string` | `map_from_string(data[, kv_delim[, pair_delim[, quote[, unexpected_quote_strategy]]]])` | Parses key-value pairs out of a string into `Map(String, String)`. |
+| `map_keys` | `map_keys(m)` | Returns an array of all keys in `m` in stored order. |
+| `map_values` | `map_values(m)` | Returns an array of all values in `m` in stored order. |
+| `map_contains_key` | `map_contains_key(m, key)` | Returns `1` (`UInt8`) if `key` exists in `m`, otherwise `0`. |
+| `map_filter` | `map_filter((k, v) -> cond, m)` | Returns a new map keeping only entries where the lambda evaluates to true. |
+| `map_filter_keys_like` | `map_filter_keys_like(m, pattern)` | Returns a map containing only string-keyed entries whose keys match the SQL `LIKE` pattern. |
+| `map_apply` | `map_apply((k, v) -> (k2, v2), m)` | Transforms every `(key, value)` entry in `m` into a new `(k2, v2)` pair via a lambda returning a 2-tuple. |
+| `map_concat` | `map_concat(m1[, m2, ...])` | Appends entries from one or more maps into a single map (keys and values widen to common types; duplicate keys are preserved in order). |
+| `map_update` | `map_update(m1, m2)` | Returns `m1` with keys present in `m2` replaced by `m2`'s values and new keys from `m2` appended. Both maps must have the same `Map(K, V)` type. |
+| `map_add` | `map_add(m1[, m2, ...])` | Combines maps (or `(keys_array, values_array)` tuples) by summing numeric values for matching keys; keys are sorted in the result. |
+| `map_subtract` | `map_subtract(m1[, m2, ...])` | Combines maps (or `(keys_array, values_array)` tuples) by subtracting subsequent maps' values from `m1` per matching key; keys are sorted in the result. |
+
+## Duplicate Keys and Lookup Behavior
+
+- `map()` and `map_concat()` preserve all inserted pairs in stored order; looking up a key with `m[key]` returns the **first** matching value, or the value type's default (`0`, `''`, or `NULL` if `Nullable`) when absent.
+- `map_update(m1, m2)` replaces any matching keys from `m1` with the entries in `m2`.
+- `map_add` and `map_subtract` aggregate duplicate keys across inputs and return keys sorted in ascending order.
+
+## See Also
+
+- [Map Data Type](../data_types/map.mdx)
+- [Lambda and Higher-Order Functions](./lambda.mdx)
+- [Array Functions](./array.mdx)
+- [Tuple Functions](./tuple.mdx)

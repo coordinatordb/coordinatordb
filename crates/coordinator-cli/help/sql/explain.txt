@@ -1,0 +1,20 @@
+name: EXPLAIN
+summary: inspect a SELECT plan and its index pruning
+see-also: SELECT, CREATE INDEX
+
+SYNOPSIS
+       EXPLAIN SELECT ...
+
+DESCRIPTION
+       Shows how the query reads its inputs. For each data skipping index
+       applied to a table, the plan reports how many granules were candidates
+       before the index and how many remain. These counts include granules
+       that must be read because their index blocks are absent or stale.
+       A QBit search reports its selected precision and candidate limit.
+       For a recognized HNSW top-k, EXPLAIN runs the candidate
+       phases and reports approximate candidates, exact rescoring, rows after
+       post-filter, and granules selected for final materialization. Full
+       output columns are read only for rows retained by the global top-k.
+
+EXAMPLES
+       EXPLAIN SELECT * FROM users WHERE id = 1;

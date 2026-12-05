@@ -1,0 +1,106 @@
+---
+title: "Interactive Console Commands"
+description: "Use built-in console commands including help, exit, import, and the \\G vertical output terminator."
+---
+
+In interactive mode, `coordinator-db client` handles three console commands locally (`help`, `exit`, and `import`) and supports the `\G` vertical output terminator.
+
+Console commands are matched as whole lines, ignore ASCII case, and accept an optional trailing `;` (for example, `EXIT;` or `HELP select;`). `help` and `import` are only recognized at the start of a statement (when the input buffer is empty), so an identifier named `help` or `import` on a continuation line remains valid SQL. `exit` works even inside an unfinished multiline statement.
+
+## `help [TOPIC]`
+
+Displays CoordinatorDB's built-in manual, compiled directly into the `coordinator-db` executable so it works without a server round trip.
+
+```console
+default> help
+coordinator-db Manual
+
+Console commands
+       console          the interactive SQL console of coordinator-db client
+       exit             leave the console
+       help             show the manual
+       import           create a table from a Playground upload
+
+SQL statements
+       CHANGE TABLE     rename a table, change its columns or its settings
+       CREATE DATABASE  create a database
+       CREATE INDEX     ...
+       ...
+
+Type help NAME to read a page, for example: help SELECT
+```
+
+Topic lookup ignores case and repeated whitespace and supports aliases and leading-word prefixes:
+
+```console
+default> help select
+default> help CREATE TABLE
+default> help drop table
+default> help change
+default> help create
+```
+
+- An exact name or alias (such as `help drop table` for `DROP`) opens that page directly.
+- A leading-word prefix matching one page (`help change`) opens `CHANGE TABLE`; a prefix matching multiple pages (`help create`) lists all matching pages (`CREATE DATABASE`, `CREATE INDEX`, `CREATE TABLE`, `CREATE VIEW`).
+- Partial words (such as `help sel`) do not match; unknown topics print an `INVALID_ARGUMENT` error line and keep the session open.
+- `help` lines are saved in command history.
+
+## `exit`
+
+Closes the native TCP connection and exits the console with status `0`.
+
+```console
+default> exit
+```
+
+- Works inside an unfinished multiline statement; the buffered SQL is discarded without being sent to the server.
+- Neither `exit` nor a statement discarded by `exit` is recorded in command history.
+- Pressing `Ctrl+C` also exits immediately. Pressing `Ctrl+D` on an empty line first submits any buffered unfinished SQL (so the server can report its error) and then exits.
+
+## `import UPLOAD`
+
+Creates a new table on the current native SQL session from a file previously uploaded through Playground (`POST /play/files?name=...`).
+
+```console
+default> import 4ca8d4f30b304f6ea5b20d43fd2e49d8
+Created table sales.
+```
+
+- `UPLOAD` is the opaque upload identifier returned by Playground's upload API.
+- The server executes `CREATE TABLE "<name>" AS SELECT * FROM file(...)` on the caller's session, applying the session's current database, settings, and access rules.
+- The table name is derived from the uploaded filename. If a table with that name already exists, CoordinatorDB appends a numeric suffix (`_1`, `_2`, ...) and never overwrites existing tables.
+- If the import fails, the server deletes the newly uploaded file and leaves no incomplete table.
+- After success, the created table and uploaded file are independent: deleting the file does not drop the table.
+- Multiple pasted `import` lines (and pastes mixing SQL statements with `import` lines) execute in their original order.
+
+## Vertical Output Terminator (`\G` and `\G;`)
+
+In interactive mode, end a statement with `\G` or `\G;` to print results in `one_field_per_line` format instead of `table`. This is useful for wide rows with many columns:
+
+```console
+default> SELECT id, name, plan, spend FROM users ORDER BY id LIMIT 2\G
+Row 1:
+───────
+id   : 1
+name : Alice
+plan : pro
+spend: 120
+Row 2:
+───────
+id   : 2
+name : Bob
+plan : free
+spend: 0
+
+2 rows in set. Elapsed: 0.001 sec.
+```
+
+- In multiline mode (`-m`), `\G` and `\G;` also terminate and submit the buffered statement, just like `;`.
+- `\G` cannot be combined with a SQL `FORMAT` clause in the same statement; doing so prints a `SYNTAX_ERROR` (`Cannot use FORMAT and \G at the same time`).
+
+## See Also
+
+- [CLI Client Overview](./overview.mdx)
+- [CLI Output Formats](./output_formats.mdx)
+- [Multiline Editing and History](./editing.mdx)
+- [Importing Files in Playground](../playground/import.mdx)

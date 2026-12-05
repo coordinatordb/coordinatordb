@@ -1,0 +1,85 @@
+---
+title: "Streaming Input"
+description: "Transform formatted INSERT streams inline with the input() table function."
+---
+
+The `input()` table function exposes the incoming payload of a streaming `INSERT` statement as a virtual table inside `SELECT`. Use it to rename columns, filter rows, compute expressions, or convert types while streaming formatted data directly into a table — without staging into a temporary table first.
+
+## Quick Examples
+
+First, create the target `orders` table:
+
+```sql
+CREATE TABLE orders (
+    id UInt64,
+    customer String,
+    amount Int64
+) ENGINE = MergeColumns ORDER BY id;
+```
+
+Transform and filter a CSV stream on the fly via the CLI:
+
+```console
+printf "1,ada,10\n2,grace,-5\n3,linus,25\n" | coordinator-db --query \
+  "INSERT INTO orders (id, customer, amount)
+   SELECT id, upper(raw_name), amount * 100
+   FROM input('id UInt64, raw_name String, amount Int64')
+   WHERE amount > 0
+   FORMAT csv"
+```
+
+Verify the transformed rows stored in `orders`:
+
+```sql
+SELECT * FROM orders ORDER BY id;
+```
+
+Load a JSON Lines stream over HTTP while extracting computed fields into `orders`:
+
+```console
+curl -X POST --data-binary @orders.jsonl \
+  "http://127.0.0.1:7402/?query=INSERT%20INTO%20orders%20(id,%20customer,%20amount)%20SELECT%20id,%20coalesce(customer,%20'guest'),%20amount%20FROM%20input('id%20UInt64,%20customer%20Nullable(String),%20amount%20Int64')%20FORMAT%20json_lines"
+```
+
+## Syntax
+
+```sql
+INSERT INTO [database.]table [(target_col, ...)]
+SELECT expr1, expr2, ...
+FROM input('col1 Type1, col2 Type2, ...')
+[WHERE predicate]
+FORMAT format_name
+```
+
+- `input('col1 Type1, ...')` declares the schema of the incoming formatted stream. Every built-in input format (`csv`, `tsv`, `json_lines`, `binary_rows`, `binary_column_blocks`, `message_pack`, `protobuf`, `parquet`, `arrow_stream`, `arrow_file`, `numpy`, `regexp`, `sql_values`, and header variants) is decoded against this declared structure.
+- The `SELECT` list maps those decoded columns to the columns of the target table using standard SQL expressions, `CAST`, `WHERE` filters, and derived subqueries:
+
+```sql
+CREATE TABLE metrics (
+    bucket UInt64,
+    total Int64
+) ENGINE = MergeColumns ORDER BY bucket;
+
+INSERT INTO metrics (bucket, total)
+SELECT bucket, value * 2
+FROM (
+    SELECT int_div(ts, 60) AS bucket, value
+    FROM input('ts UInt64, value Int64')
+)
+FORMAT tsv
+120	5
+180	12
+```
+
+## Rules and Limitations
+
+- **`INSERT ... SELECT` only**: `input()` is only valid inside the `SELECT` source of an `INSERT` statement. Running `SELECT * FROM input(...)` outside `INSERT` fails with `FUNCTION_MISUSE`.
+- **Streaming operators only**: Because `input()` processes incoming batches incrementally without buffering the full payload, blocking operations over `input()` — such as `GROUP BY` / aggregates (for example, `SELECT sum(a) FROM input(...)`) or using `input()` inside a subquery (for example, `WHERE x IN (SELECT a FROM input(...))`) — are rejected with `UNSUPPORTED_FEATURE`.
+- **Format settings apply normally**: Any session `SET` or CLI format setting (such as `regexp_pattern` or `protobuf_schema`) applies to the decoder bound to `input()`.
+
+## See Also
+
+- [Inserting Data](../insert.mdx)
+- [Data Sources](overview.mdx)
+- [Data Formats](../formats/overview.mdx)
+- [HTTP Streaming](../../clients/http/streaming.mdx)

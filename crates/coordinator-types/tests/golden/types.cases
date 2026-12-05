@@ -1,0 +1,530 @@
+# Type names as an expression sees them: CAST([] AS Array(T)), the canonical name or the error.
+# Plain families
+Nothing
+Bool
+UInt8
+UInt16
+UInt32
+UInt64
+UInt128
+UInt256
+Int8
+Int16
+Int32
+Int64
+Int128
+Int256
+BFloat16
+Float32
+Float64
+String
+Date
+Date32
+DateTime
+DateTime32
+DateTime64
+Time
+Time64
+UUID
+IPv4
+IPv6
+Point
+Ring
+LineString
+MultiLineString
+Polygon
+MultiPolygon
+MultiPoint
+Geometry
+Dynamic
+JSON
+IntervalNanosecond
+IntervalMicrosecond
+IntervalMillisecond
+IntervalSecond
+IntervalMinute
+IntervalHour
+IntervalDay
+IntervalWeek
+IntervalMonth
+IntervalQuarter
+IntervalYear
+# Case sensitivity
+int32
+INT32
+uint8
+string
+STRING
+bool
+BOOL
+Bool
+date
+DATE
+datetime
+DATETIME64
+dateTime64(3)
+decimal(10, 2)
+DECIMAL32(2)
+enum('a')
+json
+time
+TIME64
+uuid
+ipv4
+float64
+nothing
+nullable(Int8)
+array(Int8)
+# Parameters of scalar families
+Decimal
+Decimal(5)
+Decimal(9, 2)
+Decimal(10, 2)
+Decimal(18, 18)
+Decimal(19, 0)
+Decimal(38, 0)
+Decimal(39, 5)
+Decimal(76, 10)
+Decimal(76, 76)
+Decimal(77, 0)
+Decimal(0, 0)
+Decimal(5, 6)
+Decimal(5, -1)
+Decimal(1, 2, 3)
+Decimal32(0)
+Decimal32(2)
+Decimal32(9)
+Decimal32(10)
+Decimal64(4)
+Decimal64(18)
+Decimal128(10)
+Decimal128(38)
+Decimal256(20)
+Decimal256(76)
+Decimal256(77)
+Decimal32
+FixedString(1)
+FixedString(16)
+FixedString(0)
+FixedString
+FixedString(1, 2)
+FixedString('a')
+DateTime('UTC')
+DateTime('Europe/Moscow')
+DateTime('America/New_York')
+DateTime('Asia/Kolkata')
+DateTime('Etc/GMT+5')
+DateTime('Nowhere/Zone')
+DateTime(3)
+DateTime('UTC', 'UTC')
+DateTime32('UTC')
+DateTime64(0)
+DateTime64(3)
+DateTime64(6)
+DateTime64(9)
+DateTime64(10)
+DateTime64(3, 'UTC')
+DateTime64(6, 'America/New_York')
+DateTime64('UTC')
+DateTime64(3, 'Nowhere/Zone')
+Time64(0)
+Time64(3)
+Time64(6)
+Time64(9)
+Time64(10)
+Time('UTC')
+Time64(3, 'UTC')
+String(10)
+UInt8(3)
+Float32(10)
+Float64(10, 2)
+Date(1)
+UUID(1)
+IntervalDay(1)
+Bool(1)
+# Enums
+Enum8('a' = 1, 'b' = 2)
+Enum8('b' = 2, 'a' = 1)
+Enum8('a' = -128, 'b' = 127)
+Enum8('a' = -129)
+Enum8('a' = 128)
+Enum8('a' = 1, 'a' = 2)
+Enum8('a' = 1, 'b' = 1)
+Enum8()
+Enum8('x')
+Enum8('x', 'y')
+Enum8('x' = 5, 'y')
+Enum8('x', 'y' = 5)
+Enum16('a' = -1000, 'b' = 1000)
+Enum16('a' = 40000)
+Enum('a', 'b')
+Enum('a' = 1000)
+Enum('a' = -1, 'b' = 127)
+Enum('a' = 1, 'b' = 128)
+Enum8('a\'b' = 1)
+Enum8('' = 1)
+Enum8('a' = 1.5)
+Enum8(1)
+# Nullable
+Nullable(Int8)
+Nullable(String)
+Nullable(Nothing)
+Nullable(Decimal(9, 2))
+Nullable(DateTime64(3, 'UTC'))
+Nullable(Enum8('a' = 1))
+Nullable(UUID)
+Nullable(IPv6)
+Nullable(IntervalDay)
+Nullable(Bool)
+Nullable(FixedString(2))
+Nullable(Nullable(Int8))
+Nullable(Array(Int8))
+Nullable(Tuple(Int8))
+Nullable(Map(String, Int8))
+Nullable(LowCardinality(String))
+Nullable(Variant(Int8, String))
+Nullable(Dynamic)
+Nullable(JSON)
+Nullable(Point)
+Nullable(AggregateFunction(sum, UInt64))
+Nullable(QBit(Float32, 2))
+Nullable()
+Nullable(Int8, Int16)
+# LowCardinality
+LowCardinality(String)
+LowCardinality(Nullable(String))
+LowCardinality(FixedString(2))
+LowCardinality(Int8)
+LowCardinality(UInt64)
+LowCardinality(Float32)
+LowCardinality(Date)
+LowCardinality(DateTime)
+LowCardinality(UUID)
+LowCardinality(Decimal(9, 2))
+LowCardinality(Nullable(Int32))
+LowCardinality(Array(String))
+LowCardinality(LowCardinality(String))
+LowCardinality(Tuple(String))
+LowCardinality(Enum8('a' = 1))
+LowCardinality(Bool)
+LowCardinality(IPv4)
+LowCardinality(Nothing)
+LowCardinality(Nullable(Nothing))
+# Array and Tuple
+Array(Int8)
+Array(Nullable(String))
+Array(Array(Int8))
+Array(Nothing)
+Array(LowCardinality(String))
+Array(Tuple(Int8, String))
+Array()
+Array(Int8, Int8)
+Tuple(Int8)
+Tuple(Int8, String)
+Tuple(a Int8, b String)
+Tuple(b Int8, a String)
+Tuple(a Int8, String)
+Tuple()
+Tuple(a Int8, a String)
+Tuple(`a b` Int8)
+Tuple(x DOUBLE PRECISION)
+Tuple(DOUBLE PRECISION)
+Tuple(a Array(Int8), b Nullable(String))
+Tuple(a Tuple(b Int8))
+Tuple(Nothing)
+Tuple(1 Int8)
+Tuple(`1` Int8)
+Tuple(a.b Int8)
+# Map
+Map(String, UInt64)
+Map(Nullable(String), Int8)
+Map(LowCardinality(String), Int8)
+Map(LowCardinality(Nullable(String)), Int8)
+Map(Float64, Int8)
+Map(Array(Int8), Int8)
+Map(String, Nullable(Int8))
+Map(UUID, String)
+Map(Tuple(Int8), Int8)
+Map(Date, Int8)
+Map(Enum8('a' = 1), Int8)
+Map(Map(String, Int8), Int8)
+Map(Nothing, Int8)
+Map(String, Nothing)
+Map(String)
+Map(String, Int8, Int8)
+Map(Decimal(9, 2), Int8)
+Map(Bool, Int8)
+Map(IPv4, Int8)
+Map(FixedString(2), Int8)
+Map(Variant(Int8, String), Int8)
+Map(Dynamic, Int8)
+Map(String, Map(String, Int8))
+# Variant, Dynamic, JSON
+Variant(String, UInt64)
+Variant(UInt64, String)
+Variant(Int8)
+Variant()
+Variant(Int8, Nullable(String))
+Variant(Variant(Int8))
+Variant(Int8, Int8)
+Variant(Int32, Int64)
+Variant(Int32, UInt32)
+Variant(Float32, Float64)
+Variant(String, FixedString(3))
+Variant(Date, DateTime)
+Variant(Array(Int8), String)
+Variant(Array(Int8), Array(String))
+Variant(Dynamic)
+Variant(JSON)
+Variant(LowCardinality(String))
+Variant(LowCardinality(String), String)
+Variant(Nothing)
+Variant(Tuple(a Int8), Map(String, Int8))
+Variant(Decimal(9, 2), Decimal(10, 2))
+Variant(DateTime64(3), DateTime64(6))
+Variant(Enum8('a' = 1), String)
+Dynamic(max_types=10)
+Dynamic(max_types=0)
+Dynamic(max_types=254)
+Dynamic(max_types=255)
+Dynamic(max_types=300)
+Dynamic(10)
+Dynamic(max_types = 5)
+Dynamic(foo=1)
+JSON()
+JSON(max_dynamic_paths=10)
+JSON(max_dynamic_types=4)
+JSON(max_dynamic_paths=0, max_dynamic_types=0)
+JSON(a.b UInt32)
+JSON(`a.b` UInt32)
+JSON(a UInt32, b String)
+JSON(a.b UInt32, a.c Array(String))
+JSON(max_dynamic_types=4, a.b UInt32, SKIP a.c, SKIP REGEXP 'x.*')
+JSON(SKIP a)
+JSON(SKIP REGEXP '^a')
+JSON(a Nullable(UInt32))
+JSON(a LowCardinality(String))
+JSON(a Dynamic)
+JSON(a JSON)
+JSON(a UInt32, a String)
+JSON(a UInt32, a.b String)
+JSON(max_dynamic_paths=-1)
+JSON(foo=1)
+Object('json')
+# Aggregate functions
+AggregateFunction(sum, UInt64)
+AggregateFunction(count)
+AggregateFunction(count, UInt8)
+AggregateFunction(avg, Float64)
+AggregateFunction(min, String)
+AggregateFunction(max, Nullable(Int32))
+AggregateFunction(quantiles(0.5, 0.9), UInt64)
+AggregateFunction(sumIf, UInt64, UInt8)
+AggregateFunction(groupConcat, String)
+AggregateFunction(nosuchfn, UInt8)
+AggregateFunction(sum)
+AggregateFunction(sum, String)
+AggregateFunction(1, sum, UInt64)
+AggregateFunction(0, sum, UInt64)
+AggregateFunction()
+SimpleAggregateFunction(sum, UInt64)
+SimpleAggregateFunction(any, String)
+SimpleAggregateFunction(max, Nullable(Int32))
+SimpleAggregateFunction(min, DateTime)
+SimpleAggregateFunction(avg, Float64)
+SimpleAggregateFunction(count, UInt64)
+SimpleAggregateFunction(sum, String)
+SimpleAggregateFunction(nosuchfn, UInt8)
+SimpleAggregateFunction(sum)
+SimpleAggregateFunction(sum, UInt64, UInt64)
+# QBit, geo, Nested
+QBit(Float32, 8)
+QBit(Float64, 1)
+QBit(BFloat16, 16)
+QBit(Int8, 8)
+QBit(Float32, 0)
+QBit(Float32)
+QBit(Float32, 8, 1)
+Nested(a UInt8, b String)
+Nested(a Nested(b Int8))
+Nested(UInt8)
+Nested()
+Array(Nested(a UInt8))
+Point(1)
+# Aliases (system.data_type_families, alias_to != '')
+TIMESTAMP
+DEC
+FIXED
+NUMERIC
+ENUM('a')
+BINARY(3)
+FLOAT
+REAL
+SINGLE
+DOUBLE
+DOUBLE PRECISION
+GEOMETRY
+INET4
+INET6
+SMALLINT
+SMALLINT SIGNED
+INT
+INT SIGNED
+INTEGER
+INTEGER SIGNED
+MEDIUMINT
+MEDIUMINT SIGNED
+BIGINT
+BIGINT SIGNED
+SIGNED
+BYTE
+INT1
+INT1 SIGNED
+TINYINT
+TINYINT SIGNED
+BINARY LARGE OBJECT
+BINARY VARYING
+BLOB
+BYTEA
+CHAR
+CHAR LARGE OBJECT
+CHAR VARYING
+CHARACTER
+CHARACTER LARGE OBJECT
+CHARACTER VARYING
+CLOB
+LONGBLOB
+LONGTEXT
+MEDIUMBLOB
+MEDIUMTEXT
+NATIONAL CHAR
+NATIONAL CHAR VARYING
+NATIONAL CHARACTER
+NATIONAL CHARACTER LARGE OBJECT
+NATIONAL CHARACTER VARYING
+NCHAR
+NCHAR LARGE OBJECT
+NCHAR VARYING
+NVARCHAR
+TEXT
+TINYBLOB
+TINYTEXT
+VARBINARY
+VARCHAR
+VARCHAR2
+SMALLINT UNSIGNED
+YEAR
+INT UNSIGNED
+INTEGER UNSIGNED
+MEDIUMINT UNSIGNED
+BIGINT UNSIGNED
+BIT
+SET
+UNSIGNED
+INT1 UNSIGNED
+TINYINT UNSIGNED
+boolean
+BOOLEAN
+Boolean
+# Alias case and parameters
+integer
+Integer
+text
+varchar(255)
+VARCHAR(255)
+CHAR(10)
+CHARACTER VARYING(10)
+NATIONAL CHARACTER VARYING(10)
+INT(11)
+INT(11) UNSIGNED
+INT UNSIGNED(11)
+TINYINT(1)
+BIGINT(20) UNSIGNED
+FLOAT(8)
+FLOAT(53)
+DOUBLE(10, 2)
+DOUBLE PRECISION(10)
+REAL(10)
+DECIMAL(10, 2)
+NUMERIC(10, 2)
+DEC(5)
+FIXED(5, 2)
+TIMESTAMP(3)
+TIMESTAMP('UTC')
+BINARY
+BINARY(0)
+VARBINARY(10)
+BLOB(10)
+TEXT(10)
+BIT(1)
+BIT(64)
+YEAR(4)
+SET('a', 'b')
+INET4(1)
+GEOMETRY(1)
+geometry
+inet4
+Inet6
+signed
+unsigned
+UNSIGNED SIGNED
+SIGNED UNSIGNED
+INT SIGNED UNSIGNED
+DOUBLE  PRECISION
+NATIONAL
+LARGE OBJECT
+VARYING
+PRECISION
+# More parameter forms
+UInt8(1, 2, 3)
+UInt8('a')
+Int64(x)
+String('a')
+String(1, 2)
+Float32('a')
+Float64(-1)
+BFloat16(1)
+UInt256(1)
+JSON(b UInt32, a String)
+JSON(max_dynamic_paths=10, max_dynamic_types=4)
+JSON(a.b UInt32, SKIP REGEXP 'b', SKIP c, d String)
+Tuple(Tuple())
+Tuple(a Tuple())
+Array(Tuple())
+Variant(Point, Ring)
+Variant(Int8, String, Int8)
+Variant(Nullable(Nothing))
+Variant(LowCardinality(Nullable(String)))
+Map(String, Variant(Int8, String))
+Enum8('a' = 1, 'b')
+Enum16('a', 'b')
+Enum('a' = 127, 'b')
+Enum('a' = -128, 'b' = -129)
+Enum8('a' = '1')
+Enum8('a' = -1, 'b' = -2)
+Enum8('z' = 1, 'y' = 2, 'x' = 3)
+Enum8('b' = 1, 'a' = 1)
+QBit(Float32, 100000)
+QBit(Nullable(Float32), 8)
+QBit(String, 8)
+DateTime64(3, 'UTC', 1)
+DateTime64(-1)
+DateTime('')
+DateTime('utc')
+DateTime('Etc/UTC')
+DateTime('Z')
+DateTime('+03:00')
+DateTime('UTC+3')
+DateTime('GMT')
+DateTime('Europe/Kyiv')
+DateTime('Asia/Kathmandu')
+DateTime('Australia/Lord_Howe')
+DateTime('Africa/Casablanca')
+DateTime('Pacific/Chatham')
+DateTime('America/Sao_Paulo')
+DateTime('America/St_Johns')
+DateTime('Asia/Tehran')
+DateTime('Antarctica/Troll')
+DateTime('EST5EDT')
+DateTime('PST8PDT')
+DateTime('W-SU')

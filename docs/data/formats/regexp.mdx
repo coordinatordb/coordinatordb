@@ -1,0 +1,84 @@
+---
+title: "RegExp Format"
+description: "Parse line-oriented text input with regular expression capture groups using the input-only regexp format."
+---
+
+The `regexp` format is an input-only parser that matches each input line against a regular expression (`regexp_pattern`) and decodes each capture group into the corresponding column. It is designed for ingesting custom log formats and semi-structured line-oriented text without pre-processing scripts.
+
+## Quick Examples
+
+Parse structured log lines inline with `format()`:
+
+```sql
+SELECT *
+FROM format(
+    'regexp',
+    'level String, code UInt16, message String',
+    'INFO 200 request finished\nERROR 502 upstream timeout\n'
+)
+SETTINGS regexp_pattern = '^(\w+) (\d+) (.*)$';
+```
+
+| level | code | message |
+| --- | ---: | --- |
+| INFO | 200 | request finished |
+| ERROR | 502 | upstream timeout |
+
+Query a local log file and skip lines that do not match the pattern:
+
+```sql
+SELECT level, count(*) AS hits
+FROM file('app.log', 'regexp', 'level String, message String')
+GROUP BY level
+SETTINGS
+    regexp_pattern = '^\[(\w+)\] (.*)$',
+    regexp_skip_unmatched_lines = 1;
+```
+
+Stream log lines into a table from stdin:
+
+```console
+cat app.log | coordinator-db \
+  --regexp_pattern 'id=(\d+), text="(.*)"' \
+  --regexp_value_format Escaped \
+  --query "INSERT INTO logs FORMAT regexp"
+```
+
+## Capabilities
+
+| Property | Value |
+|---|---|
+| Input / Output | Input only |
+| Schema inference | No (always requires an explicit structure or target table) |
+| Line framing | LF (`\n`) or CRLF (`\r\n`); lines must be valid UTF-8 |
+
+## Format Settings
+
+| Setting | Values | Default | Description |
+|---|---|---|---|
+| `regexp_pattern` | Regular expression string | `''` (required) | Full-line pattern whose capture groups (`1..N`) correspond positionally to the `N` columns of the schema. Must be non-empty. |
+| `regexp_value_format` | `'Raw'`, `'Escaped'`, `'CSV'`, `'JSON'`, `'Quoted'` | `'Raw'` | Decoding and unescaping rule applied to each captured substring. Case-insensitive. |
+| `regexp_skip_unmatched_lines` | `0` or `1` | `0` | When `0`, a line that does not match `regexp_pattern` fails with `INCORRECT_DATA`. When `1`, unmatched lines are silently skipped. |
+
+### Capture Value Formats (`regexp_value_format`)
+
+| Mode | Behavior |
+|---|---|
+| `Raw` (default) | Uses capture bytes directly without unescaping; exact `\N` parses as `NULL`. |
+| `Escaped` | Decodes TSV-style backslash escapes (`\t`, `\n`, `\\`, `\N`, etc.). |
+| `CSV` | Parses each capture as a single CSV field (supporting double quotes and `""` escapes). |
+| `JSON` | Parses each capture as a JSON value (`null` maps to `NULL` for nullable columns or the type default otherwise). |
+| `Quoted` | Parses each capture using SQL single-quoted literal escaping. |
+
+## Validation Rules
+
+- **Exact capture count**: The number of capture groups in `regexp_pattern` must exactly equal the number of columns in the target structure (use non-capturing groups `(?:...)` for grouping without creating a column).
+- **Full-line matching**: `regexp_pattern` must match the entire line (excluding the trailing `\n` or `\r\n`).
+- **Explicit schema required**: Because capture groups carry no names or types, `regexp` cannot infer a schema. Always pass a `structure` argument to `file()`, `url()`, or `format()`, or insert directly into a defined table.
+
+## See Also
+
+- [CSV Formats](csv.mdx)
+- [TSV Formats](tsv.mdx)
+- [JSON Lines Format](json_lines.mdx)
+- [Regular Expression Functions](../../sql/functions/regular_expressions.mdx)

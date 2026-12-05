@@ -1,0 +1,92 @@
+name: console
+summary: the interactive SQL console of coordinator-db client
+see-also: help, exit
+
+SYNOPSIS
+       coordinator-db client [--addr HOST:PORT] [--database NAME]
+
+DESCRIPTION
+       The console sends SQL to a coordinator-db server and prints the results.
+       The session starts in the selected database, default when omitted.
+       The prompt shows that database name:
+
+              default>
+
+       A statement runs as soon as a line completes it, with or without a
+       final ;. To continue a statement on the next line, break the line
+       where it is unfinished: after a comma, an opening bracket, an
+       operator, or a keyword such as FROM or WHERE. The prompt then shows
+       ...> until the statement is complete. SELECT id, name on a line of
+       its own is already complete and runs at once.
+
+       A result prints as a table, followed by the number of rows and the
+       time from sending the statement to receiving its result:
+
+              ┌─number─┬─doubled─┐
+              │      0 │       0 │
+              │      1 │       2 │
+              └────────┴─────────┘
+
+              2 rows in set. Elapsed: 0.002 sec.
+
+       Numbers align to the right, NULL prints as ᴺᵁᴸᴸ, and control
+       characters in text print escaped, such as \n. A statement without
+       rows prints Ok. An error prints on stderr as one line with its
+       permanent code and name, and the session goes on with the next
+       statement:
+
+       CoordinatorDB::Exception [code=1002 name=UNKNOWN_TABLE]: Unknown table t
+
+       Every console has its own connection, temporary tables, current
+       database and session settings. Persistent databases and tables are
+       shared with other connections.
+
+COMMANDS
+       Lines the console handles itself instead of sending them as SQL:
+
+       help [TOPIC]   show the manual
+       exit           leave the console
+
+KEYS
+       Enter          run the statement once it is complete
+       Tab            complete a keyword, a table name, or a column name;
+                      press it twice to list the candidates
+       Up, Down       recall the previous or the next entry of the history;
+                      in a statement of several lines, first move to the
+                      line above or below
+       Ctrl+P, Ctrl+N recall the previous or the next entry at once
+       Ctrl+R         search the history backwards for the text typed
+       Left, Right, Home, End, Ctrl+A, Ctrl+E
+                      move the cursor
+       Ctrl+K         delete from the cursor to the end of the line
+       Ctrl+U         delete from the start of the line to the cursor
+       Ctrl+W         delete the word before the cursor
+       Ctrl+D         on an empty line: send the unfinished statement, if
+                      any, and leave
+       Ctrl+C         leave at once
+
+HISTORY
+       The console keeps the statements it sends and the help commands in
+       the file cdb-client-history in your home directory, so Up
+       and Down recall them in this and later sessions, also after the
+       server restarts. A statement typed on several lines is one entry and
+       comes back whole. Statements the server rejects are kept too, so they
+       can be fixed. exit and the statement it discards are not
+       kept, nor is a statement repeated right after itself.
+
+       The file holds the last 10000 entries, and only you can read it.
+       Consoles running side by side all write to it; each recalls the
+       entries the file held when it started, then its own. If the file
+       cannot be read or written, the console prints the error and keeps
+       the history of the session in memory only.
+
+PIPED INPUT
+       SQL can also be piped into the console:
+
+              echo "SELECT 1 AS one" | coordinator-db client
+
+       Then there is no banner, prompt, line editing, Tab completion, or
+       history. A result prints as tab-separated columns for scripts: a line
+       with the column names, one line per row, then the row count; a
+       statement without a result prints OK. At the end of the input an
+       unfinished statement is still sent, so the server reports its error.

@@ -1,0 +1,74 @@
+---
+title: "EXISTS Statement"
+description: "Check whether a database, table, view, or dictionary exists in the catalog."
+---
+
+The `EXISTS` statement checks whether a database, table, view, or dictionary exists without raising an error if it is missing.
+
+## Examples
+
+Check if a table or view exists in the current database:
+
+```sql
+EXISTS TABLE events;
+```
+
+| result |
+| ---: |
+| 0 |
+
+Check specific object kinds:
+
+```sql
+EXISTS VIEW active_users;
+```
+
+| result |
+| ---: |
+| 0 |
+
+```sql
+EXISTS TEMPORARY TABLE scratch;
+```
+
+| result |
+| ---: |
+| 0 |
+
+```sql
+EXISTS DICTIONARY people;
+```
+
+| result |
+| ---: |
+| 0 |
+
+```sql
+EXISTS DATABASE analytics;
+```
+
+| result |
+| ---: |
+| 0 |
+
+## Syntax
+
+```sql
+EXISTS [TEMPORARY] [TABLE | VIEW | DICTIONARY] [database.]name
+EXISTS DATABASE name
+```
+
+## Behavior
+
+- Returns a single row with one `UInt8` column named `result`: `1` if the object exists, or `0` otherwise.
+- `EXISTS TABLE` (the default when no object keyword is given) matches a user table, view, or system table.
+- `EXISTS VIEW` matches only views, and `EXISTS DICTIONARY` matches only dictionaries.
+- An unqualified name searches the current database and does not match temporary tables; use `EXISTS TEMPORARY TABLE name` to check temporary tables.
+- Specifying a non-existent database qualifier returns `0` rather than an error.
+- `EXISTS DATABASE` checks named databases, including `default` and `system`.
+
+## See Also
+
+- [`SHOW`](show.mdx)
+- [`DESCRIBE`](describe.mdx)
+- [`system.table_catalog`](../meta/table_catalog.mdx)

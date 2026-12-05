@@ -1,0 +1,33 @@
+name: KILL MUTATION
+summary: stop mutations that have not finished
+see-also: CHANGE TABLE, DELETE, SELECT
+
+SYNOPSIS
+       KILL MUTATION WHERE expr [SYNC | ASYNC | TEST]
+
+DESCRIPTION
+       Stops unfinished mutations whose row in system.table_changes matches
+       the WHERE clause and removes them with their files. The parts a mutation
+       already changed stay changed; a part it was changing stays as it was.
+       A statement that waits for a mutation killed fails with UNFINISHED,
+       and the mutations after it go on. Nothing else stops a mutation that
+       keeps failing, as the later ones wait for it.
+
+       It returns one row for each mutation found, with the columns
+       kill_status, database, table, mutation_id and command; no row when
+       none matched. kill_status is waiting for a mutation told to stop,
+       finished for one that was gone by then, unknown_status under TEST,
+       which only looks and changes nothing. SYNC and ASYNC do the same,
+       as a mutation goes before the statement returns.
+
+EXAMPLES
+       -- See which mutations failed.
+       SELECT mutation_id, change_command FROM system.table_changes
+       WHERE is_complete = 0;
+
+       -- See what the WHERE would stop.
+       KILL MUTATION WHERE table_name = 'hits' AND is_complete = 0 TEST;
+
+       -- Stop one mutation.
+       KILL MUTATION WHERE table_name = 'hits'
+       AND mutation_id = 'mutation_7.txt';

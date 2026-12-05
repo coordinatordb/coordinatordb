@@ -1,0 +1,47 @@
+name: help
+summary: show the manual
+see-also: console
+
+SYNOPSIS
+       help
+       help TOPIC
+
+DESCRIPTION
+       Without a topic, help lists every manual page by section, with a
+       one-line summary. help TOPIC shows the page of a console command or an
+       SQL statement. Case and extra spaces do not matter:
+
+              help select
+              help CREATE TABLE
+
+       A topic may also be an alias (help replace shows INSERT) or the first
+       words of several page names: help create lists CREATE INDEX, CREATE
+       TABLE, CREATE TRIGGER, and CREATE VIEW. An unknown topic prints the
+       error no manual entry for TOPIC.
+
+       help is a command only at the start of a statement. Inside an
+       unfinished statement a line help is part of the SQL, so a table or a
+       column named help still works.
+
+READING A PAGE
+       A page has the sections of a Unix manual page:
+
+       NAME           the name and what it does
+       SYNOPSIS       the syntax
+       DESCRIPTION    the details
+       EXAMPLES       statements to try
+       SEE ALSO       related pages, with their section: SELECT(sql) is the
+                      page SELECT in the section of SQL statements
+
+       The syntax uses this notation:
+
+       SELECT         a keyword, written as shown, in any case
+       table-name     a name or a value you supply
+       [ X ]          X is optional
+       { X | Y }      write X or Y
+       X [, ...]      X may repeat, separated by commas
+
+EXAMPLES
+       help
+       help select
+       help create

@@ -1,0 +1,3 @@
+id	tags	pair
+Int32	Array(UInt16)	Tuple(String, Nullable(UInt8))
+1	[1,2]	('x',NULL)

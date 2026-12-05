@@ -1,0 +1,78 @@
+---
+title: "DateTime Types and Time Zones"
+description: "Store timestamps in DateTime and subsecond DateTime64(P[, tz]) with optional IANA time zones."
+---
+
+CoordinatorDB provides `DateTime` for second-resolution Unix timestamps and `DateTime64(P[, tz])` for subsecond precision up to nanoseconds (`P = 0..9`). Both types store instants in UTC internally and optionally attach an IANA time zone for parsing, formatting, and calendar extraction.
+
+## Type Variants
+
+| Type | Width | Resolution | Range (UTC) | Default Value |
+| --- | --- | --- | --- | --- |
+| `DateTime` / `DateTime('tz')` | 4 bytes (`UInt32`) | 1 second | `1970-01-01 00:00:00` to `2106-02-07 06:28:15` | `1970-01-01 00:00:00` |
+| `DateTime64(P)` / `DateTime64(P, 'tz')` | 8 bytes (`Int64`) | `10^-P` seconds (`0 <= P <= 9`, default `P = 3`) | Signed 64-bit ticks around Unix epoch (e.g., `1900`..`2262-04-11` at `P = 9`, wider for smaller `P`) | `1970-01-01 00:00:00[.000...]` |
+
+### Aliases and Shorthands (Case-Insensitive)
+
+- `TIMESTAMP` and `DateTime32` are aliases for `DateTime`.
+- `DateTime(P[, 'tz'])` with a non-zero `P` (`1..=9`) resolves to `DateTime64(P[, 'tz'])`. `DateTime(0[, 'tz'])` resolves to `DateTime(['tz'])`.
+- Bare `DateTime64` without arguments defaults to `DateTime64(3)` (milliseconds).
+- An empty time zone string `''` means no explicit zone (uses the session time zone, UTC).
+
+## Examples
+
+```sql
+CREATE TABLE events (
+    id UInt64,
+    received_at DateTime('UTC'),
+    occurred_at DateTime64(3, 'America/New_York'),
+    trace_ns DateTime64(9)
+) ENGINE = MergeColumns
+ORDER BY (received_at, id);
+
+INSERT INTO events VALUES
+    (1, '2026-03-15 14:30:00', '2026-03-15 10:30:00.125', '2026-03-15 14:30:00.125000456');
+
+SELECT
+    id,
+    received_at,
+    to_timezone(received_at, 'Asia/Tokyo') AS tokyo_time,
+    occurred_at,
+    trace_ns
+FROM events;
+```
+
+| id | received_at | tokyo_time | occurred_at | trace_ns |
+| ---: | --- | --- | --- | --- |
+| 1 | 2026-03-15 14:30:00 | 2026-03-15 23:30:00 | 2026-03-15 10:30:00.125 | 2026-03-15 14:30:00.125000456 |
+
+## Time Zones
+
+- Time zones use standard IANA names such as `'UTC'`, `'America/New_York'`, `'Europe/Berlin'`, `'Asia/Tokyo'`, or `'Etc/GMT-3'`. Unknown zone names raise `UNKNOWN_TIMEZONE`.
+- All `DateTime` and `DateTime64` values store the same UTC epoch ticks internally — changing the display time zone with `to_timezone(ts, 'Europe/London')` does not alter the underlying instant.
+- When parsing wall-clock text without an explicit offset (such as `'2026-03-15 10:30:00'`), CoordinatorDB interprets the timestamp in the target type's time zone (or UTC if none is attached). When the text includes an offset or `Z` (such as `'2026-03-15T10:30:00+02:00'`), that offset determines the exact UTC instant.
+
+## Parsing Rules
+
+The default best-effort timestamp parser accepts a wide range of formats:
+
+- ISO 8601 (`2026-01-05T10:20:30.123+05:30`, `2026-01-05T10:20:30Z`, `2026-01-05 10:20:30`)
+- RFC 2822 (`Mon, 05 Jan 2026 10:20:30 GMT`)
+- `DD/MM/YYYY`, `DD.MM.YY`, month names, and `AM`/`PM`
+- Compact `YYYYMMDD` and `YYYYMMDDhhmmss`
+- Unix timestamps: 9–10 digits (seconds), 13 digits (milliseconds), 16 digits (microseconds), 19 digits (nanoseconds)
+
+> For `DateTime`, timestamps outside `1970-01-01 00:00:00` to `2106-02-07 06:28:15` UTC saturate to the nearest bound under `CAST`. For `DateTime64(P)`, timestamps whose tick count overflows `Int64` (such as year `2300` at precision `9`) raise `DECIMAL_OVERFLOW`. Extra fractional digits beyond `P` are truncated.
+
+## Conversion and Supertype Notes
+
+- Use `to_datetime`, `to_datetime64(x, P[, tz])`, `parse_datetime_auto`, and their `*_or_null` / `*_or_zero` variants for explicit conversions.
+- Mixing `Date` and `DateTime` resolves to `DateTime`; mixing `DateTime` and `DateTime64(P)` resolves to `DateTime64(P)`; mixing two `DateTime64` values picks the higher precision `P`.
+- `LowCardinality(DateTime)` is supported at the type level (though table columns reject non-string `LowCardinality` by default); `DateTime64` cannot be wrapped in `LowCardinality`.
+
+## See Also
+
+- [Date Types](./date.mdx)
+- [Time Types](./time.mdx)
+- [Interval Types](./interval.mdx)
+- [Date and Time Functions](../functions/date_and_time.mdx)

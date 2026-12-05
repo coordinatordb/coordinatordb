@@ -1,0 +1,7 @@
+# Native literals and scalar IN operands, checked against the engine.
+SELECT hex('\a\b\e\f\n\r\t\v\0\xFF'),hex('\q'),hex('\='),hex('\%'),hex('\_')
+SELECT hex(x'F'),hex(x'ABC'),hex(b'101'),hex(b'111111111')
+SELECT 1 AS $id,2 AS `a\`b`,3 AS "a\"b"
+SELECT 1 IN tuple(),1 IN tuple(1,2),3 NOT IN array(1,2),1 IN abs(1)
+SELECT (1,2) IN tuple((1,2),(2,3)),(1,2) IN tuple(1,2)
+SELECT NULL IS NULL,NULL IS NOT NULL,1 IS TRUE,0 IS FALSE

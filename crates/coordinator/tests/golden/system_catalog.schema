@@ -1,0 +1,318 @@
+connections	client_connections
+connection_id	connection_id	UUID
+protocol	connection_protocol	LowCardinality(String)
+client_address	peer_ip	IPv6
+client_port	peer_port	UInt16
+server_port	listen_port	UInt16
+user	user_name	String
+status	connection_state	LowCardinality(String)
+query_id	query_id	String
+client_name	client_application	String
+client_version_major	client_major_version	UInt64
+client_version_minor	client_minor_version	UInt64
+client_version_patch	client_patch_version	UInt64
+connected_time	connected_at	DateTime
+last_query_time	last_query_at	Nullable(DateTime)
+
+columns	column_catalog
+database	database_name	String
+table	table_name	String
+name	column_name	String
+type	data_type	String
+position	ordinal	UInt64
+default_kind	default_clause_kind	String
+default_expression	default_sql	String
+data_compressed_bytes	compressed_bytes	UInt64
+data_uncompressed_bytes	uncompressed_bytes	UInt64
+marks_bytes	mark_file_bytes	UInt64
+comment	column_comment	String
+is_in_partition_key	used_in_partition_key	UInt8
+is_in_sorting_key	used_in_sort_key	UInt8
+is_in_primary_key	used_in_primary_key	UInt8
+is_in_sampling_key	used_in_sample_key	UInt8
+compression_codec	codec_name	String
+ttl_expression	expiry_expression	String
+character_octet_length	fixed_string_bytes	Nullable(UInt64)
+numeric_precision	precision_digits	Nullable(UInt64)
+numeric_precision_radix	precision_base	Nullable(UInt64)
+numeric_scale	decimal_scale	Nullable(UInt64)
+datetime_precision	fractional_second_digits	Nullable(UInt64)
+serialization_hint	serialization_preference	Nullable(String)
+statistics	statistic_types	String
+column	field_name	String	column_name
+
+formats	data_formats
+name	format_name	String
+is_input	supports_input	UInt8
+is_output	supports_output	UInt8
+supports_parallel_parsing	parallel_input	UInt8
+supports_parallel_formatting	parallel_output	UInt8
+is_tty_friendly	terminal_friendly	UInt8
+content_type	media_type	String
+supports_random_access	supports_random_reads	UInt8
+has_schema_inference	infers_schema	UInt8
+has_external_schema	supports_predefined_schema	UInt8
+prefers_large_blocks	large_blocks_preferred	UInt8
+supports_append	allows_file_append	UInt8
+supports_subsets_of_columns	accepts_omitted_columns	UInt8
+description	summary	String
+examples	usage_examples	String
+introduced_in	first_catalog_version	String
+related	related_formats	Array(String)
+
+parts	data_parts
+partition	partition_value	String
+name	data_part_name	String
+uuid	uuid	UUID
+part_type	column_layout	String
+part_storage_type	file_layout	String
+active	is_active	UInt8
+marks	mark_count	UInt64
+rows	row_count	UInt64
+files	file_count	UInt64
+bytes_on_disk	storage_bytes	UInt64
+data_compressed_bytes	compressed_bytes	UInt64
+data_uncompressed_bytes	uncompressed_bytes	UInt64
+primary_key_size	primary_key_file_bytes	UInt64
+marks_bytes	mark_file_bytes	UInt64
+secondary_indices_compressed_bytes	skipping_index_compressed_bytes	UInt64
+secondary_indices_uncompressed_bytes	skipping_index_uncompressed_bytes	UInt64
+secondary_indices_marks_bytes	skipping_index_mark_bytes	UInt64
+modification_time	modified_at	DateTime
+remove_time	deactivated_at	DateTime
+refcount	reference_count	UInt32
+min_date	min_key_date	Date
+max_date	max_key_date	Date
+min_time	min_key_timestamp	DateTime
+max_time	max_key_timestamp	DateTime
+partition_id	partition_id	String
+min_block_number	min_source_block	Int64
+max_block_number	max_source_block	Int64
+level	merge_depth	UInt32
+data_version	mutation_version	UInt64
+primary_key_bytes_in_memory	primary_key_memory_bytes	UInt64
+primary_key_bytes_in_memory_allocated	primary_key_reserved_bytes	UInt64
+index_granularity_bytes_in_memory	granularity_memory_bytes	UInt64
+index_granularity_bytes_in_memory_allocated	granularity_reserved_bytes	UInt64
+is_frozen	has_frozen_copy	UInt8
+database	database_name	String
+table	table_name	String
+engine	engine_name	String
+disk_name	storage_disk	String
+path	part_directory	String
+hash_of_all_files	stored_files_hash	String
+hash_of_uncompressed_files	uncompressed_files_hash	String
+uncompressed_hash_of_compressed_files	decompressed_content_hash	String
+delete_ttl_info_min	earliest_delete_at	DateTime
+delete_ttl_info_max	latest_delete_at	DateTime
+move_ttl_info.expression	move_ttl_expressions	Array(String)
+move_ttl_info.min	move_ttl_earliest_times	Array(DateTime)
+move_ttl_info.max	move_ttl_latest_times	Array(DateTime)
+default_compression_codec	default_codec	String
+recompression_ttl_info.expression	recompression_ttl_expressions	Array(String)
+recompression_ttl_info.min	recompression_ttl_earliest_times	Array(DateTime)
+recompression_ttl_info.max	recompression_ttl_latest_times	Array(DateTime)
+group_by_ttl_info.expression	group_by_ttl_expressions	Array(String)
+group_by_ttl_info.min	group_by_ttl_earliest_times	Array(DateTime)
+group_by_ttl_info.max	group_by_ttl_latest_times	Array(DateTime)
+rows_where_ttl_info.expression	conditional_delete_ttl_expressions	Array(String)
+rows_where_ttl_info.min	conditional_delete_ttl_earliest_times	Array(DateTime)
+rows_where_ttl_info.max	conditional_delete_ttl_latest_times	Array(DateTime)
+projections	projection_names	Array(String)
+visible	is_visible	UInt8
+creation_tid	creation_tid	Tuple(UInt64, UInt64, UUID)
+removal_tid_lock	removal_tid_lock	UInt64
+removal_tid	removal_tid	Tuple(UInt64, UInt64, UUID)
+creation_csn	creation_csn	UInt64
+removal_csn	removal_csn	UInt64
+has_lightweight_delete	has_delete_mask	UInt8
+last_removal_attempt_time	last_removal_attempt_at	DateTime
+removal_state	cleanup_state	String
+bytes	part_size_bytes	UInt64	storage_bytes
+marks_size	mark_storage_bytes	UInt64	mark_file_bytes
+part_name	object_name	String	data_part_name
+
+databases	database_catalog
+name	object_name	String
+engine	engine_name	String
+data_path	data_directory	String
+metadata_path	definition_path	String
+uuid	uuid	UUID
+engine_full	engine_clause	String
+comment	database_comment	String
+is_external	is_external_database	UInt8
+database	database_name	String	object_name
+
+errors	errors
+name	error_name	String
+code	error_code	Int32
+value	occurrences	UInt64
+last_error_time	last_seen_at	DateTime
+last_error_message	last_message	String
+last_error_format_string	last_message_template	String
+last_error_trace	stack_addresses	Array(UInt64)
+remote	is_remote_error	UInt8
+query_id	query_id	String
+last_error_symbols	stack_symbols	Array(LowCardinality(String))
+last_error_lines	stack_locations	Array(LowCardinality(String))
+
+storage_policies	placement_policies
+policy_name	placement_policy	String
+volume_name	placement_volume	String
+disks	disk_names	Array(String)
+
+processes	running_queries
+is_initial_query	is_root_query	UInt8
+user	user_name	String
+query_id	query_id	String
+address	peer_ip	IPv6
+port	peer_port	UInt16
+initial_user	root_user_name	String
+initial_query_id	initial_query_id	String
+initial_address	root_client_ip	IPv6
+initial_port	root_client_port	UInt16
+interface	client_interface	Enum8('Unknown' = 0, 'TCP' = 1, 'HTTP' = 2, 'gRPC' = 3, 'MySQL' = 4, 'PostgreSQL' = 5, 'Local' = 6, 'TCP_Interserver' = 7, 'Prometheus' = 8, 'Background' = 9, 'ArrowFlight' = 10, 'IcebergRESTCatalog' = 11)
+os_user	client_os_user	String
+client_hostname	peer_hostname	String
+client_name	client_application	String
+client_agent	invoking_agent	LowCardinality(String)
+client_revision	client_protocol_revision	UInt64
+client_version_major	client_major_version	UInt64
+client_version_minor	client_minor_version	UInt64
+client_version_patch	client_patch_version	UInt64
+http_method	request_method	Enum8('UNKNOWN' = 0, 'GET' = 1, 'POST' = 2, 'OPTIONS' = 3, 'HEAD' = 4, 'PUT' = 5, 'DELETE' = 6, 'TRACE' = 7, 'CONNECT' = 8, 'PATCH' = 9)
+http_user_agent	user_agent	String
+http_referer	request_referer	String
+forwarded_for	forwarded_for_header	String
+quota_key	query_quota_key	String
+distributed_depth	forwarding_depth	UInt64
+elapsed	elapsed_seconds	Float64
+is_cancelled	cancellation_requested	UInt8
+is_all_data_sent	response_sent	UInt8
+read_rows	rows_read	UInt64
+read_bytes	bytes_read	UInt64
+total_rows_approx	estimated_rows_to_read	UInt64
+written_rows	rows_written	UInt64
+written_bytes	bytes_written	UInt64
+memory_usage	memory_bytes	Int64
+peak_memory_usage	peak_memory_bytes	Int64
+spillable_memory_bytes	reclaimable_memory_bytes	Int64
+query	query_text	String
+normalized_query_hash	query_fingerprint	UInt64
+query_kind	statement_kind	String
+thread_ids	thread_ids	Array(UInt64)
+peak_threads_usage	peak_thread_count	UInt64
+ProfileEvents	profile_counters	Map(LowCardinality(String), UInt64)
+Settings	query_settings	Map(LowCardinality(String), LowCardinality(String))
+current_database	database_name	String
+is_internal	is_internal_query	UInt8
+ProfileEvents.Names	counter_names	Array(String)	mapKeys(profile_counters)
+ProfileEvents.Values	counter_values	Array(UInt64)	mapValues(profile_counters)
+Settings.Names	setting_names	Array(String)	mapKeys(query_settings)
+Settings.Values	setting_values	Array(String)	mapValues(query_settings)
+
+table_functions	source_functions
+name	function_name	String
+description	summary	String
+allow_readonly	allowed_in_read_only_mode	UInt8
+
+functions	sql_functions
+name	function_name	String
+is_aggregate	is_aggregate_or_window	UInt8
+case_insensitive	name_is_case_insensitive	UInt8
+alias_to	alias_target	String
+create_query	create_statement	String
+origin	function_origin	Enum8('System' = 0, 'SQLUserDefined' = 1, 'ExecutableUserDefined' = 2, 'WasmUserDefined' = 3)
+description	summary	String
+syntax	signature	String
+arguments	argument_descriptions	String
+parameters	parameter_descriptions	String
+returned_value	return_description	String
+examples	usage_examples	String
+introduced_in	first_catalog_version	String
+categories	function_categories	String
+deterministic	is_deterministic	Nullable(UInt8)
+higher_order	accepts_lambda	Nullable(UInt8)
+
+disks	storage_targets
+name	disk_name	String
+path	root_path	String
+free_space_gb	free_gb	Float64
+total_space_gb	capacity_gb	Float64
+unreserved_space_gb	available_gb	Float64
+keep_free_space_gb	min_free_gb	Float64
+type	disk_type	String
+object_storage_type	object_store_kind	String
+metadata_type	metadata_store_kind	String
+is_encrypted	encrypts_data	UInt8
+is_read_only	read_only	UInt8
+is_write_once	write_once	UInt8
+is_remote	uses_network	UInt8
+is_broken	has_failed	UInt8
+cache_path	cache_directory	String
+
+tables	table_catalog
+database	database_name	String
+name	object_name	String
+uuid	uuid	UUID
+engine	engine_name	String
+is_temporary	is_session_scoped	UInt8
+data_paths	data_directories	Array(String)
+metadata_path	definition_path	String
+metadata_modification_time	definition_updated_at	DateTime
+metadata_version	definition_version	Int32
+dependencies_database	dependent_databases	Array(String)
+dependencies_table	dependent_tables	Array(String)
+create_table_query	create_statement	String
+engine_full	engine_clause	String
+as_select	view_query	String
+parameterized_view_parameters	view_parameters	Array(Tuple(name String, type String))
+partition_key	partition_expression	String
+sorting_key	sort_expression	String
+primary_key	primary_key_expression	String
+sampling_key	sample_expression	String
+unique_key	unique_key_expression	String
+skipping_indices_types	skipping_index_types	Array(String)
+storage_policy	placement_policy	String
+total_rows	row_count	Nullable(UInt64)
+total_bytes	storage_bytes	Nullable(UInt64)
+total_bytes_uncompressed	uncompressed_bytes	Nullable(UInt64)
+parts	part_count	Nullable(UInt64)
+active_parts	active_part_count	Nullable(UInt64)
+total_marks	mark_count	Nullable(UInt64)
+active_on_fly_data_mutations	on_read_data_change_count	UInt64
+active_on_fly_alter_mutations	on_read_column_change_count	UInt64
+active_on_fly_metadata_mutations	on_read_metadata_change_count	UInt64
+columns_descriptions_cache_size	column_metadata_cache_size	UInt64
+lifetime_rows	rows_inserted_since_start	Nullable(UInt64)
+lifetime_bytes	bytes_inserted_since_start	Nullable(UInt64)
+comment	table_comment	String
+has_own_data	stores_data	UInt8
+loading_dependencies_database	load_prerequisite_databases	Array(String)
+loading_dependencies_table	load_prerequisite_tables	Array(String)
+loading_dependent_database	load_dependent_databases	Array(String)
+loading_dependent_table	load_dependent_tables	Array(String)
+target_database	destination_database	String
+target_table	destination_table	String
+definer	definer_name	String
+table	table_name	String	object_name
+
+mutations	table_changes
+database	database_name	String
+table	table_name	String
+mutation_id	mutation_id	String
+command	change_command	String
+create_time	created_at	DateTime
+finish_time	completed_at	DateTime
+block_numbers.partition_id	block_numbers.partition_id	Array(String)
+block_numbers.number	partition_block_numbers	Array(Int64)
+parts_in_progress_names	processing_part_names	Array(String)
+parts_to_do_names	pending_part_names	Array(String)
+parts_to_do	pending_part_count	Int64
+parts_postpone_reasons	deferral_reasons	Map(String, String)
+is_done	is_complete	UInt8
+is_killed	was_cancelled	UInt8
+latest_failed_part	last_failed_part_name	String
+latest_fail_time	last_failed_at	DateTime
+latest_fail_reason	last_error_message	String
+latest_fail_error_code_name	last_error_name	String

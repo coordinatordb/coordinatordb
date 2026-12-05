@@ -1,0 +1,82 @@
+---
+title: "Table Engines Overview"
+description: "Compare MergeColumns and Memory capabilities, durability, indexing, and constraint support."
+---
+
+A table engine defines how CoordinatorDB stores, reads, modifies, and persists a table's rows. CoordinatorDB provides two built-in table engines:
+
+- **`MergeColumns`** (default for all regular tables, including in-memory connections): Persistent, sorted, immutable columnar parts on disk with sparse primary indexes, background merges, compression codecs, data skipping indexes, projections, vector/full-text search, and full TTL lifecycle management.
+- **`Memory`** (default for `TEMPORARY` tables; selected explicitly for regular tables): Uncompressed columnar blocks held in RAM for ultra-low-latency reads, backed by a durable snapshot-and-journal file on persistent databases, optional size caps, and atomic `UNIQUE` / `FOREIGN KEY` enforcement.
+
+## Quick Examples
+
+```sql
+-- Analytical table on disk (MergeColumns is the default)
+CREATE TABLE events (
+    id UInt64,
+    category String,
+    amount Int64
+)
+ENGINE = MergeColumns
+ORDER BY (category, id);
+
+-- RAM-resident lookup table with UNIQUE constraint
+CREATE TABLE users (
+    id UInt64 UNIQUE,
+    name String
+)
+ENGINE = Memory;
+```
+
+## Engine Comparison
+
+| Feature | `MergeColumns` | `Memory` |
+|---|---|---|
+| Default for | Regular tables | `CREATE TEMPORARY TABLE` |
+| Primary storage | Compressed columnar parts on disk | Uncompressed columnar blocks in RAM |
+| Persistence across restart | Yes (parts on disk) | Yes for non-temporary tables (`memory.bin` snapshot + journal); no for temporary tables |
+| `ORDER BY` sorting key & sparse primary index | Yes | No |
+| Data skipping indexes (`minmax`, `set`, `bloom_filter`) | Yes | No |
+| Vector (`vector_similarity`) & full-text (`full_text`) indexes | Yes | No |
+| Projections (`PROJECTION`) | Yes | No |
+| Column `CODEC(...)` compression & transforms | Yes | No |
+| Multi-disk / volume placement (`storage_policy`) | Yes | No |
+| Parallel scans | Yes (by granule ranges) | Yes (by block ranges) |
+| Column changes (`CHANGE TABLE ... ADD/DROP/RENAME/MODIFY COLUMN`) | Yes (background rewrite of old parts) | Yes (blocks retain historical schemas) |
+| Row mutations (`CHANGE TABLE ... UPDATE/DELETE`) | Yes (async or sync via `wait_for_mutations`) | Yes (applied before statement returns) |
+| Lightweight `DELETE FROM` & `UPDATE` | Yes (deletion masks & sparse patches) | Yes (cumulative deletion masks & replacement blocks) |
+| `TTL` row `DELETE` & column expiration | Yes | Yes (cannot combine with `UNIQUE`/`FOREIGN KEY`) |
+| `TTL` `GROUP BY`, `TO DISK`, `TO VOLUME`, `RECOMPRESS` | Yes | No |
+| `CHECK` constraints | Yes | Yes |
+| `UNIQUE` & `FOREIGN KEY` constraints | No | Yes (when no row/byte caps or TTL are active) |
+| Usable as a `CREATE DICTIONARY` source | No | Yes (persistent table with `UNIQUE`) |
+| Row / byte eviction caps (`max_rows`, `max_bytes`) | No | Yes |
+
+## Choosing an Engine
+
+- Use **[`MergeColumns`](mergecolumns.mdx)** for analytical datasets, time-series logs, large tables (up to trillions of rows), range queries, search workloads, and lifecycle tiering.
+- Use **[`Memory`](memory.mdx)** for small-to-medium hot tables, bounded rolling buffers (`max_rows` / `max_bytes`), dictionary sources, and transactional relational schemas requiring `UNIQUE` and `FOREIGN KEY` constraints with `CASCADE`, `SET NULL`, or `SET DEFAULT`.
+
+Inspect the engine and bound settings of any table with `SHOW CREATE TABLE` or `system.table_catalog`:
+
+```sql
+SELECT table_name, engine_name, engine_clause
+FROM system.table_catalog
+WHERE database_name = current_database()
+ORDER BY table_name;
+```
+
+| table_name | engine_name | engine_clause |
+| --- | --- | --- |
+| events | MergeColumns | MergeColumns ORDER BY (category, id) SETTINGS index_step = 8192 |
+| users | Memory | Memory |
+
+*Example output (runtime values vary per run).*
+
+## See Also
+
+- [MergeColumns Engine](mergecolumns.mdx)
+- [Memory Engine](memory.mdx)
+- [CREATE TABLE Statement](../../sql/statements/create_table.mdx)
+- [Constraints](../../sql/constraints.mdx)
+- [Dictionaries](../dictionaries.mdx)

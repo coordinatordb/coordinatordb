@@ -1,0 +1,95 @@
+---
+title: "DELETE Statement"
+description: "Remove rows matching a predicate using lightweight DELETE FROM."
+---
+
+The `DELETE` statement removes rows matching a `WHERE` predicate using lightweight deletion masks on both `MergeColumns` and `Memory` tables. Existing concurrent readers retain their pinned snapshot, while subsequent queries immediately stop seeing deleted rows once the mutation completes.
+
+## Examples
+
+Create and populate a sample `events` table:
+
+```sql
+CREATE TABLE events (
+    id UInt64,
+    user_id UInt64,
+    event_type String,
+    created_at DateTime
+) ENGINE = MergeColumns ORDER BY id;
+
+INSERT INTO events VALUES
+    (1, 42, 'debug', '2025-12-20 10:00:00'),
+    (2, 42, 'click', '2026-01-15 11:00:00'),
+    (3, 99, 'purchase', '2026-01-16 12:00:00');
+```
+
+Delete rows matching a condition:
+
+```sql
+DELETE FROM events
+WHERE event_type = 'debug' AND created_at < '2026-01-01 00:00:00';
+```
+
+Run a lightweight delete asynchronously on a large `MergeColumns` table:
+
+```sql
+DELETE FROM events
+WHERE user_id = 42
+SETTINGS wait_for_deletes = 0;
+
+-- Check mutation progress
+SELECT table_name, mutation_id, change_command, is_complete
+FROM system.table_changes
+WHERE table_name = 'events';
+```
+
+| table_name | mutation_id | change_command | is_complete |
+| --- | --- | --- | ---: |
+| events | mutation_2.txt | `(UPDATE _row_exists = 0 WHERE (event_type = 'debug') AND (created_at < '2026-01-01 00:00:00'))` | 1 |
+| events | mutation_3.txt | `(UPDATE _row_exists = 0 WHERE user_id = 42)` | 0 |
+
+*Example output (runtime values vary per run).*
+
+## Syntax
+
+```sql
+DELETE FROM [database.]table_name
+WHERE predicate
+[SETTINGS wait_for_deletes = value [, ...]]
+```
+
+| Clause | Requirement | Description |
+|---|---|---|
+| `[database.]table_name` | Required | Target `MergeColumns` or `Memory` table. |
+| `WHERE predicate` | **Required** | Predicate selecting rows to remove. Missing `WHERE` fails with `SYNTAX_ERROR`. To delete all rows, use [`TRUNCATE TABLE`](./truncate.mdx) or `WHERE true`. |
+| `SETTINGS` | Optional | Per-statement settings, notably `wait_for_deletes` (default `2`). |
+
+> `DELETE FROM` does **not** accept a leading `WITH` clause or a table alias (`DELETE FROM t AS x` fails with `SYNTAX_ERROR`).
+
+## Engine Behavior
+
+- **`MergeColumns`**:
+  - Submits a lightweight mutation (`UPDATE _row_exists = 0 WHERE predicate`) that writes a compact deletion mask per affected part without rewriting column data files.
+  - `wait_for_deletes` controls waiting: the default (`2`) waits until the deletion masks are applied across active parts; `0` returns immediately while background workers apply the mutation.
+  - Physical disk space is reclaimed later during background merges or [`OPTIMIZE TABLE ... FINAL`](./optimize.mdx).
+  - Vector similarity (`HNSW`) indexes skip masked row IDs directly without rebuilding graphs; full-text (`full_text`) parts with active deletion masks fall back to exact evaluation until merged.
+- **`Memory`**:
+  - Applies deletion masks synchronously before returning and appends the delta to `memory.bin`.
+  - Enforces `FOREIGN KEY` `ON DELETE` referential actions (`NO ACTION`, `RESTRICT`, `CASCADE`, `SET NULL`, `SET DEFAULT`) atomically across all related tables before publishing.
+  - Run `OPTIMIZE TABLE` (or let background compaction run) to compact sparse blocks containing removed rows.
+
+## `DELETE FROM` vs. `CHANGE TABLE ... DELETE` vs. `TRUNCATE TABLE`
+
+| Statement | Best For | Mechanism on `MergeColumns` |
+|---|---|---|
+| `DELETE FROM t WHERE ...` | Fast targeted row removals | Writes lightweight deletion masks (`wait_for_deletes`, default `2`) |
+| `CHANGE TABLE t DELETE WHERE ...` | Immediate physical removal of rows or batching with other mutations | Rewrites affected parts physically (`wait_for_mutations`, default `0`) |
+| `TRUNCATE TABLE t` | Removing every row in a table | Drops all rows instantly without evaluating a row predicate |
+
+## See Also
+
+- [TRUNCATE TABLE Statement](./truncate.mdx)
+- [UPDATE Statement](./update.mdx)
+- [CHANGE TABLE Statement](./change_table.mdx)
+- [KILL MUTATION Statement](./kill_mutation.mdx)
+- [Mutations](../../storage/mutations.mdx)

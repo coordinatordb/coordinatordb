@@ -1,0 +1,74 @@
+---
+title: "system.client_connections"
+description: "Inspect currently open native TCP and HTTP client sessions."
+---
+
+`system.client_connections` returns one row per open native TCP or HTTP client connection on the current server, read from an immutable snapshot of the server's connection registry.
+
+> In embedded mode (without a running server) or when server connection tracking is disabled, `system.client_connections` returns zero rows.
+
+## Examples
+
+```sql
+-- List all open connections ordered by connection time
+SELECT
+    connection_id,
+    connection_protocol,
+    user_name,
+    connection_state,
+    query_id,
+    peer_ip,
+    peer_port,
+    connected_at
+FROM system.client_connections
+ORDER BY connected_at DESC;
+```
+
+| connection_id | connection_protocol | user_name | connection_state | query_id | peer_ip | peer_port | connected_at |
+| --- | --- | --- | --- | --- | --- | ---: | --- |
+| c5a2a82a-0c79-493a-8402-87b79ee415e6 | HTTP | default | active | 4e8eaa94-6560-471f-9205-72ccbc26013f | ::ffff:127.0.0.1 | 59807 | 2026-12-04 06:17:20 |
+
+*Example output (runtime values vary per run).*
+
+```sql
+-- Count active vs. idle connections by protocol
+SELECT
+    connection_protocol,
+    connection_state,
+    count() AS connections
+FROM system.client_connections
+GROUP BY connection_protocol, connection_state
+ORDER BY connection_protocol, connection_state;
+```
+
+| connection_protocol | connection_state | connections |
+| --- | --- | ---: |
+| HTTP | active | 1 |
+
+*Example output (runtime values vary per run).*
+
+## Columns
+
+| Column | Type | Description |
+| --- | --- | --- |
+| `connection_id` | `UUID` | Unique identifier of the connection. |
+| `connection_protocol` | `LowCardinality(String)` | Protocol of the connection: `TCP` (native protocol) or `HTTP`. |
+| `peer_ip` | `IPv6` | IP address of the client (IPv4 peers appear as IPv4-mapped IPv6 addresses). |
+| `peer_port` | `UInt16` | TCP port of the client. |
+| `listen_port` | `UInt16` | Server port that accepted the connection. |
+| `user_name` | `String` | Name of the authenticated user. |
+| `connection_state` | `LowCardinality(String)` | Status of the connection: `active` while a query runs, `idle` between queries. |
+| `query_id` | `String` | Identifier of the query running now; empty string when `idle`. |
+| `client_application` | `String` | Name of the client application reported in the native handshake. |
+| `client_major_version` | `UInt64` | Major version of the client. |
+| `client_minor_version` | `UInt64` | Minor version of the client. |
+| `client_patch_version` | `UInt64` | Patch version of the client. |
+| `connected_at` | `DateTime` | Time when the server started handling the socket. |
+| `last_query_at` | `Nullable(DateTime)` | Start time of the last query, or `NULL` before the first query. |
+
+## See Also
+
+- [system.running_queries](./running_queries.mdx)
+- [Native Wire Protocol](../../operations_manual/server/wire_protocol.mdx)
+- [HTTP Interface Overview](../../clients/http/overview.mdx)
+- [System Tables Overview](./overview.mdx)

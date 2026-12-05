@@ -1,0 +1,66 @@
+---
+title: "system.database_catalog"
+description: "Inspect databases, UUIDs, engines, and metadata paths in the catalog."
+---
+
+`system.database_catalog` lists every persistent database managed by the current CoordinatorDB instance, including its `Atomic` engine identity, UUID, data directory, and metadata definition path.
+
+## Examples
+
+```sql
+-- List all databases and their UUIDs
+SELECT
+    object_name,
+    engine_name,
+    uuid,
+    data_directory,
+    definition_path
+FROM system.database_catalog
+ORDER BY object_name;
+```
+
+| object_name | engine_name | uuid | data_directory | definition_path |
+| --- | --- | --- | --- | --- |
+| default | Atomic | 00000000-0000-0000-0000-000000000001 | /var/lib/coordinator-db/store/ | /var/lib/coordinator-db/metadata/default.sql |
+| system | Atomic | 00000000-0000-0000-0000-000000000002 | /var/lib/coordinator-db/store/ | /var/lib/coordinator-db/metadata/system.sql |
+
+*Example output (runtime values vary per run).*
+
+```sql
+-- Filter by the convenience alias column database_name
+SELECT uuid, engine_clause
+FROM system.database_catalog
+WHERE database_name = 'default';
+```
+
+| uuid | engine_clause |
+| --- | --- |
+| 00000000-0000-0000-0000-000000000001 | Atomic |
+
+*Example output (runtime values vary per run).*
+
+## Columns
+
+| Column | Type | Description |
+| --- | --- | --- |
+| `object_name` | `String` | Database name. Key filter column. |
+| `engine_name` | `String` | Database engine (`Atomic`). |
+| `data_directory` | `String` | Filesystem path to the database's data directory. |
+| `definition_path` | `String` | Filesystem path to the database's metadata definition. |
+| `uuid` | `UUID` | Stable UUID of the database. |
+| `engine_clause` | `String` | Parameters of the database engine (`Atomic`). |
+| `database_comment` | `String` | Database comment (`''` when undefined). |
+| `is_external_database` | `UInt8` | `1` for external catalog databases, `0` for native databases. |
+
+### Alias Columns (Hidden from `SELECT *`)
+
+| Alias Column | Type | Definition |
+| --- | --- | --- |
+| `database_name` | `String` | `ALIAS object_name` (also pushes down filters on `object_name`) |
+
+## See Also
+
+- [CREATE DATABASE Statement](../statements/create_database.mdx)
+- [SHOW Statements](../statements/show.mdx)
+- [system.table_catalog](./table_catalog.mdx)
+- [System Tables Overview](./overview.mdx)

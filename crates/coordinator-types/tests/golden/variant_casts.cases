@@ -1,0 +1,78 @@
+# CAST(text AS Variant(...)): the member the text is read as, and the value. TYPE<TAB>TEXT.
+# Members are tried in the reference's text priority order
+Variant(Bool, Int64)	1
+Variant(Bool, Int64)	0
+Variant(Bool, Int64)	true
+Variant(Bool, Int64)	yes
+Variant(Bool, Int64)	TRUE
+Variant(UInt8, String)	300
+Variant(UInt8, String)	+1
+Variant(UInt8, String)	01
+Variant(UInt8, String)	-1
+Variant(UInt8, String)	1
+Variant(UInt8, String)	NULL
+Variant(UInt8, String)	null
+Variant(UInt8, String)	\\N
+Variant(UInt8, String)	
+Variant(Int32, Date)	abc
+Variant(Int32, Date)	1
+Variant(Int32, Date)	2024-01-01
+Variant(Int32, Date)	yes
+Variant(Int32, Date)	NULL
+Variant(Int32, Date)	
+Variant(Int32, Date)	[1,2]
+Variant(Int32, Date)	300
+Variant(Array(Int32), String)	[01]
+Variant(Array(Int32), String)	[+1]
+Variant(Array(Int32), String)	[2147483648]
+Variant(Array(Int32), String)	[1]
+Variant(Array(Int32), String)	[]
+Variant(Float64, Int64, String)	1
+Variant(Float64, Int64, String)	1.5
+Variant(Float64, Int64, String)	1e3
+Variant(Float64, Int64, String)	nan
+Variant(Float64, Int64, String)	inf
+Variant(Float64, Int64, String)	
+Variant(Float64, Int64, String)	9223372036854775808
+Variant(Date, String)	2024-01-01
+Variant(Date, String)	2024-01-01 10:00:00
+Variant(Date, String)	20240101
+Variant(Date, String)	2024-1-1
+Variant(Date, String)	
+Variant(Date, String)	19000
+Variant(Date, String)	2024-13-01
+Variant(DateTime('UTC'), String)	2024-01-01
+Variant(DateTime('UTC'), String)	2024-01-01 10:00:00
+Variant(DateTime('UTC'), String)	1704448800
+Variant(DateTime('UTC'), String)	abc
+Variant(IPv4, IPv6, String, UUID)	1.2.3.4
+Variant(IPv4, IPv6, String, UUID)	::1
+Variant(IPv4, IPv6, String, UUID)	61f0c404-5cb3-11e7-907b-a6006ad3dba0
+Variant(IPv4, IPv6, String, UUID)	x
+Variant(Decimal(5, 2), String)	1.555
+Variant(Decimal(5, 2), String)	1e2
+Variant(Decimal(5, 2), String)	1234.5
+Variant(Decimal(5, 2), String)	1e
+Variant(Decimal(5, 2), String)	x
+Variant(Array(Bool), String)	[true]
+Variant(Array(Bool), String)	['yes']
+Variant(Array(Bool), String)	[1]
+Variant(Array(Bool), String)	['true']
+Variant(Array(Date), String)	['2024-01-01']
+Variant(Array(Date), String)	['2024-01-01 00:00:00']
+Variant(Tuple(UInt8, String), Map(String, UInt8), String)	(1, 'a')
+Variant(Tuple(UInt8, String), Map(String, UInt8), String)	{'a': 1}
+Variant(Tuple(UInt8, String), Map(String, UInt8), String)	(300, 'a')
+Variant(Int64, UInt64)	1
+Variant(Int64, UInt64)	-1
+Variant(Int64, UInt64)	18446744073709551615
+Variant(Int64, UInt64)	18446744073709551616
+Variant(Int128, String)	-5
+Variant(Int128, String)	170141183460469231731687303715884105728
+Variant(Float32, String)	1.5
+Variant(Float32, String)	0.1
+Variant(Float32, String)	1e39
+Variant(Float32, String)	nan
+Variant(FixedString(2), UInt8)	ab
+Variant(FixedString(2), UInt8)	abc
+Variant(FixedString(2), UInt8)	7

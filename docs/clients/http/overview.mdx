@@ -1,0 +1,80 @@
+---
+title: "HTTP Interface Overview"
+description: "Configure and use CoordinatorDB's loopback HTTP listener for SQL queries and health checks."
+---
+
+CoordinatorDB runs an independent HTTP/1.1 listener enabled by default on `127.0.0.1:7402`. It serves single-statement SQL execution at `/`, a public health check at `/ping`, and the embedded Playground at `/play`.
+
+## Quick Examples
+
+Check that the server is reachable:
+
+```bash
+curl http://127.0.0.1:7402/ping
+```
+
+```text
+Ok.
+```
+
+Run a read-only query with `GET`:
+
+```bash
+curl "http://127.0.0.1:7402/?query=SELECT+1+AS+one,+2+AS+two+FORMAT+json_lines"
+```
+
+```text
+{"one":1,"two":2}
+```
+
+Execute DDL or writes with `POST`:
+
+```bash
+curl -X POST http://127.0.0.1:7402/ \
+  --data-binary "CREATE TABLE events (id UInt64, kind String) ORDER BY id"
+
+curl -X POST "http://127.0.0.1:7402/?database=default" \
+  --data-binary "INSERT INTO events VALUES (1, 'signup'), (2, 'purchase')"
+```
+
+## Configuring `<http>` in `config.xml`
+
+The HTTP listener is independent of native TCP (`--addr` on `coordinator-db serve` overrides only native TCP). Configure HTTP inside `<http>` in `config.xml`:
+
+```xml
+<coordinator>
+  <http>
+    <enabled>true</enabled>
+    <playground_enabled>true</playground_enabled>
+    <host>127.0.0.1</host>
+    <port>7402</port>
+    <users_file>users.xml</users_file>
+    <max_playground_file_size>1G</max_playground_file_size>
+  </http>
+</coordinator>
+```
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `<enabled>` | `true` | Enable or disable the HTTP listener (`true` or `false`). |
+| `<playground_enabled>` | `true` | Enable or disable `/play` routes while keeping SQL at `/` active. |
+| `<host>` | `127.0.0.1` | Bind host or IP. Must resolve exclusively to loopback addresses (`127.0.0.1`, `::1`, `localhost`). |
+| `<port>` | `7402` | TCP port (`0`–`65535`; `0` asks the OS for a free port). |
+| `<users_file>` | `users.xml` beside `config.xml` | Shared user and role file for both HTTP and native TCP. When explicitly configured, a missing file fails startup. |
+| `<max_playground_file_size>` | `1G` | Maximum size of a single streamed Playground file upload (`1 GiB`). |
+
+> CoordinatorDB refuses to bind HTTP to any non-loopback address (`CONFIGURATION_ERROR`). To expose HTTP or Playground over a network, place a TLS-terminating reverse proxy in front of the loopback listener.
+
+## Execution Model
+
+- **Stateless per request:** Each HTTP request runs in a clean, reset session on the server's worker pool, so `USE`, `SET`, and `TEMPORARY` tables do not persist across requests. Pass `?database=<name>` and per-statement `SETTINGS` on each request instead.
+- **Disconnect cancellation:** Closing an HTTP connection mid-query or mid-upload cancels the active statement and aborts unpublished `INSERT` data.
+- **Shared limits and auth:** HTTP respects `max_clients` (for non-`/play` requests), `max_running_queries`, `max_query_time`, `max_server_memory`, and the shared `users.xml` credentials and role permissions.
+
+## See Also
+
+- [HTTP API Reference](./api.mdx)
+- [HTTP Streaming Reads and Inserts](./streaming.mdx)
+- [Playground Overview](../playground/overview.mdx)
+- [Server Configuration](../../operations_manual/configuration/server.mdx)
+- [Reverse Proxy Setup](../../operations_manual/server/reverse_proxy.mdx)

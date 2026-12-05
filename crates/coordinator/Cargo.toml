@@ -1,0 +1,59 @@
+[package]
+name = "coordinator"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+# The public facade: re-exports the shared types and delegates to the engine.
+# Keep its public surface (Connection + the re-exported types) STABLE; move real
+# work into component crates rather than growing this one.
+[dependencies]
+coordinator-types = { path = "../coordinator-types" }
+coordinator-engine = { path = "../coordinator-engine" }
+coordinator-fileformat = { path = "../coordinator-fileformat" }
+
+# Local performance + durability harness covering scalability and durability.
+# `harness = false` so it is a plain `fn main`
+# measured with std only — no external bench dependency.
+[[bench]]
+name = "workloads"
+harness = false
+
+# Throughput of parallel readers, with and without a writer (Phase 5.1).
+[[bench]]
+name = "concurrency"
+harness = false
+
+# Every local input format's throughput, with live and peak heap accounting.
+[[bench]]
+name = "formatted_input"
+harness = false
+
+# The engine conformance suite (`tests/engine_conformance.rs`) and the error-code tests
+# (`tests/error_codes.rs`) register their own table engines, built from the storage
+# interface and its shared building blocks. The `MergeColumns` tests
+# (`tests/mergecolumns*.rs`) register that engine with an observer that watches it work;
+# its file tests read delete masks with `roaring`, the bitmap format the engine writes.
+# The `Memory` tests (`tests/memory*.rs`) register that engine with an observer that
+# reads the rows and bytes a commit leaves a table with.
+[dev-dependencies]
+coordinator-storage-mergecolumns = { path = "../coordinator-storage-mergecolumns" }
+coordinator-storage-memory = { path = "../coordinator-storage-memory" }
+coordinator-sql = { path = "../coordinator-sql" }
+coordinator-catalog = { path = "../coordinator-catalog" }
+coordinator-storage = { path = "../coordinator-storage" }
+coordinator-files = { path = "../coordinator-files" }
+coordinator-snapshot = { path = "../coordinator-snapshot" }
+coordinator-blocks = { path = "../coordinator-blocks" }
+coordinator-columns = { path = "../coordinator-columns" }
+coordinator-arrow = { path = "../coordinator-arrow" }
+coordinator-output = { path = "../coordinator-output" }
+roaring = "0.11.5"
+# Crash tests reseal damaged payloads to distinguish decompression from checksum failures.
+crc32c = "0.6.8"
+flate2 = "1"
+zstd = "0.13"
+sha2 = "0.10.9"

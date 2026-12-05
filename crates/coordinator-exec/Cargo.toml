@@ -1,0 +1,31 @@
+[package]
+name = "coordinator-exec"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+coordinator-types = { path = "../coordinator-types" }
+coordinator-columns = { path = "../coordinator-columns" }
+coordinator-memory = { path = "../coordinator-memory" }
+coordinator-catalog = { path = "../coordinator-catalog" }
+coordinator-plan = { path = "../coordinator-plan" }
+coordinator-expr = { path = "../coordinator-expr" }
+coordinator-functions = { path = "../coordinator-functions" }
+coordinator-fileformat = { path = "../coordinator-fileformat" }
+coordinator-files = { path = "../coordinator-files" }
+coordinator-storage = { path = "../coordinator-storage" }
+coordinator-sql = { path = "../coordinator-sql" }
+# The rows of the `system` database's tables, which a `SystemTableScan` reads through a
+# context this crate implements over the statement's catalog and storage.
+coordinator-system = { path = "../coordinator-system" }
+hashbrown = "0.17"
+foldhash = "0.2"
+bumpalo = "3"
+
+[dev-dependencies]
+
+coordinator-storage-memory = { path = "../coordinator-storage-memory" }

@@ -1,0 +1,976 @@
+/*!
+ * Query settings through SQL: `SET name = value[, ...]` for
+ * the rest of the connection's session, and `SELECT`, `CHANGE TABLE` or `DELETE FROM` with
+ * `SETTINGS name = value[, ...]` for one statement over them (see [`QuerySettings`] for each
+ * setting).
+ *
+ * A `SET` that names an unknown setting, or gives one a value it does not take, changes
+ * nothing, as a statement that fails leaves the session as it was.
+ */
+
+use coordinator_exec::{QuerySettings, Runtime, VectorFilterStrategy};
+use coordinator_fileformat::options::{
+    ArrowCompression, FormatOptions, MessagePackUuidFormat, ParquetCompression, RegexpValueFormat,
+};
+use coordinator_sql::{Literal, NumberLiteral, NumberValue, Setting, Statement};
+use coordinator_types::{Error, ErrorCode, Result};
+use std::sync::Arc;
+
+use crate::engine::SqlEngine;
+
+/** The literal domain accepted by one query setting. */
+#[derive(Clone, Copy)]
+pub enum QuerySettingKind {
+    Integer { minimum: u64 },
+    Float { minimum: f64, maximum: f64 },
+    Boolean,
+    String,
+    Enum(&'static [&'static str]),
+}
+
+/** One supported command-line/SQL query setting and its typed value domain. */
+pub struct QuerySettingDescriptor {
+    pub name: &'static str,
+    pub kind: QuerySettingKind,
+}
+
+const INTEGER: QuerySettingKind = QuerySettingKind::Integer { minimum: 0 };
+const POSITIVE: QuerySettingKind = QuerySettingKind::Integer { minimum: 1 };
+
+/** The single setting-name list shared by command-line parsing and SQL `SET`. */
+pub const QUERY_SETTINGS: &[QuerySettingDescriptor] = &[
+    QuerySettingDescriptor {
+        name: "max_workers",
+        kind: INTEGER,
+    },
+    QuerySettingDescriptor {
+        name: "max_query_memory",
+        kind: INTEGER,
+    },
+    QuerySettingDescriptor {
+        name: "max_query_time",
+        kind: INTEGER,
+    },
+    QuerySettingDescriptor {
+        name: "max_sort_memory",
+        kind: INTEGER,
+    },
+    QuerySettingDescriptor {
+        name: "max_group_by_memory",
+        kind: INTEGER,
+    },
+    QuerySettingDescriptor {
+        name: "merge_min_rows_per_task",
+        kind: POSITIVE,
+    },
+    QuerySettingDescriptor {
+        name: "wait_for_mutations",
+        kind: INTEGER,
+    },
+    QuerySettingDescriptor {
+        name: "wait_for_deletes",
+        kind: INTEGER,
+    },
+    QuerySettingDescriptor {
+        name: "wait_for_alter",
+        kind: INTEGER,
+    },
+    QuerySettingDescriptor {
+        name: "regexp_pattern",
+        kind: QuerySettingKind::String,
+    },
+    QuerySettingDescriptor {
+        name: "regexp_value_format",
+        kind: QuerySettingKind::Enum(RegexpValueFormat::NAMES),
+    },
+    QuerySettingDescriptor {
+        name: "regexp_skip_unmatched_lines",
+        kind: QuerySettingKind::Boolean,
+    },
+    QuerySettingDescriptor {
+        name: "protobuf_schema",
+        kind: QuerySettingKind::String,
+    },
+    QuerySettingDescriptor {
+        name: "protobuf_schema_directory",
+        kind: QuerySettingKind::String,
+    },
+    QuerySettingDescriptor {
+        name: "protobuf_generate_schema",
+        kind: QuerySettingKind::Boolean,
+    },
+    QuerySettingDescriptor {
+        name: "messagepack_columns_per_row",
+        kind: INTEGER,
+    },
+    QuerySettingDescriptor {
+        name: "messagepack_uuid_format",
+        kind: QuerySettingKind::Enum(MessagePackUuidFormat::NAMES),
+    },
+    QuerySettingDescriptor {
+        name: "arrow_compression",
+        kind: QuerySettingKind::Enum(ArrowCompression::NAMES),
+    },
+    QuerySettingDescriptor {
+        name: "parquet_compression",
+        kind: QuerySettingKind::Enum(ParquetCompression::NAMES),
+    },
+    QuerySettingDescriptor {
+        name: "parquet_rows_per_group",
+        kind: POSITIVE,
+    },
+    QuerySettingDescriptor {
+        name: "parquet_bytes_per_group",
+        kind: POSITIVE,
+    },
+    QuerySettingDescriptor {
+        name: "max_input_temp_file_bytes",
+        kind: INTEGER,
+    },
+    QuerySettingDescriptor {
+        name: "hnsw_candidate_list_size_for_search",
+        kind: POSITIVE,
+    },
+    QuerySettingDescriptor {
+        name: "vector_search_index_fetch_multiplier",
+        kind: QuerySettingKind::Float {
+            minimum: 1.0,
+            maximum: 1000.0,
+        },
+    },
+    QuerySettingDescriptor {
+        name: "max_limit_for_vector_search_queries",
+        kind: POSITIVE,
+    },
+    QuerySettingDescriptor {
+        name: "vector_search_filter_strategy",
+        kind: QuerySettingKind::Enum(&["auto", "prefilter", "postfilter"]),
+    },
+    QuerySettingDescriptor {
+        name: "system_events_show_zero_values",
+        kind: QuerySettingKind::Boolean,
+    },
+];
+
+/** Whether the setting is supported by this engine. */
+pub fn is_query_setting(name: &str) -> bool {
+    QUERY_SETTINGS.iter().any(|setting| setting.name == name)
+}
+
+/** Parse and validate a command-line setting without generating SQL text. */
+pub fn parse_query_setting(name: &str, text: &str) -> Result<Setting> {
+    let Some(descriptor) = QUERY_SETTINGS.iter().find(|setting| setting.name == name) else {
+        return Err(Error::new(
+            ErrorCode::UnknownSetting,
+            format!("unknown setting {name}"),
+        ));
+    };
+    let setting = match descriptor.kind {
+        QuerySettingKind::Integer { minimum } => {
+            let value = text
+                .parse::<u64>()
+                .ok()
+                .filter(|value| *value >= minimum)
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::InvalidSettingValue,
+                        format!("setting {name} takes an integer from {minimum}, not {text}"),
+                    )
+                })?;
+            Setting {
+                name: name.to_owned(),
+                value: Literal::Number(NumberLiteral {
+                    text: text.to_owned(),
+                    value: NumberValue::UInt64(value),
+                }),
+            }
+        }
+        QuerySettingKind::Float { minimum, maximum } => {
+            let value = text
+                .parse::<f64>()
+                .ok()
+                .filter(|value| value.is_finite() && *value >= minimum && *value <= maximum);
+            let Some(value) = value else {
+                return Err(invalid_setting(
+                    name,
+                    "a finite number in the configured range",
+                    text,
+                ));
+            };
+            Setting {
+                name: name.to_owned(),
+                value: Literal::Number(NumberLiteral {
+                    text: value.to_string(),
+                    value: NumberValue::Float64(value),
+                }),
+            }
+        }
+        QuerySettingKind::Boolean => Setting {
+            name: name.to_owned(),
+            value: match text {
+                "0" => Literal::False,
+                "1" => Literal::True,
+                _ => return Err(invalid_setting(name, "0 or 1", text)),
+            },
+        },
+        QuerySettingKind::String | QuerySettingKind::Enum(_) => Setting {
+            name: name.to_owned(),
+            value: Literal::Text(text.to_owned()),
+        },
+    };
+    if matches!(descriptor.kind, QuerySettingKind::Enum(_)) {
+        let mut options = FormatOptions::default();
+        apply_format_setting(&mut options, &setting)?;
+        if setting.name == "vector_search_filter_strategy"
+            && VectorFilterStrategy::from_name(text).is_none()
+        {
+            return Err(enum_error(&setting, &["auto", "prefilter", "postfilter"]));
+        }
+    }
+    Ok(setting)
+}
+
+fn invalid_setting(name: &str, domain: &str, value: &str) -> Error {
+    Error::new(
+        ErrorCode::InvalidSettingValue,
+        format!("setting {name} takes {domain}, not {value}"),
+    )
+}
+
+impl SqlEngine {
+    /**
+     * Run `SET settings`: the connection's query settings take the values, in order (a
+     * name given twice keeps its last value).
+     *
+     * # Errors
+     *
+     * The errors of [`with_settings`]; the connection's settings are unchanged then.
+     *
+     * # Examples
+     *
+     * ```text
+     * SET max_workers = 4, max_query_memory = 10000000000
+     * SET max_threadz = 4      -- UNKNOWN_SETTING: unknown setting max_threadz
+     * ```
+     */
+    pub(crate) fn exec_set(&mut self, settings: &[Setting]) -> Result<()> {
+        let next = with_settings(self.rt.query_settings().clone(), settings)?;
+        self.rt.set_query_settings(next);
+        Ok(())
+    }
+
+    /**
+     * Run statement `stmt` by `run` with its query settings: its own `SETTINGS` over the
+     * connection's while it runs (the connection's again after), and a memory
+     * budget of its own, started before it runs.
+     *
+     * # Errors
+     *
+     * The errors of [`with_settings`] for the statement's `SETTINGS`, before anything
+     * runs, and those of `run`.
+     */
+    pub(crate) fn run_with_statement_settings<T>(
+        &mut self,
+        stmt: &Statement,
+        source: &str,
+        request: &[Setting],
+        run: impl FnOnce(&mut SqlEngine) -> Result<T>,
+    ) -> Result<T> {
+        let context = self.begin_statement_settings(stmt, source, request)?;
+        let mut ran = run(self);
+        let deferred = self.rt.query_completion_deferred();
+        if let Some(status) = self.rt.query_status() {
+            let group = status.recovery_group();
+            let journal = self
+                .session
+                .files()
+                .caches()
+                .get::<coordinator_files::RecoveryJournal>();
+            let complete = ran.is_err() || !deferred;
+            if complete {
+                if status.recovery_dirty()
+                    && let Err(error) = journal.commit(
+                        self.session.files(),
+                        group,
+                        status.recovery_sync(),
+                    )
+                    && ran.is_ok()
+                {
+                    ran = Err(error);
+                }
+                status.set_recovery_group(0);
+            }
+        }
+        context.finish(&mut self.rt, &mut self.statement_input);
+        ran
+    }
+
+    /** Start process, memory, settings, and input state for one statement. */
+    pub(crate) fn begin_statement_settings(
+        &mut self,
+        stmt: &Statement,
+        source: &str,
+        request: &[Setting],
+    ) -> Result<StatementSettings> {
+        let own = match stmt {
+            Statement::Select(select) => &select.settings[..],
+            Statement::Explain(inner) => match inner.as_ref() {
+                Statement::Select(select) => &select.settings[..],
+                _ => &[],
+            },
+            Statement::ChangeTable(alter) => &alter.settings[..],
+            Statement::Update(update) => &update.settings[..],
+            Statement::Delete(delete) => &delete.settings[..],
+            _ => &[],
+        };
+        let session = self.rt.query_settings().clone();
+        if !own.is_empty() {
+            self.rt
+                .set_query_settings(with_settings(session.clone(), own)?);
+        }
+        self.rt.start_statement_memory();
+        let query = process_query(stmt, source);
+        let normalized = coordinator_sql::normalized_query_hash(&query)?;
+        let settings = self.changed_process_settings(request, own);
+        if let Err(error) = self.rt.begin_query(
+            query,
+            normalized,
+            coordinator_sql::query_kind(stmt),
+            settings,
+        ) {
+            self.rt.set_query_settings(session);
+            return Err(error);
+        }
+        if self.rt.query_status().is_some_and(|status| status.recovery_group() == 0) {
+            let group = self
+                .session
+                .files()
+                .caches()
+                .get::<coordinator_files::RecoveryJournal>()
+                .begin();
+            if let Some(status) = self.rt.query_status() {
+                status.set_recovery_group(group);
+            }
+        }
+        let resources = Arc::new(coordinator_functions::TableFunctionBindResources {
+            format_options: self.rt.query_settings().format_options.clone(),
+            spool_root: self.rt.temporary_root(),
+            memory: self.rt.memory().clone(),
+            check: Some(self.rt.statement_check()),
+            ..Default::default()
+        });
+        let previous_runtime_input = self
+            .rt
+            .set_table_function_resources(Some(resources.clone()));
+        let previous_input = self.statement_input.replace(resources);
+        Ok(StatementSettings {
+            session: Some(session),
+            restore_session: !own.is_empty(),
+            previous_input: Some(previous_input),
+            previous_runtime_input: Some(previous_runtime_input),
+        })
+    }
+
+    fn changed_process_settings(
+        &self,
+        request: &[Setting],
+        own: &[Setting],
+    ) -> std::collections::BTreeMap<String, String> {
+        let current = self.rt.query_settings();
+        let defaults = QuerySettings::default();
+        let forced = |name: &str| {
+            self.overridden_settings.contains(name)
+                || request.iter().any(|s| s.name == name)
+                || own.iter().any(|s| s.name == name)
+        };
+        let mut out = std::collections::BTreeMap::new();
+        macro_rules! changed {
+            ($name:ident) => {
+                if forced(stringify!($name)) || current.$name != defaults.$name {
+                    out.insert(stringify!($name).to_owned(), current.$name.to_string());
+                }
+            };
+        }
+        changed!(max_workers);
+        changed!(max_query_memory);
+        changed!(max_query_time);
+        changed!(max_sort_memory);
+        changed!(max_group_by_memory);
+        changed!(merge_min_rows_per_task);
+        changed!(wait_for_mutations);
+        changed!(wait_for_deletes);
+        changed!(wait_for_alter);
+        changed!(hnsw_candidate_list_size_for_search);
+        changed!(vector_search_index_fetch_multiplier);
+        changed!(max_limit_for_vector_search_queries);
+        if forced("vector_search_filter_strategy")
+            || current.vector_search_filter_strategy != defaults.vector_search_filter_strategy
+        {
+            out.insert(
+                "vector_search_filter_strategy".to_owned(),
+                current.vector_search_filter_strategy.name().to_owned(),
+            );
+        }
+        changed!(system_events_show_zero_values);
+        macro_rules! changed_format {
+            ($name:ident) => {
+                if forced(stringify!($name))
+                    || current.format_options.$name != defaults.format_options.$name
+                {
+                    out.insert(
+                        stringify!($name).to_owned(),
+                        current.format_options.$name.to_string(),
+                    );
+                }
+            };
+        }
+        changed_format!(regexp_pattern);
+        changed_format!(regexp_value_format);
+        changed_format!(regexp_skip_unmatched_lines);
+        changed_format!(protobuf_schema);
+        changed_format!(protobuf_schema_directory);
+        changed_format!(protobuf_generate_schema);
+        changed_format!(messagepack_columns_per_row);
+        changed_format!(messagepack_uuid_format);
+        changed_format!(arrow_compression);
+        changed_format!(parquet_compression);
+        changed_format!(parquet_rows_per_group);
+        changed_format!(parquet_bytes_per_group);
+        changed_format!(max_input_temp_file_bytes);
+        out
+    }
+}
+
+/** Runtime state owned by one active statement, including a streamed statement. */
+pub(crate) struct StatementSettings {
+    session: Option<QuerySettings>,
+    restore_session: bool,
+    previous_input: Option<Option<Arc<coordinator_functions::TableFunctionBindResources>>>,
+    previous_runtime_input: Option<Option<Arc<coordinator_functions::TableFunctionBindResources>>>,
+}
+
+impl StatementSettings {
+    /** Close automatic process registration and restore the state borrowed during execution. */
+    pub(crate) fn finish(
+        mut self,
+        rt: &mut Runtime,
+        statement_input: &mut Option<Arc<coordinator_functions::TableFunctionBindResources>>,
+    ) {
+        rt.finish_automatic_query();
+        *statement_input = self
+            .previous_input
+            .take()
+            .expect("statement settings finish once");
+        rt.set_table_function_resources(
+            self.previous_runtime_input
+                .take()
+                .expect("statement settings finish once"),
+        );
+        if self.restore_session {
+            rt.set_query_settings(
+                self.session
+                    .take()
+                    .expect("statement session settings finish once"),
+            );
+        }
+    }
+}
+
+/** The statement text shown in the process list, without an inline VALUES payload. */
+fn process_query(stmt: &Statement, source: &str) -> String {
+    if matches!(
+        stmt,
+        Statement::Insert(insert)
+            if matches!(insert.source, coordinator_sql::InsertSource::Values(_))
+    ) && let Ok(tokens) = coordinator_sql::tokenize(source)
+        && let Some(values) = tokens.iter().find(|token| {
+            matches!(
+                token.kind,
+                coordinator_sql::TokenKind::Keyword(coordinator_sql::Keyword::Values)
+            )
+        })
+    {
+        return source[..values.end].to_owned();
+    }
+    source.to_owned()
+}
+
+/**
+ * `base` with `settings` applied in order.
+ *
+ * # Errors
+ *
+ * * `UNKNOWN_SETTING` `unknown setting <name>` - no query setting has the name (names
+ *   are case-sensitive, as the engine's are).
+ * * `INVALID_SETTING_VALUE` `setting <name> takes <what>, not <value>` - the value is not
+ *   one the setting takes: `max_workers` and `max_query_memory` take an integer from 0,
+ *   `merge_min_rows_per_task` an integer from 1.
+ *
+ * # Examples
+ *
+ * ```ignore
+ * let base = QuerySettings::default();
+ * let set = with_settings(base, &parse_settings("max_workers = 2"))?;
+ * assert_eq!(set.max_workers, 2);
+ * ```
+ */
+pub(crate) fn with_settings(base: QuerySettings, settings: &[Setting]) -> Result<QuerySettings> {
+    let mut out = base;
+    for setting in settings {
+        if !is_query_setting(&setting.name) {
+            return Err(Error::new(
+                ErrorCode::UnknownSetting,
+                format!("unknown setting {}", setting.name),
+            ));
+        }
+        if apply_format_setting(&mut out.format_options, setting)? {
+            continue;
+        }
+        if setting.name == "system_events_show_zero_values" {
+            out.system_events_show_zero_values = boolean(setting)?;
+            continue;
+        }
+        if setting.name == "vector_search_index_fetch_multiplier" {
+            out.vector_search_index_fetch_multiplier = finite_float(setting, 1.0, 1000.0)?;
+            continue;
+        }
+        if setting.name == "vector_search_filter_strategy" {
+            out.vector_search_filter_strategy = VectorFilterStrategy::from_name(text(setting)?)
+                .ok_or_else(|| enum_error(setting, &["auto", "prefilter", "postfilter"]))?;
+            continue;
+        }
+        let QuerySettingKind::Integer { minimum } = query_setting(&setting.name).kind else {
+            unreachable!("non-format settings are integers")
+        };
+        let value = integer(setting, minimum)?;
+        match setting.name.as_str() {
+            "max_workers" => out.max_workers = value,
+            "max_query_memory" => out.max_query_memory = value,
+            "max_query_time" => out.max_query_time = value,
+            "max_sort_memory" => out.max_sort_memory = value,
+            "max_group_by_memory" => out.max_group_by_memory = value,
+            "merge_min_rows_per_task" => out.merge_min_rows_per_task = value,
+            "wait_for_mutations" => out.wait_for_mutations = value,
+            "wait_for_deletes" => out.wait_for_deletes = value,
+            "wait_for_alter" => out.wait_for_alter = value,
+            "hnsw_candidate_list_size_for_search" => {
+                out.hnsw_candidate_list_size_for_search = value
+            }
+            "max_limit_for_vector_search_queries" => {
+                out.max_limit_for_vector_search_queries = value
+            }
+            _ => unreachable!("descriptor and QuerySettings field lists diverged"),
+        }
+    }
+    Ok(out)
+}
+
+fn query_setting(name: &str) -> &'static QuerySettingDescriptor {
+    QUERY_SETTINGS
+        .iter()
+        .find(|setting| setting.name == name)
+        .expect("setting availability was checked")
+}
+
+/** Apply recognized format settings over `base`; other query settings are left alone. */
+pub fn format_options_with_settings(
+    base: &FormatOptions,
+    settings: &[Setting],
+) -> Result<FormatOptions> {
+    let mut out = base.clone();
+    for setting in settings {
+        apply_format_setting(&mut out, setting)?;
+    }
+    Ok(out)
+}
+
+fn apply_format_setting(options: &mut FormatOptions, setting: &Setting) -> Result<bool> {
+    match setting.name.as_str() {
+        "regexp_pattern" => options.regexp_pattern = text(setting)?.to_owned(),
+        "regexp_value_format" => {
+            options.regexp_value_format = RegexpValueFormat::from_name(text(setting)?)
+                .ok_or_else(|| enum_error(setting, RegexpValueFormat::NAMES))?;
+        }
+        "regexp_skip_unmatched_lines" => options.regexp_skip_unmatched_lines = boolean(setting)?,
+        "protobuf_schema" => options.protobuf_schema = text(setting)?.to_owned(),
+        "protobuf_schema_directory" => {
+            options.protobuf_schema_directory = text(setting)?.to_owned()
+        }
+        "protobuf_generate_schema" => options.protobuf_generate_schema = boolean(setting)?,
+        "messagepack_columns_per_row" => options.messagepack_columns_per_row = integer(setting, 0)?,
+        "messagepack_uuid_format" => {
+            options.messagepack_uuid_format = MessagePackUuidFormat::from_name(text(setting)?)
+                .ok_or_else(|| enum_error(setting, MessagePackUuidFormat::NAMES))?;
+        }
+        "arrow_compression" => {
+            options.arrow_compression = ArrowCompression::from_name(text(setting)?)
+                .ok_or_else(|| enum_error(setting, ArrowCompression::NAMES))?;
+        }
+        "parquet_compression" => {
+            options.parquet_compression = ParquetCompression::from_name(text(setting)?)
+                .ok_or_else(|| enum_error(setting, ParquetCompression::NAMES))?;
+        }
+        "parquet_rows_per_group" => options.parquet_rows_per_group = integer(setting, 1)?,
+        "parquet_bytes_per_group" => options.parquet_bytes_per_group = integer(setting, 1)?,
+        "max_input_temp_file_bytes" => options.max_input_temp_file_bytes = integer(setting, 0)?,
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn boolean(setting: &Setting) -> Result<bool> {
+    match &setting.value {
+        Literal::True => Ok(true),
+        Literal::False => Ok(false),
+        Literal::Number(number) if number.value == NumberValue::UInt64(0) => Ok(false),
+        Literal::Number(number) if number.value == NumberValue::UInt64(1) => Ok(true),
+        _ => Err(Error::new(
+            ErrorCode::InvalidSettingValue,
+            format!(
+                "setting {} takes 0 or 1, not {}",
+                setting.name,
+                setting.value.sql()
+            ),
+        )),
+    }
+}
+
+fn text(setting: &Setting) -> Result<&str> {
+    if let Literal::Text(text) = &setting.value {
+        return Ok(text);
+    }
+    Err(Error::new(
+        ErrorCode::InvalidSettingValue,
+        format!(
+            "setting {} takes a string, not {}",
+            setting.name,
+            setting.value.sql()
+        ),
+    ))
+}
+
+fn enum_error(setting: &Setting, names: &[&str]) -> Error {
+    Error::new(
+        ErrorCode::InvalidSettingValue,
+        format!(
+            "setting {} takes one of {}, not {}",
+            setting.name,
+            names.join(", "),
+            setting.value.sql()
+        ),
+    )
+}
+
+fn finite_float(setting: &Setting, minimum: f64, maximum: f64) -> Result<f64> {
+    let value = match &setting.value {
+        Literal::Number(number) => match number.value {
+            NumberValue::UInt64(value) => value as f64,
+            NumberValue::Int64(value) => value as f64,
+            NumberValue::Float64(value) => value,
+        },
+        _ => f64::NAN,
+    };
+    if value.is_finite() && value >= minimum && value <= maximum {
+        return Ok(value);
+    }
+    Err(Error::new(
+        ErrorCode::InvalidSettingValue,
+        format!(
+            "setting {} takes a finite number from {minimum} to {maximum}, not {}",
+            setting.name,
+            setting.value.sql()
+        ),
+    ))
+}
+
+/** The value of `setting`, an integer from `min`, or `INVALID_SETTING_VALUE`. */
+fn integer(setting: &Setting, min: u64) -> Result<u64> {
+    if let Literal::Number(n) = &setting.value
+        && let NumberValue::UInt64(v) = n.value
+        && v >= min
+    {
+        return Ok(v);
+    }
+    Err(Error::new(
+        ErrorCode::InvalidSettingValue,
+        format!(
+            "setting {} takes an integer from {min}, not {}",
+            setting.name,
+            setting.value.sql()
+        ),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use coordinator_exec::DEFAULT_MERGE_MIN_ROWS_PER_TASK;
+
+    /** The settings of `SET <list>` over `base`. */
+    fn set(base: QuerySettings, list: &str) -> Result<QuerySettings> {
+        let ast = coordinator_sql::parse(&format!("SET {list}")).expect("parses");
+        let Statement::Set(settings) = &ast.statements[0] else {
+            panic!("{list}")
+        };
+        with_settings(base, settings)
+    }
+
+    #[test]
+    fn settings_apply_in_order_over_the_base() {
+        let base = QuerySettings {
+            max_workers: 3,
+            ..QuerySettings::default()
+        };
+        let out = set(
+            base.clone(),
+            "max_query_memory = 1000, max_workers = 2, max_workers = 5",
+        )
+        .unwrap();
+        assert_eq!(
+            out.max_workers, 5,
+            "a name given twice keeps its last value"
+        );
+        assert_eq!(out.max_query_memory, 1000);
+        assert_eq!(out.merge_min_rows_per_task, DEFAULT_MERGE_MIN_ROWS_PER_TASK);
+        let out = set(
+            base,
+            "max_workers = 0, max_query_memory = 0, merge_min_rows_per_task = 1",
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                out.max_workers,
+                out.max_query_memory,
+                out.merge_min_rows_per_task
+            ),
+            (0, 0, 1)
+        );
+    }
+
+    #[test]
+    fn request_settings_do_not_leak_into_a_set_statement() {
+        let mut db = SqlEngine::open_in_memory().unwrap();
+        let request = parse_query_setting("max_workers", "1").unwrap();
+        db.run_program_with_settings("SET max_query_memory = 100", &[request])
+            .unwrap();
+        let settings = db.rt.query_settings();
+        assert_eq!(settings.max_workers, 0);
+        assert_eq!(settings.max_query_memory, 100);
+        let request = parse_query_setting("max_workers", "2").unwrap();
+        db.run_program_with_settings("SET max_workers = 4; SELECT 1", &[request])
+            .unwrap();
+        assert_eq!(db.rt.query_settings().max_workers, 4);
+    }
+
+    #[test]
+    fn an_unknown_name_or_a_bad_value_is_refused() {
+        let base = QuerySettings::default();
+        for (list, code, message) in [
+            (
+                "max_threadz = 1",
+                ErrorCode::UnknownSetting,
+                "unknown setting max_threadz",
+            ),
+            (
+                "Max_Workers = 1",
+                ErrorCode::UnknownSetting,
+                "unknown setting Max_Workers",
+            ),
+            (
+                "max_workers = -1",
+                ErrorCode::InvalidSettingValue,
+                "setting max_workers takes an integer from 0, not -1",
+            ),
+            (
+                "max_workers = 1.5",
+                ErrorCode::InvalidSettingValue,
+                "setting max_workers takes an integer from 0, not 1.5",
+            ),
+            (
+                "max_query_memory = 'x'",
+                ErrorCode::InvalidSettingValue,
+                "setting max_query_memory takes an integer from 0, not 'x'",
+            ),
+            (
+                "max_query_memory = NULL",
+                ErrorCode::InvalidSettingValue,
+                "setting max_query_memory takes an integer from 0, not NULL",
+            ),
+            (
+                "merge_min_rows_per_task = 0",
+                ErrorCode::InvalidSettingValue,
+                "setting merge_min_rows_per_task takes an integer from 1, not 0",
+            ),
+            // The first wrong setting is the one reported, whatever came before it.
+            (
+                "max_workers = 2, nope = 1, max_workers = -1",
+                ErrorCode::UnknownSetting,
+                "unknown setting nope",
+            ),
+        ] {
+            let err = set(base.clone(), list).unwrap_err();
+            assert_eq!((err.error_code(), err.message()), (code, message), "{list}");
+        }
+    }
+
+    #[test]
+    fn old_query_setting_names_are_rejected() {
+        for old in [
+            "regexp_escaping",
+            "regexp_skip_unmatched",
+            "format_schema",
+            "format_schema_path",
+            "protobuf_auto_schema",
+            "msgpack_columns",
+            "msgpack_uuid",
+            "parquet_row_group_rows",
+            "parquet_row_group_bytes",
+            "max_input_spool_bytes",
+            "max_threads",
+            "max_memory_usage",
+            "max_execution_time",
+            "max_bytes_before_external_sort",
+            "max_bytes_before_external_group_by",
+            "merge_tree_min_rows_for_concurrent_read",
+            "mutations_sync",
+            "lightweight_deletes_sync",
+            "alter_sync",
+        ] {
+            let list = format!("{old} = 1");
+            let error = set(QuerySettings::default(), &list).unwrap_err();
+            assert_eq!(error.error_code(), ErrorCode::UnknownSetting);
+            assert!(error.message().contains(old), "{error}");
+            assert_eq!(
+                parse_query_setting(old, "1").unwrap_err().error_code(),
+                ErrorCode::UnknownSetting
+            );
+        }
+    }
+
+    #[test]
+    fn wait_settings_keep_their_defaults_and_integer_domain() {
+        let defaults = QuerySettings::default();
+        assert_eq!(defaults.wait_for_mutations, 0);
+        assert_eq!(defaults.wait_for_deletes, 2);
+        assert_eq!(defaults.wait_for_alter, 1);
+        let changed = set(
+            defaults,
+            "wait_for_mutations = 2, wait_for_deletes = 3, wait_for_alter = 7",
+        )
+        .unwrap();
+        assert_eq!(changed.wait_for_mutations, 2);
+        assert_eq!(changed.wait_for_deletes, 3);
+        assert_eq!(changed.wait_for_alter, 7);
+    }
+
+    #[test]
+    fn zero_event_values_are_a_boolean_query_setting() {
+        assert!(!QuerySettings::default().system_events_show_zero_values);
+        let changed = set(
+            QuerySettings::default(),
+            "system_events_show_zero_values = true",
+        )
+        .unwrap();
+        assert!(changed.system_events_show_zero_values);
+        let changed = set(changed, "system_events_show_zero_values = 0").unwrap();
+        assert!(!changed.system_events_show_zero_values);
+        assert!(parse_query_setting("system_events_show_zero_values", "1").is_ok());
+        for invalid in ["2", "NULL", "'true'"] {
+            assert_eq!(
+                set(
+                    QuerySettings::default(),
+                    &format!("system_events_show_zero_values = {invalid}"),
+                )
+                .unwrap_err()
+                .error_code(),
+                ErrorCode::InvalidSettingValue
+            );
+        }
+    }
+
+    #[test]
+    fn format_settings_are_typed_and_override_only_their_own_values() {
+        let base = set(
+            QuerySettings::default(),
+            "regexp_pattern = 'old', messagepack_columns_per_row = 2, max_workers = 3",
+        )
+        .unwrap();
+        let changed = set(
+            base,
+            "regexp_pattern = 'new', regexp_value_format = 'Escaped', \
+             regexp_skip_unmatched_lines = true, protobuf_schema = 'event:Event', \
+             protobuf_schema_directory = 'schemas', protobuf_generate_schema = false, \
+             messagepack_uuid_format = 'STRING', arrow_compression = 'none', \
+             parquet_compression = 'gzip', parquet_rows_per_group = 10, \
+             parquet_bytes_per_group = 20, max_input_temp_file_bytes = 30",
+        )
+        .unwrap();
+        let options = changed.format_options;
+        assert_eq!(options.regexp_pattern, "new");
+        assert_eq!(options.regexp_value_format, RegexpValueFormat::Escaped);
+        assert!(options.regexp_skip_unmatched_lines);
+        assert_eq!(options.protobuf_schema, "event:Event");
+        assert_eq!(options.protobuf_schema_directory, "schemas");
+        assert!(!options.protobuf_generate_schema);
+        assert_eq!(options.messagepack_columns_per_row, 2);
+        assert_eq!(
+            options.messagepack_uuid_format,
+            MessagePackUuidFormat::String
+        );
+        assert_eq!(options.arrow_compression, ArrowCompression::None);
+        assert_eq!(options.parquet_compression, ParquetCompression::Gzip);
+        assert_eq!(options.parquet_rows_per_group, 10);
+        assert_eq!(options.parquet_bytes_per_group, 20);
+        assert_eq!(options.max_input_temp_file_bytes, 30);
+        assert_eq!(changed.max_workers, 3);
+    }
+
+    #[test]
+    fn format_setting_errors_name_their_typed_domain() {
+        for (list, domain) in [
+            ("regexp_skip_unmatched_lines = 2", "0 or 1"),
+            ("regexp_pattern = 1", "a string"),
+            ("regexp_value_format = 'bad'", "one of"),
+            ("messagepack_uuid_format = 'bad'", "one of"),
+            ("arrow_compression = 'gzip'", "one of"),
+            ("parquet_compression = 'snappy'", "one of"),
+            ("parquet_rows_per_group = 0", "an integer from 1"),
+            ("parquet_bytes_per_group = 0", "an integer from 1"),
+            ("max_input_temp_file_bytes = -1", "an integer from 0"),
+        ] {
+            let error = set(QuerySettings::default(), list).unwrap_err();
+            assert_eq!(error.error_code(), ErrorCode::InvalidSettingValue, "{list}");
+            assert!(error.message().contains(domain), "{list}: {error}");
+        }
+    }
+
+    #[test]
+    fn command_line_format_settings_share_sql_validation() {
+        for (name, value) in [
+            ("regexp_pattern", "id: (.*)"),
+            ("regexp_value_format", "Raw"),
+            ("regexp_skip_unmatched_lines", "1"),
+            ("messagepack_uuid_format", "EXT"),
+            ("arrow_compression", "lz4_frame"),
+            ("parquet_compression", "zstd"),
+            ("max_input_temp_file_bytes", "1024"),
+        ] {
+            let setting = parse_query_setting(name, value).unwrap();
+            let mut options = FormatOptions::default();
+            assert!(
+                apply_format_setting(&mut options, &setting).unwrap(),
+                "{name}"
+            );
+        }
+        for (name, value) in [
+            ("regexp_skip_unmatched_lines", "true"),
+            ("regexp_value_format", "bad"),
+            ("parquet_rows_per_group", "0"),
+        ] {
+            assert_eq!(
+                parse_query_setting(name, value).unwrap_err().error_code(),
+                ErrorCode::InvalidSettingValue
+            );
+        }
+    }
+}

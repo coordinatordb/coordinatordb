@@ -1,0 +1,22 @@
+name: OPTIMIZE
+summary: run a table engine's maintenance on a table now
+see-also: CREATE TABLE, SYSTEM
+
+SYNOPSIS
+       OPTIMIZE TABLE [schema.]table-name [FINAL]
+
+DESCRIPTION
+       Merges or compacts a table through its engine. FINAL rewrites active
+       MergeColumns parts into one version, including pending mutations.
+       Memory compacts blocks containing removed rows.
+       SYSTEM STOP MERGES prevents OPTIMIZE until merges are started again.
+
+EXAMPLES
+       -- Run the maintenance of one table.
+       OPTIMIZE TABLE events;
+
+       -- Finish all of it.
+       OPTIMIZE TABLE events FINAL;
+
+       -- A table in another database.
+       OPTIMIZE TABLE archive.orders;

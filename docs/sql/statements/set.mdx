@@ -1,0 +1,55 @@
+---
+title: "SET Statement"
+description: "Configure query, execution, vector search, and format settings for the current session."
+---
+
+The `SET` statement changes one or more query settings for the remainder of the current session.
+
+## Examples
+
+Limit worker threads and query memory for the current session:
+
+```sql
+SET max_workers = 4, max_query_memory = 1073741824;
+```
+
+Reset those settings back to their defaults (all CPU cores and unlimited query memory):
+
+```sql
+SET max_workers = 0, max_query_memory = 0;
+```
+
+Wait for `CHANGE TABLE` mutations to finish before returning:
+
+```sql
+SET wait_for_mutations = 2;
+```
+
+Configure vector search and output format options:
+
+```sql
+SET vector_search_filter_strategy = 'auto',
+    hnsw_candidate_list_size_for_search = 256,
+    parquet_compression = 'zstd';
+```
+
+## Syntax
+
+```sql
+SET setting_name = literal [, setting_name = literal ...]
+```
+
+## Rules and Precedence
+
+- Setting names are **case-sensitive** and take typed integer, boolean (`0` or `1`), string, or enum literals.
+- Assignments apply in left-to-right order; if a setting is listed twice, the last value wins.
+- If any setting name is unknown (`UNKNOWN_SETTING`) or its value is out of range (`INVALID_SETTING_VALUE`), the entire `SET` statement fails and no setting changes.
+- Session settings apply only to the current connection. A statement's trailing `SETTINGS` clause overrides session settings for that statement alone.
+
+> `SET` changes query and session settings only. To change table engine settings (such as `merge_ttl_delay` or `max_rows`), use `CREATE TABLE ... SETTINGS` or `CHANGE TABLE ... MODIFY SETTING`.
+
+## See Also
+
+- [Configuration Overview](../../operations_manual/configuration/overview.mdx)
+- [Query and Session Settings](../../operations_manual/configuration/query_settings.mdx)
+- [Table Engine Settings](../../operations_manual/configuration/table_settings.mdx)

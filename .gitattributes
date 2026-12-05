@@ -1,0 +1,2 @@
+# Trailing tabs are significant empty fields in this captured SQL output.
+crates/coordinator/tests/golden/sql_*.tsv whitespace=-blank-at-eol

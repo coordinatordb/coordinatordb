@@ -1,0 +1,1769 @@
+/*!
+ * The wire protocol between `coordinator-db client` and `coordinator-db serve`.
+ *
+ * Every message in both directions is one frame: a 4-byte big-endian payload
+ * length, then the payload. [`MAX_FRAME`] is the default ceiling; a server advertises
+ * its configured ceiling in HELLO and both peers use it after that exchange.
+ *
+ * A request payload starts with a kind byte:
+ *
+ * * [`REQUEST_HELLO`] - a 4-byte big-endian protocol version, length-prefixed client
+ *   version and client name, client process metadata, length-prefixed user and password,
+ *   then the selected database in UTF-8. It authenticates and opens the session.
+ * * [`REQUEST_QUERY`] / [`REQUEST_QUERY_SETTINGS`] - one SQL statement, with
+ *   optional typed request-level settings. Multi-statements are rejected.
+ * * [`REQUEST_INSERT`] - an INSERT prefix and format; data follows in bounded
+ *   [`REQUEST_INSERT_DATA`] frames and ends with [`REQUEST_INSERT_END`].
+ * * [`REQUEST_IMPORT`] - an opaque upload identifier; the current native session creates
+ *   a table from that Playground file and returns its collision-free name.
+ * * [`REQUEST_COMPLETE`] - a 4-byte big-endian cursor offset in bytes, then the text
+ *   of the statement being typed in UTF-8. The server completes the word that ends
+ *   at the cursor (see `complete`).
+ *
+ * A response payload is one status byte, then the body. After [`STATUS_OK`]:
+ *
+ * * for a hello - the server's 4-byte big-endian protocol version, its 4-byte maximum
+ *   frame size, a 2-byte big-endian length and the server version in UTF-8, then the
+ *   name of the selected database in UTF-8;
+ * * for a query - the result set (see [`result_response_with_limit`]): the name and
+ *   the type of each column, then length-prefixed rows encoded as RowBinary, so the
+ *   client receives typed values and renders them by their types itself (see `render`);
+ * * for a completion - a 4-byte big-endian byte offset where the replaced word
+ *   starts, then the candidates in UTF-8 separated by `\n` (none is an empty list).
+ *
+ * After [`STATUS_ERROR`], for any request, the body is the error (see
+ * [`error_response_with_limit`]): its permanent code as a 2-byte big-endian number,
+ * then its full text in UTF-8,
+ * `CoordinatorDB::Exception [code=1002 name=UNKNOWN_TABLE]: ...`.
+ * A program branches on the number; the client prints the text as it is.
+ *
+ * A session starts with a hello, as in PostgreSQL and the engine: the client
+ * names the protocol version it speaks and the server answers with its own, so
+ * either side can refuse a peer it does not understand before any SQL is sent. The
+ * server answers any other first request, or a hello with another
+ * [`PROTOCOL_VERSION`], with an error and closes the connection. After the hello
+ * the client sends one request and waits for its response before sending the next.
+ *
+ * # Examples
+ *
+ * ```text
+ * request:  02 00 00 00 0B ... "alice" 00 06 "secret" "default"
+ * response: 00 00 00 00 0B 01 00 00 00 00 05 "0.1.0" "default"
+ *
+ * request:  00 00 00 0A  00 "SELECT 1;"
+ * response: 00 00 00 0C  00 01 01 "1" 05 "UInt8" 01 01
+ *
+ * request:  00 00 00 10  00 "SELECT * FROM t"
+ * response: 00 00 00 4B  01 03 EA "CoordinatorDB::Exception [code=1002 name=UNKNOWN_TABLE]: Unknown table t"
+ *
+ * request:  00 00 00 15  01 00 00 00 10 "SELECT * FROM us"
+ * response: 00 00 00 0A  00 00 00 00 0E "users"
+ * ```
+ */
+
+use coordinator::{DataType, Error, ErrorCode, QueryResult, Value};
+use coordinator_fileformat::{leb128, value_codec};
+use std::io::{self, IoSlice, Read, Write};
+
+#[derive(Debug)]
+struct RowBinaryLayout {
+    types: Vec<DataType>,
+}
+impl RowBinaryLayout {
+    fn new(types: &[DataType]) -> Self {
+        Self {
+            types: types.to_vec(),
+        }
+    }
+    fn encode(&self, row: &[Value], out: &mut Vec<u8>) -> Result<(), Error> {
+        if row.len() != self.types.len() {
+            return Err(Error::internal(
+                "Result row has a different number of columns",
+            ));
+        }
+        for (ty, value) in self.types.iter().zip(row) {
+            value_codec::write_value(ty, value, out)?;
+        }
+        Ok(())
+    }
+}
+fn write_varint(value: u64, out: &mut Vec<u8>) {
+    leb128::write_var_uint(value, out);
+}
+
+/** The default largest payload a frame may carry: 16 MiB. */
+pub const MAX_FRAME: usize = 16 * 1024 * 1024;
+/** The smallest configurable frame capacity, leaving room for control responses. */
+pub const MIN_FRAME: usize = 1024;
+
+/**
+ * The protocol version this build speaks. It changes whenever a frame layout or the
+ * meaning of a kind or status byte changes; client and server must speak the same
+ * version. Version 11 adds authenticated user and password fields to HELLO after
+ * the client process metadata and before the trailing database. Single statements,
+ * typed request settings, streaming formatted INSERT frames, and typed RowBinary
+ * results are unchanged; error responses keep their permanent numeric codes and text.
+ *
+ * Keep the error response layout (see [`error_response`]) in every later version:
+ * a server refuses a hello of another version with an error response, and the
+ * client can print that refusal only if it can still read it.
+ */
+pub const PROTOCOL_VERSION: u32 = 11;
+
+/** A byte count in the largest binary unit that keeps the number at least one. */
+pub(crate) fn binary_size(bytes: u64) -> String {
+    const UNITS: [&str; 7] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.2} {}", UNITS[unit])
+}
+
+/** An exact binary size such as `16 MiB`, or plain bytes for other values. */
+pub(crate) fn message_size(bytes: usize) -> String {
+    const UNITS: [(&str, usize); 4] = [
+        ("GiB", 1 << 30),
+        ("MiB", 1 << 20),
+        ("KiB", 1 << 10),
+        ("B", 1),
+    ];
+    for (name, size) in UNITS {
+        if bytes >= size && bytes % size == 0 {
+            return format!("{} {name}", bytes / size);
+        }
+    }
+    format!("{bytes} B")
+}
+
+fn result_too_large(max_message: usize) -> String {
+    format!(
+        "result exceeds the {} response limit",
+        message_size(max_message)
+    )
+}
+
+fn frame_too_large(max_message: usize) -> String {
+    format!("frame exceeds the {} limit", message_size(max_message))
+}
+
+/** The bytes of an error response before its text: the status and the 2-byte code. */
+const ERROR_HEADER: usize = 3;
+
+/** Request kind: run SQL; the rest of the payload is the SQL text. */
+pub const REQUEST_QUERY: u8 = 0;
+
+/**
+ * Request kind: complete the word at the cursor; the rest of the payload is a 4-byte
+ * big-endian cursor offset and the statement text.
+ */
+pub const REQUEST_COMPLETE: u8 = 1;
+
+/**
+ * Request kind: authenticate and open the session; the payload carries the protocol
+ * version, client metadata, length-prefixed credentials, and the trailing database name.
+ */
+pub const REQUEST_HELLO: u8 = 2;
+
+/** Request kind: run one statement with typed request-level query settings. */
+pub const REQUEST_QUERY_SETTINGS: u8 = 3;
+pub const REQUEST_INSERT: u8 = 4;
+pub const REQUEST_INSERT_DATA: u8 = 5;
+pub const REQUEST_INSERT_END: u8 = 6;
+/** Request kind: import a previously uploaded Playground file in this native session. */
+pub const REQUEST_IMPORT: u8 = 7;
+
+/** Response status: the request succeeded; the rest is its result. */
+pub const STATUS_OK: u8 = 0;
+
+/** Response status: the request failed; the rest is the error code and text. */
+pub const STATUS_ERROR: u8 = 1;
+
+/** Client metadata carried by HELLO and exposed by `system.running_queries`. */
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClientMetadata<'a> {
+    pub os_user: &'a str,
+    pub client_hostname: &'a str,
+    pub client_agent: &'a str,
+    pub client_revision: u64,
+}
+
+/** A decoded request payload. The text borrows from the payload. */
+#[derive(Debug, PartialEq)]
+pub enum Request<'a> {
+    /** Run `sql` and return its result set. */
+    Query(&'a str),
+    QueryWithSettings {
+        sql: &'a str,
+        settings: Vec<coordinator_sql::Setting>,
+    },
+    Insert {
+        prefix: &'a str,
+        format: &'a str,
+        settings: Vec<coordinator_sql::Setting>,
+    },
+    InsertData(&'a [u8]),
+    InsertEnd,
+    /** Import the uploaded file identified by its opaque, user-bound token. */
+    Import(&'a str),
+    /**
+     * Complete the word that ends at byte offset `cursor` of `text`. `cursor` is on a
+     * character boundary and at most `text.len()`.
+     */
+    Complete {
+        text: &'a str,
+        cursor: usize,
+    },
+    /**
+     * Open the session: the client speaks protocol version `protocol`, `client_name`
+     * identifies its application, `client_version` is its release (`0.1.0`), and
+     * `database` selects its current database.
+     */
+    Hello {
+        protocol: u32,
+        client_version: &'a str,
+        client_name: &'a str,
+        os_user: &'a str,
+        client_hostname: &'a str,
+        client_agent: &'a str,
+        client_revision: u64,
+        user: &'a str,
+        password: &'a str,
+        database: &'a str,
+    },
+}
+
+/** The body of a successful hello response. The text borrows from the payload. */
+#[derive(Debug, PartialEq)]
+pub struct ServerHello<'a> {
+    /** The protocol version the server speaks. */
+    pub protocol: u32,
+    /** The largest frame payload the server accepts and sends. */
+    pub max_message_size: u32,
+    /** The server release (`0.1.0`). */
+    pub version: &'a str,
+    /** The session's selected database name, as accepted by the server. */
+    pub database: &'a str,
+}
+
+/**
+ * Write the response `payload` as one frame and flush it.
+ *
+ * # Errors
+ *
+ * The errors of [`write_parts`]: `payload` is longer than [`MAX_FRAME`]
+ * ([`ErrorCode::ResponseTooLarge`]; the response builders never produce one), or
+ * the writer fails.
+ *
+ * # Examples
+ *
+ * ```text
+ * write_frame(&mut stream, &response)?;   // sends the 4-byte length + the payload
+ * ```
+ */
+#[cfg(test)]
+pub fn write_frame(writer: &mut impl Write, payload: &[u8]) -> io::Result<()> {
+    write_frame_with_limit(writer, payload, MAX_FRAME)
+}
+
+/** [`write_frame`] with `max_message` as the payload ceiling. */
+pub fn write_frame_with_limit(
+    writer: &mut impl Write,
+    payload: &[u8],
+    max_message: usize,
+) -> io::Result<()> {
+    write_parts(writer, &[payload], ErrorCode::ResponseTooLarge, max_message)
+}
+
+/**
+ * Send `sql` as a [`REQUEST_QUERY`] frame. The SQL is not copied: the kind byte and
+ * the text go out in one vectored write.
+ *
+ * # Errors
+ *
+ * [`io::ErrorKind::InvalidInput`] wrapping [`ErrorCode::RequestTooLarge`] when `sql`
+ * is [`MAX_FRAME`] bytes or longer (the kind byte must fit too); nothing is written
+ * then. Otherwise the writer's errors.
+ *
+ * # Examples
+ *
+ * ```text
+ * write_query(&mut stream, "SELECT 1;")?;   // 00 00 00 0A  00 "SELECT 1;"
+ * ```
+ */
+#[cfg(test)]
+pub fn write_query(writer: &mut impl Write, sql: &str) -> io::Result<()> {
+    write_query_with_limit(writer, sql, MAX_FRAME)
+}
+
+/** [`write_query`] with `max_message` as the payload ceiling. */
+#[cfg(test)]
+pub fn write_query_with_limit(
+    writer: &mut impl Write,
+    sql: &str,
+    max_message: usize,
+) -> io::Result<()> {
+    write_parts(
+        writer,
+        &[&[REQUEST_QUERY], sql.as_bytes()],
+        ErrorCode::RequestTooLarge,
+        max_message,
+    )
+}
+
+/** Send one statement and its typed request-level settings. */
+pub fn write_query_settings_with_limit(
+    writer: &mut impl Write,
+    sql: &str,
+    settings: &[coordinator_sql::Setting],
+    max_message: usize,
+) -> io::Result<()> {
+    let mut payload = Vec::with_capacity(sql.len() + settings.len() * 24 + 3);
+    payload.push(REQUEST_QUERY_SETTINGS);
+    append_settings(&mut payload, settings)?;
+    payload.extend_from_slice(sql.as_bytes());
+    write_parts(writer, &[&payload], ErrorCode::RequestTooLarge, max_message)
+}
+
+/** Begin a streaming INSERT, then use `write_insert_data` and `write_insert_end`. */
+pub fn write_insert_with_limit(
+    writer: &mut impl Write,
+    prefix: &str,
+    format: &str,
+    settings: &[coordinator_sql::Setting],
+    max_message: usize,
+) -> io::Result<()> {
+    let mut payload = Vec::with_capacity(prefix.len() + format.len() + settings.len() * 24 + 5);
+    payload.push(REQUEST_INSERT);
+    append_settings(&mut payload, settings)?;
+    let length = u16::try_from(format.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "format name is too long"))?;
+    payload.extend_from_slice(&length.to_be_bytes());
+    payload.extend_from_slice(format.as_bytes());
+    payload.extend_from_slice(prefix.as_bytes());
+    write_parts(writer, &[&payload], ErrorCode::RequestTooLarge, max_message)
+}
+
+pub fn write_insert_data(
+    writer: &mut impl Write,
+    data: &[u8],
+    max_message: usize,
+) -> io::Result<()> {
+    write_parts(
+        writer,
+        &[&[REQUEST_INSERT_DATA], data],
+        ErrorCode::RequestTooLarge,
+        max_message,
+    )
+}
+
+pub fn write_insert_end(writer: &mut impl Write, max_message: usize) -> io::Result<()> {
+    write_parts(
+        writer,
+        &[&[REQUEST_INSERT_END]],
+        ErrorCode::RequestTooLarge,
+        max_message,
+    )
+}
+
+/** Import an uploaded file through the same native session as ordinary SQL. */
+pub fn write_import_with_limit(
+    writer: &mut impl Write,
+    upload: &str,
+    max_message: usize,
+) -> io::Result<()> {
+    write_parts(
+        writer,
+        &[&[REQUEST_IMPORT], upload.as_bytes()],
+        ErrorCode::RequestTooLarge,
+        max_message,
+    )
+}
+
+fn append_settings(payload: &mut Vec<u8>, settings: &[coordinator_sql::Setting]) -> io::Result<()> {
+    let invalid = |message: &str| io::Error::new(io::ErrorKind::InvalidInput, message.to_owned());
+    let count = u16::try_from(settings.len()).map_err(|_| invalid("too many query settings"))?;
+    payload.extend_from_slice(&count.to_be_bytes());
+    for setting in settings {
+        let name = setting.name.as_bytes();
+        let length =
+            u16::try_from(name.len()).map_err(|_| invalid("query setting name is too long"))?;
+        if length & 0x8000 != 0 {
+            return Err(invalid("query setting name is too long"));
+        }
+        match &setting.value {
+            coordinator_sql::Literal::Number(coordinator_sql::NumberLiteral {
+                value: coordinator_sql::NumberValue::UInt64(value),
+                ..
+            }) => {
+                payload.extend_from_slice(&length.to_be_bytes());
+                payload.extend_from_slice(name);
+                payload.extend_from_slice(&value.to_be_bytes());
+            }
+            coordinator_sql::Literal::Text(text) => {
+                let value_length = u32::try_from(text.len())
+                    .map_err(|_| invalid("query setting text is too long"))?;
+                payload.extend_from_slice(&(length | 0x8000).to_be_bytes());
+                payload.extend_from_slice(name);
+                payload.extend_from_slice(&value_length.to_be_bytes());
+                payload.extend_from_slice(text.as_bytes());
+            }
+            coordinator_sql::Literal::True | coordinator_sql::Literal::False => {
+                let value = u64::from(matches!(setting.value, coordinator_sql::Literal::True));
+                payload.extend_from_slice(&length.to_be_bytes());
+                payload.extend_from_slice(name);
+                payload.extend_from_slice(&value.to_be_bytes());
+            }
+            _ => return Err(invalid("query setting must be an unsigned integer or text")),
+        }
+    }
+    Ok(())
+}
+
+/**
+ * Send a [`REQUEST_HELLO`] frame selecting `database` for this client session.
+ *
+ * # Errors
+ *
+ * [`io::ErrorKind::InvalidInput`] wrapping [`ErrorCode::RequestTooLarge`] when the
+ * payload exceeds [`MAX_FRAME`]; nothing is written then. Otherwise the writer's
+ * errors.
+ *
+ * # Examples
+ *
+ * ```text
+ * write_hello_with_metadata(&mut stream, "cli", "0.1.0", "default", "", "default", metadata)?;
+ * ```
+ */
+/** Write a hello with the client metadata exposed by `system.running_queries`. */
+pub fn write_hello_with_metadata(
+    writer: &mut impl Write,
+    client_name: &str,
+    client_version: &str,
+    user: &str,
+    password: &str,
+    database: &str,
+    metadata: ClientMetadata<'_>,
+) -> io::Result<()> {
+    let length = |text: &str, what: &str| {
+        u16::try_from(text.len())
+            .map(|length| length.to_be_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("{what} is too long")))
+    };
+    let version_len = length(client_version, "Client version")?;
+    let name_len = length(client_name, "Client name")?;
+    let os_user_len = length(metadata.os_user, "OS user")?;
+    let hostname_len = length(metadata.client_hostname, "Client hostname")?;
+    let agent_len = length(metadata.client_agent, "Client agent")?;
+    let user_len = length(user, "User")?;
+    let password_len = length(password, "Password")?;
+    let mut body = Vec::with_capacity(64 + user.len() + password.len() + database.len());
+    body.push(REQUEST_HELLO);
+    body.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
+    body.extend_from_slice(&version_len);
+    body.extend_from_slice(client_version.as_bytes());
+    body.extend_from_slice(&name_len);
+    body.extend_from_slice(client_name.as_bytes());
+    body.extend_from_slice(&os_user_len);
+    body.extend_from_slice(&hostname_len);
+    body.extend_from_slice(&agent_len);
+    body.extend_from_slice(&metadata.client_revision.to_be_bytes());
+    body.extend_from_slice(metadata.os_user.as_bytes());
+    body.extend_from_slice(metadata.client_hostname.as_bytes());
+    body.extend_from_slice(metadata.client_agent.as_bytes());
+    body.extend_from_slice(&user_len);
+    body.extend_from_slice(user.as_bytes());
+    body.extend_from_slice(&password_len);
+    body.extend_from_slice(password.as_bytes());
+    body.extend_from_slice(database.as_bytes());
+    write_parts(writer, &[&body], ErrorCode::RequestTooLarge, MAX_FRAME)
+}
+
+/**
+ * Send a [`REQUEST_COMPLETE`] frame for the word that ends at byte offset `cursor`
+ * of `text`.
+ *
+ * # Errors
+ *
+ * [`io::ErrorKind::InvalidInput`] wrapping [`ErrorCode::RequestTooLarge`] when the
+ * payload (5 bytes + `text`) exceeds [`MAX_FRAME`]; nothing is written then.
+ * Otherwise the writer's errors.
+ *
+ * # Examples
+ *
+ * ```text
+ * write_completion_request(&mut stream, "SELECT * FROM us", 16)?;
+ * // 00 00 00 15  01 00 00 00 10 "SELECT * FROM us"
+ * ```
+ */
+#[cfg(test)]
+pub fn write_completion_request(
+    writer: &mut impl Write,
+    text: &str,
+    cursor: usize,
+) -> io::Result<()> {
+    write_completion_request_with_limit(writer, text, cursor, MAX_FRAME)
+}
+
+/** [`write_completion_request`] with `max_message` as the payload ceiling. */
+pub fn write_completion_request_with_limit(
+    writer: &mut impl Write,
+    text: &str,
+    cursor: usize,
+    max_message: usize,
+) -> io::Result<()> {
+    // A text that fits in a frame has a length below 2^32, so any valid cursor fits
+    // in u32; a larger one is rejected by the size check below together with `text`.
+    let cursor = u32::try_from(cursor).unwrap_or(u32::MAX).to_be_bytes();
+    write_parts(
+        writer,
+        &[&[REQUEST_COMPLETE], &cursor, text.as_bytes()],
+        ErrorCode::RequestTooLarge,
+        max_message,
+    )
+}
+
+/**
+ * Write one frame whose payload is the concatenation of `parts`, and flush it.
+ *
+ * The header and the parts go out in one vectored write, so a small frame leaves
+ * as a single TCP segment even with `TCP_NODELAY` set, and no part is copied.
+ *
+ * # Parameters
+ *
+ * * `too_large` - the code of the error for a payload over the limit:
+ *   [`ErrorCode::RequestTooLarge`] for a request, [`ErrorCode::ResponseTooLarge`]
+ *   for a response.
+ *
+ * # Errors
+ *
+ * * [`io::ErrorKind::InvalidInput`] wrapping the `too_large` error - the payload is
+ *   longer than [`MAX_FRAME`]; nothing is written. `Error::from` gives the code back.
+ * * [`io::ErrorKind::WriteZero`] - the writer stopped accepting bytes.
+ * * Any other error of `writer` (for a socket: `BrokenPipe`, `ConnectionReset`, ...).
+ */
+fn write_parts(
+    writer: &mut impl Write,
+    parts: &[&[u8]],
+    too_large: ErrorCode,
+    max_message: usize,
+) -> io::Result<()> {
+    let length: usize = parts.iter().map(|part| part.len()).sum();
+    if length > max_message {
+        let error = Error::new(too_large, frame_too_large(max_message));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, error));
+    }
+    // Configured limits fit in u32, so the cast is lossless after the check above.
+    let header = (length as u32).to_be_bytes();
+    // The header plus at most three parts (kind, cursor or version, text): no
+    // allocation.
+    debug_assert!(parts.len() <= 5, "write_parts takes at most five parts");
+    let mut slices = [IoSlice::new(&[]); 6];
+    slices[0] = IoSlice::new(&header);
+    for (slice, part) in slices[1..].iter_mut().zip(parts) {
+        *slice = IoSlice::new(part);
+    }
+    let mut slices = &mut slices[..=parts.len()];
+    while !slices.is_empty() {
+        match writer.write_vectored(slices) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(written) => IoSlice::advance_slices(&mut slices, written),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    writer.flush()
+}
+
+/**
+ * Read one frame and return its payload.
+ *
+ * # Returns
+ *
+ * `Some(payload)` for a whole frame, or `None` when the peer closed the connection
+ * before the first byte of a frame (a clean disconnect).
+ *
+ * # Errors
+ *
+ * * [`io::ErrorKind::UnexpectedEof`] - the connection closed in the middle of a frame.
+ * * [`io::ErrorKind::InvalidData`] wrapping an [`ErrorCode::ProtocolError`] - the
+ *   header announces more than [`MAX_FRAME`] bytes; the payload is not read.
+ *   `Error::from` gives the code back.
+ * * Any other error of `reader` (for a socket: `ConnectionReset`, a timeout, ...).
+ *
+ * # Examples
+ *
+ * ```text
+ * while let Some(request) = read_frame(&mut stream)? {
+ *     // handle one request
+ * }
+ * // the peer disconnected
+ * ```
+ */
+pub fn read_frame(reader: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
+    read_frame_with_limit(reader, MAX_FRAME)
+}
+
+/** [`read_frame`] with `max_message` as the payload ceiling. */
+pub fn read_frame_with_limit(
+    reader: &mut impl Read,
+    max_message: usize,
+) -> io::Result<Option<Vec<u8>>> {
+    let mut header = [0; 4];
+    let mut filled = 0;
+    // A hand-rolled loop instead of `read_exact`: EOF before the first header byte is
+    // a clean disconnect, while EOF after it is a torn frame.
+    while filled < header.len() {
+        match reader.read(&mut header[filled..]) {
+            Ok(0) if filled == 0 => return Ok(None),
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let length = u32::from_be_bytes(header) as usize;
+    if length > max_message {
+        let error = Error::new(ErrorCode::ProtocolError, frame_too_large(max_message));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, error));
+    }
+    let mut payload = vec![0; length];
+    reader.read_exact(&mut payload)?;
+    Ok(Some(payload))
+}
+
+/**
+ * Decode a request payload.
+ *
+ * # Errors
+ *
+ * An [`ErrorCode::ProtocolError`], which the server sends back as the error
+ * response:
+ *
+ * * `empty request` - the payload has no kind byte.
+ * * `unknown request kind` - the kind byte is not [`REQUEST_QUERY`],
+ *   [`REQUEST_COMPLETE`], or [`REQUEST_HELLO`].
+ * * `SQL must be UTF-8` - the text is not UTF-8.
+ * * `invalid completion request` - the cursor offset is missing, past the end of
+ *   the text, or inside a character.
+ * * `invalid hello request` - the version header or version text is truncated,
+ *   or the client version or database name is not UTF-8.
+ *
+ * # Examples
+ *
+ * ```text
+ * decode_request(b"\x00SELECT 1")             -> Ok(Query("SELECT 1"))
+ * decode_request(b"\x01\x00\x00\x00\x02sel")  -> Ok(Complete { text: "sel", cursor: 2 })
+ * decode_request(b"\x02\x00\x00\x00\x06\x00\x050.1.0default")
+ *     -> Ok(Hello { protocol: 6, client_version: "0.1.0", database: "default" })
+ * decode_request(b"\x08")                     -> Err(PROTOCOL_ERROR "unknown request kind")
+ * ```
+ */
+pub fn decode_request(payload: &[u8]) -> Result<Request<'_>, Error> {
+    // The messages are static, so building a rejection allocates only the box.
+    let invalid = |message: &'static str| Error::new(ErrorCode::ProtocolError, message);
+    let Some((&kind, body)) = payload.split_first() else {
+        return Err(invalid("empty request"));
+    };
+    let text = |bytes| std::str::from_utf8(bytes).map_err(|_| invalid("SQL must be UTF-8"));
+    match kind {
+        REQUEST_QUERY => Ok(Request::Query(text(body)?)),
+        REQUEST_QUERY_SETTINGS => {
+            let (settings, body) = decode_query_settings(body)?;
+            Ok(Request::QueryWithSettings {
+                sql: text(body)?,
+                settings,
+            })
+        }
+        REQUEST_INSERT => {
+            let (settings, body) = decode_query_settings(body)?;
+            let (length, body) = body
+                .split_first_chunk::<2>()
+                .ok_or_else(|| invalid("invalid insert request"))?;
+            let (format, prefix) = body
+                .split_at_checked(u16::from_be_bytes(*length) as usize)
+                .ok_or_else(|| invalid("invalid insert request"))?;
+            Ok(Request::Insert {
+                prefix: text(prefix)?,
+                format: text(format)?,
+                settings,
+            })
+        }
+        REQUEST_INSERT_DATA => Ok(Request::InsertData(body)),
+        REQUEST_INSERT_END if body.is_empty() => Ok(Request::InsertEnd),
+        REQUEST_INSERT_END => Err(invalid("invalid insert end request")),
+        REQUEST_IMPORT => Ok(Request::Import(text(body)?)),
+        REQUEST_COMPLETE => {
+            let (cursor, body) = body
+                .split_first_chunk::<4>()
+                .ok_or_else(|| invalid("invalid completion request"))?;
+            let cursor = u32::from_be_bytes(*cursor) as usize;
+            let text = text(body)?;
+            if !text.is_char_boundary(cursor) {
+                return Err(invalid("invalid completion request"));
+            }
+            Ok(Request::Complete { text, cursor })
+        }
+        REQUEST_HELLO => {
+            let (protocol, body) = body
+                .split_first_chunk::<4>()
+                .ok_or_else(|| invalid("invalid hello request"))?;
+            let protocol = u32::from_be_bytes(*protocol);
+            if protocol != PROTOCOL_VERSION {
+                return Ok(Request::Hello {
+                    protocol,
+                    client_version: "",
+                    client_name: "",
+                    os_user: "",
+                    client_hostname: "",
+                    client_agent: "",
+                    client_revision: 0,
+                    user: "",
+                    password: "",
+                    database: "",
+                });
+            }
+            let (length, body) = body
+                .split_first_chunk::<2>()
+                .ok_or_else(|| invalid("invalid hello request"))?;
+            let (version, body) = body
+                .split_at_checked(u16::from_be_bytes(*length) as usize)
+                .ok_or_else(|| invalid("invalid hello request"))?;
+            let client_version =
+                std::str::from_utf8(version).map_err(|_| invalid("invalid hello request"))?;
+            let (length, body) = body
+                .split_first_chunk::<2>()
+                .ok_or_else(|| invalid("invalid hello request"))?;
+            let (name, body) = body
+                .split_at_checked(u16::from_be_bytes(*length) as usize)
+                .ok_or_else(|| invalid("invalid hello request"))?;
+            let client_name =
+                std::str::from_utf8(name).map_err(|_| invalid("invalid hello request"))?;
+            let (os_user_len, body) = body
+                .split_first_chunk::<2>()
+                .ok_or_else(|| invalid("invalid hello request"))?;
+            let (hostname_len, body) = body
+                .split_first_chunk::<2>()
+                .ok_or_else(|| invalid("invalid hello request"))?;
+            let (agent_len, body) = body
+                .split_first_chunk::<2>()
+                .ok_or_else(|| invalid("invalid hello request"))?;
+            let (revision, body) = body
+                .split_first_chunk::<8>()
+                .ok_or_else(|| invalid("invalid hello request"))?;
+            let (os_user, body) = body
+                .split_at_checked(u16::from_be_bytes(*os_user_len) as usize)
+                .ok_or_else(|| invalid("invalid hello request"))?;
+            let (hostname, body) = body
+                .split_at_checked(u16::from_be_bytes(*hostname_len) as usize)
+                .ok_or_else(|| invalid("invalid hello request"))?;
+            let (agent, body) = body
+                .split_at_checked(u16::from_be_bytes(*agent_len) as usize)
+                .ok_or_else(|| invalid("invalid hello request"))?;
+            let (user_len, body) = body
+                .split_first_chunk::<2>()
+                .ok_or_else(|| invalid("invalid hello request"))?;
+            let (user, body) = body
+                .split_at_checked(u16::from_be_bytes(*user_len) as usize)
+                .ok_or_else(|| invalid("invalid hello request"))?;
+            let (password_len, body) = body
+                .split_first_chunk::<2>()
+                .ok_or_else(|| invalid("invalid hello request"))?;
+            let (password, database) = body
+                .split_at_checked(u16::from_be_bytes(*password_len) as usize)
+                .ok_or_else(|| invalid("invalid hello request"))?;
+            Ok(Request::Hello {
+                protocol,
+                client_version,
+                client_name,
+                os_user: std::str::from_utf8(os_user)
+                    .map_err(|_| invalid("invalid hello request"))?,
+                client_hostname: std::str::from_utf8(hostname)
+                    .map_err(|_| invalid("invalid hello request"))?,
+                client_agent: std::str::from_utf8(agent)
+                    .map_err(|_| invalid("invalid hello request"))?,
+                client_revision: u64::from_be_bytes(*revision),
+                user: std::str::from_utf8(user).map_err(|_| invalid("invalid hello request"))?,
+                password: std::str::from_utf8(password)
+                    .map_err(|_| invalid("invalid hello request"))?,
+                database: std::str::from_utf8(database)
+                    .map_err(|_| invalid("invalid hello request"))?,
+            })
+        }
+        _ => Err(invalid("unknown request kind")),
+    }
+}
+
+fn decode_query_settings(mut body: &[u8]) -> Result<(Vec<coordinator_sql::Setting>, &[u8]), Error> {
+    let invalid = || Error::new(ErrorCode::ProtocolError, "invalid query settings request");
+    let (count, rest) = body.split_first_chunk::<2>().ok_or_else(invalid)?;
+    body = rest;
+    let mut settings = Vec::with_capacity(u16::from_be_bytes(*count) as usize);
+    for _ in 0..u16::from_be_bytes(*count) {
+        let (length, rest) = body.split_first_chunk::<2>().ok_or_else(invalid)?;
+        let raw_length = u16::from_be_bytes(*length);
+        let is_text = raw_length & 0x8000 != 0;
+        let (name, rest) = rest
+            .split_at_checked((raw_length & 0x7fff) as usize)
+            .ok_or_else(invalid)?;
+        let name = std::str::from_utf8(name).map_err(|_| invalid())?;
+        if is_text {
+            let (length, rest) = rest.split_first_chunk::<4>().ok_or_else(invalid)?;
+            let (text, rest) = rest
+                .split_at_checked(u32::from_be_bytes(*length) as usize)
+                .ok_or_else(invalid)?;
+            let text = std::str::from_utf8(text).map_err(|_| invalid())?;
+            settings.push(coordinator_sql::Setting {
+                name: name.to_owned(),
+                value: coordinator_sql::Literal::Text(text.to_owned()),
+            });
+            body = rest;
+        } else {
+            let (value, rest) = rest.split_first_chunk::<8>().ok_or_else(invalid)?;
+            let value = u64::from_be_bytes(*value);
+            settings.push(coordinator_sql::Setting {
+                name: name.to_owned(),
+                value: coordinator_sql::Literal::Number(coordinator_sql::NumberLiteral {
+                    text: value.to_string(),
+                    value: coordinator_sql::NumberValue::UInt64(value),
+                }),
+            });
+            body = rest;
+        }
+    }
+    Ok((settings, body))
+}
+
+/**
+ * Build the success response to a [`REQUEST_HELLO`]: [`STATUS_OK`],
+ * [`PROTOCOL_VERSION`], `max_message_size`, the length-prefixed `server_version`,
+ * and `database`.
+ *
+ * # Panics
+ *
+ * When `server_version` is longer than 65535 bytes; it is the server's own release
+ * string, a few bytes long.
+ *
+ * # Examples
+ *
+ * ```text
+ * hello_response("0.1.0", "default", 16 * 1024 * 1024)
+ *     -> 00  00 00 00 06  01 00 00 00  00 05 "0.1.0"  "default"
+ * ```
+ */
+pub fn hello_response(server_version: &str, database: &str, max_message_size: u32) -> Vec<u8> {
+    let length = u16::try_from(server_version.len()).expect("a release string is short");
+    let mut payload = Vec::with_capacity(11 + server_version.len() + database.len());
+    payload.push(STATUS_OK);
+    payload.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
+    payload.extend_from_slice(&max_message_size.to_be_bytes());
+    payload.extend_from_slice(&length.to_be_bytes());
+    payload.extend_from_slice(server_version.as_bytes());
+    payload.extend_from_slice(database.as_bytes());
+    payload
+}
+
+/**
+ * Decode the body of a successful hello response (everything after the
+ * [`STATUS_OK`] byte).
+ *
+ * # Returns
+ *
+ * The server's protocol version, release, and database name, or `None` when the
+ * body is truncated or not UTF-8.
+ *
+ * # Examples
+ *
+ * ```text
+ * decode_hello(b"\x00\x00\x00\x06\x01\x00\x00\x00\x00\x050.1.0default")
+ *     -> Some(ServerHello {
+ *         protocol: 6, max_message_size: 16 * 1024 * 1024,
+ *         version: "0.1.0", database: "default"
+ *     })
+ * ```
+ */
+pub fn decode_hello(body: &[u8]) -> Option<ServerHello<'_>> {
+    let (protocol, body) = body.split_first_chunk::<4>()?;
+    let (max_message_size, body) = body.split_first_chunk::<4>()?;
+    let max_message_size = u32::from_be_bytes(*max_message_size);
+    if (max_message_size as usize) < MIN_FRAME {
+        return None;
+    }
+    let (length, body) = body.split_first_chunk::<2>()?;
+    let (version, database) = body.split_at_checked(usize::from(u16::from_be_bytes(*length)))?;
+    Some(ServerHello {
+        protocol: u32::from_be_bytes(*protocol),
+        max_message_size,
+        version: std::str::from_utf8(version).ok()?,
+        database: std::str::from_utf8(database).ok()?,
+    })
+}
+
+/**
+ * Build the success response to a [`REQUEST_COMPLETE`]: [`STATUS_OK`], the 4-byte
+ * big-endian `start` offset, and the `candidates` separated by `\n`.
+ *
+ * A candidate never contains `\n` (the completer skips names with control
+ * characters). Candidates that would push the payload past [`MAX_FRAME`] are left
+ * out, so the payload always fits in one frame.
+ *
+ * # Examples
+ *
+ * ```text
+ * completion_response(14, &["users", "usage"]) -> 00  00 00 00 0E  "users\nusage"
+ * completion_response(3, &[])                  -> 00  00 00 00 03
+ * ```
+ */
+#[cfg(test)]
+pub fn completion_response(start: usize, candidates: &[String]) -> Vec<u8> {
+    completion_response_with_limit(start, candidates, MAX_FRAME)
+}
+
+/** [`completion_response`] with `max_message` as the payload ceiling. */
+pub fn completion_response_with_limit(
+    start: usize,
+    candidates: &[String],
+    max_message: usize,
+) -> Vec<u8> {
+    let start = u32::try_from(start).expect("a completion offset lies inside a frame");
+    let length = 5 + candidates
+        .iter()
+        .map(|candidate| candidate.len() + 1)
+        .sum::<usize>();
+    let mut payload = Vec::with_capacity(length.min(max_message));
+    payload.push(STATUS_OK);
+    payload.extend_from_slice(&start.to_be_bytes());
+    for (index, candidate) in candidates.iter().enumerate() {
+        debug_assert!(
+            !candidate.contains('\n'),
+            "a completion candidate contains a newline"
+        );
+        let separator = usize::from(index != 0);
+        if payload.len() + separator + candidate.len() > max_message {
+            break;
+        }
+        if separator == 1 {
+            payload.push(b'\n');
+        }
+        payload.extend_from_slice(candidate.as_bytes());
+    }
+    payload
+}
+
+/**
+ * Decode the body of a successful completion response (everything after the
+ * [`STATUS_OK`] byte).
+ *
+ * # Returns
+ *
+ * The offset where the replaced word starts and the candidates, or `None` when the
+ * body is shorter than the offset or not UTF-8.
+ *
+ * # Examples
+ *
+ * ```text
+ * decode_completion(b"\x00\x00\x00\x0Eusers\nusage") -> Some((14, ["users", "usage"]))
+ * decode_completion(b"\x00\x00\x00\x03")             -> Some((3, []))
+ * ```
+ */
+pub fn decode_completion(body: &[u8]) -> Option<(usize, Vec<&str>)> {
+    let (start, candidates) = body.split_first_chunk::<4>()?;
+    let candidates = std::str::from_utf8(candidates).ok()?;
+    let candidates = if candidates.is_empty() {
+        Vec::new()
+    } else {
+        candidates.split('\n').collect()
+    };
+    Some((u32::from_be_bytes(*start) as usize, candidates))
+}
+
+/**
+ * Build an error response: [`STATUS_ERROR`], the error's permanent code as a 2-byte
+ * big-endian number, and its full text (`Display`) in UTF-8.
+ *
+ * The text is the line every channel shows, so the client prints it as it is and
+ * the server logs the same line; the number lets a program branch on the code
+ * without reading the text.
+ *
+ * # Returns
+ *
+ * The payload. An error whose text would push the payload past [`MAX_FRAME`] is
+ * replaced by an [`ErrorCode::ResponseTooLarge`] error that names the original
+ * code, so the payload always fits in a frame. [`decode_error`] reads it back.
+ *
+ * # Examples
+ *
+ * ```text
+ * error_response(&Error::new(ErrorCode::UnknownTable, "Unknown table t"))
+ *     -> 01  03 EA  "CoordinatorDB::Exception [code=1002 name=UNKNOWN_TABLE]: Unknown table t"
+ * ```
+ */
+#[cfg(test)]
+pub fn error_response(error: &Error) -> Vec<u8> {
+    error_response_with_limit(error, MAX_FRAME)
+}
+
+/** [`error_response`] with `max_message` as the payload ceiling. */
+pub fn error_response_with_limit(error: &Error, max_message: usize) -> Vec<u8> {
+    let text = error.to_string();
+    if ERROR_HEADER + text.len() > max_message {
+        // The replacement is a short fixed message, so it fits the minimum frame.
+        let message = format!(
+            "the text of error {} ({}) exceeds the {} response limit",
+            error.code(),
+            error.name(),
+            message_size(max_message)
+        );
+        let replacement = Error::new(ErrorCode::ResponseTooLarge, message);
+        return encode_error(replacement.code(), &replacement.to_string());
+    }
+    encode_error(error.code(), &text)
+}
+
+/** The error response payload for the code number `code` and the full text `text`. */
+fn encode_error(code: u16, text: &str) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(ERROR_HEADER + text.len());
+    payload.push(STATUS_ERROR);
+    payload.extend_from_slice(&code.to_be_bytes());
+    payload.extend_from_slice(text.as_bytes());
+    payload
+}
+
+/**
+ * Decode the body of an error response (everything after the [`STATUS_ERROR`]
+ * byte).
+ *
+ * # Returns
+ *
+ * The code number and the full text, or `None` when the body is shorter than the
+ * code or the text is not UTF-8. The number is returned as sent, not as an
+ * [`ErrorCode`]: a server of a later release may send a code this build does not
+ * know, and its text still prints as it is.
+ *
+ * # Examples
+ *
+ * ```text
+ * decode_error(b"\x03\xEACoordinatorDB::Exception [code=1002 name=UNKNOWN_TABLE]: ...")
+ *     -> Some((1002, "CoordinatorDB::Exception [code=1002 name=UNKNOWN_TABLE]: ..."))
+ * decode_error(b"\x03")                    -> None
+ * ```
+ */
+pub fn decode_error(body: &[u8]) -> Option<(u16, &str)> {
+    let (code, text) = body.split_first_chunk::<2>()?;
+    Some((u16::from_be_bytes(*code), std::str::from_utf8(text).ok()?))
+}
+
+/**
+ * Build the success response to a [`REQUEST_QUERY`]: [`STATUS_OK`] and the result
+ * set of `result`.
+ *
+ * The body is the column count as a varint; for each column its name and its type's
+ * canonical name (`Nullable(Int64)`, `DateTime('UTC')`), each as a varint byte length
+ * and UTF-8; then each row as a varint byte length and its RowBinary values laid out
+ * by the column types. A statement without a result set has zero columns and no rows.
+ * Lengths use unsigned LEB128, and numbers use their type's fixed width, so
+ * every value keeps its type: the client aligns numbers, prints a `Date` as a date,
+ * and tells NULL from the text `'NULL'`.
+ *
+ * # Returns
+ *
+ * The payload.
+ *
+ * # Errors
+ *
+ * * [`ErrorCode::ResponseTooLarge`] (`result exceeds the 16 MiB response limit`) when
+ *   the payload would exceed [`MAX_FRAME`]. The check runs after each row, so a huge
+ *   result is abandoned early instead of being encoded in full.
+ * * [`ErrorCode::InternalError`] when `result` has another number of types than
+ *   columns, or a row holds a value that is not one of its column's type: the result's
+ *   producer broke the [`QueryResult`] contract.
+ *
+ * # Examples
+ *
+ * ```text
+ * result_response(SELECT 1 AS one)              -> Ok(00  01  03 "one" 05 "UInt8"  01 01)
+ * result_response(CREATE TABLE t(x UInt8))     -> Ok(00  00)
+ * ```
+ */
+#[cfg(test)]
+pub fn result_response(result: &QueryResult) -> Result<Vec<u8>, Error> {
+    result_response_with_limit(result, MAX_FRAME)
+}
+
+/** [`result_response`] with `max_message` as the payload ceiling. */
+pub fn result_response_with_limit(
+    result: &QueryResult,
+    max_message: usize,
+) -> Result<Vec<u8>, Error> {
+    if result.types.len() != result.columns.len() {
+        return Err(Error::internal(format!(
+            "a result of {} columns has {} types",
+            result.columns.len(),
+            result.types.len()
+        )));
+    }
+    let names: Vec<String> = result.types.iter().map(DataType::to_string).collect();
+    let header: usize = result
+        .columns
+        .iter()
+        .zip(&names)
+        .map(|(name, ty)| name.len() + ty.len() + 2)
+        .sum();
+    let mut payload = Vec::with_capacity((2 + header).min(max_message));
+    payload.push(STATUS_OK);
+    write_varint(result.columns.len() as u64, &mut payload);
+    for (name, ty) in result.columns.iter().zip(&names) {
+        write_varint(name.len() as u64, &mut payload);
+        payload.extend_from_slice(name.as_bytes());
+        write_varint(ty.len() as u64, &mut payload);
+        payload.extend_from_slice(ty.as_bytes());
+    }
+    let layout = RowBinaryLayout::new(&result.types);
+    // The length prefix comes before the row, but the codec learns the length only
+    // while encoding: each row goes through one reused buffer.
+    let mut encoded = Vec::new();
+    for row in &result.rows {
+        encoded.clear();
+        layout.encode(row, &mut encoded)?;
+        write_varint(encoded.len() as u64, &mut payload);
+        payload.extend_from_slice(&encoded);
+        if payload.len() > max_message {
+            return Err(Error::new(
+                ErrorCode::ResponseTooLarge,
+                result_too_large(max_message),
+            ));
+        }
+    }
+    if payload.len() > max_message {
+        return Err(Error::new(
+            ErrorCode::ResponseTooLarge,
+            result_too_large(max_message),
+        ));
+    }
+    Ok(payload)
+}
+
+/**
+ * A decoded result set: the body of a successful query response (see
+ * [`result_response`]). The column names and the rows borrow from the payload.
+ */
+#[derive(Debug)]
+pub struct ResultSet<'a> {
+    /** The column names in `SELECT` order; empty for a statement without a result set. */
+    pub columns: Vec<&'a str>,
+    /** The type of each column, parallel to `columns`. */
+    pub types: Vec<DataType>,
+    /** The number of rows. */
+    pub row_count: usize,
+    /** The layout of the rows, by `types`. */
+    layout: RowBinaryLayout,
+    /** The encoded rows, each already checked by [`decode_result`]. */
+    rows: &'a [u8],
+}
+
+impl<'a> ResultSet<'a> {
+    /**
+     * A cursor at the first row. Every call starts over, so a renderer can pass over
+     * the rows more than once without keeping them decoded.
+     *
+     * # Examples
+     *
+     * ```text
+     * let mut rows = result.rows();
+     * let mut row = Vec::new();
+     * while rows.next_into(&mut row) {
+     *     // row.len() == result.columns.len(), row[i] a value of result.types[i]
+     * }
+     * ```
+     */
+    pub fn rows(&self) -> Rows<'_> {
+        Rows {
+            rest: self.rows,
+            layout: &self.layout,
+        }
+    }
+}
+
+/** A cursor over the rows of a [`ResultSet`]. */
+pub struct Rows<'a> {
+    /** The rows not read yet. */
+    rest: &'a [u8],
+    /** The layout of the rows. */
+    layout: &'a RowBinaryLayout,
+}
+
+impl Rows<'_> {
+    /**
+     * Decode the next row into `row`, replacing what it held.
+     *
+     * # Returns
+     *
+     * `true` with the row in `row`, which has one value per column; `false` after
+     * the last row.
+     */
+    pub fn next_into(&mut self, row: &mut Vec<Value>) -> bool {
+        let Some((encoded, rest)) = split_record(self.rest) else {
+            return false;
+        };
+        *row = decode_row(self.layout, encoded).expect("decode_result checked every row");
+        self.rest = rest;
+        true
+    }
+}
+
+/**
+ * Decode the body of a successful query response (everything after the
+ * [`STATUS_OK`] byte).
+ *
+ * Every row is checked here, once: its length prefix fits in the body, and it decodes
+ * by the column types to one value per column. Reading the rows afterwards cannot
+ * fail, so a renderer never stops halfway through its output.
+ *
+ * # Returns
+ *
+ * The result set, or `None` when the body is truncated, a name is not UTF-8, a type
+ * name names no type this build knows, or a row is malformed or has another number
+ * of values than there are columns.
+ *
+ * # Examples
+ *
+ * ```text
+ * decode_result(b"\x01\x03one\x05UInt8\x02\x04\x01") -> Some(ResultSet { columns: ["one"], row_count: 1, .. })
+ * decode_result(b"\x00")                              -> Some(ResultSet { columns: [], row_count: 0, .. })
+ * decode_result(b"\x01\x03on")                        -> None
+ * ```
+ */
+pub fn decode_result(body: &[u8]) -> Option<ResultSet<'_>> {
+    let (count, mut rest) = split_varint(body)?;
+    // Every column takes at least its two length bytes, so a corrupt count cannot
+    // reserve more than the body holds.
+    let mut columns = Vec::with_capacity(count.min(rest.len()));
+    let mut types = Vec::with_capacity(count.min(rest.len()));
+    for _ in 0..count {
+        let (name, tail) = split_text(rest)?;
+        let (ty, tail) = split_text(tail)?;
+        columns.push(name);
+        types.push(DataType::from_name(ty).ok()?);
+        rest = tail;
+    }
+    let layout = RowBinaryLayout::new(&types);
+    let rows = rest;
+    let mut row_count = 0;
+    while !rest.is_empty() {
+        let (encoded, tail) = split_record(rest)?;
+        decode_row(&layout, encoded)?;
+        row_count += 1;
+        rest = tail;
+    }
+    Some(ResultSet {
+        columns,
+        types,
+        row_count,
+        layout,
+        rows,
+    })
+}
+
+/**
+ * The values of the encoded row `encoded`, one per column of `layout`, or `None` when
+ * it does not decode or stores another number of columns.
+ */
+fn decode_row(layout: &RowBinaryLayout, encoded: &[u8]) -> Option<Vec<Value>> {
+    let mut rest = encoded;
+    let mut row = Vec::with_capacity(layout.types.len());
+    for ty in &layout.types {
+        row.push(value_codec::read_value(ty, &mut rest).ok()?);
+    }
+    rest.is_empty().then_some(row)
+}
+
+/** Split a leading varint off `bytes`: its value as `usize` and the rest. */
+fn split_varint(mut bytes: &[u8]) -> Option<(usize, &[u8])> {
+    let value = leb128::read_var_uint(&mut bytes).ok()?;
+    Some((usize::try_from(value).ok()?, bytes))
+}
+
+/** Split a varint-length-prefixed UTF-8 text off `bytes`: the text and the rest. */
+fn split_text(bytes: &[u8]) -> Option<(&str, &[u8])> {
+    let (text, rest) = split_record(bytes)?;
+    Some((std::str::from_utf8(text).ok()?, rest))
+}
+
+/**
+ * Split the length-prefixed bytes at the start of `bytes` (a row, a name) from the
+ * rest.
+ *
+ * # Returns
+ *
+ * The prefixed bytes and the rest, or `None` when `bytes` is empty or holds less than
+ * the prefix announces.
+ */
+fn split_record(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (length, rest) = split_varint(bytes)?;
+    rest.split_at_checked(length)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /** The payload of the one frame `write` produces. */
+    fn sent(write: impl FnOnce(&mut Vec<u8>) -> io::Result<()>) -> Vec<u8> {
+        let mut wire = Vec::new();
+        write(&mut wire).unwrap();
+        read_frame(&mut wire.as_slice()).unwrap().unwrap()
+    }
+
+    #[test]
+    fn query_request_round_trips() {
+        let payload = sent(|wire| write_query(wire, "SELECT 1;"));
+        assert_eq!(payload, b"\x00SELECT 1;");
+        assert_eq!(
+            decode_request(&payload).unwrap(),
+            Request::Query("SELECT 1;")
+        );
+    }
+
+    #[test]
+    fn import_request_round_trips() {
+        let payload = sent(|wire| write_import_with_limit(wire, "upload-token", MAX_FRAME));
+        assert_eq!(payload, b"\x07upload-token");
+        assert_eq!(
+            decode_request(&payload).unwrap(),
+            Request::Import("upload-token")
+        );
+    }
+
+    #[test]
+    fn query_settings_and_insert_frames_round_trip() {
+        let settings = vec![coordinator::parse_query_setting("max_workers", "2").unwrap()];
+        let payload =
+            sent(|wire| write_query_settings_with_limit(wire, "SELECT 1", &settings, MAX_FRAME));
+        assert_eq!(
+            decode_request(&payload).unwrap(),
+            Request::QueryWithSettings {
+                sql: "SELECT 1",
+                settings: settings.clone(),
+            }
+        );
+
+        let payload = sent(|wire| {
+            write_insert_with_limit(wire, "INSERT INTO t", "csv", &settings, MAX_FRAME)
+        });
+        assert_eq!(
+            decode_request(&payload).unwrap(),
+            Request::Insert {
+                prefix: "INSERT INTO t",
+                format: "csv",
+                settings,
+            }
+        );
+        let payload = sent(|wire| write_insert_data(wire, b"1,a\n", MAX_FRAME));
+        assert_eq!(
+            decode_request(&payload).unwrap(),
+            Request::InsertData(b"1,a\n")
+        );
+        let payload = sent(|wire| write_insert_end(wire, MAX_FRAME));
+        assert_eq!(decode_request(&payload).unwrap(), Request::InsertEnd);
+    }
+
+    #[test]
+    fn text_and_boolean_query_settings_round_trip() {
+        let settings = vec![
+            coordinator::parse_query_setting("max_workers", "2").unwrap(),
+            coordinator::parse_query_setting("regexp_pattern", "id: (.*)").unwrap(),
+            coordinator::parse_query_setting("regexp_skip_unmatched_lines", "1").unwrap(),
+            coordinator::parse_query_setting("arrow_compression", "none").unwrap(),
+        ];
+        let payload =
+            sent(|wire| write_query_settings_with_limit(wire, "SELECT 1", &settings, MAX_FRAME));
+        let Request::QueryWithSettings {
+            sql,
+            settings: decoded,
+        } = decode_request(&payload).unwrap()
+        else {
+            panic!("expected query settings")
+        };
+        assert_eq!(sql, "SELECT 1");
+        assert_eq!(decoded.len(), settings.len());
+        assert_eq!(decoded[0], settings[0]);
+        assert_eq!(decoded[1], settings[1]);
+        assert_eq!(decoded[2].name, "regexp_skip_unmatched_lines");
+        assert!(matches!(
+            decoded[2].value,
+            coordinator_sql::Literal::Number(coordinator_sql::NumberLiteral {
+                value: coordinator_sql::NumberValue::UInt64(1),
+                ..
+            })
+        ));
+        assert_eq!(decoded[3], settings[3]);
+
+        for value in [
+            coordinator_sql::Literal::number(1),
+            coordinator_sql::Literal::Text("x".to_owned()),
+        ] {
+            let long_name = coordinator_sql::Setting {
+                name: "x".repeat(0x8000),
+                value,
+            };
+            assert!(
+                write_query_settings_with_limit(
+                    &mut Vec::new(),
+                    "SELECT 1",
+                    &[long_name],
+                    MAX_FRAME
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn completion_request_round_trips() {
+        let payload = sent(|wire| write_completion_request(wire, "SELECT * FROM us", 16));
+        assert_eq!(payload, b"\x01\x00\x00\x00\x10SELECT * FROM us");
+        assert_eq!(
+            decode_request(&payload).unwrap(),
+            Request::Complete {
+                text: "SELECT * FROM us",
+                cursor: 16
+            }
+        );
+    }
+
+    #[test]
+    fn hello_round_trips() {
+        let payload = sent(|wire| {
+            write_hello_with_metadata(
+                wire,
+                "cli",
+                "0.1.0",
+                "alice",
+                "secret",
+                "default",
+                ClientMetadata {
+                    os_user: "os",
+                    client_hostname: "host",
+                    client_agent: "agent",
+                    client_revision: 42,
+                },
+            )
+        });
+        assert_eq!(
+            payload,
+            b"\x02\x00\x00\x00\x0b\x00\x050.1.0\x00\x03cli\
+              \x00\x02\x00\x04\x00\x05\x00\x00\x00\x00\x00\x00\x00\x2a\
+              oshostagent\x00\x05alice\x00\x06secretdefault"
+        );
+        let hello = Request::Hello {
+            protocol: PROTOCOL_VERSION,
+            client_version: "0.1.0",
+            client_name: "cli",
+            os_user: "os",
+            client_hostname: "host",
+            client_agent: "agent",
+            client_revision: 42,
+            user: "alice",
+            password: "secret",
+            database: "default",
+        };
+        assert_eq!(decode_request(&payload).unwrap(), hello);
+
+        let response = hello_response("0.1.0", "data", MAX_FRAME as u32);
+        assert_eq!(
+            response,
+            b"\x00\x00\x00\x00\x0b\x01\x00\x00\x00\x00\x050.1.0data"
+        );
+        let hello = ServerHello {
+            protocol: PROTOCOL_VERSION,
+            max_message_size: MAX_FRAME as u32,
+            version: "0.1.0",
+            database: "data",
+        };
+        assert_eq!(decode_hello(&response[1..]), Some(hello));
+        // A database name may be empty; a version that runs past the body may not.
+        assert_eq!(
+            decode_hello(&hello_response("0.1.0", "", MAX_FRAME as u32)[1..])
+                .map(|hello| hello.database),
+            Some("")
+        );
+        assert_eq!(decode_hello(&hello_response("0.1.0", "", 0)[1..]), None);
+        assert_eq!(decode_hello(b"\x00\x00\x00\x01\x00\x090.1.0"), None);
+        assert_eq!(decode_hello(b"\x00\x00\x00\x01\x00"), None);
+    }
+
+    #[test]
+    fn an_old_hello_is_identified_by_version_before_its_layout() {
+        let payload = [2, 0, 0, 0, 10];
+        let hello = decode_request(&payload).unwrap();
+        assert!(matches!(
+            hello,
+            Request::Hello {
+                protocol: 10,
+                user: "",
+                password: "",
+                database: "",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn malformed_requests_are_protocol_errors() {
+        for (payload, message) in [
+            (&b""[..], "empty request"),
+            (b"\x08SELECT 1", "unknown request kind"),
+            (b"\x00\xFF", "SQL must be UTF-8"),
+            (b"\x01\x00\x00", "invalid completion request"),
+            // The cursor is past the end, then inside the two-byte `é`.
+            (b"\x01\x00\x00\x00\x04sel", "invalid completion request"),
+            (
+                "\x01\x00\x00\x00\x01é".as_bytes(),
+                "invalid completion request",
+            ),
+            (b"\x02\x00\x00", "invalid hello request"),
+            (b"\x02\x00\x00\x00\x0b\xFF", "invalid hello request"),
+            (b"\x02\x00\x00\x00\x0b\x00\x010", "invalid hello request"),
+            (
+                b"\x02\x00\x00\x00\x0b\x00\x010\x00\x01\xFF",
+                "invalid hello request",
+            ),
+        ] {
+            let error = decode_request(payload).unwrap_err();
+            assert_eq!(
+                error.error_code(),
+                ErrorCode::ProtocolError,
+                "{payload:?}: {error:?}"
+            );
+            assert_eq!(error.message(), message, "{payload:?}");
+        }
+    }
+
+    #[test]
+    fn oversized_requests_are_not_sent() {
+        let sql = "x".repeat(MAX_FRAME);
+        let mut wire = Vec::new();
+        let error = write_query(&mut wire, &sql).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(Error::from(error).error_code(), ErrorCode::RequestTooLarge);
+        assert!(wire.is_empty());
+        let error = write_completion_request(&mut wire, &sql, 0).unwrap_err();
+        assert_eq!(Error::from(error).error_code(), ErrorCode::RequestTooLarge);
+        assert!(wire.is_empty());
+    }
+
+    #[test]
+    fn frames_of_exactly_the_limit_round_trip() {
+        let payload = vec![7; MAX_FRAME];
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &payload).unwrap();
+        assert_eq!(wire.len(), 4 + MAX_FRAME);
+        assert_eq!(read_frame(&mut wire.as_slice()).unwrap(), Some(payload));
+
+        // The longest query: the kind byte plus `MAX_FRAME - 1` bytes of SQL.
+        let sql = "x".repeat(MAX_FRAME - 1);
+        let mut wire = Vec::new();
+        write_query(&mut wire, &sql).unwrap();
+        let request = read_frame(&mut wire.as_slice()).unwrap().unwrap();
+        assert_eq!(decode_request(&request).unwrap(), Request::Query(&sql));
+    }
+
+    #[test]
+    fn oversized_frames_are_protocol_errors() {
+        // A header that announces one byte more than the limit; the payload is not read.
+        let header = (MAX_FRAME as u32 + 1).to_be_bytes();
+        let error = read_frame(&mut header.as_slice()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        let error = Error::from(error);
+        assert_eq!(error.error_code(), ErrorCode::ProtocolError);
+        assert_eq!(error.message(), frame_too_large(MAX_FRAME));
+
+        let mut wire = Vec::new();
+        let error = write_frame(&mut wire, &vec![0; MAX_FRAME + 1]).unwrap_err();
+        assert_eq!(Error::from(error).error_code(), ErrorCode::ResponseTooLarge);
+        assert!(wire.is_empty());
+
+        let header = ((MIN_FRAME + 1) as u32).to_be_bytes();
+        let error = read_frame_with_limit(&mut header.as_slice(), MIN_FRAME).unwrap_err();
+        assert_eq!(Error::from(error).message(), frame_too_large(MIN_FRAME));
+        let error =
+            write_query_with_limit(&mut wire, &"x".repeat(MIN_FRAME), MIN_FRAME).unwrap_err();
+        assert_eq!(Error::from(error).error_code(), ErrorCode::RequestTooLarge);
+        assert!(wire.is_empty());
+    }
+
+    #[test]
+    fn completion_response_round_trips() {
+        let candidates = ["users".to_owned(), "usage".to_owned()];
+        let payload = completion_response(14, &candidates);
+        assert_eq!(payload, b"\x00\x00\x00\x00\x0Eusers\nusage");
+        assert_eq!(
+            decode_completion(&payload[1..]),
+            Some((14, vec!["users", "usage"]))
+        );
+        let empty = completion_response(3, &[]);
+        assert_eq!(decode_completion(&empty[1..]), Some((3, vec![])));
+        assert_eq!(decode_completion(b"\x00\x00"), None);
+    }
+
+    /** Every row of `result`, decoded. */
+    fn decoded_rows(result: &ResultSet<'_>) -> Vec<Vec<Value>> {
+        let mut rows = result.rows();
+        let mut row = Vec::new();
+        let mut all = Vec::new();
+        while rows.next_into(&mut row) {
+            all.push(row.clone());
+        }
+        all
+    }
+
+    /** A result set of `columns` named by their types' names, holding `rows`. */
+    fn result(columns: &[(&str, &str)], rows: Vec<Vec<Value>>) -> QueryResult {
+        QueryResult {
+            columns: columns.iter().map(|(name, _)| name.to_string()).collect(),
+            types: columns
+                .iter()
+                .map(|(_, ty)| DataType::from_name(ty).unwrap())
+                .collect(),
+            rows,
+        }
+    }
+
+    #[test]
+    fn result_response_round_trips() {
+        let one = result(&[("one", "UInt8")], vec![vec![Value::UInt64(1)]]);
+        let payload = result_response(&one).unwrap();
+        assert_eq!(payload, b"\x00\x01\x03one\x05UInt8\x01\x01");
+
+        let typed = result(
+            &[
+                ("i", "Int16"),
+                ("café", "Nullable(String)"),
+                ("d", "DateTime('UTC')"),
+                ("a", "Array(Nullable(Float32))"),
+            ],
+            vec![
+                vec![
+                    Value::Int64(-300),
+                    Value::string("a\tb"),
+                    Value::UInt64(0),
+                    Value::Array(Box::new([])),
+                ],
+                vec![
+                    Value::Int64(i64::from(i16::MAX)),
+                    Value::Null,
+                    Value::UInt64(u64::from(u32::MAX)),
+                    Value::Array(Box::new([Value::Float64(0.5), Value::Null])),
+                ],
+            ],
+        );
+        let payload = result_response(&typed).unwrap();
+        assert_eq!(payload[0], STATUS_OK);
+        let decoded = decode_result(&payload[1..]).unwrap();
+        assert_eq!(decoded.columns, ["i", "café", "d", "a"]);
+        assert_eq!(decoded.types, typed.types);
+        assert_eq!(decoded.row_count, 2);
+        assert_eq!(decoded_rows(&decoded), typed.rows);
+        // The cursor starts over on every call.
+        assert_eq!(decoded_rows(&decoded).len(), 2);
+
+        let statement = result_response(&result(&[], Vec::new())).unwrap();
+        assert_eq!(statement, b"\x00\x00");
+        let decoded = decode_result(&statement[1..]).unwrap();
+        assert!(decoded.columns.is_empty());
+        assert_eq!(decoded.row_count, 0);
+    }
+
+    #[test]
+    fn results_that_break_their_contract_are_internal_errors() {
+        // A value that is not one of its column's type, and a type missing for a column.
+        let mismatch = result(&[("n", "UInt8")], vec![vec![Value::string("x")]]);
+        assert_eq!(
+            result_response(&mismatch).unwrap_err().error_code(),
+            ErrorCode::InternalError
+        );
+        let untyped = QueryResult {
+            columns: vec!["n".to_owned()],
+            types: Vec::new(),
+            rows: Vec::new(),
+        };
+        assert_eq!(
+            result_response(&untyped).unwrap_err().error_code(),
+            ErrorCode::InternalError
+        );
+    }
+
+    #[test]
+    fn malformed_results_are_rejected() {
+        // A truncated name, a name that is not UTF-8, a missing type, an unknown type.
+        assert!(decode_result(b"").is_none());
+        assert!(decode_result(b"\x01\x03on").is_none());
+        assert!(decode_result(b"\x01\x01\xFF\x05UInt8").is_none());
+        assert!(decode_result(b"\x01\x03one").is_none());
+        assert!(decode_result(b"\x01\x03one\x05UInt9").is_none());
+        // A truncated row, a row that stores two columns of one, and a row whose
+        // fixed region is shorter than its UInt8.
+        assert!(decode_result(b"\x01\x03one\x05UInt8\x03\x04\x01").is_none());
+        assert!(decode_result(b"\x01\x03one\x05UInt8\x03\x08\x01\x01").is_none());
+        assert!(decode_result(b"\x01\x03one\x05UInt8\x00").is_none());
+    }
+
+    #[test]
+    fn error_response_round_trips() {
+        let error = Error::new(ErrorCode::UnknownTable, "Unknown table t");
+        let payload = error_response(&error);
+        let text = "CoordinatorDB::Exception [code=1002 name=UNKNOWN_TABLE]: Unknown table t";
+        assert_eq!(
+            payload,
+            [&[STATUS_ERROR, 0x03, 0xEA][..], text.as_bytes()].concat()
+        );
+        assert_eq!(decode_error(&payload[1..]), Some((1002, text)));
+        // A code this build does not know is returned as sent.
+        assert_eq!(
+            decode_error(
+                b"\x27\x0FCoordinatorDB::Exception [code=9999 name=SOME_LATER_CODE]: later"
+            ),
+            Some((
+                9999,
+                "CoordinatorDB::Exception [code=9999 name=SOME_LATER_CODE]: later"
+            ))
+        );
+        assert_eq!(decode_error(b"\x03"), None);
+        assert_eq!(decode_error(b"\x03\xEA\xFF"), None);
+    }
+
+    #[test]
+    fn oversized_results_become_an_error() {
+        let row = vec![Value::String(vec![0; 1024 * 1024].into())];
+        let error = result_response(&result(&[("b", "String")], vec![row; 17])).unwrap_err();
+        assert_eq!(error.error_code(), ErrorCode::ResponseTooLarge);
+        assert_eq!(error.message(), result_too_large(MAX_FRAME));
+    }
+
+    #[test]
+    fn oversized_error_texts_become_a_response_too_large_error() {
+        // The largest message that still fits: the payload is exactly MAX_FRAME bytes.
+        let wrapper = Error::new(ErrorCode::SyntaxError, "").to_string().len();
+        let fits = Error::new(
+            ErrorCode::SyntaxError,
+            "x".repeat(MAX_FRAME - ERROR_HEADER - wrapper),
+        );
+        let payload = error_response(&fits);
+        assert_eq!(payload.len(), MAX_FRAME);
+        assert_eq!(
+            decode_error(&payload[1..]).map(|(code, _)| code),
+            Some(1001)
+        );
+
+        let huge = Error::new(
+            ErrorCode::SyntaxError,
+            "x".repeat(MAX_FRAME - ERROR_HEADER - wrapper + 1),
+        );
+        let payload = error_response(&huge);
+        let text = "CoordinatorDB::Exception [code=5003 name=RESPONSE_TOO_LARGE]: \
+                    the text of error 1001 (SYNTAX_ERROR) exceeds the 16 MiB response limit";
+        assert_eq!(decode_error(&payload[1..]), Some((5003, text)));
+    }
+}

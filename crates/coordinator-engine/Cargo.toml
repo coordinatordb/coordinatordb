@@ -1,0 +1,30 @@
+[package]
+name = "coordinator-engine"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+# The engine routes each statement through the owned component seams: parse
+# (coordinator-sql) -> plan (coordinator-plan) -> execute (coordinator-exec) over the
+# table engines (coordinator-storage).
+[dependencies]
+coordinator-types = { path = "../coordinator-types" }
+coordinator-sql = { path = "../coordinator-sql" }
+coordinator-catalog = { path = "../coordinator-catalog" }
+coordinator-plan = { path = "../coordinator-plan" }
+coordinator-exec = { path = "../coordinator-exec" }
+coordinator-columns = { path = "../coordinator-columns" }
+coordinator-functions = { path = "../coordinator-functions" }
+coordinator-fileformat = { path = "../coordinator-fileformat" }
+# The `system` database: `SHOW CREATE`, `DESCRIBE`, and `EXISTS` find their object and
+# write its definition through it.
+coordinator-system = { path = "../coordinator-system" }
+# The storage interface: the engine registry, the per-connection sessions, and the files
+# of the engines that keep their own. Only `src/registry.rs` names an engine crate.
+coordinator-storage = { path = "../coordinator-storage" }
+coordinator-storage-mergecolumns = { path = "../coordinator-storage-mergecolumns" }
+coordinator-storage-memory = { path = "../coordinator-storage-memory" }
+coordinator-files = { path = "../coordinator-files" }

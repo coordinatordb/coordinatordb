@@ -1,0 +1,88 @@
+---
+title: "Data Import and Export"
+description: "Overview of streaming data ingestion, external reads, schema inference, and formatted query output in CoordinatorDB."
+---
+
+CoordinatorDB reads and writes data through one shared streaming format pipeline across SQL queries, local files, HTTP(S) URLs, the native TCP CLI, the HTTP API, and Playground. You can query external files directly with `SELECT`, load data into tables with `INSERT`, or export query results in 18 output formats using `FORMAT`.
+
+## Quick Examples
+
+First, create and populate a sample `orders` table:
+
+```sql
+CREATE TABLE orders (
+    id UInt64,
+    name String,
+    amount Float64
+) ENGINE = MergeColumns ORDER BY id;
+
+INSERT INTO orders VALUES
+    (1, 'Alice', 49.95),
+    (2, 'Bob', 150.00);
+```
+
+Query a local CSV file directly without creating a table first:
+
+```sql
+SELECT id, name, amount
+FROM file('orders.csv.gz', 'csv_with_column_names')
+WHERE amount > 100
+LIMIT 10;
+```
+
+Load a remote gzip-compressed dataset straight into `orders`:
+
+```sql
+INSERT INTO orders
+SELECT id, name, amount
+FROM url('https://example.com/orders.jsonl.gz', 'json_lines');
+```
+
+Stream rows into `orders` from stdin using the CLI:
+
+```console
+cat orders.csv | coordinator-db --query "INSERT INTO orders FORMAT csv_with_column_names"
+```
+
+Export query results to Parquet:
+
+```console
+coordinator-db --query "SELECT * FROM orders FORMAT parquet" > orders.parquet
+```
+
+## Ways to Move Data
+
+| Task | SQL / Tool Entry Point | Best For |
+|---|---|---|
+| Insert inline rows | `INSERT INTO ... VALUES (...)` | Small ad-hoc inserts and test fixtures |
+| Transform and load | `INSERT INTO ... SELECT ...` | Copying between tables, files, or URLs |
+| Stream formatted data | `INSERT INTO ... FORMAT <name>` | Bulk ingestion over CLI stdin, native TCP, or HTTP POST |
+| Transform while streaming | `INSERT INTO ... SELECT ... FROM input(...) FORMAT <name>` | Reshaping, filtering, or casting incoming payloads inline |
+| Query local files | `file()`, `fileCluster()`, `filesystem()` | Reading CSV, TSV, JSON Lines, Parquet, Arrow, NumPy, Protobuf, MessagePack, or binary files under `user_files` |
+| Query remote datasets | `url()` | Streaming HTTP/HTTPS endpoints with automatic gzip or zstd decompression |
+| Parse inline literals | `format()` | Testing format parsers or parsing constant strings in SQL |
+| Export query results | `SELECT ... FORMAT <name>` or `--format` | Exporting text tables, delimited text, JSON Lines, or binary/columnar files |
+
+## Compression and Schema Inference
+
+- **Automatic decompression**: `file()`, `fileCluster()`, and `url()` detect `.gz`/`.gzip` (gzip) and `.zst`/`.zstd` (Zstandard) from the path suffix when compression is set to `auto` (the default). `file()` and `fileCluster()` also accept an explicit compression argument (`auto`, `none`, `gzip`, `zstd`).
+- **Automatic format detection**: When you omit the format argument in `file()` or `url()`, CoordinatorDB infers the format from the filename extension after stripping any compression suffix (for example, `events.jsonl.gz` resolves to `json_lines`).
+- **Bounded schema inference**: Most input formats infer column names and types automatically when you omit the `structure` argument. Inference reads a bounded preview (up to 8 MiB or 10,000 rows by default) and freezes the schema before streaming the data.
+- **Explicit schemas**: Pass a SQL column list such as `'id UInt64, name String'` whenever you want exact types, need to parse headerless binary/regexp inputs, or want to avoid an extra preview GET request in `url()`.
+
+> On `file()`, `url()`, and streaming `INSERT`, memory usage stays bounded by statement limits (`max_query_memory` and `max_input_temp_file_bytes`) rather than the total file size.
+
+## In This Section
+
+- [Inserting Data](insert.mdx) — All `INSERT` forms, batching, default columns, and engine publication rules.
+- [Data Formats](formats/overview.mdx) — All 21 built-in formats, capability matrix, and format settings.
+- [Data Sources](sources/overview.mdx) — Table functions for local files, HTTP(S) URLs, inline formatted data, streaming input, and multi-table `merge()`.
+
+## See Also
+
+- [INSERT Statement](../sql/statements/insert.mdx)
+- [Table Functions](../sql/functions/table_functions.mdx)
+- [system.data_formats](../sql/meta/data_formats.mdx)
+- [CLI Output Formats](../clients/cli/output_formats.mdx)
+- [HTTP Streaming](../clients/http/streaming.mdx)
+- [Playground Import](../clients/playground/import.mdx)
