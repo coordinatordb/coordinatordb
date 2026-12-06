@@ -29,8 +29,8 @@ mod tests;
 
 pub use column::{SystemAliasKind, SystemColumn, column_position};
 pub use context::{
-    ConnectionSource, OnReadCounts, PartSizes, SystemConnection, SystemContext, SystemDisk, SystemMutation,
-    SystemPart, SystemStoragePolicy, SystemTtlPartInfo, SystemTtlRangeInfo, Totals,
+    ConnectionSource, OnReadCounts, PartSizes, SystemConnection, SystemContext, SystemDisk,
+    SystemMutation, SystemPart, SystemStoragePolicy, SystemTtlPartInfo, SystemTtlRangeInfo, Totals,
 };
 /** A storage clause setting, as [`SystemContext::recorded_settings`] returns them. */
 pub use coordinator_sql::Setting;

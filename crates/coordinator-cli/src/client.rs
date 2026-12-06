@@ -12,7 +12,7 @@
  * `\G` select rendering on the client.
  *
  * The terminal uses `rustyline` for editing, server-backed completion, and
- * multiline history in `~/cdb-client-history`. `help` opens the manual and `exit`
+ * multiline history stored in `system.client_history`. `help` opens the manual and `exit`
  * leaves. Batch input may come from repeated queries, files, positional SQL, or
  * stdin; `--interactive` runs a batch prelude and then the REPL on the same session.
  *
@@ -43,12 +43,13 @@ use crate::connection_string::ConnectionString;
 use crate::console::{self, ConsoleCommand};
 use crate::error_line::OneLine;
 use crate::help::man::{self, Style};
-use crate::history::{self, HistoryFile};
+use crate::history::{self, HistoryTransport, ServerHistory};
 use crate::input::{self, InputBuffer};
 use crate::protocol::{
     ClientMetadata, PROTOCOL_VERSION, STATUS_ERROR, STATUS_OK, decode_completion, decode_error,
-    decode_hello, decode_result, message_size, read_frame, read_frame_with_limit,
-    write_completion_request_with_limit, write_hello_with_metadata, write_import_with_limit,
+    decode_hello, decode_history, decode_result, message_size, read_frame, read_frame_with_limit,
+    write_completion_request_with_limit, write_hello_with_metadata,
+    write_history_append_with_limit, write_history_load_with_limit, write_import_with_limit,
     write_insert_data, write_insert_end, write_insert_with_limit, write_query_settings_with_limit,
 };
 use crate::render::{Format, render, render_seekable};
@@ -245,10 +246,10 @@ fn run_piped(session: &mut Session) -> CliResult<bool> {
  * `database` (see [`prompts`]), and the session is its helper, so Tab asks the
  * server for completions.
  *
- * The history file is loaded first (see `history`). Each statement the session
- * sends and each `help` command becomes one entry of the history, and after every
- * input line, also the last one, the new entries are appended to the file in one
- * write, so a paste of many statements costs one write, not one per statement.
+ * Persisted history is loaded from `system.client_history` first (see `history`). Each
+ * statement the session sends and each `help` command becomes one entry of the history,
+ * and after every input line, also the last one, newly added entries are appended on the
+ * server in one request, so a paste of many statements costs one round trip.
  *
  * # Errors
  *
@@ -266,8 +267,8 @@ fn run_terminal(session: Session, database: &str) -> CliResult<()> {
         .build();
     let mut editor = Editor::<Session, DefaultHistory>::with_config(config)
         .map_err(|error| Error::report(&error))?;
+    let mut remote_history = ServerHistory::open(&session, editor.history_mut());
     editor.set_helper(Some(session));
-    let mut file = HistoryFile::open(editor.history_mut());
     let (prompt, continuation) = prompts(database);
     let mut out = RenderDestination::stdout();
     loop {
@@ -279,7 +280,10 @@ fn run_terminal(session: Session, database: &str) -> CliResult<()> {
             Err(ReadlineError::Eof) => {
                 writeln!(out)?;
                 let finished = session_of(&mut editor).finish(&mut out);
-                remember(&mut editor, &mut file)?;
+                remember(&mut editor, &mut remote_history, finished.is_ok())?;
+                if finished.is_ok() {
+                    remote_history.flush(session_of(&mut editor));
+                }
                 return finished.map(|_| ());
             }
             Err(ReadlineError::Interrupted) => return Ok(()),
@@ -289,10 +293,10 @@ fn run_terminal(session: Session, database: &str) -> CliResult<()> {
         // A paste or recalled multiline statement remains one submission.
         entry.push('\n');
         let fed = session_of(&mut editor).feed_entry(entry, &mut out);
-        // Saved before a fatal error ends the session: a statement the server
-        // never answered can be recalled in the next one.
-        remember(&mut editor, &mut file)?;
+        // Saved before a fatal error ends the session when the connection is still usable.
+        remember(&mut editor, &mut remote_history, fed.is_ok())?;
         if fed? == Step::Exit {
+            remote_history.flush(session_of(&mut editor));
             return Ok(());
         }
     }
@@ -307,25 +311,35 @@ fn session_of(editor: &mut Editor<Session, DefaultHistory>) -> &mut Session {
 
 /**
  * Move the entries the session collected (see [`Session::history`]) into the
- * editor's history, and append them to `file` (see `HistoryFile::save`, which
- * reports a failed write itself).
+ * editor's history, and append newly added entries to `system.client_history`
+ * when `persist` is true (see `ServerHistory::append`, which reports failures itself).
  *
  * # Errors
  *
  * None in practice: rustyline's in-memory history never fails to add an entry, but
  * its interface returns a `Result`.
  */
-fn remember(editor: &mut Editor<Session, DefaultHistory>, file: &mut HistoryFile) -> CliResult<()> {
+fn remember(
+    editor: &mut Editor<Session, DefaultHistory>,
+    store: &mut ServerHistory,
+    persist: bool,
+) -> CliResult<()> {
     let mut entries = session_of(editor).history.take().unwrap_or_default();
+    let mut appended = Vec::new();
     for entry in entries.drain(..) {
-        editor
+        if editor
             .history_mut()
-            .add_owned(entry)
-            .map_err(|error| Error::report(&error))?;
+            .add_owned(entry.clone())
+            .map_err(|error| Error::report(&error))?
+        {
+            appended.push(entry);
+        }
     }
     // The emptied vector goes back, so its capacity is reused by the next line.
     session_of(editor).history = Some(entries);
-    file.save(editor.history_mut());
+    if persist && !appended.is_empty() {
+        store.append(session_of(editor), &appended);
+    }
     Ok(())
 }
 
@@ -766,6 +780,88 @@ impl Session {
             .checked_sub(earlier.len())
             .filter(|&start| start <= pos && line.is_char_boundary(start))?;
         Some((start, candidates.into_iter().map(str::to_owned).collect()))
+    }
+}
+
+impl HistoryTransport for Session {
+    fn load_history(&self, limit: usize) -> Result<Vec<String>, String> {
+        let mut stream = &self.stream;
+        write_history_load_with_limit(&mut stream, limit, self.max_message_size)
+            .map_err(|e| OneLine(closed(e)).to_string())?;
+        let response = read_frame_with_limit(&mut stream, self.max_message_size)
+            .map_err(|e| OneLine(closed(e)).to_string())?
+            .ok_or_else(|| OneLine(server_closed()).to_string())?;
+        match response.split_first() {
+            Some((&STATUS_OK, body)) => decode_history(body)
+                .map(|entries| entries.into_iter().map(str::to_owned).collect())
+                .ok_or_else(|| OneLine(invalid_response()).to_string()),
+            Some((&STATUS_ERROR, body)) => {
+                let (_, text) = decode_error(body)
+                    .ok_or_else(|| OneLine(invalid_response()).to_string())?;
+                Err(OneLine(text).to_string())
+            }
+            _ => Err(OneLine(invalid_response()).to_string()),
+        }
+    }
+
+    fn append_history(&self, entries: &[String]) -> Result<(), String> {
+        let max_entry = self.max_message_size.saturating_sub(9);
+        let mut idx = 0;
+        while idx < entries.len() {
+            if entries[idx].is_empty() || entries[idx].len() > max_entry {
+                idx += 1;
+                continue;
+            }
+            let start = idx;
+            let mut used = 5usize; // kind + count
+            while idx < entries.len() {
+                let needed = 4usize.saturating_add(entries[idx].len());
+                if used.saturating_add(needed) > self.max_message_size {
+                    break;
+                }
+                used += needed;
+                idx += 1;
+            }
+            if idx == start {
+                idx += 1;
+                continue;
+            }
+            let chunk = &entries[start..idx];
+            let mut stream = &self.stream;
+            write_history_append_with_limit(&mut stream, chunk, self.max_message_size)
+                .map_err(|e| OneLine(closed(e)).to_string())?;
+            let response = read_frame_with_limit(&mut stream, self.max_message_size)
+                .map_err(|e| OneLine(closed(e)).to_string())?
+                .ok_or_else(|| OneLine(server_closed()).to_string())?;
+            match response.split_first() {
+                Some((&STATUS_OK, [])) => {}
+                Some((&STATUS_ERROR, body)) => {
+                    let (_, text) = decode_error(body)
+                        .ok_or_else(|| OneLine(invalid_response()).to_string())?;
+                    return Err(OneLine(text).to_string());
+                }
+                _ => return Err(OneLine(invalid_response()).to_string()),
+            }
+        }
+        Ok(())
+    }
+
+    fn flush_history(&self) -> Result<(), String> {
+        let mut stream = &self.stream;
+        write_history_append_with_limit(&mut stream, &[], self.max_message_size)
+            .map_err(|e| OneLine(closed(e)).to_string())?;
+        let response = read_frame_with_limit(&mut stream, self.max_message_size)
+            .map_err(|e| OneLine(closed(e)).to_string())?
+            .ok_or_else(|| OneLine(server_closed()).to_string())?;
+        match response.split_first() {
+            Some((&STATUS_OK, [])) => Ok(()),
+            Some((&STATUS_ERROR, body)) => {
+                let (_, text) = decode_error(body)
+                    .ok_or_else(|| OneLine(invalid_response()).to_string())?;
+                Err(OneLine(text).to_string())
+            }
+            _ => Err(OneLine(invalid_response()).to_string()),
+        }
     }
 }
 

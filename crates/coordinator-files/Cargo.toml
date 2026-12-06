@@ -12,6 +12,7 @@ coordinator-types = { path = "../coordinator-types" }
 # The snapshot pins of a database live with its files: one set per database, shared by
 # the connections of the process (see `FileStore::snapshots`).
 coordinator-snapshot = { path = "../coordinator-snapshot" }
+crc32c = "0.6.8"
 
 [target.'cfg(unix)'.dependencies]
 libc = { version = "0.2.191", default-features = false }

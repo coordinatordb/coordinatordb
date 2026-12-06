@@ -120,6 +120,14 @@ impl SqlEngine {
                 Ok(None)
             }
             Statement::Drop(drop) => {
+                if !drop.temporary
+                    && drop.kind == coordinator_sql::DropKind::Table
+                    && target_database(&self.current_name, &drop.name) == coordinator_system::DATABASE
+                    && drop.name.name == crate::system_logs::CLIENT_HISTORY_TABLE
+                    && let Some(logs) = self.system_logs.as_ref()
+                {
+                    logs.clear_client_history_buffer();
+                }
                 self.exec_drop(drop)?;
                 Ok(None)
             }
@@ -130,6 +138,12 @@ impl SqlEngine {
                 Ok(None)
             }
             Statement::Truncate { table, if_exists } => {
+                if target_database(&self.current_name, table) == coordinator_system::DATABASE
+                    && table.name == crate::system_logs::CLIENT_HISTORY_TABLE
+                    && let Some(logs) = self.system_logs.as_ref()
+                {
+                    logs.clear_client_history_buffer();
+                }
                 self.exec_truncate(table, *if_exists)?;
                 Ok(None)
             }

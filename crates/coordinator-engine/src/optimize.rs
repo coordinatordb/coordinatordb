@@ -63,6 +63,24 @@ impl SqlEngine {
         action: SystemAction,
         table: Option<&QualifiedName>,
     ) -> Result<()> {
+        if action == SystemAction::FlushLogs {
+            if let Some(table) = table {
+                let db = self.alter_target_db(table)?;
+                if db == coordinator_types::DatabaseId::SYSTEM
+                    && table.name == crate::system_logs::CLIENT_HISTORY_TABLE
+                {
+                    return self.flush_system_logs_now(true);
+                }
+                if self.snapshot.table_in(db, &table.name)?.is_none() {
+                    return Err(no_such_table(&table.name));
+                }
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    format!("Table {} is not a system log table", table.name),
+                ));
+            }
+            return self.flush_system_logs_now(true);
+        }
         let table_id = match table {
             Some(table) => {
                 let db = self.alter_target_db(table)?;
@@ -83,6 +101,7 @@ impl SqlEngine {
                 maintenance.start(table_id);
                 self.plan_tables(table_id);
             }
+            SystemAction::FlushLogs => unreachable!("handled above"),
         }
 
         Ok(())

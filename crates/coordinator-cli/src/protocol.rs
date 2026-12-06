@@ -19,6 +19,10 @@
  * * [`REQUEST_COMPLETE`] - a 4-byte big-endian cursor offset in bytes, then the text
  *   of the statement being typed in UTF-8. The server completes the word that ends
  *   at the cursor (see `complete`).
+ * * [`REQUEST_HISTORY_LOAD`] - a 4-byte big-endian limit; the server returns the
+ *   authenticated user's newest entries from `system.client_history`, oldest first.
+ * * [`REQUEST_HISTORY_APPEND`] - a 4-byte big-endian entry count followed by
+ *   length-prefixed UTF-8 commands; the server appends them to `system.client_history`.
  *
  * A response payload is one status byte, then the body. After [`STATUS_OK`]:
  *
@@ -99,16 +103,14 @@ pub const MIN_FRAME: usize = 1024;
 /**
  * The protocol version this build speaks. It changes whenever a frame layout or the
  * meaning of a kind or status byte changes; client and server must speak the same
- * version. Version 11 adds authenticated user and password fields to HELLO after
- * the client process metadata and before the trailing database. Single statements,
- * typed request settings, streaming formatted INSERT frames, and typed RowBinary
- * results are unchanged; error responses keep their permanent numeric codes and text.
+ * version. Version 12 adds [`REQUEST_HISTORY_LOAD`] and [`REQUEST_HISTORY_APPEND`] so
+ * interactive client history is stored in `system.client_history` inside the database.
  *
  * Keep the error response layout (see [`error_response`]) in every later version:
  * a server refuses a hello of another version with an error response, and the
  * client can print that refusal only if it can still read it.
  */
-pub const PROTOCOL_VERSION: u32 = 11;
+pub const PROTOCOL_VERSION: u32 = 12;
 
 /** A byte count in the largest binary unit that keeps the number at least one. */
 pub(crate) fn binary_size(bytes: u64) -> String {
@@ -174,6 +176,10 @@ pub const REQUEST_INSERT_DATA: u8 = 5;
 pub const REQUEST_INSERT_END: u8 = 6;
 /** Request kind: import a previously uploaded Playground file in this native session. */
 pub const REQUEST_IMPORT: u8 = 7;
+/** Request kind: load the authenticated user's persisted history from `system.client_history`. */
+pub const REQUEST_HISTORY_LOAD: u8 = 8;
+/** Request kind: append commands to `system.client_history` for the authenticated user. */
+pub const REQUEST_HISTORY_APPEND: u8 = 9;
 
 /** Response status: the request succeeded; the rest is its result. */
 pub const STATUS_OK: u8 = 0;
@@ -216,6 +222,10 @@ pub enum Request<'a> {
         text: &'a str,
         cursor: usize,
     },
+    /** Load up to `limit` newest history entries for this session's user. */
+    HistoryLoad { limit: usize },
+    /** Append interactive commands to `system.client_history` for this session's user. */
+    HistoryAppend(Vec<&'a str>),
     /**
      * Open the session: the client speaks protocol version `protocol`, `client_name`
      * identifies its application, `client_version` is its release (`0.1.0`), and
@@ -525,6 +535,52 @@ pub fn write_completion_request_with_limit(
     )
 }
 
+/** Send a [`REQUEST_HISTORY_LOAD`] frame asking for at most `limit` newest entries. */
+pub fn write_history_load_with_limit(
+    writer: &mut impl Write,
+    limit: usize,
+    max_message: usize,
+) -> io::Result<()> {
+    let limit = u32::try_from(limit).unwrap_or(u32::MAX).to_be_bytes();
+    write_parts(
+        writer,
+        &[&[REQUEST_HISTORY_LOAD], &limit],
+        ErrorCode::RequestTooLarge,
+        max_message,
+    )
+}
+
+/**
+ * Send a [`REQUEST_HISTORY_APPEND`] frame with `entries` in chronological order.
+ *
+ * # Errors
+ *
+ * [`io::ErrorKind::InvalidInput`] wrapping [`ErrorCode::RequestTooLarge`] when the
+ * encoded payload exceeds `max_message`; nothing is written then.
+ */
+pub fn write_history_append_with_limit(
+    writer: &mut impl Write,
+    entries: &[String],
+    max_message: usize,
+) -> io::Result<()> {
+    let total = 1usize
+        .saturating_add(4)
+        .saturating_add(entries.iter().map(|e| 4usize.saturating_add(e.len())).sum());
+    if total > max_message {
+        let error = Error::new(ErrorCode::RequestTooLarge, frame_too_large(max_message));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, error));
+    }
+    let count = u32::try_from(entries.len()).unwrap_or(u32::MAX);
+    let mut payload = Vec::with_capacity(total);
+    payload.push(REQUEST_HISTORY_APPEND);
+    payload.extend_from_slice(&count.to_be_bytes());
+    for entry in entries {
+        payload.extend_from_slice(&(entry.len() as u32).to_be_bytes());
+        payload.extend_from_slice(entry.as_bytes());
+    }
+    write_parts(writer, &[&payload], ErrorCode::RequestTooLarge, max_message)
+}
+
 /**
  * Write one frame whose payload is the concatenation of `parts`, and flush it.
  *
@@ -705,6 +761,19 @@ pub fn decode_request(payload: &[u8]) -> Result<Request<'_>, Error> {
                 return Err(invalid("invalid completion request"));
             }
             Ok(Request::Complete { text, cursor })
+        }
+        REQUEST_HISTORY_LOAD => {
+            let Ok(limit) = <[u8; 4]>::try_from(body) else {
+                return Err(invalid("invalid history request"));
+            };
+            Ok(Request::HistoryLoad {
+                limit: u32::from_be_bytes(limit) as usize,
+            })
+        }
+        REQUEST_HISTORY_APPEND => {
+            let entries =
+                decode_history(body).ok_or_else(|| invalid("invalid history request"))?;
+            Ok(Request::HistoryAppend(entries))
         }
         REQUEST_HELLO => {
             let (protocol, body) = body
@@ -977,6 +1046,62 @@ pub fn decode_completion(body: &[u8]) -> Option<(usize, Vec<&str>)> {
         candidates.split('\n').collect()
     };
     Some((u32::from_be_bytes(*start) as usize, candidates))
+}
+
+/**
+ * Build the success response to [`REQUEST_HISTORY_LOAD`]: [`STATUS_OK`], the 4-byte
+ * big-endian entry count, then length-prefixed UTF-8 entries oldest first.
+ *
+ * If all `entries` do not fit in `max_message`, the oldest entries are dropped so the
+ * newest suffix fits in one frame.
+ */
+pub fn history_response_with_limit(entries: &[String], max_message: usize) -> Vec<u8> {
+    let mut used = 5usize; // STATUS_OK + count
+    let mut start = entries.len();
+    for (idx, entry) in entries.iter().enumerate().rev() {
+        let needed = 4usize.saturating_add(entry.len());
+        if used.saturating_add(needed) > max_message {
+            break;
+        }
+        used += needed;
+        start = idx;
+    }
+    let kept = &entries[start..];
+    let mut payload = Vec::with_capacity(used);
+    payload.push(STATUS_OK);
+    payload.extend_from_slice(&(kept.len() as u32).to_be_bytes());
+    for entry in kept {
+        payload.extend_from_slice(&(entry.len() as u32).to_be_bytes());
+        payload.extend_from_slice(entry.as_bytes());
+    }
+    payload
+}
+
+/** Build the success response to [`REQUEST_HISTORY_APPEND`]: a single [`STATUS_OK`] byte. */
+pub fn history_append_response() -> Vec<u8> {
+    vec![STATUS_OK]
+}
+
+/**
+ * Decode a length-prefixed list of UTF-8 history entries (used for both
+ * [`REQUEST_HISTORY_APPEND`] bodies and [`REQUEST_HISTORY_LOAD`] response bodies).
+ */
+pub fn decode_history(body: &[u8]) -> Option<Vec<&str>> {
+    let (count, mut rest) = body.split_first_chunk::<4>()?;
+    let count = u32::from_be_bytes(*count) as usize;
+    // Each entry occupies at least 4 bytes for its length prefix.
+    if count > rest.len() / 4 {
+        return None;
+    }
+    let mut entries = Vec::with_capacity(count);
+    for _ in 0..count {
+        let (len, tail) = rest.split_first_chunk::<4>()?;
+        let len = u32::from_be_bytes(*len) as usize;
+        let (raw, tail) = tail.split_at_checked(len)?;
+        entries.push(std::str::from_utf8(raw).ok()?);
+        rest = tail;
+    }
+    rest.is_empty().then_some(entries)
 }
 
 /**
@@ -1453,7 +1578,7 @@ mod tests {
         });
         assert_eq!(
             payload,
-            b"\x02\x00\x00\x00\x0b\x00\x050.1.0\x00\x03cli\
+            b"\x02\x00\x00\x00\x0c\x00\x050.1.0\x00\x03cli\
               \x00\x02\x00\x04\x00\x05\x00\x00\x00\x00\x00\x00\x00\x2a\
               oshostagent\x00\x05alice\x00\x06secretdefault"
         );
@@ -1474,7 +1599,7 @@ mod tests {
         let response = hello_response("0.1.0", "data", MAX_FRAME as u32);
         assert_eq!(
             response,
-            b"\x00\x00\x00\x00\x0b\x01\x00\x00\x00\x00\x050.1.0data"
+            b"\x00\x00\x00\x00\x0c\x01\x00\x00\x00\x00\x050.1.0data"
         );
         let hello = ServerHello {
             protocol: PROTOCOL_VERSION,
@@ -1514,7 +1639,7 @@ mod tests {
     fn malformed_requests_are_protocol_errors() {
         for (payload, message) in [
             (&b""[..], "empty request"),
-            (b"\x08SELECT 1", "unknown request kind"),
+            (b"\x0aSELECT 1", "unknown request kind"),
             (b"\x00\xFF", "SQL must be UTF-8"),
             (b"\x01\x00\x00", "invalid completion request"),
             // The cursor is past the end, then inside the two-byte `é`.
@@ -1524,12 +1649,14 @@ mod tests {
                 "invalid completion request",
             ),
             (b"\x02\x00\x00", "invalid hello request"),
-            (b"\x02\x00\x00\x00\x0b\xFF", "invalid hello request"),
-            (b"\x02\x00\x00\x00\x0b\x00\x010", "invalid hello request"),
+            (b"\x02\x00\x00\x00\x0c\xFF", "invalid hello request"),
+            (b"\x02\x00\x00\x00\x0c\x00\x010", "invalid hello request"),
             (
-                b"\x02\x00\x00\x00\x0b\x00\x010\x00\x01\xFF",
+                b"\x02\x00\x00\x00\x0c\x00\x010\x00\x01\xFF",
                 "invalid hello request",
             ),
+            (b"\x08\x00\x00", "invalid history request"),
+            (b"\x09\x00\x00\x00\x01\x00\x00\x00\x05hi", "invalid history request"),
         ] {
             let error = decode_request(payload).unwrap_err();
             assert_eq!(
@@ -1606,6 +1733,35 @@ mod tests {
         let empty = completion_response(3, &[]);
         assert_eq!(decode_completion(&empty[1..]), Some((3, vec![])));
         assert_eq!(decode_completion(b"\x00\x00"), None);
+    }
+
+    #[test]
+    fn history_frames_round_trip_and_respect_limit() {
+        let mut wire = Vec::new();
+        write_history_load_with_limit(&mut wire, 250, MAX_FRAME).unwrap();
+        let frame = read_frame(&mut wire.as_slice()).unwrap().unwrap();
+        assert_eq!(decode_request(&frame).unwrap(), Request::HistoryLoad { limit: 250 });
+
+        let entries = vec!["SELECT 1,\n  2".to_owned(), "help exit".to_owned()];
+        wire.clear();
+        write_history_append_with_limit(&mut wire, &entries, MAX_FRAME).unwrap();
+        let frame = read_frame(&mut wire.as_slice()).unwrap().unwrap();
+        assert_eq!(
+            decode_request(&frame).unwrap(),
+            Request::HistoryAppend(vec!["SELECT 1,\n  2", "help exit"])
+        );
+
+        let full = history_response_with_limit(&entries, MAX_FRAME);
+        assert_eq!(full[0], STATUS_OK);
+        assert_eq!(
+            decode_history(&full[1..]),
+            Some(vec!["SELECT 1,\n  2", "help exit"])
+        );
+
+        // A small frame limit keeps only the newest entries that fit.
+        let trimmed = history_response_with_limit(&entries, 5 + 4 + "help exit".len());
+        assert_eq!(decode_history(&trimmed[1..]), Some(vec!["help exit"]));
+        assert_eq!(decode_history(b"\x00\x00"), None);
     }
 
     /** Every row of `result`, decoded. */

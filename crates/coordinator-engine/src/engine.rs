@@ -1,6 +1,7 @@
 /*! A connection over the server's shared Atomic catalog and independent table handles. */
 use crate::background::MaintenanceUser;
 use crate::context::ServerContext;
+use crate::system_logs::SystemLogService;
 use crate::{Engine, builtin_registry};
 use coordinator_catalog::{
     AtomicCatalog, Catalog, CatalogSnapshot, StorageBinder, TemporaryCatalog,
@@ -9,7 +10,9 @@ use coordinator_exec::{
     Executor, PlannedFills, PlannedTtls, Reservation, Runtime, StreamingExecutor, row_bytes,
 };
 use coordinator_fileformat::input::InputRecord;
-use coordinator_files::{DatabaseDir, DiskFiles, DiskRegistry, FileStore, MemFiles, RecoveryFiles};
+use coordinator_files::{
+    ContainerConfig, ContainerStore, DatabaseDir, DiskRegistry, FileStore, MemFiles, RecoveryFiles,
+};
 use coordinator_plan::{AllowAll, Plan, QueryPlanner, SelectAccess, StatementAccess};
 use coordinator_sql::{StatementPrefix, parse};
 use coordinator_storage::{
@@ -41,6 +44,8 @@ pub struct SqlEngine {
     pub(crate) stream_plan: Option<Plan>,
     /** External-input services shared by every planning probe of the running statement. */
     pub(crate) statement_input: Option<Arc<coordinator_functions::TableFunctionBindResources>>,
+    /** Buffered persistent system log tables (absent on internal helper sessions). */
+    pub(crate) system_logs: Option<Arc<SystemLogService>>,
 }
 
 struct InputBatch {
@@ -94,6 +99,7 @@ impl SqlEngine {
         Self::open_directory(path, registry, config)
     }
     fn configure(config: &crate::EngineConfig) -> Result<()> {
+        config.client_history.validate()?;
         crate::background::configure_pool(
             config.background_threads,
             config.background_tasks_per_thread,
@@ -106,7 +112,10 @@ impl SqlEngine {
         config: crate::EngineConfig,
     ) -> Result<Self> {
         config.storage.validate()?;
-        let directory = Arc::new(DatabaseDir::open(path)?);
+        let directory = Arc::new(DatabaseDir::open_with_segment_size(
+            path,
+            config.max_segment_size,
+        )?);
         let mut additional = BTreeMap::new();
         let mut disk_paths = BTreeMap::new();
         for disk in &config.storage.disks {
@@ -122,11 +131,14 @@ impl SqlEngine {
             disk_paths.insert(disk.name.clone(), disk.path.clone());
             additional.insert(
                 disk.name.clone(),
-                Arc::new(DiskFiles::sharing(
+                Arc::new(ContainerStore::open(
                     &disk.path,
+                    ContainerConfig {
+                        max_segment_size: config.max_segment_size,
+                    },
                     Arc::clone(directory.snapshots()),
                     Arc::clone(directory.caches()),
-                )) as Arc<dyn FileStore>,
+                )?) as Arc<dyn FileStore>,
             );
         }
         let files = Arc::new(
@@ -142,7 +154,7 @@ impl SqlEngine {
             config,
         )?;
         directory.recover_once(|| {
-            let scratch = directory.dir().join("tmp");
+            let scratch = coordinator_types::database_temp_dir(directory.dir(), "tmp");
             if scratch.exists() {
                 std::fs::remove_dir_all(scratch)?;
             }
@@ -158,7 +170,10 @@ impl SqlEngine {
         config: crate::EngineConfig,
     ) -> Result<Self> {
         let planner = QueryPlanner::new();
-        let files = RecoveryFiles::new(files, root.clone()) as Arc<dyn FileStore>;
+        let files: Arc<dyn FileStore> = match config.recovery_journal.clone() {
+            Some(journal_root) => RecoveryFiles::new(files, Some(journal_root)) as Arc<dyn FileStore>,
+            None => files,
+        };
         files.caches().get_with(|| crate::memory::server_memory());
         let catalog = AtomicCatalog::open(
             Arc::clone(&files),
@@ -173,7 +188,14 @@ impl SqlEngine {
             .unwrap_or(DatabaseId::DEFAULT);
         let current_name: Arc<str> = Arc::from("default");
         let snapshot = snapshot.in_database(current, Arc::clone(&current_name));
-        let session = StorageSession::new(Arc::clone(&registry), files);
+        let session = StorageSession::new(Arc::clone(&registry), Arc::clone(&files));
+        let system_logs = SystemLogService::new(
+            config.client_history.clone(),
+            &catalog,
+            &files,
+            &registry,
+            planner.clone(),
+        );
         let request_defaults = coordinator_exec::QuerySettings {
             max_query_time: config.max_query_time,
             max_sort_memory: config.max_sort_memory,
@@ -182,7 +204,7 @@ impl SqlEngine {
         };
         let mut rt = Runtime::with_config(crate::memory::server_memory(), request_defaults.clone());
         if let Some(root) = &root {
-            rt.set_spill_root(&root.join("tmp"));
+            rt.set_spill_root(&coordinator_types::database_temp_dir(root, "tmp"));
         }
         let mut engine = Self {
             catalog,
@@ -202,6 +224,7 @@ impl SqlEngine {
             input_batch: None,
             stream_plan: None,
             statement_input: None,
+            system_logs: Some(system_logs),
         };
         engine.install_compilers();
         if root.is_none() {
@@ -243,7 +266,80 @@ impl SqlEngine {
             input_batch: None,
             stream_plan: None,
             statement_input: None,
+            system_logs: shared.system_logs.clone(),
         })
+    }
+
+    /**
+     * Create a lightweight internal session with full access and no maintenance or
+     * scheduler ownership, used by background system log flushers and readers.
+     */
+    pub(crate) fn open_internal(
+        catalog: Arc<AtomicCatalog>,
+        files: Arc<dyn FileStore>,
+        registry: Arc<EngineRegistry>,
+        planner: QueryPlanner,
+    ) -> Result<Self> {
+        let temporary = TemporaryCatalog::default();
+        let snapshot = catalog.snapshot(DatabaseId::DEFAULT, &temporary);
+        let current = snapshot
+            .db_of_schema("default")?
+            .unwrap_or(DatabaseId::DEFAULT);
+        let current_name: Arc<str> = Arc::from("default");
+        let snapshot = snapshot.in_database(current, Arc::clone(&current_name));
+        let session = StorageSession::new(Arc::clone(&registry), files);
+        let request_defaults = coordinator_exec::QuerySettings::default();
+        let rt = Runtime::with_config(crate::memory::server_memory(), request_defaults.clone());
+        let engine = Self {
+            catalog,
+            snapshot,
+            temporary,
+            current,
+            current_name,
+            session,
+            registry,
+            planner,
+            access: Arc::new(AllowAll),
+            executor: StreamingExecutor,
+            rt,
+            request_defaults,
+            overridden_settings: HashSet::new(),
+            maintenance: Vec::new(),
+            input_batch: None,
+            stream_plan: None,
+            statement_input: None,
+            system_logs: None,
+        };
+        engine.install_compilers();
+        Ok(engine)
+    }
+
+    /** Flush buffered `system.client_history` rows when `source` references the table. */
+    pub(crate) fn flush_client_history_if_read(&self, source: &str) {
+        if let Some(logs) = self.system_logs.as_ref()
+            && logs.has_pending()
+            && source.contains(crate::system_logs::CLIENT_HISTORY_TABLE)
+        {
+            let _ = logs.flush_with_components(
+                &self.catalog,
+                self.session.shared_files(),
+                &self.registry,
+                false,
+            );
+        }
+    }
+
+    /** Flush all buffered system logs synchronously, optionally ensuring tables exist. */
+    pub(crate) fn flush_system_logs_now(&self, ensure_empty_table: bool) -> Result<()> {
+        if let Some(logs) = self.system_logs.as_ref() {
+            logs.flush_with_components(
+                &self.catalog,
+                self.session.shared_files(),
+                &self.registry,
+                ensure_empty_table,
+            )?;
+        }
+        Ok(())
     }
 
     pub(crate) fn refresh_snapshot(&mut self) {
@@ -318,6 +414,7 @@ impl SqlEngine {
             .cloned()
             .collect();
         let request_settings = crate::settings::with_settings(session_settings.clone(), &request)?;
+        self.flush_client_history_if_read(source);
         self.session.end_statement();
         self.session.pin_snapshot();
         self.refresh_snapshot();
@@ -853,6 +950,15 @@ impl SqlEngine {
 
 impl Drop for SqlEngine {
     fn drop(&mut self) {
+        if let Some(logs) = self.system_logs.take()
+            && Arc::strong_count(&logs) == 1
+        {
+            logs.shutdown_with_components(
+                &self.catalog,
+                self.session.shared_files(),
+                &self.registry,
+            );
+        }
         self.session.abort_statement();
         self.session.end_statement();
         self.session.unpin_snapshot();
@@ -995,5 +1101,37 @@ impl Engine for SqlEngine {
 
     fn abort_batch(&mut self) {
         self.abort_batch();
+    }
+
+    fn ensure_system_logs(&mut self) -> Result<()> {
+        if let Some(logs) = self.system_logs.clone() {
+            logs.ensure_tables(self)?;
+        }
+        Ok(())
+    }
+
+    fn flush_system_logs(&self) -> Result<()> {
+        self.flush_system_logs_now(false)
+    }
+
+    fn load_client_history(&self, user: &str, limit: usize) -> Result<Vec<String>> {
+        match self.system_logs.as_ref() {
+            Some(logs) => logs.load_client_history(self, user, limit),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn append_client_history(
+        &self,
+        user: &str,
+        commands: &[&str],
+        recorded_at: u64,
+    ) -> Result<usize> {
+        match self.system_logs.as_ref() {
+            Some(logs) => {
+                logs.append_client_history(self, user, self.current_name(), recorded_at, commands)
+            }
+            None => Ok(0),
+        }
     }
 }

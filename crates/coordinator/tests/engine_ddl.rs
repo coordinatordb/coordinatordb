@@ -304,8 +304,8 @@ impl TempDir {
         TempDir(path)
     }
 
-    fn table_dir(&self, id: u128) -> PathBuf {
-        self.0.join(coordinator_types::table_data_path(id))
+    fn table_dir(&self, id: u128) -> test_paths::StorePath {
+        test_paths::StorePath::new(&self.0, coordinator_types::table_data_path(id))
     }
 }
 
@@ -356,7 +356,7 @@ fn create_makes_an_empty_directory_and_drop_removes_it() {
     );
     assert!(dir.table_dir(id).join("data").is_file());
     assert_eq!(
-        std::fs::read(dir.table_dir(id).join("len")).unwrap(),
+        dir.table_dir(id).join("len").read().unwrap(),
         0u64.to_le_bytes()
     );
 
@@ -512,9 +512,9 @@ fn the_first_open_of_a_process_recovers_each_engines_committed_files() {
     log.take();
 
     let data = dir.table_dir(id).join("data");
-    let mut bytes = std::fs::read(&data).unwrap();
+    let mut bytes = data.read().unwrap();
     bytes.extend_from_slice(&9i64.to_le_bytes());
-    std::fs::write(&data, &bytes).unwrap();
+    data.write(&bytes).unwrap();
 
     let mut a = open(&dir.0, &log);
     assert_eq!(
@@ -523,7 +523,7 @@ fn the_first_open_of_a_process_recovers_each_engines_committed_files() {
         "recover is called with the engine's tables only"
     );
     assert_eq!(
-        std::fs::metadata(&data).unwrap().len(),
+        data.len().unwrap(),
         8,
         "the file is cut back to its committed length"
     );

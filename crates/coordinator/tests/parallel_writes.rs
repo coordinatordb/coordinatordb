@@ -243,15 +243,9 @@ fn deletes_beside_background_merges_remove_exactly_their_rows() {
         .expect("one table directory");
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        let parts: Vec<String> = std::fs::read_dir(&table_dir)
-            .expect("the table")
-            .map(|entry| {
-                entry
-                    .expect("an entry")
-                    .file_name()
-                    .to_string_lossy()
-                    .into_owned()
-            })
+        let parts: Vec<String> = table_dir
+            .list()
+            .into_iter()
             .filter(|name| !name.starts_with("mutation_"))
             .collect();
         if parts.len() == 1 {

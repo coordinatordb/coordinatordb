@@ -17,16 +17,25 @@ mod memory;
 mod optimize;
 mod registry;
 mod resolve;
+mod scheduler;
 mod settings;
 mod show;
 mod stream;
 mod system_db;
+mod system_logs;
 
 pub use context::ServerContext;
 pub use coordinator_storage::EngineRegistry;
 pub use registry::{builtin_registry, builtin_registry_with_config};
+pub use scheduler::{ScheduledHandle, schedule_periodic};
 pub use settings::{
     QUERY_SETTINGS, format_options_with_settings, is_query_setting, parse_query_setting,
+};
+pub use system_logs::{
+    CLIENT_HISTORY_TABLE, ClientHistoryConfig, DEFAULT_CLIENT_HISTORY_FLUSH_BATCH_SIZE,
+    DEFAULT_CLIENT_HISTORY_FLUSH_INTERVAL_MS, DEFAULT_CLIENT_HISTORY_TTL_DAYS,
+    DEFAULT_MAX_CLIENT_HISTORY_ENTRIES, DEFAULT_MAX_CLIENT_HISTORY_ENTRIES as MAX_CLIENT_HISTORY_ENTRIES,
+    MIN_CLIENT_HISTORY_FLUSH_INTERVAL_MS,
 };
 
 // The owned component seams the engine routes through, re-exported so the whole
@@ -65,6 +74,12 @@ pub struct EngineConfig {
     pub max_group_by_memory: u64,
     /** Named local disks, volumes, and storage policies. */
     pub storage: coordinator_files::StorageConfig,
+    /** Maximum size in bytes of each `data-N` segment file (default 1 GiB). */
+    pub max_segment_size: u64,
+    /** Optional directory for the physical PITR recovery journal; `None` disables it. */
+    pub recovery_journal: Option<std::path::PathBuf>,
+    /** Configuration for the persistent `system.client_history` `MergeColumns` log table. */
+    pub client_history: ClientHistoryConfig,
 }
 
 impl Default for EngineConfig {
@@ -79,6 +94,9 @@ impl Default for EngineConfig {
             max_sort_memory: 0,
             max_group_by_memory: 0,
             storage: coordinator_files::StorageConfig::default(),
+            max_segment_size: coordinator_files::DEFAULT_MAX_SEGMENT_SIZE,
+            recovery_journal: None,
+            client_history: ClientHistoryConfig::default(),
         }
     }
 }
@@ -214,6 +232,46 @@ pub trait Engine {
     fn finish_batch(&mut self) -> Result<()>;
 
     fn abort_batch(&mut self);
+
+    /**
+     * Ensure configured system log tables (such as `system.client_history`) exist and
+     * start their periodic background flush schedule.
+     */
+    fn ensure_system_logs(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    /** Flush all buffered system log tables to disk synchronously. */
+    fn flush_system_logs(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /**
+     * Load up to `limit` newest entries of `system.client_history` for `user`, oldest first.
+     *
+     * # Errors
+     *
+     * `IO_ERROR` or `FORMAT_ERROR` if stored history cannot be read.
+     */
+    fn load_client_history(&self, _user: &str, _limit: usize) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    /**
+     * Append `commands` to `system.client_history` for `user` in the session's current database.
+     *
+     * # Errors
+     *
+     * `IO_ERROR` or `FORMAT_ERROR` if stored history cannot be persisted.
+     */
+    fn append_client_history(
+        &self,
+        _user: &str,
+        _commands: &[&str],
+        _recorded_at: u64,
+    ) -> Result<usize> {
+        Ok(0)
+    }
 }
 
 pub fn open(path: &Path) -> Result<Box<dyn Engine>> {

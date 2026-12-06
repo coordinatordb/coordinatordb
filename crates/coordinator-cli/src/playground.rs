@@ -307,8 +307,7 @@ pub(crate) struct PlaygroundManager {
     max_file_size: u64,
     sessions: Mutex<HashMap<String, Arc<ConsoleSession>>>,
     uploads: Mutex<HashMap<String, PendingImport>>,
-    stopping: Arc<AtomicBool>,
-    reaper: Mutex<Option<thread::JoinHandle<()>>>,
+    reaper: Mutex<Option<coordinator::ScheduledHandle>>,
 }
 
 impl PlaygroundManager {
@@ -320,33 +319,31 @@ impl PlaygroundManager {
         tls_ca: Option<PathBuf>,
         max_file_size: u64,
     ) -> Result<Arc<Self>, Error> {
-        let root = database.join("playground");
-        std::fs::create_dir_all(&root)?;
+        let root = coordinator_types::database_temp_dir(database, "playground");
+        let files_root =
+            coordinator_types::database_temp_dir(database, "playground-files").join(".playground");
         let manager = Arc::new(Self {
             executable: std::env::current_exe()?,
             native,
             root,
-            files_root: database.join("user_files/.playground"),
+            files_root,
             ask_password,
             tls_ca,
             max_file_size,
             sessions: Mutex::new(HashMap::new()),
             uploads: Mutex::new(HashMap::new()),
-            stopping: Arc::new(AtomicBool::new(false)),
             reaper: Mutex::new(None),
         });
         let weak: Weak<Self> = Arc::downgrade(&manager);
-        let stopping = Arc::clone(&manager.stopping);
-        let reaper = thread::Builder::new()
-            .name("playground-reaper".to_owned())
-            .spawn(move || {
-                while !stopping.load(Ordering::Acquire) {
-                    if let Some(manager) = weak.upgrade() {
-                        manager.reap();
-                    }
-                    thread::sleep(Duration::from_secs(1));
+        let reaper = coordinator::schedule_periodic(
+            "playground-reaper",
+            Duration::from_secs(1),
+            move || {
+                if let Some(manager) = weak.upgrade() {
+                    manager.reap();
                 }
-            })?;
+            },
+        );
         *manager
             .reaper
             .lock()
@@ -639,14 +636,13 @@ impl PlaygroundManager {
 
 impl Drop for PlaygroundManager {
     fn drop(&mut self) {
-        self.stopping.store(true, Ordering::Release);
         let reaper = self
             .reaper
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         if let Some(reaper) = reaper {
-            let _ = reaper.join();
+            reaper.stop();
         }
         self.sessions
             .lock()

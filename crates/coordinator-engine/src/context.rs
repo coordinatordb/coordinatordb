@@ -1,6 +1,7 @@
 /*! Immutable server-wide state shared by lightweight SQL sessions. */
 
 use crate::engine::SqlEngine;
+use crate::system_logs::SystemLogService;
 use coordinator_catalog::AtomicCatalog;
 use coordinator_exec::QuerySettings;
 use coordinator_files::FileStore;
@@ -25,6 +26,17 @@ pub(crate) struct Shared {
     pub(crate) spill_root: Option<PathBuf>,
     pub(crate) settings: QuerySettings,
     pub(crate) connections: Option<Arc<dyn ConnectionSource>>,
+    pub(crate) system_logs: Option<Arc<SystemLogService>>,
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        if let Some(logs) = self.system_logs.as_ref()
+            && Arc::strong_count(logs) == 1
+        {
+            logs.shutdown_with_components(&self.catalog, &self.files, &self.registry);
+        }
+    }
 }
 
 impl ServerContext {
@@ -38,6 +50,7 @@ impl ServerContext {
                 spill_root: engine.rt.temporary_root(),
                 settings: engine.rt.query_settings().clone(),
                 connections: engine.rt.connection_source_shared(),
+                system_logs: engine.system_logs.clone(),
             }),
         }
     }

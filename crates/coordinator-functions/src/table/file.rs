@@ -63,17 +63,25 @@ fn bind_file(
     host: &dyn TableFunctionBindContext,
 ) -> Result<BoundTableFunction> {
     let resources = host.resources();
-    let root = host.user_files_root().ok_or_else(|| {
+    let paths = constant_paths(&args[0])?;
+    for path in &paths {
+        super::check_playground_path(host, path)?;
+    }
+    let playground_only = !paths.is_empty() && paths.iter().all(|path| super::is_playground_path(path));
+    let root = if playground_only {
+        host.playground_files_root()
+            .filter(|root| root.exists())
+            .or_else(|| host.user_files_root())
+    } else {
+        host.user_files_root()
+    }
+    .ok_or_else(|| {
         Error::new(
             ErrorCode::ConfigurationError,
             "Local file sources require a configured data directory",
         )
     })?;
     let root = root.canonicalize()?;
-    let paths = constant_paths(&args[0])?;
-    for path in &paths {
-        super::check_playground_path(host, path)?;
-    }
     let format = match args.get(1) {
         Some(arg) => InputFormat::resolve(&constant_name(arg)?)?,
         None => InputFormat::for_path(paths.first().map(String::as_str).unwrap_or_default())?,

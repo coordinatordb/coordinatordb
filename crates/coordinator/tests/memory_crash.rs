@@ -200,7 +200,7 @@ fn every_snapshot_abort_boundary_leaves_one_complete_authoritative_file() {
     }
 }
 
-fn journal(dir: &Dir) -> PathBuf {
+fn journal(dir: &Dir) -> test_paths::StorePath {
     let mut db = dir.open();
     test_paths::table_path(&mut db, &dir.0, "t").join("memory.bin")
 }
@@ -218,19 +218,14 @@ fn every_truncated_tail_offset_is_removed_and_the_journal_reused() {
         db.execute("INSERT INTO t VALUES (3, 'c')").expect("second");
     }
     let path = journal(&dir);
-    let original = std::fs::read(&path).expect("journal");
+    let original = path.read().expect("journal");
     let second = 64 + u64_at(&original, 64) as usize;
     for cut in second..original.len() {
-        std::fs::write(&path, &original).expect("restore");
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .expect("open tail")
-            .set_len(cut as u64)
-            .expect("truncate");
+        path.write(&original).expect("restore");
+        path.set_len(cut as u64).expect("truncate");
         let mut db = dir.open();
         assert_eq!(rows(&mut db), expected(false), "cut {cut}");
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), second as u64);
+        assert_eq!(path.len().unwrap(), second as u64);
         db.execute("INSERT INTO t VALUES (5, 'e')")
             .unwrap_or_else(|e| panic!("cut {cut}: {e}"));
         drop(db);
@@ -240,10 +235,10 @@ fn every_truncated_tail_offset_is_removed_and_the_journal_reused() {
 
     let mut zeroed = original;
     zeroed[second..].fill(0);
-    std::fs::write(&path, zeroed).expect("zero the unfinished frame header");
+    path.write(&zeroed).expect("zero the unfinished frame header");
     let mut db = dir.open();
     assert_eq!(rows(&mut db), expected(false));
-    assert_eq!(std::fs::metadata(&path).unwrap().len(), second as u64);
+    assert_eq!(path.len().unwrap(), second as u64);
 }
 
 fn var(bytes: &[u8], at: &mut usize) -> u64 {
@@ -300,7 +295,7 @@ fn complete_corruption_fails_with_its_exact_code() {
         db.execute("INSERT INTO t VALUES (3, 'c')").expect("second");
     }
     let path = journal(&dir);
-    let original = std::fs::read(&path).expect("journal");
+    let original = path.read().expect("journal");
     let second = 64 + u64_at(&original, 64) as usize;
     let stream = second + first_stream(&original[second..]);
     let compressed =
@@ -350,7 +345,7 @@ fn complete_corruption_fails_with_its_exact_code() {
     ];
     for (name, code, damage) in cases {
         let bad = corruption(&original, second, damage);
-        std::fs::write(&path, bad).expect("damage");
+        path.write(&bad).expect("damage");
         let error = match coordinator_engine::open(&dir.0) {
             Ok(_) => panic!("{name}: corrupt database opened"),
             Err(error) => error,

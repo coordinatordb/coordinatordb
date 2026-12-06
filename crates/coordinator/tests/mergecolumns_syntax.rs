@@ -471,8 +471,13 @@ fn added_index_builds_on_existing_parts_and_survives_restart() {
 
 /** Read the durable identities independently of the public SHOW CREATE rendering. */
 fn index_generations(dir: &Dir) -> std::collections::BTreeMap<String, u128> {
+    use coordinator_files::{DatabaseDir, FileStore};
     use coordinator_sql::{CreateTableBody, Statement, TableConstraintKind};
-    let sql = std::fs::read_to_string(dir.0.join("metadata/default/t.sql")).unwrap();
+    let store = DatabaseDir::open(&dir.0).unwrap();
+    let file = store.open_read("metadata/default/t.sql").unwrap();
+    let mut bytes = vec![0u8; file.len().unwrap() as usize];
+    file.read_exact_at(&mut bytes, 0).unwrap();
+    let sql = String::from_utf8(bytes).unwrap();
     let ast = coordinator_sql::parse(&sql).unwrap();
     let [Statement::CreateTable(create)] = ast.statements.as_slice() else {
         panic!("{sql}")

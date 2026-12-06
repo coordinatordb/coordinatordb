@@ -10,7 +10,7 @@
 
 mod test_paths;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use coordinator::ErrorCode;
@@ -59,7 +59,7 @@ const GRANULE: usize = 4;
  * A database in `dir` with `t(k, s, a)` sorted by `k`, four rows a granule, and the ten
  * rows of [`ROWS`] in one part; and the directory of that part.
  */
-fn one_part(dir: &Dir) -> (Box<dyn Engine>, PathBuf) {
+fn one_part(dir: &Dir) -> (Box<dyn Engine>, test_paths::StorePath) {
     let mut db = coordinator_engine::open(&dir.0).expect("open on disk");
     let columns: Vec<String> = COLUMNS
         .iter()
@@ -74,7 +74,7 @@ fn one_part(dir: &Dir) -> (Box<dyn Engine>, PathBuf) {
     ] {
         db.execute(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
-    let tables: Vec<PathBuf> = test_paths::table_directories(&dir.0);
+    let tables = test_paths::table_directories(&dir.0);
     assert_eq!(tables.len(), 1, "{tables:?}");
     let part = tables[0].join("all_1_1_0");
     assert!(part.is_dir(), "{part:?}");
@@ -85,8 +85,8 @@ fn one_part(dir: &Dir) -> (Box<dyn Engine>, PathBuf) {
  * The data of the blocks `bytes` is made of, concatenated. Every block's length comes from
  * its header, and the blocks must fill `bytes` exactly.
  */
-fn blocks(file: &Path) -> Vec<u8> {
-    let bytes = std::fs::read(file).unwrap_or_else(|e| panic!("{file:?}: {e}"));
+fn blocks(file: &test_paths::StorePath) -> Vec<u8> {
+    let bytes = file.read().unwrap_or_else(|e| panic!("{file:?}: {e}"));
     let mut data = Vec::new();
     let mut at = 0;
     while at < bytes.len() {
@@ -105,7 +105,7 @@ fn blocks(file: &Path) -> Vec<u8> {
 }
 
 /** The file of the stream `path` of the column `column`. */
-fn stream_file(part: &Path, column: &str, path: &str) -> PathBuf {
+fn stream_file(part: &test_paths::StorePath, column: &str, path: &str) -> test_paths::StorePath {
     part.join(if path.is_empty() {
         format!("{column}.bin")
     } else {
@@ -152,8 +152,7 @@ fn a_part_s_files_hold_exactly_the_encoded_granules() {
                 stream_file(&part, name, path)
                     .file_name()
                     .unwrap()
-                    .to_string_lossy()
-                    .into_owned(),
+                    .to_owned(),
             );
         }
         assert_eq!(
@@ -172,19 +171,16 @@ fn a_part_s_files_hold_exactly_the_encoded_granules() {
     assert!(!blocks(&part.join("meta")).is_empty());
     // Nothing else is in the part.
     files.sort();
-    let mut on_disk: Vec<String> = std::fs::read_dir(&part)
-        .expect("part")
-        .map(|e| e.expect("file").file_name().to_string_lossy().into_owned())
-        .collect();
+    let mut on_disk = part.list();
     on_disk.sort();
     assert_eq!(on_disk, files);
 }
 
 /** Flip a bit of the last byte of `file`: a change no reader of its blocks can miss. */
-fn flip_last_byte(file: &Path) {
-    let mut bytes = std::fs::read(file).unwrap_or_else(|e| panic!("{file:?}: {e}"));
+fn flip_last_byte(file: &test_paths::StorePath) {
+    let mut bytes = file.read().unwrap_or_else(|e| panic!("{file:?}: {e}"));
     *bytes.last_mut().expect("a byte") ^= 0x20;
-    std::fs::write(file, bytes).expect("write");
+    file.write(&bytes).expect("write");
 }
 
 #[test]
@@ -232,12 +228,9 @@ fn active_parts(db: &mut Box<dyn Engine>) -> Vec<String> {
 }
 
 /** The names in `detached` of the directory of `part`'s table, sorted. */
-fn detached(part: &Path) -> Vec<String> {
+fn detached(part: &test_paths::StorePath) -> Vec<String> {
     let dir = part.with_file_name("detached");
-    let mut names: Vec<String> = std::fs::read_dir(&dir)
-        .unwrap_or_else(|e| panic!("{dir:?}: {e}"))
-        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
-        .collect();
+    let mut names = dir.list();
     names.sort();
     names
 }
@@ -375,18 +368,15 @@ fn too_many_broken_parts_refuse_the_table_until_a_setting_lets_it_load() {
 }
 
 /** The sorted names in the directory of `part`'s table. */
-fn table_entries(part: &Path) -> Vec<String> {
+fn table_entries(part: &test_paths::StorePath) -> Vec<String> {
     let table = part.parent().expect("the table's directory");
-    let mut names: Vec<String> = std::fs::read_dir(table)
-        .expect("table")
-        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
-        .collect();
+    let mut names = table.list();
     names.sort();
     names
 }
 
 /** The rows of a part's `mask` file: its version byte (1) and the bitmap after it. */
-fn mask_rows(file: &Path) -> RoaringTreemap {
+fn mask_rows(file: &test_paths::StorePath) -> RoaringTreemap {
     let data = blocks(file);
     assert_eq!(data.first(), Some(&1), "{file:?}: the mask's version");
     let mut input = &data[1..];
@@ -397,10 +387,10 @@ fn mask_rows(file: &Path) -> RoaringTreemap {
 }
 
 /** Replace the mask file `file` by one block of `data`. */
-fn write_mask_data(file: &Path, data: &[u8]) {
+fn write_mask_data(file: &test_paths::StorePath, data: &[u8]) {
     let mut bytes = Vec::new();
     write_block(Method::Lz4, data, &mut bytes).expect("a block");
-    std::fs::write(file, bytes).expect("write");
+    file.write(&bytes).expect("write");
 }
 
 /**
@@ -411,16 +401,10 @@ fn write_mask_data(file: &Path, data: &[u8]) {
  */
 #[test]
 fn a_delete_writes_a_new_version_of_the_part_with_its_mask() {
-    use std::os::unix::fs::MetadataExt;
-
     let dir = Dir::new();
     let (mut db, part) = one_part(&dir);
-    let inode = |file: PathBuf| {
-        std::fs::metadata(&file)
-            .unwrap_or_else(|e| panic!("{file:?}: {e}"))
-            .ino()
-    };
-    let meta_before = std::fs::read(part.join("meta")).expect("meta");
+    let inode = |file: test_paths::StorePath| file.ino();
+    let meta_before = part.join("meta").read().expect("meta");
     // The part holds its rows in key order: row `n` is `k = n`.
     db.execute("DELETE FROM t WHERE k IN (1, 6)")
         .expect("delete");
@@ -435,13 +419,12 @@ fn a_delete_writes_a_new_version_of_the_part_with_its_mask() {
     );
     assert!(!part.join("mask").exists(), "the old part has no mask");
     assert_eq!(
-        std::fs::read(part.join("meta")).expect("meta"),
+        part.join("meta").read().expect("meta"),
         meta_before,
         "the old part stays as it was"
     );
     let mut linked = 0;
-    for entry in std::fs::read_dir(&part).expect("part") {
-        let file = entry.expect("file").path();
+    for file in part.list_paths() {
         let name = file.file_name().expect("a name").to_owned();
         if name == "meta" {
             assert_ne!(inode(file), inode(version.join(&name)), "a new meta");
@@ -477,13 +460,8 @@ fn a_delete_writes_a_new_version_of_the_part_with_its_mask() {
         RoaringTreemap::from_iter([1u64, 6])
     );
     let mut linked = 0;
-    for entry in std::fs::read_dir(&version).expect("version") {
-        let file = entry.expect("file").path();
-        let name = file
-            .file_name()
-            .expect("a name")
-            .to_string_lossy()
-            .into_owned();
+    for file in version.list_paths() {
+        let name = file.file_name().expect("a name").to_owned();
         if name == "meta" || name.starts_with("s.") {
             assert_ne!(inode(file), inode(updated.join(&name)), "a new {name}");
         } else {

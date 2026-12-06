@@ -14,6 +14,20 @@ pub fn playground_user_directory(user: &str) -> String {
     encoded
 }
 
+/**
+ * Deterministic per-database scratch directory inside the OS temporary directory.
+ * Keeps ephemeral spill files and Playground runtime state out of the database directory.
+ */
+pub fn database_temp_dir(database: &std::path::Path, kind: &str) -> std::path::PathBuf {
+    let canonical = std::fs::canonicalize(database).unwrap_or_else(|_| database.to_path_buf());
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in canonical.as_os_str().as_encoded_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    std::env::temp_dir().join(format!("coordinatordb-{kind}-{hash:016x}"))
+}
+
 /** A database identity, independent of its name and of any connection's current database. */
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DatabaseId(pub u128);

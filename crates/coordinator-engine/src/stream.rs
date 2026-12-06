@@ -166,6 +166,7 @@ impl SqlEngine {
             .cloned()
             .collect();
         let request_settings = crate::settings::with_settings(session_settings.clone(), &request)?;
+        self.flush_client_history_if_read(source);
         self.session.end_statement();
         self.session.pin_snapshot();
         self.refresh_snapshot();

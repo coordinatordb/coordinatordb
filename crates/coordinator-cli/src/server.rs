@@ -61,8 +61,8 @@ use crate::playground::PlaygroundManager;
 use crate::protocol::{
     ClientMetadata, PROTOCOL_VERSION, Request, STATUS_ERROR, STATUS_OK, binary_size,
     completion_response_with_limit, decode_error, decode_request, error_response_with_limit,
-    hello_response, read_frame, read_frame_with_limit, result_response_with_limit,
-    write_frame_with_limit,
+    hello_response, history_append_response, history_response_with_limit, read_frame,
+    read_frame_with_limit, result_response_with_limit, write_frame_with_limit,
 };
 use crate::summary::summary;
 use crate::{CliResult, VERSION, config, log, system, users};
@@ -253,6 +253,9 @@ pub fn serve(
         max_sort_memory: values.max_sort_memory,
         max_group_by_memory: values.max_group_by_memory,
         storage: values.storage.clone(),
+        max_segment_size: values.max_segment_size,
+        recovery_journal: values.recovery_journal.clone(),
+        client_history: values.client_history.clone(),
     };
     if let Some(config) = &config {
         log::init(&config.logger)?;
@@ -373,12 +376,13 @@ fn listen(
         }
     }
     // Kept open until the server stops: it owns recovery, the directory lock, and maintenance.
-    let _owner = Connection::open_with_config_and_connections(
+    let mut _owner = Connection::open_with_config_and_connections(
         &absolute,
         engine.clone(),
         connections.clone(),
     )
     .map_err(cannot_open)?;
+    _owner.ensure_system_logs().map_err(cannot_open)?;
     let context = Arc::new(_owner.server_context().map_err(cannot_open)?);
     let database: Arc<Path> = std::fs::canonicalize(&absolute)
         .map_err(|error| cannot_open(error.into()))?
@@ -516,16 +520,16 @@ fn default_config() -> CliResult<Option<PathBuf>> {
 }
 
 /**
- * The default database path: the directory `data` in the directory of the running
- * executable, so the database stays next to the binary whatever the current directory
- * is.
+ * The default database directory: the directory of the running `coordinator-db`
+ * executable, so `data-1` lives right beside the binary whatever the current
+ * directory is.
  *
  * # Errors
  *
- * The errors of [`executable_directory`]; `--path` must name the data directory then.
+ * The errors of [`executable_directory`]; `--path` must name the database directory then.
  */
-fn default_database() -> CliResult<PathBuf> {
-    Ok(executable_directory("--path PATH")?.join("data"))
+pub(crate) fn default_database() -> CliResult<PathBuf> {
+    executable_directory("--path PATH")
 }
 
 /**
@@ -622,6 +626,9 @@ fn session(
         return Ok(());
     };
     let served = serve_requests(&mut stream, peer, &mut client, max_message_size, admission);
+    if client.wrote_history {
+        let _ = client.db.flush_system_logs();
+    }
     drop(client);
     served.map_err(Into::into)
 }
@@ -637,6 +644,8 @@ struct ClientSession {
     disconnect: TcpStream,
     /** Lives until after the response and process registration finish. */
     error_query: Option<ErrorQueryContext>,
+    /** Whether this session recorded any interactive history entries to flush on disconnect. */
+    wrote_history: bool,
 }
 
 /** Cancel a browser query when its native client disappears, without polling ordinary CLI sessions. */
@@ -837,6 +846,7 @@ fn greet(
                         browser: client_name == "CoordinatorDB Playground",
                         disconnect: stream.socket()?,
                         error_query: None,
+                        wrote_history: false,
                     }));
                 }
                 Err(error) => error.with_context(format!("cannot open {}", database.display())),
@@ -967,6 +977,39 @@ fn serve_requests(
                     &completion.candidates,
                     max_message_size,
                 )
+            }
+            Ok(Request::HistoryLoad { limit }) => {
+                match client.db.load_client_history(&client.user, limit) {
+                    Ok(entries) => history_response_with_limit(&entries, max_message_size),
+                    Err(error) => refuse(peer, &error, max_message_size),
+                }
+            }
+            Ok(Request::HistoryAppend(entries)) => {
+                if entries.is_empty() {
+                    let flushed = if client.wrote_history {
+                        client.wrote_history = false;
+                        client.db.flush_system_logs()
+                    } else {
+                        Ok(())
+                    };
+                    match flushed {
+                        Ok(()) => history_append_response(),
+                        Err(error) => refuse(peer, &error, max_message_size),
+                    }
+                } else {
+                    match client
+                        .db
+                        .append_client_history(&client.user, &entries, unix_seconds())
+                    {
+                        Ok(added) => {
+                            if added > 0 {
+                                client.wrote_history = true;
+                            }
+                            history_append_response()
+                        }
+                        Err(error) => refuse(peer, &error, max_message_size),
+                    }
+                }
             }
             Ok(Request::Hello { .. }) => refuse(
                 peer,

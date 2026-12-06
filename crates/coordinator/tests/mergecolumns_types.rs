@@ -172,17 +172,11 @@ fn composite_columns_read_back_through_granules_merges_and_reopens() {
 
 /** The files of the one part of table `t` of the database in `dir`, sorted. */
 fn part_files(dir: &Dir) -> Vec<String> {
-    let tables: Vec<PathBuf> = test_paths::table_directories(&dir.0);
+    let tables = test_paths::table_directories(&dir.0);
     assert_eq!(tables.len(), 1, "{tables:?}");
-    let parts: Vec<PathBuf> = std::fs::read_dir(&tables[0])
-        .expect("table")
-        .map(|e| e.expect("entry").path())
-        .collect();
+    let parts = tables[0].list_paths();
     assert_eq!(parts.len(), 1, "{parts:?}");
-    let mut files: Vec<String> = std::fs::read_dir(&parts[0])
-        .expect("part")
-        .map(|e| e.expect("file").file_name().to_string_lossy().into_owned())
-        .collect();
+    let mut files = parts[0].list();
     files.sort();
     files
 }

@@ -297,6 +297,11 @@ pub trait TableFunctionBindContext {
         None
     }
 
+    /** Root holding `.playground/<user>/` uploads (in OS temp dir); falls back to `user_files_root`. */
+    fn playground_files_root(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+
     /** The authenticated user's private namespace below `user_files/.playground`. */
     fn playground_files_namespace(&self) -> Option<String> {
         None

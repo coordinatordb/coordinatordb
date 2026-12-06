@@ -27,16 +27,23 @@ impl TableFunction for Filesystem {
         args: &[TableFunctionArgument],
         host: &dyn TableFunctionBindContext,
     ) -> Result<BoundTableFunction> {
-        let root = host.user_files_root().ok_or_else(|| {
+        let requested = match args.first() {
+            Some(arg) => constant_string(arg)?,
+            None => String::new(),
+        };
+        let root = if super::is_playground_path(&requested) {
+            host.playground_files_root()
+                .filter(|root| root.exists())
+                .or_else(|| host.user_files_root())
+        } else {
+            host.user_files_root()
+        }
+        .ok_or_else(|| {
             Error::new(
                 ErrorCode::ConfigurationError,
                 "The filesystem table function requires a configured data directory",
             )
         })?;
-        let requested = match args.first() {
-            Some(arg) => constant_string(arg)?,
-            None => String::new(),
-        };
         let all_files = root.canonicalize()?;
         let root = confined_path(&all_files, &requested)?;
         let relative = root

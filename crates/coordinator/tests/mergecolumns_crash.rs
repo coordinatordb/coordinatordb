@@ -163,12 +163,9 @@ fn rows(db: &mut Box<dyn Engine>, sql: &str) -> Vec<String> {
 
 /** The entries of the one table's directory of the database in `dir`, sorted. */
 fn table_entries(dir: &Dir) -> Vec<String> {
-    let tables: Vec<PathBuf> = test_paths::table_directories(&dir.0);
+    let tables = test_paths::table_directories(&dir.0);
     assert_eq!(tables.len(), 1, "{tables:?}");
-    let mut names: Vec<String> = std::fs::read_dir(&tables[0])
-        .expect("table")
-        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
-        .collect();
+    let mut names = tables[0].list();
     names.sort();
     names
 }
@@ -747,10 +744,10 @@ fn a_crash_while_a_part_is_removed_leaves_nothing_behind() {
         .expect("the part being removed")
         .clone();
     // Half of its files gone, as the middle of a removal leaves them.
-    let table: PathBuf = test_paths::table_directories(&dir.0)
+    let table = test_paths::table_directories(&dir.0)
         .pop()
         .expect("one table directory");
-    std::fs::remove_file(table.join(&doomed).join("meta")).expect("remove meta");
+    table.join(&doomed).join("meta").remove_file().expect("remove meta");
     let mut db = coordinator_engine::open(&dir.0).expect("reopen after the crash");
     assert_eq!(
         rows(&mut db, "SELECT k, v FROM t ORDER BY k"),

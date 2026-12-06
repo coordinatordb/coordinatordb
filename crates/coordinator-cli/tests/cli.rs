@@ -42,7 +42,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const BINARY: &str = env!("CARGO_BIN_EXE_coordinator-db");
 
 /** The protocol version the executable speaks (`protocol::PROTOCOL_VERSION`). */
-const PROTOCOL_VERSION: u32 = 11;
+const PROTOCOL_VERSION: u32 = 12;
 
 /** The largest payload a frame may carry (`protocol::MAX_FRAME`). */
 const MAX_FRAME: usize = 16 * 1024 * 1024;
@@ -1355,16 +1355,15 @@ fn serve_defaults_to_data_db_and_config_xml() {
 
     // The log names the path with its symbolic links kept (on macOS the temporary
     // directory is under the link `/var`), so both sides are resolved.
-    let expected = std::fs::canonicalize(&executable_directory)
-        .unwrap()
-        .join("data");
+    let expected = std::fs::canonicalize(&executable_directory).unwrap();
     assert_eq!(std::fs::canonicalize(&spawned.database).unwrap(), expected);
     assert!(
-        expected.join("metadata/default/t.sql").is_file(),
-        "data was not created next to the executable"
+        expected.join("data-1").is_file(),
+        "data-1 was not created next to the executable"
     );
     assert!(
-        !working_directory.join("data").exists(),
+        !working_directory.join("data-1").exists()
+            && !working_directory.join("data").exists(),
         "data was created in the working directory"
     );
 
@@ -3345,7 +3344,7 @@ fn config_selects_the_data_directory_and_listener_without_cli_overrides() {
         std::fs::canonicalize(spawned.database).unwrap(),
         std::fs::canonicalize(directory.join("elsewhere")).unwrap()
     );
-    assert!(directory.join("elsewhere/metadata/default").is_dir());
+    assert!(directory.join("elsewhere/data-1").is_file());
     assert!(!directory.join("data").exists());
 }
 
@@ -3376,7 +3375,7 @@ fn cli_address_and_data_directory_override_config() {
     cleanup.child = Some(spawned.child);
     let output = run_client(BINARY.as_ref(), &spawned.address, "SELECT 1\n");
     assert!(output.status.success(), "{output:?}");
-    assert!(database.join("metadata/default").is_dir());
+    assert!(database.join("data-1").is_file());
     assert!(!directory.join("xml-data").exists());
 }
 
@@ -5440,13 +5439,12 @@ fn client_reports_what_a_server_answers_to_its_hello() {
 
 #[cfg(unix)]
 #[test]
-fn terminal_sessions_keep_their_history_in_the_home_directory() {
-    let server = Server::new();
+fn terminal_sessions_keep_their_history_in_system_client_history() {
+    let mut server = Server::new();
     let home = temp_directory();
-    let file = home.join("cdb-client-history");
 
     // A statement typed on two lines is one entry, and a help command is an entry;
-    // `exit` is not.
+    // `exit` is not. No local `cdb-client-history` file is created on disk.
     let mut terminal = Terminal::start_with_args(&server.address, &home, &["-m"]);
     terminal.expect("default> ");
     terminal.type_keys("SELECT 1 AS a,\r");
@@ -5458,10 +5456,12 @@ fn terminal_sessions_keep_their_history_in_the_home_directory() {
     terminal.expect("default> ");
     terminal.type_keys("exit\r");
     terminal.wait();
-    assert_eq!(
-        std::fs::read_to_string(&file).unwrap(),
-        "#V2\nSELECT 1 AS a,\\n  2 AS b;\nhelp exit\n"
-    );
+    assert!(!home.join("cdb-client-history").exists());
+    assert!(!server.directory.join("cdb-client-history").exists());
+
+    // Restart the server and verify history persisted inside `data-1` (`system.client_history`).
+    server.stop();
+    server.start();
 
     // The next session recalls them: Up brings back the help command, Up again the
     // whole statement, and Enter runs it again.
@@ -5476,10 +5476,8 @@ fn terminal_sessions_keep_their_history_in_the_home_directory() {
     terminal.expect("default> ");
     terminal.type_keys("exit\r");
     terminal.wait();
-    let entries = "#V2\nSELECT 1 AS a,\\n  2 AS b;\nhelp exit\nSELECT 1 AS a,\\n  2 AS b;;\n";
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), entries);
 
-    // Piped input neither reads nor writes the history.
+    // Piped input neither reads nor writes `system.client_history`.
     let output = run_command(
         Command::new(BINARY)
             .args(["client", "--tcp", &native(&server.address)])
@@ -5487,31 +5485,51 @@ fn terminal_sessions_keep_their_history_in_the_home_directory() {
         "SELECT 3\n",
     );
     assert!(output.status.success(), "{output:?}");
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), entries);
+
+    let output = run_command(
+        Command::new(BINARY).args([
+            "client",
+            "--tcp",
+            &native(&server.address),
+            "--query",
+            "SELECT user_name, database_name, command FROM system.client_history ORDER BY entry_id",
+        ]),
+        "",
+    );
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        stdout,
+        "default\tdefault\tSELECT 1 AS a,\\n  2 AS b;\n\
+         default\tdefault\thelp exit\n\
+         default\tdefault\tSELECT 1 AS a,\\n  2 AS b;;\n"
+    );
+    assert!(!home.join("cdb-client-history").exists());
+    assert!(!server.directory.join("cdb-client-history").exists());
+    drop(server);
     std::fs::remove_dir_all(home).unwrap();
 }
 
 #[cfg(unix)]
 #[test]
-fn a_history_file_that_fails_is_reported_once_and_the_session_goes_on() {
+fn terminal_history_works_without_a_writable_home_directory() {
     let server = Server::new();
-
-    // A directory where the file should be cannot be read: the session keeps its
-    // history in memory only and never writes there.
     let home = temp_directory();
-    let file = home.join("cdb-client-history");
-    std::fs::create_dir(&file).unwrap();
-    let mut terminal = Terminal::start(&server.address, &home);
-    terminal.expect(&format!(
-        "CoordinatorDB::Exception [code=3000 name=IO_ERROR]: \
-         cannot read history file {}: Is a directory (os error 21)\r\n",
-        file.display()
-    ));
+    let missing = home.join("missing");
+
+    // Even when HOME does not exist, interactive history persists inside `system.client_history`
+    // without touching the local filesystem.
+    let mut terminal = Terminal::start(&server.address, &missing);
     terminal.expect("default> ");
     terminal.type_keys("SELECT 1 AS a\r");
     terminal.expect("1 row in set.");
     terminal.expect("default> ");
-    // The statement is still recalled in this session.
+    terminal.type_keys("exit\r");
+    terminal.wait();
+    assert!(!missing.exists());
+
+    let mut terminal = Terminal::start(&server.address, &missing);
+    terminal.expect("default> ");
     terminal.type_keys("\x1b[A");
     terminal.expect("SELECT 1 AS a");
     terminal.type_keys("\r");
@@ -5519,34 +5537,6 @@ fn a_history_file_that_fails_is_reported_once_and_the_session_goes_on() {
     terminal.expect("default> ");
     terminal.type_keys("exit\r");
     terminal.wait();
-    assert_eq!(std::fs::read_dir(&file).unwrap().count(), 0);
-
-    // A home directory that does not exist: the first write fails and is reported
-    // once, after the result of the statement.
-    let missing = home.join("missing");
-    let file = missing.join("cdb-client-history");
-    let line = format!(
-        "CoordinatorDB::Exception [code=3000 name=IO_ERROR]: \
-         cannot write history file {}: No such file or directory (os error 2)\r\n",
-        file.display()
-    );
-    let mut terminal = Terminal::start(&server.address, &missing);
-    terminal.expect("default> ");
-    terminal.type_keys("SELECT 1 AS a\r");
-    terminal.expect("1 row in set.");
-    terminal.expect(&line);
-    terminal.expect("default> ");
-    terminal.type_keys("SELECT 2 AS b\r");
-    terminal.expect("1 row in set.");
-    terminal.expect("default> ");
-    terminal.type_keys("exit\r");
-    terminal.wait();
-    assert_eq!(
-        String::from_utf8_lossy(&terminal.output)
-            .matches(&line)
-            .count(),
-        1
-    );
     assert!(!missing.exists());
     std::fs::remove_dir_all(home).unwrap();
 }

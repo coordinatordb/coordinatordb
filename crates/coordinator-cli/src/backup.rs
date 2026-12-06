@@ -1,15 +1,18 @@
-/*! Consistent offline base backups and physical point-in-time restore. */
+/*! Consistent offline base backups and physical point-in-time restore over segmented `data-N` files. */
 
-use crate::{CliResult, config};
+use crate::{CliResult, config, server};
 use coordinator::{EngineConfig, Error, ErrorCode};
-use coordinator_files::{DatabaseDir, DiskFiles, DiskRegistry, FileStore, StorageConfig};
+use coordinator_files::{
+    ContainerConfig, ContainerStore, DEFAULT_MAX_SEGMENT_SIZE, DatabaseDir, DiskRegistry,
+    FileStore, PRIMARY_DB_FILE, StorageConfig, parse_segment_file_name,
+};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const MAGIC: &str = "CDBBACKUP1\n";
+const MAGIC: &str = "CDBBACKUP2\n";
 
-/** Write a consistent base image, never replacing an existing backup or copying obsolete journal groups. */
+/** Write a consistent base image by checkpointing and copying every `data-N` segment. */
 pub(crate) fn backup(
     database: &Path,
     destination: &Path,
@@ -21,13 +24,17 @@ pub(crate) fn backup(
             format!("backup destination {} already exists", destination.display()),
         ));
     }
-    let (_owner, files) = open_store(database, storage, false)?;
+    let (owner, extra_containers, files) = open_store(database, storage)?;
+    owner.flush_and_checkpoint()?;
+    for container in &extra_containers {
+        container.flush_and_checkpoint()?;
+    }
     std::fs::create_dir(destination)?;
     let result = (|| {
         let mut disks = Vec::new();
         for disk in files.disk_names() {
             let source = PathBuf::from(files.disk_path(&disk)?);
-            copy_tree_filtered(&source, &destination.join("disks").join(&disk), true)?;
+            copy_segments(&source, &destination.join("disks").join(&disk))?;
             disks.push(disk);
         }
         let timestamp = now_ns();
@@ -55,7 +62,7 @@ pub(crate) fn backup(
     }
 }
 
-/** Restore a base image, replay committed groups up to `at_ns`, and validate native recovery. */
+/** Restore a base image, replay optional committed groups up to `at_ns`, and validate recovery. */
 pub(crate) fn restore(
     backup: &Path,
     database: &Path,
@@ -83,73 +90,98 @@ pub(crate) fn restore(
         ));
     }
     let disks: Vec<&str> = lines.collect();
-    if database.exists() && std::fs::read_dir(database)?.next().is_some() {
+    if database.join(PRIMARY_DB_FILE).exists() {
         return Err(Error::new(
             ErrorCode::InvalidArgument,
-            format!("restore destination {} is not empty", database.display()),
+            format!("restore destination {} already contains a database", database.display()),
         ));
     }
+    std::fs::create_dir_all(database)?;
     for disk in &mut storage.disks {
         disk.path = database.join("disks").join(&disk.name);
+        std::fs::create_dir_all(&disk.path)?;
     }
-    let (_owner, files) = open_store(database, &storage, true)?;
-    for disk in disks {
-        if !files.disk_names().iter().any(|name| name == disk) {
-            return Err(Error::new(
-                ErrorCode::ConfigurationError,
-                format!("restore configuration has no disk {disk}"),
-            ));
-        }
-        let target = PathBuf::from(files.disk_path(disk)?);
-        copy_tree_filtered(&backup.join("disks").join(disk), &target, false)?;
+
+    // Copy segment files before opening `DatabaseDir` so the container loads the restored image.
+    for disk in &disks {
+        let target = if *disk == "default" {
+            database.to_path_buf()
+        } else {
+            storage
+                .disks
+                .iter()
+                .find(|d| d.name == *disk)
+                .map(|d| d.path.clone())
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::ConfigurationError,
+                        format!("restore configuration has no disk {disk}"),
+                    )
+                })?
+        };
+        copy_segments(&backup.join("disks").join(disk), &target)?;
     }
+
+    let (owner, extra_containers, files) = open_store(database, &storage)?;
     let journal = journal
         .map(Path::to_path_buf)
         .unwrap_or_else(|| backup.join("recovery"));
     let applied = coordinator_files::restore_groups(&*files, &journal, base_ns, at_ns)?;
+    if applied > 0 {
+        owner.flush_and_checkpoint()?;
+        for container in &extra_containers {
+            container.flush_and_checkpoint()?;
+        }
+    }
     drop(files);
+    drop(extra_containers);
+    drop(owner);
     let config = EngineConfig {
         storage,
         ..EngineConfig::default()
     };
     let engine = coordinator::Connection::open_with_config(database, config)?;
     drop(engine);
-    println!("Restored at {at_ns} with {applied} committed groups: {}", database.display());
+    println!(
+        "Restored at {at_ns} with {applied} committed groups: {}",
+        database.display()
+    );
     Ok(())
 }
 
-/** Open one locked data directory and its configured disk registry. */
+/** Open one locked database directory and its configured disk registry. */
 fn open_store(
     database: &Path,
     storage: &StorageConfig,
-    restoring: bool,
-) -> CliResult<(Arc<DatabaseDir>, Arc<dyn FileStore>)> {
+) -> CliResult<(Arc<DatabaseDir>, Vec<ContainerStore>, Arc<dyn FileStore>)> {
     storage.validate()?;
     let owner = Arc::new(DatabaseDir::open(database)?);
     let mut additional = std::collections::BTreeMap::new();
     let mut disk_paths = std::collections::BTreeMap::new();
+    let mut extra_containers = Vec::new();
     for disk in &storage.disks {
         std::fs::create_dir_all(&disk.path)?;
         disk_paths.insert(disk.name.clone(), disk.path.clone());
-        additional.insert(
-            disk.name.clone(),
-            Arc::new(DiskFiles::sharing(
-                &disk.path,
-                Arc::clone(owner.snapshots()),
-                Arc::clone(owner.caches()),
-            )) as Arc<dyn FileStore>,
-        );
+        let container = ContainerStore::open(
+            &disk.path,
+            ContainerConfig {
+                max_segment_size: DEFAULT_MAX_SEGMENT_SIZE,
+            },
+            Arc::clone(owner.snapshots()),
+            Arc::clone(owner.caches()),
+        )?;
+        extra_containers.push(container.clone());
+        additional.insert(disk.name.clone(), Arc::new(container) as Arc<dyn FileStore>);
     }
     let files = DiskRegistry::new(owner.clone() as Arc<dyn FileStore>, additional)?
         .with_disk_paths(database.to_path_buf(), disk_paths)
         .with_volumes(storage.volumes())?
         .with_policies(storage.policies())?;
-    let _ = restoring;
-    Ok((owner, Arc::new(files)))
+    Ok((owner, extra_containers, Arc::new(files)))
 }
 
-/** Copy a directory without following links; the base image excludes runtime and journal state. */
-fn copy_tree_filtered(source: &Path, destination: &Path, base: bool) -> CliResult<()> {
+/** Copy every `data-N` segment file from `source` to `destination`. */
+fn copy_segments(source: &Path, destination: &Path) -> CliResult<()> {
     if !source.exists() {
         return Err(Error::new(
             ErrorCode::IoError,
@@ -157,14 +189,16 @@ fn copy_tree_filtered(source: &Path, destination: &Path, base: bool) -> CliResul
         ));
     }
     std::fs::create_dir_all(destination)?;
+    let mut copied = 0usize;
     for entry in std::fs::read_dir(source)? {
         let entry = entry?;
-        let name = entry.file_name();
-        if base && matches!(name.to_str(), Some("LOCK" | "tmp" | "recovery")) {
+        let Some(name) = entry.file_name().into_string().ok() else {
+            continue;
+        };
+        if parse_segment_file_name(&name).is_none() {
             continue;
         }
         let source_path = entry.path();
-        let destination_path = destination.join(name);
         let metadata = std::fs::symlink_metadata(&source_path)?;
         if metadata.file_type().is_symlink() {
             return Err(Error::new(
@@ -172,11 +206,16 @@ fn copy_tree_filtered(source: &Path, destination: &Path, base: bool) -> CliResul
                 format!("backup does not follow symbolic link {}", source_path.display()),
             ));
         }
-        if metadata.is_dir() {
-            copy_tree_filtered(&source_path, &destination_path, false)?;
-        } else if metadata.is_file() {
-            std::fs::copy(&source_path, &destination_path)?;
+        if metadata.is_file() {
+            std::fs::copy(&source_path, destination.join(&name))?;
+            copied += 1;
         }
+    }
+    if copied == 0 {
+        return Err(Error::new(
+            ErrorCode::FormatError,
+            format!("no database segment files found in {}", source.display()),
+        ));
     }
     Ok(())
 }
@@ -197,17 +236,17 @@ pub(crate) fn storage(path: Option<&Path>) -> CliResult<StorageConfig> {
     }
 }
 
-/** Resolve a configured data directory or an explicit command-line path. */
+/** Resolve a configured database directory, explicit command-line path, or binary directory. */
 pub(crate) fn database(path: Option<PathBuf>, config: Option<&Path>) -> CliResult<PathBuf> {
     if let Some(path) = path {
         return Ok(path);
     }
-    if let Some(config) = config {
-        return Ok(config::load(config)?
-            .data_dir
-            .unwrap_or_else(|| PathBuf::from("data")));
+    if let Some(config) = config
+        && let Some(dir) = config::load(config)?.data_dir
+    {
+        return Ok(dir);
     }
-    Ok(PathBuf::from("data"))
+    server::default_database()
 }
 
 /** Parse Unix nanoseconds or an RFC 3339 timestamp for point-in-time restore. */

@@ -151,24 +151,19 @@ impl Gated {
     }
 }
 
-fn entries(dir: &Path) -> Vec<String> {
-    let Ok(read) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut names: Vec<String> = read
-        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
-        .collect();
+fn entries(dir: &test_paths::StorePath) -> Vec<String> {
+    let mut names = dir.list();
     names.sort();
     names
 }
 
-fn directories(dir: &Path) -> Vec<String> {
+fn directories(dir: &test_paths::StorePath) -> Vec<String> {
     let mut names = entries(dir);
     names.retain(|name| !name.starts_with("mutation_"));
     names
 }
 
-fn table_dir(db: &mut Box<dyn Engine>, dir: &Path, name: &str) -> PathBuf {
+fn table_dir(db: &mut Box<dyn Engine>, dir: &Path, name: &str) -> test_paths::StorePath {
     test_paths::table_path(db, dir, name)
 }
 

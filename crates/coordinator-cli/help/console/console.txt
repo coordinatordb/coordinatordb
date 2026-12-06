@@ -66,19 +66,22 @@ KEYS
        Ctrl+C         leave at once
 
 HISTORY
-       The console keeps the statements it sends and the help commands in
-       the file cdb-client-history in your home directory, so Up
-       and Down recall them in this and later sessions, also after the
-       server restarts. A statement typed on several lines is one entry and
-       comes back whole. Statements the server rejects are kept too, so they
-       can be fixed. exit and the statement it discards are not
-       kept, nor is a statement repeated right after itself.
+       The console stores the statements it sends and the help commands on
+       the server in the persistent MergeColumns table system.client_history
+       (with automatic TTL cleanup configured via <client_history> in
+       config.xml, 30 days by default), so Up and Down recall them in this
+       and later sessions, also after the server restarts and across terminal
+       and Playground consoles of the same user. A statement typed on several
+       lines is one entry and comes back whole. Statements the server rejects
+       are kept too, so they can be fixed. exit and the statement it discards
+       are not kept, nor is a statement repeated right after itself.
 
-       The file holds the last 10000 entries, and only you can read it.
-       Consoles running side by side all write to it; each recalls the
-       entries the file held when it started, then its own. If the file
-       cannot be read or written, the console prints the error and keeps
-       the history of the session in memory only.
+       The console loads up to 10000 newest entries per user. Entries are
+       buffered and flushed periodically in the background (or on demand with
+       SYSTEM FLUSH LOGS), and older rows expire automatically by TTL; you can
+       also clear the table with TRUNCATE TABLE system.client_history. If
+       history cannot be loaded or saved, the console prints the error once
+       and keeps the history of the session in memory only.
 
 PIPED INPUT
        SQL can also be piped into the console:

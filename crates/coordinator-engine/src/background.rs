@@ -38,7 +38,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use coordinator_catalog::Catalog;
@@ -123,10 +123,16 @@ struct PoolState {
     next_delayed: u64,
 }
 
-/** One job: run the task `id` of `db`. */
-struct Job {
-    db: Arc<DbMaintenance>,
-    id: u64,
+/** One job executed by the shared process maintenance pool. */
+enum Job {
+    /** Table maintenance task `id` of database `db`. */
+    Maintenance { db: Arc<DbMaintenance>, id: u64 },
+    /** Periodic scheduled task from [`crate::scheduler`]. */
+    Scheduled {
+        task: Arc<crate::scheduler::ScheduledTask>,
+        generation: u64,
+        immediate: bool,
+    },
 }
 
 /** A job due at `due`. */
@@ -240,8 +246,20 @@ impl Pool {
      */
     fn serve(&self) {
         loop {
-            let job = self.next_job();
-            let _ = catch_unwind(AssertUnwindSafe(|| job.db.work(job.id)));
+            match self.next_job() {
+                Job::Maintenance { db, id } => {
+                    let _ = catch_unwind(AssertUnwindSafe(|| db.work(id)));
+                }
+                Job::Scheduled {
+                    task,
+                    generation,
+                    immediate,
+                } => {
+                    let _ = catch_unwind(AssertUnwindSafe(|| {
+                        crate::scheduler::run_scheduled(task, generation, immediate)
+                    }));
+                }
+            }
         }
     }
 
@@ -279,6 +297,31 @@ impl Pool {
     }
 }
 
+/** Queue one periodic scheduled task for immediate execution on the maintenance pool. */
+pub(crate) fn push_scheduled_now(task: Arc<crate::scheduler::ScheduledTask>, generation: u64) {
+    pool().push(Job::Scheduled {
+        task,
+        generation,
+        immediate: true,
+    });
+}
+
+/** Queue one periodic scheduled task to run after `delay` on the maintenance pool. */
+pub(crate) fn push_scheduled_later(
+    task: Arc<crate::scheduler::ScheduledTask>,
+    delay: Duration,
+    generation: u64,
+) {
+    pool().push_later(
+        Job::Scheduled {
+            task,
+            generation,
+            immediate: false,
+        },
+        delay,
+    );
+}
+
 // ---- One database's tasks ----------------------------------------------------------
 
 /**
@@ -290,7 +333,7 @@ impl Pool {
 #[derive(Default)]
 pub(crate) struct DbMaintenance {
     state: Mutex<DbState>,
-    files: Option<Arc<dyn coordinator_files::FileStore>>,
+    files: Option<Weak<dyn coordinator_files::FileStore>>,
     /** Wakes the waits for running tasks to stop ([`DbMaintenance::cancel`], [`DbMaintenance::leave`]). */
     idle: Condvar,
 }
@@ -478,7 +521,7 @@ impl DbMaintenance {
                 stoppable,
             },
         );
-        let job = Job {
+        let job = Job::Maintenance {
             db: Arc::clone(self),
             id,
         };
@@ -505,15 +548,19 @@ impl DbMaintenance {
         slot.running = true;
         let (cancel, delayed) = (slot.cancel.clone(), slot.delayed);
         drop(state);
-        let recovery = self.files.as_ref().map(|files| {
-            let journal = files
-                .caches()
-                .get::<coordinator_files::RecoveryJournal>();
-            let group = journal.begin();
-            let io = Arc::new(coordinator_files::QueryIo::default());
-            io.set_recovery_group(group);
-            (files.clone(), journal, group, io)
-        });
+        let recovery = self
+            .files
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .map(|files| {
+                let journal = files
+                    .caches()
+                    .get::<coordinator_files::RecoveryJournal>();
+                let group = journal.begin();
+                let io = Arc::new(coordinator_files::QueryIo::default());
+                io.set_recovery_group(group);
+                (files, journal, group, io)
+            });
         let _recovery_scope = recovery.as_ref().map(|(_, _, _, io)| io.enter());
         let mut ran = catch_unwind(AssertUnwindSafe(|| task.run(&cancel)));
         if let Some((files, journal, group, io)) = &recovery {
@@ -554,7 +601,7 @@ impl DbMaintenance {
         slot.delayed = true;
         drop(state);
         pool().push_later(
-            Job {
+            Job::Maintenance {
                 db: Arc::clone(self),
                 id,
             },
@@ -647,7 +694,7 @@ impl Drop for MaintenanceUser {
 /** The maintenance of the database `session` reaches. */
 pub(crate) fn maintenance_of(session: &StorageSession) -> Arc<DbMaintenance> {
     session.files().caches().get_with(|| DbMaintenance {
-        files: Some(Arc::clone(session.shared_files())),
+        files: Some(Arc::downgrade(session.shared_files())),
         ..DbMaintenance::default()
     })
 }

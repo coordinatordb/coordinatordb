@@ -72,7 +72,10 @@ pub mod time;
 mod value;
 mod vector;
 
-pub use database_id::{DatabaseId, DatabaseInfo, new_uuid, parse_uuid, playground_user_directory, table_data_path, uuid_text};
+pub use database_id::{
+    DatabaseId, DatabaseInfo, database_temp_dir, new_uuid, parse_uuid, playground_user_directory,
+    table_data_path, uuid_text,
+};
 
 pub use value::{QueryResult, Row, Value, value_bytes};
 pub use vector::{

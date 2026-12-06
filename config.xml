@@ -1,6 +1,25 @@
 <coordinator>
-  <!-- Server data directory. Relative paths start in this file's directory. -->
-  <data_dir>data</data_dir>
+  <!-- Optional database directory holding data-1, data-2, ...
+       Relative paths start in this file's directory. When omitted, database files
+       live directly beside the coordinator-db executable. -->
+  <!-- <data_dir>data</data_dir> -->
+
+  <!-- Maximum size of each data-N segment file before creating the next one. -->
+  <!-- <max_segment_size>1G</max_segment_size> -->
+
+  <!-- Optional directory for the physical PITR recovery journal (disabled by default). -->
+  <!-- <recovery_journal>recovery</recovery_journal> -->
+
+  <!-- Persistent interactive client command history stored as a MergeColumns table
+       (`system.client_history`) with automatic TTL retention and periodic background flush.
+  <client_history>
+    <enabled>true</enabled>
+    <flush_interval_ms>7500</flush_interval_ms>
+    <flush_batch_size>256</flush_batch_size>
+    <ttl_days>30</ttl_days>
+    <max_entries_per_user>10000</max_entries_per_user>
+  </client_history>
+  -->
 
   <!-- Optional named local disks, volumes and policies. Relative paths start in
        this file's directory. The data_dir disk and default volume/policy are implicit.

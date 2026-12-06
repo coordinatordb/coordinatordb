@@ -108,21 +108,34 @@ fn on_another_connection(dir: &Dir, sql: &str) -> JoinHandle<Result<(), (ErrorCo
 
 /** The name and text of every mutation file under `root`, by name. */
 fn mutation_files(root: &Path) -> Vec<(String, String)> {
+    use coordinator_files::{DatabaseDir, FileStore};
+    let Ok(store) = DatabaseDir::open(root) else {
+        return Vec::new();
+    };
     let mut found = Vec::new();
-    let mut dirs = vec![root.to_path_buf()];
+    let mut dirs = vec![String::new()];
     while let Some(dir) = dirs.pop() {
-        // The pool removes parts and finished mutations while this looks.
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+        let Ok(entries) = store.list(&dir) else {
             continue;
         };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if entry.path().is_dir() {
-                dirs.push(entry.path());
+        for name in entries {
+            let rel = if dir.is_empty() {
+                name.clone()
+            } else {
+                format!("{dir}/{name}")
+            };
+            if store.is_dir(&rel).unwrap_or(false) {
+                dirs.push(rel);
             } else if name.starts_with("mutation_")
-                && let Ok(text) = std::fs::read_to_string(entry.path())
+                && let Ok(file) = store.open_read(&rel)
+                && let Ok(len) = file.len()
             {
-                found.push((name, text));
+                let mut bytes = vec![0u8; len as usize];
+                if file.read_exact_at(&mut bytes, 0).is_ok()
+                    && let Ok(text) = String::from_utf8(bytes)
+                {
+                    found.push((name, text));
+                }
             }
         }
     }
@@ -861,7 +874,8 @@ fn show_create_table_gives_the_definition_after_every_change() {
     assert_eq!(rows(&mut db, "SHOW CREATE TABLE t").join(""), shown);
 }
 
-fn active_part_has_patch(_dir: &Dir, db: &mut Box<dyn Engine>, table: &str) -> bool {
+fn active_part_has_patch(dir: &Dir, db: &mut Box<dyn Engine>, table: &str) -> bool {
+    use coordinator_files::{DatabaseDir, FileStore};
     let part = rows(
         db,
         &format!(
@@ -869,7 +883,18 @@ fn active_part_has_patch(_dir: &Dir, db: &mut Box<dyn Engine>, table: &str) -> b
         ),
     );
     assert_eq!(part.len(), 1);
-    PathBuf::from(&part[0]).join("patch").exists()
+    let root = std::fs::canonicalize(&dir.0).expect("canonical db root");
+    let full = PathBuf::from(&part[0]);
+    let rel = full
+        .strip_prefix(&root)
+        .expect("part directory inside database root")
+        .to_string_lossy()
+        .trim_end_matches('/')
+        .to_owned();
+    DatabaseDir::open(&dir.0)
+        .expect("open container")
+        .exists(&format!("{rel}/patch"))
+        .unwrap_or(false)
 }
 
 #[test]

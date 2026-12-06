@@ -139,7 +139,7 @@ impl RecoveryJournal {
     }
 
     /** Copy a newly created file when its writer closes it, before another group can change it. */
-    fn snapshot(&self, id: u64, path: &str, source: &Path) {
+    fn snapshot_store_file(&self, id: u64, path: &str, source: &dyn StoreFile) {
         let Some(root) = &self.root else {
             return;
         };
@@ -166,7 +166,7 @@ impl RecoveryJournal {
         if let Some(parent) = destination.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if snapshot_file(source, &destination, path).is_err() {
+        if snapshot_from_store_file(source, &destination).is_err() {
             let mut groups = self.groups.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(group) = groups.get_mut(&id) {
                 group.snapshots.retain(|(snapshot, _)| snapshot != path);
@@ -220,11 +220,10 @@ impl RecoveryJournal {
             if !files.exists(path)? || files.is_dir(path)? {
                 continue;
             }
-            let disk = files.disk_of(path)?;
-            let source = PathBuf::from(files.disk_path(&disk)?).join(path);
+            let source = files.open_read(path)?;
             let index = group.snapshots.len() as u32;
             let destination = blobs.join(index.to_string());
-            snapshot_file(&source, &destination, path)?;
+            snapshot_from_store_file(source.as_ref(), &destination)?;
             group.snapshots.push((path.clone(), index));
         }
         let snapshots = group.snapshots;
@@ -310,15 +309,8 @@ impl RecoveryFiles {
     }
 
     fn file(&self, path: &str, inner: Box<dyn StoreFile>) -> Box<dyn StoreFile> {
-        let source = self
-            .inner
-            .disk_of(path)
-            .and_then(|disk| self.inner.disk_path(&disk))
-            .ok()
-            .map(|root| PathBuf::from(root).join(path));
         Box::new(RecoveryFile {
             path: path.to_string(),
-            source,
             inner,
             journal: Arc::clone(&self.journal),
         })
@@ -327,7 +319,6 @@ impl RecoveryFiles {
 
 struct RecoveryFile {
     path: String,
-    source: Option<PathBuf>,
     inner: Box<dyn StoreFile>,
     journal: Arc<RecoveryJournal>,
 }
@@ -378,9 +369,10 @@ impl StoreFile for RecoveryFile {
 
 impl Drop for RecoveryFile {
     fn drop(&mut self) {
-        if let Some(source) = &self.source {
+        let group = self.group();
+        if group != 0 {
             self.journal
-                .snapshot(self.group(), &self.path, source);
+                .snapshot_store_file(group, &self.path, self.inner.as_ref());
         }
     }
 }
@@ -564,12 +556,12 @@ pub fn restore_groups(
             let index = reader.u32()?;
             let path = reader.string()?;
             let source = directory.join("blobs").join(index.to_string());
-            let disk = files.disk_of(&path)?;
-            let destination = PathBuf::from(files.disk_path(&disk)?).join(&path);
-            if let Some(parent) = destination.parent() {
-                std::fs::create_dir_all(parent)?;
+            if let Some((parent, _)) = path.rsplit_once('/') {
+                files.create_dir(parent)?;
             }
-            snapshot_file(&source, &destination, &path)?;
+            let output = files.create(&path)?;
+            restore_blob_to_store_file(&source, output.as_ref())?;
+            output.sync()?;
         }
         applied += 1;
     }
@@ -698,9 +690,35 @@ impl<'a> Reader<'a> {
     }
 }
 
-/** Copy a final snapshot; the platform may use a copy-on-write clone for this call. */
-fn snapshot_file(source: &Path, destination: &Path, _path: &str) -> Result<()> {
-    std::fs::copy(source, destination)?;
+/** Stream a final snapshot out of any `StoreFile` (container, disk, or memory) into a blob file. */
+fn snapshot_from_store_file(source: &dyn StoreFile, destination: &Path) -> Result<()> {
+    let total = source.len()?;
+    let mut output = std::fs::File::create(destination)?;
+    let mut buf = vec![0u8; (total as usize).min(256 * 1024).max(1)];
+    let mut offset = 0u64;
+    while offset < total {
+        let take = ((total - offset) as usize).min(buf.len());
+        source.read_exact_at(&mut buf[..take], offset)?;
+        output.write_all(&buf[..take])?;
+        offset += take as u64;
+    }
+    Ok(())
+}
+
+/** Stream a journal blob file back into a `StoreFile` during point-in-time restore. */
+fn restore_blob_to_store_file(source: &Path, destination: &dyn StoreFile) -> Result<()> {
+    use std::io::Read as _;
+    let mut input = std::fs::File::open(source)?;
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut offset = 0u64;
+    loop {
+        let read = input.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        destination.write_all_at(&buf[..read], offset)?;
+        offset += read as u64;
+    }
     Ok(())
 }
 

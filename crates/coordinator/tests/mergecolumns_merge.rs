@@ -361,25 +361,20 @@ fn system_parts_reports_the_files_on_disk() {
     );
     let table_dirs = test_paths::table_directories(&dir.0);
     assert_eq!(table_dirs.len(), 1, "{table_dirs:?}");
-    let mut on_disk: Vec<String> = std::fs::read_dir(&table_dirs[0])
-        .expect("table directory")
-        .map(|e| {
-            let part = e
-                .expect("entry")
-                .path()
-                .canonicalize()
-                .expect("absolute part path");
-            let files: Vec<u64> = std::fs::read_dir(&part)
-                .expect("part")
-                .map(|f| f.expect("file").metadata().expect("metadata").len())
+    let root = std::fs::canonicalize(&dir.0).expect("canonical db dir");
+    let mut on_disk: Vec<String> = table_dirs[0]
+        .list_paths()
+        .into_iter()
+        .map(|part| {
+            let files: Vec<u64> = part
+                .list_paths()
+                .into_iter()
+                .map(|f| f.len().expect("file len"))
                 .collect();
             let bytes: u64 = files.iter().sum();
-            let name = part
-                .file_name()
-                .expect("name")
-                .to_string_lossy()
-                .into_owned();
-            format!("{name}|{bytes}|{}|{}/", files.len(), part.to_string_lossy())
+            let name = part.file_name().expect("name").to_owned();
+            let full = root.join(&part.rel);
+            format!("{name}|{bytes}|{}|{}/", files.len(), full.to_string_lossy())
         })
         .collect();
     on_disk.sort();

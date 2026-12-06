@@ -26,10 +26,12 @@
  */
 
 pub use coordinator_engine::{
-    ClientInfo, ConnectionSource, EngineConfig, INTERFACE_HTTP, INTERFACE_TCP, QUERY_SETTINGS,
-    Privilege, QueryCancellation, QueryId, QueryStream, SelectAccess, ServerContext, StatementPrefix,
-    StreamBatch, StreamBlock, StreamMetadata, SystemConnection, format_options_with_settings, is_query_setting,
-    parse_query_setting, thread_id,
+    ClientHistoryConfig, ClientInfo, ConnectionSource, EngineConfig, INTERFACE_HTTP, INTERFACE_TCP,
+    MAX_CLIENT_HISTORY_ENTRIES, MIN_CLIENT_HISTORY_FLUSH_INTERVAL_MS, QUERY_SETTINGS, Privilege,
+    QueryCancellation, QueryId, QueryStream, ScheduledHandle, SelectAccess, ServerContext,
+    StatementPrefix, StreamBatch, StreamBlock, StreamMetadata, SystemConnection,
+    format_options_with_settings, is_query_setting, parse_query_setting, schedule_periodic,
+    thread_id,
 };
 pub use coordinator_fileformat::options::{
     ArrowCompression, FormatOptions, MessagePackUuidFormat, ParquetCompression, RegexpValueFormat,
@@ -54,10 +56,11 @@ pub struct Connection {
 
 impl Connection {
     /**
-     * Open or create a data directory and load its database and table metadata.
+     * Open or create a database directory and load its database and table metadata.
      *
-     * Definitions reside under `metadata/`; table UUIDs select directories under
-     * `store/`. The process holds `LOCK` while any connection uses the directory.
+     * Metadata and table data are stored inside rolling 1 GiB `data-N`
+     * container files (`data-1`, `data-2`, ...). The process holds
+     * an exclusive OS lock on `data-1` while any connection uses the database.
      *
      * # Errors
      *
@@ -403,5 +406,45 @@ impl Connection {
     /** Discard all unpublished batches of the current streaming statement. */
     pub fn abort_batch(&mut self) {
         self.engine.abort_batch();
+    }
+
+    /**
+     * Ensure configured persistent system log tables (such as `system.client_history`)
+     * exist and start their periodic background flush schedule.
+     */
+    pub fn ensure_system_logs(&mut self) -> Result<()> {
+        self.engine.ensure_system_logs()
+    }
+
+    /** Flush all buffered persistent system log tables synchronously. */
+    pub fn flush_system_logs(&self) -> Result<()> {
+        self.engine.flush_system_logs()
+    }
+
+    /**
+     * Load up to `limit` newest entries of `system.client_history` for `user`, oldest first.
+     *
+     * # Errors
+     *
+     * `IO_ERROR` or `FORMAT_ERROR` if stored history cannot be read.
+     */
+    pub fn load_client_history(&self, user: &str, limit: usize) -> Result<Vec<String>> {
+        self.engine.load_client_history(user, limit)
+    }
+
+    /**
+     * Append `commands` to `system.client_history` for `user` in this connection's current database.
+     *
+     * # Errors
+     *
+     * `IO_ERROR` or `FORMAT_ERROR` if stored history cannot be persisted.
+     */
+    pub fn append_client_history(
+        &self,
+        user: &str,
+        commands: &[&str],
+        recorded_at: u64,
+    ) -> Result<usize> {
+        self.engine.append_client_history(user, commands, recorded_at)
     }
 }

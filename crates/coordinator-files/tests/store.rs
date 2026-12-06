@@ -11,7 +11,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use coordinator_files::{
-    DatabaseDir, DirectoryLock, DiskFiles, FileStore, LOCK_FILE_NAME, MemFiles,
+    ContainerConfig, ContainerStore, DatabaseDir, DirectoryLock, DiskFiles, FileStore,
+    LOCK_FILE_NAME, MemFiles, PRIMARY_DB_FILE,
 };
 use coordinator_types::ErrorCode;
 
@@ -45,6 +46,16 @@ impl Drop for TempDir {
 fn both(case: impl Fn(&dyn FileStore)) {
     let tmp = TempDir::new("suite");
     case(&DiskFiles::new(tmp.0.join("tables")));
+    let container = ContainerStore::open(
+        tmp.0.join("container"),
+        ContainerConfig {
+            max_segment_size: 256 * 1024,
+        },
+        coordinator_snapshot::SnapshotPins::new(),
+        Arc::default(),
+    )
+    .expect("open container store");
+    case(&container);
     case(&MemFiles::new());
 }
 
@@ -603,21 +614,25 @@ fn a_database_directory_is_created_and_reopened() {
     let db = DatabaseDir::open(&path).unwrap();
     assert!(path.is_dir(), "a missing directory is created");
     assert_eq!(db.dir(), path.canonicalize().unwrap());
+    assert!(
+        path.join(PRIMARY_DB_FILE).is_file(),
+        "the container stores data inside data-1"
+    );
     db.create_dir("7").unwrap();
     assert!(
-        path.join("7").is_dir(),
-        "the store is the tables/ directory"
+        !path.join("7").exists(),
+        "virtual directories live inside data-1, not loose on the filesystem"
     );
     drop(db);
     let again = DatabaseDir::open(&path).unwrap();
     assert_eq!(
         again.list("").unwrap(),
-        ["7", "LOCK", "metadata", "metadata_dropped", "store"]
+        ["7", "metadata", "metadata_dropped", "store"]
     );
 }
 
 #[test]
-fn a_directory_with_only_a_lock_file_is_a_new_database() {
+fn a_directory_with_only_an_empty_primary_file_is_a_new_database() {
     let tmp = TempDir::new("dbdir-lock");
     std::fs::write(tmp.0.join(LOCK_FILE_NAME), b"").unwrap();
     DatabaseDir::open(&tmp.0).unwrap();
@@ -636,23 +651,28 @@ fn a_database_directory_needs_its_parent() {
 }
 
 #[test]
-fn a_file_or_a_foreign_directory_is_not_a_database() {
+fn a_file_or_corrupt_primary_db_is_not_a_database() {
     let tmp = TempDir::new("dbdir-foreign");
     let file = tmp.0.join("file.db");
     std::fs::write(&file, b"unrelated file").unwrap();
     let err = DatabaseDir::open(&file).unwrap_err();
     assert_eq!(err.error_code(), ErrorCode::FormatError);
     assert_eq!(err.message(), "Not a server data directory");
-    let dir = tmp.0.join("photos");
+
+    // Sibling files (like coordinator-db or cdb-client-history) may coexist in the database dir.
+    let dir = tmp.0.join("coexist");
     std::fs::create_dir(&dir).unwrap();
-    std::fs::write(dir.join("a.jpg"), b"").unwrap();
-    let err = DatabaseDir::open(&dir).unwrap_err();
+    std::fs::write(dir.join("coordinator-db"), b"binary").unwrap();
+    let db = DatabaseDir::open(&dir).unwrap();
+    assert!(dir.join(PRIMARY_DB_FILE).is_file());
+    drop(db);
+
+    // A corrupt `data-1` is rejected with FORMAT_ERROR.
+    let bad = tmp.0.join("corrupt");
+    std::fs::create_dir(&bad).unwrap();
+    std::fs::write(bad.join(PRIMARY_DB_FILE), b"not a valid coordinator db").unwrap();
+    let err = DatabaseDir::open(&bad).unwrap_err();
     assert_eq!(err.error_code(), ErrorCode::FormatError);
-    assert_eq!(err.message(), "Not a valid server data directory");
-    assert!(
-        !dir.join(LOCK_FILE_NAME).exists(),
-        "a refused directory is left as it was"
-    );
 }
 
 #[test]

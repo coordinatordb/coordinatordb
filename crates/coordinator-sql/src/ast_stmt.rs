@@ -250,6 +250,8 @@ pub enum SystemAction {
     StopMerges,
     /** `START MERGES`. */
     StartMerges,
+    /** `FLUSH LOGS` (flush buffered system log tables to disk). */
+    FlushLogs,
 }
 
 /**

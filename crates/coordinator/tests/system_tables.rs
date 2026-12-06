@@ -55,12 +55,22 @@ impl Drop for Dir {
 }
 
 fn path_text(dir: &Path) -> String {
-    format!(
-        "{}/",
-        std::fs::canonicalize(dir)
-            .expect("existing directory")
-            .to_string_lossy()
-    )
+    if let Ok(canon) = std::fs::canonicalize(dir) {
+        return format!("{}/", canon.to_string_lossy());
+    }
+    // Virtual paths inside `data-1` do not exist as OS directories: canonicalize the
+    // existing database root ancestor and append the remaining virtual components.
+    let mut tail = Vec::new();
+    let mut cur = dir;
+    while !cur.exists() {
+        tail.push(cur.file_name().expect("path component").to_os_string());
+        cur = cur.parent().expect("existing ancestor");
+    }
+    let mut full = std::fs::canonicalize(cur).expect("existing directory");
+    for comp in tail.into_iter().rev() {
+        full.push(comp);
+    }
+    format!("{}/", full.to_string_lossy())
 }
 
 struct Rng(u64);
@@ -743,10 +753,16 @@ fn paths_name_the_directories_on_disk() {
     )
     .remove(0);
     let id = coordinator_types::parse_uuid(&uuid).expect("valid UUID");
-    let data = dir.0.join(coordinator_types::table_data_path(id));
-    assert!(data.is_dir());
-    assert!(dir.0.join("metadata/aux.sql").is_file());
-    assert!(dir.0.join("metadata/aux/t.sql").is_file());
+    let rel_data = coordinator_types::table_data_path(id);
+    let data = dir.0.join(&rel_data);
+    assert!(dir.0.join(coordinator_files::PRIMARY_DB_FILE).is_file());
+    {
+        use coordinator_files::{DatabaseDir, FileStore};
+        let store = DatabaseDir::open(&dir.0).unwrap();
+        assert!(store.is_dir(&rel_data).unwrap());
+        assert!(store.exists("metadata/aux.sql").unwrap());
+        assert!(store.exists("metadata/aux/t.sql").unwrap());
+    }
     assert_eq!(
         rows(
             &mut db,
@@ -1003,6 +1019,74 @@ fn embedded_connections_are_empty() {
     let definition = rows(&mut db, "SHOW CREATE TABLE system.client_connections");
     assert_eq!(definition.len(), 1);
     assert!(definition[0].contains("ENGINE = SystemConnections"));
+}
+
+#[test]
+fn client_history_is_a_mergecolumns_log_table_with_ttl_and_flush() {
+    let mut db = Connection::open_in_memory().expect("open");
+    db.ensure_system_logs().expect("ensure system logs");
+
+    let empty = db
+        .query("SELECT * FROM system.client_history")
+        .expect("scan");
+    assert_eq!(empty.columns.len(), 5);
+    assert!(empty.rows.is_empty());
+
+    db.append_client_history("alice", &["SELECT 1", "SELECT 2,\n  3"], 1_700_000_000)
+        .expect("append alice");
+    db.append_client_history("bob", &["help exit"], 1_700_000_001)
+        .expect("append bob");
+
+    // Buffered rows are visible immediately to `SELECT ... FROM system.client_history`
+    // and can also be flushed explicitly with `SYSTEM FLUSH LOGS`.
+    assert_eq!(
+        rows(
+            &mut db,
+            "SELECT entry_id, user_name, database_name, command FROM system.client_history \
+             WHERE user_name = 'alice' ORDER BY entry_id"
+        ),
+        ["1|alice|default|SELECT 1", r"2|alice|default|SELECT 2,\n  3"]
+    );
+    db.execute("SYSTEM FLUSH LOGS system.client_history")
+        .expect("flush client_history");
+    db.execute("SYSTEM FLUSH LOGS").expect("flush all logs");
+
+    assert_eq!(
+        rows(
+            &mut db,
+            "SELECT column_name, data_type FROM system.column_catalog WHERE database_name = 'system' \
+             AND table_name = 'client_history' ORDER BY ordinal"
+        ),
+        [
+            "entry_id|UInt64",
+            "user_name|String",
+            "database_name|String",
+            "recorded_at|DateTime",
+            "command|String",
+        ]
+    );
+    let definition = rows(&mut db, "SHOW CREATE TABLE system.client_history");
+    assert_eq!(definition.len(), 1);
+    assert!(definition[0].contains("ENGINE = MergeColumns"), "{definition:?}");
+    assert!(
+        definition[0].contains("ORDER BY (user_name, entry_id)"),
+        "{definition:?}"
+    );
+    assert!(
+        definition[0].contains("TTL recorded_at + to_interval_day(30) DELETE"),
+        "{definition:?}"
+    );
+
+    // Because `system.client_history` is a real MergeColumns table, standard maintenance works.
+    db.execute("CHANGE TABLE system.client_history MODIFY TTL recorded_at + INTERVAL 7 DAY DELETE")
+        .expect("modify ttl");
+    assert!(
+        rows(&mut db, "SHOW CREATE TABLE system.client_history")[0]
+            .contains("TTL recorded_at + to_interval_day(7) DELETE")
+    );
+    db.execute("TRUNCATE TABLE system.client_history")
+        .expect("truncate client_history");
+    assert_eq!(rows(&mut db, "SELECT count() FROM system.client_history"), ["0"]);
 }
 
 #[test]

@@ -26,14 +26,24 @@ impl CorruptViews {
                 exec(&mut db, &format!("CREATE VIEW {name} AS SELECT 1 AS a"));
             }
         }
-        for (name, body) in views {
-            let metadata = path.join(format!("metadata/default/{name}.sql"));
-            let original = std::fs::read_to_string(&metadata).expect("read valid view metadata");
-            let (header, _) = original
-                .split_once("SELECT 1 AS a")
-                .expect("the fixture view has a constant SELECT body");
-            std::fs::write(metadata, format!("{header}{body}\n"))
-                .expect("replace the stored body, preserving its UUID and lexical database");
+        {
+            use coordinator_files::{DatabaseDir, FileStore};
+            let store = DatabaseDir::open(&path).expect("open view fixture container");
+            for (name, body) in views {
+                let metadata = format!("metadata/default/{name}.sql");
+                let reader = store.open_read(&metadata).expect("read valid view metadata");
+                let mut bytes = vec![0u8; reader.len().unwrap() as usize];
+                reader.read_exact_at(&mut bytes, 0).unwrap();
+                drop(reader);
+                let original = String::from_utf8(bytes).expect("valid UTF-8 view metadata");
+                let (header, _) = original
+                    .split_once("SELECT 1 AS a")
+                    .expect("the fixture view has a constant SELECT body");
+                let file = store.create(&metadata).expect("rewrite view metadata");
+                file.write_all_at(format!("{header}{body}\n").as_bytes(), 0)
+                    .expect("replace the stored body, preserving its UUID and lexical database");
+                file.sync().unwrap();
+            }
         }
         Self(path)
     }

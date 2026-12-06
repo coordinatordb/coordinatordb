@@ -13,6 +13,8 @@ Crate владеет SQL-сессией `SqlEngine`, диспетчеризац�
 - `src/ddl.rs`, `alter.rs`, `ctas.rs`: изменения схемы и данных через каталог и storage hooks.
 - `src/context.rs`: разделяемое состояние сервера и создание независимых сессий.
 - `src/background.rs`: process-wide пул и database-local maintenance.
+- `src/scheduler.rs`: общий периодический планировщик задач (`schedule_periodic`, `ScheduledHandle`) поверх пула `background.rs`.
+- `src/system_logs.rs`: буферизованные системные таблицы-журналы на `MergeColumns` с `TTL` (`system.client_history`) и сброс по таймеру / `SYSTEM FLUSH LOGS`.
 
 ## Инварианты
 

@@ -914,12 +914,13 @@ impl<'a> Parser<'a> {
     }
 
     /**
-     * `SYSTEM {STOP | START} MERGES [[schema.]name]`. `SYSTEM`,
-     * `STOP`, `START` and `MERGES` are not keywords: each is matched by spelling here.
+     * `SYSTEM {STOP | START} MERGES [[schema.]name]` or `SYSTEM FLUSH LOGS [[schema.]name]`.
+     * `SYSTEM`, `STOP`, `START`, `MERGES`, `FLUSH`, and `LOGS` are not keywords: each is
+     * matched by spelling here.
      *
      * # Errors
      *
-     * Returns a parse error when `STOP` or `START`, or `MERGES` after it, is missing.
+     * Returns a parse error when the subcommand or its second word is missing or unknown.
      *
      * # Examples
      *
@@ -935,16 +936,26 @@ impl<'a> Parser<'a> {
     fn parse_system(&mut self) -> Result<Statement> {
         self.bump();
         let action = if self.at_ident_eq("stop") {
+            self.bump();
+            if !self.at_ident_eq("merges") {
+                return self.error("expected MERGES");
+            }
             SystemAction::StopMerges
         } else if self.at_ident_eq("start") {
+            self.bump();
+            if !self.at_ident_eq("merges") {
+                return self.error("expected MERGES");
+            }
             SystemAction::StartMerges
+        } else if self.at_ident_eq("flush") {
+            self.bump();
+            if !self.at_ident_eq("logs") {
+                return self.error("expected LOGS");
+            }
+            SystemAction::FlushLogs
         } else {
-            return self.error("expected STOP or START after SYSTEM");
+            return self.error("expected STOP, START, or FLUSH after SYSTEM");
         };
-        self.bump();
-        if !self.at_ident_eq("merges") {
-            return self.error("expected MERGES");
-        }
         self.bump();
         let table = if self.at_ident() {
             Some(self.parse_qualified_name()?)

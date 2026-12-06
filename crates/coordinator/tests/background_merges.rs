@@ -278,7 +278,7 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
 }
 
 /** The directory of table `name` of the database in `path`. */
-fn table_dir(db: &mut Box<dyn Engine>, path: &Path, name: &str) -> PathBuf {
+fn table_dir(db: &mut Box<dyn Engine>, path: &Path, name: &str) -> test_paths::StorePath {
     test_paths::table_path(db, path, name)
 }
 
@@ -327,9 +327,7 @@ fn parts_merge_in_the_background_without_a_statement() {
     );
     // The inputs go once their lifetime has passed: the table's directory holds the merged part.
     let table_dir = table_dir(&mut db, &dir.0, "t");
-    wait_for("the inputs to be removed", || {
-        std::fs::read_dir(&table_dir).unwrap().count() == 1
-    });
+    wait_for("the inputs to be removed", || table_dir.list().len() == 1);
     wait_for("the inputs to leave the system table", || {
         rows(
             &mut db,
@@ -350,7 +348,7 @@ fn a_replaced_part_stays_for_its_lifetime() {
     run(&mut db, FIVE_PARTS);
     wait_for("the background merge", || watch.merged() == 1);
     let table_dir = table_dir(&mut db, &dir.0, "t");
-    assert_eq!(std::fs::read_dir(&table_dir).unwrap().count(), 6);
+    assert_eq!(table_dir.list().len(), 6);
     assert_eq!(
         rows(
             &mut db,
@@ -542,16 +540,14 @@ fn a_reader_keeps_its_parts_while_a_merge_replaces_them() {
         assert_eq!(rows(&mut db, "SELECT count() FROM t"), ["5"]);
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(
-            std::fs::read_dir(&table).unwrap().count(),
+            table.list().len(),
             6,
             "the reader holds the inputs"
         );
         watch.release_scan();
         assert_eq!(reader.join().unwrap(), FIVE_ROWS);
     });
-    wait_for("the inputs to be removed", || {
-        std::fs::read_dir(&table).unwrap().count() == 1
-    });
+    wait_for("the inputs to be removed", || table.list().len() == 1);
 }
 
 /**
@@ -620,11 +616,7 @@ fn mutations_during_a_merge_wait_for_it_and_reach_the_merged_part() {
     );
     let table_dir = table_dir(&mut db, &dir.0, "t");
     assert!(
-        std::fs::read_dir(&table_dir).unwrap().all(|e| !e
-            .unwrap()
-            .file_name()
-            .to_string_lossy()
-            .starts_with("tmp_")),
+        table_dir.list().iter().all(|n| !n.starts_with("tmp_")),
         "nothing is left half written"
     );
     // The table merges as it is now: FINAL rewrites the part one level deeper, at its version.
@@ -709,9 +701,7 @@ fn a_stop_cancels_a_merge_without_waiting_for_a_delete_that_waits_for_it() {
     release.join().unwrap();
     assert_eq!(watch.merged(), 0, "the cancelled merge was not published");
     wait_for("the merged part to be discarded", || {
-        std::fs::read_dir(&table)
-            .unwrap()
-            .all(|e| !e.unwrap().file_name().to_string_lossy().starts_with("tmp_"))
+        table.list().iter().all(|n| !n.starts_with("tmp_"))
     });
     assert_eq!(parts(&mut db).len(), 5);
     assert_eq!(rows(&mut db, "SELECT k, v FROM t ORDER BY k"), FIVE_ROWS);
@@ -884,10 +874,7 @@ fn closing_the_database_during_a_merge_releases_it() {
     let table_dir = test_paths::table_directories(&dir.0)
         .pop()
         .expect("one table directory");
-    let names: Vec<String> = std::fs::read_dir(&table_dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
+    let names = table_dir.list();
     assert!(
         names.iter().all(|n| !n.starts_with("tmp_")),
         "the cancelled merge removed its directory: {names:?}"

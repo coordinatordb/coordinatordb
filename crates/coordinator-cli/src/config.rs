@@ -93,6 +93,12 @@ pub struct Config {
     pub data_dir: Option<PathBuf>,
     /** Named local disks, volumes, and policies. */
     pub storage: StorageConfig,
+    /** Maximum byte size of each `data-N` segment file (default 1 GiB). */
+    pub max_segment_size: u64,
+    /** Optional directory for the physical PITR recovery journal; `None` disables it. */
+    pub recovery_journal: Option<PathBuf>,
+    /** Configuration for the persistent `system.client_history` `MergeColumns` log table. */
+    pub client_history: coordinator::ClientHistoryConfig,
     /** Host or IP address on which the native protocol listens. */
     pub host: String,
     /** TCP port on which the native protocol listens; 0 selects a free port. */
@@ -137,6 +143,9 @@ impl Default for Config {
         Self {
             data_dir: None,
             storage: engine.storage.clone(),
+            max_segment_size: engine.max_segment_size,
+            recovery_journal: engine.recovery_journal,
+            client_history: engine.client_history,
             host: DEFAULT_HOST.to_owned(),
             port: DEFAULT_PORT,
             tls: TlsConfig::default(),
@@ -224,6 +233,9 @@ enum RootOption {
     MaxQueryTime,
     MaxSortMemory,
     MaxGroupByMemory,
+    MaxSegmentSize,
+    RecoveryJournal,
+    ClientHistory,
     StorageConfiguration,
 }
 
@@ -345,6 +357,7 @@ fn parse(text: &str, path: &Path) -> CliResult<Config> {
     let mut http = None;
     let mut tls = None;
     let mut storage = None;
+    let mut client_history = None;
     let mut seen = [false; RootOption::StorageConfiguration as usize + 1];
     for section in file.elements(root)? {
         let option = match section.tag_name().name() {
@@ -367,6 +380,9 @@ fn parse(text: &str, path: &Path) -> CliResult<Config> {
             "max_query_time" => RootOption::MaxQueryTime,
             "max_sort_memory" => RootOption::MaxSortMemory,
             "max_group_by_memory" => RootOption::MaxGroupByMemory,
+            "max_segment_size" => RootOption::MaxSegmentSize,
+            "recovery_journal" => RootOption::RecoveryJournal,
+            "client_history" => RootOption::ClientHistory,
             "storage_configuration" => RootOption::StorageConfiguration,
             _ => {
                 let message = format_args!("unknown element <{}> in <coordinator>", name(section));
@@ -398,6 +414,38 @@ fn parse(text: &str, path: &Path) -> CliResult<Config> {
             RootOption::Tls => tls = Some(section),
             RootOption::Http => http = Some(section),
             RootOption::StorageConfiguration => storage = Some(section),
+            RootOption::ClientHistory => client_history = Some(section),
+            RootOption::MaxSegmentSize => {
+                let value = file.value(section)?;
+                let parsed = parse_size(value)
+                    .filter(|size| *size >= coordinator_files::MIN_SEGMENT_SIZE)
+                    .ok_or_else(|| {
+                        file.invalid(
+                            section,
+                            format_args!(
+                                "<max_segment_size> must be at least {} bytes, not \"{value}\"",
+                                coordinator_files::MIN_SEGMENT_SIZE
+                            ),
+                        )
+                    })?;
+                config.max_segment_size = parsed;
+            }
+            RootOption::RecoveryJournal => {
+                file.no_attributes(section)?;
+                let value = section.text().unwrap_or("").trim();
+                if value.is_empty() {
+                    return Err(file.invalid(
+                        section,
+                        format_args!("<recovery_journal> must not be empty"),
+                    ));
+                }
+                let directory = PathBuf::from(value);
+                config.recovery_journal = Some(if directory.is_absolute() {
+                    directory
+                } else {
+                    path.parent().unwrap_or(Path::new(".")).join(directory)
+                });
+            }
             RootOption::Host => config.host = file.value(section)?.to_owned(),
             RootOption::Port => {
                 let value = file.value(section)?;
@@ -552,8 +600,15 @@ fn parse(text: &str, path: &Path) -> CliResult<Config> {
     if let Some(storage) = storage {
         config.storage = file.storage(storage)?;
     }
+    if let Some(client_history) = client_history {
+        config.client_history = file.client_history(client_history)?;
+    }
     config
         .storage
+        .validate()
+        .map_err(|error| file.invalid(root, format_args!("{}", error.message())))?;
+    config
+        .client_history
         .validate()
         .map_err(|error| file.invalid(root, format_args!("{}", error.message())))?;
     Ok(config)
@@ -566,6 +621,97 @@ struct File<'a, 'input> {
 }
 
 impl<'a, 'input> File<'a, 'input> {
+    /** Parse `<client_history>` settings for the persistent `system.client_history` log table. */
+    fn client_history(
+        &self,
+        section: Node<'a, 'input>,
+    ) -> CliResult<coordinator::ClientHistoryConfig> {
+        self.no_attributes(section)?;
+        let mut config = coordinator::ClientHistoryConfig::default();
+        let mut seen = BTreeSet::new();
+        for child in self.elements(section)? {
+            let key = child.tag_name().name();
+            if !seen.insert(key) {
+                return Err(self.invalid(child, format_args!("<{key}> is repeated")));
+            }
+            let value = self.value(child)?;
+            match key {
+                "enabled" => {
+                    config.enabled = match value.to_ascii_lowercase().as_str() {
+                        "true" => true,
+                        "false" => false,
+                        _ => {
+                            return Err(self.invalid(
+                                child,
+                                format_args!("<enabled> must be true or false, not \"{value}\""),
+                            ));
+                        }
+                    };
+                }
+                "flush_interval_ms" => {
+                    config.flush_interval_ms = value
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|ms| *ms >= coordinator::MIN_CLIENT_HISTORY_FLUSH_INTERVAL_MS)
+                        .ok_or_else(|| {
+                            self.invalid(
+                                child,
+                                format_args!(
+                                    "<flush_interval_ms> must be at least {}, not \"{value}\"",
+                                    coordinator::MIN_CLIENT_HISTORY_FLUSH_INTERVAL_MS
+                                ),
+                            )
+                        })?;
+                }
+                "flush_batch_size" => {
+                    config.flush_batch_size = parse_count(value)
+                        .and_then(|n| usize::try_from(n).ok())
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| {
+                            self.invalid(
+                                child,
+                                format_args!(
+                                    "<flush_batch_size> must be a positive integer, not \"{value}\""
+                                ),
+                            )
+                        })?;
+                }
+                "ttl_days" => {
+                    config.ttl_days = parse_count(value)
+                        .and_then(|n| u32::try_from(n).ok())
+                        .ok_or_else(|| {
+                            self.invalid(
+                                child,
+                                format_args!(
+                                    "<ttl_days> must be a non-negative 32-bit integer, not \"{value}\""
+                                ),
+                            )
+                        })?;
+                }
+                "max_entries_per_user" => {
+                    config.max_entries_per_user = parse_count(value)
+                        .and_then(|n| usize::try_from(n).ok())
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| {
+                            self.invalid(
+                                child,
+                                format_args!(
+                                    "<max_entries_per_user> must be a positive integer, not \"{value}\""
+                                ),
+                            )
+                        })?;
+                }
+                _ => {
+                    return Err(self.invalid(
+                        child,
+                        format_args!("unknown element <{key}> in <client_history>"),
+                    ));
+                }
+            }
+        }
+        Ok(config)
+    }
+
     /** Validate named local disks, volumes, and storage policies. */
     fn storage(&self, storage: Node<'a, 'input>) -> CliResult<StorageConfig> {
         self.no_attributes(storage)?;
@@ -1096,10 +1242,14 @@ mod tests {
         assert_eq!(
             config,
             Config {
-                data_dir: Some("/etc/coordinator/data".into()),
+                data_dir: None,
                 storage: StorageConfig::default(),
+                max_segment_size: coordinator_files::DEFAULT_MAX_SEGMENT_SIZE,
+                recovery_journal: None,
+                client_history: coordinator::ClientHistoryConfig::default(),
                 host: "127.0.0.1".into(),
                 port: 7400,
+                tls: TlsConfig::default(),
                 http: HttpConfig {
                     enabled: true,
                     playground_enabled: true,
@@ -1121,10 +1271,11 @@ mod tests {
                 max_query_time: 0,
                 max_sort_memory: 0,
                 max_group_by_memory: 0,
+                audit_log: None,
                 logger: LoggerConfig {
                     level: Some(Level::Debug),
-                    log: Some("/etc/coordinator/coordinator-server.log".into()),
-                    errorlog: Some("/etc/coordinator/coordinator-server.err.log".into()),
+                    log: Some("/etc/coordinator/logs/coordinator-server.log".into()),
+                    errorlog: Some("/etc/coordinator/logs/coordinator-server.err.log".into()),
                     size: 1000 << 20,
                     count: 10,
                 }
@@ -1530,5 +1681,43 @@ mod tests {
                 .starts_with("cannot read /nonexistent/coordinator/config.xml: "),
             "{error}"
         );
+    }
+
+    #[test]
+    fn client_history_section_parses_and_validates() {
+        let config = parse_text(
+            "<coordinator>\
+               <client_history>\
+                 <enabled>false</enabled>\
+                 <flush_interval_ms>250</flush_interval_ms>\
+                 <flush_batch_size>64</flush_batch_size>\
+                 <ttl_days>7</ttl_days>\
+                 <max_entries_per_user>500</max_entries_per_user>\
+               </client_history>\
+             </coordinator>",
+        )
+        .unwrap();
+        assert_eq!(
+            config.client_history,
+            coordinator::ClientHistoryConfig {
+                enabled: false,
+                flush_interval_ms: 250,
+                flush_batch_size: 64,
+                ttl_days: 7,
+                max_entries_per_user: 500,
+            }
+        );
+
+        let err = parse_text(
+            "<coordinator><client_history><flush_interval_ms>10</flush_interval_ms></client_history></coordinator>",
+        )
+        .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::ConfigurationError);
+
+        let err = parse_text(
+            "<coordinator><client_history><flush_batch_size>0</flush_batch_size></client_history></coordinator>",
+        )
+        .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::ConfigurationError);
     }
 }

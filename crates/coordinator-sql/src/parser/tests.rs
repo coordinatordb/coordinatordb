@@ -1339,9 +1339,28 @@ fn system_stop_and_start_merges() {
         one("SELECT system, stop, start, merges FROM system"),
         Statement::Select(_)
     ));
+    assert_eq!(
+        one("SYSTEM FLUSH LOGS"),
+        Statement::System {
+            action: SystemAction::FlushLogs,
+            table: None
+        }
+    );
+    assert_eq!(
+        one("SYSTEM FLUSH LOGS system.client_history"),
+        Statement::System {
+            action: SystemAction::FlushLogs,
+            table: Some(QualifiedName {
+                schema: Some("system".into()),
+                name: "client_history".into()
+            })
+        }
+    );
     assert_eq!(parse_code("SYSTEM"), ErrorCode::IncompleteInput);
     assert_eq!(parse_code("SYSTEM STOP"), ErrorCode::IncompleteInput);
-    assert_eq!(parse_code("SYSTEM FLUSH LOGS"), ErrorCode::SyntaxError);
+    assert_eq!(parse_code("SYSTEM FLUSH"), ErrorCode::IncompleteInput);
+    assert_eq!(parse_code("SYSTEM FLUSH CACHES"), ErrorCode::SyntaxError);
+    assert_eq!(parse_code("SYSTEM RELOAD CONFIG"), ErrorCode::SyntaxError);
     assert_eq!(parse_code("SYSTEM STOP FETCHES"), ErrorCode::SyntaxError);
     assert_eq!(parse_code("SYSTEM STOP MERGES t u"), ErrorCode::SyntaxError);
     assert_eq!(

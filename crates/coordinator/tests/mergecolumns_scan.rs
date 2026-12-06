@@ -880,13 +880,13 @@ fn a_mutation_reads_only_the_columns_its_commands_name() {
         let mut db = coordinator_engine::open(&dir.0).expect("open on disk");
         fill_thousand_rows(&mut db);
         drop(db);
-        let tables: Vec<PathBuf> = test_paths::table_directories(&dir.0);
+        let tables = test_paths::table_directories(&dir.0);
         assert_eq!(tables.len(), 1, "{tables:?}");
         for column in damaged {
-            let file = tables[0].join("all_1_1_0").join(format!("{column}.bin"));
-            let mut bytes = std::fs::read(&file).unwrap_or_else(|e| panic!("{file:?}: {e}"));
+            let file = tables[0].join("all_1_1_0").join(&format!("{column}.bin"));
+            let mut bytes = file.read().unwrap_or_else(|e| panic!("{file:?}: {e}"));
             *bytes.last_mut().expect("a byte") ^= 0x20;
-            std::fs::write(&file, bytes).expect("write");
+            file.write(&bytes).expect("write");
         }
         let mut db = coordinator_engine::open(&dir.0).expect("reopen");
         run(&mut db, &[sql]);

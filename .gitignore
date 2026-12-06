@@ -4,6 +4,7 @@
 
 # Local server data, backups, logs, and credentials
 /data/
+/data-[0-9]*
 /data-cold/
 /data-restored/
 /backups/

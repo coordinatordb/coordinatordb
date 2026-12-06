@@ -549,6 +549,12 @@ impl coordinator_functions::TableFunctionBindContext for PlanTableFunctionBindCo
         self.catalog.data_path().map(|path| path.join("user_files"))
     }
 
+    fn playground_files_root(&self) -> Option<std::path::PathBuf> {
+        self.catalog
+            .data_path()
+            .map(|path| coordinator_types::database_temp_dir(path, "playground-files"))
+    }
+
     fn playground_files_namespace(&self) -> Option<String> {
         Some(coordinator_types::playground_user_directory(self.access.user))
     }
