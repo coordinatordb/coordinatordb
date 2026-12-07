@@ -40,7 +40,13 @@ Production deployments are configured through `config.xml` and `users.xml` with 
 
 ## Installation
 
-If you want to install CoordinatorDB, please see our [installation page](https://coordinatordb.com/docs/get-started/installation) and [quickstart guide](https://coordinatordb.com/docs/get-started/quickstart).
+Install the latest release on macOS or Linux:
+
+```bash
+curl -fsSL https://coordinatordb.com/install | bash
+```
+
+For supported platforms, options, and manual downloads, see the [installation page](https://coordinatordb.com/docs/get-started/installation) and [quickstart guide](https://coordinatordb.com/docs/get-started/quickstart).
 
 ## SQL Reference
 
