@@ -247,35 +247,39 @@ fn table_constraints(def: &TableDef) -> Vec<TableConstraint> {
             name: check.name.clone(),
             kind: TableConstraintKind::Check(check.expr.clone()),
         })
-        .chain(def.constraints.uniques.iter().map(|unique| TableConstraint {
-            name: unique.name.clone(),
-            kind: TableConstraintKind::Unique {
-                columns: unique
-                    .columns
-                    .iter()
-                    .map(|&position| coordinator_sql::IndexedColumn {
-                        target: coordinator_sql::IndexedColumnTarget::Name(
-                            def.columns[position].name.clone(),
-                        ),
-                        order: None,
-                    })
-                    .collect(),
-            },
+        .chain(def.constraints.uniques.iter().map(|unique| {
+            TableConstraint {
+                name: unique.name.clone(),
+                kind: TableConstraintKind::Unique {
+                    columns: unique
+                        .columns
+                        .iter()
+                        .map(|&position| coordinator_sql::IndexedColumn {
+                            target: coordinator_sql::IndexedColumnTarget::Name(
+                                def.columns[position].name.clone(),
+                            ),
+                            order: None,
+                        })
+                        .collect(),
+                },
+            }
         }))
-        .chain(def.constraints.foreign_keys.iter().map(|key| TableConstraint {
-            name: key.name.clone(),
-            kind: TableConstraintKind::ForeignKey(coordinator_sql::ForeignKey {
-                columns: key
-                    .columns
-                    .iter()
-                    .map(|&position| def.columns[position].name.clone())
-                    .collect(),
-                references: key.parent.clone(),
-                referenced_uuid: None,
-                referenced_columns: key.parent_columns.clone(),
-                on_delete: key.on_delete,
-                on_update: key.on_update,
-            }),
+        .chain(def.constraints.foreign_keys.iter().map(|key| {
+            TableConstraint {
+                name: key.name.clone(),
+                kind: TableConstraintKind::ForeignKey(coordinator_sql::ForeignKey {
+                    columns: key
+                        .columns
+                        .iter()
+                        .map(|&position| def.columns[position].name.clone())
+                        .collect(),
+                    references: key.parent.clone(),
+                    referenced_uuid: None,
+                    referenced_columns: key.parent_columns.clone(),
+                    on_delete: key.on_delete,
+                    on_update: key.on_update,
+                }),
+            }
         }))
         .chain(def.projections().iter().map(|projection| {
             TableConstraint {
@@ -655,32 +659,36 @@ fn qualify_source(
         TableOrSubquery::Subquery { select, .. } => qualify_select(select, home, ctes)?,
         TableOrSubquery::TableFunction { args, .. } => {
             for arg in args {
-                match arg {
-                    coordinator_sql::TableFunctionArg::Expr(expr) => {
-                        qualify_expr(expr, home, ctes)?;
-                    }
-                    coordinator_sql::TableFunctionArg::Select(select)
-                    | coordinator_sql::TableFunctionArg::Explain(select) => {
-                        qualify_select(select, home, ctes)?;
-                    }
-                    coordinator_sql::TableFunctionArg::Settings(_) => {}
-                    coordinator_sql::TableFunctionArg::Else { query, fallback } => {
-                        for arg in [query, fallback] {
-                            match &mut **arg {
-                                coordinator_sql::TableFunctionArg::Expr(expr) => {
-                                    qualify_expr(expr, home, ctes)?;
-                                }
-                                coordinator_sql::TableFunctionArg::Select(select) => {
-                                    qualify_select(select, home, ctes)?;
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
+                qualify_table_function_arg(arg, home, ctes)?;
             }
         }
         TableOrSubquery::Join(tree) => qualify_join(tree, home, ctes)?,
+    }
+    Ok(())
+}
+
+/** Qualify table references nested inside a table-function argument. */
+fn qualify_table_function_arg(
+    arg: &mut coordinator_sql::TableFunctionArg,
+    home: &TableContext<'_>,
+    ctes: &mut Vec<String>,
+) -> Result<()> {
+    match arg {
+        coordinator_sql::TableFunctionArg::Expr(expr) => qualify_expr(expr, home, ctes)?,
+        coordinator_sql::TableFunctionArg::Select(select)
+        | coordinator_sql::TableFunctionArg::Explain(select) => {
+            qualify_select(select, home, ctes)?;
+        }
+        coordinator_sql::TableFunctionArg::Settings(_) => {}
+        coordinator_sql::TableFunctionArg::TableFunction { args, .. } => {
+            for nested in args {
+                qualify_table_function_arg(nested, home, ctes)?;
+            }
+        }
+        coordinator_sql::TableFunctionArg::Else { query, fallback } => {
+            qualify_table_function_arg(query, home, ctes)?;
+            qualify_table_function_arg(fallback, home, ctes)?;
+        }
     }
     Ok(())
 }

@@ -100,10 +100,11 @@ impl SqlEngine {
                 coordinator_sql::Layout::OneLine,
             ),
         };
-        self.planner.view_columns_with_resources(
+        self.planner.view_columns_with_access(
             &self.snapshot,
             &proposed,
             self.statement_input_resources(),
+            self.statement_access(),
         )?;
         self.catalog.create_view(db, &formatted, &home_database)?;
         self.refresh_snapshot();

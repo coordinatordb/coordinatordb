@@ -150,7 +150,7 @@ fn seqscan(table: &str, column_count: usize) -> PlanNode {
 fn project(input: PlanNode, exprs: Vec<EvalExpr>) -> PlanNode {
     PlanNode::Project {
         input: Box::new(input),
-        types: vec![DataType::Int64; exprs.len()],
+        types: Vec::new(),
         exprs,
     }
 }

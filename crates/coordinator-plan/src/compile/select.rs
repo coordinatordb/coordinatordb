@@ -101,7 +101,7 @@ pub(crate) fn convert_columns(
                 return Ok(None);
             }
             let caster = Caster::new(f, t, mode)?;
-            Ok((!caster.is_identity()).then(|| Arc::new(caster)))
+            Ok(Some(Arc::new(caster)))
         })
         .collect::<Result<Vec<_>>>()?;
     if casters.iter().all(Option::is_none) {
@@ -886,7 +886,9 @@ fn compile_core(
             // Derived tables and views bind in a separate scope. Record their presence
             // before inlining removes the boundary from the expression subquery's plan.
             if let Some(nondet) = nondet_out
-                && sources.iter().any(|source| source.materialized_id().is_some())
+                && sources
+                    .iter()
+                    .any(|source| source.materialized_id().is_some())
             {
                 nondet.set(true);
             }
@@ -1095,7 +1097,10 @@ pub(crate) fn finalize_scan_columns(node: &mut PlanNode, sources: &[Source]) {
                     // Storage can read one copy of each verified string period.
                     // Row selections preserve the input of the entire predicate.
                     for column in coordinator_expr::column_refs(predicate) {
-                        if table.columns.get(column).is_some_and(|c| c.data_type == DataType::String)
+                        if table
+                            .columns
+                            .get(column)
+                            .is_some_and(|c| c.data_type == DataType::String)
                             && !scan.lengths.contains(&column)
                         {
                             scan.lengths.push(column);
@@ -1112,7 +1117,14 @@ pub(crate) fn finalize_scan_columns(node: &mut PlanNode, sources: &[Source]) {
         | PlanNode::Parallel { input } => finalize_scan_columns(input, sources),
         PlanNode::Aggregate(a) => {
             finalize_scan_columns(&mut a.input, sources);
-            if let [Source::BaseTable { table, base: 0, used, .. }] = sources
+            if let [
+                Source::BaseTable {
+                    table,
+                    base: 0,
+                    used,
+                    ..
+                },
+            ] = sources
                 && let PlanNode::SortingKeyScan(scan) = a.input.as_mut()
                 && scan.source == Some(used.id())
             {
@@ -1120,10 +1132,16 @@ pub(crate) fn finalize_scan_columns(node: &mut PlanNode, sources: &[Source]) {
                     EvalExpr::Column(column) => Some(*column),
                     _ => None,
                 });
-                let filter_columns = a.aggregates.iter().filter_map(|call| call.filter.as_ref())
+                let filter_columns = a
+                    .aggregates
+                    .iter()
+                    .filter_map(|call| call.filter.as_ref())
                     .flat_map(coordinator_expr::column_refs);
                 for column in group_columns.chain(filter_columns) {
-                    if table.columns.get(column).is_some_and(|c| c.data_type == DataType::String)
+                    if table
+                        .columns
+                        .get(column)
+                        .is_some_and(|c| c.data_type == DataType::String)
                         && !scan.lengths.contains(&column)
                     {
                         scan.lengths.push(column);
@@ -1426,7 +1444,10 @@ fn assemble_output(
         let limit = bound_limit
             .as_ref()
             .and_then(|(limit, offset)| sort_limit_from(limit.as_ref(), offset.as_ref()));
-        if limit.is_some() && is_agg && !is_distinct && !has_hidden
+        if limit.is_some()
+            && is_agg
+            && !is_distinct
+            && !has_hidden
             && let PlanNode::Project { exprs, input, .. } = &mut node
         {
             final_projection = defer_array_order(exprs, &keys);
@@ -1438,9 +1459,15 @@ fn assemble_output(
                 && aggregate.group_types == [DataType::UInt64]
                 && aggregate.having.is_none()
                 && exprs.iter().all(|expr| matches!(expr, EvalExpr::Column(_)))
-                && aggregate.aggregates.iter().all(|call| !call.distinct && call.bound.kernel.can_skip_group())
+                && aggregate
+                    .aggregates
+                    .iter()
+                    .all(|call| !call.distinct && call.bound.kernel.can_skip_group())
             {
-                aggregate.key_limit = limit.as_ref().and_then(|bound| usize::try_from(bound.retain).ok()).filter(|&n| n != 0);
+                aggregate.key_limit = limit
+                    .as_ref()
+                    .and_then(|bound| usize::try_from(bound.retain).ok())
+                    .filter(|&n| n != 0);
             }
         }
         node = PlanNode::Sort {
@@ -1481,22 +1508,32 @@ fn assemble_output(
 /** Sorting elements of an already materialized numeric array is total and preserves
  * its type. When its order is unobserved by Top-N, sort just the winning groups. */
 fn defer_array_order(exprs: &mut [EvalExpr], keys: &[SortKey]) -> Option<Vec<EvalExpr>> {
-    if !keys.iter().all(|key| matches!(key.expr, EvalExpr::Column(_))) {
+    if !keys
+        .iter()
+        .all(|key| matches!(key.expr, EvalExpr::Column(_)))
+    {
         return None;
     }
     let mut projection = None;
     let width = exprs.len();
     for (index, expr) in exprs.iter_mut().enumerate() {
-        let EvalExpr::Func { kernel, args, .. } = expr else { continue };
-        let [EvalExpr::Column(source)] = args.as_slice() else { continue };
+        let EvalExpr::Func { kernel, args, .. } = expr else {
+            continue;
+        };
+        let [EvalExpr::Column(source)] = args.as_slice() else {
+            continue;
+        };
         if !matches!(kernel.signature(), Some(("array_sort" | "array_sort_descending", [DataType::Array(element)], _)) if element.is_number())
-            || keys.iter().any(|key| matches!(key.expr, EvalExpr::Column(key) if key == index))
+            || keys
+                .iter()
+                .any(|key| matches!(key.expr, EvalExpr::Column(key) if key == index))
         {
             continue;
         }
         let source = *source;
         args[0] = EvalExpr::Column(index);
-        let output = projection.get_or_insert_with(|| (0..width).map(EvalExpr::Column).collect::<Vec<_>>());
+        let output =
+            projection.get_or_insert_with(|| (0..width).map(EvalExpr::Column).collect::<Vec<_>>());
         output[index] = std::mem::replace(expr, EvalExpr::Column(source));
     }
     projection

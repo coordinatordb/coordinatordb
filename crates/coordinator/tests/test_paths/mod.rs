@@ -1,11 +1,11 @@
 #![allow(dead_code)]
-/*! Shared helpers for integration tests that inspect UUID-addressed table files inside `data-N`. */
+/*! Shared helpers for integration tests that inspect UUID-addressed table files inside `data-N.cdb`. */
 
 use coordinator_engine::Engine;
 use coordinator_files::{DatabaseDir, FileStore};
 use std::path::{Path, PathBuf};
 
-/** A virtual path inside a `DatabaseDir` container (`data-N`). */
+/** A virtual path inside a `DatabaseDir` container (`data-N.cdb`). */
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct StorePath {
     pub database: PathBuf,

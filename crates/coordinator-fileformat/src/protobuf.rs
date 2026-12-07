@@ -568,6 +568,59 @@ fn record_too_large() -> Error {
     )
 }
 
+/**
+ * Resolve the external Protobuf schema directory and enforce server confinement when
+ * `options.protobuf_schema_root` is set.
+ *
+ * # Errors
+ *
+ * * `ACCESS_DENIED` - the requested directory escapes `protobuf_schema_root` (before or
+ *   after symlink resolution) or `protobuf_schema_root` is unavailable.
+ * * `IO_ERROR` - canonicalizing an allowed schema directory fails.
+ */
+fn resolve_schema_root(options: &FormatOptions) -> Result<PathBuf> {
+    if let Some(confined) = &options.protobuf_schema_root {
+        let confined_canonical = confined.canonicalize().map_err(|_| {
+            Error::new(
+                ErrorCode::AccessDenied,
+                "protobuf_schema_directory must stay within user_files",
+            )
+        })?;
+        let candidate = if options.protobuf_schema_directory.is_empty() {
+            confined_canonical.clone()
+        } else {
+            let requested = Path::new(&options.protobuf_schema_directory);
+            if requested.is_absolute() {
+                // Reject paths obviously outside the confinement root before touching the filesystem
+                // so attackers cannot probe existence of arbitrary host directories.
+                if !requested.starts_with(confined) && !requested.starts_with(&confined_canonical) {
+                    return Err(Error::new(
+                        ErrorCode::AccessDenied,
+                        "protobuf_schema_directory must stay within user_files",
+                    ));
+                }
+                requested.to_path_buf()
+            } else {
+                confined_canonical.join(requested)
+            }
+        };
+        let resolved = candidate.canonicalize()?;
+        if !resolved.starts_with(&confined_canonical) {
+            return Err(Error::new(
+                ErrorCode::AccessDenied,
+                "protobuf_schema_directory must stay within user_files",
+            ));
+        }
+        return Ok(resolved);
+    }
+    let root = if options.protobuf_schema_directory.is_empty() {
+        std::env::current_dir()?
+    } else {
+        PathBuf::from(&options.protobuf_schema_directory)
+    };
+    Ok(root.canonicalize()?)
+}
+
 fn external_descriptor(options: &FormatOptions, config: InputConfig) -> Result<MessageDescriptor> {
     let (file, message) = options
         .protobuf_schema
@@ -579,12 +632,7 @@ fn external_descriptor(options: &FormatOptions, config: InputConfig) -> Result<M
                 "protobuf_schema must have the form relative/file.proto:Message",
             )
         })?;
-    let root = if options.protobuf_schema_directory.is_empty() {
-        std::env::current_dir()?
-    } else {
-        PathBuf::from(&options.protobuf_schema_directory)
-    };
-    let root = root.canonicalize()?;
+    let root = resolve_schema_root(options)?;
     let input = ProtoPathBuf::new(file.to_owned()).map_err(|_| {
         Error::new(
             ErrorCode::InvalidArgument,

@@ -102,6 +102,17 @@ impl QueryPlanner {
         crate::view_columns_with_resources(&self.registry, catalog, view, resources)
     }
 
+    /** Resolve a view using the current statement's external-input cache, memory budget, and access policy. */
+    pub fn view_columns_with_access(
+        &self,
+        catalog: &dyn Catalog,
+        view: &ViewDef,
+        resources: Arc<coordinator_functions::TableFunctionBindResources>,
+        access: crate::StatementAccess<'_>,
+    ) -> Result<Vec<(String, DataType)>> {
+        crate::view_columns_with_access(&self.registry, catalog, view, resources, access)
+    }
+
     /**
      * The [`ColumnTypeInference`] a catalog store needs to type the columns a table
      * declares without a type: a [`ColumnTypeBinder`] over this planner's function
@@ -165,7 +176,33 @@ impl QueryPlanner {
         def: &TableDef,
         commands: &[coordinator_sql::ChangeCommand],
     ) -> Result<crate::compile::mutation::MutationPlan> {
-        let mut ctx = PlanCtx::new(&self.registry, catalog);
+        self.mutation_with_access(
+            catalog,
+            db,
+            def,
+            commands,
+            crate::StatementAccess::allow_all(),
+        )
+    }
+
+    /**
+     * Compile row-mutation commands while enforcing `access` on any subqueries, views,
+     * dictionaries, or table functions referenced by the mutation expressions.
+     */
+    pub fn mutation_with_access(
+        &self,
+        catalog: &dyn Catalog,
+        db: DatabaseId,
+        def: &TableDef,
+        commands: &[coordinator_sql::ChangeCommand],
+        access: crate::StatementAccess<'_>,
+    ) -> Result<crate::compile::mutation::MutationPlan> {
+        let mut ctx = PlanCtx::with_access(
+            &self.registry,
+            catalog,
+            Arc::new(coordinator_functions::TableFunctionBindResources::default()),
+            access,
+        );
         let planned =
             crate::compile::mutation::compile_mutation_commands(&mut ctx, db, def, commands)?;
         let ctes = std::mem::take(&mut ctx.ctes);
@@ -263,7 +300,12 @@ impl Planner for QueryPlanner {
         catalog: &dyn Catalog,
         resources: Arc<coordinator_functions::TableFunctionBindResources>,
     ) -> Result<Plan> {
-        self.plan_with_access(statement, catalog, resources, crate::StatementAccess::allow_all())
+        self.plan_with_access(
+            statement,
+            catalog,
+            resources,
+            crate::StatementAccess::allow_all(),
+        )
     }
 
     fn plan_with_access(

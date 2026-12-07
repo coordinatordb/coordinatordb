@@ -206,9 +206,9 @@ ProfileEvents	profile_counters	Map(LowCardinality(String), UInt64)
 Settings	query_settings	Map(LowCardinality(String), LowCardinality(String))
 current_database	database_name	String
 is_internal	is_internal_query	UInt8
-ProfileEvents.Names	counter_names	Array(String)	mapKeys(profile_counters)
+ProfileEvents.Names	counter_names	Array(String)	map_keys(profile_counters)
 ProfileEvents.Values	counter_values	Array(UInt64)	mapValues(profile_counters)
-Settings.Names	setting_names	Array(String)	mapKeys(query_settings)
+Settings.Names	setting_names	Array(String)	map_keys(query_settings)
 Settings.Values	setting_values	Array(String)	mapValues(query_settings)
 
 table_functions	source_functions

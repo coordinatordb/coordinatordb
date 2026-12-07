@@ -278,7 +278,7 @@ mod tests {
     fn a_session_and_its_query_own_the_registry_state() {
         let registry = Connections::new(true);
         let peer: SocketAddr = "127.0.0.1:51234".parse().unwrap();
-        let local: SocketAddr = "127.0.0.1:7400".parse().unwrap();
+        let local: SocketAddr = "127.0.0.1:24700".parse().unwrap();
         let session = registry
             .register(peer, local, "test-client", "26.8.1-test", "default", 100)
             .expect("enabled registration");
@@ -291,7 +291,7 @@ mod tests {
         assert_eq!(row.protocol, "TCP");
         assert_eq!(row.client_address, 0xffff_7f00_0001);
         assert_eq!(row.client_port, 51234);
-        assert_eq!(row.server_port, 7400);
+        assert_eq!(row.server_port, 24700);
         assert_eq!(row.user, "default");
         assert!(row.query_id.is_empty());
         assert_eq!(row.client_name, "test-client");
@@ -333,13 +333,13 @@ mod tests {
     fn http_metadata_uses_authenticated_identity_and_socket_peer() {
         let registry = Connections::new(true);
         let peer: SocketAddr = "127.0.0.1:51235".parse().unwrap();
-        let local: SocketAddr = "127.0.0.1:7402".parse().unwrap();
+        let local: SocketAddr = "127.0.0.1:24702".parse().unwrap();
         let session = registry.register_http(peer, local, "alice", 200).unwrap();
         let row = &registry.snapshot()[0];
         assert_eq!(row.protocol, "HTTP");
         assert_eq!(row.user, "alice");
         assert_eq!(row.client_address, 0xffff_7f00_0001);
-        assert_eq!((row.client_port, row.server_port), (51235, 7402));
+        assert_eq!((row.client_port, row.server_port), (51235, 24702));
         let client = http_client_info(peer, local, "alice", 1, "test-agent");
         assert_eq!(client.interface, INTERFACE_HTTP);
         assert_eq!(

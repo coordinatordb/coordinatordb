@@ -46,7 +46,7 @@ fn array_length_has_one_string_argument_and_native_case_rules() {
     );
     assert_query_error(
         &mut db,
-        "SELECT json_array_length('[]')",
+        "SELECT JSON_ARRAY_LENGTH('[]')",
         ErrorCode::UnknownFunction,
     );
 }

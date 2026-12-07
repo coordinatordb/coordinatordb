@@ -107,7 +107,9 @@ fn resolve_tree<'a>(
                 JoinKind::Right => (JOIN_FILL_NULLS, false),
                 JoinKind::Full => (JOIN_FILL_NULLS, JOIN_FILL_NULLS),
                 JoinKind::Anti => (false, JOIN_FILL_NULLS),
-                JoinKind::Comma | JoinKind::Inner | JoinKind::Cross | JoinKind::Semi => (false, false),
+                JoinKind::Comma | JoinKind::Inner | JoinKind::Cross | JoinKind::Semi => {
+                    (false, false)
+                }
             };
             let (left_side, right_side) =
                 sources[left_start..].split_at_mut(right_start - left_start);
@@ -461,6 +463,15 @@ fn bind_table_function(
                 false,
                 None,
             ),
+            TableFunctionArg::TableFunction { name, args } => (
+                TableFunctionArgumentKind::Source {
+                    name: name.clone(),
+                    args: args.clone(),
+                },
+                DataType::Nothing,
+                false,
+                None,
+            ),
             TableFunctionArg::Expr(Expr::Subquery(select)) => (
                 TableFunctionArgumentKind::Query((**select).clone()),
                 DataType::Nothing,
@@ -556,7 +567,9 @@ impl coordinator_functions::TableFunctionBindContext for PlanTableFunctionBindCo
     }
 
     fn playground_files_namespace(&self) -> Option<String> {
-        Some(coordinator_types::playground_user_directory(self.access.user))
+        Some(coordinator_types::playground_user_directory(
+            self.access.user,
+        ))
     }
 
     fn insert_source(&self) -> bool {
@@ -565,6 +578,11 @@ impl coordinator_functions::TableFunctionBindContext for PlanTableFunctionBindCo
 
     fn resources(&self) -> Arc<coordinator_functions::TableFunctionBindResources> {
         Arc::clone(&self.resources)
+    }
+
+    fn check_external_source(&self, kind: &str) -> Result<()> {
+        self.access
+            .check_statement(crate::Privilege::System, "external", kind)
     }
 }
 
@@ -774,32 +792,29 @@ fn matching_merge_tables<'a>(
 }
 
 fn bind_fallback_source(ctx: &mut PlanCtx, arg: &TableFunctionArg) -> Result<BoundTableFunction> {
-    let TableFunctionArg::Expr(Expr::Function {
-        name,
-        args: FunctionArgs::List(args),
-        params,
-        filter: None,
-        over: None,
-        ..
-    }) = arg
-    else {
-        return Err(Error::new(
+    match arg {
+        TableFunctionArg::TableFunction { name, args } => bind_table_function(ctx, name, args),
+        TableFunctionArg::Expr(Expr::Function {
+            name,
+            args: FunctionArgs::List(args),
+            params,
+            filter: None,
+            over: None,
+            ..
+        }) if params.is_empty() => {
+            let name = QualifiedName {
+                schema: None,
+                name: name.clone(),
+            };
+            let args: Vec<TableFunctionArg> =
+                args.iter().cloned().map(TableFunctionArg::Expr).collect();
+            bind_table_function(ctx, &name, &args)
+        }
+        _ => Err(Error::new(
             ErrorCode::IllegalTypeOfArgument,
             "Expected a table function after ELSE",
-        ));
-    };
-    if !params.is_empty() {
-        return Err(Error::new(
-            ErrorCode::IllegalTypeOfArgument,
-            "Expected a table function after ELSE",
-        ));
+        )),
     }
-    let name = QualifiedName {
-        schema: None,
-        name: name.clone(),
-    };
-    let args: Vec<TableFunctionArg> = args.iter().cloned().map(TableFunctionArg::Expr).collect();
-    bind_table_function(ctx, &name, &args)
 }
 
 /** Lower a bound source description to the generic executable plan for its capability. */
@@ -1260,7 +1275,7 @@ pub fn build_from(
                 .sources
                 .first()
                 .ok_or_else(|| Error::internal("single-table FROM produced no source"))?;
-            build_source_leaf(ctx, scope, catalog, tos, src, bound_where)
+            build_source_leaf(ctx, scope, catalog, tos, src, base_offset, bound_where)
         }
         // Build the join tree, then place eligible WHERE terms at the earliest
         // inner/comma join that can evaluate them.
@@ -1328,7 +1343,9 @@ fn build_join(
                 JoinKind::Left => (false, true),
                 JoinKind::Right => (true, false),
                 JoinKind::Full => (true, true),
-                JoinKind::Comma | JoinKind::Inner | JoinKind::Cross | JoinKind::Semi => (false, false),
+                JoinKind::Comma | JoinKind::Inner | JoinKind::Cross | JoinKind::Semi => {
+                    (false, false)
+                }
                 JoinKind::Anti => (false, true),
             };
             let left_fill = if fill_left {
@@ -1391,7 +1408,8 @@ fn build_operand(
         _ => {
             let src = source_at(scope, *next)?;
             *next += 1;
-            let (node, _residual) = build_source_leaf(ctx, scope, catalog, tos, src, None)?;
+            let (node, _residual) =
+                build_source_leaf(ctx, scope, catalog, tos, src, base_offset, None)?;
             Ok((node, table_width(src)))
         }
     }
@@ -1559,7 +1577,8 @@ fn choose_right_and_strategy(
     left_width: usize,
     right_width: usize,
 ) -> Result<(PlanNode, JoinStrategy, Option<EvalExpr>)> {
-    let (right, _residual) = build_source_leaf(ctx, scope, catalog, tos, right_src, None)?;
+    let (right, _residual) =
+        build_source_leaf(ctx, scope, catalog, tos, right_src, base_offset, None)?;
     let (strategy, on) = choose_join_strategy(on, base_offset, left_width, right_width);
     Ok((right, strategy, on))
 }
@@ -1570,6 +1589,7 @@ fn build_source_leaf(
     catalog: &dyn Catalog,
     tos: &TableOrSubquery,
     src: &Source,
+    base_offset: usize,
     pred: Option<EvalExpr>,
 ) -> Result<(PlanNode, Option<EvalExpr>)> {
     match src {
@@ -1642,8 +1662,19 @@ fn build_source_leaf(
             }
             Ok((PlanNode::SystemTableScan(scan), pred))
         }
-        // Inline views and derived tables are compiled for one reference. Substitute their
-        // body directly so filters, projection pruning and parallel execution cross the boundary.
+        // Inline views and derived tables are compiled for one reference at base 0. Inside a
+        // correlated subquery (`base_offset > 0`), keep `CteScan` so its standalone 0-based body
+        // does not collide with or drop the prepended outer prefix.
+        Source::Derived {
+            materialized: Some(id),
+            ..
+        } if base_offset > 0 => Ok((
+            PlanNode::CteScan {
+                id: *id,
+                column_count: src.width(),
+            },
+            pred,
+        )),
         Source::Derived {
             materialized: Some(id),
             ..
@@ -1657,8 +1688,14 @@ fn build_source_leaf(
                 }
             };
             match pred {
-                Some(pred) => Ok((inline_derived_filter(ctx, body, pred)?, None)),
-                None => Ok((body, None)),
+                Some(pred)
+                    if coordinator_expr::column_refs(&pred)
+                        .iter()
+                        .all(|&register| register < src.width()) =>
+                {
+                    Ok((inline_derived_filter(ctx, body, pred)?, None))
+                }
+                other => Ok((body, other)),
             }
         }
         // Any other derived source is a CTE reference (`FROM cte_name`, a `Table`), whose
@@ -2118,23 +2155,40 @@ fn distribute_into_spine(
 
     // A literal restriction can run before either side of a plain inner equijoin.
     // Keep potentially failing or volatile expressions in their original order.
-    if base_offset == 0 && matches!(j.join_type, JoinType::Inner) && j.on.is_none()
+    if base_offset == 0
+        && matches!(j.join_type, JoinType::Inner)
+        && j.on.is_none()
         && pending.iter().all(|(expr, _)| crate::safe_to_defer(expr))
-        && let JoinStrategy::Hash { left_keys, right_keys, key_types, .. } = &j.strategy
-        && left_keys.iter().chain(right_keys).all(|expr| matches!(expr, EvalExpr::Column(_)))
+        && let JoinStrategy::Hash {
+            left_keys,
+            right_keys,
+            key_types,
+            ..
+        } = &j.strategy
+        && left_keys
+            .iter()
+            .chain(right_keys)
+            .all(|expr| matches!(expr, EvalExpr::Column(_)))
     {
         for ((left, right), ty) in left_keys.iter().zip(right_keys).zip(key_types) {
             if let (EvalExpr::Column(left), EvalExpr::Column(right)) = (left, right)
                 && ty.is_integer()
             {
-                limit_join_scan(&mut j.right, [*left, rbase + right], *right, pending, sources);
+                limit_join_scan(
+                    &mut j.right,
+                    [*left, rbase + right],
+                    *right,
+                    pending,
+                    sources,
+                );
                 limit_join_scan(&mut j.left, [*left, rbase + right], *left, pending, sources);
             }
         }
         if matches!(*j.left, PlanNode::SortingKeyScan(_)) {
             let mut predicates = Vec::new();
             for (expr, placed) in pending.iter_mut() {
-                if !*placed && refs_only_within(expr, 0, rbase)
+                if !*placed
+                    && refs_only_within(expr, 0, rbase)
                     && matches!(expr, EvalExpr::Compare { left, right, .. }
                         if matches!((left.as_ref(), right.as_ref()),
                             (EvalExpr::Column(_), EvalExpr::Literal(_))
@@ -2199,28 +2253,58 @@ fn distribute_into_spine(
 /** Matching integer keys share literal bounds in an inner equality join.
  * Narrow the opposite storage scan while keeping the original predicate. */
 fn limit_join_scan(
-    node: &mut PlanNode, registers: [usize; 2], target: usize,
-    pending: &[(EvalExpr, bool)], sources: &[Source],
+    node: &mut PlanNode,
+    registers: [usize; 2],
+    target: usize,
+    pending: &[(EvalExpr, bool)],
+    sources: &[Source],
 ) {
-    let PlanNode::SortingKeyScan(scan) = node else { return };
+    let PlanNode::SortingKeyScan(scan) = node else {
+        return;
+    };
     let Some(table) = sources.iter().find_map(|s| match s {
         Source::BaseTable { table, used, .. } if Some(used.id()) == scan.source => Some(*table),
         _ => None,
-    }) else { return };
-    let Some(key) = &table.storage.sorting_key else { return };
-    if key.primary().first() != Some(&target) { return; }
+    }) else {
+        return;
+    };
+    let Some(key) = &table.storage.sorting_key else {
+        return;
+    };
+    if key.primary().first() != Some(&target) {
+        return;
+    }
     let target_type = &table.columns[target].data_type;
     let mut predicates = Vec::new();
     for (expr, _) in pending {
         let from = |e: &EvalExpr| matches!(e, EvalExpr::Column(i) if registers.contains(i));
-        let literal = |e: &EvalExpr| matches!(e, EvalExpr::Literal(Value::UInt64(_) | Value::Int64(_)));
+        let literal =
+            |e: &EvalExpr| matches!(e, EvalExpr::Literal(Value::UInt64(_) | Value::Int64(_)));
         let bounded = match expr {
-            EvalExpr::Compare { op: ComparisonOp::Equals, left, right, call, null_safe: false } =>
+            EvalExpr::Compare {
+                op: ComparisonOp::Equals,
+                left,
+                right,
+                call,
+                null_safe: false,
+            } => {
                 (from(left) && literal(right) && &call.arg_types()[0] == target_type)
-                || (from(right) && literal(left) && &call.arg_types()[1] == target_type),
-            EvalExpr::Between { subject, low, high, negated: false, ge, le } =>
-                from(subject) && literal(low) && literal(high)
-                && &ge.arg_types()[0] == target_type && &le.arg_types()[0] == target_type,
+                    || (from(right) && literal(left) && &call.arg_types()[1] == target_type)
+            }
+            EvalExpr::Between {
+                subject,
+                low,
+                high,
+                negated: false,
+                ge,
+                le,
+            } => {
+                from(subject)
+                    && literal(low)
+                    && literal(high)
+                    && &ge.arg_types()[0] == target_type
+                    && &le.arg_types()[0] == target_type
+            }
             _ => false,
         };
         if bounded {
@@ -2229,7 +2313,9 @@ fn limit_join_scan(
             predicates.push(local);
         }
     }
-    if predicates.is_empty() { return; }
+    if predicates.is_empty() {
+        return;
+    }
     if scan.key.is_empty() {
         scan.key = sorting_key_terms(table, &expand_betweens(predicates.clone()), 0);
     }
@@ -2477,7 +2563,11 @@ fn collect_inner<'a>(
             leaf => leaf,
         };
         let width = match scan {
-            PlanNode::SortingKeyScan(s) if s.vector.is_none() && s.text.is_none() && s.qbit.is_none() => s.column_count,
+            PlanNode::SortingKeyScan(s)
+                if s.vector.is_none() && s.text.is_none() && s.qbit.is_none() =>
+            {
+                s.column_count
+            }
             PlanNode::SeqScan(s) => s.column_count,
             _ => return None,
         };
@@ -2651,8 +2741,14 @@ fn choose_inner_order(
     for edge in &edges {
         let left = owner(edge.left);
         let right = owner(edge.right);
-        layouts[left].entry(right).or_default().push(edge.left - leaves[left].base);
-        layouts[right].entry(left).or_default().push(edge.right - leaves[right].base);
+        layouts[left]
+            .entry(right)
+            .or_default()
+            .push(edge.left - leaves[left].base);
+        layouts[right]
+            .entry(left)
+            .or_default()
+            .push(edge.right - leaves[right].base);
     }
     let keys: Vec<_> = layouts
         .iter_mut()

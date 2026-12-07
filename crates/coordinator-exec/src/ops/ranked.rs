@@ -96,7 +96,10 @@ fn ranked_limit<'a>(
         return Ok(None);
     }
     let def = resolve_base_table(env.catalog, scan.db, &scan.table)?;
-    if !def.storage.engine.eq_ignore_ascii_case("MergeColumns")
+    if !def
+        .storage
+        .capabilities
+        .contains(coordinator_catalog::Capability::DataSkippingIndex)
         || def.columns.iter().enumerate().any(|(i, c)| {
             scan.columns.as_ref().is_none_or(|cols| cols.contains(&i))
                 && (c.generated.is_some() || c.has_computed_default() || c.name.contains('.'))
@@ -332,8 +335,10 @@ fn short_text(bytes: &[u8]) -> Option<u64> {
 }
 
 pub(super) fn packable_key(key: &SortKey) -> bool {
-    matches!(key.ty, DataType::UInt64 | DataType::Int64 | DataType::DateTime(_))
-        || key.ty.remove_nullable() == &DataType::Float64
+    matches!(
+        key.ty,
+        DataType::UInt64 | DataType::Int64 | DataType::DateTime(_)
+    ) || key.ty.remove_nullable() == &DataType::Float64
         || (key.ty == DataType::String && key.collation == coordinator_types::Collation::Binary)
 }
 
@@ -344,7 +349,9 @@ pub(super) fn encode_keys<'a>(key: &SortKey, column: &'a Column) -> Result<Optio
     let keys: Vec<u64> = match key.ty.remove_nullable() {
         DataType::String => {
             if let Some(value) = column.constant_value() {
-                return Ok(value.as_bytes().and_then(short_text)
+                return Ok(value
+                    .as_bytes()
+                    .and_then(short_text)
                     .map(|key| Cow::Owned(vec![encode(key); column.len()])));
             }
             let mut complete = true;
@@ -373,9 +380,13 @@ pub(super) fn encode_keys<'a>(key: &SortKey, column: &'a Column) -> Result<Optio
                 let bits = v.to_bits();
                 let magnitude = bits & !SIGN;
                 let ordered = bits ^ (((bits as i64 >> 63) as u64) | SIGN);
-                encode(if magnitude == 0 { SIGN }
-                    else if magnitude > f64::INFINITY.to_bits() { nan }
-                    else { ordered })
+                encode(if magnitude == 0 {
+                    SIGN
+                } else if magnitude > f64::INFINITY.to_bits() {
+                    nan
+                } else {
+                    ordered
+                })
             };
             if let Some((buffer, selection)) = column.buffer() {
                 let view = buffer.view();
@@ -421,10 +432,14 @@ pub(super) fn encode_keys<'a>(key: &SortKey, column: &'a Column) -> Result<Optio
             {
                 match selection.contiguous(seconds) {
                     Some(values) => values.iter().map(|&v| encode(u64::from(v))).collect(),
-                    None => (0..column.len()).map(|row| encode(u64::from(seconds[selection.source_row(row)]))).collect(),
+                    None => (0..column.len())
+                        .map(|row| encode(u64::from(seconds[selection.source_row(row)])))
+                        .collect(),
                 }
             } else {
-                (0..column.len()).map(|row| encode(column.as_u64(row).expect("DateTime sort key"))).collect()
+                (0..column.len())
+                    .map(|row| encode(column.as_u64(row).expect("DateTime sort key")))
+                    .collect()
             }
         }
         DataType::Int64 => (0..column.len())
@@ -434,7 +449,9 @@ pub(super) fn encode_keys<'a>(key: &SortKey, column: &'a Column) -> Result<Optio
             if let Some((buffer, selection)) = column.buffer()
                 && let coordinator_columns::ColumnView::UInt64(values) = buffer.view().values
             {
-                if !key.desc && let Some(input) = selection.contiguous(values) {
+                if !key.desc
+                    && let Some(input) = selection.contiguous(values)
+                {
                     return Ok(Some(Cow::Borrowed(input)));
                 }
                 let keys = match selection {
@@ -499,15 +516,21 @@ impl NumericBest {
         let first = self.items[0].0[0];
         let spread = (first ^ self.items[len / 2].0[0]) | (first ^ self.items[len - 1].0[0]);
         let use_prefix = spread >> 32 != 0;
-        let temporary = (len * if use_prefix { size_of::<u32>() } else { size_of::<u64>() }) as u64;
-        if len >= 512
-            && spread != 0
-            && held.grow(temporary).is_ok()
-        {
+        let temporary = (len
+            * if use_prefix {
+                size_of::<u32>()
+            } else {
+                size_of::<u64>()
+            }) as u64;
+        if len >= 512 && spread != 0 && held.grow(temporary).is_ok() {
             // A prefix is sufficient to discard whole ranges. Keep its entire
             // boundary bucket for the exact comparison below.
             let leading = if use_prefix {
-                let mut keys: Vec<_> = self.items.iter().map(|item| (item.0[0] >> 32) as u32).collect();
+                let mut keys: Vec<_> = self
+                    .items
+                    .iter()
+                    .map(|item| (item.0[0] >> 32) as u32)
+                    .collect();
                 let prefix = *keys.select_nth_unstable(retain - 1).1;
                 (u64::from(prefix) << 32) | u64::from(u32::MAX)
             } else {
@@ -516,10 +539,15 @@ impl NumericBest {
             };
             held.shrink(temporary);
             let mut last = None;
-            let boundary = if use_prefix { leading & !(u32::MAX as u64) } else { leading };
+            let boundary = if use_prefix {
+                leading & !(u32::MAX as u64)
+            } else {
+                leading
+            };
             self.items.retain(|item| {
                 if (boundary..=leading).contains(&item.0[0]) {
-                    last = Some(last.map_or(*item, |previous: NumericCandidate| previous.max(*item)));
+                    last =
+                        Some(last.map_or(*item, |previous: NumericCandidate| previous.max(*item)));
                 }
                 item.0[0] <= leading
             });
@@ -777,7 +805,9 @@ impl RankVisitor for Best {
             for (position, (key, column)) in self.order.iter().zip(&columns).enumerate() {
                 // Secondary keys are needed only for surviving rows. Borrow raw
                 // unsigned keys and apply descending order when retaining a row.
-                let values = if position > 0 && key.desc && key.ty == DataType::UInt64
+                let values = if position > 0
+                    && key.desc
+                    && key.ty == DataType::UInt64
                     && let Some((buffer, selection)) = column.buffer()
                     && let coordinator_columns::ColumnView::UInt64(values) = buffer.view().values
                     && let Some(values) = selection.contiguous(values)
@@ -785,7 +815,9 @@ impl RankVisitor for Best {
                     descending[position] = u64::MAX;
                     Cow::Borrowed(values)
                 } else {
-                    let Some(values) = encode_keys(key, column)? else { break };
+                    let Some(values) = encode_keys(key, column)? else {
+                        break;
+                    };
                     values
                 };
                 if matches!(&values, Cow::Borrowed(_)) {
@@ -811,7 +843,9 @@ impl RankVisitor for Best {
                     _ => Some(first + visible.source_row(kept.source_row(0)) as u64),
                 };
                 for (row, &leading) in encoded[0].iter().enumerate() {
-                    if leading > limit { continue; }
+                    if leading > limit {
+                        continue;
+                    }
                     let address = RowAddress {
                         part,
                         row: contiguous.map_or_else(
@@ -842,16 +876,21 @@ impl RankVisitor for Best {
             }
         }
         let dense = dense_key_slices(&columns);
-        let mut candidates = if traversal == RankTraversal::Unordered && self.retain == 1
-            && dense.is_none() && !columns[0].data_type().holds_null()
+        let mut candidates = if traversal == RankTraversal::Unordered
+            && self.retain == 1
+            && dense.is_none()
+            && !columns[0].data_type().holds_null()
         {
             // A filtered block can contain thousands of successive record highs.
             // Offer only the block's leading extremum; secondary keys and physical
             // addresses still resolve every tie in the ordinary heap below.
             unsigned_extreme_rows(&columns[0], &self.order[0])
-        } else { None };
+        } else {
+            None
+        };
         if candidates.is_none() {
-            candidates = if traversal == RankTraversal::Unordered && self.heap.len() == self.retain {
+            candidates = if traversal == RankTraversal::Unordered && self.heap.len() == self.retain
+            {
                 let bound = &self.heap.peek().expect("full heap").key[0];
                 match repeated_string_candidates(&columns[0], bound, &self.order[0])? {
                     Some(rows) => Some(rows),
@@ -933,18 +972,29 @@ impl RankVisitor for Best {
 
 /** Keep all rows with the best leading unsigned value, including rows in a selection. */
 fn unsigned_extreme_rows(column: &Column, key: &SortKey) -> Option<Vec<u32>> {
-    fn collect<T: Ord + Copy>(values: &[T], selection: &RowSelection, rows: usize, desc: bool) -> Vec<u32> {
+    fn collect<T: Ord + Copy>(
+        values: &[T],
+        selection: &RowSelection,
+        rows: usize,
+        desc: bool,
+    ) -> Vec<u32> {
         let read = |row| values[selection.source_row(row)];
         let input = (0..rows).map(read);
         let best = if desc { input.max() } else { input.min() }.expect("nonempty rank block");
-        (0..rows).filter(|&row| read(row) == best).map(|row| row as u32).collect()
+        (0..rows)
+            .filter(|&row| read(row) == best)
+            .map(|row| row as u32)
+            .collect()
     }
     let (buffer, selection) = column.buffer()?;
     match (&key.ty, buffer.view().values) {
-        (DataType::UInt32 | DataType::DateTime(_), coordinator_columns::ColumnView::UInt32(values)) =>
-            Some(collect(values, selection, column.len(), key.desc)),
-        (DataType::UInt64, coordinator_columns::ColumnView::UInt64(values)) =>
-            Some(collect(values, selection, column.len(), key.desc)),
+        (
+            DataType::UInt32 | DataType::DateTime(_),
+            coordinator_columns::ColumnView::UInt32(values),
+        ) => Some(collect(values, selection, column.len(), key.desc)),
+        (DataType::UInt64, coordinator_columns::ColumnView::UInt64(values)) => {
+            Some(collect(values, selection, column.len(), key.desc))
+        }
         _ => None,
     }
 }
@@ -983,14 +1033,18 @@ impl<'a> RankedLimit<'a> {
      * Keep at most one output block. Fetch float columns containing a canonicalized
      * zero or NaN from storage to preserve their original bit patterns. */
     fn retain_key_payload(&mut self, items: &[NumericCandidate], rt: &Runtime) -> Result<()> {
-        if items.is_empty() || items.len() > 8192 { return Ok(()); }
+        if items.is_empty() || items.len() > 8192 {
+            return Ok(());
+        }
         let mut held = Reservation::batched(rt.memory());
         let mut columns = vec![None; self.output.len()];
         for (slot, &register) in self.output.iter().enumerate() {
             let ty = &self.fetch_schema.types()[slot];
             let Some((index, key)) = self.keys.iter().enumerate().find(|(_, k)| {
                 matches!(k.expr, EvalExpr::Column(i) if i == register) && &k.ty == ty
-            }) else { continue };
+            }) else {
+                continue;
+            };
             let mut buffer = ColumnBuffer::new(ty);
             buffer.reserve(items.len());
             let mut exact = true;
@@ -1017,22 +1071,38 @@ impl<'a> RankedLimit<'a> {
         let Some((mut columns, held)) = self.key_payload.take() else {
             return self.fetch_columns(batch, &self.output, self.fetch_schema.clone(), rt);
         };
-        let missing: Vec<_> = columns.iter().enumerate()
-            .filter_map(|(i, column)| column.is_none().then_some(i)).collect();
+        let missing: Vec<_> = columns
+            .iter()
+            .enumerate()
+            .filter_map(|(i, column)| column.is_none().then_some(i))
+            .collect();
         if missing.is_empty() {
-            return Ok(Block::new(self.fetch_schema.clone(), columns, batch.len())?.with_reservation(held));
+            return Ok(
+                Block::new(self.fetch_schema.clone(), columns, batch.len())?.with_reservation(held)
+            );
         }
         let output: Vec<_> = missing.iter().map(|&i| self.output[i]).collect();
-        let types: Vec<_> = missing.iter().map(|&i| self.fetch_schema.types()[i].clone()).collect();
+        let types: Vec<_> = missing
+            .iter()
+            .map(|&i| self.fetch_schema.types()[i].clone())
+            .collect();
         let block = self.fetch_columns(batch, &output, Arc::new(BlockSchema::new(types)), rt)?;
         for (slot, input) in missing.into_iter().zip(block.columns()) {
             columns[slot] = input.clone();
         }
-        Ok(block.project(self.fetch_schema.clone(), columns)?.with_reservation(held))
+        Ok(block
+            .project(self.fetch_schema.clone(), columns)?
+            .with_reservation(held))
     }
 
     /** Read independent payload streams concurrently once every winner is known. */
-    fn fetch_columns(&self, batch: Vec<RowAddress>, output: &[usize], schema: Arc<BlockSchema>, rt: &Runtime) -> Result<Block> {
+    fn fetch_columns(
+        &self,
+        batch: Vec<RowAddress>,
+        output: &[usize],
+        schema: Arc<BlockSchema>,
+        rt: &Runtime,
+    ) -> Result<Block> {
         let source = self.source.as_ref().unwrap();
         let workers = rt
             .query_settings()
@@ -1040,13 +1110,9 @@ impl<'a> RankedLimit<'a> {
             .min(crate::worker::WorkerPool::capacity())
             .min(output.len());
         if workers < 2 || batch.len() < 16 {
-            return source.fetch_block(
-                &batch,
-                output,
-                schema.clone(),
-                rt.memory(),
-                &|| rt.check_deadline(),
-            );
+            return source.fetch_block(&batch, output, schema.clone(), rt.memory(), &|| {
+                rt.check_deadline()
+            });
         }
         let batch: Arc<[RowAddress]> = batch.into();
         let deadline = rt.deadline();
@@ -1290,7 +1356,9 @@ impl<'a> RankedLimit<'a> {
         } else if numeric {
             // Start with the tightest proven limit so fewer candidates from
             // the other lanes need to enter the final selection.
-            if let Some((first, _)) = partials.iter().enumerate()
+            if let Some((first, _)) = partials
+                .iter()
+                .enumerate()
                 .filter_map(|(lane, p)| Some((lane, p.numeric.as_ref()?.cutoff?)))
                 .min_by_key(|(_, cutoff)| *cutoff)
             {
@@ -1310,7 +1378,9 @@ impl<'a> RankedLimit<'a> {
                     merged.items.reserve_exact(local.items.len());
                 }
                 if let Some(cutoff) = merged.cutoff {
-                    merged.items.extend(local.items.into_iter().filter(|item| *item < cutoff));
+                    merged
+                        .items
+                        .extend(local.items.into_iter().filter(|item| *item < cutoff));
                 } else {
                     merged.items.extend(local.items);
                 }

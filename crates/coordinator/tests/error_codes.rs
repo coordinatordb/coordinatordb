@@ -112,6 +112,7 @@ fn cases() -> Vec<Case> {
         case(NotAnAggregate, "SELECT name FROM t GROUP BY qty"),
 
         case(AccessDenied, "SELECT * FROM secret"),
+        case(AccessDenied, "SELECT count() FROM secret"),
         case(UniqueViolation, "INSERT INTO uk VALUES (1, 'again')"),
         case(ForeignKeyViolation, "INSERT INTO fk VALUES (999)"),
 
@@ -664,7 +665,7 @@ fn stub_registry() -> Arc<EngineRegistry> {
 
 const ENGINE_FIXTURE: &str = "
     CREATE TABLE bt(id Int64,  name String) ENGINE = Memory;
-    CREATE TABLE ln(a Int64, b String) ENGINE = Bare;
+    CREATE TABLE log(a Int64, b String) ENGINE = Bare;
     CREATE TABLE keyed(id Int64) ENGINE = Keyed;
 
 ";
@@ -674,11 +675,11 @@ fn engine_cases() -> Vec<Case> {
     vec![
         case(
             UpdateDeleteNotSupportedByEngine,
-            "DELETE FROM ln WHERE a = 1",
+            "DELETE FROM log WHERE a = 1",
         ),
         case(
             UpdateDeleteNotSupportedByEngine,
-            "UPDATE ln SET b = 'x' WHERE a = 1",
+            "UPDATE log SET b = 'x' WHERE a = 1",
         ),
         case(
             SortingKeyNotSupportedByEngine,
@@ -1085,7 +1086,7 @@ fn unknown_storage_when_a_table_names_an_unregistered_engine() {
     {
         let mut db = coordinator_engine::open_with(&tmp.path, stub_registry())
             .expect("open with the stub engines");
-        db.execute("CREATE TABLE bt(a Int64); CREATE TABLE ln(a Int64) ENGINE = Bare")
+        db.execute("CREATE TABLE bt(a Int64); CREATE TABLE log(a Int64) ENGINE = Bare")
             .expect("create the tables");
     }
     let err = open_error(&tmp.path);

@@ -41,9 +41,9 @@ Options:
   -v, --version       Print the database version
   -h, --help          Print this help
 
-Without CONNECTION_STRING, the client connects to default@127.0.0.1:7400/default.
+Without CONNECTION_STRING, the client connects to default@127.0.0.1:24700/default.
 CONNECTION_STRING is coordinatordb://user:password@host:port/database.
-User and database default to default, password to empty, and native port to 7400.
+User and database default to default, password to empty, and native port to 24700.
 Percent-encode URI components. Use tls=true for native TLS and optionally tls_ca=PATH
 for a PEM root certificate chain; public WebPKI roots are used without tls_ca.
 Prefer --ask-password: a password in process arguments may be saved in shell history.
@@ -51,7 +51,7 @@ Prefer --ask-password: a password in process arguments may be saved in shell his
 Without --multiline, Enter submits interactive SQL without requiring a semicolon.
 In batch mode the first error stops execution and gives a nonzero exit status.
 
-Serve listens on native TCP at 127.0.0.1:7400 and HTTP at 127.0.0.1:7402 by default.
+Serve listens on native TCP at 127.0.0.1:24700 and HTTP at 127.0.0.1:24702 by default.
 --addr overrides only native TCP; <http> in the XML configures HTTP independently.
 HTTP SQL is at / and Playground is at /play. See config.xml and users.xml.example.";
 
@@ -167,7 +167,7 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
                 check_addr(&value)?;
                 addr = Some(value);
             }
-            Some("--tcp") if mode != Mode::Serve => {},
+            Some("--tcp") if mode != Mode::Serve => {}
             Some("--ask-password") if mode != Mode::Serve => ask_password = true,
             Some("--path") if mode != Mode::Client && mode != Mode::Query => {
                 db = Some(PathBuf::from(
@@ -183,17 +183,20 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
             }
             Some("--to") if mode == Mode::Backup => {
                 to = Some(PathBuf::from(
-                    args.next().ok_or_else(|| usage("--to requires a path", false))?,
+                    args.next()
+                        .ok_or_else(|| usage("--to requires a path", false))?,
                 ));
             }
             Some("--from") if mode == Mode::Restore => {
                 from = Some(PathBuf::from(
-                    args.next().ok_or_else(|| usage("--from requires a path", false))?,
+                    args.next()
+                        .ok_or_else(|| usage("--from requires a path", false))?,
                 ));
             }
             Some("--journal") if mode == Mode::Restore => {
                 journal = Some(PathBuf::from(
-                    args.next().ok_or_else(|| usage("--journal requires a path", false))?,
+                    args.next()
+                        .ok_or_else(|| usage("--journal requires a path", false))?,
                 ));
             }
             Some("--at") if mode == Mode::Restore => {
@@ -341,6 +344,11 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
             ask_password,
             options,
         },
+        Mode::Query if queries.is_empty() && files.is_empty() => Command::Client {
+            connection: connection.expect("query connection was validated"),
+            ask_password,
+            options,
+        },
         Mode::Query => Command::Query {
             connection: connection.expect("query connection was validated"),
             ask_password,
@@ -389,25 +397,25 @@ mod tests {
     #[test]
     fn addresses_must_be_host_and_port() {
         for addr in [
-            "127.0.0.1:7400",
+            "127.0.0.1:24700",
             "0.0.0.0:0",
             "[::1]:0",
             "[::1]:65535",
-            "localhost:7400",
+            "localhost:24700",
             "db.example.com:1",
         ] {
             assert!(check_addr(addr).is_ok(), "{addr}");
         }
         let invalid = [
             "",
-            "7400",
-            ":7400",
+            "24700",
+            ":24700",
             "localhost",
             "localhost:",
             "localhost:-1",
             "localhost:65536",
             "localhost:70000",
-            "::1:7400",
+            "::1:24700",
             "[]:1",
             "[::1:1",
         ];
@@ -487,7 +495,7 @@ mod tests {
                 }
                 _ => panic!("expected client or query mode"),
             };
-            assert_eq!(connection.address, "127.0.0.1:7400");
+            assert_eq!(connection.address, "127.0.0.1:24700");
             assert_eq!(connection.user, "default");
             assert_eq!(connection.password(), "");
             assert_eq!(connection.database, "default");

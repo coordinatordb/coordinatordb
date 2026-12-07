@@ -168,17 +168,39 @@ impl Codes {
             Self::U32(values) if code <= u32::MAX as usize => values.push(code as u32),
             Self::U64(values) => values.push(code as u64),
             Self::U8(values) => {
-                let mut wide = values.iter().map(|&code| code as u16).collect::<Vec<_>>();
-                wide.push(code as u16);
-                *self = Self::U16(wide);
+                if code <= u16::MAX as usize {
+                    let mut wide = Vec::with_capacity(values.len() + 1);
+                    wide.extend(values.iter().map(|&c| c as u16));
+                    wide.push(code as u16);
+                    *self = Self::U16(wide);
+                } else if code <= u32::MAX as usize {
+                    let mut wide = Vec::with_capacity(values.len() + 1);
+                    wide.extend(values.iter().map(|&c| c as u32));
+                    wide.push(code as u32);
+                    *self = Self::U32(wide);
+                } else {
+                    let mut wide = Vec::with_capacity(values.len() + 1);
+                    wide.extend(values.iter().map(|&c| c as u64));
+                    wide.push(code as u64);
+                    *self = Self::U64(wide);
+                }
             }
             Self::U16(values) => {
-                let mut wide = values.iter().map(|&code| code as u32).collect::<Vec<_>>();
-                wide.push(code as u32);
-                *self = Self::U32(wide);
+                if code <= u32::MAX as usize {
+                    let mut wide = Vec::with_capacity(values.len() + 1);
+                    wide.extend(values.iter().map(|&c| c as u32));
+                    wide.push(code as u32);
+                    *self = Self::U32(wide);
+                } else {
+                    let mut wide = Vec::with_capacity(values.len() + 1);
+                    wide.extend(values.iter().map(|&c| c as u64));
+                    wide.push(code as u64);
+                    *self = Self::U64(wide);
+                }
             }
             Self::U32(values) => {
-                let mut wide = values.iter().map(|&code| code as u64).collect::<Vec<_>>();
+                let mut wide = Vec::with_capacity(values.len() + 1);
+                wide.extend(values.iter().map(|&c| c as u64));
                 wide.push(code as u64);
                 *self = Self::U64(wide);
             }
@@ -497,7 +519,11 @@ fn append_native<T: bytemuck::Pod>(values: &mut Vec<T>, bytes: &[u8]) {
     // SAFETY: Pod accepts every bit pattern. The copy initializes exactly the new
     // elements, including when the on-disk source starts at an unaligned offset.
     unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), values.as_mut_ptr().add(start).cast::<u8>(), bytes.len());
+        std::ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            values.as_mut_ptr().add(start).cast::<u8>(),
+            bytes.len(),
+        );
         values.set_len(start + rows);
     }
 }
@@ -689,7 +715,11 @@ impl Data {
             }
             Data::Values(values) => {
                 if let DataType::Array(element) = ty
-                    && let Some(bytes) = crate::bytes::primitive_array_bytes(element, values.iter(), values.len() as u64)
+                    && let Some(bytes) = crate::bytes::primitive_array_bytes(
+                        element,
+                        values.iter(),
+                        values.len() as u64,
+                    )
                 {
                     return bytes;
                 }
@@ -1013,7 +1043,9 @@ impl Data {
     fn push_parts<'s>(&mut self, parts: impl IntoIterator<Item = &'s [u8]>) -> Result<()> {
         match self {
             Data::Strings { ends, bytes } => {
-                for part in parts { bytes.extend_from_slice(part); }
+                for part in parts {
+                    bytes.extend_from_slice(part);
+                }
                 ends.push(bytes.len());
                 Ok(())
             }
@@ -1629,9 +1661,13 @@ fn string_period(encoded: &[u8], rows: usize) -> (usize, usize) {
     // Test row counts that divide the remaining input; decoding verifies the boundary.
     if period >= 32 {
         for prefix in 1..=64.min(period / 2) {
-            if !period.is_multiple_of(prefix) { continue; }
+            if !period.is_multiple_of(prefix) {
+                continue;
+            }
             let copies = period / prefix;
-            if !bytes.is_multiple_of(copies) { continue; }
+            if !bytes.is_multiple_of(copies) {
+                continue;
+            }
             let span = bytes / copies;
             if span != 0 && encoded[span..bytes] == encoded[..bytes - span] {
                 return (prefix, span);
@@ -1720,7 +1756,9 @@ impl ColumnBuffer {
     /** Encode UUIDs directly into the fixed-width column, with the high limb first. */
     pub fn from_uuids(values: impl ExactSizeIterator<Item = Result<u128>>) -> Result<Self> {
         let mut output = Self::new(&DataType::Uuid);
-        let Data::Fixed { bytes, .. } = &mut output.data else { unreachable!() };
+        let Data::Fixed { bytes, .. } = &mut output.data else {
+            unreachable!()
+        };
         bytes.reserve(values.len() * 16);
         for value in values {
             let value = value?;
@@ -1731,10 +1769,14 @@ impl ColumnBuffer {
     }
 
     /** Collect equal-width byte strings directly into the column's contiguous storage. */
-    pub fn from_fixed_strings<const N: usize>(rows: impl ExactSizeIterator<Item = [u8; N]>) -> Self {
+    pub fn from_fixed_strings<const N: usize>(
+        rows: impl ExactSizeIterator<Item = [u8; N]>,
+    ) -> Self {
         const { assert!(N > 0 && N <= coordinator_types::MAX_FIXED_STRING_SIZE as usize) };
         let mut output = Self::new(&DataType::FixedString(N as u32));
-        let Data::Fixed { bytes, .. } = &mut output.data else { unreachable!() };
+        let Data::Fixed { bytes, .. } = &mut output.data else {
+            unreachable!()
+        };
         *bytes = rows.collect::<Vec<_>>().into_flattened();
         output
     }
@@ -1767,7 +1809,10 @@ impl ColumnBuffer {
     }
 
     /** Build a DateTime column from UTC epoch seconds, retaining its declared time zone. */
-    pub fn from_datetime(values: Vec<u32>, zone: Option<coordinator_types::time::TimeZone>) -> Self {
+    pub fn from_datetime(
+        values: Vec<u32>,
+        zone: Option<coordinator_types::time::TimeZone>,
+    ) -> Self {
         Self {
             ty: DataType::DateTime(zone),
             data: Data::UInt32(values),
@@ -1788,12 +1833,22 @@ impl ColumnBuffer {
 
     /** Build an Int32 column from signed day differences or other native values. */
     pub fn from_i32(values: Vec<i32>) -> Self {
-        Self { ty: DataType::Int32, data: Data::Int32(values), cycles: Vec::new(), low_cardinality: false }
+        Self {
+            ty: DataType::Int32,
+            data: Data::Int32(values),
+            cycles: Vec::new(),
+            low_cardinality: false,
+        }
     }
 
     /** Build an Int16 column from its native values. */
     pub fn from_i16(values: Vec<i16>) -> Self {
-        Self { ty: DataType::Int16, data: Data::Int16(values), cycles: Vec::new(), low_cardinality: false }
+        Self {
+            ty: DataType::Int16,
+            data: Data::Int16(values),
+            cycles: Vec::new(),
+            low_cardinality: false,
+        }
     }
 
     /** Build an Int64 column directly from its dense values. */
@@ -1808,8 +1863,16 @@ impl ColumnBuffer {
 
     /** Build a Decimal64 column from unscaled signed mantissas at its bound scale. */
     pub fn from_decimal64(ty: &DataType, values: Vec<i64>) -> Result<Self> {
-        if !matches!(ty, DataType::Decimal { precision: 10..=18, .. }) {
-            return Err(Error::internal(format!("invalid Decimal64 result type {ty}")));
+        if !matches!(
+            ty,
+            DataType::Decimal {
+                precision: 10..=18,
+                ..
+            }
+        ) {
+            return Err(Error::internal(format!(
+                "invalid Decimal64 result type {ty}"
+            )));
         }
         Ok(Self {
             ty: ty.clone(),
@@ -1824,12 +1887,16 @@ impl ColumnBuffer {
         if nulls.len() != self.len()
             || !matches!(
                 self.ty,
-                DataType::Bool | DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::Int64 | DataType::UInt64 | DataType::Float64
+                DataType::Bool
+                    | DataType::UInt8
+                    | DataType::UInt16
+                    | DataType::UInt32
+                    | DataType::Int64
+                    | DataType::UInt64
+                    | DataType::Float64
             )
         {
-            return Err(Error::internal(
-                "invalid null map for a numeric column",
-            ));
+            return Err(Error::internal("invalid null map for a numeric column"));
         }
         self.ty = self.ty.make_nullable();
         self.data = Data::Nullable {
@@ -1842,7 +1909,9 @@ impl ColumnBuffer {
     /** Build a byte predicate from known non-NULL values, preserving its declared type. */
     pub fn from_u8(ty: &DataType, values: Vec<u8>) -> Result<Self> {
         if !matches!(ty.remove_nullable(), DataType::Bool | DataType::UInt8) {
-            return Err(Error::internal(format!("cannot build a byte mask of type {ty}")));
+            return Err(Error::internal(format!(
+                "cannot build a byte mask of type {ty}"
+            )));
         }
         let data = if matches!(ty, DataType::Nullable(_)) {
             Data::Nullable {
@@ -1863,7 +1932,9 @@ impl ColumnBuffer {
     /** Build a UInt32 or IPv4 column without widening its native values. */
     pub fn from_u32(ty: &DataType, values: Vec<u32>) -> Result<Self> {
         if !matches!(ty, DataType::UInt32 | DataType::IPv4) {
-            return Err(Error::internal(format!("cannot build a 32-bit unsigned column of type {ty}")));
+            return Err(Error::internal(format!(
+                "cannot build a 32-bit unsigned column of type {ty}"
+            )));
         }
         Ok(Self {
             ty: ty.clone(),
@@ -1945,7 +2016,9 @@ impl ColumnBuffer {
     pub(crate) fn null_at(&self, row: usize) -> bool {
         let data = match &self.data {
             Data::Nullable { inner, nulls } => {
-                if nulls[row] != 0 { return true; }
+                if nulls[row] != 0 {
+                    return true;
+                }
                 inner.as_ref()
             }
             data => data,
@@ -2020,11 +2093,15 @@ impl ColumnBuffer {
                     },
                 ) if !range.is_empty() => {
                     let rows_before = ends.len();
-                    if range.start == 0 && range.end == source.len()
+                    if range.start == 0
+                        && range.end == source.len()
                         && self.cycles.last().map_or(0, |cycle| cycle.end) == rows_before
-                        && let Some(cycles) = source.string_cycles() {
+                        && let Some(cycles) = source.string_cycles()
+                    {
                         self.cycles.extend(cycles.iter().map(|cycle| StringCycle {
-                            start: rows_before + cycle.start, end: rows_before + cycle.end, period: cycle.period,
+                            start: rows_before + cycle.start,
+                            end: rows_before + cycle.end,
+                            period: cycle.period,
                         }));
                     }
                     let start = range.start.checked_sub(1).map_or(0, |r| src_ends.end(r));
@@ -2046,16 +2123,28 @@ impl ColumnBuffer {
 
     /** Recover a short verified period after joining separately selected string blocks. */
     pub fn find_string_cycle(&mut self) {
-        if self.ty != DataType::String || self.string_cycles().is_some() { return; }
-        let Data::Strings { ends, bytes } = &self.data else { return };
+        if self.ty != DataType::String || self.string_cycles().is_some() {
+            return;
+        }
+        let Data::Strings { ends, bytes } = &self.data else {
+            return;
+        };
         let rows = ends.len();
-        if rows < 32 { return; }
+        if rows < 32 {
+            return;
+        }
         for period in 1..=64.min(rows / 2) {
             let span = ends.end(period - 1);
-            if bytes[span..] != bytes[..bytes.len() - span] { continue; }
+            if bytes[span..] != bytes[..bytes.len() - span] {
+                continue;
+            }
             if (period..rows).all(|row| ends.end(row) - ends.end(row - period) == span) {
                 self.cycles.clear();
-                self.cycles.push(StringCycle { start: 0, end: rows, period });
+                self.cycles.push(StringCycle {
+                    start: 0,
+                    end: rows,
+                    period,
+                });
                 return;
             }
         }
@@ -2182,8 +2271,8 @@ impl ColumnBuffer {
      * # fn main() -> coordinator_types::Result<()> {
      * let mut column = ColumnBuffer::new(&DataType::String);
      * column.push(Value::string("abc"))?;
-     * // The bytes (3 + 127 → 256) and 32-bit ends (4 + 124 → 128).
-     * assert_eq!(column.allocated_bytes(), 384);
+     * // The bytes (3 + 127 → 256) and 64-bit ends (8 + 128 → 256).
+     * assert_eq!(column.allocated_bytes(), 512);
      * # Ok(())
      * # }
      * ```
@@ -2256,7 +2345,12 @@ impl ColumnBuffer {
 
     /** Append string bytes without constructing a [`Value`]. */
     pub fn push_bytes(&mut self, value: &[u8]) -> Result<()> {
-        if let Data::Fixed { ty: DataType::FixedString(_), width, bytes, .. } = &mut self.data
+        if let Data::Fixed {
+            ty: DataType::FixedString(_),
+            width,
+            bytes,
+            ..
+        } = &mut self.data
             && value.len() == *width
         {
             bytes.extend_from_slice(value);
@@ -2272,7 +2366,9 @@ impl ColumnBuffer {
     pub fn push_parts<'s>(&mut self, parts: impl IntoIterator<Item = &'s [u8]>) -> Result<()> {
         if self.low_cardinality {
             let mut bytes = Vec::new();
-            for part in parts { bytes.extend_from_slice(part); }
+            for part in parts {
+                bytes.extend_from_slice(part);
+            }
             return self.push(Value::String(bytes.into()));
         }
         self.data.push_parts(parts)
@@ -2512,7 +2608,8 @@ impl ColumnBuffer {
             return Err(crate::stream_count(&self.ty, inputs.len()));
         }
         let start = self.len();
-        if self.ty == DataType::String && rows >= 32 && self.read_repeated_strings(inputs[0], rows) {
+        if self.ty == DataType::String && rows >= 32 && self.read_repeated_strings(inputs[0], rows)
+        {
             inputs[0] = &[];
             return Ok(());
         }
@@ -2532,7 +2629,9 @@ impl ColumnBuffer {
         header: &coordinator_blocks::BlockHeader,
         range: std::ops::Range<usize>,
     ) -> Result<bool> {
-        if !cfg!(target_endian = "little") || rows.checked_mul(self.data.width()) != Some(range.len()) {
+        if !cfg!(target_endian = "little")
+            || rows.checked_mul(self.data.width()) != Some(range.len())
+        {
             return Ok(false);
         }
         match &mut self.data {
@@ -3148,5 +3247,21 @@ mod tests {
                 Value::string("a"),
             ]
         );
+    }
+
+    #[test]
+    fn codes_push_promotes_directly_across_multiple_widths_without_truncation() {
+        let mut codes = Codes::new();
+        codes.push(7);
+        codes.push(100_000);
+        assert_eq!(codes.get(0), 7);
+        assert_eq!(codes.get(1), 100_000);
+
+        let mut wide_codes = Codes::new();
+        wide_codes.push(3);
+        let big = (u32::MAX as usize) + 42;
+        wide_codes.push(big);
+        assert_eq!(wide_codes.get(0), 3);
+        assert_eq!(wide_codes.get(1), big);
     }
 }

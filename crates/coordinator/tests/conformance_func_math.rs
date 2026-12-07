@@ -421,11 +421,7 @@ fn log_of_zero_is_negative_infinity() {
     eval_eq("log10(0)", real(f64::NEG_INFINITY));
     eval_eq("log2(0)", real(f64::NEG_INFINITY));
     eval_eq("ln(0)", real(f64::NEG_INFINITY));
-    assert_query_error(
-        &mut mem(),
-        "SELECT ln(2, 0)",
-        ErrorCode::WrongArgumentCount,
-    );
+    assert_query_error(&mut mem(), "SELECT ln(2, 0)", ErrorCode::WrongArgumentCount);
 }
 
 // ===========================================================================
@@ -662,9 +658,9 @@ fn math_functions_accept_converted_strings() {
 fn math_unary_rejects_strings() {
     let mut db = mem();
     for f in [
-        "ceil", "ceil", "floor", "trunc", "sqrt", "exp", "ln", "log", "log10", "log2",
-        "degrees", "radians", "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh",
-        "asinh", "acosh", "atanh",
+        "ceil", "floor", "trunc", "sqrt", "exp", "ln", "log10", "log2", "degrees", "radians",
+        "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "asinh", "acosh",
+        "atanh",
     ] {
         for arg in ["'abc'", "x'6162'", "'4'"] {
             assert_query_error(

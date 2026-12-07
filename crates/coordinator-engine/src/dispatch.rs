@@ -39,12 +39,16 @@ impl SqlEngine {
                 if let Some(child) = self.snapshot.tables()?.into_iter().find(|table| {
                     !removed.contains(&table.storage.table_id)
                         && table.constraints.foreign_keys.iter().any(|key| {
-                            key.parent_uuid.is_some_and(|parent| removed.contains(&parent))
+                            key.parent_uuid
+                                .is_some_and(|parent| removed.contains(&parent))
                         })
                 }) {
                     return Err(Error::new(
                         ErrorCode::DependentObjectsExist,
-                        format!("Table {} has a FOREIGN KEY dependent on this database", child.name),
+                        format!(
+                            "Table {} has a FOREIGN KEY dependent on this database",
+                            child.name
+                        ),
                     ));
                 }
                 // DROP SYNC must not wait for its own statement pin.
@@ -122,7 +126,8 @@ impl SqlEngine {
             Statement::Drop(drop) => {
                 if !drop.temporary
                     && drop.kind == coordinator_sql::DropKind::Table
-                    && target_database(&self.current_name, &drop.name) == coordinator_system::DATABASE
+                    && target_database(&self.current_name, &drop.name)
+                        == coordinator_system::DATABASE
                     && drop.name.name == crate::system_logs::CLIENT_HISTORY_TABLE
                     && let Some(logs) = self.system_logs.as_ref()
                 {
@@ -189,7 +194,7 @@ impl SqlEngine {
         }
     }
     /** Check the write or administrative right before any catalog or storage change begins. */
-    fn authorize_statement(&self, statement: &Statement) -> Result<()> {
+    pub(crate) fn authorize_statement(&self, statement: &Statement) -> Result<()> {
         use coordinator_plan::Privilege;
         let check = |privilege, name: &coordinator_sql::QualifiedName| {
             self.statement_access().check_statement(
@@ -215,12 +220,13 @@ impl SqlEngine {
                 &create.name,
                 &create.name,
             )?,
-            Statement::DropDatabase(drop) => self.statement_access().check_statement(
-                Privilege::Drop,
-                &drop.name,
-                &drop.name,
-            )?,
-            Statement::Drop(drop) => check(Privilege::Drop, drop.table.as_ref().unwrap_or(&drop.name))?,
+            Statement::DropDatabase(drop) => {
+                self.statement_access()
+                    .check_statement(Privilege::Drop, &drop.name, &drop.name)?
+            }
+            Statement::Drop(drop) => {
+                check(Privilege::Drop, drop.table.as_ref().unwrap_or(&drop.name))?
+            }
             Statement::RenameTable { from, to } => {
                 check(Privilege::Change, from)?;
                 check(Privilege::Create, to)?;
@@ -279,7 +285,9 @@ impl SqlEngine {
             &self.snapshot,
             self.statement_input_resources(),
             self.statement_access(),
-            Some(coordinator_storage::StorageView { session: &self.session }),
+            Some(coordinator_storage::StorageView {
+                session: &self.session,
+            }),
         )?;
         let result = self.execute_plan_collect(&plan);
         let rows = match result {

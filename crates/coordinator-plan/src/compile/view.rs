@@ -133,8 +133,25 @@ pub fn view_columns_with_resources(
     view: &ViewDef,
     resources: std::sync::Arc<coordinator_functions::TableFunctionBindResources>,
 ) -> Result<Vec<(String, DataType)>> {
+    view_columns_with_access(
+        registry,
+        catalog,
+        view,
+        resources,
+        crate::StatementAccess::allow_all(),
+    )
+}
+
+/** Resolve a view's columns while enforcing `access` on its underlying sources. */
+pub fn view_columns_with_access(
+    registry: &FunctionRegistry,
+    catalog: &dyn Catalog,
+    view: &ViewDef,
+    resources: std::sync::Arc<coordinator_functions::TableFunctionBindResources>,
+    access: crate::StatementAccess<'_>,
+) -> Result<Vec<(String, DataType)>> {
     let mut columns = view_schema_with(catalog, view, &resources)?;
-    let mut ctx = PlanCtx::with_resources(registry, catalog, resources);
+    let mut ctx = PlanCtx::with_access(registry, catalog, resources, access);
     compile_view(&mut ctx, view, &view.name, &mut columns)?;
     Ok(columns.into_iter().map(|c| (c.name, c.data_type)).collect())
 }

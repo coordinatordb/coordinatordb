@@ -27,14 +27,13 @@ pub(crate) struct Shared {
     pub(crate) settings: QuerySettings,
     pub(crate) connections: Option<Arc<dyn ConnectionSource>>,
     pub(crate) system_logs: Option<Arc<SystemLogService>>,
+    pub(crate) block_private_url_networks: bool,
 }
 
 impl Drop for Shared {
     fn drop(&mut self) {
-        if let Some(logs) = self.system_logs.as_ref()
-            && Arc::strong_count(logs) == 1
-        {
-            logs.shutdown_with_components(&self.catalog, &self.files, &self.registry);
+        if let Some(logs) = self.system_logs.take() {
+            logs.release_owner(&self.catalog, &self.files, &self.registry);
         }
     }
 }
@@ -50,7 +49,11 @@ impl ServerContext {
                 spill_root: engine.rt.temporary_root(),
                 settings: engine.rt.query_settings().clone(),
                 connections: engine.rt.connection_source_shared(),
-                system_logs: engine.system_logs.clone(),
+                system_logs: engine
+                    .system_logs
+                    .as_ref()
+                    .map(SystemLogService::clone_owner),
+                block_private_url_networks: engine.block_private_url_networks,
             }),
         }
     }

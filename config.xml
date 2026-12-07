@@ -1,10 +1,10 @@
 <coordinator>
-  <!-- Optional database directory holding data-1, data-2, ...
+  <!-- Optional database directory holding data-1.cdb, data-2.cdb, ...
        Relative paths start in this file's directory. When omitted, database files
        live directly beside the coordinator-db executable. -->
   <!-- <data_dir>data</data_dir> -->
 
-  <!-- Maximum size of each data-N segment file before creating the next one. -->
+  <!-- Maximum size of each data-N.cdb segment file before creating the next one. -->
   <!-- <max_segment_size>1G</max_segment_size> -->
 
   <!-- Optional directory for the physical PITR recovery journal (disabled by default). -->
@@ -40,7 +40,7 @@
   <!-- Native-protocol listener. The command-line address option overrides both values;
        port 0 asks the operating system for a free port. -->
   <host>127.0.0.1</host>
-  <port>7400</port>
+  <port>24700</port>
 
   <!-- Optional native TLS. When enabled, every native client uses tls=true.
        PEM paths start in this file's directory. Playground trusts certificate automatically.
@@ -69,7 +69,7 @@
     <!-- Set to false to disable Playground while keeping HTTP SQL at /. -->
     <playground_enabled>true</playground_enabled>
     <host>127.0.0.1</host>
-    <port>7402</port>
+    <port>24702</port>
     <!-- <users_file>users.xml</users_file> -->
     <!-- Largest single streamed Playground upload. -->
     <max_playground_file_size>1G</max_playground_file_size>

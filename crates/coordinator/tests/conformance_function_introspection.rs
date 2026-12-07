@@ -92,7 +92,7 @@ fn function_rows_include_kinds_aliases_docs_and_flags() {
         &[vec![
             text("pow"),
             text(""),
-            text("\nReturns x raised to the power of y.\n"),
+            text("\nReturns x raised to the power of y."),
             text("Mathematical"),
             uint(1),
             uint(0),

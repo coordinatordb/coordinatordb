@@ -213,16 +213,34 @@ impl<'f> PartReader<'f> {
         self
     }
 
-    fn open_stream(&self, path: &str, stream_id: Option<(usize, usize)>) -> Result<Arc<dyn StoreFile>> {
+    fn open_stream(
+        &self,
+        path: &str,
+        stream_id: Option<(usize, usize)>,
+    ) -> Result<Arc<dyn StoreFile>> {
         let open = || match (&self.cached, stream_id) {
-            (Some((cache, part)), Some((column, stream))) => cache.stream(*part, column as u32, stream as u32, self.files, path),
+            (Some((cache, part)), Some((column, stream))) => {
+                cache.stream(*part, column as u32, stream as u32, self.files, path)
+            }
             _ => self.files.open_read(path),
         };
-        let Some(shared) = &self.shared_files else { return open() };
-        let cached = shared.files.read().unwrap_or_else(|p| p.into_inner()).get(path).cloned();
+        let Some(shared) = &self.shared_files else {
+            return open();
+        };
+        let cached = shared
+            .files
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(path)
+            .cloned();
         let slot = cached.unwrap_or_else(|| {
-            shared.files.write().unwrap_or_else(|p| p.into_inner())
-                .entry(path.to_owned()).or_default().clone()
+            shared
+                .files
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .entry(path.to_owned())
+                .or_default()
+                .clone()
         });
         slot.get_or_init(open).clone()
     }
@@ -409,12 +427,27 @@ impl<'f> PartReader<'f> {
         {
             return Err(Error::format(format!("invalid marks length for {path}")));
         }
-        let hints = self.task_range.as_ref().zip(self.shared_files.as_ref()).and_then(|((span, range), shared)| {
-            if range.end - range.start >= self.meta.granules || self.meta.granules > MARKS_PER_BLOCK { return None; }
-            Some(shared.spans[*span].columns.get_or_init(|| {
-                (0..self.meta.columns.len()).map(|_| ColumnHints::default()).collect()
-            }).clone())
-        });
+        let hints = self
+            .task_range
+            .as_ref()
+            .zip(self.shared_files.as_ref())
+            .and_then(|((span, range), shared)| {
+                if range.end - range.start >= self.meta.granules
+                    || self.meta.granules > MARKS_PER_BLOCK
+                {
+                    return None;
+                }
+                Some(
+                    shared.spans[*span]
+                        .columns
+                        .get_or_init(|| {
+                            (0..self.meta.columns.len())
+                                .map(|_| ColumnHints::default())
+                                .collect()
+                        })
+                        .clone(),
+                )
+            });
         Ok(MarksReader {
             files: self.files,
             hints,
@@ -448,26 +481,43 @@ impl<'f> PartReader<'f> {
         for (stream_index, stream) in column.streams.iter().enumerate() {
             let path = format!("{}/{}", self.dir, stream_file(&column.name, &stream.path));
             let file = OnceLock::new();
-            let open = || file.get_or_init(|| self.open_stream(&path, Some((index, stream_index)))
-                .map_err(|e| e.with_context(format_args!("part file {path}")))).clone();
+            let open = || {
+                file.get_or_init(|| {
+                    self.open_stream(&path, Some((index, stream_index)))
+                        .map_err(|e| e.with_context(format_args!("part file {path}")))
+                })
+                .clone()
+            };
             let compact = stream.bytes <= 8192 && stream.uncompressed_bytes > stream.bytes * 32;
             let image = if let Some((cache, part)) = &self.cached
-                && compact && !cache.blocks_enabled() && matches!(self.read_ahead, ReadAhead::Sequential)
+                && compact
+                && !cache.blocks_enabled()
+                && matches!(self.read_ahead, ReadAhead::Sequential)
             {
-                let load = || cache.packed_stream(*part, index as u32, stream_index as u32, || {
-                    let mut bytes = vec![0; stream.bytes as usize];
-                    if let Some(io) = &io {
-                        io.add_stream_read(bytes.len());
-                    }
-                    open()?.read_exact_at(&mut bytes, 0)
-                        .map_err(|e| e.with_context(format_args!("part file {path}")))?;
-                    Ok(coordinator_blocks::is_progression_stream(&bytes).then(|| Arc::from(bytes)))
-                });
-                let hint = marks.hints.as_ref().filter(|_| column.streams.len() == 1).map(|h| &h[index].image);
-                let known = hint.and_then(OnceLock::get).and_then(|record| match record {
-                    None => Some(None),
-                    Some(weak) => weak.upgrade().map(Some),
-                });
+                let load = || {
+                    cache.packed_stream(*part, index as u32, stream_index as u32, || {
+                        let mut bytes = vec![0; stream.bytes as usize];
+                        if let Some(io) = &io {
+                            io.add_stream_read(bytes.len());
+                        }
+                        open()?
+                            .read_exact_at(&mut bytes, 0)
+                            .map_err(|e| e.with_context(format_args!("part file {path}")))?;
+                        Ok(coordinator_blocks::is_progression_stream(&bytes)
+                            .then(|| Arc::from(bytes)))
+                    })
+                };
+                let hint = marks
+                    .hints
+                    .as_ref()
+                    .filter(|_| column.streams.len() == 1)
+                    .map(|h| &h[index].image);
+                let known = hint
+                    .and_then(OnceLock::get)
+                    .and_then(|record| match record {
+                        None => Some(None),
+                        Some(weak) => weak.upgrade().map(Some),
+                    });
                 match known {
                     Some(image) => image,
                     None => {
@@ -530,7 +580,11 @@ impl<'f> PartReader<'f> {
                 progression: compact.then(Vec::new),
             });
         }
-        let patch = if self.meta.patch_bytes == 0 { None } else { self.patch()?.column(&column.name) };
+        let patch = if self.meta.patch_bytes == 0 {
+            None
+        } else {
+            self.patch()?.column(&column.name)
+        };
         if patch.as_ref().is_some_and(|patch| patch.ty != column.ty) {
             return Err(Error::format(format!(
                 "the patch of column {} has another type",
@@ -663,9 +717,19 @@ impl ColumnReader<'_> {
         else {
             return Ok(false);
         };
-        if !nullable && self.streams[0].progression.is_some() && self.streams[0].cached.is_none()
-            && matches!(ty, DataType::UInt32 | DataType::UInt64 | DataType::Int32 | DataType::Int64
-                | DataType::Date32 | DataType::DateTime(_) | DataType::Float64)
+        if !nullable
+            && self.streams[0].progression.is_some()
+            && self.streams[0].cached.is_none()
+            && matches!(
+                ty,
+                DataType::UInt32
+                    | DataType::UInt64
+                    | DataType::Int32
+                    | DataType::Int64
+                    | DataType::Date32
+                    | DataType::DateTime(_)
+                    | DataType::Float64
+            )
             && granule < self.meta.granules
         {
             let rows = self.meta.layout().rows(granule);
@@ -675,7 +739,10 @@ impl ColumnReader<'_> {
                 let end = if granule + 1 < self.meta.granules {
                     self.marks.at(granule + 1, 0)?
                 } else {
-                    Mark { block: self.streams[0].len, offset: 0 }
+                    Mark {
+                        block: self.streams[0].len,
+                        offset: 0,
+                    }
                 };
                 let stream = &mut self.streams[0];
                 if let Some((header, range)) = stream.progression_bounds(start, end, end.block)?
@@ -685,8 +752,13 @@ impl ColumnReader<'_> {
                     let mut selected = Vec::with_capacity(kept * width);
                     for i in 0..kept {
                         let pos = range.start + selection.source_row(i) * width;
-                        if !coordinator_blocks::read_progression(bytes, &header, pos..pos + width, &mut selected)
-                            .map_err(|e| e.with_context(format_args!("part file {}", stream.path)))?
+                        if !coordinator_blocks::read_progression(
+                            bytes,
+                            &header,
+                            pos..pos + width,
+                            &mut selected,
+                        )
+                        .map_err(|e| e.with_context(format_args!("part file {}", stream.path)))?
                         {
                             break;
                         }
@@ -705,7 +777,10 @@ impl ColumnReader<'_> {
                 return Err(Error::format("invalid fixed-width granule length"));
             }
             let ty = ty.remove_nullable();
-            if matches!(ty, DataType::Bool | DataType::Enum8(_) | DataType::Enum16(_)) {
+            if matches!(
+                ty,
+                DataType::Bool | DataType::Enum8(_) | DataType::Enum16(_)
+            ) {
                 for mut value in raw.chunks_exact(width) {
                     read_value(ty, &mut value)?;
                 }
@@ -783,7 +858,9 @@ impl ColumnReader<'_> {
             }
             let mark = |slice: usize| {
                 slice.checked_sub(1).map_or(first, |i| {
-                    offsets.get(i).map_or(last, |&block| Mark { block, offset: 0 })
+                    offsets
+                        .get(i)
+                        .map_or(last, |&block| Mark { block, offset: 0 })
                 })
             };
             let ahead = mark(end_slice + 1).block;
@@ -907,10 +984,19 @@ impl ColumnReader<'_> {
                 let end = if granule + 1 < self.meta.granules {
                     self.marks.at(granule + 1, 0)?
                 } else {
-                    Mark { block: stream.len, offset: 0 }
+                    Mark {
+                        block: stream.len,
+                        offset: 0,
+                    }
                 };
                 if let Some((header, range)) = stream.progression_bounds(start, end, end.block)?
-                    && out.read_packed_range(self.meta.layout().rows(granule), stream.parameters(start.block), &header, range)
+                    && out
+                        .read_packed_range(
+                            self.meta.layout().rows(granule),
+                            stream.parameters(start.block),
+                            &header,
+                            range,
+                        )
                         .map_err(|e| e.with_context(format_args!("part file {}", stream.path)))?
                 {
                     stream.note_decoded(start.block);
@@ -1148,11 +1234,15 @@ impl StreamInput {
     fn read(&self, offset: u64, bytes: &mut [u8], io: Option<&QueryIo>) -> Result<()> {
         match self {
             Self::File(file) => {
-                if let Some(io) = io { io.add_stream_read(bytes.len()); }
+                if let Some(io) = io {
+                    io.add_stream_read(bytes.len());
+                }
                 file.read_exact_at(bytes, offset)
             }
             Self::Image(image) => {
-                let part = usize::try_from(offset).ok().and_then(|at| image.get(at..))
+                let part = usize::try_from(offset)
+                    .ok()
+                    .and_then(|at| image.get(at..))
                     .and_then(|rest| rest.get(..bytes.len()))
                     .ok_or_else(|| Error::format("read past the packed stream"))?;
                 bytes.copy_from_slice(part);
@@ -1213,15 +1303,19 @@ impl StreamReader {
         // At an end mark inside a block, read its header and only its encoded payload.
         let bound = ahead.unwrap_or_else(|| match self.read_ahead {
             ReadAhead::Selected => end.block,
-            ReadAhead::Probe if !self.held.first()
-                .is_some_and(|(first, _)| *first <= start.block && start.block <= self.next) =>
+            ReadAhead::Probe
+                if !self.held.first().is_some_and(|(first, _)| {
+                    *first <= start.block && start.block <= self.next
+                }) =>
             {
                 read_ahead_end(end)
             }
             _ => self.read_end,
         });
         let read_end = self.read_end.min(bound);
-        if self.progression.is_some() && self.cached.is_none() && matches!(self.read_ahead, ReadAhead::Sequential)
+        if self.progression.is_some()
+            && self.cached.is_none()
+            && matches!(self.read_ahead, ReadAhead::Sequential)
             && self.read_progression(start, end, read_end)?
         {
             return Ok(self.progression.as_deref().expect("decoded progression"));
@@ -1237,6 +1331,7 @@ impl StreamReader {
                 let cut = self.held[i].1;
                 self.data_start = cut;
                 self.held.drain(..i);
+                self.compact_window();
             }
             None => {
                 self.data.clear();
@@ -1298,26 +1393,46 @@ impl StreamReader {
     }
 
     /** Locate a granule contained in a single packed block, retaining its encoded bytes. */
-    fn progression_bounds(&mut self, start: Mark, end: Mark, read_end: u64) -> Result<Option<(BlockHeader, Range<usize>)>> {
-        if start.block >= self.len { return Ok(None); }
+    fn progression_bounds(
+        &mut self,
+        start: Mark,
+        end: Mark,
+        read_end: u64,
+    ) -> Result<Option<(BlockHeader, Range<usize>)>> {
+        if start.block >= self.len {
+            return Ok(None);
+        }
         let needed = (self.len - start.block).min((HEADER_SIZE + 34) as u64);
-        let available = start.block.checked_sub(self.raw_offset)
-            .and_then(|pos| self.raw.len().checked_sub(pos as usize)).unwrap_or(0);
+        let available = start
+            .block
+            .checked_sub(self.raw_offset)
+            .and_then(|pos| self.raw.len().checked_sub(pos as usize))
+            .unwrap_or(0);
         if matches!(self.input, StreamInput::File(_)) && (available as u64) < needed {
-            let size = read_end.saturating_sub(start.block).max(needed).min(self.len - start.block) as usize;
+            let size = read_end
+                .saturating_sub(start.block)
+                .max(needed)
+                .min(self.len - start.block) as usize;
             self.raw.resize(size, 0);
-            self.input.read(start.block, &mut self.raw, self.io.as_deref())
+            self.input
+                .read(start.block, &mut self.raw, self.io.as_deref())
                 .map_err(|e| e.with_context(format_args!("part file {}", self.path)))?;
             self.raw_offset = start.block;
         }
         let header = BlockHeader::read(self.parameters(start.block))?;
-        if header.method != coordinator_blocks::Method::Packed as u8 || !matches!(header.compressed, 18 | 34) {
+        if header.method != coordinator_blocks::Method::Packed as u8
+            || !matches!(header.compressed, 18 | 34)
+        {
             self.progression = None;
             return Ok(None);
         }
-        let finish = if start.block == end.block { end.offset as usize }
-            else if end.offset == 0 && end.block == start.block + header.block_len() as u64 { header.decompressed as usize }
-            else { return Ok(None) };
+        let finish = if start.block == end.block {
+            end.offset as usize
+        } else if end.offset == 0 && end.block == start.block + header.block_len() as u64 {
+            header.decompressed as usize
+        } else {
+            return Ok(None);
+        };
         if start.offset as usize > finish || finish > header.decompressed as usize {
             return Ok(None);
         }
@@ -1362,15 +1477,42 @@ impl StreamReader {
         self.read_next_local(read_end)
     }
 
-    fn read_next_local(&mut self, read_end: u64) -> Result<()> {
-        const READ_AHEAD: usize = 1 << 20;
-        if self.data_start > 0 && self.data_start == self.data.len() {
+    /**
+     * Reclaim consumed prefix bytes in `self.data` when discarded blocks exceed half the
+     * window (or 1 MiB) so chained granules cannot leak unbounded memory across a scan.
+     */
+    fn compact_window(&mut self) {
+        if self.data_start == 0 {
+            return;
+        }
+        let cut = self.data_start;
+        if cut >= self.data.len() {
             self.data.clear();
             self.data_start = 0;
             for held in &mut self.held {
                 held.1 = 0;
             }
+            return;
         }
+        if cut.saturating_mul(2) >= self.data.len() || cut >= (1 << 20) {
+            match &mut self.data {
+                Window::Owned(bytes) => {
+                    bytes.drain(..cut);
+                }
+                Window::Shared(bytes) => {
+                    self.data = Window::Owned(bytes[cut..].to_vec());
+                }
+            }
+            self.data_start = 0;
+            for held in &mut self.held {
+                held.1 -= cut;
+            }
+        }
+    }
+
+    fn read_next_local(&mut self, read_end: u64) -> Result<()> {
+        const READ_AHEAD: usize = 1 << 20;
+        self.compact_window();
         let context = |e: Error, path: &str| e.with_context(format_args!("part file {path}"));
         if let Some((cache, part, column, stream)) = &self.cached
             && let Some(block) =
@@ -1419,7 +1561,11 @@ impl StreamReader {
             self.raw.copy_within(at.., 0);
             self.raw.resize(count, 0);
             self.input
-                .read(self.next + available as u64, &mut self.raw[available..], self.io.as_deref())
+                .read(
+                    self.next + available as u64,
+                    &mut self.raw[available..],
+                    self.io.as_deref(),
+                )
                 .map_err(|e| context(e, &self.path))?;
             self.raw_offset = self.next;
         }
@@ -1510,7 +1656,11 @@ impl MarksReader<'_> {
     }
 
     fn load_page(&mut self, page: u64) -> Result<Arc<[Mark]>> {
-        let first = self.hints.as_ref().filter(|_| page == 0).map(|h| &h[self.column as usize].first_marks);
+        let first = self
+            .hints
+            .as_ref()
+            .filter(|_| page == 0)
+            .map(|h| &h[self.column as usize].first_marks);
         if let Some(marks) = first.and_then(OnceLock::get).and_then(Weak::upgrade) {
             return Ok(marks);
         }
@@ -1546,7 +1696,9 @@ impl MarksReader<'_> {
         let IndexPage::Marks(marks) = value else {
             unreachable!()
         };
-        if let Some(first) = first { let _ = first.set(Arc::downgrade(&marks)); }
+        if let Some(first) = first {
+            let _ = first.set(Arc::downgrade(&marks));
+        }
         Ok(marks)
     }
 

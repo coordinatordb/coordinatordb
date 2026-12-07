@@ -410,7 +410,7 @@ mod tests {
 
         let args = [ty("Tuple(UInt8, UInt8)"), ty("Tuple(UInt8, UInt8)")];
         let (dot, result) = build(&call("dot_product"), &args, Metric::DotProduct).unwrap();
-        assert_eq!(result, ty("UInt16"));
+        assert_eq!(result, ty("UInt32"));
         let values = [
             Value::Tuple(Box::new([Value::UInt64(1), Value::UInt64(2)])),
             Value::Tuple(Box::new([Value::UInt64(3), Value::UInt64(4)])),

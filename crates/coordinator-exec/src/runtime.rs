@@ -53,7 +53,8 @@ impl IntegerMembership {
 
     fn in_bitmap(key: u64, first: u64, words: &[u64]) -> bool {
         let offset = key.wrapping_sub(first);
-        words.get((offset / 64) as usize)
+        words
+            .get((offset / 64) as usize)
             .is_some_and(|word| word & (1 << (offset % 64)) != 0)
     }
 
@@ -122,7 +123,11 @@ impl InSet {
             && (stride == 1 || values.iter().all(|v| (v - min) & (stride - 1) == 0))
         {
             // The distinct key count equals the number of positions on this stride.
-            *bitmap = Some(IntegerMembership::Stride { first: min, span, mask: stride - 1 });
+            *bitmap = Some(IntegerMembership::Stride {
+                first: min,
+                span,
+                mask: stride - 1,
+            });
             return Ok(());
         }
         let words = span / 64 + 1;
@@ -135,7 +140,10 @@ impl InSet {
             let offset = v - min;
             bits[(offset / 64) as usize] |= 1 << (offset % 64);
         }
-        *bitmap = Some(IntegerMembership::Bitmap { first: min, words: bits });
+        *bitmap = Some(IntegerMembership::Bitmap {
+            first: min,
+            words: bits,
+        });
         Ok(())
     }
 
@@ -223,7 +231,12 @@ impl InSet {
     }
 
     /** Append matching positions in input order, skipping eight nonmatching keys at once. */
-    pub(crate) fn stride_rows(&self, column: &Column, negated: bool, rows: &mut Vec<u32>) -> Option<()> {
+    pub(crate) fn stride_rows(
+        &self,
+        column: &Column,
+        negated: bool,
+        rows: &mut Vec<u32>,
+    ) -> Option<()> {
         let (keys, first, span, mask) = self.dense_stride(column)?;
         let matches = |key| IntegerMembership::in_stride(key, first, span, mask) != negated;
         let (chunks, tail) = keys.as_chunks::<8>();
@@ -235,15 +248,23 @@ impl InSet {
             }
         }
         let base = (8 * chunks.len()) as u32;
-        rows.extend(tail.iter().enumerate().filter_map(|(i, &key)| matches(key).then_some(base + i as u32)));
+        rows.extend(
+            tail.iter()
+                .enumerate()
+                .filter_map(|(i, &key)| matches(key).then_some(base + i as u32)),
+        );
         Some(())
     }
 
     pub(crate) fn membership_mask(&self, column: &Column, negated: bool) -> Option<Vec<u8>> {
         if let Some((keys, first, span, mask)) = self.dense_stride(column) {
-            return Some(keys.iter().map(|&key| {
-                u8::from(IntegerMembership::in_stride(key, first, span, mask) != negated)
-            }).collect());
+            return Some(
+                keys.iter()
+                    .map(|&key| {
+                        u8::from(IntegerMembership::in_stride(key, first, span, mask) != negated)
+                    })
+                    .collect(),
+            );
         }
         let mut mask = Vec::with_capacity(column.len());
         self.visit_membership(column, negated, |_, keep| mask.push(u8::from(keep)))?;
@@ -484,6 +505,11 @@ pub struct Runtime {
     cancellation: QueryCancellation,
     /** External-input resources shared with schema-only system-table expansion. */
     table_function_resources: Option<Arc<coordinator_functions::TableFunctionBindResources>>,
+    /**
+     * When `Some(user)`, restricts `system.client_connections` and `system.running_queries`
+     * to rows belonging to that authenticated user (preventing cross-user disclosure).
+     */
+    system_user_scope: Option<String>,
 }
 
 impl Runtime {
@@ -520,6 +546,7 @@ impl Runtime {
             query_id: None,
             cancellation: QueryCancellation::default(),
             table_function_resources: None,
+            system_user_scope: None,
         }
     }
 
@@ -561,6 +588,16 @@ impl Runtime {
     /** The authenticated user of the current statement, or `default` for embedded execution. */
     pub fn user(&self) -> &str {
         &self.client.user
+    }
+
+    /** Restrict `system.client_connections` and `system.running_queries` to one user, or `None` for full visibility. */
+    pub fn set_system_user_scope(&mut self, user: Option<String>) {
+        self.system_user_scope = user;
+    }
+
+    /** The user filter enforced on per-user system tables, if any. */
+    pub(crate) fn system_user_scope(&self) -> Option<&str> {
+        self.system_user_scope.as_deref()
     }
 
     /** Supply the server's client metadata, query id, and transport cancellation. */
@@ -694,6 +731,7 @@ impl Runtime {
         self.spill = None;
         self.input_rows.clear();
         self.table_function_resources = None;
+        self.system_user_scope = None;
     }
 
     /** Share the running statement's input cache and memory with system-table view expansion. */

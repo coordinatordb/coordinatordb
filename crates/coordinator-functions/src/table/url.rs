@@ -1,6 +1,7 @@
 /*! Streaming HTTP(S) sources with bounded preview inference and independent execution opens. */
 
 use std::io::Read;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::sync::Arc;
 
 use coordinator_fileformat::compression::Compression;
@@ -30,6 +31,7 @@ impl TableFunction for Url {
         args: &[TableFunctionArgument],
         host: &dyn TableFunctionBindContext,
     ) -> Result<BoundTableFunction> {
+        host.check_external_source("url")?;
         let url = super::format::constant_string(&args[0])?;
         let uri: ureq::http::Uri = url.parse().map_err(|error| {
             Error::new(
@@ -59,6 +61,7 @@ impl TableFunction for Url {
             ));
         }
         let resources = host.resources();
+        validate_url_literal(&uri, resources.url.block_private_networks)?;
         let agent = agent(&resources.url);
         let source = Arc::new(UrlSource {
             url: uri.to_string(),
@@ -142,6 +145,7 @@ impl UrlSource {
         let mut url = self.url.clone();
         let mut redirects = 0;
         let response = loop {
+            validate_url_target(&url, self.resources.url.block_private_networks)?;
             let response = self
                 .agent
                 .get(url.as_str())
@@ -287,6 +291,111 @@ fn redirect_target(base: &str, location: &str) -> Result<String> {
     }
     target.set_fragment(None);
     Ok(target.into())
+}
+
+/** Reject blocked literal IP hosts at bind time before any network I/O occurs. */
+fn validate_url_literal(uri: &ureq::http::Uri, block_private: bool) -> Result<()> {
+    let Some(host) = uri.host() else {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            "URL source requires a host",
+        ));
+    };
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        check_ip_allowed(host, ip, block_private)?;
+    }
+    Ok(())
+}
+
+/**
+ * Resolve `url`'s host and verify every returned IP address against SSRF protections
+ * before issuing an HTTP(S) request or following a redirect.
+ *
+ * # Errors
+ *
+ * * `ACCESS_DENIED` - the host resolves to a blocked link-local, metadata, or private network address.
+ * * `INVALID_ARGUMENT` - `url` lacks a valid host.
+ */
+fn validate_url_target(url: &str, block_private: bool) -> Result<()> {
+    let parsed = ::url::Url::parse(url).map_err(|error| {
+        Error::new(
+            ErrorCode::InvalidArgument,
+            format!("Invalid URL {url}: {error}"),
+        )
+    })?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| Error::new(ErrorCode::InvalidArgument, "URL source requires a host"))?;
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return check_ip_allowed(host, ip, block_private);
+    }
+    if block_private && (bare.eq_ignore_ascii_case("localhost") || bare.ends_with(".localhost")) {
+        return Err(Error::new(
+            ErrorCode::AccessDenied,
+            format!("URL target {host} is a blocked local address"),
+        ));
+    }
+    if let Ok(addrs) = (bare, port).to_socket_addrs() {
+        for addr in addrs {
+            check_ip_allowed(host, addr.ip(), block_private)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_ip_allowed(host: &str, ip: IpAddr, block_private: bool) -> Result<()> {
+    let blocked = match ip {
+        IpAddr::V4(v4) => is_blocked_v4(v4, block_private),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                is_blocked_v4(mapped, block_private)
+            } else {
+                is_blocked_v6(v6, block_private)
+            }
+        }
+    };
+    if blocked {
+        return Err(Error::new(
+            ErrorCode::AccessDenied,
+            format!("URL target {host} resolves to a blocked network address"),
+        ));
+    }
+    Ok(())
+}
+
+fn is_blocked_v4(ip: Ipv4Addr, block_private: bool) -> bool {
+    let octets = ip.octets();
+    // Always block link-local / cloud metadata (169.254.0.0/16), unspecified (0.0.0.0/8),
+    // broadcast, and multicast.
+    let always_blocked = ip.is_link_local()
+        || ip.is_unspecified()
+        || octets[0] == 0
+        || ip.is_broadcast()
+        || ip.is_multicast();
+    if always_blocked {
+        return true;
+    }
+    if block_private {
+        let is_cgnat = octets[0] == 100 && (octets[1] & 0xC0) == 64;
+        return ip.is_loopback() || ip.is_private() || is_cgnat;
+    }
+    false
+}
+
+fn is_blocked_v6(ip: Ipv6Addr, block_private: bool) -> bool {
+    let segments = ip.segments();
+    let is_link_local = (segments[0] & 0xFFC0) == 0xFE80;
+    if ip.is_unspecified() || ip.is_multicast() || is_link_local {
+        return true;
+    }
+    if block_private {
+        let is_unique_local = (segments[0] & 0xFE00) == 0xFC00;
+        return ip.is_loopback() || is_unique_local;
+    }
+    false
 }
 
 fn agent(config: &UrlConfig) -> ureq::Agent {

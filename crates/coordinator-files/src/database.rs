@@ -1,6 +1,6 @@
 /*!
- * The server database directory, backed by segmented `data-N` container files
- * and protected by an exclusive OS lock on `data-1`.
+ * The server database directory, backed by segmented `data-N.cdb` container files
+ * and protected by an exclusive OS lock on `data-1.cdb`.
  */
 
 use std::fs;
@@ -14,7 +14,7 @@ use coordinator_types::{Error, ErrorCode, Result};
 use crate::container::{ContainerConfig, ContainerStore, format::DEFAULT_MAX_SEGMENT_SIZE};
 use crate::{DirectoryLock, DiskSpace, FileStore, StoreCaches, StoreFile};
 
-/** A locked database directory storing all metadata and table data inside `data-N` segments. */
+/** A locked database directory storing all metadata and table data inside `data-N.cdb` segments. */
 #[derive(Debug)]
 pub struct DatabaseDir {
     container: ContainerStore,
@@ -31,15 +31,15 @@ impl DatabaseDir {
      * # Errors
      *
      * * `IO_ERROR` - filesystem failure or missing parent directory.
-     * * `FORMAT_ERROR` - `path` is not a directory, or `data-1` is corrupt/foreign.
-     * * `DATABASE_IN_USE` - another process holds the lock on `data-1`.
+     * * `FORMAT_ERROR` - `path` is not a directory, or `data-1.cdb` is corrupt/foreign.
+     * * `DATABASE_IN_USE` - another process holds the lock on `data-1.cdb`.
      */
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_with_segment_size(path, DEFAULT_MAX_SEGMENT_SIZE)
     }
 
     /**
-     * Open or create a database in `path`, rolling over to `data-2` and beyond
+     * Open or create a database in `path`, rolling over to `data-2.cdb` and beyond
      * whenever a segment would exceed `max_segment_size` bytes.
      *
      * # Errors
@@ -98,7 +98,7 @@ impl DatabaseDir {
         self.container.inode_id(path)
     }
 
-    /** Return the `data-N` filenames currently belonging to this database in numeric order. */
+    /** Return the `data-N.cdb` filenames currently belonging to this database in numeric order. */
     pub fn segment_files(&self) -> Result<Vec<String>> {
         self.container.segment_files()
     }

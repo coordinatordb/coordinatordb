@@ -61,8 +61,12 @@ pub(crate) fn mark_parallel(catalog: &dyn Catalog, plan: &mut Plan) {
         .subqueries
         .iter()
         .map(|sub| {
-            !sub.correlated && !sub.reads_working_table
-                && sub.in_key.as_ref().is_none_or(|key| sub.deterministic && key.casters.len() == 1)
+            !sub.correlated
+                && !sub.reads_working_table
+                && sub
+                    .in_key
+                    .as_ref()
+                    .is_none_or(|key| sub.deterministic && key.casters.len() == 1)
         })
         .collect::<Vec<_>>();
     mark(&mut plan.root, catalog, &prepared_scalars);
@@ -144,13 +148,27 @@ fn mark(node: &mut PlanNode, catalog: &dyn Catalog, prepared_scalars: &[bool]) {
 /** A UNION ALL arm cannot supply more than LIMIT + OFFSET winners. Compare in
  * the final column types and retain the original sort to merge equal keys stably. */
 fn bound_union_arms(node: &mut PlanNode) {
-    let PlanNode::Sort { input, keys, limit: Some(bound), .. } = node else { return };
+    let PlanNode::Sort {
+        input,
+        keys,
+        limit: Some(bound),
+        ..
+    } = node
+    else {
+        return;
+    };
     let mut mapped = keys.clone();
     let input = match input.as_mut() {
-        PlanNode::Project { input, exprs, .. } if exprs.iter().all(crate::access_path::safe_to_defer) => {
+        PlanNode::Project { input, exprs, .. }
+            if exprs.iter().all(crate::access_path::safe_to_defer) =>
+        {
             for key in &mut mapped {
-                let EvalExpr::Column(i) = key.expr else { return };
-                let Some(EvalExpr::Column(source)) = exprs.get(i) else { return };
+                let EvalExpr::Column(i) = key.expr else {
+                    return;
+                };
+                let Some(EvalExpr::Column(source)) = exprs.get(i) else {
+                    return;
+                };
                 key.expr = EvalExpr::Column(*source);
             }
             input.as_mut()
@@ -158,28 +176,52 @@ fn bound_union_arms(node: &mut PlanNode) {
         node => node,
     };
     let PlanNode::SetOp(set) = input else { return };
-    if !matches!(set.op, SetOpKind::UnionAll) || bound.retain == 0 { return; }
+    if !matches!(set.op, SetOpKind::UnionAll) || bound.retain == 0 {
+        return;
+    }
     for arm in [&mut set.left, &mut set.right] {
-        let PlanNode::Project { input, exprs, types } = arm.as_ref() else { continue };
+        let PlanNode::Project {
+            input,
+            exprs,
+            types,
+        } = arm.as_ref()
+        else {
+            continue;
+        };
         let stored = match input.as_ref() {
             PlanNode::SortingKeyScan(_) => true,
-            PlanNode::Filter { input, predicate } => matches!(input.as_ref(), PlanNode::SortingKeyScan(_))
-                && crate::access_path::safe_to_defer(predicate),
+            PlanNode::Filter { input, predicate } => {
+                matches!(input.as_ref(), PlanNode::SortingKeyScan(_))
+                    && crate::access_path::safe_to_defer(predicate)
+            }
             _ => false,
         };
-        if !stored || !exprs.iter().all(crate::access_path::safe_to_defer) { continue; }
+        if !stored || !exprs.iter().all(crate::access_path::safe_to_defer) {
+            continue;
+        }
         let mut local = Vec::new();
         for key in &mapped {
-            let EvalExpr::Column(i) = key.expr else { return };
-            if types.get(i) != Some(&key.ty) { return; }
-            if !matches!(exprs[i], EvalExpr::Literal(_)) { local.push(key.clone()); }
+            let EvalExpr::Column(i) = key.expr else {
+                return;
+            };
+            if types.get(i) != Some(&key.ty) {
+                return;
+            }
+            if !matches!(exprs[i], EvalExpr::Literal(_)) {
+                local.push(key.clone());
+            }
         }
-        if local.is_empty() { continue; }
+        if local.is_empty() {
+            continue;
+        }
         let input_types = types.clone();
         let child = std::mem::replace(arm.as_mut(), PlanNode::SingleRow);
         **arm = PlanNode::Limit {
             input: Box::new(PlanNode::Sort {
-                input: Box::new(child), keys: local, input_types, limit: Some(bound.clone()),
+                input: Box::new(child),
+                keys: local,
+                input_types,
+                limit: Some(bound.clone()),
             }),
             limit: Some(RowBound::Known(RowCount::Head(bound.retain))),
             offset: None,
@@ -230,8 +272,11 @@ fn shared_set_scan(set: &SetOp, catalog: &dyn Catalog) -> Option<(Box<PlanNode>,
         }
     }
 
-    if !matches!(set.op, SetOpKind::UnionDistinct | SetOpKind::IntersectDistinct | SetOpKind::ExceptDistinct)
-        || set.column_types != [DataType::UInt64] {
+    if !matches!(
+        set.op,
+        SetOpKind::UnionDistinct | SetOpKind::IntersectDistinct | SetOpKind::ExceptDistinct
+    ) || set.column_types != [DataType::UInt64]
+    {
         return None;
     }
     let (key, left) = arm(&set.left)?;
@@ -240,7 +285,11 @@ fn shared_set_scan(set: &SetOp, catalog: &dyn Catalog) -> Option<(Box<PlanNode>,
         return None;
     }
     let def = catalog.table_in(left.db, &left.table).ok()??;
-    if !def.storage.engine.eq_ignore_ascii_case("MergeColumns") {
+    if !def
+        .storage
+        .capabilities
+        .contains(coordinator_catalog::Capability::DataSkippingIndex)
+    {
         return None;
     }
     let mut exprs = vec![EvalExpr::Column(key)];

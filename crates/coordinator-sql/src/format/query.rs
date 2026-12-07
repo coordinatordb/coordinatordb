@@ -457,6 +457,17 @@ impl Writer {
                 self.push("SETTINGS ");
                 self.settings(settings);
             }
+            TableFunctionArg::TableFunction { name, args } => {
+                self.qualified(name.schema.as_deref(), &name.name);
+                self.push("(");
+                for (index, arg) in args.iter().enumerate() {
+                    if index != 0 {
+                        self.push(", ");
+                    }
+                    self.table_function_arg(arg);
+                }
+                self.push(")");
+            }
             TableFunctionArg::Else { query, fallback } => {
                 self.table_function_arg(query);
                 self.push(" ELSE ");

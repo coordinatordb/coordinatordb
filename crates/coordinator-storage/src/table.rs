@@ -365,7 +365,12 @@ pub struct PartInfo {
  *     marks_bytes: 48,
  *     primary_key_bytes: 8,
  *     files: 5,
- *     columns: vec![ColumnSizes { column: 0, data_compressed_bytes: 120, marks_bytes: 48 }],
+ *     columns: vec![ColumnSizes {
+ *         column: 0,
+ *         data_compressed_bytes: 120,
+ *         data_uncompressed_bytes: 120,
+ *         marks_bytes: 48,
+ *     }],
  *     ..Default::default()
  * };
  * assert_eq!(sizes.columns.iter().map(|c| c.data_compressed_bytes).sum::<u64>(), sizes.data_compressed_bytes);
@@ -771,6 +776,15 @@ pub trait StorageTable {
 
     fn install_mutation(&self, ctx: ReadCtx<'_>, version: u64, body: Result<MutationBody>) {
         let _ = (ctx, version, body);
+    }
+
+    /**
+     * Whether the statement's pinned snapshot of this table has at most one active sorted
+     * part so a sequential scan in sorting-key order is already globally ordered.
+     */
+    fn single_part_snapshot(&self, ctx: ReadCtx<'_>) -> Result<bool> {
+        let _ = ctx;
+        Ok(false)
     }
 
     fn refusal(&self, cap: Capability) -> Error {

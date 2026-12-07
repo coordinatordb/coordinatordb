@@ -241,6 +241,11 @@ pub enum TableFunctionArg {
     Explain(Box<Select>),
     /** A trailing table-function `SETTINGS` list. */
     Settings(Vec<Setting>),
+    /** A nested table-function call whose arguments use table-function grammar (e.g. `view(SELECT ...)`). */
+    TableFunction {
+        name: QualifiedName,
+        args: Vec<TableFunctionArg>,
+    },
     /** A query and its fallback source: `SELECT ... ELSE source`. */
     Else {
         query: Box<TableFunctionArg>,

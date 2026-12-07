@@ -133,10 +133,13 @@ fn null_predicates_return_uint8_without_propagating_null() {
     eval_eq("is_not_null(NULL)", uint(0));
     eval_eq("is_not_null('x')", uint(1));
     assert_eq!(eval_type("is_null(NULL)"), "UInt8");
-    assert_eq!(eval_type("is_not_null(CAST(1 AS Nullable(UInt8)))"), "UInt8");
+    assert_eq!(
+        eval_type("is_not_null(CAST(1 AS Nullable(UInt8)))"),
+        "UInt8"
+    );
     let mut db = mem();
     eval_eq("is_null(NULL)", uint(1));
-    assert_query_error(&mut db, "SELECT is_not_null(1)", ErrorCode::UnknownFunction);
+    assert_query_error(&mut db, "SELECT IS_NOT_NULL(1)", ErrorCode::UnknownFunction);
     assert_query_error(&mut db, "SELECT is_null()", ErrorCode::WrongArgumentCount);
 }
 

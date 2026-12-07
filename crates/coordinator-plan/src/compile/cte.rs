@@ -443,7 +443,9 @@ pub(crate) fn inline_single_use(plan: &mut Plan) {
         }
     }
     for subquery in &mut plan.subqueries {
-        inline_references(&mut subquery.plan, &bodies);
+        if !subquery.correlated {
+            inline_references(&mut subquery.plan, &bodies);
+        }
     }
 }
 

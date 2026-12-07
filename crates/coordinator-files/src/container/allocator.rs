@@ -3,14 +3,14 @@
  *
  * Tracks free byte ranges per segment with O(log N) best-fit allocation and automatic
  * coalescing of adjacent freed extents. When the active segment would exceed
- * `max_segment_size`, it rolls over to a new `data-N` segment file.
+ * `max_segment_size`, it rolls over to a new `data-N.cdb` segment file.
  */
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::format::{PhysExtent, segment_data_offset};
 
-/** Allocation policy and live space state across all `data-N` segments. */
+/** Allocation policy and live space state across all `data-N.cdb` segments. */
 #[derive(Debug)]
 pub struct ExtentAllocator {
     max_segment_size: u64,
@@ -54,7 +54,12 @@ impl ExtentAllocator {
                 .push((ext.phys_offset, ext.len));
             *live_bytes.entry(ext.segment_id).or_insert(0) += ext.len;
         }
-        let actual_seg_count = per_seg.keys().next_back().copied().unwrap_or(1).max(segment_count);
+        let actual_seg_count = per_seg
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(1)
+            .max(segment_count);
         let mut alloc = Self {
             max_segment_size,
             segment_count: actual_seg_count,
@@ -155,7 +160,7 @@ impl ExtentAllocator {
             }
         }
 
-        // 4. Roll over to a brand new segment `data-N`.
+        // 4. Roll over to a brand new segment `data-N.cdb`.
         self.segment_count = self
             .segment_count
             .checked_add(1)
@@ -214,12 +219,7 @@ impl ExtentAllocator {
      *
      * Succeeds when either the segment cursor or a free extent lies immediately at `phys_offset + old_len`.
      */
-    pub fn try_extend_in_place(
-        &mut self,
-        segment_id: u32,
-        phys_end: u64,
-        extra: u64,
-    ) -> bool {
+    pub fn try_extend_in_place(&mut self, segment_id: u32, phys_end: u64, extra: u64) -> bool {
         if extra == 0 {
             return true;
         }
@@ -297,7 +297,7 @@ impl ExtentAllocator {
 
     /**
      * Drop trailing completely empty segments (`segment_id > 1`) from the allocator and
-     * return their ids so the caller may unlink the empty `data-N` files.
+     * return their ids so the caller may unlink the empty `data-N.cdb` files.
      */
     pub fn prune_trailing_empty_segments(&mut self) -> Vec<u32> {
         let mut removed = Vec::new();

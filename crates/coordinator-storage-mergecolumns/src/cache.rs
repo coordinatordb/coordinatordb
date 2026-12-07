@@ -148,18 +148,27 @@ pub(crate) enum IndexPage {
     Marks(Arc<[Mark]>),
     Projection(Arc<crate::part::projection::Directory>),
     Keys(Arc<[Value]>),
+    Mask(Arc<RoaringTreemap>),
+    Vector(Arc<LoadedVectorIndex>),
+    Text(Arc<LoadedTextIndex>),
 }
 
 impl IndexPage {
     fn bytes(&self) -> usize {
-        size_of::<Entry>()
-            + match self {
-                Self::Stream(_, path_bytes) => *path_bytes + size_of::<std::fs::File>(),
-                Self::Packed(image) => image.as_ref().map_or(0, |bytes| bytes.len()),
-                Self::Marks(marks) => std::mem::size_of_val(&**marks),
-                Self::Keys(keys) => index_bytes(keys),
-                Self::Projection(dir) => dir.bytes(),
+        match self {
+            Self::Mask(mask) => mask_bytes(mask),
+            Self::Vector(index) => size_of::<Entry>() + index.memory_usage(),
+            Self::Text(index) => size_of::<Entry>() + index.memory_usage(),
+            Self::Stream(_, path_bytes) => {
+                size_of::<Entry>() + *path_bytes + size_of::<std::fs::File>()
             }
+            Self::Packed(image) => {
+                size_of::<Entry>() + image.as_ref().map_or(0, |bytes| bytes.len())
+            }
+            Self::Marks(marks) => size_of::<Entry>() + std::mem::size_of_val(&**marks),
+            Self::Keys(keys) => size_of::<Entry>() + index_bytes(keys),
+            Self::Projection(dir) => size_of::<Entry>() + dir.bytes(),
+        }
     }
 }
 
@@ -295,11 +304,7 @@ impl PartCache {
         Self::with_blocks(capacity, 0, server)
     }
 
-    pub fn with_blocks(
-        capacity: usize,
-        block_capacity: usize,
-        server: MemoryTracker,
-    ) -> PartCache {
+    pub fn with_blocks(capacity: usize, block_capacity: usize, server: MemoryTracker) -> PartCache {
         let shards = if capacity < (1 << 20) { 1 } else { 32 };
         PartCache {
             capacity,
@@ -389,14 +394,18 @@ impl PartCache {
         {
             let mut lru = self.lru(EntryKey::Part(key));
             if let Some(entry) = lru.get(EntryKey::Part(key)) {
-                let Held::Part { meta, .. } = &entry.held else { unreachable!() };
+                let Held::Part { meta, .. } = &entry.held else {
+                    unreachable!()
+                };
                 return Ok(Arc::clone(meta));
             }
         }
         let meta = Arc::new(load()?);
         let mut lru = self.lru(EntryKey::Part(key));
         if let Some(entry) = lru.get(EntryKey::Part(key)) {
-            let Held::Part { meta, .. } = &entry.held else { unreachable!() };
+            let Held::Part { meta, .. } = &entry.held else {
+                unreachable!()
+            };
             return Ok(Arc::clone(meta));
         }
         if !self.reserve(&mut lru, meta_bytes(&meta)) {
@@ -500,30 +509,12 @@ impl PartCache {
         key: PartKey,
         load: impl FnOnce() -> Result<RoaringTreemap>,
     ) -> Result<Arc<RoaringTreemap>> {
-        let entry = EntryKey::Mask(key);
-        let held = |lru: &mut Lru| match &lru.touch(entry).held {
-            Held::Mask(mask) => Arc::clone(mask),
-            Held::Part { .. } | Held::Page(_) | Held::Vector(_) | Held::Text(_) => unreachable!("a mask's key holds the mask"),
+        let page = self.load_page(EntryKey::Mask(key), || {
+            Ok(IndexPage::Mask(Arc::new(load()?)))
+        })?;
+        let IndexPage::Mask(mask) = page else {
+            unreachable!("a mask's key holds the mask")
         };
-        {
-            let mut lru = self.lru(EntryKey::Part(key));
-            if lru.entries.contains_key(&entry) {
-                return Ok(held(&mut lru));
-            }
-        }
-        let mask = Arc::new(load()?);
-        if mask_bytes(&mask) > self.shard_capacity() / MASK_SHARE {
-            return Ok(mask);
-        }
-        let mut lru = self.lru(EntryKey::Part(key));
-        if lru.entries.contains_key(&entry) {
-            return Ok(held(&mut lru));
-        }
-        if !self.reserve(&mut lru, mask_bytes(&mask)) {
-            return Ok(mask);
-        }
-        lru.insert(entry, Held::Mask(Arc::clone(&mask)));
-        self.shrink_and_release(&mut lru);
         Ok(mask)
     }
 
@@ -540,12 +531,19 @@ impl PartCache {
 
     /** Reuse the read-only file of a published part across scans until eviction. */
     pub(crate) fn stream(
-        &self, part: PartKey, column: u32, stream: u32, files: &dyn FileStore, path: &str,
+        &self,
+        part: PartKey,
+        column: u32,
+        stream: u32,
+        files: &dyn FileStore,
+        path: &str,
     ) -> Result<Arc<dyn StoreFile>> {
         let page = self.load_page(EntryKey::Stream(part, column, stream), || {
             Ok(IndexPage::Stream(files.open_read(path)?, path.len()))
         })?;
-        let IndexPage::Stream(file, _) = page else { unreachable!("stream cache key") };
+        let IndexPage::Stream(file, _) = page else {
+            unreachable!("stream cache key")
+        };
         Ok(file)
     }
 
@@ -560,7 +558,9 @@ impl PartCache {
         let page = self.load_page(EntryKey::Packed(part, column, stream), || {
             Ok(IndexPage::Packed(load()?))
         })?;
-        let IndexPage::Packed(image) = page else { unreachable!("packed stream cache key") };
+        let IndexPage::Packed(image) = page else {
+            unreachable!("packed stream cache key")
+        };
         Ok(image)
     }
 
@@ -584,19 +584,28 @@ impl PartCache {
         key: EntryKey,
         load: impl FnOnce() -> Result<IndexPage>,
     ) -> Result<IndexPage> {
+        let is_search = matches!(key, EntryKey::Vector(..) | EntryKey::Text(..));
+        let shard_key = match key {
+            EntryKey::Mask(part) => EntryKey::Part(part),
+            other => other,
+        };
         let slot = {
-            let mut lru = self.lru(key);
+            let mut lru = self.lru(shard_key);
             if let Some(entry) = lru.get(key) {
-                let Held::Page(value) = &entry.held else {
-                    unreachable!()
+                let value = match &entry.held {
+                    Held::Page(value) => value.clone(),
+                    Held::Mask(mask) => IndexPage::Mask(Arc::clone(mask)),
+                    Held::Vector(index) => IndexPage::Vector(Arc::clone(index)),
+                    Held::Text(index) => IndexPage::Text(Arc::clone(index)),
+                    Held::Part { .. } => unreachable!("a page/search key never holds a Part entry"),
                 };
-                return Ok(value.clone());
+                return Ok(value);
             }
             Arc::clone(lru.loading.entry(key).or_default())
         };
         slot.get_or_init(|| {
             let result = load();
-            let mut lru = self.lru(key);
+            let mut lru = self.lru(shard_key);
             // Eviction may have invalidated this load and started one for a new part.
             if !lru
                 .loading
@@ -608,12 +617,31 @@ impl PartCache {
             lru.loading.remove(&key);
             if let Ok(value) = &result {
                 let bytes = value.bytes();
-                if bytes <= self.shard_capacity() && self.reserve(&mut lru, bytes) {
-                    if matches!(key, EntryKey::Stream(..)) && let Some(old) = lru.stream.replace(key) {
+                let limit = if is_search {
+                    self.search_shard_capacity()
+                } else if matches!(key, EntryKey::Mask(_)) {
+                    self.shard_capacity() / MASK_SHARE
+                } else {
+                    self.shard_capacity()
+                };
+                if bytes <= limit && self.reserve(&mut lru, bytes) {
+                    if matches!(key, EntryKey::Stream(..))
+                        && let Some(old) = lru.stream.replace(key)
+                    {
                         self.server.release(lru.remove(&old) as u64);
                     }
-                    lru.insert(key, Held::Page(value.clone()));
-                    self.shrink_and_release(&mut lru);
+                    let held = match value {
+                        IndexPage::Mask(mask) => Held::Mask(Arc::clone(mask)),
+                        IndexPage::Vector(index) => Held::Vector(Arc::clone(index)),
+                        IndexPage::Text(index) => Held::Text(Arc::clone(index)),
+                        other => Held::Page(other.clone()),
+                    };
+                    lru.insert(key, held);
+                    if is_search {
+                        self.shrink_search_and_release(&mut lru);
+                    } else {
+                        self.shrink_and_release(&mut lru);
+                    }
                 }
             }
             result
@@ -621,7 +649,7 @@ impl PartCache {
         .clone()
     }
 
-    /** Load and cache one immutable HNSW block without holding the cache lock during I/O. */
+    /** Load and cache one immutable HNSW block with single-flight deduplication in the search shards. */
     pub fn vector(
         &self,
         key: PartKey,
@@ -630,31 +658,14 @@ impl PartCache {
         load: impl FnOnce() -> Result<LoadedVectorIndex>,
     ) -> Result<Arc<LoadedVectorIndex>> {
         let entry = EntryKey::Vector(key, index, ordinal);
-        let held = |lru: &mut Lru| match &lru.touch(entry).held {
-            Held::Vector(index) => Arc::clone(index),
-            Held::Part { .. } | Held::Mask(_) | Held::Page(_) | Held::Text(_) => unreachable!("a vector key holds a vector index"),
+        let page = self.load_page(entry, || Ok(IndexPage::Vector(Arc::new(load()?))))?;
+        let IndexPage::Vector(index) = page else {
+            unreachable!("a vector key holds a vector index")
         };
-        {
-            let mut lru = self.lru(EntryKey::Part(key));
-            if lru.entries.contains_key(&entry) {
-                return Ok(held(&mut lru));
-            }
-        }
-        let index = Arc::new(load()?);
-        let mut lru = self.lru(EntryKey::Part(key));
-        if lru.entries.contains_key(&entry) {
-            return Ok(held(&mut lru));
-        }
-        let bytes = size_of::<Entry>() + index.memory_usage();
-        if !self.reserve(&mut lru, bytes) {
-            return Ok(index);
-        }
-        lru.insert(entry, Held::Vector(Arc::clone(&index)));
-        self.shrink_search_and_release(&mut lru);
         Ok(index)
     }
 
-    /** Load and cache one immutable full-text block without holding the cache lock during I/O. */
+    /** Load and cache one immutable full-text block with single-flight deduplication in the search shards. */
     pub fn text(
         &self,
         key: PartKey,
@@ -663,27 +674,10 @@ impl PartCache {
         load: impl FnOnce() -> Result<LoadedTextIndex>,
     ) -> Result<Arc<LoadedTextIndex>> {
         let entry = EntryKey::Text(key, index, ordinal);
-        let held = |lru: &mut Lru| match &lru.touch(entry).held {
-            Held::Text(index) => Arc::clone(index),
-            _ => unreachable!("a full-text key holds a full-text index"),
+        let page = self.load_page(entry, || Ok(IndexPage::Text(Arc::new(load()?))))?;
+        let IndexPage::Text(index) = page else {
+            unreachable!("a full-text key holds a full-text index")
         };
-        {
-            let mut lru = self.lru(EntryKey::Part(key));
-            if lru.entries.contains_key(&entry) {
-                return Ok(held(&mut lru));
-            }
-        }
-        let index = Arc::new(load()?);
-        let mut lru = self.lru(EntryKey::Part(key));
-        if lru.entries.contains_key(&entry) {
-            return Ok(held(&mut lru));
-        }
-        let bytes = size_of::<Entry>() + index.memory_usage();
-        if !self.reserve(&mut lru, bytes) {
-            return Ok(index);
-        }
-        lru.insert(entry, Held::Text(Arc::clone(&index)));
-        self.shrink_search_and_release(&mut lru);
         Ok(index)
     }
 
@@ -890,10 +884,13 @@ impl PartCache {
     /** The number of parts held, and the bytes their records take. */
     #[cfg(test)]
     pub fn usage(&self) -> (usize, usize) {
-        self.lru.iter().chain(self.search.iter()).fold((0, 0), |(entries, bytes), shard| {
-            let lru = shard.lock().unwrap_or_else(PoisonError::into_inner);
-            (entries + lru.entries.len(), bytes + lru.bytes)
-        })
+        self.lru
+            .iter()
+            .chain(self.search.iter())
+            .fold((0, 0), |(entries, bytes), shard| {
+                let lru = shard.lock().unwrap_or_else(PoisonError::into_inner);
+                (entries + lru.entries.len(), bytes + lru.bytes)
+            })
     }
 }
 
@@ -943,7 +940,8 @@ fn meta_bytes(meta: &PartMeta) -> usize {
             + c.name.len()
             + c.string_cycle.capacity() * size_of::<Vec<u8>>()
             + c.string_cycle.iter().map(Vec::capacity).sum::<usize>()
-            + c.string_marks.iter()
+            + c.string_marks
+                .iter()
                 .map(|mark| size_of_val(mark) + size_of_val(mark.offsets.as_slice()))
                 .sum::<usize>()
             + c.streams
@@ -1042,20 +1040,47 @@ impl<'f> PartSource<'f> {
      */
     pub fn open(&self, name: PartName, table: &TableDef, key: &Key) -> Result<PartReader<'f>> {
         let (dir, meta) = self.checked(name, table, key)?;
-        Ok(PartReader::from_checked(self.files, dir, meta, self.cache.clone(), (self.table_id, name)))
+        Ok(PartReader::from_checked(
+            self.files,
+            dir,
+            meta,
+            self.cache.clone(),
+            (self.table_id, name),
+        ))
     }
 
     /** Tasks in one span share both the immutable part and the table definition used to check it. */
     pub(crate) fn open_shared(
-        &self, name: PartName, table: &TableDef, key: &Key, shared: &SharedFiles, span: usize,
+        &self,
+        name: PartName,
+        table: &TableDef,
+        key: &Key,
+        shared: &SharedFiles,
+        span: usize,
     ) -> Result<PartReader<'f>> {
-        let (dir, meta) = shared.spans[span].header.get_or_init(|| self.checked(name, table, key)).clone()?;
-        Ok(PartReader::from_checked(self.files, dir, meta, self.cache.clone(), (self.table_id, name)))
+        let (dir, meta) = shared.spans[span]
+            .header
+            .get_or_init(|| self.checked(name, table, key))
+            .clone()?;
+        Ok(PartReader::from_checked(
+            self.files,
+            dir,
+            meta,
+            self.cache.clone(),
+            (self.table_id, name),
+        ))
     }
 
-    fn checked(&self, name: PartName, table: &TableDef, key: &Key) -> Result<(Arc<str>, Arc<PartMeta>)> {
+    fn checked(
+        &self,
+        name: PartName,
+        table: &TableDef,
+        key: &Key,
+    ) -> Result<(Arc<str>, Arc<PartMeta>)> {
         let dir = part_dir(self.table_id, &name.to_string());
-        let meta = self.cache.meta((self.table_id, name), || PartMeta::read(self.files, &dir))?;
+        let meta = self
+            .cache
+            .meta((self.table_id, name), || PartMeta::read(self.files, &dir))?;
         meta.check(table, key, &dir)?;
         Ok((Arc::from(dir), meta))
     }

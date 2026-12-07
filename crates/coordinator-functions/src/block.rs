@@ -21,7 +21,11 @@ fn log2_slice(values: &[f64]) -> Vec<f64> {
         // SAFETY: the input and output do not overlap, and the reservation has
         // space for all count doubles written by vvlog2 before its return.
         unsafe {
-            vvlog2(output.spare_capacity_mut().as_mut_ptr().cast(), chunk.as_ptr(), &count);
+            vvlog2(
+                output.spare_capacity_mut().as_mut_ptr().cast(),
+                chunk.as_ptr(),
+                &count,
+            );
             output.set_len(output.len() + chunk.len());
         }
     }
@@ -46,9 +50,10 @@ pub(crate) fn call(
         use sha2::{Digest, Sha256};
         let read = args[0].string_reader();
         let output = if name == "sha256" {
-            ColumnBuffer::from_fixed_strings::<32>((0..rows).map(|row| {
-                Sha256::digest(read(row).expect("binary digest argument")).into()
-            }))
+            ColumnBuffer::from_fixed_strings::<32>(
+                (0..rows)
+                    .map(|row| Sha256::digest(read(row).expect("binary digest argument")).into()),
+            )
         } else {
             ColumnBuffer::from_string_rows(rows, |row, out| {
                 crate::scalar::misc::push_hex(out, read(row).expect("binary hex argument"));
@@ -81,12 +86,18 @@ pub(crate) fn call(
                 return Ok(None);
             };
             bytes.clear();
-            bytes.extend(items.iter().map(|v| v.as_u64().expect("UInt8 element") as u8));
+            bytes.extend(
+                items
+                    .iter()
+                    .map(|v| v.as_u64().expect("UInt8 element") as u8),
+            );
             bytes.sort_unstable();
             if name == "array_sort_descending" {
                 bytes.reverse();
             }
-            output.push(Value::Array(bytes.iter().map(|&v| Value::UInt64(u64::from(v))).collect()))?;
+            output.push(Value::Array(
+                bytes.iter().map(|&v| Value::UInt64(u64::from(v))).collect(),
+            ))?;
         }
         return Ok(Some(Column::new(Arc::new(output))));
     }
@@ -99,7 +110,9 @@ pub(crate) fn call(
             ($values:expr) => {{
                 match selection.contiguous($values) {
                     Some(dense) => dense.iter().map(|&n| n as i64).collect(),
-                    None => (0..rows).map(|i| $values[selection.source_row(i)] as i64).collect(),
+                    None => (0..rows)
+                        .map(|i| $values[selection.source_row(i)] as i64)
+                        .collect(),
                 }
             }};
         }
@@ -110,33 +123,45 @@ pub(crate) fn call(
         };
         return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_i64(values)))));
     }
-    if name == "abs" && types == [DataType::Int64] && *result == DataType::UInt64
+    if name == "abs"
+        && types == [DataType::Int64]
+        && *result == DataType::UInt64
         && let Some((buffer, selection)) = args[0].buffer()
         && let coordinator_columns::ColumnView::Int64(values) = buffer.view().values
     {
         let result = match selection.contiguous(values) {
             Some(dense) => dense.iter().map(|n| n.unsigned_abs()).collect(),
-            None => (0..rows).map(|r| values[selection.source_row(r)].unsigned_abs()).collect(),
+            None => (0..rows)
+                .map(|r| values[selection.source_row(r)].unsigned_abs())
+                .collect(),
         };
         return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_u64(result)))));
     }
 
     if name == "to_uuid" && types == [DataType::String] && *result == DataType::Uuid {
         let read = args[0].string_reader();
-        let values = (0..rows).map(|row| coordinator_types::read_uuid(read(row).expect("string input")));
-        return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_uuids(values)?))));
+        let values =
+            (0..rows).map(|row| coordinator_types::read_uuid(read(row).expect("string input")));
+        return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_uuids(
+            values,
+        )?))));
     }
-    if name == "to_float32" && types == [DataType::Float64] && *result == DataType::Float32
+    if name == "to_float32"
+        && types == [DataType::Float64]
+        && *result == DataType::Float32
         && let Some((buffer, selection)) = args[0].buffer()
         && let coordinator_columns::ColumnView::Float64(values) = buffer.view().values
     {
         let rounded = match selection.contiguous(values) {
             Some(dense) => dense.iter().map(|&value| value as f32).collect(),
-            None => (0..rows).map(|row| values[selection.source_row(row)] as f32).collect(),
+            None => (0..rows)
+                .map(|row| values[selection.source_row(row)] as f32)
+                .collect(),
         };
         return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_f32(rounded)))));
     }
-    if types == [DataType::Float64] && *result == DataType::Float64
+    if types == [DataType::Float64]
+        && *result == DataType::Float64
         && let Some((buffer, selection)) = args[0].buffer()
         && let coordinator_columns::ColumnView::Float64(values) = buffer.view().values
     {
@@ -144,7 +169,9 @@ pub(crate) fn call(
             ($method:ident) => {{
                 let output = match selection.contiguous(values) {
                     Some(slice) => slice.iter().map(|value| value.$method()).collect(),
-                    None => (0..rows).map(|r| values[selection.source_row(r)].$method()).collect(),
+                    None => (0..rows)
+                        .map(|r| values[selection.source_row(r)].$method())
+                        .collect(),
                 };
                 return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_f64(output)))));
             }};
@@ -165,25 +192,50 @@ pub(crate) fn call(
             _ => {}
         }
     }
-    if types == std::slice::from_ref(result) && matches!((name, result),
-        ("to_uint8", DataType::UInt8) | ("to_uint16", DataType::UInt16)
-        | ("to_uint32", DataType::UInt32) | ("to_uint64", DataType::UInt64))
+    if types == std::slice::from_ref(result)
+        && matches!(
+            (name, result),
+            ("to_uint8", DataType::UInt8)
+                | ("to_uint16", DataType::UInt16)
+                | ("to_uint32", DataType::UInt32)
+                | ("to_uint64", DataType::UInt64)
+        )
     {
         return Ok(Some(args[0].clone()));
     }
-    if matches!((name, result), ("to_uint32", DataType::UInt32) | ("to_ipv4", DataType::IPv4) | ("to_uint64", DataType::UInt64))
-        && matches!(types, [DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64])
-    {
+    if matches!(
+        (name, result),
+        ("to_uint32", DataType::UInt32)
+            | ("to_ipv4", DataType::IPv4)
+            | ("to_uint64", DataType::UInt64)
+    ) && matches!(
+        types,
+        [DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64]
+    ) {
         if let Some(value) = args[0].constant_value().and_then(Value::as_u64) {
-            let value = if *result == DataType::UInt64 { value } else { u64::from(value as u32) };
-            return Ok(Some(Column::constant(result.clone(), Value::UInt64(value), rows)));
+            let value = if *result == DataType::UInt64 {
+                value
+            } else {
+                u64::from(value as u32)
+            };
+            return Ok(Some(Column::constant(
+                result.clone(),
+                Value::UInt64(value),
+                rows,
+            )));
         }
         if let Some((buffer, selection)) = args[0].buffer() {
-            fn selected<T: Copy + Into<u64>, O>(values: &[T], selection: &coordinator_columns::RowSelection, cast: impl Fn(u64) -> O) -> Vec<O> {
+            fn selected<T: Copy + Into<u64>, O>(
+                values: &[T],
+                selection: &coordinator_columns::RowSelection,
+                cast: impl Fn(u64) -> O,
+            ) -> Vec<O> {
                 if let Some(dense) = selection.contiguous(values) {
                     dense.iter().map(|&n| cast(n.into())).collect()
                 } else {
-                    (0..selection.len(values.len())).map(|row| cast(values[selection.source_row(row)].into())).collect()
+                    (0..selection.len(values.len()))
+                        .map(|row| cast(values[selection.source_row(row)].into()))
+                        .collect()
                 }
             }
             macro_rules! convert {
@@ -207,7 +259,9 @@ pub(crate) fn call(
     }
     if matches!(
         (name, result),
-        ("to_uint16", DataType::UInt16) | ("to_uint32", DataType::UInt32) | ("to_uint64", DataType::UInt64)
+        ("to_uint16", DataType::UInt16)
+            | ("to_uint32", DataType::UInt32)
+            | ("to_uint64", DataType::UInt64)
     ) && types == [DataType::Float64]
         && let Some((buffer, selection)) = args[0].buffer()
         && let coordinator_columns::ColumnView::Float64(values) = buffer.view().values
@@ -249,8 +303,11 @@ pub(crate) fn call(
         return Ok(Some(Column::new(Arc::new(output))));
     }
 
-    if name == "date_diff" && *result == DataType::Int64
-        && let [_, start, end] = types && start == end && zone_of(start).is_utc()
+    if name == "date_diff"
+        && *result == DataType::Int64
+        && let [_, start, end] = types
+        && start == end
+        && zone_of(start).is_utc()
         && matches!(start, DataType::Date | DataType::DateTime(_))
         && let Some(unit) = args[0].constant_value().and_then(Value::as_bytes)
         && let Some(values) = date_difference(start, unit, &args[1], &args[2])
@@ -265,13 +322,20 @@ pub(crate) fn call(
         fn extract(args: &[Column], part: impl Fn(u32) -> u8) -> Option<Vec<u8>> {
             let column = &args[0];
             if let Some((buffer, selection)) = column.buffer() {
-                let coordinator_columns::ColumnView::UInt32(values) = buffer.view().values else { return None };
+                let coordinator_columns::ColumnView::UInt32(values) = buffer.view().values else {
+                    return None;
+                };
                 return Some(match selection.contiguous(values) {
                     Some(slice) => slice.iter().copied().map(part).collect(),
-                    None => (0..column.len()).map(|r| part(values[selection.source_row(r)])).collect(),
+                    None => (0..column.len())
+                        .map(|r| part(values[selection.source_row(r)]))
+                        .collect(),
                 });
             }
-            Some(vec![part(column.constant_value()?.as_u64()? as u32); column.len()])
+            Some(vec![
+                part(column.constant_value()?.as_u64()? as u32);
+                column.len()
+            ])
         }
         let output = match name {
             "day_of_week" => extract(args, |s| ((s / 86_400 + 3) % 7 + 1) as u8),
@@ -279,7 +343,9 @@ pub(crate) fn call(
             "minute" => extract(args, |s| (s / 60 % 60) as u8),
             _ => extract(args, |s| (s % 60) as u8),
         };
-        let Some(output) = output else { return Ok(None) };
+        let Some(output) = output else {
+            return Ok(None);
+        };
         return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_u8(
             result, output,
         )?))));
@@ -310,14 +376,20 @@ pub(crate) fn call(
             .checked_mul(factor)
             .is_some_and(|v| v <= i64::MAX as u64)
     {
-        let Some((buffer, selection)) = args[0].buffer() else { return Ok(None) };
+        let Some((buffer, selection)) = args[0].buffer() else {
+            return Ok(None);
+        };
         fn scale_values<T: Copy + Into<u64>>(
-            values: &[T], selection: &coordinator_columns::RowSelection, factor: u64,
+            values: &[T],
+            selection: &coordinator_columns::RowSelection,
+            factor: u64,
         ) -> Vec<i64> {
             let convert = |v: T| (v.into() * factor) as i64;
             match selection.contiguous(values) {
                 Some(slice) => slice.iter().copied().map(convert).collect(),
-                None => (0..selection.len(values.len())).map(|r| convert(values[selection.source_row(r)])).collect(),
+                None => (0..selection.len(values.len()))
+                    .map(|r| convert(values[selection.source_row(r)]))
+                    .collect(),
             }
         }
         use coordinator_columns::ColumnView;
@@ -327,10 +399,15 @@ pub(crate) fn call(
             ColumnView::UInt32(v) => scale_values(v, selection, factor),
             _ => return Ok(None),
         };
-        return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_decimal64(result, values)?))));
+        return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_decimal64(
+            result, values,
+        )?))));
     }
-    if matches!(name, "to_uint64_or_null" | "to_uint64_or_zero") && types == [DataType::String]
-        && result.remove_nullable() == &DataType::UInt64 && result.is_nullable() == (name == "to_uint64_or_null") {
+    if matches!(name, "to_uint64_or_null" | "to_uint64_or_zero")
+        && types == [DataType::String]
+        && result.remove_nullable() == &DataType::UInt64
+        && result.is_nullable() == (name == "to_uint64_or_null")
+    {
         let nullable = name == "to_uint64_or_null";
         let mut values = Vec::with_capacity(rows);
         let mut nulls = Vec::with_capacity(if nullable { rows } else { 0 });
@@ -338,10 +415,16 @@ pub(crate) fn call(
         for row in 0..rows {
             let parsed = read(row).and_then(coordinator_types::checked_unsigned);
             values.push(parsed.unwrap_or_default());
-            if nullable { nulls.push(u8::from(parsed.is_none())); }
+            if nullable {
+                nulls.push(u8::from(parsed.is_none()));
+            }
         }
         let values = ColumnBuffer::from_u64(values);
-        let output = if nullable { values.with_numeric_nulls(nulls)? } else { values };
+        let output = if nullable {
+            values.with_numeric_nulls(nulls)?
+        } else {
+            values
+        };
         return Ok(Some(Column::new(Arc::new(output))));
     }
     if name.eq_ignore_ascii_case("to_uint64")
@@ -384,7 +467,8 @@ pub(crate) fn call(
     if name.eq_ignore_ascii_case("substring") {
         return crate::scalar::string::substring_block(call, types, args, result);
     }
-    if name == "right" && *result == DataType::String
+    if name == "right"
+        && *result == DataType::String
         && matches!(types[0], DataType::String | DataType::FixedString(_))
         && let Some(width) = args[1].constant_value().and_then(|value| match value {
             Value::Int64(n) => Some(*n),
@@ -394,30 +478,55 @@ pub(crate) fn call(
     {
         let read = args[0].string_reader();
         let output = ColumnBuffer::from_string_rows(rows, |row, bytes| {
-            bytes.extend_from_slice(crate::scalar::string::right_bytes(read(row).expect("string input"), width));
+            bytes.extend_from_slice(crate::scalar::string::right_bytes(
+                read(row).expect("string input"),
+                width,
+            ));
         });
         return Ok(Some(Column::new(Arc::new(output))));
     }
     if name == "ends_with"
-        && matches!(types, [DataType::String | DataType::FixedString(_), DataType::String | DataType::FixedString(_)])
+        && matches!(
+            types,
+            [
+                DataType::String | DataType::FixedString(_),
+                DataType::String | DataType::FixedString(_)
+            ]
+        )
         && *result == DataType::UInt8
     {
         let read = args[0].string_reader();
         let flags = if let Some(suffix) = args[1].constant_value().and_then(Value::as_bytes) {
             match args[0].map_string_cycles(|_, s| Ok(u8::from(s.ends_with(suffix))))? {
                 Some(flags) => flags,
-                None => (0..rows).map(|i| u8::from(read(i).expect("string input").ends_with(suffix))).collect(),
+                None => (0..rows)
+                    .map(|i| u8::from(read(i).expect("string input").ends_with(suffix)))
+                    .collect(),
             }
         } else {
             let suffix = args[1].string_reader();
-            (0..rows).map(|row| {
-                u8::from(read(row).expect("string input").ends_with(suffix(row).expect("string suffix")))
-            }).collect()
+            (0..rows)
+                .map(|row| {
+                    u8::from(
+                        read(row)
+                            .expect("string input")
+                            .ends_with(suffix(row).expect("string suffix")),
+                    )
+                })
+                .collect()
         };
-        return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_u8(result, flags)?))));
+        return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_u8(
+            result, flags,
+        )?))));
     }
     if matches!(name, "position" | "position_case_insensitive")
-        && matches!(types, [DataType::String | DataType::FixedString(_), DataType::String])
+        && matches!(
+            types,
+            [
+                DataType::String | DataType::FixedString(_),
+                DataType::String
+            ]
+        )
         && *result == DataType::UInt64
         && let Some(needle) = args[1].constant_value().and_then(Value::as_bytes)
     {
@@ -436,7 +545,9 @@ pub(crate) fn call(
         }
         if fold || needle.len() != 1 {
             let read = args[0].string_reader();
-            let values = (0..rows).map(|i| position(read(i).expect("string input"))).collect();
+            let values = (0..rows)
+                .map(|i| position(read(i).expect("string input")))
+                .collect();
             return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_u64(values)))));
         }
     }
@@ -448,7 +559,8 @@ pub(crate) fn call(
     }
     match call.name.as_ref() {
         "greatest" | "least"
-            if types.len() >= 2 && types.iter().all(|ty| *ty == DataType::Float64)
+            if types.len() >= 2
+                && types.iter().all(|ty| *ty == DataType::Float64)
                 && *result == DataType::Float64 =>
         {
             fn dense(column: &Column) -> Option<&[f64]> {
@@ -470,7 +582,8 @@ pub(crate) fn call(
                     return Ok(None);
                 };
                 let update = |a: &mut f64, b: f64| {
-                    if (a.is_nan() && !b.is_nan()) || (greatest && b > *a) || (!greatest && b < *a) {
+                    if (a.is_nan() && !b.is_nan()) || (greatest && b > *a) || (!greatest && b < *a)
+                    {
                         *a = b;
                     }
                 };
@@ -487,39 +600,66 @@ pub(crate) fn call(
             }
             // Preserve the right operand on ties and unordered comparisons.
             let greatest = name == "greatest";
-            let pick = |x, y| if (greatest && x > y) || (!greatest && x < y) { x } else { y };
+            let pick = |x, y| {
+                if (greatest && x > y) || (!greatest && x < y) {
+                    x
+                } else {
+                    y
+                }
+            };
             let values = match (dense(&args[0]), dense(&args[1])) {
-                (Some(a), Some(b)) if greatest =>
-                    a.iter().zip(b).map(|(&x, &y)| if x > y { x } else { y }).collect(),
-                (Some(a), Some(b)) =>
-                    a.iter().zip(b).map(|(&x, &y)| if x < y { x } else { y }).collect(),
-                (Some(a), None) if let Some(y) = args[1].constant_value().and_then(Value::as_f64) =>
-                    a.iter().map(|&x| pick(x, y)).collect(),
-                (None, Some(b)) if let Some(x) = args[0].constant_value().and_then(Value::as_f64) =>
-                    b.iter().map(|&y| pick(x, y)).collect(),
-                _ => (0..rows).map(|row| {
-                    pick(args[0].as_f64(row).expect("Float64 argument"),
-                         args[1].as_f64(row).expect("Float64 argument"))
-                }).collect(),
+                (Some(a), Some(b)) if greatest => a
+                    .iter()
+                    .zip(b)
+                    .map(|(&x, &y)| if x > y { x } else { y })
+                    .collect(),
+                (Some(a), Some(b)) => a
+                    .iter()
+                    .zip(b)
+                    .map(|(&x, &y)| if x < y { x } else { y })
+                    .collect(),
+                (Some(a), None)
+                    if let Some(y) = args[1].constant_value().and_then(Value::as_f64) =>
+                {
+                    a.iter().map(|&x| pick(x, y)).collect()
+                }
+                (None, Some(b))
+                    if let Some(x) = args[0].constant_value().and_then(Value::as_f64) =>
+                {
+                    b.iter().map(|&y| pick(x, y)).collect()
+                }
+                _ => (0..rows)
+                    .map(|row| {
+                        pick(
+                            args[0].as_f64(row).expect("Float64 argument"),
+                            args[1].as_f64(row).expect("Float64 argument"),
+                        )
+                    })
+                    .collect(),
             };
             Ok(Some(Column::new(Arc::new(ColumnBuffer::from_f64(values)))))
         }
-        "left_pad" | "right_pad" if *result == DataType::String
-            && types[0].is_string_or_fixed_string()
-            && let Some(width) = args[1].constant_value().and_then(|value| match value {
-                Value::UInt64(n) => Some(*n as i64),
-                Value::Int64(n) => Some(*n),
-                _ => None,
-            })
-            && let Some(&byte) = match args.get(2) {
-                None => Some(&b' '),
-                Some(pad) => pad.constant_value().and_then(Value::as_bytes).and_then(|p| match p {
-                    [] => Some(&b' '),
-                    [byte] => Some(byte),
+        "left_pad" | "right_pad"
+            if *result == DataType::String
+                && types[0].is_string_or_fixed_string()
+                && let Some(width) = args[1].constant_value().and_then(|value| match value {
+                    Value::UInt64(n) => Some(*n as i64),
+                    Value::Int64(n) => Some(*n),
                     _ => None,
-                }),
-            }
-        => {
+                })
+                && let Some(&byte) = match args.get(2) {
+                    None => Some(&b' '),
+                    Some(pad) => {
+                        pad.constant_value()
+                            .and_then(Value::as_bytes)
+                            .and_then(|p| match p {
+                                [] => Some(&b' '),
+                                [byte] => Some(byte),
+                                _ => None,
+                            })
+                    }
+                } =>
+        {
             let width = width.max(0) as usize;
             let left = name == "left_pad";
             let read = args[0].string_reader();
@@ -527,24 +667,33 @@ pub(crate) fn call(
                 let text = read(row).expect("pad input");
                 let used = width.min(text.len());
                 let padding = width - used;
-                if left { out.resize(out.len() + padding, byte); }
+                if left {
+                    out.resize(out.len() + padding, byte);
+                }
                 out.extend_from_slice(&text[..used]);
-                if !left { out.resize(out.len() + padding, byte); }
+                if !left {
+                    out.resize(out.len() + padding, byte);
+                }
             });
             Ok(Some(Column::new(Arc::new(padded))))
         }
-        "length_utf8" if matches!(types, [DataType::String | DataType::FixedString(_)])
-            && *result == DataType::UInt64 =>
+        "length_utf8"
+            if matches!(types, [DataType::String | DataType::FixedString(_)])
+                && *result == DataType::UInt64 =>
         {
             let read = args[0].string_reader();
-            let lengths = (0..rows).map(|row| {
-                crate::scalar::string::character_count(read(row).expect("string argument"))
-            }).collect();
+            let lengths = (0..rows)
+                .map(|row| {
+                    crate::scalar::string::character_count(read(row).expect("string argument"))
+                })
+                .collect();
             Ok(Some(Column::new(Arc::new(ColumnBuffer::from_u64(lengths)))))
         }
-        "to_string" if types == [DataType::UInt64] && *result == DataType::String
-            && let Some((buffer, selection)) = args[0].buffer()
-            && let coordinator_columns::ColumnView::UInt64(values) = buffer.view().values =>
+        "to_string"
+            if types == [DataType::UInt64]
+                && *result == DataType::String
+                && let Some((buffer, selection)) = args[0].buffer()
+                && let coordinator_columns::ColumnView::UInt64(values) = buffer.view().values =>
         {
             let mut digits = itoa::Buffer::new();
             let strings = ColumnBuffer::from_string_rows(rows, |row, out| {
@@ -574,6 +723,7 @@ pub(crate) fn call(
             let mut output = ColumnBuffer::new(result);
             output.reserve(rows);
             let mut number = itoa::Buffer::new();
+            let mut float_buf = Vec::new();
             let storage = types[0].remove_low_cardinality_recursive();
             let kind = storage.remove_nullable();
             let nullable = types[0].holds_null();
@@ -587,9 +737,17 @@ pub(crate) fn call(
                         let value = args[0].as_i64(row).expect("signed integer column");
                         output.push_bytes(number.format(value).as_bytes())?;
                     }
-                    DataType::BFloat16 | DataType::Float32 | DataType::Float64 => {
+                    DataType::BFloat16 | DataType::Float32 => {
                         let value = args[0].as_f64(row).expect("floating-point column");
-                        output.push_bytes(value.to_string().as_bytes())?;
+                        float_buf.clear();
+                        coordinator_types::write_f32_text(value as f32, &mut float_buf);
+                        output.push_bytes(&float_buf)?;
+                    }
+                    DataType::Float64 => {
+                        let value = args[0].as_f64(row).expect("floating-point column");
+                        float_buf.clear();
+                        coordinator_types::write_f64_text(value, &mut float_buf);
+                        output.push_bytes(&float_buf)?;
                     }
                     _ => {
                         let value = args[0].as_u64(row).expect("unsigned integer column");
@@ -615,7 +773,9 @@ pub(crate) fn call(
             let readers: Vec<_> = args.iter().map(Column::string_reader).collect();
             if *result == DataType::String {
                 let joined = ColumnBuffer::from_string_rows(rows, |i, out| {
-                    for read in &readers { out.extend_from_slice(read(i).expect("concat input")); }
+                    for read in &readers {
+                        out.extend_from_slice(read(i).expect("concat input"));
+                    }
                 });
                 return Ok(Some(Column::new(Arc::new(joined))));
             }
@@ -699,9 +859,11 @@ pub(crate) fn call(
             } else {
                 zone_of(&types[0])
             };
-            if *result == DataType::Date && zone.is_utc()
+            if *result == DataType::Date
+                && zone.is_utc()
                 && let Some((buffer, selection)) = args[0].buffer()
-                && let view = buffer.view() && view.nulls.is_none()
+                && let view = buffer.view()
+                && view.nulls.is_none()
                 && let coordinator_columns::ColumnView::UInt32(seconds) = view.values
             {
                 // Every UInt32 timestamp falls within the UInt16 day range.
@@ -711,9 +873,14 @@ pub(crate) fn call(
                 } else if let coordinator_columns::RowSelection::Indices(indices) = selection
                     && indices.repeated_ranges().is_none()
                 {
-                    indices.iter().map(|&row| day(seconds[row as usize])).collect()
+                    indices
+                        .iter()
+                        .map(|&row| day(seconds[row as usize]))
+                        .collect()
                 } else {
-                    (0..rows).map(|row| day(seconds[selection.source_row(row)])).collect()
+                    (0..rows)
+                        .map(|row| day(seconds[selection.source_row(row)]))
+                        .collect()
                 };
                 return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_dates(days)))));
             }
@@ -734,8 +901,8 @@ pub(crate) fn call(
             }
             Ok(Some(Column::new(Arc::new(output))))
         }
-        "year" | "quarter" | "month" | "day_of_month" | "day_of_week" | "day_of_year"
-        | "hour" | "minute" | "second" | "to_yyyymm" | "to_yyyymmdd" | "to_yyyymmdd_hhmmss" => {
+        "year" | "quarter" | "month" | "day_of_month" | "day_of_week" | "day_of_year" | "hour"
+        | "minute" | "second" | "to_yyyymm" | "to_yyyymmdd" | "to_yyyymmdd_hhmmss" => {
             let zone_index = if call.name.as_ref() == "day_of_week" {
                 2
             } else {
@@ -855,7 +1022,8 @@ pub(crate) fn call(
         }
         "to_unix_timestamp" if args.len() <= 2 && !types[0].is_string_or_fixed_string() => {
             let zone = optional_zone(call, types, 1)?;
-            if matches!(types[0], DataType::DateTime(_)) && result == &DataType::UInt32
+            if matches!(types[0], DataType::DateTime(_))
+                && result == &DataType::UInt32
                 && let Some((buffer, selection)) = args[0].buffer()
                 && let coordinator_columns::ColumnView::UInt32(values) = buffer.view().values
             {
@@ -863,7 +1031,9 @@ pub(crate) fn call(
                     Some(dense) => dense.to_vec(),
                     None => (0..rows).map(|i| values[selection.source_row(i)]).collect(),
                 };
-                return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_u32(result, seconds)?))));
+                return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_u32(
+                    result, seconds,
+                )?))));
             }
             let mut output = ColumnBuffer::new(result);
             output.reserve(rows);
@@ -899,13 +1069,22 @@ fn date_difference(ty: &DataType, unit: &[u8], left: &Column, right: &Column) ->
     if !day && !(matches!(ty, DataType::DateTime(_)) && unit.eq_ignore_ascii_case(b"second")) {
         return None;
     }
-    let divisor = if day && matches!(ty, DataType::DateTime(_)) { 86_400 } else { 1 };
+    let divisor = if day && matches!(ty, DataType::DateTime(_)) {
+        86_400
+    } else {
+        1
+    };
     let difference = |a: u32, b: u32| i64::from(b / divisor) - i64::from(a / divisor);
     if let (Some((a, sa)), Some((b, sb))) = (left.buffer(), right.buffer()) {
         match (a.view().values, b.view().values) {
             (ColumnView::UInt16(a), ColumnView::UInt16(b)) => {
                 if let (Some(a), Some(b)) = (sa.contiguous(a), sb.contiguous(b)) {
-                    return Some(a.iter().zip(b).map(|(&x, &y)| i64::from(y) - i64::from(x)).collect());
+                    return Some(
+                        a.iter()
+                            .zip(b)
+                            .map(|(&x, &y)| i64::from(y) - i64::from(x))
+                            .collect(),
+                    );
                 }
             }
             (ColumnView::UInt32(a), ColumnView::UInt32(b)) => {
@@ -916,5 +1095,12 @@ fn date_difference(ty: &DataType, unit: &[u8], left: &Column, right: &Column) ->
             _ => {}
         }
     }
-    (0..left.len()).map(|row| Some(difference(left.as_u64(row)? as u32, right.as_u64(row)? as u32))).collect()
+    (0..left.len())
+        .map(|row| {
+            Some(difference(
+                left.as_u64(row)? as u32,
+                right.as_u64(row)? as u32,
+            ))
+        })
+        .collect()
 }

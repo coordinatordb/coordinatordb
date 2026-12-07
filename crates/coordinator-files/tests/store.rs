@@ -616,12 +616,12 @@ fn a_database_directory_is_created_and_reopened() {
     assert_eq!(db.dir(), path.canonicalize().unwrap());
     assert!(
         path.join(PRIMARY_DB_FILE).is_file(),
-        "the container stores data inside data-1"
+        "the container stores data inside data-1.cdb"
     );
     db.create_dir("7").unwrap();
     assert!(
         !path.join("7").exists(),
-        "virtual directories live inside data-1, not loose on the filesystem"
+        "virtual directories live inside data-1.cdb, not loose on the filesystem"
     );
     drop(db);
     let again = DatabaseDir::open(&path).unwrap();
@@ -667,7 +667,7 @@ fn a_file_or_corrupt_primary_db_is_not_a_database() {
     assert!(dir.join(PRIMARY_DB_FILE).is_file());
     drop(db);
 
-    // A corrupt `data-1` is rejected with FORMAT_ERROR.
+    // A corrupt `data-1.cdb` is rejected with FORMAT_ERROR.
     let bad = tmp.0.join("corrupt");
     std::fs::create_dir(&bad).unwrap();
     std::fs::write(bad.join(PRIMARY_DB_FILE), b"not a valid coordinator db").unwrap();

@@ -43,25 +43,34 @@ impl RegularRanges {
         let (head, count) = ranges.first()?;
         let physical = head.len();
         let logical = physical.checked_mul(*count)?;
-        if !physical.is_power_of_two() || !logical.is_power_of_two() { return None; }
+        if !physical.is_power_of_two() || !logical.is_power_of_two() {
+            return None;
+        }
         let first = head.start as usize;
         let mut at = 0usize;
         for (range, count) in ranges {
             let end = at.checked_add(range.len().checked_mul(*count)?)?;
             if range.start as usize != first + (at / logical) * physical
                 || !at.is_multiple_of(physical)
-                || range.len() > physical || (range.len() < physical && *count != 1)
-                || end - at > logical - at % logical {
+                || range.len() > physical
+                || (range.len() < physical && *count != 1)
+                || end - at > logical - at % logical
+            {
                 return None;
             }
             at = end;
         }
-        Some(Self { first, logical_shift: logical.trailing_zeros(), physical_shift: physical.trailing_zeros() })
+        Some(Self {
+            first,
+            logical_shift: logical.trailing_zeros(),
+            physical_shift: physical.trailing_zeros(),
+        })
     }
 
     #[inline]
     fn source_row(&self, row: usize) -> usize {
-        self.first + ((row >> self.logical_shift) << self.physical_shift)
+        self.first
+            + ((row >> self.logical_shift) << self.physical_shift)
             + (row & ((1 << self.physical_shift) - 1))
     }
 }
@@ -197,7 +206,9 @@ impl RowSelection {
         match (self, selection) {
             (_, Self::All) => self.clone(),
             (Self::All, _) => selection.clone(),
-            (_, Self::Range { start, end }) => self.slice(*start as usize..*end as usize, source_rows),
+            (_, Self::Range { start, end }) => {
+                self.slice(*start as usize..*end as usize, source_rows)
+            }
             (Self::Range { start: 0, .. }, _) => selection.clone(),
             (_, Self::Indices(rows)) if rows.len() == 0 => selection.clone(),
             (Self::Range { start, .. }, Self::Indices(rows)) => {
@@ -206,7 +217,11 @@ impl RowSelection {
             (Self::Indices(source), Self::Indices(rows)) => {
                 // Resolve a repeated address mapping once for the whole gather.
                 let source: &[u32] = source;
-                Self::indices(rows.iter().map(|&row| source[row as usize]).collect::<Vec<_>>())
+                Self::indices(
+                    rows.iter()
+                        .map(|&row| source[row as usize])
+                        .collect::<Vec<_>>(),
+                )
             }
         }
     }
@@ -334,7 +349,9 @@ impl Column {
     pub fn string_reader<'a>(&'a self) -> impl Fn(usize) -> Option<&'a [u8]> + 'a {
         let native = self.buffer().and_then(|(buffer, selection)| {
             let view = buffer.view();
-            let crate::ColumnView::Strings { ends, bytes } = view.values else { return None };
+            let crate::ColumnView::Strings { ends, bytes } = view.values else {
+                return None;
+            };
             if view.nulls.is_some() && matches!(selection, RowSelection::Indices(_)) {
                 return None;
             }
@@ -354,19 +371,31 @@ impl Column {
 
     /** Map verified repeating strings once per phase. The callback receives the
      * first visible row for each phase, even when a gather reorders or repeats rows. */
-    pub fn map_string_cycles<T: Copy>(&self, mut map: impl FnMut(usize, &[u8]) -> Result<T>) -> Result<Option<Vec<T>>> {
-        let Some((buffer, selection)) = self.buffer() else { return Ok(None) };
-        if matches!(buffer.data_type(), DataType::String | DataType::FixedString(_))
-            && let RowSelection::Indices(indices) = selection
+    pub fn map_string_cycles<T: Copy>(
+        &self,
+        mut map: impl FnMut(usize, &[u8]) -> Result<T>,
+    ) -> Result<Option<Vec<T>>> {
+        let Some((buffer, selection)) = self.buffer() else {
+            return Ok(None);
+        };
+        if matches!(
+            buffer.data_type(),
+            DataType::String | DataType::FixedString(_)
+        ) && let RowSelection::Indices(indices) = selection
             && let Some(ranges) = indices.repeated_ranges()
         {
             let mut out = Vec::with_capacity(indices.len());
             let view = buffer.view();
             for (range, repeats) in ranges {
-                if *repeats == 0 || range.is_empty() { continue; }
+                if *repeats == 0 || range.is_empty() {
+                    continue;
+                }
                 let start = out.len();
                 for row in range.clone() {
-                    out.push(map(out.len(), view.as_bytes(row as usize).expect("string input"))?);
+                    out.push(map(
+                        out.len(),
+                        view.as_bytes(row as usize).expect("string input"),
+                    )?);
                 }
                 let count = range.len() * repeats;
                 while out.len() - start < count {
@@ -379,7 +408,10 @@ impl Column {
         // A scalar transform can return a small table of strings with one index per
         // output row. Evaluate only the referenced entries, in first-appearance order.
         if let RowSelection::Indices(indices) = selection
-            && matches!(buffer.data_type(), DataType::String | DataType::FixedString(_))
+            && matches!(
+                buffer.data_type(),
+                DataType::String | DataType::FixedString(_)
+            )
             && buffer.len() <= indices.len() / 4
         {
             let mut memo = vec![None; buffer.len()];
@@ -390,7 +422,8 @@ impl Column {
                 let value = match *slot {
                     Some(value) => value,
                     None => {
-                        let value = map(row, view.as_bytes(index as usize).expect("binary string"))?;
+                        let value =
+                            map(row, view.as_bytes(index as usize).expect("binary string"))?;
                         *slot = Some(value);
                         value
                     }
@@ -399,20 +432,29 @@ impl Column {
             }
             return Ok(Some(output));
         }
-        let Some(cycles) = buffer.string_cycles() else { return Ok(None) };
+        let Some(cycles) = buffer.string_cycles() else {
+            return Ok(None);
+        };
         let range = match selection {
             RowSelection::All => 0..buffer.len(),
             RowSelection::Range { start, end } => *start as usize..*end as usize,
             RowSelection::Indices(indices) => {
                 let mut phases = 0usize;
-                let offsets: Vec<_> = cycles.iter().map(|cycle| {
-                    let start = phases;
-                    phases += cycle.period;
-                    start
-                }).collect();
-                if phases > indices.len() / 2 { return Ok(None); }
+                let offsets: Vec<_> = cycles
+                    .iter()
+                    .map(|cycle| {
+                        let start = phases;
+                        phases += cycle.period;
+                        start
+                    })
+                    .collect();
+                if phases > indices.len() / 2 {
+                    return Ok(None);
+                }
                 fn gather<T: Copy>(
-                    rows: &[u32], phases: usize, mut phase: impl FnMut(usize) -> usize,
+                    rows: &[u32],
+                    phases: usize,
+                    mut phase: impl FnMut(usize) -> usize,
                     mut map: impl FnMut(usize, usize) -> Result<T>,
                 ) -> Result<Vec<T>> {
                     let mut memo = vec![None; phases];
@@ -433,16 +475,25 @@ impl Column {
                     Ok(output)
                 }
                 let view = buffer.view();
-                let map = |row, source| map(row, view.values.as_bytes(source).expect("verified string cycle"));
+                let map = |row, source| {
+                    map(
+                        row,
+                        view.values.as_bytes(source).expect("verified string cycle"),
+                    )
+                };
                 let first = &cycles[0];
                 let period = first.period;
                 let width = first.end - first.start;
                 // Regular granules use a shift for the cycle and a mask for its
                 // phase. A filtered or reordered selection keeps its original order.
-                if period.is_power_of_two() && width.is_power_of_two() && period <= width
+                if period.is_power_of_two()
+                    && width.is_power_of_two()
+                    && period <= width
                     && cycles.iter().enumerate().all(|(i, c)| {
-                        c.start == i * width && c.period == period
-                            && (c.end - c.start == width || (i + 1 == cycles.len() && c.end - c.start <= width))
+                        c.start == i * width
+                            && c.period == period
+                            && (c.end - c.start == width
+                                || (i + 1 == cycles.len() && c.end - c.start <= width))
                     })
                 {
                     let shift = width.trailing_zeros();
@@ -465,11 +516,16 @@ impl Column {
         for cycle in cycles {
             let start = cycle.start.max(range.start);
             let end = cycle.end.min(range.end);
-            if start >= end { continue; }
+            if start >= end {
+                continue;
+            }
             let base = result.len();
             let len = end - start;
             for i in start..start + len.min(cycle.period) {
-                result.push(map(i - range.start, view.values.as_bytes(i).expect("verified string cycle"))?);
+                result.push(map(
+                    i - range.start,
+                    view.values.as_bytes(i).expect("verified string cycle"),
+                )?);
             }
             while result.len() - base < len {
                 let copied = result.len() - base;
@@ -523,13 +579,21 @@ impl Column {
         if let Self::Buffer { values, selection } = self {
             let view = values.view();
             if let (Some(nulls), crate::ColumnView::UInt8(bytes)) = (view.nulls, &view.values) {
-                if let (Some(nulls), Some(bytes)) = (selection.contiguous(nulls), selection.contiguous(bytes)) {
-                    return nulls.iter().zip(bytes).filter(|(flag, byte)| **flag == 0 && **byte != 0).count();
+                if let (Some(nulls), Some(bytes)) =
+                    (selection.contiguous(nulls), selection.contiguous(bytes))
+                {
+                    return nulls
+                        .iter()
+                        .zip(bytes)
+                        .filter(|(flag, byte)| **flag == 0 && **byte != 0)
+                        .count();
                 }
-                return (0..self.len()).filter(|&row| {
-                    let source = selection.source_row(row);
-                    nulls[source] == 0 && bytes[source] != 0
-                }).count();
+                return (0..self.len())
+                    .filter(|&row| {
+                        let source = selection.source_row(row);
+                        nulls[source] == 0 && bytes[source] != 0
+                    })
+                    .count();
             }
             if view.nulls.is_none()
                 && let crate::ColumnView::UInt8(bytes) = view.values
@@ -593,12 +657,21 @@ impl Column {
         if let Self::Buffer { values, selection } = self {
             let view = values.view();
             if let crate::ColumnView::UInt8(bytes) = view.values {
-                if let Some(nulls) = view.nulls && nulls.iter().any(|&flag| flag != 0) {
-                    let visible = (0..rows).filter(|&row| {
-                        let source = selection.source_row(row);
-                        nulls[source] == 0 && bytes[source] != 0
-                    }).map(|row| row as u32).collect::<Vec<_>>();
-                    return if visible.len() == rows { RowSelection::All } else { RowSelection::indices(visible) };
+                if let Some(nulls) = view.nulls
+                    && nulls.iter().any(|&flag| flag != 0)
+                {
+                    let visible = (0..rows)
+                        .filter(|&row| {
+                            let source = selection.source_row(row);
+                            nulls[source] == 0 && bytes[source] != 0
+                        })
+                        .map(|row| row as u32)
+                        .collect::<Vec<_>>();
+                    return if visible.len() == rows {
+                        RowSelection::All
+                    } else {
+                        RowSelection::indices(visible)
+                    };
                 }
                 let mask = match selection {
                     RowSelection::All => bytes,
@@ -667,8 +740,11 @@ impl Column {
                     }
                     let base = start + words.len() * 8;
                     indices.truncate(next);
-                    indices.extend(tail.iter().enumerate().filter_map(|(row, &byte)|
-                        (byte != 0).then_some((base + row) as u32)));
+                    indices.extend(
+                        tail.iter()
+                            .enumerate()
+                            .filter_map(|(row, &byte)| (byte != 0).then_some((base + row) as u32)),
+                    );
                     return RowSelection::indices(indices);
                 }
                 let mut indices = Vec::with_capacity(count);
@@ -685,8 +761,11 @@ impl Column {
                     }
                     base += 8;
                 }
-                indices.extend(tail.iter().enumerate().filter_map(|(row, &byte)|
-                    (byte != 0).then_some(base + row as u32)));
+                indices.extend(
+                    tail.iter()
+                        .enumerate()
+                        .filter_map(|(row, &byte)| (byte != 0).then_some(base + row as u32)),
+                );
                 return RowSelection::indices(indices);
             }
         }
@@ -836,6 +915,12 @@ impl Block {
         columns: Vec<Option<Column>>,
         rows: usize,
     ) -> Result<Self> {
+        if rows > u32::MAX as usize {
+            return Err(Error::new(
+                coordinator_types::ErrorCode::SqlLimitExceeded,
+                format!("Block row count {rows} exceeds the 32-bit block address limit"),
+            ));
+        }
         if columns.len() != schema.len() {
             return Err(Error::internal(format!(
                 "block has {} columns for {} registers",

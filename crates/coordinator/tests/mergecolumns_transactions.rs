@@ -270,7 +270,10 @@ fn a_failed_insert_publishes_none_of_its_blocks_and_leaves_no_other_file() {
     ] {
         fails(&mut db, sql, ErrorCode::CheckViolation);
         assert_eq!(parts(&mut db, "t"), ["all_1_1_0", "all_2_2_0"]);
-        assert_eq!(rows(&mut db, "SELECT k, v FROM t ORDER BY k"), ["1|a", "2|b"]);
+        assert_eq!(
+            rows(&mut db, "SELECT k, v FROM t ORDER BY k"),
+            ["1|a", "2|b"]
+        );
         no_stray_files(&mut db, &dir.0, "t");
     }
 
@@ -283,7 +286,10 @@ fn a_failed_insert_publishes_none_of_its_blocks_and_leaves_no_other_file() {
         "INSERT INTO t VALUES (6, 'g'), (7, 'h'), (8, 'i'), (10, 'j')",
         ErrorCode::CheckViolation,
     );
-    assert_eq!(rows(&mut db, "SELECT k, v FROM t ORDER BY k"), ["1|a", "2|b"]);
+    assert_eq!(
+        rows(&mut db, "SELECT k, v FROM t ORDER BY k"),
+        ["1|a", "2|b"]
+    );
     no_stray_files(&mut db, &dir.0, "t");
 
     run(&mut db, &["INSERT INTO t VALUES (9, 'k')"]);
@@ -294,7 +300,7 @@ fn a_failed_insert_publishes_none_of_its_blocks_and_leaves_no_other_file() {
     let tables = test_paths::table_directories(&dir.0);
     fails(
         &mut db,
-        "CREATE TABLE c ENGINE = MergeColumns ORDER BY k SETTINGS max_insert_batch_rows = 1 AS SELECT k, 1 % (k - 3) AS z FROM t",
+        "CREATE TABLE c ENGINE = MergeColumns ORDER BY k SETTINGS max_insert_batch_rows = 1 AS SELECT k, 1 % (k - 9) AS z FROM t",
         ErrorCode::IllegalDivision,
     );
     fails(&mut db, "SELECT * FROM c", ErrorCode::UnknownTable);

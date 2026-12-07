@@ -355,13 +355,19 @@ fn retained_column_bytes(ty: &DataType, column: Option<&Column>, rows: usize) ->
     if ty.base().number_size().is_some_and(|width| width <= 8) || ty.base().is_date_or_date_time() {
         return Some(inline);
     }
-    if *ty != DataType::String { return None; }
+    if *ty != DataType::String {
+        return None;
+    }
     let (buffer, selection) = column.buffer()?;
-    let ColumnView::Strings { ends, bytes } = buffer.view().values else { return None };
+    let ColumnView::Strings { ends, bytes } = buffer.view().values else {
+        return None;
+    };
     let offset = |i: usize| if i == 0 { 0 } else { ends.end(i - 1) };
     let payload = match selection {
         RowSelection::All => bytes.len() as u64,
-        RowSelection::Range { start, end } => (offset(*end as usize) - offset(*start as usize)) as u64,
+        RowSelection::Range { start, end } => {
+            (offset(*end as usize) - offset(*start as usize)) as u64
+        }
         RowSelection::Indices(indices) => indices.iter().try_fold(0u64, |sum, &row| {
             sum.checked_add((ends.end(row as usize) - offset(row as usize)) as u64)
         })?,
@@ -508,11 +514,23 @@ impl<'k> SortBuffer<'k> {
         let reserved = self.retain.is_none() && block.rows() != 0 && {
             // Each heap item owns two vectors, one for keys and one for values.
             let headers = 2 * size_of::<Vec<Value>>() as u64 * block.rows() as u64;
-            let bytes = self.keys.iter().zip(&columns).map(|(key, col)| (&key.ty, Some(col)))
-                .chain(self.types.iter().zip(block.columns()).map(|(ty, col)| (ty, col.as_ref())))
-                .try_fold(headers, |sum, (ty, col)| sum.checked_add(retained_column_bytes(ty, col, block.rows())?));
+            let bytes = self
+                .keys
+                .iter()
+                .zip(&columns)
+                .map(|(key, col)| (&key.ty, Some(col)))
+                .chain(
+                    self.types
+                        .iter()
+                        .zip(block.columns())
+                        .map(|(ty, col)| (ty, col.as_ref())),
+                )
+                .try_fold(headers, |sum, (ty, col)| {
+                    sum.checked_add(retained_column_bytes(ty, col, block.rows())?)
+                });
             bytes.is_some_and(|bytes| {
-                (self.manager.is_none() || self.held.bytes().saturating_add(bytes) <= self.threshold)
+                (self.manager.is_none()
+                    || self.held.bytes().saturating_add(bytes) <= self.threshold)
                     && self.held.grow(bytes).is_ok()
             })
         };
@@ -824,7 +842,9 @@ impl<'k> SortedRuns<'k> {
         };
         let previous = item.bytes();
         let next = if self.remaining > 1 {
-            self.runs[run].next_item().inspect_err(|_| self.held.shrink(previous))?
+            self.runs[run]
+                .next_item()
+                .inspect_err(|_| self.held.shrink(previous))?
         } else {
             None
         };
@@ -1146,11 +1166,11 @@ mod tests {
             std::sync::Arc::new(coordinator_storage::EngineRegistry::new()),
             std::sync::Arc::new(coordinator_files::MemFiles::new()),
         );
-        let env = Env {
-            catalog: &cat,
-            storage: coordinator_storage::StorageSet { session: &session }.view(),
-            plan: &plan,
-        };
+        let env = Env::new(
+            &cat,
+            coordinator_storage::StorageSet { session: &session }.view(),
+            &plan,
+        );
         let keys = [key(false)];
         let sl = SortLimit { retain: 3 };
         let source = DescSource { next: 4999 };
@@ -1191,11 +1211,11 @@ mod tests {
             std::sync::Arc::new(coordinator_storage::EngineRegistry::new()),
             std::sync::Arc::new(coordinator_files::MemFiles::new()),
         );
-        let env = Env {
-            catalog: &cat,
-            storage: coordinator_storage::StorageSet { session: &session }.view(),
-            plan: &plan,
-        };
+        let env = Env::new(
+            &cat,
+            coordinator_storage::StorageSet { session: &session }.view(),
+            &plan,
+        );
         let keys = [key(false)];
         let sl = SortLimit { retain: 5 };
         let source = DescSource { next: 99 };

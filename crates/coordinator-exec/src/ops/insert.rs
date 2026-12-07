@@ -66,11 +66,7 @@ impl RowCursor for InsertCursor<'_> {
         let table = self.storage.writable(self.catalog, node.db, def)?;
         let view = self.storage.view();
         let own = view.one(node.db)?;
-        let env = Env {
-            catalog: self.catalog,
-            storage: own,
-            plan: self.plan,
-        };
+        let env = Env::new(self.catalog, own, self.plan);
         let mut source = build_cursor(
             &node.source,
             Env {

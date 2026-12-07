@@ -621,8 +621,16 @@ impl<'a> Parser<'a> {
         let kind = match head {
             Some(Keyword::Join) => JoinKind::Inner,
             Some(Keyword::Inner) => JoinKind::Inner,
-            Some(Keyword::Left) if self.kw_at(if natural { 2 } else { 1 }) == Some(Keyword::Semi) && !natural => JoinKind::Semi,
-            Some(Keyword::Left) if self.kw_at(if natural { 2 } else { 1 }) == Some(Keyword::Anti) && !natural => JoinKind::Anti,
+            Some(Keyword::Left)
+                if self.kw_at(if natural { 2 } else { 1 }) == Some(Keyword::Semi) && !natural =>
+            {
+                JoinKind::Semi
+            }
+            Some(Keyword::Left)
+                if self.kw_at(if natural { 2 } else { 1 }) == Some(Keyword::Anti) && !natural =>
+            {
+                JoinKind::Anti
+            }
             Some(Keyword::Left) => JoinKind::Left,
             Some(Keyword::Right) => JoinKind::Right,
             Some(Keyword::Full) => JoinKind::Full,
@@ -751,35 +759,7 @@ impl<'a> Parser<'a> {
             self.parse_qualified_name()?
         };
         if self.eat(&TokenKind::LParen) {
-            let mut args = Vec::new();
-            if !self.check(&TokenKind::RParen) {
-                loop {
-                    if self.at_select_start() && !self.check_kw(Keyword::Values) {
-                        args.push(TableFunctionArg::Select(Box::new(self.parse_select()?)));
-                    } else if self.at_settings_clause() {
-                        self.bump();
-                        args.push(TableFunctionArg::Settings(self.parse_setting_list()?));
-                    } else {
-                        args.push(TableFunctionArg::Expr(self.parse_expr()?));
-                    }
-                    if self.eat_kw(Keyword::Else) {
-                        let query = args.pop().expect("one argument before ELSE");
-                        let fallback = if self.at_select_start() {
-                            TableFunctionArg::Select(Box::new(self.parse_select()?))
-                        } else {
-                            TableFunctionArg::Expr(self.parse_expr()?)
-                        };
-                        args.push(TableFunctionArg::Else {
-                            query: Box::new(query),
-                            fallback: Box::new(fallback),
-                        });
-                        break;
-                    }
-                    if !self.eat(&TokenKind::Comma) {
-                        break;
-                    }
-                }
-            }
+            let (args, _) = self.parse_table_function_args()?;
             self.expect(&TokenKind::RParen, "')' after table-function arguments")?;
             let alias = self.parse_opt_alias(false)?;
             return Ok(TableOrSubquery::TableFunction { name, args, alias });
@@ -791,6 +771,101 @@ impl<'a> Parser<'a> {
             return self.error("unexpected index hint");
         }
         Ok(TableOrSubquery::Table { name, alias })
+    }
+
+    /**
+     * Parse a parenthesized table-function argument list after `(` has been consumed.
+     *
+     * # Returns
+     *
+     * The parsed arguments and whether any argument required table-function-only grammar
+     * (`SELECT`, `SETTINGS`, `ELSE`, or a nested table function with such arguments).
+     */
+    fn parse_table_function_args(&mut self) -> Result<(Vec<TableFunctionArg>, bool)> {
+        let mut args = Vec::new();
+        let mut has_special = false;
+        if !self.check(&TokenKind::RParen) {
+            loop {
+                let (arg, special) = self.parse_table_function_arg()?;
+                has_special |= special;
+                args.push(arg);
+                if self.eat_kw(Keyword::Else) {
+                    has_special = true;
+                    let query = args.pop().expect("one argument before ELSE");
+                    let (fallback, _) = self.parse_table_function_arg()?;
+                    args.push(TableFunctionArg::Else {
+                        query: Box::new(query),
+                        fallback: Box::new(fallback),
+                    });
+                    break;
+                }
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
+        Ok((args, has_special))
+    }
+
+    /**
+     * Parse one table-function argument, recognizing unparenthesized queries, `SETTINGS`,
+     * and nested table functions whose own arguments use table-function grammar.
+     */
+    fn parse_table_function_arg(&mut self) -> Result<(TableFunctionArg, bool)> {
+        if self.at_select_start() && !self.check_kw(Keyword::Values) {
+            return Ok((
+                TableFunctionArg::Select(Box::new(self.parse_select()?)),
+                true,
+            ));
+        }
+        if self.at_settings_clause() {
+            self.bump();
+            return Ok((TableFunctionArg::Settings(self.parse_setting_list()?), true));
+        }
+        if let Some(nested) = self.try_parse_nested_table_function()? {
+            return Ok((nested, true));
+        }
+        Ok((TableFunctionArg::Expr(self.parse_expr()?), false))
+    }
+
+    /**
+     * Try to parse a nested table-function call whose arguments use table-function grammar
+     * (for example `view(SELECT * FROM t)` inside `viewIfPermitted(... ELSE ...)`).
+     * Expression-only calls and scalar syntax (`CAST(...)`, `abs(-1) + 2`) backtrack so
+     * [`Self::parse_expr`] handles them unchanged.
+     */
+    fn try_parse_nested_table_function(&mut self) -> Result<Option<TableFunctionArg>> {
+        let start = self.pos;
+        let name = if matches!(self.kind(), TokenKind::Keyword(_) | TokenKind::Ident)
+            && self
+                .tokens
+                .get(self.pos + 1)
+                .is_some_and(|token| matches!(token.kind, TokenKind::LParen))
+        {
+            let name = self.tokens[self.pos].text(self.src).to_owned();
+            self.bump();
+            QualifiedName { schema: None, name }
+        } else {
+            return Ok(None);
+        };
+        if !self.eat(&TokenKind::LParen) {
+            self.pos = start;
+            return Ok(None);
+        }
+        let Ok((args, has_special)) = self.parse_table_function_args() else {
+            self.pos = start;
+            return Ok(None);
+        };
+        if !has_special
+            || !self.eat(&TokenKind::RParen)
+            || !(self.check(&TokenKind::Comma)
+                || self.check(&TokenKind::RParen)
+                || self.check_kw(Keyword::Else))
+        {
+            self.pos = start;
+            return Ok(None);
+        }
+        Ok(Some(TableFunctionArg::TableFunction { name, args }))
     }
 
     // --- ORDER BY / LIMIT -----------------------------------------------------

@@ -216,6 +216,6 @@ SELECT nonNegativeDerivative(sum(number),toDateTime(sum(number))) OVER () FROM n
 SELECT avgWeighted(toInt64(4),toFloat32(2)), hex(avgWeightedState(toInt64(4),toFloat32(2)))	Float64	String\n4	00000000000020400000000000000040
 SELECT avgWeighted(toInt128(4),toInt8(2)), hex(avgWeightedState(toInt128(4),toInt8(2)))	Float64	String\n4	08000000000000000200000000000000
 SELECT avgWeighted(toInt8(4),toInt128(2)), hex(avgWeightedState(toInt8(4),toInt128(2)))	Float64	String\n4	00000000000020400000000000000040
-SELECT L2Distance([1, 2], [4, 6]), cosineDistance([1, 0], [0, 1]), dotProduct((1, 2), (3, 4))	Float64	Float64	UInt16\n5	1	11
+SELECT L2Distance([1, 2], [4, 6]), cosineDistance([1, 0], [0, 1]), dotProduct((1, 2), (3, 4))	Float64	Float64	UInt32\n5	1	11
 SELECT L2DistanceTransposed([0, 1]::QBit(Float64, 2), [1, 2], 16), round(cosineDistanceTransposed([0, 1]::QBit(Float64, 2), [1, 2], 16), 6), dotProductTransposed([0, 1]::QBit(Float64, 2), [1, 2], 16)	Float64	Float64	Float64\n1.3922918381215914	0.105573	2.0625
-SELECT dotProduct([1, 2, 3], [4, 5, 6]), scalarProduct([1, 2], [3, 4]), distanceL2([0, 0], [3, 4]), distanceCosine([1, 0], [1, 0])	UInt16	UInt16	Float64	Float64\n32	11	5	0
+SELECT dotProduct([1, 2, 3], [4, 5, 6]), scalarProduct([1, 2], [3, 4]), distanceL2([0, 0], [3, 4]), distanceCosine([1, 0], [1, 0])	UInt32	UInt32	Float64	Float64\n32	11	5	0

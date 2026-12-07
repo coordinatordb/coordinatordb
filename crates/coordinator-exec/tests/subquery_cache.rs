@@ -106,7 +106,7 @@ fn seqscan(table: &str, column_count: usize) -> PlanNode {
 fn project(input: PlanNode, exprs: Vec<EvalExpr>) -> PlanNode {
     PlanNode::Project {
         input: Box::new(input),
-        types: vec![DataType::Int64; exprs.len()],
+        types: Vec::new(),
         exprs,
     }
 }
@@ -286,7 +286,11 @@ fn uncorrelated_scalar_is_prepared_once_for_parallel_workers() {
         &[(1, vec![Value::Int64(10)]), (2, vec![Value::Int64(20)])],
     );
     let subplan = project(PlanNode::SingleRow, vec![rng_func()]);
-    let scan = project(seqscan("t2", 1), vec![EvalExpr::ScalarSubquery(0)]);
+    let scan = PlanNode::Project {
+        input: Box::new(seqscan("t2", 1)),
+        types: vec![DataType::Int64],
+        exprs: vec![EvalExpr::ScalarSubquery(0)],
+    };
     let p = plan_subs(
         PlanNode::Parallel {
             input: Box::new(scan),

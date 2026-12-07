@@ -40,6 +40,11 @@ pub struct UrlConfig {
     pub connect_timeout: Duration,
     pub read_timeout: Duration,
     pub tls: ureq::tls::TlsConfig,
+    /**
+     * When `true` (server default), rejects loopback, RFC1918, CGNAT, and ULA targets
+     * in addition to link-local / cloud metadata addresses (which are always blocked).
+     */
+    pub block_private_networks: bool,
 }
 
 impl Default for UrlConfig {
@@ -50,6 +55,7 @@ impl Default for UrlConfig {
             connect_timeout: Duration::from_secs(30),
             read_timeout: Duration::from_secs(30),
             tls: ureq::tls::TlsConfig::default(),
+            block_private_networks: false,
         }
     }
 }
@@ -315,6 +321,17 @@ pub trait TableFunctionBindContext {
     /** Bounded input configuration, statement-local inference cache, and query memory. */
     fn resources(&self) -> Arc<TableFunctionBindResources> {
         Arc::new(TableFunctionBindResources::default())
+    }
+
+    /**
+     * Enforce authorization before accessing an external source (`url`, `file`, `filesystem`).
+     *
+     * # Errors
+     *
+     * `ACCESS_DENIED` when the authenticated user is not allowed to read external sources.
+     */
+    fn check_external_source(&self, _kind: &str) -> Result<()> {
+        Ok(())
     }
 }
 

@@ -34,7 +34,8 @@ pub use settings::{
 pub use system_logs::{
     CLIENT_HISTORY_TABLE, ClientHistoryConfig, DEFAULT_CLIENT_HISTORY_FLUSH_BATCH_SIZE,
     DEFAULT_CLIENT_HISTORY_FLUSH_INTERVAL_MS, DEFAULT_CLIENT_HISTORY_TTL_DAYS,
-    DEFAULT_MAX_CLIENT_HISTORY_ENTRIES, DEFAULT_MAX_CLIENT_HISTORY_ENTRIES as MAX_CLIENT_HISTORY_ENTRIES,
+    DEFAULT_MAX_CLIENT_HISTORY_ENTRIES,
+    DEFAULT_MAX_CLIENT_HISTORY_ENTRIES as MAX_CLIENT_HISTORY_ENTRIES,
     MIN_CLIENT_HISTORY_FLUSH_INTERVAL_MS,
 };
 
@@ -44,8 +45,8 @@ pub use system_logs::{
 // trait without changing the public surface.
 pub use coordinator_catalog::Catalog;
 pub use coordinator_exec::{Executor, RowCursor};
-pub use coordinator_plan::{Privilege, SelectAccess};
 pub use coordinator_plan::{Plan, Planner};
+pub use coordinator_plan::{Privilege, SelectAccess};
 pub use coordinator_sql::{Setting, StatementPrefix, parse};
 pub use coordinator_system::{
     ClientInfo, ConnectionSource, INTERFACE_HTTP, INTERFACE_TCP, QueryCancellation, QueryId,
@@ -74,12 +75,18 @@ pub struct EngineConfig {
     pub max_group_by_memory: u64,
     /** Named local disks, volumes, and storage policies. */
     pub storage: coordinator_files::StorageConfig,
-    /** Maximum size in bytes of each `data-N` segment file (default 1 GiB). */
+    /** Maximum size in bytes of each `data-N.cdb` segment file (default 1 GiB). */
     pub max_segment_size: u64,
     /** Optional directory for the physical PITR recovery journal; `None` disables it. */
     pub recovery_journal: Option<std::path::PathBuf>,
     /** Configuration for the persistent `system.client_history` `MergeColumns` log table. */
     pub client_history: ClientHistoryConfig,
+    /**
+     * When `true` (network server default), blocks `url()` from connecting to loopback,
+     * RFC1918, CGNAT, and IPv6 ULA addresses to prevent SSRF. Link-local / cloud metadata
+     * addresses are always blocked regardless of this flag.
+     */
+    pub block_private_url_networks: bool,
 }
 
 impl Default for EngineConfig {
@@ -97,6 +104,7 @@ impl Default for EngineConfig {
             max_segment_size: coordinator_files::DEFAULT_MAX_SEGMENT_SIZE,
             recovery_journal: None,
             client_history: ClientHistoryConfig::default(),
+            block_private_url_networks: false,
         }
     }
 }

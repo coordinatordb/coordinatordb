@@ -661,7 +661,9 @@ impl StorageTable for MergeColumnsTable {
         req: &ScanRequest<'_>,
     ) -> Result<Box<dyn ScanCursor + 'a>> {
         let mut snapshot = self.snapshot(ctx.files())?;
-        if (!req.null_maps.is_empty() || !req.lengths.is_empty()) && snapshot.schema.pending.is_empty() {
+        if (!req.null_maps.is_empty() || !req.lengths.is_empty())
+            && snapshot.schema.pending.is_empty()
+        {
             let schema = Arc::make_mut(&mut snapshot.schema);
             schema.null_maps = Arc::from(req.null_maps);
             schema.lengths = Arc::from(req.lengths);
@@ -858,7 +860,9 @@ impl StorageTable for MergeColumnsTable {
             return Ok(None);
         }
         let mut snapshot = self.snapshot(ctx.files())?;
-        if (!req.null_maps.is_empty() || !req.lengths.is_empty()) && snapshot.schema.pending.is_empty() {
+        if (!req.null_maps.is_empty() || !req.lengths.is_empty())
+            && snapshot.schema.pending.is_empty()
+        {
             let schema = Arc::make_mut(&mut snapshot.schema);
             schema.null_maps = Arc::from(req.null_maps);
             schema.lengths = Arc::from(req.lengths);
@@ -941,7 +945,9 @@ impl StorageTable for MergeColumnsTable {
                 },
                 morsel_rows,
             )?;
-            return Ok(morsels.map(|m| Arc::new(m) as Arc<dyn coordinator_storage::VectorScanMorsels>));
+            return Ok(
+                morsels.map(|m| Arc::new(m) as Arc<dyn coordinator_storage::VectorScanMorsels>)
+            );
         }
         let vector = req.vector.expect("vector or text probe was checked");
         let morsels = VectorMorsels::new(
@@ -1119,6 +1125,10 @@ impl StorageTable for MergeColumnsTable {
      *
      * The errors of loading the table's parts.
      */
+    fn single_part_snapshot(&self, ctx: ReadCtx<'_>) -> Result<bool> {
+        Ok(self.snapshot(ctx.files())?.parts.len() <= 1)
+    }
+
     fn parts(&self, ctx: ReadCtx<'_>) -> Result<Option<Vec<PartInfo>>> {
         let (active, outdated, readers) = self.set.listing(ctx.files())?;
         let mut parts: Vec<(PartName, PartInfo)> =
@@ -1149,45 +1159,69 @@ impl StorageTable for MergeColumnsTable {
         Ok(Some(self.snapshot(ctx.files())?.parts.rows))
     }
 
-    fn extrema(&self, ctx: ReadCtx<'_>, columns: &[coordinator_storage::Extremum]) -> Result<Option<Row>> {
+    fn extrema(
+        &self,
+        ctx: ReadCtx<'_>,
+        columns: &[coordinator_storage::Extremum],
+    ) -> Result<Option<Row>> {
         use coordinator_types::{Collation, NullOrder, Value, compare_values};
         let snapshot = self.snapshot(ctx.files())?;
-        if !snapshot.schema.pending.is_empty() { return Ok(None); }
+        if !snapshot.schema.pending.is_empty() {
+            return Ok(None);
+        }
         let shape = &snapshot.schema.shape;
         let source = PartSource::new(ctx.files(), self.id());
         let mut best = vec![None; columns.len()];
         for part in snapshot.parts.iter().filter(|p| !p.is_empty()) {
-            if part.deleted != 0 { return Ok(None); }
+            if part.deleted != 0 {
+                return Ok(None);
+            }
             let meta = source.meta(part.name)?;
-            if meta.patch_bytes != 0 { return Ok(None); }
+            if meta.patch_bytes != 0 {
+                return Ok(None);
+            }
             for (request, slot) in columns.iter().zip(&mut best) {
-                let Some(bounds) = crate::scan::column_bounds(request.key, &snapshot.schema, &meta) else {
+                let Some(bounds) = crate::scan::column_bounds(request.key, &snapshot.schema, &meta)
+                else {
                     return Ok(None);
                 };
                 let side = usize::from(request.maximum);
                 let value = &bounds[side];
                 let payload = if let Some(arg) = request.argument {
                     let def = &shape.def.columns[arg];
-                    let Some(column) = meta.find_column(&def.name, arg) else { return Ok(None) };
+                    let Some(column) = meta.find_column(&def.name, arg) else {
+                        return Ok(None);
+                    };
                     let stored = &meta.columns[column];
-                    if def.generated.is_some() || stored.expired || stored.ty != def.data_type
-                        || stored.ty.holds_null() {
+                    if def.generated.is_some()
+                        || stored.expired
+                        || stored.ty != def.data_type
+                        || stored.ty.holds_null()
+                    {
                         return Ok(None);
                     }
                     let key = &shape.def.columns[request.key];
-                    let pos = meta.find_column(&key.name, request.key).expect("validated column bounds");
-                    let Some(rows) = meta.columns[pos].bound_rows else { return Ok(None) };
+                    let pos = meta
+                        .find_column(&key.name, request.key)
+                        .expect("validated column bounds");
+                    let Some(rows) = meta.columns[pos].bound_rows else {
+                        return Ok(None);
+                    };
                     Some((part.name, column, rows[side]))
                 } else {
                     None
                 };
                 if let Some((previous, _)) = slot {
                     let ty = &shape.def.columns[request.key].data_type;
-                    let order = compare_values(ty, value, previous, NullOrder::Greatest, Collation::Binary);
+                    let order =
+                        compare_values(ty, value, previous, NullOrder::Greatest, Collation::Binary);
                     // Parts can interleave in scan order. A tied argument or a signed
                     // zero must use the ordinary aggregation to select the first row.
-                    if order.is_eq() && (payload.is_some() || matches!((&*previous, value),
-                        (Value::Float64(a), Value::Float64(b)) if a.to_bits() != b.to_bits())) {
+                    if order.is_eq()
+                        && (payload.is_some()
+                            || matches!((&*previous, value),
+                        (Value::Float64(a), Value::Float64(b)) if a.to_bits() != b.to_bits()))
+                    {
                         return Ok(None);
                     }
                     if !(request.maximum && order.is_gt() || !request.maximum && order.is_lt()) {
@@ -1199,15 +1233,23 @@ impl StorageTable for MergeColumnsTable {
         }
         let mut result = Row::with_capacity(columns.len());
         for winner in best {
-            let Some((value, payload)) = winner else { return Ok(None) };
+            let Some((value, payload)) = winner else {
+                return Ok(None);
+            };
             if let Some((name, column, row)) = payload {
                 let reader = source.open(name, &shape.def, &shape.key)?;
                 let layout = reader.meta().layout();
                 let granule = layout.granule(row);
-                let Ok(offset) = u32::try_from(row - layout.first(granule)) else { return Ok(None) };
+                let Ok(offset) = u32::try_from(row - layout.first(granule)) else {
+                    return Ok(None);
+                };
                 let selection = coordinator_columns::RowSelection::indices([offset]);
-                let mut out = coordinator_columns::ColumnBuffer::new(&reader.meta().columns[column].ty);
-                if !reader.column(column)?.try_read_sparse(granule, &selection, &mut out)? {
+                let mut out =
+                    coordinator_columns::ColumnBuffer::new(&reader.meta().columns[column].ty);
+                if !reader
+                    .column(column)?
+                    .try_read_sparse(granule, &selection, &mut out)?
+                {
                     return Ok(None);
                 }
                 result.push(out.value(0)?);
@@ -1256,7 +1298,11 @@ impl StorageTable for MergeColumnsTable {
                 }
             }
         }
-        estimate.busiest_rows = hot_keys.into_iter().map(|(_, rows)| rows).max().unwrap_or(0);
+        estimate.busiest_rows = hot_keys
+            .into_iter()
+            .map(|(_, rows)| rows)
+            .max()
+            .unwrap_or(0);
         Ok(Some(estimate))
     }
 
@@ -1339,7 +1385,10 @@ impl StorageTable for MergeColumnsTable {
             && let Some(stats) = self.join_key_stats(ctx, keys)?
         {
             let rows = snapshot.parts.rows.max(1);
-            return Ok(Some((1.0, Some(stats.distinct.min(rows) as f64 / rows as f64))));
+            return Ok(Some((
+                1.0,
+                Some(stats.distinct.min(rows) as f64 / rows as f64),
+            )));
         }
         let shape = &snapshot.schema.shape;
         let ranges: Vec<_> = req
@@ -1364,7 +1413,10 @@ impl StorageTable for MergeColumnsTable {
                 spans.push((part.clone(), span, total_granules));
             }
         }
-        let samples = total_granules.min(4);
+        const STRATA: u64 = 4;
+        const TARGET_STRATUM_ROWS: u64 = 8_192;
+        const MAX_STRATUM_GRANULES: u64 = 256;
+        let samples = total_granules.min(STRATA);
         if samples < 2 {
             return Ok(None);
         }
@@ -1375,6 +1427,7 @@ impl StorageTable for MergeColumnsTable {
         columns.sort_unstable();
         columns.dedup();
         let mut sample_rows = 0;
+        let mut sampled_granules = 0u64;
         let mut kept = 0;
         let mut low = 1.0f64;
         let mut high = 0.0f64;
@@ -1385,15 +1438,37 @@ impl StorageTable for MergeColumnsTable {
         let block_schema =
             (!keys.is_empty()).then(|| crate::scan::table_block_schema(&snapshot.schema));
         for sample in 0..samples {
-            let mark =
-                ((2 * sample + 1) as u128 * total_granules as u128 / (2 * samples) as u128) as u64;
-            let index = spans.partition_point(|(_, _, end)| *end <= mark);
+            let stratum_start = (sample as u128 * total_granules as u128 / samples as u128) as u64;
+            let stratum_end =
+                ((sample + 1) as u128 * total_granules as u128 / samples as u128) as u64;
+            let mid = stratum_start + (stratum_end - stratum_start) / 2;
+            let index = spans.partition_point(|(_, _, end)| *end <= mid);
             let (part, span, end) = &spans[index];
             if part.granularity > 32_768 {
                 return Ok(None);
             }
-            let mark = span.end - (end - mark);
-            let rows = (part.layout().rows(mark) as u64).max(1);
+            let span_start = *end - (span.end - span.start);
+            let local_min = span.start + (stratum_start.max(span_start) - span_start);
+            let local_max = span.start + (stratum_end.min(*end) - span_start);
+            let local_mid = span.start + (mid - span_start);
+            // Read enough contiguous granules in this stratum to cover ~TARGET_STRATUM_ROWS.
+            // With standard granularity (8192), `want` is 1 (one granule per stratum).
+            let want = TARGET_STRATUM_ROWS
+                .div_ceil(part.granularity.max(1))
+                .clamp(1, MAX_STRATUM_GRANULES)
+                .min(local_max - local_min);
+            let start = local_mid
+                .saturating_sub(want / 2)
+                .max(local_min)
+                .min(local_max - want);
+            let range = start..start + want;
+            let layout = part.layout();
+            let rows: u64 = range
+                .clone()
+                .map(|granule| layout.rows(granule) as u64)
+                .sum::<u64>()
+                .max(1);
+            sampled_granules += want;
             let mut cursor = PartsCursor::new(
                 PartSource::new(ctx.files(), self.id()),
                 snapshot.schema.clone(),
@@ -1404,24 +1479,23 @@ impl StorageTable for MergeColumnsTable {
                 req.prewhere,
                 std::slice::from_ref(part),
             );
-            cursor.restrict_granule(mark);
+            cursor.restrict_granules(range);
             let matches = if let Some(schema) = &block_schema {
-                let Some(block) = cursor.next_block(schema)? else {
-                    low = 0.0;
-                    sample_rows += rows;
-                    continue;
-                };
                 let mut local = std::collections::HashSet::new();
                 let mut sampled = 0;
-                for row in (0..block.rows()).step_by(block.rows().div_ceil(256).max(1)) {
-                    let key = keys
-                        .iter()
-                        .map(|&position| block.column(position)?.value(row))
-                        .collect::<Result<Vec<_>>>()?;
-                    if !key.iter().any(coordinator_types::Value::is_null) {
-                        local.insert(key);
-                        sampled += 1;
+                let mut stratum_matches = 0u64;
+                while let Some(block) = cursor.next_block(schema)? {
+                    for row in (0..block.rows()).step_by(block.rows().div_ceil(256).max(1)) {
+                        let key = keys
+                            .iter()
+                            .map(|&position| block.column(position)?.value(row))
+                            .collect::<Result<Vec<_>>>()?;
+                        if !key.iter().any(coordinator_types::Value::is_null) {
+                            local.insert(key);
+                            sampled += 1;
+                        }
                     }
+                    stratum_matches += block.rows() as u64;
                 }
                 if sampled > 0 {
                     let fraction = local.len() as f64 / sampled as f64;
@@ -1430,7 +1504,7 @@ impl StorageTable for MergeColumnsTable {
                     key_rows += sampled;
                     sample_keys.extend(local);
                 }
-                block.rows() as u64
+                stratum_matches
             } else {
                 cursor.count()?
             };
@@ -1440,10 +1514,15 @@ impl StorageTable for MergeColumnsTable {
             kept += matches;
             sample_rows += rows;
         }
-        // A small sample of a heavily clustered distribution is not a reliable estimate.
+        // A small sample of a heavily clustered distribution is not a reliable estimate;
+        // when the strata covered every granule of a small table, the count is exact.
+        let full_coverage = sampled_granules == total_granules;
         let distinct = (key_rows >= 256 && key_high - key_low <= 0.25)
             .then(|| sample_keys.len() as f64 / key_rows as f64);
-        Ok((kept > 0 && high - low <= 0.5).then(|| (kept as f64 / sample_rows as f64, distinct)))
+        Ok(
+            ((kept > 0 || full_coverage) && (full_coverage || high - low <= 0.5))
+                .then(|| (kept as f64 / sample_rows as f64, distinct)),
+        )
     }
 
     /**

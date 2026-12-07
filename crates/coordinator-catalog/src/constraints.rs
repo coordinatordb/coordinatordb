@@ -183,7 +183,7 @@ fn bind_parent(
     for (&child, &parent_position) in key.columns.iter().zip(&unique.columns) {
         let child_type = &table.columns[child].data_type;
         let parent_type = &parent.columns[parent_position].data_type;
-        if child_type != parent_type {
+        if child_type.remove_nullable() != parent_type.remove_nullable() {
             return Err(Error::new(
                 ErrorCode::TypeMismatch,
                 format!("FOREIGN KEY column types differ: {child_type} and {parent_type}"),
@@ -254,7 +254,10 @@ pub(crate) fn link_dictionary(
         None => {
             let db = match create.source.schema.as_deref() {
                 Some(schema) => snapshot.db_of_schema(schema)?.ok_or_else(|| {
-                    Error::new(ErrorCode::UnknownDatabase, format!("Database {schema} does not exist"))
+                    Error::new(
+                        ErrorCode::UnknownDatabase,
+                        format!("Database {schema} does not exist"),
+                    )
                 })?,
                 None => database,
             };
@@ -275,16 +278,20 @@ pub(crate) fn link_dictionary(
     }
     if !source.constraints.uniques.iter().any(|unique| {
         unique.columns.len() == create.key.len()
-            && unique.columns.iter().zip(&create.key).all(|(&position, name)| {
-                source.columns[position].name.eq_ignore_ascii_case(name)
-            })
+            && unique
+                .columns
+                .iter()
+                .zip(&create.key)
+                .all(|(&position, name)| source.columns[position].name.eq_ignore_ascii_case(name))
     }) {
         return Err(Error::new(
             ErrorCode::InvalidDefinition,
             "Dictionary KEY must match a source UNIQUE constraint in the same column order",
         ));
     }
-    let database_name = snapshot.database(source_db).map(|database| database.name.clone());
+    let database_name = snapshot
+        .database(source_db)
+        .map(|database| database.name.clone());
     Ok(crate::DictionaryDef {
         uuid: create.uuid.unwrap_or(0),
         name: create.name.name.clone(),

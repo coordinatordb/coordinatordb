@@ -8,7 +8,8 @@
 use std::sync::Arc;
 
 use coordinator_catalog::{
-    BindPurpose, Capabilities, Capability, SkippingIndexKind, StorageBinder, StorageBinding, TableDef,
+    BindPurpose, Capabilities, Capability, SkippingIndexKind, StorageBinder, StorageBinding,
+    TableDef,
 };
 use coordinator_sql::{CreateIndex, StorageClause};
 use coordinator_types::{Error, ErrorCode, Result};
@@ -292,7 +293,9 @@ impl StorageBinder for EngineRegistry {
         purpose: BindPurpose<'_>,
     ) -> Result<StorageBinding> {
         let engine = self.engine_for(clause, purpose)?;
-        if !engine.name().eq_ignore_ascii_case("MergeColumns")
+        if !engine
+            .capabilities()
+            .contains(Capability::DataSkippingIndex)
             && let Some(index) = table
                 .skipping_indexes()
                 .iter()
@@ -300,7 +303,10 @@ impl StorageBinder for EngineRegistry {
         {
             return Err(Error::new(
                 ErrorCode::InvalidDefinition,
-                format!("index {}: vector_similarity requires a MergeColumns table", index.name),
+                format!(
+                    "index {}: vector_similarity requires a table engine supporting data skipping indexes",
+                    index.name
+                ),
             ));
         }
         let mut binding = EngineRegistry::binding(&**engine);

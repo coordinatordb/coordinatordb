@@ -52,6 +52,16 @@ pub fn compile_insert_with_parent(
             format!("Unknown table {}", stmt.table.name),
         )
     })?;
+    if db != coordinator_types::DatabaseId::TEMPORARY {
+        let db_name = stmt
+            .table
+            .schema
+            .as_deref()
+            .or_else(|| catalog.database_name(db))
+            .unwrap_or("default");
+        ctx.access
+            .check_statement(crate::Privilege::Insert, db_name, &stmt.table.name)?;
+    }
     if catalog.view_in(db, &stmt.table.name)?.is_some() {
         return Err(Error::new(
             ErrorCode::UnsupportedFeature,

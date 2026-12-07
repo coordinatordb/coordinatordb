@@ -301,6 +301,8 @@ mod tests {
                  INSERT INTO hits VALUES ('home', 2, '2026-02-01'), ('old', 0, '2025-12-31'); \
                  CREATE TABLE events(id UInt64, message String) ORDER BY id; \
                  INSERT INTO events VALUES (10, 'existing'); \
+                 CREATE TABLE documents(id UInt64, content String) ORDER BY id; \
+                 INSERT INTO documents VALUES (1, 'columnar database'); \
                  CREATE TABLE orders(user_id UInt64, status String, amount UInt64) ORDER BY user_id; \
                  INSERT INTO orders VALUES (1, 'paid', 10), (2, 'pending', 20); \
                  CREATE TABLE archive.orders(user_id UInt64, status String, amount UInt64) ORDER BY user_id; \

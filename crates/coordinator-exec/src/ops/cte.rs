@@ -346,7 +346,11 @@ impl<'e> RecursiveGen<'e> {
         // The step is a base-0 plan whose `RecursiveScan` reads the frontier frame (also
         // `column_count`-wide); drain it STANDALONE with an empty outer.
         let mut held = Reservation::new(rt.memory());
-        let step_result = drain_all(self.step, self.env, NO_OUTER, rt, &mut held);
+        let step_env = Env {
+            row_recursive_frontier: true,
+            ..self.env
+        };
+        let step_result = drain_all(self.step, step_env, NO_OUTER, rt, &mut held);
         rt.pop_recursive_frame();
         rt.forget_subqueries(&self.readers);
         let rows = step_result?;
@@ -488,10 +492,14 @@ impl BlockRecursiveCteScan<'_> {
         self.rounds += 1;
         rt.push_recursive_block(frontier);
         rt.forget_subqueries(&self.readers);
-        let result = match super::block::build(self.step, self.env, NO_OUTER)? {
+        let step_env = Env {
+            row_recursive_frontier: false,
+            ..self.env
+        };
+        let result = match super::block::build(self.step, step_env, NO_OUTER)? {
             Some(input) => self.drain(input, rt),
             None => {
-                let mut input = build_cursor(self.step, self.env, NO_OUTER)?;
+                let mut input = build_cursor(self.step, step_env, NO_OUTER)?;
                 let mut rows = Vec::new();
                 let mut held = Reservation::new(rt.memory());
                 while let Some(row) = input.next_row(rt)? {

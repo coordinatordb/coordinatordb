@@ -143,7 +143,7 @@ impl SqlEngine {
                     columns: result.columns,
                     types: result.types,
                     output_format,
-                    format_options: self.rt.query_settings().format_options.clone(),
+                    format_options: self.statement_format_options(),
                 },
                 rows: result.rows.into(),
                 first_row: 0,
@@ -186,7 +186,12 @@ impl SqlEngine {
             &self.snapshot,
             self.statement_input_resources(),
             self.statement_access(),
-            Some(StorageSet { session: &self.session }.view()),
+            Some(
+                StorageSet {
+                    session: &self.session,
+                }
+                .view(),
+            ),
         ) {
             Ok(plan) => plan,
             Err(error) => {
@@ -199,7 +204,7 @@ impl SqlEngine {
             columns: plan.result_columns.clone(),
             types: plan.result_types.clone(),
             output_format,
-            format_options: self.rt.query_settings().format_options.clone(),
+            format_options: self.statement_format_options(),
         };
         self.stream_plan = Some(plan);
         let SqlEngine {

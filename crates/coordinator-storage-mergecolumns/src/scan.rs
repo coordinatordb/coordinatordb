@@ -10,8 +10,8 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::mem::size_of;
 use std::ops::Range;
-use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering as AtomicOrder};
+use std::sync::{Arc, OnceLock};
 
 use coordinator_catalog::{SkippingIndexKind, TableDef};
 use coordinator_columns::{
@@ -46,10 +46,19 @@ const SAMPLE_GRANULES: u32 = 16;
 
 /** All readers of a statement use the same immutable column types. */
 pub(crate) fn table_block_schema(schema: &ReadSchema) -> Arc<ColumnBlockSchema> {
-    schema.block_schema.get_or_init(|| {
-        let types = schema.shape.def.columns.iter().map(|c| c.data_type.clone()).collect::<Vec<_>>();
-        Arc::new(ColumnBlockSchema::new(types))
-    }).clone()
+    schema
+        .block_schema
+        .get_or_init(|| {
+            let types = schema
+                .shape
+                .def
+                .columns
+                .iter()
+                .map(|c| c.data_type.clone())
+                .collect::<Vec<_>>();
+            Arc::new(ColumnBlockSchema::new(types))
+        })
+        .clone()
 }
 
 /** One end of a key range, owned by the cursor: the leading primary key values. */
@@ -216,9 +225,12 @@ struct StringRows {
 impl StringRows {
     fn append(&mut self, start: usize, period: usize, rows: usize) {
         if period != 0 {
-            self.ranges.push((start as u32..(start + period) as u32, rows / period));
+            self.ranges
+                .push((start as u32..(start + period) as u32, rows / period));
             let tail = rows % period;
-            if tail != 0 { self.ranges.push((start as u32..(start + tail) as u32, 1)); }
+            if tail != 0 {
+                self.ranges.push((start as u32..(start + tail) as u32, 1));
+            }
         }
     }
 }
@@ -337,24 +349,41 @@ fn part_predicate(
 }
 
 /** Lower and upper boolean bounds for a total, non-nullable predicate. */
-fn predicate_bounds(expr: &coordinator_expr::EvalExpr, schema: &ReadSchema,
-                    meta: &crate::part::meta::PartMeta) -> Option<[bool; 2]> {
+fn predicate_bounds(
+    expr: &coordinator_expr::EvalExpr,
+    schema: &ReadSchema,
+    meta: &crate::part::meta::PartMeta,
+) -> Option<[bool; 2]> {
     use coordinator_expr::EvalExpr;
     use coordinator_types::ComparisonOp;
     if let EvalExpr::And(left, right) = expr {
         let [always, maybe] = predicate_bounds(left, schema, meta)?;
-        if !maybe { return Some([false; 2]); }
+        if !maybe {
+            return Some([false; 2]);
+        }
         let [rhs_always, rhs_maybe] = predicate_bounds(right, schema, meta)?;
         return Some([always && rhs_always, rhs_maybe]);
     }
-    let EvalExpr::Compare { op, left, right, call, null_safe: false } = expr else { return None };
+    let EvalExpr::Compare {
+        op,
+        left,
+        right,
+        call,
+        null_safe: false,
+    } = expr
+    else {
+        return None;
+    };
     if matches!(op, ComparisonOp::Equals | ComparisonOp::NotEquals)
         && call.arg_types() == [DataType::String, DataType::String]
         && let (EvalExpr::Column(position), EvalExpr::Literal(literal))
-            | (EvalExpr::Literal(literal), EvalExpr::Column(position)) = (left.as_ref(), right.as_ref())
+        | (EvalExpr::Literal(literal), EvalExpr::Column(position)) =
+            (left.as_ref(), right.as_ref())
     {
         let column = unchanged_column(*position, schema, meta)?;
-        if column.ty != DataType::String { return None; }
+        if column.ty != DataType::String {
+            return None;
+        }
         let literal = literal.as_bytes()?;
         // The writer verifies this complete cycle against every row, including
         // the final partial cycle. Mixed outcomes still need the row predicate.
@@ -368,7 +397,8 @@ fn predicate_bounds(expr: &coordinator_expr::EvalExpr, schema: &ReadSchema,
     let [left_min, left_max] = numeric_bounds(left, schema, meta)?;
     let [right_min, right_max] = numeric_bounds(right, schema, meta)?;
     if matches!(op, ComparisonOp::Equals | ComparisonOp::NotEquals)
-        && (left_min != left_max || right_min != right_max) {
+        && (left_min != left_max || right_min != right_max)
+    {
         return Some([false, true]);
     }
     let low = coordinator_types::truth(&call.apply(&[left_min, right_max]).ok()?)?;
@@ -377,7 +407,9 @@ fn predicate_bounds(expr: &coordinator_expr::EvalExpr, schema: &ReadSchema,
 }
 
 fn unchanged_column<'a>(
-    position: usize, schema: &ReadSchema, meta: &'a crate::part::meta::PartMeta,
+    position: usize,
+    schema: &ReadSchema,
+    meta: &'a crate::part::meta::PartMeta,
 ) -> Option<&'a crate::part::meta::ColumnMeta> {
     let def = schema.shape.def.columns.get(position)?;
     let stored = &meta.columns[meta.find_column(&def.name, position)?];
@@ -385,47 +417,76 @@ fn unchanged_column<'a>(
 }
 
 /** Stored bounds for an unchanged numeric column of this table definition. */
-pub(crate) fn column_bounds(position: usize, schema: &ReadSchema,
-                            meta: &crate::part::meta::PartMeta) -> Option<[Value; 2]> {
+pub(crate) fn column_bounds(
+    position: usize,
+    schema: &ReadSchema,
+    meta: &crate::part::meta::PartMeta,
+) -> Option<[Value; 2]> {
     let stored = unchanged_column(position, schema, meta)?;
     let words = stored.bounds?;
     match stored.ty {
         DataType::UInt64 => Some(words.map(Value::UInt64)),
         DataType::Int64 => Some(words.map(|v| Value::Int64(v as i64))),
-        DataType::Float64 if words.iter().all(|&v| f64::from_bits(v).is_finite()) =>
-            Some(words.map(|v| Value::Float64(f64::from_bits(v)))),
+        DataType::Float64 if words.iter().all(|&v| f64::from_bits(v).is_finite()) => {
+            Some(words.map(|v| Value::Float64(f64::from_bits(v))))
+        }
         _ => None,
     }
 }
 
 /** Include every result of a finite floating-point sum or difference, and of a
  * remainder by a positive unsigned constant. Unsupported operations retain their scan. */
-fn numeric_bounds(expr: &coordinator_expr::EvalExpr, schema: &ReadSchema,
-                  meta: &crate::part::meta::PartMeta) -> Option<[Value; 2]> {
+fn numeric_bounds(
+    expr: &coordinator_expr::EvalExpr,
+    schema: &ReadSchema,
+    meta: &crate::part::meta::PartMeta,
+) -> Option<[Value; 2]> {
     use coordinator_expr::EvalExpr;
     use coordinator_types::ArithmeticOp;
     match expr {
         EvalExpr::Literal(value @ (Value::UInt64(_) | Value::Int64(_) | Value::Float64(_))) => {
-            if matches!(value, Value::Float64(v) if !v.is_finite()) { return None; }
+            if matches!(value, Value::Float64(v) if !v.is_finite()) {
+                return None;
+            }
             Some([value.clone(), value.clone()])
         }
-        EvalExpr::Column(position) => {
-            column_bounds(*position, schema, meta)
-        }
-        EvalExpr::Arith { op: ArithmeticOp::Modulo, call, left, right }
-            if call.result_type().is_unsigned_integer() && call.arg_types().iter().all(DataType::is_unsigned_integer) => {
-            let EvalExpr::Literal(Value::UInt64(divisor)) = right.as_ref() else { return None };
+        EvalExpr::Column(position) => column_bounds(*position, schema, meta),
+        EvalExpr::Arith {
+            op: ArithmeticOp::Modulo,
+            call,
+            left,
+            right,
+        } if call.result_type().is_unsigned_integer()
+            && call.arg_types().iter().all(DataType::is_unsigned_integer) =>
+        {
+            let EvalExpr::Literal(Value::UInt64(divisor)) = right.as_ref() else {
+                return None;
+            };
             // Only describe a dividend whose entire evaluation is known to be safe.
-            let [Value::UInt64(_), Value::UInt64(hi)] = numeric_bounds(left, schema, meta)? else { return None; };
-            Some([Value::UInt64(0), Value::UInt64(hi.min(divisor.checked_sub(1)?))])
+            let [Value::UInt64(_), Value::UInt64(hi)] = numeric_bounds(left, schema, meta)? else {
+                return None;
+            };
+            Some([
+                Value::UInt64(0),
+                Value::UInt64(hi.min(divisor.checked_sub(1)?)),
+            ])
         }
-        EvalExpr::Arith { op: op @ (ArithmeticOp::Plus | ArithmeticOp::Minus), left, right, call }
-            if *call.result_type() == DataType::Float64 => {
+        EvalExpr::Arith {
+            op: op @ (ArithmeticOp::Plus | ArithmeticOp::Minus),
+            left,
+            right,
+            call,
+        } if *call.result_type() == DataType::Float64 => {
             let [lo, hi] = numeric_bounds(left, schema, meta)?;
             let [mut a, mut b] = numeric_bounds(right, schema, meta)?;
-            if *op == ArithmeticOp::Minus { std::mem::swap(&mut a, &mut b); }
+            if *op == ArithmeticOp::Minus {
+                std::mem::swap(&mut a, &mut b);
+            }
             let bounds = [call.apply(&[lo, a]).ok()?, call.apply(&[hi, b]).ok()?];
-            bounds.iter().all(|v| matches!(v, Value::Float64(f) if f.is_finite())).then_some(bounds)
+            bounds
+                .iter()
+                .all(|v| matches!(v, Value::Float64(f) if f.is_finite()))
+                .then_some(bounds)
         }
         _ => None,
     }
@@ -503,9 +564,11 @@ fn read_stages(
             }
             // A point seek already restricts the earlier key columns. Checking its
             // final component first can avoid opening the other predicate streams.
-            let suffix_first = |stage: &ReadStage| !point_suffix.is_some_and(|p| stage.positions.contains(&p));
+            let suffix_first =
+                |stage: &ReadStage| !point_suffix.is_some_and(|p| stage.positions.contains(&p));
             stages.sort_by(|a, b| {
-                suffix_first(a).cmp(&suffix_first(b))
+                suffix_first(a)
+                    .cmp(&suffix_first(b))
                     .then_with(|| a.bytes_per_row.total_cmp(&b.bytes_per_row))
             });
         }
@@ -607,9 +670,15 @@ impl<'a> PartsCursor<'a> {
         }
     }
 
+    /** Restrict a single-part cursor to one granule. */
     pub(crate) fn restrict_granule(&mut self, granule: u64) {
+        self.restrict_granules(granule..granule + 1);
+    }
+
+    /** Restrict a single-part cursor to a contiguous granule range for bounded sampling. */
+    pub(crate) fn restrict_granules(&mut self, granules: Range<u64>) {
         let part = self.parts.next().expect("single base part").0;
-        self.parts = vec![(part, PartSelection::Granules(Some(granule..granule + 1)))].into_iter();
+        self.parts = vec![(part, PartSelection::Granules(Some(granules)))].into_iter();
     }
 
     pub(crate) fn use_probe_read_ahead(&mut self, enabled: bool) {
@@ -674,17 +743,20 @@ impl<'a> PartsCursor<'a> {
             ReadAhead::Sequential
         };
         let reader = match (&self.shared_files, &selection) {
-            (Some(task), PartSelection::TaskGranules { span, range, .. }) => self.source
+            (Some(task), PartSelection::TaskGranules { span, range, .. }) => self
+                .source
                 .open_shared(part.name, &shape.def, &shape.key, &task.shared, *span)?
                 .with_shared_files(task.shared.clone(), *span, range.clone()),
             _ => self.source.open(part.name, &shape.def, &shape.key)?,
-        }.with_read_ahead(mode);
+        }
+        .with_read_ahead(mode);
         let predicate = self.prewhere.as_deref();
-        let predicate = match predicate.and_then(|expr| part_predicate(expr, &self.schema, reader.meta())) {
-            Some(false) => return Ok(true),
-            Some(true) => None,
-            None => predicate,
-        };
+        let predicate =
+            match predicate.and_then(|expr| part_predicate(expr, &self.schema, reader.meta())) {
+                Some(false) => return Ok(true),
+                Some(true) => None,
+                None => predicate,
+            };
         let mask = self.source.mask(&part)?;
         let (chosen, selected) = match selection {
             PartSelection::Granules(range) => (range.map(|range| vec![range]), None),
@@ -1002,14 +1074,20 @@ fn prepare_granule(
                 .collect::<Vec<_>>();
             observer.granule_columns_read(&schema.shape.def.name, &positions);
         }
-        if stage == 0 && let Some(rank) = &rank {
+        if stage == 0
+            && let Some(rank) = &rank
+        {
             let rows = selection.len(physical);
-            let column = if let Some(i) = scan.columns.stored
+            let column = if let Some(i) = scan
+                .columns
+                .stored
                 .iter()
                 .position(|column| column.position == rank.leading)
             {
                 Column::new(Arc::clone(&scan.values[i])).selected(selection.clone())
-            } else if let Some((_, value)) = scan.columns.constants
+            } else if let Some((_, value)) = scan
+                .columns
+                .constants
                 .iter()
                 .find(|(position, _)| *position == rank.leading)
             {
@@ -1019,7 +1097,9 @@ fn prepare_granule(
                     rows,
                 )
             } else {
-                return Err(coordinator_types::Error::internal("missing leading sort column"));
+                return Err(coordinator_types::Error::internal(
+                    "missing leading sort column",
+                ));
             };
             let matching = rank.visitor.leading_rows(&column, rank.threshold)?;
             selection = selection.select(&matching, physical);
@@ -1171,11 +1251,22 @@ fn append_granule(
     let mut reserve = scan.rows;
     if base == 0 {
         for &next in &scan.granules.selected[scan.granules.next..] {
-            if reserve >= target { break; }
+            if reserve >= target {
+                break;
+            }
             reserve += scan.reader.granule_rows(next);
         }
     }
-    read_granule_columns(scan, granule, 0..scan.columns.stored.len(), base, reserve, true, None, through)?;
+    read_granule_columns(
+        scan,
+        granule,
+        0..scan.columns.stored.len(),
+        base,
+        reserve,
+        true,
+        None,
+        through,
+    )?;
     if let Some(observer) = observer {
         let positions = scan
             .columns
@@ -1296,9 +1387,12 @@ impl PartsCursor<'_> {
                         self.observer,
                         scan,
                         granule,
-                        rank.zip(threshold.as_ref()).map(|((leading, visitor), threshold)| {
-                            RankSelection { leading, threshold, visitor }
-                        }),
+                        rank.zip(threshold.as_ref())
+                            .map(|((leading, visitor), threshold)| RankSelection {
+                                leading,
+                                threshold,
+                                visitor,
+                            }),
                     )?;
                     continue;
                 }
@@ -1388,12 +1482,16 @@ impl PartsCursor<'_> {
             };
             let mut block = scan_block(scan, &self.schema.shape.def, schema, selection, selected)?;
             if dense {
-                for predicate in scan.stages.iter().filter_map(|stage| stage.predicate.as_ref()) {
+                for predicate in scan
+                    .stages
+                    .iter()
+                    .filter_map(|stage| stage.predicate.as_ref())
+                {
                     if block.rows() == 0 {
                         break;
                     }
-                    let selection = coordinator_expr::eval_block_prewhere(predicate, &block)?
-                        .true_selection();
+                    let selection =
+                        coordinator_expr::eval_block_prewhere(predicate, &block)?.true_selection();
                     if !matches!(selection, RowSelection::All) {
                         block = block.selected(selection)?;
                     }
@@ -1870,7 +1968,9 @@ impl GranuleBatches {
         let remaining = &remaining[tail as usize..];
         Some(ReadWindow {
             end: granule + 1 + tail,
-            next: remaining.first().map(|&first| (first, first + count(first, remaining))),
+            next: remaining
+                .first()
+                .map(|&first| (first, first + count(first, remaining))),
         })
     }
 
@@ -2396,7 +2496,10 @@ impl VectorMorsels {
         held.grow(match_bytes)?;
         let mut scored = BTreeMap::new();
         for candidate in matches {
-            if removed.as_ref().is_some_and(|mask| mask.contains(candidate.row)) {
+            if removed
+                .as_ref()
+                .is_some_and(|mask| mask.contains(candidate.row))
+            {
                 continue;
             }
             if let Some(observer) = &self.observer {

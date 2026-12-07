@@ -6,7 +6,7 @@ use std::fmt;
 use url::Url;
 
 /** The native TCP port used when the connection string omits it. */
-pub const DEFAULT_PORT: u16 = 7400;
+pub const DEFAULT_PORT: u16 = 24700;
 
 /**
  * A validated connection string with decoded credentials and a socket-ready address.
@@ -46,7 +46,7 @@ impl ConnectionString {
      * fragments, repeated or unknown parameters, and invalid UTF-8 percent encoding.
      * Diagnostics never include the input string or its password.
      */
-    pub fn parse(input: &str, default_port: u16) -> Result<Self, Error> {
+    pub(crate) fn parse(input: &str, default_port: u16) -> Result<Self, Error> {
         let password_given = check_userinfo(input)?;
         check_path(input)?;
         let url = Url::parse(input).map_err(|_| invalid("invalid connection string"))?;
@@ -83,7 +83,9 @@ impl ConnectionString {
                         return Err(invalid("connection string parameter tls_ca is repeated"));
                     }
                     if value.is_empty() {
-                        return Err(invalid("connection string parameter tls_ca must not be empty"));
+                        return Err(invalid(
+                            "connection string parameter tls_ca must not be empty",
+                        ));
                     }
                     tls_ca = Some(std::path::PathBuf::from(value.as_ref()));
                 }
@@ -91,7 +93,9 @@ impl ConnectionString {
             }
         }
         if tls_ca.is_some() && !tls {
-            return Err(invalid("connection string parameter tls_ca requires tls=true"));
+            return Err(invalid(
+                "connection string parameter tls_ca requires tls=true",
+            ));
         }
 
         let user = if url.username().is_empty() {
@@ -136,7 +140,10 @@ impl ConnectionString {
 
     /** Host without the port or IPv6 brackets, used for TLS certificate verification. */
     pub fn host(&self) -> &str {
-        let host = self.address.rsplit_once(':').map_or(self.address.as_str(), |(host, _)| host);
+        let host = self
+            .address
+            .rsplit_once(':')
+            .map_or(self.address.as_str(), |(host, _)| host);
         host.strip_prefix('[')
             .and_then(|host| host.strip_suffix(']'))
             .unwrap_or(host)
@@ -284,7 +291,7 @@ mod tests {
             "coordinatordb://localhost/default",
         ] {
             let parsed = ConnectionString::parse(input, DEFAULT_PORT).unwrap();
-            assert_eq!(parsed.address, "localhost:7400");
+            assert_eq!(parsed.address, "localhost:24700");
             assert_eq!(parsed.user, "default");
             assert_eq!(parsed.password(), "");
             assert!(!parsed.has_password());

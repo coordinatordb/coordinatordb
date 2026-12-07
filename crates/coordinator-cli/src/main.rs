@@ -49,7 +49,7 @@
  * 2026.10.22 18:44:22.729784 [ 37071306 ] {} <Information> Application: OS name: Darwin
  * 2026.10.22 18:44:22.729878 [ 37071306 ] {} <Information> Application: Available RAM: 16.00 GiB (17179869184 bytes)
  * 2026.10.22 18:44:22.729896 [ 37071306 ] {} <Information> Application: Opening database /path/to/target/release/data
- * 2026.10.22 18:44:22.772438 [ 37071306 ] {} <Information> Application: Listening for native protocol (tcp): 127.0.0.1:7400
+ * 2026.10.22 18:44:22.772438 [ 37071306 ] {} <Information> Application: Listening for native protocol (tcp): 127.0.0.1:24700
  * 2026.10.22 18:44:22.772922 [ 37071306 ] {} <Information> Application: Ready for connections.
  *
  * $ echo "SELECT 1 + 1 AS two;" | coordinator-db client

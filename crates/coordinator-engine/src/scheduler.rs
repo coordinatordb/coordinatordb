@@ -9,6 +9,7 @@
  */
 
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::ThreadId;
 use std::time::Duration;
 
 use crate::background;
@@ -28,7 +29,7 @@ pub(crate) struct ScheduledTask {
 #[derive(Default)]
 struct TaskState {
     cancelled: bool,
-    running: bool,
+    running_thread: Option<ThreadId>,
     queued_now: bool,
     generation: u64,
 }
@@ -77,7 +78,7 @@ impl ScheduledHandle {
             return;
         }
         state.queued_now = true;
-        if !state.running {
+        if state.running_thread.is_none() {
             state.generation = state.generation.wrapping_add(1);
             let generation = state.generation;
             drop(state);
@@ -87,18 +88,25 @@ impl ScheduledHandle {
 
     /**
      * Cancel future executions, wait for any in-flight tick to finish, and drop the
-     * closure immediately. Safe to call more than once.
+     * closure immediately. Safe to call more than once and safe to call from inside the
+     * running callback itself (avoids self-deadlock by deferring callback drop to the
+     * running tick's cleanup guard).
      */
     pub fn stop(&self) {
+        let current = std::thread::current().id();
         let mut state = self
             .task
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let on_running_thread = state.running_thread == Some(current);
         state.cancelled = true;
         state.queued_now = false;
         state.generation = state.generation.wrapping_add(1);
-        while state.running {
+        if on_running_thread {
+            return;
+        }
+        while state.running_thread.is_some() {
             state = self
                 .task
                 .done
@@ -142,11 +150,7 @@ impl Drop for ScheduledHandle {
  * An RAII [`ScheduledHandle`] that keeps the periodic schedule active until stopped or
  * dropped.
  */
-pub fn schedule_periodic<F>(
-    name: &'static str,
-    interval: Duration,
-    callback: F,
-) -> ScheduledHandle
+pub fn schedule_periodic<F>(name: &'static str, interval: Duration, callback: F) -> ScheduledHandle
 where
     F: Fn() + Send + Sync + 'static,
 {
@@ -175,23 +179,32 @@ pub(crate) fn run_scheduled(task: Arc<ScheduledTask>, expected_gen: u64, immedia
         if immediate {
             state.queued_now = false;
         }
-        if state.running {
+        if state.running_thread.is_some() {
             if immediate {
                 state.queued_now = true;
             }
             return;
         }
-        state.running = true;
+        state.running_thread = Some(std::thread::current().id());
     }
 
-    // Run under a panic guard so `running` is always cleared and `stop()` never hangs.
+    // Run under a panic guard so `running_thread` is always cleared and `stop()` never hangs.
+    // Declared BEFORE `cb_guard` so `cb_guard` drops first, allowing this guard to release
+    // the callback if `stop()` was invoked from inside the callback thread.
     struct RunningGuard<'a>(&'a Arc<ScheduledTask>);
     impl Drop for RunningGuard<'_> {
         fn drop(&mut self) {
             let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.running = false;
+            state.running_thread = None;
             self.0.done.notify_all();
             if state.cancelled {
+                drop(state);
+                let _ = self
+                    .0
+                    .callback
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
                 return;
             }
             state.generation = state.generation.wrapping_add(1);

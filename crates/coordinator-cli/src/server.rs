@@ -218,13 +218,13 @@ pub(crate) struct Admission {
  * # Examples
  *
  * ```text
- * $ coordinator-db serve --addr 127.0.0.1:7400
+ * $ coordinator-db serve --addr 127.0.0.1:24700
  * 2026.10.22 18:44:22.729326 [ 37071306 ] {} <Information> Application: Starting CoordinatorDB 0.1.0
  * ...
- * $ coordinator-db serve --addr 127.0.0.1:7400   # while the first one runs
+ * $ coordinator-db serve --addr 127.0.0.1:24700   # while the first one runs
  * 2026.10.22 18:45:01.104221 [ 37071422 ] {} <Information> Application: Starting CoordinatorDB 0.1.0
  * ...
- * 2026.10.22 18:45:01.104810 [ 37071422 ] {} <Fatal> Application: CoordinatorDB::Exception [code=3000 name=IO_ERROR]: cannot listen on 127.0.0.1:7400: Address already in use (os error 48)
+ * 2026.10.22 18:45:01.104810 [ 37071422 ] {} <Fatal> Application: CoordinatorDB::Exception [code=3000 name=IO_ERROR]: cannot listen on 127.0.0.1:24700: Address already in use (os error 48)
  * ```
  */
 pub fn serve(
@@ -256,6 +256,7 @@ pub fn serve(
         max_segment_size: values.max_segment_size,
         recovery_journal: values.recovery_journal.clone(),
         client_history: values.client_history.clone(),
+        block_private_url_networks: true,
     };
     if let Some(config) = &config {
         log::init(&config.logger)?;
@@ -391,9 +392,7 @@ fn listen(
         listener.local_addr()?,
         &database,
         !users.is_empty(),
-        native_tls
-            .as_ref()
-            .and_then(|_| tls.certificate.clone()),
+        native_tls.as_ref().and_then(|_| tls.certificate.clone()),
         http.max_playground_file_size,
     )?;
     let _http_server = match http_listener {
@@ -521,7 +520,7 @@ fn default_config() -> CliResult<Option<PathBuf>> {
 
 /**
  * The default database directory: the directory of the running `coordinator-db`
- * executable, so `data-1` lives right beside the binary whatever the current
+ * executable, so `data-1.cdb` lives right beside the binary whatever the current
  * directory is.
  *
  * # Errors
@@ -784,75 +783,75 @@ fn greet(
                 authentication.as_ref().err().map(Error::error_code),
             );
             match authentication {
-            Err(error) => error,
-            Ok(()) => match Connection::open_with_context(&context) {
-                Ok(mut db) => {
-                    let access: Arc<dyn coordinator::SelectAccess> = users.clone();
-                    db.set_select_access(access);
-                    let current = if current.is_empty() {
-                        "default"
-                    } else {
-                        current
-                    };
-                    if let Err(error) = db.execute(&format!(
-                        "USE {}",
-                        coordinator_sql::quote_identifier(current)
-                    )) {
+                Err(error) => error,
+                Ok(()) => match Connection::open_with_context(&context) {
+                    Ok(mut db) => {
+                        let access: Arc<dyn coordinator::SelectAccess> = users.clone();
+                        db.set_select_access(access);
+                        let current = if current.is_empty() {
+                            "default"
+                        } else {
+                            current
+                        };
+                        if let Err(error) = db.execute(&format!(
+                            "USE {}",
+                            coordinator_sql::quote_identifier(current)
+                        )) {
+                            write_frame_with_limit(
+                                stream,
+                                &refuse(peer, &error, max_message_size),
+                                max_message_size,
+                            )?;
+                            return Ok(None);
+                        }
                         write_frame_with_limit(
                             stream,
-                            &refuse(peer, &error, max_message_size),
+                            &hello_response(VERSION, current, max_message_size as u32),
                             max_message_size,
                         )?;
-                        return Ok(None);
-                    }
-                    write_frame_with_limit(
-                        stream,
-                        &hello_response(VERSION, current, max_message_size as u32),
-                        max_message_size,
-                    )?;
-                    let connection = addresses.and_then(|(peer_address, local_address)| {
-                        connections.register(
-                            peer_address,
-                            local_address,
-                            client_name,
-                            client_version,
-                            user,
-                            connected_time,
-                        )
-                    });
-                    let process_client = addresses
-                        .map(|(peer_address, local_address)| {
-                            client_info(
+                        let connection = addresses.and_then(|(peer_address, local_address)| {
+                            connections.register(
                                 peer_address,
                                 local_address,
                                 client_name,
                                 client_version,
                                 user,
-                                ClientMetadata {
-                                    os_user,
-                                    client_hostname,
-                                    client_agent,
-                                    client_revision,
-                                },
+                                connected_time,
                             )
-                        })
-                        .unwrap_or_default();
-                    return Ok(Some(ClientSession {
-                        db,
-                        connection,
-                        process_client,
-                        user: user.to_owned(),
-                        playground,
-                        browser: client_name == "CoordinatorDB Playground",
-                        disconnect: stream.socket()?,
-                        error_query: None,
-                        wrote_history: false,
-                    }));
-                }
-                Err(error) => error.with_context(format!("cannot open {}", database.display())),
-            },
+                        });
+                        let process_client = addresses
+                            .map(|(peer_address, local_address)| {
+                                client_info(
+                                    peer_address,
+                                    local_address,
+                                    client_name,
+                                    client_version,
+                                    user,
+                                    ClientMetadata {
+                                        os_user,
+                                        client_hostname,
+                                        client_agent,
+                                        client_revision,
+                                    },
+                                )
+                            })
+                            .unwrap_or_default();
+                        return Ok(Some(ClientSession {
+                            db,
+                            connection,
+                            process_client,
+                            user: user.to_owned(),
+                            playground,
+                            browser: client_name == "CoordinatorDB Playground",
+                            disconnect: stream.socket()?,
+                            error_query: None,
+                            wrote_history: false,
+                        }));
+                    }
+                    Err(error) => error.with_context(format!("cannot open {}", database.display())),
+                },
             }
-        },
+        }
         Ok(Request::Hello { protocol, .. }) => Error::new(
             ErrorCode::ProtocolError,
             format!(
@@ -1423,14 +1422,7 @@ fn run_query(
         Err(error) => (false, Some(error.error_code())),
     };
     crate::audit::query(
-        "native",
-        user,
-        peer,
-        id,
-        statement,
-        success,
-        error_code,
-        elapsed,
+        "native", user, peer, id, statement, success, error_code, elapsed,
     );
     match outcome {
         Ok((payload, rows)) => {

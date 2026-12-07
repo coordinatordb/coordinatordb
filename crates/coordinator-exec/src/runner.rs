@@ -39,11 +39,7 @@ impl StreamingExecutor {
         catalog: &'a dyn Catalog,
         storage: StorageSet<'a>,
     ) -> Result<Box<dyn crate::BlockCursor + 'a>> {
-        let env = Env {
-            catalog,
-            storage: storage.into_view(),
-            plan,
-        };
+        let env = Env::new(catalog, storage.into_view(), plan);
         let blocks = if let Some(blocks) = crate::ops::block::build(&plan.root, env, EMPTY_OUTER)? {
             blocks
         } else {
@@ -70,9 +66,15 @@ impl Executor for StreamingExecutor {
             let inner = build_dml(&plan.root, catalog, storage, plan, EMPTY_OUTER)?;
             return Ok(Box::new(StatementRoot::new(inner)));
         }
-        Ok(Box::new(BlockRowsCursor::new(
-            self.execute_blocks(plan, catalog, storage)?,
-        )))
+        let env = Env::new(catalog, storage.into_view(), plan);
+        if let Some(blocks) = crate::ops::block::build(&plan.root, env, EMPTY_OUTER)? {
+            Ok(Box::new(BlockRowsCursor::new(Box::new(
+                crate::statement::StatementBlockRoot::new(blocks),
+            ))))
+        } else {
+            let rows = build_cursor(&plan.root, env, EMPTY_OUTER)?;
+            Ok(Box::new(StatementRoot::new(rows)))
+        }
     }
 }
 

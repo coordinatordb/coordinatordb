@@ -58,7 +58,7 @@ fn path_text(dir: &Path) -> String {
     if let Ok(canon) = std::fs::canonicalize(dir) {
         return format!("{}/", canon.to_string_lossy());
     }
-    // Virtual paths inside `data-1` do not exist as OS directories: canonicalize the
+    // Virtual paths inside `data-1.cdb` do not exist as OS directories: canonicalize the
     // existing database root ancestor and append the remaining virtual components.
     let mut tail = Vec::new();
     let mut cur = dir;
@@ -475,9 +475,9 @@ fn uncompressed_sizes_and_on_read_counts_come_from_parts() {
     run(
         &mut db,
         &[
-            "CREATE TABLE mt(k UInt64) ENGINE = MergeColumns ORDER BY k SETTINGS index_step = 1",
+            "CREATE TABLE mt(k UInt64, v UInt64) ENGINE = MergeColumns ORDER BY k SETTINGS index_step = 1",
             "SYSTEM STOP MERGES mt",
-            "INSERT INTO mt SELECT number FROM numbers(10)",
+            "INSERT INTO mt SELECT number, number FROM numbers(10)",
         ],
     );
     assert_eq!(
@@ -485,12 +485,12 @@ fn uncompressed_sizes_and_on_read_counts_come_from_parts() {
             &mut db,
             "SELECT uncompressed_bytes, reference_count FROM system.data_parts WHERE table_name = 'mt'",
         ),
-        ["80|1"]
+        ["160|1"]
     );
     assert_eq!(
         rows(
             &mut db,
-            "SELECT uncompressed_bytes FROM system.column_catalog WHERE table_name = 'mt'",
+            "SELECT uncompressed_bytes FROM system.column_catalog WHERE table_name = 'mt' AND column_name = 'k'",
         ),
         ["80"]
     );
@@ -499,11 +499,11 @@ fn uncompressed_sizes_and_on_read_counts_come_from_parts() {
             &mut db,
             "SELECT uncompressed_bytes FROM system.table_catalog WHERE table_name = 'mt'",
         ),
-        ["80"]
+        ["160"]
     );
     run(
         &mut db,
-        &["CHANGE TABLE mt UPDATE k = k + 10 WHERE k = 0 SETTINGS wait_for_mutations = 0"],
+        &["CHANGE TABLE mt UPDATE v = v + 10 WHERE k = 0 SETTINGS wait_for_mutations = 0"],
     );
     assert_eq!(
         rows(
@@ -516,7 +516,7 @@ fn uncompressed_sizes_and_on_read_counts_come_from_parts() {
         &mut db,
         &[
             "SYSTEM START MERGES mt",
-            "CHANGE TABLE mt UPDATE k = k WHERE 0 SETTINGS wait_for_mutations = 2",
+            "CHANGE TABLE mt UPDATE v = v WHERE 0 SETTINGS wait_for_mutations = 2",
         ],
     );
     assert_eq!(
@@ -1045,7 +1045,10 @@ fn client_history_is_a_mergecolumns_log_table_with_ttl_and_flush() {
             "SELECT entry_id, user_name, database_name, command FROM system.client_history \
              WHERE user_name = 'alice' ORDER BY entry_id"
         ),
-        ["1|alice|default|SELECT 1", r"2|alice|default|SELECT 2,\n  3"]
+        [
+            "1|alice|default|SELECT 1",
+            r"2|alice|default|SELECT 2,\n  3"
+        ]
     );
     db.execute("SYSTEM FLUSH LOGS system.client_history")
         .expect("flush client_history");
@@ -1067,7 +1070,10 @@ fn client_history_is_a_mergecolumns_log_table_with_ttl_and_flush() {
     );
     let definition = rows(&mut db, "SHOW CREATE TABLE system.client_history");
     assert_eq!(definition.len(), 1);
-    assert!(definition[0].contains("ENGINE = MergeColumns"), "{definition:?}");
+    assert!(
+        definition[0].contains("ENGINE = MergeColumns"),
+        "{definition:?}"
+    );
     assert!(
         definition[0].contains("ORDER BY (user_name, entry_id)"),
         "{definition:?}"
@@ -1086,7 +1092,10 @@ fn client_history_is_a_mergecolumns_log_table_with_ttl_and_flush() {
     );
     db.execute("TRUNCATE TABLE system.client_history")
         .expect("truncate client_history");
-    assert_eq!(rows(&mut db, "SELECT count() FROM system.client_history"), ["0"]);
+    assert_eq!(
+        rows(&mut db, "SELECT count() FROM system.client_history"),
+        ["0"]
+    );
 }
 
 #[test]

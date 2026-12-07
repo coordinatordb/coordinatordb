@@ -86,36 +86,48 @@ fn merge_scans<'a>(left: InputScan<'a>, right: InputScan<'a>) -> InputScan<'a> {
     (left.0.or(right.0), left.1 && right.1, left.2 + right.2)
 }
 
-fn input_scan(node: &PlanNode) -> InputScan<'_> {
+fn input_scan<'a>(node: &'a PlanNode, ctes: &'a [CtePlan]) -> InputScan<'a> {
     match node {
         PlanNode::Input { columns } => (Some(columns), true, 1),
+        PlanNode::CteScan { id, .. } => match ctes.get(*id) {
+            Some(CtePlan::Materialized { body, .. }) => input_scan(body, ctes),
+            Some(CtePlan::Recursive { seed, step, .. }) => {
+                let mut scan = merge_scans(input_scan(seed, ctes), input_scan(step, ctes));
+                scan.1 = false;
+                scan
+            }
+            None => (None, true, 0),
+        },
         PlanNode::Filter { input, .. }
         | PlanNode::Expand { input, .. }
         | PlanNode::Project { input, .. }
-        | PlanNode::Parallel { input } => input_scan(input),
-        PlanNode::Insert(insert) => input_scan(&insert.source),
+        | PlanNode::Parallel { input } => input_scan(input, ctes),
+        PlanNode::Insert(insert) => input_scan(&insert.source, ctes),
         PlanNode::Sort { input, .. }
         | PlanNode::Limit { input, .. }
         | PlanNode::Distinct { input, .. }
         | PlanNode::Loop { input, .. } => {
-            let scan = input_scan(input);
+            let scan = input_scan(input, ctes);
             (scan.0, false, scan.2)
         }
         PlanNode::Aggregate(aggregate) => {
-            let scan = input_scan(&aggregate.input);
+            let scan = input_scan(&aggregate.input, ctes);
             (scan.0, false, scan.2)
         }
         PlanNode::Window(window) => {
-            let scan = input_scan(&window.input);
+            let scan = input_scan(&window.input, ctes);
             (scan.0, false, scan.2)
         }
         PlanNode::Join(join) => {
-            let mut scan = merge_scans(input_scan(&join.left), input_scan(&join.right));
+            let mut scan = merge_scans(input_scan(&join.left, ctes), input_scan(&join.right, ctes));
             scan.1 = false;
             scan
         }
         PlanNode::SetOp(setop) => {
-            let mut scan = merge_scans(input_scan(&setop.left), input_scan(&setop.right));
+            let mut scan = merge_scans(
+                input_scan(&setop.left, ctes),
+                input_scan(&setop.right, ctes),
+            );
             scan.1 = false;
             scan
         }
@@ -128,20 +140,9 @@ fn scan_inputs<'a>(
     ctes: &'a [CtePlan],
     subqueries: &'a [SubPlan],
 ) -> InputScan<'a> {
-    let mut result = input_scan(root);
-    for cte in ctes {
-        let scan = match cte {
-            CtePlan::Materialized { body, .. } => input_scan(body),
-            CtePlan::Recursive { seed, step, .. } => {
-                let mut scan = merge_scans(input_scan(seed), input_scan(step));
-                scan.1 = false;
-                scan
-            }
-        };
-        result = merge_scans(result, scan);
-    }
+    let mut result = input_scan(root, ctes);
     for subquery in subqueries {
-        let mut scan = input_scan(&subquery.plan);
+        let mut scan = input_scan(&subquery.plan, ctes);
         scan.1 = false;
         result = merge_scans(result, scan);
     }

@@ -24,7 +24,7 @@
  * ```text
  * $ coordinator-db client --tcp 'coordinatordb://default@localhost/default'
  * coordinator-db client version 0.1.0 (official build).
- * Connecting to 127.0.0.1:7400.
+ * Connecting to 127.0.0.1:24700.
  * Connected to coordinator-db server version 0.1.0.
  * coordinator-db SQL console. Type help for commands.
  * data> SELECT 1 AS one
@@ -796,8 +796,8 @@ impl HistoryTransport for Session {
                 .map(|entries| entries.into_iter().map(str::to_owned).collect())
                 .ok_or_else(|| OneLine(invalid_response()).to_string()),
             Some((&STATUS_ERROR, body)) => {
-                let (_, text) = decode_error(body)
-                    .ok_or_else(|| OneLine(invalid_response()).to_string())?;
+                let (_, text) =
+                    decode_error(body).ok_or_else(|| OneLine(invalid_response()).to_string())?;
                 Err(OneLine(text).to_string())
             }
             _ => Err(OneLine(invalid_response()).to_string()),
@@ -856,8 +856,8 @@ impl HistoryTransport for Session {
         match response.split_first() {
             Some((&STATUS_OK, [])) => Ok(()),
             Some((&STATUS_ERROR, body)) => {
-                let (_, text) = decode_error(body)
-                    .ok_or_else(|| OneLine(invalid_response()).to_string())?;
+                let (_, text) =
+                    decode_error(body).ok_or_else(|| OneLine(invalid_response()).to_string())?;
                 Err(OneLine(text).to_string())
             }
             _ => Err(OneLine(invalid_response()).to_string()),
@@ -913,9 +913,8 @@ fn highlight_sql(line: &str) -> Cow<'_, str> {
     use coordinator_sql::TokenKind;
 
     let parsed = coordinator_sql::tokenize_lossy(line);
-    let keyword_mask = coordinator_sql::highlight_keywords(
-        &line[..parsed.error_start.unwrap_or(line.len())],
-    );
+    let keyword_mask =
+        coordinator_sql::highlight_keywords(&line[..parsed.error_start.unwrap_or(line.len())]);
     let mut highlighted = String::with_capacity(line.len() + 64);
     let mut offset = 0;
     for (index, token) in parsed.tokens.iter().enumerate() {
@@ -945,9 +944,7 @@ fn highlight_sql(line: &str) -> Cow<'_, str> {
     if let Some(start) = parsed.error_start {
         let rest = &line[start..];
         let style = match rest.as_bytes() {
-            [b'\'' | b'$', ..] | [b'x' | b'X' | b'b' | b'B', b'\'', ..] => {
-                Some("\x1b[38;5;124m")
-            }
+            [b'\'' | b'$', ..] | [b'x' | b'X' | b'b' | b'B', b'\'', ..] => Some("\x1b[38;5;124m"),
             [b'"' | b'`', ..] => None,
             _ => Some("\x1b[38;5;203m"),
         };

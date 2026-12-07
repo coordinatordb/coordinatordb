@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -6,9 +6,60 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use coordinator::ErrorCode;
 use coordinator_blocks::{HEADER_SIZE, read_block};
 use coordinator_engine::{Engine, EngineRegistry, builtin_registry};
+use coordinator_files::{DatabaseDir, FileStore};
 use coordinator_types::Value;
 
 use super::{ENGINE_NAME, TestLog};
+
+/** A virtual file path inside a segmented `DatabaseDir` (`data-N.cdb`). */
+struct StoredFile {
+    database: PathBuf,
+    rel: String,
+}
+
+impl StoredFile {
+    fn read(&self) -> Vec<u8> {
+        let store = DatabaseDir::open(&self.database).expect("open store");
+        let file = store.open_read(&self.rel).expect("the column file");
+        let len = file.len().expect("file len") as usize;
+        let mut buf = vec![0u8; len];
+        if len > 0 {
+            file.read_exact_at(&mut buf, 0).expect("read column file");
+        }
+        buf
+    }
+
+    fn write(&self, bytes: &[u8]) {
+        let store = DatabaseDir::open(&self.database).expect("open store");
+        let file = store.create(&self.rel).expect("create file");
+        file.write_all_at(bytes, 0).expect("write file");
+        file.sync().expect("sync file");
+    }
+
+    fn set_len(&self, len: u64) {
+        let store = DatabaseDir::open(&self.database).expect("open store");
+        let file = store.open(&self.rel).expect("open file");
+        file.set_len(len).expect("cut the file");
+        file.sync().expect("sync file");
+    }
+
+    fn exists(&self) -> bool {
+        DatabaseDir::open(&self.database)
+            .and_then(|store| store.exists(&self.rel))
+            .unwrap_or(false)
+    }
+
+    fn with_file_name(&self, name: &str) -> Self {
+        let rel = match self.rel.rsplit_once('/') {
+            Some((parent, _)) => format!("{parent}/{name}"),
+            None => name.to_owned(),
+        };
+        Self {
+            database: self.database.clone(),
+            rel,
+        }
+    }
+}
 
 /** A database directory under the temp dir, removed on drop. */
 struct TempDb(PathBuf);
@@ -36,18 +87,21 @@ impl TempDb {
 
     /**
      * The file of the column at `position` of the database's one `TestLog` table: its
-     * catalog UUID directory.
+     * catalog UUID directory inside `data-N.cdb`.
      */
-    fn column_file(&self, position: usize) -> PathBuf {
+    fn column_file(&self, position: usize) -> StoredFile {
         let mut db = self.open();
         let result = db.query("SELECT to_string(uuid) FROM system.table_catalog WHERE database_name = 'default' AND object_name = 't'").unwrap();
         let Value::String(uuid) = &result.rows[0][0] else {
             panic!("UUID text")
         };
-        let dirs = [self.0.join(coordinator_types::table_data_path(
+        let table_dir = coordinator_types::table_data_path(
             coordinator_types::parse_uuid(std::str::from_utf8(uuid).unwrap()).unwrap(),
-        ))];
-        dirs[0].join(format!("c{position}.bin"))
+        );
+        StoredFile {
+            database: self.0.clone(),
+            rel: format!("{table_dir}/c{position}.bin"),
+        }
     }
 }
 
@@ -81,8 +135,8 @@ fn fails(db: &mut Box<dyn Engine>, sql: &str) -> (ErrorCode, String) {
 }
 
 /** The row counts of the blocks of the column file at `path`, in order. */
-fn block_rows(path: &Path) -> Vec<u32> {
-    let bytes = std::fs::read(path).expect("the column file");
+fn block_rows(path: &StoredFile) -> Vec<u32> {
+    let bytes = path.read();
     let mut at = 0;
     let mut counts = Vec::new();
     while at < bytes.len() {
@@ -191,9 +245,9 @@ fn a_flipped_byte_reads_as_a_checksum_mismatch() {
         .expect("insert");
     drop(db);
     let path = dir.column_file(1);
-    let mut bytes = std::fs::read(&path).expect("the column file");
+    let mut bytes = path.read();
     bytes[HEADER_SIZE + 2] ^= 0x10;
-    std::fs::write(&path, &bytes).expect("damage the file");
+    path.write(&bytes);
     let mut db = dir.open();
     assert_eq!(
         fails(&mut db, "SELECT * FROM t").0,
@@ -215,12 +269,8 @@ fn a_file_shorter_than_its_record_is_a_format_error() {
     db.execute("INSERT INTO t VALUES (1), (2)").expect("insert");
     drop(db);
     let path = dir.column_file(0);
-    let len = std::fs::metadata(&path).expect("the column file").len();
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&path)
-        .and_then(|f| f.set_len(len - 1))
-        .expect("cut the file");
+    let len = path.read().len() as u64;
+    path.set_len(len - 1);
     let mut db = dir.open();
     assert_eq!(fails(&mut db, "SELECT * FROM t").0, ErrorCode::FormatError);
     // A write refuses to append after the damage instead of leaving a gap.
@@ -242,15 +292,15 @@ fn recovery_cuts_what_no_record_names() {
         .expect("insert");
     drop(db);
     let path = dir.column_file(0);
-    let committed = std::fs::read(&path).expect("the column file");
+    let committed = path.read();
     // What a crash leaves: a block past the record, and a file no record names.
     let mut grown = committed.clone();
     grown.extend_from_slice(&committed);
-    std::fs::write(&path, &grown).expect("grow the file");
+    path.write(&grown);
     let stray = path.with_file_name("stray.tmp");
-    std::fs::write(&stray, b"left over").expect("a stray file");
+    stray.write(b"left over");
     let mut db = dir.open();
-    assert_eq!(std::fs::read(&path).expect("the column file"), committed);
+    assert_eq!(path.read(), committed);
     assert!(!stray.exists());
     let want = [
         vec![Value::Int64(1), Value::Null],
@@ -276,15 +326,12 @@ fn a_failed_statement_leaves_the_files_as_committed() {
     ))
     .expect("create");
     db.execute("INSERT INTO t VALUES (1)").expect("insert");
-    let committed = std::fs::read(dir.column_file(0)).expect("the column file");
+    let committed = dir.column_file(0).read();
     let err = db
         .execute("INSERT INTO t VALUES (2), (3), (4)")
         .unwrap_err();
     assert_eq!(err.error_code(), ErrorCode::CheckViolation);
-    assert_eq!(
-        std::fs::read(dir.column_file(0)).expect("the column file"),
-        committed
-    );
+    assert_eq!(dir.column_file(0).read(), committed);
     assert_eq!(rows(&mut db, "SELECT a FROM t"), ["[Int64(1)]"]);
     assert_eq!(
         rows(&mut db, "SELECT count() FROM t"),

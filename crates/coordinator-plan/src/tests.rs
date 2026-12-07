@@ -867,6 +867,7 @@ fn like_function_form_preserves_subject_and_pattern() {
             pattern,
             call,
             escape,
+            prepared: _,
         } => {
             assert!(!call.source().negated);
             assert!(escape.is_none());
@@ -1275,7 +1276,13 @@ fn from_subquery_with_leading_with_resolves_its_own_cte() {
     let (derived, _) = expect_project(&plan.root);
     let (source, projection) = expect_project(derived);
     assert!(matches!(projection, [EvalExpr::Column(0)]));
-    assert!(matches!(source, PlanNode::CteScan { id: 0, column_count: 1 }));
+    assert!(matches!(
+        source,
+        PlanNode::CteScan {
+            id: 0,
+            column_count: 1
+        }
+    ));
 }
 
 #[test]
@@ -1408,15 +1415,11 @@ fn union_compiles_to_a_setop_node() {
     assert!(!plan.mutates, "a compound SELECT is a read, not a mutation");
 }
 
-
 #[test]
 fn conditional_sum_uses_a_filtered_argument_only_for_zero_else() {
     let cat = cat_t();
-    let plan = plan_sql(
-        "SELECT sum(CASE WHEN a > 0 THEN a ELSE 0 END) FROM t",
-        &cat,
-    )
-    .expect("conditional sum plans");
+    let plan = plan_sql("SELECT sum(CASE WHEN a > 0 THEN a ELSE 0 END) FROM t", &cat)
+        .expect("conditional sum plans");
     let PlanNode::Project { input, .. } = &plan.root else {
         panic!("expected projection, got {:?}", plan.root)
     };
@@ -1443,18 +1446,18 @@ fn conditional_sum_uses_a_filtered_argument_only_for_zero_else() {
         direct_aggregate.aggregates[0].bound.return_type
     );
 
-    let plan = plan_sql(
-        "SELECT sum(CASE WHEN a > 0 THEN a ELSE 1 END) FROM t",
-        &cat,
-    )
-    .expect("nonzero ELSE keeps its case");
+    let plan = plan_sql("SELECT sum(CASE WHEN a > 0 THEN a ELSE 1 END) FROM t", &cat)
+        .expect("nonzero ELSE keeps its case");
     let PlanNode::Project { input, .. } = &plan.root else {
         panic!("expected projection")
     };
     let PlanNode::Aggregate(aggregate) = input.as_ref() else {
         panic!("expected aggregate")
     };
-    assert!(matches!(aggregate.aggregates[0].args[0], EvalExpr::Case { .. }));
+    assert!(matches!(
+        aggregate.aggregates[0].args[0],
+        EvalExpr::Case { .. }
+    ));
     assert!(aggregate.aggregates[0].filter.is_none());
 }
 

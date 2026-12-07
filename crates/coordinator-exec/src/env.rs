@@ -21,4 +21,20 @@ pub(crate) struct Env<'a> {
      * operator reads `plan.ctes[id]` the same way.
      */
     pub plan: &'a Plan,
+    /**
+     * Set while evaluating the recursive step of a row-based recursive CTE so nested
+     * `RecursiveScan` leaves stay on the row cursor instead of requesting a block frontier.
+     */
+    pub row_recursive_frontier: bool,
+}
+
+impl<'a> Env<'a> {
+    pub(crate) fn new(catalog: &'a dyn Catalog, storage: StorageView<'a>, plan: &'a Plan) -> Self {
+        Self {
+            catalog,
+            storage,
+            plan,
+            row_recursive_frontier: false,
+        }
+    }
 }

@@ -45,8 +45,21 @@ pub fn ctas_columns_with_resources(
     catalog: &dyn Catalog,
     resources: std::sync::Arc<coordinator_functions::TableFunctionBindResources>,
 ) -> Result<Vec<CtasColumn>> {
+    ctas_columns_with_access(sel, catalog, resources, crate::StatementAccess::allow_all())
+}
+
+/**
+ * Derive CTAS output columns while enforcing `access` on every table, view, dictionary,
+ * and external source referenced by `sel`.
+ */
+pub fn ctas_columns_with_access(
+    sel: &Select,
+    catalog: &dyn Catalog,
+    resources: std::sync::Arc<coordinator_functions::TableFunctionBindResources>,
+    access: crate::StatementAccess<'_>,
+) -> Result<Vec<CtasColumn>> {
     let registry = FunctionRegistry::builtins();
-    let mut ctx = PlanCtx::with_resources(&registry, catalog, resources);
+    let mut ctx = PlanCtx::with_access(&registry, catalog, resources, access);
     let rel = compile_select(&mut ctx, sel)?;
     Ok(rel
         .names

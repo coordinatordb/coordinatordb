@@ -1,8 +1,8 @@
 /*!
  * [`ContainerStore`]: an SQLite-style segmented single-file (rolling at 1 GiB) [`FileStore`].
  *
- * All database metadata and table files live inside `data-1`, rolling over to
- * `data-2`, `data-3`, ... once a segment reaches `max_segment_size`
+ * All database metadata and table files live inside `data-1.cdb`, rolling over to
+ * `data-2.cdb`, `data-3.cdb`, ... once a segment reaches `max_segment_size`
  * (default 1 GiB). Hot immutable reads bypass directory locks and OS `open(2)` calls,
  * issuing a single direct `pread(2)` into the segment file.
  */
@@ -51,7 +51,7 @@ const MAX_WRITE_SLAB: u64 = 16 * 1024 * 1024;
 /** Configuration for a [`ContainerStore`]. */
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContainerConfig {
-    /** Maximum size in bytes of each `data-N` segment file before rolling over. */
+    /** Maximum size in bytes of each `data-N.cdb` segment file before rolling over. */
     pub max_segment_size: u64,
 }
 
@@ -94,9 +94,9 @@ struct FdShard {
 }
 
 /**
- * Pool of open `data-N` file descriptors.
+ * Pool of open `data-N.cdb` file descriptors.
  *
- * Segment 1 (`data-1`) stays permanently open. Up to `fd_limit` hot overflow
+ * Segment 1 (`data-1.cdb`) stays permanently open. Up to `fd_limit` hot overflow
  * segments stay open in a sharded LRU so read paths never exhaust OS `RLIMIT_NOFILE`
  * even on multi-terabyte databases with tens of thousands of 1 GiB segments.
  */
@@ -127,12 +127,18 @@ impl SegmentPool {
 
     fn sync_state(&self, segment_id: u32) -> Arc<SegmentSyncState> {
         {
-            let map = self.sync_states.read().unwrap_or_else(PoisonError::into_inner);
+            let map = self
+                .sync_states
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
             if let Some(state) = map.get(&segment_id) {
                 return Arc::clone(state);
             }
         }
-        let mut map = self.sync_states.write().unwrap_or_else(PoisonError::into_inner);
+        let mut map = self
+            .sync_states
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         Arc::clone(map.entry(segment_id).or_default())
     }
 
@@ -251,7 +257,10 @@ impl SegmentPool {
             shard.order.retain(|&id| id != segment_id);
         }
         {
-            let mut map = self.sync_states.write().unwrap_or_else(PoisonError::into_inner);
+            let mut map = self
+                .sync_states
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
             map.remove(&segment_id);
         }
         let _ = fs::remove_file(self.dir.join(segment_file_name(segment_id)));
@@ -265,8 +274,13 @@ impl SegmentPool {
             return Ok(());
         }
         let file = self.get(segment_id)?;
-        file.sync_all()
-            .map_err(|e| fs_io_error("sync segment", &self.dir.join(segment_file_name(segment_id)), e))?;
+        file.sync_all().map_err(|e| {
+            fs_io_error(
+                "sync segment",
+                &self.dir.join(segment_file_name(segment_id)),
+                e,
+            )
+        })?;
         state.synced_gen.fetch_max(target, Ordering::Release);
         Ok(())
     }
@@ -274,7 +288,10 @@ impl SegmentPool {
     /** `fsync` every segment that has unsynced data writes. */
     fn sync_all_dirty(&self) -> Result<()> {
         let dirty_ids: Vec<u32> = {
-            let map = self.sync_states.read().unwrap_or_else(PoisonError::into_inner);
+            let map = self
+                .sync_states
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
             map.iter()
                 .filter_map(|(&id, state)| {
                     let dirty = state.dirty_gen.load(Ordering::Acquire);
@@ -345,7 +362,10 @@ struct WalState {
 
 impl WalState {
     fn current_extent(&self) -> PhysExtent {
-        *self.extents.last().expect("WAL always has at least one extent")
+        *self
+            .extents
+            .last()
+            .expect("WAL always has at least one extent")
     }
 }
 
@@ -356,9 +376,15 @@ struct ContainerState {
     tree: FsTree,
     allocator: ExtentAllocator,
     checkpoint_extents: Vec<PhysExtent>,
-    /** While a checkpoint writes to disk, freed extents wait here until the superblock flips. */
-    checkpoint_in_progress: bool,
+    /**
+     * Extents previously referenced by a durable checkpoint or flushed WAL.
+     *
+     * They are NEVER returned to `allocator` until a subsequent synced checkpoint
+     * publishes a newer superblock slot on disk without referencing them, preserving
+     * crash-recovery safety for the previous superblock and WAL.
+     */
     deferred_frees: Vec<PhysExtent>,
+    deferred_free_bytes: u64,
     wal: WalState,
 }
 
@@ -371,12 +397,22 @@ impl ContainerState {
         global
     }
 
-    /** Return freed extents to the allocator (or defer until an active checkpoint commits). */
-    fn free_extents(&mut self, extents: Vec<PhysExtent>) -> Vec<(u32, u64)> {
-        if self.checkpoint_in_progress {
-            self.deferred_frees.extend(extents);
-            return Vec::new();
+    /**
+     * Defer freeing extents that may still be referenced by the on-disk superblock
+     * checkpoint or flushed WAL until the next synced checkpoint flips the superblock.
+     */
+    fn defer_free_extents(&mut self, extents: Vec<PhysExtent>) {
+        for ext in extents {
+            self.deferred_free_bytes = self.deferred_free_bytes.saturating_add(ext.len);
+            self.deferred_frees.push(ext);
         }
+    }
+
+    /**
+     * Immediately return extents that were never published to any checkpoint or WAL
+     * (such as unused write-slab reservations or aborted allocations).
+     */
+    fn free_unpublished_extents(&mut self, extents: Vec<PhysExtent>) -> Vec<(u32, u64)> {
         let mut shrinks = Vec::new();
         for ext in extents {
             if let Some(shrink) = self.allocator.free(ext) {
@@ -476,11 +512,12 @@ impl ContainerInner {
                 let needed = encoded.len() as u64;
                 let cur_ext = state.wal.current_extent();
                 let fits_current = state.wal.cursor + needed + 8 <= cur_ext.len;
-                let hits_threshold =
-                    state.wal.total_written + needed >= state.wal.checkpoint_threshold;
+                let hits_threshold = state.wal.total_written + needed
+                    >= state.wal.checkpoint_threshold
+                    || state.deferred_free_bytes >= state.wal.checkpoint_threshold;
                 if !fits_current || hits_threshold {
                     drop(state);
-                    return self.checkpoint_under_wal_lock(sync);
+                    return self.checkpoint_under_wal_lock();
                 }
                 state.wal.pending_ops.clear();
                 state.wal.next_seq = seq;
@@ -530,27 +567,47 @@ impl ContainerInner {
      */
     fn checkpoint_now(&self) -> Result<()> {
         let _io_guard = self.wal_io_lock();
-        self.checkpoint_under_wal_lock(true)
+        self.checkpoint_under_wal_lock()
     }
 
-    fn checkpoint_under_wal_lock(&self, sync: bool) -> Result<()> {
-        // Guard ensures `checkpoint_in_progress` is cleared even if disk I/O fails midway.
-        struct CheckpointGuard<'a>(&'a ContainerInner, bool);
+    /**
+     * Write a crash-consistent checkpoint and atomically switch the alternating superblock slot.
+     *
+     * Every checkpoint enforces the full durability barrier regardless of whether it was
+     * triggered by an explicit sync or WAL rollover:
+     * 1. Write new checkpoint + zeroed WAL sentinel into freshly allocated extents.
+     * 2. `fsync` all dirty data, checkpoint, and WAL segments before touching the superblock.
+     * 3. Write the alternating superblock slot (`generation + 1`) and `fsync` `data-1.cdb`.
+     * 4. Only after the new superblock is durable, reclaim `old_checkpoint`, `old_wal`, and
+     *    the `deferred_frees` recorded prior to the checkpoint snapshot.
+     *
+     * If an I/O failure occurs before the superblock write, newly allocated unpublished extents
+     * are rolled back while previously deferred frees remain protected for the active superblock.
+     */
+    fn checkpoint_under_wal_lock(&self) -> Result<()> {
+        struct CheckpointGuard<'a> {
+            inner: &'a ContainerInner,
+            committed: bool,
+            superblock_written: bool,
+            allocated_extents: Vec<PhysExtent>,
+        }
         impl Drop for CheckpointGuard<'_> {
             fn drop(&mut self) {
-                if !self.1 {
-                    let mut state = self.0.state_write();
-                    state.checkpoint_in_progress = false;
-                    let deferred = std::mem::take(&mut state.deferred_frees);
-                    let _ = state.free_extents(deferred);
+                if !self.committed && !self.superblock_written && !self.allocated_extents.is_empty()
+                {
+                    let mut state = self.inner.state_write();
+                    let rollback = std::mem::take(&mut self.allocated_extents);
+                    let _ = state.free_unpublished_extents(rollback);
                 }
             }
         }
 
-        // 1. Serialize snapshot, defer concurrent frees, and allocate extents for checkpoint + fresh WAL.
+        // 1. Serialize snapshot, record the prefix of `deferred_frees` absent from this
+        //    snapshot, and allocate fresh extents for the checkpoint + new WAL.
         let (
             new_gen,
             snap_global_seq,
+            deferred_cutoff,
             checkpoint_bytes,
             checkpoint_extents,
             new_wal_ext,
@@ -558,8 +615,8 @@ impl ContainerInner {
             superblock,
         ) = {
             let mut state = self.state_write();
-            state.checkpoint_in_progress = true;
             let snap_global_seq = state.wal.global_seq;
+            let deferred_cutoff = state.deferred_frees.len();
             let image = state.tree.to_checkpoint(state.allocator.segment_count());
             let (bytes, crc) = image.encode();
             let (chk_exts, mut created) = state.allocator.allocate_multi(bytes.len() as u64);
@@ -579,9 +636,26 @@ impl ContainerInner {
                 checkpoint_crc32c: crc,
                 checkpoint_extents: chk_exts.clone(),
             };
-            (new_gen, snap_global_seq, bytes, chk_exts, wal_ext, created, sb)
+            (
+                new_gen,
+                snap_global_seq,
+                deferred_cutoff,
+                bytes,
+                chk_exts,
+                wal_ext,
+                created,
+                sb,
+            )
         };
-        let mut guard = CheckpointGuard(self, false);
+        let mut allocated_extents = Vec::with_capacity(checkpoint_extents.len() + 1);
+        allocated_extents.extend(checkpoint_extents.iter().copied());
+        allocated_extents.push(new_wal_ext);
+        let mut guard = CheckpointGuard {
+            inner: self,
+            committed: false,
+            superblock_written: false,
+            allocated_extents,
+        };
 
         // 2. Materialize any newly allocated overflow segment files on disk.
         self.materialize_segments(&new_segments)?;
@@ -617,31 +691,32 @@ impl ContainerInner {
             self.pool.mark_dirty(new_wal_ext.segment_id);
         }
 
-        // 5. Sync all dirty data, checkpoint, and WAL segments before publishing the superblock.
-        if sync {
-            self.pool.sync_all_dirty()?;
-        }
+        // 5. Mandatory durability barrier: sync all dirty data, checkpoint, and WAL segments
+        //    before publishing the new superblock slot.
+        self.pool.sync_all_dirty()?;
 
-        // 6. Atomically write the alternating Superblock slot (even -> Slot A at 0, odd -> Slot B at 4096).
+        // 6. Atomically write the alternating Superblock slot (even -> Slot A at 0, odd -> Slot B at 4096)
+        //    and sync `data-1.cdb` before reclaiming any previously referenced extents.
         let sb_page = superblock.encode()?;
         let slot_offset = if new_gen % 2 == 0 { 0 } else { HEADER_SIZE };
+        guard.superblock_written = true;
         self.pool
             .primary
             .write_all_at(&sb_page, slot_offset)
             .map_err(|e| fs_io_error("write superblock", &self.dir.join(PRIMARY_DB_FILE), e))?;
         self.pool.mark_dirty(1);
-        if sync {
-            self.pool.sync_segment(1)?;
-        }
+        self.pool.sync_segment(1)?;
 
         // 7. Commit new generation in memory, keep any concurrent ops newer than `snap_global_seq`,
-        //    reclaim old checkpoint/WAL + deferred frees, and safely shrink/prune segments
-        //    WHILE holding `state_write()` (after superblock fsync, before any new allocation).
+        //    reclaim old checkpoint/WAL + pre-snapshot deferred frees, and safely shrink/prune
+        //    segments WHILE holding `state_write()` (after superblock fsync, before new allocations).
+        //    Any frees appended concurrently after step 1 remain deferred until the next checkpoint
+        //    because the checkpoint we just published still references them.
         {
             let mut state = self.state_write();
-            state.checkpoint_in_progress = false;
-            guard.1 = true;
-            let old_checkpoint = std::mem::replace(&mut state.checkpoint_extents, checkpoint_extents);
+            guard.committed = true;
+            let old_checkpoint =
+                std::mem::replace(&mut state.checkpoint_extents, checkpoint_extents);
             let old_wal = std::mem::replace(&mut state.wal.extents, vec![new_wal_ext]);
             state.generation = new_gen;
             state.wal.cursor = 0;
@@ -650,7 +725,7 @@ impl ContainerInner {
             if snap_global_seq > state.wal.flushed_seq {
                 state.wal.flushed_seq = snap_global_seq;
             }
-            if sync && snap_global_seq > state.wal.synced_seq {
+            if snap_global_seq > state.wal.synced_seq {
                 state.wal.synced_seq = snap_global_seq;
             }
             state
@@ -658,10 +733,13 @@ impl ContainerInner {
                 .pending_ops
                 .retain(|(seq, _)| *seq > snap_global_seq);
 
-            let mut to_free = std::mem::take(&mut state.deferred_frees);
+            let mut to_free: Vec<PhysExtent> =
+                state.deferred_frees.drain(..deferred_cutoff).collect();
+            let drained_bytes: u64 = to_free.iter().map(|e| e.len).sum();
+            state.deferred_free_bytes = state.deferred_free_bytes.saturating_sub(drained_bytes);
             to_free.extend(old_checkpoint);
             to_free.extend(old_wal);
-            let shrinks = state.free_extents(to_free);
+            let shrinks = state.free_unpublished_extents(to_free);
             let removed_segments = state.allocator.prune_trailing_empty_segments();
             for (seg_id, _) in shrinks {
                 if !removed_segments.contains(&seg_id) {
@@ -721,7 +799,7 @@ impl ContainerInner {
                         extents,
                     });
                 }
-                let _ = state.free_extents(trimmed);
+                let _ = state.free_unpublished_extents(trimmed);
             }
             let _ = self.flush_wal_page_cache();
         }
@@ -734,7 +812,7 @@ impl ContainerInner {
             let mut state = self.state_write();
             let freed = state.tree.reap_if_unlinked(inode.id);
             if !freed.is_empty() {
-                let _ = state.free_extents(freed);
+                state.defer_free_extents(freed);
             }
         }
     }
@@ -748,7 +826,7 @@ impl Drop for ContainerInner {
 }
 
 /**
- * A [`FileStore`] backed by rolling 1 GiB `data-N` container files in one directory.
+ * A [`FileStore`] backed by rolling 1 GiB `data-N.cdb` container files in one directory.
  *
  * Clones share the exact same underlying container state, snapshot pins, and engine caches.
  */
@@ -766,7 +844,7 @@ impl ContainerStore {
      * # Errors
      *
      * * `IO_ERROR` - directory or segment I/O failure.
-     * * `FORMAT_ERROR` - `data-1` or an overflow segment is corrupt or foreign.
+     * * `FORMAT_ERROR` - `data-1.cdb` or an overflow segment is corrupt or foreign.
      */
     pub fn open(
         dir: impl Into<PathBuf>,
@@ -790,12 +868,12 @@ impl ContainerStore {
 
     /**
      * Open or initialize a container store using an already-opened (and locked) handle to
-     * `data-1`. Used by [`DirectoryLock`](crate::DirectoryLock) so the OS flock
+     * `data-1.cdb`. Used by [`DirectoryLock`](crate::DirectoryLock) so the OS flock
      * and the container share one canonical primary file.
      *
      * # Errors
      *
-     * `FORMAT_ERROR` when an existing non-empty `data-1` is not a valid container;
+     * `FORMAT_ERROR` when an existing non-empty `data-1.cdb` is not a valid container;
      * `IO_ERROR` on filesystem failures.
      */
     pub(crate) fn open_with_primary(
@@ -852,8 +930,8 @@ impl ContainerStore {
                 tree: FsTree::new(false),
                 allocator,
                 checkpoint_extents: Vec::new(),
-                checkpoint_in_progress: false,
                 deferred_frees: Vec::new(),
+                deferred_free_bytes: 0,
                 wal: WalState {
                     extents: vec![wal_head],
                     cursor: 0,
@@ -880,7 +958,7 @@ impl ContainerStore {
             });
         }
 
-        // Existing non-empty `data-1`: read both superblock slots and pick the newer valid one.
+        // Existing non-empty `data-1.cdb`: read both superblock slots and pick the newer valid one.
         if file_len < PRIMARY_DATA_OFFSET {
             return Err(Error::format(
                 "Not a valid CoordinatorDB database file (truncated header)",
@@ -893,38 +971,102 @@ impl ContainerStore {
             .and_then(|()| primary.read_exact_at(&mut slot_b, HEADER_SIZE))
             .map_err(|e| fs_io_error("read superblock", &dir.join(PRIMARY_DB_FILE), e))?;
 
-        let sb = match (Superblock::decode(&slot_a), Superblock::decode(&slot_b)) {
+        let mut candidates = Vec::with_capacity(2);
+        let slot_a_res = Superblock::decode(&slot_a);
+        let slot_b_res = Superblock::decode(&slot_b);
+        match (slot_a_res, slot_b_res) {
             (Ok(a), Ok(b)) => {
                 if b.generation > a.generation {
-                    b
+                    candidates.push(b);
+                    candidates.push(a);
+                } else if a.generation > b.generation {
+                    candidates.push(a);
+                    candidates.push(b);
                 } else {
-                    a
+                    candidates.push(a);
                 }
             }
-            (Ok(a), Err(_)) => a,
-            (Err(_), Ok(b)) => b,
+            (Ok(a), Err(_)) => candidates.push(a),
+            (Err(_), Ok(b)) => candidates.push(b),
             (Err(e), Err(_)) => return Err(e),
-        };
+        }
 
         let effective_max_seg = config.max_segment_size;
         let wal_extent_size = (effective_max_seg / 1024).clamp(16 * 1024, 1024 * 1024);
         let checkpoint_threshold =
             (effective_max_seg / 16).clamp(32 * 1024, DEFAULT_WAL_CHECKPOINT_BYTES);
+        let primary = Arc::new(primary);
 
-        let pool = SegmentPool::new(dir.clone(), sb.db_uuid, Arc::new(primary));
+        let mut primary_error = None;
+        for sb in candidates {
+            match Self::load_from_superblock(
+                dir.clone(),
+                Arc::clone(&primary),
+                sb,
+                effective_max_seg,
+                wal_extent_size,
+                checkpoint_threshold,
+            ) {
+                Ok(inner) => {
+                    return Ok(Self {
+                        inner: Arc::new(inner),
+                        snapshots,
+                        caches,
+                    });
+                }
+                Err(err) => {
+                    if primary_error.is_none() {
+                        primary_error = Some(err);
+                    }
+                }
+            }
+        }
+        Err(primary_error.expect("at least one superblock candidate was decoded"))
+    }
+
+    /**
+     * Load a container state from one decoded superblock candidate, verifying its checkpoint
+     * payload, replaying its WAL chain, and validating referenced segments.
+     */
+    fn load_from_superblock(
+        dir: PathBuf,
+        primary: Arc<File>,
+        sb: Superblock,
+        effective_max_seg: u64,
+        wal_extent_size: u64,
+        checkpoint_threshold: u64,
+    ) -> Result<ContainerInner> {
+        let pool = SegmentPool::new(dir.clone(), sb.db_uuid, primary);
 
         // Load checkpoint image if present.
         let mut tree = if sb.checkpoint_total_len > 0 {
-            let mut chk_bytes = vec![0u8; sb.checkpoint_total_len as usize];
+            let extents_total = sb
+                .checkpoint_extents
+                .iter()
+                .try_fold(0u64, |acc, e| acc.checked_add(e.len))
+                .ok_or_else(|| Error::format("checkpoint extent lengths overflow"))?;
+            if extents_total != sb.checkpoint_total_len {
+                return Err(Error::format(format!(
+                    "checkpoint extent length mismatch: expected {}, got {extents_total}",
+                    sb.checkpoint_total_len
+                )));
+            }
+            let total_len = usize::try_from(sb.checkpoint_total_len)
+                .map_err(|_| Error::format("checkpoint length exceeds addressable memory"))?;
+            let mut chk_bytes = vec![0u8; total_len];
             let mut pos = 0usize;
             for ext in &sb.checkpoint_extents {
-                let len = ext.len as usize;
+                let len = usize::try_from(ext.len)
+                    .map_err(|_| Error::format("checkpoint extent exceeds addressable memory"))?;
                 let file = pool.get(ext.segment_id)?;
                 file.read_exact_at(&mut chk_bytes[pos..pos + len], ext.phys_offset)
                     .map_err(|e| {
                         Error::new(
                             ErrorCode::FormatError,
-                            format!("cannot read checkpoint from segment {}: {e}", ext.segment_id),
+                            format!(
+                                "cannot read checkpoint from segment {}: {e}",
+                                ext.segment_id
+                            ),
                         )
                     })?;
                 pos += len;
@@ -960,18 +1102,18 @@ impl ContainerStore {
                 .min(cur_ext.len) as usize;
             let mut buf = vec![0u8; avail];
             if avail > 0 {
-                file.read_exact_at(&mut buf, cur_ext.phys_offset).map_err(|e| {
-                    fs_io_error(
-                        "read WAL",
-                        &dir.join(segment_file_name(cur_ext.segment_id)),
-                        e,
-                    )
-                })?;
+                file.read_exact_at(&mut buf, cur_ext.phys_offset)
+                    .map_err(|e| {
+                        fs_io_error(
+                            "read WAL",
+                            &dir.join(segment_file_name(cur_ext.segment_id)),
+                            e,
+                        )
+                    })?;
             }
             let mut pos = 0usize;
             let mut chained_to = None;
-            while let Some((op, consumed)) =
-                decode_wal_record(&buf[pos..], sb.generation, next_seq)
+            while let Some((op, consumed)) = decode_wal_record(&buf[pos..], sb.generation, next_seq)
             {
                 pos += consumed;
                 next_seq += 1;
@@ -1049,8 +1191,8 @@ impl ContainerStore {
             tree,
             allocator,
             checkpoint_extents: sb.checkpoint_extents,
-            checkpoint_in_progress: false,
             deferred_frees: Vec::new(),
+            deferred_free_bytes: 0,
             wal: WalState {
                 extents: wal_extents,
                 cursor: wal_cursor,
@@ -1064,16 +1206,12 @@ impl ContainerStore {
                 checkpoint_threshold,
             },
         };
-        Ok(Self {
-            inner: Arc::new(ContainerInner {
-                dir,
-                db_uuid: sb.db_uuid,
-                pool,
-                wal_io: Mutex::new(()),
-                state: RwLock::new(state),
-            }),
-            snapshots,
-            caches,
+        Ok(ContainerInner {
+            dir,
+            db_uuid: sb.db_uuid,
+            pool,
+            wal_io: Mutex::new(()),
+            state: RwLock::new(state),
         })
     }
 
@@ -1093,7 +1231,7 @@ impl ContainerStore {
         Arc::clone(&self.inner)
     }
 
-    /** The directory holding `data-1` and its overflow segments. */
+    /** The directory holding `data-1.cdb` and its overflow segments. */
     pub fn dir(&self) -> &Path {
         &self.inner.dir
     }
@@ -1108,7 +1246,7 @@ impl ContainerStore {
         self.inner.state_read().tree.lookup_file(path).map(|i| i.id)
     }
 
-    /** Return filenames of all active `data-N` segment files in numeric order (`data-1`, `data-2`, ...). */
+    /** Return filenames of all active `data-N.cdb` segment files in numeric order (`data-1.cdb`, `data-2.cdb`, ...). */
     pub fn segment_files(&self) -> Result<Vec<String>> {
         let mut segments: Vec<(u32, String)> = Vec::new();
         for entry in fs::read_dir(&self.inner.dir)
@@ -1240,7 +1378,7 @@ impl FileStore for ContainerStore {
                 path: path.to_owned(),
                 inode_id: inode.id,
             });
-            let _ = state.free_extents(freed);
+            state.defer_free_extents(freed);
             inode
         };
         self.inner.flush_wal_page_cache()?;
@@ -1287,7 +1425,7 @@ impl FileStore for ContainerStore {
                     path: path.to_owned(),
                 });
             }
-            let _ = state.free_extents(freed);
+            state.defer_free_extents(freed);
         }
         self.inner.flush_wal_page_cache()?;
         Ok(())
@@ -1303,7 +1441,7 @@ impl FileStore for ContainerStore {
                     path: path.to_owned(),
                 });
             }
-            let _ = state.free_extents(freed);
+            state.defer_free_extents(freed);
         }
         self.inner.flush_wal_page_cache()?;
         Ok(())
@@ -1326,7 +1464,7 @@ impl FileStore for ContainerStore {
                     to: to.to_owned(),
                 });
             }
-            let _ = state.free_extents(freed);
+            state.defer_free_extents(freed);
         }
         self.inner.flush_wal_page_cache()?;
         Ok(())
@@ -1382,7 +1520,11 @@ impl FileStore for ContainerStore {
         let seq = {
             let state = self.inner.state_read();
             if !state.tree.is_dir(path) {
-                return Err(io_error("sync directory", path, "No such file or directory"));
+                return Err(io_error(
+                    "sync directory",
+                    path,
+                    "No such file or directory",
+                ));
             }
             state.wal.global_seq
         };
@@ -1523,7 +1665,9 @@ impl StoreFile for ContainerReadFile {
                     }
                 }
             }
-            ReadMode::Live => read_from_live(&self.inner.pool, &self.inode, buf, offset, &self.path),
+            ReadMode::Live => {
+                read_from_live(&self.inner.pool, &self.inode, buf, offset, &self.path)
+            }
         }
     }
 
@@ -1558,7 +1702,11 @@ impl ContainerWriteFile {
     /** Record dirty inode length/extents in WAL and write to OS page cache (no fsync). */
     fn publish_inode_wal_page_cache(&self) -> Result<()> {
         let dirty_snapshot = {
-            let mut body = self.inode.body.write().unwrap_or_else(PoisonError::into_inner);
+            let mut body = self
+                .inode
+                .body
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
             if body.wal_dirty {
                 body.wal_dirty = false;
                 let exts = body
@@ -1614,7 +1762,11 @@ impl StoreFile for ContainerWriteFile {
 
         // Fast path 1: pure append or in-place write inside an already-allocated extent/slab.
         {
-            let mut body = self.inode.body.write().unwrap_or_else(PoisonError::into_inner);
+            let mut body = self
+                .inode
+                .body
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
             if try_write_fast(&self.inner.pool, &mut body, data, offset, end, &self.path)? {
                 drop(body);
                 return self.publish_inode_wal_page_cache();
@@ -1629,7 +1781,11 @@ impl StoreFile for ContainerWriteFile {
             let remaining = (end - cursor) as usize;
             // Inspect current extent layout at `cursor`.
             let action = {
-                let mut body = self.inode.body.write().unwrap_or_else(PoisonError::into_inner);
+                let mut body = self
+                    .inode
+                    .body
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner);
                 let idx = body
                     .extents
                     .partition_point(|e| e.logical_offset + e.used_len <= cursor);
@@ -1739,11 +1895,16 @@ impl StoreFile for ContainerWriteFile {
                     if let Some((seg_id, phys_end)) = extend_prev {
                         let extended = {
                             let mut state = self.inner.state_write();
-                            state.allocator.try_extend_in_place(seg_id, phys_end, reserve)
+                            state
+                                .allocator
+                                .try_extend_in_place(seg_id, phys_end, reserve)
                         };
                         if extended {
-                            let mut body =
-                                self.inode.body.write().unwrap_or_else(PoisonError::into_inner);
+                            let mut body = self
+                                .inode
+                                .body
+                                .write()
+                                .unwrap_or_else(PoisonError::into_inner);
                             // Re-verify preceding extent is still at `phys_end`.
                             if let Some(prev) = body.extents.iter_mut().find(|e| {
                                 e.segment_id == seg_id && e.phys_offset + e.reserved_len == phys_end
@@ -1806,8 +1967,11 @@ impl StoreFile for ContainerWriteFile {
                     // Attach newly written extents to the inode (handling any concurrent race safely).
                     let mut to_free = unused_exts;
                     {
-                        let mut body =
-                            self.inode.body.write().unwrap_or_else(PoisonError::into_inner);
+                        let mut body = self
+                            .inode
+                            .body
+                            .write()
+                            .unwrap_or_else(PoisonError::into_inner);
                         let conflict = new_live.iter().any(|cand| {
                             let c_end = cand.logical_offset + cand.used_len;
                             body.extents.iter().any(|e| {
@@ -1835,7 +1999,7 @@ impl StoreFile for ContainerWriteFile {
                     }
                     if !to_free.is_empty() {
                         let mut state = self.inner.state_write();
-                        let _ = state.free_extents(to_free);
+                        let _ = state.free_unpublished_extents(to_free);
                     }
                 }
             }
@@ -1845,7 +2009,11 @@ impl StoreFile for ContainerWriteFile {
 
     fn set_len(&self, new_len: u64) -> Result<()> {
         let freed = {
-            let mut body = self.inode.body.write().unwrap_or_else(PoisonError::into_inner);
+            let mut body = self
+                .inode
+                .body
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
             let mut freed = Vec::new();
             if new_len < body.len {
                 let mut kept = Vec::with_capacity(body.extents.len());
@@ -1881,14 +2049,18 @@ impl StoreFile for ContainerWriteFile {
 
         if !freed.is_empty() {
             let mut state = self.inner.state_write();
-            let _ = state.free_extents(freed);
+            state.defer_free_extents(freed);
         }
         self.publish_inode_wal_page_cache()
     }
 
     fn sync(&self) -> Result<()> {
         let dirty_snapshot = {
-            let mut body = self.inode.body.write().unwrap_or_else(PoisonError::into_inner);
+            let mut body = self
+                .inode
+                .body
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
             if body.wal_dirty {
                 body.wal_dirty = false;
                 let exts = body
@@ -2061,8 +2233,12 @@ fn read_from_resolved(
             }
             let rel = cursor - ext.logical_offset;
             let take = (ext.len - rel).min(end - cursor) as usize;
-            ext.segment
-                .read_exact_at(pool, &mut buf[pos..pos + take], ext.phys_offset + rel, path)?;
+            ext.segment.read_exact_at(
+                pool,
+                &mut buf[pos..pos + take],
+                ext.phys_offset + rel,
+                path,
+            )?;
             cursor += take as u64;
             pos += take;
             if cursor >= ext.logical_offset + ext.len {

@@ -1,8 +1,10 @@
 /*! Lazy recursive filesystem metadata and on-demand regular-file contents. */
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use coordinator_memory::{MemoryTracker, Reservation};
 use coordinator_types::{DataType, Error, ErrorCode, Result, Row, Value};
 
 use super::{
@@ -31,7 +33,12 @@ impl TableFunction for Filesystem {
             Some(arg) => constant_string(arg)?,
             None => String::new(),
         };
-        let root = if super::is_playground_path(&requested) {
+        let is_playground = super::is_playground_path(&requested);
+        if !is_playground {
+            host.check_external_source("filesystem")?;
+        }
+        let resources = host.resources();
+        let root = if is_playground {
             host.playground_files_root()
                 .filter(|root| root.exists())
                 .or_else(|| host.user_files_root())
@@ -56,6 +63,8 @@ impl TableFunction for Filesystem {
             Arc::new(FilesystemSource {
                 hide_playground: root == all_files,
                 root,
+                max_file_bytes: resources.input.max_record_bytes as u64,
+                memory: resources.memory.clone(),
             }),
         ))
     }
@@ -65,6 +74,8 @@ impl TableFunction for Filesystem {
 struct FilesystemSource {
     root: PathBuf,
     hide_playground: bool,
+    max_file_bytes: u64,
+    memory: MemoryTracker,
 }
 
 impl TableFunctionSource for FilesystemSource {
@@ -82,6 +93,8 @@ impl TableFunctionSource for FilesystemSource {
             pending: vec![(self.root.clone(), 0)],
             read_content,
             hide_playground: self.hide_playground,
+            max_file_bytes: self.max_file_bytes,
+            memory: self.memory.clone(),
         }))
     }
 }
@@ -90,6 +103,8 @@ struct FilesystemCursor {
     pending: Vec<(PathBuf, u16)>,
     read_content: bool,
     hide_playground: bool,
+    max_file_bytes: u64,
+    memory: MemoryTracker,
 }
 
 impl TableFunctionCursor for FilesystemCursor {
@@ -112,7 +127,15 @@ impl TableFunctionCursor for FilesystemCursor {
                     self.pending.push((child, depth.saturating_add(1)));
                 }
             }
-            return metadata_row(&path, depth, &metadata, self.read_content).map(Some);
+            return metadata_row(
+                &path,
+                depth,
+                &metadata,
+                self.read_content,
+                self.max_file_bytes,
+                &self.memory,
+            )
+            .map(Some);
         }
     }
 }
@@ -123,6 +146,8 @@ fn metadata_row(
     depth: u16,
     metadata: &std::fs::Metadata,
     read_content: bool,
+    max_file_bytes: u64,
+    memory: &MemoryTracker,
 ) -> Result<Row> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 
@@ -155,13 +180,37 @@ fn metadata_row(
         .ok()
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|duration| {
-            Value::UInt64(
-                duration.as_secs() * 1_000_000 + u64::from(duration.subsec_nanos()) / 1000,
-            )
+            let micros = duration.as_secs() * 1_000_000 + u64::from(duration.subsec_nanos()) / 1000;
+            Value::Int64(micros as i64)
         })
         .unwrap_or(Value::Null);
     let content = if regular && read_content {
-        Value::string(std::fs::read(path)?)
+        let size = metadata.size();
+        if size > max_file_bytes {
+            return Err(Error::new(
+                ErrorCode::SqlLimitExceeded,
+                format!(
+                    "File {} ({size} bytes) exceeds the filesystem content limit of {max_file_bytes} bytes",
+                    path.display()
+                ),
+            ));
+        }
+        let mut held = Reservation::new(memory);
+        held.grow(size)?;
+        let file = std::fs::File::open(path)?;
+        let mut bytes = Vec::with_capacity(size as usize);
+        file.take(max_file_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > max_file_bytes {
+            return Err(Error::new(
+                ErrorCode::SqlLimitExceeded,
+                format!(
+                    "File {} exceeds the filesystem content limit of {max_file_bytes} bytes",
+                    path.display()
+                ),
+            ));
+        }
+        Value::string(bytes)
     } else {
         Value::Null
     };
@@ -202,6 +251,8 @@ fn metadata_row(
     _depth: u16,
     _metadata: &std::fs::Metadata,
     _read_content: bool,
+    _max_file_bytes: u64,
+    _memory: &MemoryTracker,
 ) -> Result<Row> {
     Err(Error::new(
         ErrorCode::UnsupportedFeature,

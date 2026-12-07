@@ -1,4 +1,4 @@
-/*! Consistent offline base backups and physical point-in-time restore over segmented `data-N` files. */
+/*! Consistent offline base backups and physical point-in-time restore over segmented `data-N.cdb` files. */
 
 use crate::{CliResult, config, server};
 use coordinator::{EngineConfig, Error, ErrorCode};
@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAGIC: &str = "CDBBACKUP2\n";
 
-/** Write a consistent base image by checkpointing and copying every `data-N` segment. */
+/** Write a consistent base image by checkpointing and copying every `data-N.cdb` segment. */
 pub(crate) fn backup(
     database: &Path,
     destination: &Path,
@@ -21,7 +21,10 @@ pub(crate) fn backup(
     if destination.exists() {
         return Err(Error::new(
             ErrorCode::InvalidArgument,
-            format!("backup destination {} already exists", destination.display()),
+            format!(
+                "backup destination {} already exists",
+                destination.display()
+            ),
         ));
     }
     let (owner, extra_containers, files) = open_store(database, storage)?;
@@ -93,7 +96,10 @@ pub(crate) fn restore(
     if database.join(PRIMARY_DB_FILE).exists() {
         return Err(Error::new(
             ErrorCode::InvalidArgument,
-            format!("restore destination {} already contains a database", database.display()),
+            format!(
+                "restore destination {} already contains a database",
+                database.display()
+            ),
         ));
     }
     std::fs::create_dir_all(database)?;
@@ -180,7 +186,7 @@ fn open_store(
     Ok((owner, extra_containers, Arc::new(files)))
 }
 
-/** Copy every `data-N` segment file from `source` to `destination`. */
+/** Copy every `data-N.cdb` segment file from `source` to `destination`. */
 fn copy_segments(source: &Path, destination: &Path) -> CliResult<()> {
     if !source.exists() {
         return Err(Error::new(
@@ -203,7 +209,10 @@ fn copy_segments(source: &Path, destination: &Path) -> CliResult<()> {
         if metadata.file_type().is_symlink() {
             return Err(Error::new(
                 ErrorCode::IoError,
-                format!("backup does not follow symbolic link {}", source_path.display()),
+                format!(
+                    "backup does not follow symbolic link {}",
+                    source_path.display()
+                ),
             ));
         }
         if metadata.is_file() {

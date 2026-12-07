@@ -336,11 +336,11 @@ mod tests {
             std::sync::Arc::new(coordinator_storage::EngineRegistry::new()),
             std::sync::Arc::new(coordinator_files::MemFiles::new()),
         );
-        let env = Env {
-            catalog: &cat,
-            storage: coordinator_storage::StorageSet { session: &session }.view(),
-            plan: &plan,
-        };
+        let env = Env::new(
+            &cat,
+            coordinator_storage::StorageSet { session: &session }.view(),
+            &plan,
+        );
         let pulls = Rc::new(Cell::new(0usize));
         let source = CountingSource {
             pulls: Rc::clone(&pulls),

@@ -59,7 +59,7 @@ pub(crate) fn build<'e>(
             input,
             exprs,
             types,
-        } => {
+        } if types.len() == exprs.len() => {
             let Some(input) = build(input, env, outer)? else {
                 return Ok(None);
             };
@@ -108,15 +108,22 @@ pub(crate) fn build<'e>(
             Ok(Some(super::parallel::block_parallel(input, env, schema)))
         }
         PlanNode::SingleRow => Ok(Some(Box::new(SingleBlock::from_row(
-            Arc::new(BlockSchema::new(Vec::new())), Vec::new(),
+            Arc::new(BlockSchema::new(Vec::new())),
+            Vec::new(),
         )?))),
         PlanNode::CteScan { id, .. } => super::cte::block_cte_scan(*id, env),
-        PlanNode::RecursiveScan { .. } => Ok(Some(super::cte::block_recursive_scan())),
+        PlanNode::RecursiveScan { .. } if !env.row_recursive_frontier => {
+            Ok(Some(super::cte::block_recursive_scan()))
+        }
         PlanNode::SetOp(set) => {
             if let Some((scan, split)) = &set.shared_input
                 && let Some(input) = build(super::setop::shared_scan(scan, env)?, env, outer)?
             {
-                return Ok(Some(super::setop::shared_set(input, *split, set.op.clone())));
+                return Ok(Some(super::setop::shared_set(
+                    input,
+                    *split,
+                    set.op.clone(),
+                )));
             }
             let Some(left) = build(&set.left, env, outer)? else {
                 return Ok(None);
@@ -301,7 +308,9 @@ fn plan_schema(node: &PlanNode, env: Env<'_>) -> Result<Option<Arc<BlockSchema>>
         } => plan_schema(input, env)?
             .map(|s| super::expand::schema(&s, array_type))
             .transpose(),
-        PlanNode::Project { types, .. } => Ok(Some(Arc::new(BlockSchema::new(types.clone())))),
+        PlanNode::Project { exprs, types, .. } => {
+            Ok((types.len() == exprs.len()).then(|| Arc::new(BlockSchema::new(types.clone()))))
+        }
         PlanNode::Filter { input, .. } | PlanNode::Limit { input, .. } => plan_schema(input, env),
         PlanNode::Sort { input_types, .. } => {
             Ok(Some(Arc::new(BlockSchema::new(input_types.clone()))))
@@ -336,12 +345,17 @@ pub(super) struct SingleBlock {
 impl SingleBlock {
     pub(super) fn from_row(schema: Arc<BlockSchema>, row: Vec<Value>) -> Result<Self> {
         let block = Block::from_rows(schema.clone(), vec![row])?;
-        Ok(Self { schema, block: Some(block) })
+        Ok(Self {
+            schema,
+            block: Some(block),
+        })
     }
 }
 
 impl BlockCursor for SingleBlock {
-    fn schema(&self) -> Option<Arc<BlockSchema>> { Some(self.schema.clone()) }
+    fn schema(&self) -> Option<Arc<BlockSchema>> {
+        Some(self.schema.clone())
+    }
 
     fn next_block(&mut self, rt: &mut Runtime) -> Result<Option<Block>> {
         rt.check_deadline()?;
@@ -399,7 +413,8 @@ fn sorting_key_scan<'e>(
         scan.columns.as_deref(),
         scan.column_count,
     );
-    if !generated.is_empty() || scan.vector.is_some() || scan.text.is_some() || scan.qbit.is_some() {
+    if !generated.is_empty() || scan.vector.is_some() || scan.text.is_some() || scan.qbit.is_some()
+    {
         return Ok(None);
     }
     let def = resolve_base_table(env.catalog, scan.db, &scan.table)?;
@@ -550,10 +565,7 @@ impl NativeScan<'_> {
         let Some(sorting) = &def.storage.sorting_key else {
             return false;
         };
-        let single = match self.table.parts(self.ctx) {
-            Ok(Some(parts)) => parts.iter().filter(|part| part.active).count() == 1,
-            _ => false,
-        };
+        let single = self.table.single_part_snapshot(self.ctx).unwrap_or(false);
         single && ordered_columns(&sorting.columns, keys)
     }
 
@@ -586,8 +598,8 @@ impl NativeScan<'_> {
                 .table
                 .def()
                 .storage
-                .engine
-                .eq_ignore_ascii_case("MergeColumns")
+                .capabilities
+                .contains(coordinator_catalog::Capability::DataSkippingIndex)
         {
             return false;
         }
@@ -723,7 +735,9 @@ impl BlockCursor for NativeScan<'_> {
                 keys.sort_unstable_by_key(|&key| order(key));
                 let Ok(return_type) = coordinator_types::in_result_type(
                     coordinator_types::ArgType::column(&self.schema.types()[key]),
-                ) else { return };
+                ) else {
+                    return;
+                };
                 self.probe_predicate = Some(EvalExpr::InList {
                     return_type,
                     negated: false,
@@ -999,7 +1013,9 @@ pub(crate) fn concatenate_blocks(
             if let Some(column) = &block.columns()[register] {
                 output.extend_column(column)?;
             } else {
-                for _ in 0..block.rows() { output.push_default(); }
+                for _ in 0..block.rows() {
+                    output.push_default();
+                }
             }
         }
         output.find_string_cycle();

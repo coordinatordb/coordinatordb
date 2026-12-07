@@ -1,13 +1,13 @@
 /*! Atomic metadata files, shared immutable catalog snapshots, and UUID table identities. */
 use crate::{
-    BindPurpose, Catalog, ColumnChange, ColumnTypeInference, DictionaryDef, StorageBinder, TableDef,
-    ViewDef, required_capabilities, table_def_from_ast,
+    BindPurpose, Catalog, ColumnChange, ColumnTypeInference, DictionaryDef, StorageBinder,
+    TableDef, ViewDef, required_capabilities, table_def_from_ast,
 };
 use coordinator_files::{FileStore, MemFiles};
 use coordinator_sql::{
-    ChangeCommand, CreateDatabase, CreateDictionary, CreateTable, CreateTableBody, CreateView, Layout,
-    QualifiedName, Statement, TableConstraintKind, format_create_dictionary, format_create_table,
-    format_create_view, format_statement, parse,
+    ChangeCommand, CreateDatabase, CreateDictionary, CreateTable, CreateTableBody, CreateView,
+    Layout, QualifiedName, Statement, TableConstraintKind, format_create_dictionary,
+    format_create_table, format_create_view, format_statement, parse,
 };
 use coordinator_types::{
     DataType, DatabaseId, DatabaseInfo, Error, ErrorCode, Result, new_uuid, parse_uuid,
@@ -61,7 +61,11 @@ fn object_path(database: &str, name: &str) -> String {
     format!("{}/{}.sql", db_dir(database), encode_filename(name))
 }
 fn dictionary_path(database: &str, name: &str) -> String {
-    format!("{}/dictionaries/{}.sql", db_dir(database), encode_filename(name))
+    format!(
+        "{}/dictionaries/{}.sql",
+        db_dir(database),
+        encode_filename(name)
+    )
 }
 /** Seconds a dropped on-disk table or database waits before its files are removed. */
 const DROP_DELAY: u64 = 480;
@@ -273,7 +277,10 @@ impl CatalogSnapshot {
         }
     }
     pub fn database_of_dictionary(&self, uuid: u128) -> Option<DatabaseId> {
-        self.state.dictionaries.by_uuid(uuid).map(|(database, _)| database)
+        self.state
+            .dictionaries
+            .by_uuid(uuid)
+            .map(|(database, _)| database)
     }
 
     pub fn database_of_table(&self, uuid: u128) -> Option<DatabaseId> {
@@ -478,7 +485,8 @@ impl Catalog for CatalogSnapshot {
         self.current
     }
     fn database_name(&self, database: DatabaseId) -> Option<&str> {
-        self.database(database).map(|database| database.name.as_str())
+        self.database(database)
+            .map(|database| database.name.as_str())
     }
     fn table_by_uuid(&self, uuid: u128) -> Option<&TableDef> {
         self.state
@@ -720,6 +728,8 @@ impl AtomicCatalog {
                 }
             }
         }
+        state.databases.sort_by(|a, b| a.name.cmp(&b.name));
+        state.index_databases();
         let constraint_tables: Vec<_> = state
             .tables
             .iter()
@@ -761,13 +771,15 @@ impl AtomicCatalog {
                 let sql = read_text(&*self.files, &format!("{directory}/{file}"))?;
                 let ast = parse(&sql)?;
                 let [Statement::CreateDictionary(create)] = ast.statements.as_slice() else {
-                    return Err(Error::format("Dictionary metadata is not CREATE DICTIONARY"));
+                    return Err(Error::format(
+                        "Dictionary metadata is not CREATE DICTIONARY",
+                    ));
                 };
                 let mut create = create.clone();
                 create.name.name = name.clone();
-                let uuid = create.uuid.ok_or_else(|| {
-                    Error::format("Dictionary metadata has no UUID")
-                })?;
+                let uuid = create
+                    .uuid
+                    .ok_or_else(|| Error::format("Dictionary metadata has no UUID"))?;
                 if create.source_uuid.is_none() {
                     return Err(Error::format("Dictionary metadata has no source UUID"));
                 }
@@ -778,7 +790,8 @@ impl AtomicCatalog {
                     current_name: None,
                     root: self.root.clone(),
                 };
-                let definition = crate::constraints::link_dictionary(&snapshot, database.id, &create)?;
+                let definition =
+                    crate::constraints::link_dictionary(&snapshot, database.id, &create)?;
                 if uuid == 0 || state.contains_uuid(uuid) {
                     return Err(Error::format("Invalid or duplicate object UUID"));
                 }
@@ -788,8 +801,6 @@ impl AtomicCatalog {
                 );
             }
         }
-        state.databases.sort_by(|a, b| a.name.cmp(&b.name));
-        state.index_databases();
         self.files.sync_dir("metadata")?;
         *self
             .shared
@@ -983,12 +994,14 @@ impl AtomicCatalog {
         metadata.uuid = Some(uuid);
         metadata.if_not_exists = false;
         if let CreateTableBody::Columns { constraints, .. } = &mut metadata.body {
-            for (constraint, bound) in constraints.iter_mut().filter_map(|constraint| {
-                match &mut constraint.kind {
+            for (constraint, bound) in constraints
+                .iter_mut()
+                .filter_map(|constraint| match &mut constraint.kind {
                     TableConstraintKind::ForeignKey(key) => Some(key),
                     _ => None,
-                }
-            }).zip(&def.constraints.foreign_keys) {
+                })
+                .zip(&def.constraints.foreign_keys)
+            {
                 constraint.referenced_uuid = bound.parent_uuid;
             }
         }
@@ -1511,7 +1524,11 @@ impl AtomicCatalog {
                 .map(|(key, _)| key.clone())
                 .collect();
             for key in dependents {
-                let dependent = state.tables.get(&key).expect("dependent collected above").clone();
+                let dependent = state
+                    .tables
+                    .get(&key)
+                    .expect("dependent collected above")
+                    .clone();
                 let mut def = (*dependent.table).clone();
                 for foreign in &mut def.constraints.foreign_keys {
                     if foreign.parent_uuid == Some(renamed_uuid) {
@@ -1631,7 +1648,11 @@ impl AtomicCatalog {
         db: DatabaseId,
         create: &CreateDictionary,
     ) -> Result<DictionaryDef> {
-        let _guard = self.shared.ddl.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = self
+            .shared
+            .ddl
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.prepare()?;
         let snapshot = self.plain_snapshot();
         let database = Self::database_name(&snapshot, db)?;
@@ -1652,7 +1673,11 @@ impl AtomicCatalog {
         let definition = crate::constraints::link_dictionary(&snapshot, db, &create)?;
         create.source_uuid = Some(definition.source_uuid);
         let sql = format_create_dictionary(&create, Layout::MultiLine);
-        let sync_error = write_atomic(&*self.files, &dictionary_path(&database, &definition.name), &sql)?;
+        let sync_error = write_atomic(
+            &*self.files,
+            &dictionary_path(&database, &definition.name),
+            &sql,
+        )?;
         Arc::make_mut(
             &mut self
                 .shared
@@ -1669,8 +1694,18 @@ impl AtomicCatalog {
     }
 
     /** Remove a dictionary without touching its source table. */
-    pub fn drop_dictionary(&self, db: DatabaseId, name: &str, if_exists: bool, sync: bool) -> Result<()> {
-        let guard = self.shared.ddl.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    pub fn drop_dictionary(
+        &self,
+        db: DatabaseId,
+        name: &str,
+        if_exists: bool,
+        sync: bool,
+    ) -> Result<()> {
+        let guard = self
+            .shared
+            .ddl
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.prepare()?;
         let snapshot = self.plain_snapshot();
         let database = Self::database_name(&snapshot, db)?;
@@ -1693,7 +1728,8 @@ impl AtomicCatalog {
             };
         let uuid = definition.uuid;
         let marker = format!("metadata_dropped/{}.{due}.sql", uuid_text(uuid));
-        let sync_error = self.rename_metadata(&dictionary_path(&database, &definition.name), &marker)?;
+        let sync_error =
+            self.rename_metadata(&dictionary_path(&database, &definition.name), &marker)?;
         Arc::make_mut(
             &mut self
                 .shared
@@ -1868,12 +1904,13 @@ impl AtomicCatalog {
                     let from = format!("{dictionaries}/{file}");
                     let sql = read_text(&*self.files, &from)?;
                     let ast = parse(&sql)?;
-                    let [Statement::CreateDictionary(dictionary)] = ast.statements.as_slice() else {
+                    let [Statement::CreateDictionary(dictionary)] = ast.statements.as_slice()
+                    else {
                         return Err(Error::format("Dropped dictionary metadata is invalid"));
                     };
-                    let uuid = dictionary.uuid.ok_or_else(|| {
-                        Error::format("Dropped dictionary metadata has no UUID")
-                    })?;
+                    let uuid = dictionary
+                        .uuid
+                        .ok_or_else(|| Error::format("Dropped dictionary metadata has no UUID"))?;
                     let target = format!("metadata_dropped/{}.{due}.sql", uuid_text(uuid));
                     if self.files.exists(&target)? {
                         if read_text(&*self.files, &target)? != sql {
@@ -2012,7 +2049,10 @@ impl AtomicCatalog {
         }) {
             return Err(Error::new(
                 ErrorCode::DependentObjectsExist,
-                format!("Table {} has a FOREIGN KEY dependent on this database", child.name),
+                format!(
+                    "Table {} has a FOREIGN KEY dependent on this database",
+                    child.name
+                ),
             ));
         }
         if let Some(dictionary) = snapshot.dictionaries()?.into_iter().find(|dictionary| {
@@ -2021,7 +2061,10 @@ impl AtomicCatalog {
         }) {
             return Err(Error::new(
                 ErrorCode::DependentObjectsExist,
-                format!("Dictionary {} depends on a table in this database", dictionary.name),
+                format!(
+                    "Dictionary {} depends on a table in this database",
+                    dictionary.name
+                ),
             ));
         }
         for table in snapshot.tables_in(db)? {
@@ -2134,12 +2177,14 @@ impl TemporaryCatalog {
         };
         crate::constraints::link_constraints(&snapshot, DatabaseId::DEFAULT, &mut def)?;
         if let CreateTableBody::Columns { constraints, .. } = &mut create.body {
-            for (constraint, bound) in constraints.iter_mut().filter_map(|constraint| {
-                match &mut constraint.kind {
+            for (constraint, bound) in constraints
+                .iter_mut()
+                .filter_map(|constraint| match &mut constraint.kind {
                     TableConstraintKind::ForeignKey(key) => Some(key),
                     _ => None,
-                }
-            }).zip(&def.constraints.foreign_keys) {
+                })
+                .zip(&def.constraints.foreign_keys)
+            {
                 constraint.referenced_uuid = bound.parent_uuid;
             }
         }

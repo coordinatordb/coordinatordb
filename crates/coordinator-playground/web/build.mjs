@@ -50,7 +50,7 @@ if (development) {
   const builder = await context({ ...options, logLevel: "warning" });
   await builder.watch();
   const assets = await builder.serve({ host: "127.0.0.1", port: 4175 });
-  const database = new URL(process.env.COORDINATORDB_HTTP || "http://127.0.0.1:7402");
+  const database = new URL(process.env.COORDINATORDB_HTTP || "http://127.0.0.1:24702");
   const assetOrigin = `http://127.0.0.1:${assets.port}`;
   const forward = (incoming, outgoing, origin, pathname) => {
     const target = new URL(origin);

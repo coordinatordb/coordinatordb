@@ -101,9 +101,7 @@ fn parallel_generators_preserve_ranges_multiplicity_and_early_limits() {
         let settings = format!("SETTINGS max_workers = {workers}, merge_min_rows_per_task = 7");
         let result = query(
             &mut db,
-            &format!(
-                "SELECT number FROM numbers_mt(10, 100, 3) {settings} ORDER BY number"
-            ),
+            &format!("SELECT number FROM numbers_mt(10, 100, 3) ORDER BY number {settings}"),
         );
         assert_eq!(result.rows.len(), 34);
         for (index, row) in result.rows.iter().enumerate() {
@@ -126,7 +124,11 @@ fn parallel_generators_preserve_ranges_multiplicity_and_early_limits() {
     );
     assert_eq!(
         boundary.rows,
-        [[Value::UInt64(1)], [Value::UInt64(3)], [Value::UInt64(u64::MAX)]]
+        [
+            [Value::UInt64(1)],
+            [Value::UInt64(3)],
+            [Value::UInt64(u64::MAX)]
+        ]
     );
 }
 
@@ -214,12 +216,12 @@ fn views_loops_null_and_merge_execute_as_relations() {
     assert_query_error(
         &mut db,
         "SELECT * FROM dictionary('absent')",
-        ErrorCode::InvalidArgument,
+        ErrorCode::UnknownDictionary,
     );
     assert_query_error(
         &mut db,
         "SELECT * FROM dictionary('m1')",
-        ErrorCode::InvalidArgument,
+        ErrorCode::UnknownDictionary,
     );
 }
 

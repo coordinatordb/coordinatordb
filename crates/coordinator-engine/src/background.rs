@@ -539,28 +539,34 @@ impl DbMaintenance {
      */
     fn work(self: &Arc<Self>, id: u64) {
         let mut state = self.state();
+        let no_users = state.users == 0;
         let Some(slot) = state.tasks.get_mut(&id) else {
             return;
         };
         let Some(mut task) = slot.task.take() else {
             return;
         };
+        if slot.cancel.is_cancelled() || no_users {
+            let delayed = slot.delayed;
+            state.tasks.remove(&id);
+            self.idle.notify_all();
+            drop(state);
+            if !delayed {
+                pool().scheduled.fetch_sub(1, Ordering::Relaxed);
+            }
+            discard_all(vec![task]);
+            return;
+        }
         slot.running = true;
         let (cancel, delayed) = (slot.cancel.clone(), slot.delayed);
         drop(state);
-        let recovery = self
-            .files
-            .as_ref()
-            .and_then(Weak::upgrade)
-            .map(|files| {
-                let journal = files
-                    .caches()
-                    .get::<coordinator_files::RecoveryJournal>();
-                let group = journal.begin();
-                let io = Arc::new(coordinator_files::QueryIo::default());
-                io.set_recovery_group(group);
-                (files, journal, group, io)
-            });
+        let recovery = self.files.as_ref().and_then(Weak::upgrade).map(|files| {
+            let journal = files.caches().get::<coordinator_files::RecoveryJournal>();
+            let group = journal.begin();
+            let io = Arc::new(coordinator_files::QueryIo::default());
+            io.set_recovery_group(group);
+            (files, journal, group, io)
+        });
         let _recovery_scope = recovery.as_ref().map(|(_, _, _, io)| io.enter());
         let mut ran = catch_unwind(AssertUnwindSafe(|| task.run(&cancel)));
         if let Some((files, journal, group, io)) = &recovery {
@@ -592,13 +598,24 @@ impl DbMaintenance {
     /** Keep a memory-limited task and retry it after the pool has had time to release memory. */
     fn retry(self: &Arc<Self>, id: u64, task: Box<dyn MaintenanceTask>) {
         let mut state = self.state();
+        let no_users = state.users == 0;
         let Some(slot) = state.tasks.get_mut(&id) else {
+            self.idle.notify_all();
+            drop(state);
             discard_all(vec![task]);
             return;
         };
+        if slot.cancel.is_cancelled() || no_users {
+            state.tasks.remove(&id);
+            self.idle.notify_all();
+            drop(state);
+            discard_all(vec![task]);
+            return;
+        }
         slot.running = false;
         slot.task = Some(task);
         slot.delayed = true;
+        self.idle.notify_all();
         drop(state);
         pool().push_later(
             Job::Maintenance {

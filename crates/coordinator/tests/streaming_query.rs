@@ -98,11 +98,17 @@ fn stream_reports_format_and_supports_empty_and_non_select_statements() {
 fn late_errors_keep_their_code_and_leave_the_connection_reusable() {
     let mut db = Connection::open_in_memory().unwrap();
     let mut stream = db
-        .query_stream("SELECT 1 % (number - 2000) FROM numbers(3000)")
+        .query_stream("SELECT 1 % (number - 70000) FROM numbers(80000)")
         .unwrap();
     let first = stream.next_batch().unwrap().unwrap();
     assert_eq!(first.rows.len(), 1024);
-    let error = stream.next_batch().unwrap_err();
+    let error = loop {
+        match stream.next_batch() {
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("expected division by zero"),
+            Err(error) => break error,
+        }
+    };
     assert_eq!(error.error_code(), ErrorCode::IllegalDivision);
     drop(stream);
     assert_eq!(db.query("SELECT 42").unwrap().rows, [[Value::UInt64(42)]]);

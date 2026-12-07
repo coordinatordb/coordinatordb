@@ -42,16 +42,14 @@ struct Grants {
 impl Grants {
     fn allows(&self, database: &str, object: &str, dictionary: bool) -> bool {
         self.all
-            || self.object_set(dictionary).as_ref().is_some_and(|objects| {
-                Self::contains(objects, database, object)
-            })
+            || self
+                .object_set(dictionary)
+                .as_ref()
+                .is_some_and(|objects| Self::contains(objects, database, object))
     }
 
-    fn allows_or_full(&self, database: &str, object: &str, dictionary: bool) -> bool {
-        self.all
-            || self.object_set(dictionary)
-                .as_ref()
-                .is_none_or(|objects| Self::contains(objects, database, object))
+    fn is_restricted(&self) -> bool {
+        !self.all && (self.tables.is_some() || self.dictionaries.is_some())
     }
 
     fn object_set(
@@ -100,10 +98,17 @@ impl Users {
         dictionary: bool,
     ) -> bool {
         let Some(assigned) = self.user_roles.get(user) else {
-            return privilege != Privilege::Select
-                || self.grants.get(user).is_some_and(|grants| {
-                    grants.allows_or_full(database, object, dictionary)
-                });
+            let Some(grants) = self.grants.get(user) else {
+                return false;
+            };
+            if grants.is_restricted() {
+                // A user configured with a legacy <select> allow-list and no <roles>
+                // is read-only and cannot perform writes, DDL, or admin statements.
+                return privilege == Privilege::Select
+                    && grants.allows(database, object, dictionary);
+            }
+            // A configured user with neither <roles> nor <select> restrictions has full access.
+            return true;
         };
         (privilege == Privilege::Select
             && self.grants.get(user).is_some_and(|grants| {
@@ -112,9 +117,9 @@ impl Users {
             }))
             || assigned.iter().any(|name| {
                 self.roles.get(name).is_some_and(|role| {
-                    role.privileges.get(&privilege).is_some_and(|grants| {
-                        grants.allows(database, object, dictionary)
-                    })
+                    role.privileges
+                        .get(&privilege)
+                        .is_some_and(|grants| grants.allows(database, object, dictionary))
                 })
             })
     }
@@ -151,16 +156,29 @@ impl Users {
     }
 }
 
+/**
+ * Persistent system tables that store cross-user data without row-level user filtering.
+ * (`running_queries` and `client_connections` enforce row-level user scoping in `StorageSystem`.)
+ */
+fn is_private_system_table(object: &str) -> bool {
+    object == "client_history"
+}
+
 impl coordinator::SelectAccess for Users {
     fn table_allowed(&self, user: &str, database: &str, object: &str) -> bool {
-        database == "system"
-            || self.is_empty()
-            || self.role_allows(user, Privilege::Select, database, object, false)
+        if database == "system" {
+            if is_private_system_table(object) {
+                return self.is_empty()
+                    || self.role_allows(user, Privilege::System, database, object, false)
+                    || self.role_allows(user, Privilege::Select, database, object, false);
+            }
+            return true;
+        }
+        self.is_empty() || self.role_allows(user, Privilege::Select, database, object, false)
     }
 
     fn dictionary_allowed(&self, user: &str, database: &str, object: &str) -> bool {
-        self.is_empty()
-            || self.role_allows(user, Privilege::Select, database, object, true)
+        self.is_empty() || self.role_allows(user, Privilege::Select, database, object, true)
     }
 
     fn statement_allowed(
@@ -230,7 +248,10 @@ fn parse(text: &str, path: &Path) -> CliResult<Users> {
             _ => {
                 return Err(file.invalid(
                     section,
-                    format_args!("expected <users> or <roles>, not <{}>", section.tag_name().name()),
+                    format_args!(
+                        "expected <users> or <roles>, not <{}>",
+                        section.tag_name().name()
+                    ),
                 ));
             }
         };
@@ -243,7 +264,8 @@ fn parse(text: &str, path: &Path) -> CliResult<Users> {
             return Err(file.invalid(section, format_args!("{message}")));
         }
     }
-    let users = users.ok_or_else(|| file.invalid(root, format_args!("expected exactly one <users>")))?;
+    let users =
+        users.ok_or_else(|| file.invalid(root, format_args!("expected exactly one <users>")))?;
     file.no_attributes(users)?;
     if let Some(roles) = roles {
         file.no_attributes(roles)?;
@@ -264,7 +286,10 @@ fn parse(text: &str, path: &Path) -> CliResult<Users> {
         file.no_attributes(user)?;
         let options = file.elements(user)?;
         if let Some(invalid) = options.iter().find(|option| {
-            !matches!(option.tag_name().name(), "password_sha256_hex" | "select" | "roles")
+            !matches!(
+                option.tag_name().name(),
+                "password_sha256_hex" | "select" | "roles"
+            )
         }) {
             return Err(file.invalid(
                 *invalid,
@@ -363,7 +388,10 @@ fn parse_roles(file: &File<'_, '_>, roles: Node<'_, '_>) -> CliResult<BTreeMap<S
                 _ => {
                     return Err(file.invalid(
                         grant,
-                        format_args!("unknown privilege <{}> in role {name}", grant.tag_name().name()),
+                        format_args!(
+                            "unknown privilege <{}> in role {name}",
+                            grant.tag_name().name()
+                        ),
                     ));
                 }
             };
@@ -371,7 +399,10 @@ fn parse_roles(file: &File<'_, '_>, roles: Node<'_, '_>) -> CliResult<BTreeMap<S
             if privileges.insert(privilege, grants).is_some() {
                 return Err(file.invalid(
                     grant,
-                    format_args!("privilege {} is repeated in role {name}", privilege.as_str()),
+                    format_args!(
+                        "privilege {} is repeated in role {name}",
+                        privilege.as_str()
+                    ),
                 ));
             }
         }
@@ -398,14 +429,14 @@ fn parse_role_grants(
     };
     for object in file.elements(*grant)? {
         if object.tag_name().name() != "table" {
-            return Err(file.invalid(
-                object,
-                format_args!("expected <table> in role {role}"),
-            ));
+            return Err(file.invalid(object, format_args!("expected <table> in role {role}")));
         }
         let qualified = file.value(object)?;
         let Some((database, name)) = qualified.rsplit_once('.') else {
-            return Err(file.invalid(object, format_args!("role {role} has an unqualified object")));
+            return Err(file.invalid(
+                object,
+                format_args!("role {role} has an unqualified object"),
+            ));
         };
         if database.is_empty() || name.is_empty() {
             return Err(file.invalid(object, format_args!("empty database or object name")));
@@ -413,10 +444,11 @@ fn parse_role_grants(
         if database == "*" && name == "*" {
             grants.all = true;
         } else {
-            grants.tables.as_mut().expect("initialized").insert((
-                database.to_string(),
-                name.to_string(),
-            ));
+            grants
+                .tables
+                .as_mut()
+                .expect("initialized")
+                .insert((database.to_string(), name.to_string()));
         }
     }
     Ok(grants)
@@ -437,7 +469,10 @@ fn parse_user_roles(
         }
         let name = file.value(role)?;
         if !roles.contains_key(name) {
-            return Err(file.invalid(role, format_args!("user {username} has unknown role {name}")));
+            return Err(file.invalid(
+                role,
+                format_args!("user {username} has unknown role {name}"),
+            ));
         }
         if !result.insert(name.to_string()) {
             return Err(file.invalid(role, format_args!("user {username} repeats role {name}")));
@@ -476,7 +511,11 @@ fn parse_select(file: &File<'_, '_>, select: &Node<'_, '_>, username: &str) -> C
                 grants.tables.as_mut().expect("initialized").insert(target);
             }
             "dictionary" => {
-                grants.dictionaries.as_mut().expect("initialized").insert(target);
+                grants
+                    .dictionaries
+                    .as_mut()
+                    .expect("initialized")
+                    .insert(target);
             }
             _ => {
                 return Err(file.invalid(
@@ -624,7 +663,10 @@ mod tests {
         )
         .unwrap();
         assert!(coordinator::SelectAccess::table_allowed(
-            &users, "alice", "system", "table_catalog"
+            &users,
+            "alice",
+            "system",
+            "table_catalog"
         ));
         assert!(coordinator::SelectAccess::table_allowed(
             &users, "alice", "default", "public"
@@ -643,6 +685,41 @@ mod tests {
             "alice",
             "default",
             "blocked_dictionary"
+        ));
+        // Legacy <select>-scoped users must not inherit write, DDL, or admin privileges,
+        // nor read other users' private system tables.
+        assert!(!coordinator::SelectAccess::statement_allowed(
+            &users,
+            "alice",
+            Privilege::Insert,
+            "default",
+            "public"
+        ));
+        assert!(!coordinator::SelectAccess::statement_allowed(
+            &users,
+            "alice",
+            Privilege::Drop,
+            "default",
+            "public"
+        ));
+        assert!(!coordinator::SelectAccess::statement_allowed(
+            &users,
+            "alice",
+            Privilege::System,
+            "default",
+            "*"
+        ));
+        assert!(!coordinator::SelectAccess::table_allowed(
+            &users,
+            "alice",
+            "system",
+            "client_history"
+        ));
+        assert!(coordinator::SelectAccess::table_allowed(
+            &users,
+            "alice",
+            "system",
+            "client_connections"
         ));
     }
 
@@ -681,7 +758,10 @@ mod tests {
             "public"
         ));
         assert!(coordinator::SelectAccess::table_allowed(
-            &users, "bob", "analytics", "anything"
+            &users,
+            "bob",
+            "analytics",
+            "anything"
         ));
     }
 

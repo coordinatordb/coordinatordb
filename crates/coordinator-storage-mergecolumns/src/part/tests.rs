@@ -462,7 +462,8 @@ fn damaged_aggregate_page_falls_back_only_for_its_granule() {
     let mut byte = [0];
     file.read_exact_at(&mut byte, end).unwrap();
     file.write_all_at(&[byte[0] ^ 1], end).unwrap();
-    let mut pages = super::projection::groups(&reader, &def, &[2], &[0, 2]).unwrap();
+    let mut pages =
+        super::projection::groups(&reader, &def, &[2], &[0, 2], reader.meta().granules).unwrap();
     for g in 0..7 {
         let (granule, batch) = pages.next_groups().unwrap();
         assert_eq!(granule, g);

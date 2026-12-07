@@ -23,7 +23,8 @@ pub fn eval_block_auto(
     ctx: &mut dyn EvalContext,
 ) -> Result<Column> {
     let ty = expression_type(expr, block)?;
-    if matches!(ty, DataType::Bool | DataType::UInt8) && block.rows() >= 256
+    if matches!(ty, DataType::Bool | DataType::UInt8)
+        && block.rows() >= 256
         && let Some(mask) = string_filter::evaluate(expr, &ty, block, ctx)?
     {
         return Ok(mask);
@@ -33,9 +34,20 @@ pub fn eval_block_auto(
 
 /** Count true rows directly when comparing a dense floating column to an exact
  * scalar bound. Other expressions keep the regular evaluator's NULL and error semantics. */
-pub fn count_block_true(expr: &EvalExpr, block: &Block, ctx: &mut dyn EvalContext) -> Result<usize> {
-    if let EvalExpr::Compare { op, null_safe: false, left, right, call } = expr
-        && let (EvalExpr::Column(register), EvalExpr::Literal(literal)) = (left.as_ref(), right.as_ref())
+pub fn count_block_true(
+    expr: &EvalExpr,
+    block: &Block,
+    ctx: &mut dyn EvalContext,
+) -> Result<usize> {
+    if let EvalExpr::Compare {
+        op,
+        null_safe: false,
+        left,
+        right,
+        call,
+    } = expr
+        && let (EvalExpr::Column(register), EvalExpr::Literal(literal)) =
+            (left.as_ref(), right.as_ref())
         && call.arg_types()[0] == DataType::Float64
         && (call.arg_types()[1].is_integer() || call.arg_types()[1] == DataType::Float64)
         && let Some(bound) = exact_f64_literal(literal)
@@ -105,7 +117,9 @@ pub fn eval_block(
         EvalExpr::Literal(value) => Ok(Column::constant(ty.clone(), value.clone(), rows)),
         EvalExpr::Array(items)
             if let Some(EvalExpr::Column(register)) = items.first()
-                && items[1..].iter().all(|item| matches!(item, EvalExpr::Column(i) if i == register))
+                && items[1..]
+                    .iter()
+                    .all(|item| matches!(item, EvalExpr::Column(i) if i == register))
                 && let DataType::Array(element) = ty
                 && let column = block.column(*register)?
                 && column.data_type() == element.as_ref() =>
@@ -132,17 +146,25 @@ pub fn eval_block(
             Ok(Column::new(Arc::new(values)))
         }
         EvalExpr::Array(items)
-            if let DataType::Array(element) = ty && items.len() > 1
-                && items.iter().all(|item| matches!(item, EvalExpr::Column(_) | EvalExpr::Literal(_))) =>
+            if let DataType::Array(element) = ty
+                && items.len() > 1
+                && items
+                    .iter()
+                    .all(|item| matches!(item, EvalExpr::Column(_) | EvalExpr::Literal(_))) =>
         {
             // The binder has converted every item to the array element type.
             // These inputs can be read directly without materializing unrelated columns.
-            let inputs = items.iter().map(|item| eval_block(item, element, block, ctx))
+            let inputs = items
+                .iter()
+                .map(|item| eval_block(item, element, block, ctx))
                 .collect::<Result<Vec<_>>>()?;
             let mut values = ColumnBuffer::new(ty);
             values.reserve(rows);
             for row in 0..rows {
-                let items = inputs.iter().map(|input| input.value(row)).collect::<Result<Vec<_>>>()?;
+                let items = inputs
+                    .iter()
+                    .map(|input| input.value(row))
+                    .collect::<Result<Vec<_>>>()?;
                 values.push(Value::Array(items.into_boxed_slice()))?;
             }
             Ok(Column::new(Arc::new(values)))
@@ -152,47 +174,92 @@ pub fn eval_block(
             now_value(*kind, ctx.now_unix_millis()),
             rows,
         )),
-        EvalExpr::Arith { op: ArithmeticOp::Plus | ArithmeticOp::Minus, call, left, right }
-            if let DataType::DateTime(zone) = ty
-                && let [source, DataType::Interval(coordinator_types::IntervalKind::Second
-                    | coordinator_types::IntervalKind::Minute | coordinator_types::IntervalKind::Hour)] = call.arg_types()
-                && source == ty
-                && let (EvalExpr::Column(register), EvalExpr::Literal(delta)) = (left.as_ref(), right.as_ref())
-                && let Some((buffer, selection)) = block.column(*register)?.buffer()
-                && let ColumnView::UInt32(seconds) = buffer.view().values =>
+        EvalExpr::Arith {
+            op: ArithmeticOp::Plus | ArithmeticOp::Minus,
+            call,
+            left,
+            right,
+        } if let DataType::DateTime(zone) = ty
+            && let [
+                source,
+                DataType::Interval(
+                    coordinator_types::IntervalKind::Second
+                    | coordinator_types::IntervalKind::Minute
+                    | coordinator_types::IntervalKind::Hour,
+                ),
+            ] = call.arg_types()
+            && source == ty
+            && let (EvalExpr::Column(register), EvalExpr::Literal(delta)) =
+                (left.as_ref(), right.as_ref())
+            && let Some((buffer, selection)) = block.column(*register)?.buffer()
+            && let ColumnView::UInt32(seconds) = buffer.view().values =>
         {
             // Seconds, minutes and hours shift epoch time uniformly through zone changes.
             // The bound operator supplies the signed offset and the DateTime wrap rule.
-            let offset = call.apply(&[Value::UInt64(0), delta.clone()])?.as_u64().expect("DateTime shift") as u32;
+            let offset = call
+                .apply(&[Value::UInt64(0), delta.clone()])?
+                .as_u64()
+                .expect("DateTime shift") as u32;
             let values = match selection.contiguous(seconds) {
                 Some(times) => times.iter().map(|t| t.wrapping_add(offset)).collect(),
-                None => (0..rows).map(|row| seconds[selection.source_row(row)].wrapping_add(offset)).collect(),
+                None => (0..rows)
+                    .map(|row| seconds[selection.source_row(row)].wrapping_add(offset))
+                    .collect(),
             };
-            Ok(Column::new(Arc::new(ColumnBuffer::from_datetime(values, zone.clone()))))
+            Ok(Column::new(Arc::new(ColumnBuffer::from_datetime(
+                values,
+                zone.clone(),
+            ))))
         }
-        EvalExpr::Arith { op: ArithmeticOp::Minus, call, left, right }
-            if *ty == DataType::Int32 && call.arg_types() == [DataType::Date, DataType::Date] =>
-        {
+        EvalExpr::Arith {
+            op: ArithmeticOp::Minus,
+            call,
+            left,
+            right,
+        } if *ty == DataType::Int32 && call.arg_types() == [DataType::Date, DataType::Date] => {
             let left = eval_block(left, &DataType::Date, block, ctx)?;
             let right = eval_block(right, &DataType::Date, block, ctx)?;
             let days = if let (Some((a, sa)), Some((b, sb))) = (left.buffer(), right.buffer())
-                && let (ColumnView::UInt16(x), ColumnView::UInt16(y)) = (a.view().values, b.view().values)
+                && let (ColumnView::UInt16(x), ColumnView::UInt16(y)) =
+                    (a.view().values, b.view().values)
                 && let (Some(x), Some(y)) = (sa.contiguous(x), sb.contiguous(y))
             {
-                x.iter().zip(y).map(|(&x, &y)| i32::from(x) - i32::from(y)).collect()
+                x.iter()
+                    .zip(y)
+                    .map(|(&x, &y)| i32::from(x) - i32::from(y))
+                    .collect()
             } else {
-                (0..rows).map(|row| left.as_u64(row).expect("Date") as i32 - right.as_u64(row).expect("Date") as i32).collect()
+                (0..rows)
+                    .map(|row| {
+                        left.as_u64(row).expect("Date") as i32
+                            - right.as_u64(row).expect("Date") as i32
+                    })
+                    .collect()
             };
             Ok(Column::new(Arc::new(ColumnBuffer::from_i32(days))))
         }
-        EvalExpr::Arith { op: ArithmeticOp::Modulo, call, left, right }
-            if matches!(ty, DataType::Int16 | DataType::Int32 | DataType::Int64)
-                && call.arg_types()[0] == DataType::Int64
-                && matches!(call.arg_types()[1], DataType::UInt8 | DataType::UInt16 | DataType::UInt32
-                    | DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64)
-                && let EvalExpr::Literal(divisor) = right.as_ref()
-                && let Some(divisor) = divisor.as_u64().or_else(|| divisor.as_i64()?.try_into().ok())
-                && divisor != 0 =>
+        EvalExpr::Arith {
+            op: ArithmeticOp::Modulo,
+            call,
+            left,
+            right,
+        } if matches!(ty, DataType::Int16 | DataType::Int32 | DataType::Int64)
+            && call.arg_types()[0] == DataType::Int64
+            && matches!(
+                call.arg_types()[1],
+                DataType::UInt8
+                    | DataType::UInt16
+                    | DataType::UInt32
+                    | DataType::Int8
+                    | DataType::Int16
+                    | DataType::Int32
+                    | DataType::Int64
+            )
+            && let EvalExpr::Literal(divisor) = right.as_ref()
+            && let Some(divisor) = divisor
+                .as_u64()
+                .or_else(|| divisor.as_i64()?.try_into().ok())
+            && divisor != 0 =>
         {
             let operand = eval_block(left, &DataType::Int64, block, ctx)?;
             let divide = fastdivide::DividerU64::divide_by(divisor);
@@ -201,17 +268,36 @@ pub fn eval_block(
                 let r = (magnitude - divide.divide(magnitude) * divisor) as i64;
                 if n < 0 { -r } else { r }
             };
-            let dense = operand.buffer().and_then(|(buffer, selection)| match buffer.view().values {
-                ColumnView::Int64(values) => selection.contiguous(values),
-                _ => None,
-            });
+            let dense =
+                operand
+                    .buffer()
+                    .and_then(|(buffer, selection)| match buffer.view().values {
+                        ColumnView::Int64(values) => selection.contiguous(values),
+                        _ => None,
+                    });
             let output = match (ty, dense) {
-                (DataType::Int16, Some(v)) => ColumnBuffer::from_i16(v.iter().map(|&n| remainder(n) as i16).collect()),
-                (DataType::Int16, None) => ColumnBuffer::from_i16((0..rows).map(|i| remainder(operand.as_i64(i).expect("Int64 operand")) as i16).collect()),
-                (DataType::Int32, Some(v)) => ColumnBuffer::from_i32(v.iter().map(|&n| remainder(n) as i32).collect()),
-                (DataType::Int32, None) => ColumnBuffer::from_i32((0..rows).map(|i| remainder(operand.as_i64(i).expect("Int64 operand")) as i32).collect()),
+                (DataType::Int16, Some(v)) => {
+                    ColumnBuffer::from_i16(v.iter().map(|&n| remainder(n) as i16).collect())
+                }
+                (DataType::Int16, None) => ColumnBuffer::from_i16(
+                    (0..rows)
+                        .map(|i| remainder(operand.as_i64(i).expect("Int64 operand")) as i16)
+                        .collect(),
+                ),
+                (DataType::Int32, Some(v)) => {
+                    ColumnBuffer::from_i32(v.iter().map(|&n| remainder(n) as i32).collect())
+                }
+                (DataType::Int32, None) => ColumnBuffer::from_i32(
+                    (0..rows)
+                        .map(|i| remainder(operand.as_i64(i).expect("Int64 operand")) as i32)
+                        .collect(),
+                ),
                 (_, Some(v)) => ColumnBuffer::from_i64(v.iter().copied().map(remainder).collect()),
-                (_, None) => ColumnBuffer::from_i64((0..rows).map(|i| remainder(operand.as_i64(i).expect("Int64 operand"))).collect()),
+                (_, None) => ColumnBuffer::from_i64(
+                    (0..rows)
+                        .map(|i| remainder(operand.as_i64(i).expect("Int64 operand")))
+                        .collect(),
+                ),
             };
             Ok(Column::new(Arc::new(output)))
         }
@@ -240,11 +326,15 @@ pub fn eval_block(
             let b = eval_block(right, &call.arg_types()[1], block, ctx)?;
             let product = |x: i64, y: i64| match x.checked_mul(y) {
                 Some(value) => Ok(value),
-                None => call.apply(&[Value::Int64(x), Value::Int64(y)])
+                None => call
+                    .apply(&[Value::Int64(x), Value::Int64(y)])
                     .map(|v| v.as_i64().expect("Decimal64 product")),
             };
             let mut values = Vec::with_capacity(rows);
-            let constant = b.constant_value().and_then(Value::as_i64).map(|k| (&a, k))
+            let constant = b
+                .constant_value()
+                .and_then(Value::as_i64)
+                .map(|k| (&a, k))
                 .or_else(|| a.constant_value().and_then(Value::as_i64).map(|k| (&b, k)));
             if let Some((column, factor)) = constant
                 && let Some((buffer, selection)) = column.buffer()
@@ -256,20 +346,31 @@ pub fn eval_block(
                 } else {
                     // Checking the endpoints proves every product in a block fits.
                     // If either endpoint overflows, report the first error in row order.
-                    let (low, high) = mantissas.iter().copied().fold((i64::MAX, i64::MIN),
-                        |(low, high), x| (low.min(x), high.max(x)));
+                    let (low, high) = mantissas
+                        .iter()
+                        .copied()
+                        .fold((i64::MAX, i64::MIN), |(low, high), x| {
+                            (low.min(x), high.max(x))
+                        });
                     if low.checked_mul(factor).is_some() && high.checked_mul(factor).is_some() {
                         values.extend(mantissas.iter().map(|x| x.wrapping_mul(factor)));
                     } else {
-                        for &value in mantissas { values.push(product(value, factor)?); }
+                        for &value in mantissas {
+                            values.push(product(value, factor)?);
+                        }
                     }
                 }
             } else {
                 for row in 0..rows {
-                    values.push(product(a.as_i64(row).expect("decimal mantissa"), b.as_i64(row).expect("decimal mantissa"))?);
+                    values.push(product(
+                        a.as_i64(row).expect("decimal mantissa"),
+                        b.as_i64(row).expect("decimal mantissa"),
+                    )?);
                 }
             }
-            Ok(Column::new(Arc::new(ColumnBuffer::from_decimal64(ty, values)?)))
+            Ok(Column::new(Arc::new(ColumnBuffer::from_decimal64(
+                ty, values,
+            )?)))
         }
         EvalExpr::Arith {
             op,
@@ -277,21 +378,32 @@ pub fn eval_block(
             left,
             right,
         } if native_arith(*op, call.arg_types(), ty) => {
-            if *op == ArithmeticOp::Divide && ty.is_nullable() && ty.remove_nullable() == &DataType::Float64
+            if *op == ArithmeticOp::Divide
+                && ty.is_nullable()
+                && ty.remove_nullable() == &DataType::Float64
                 && let EvalExpr::Column(numerator) = left.as_ref()
-                && let EvalExpr::NullIf { left: subject, right: bound, call: equality } = right.as_ref()
+                && let EvalExpr::NullIf {
+                    left: subject,
+                    right: bound,
+                    call: equality,
+                } = right.as_ref()
                 && equality.arg_types() == [DataType::Float64, DataType::Float64]
                 && let (EvalExpr::Column(denominator), EvalExpr::Literal(Value::Float64(bound))) =
                     (subject.as_ref(), bound.as_ref())
-                && let (Some((a, None)), Some((b, None))) =
-                    (dense_float_with_nulls(block.column(*numerator)?), dense_float_with_nulls(block.column(*denominator)?))
+                && let (Some((a, None)), Some((b, None))) = (
+                    dense_float_with_nulls(block.column(*numerator)?),
+                    dense_float_with_nulls(block.column(*denominator)?),
+                )
             {
                 // The denominator supplies both its value and its validity flag.
                 let nulls = b.iter().map(|v| u8::from(v == bound)).collect();
                 let values = a.iter().zip(b).map(|(x, y)| x / y).collect();
-                return Ok(Column::new(Arc::new(ColumnBuffer::from_f64(values).with_numeric_nulls(nulls)?)));
+                return Ok(Column::new(Arc::new(
+                    ColumnBuffer::from_f64(values).with_numeric_nulls(nulls)?,
+                )));
             }
-            if *op == ArithmeticOp::Multiply && *ty == DataType::UInt64
+            if *op == ArithmeticOp::Multiply
+                && *ty == DataType::UInt64
                 && let Some(product) = scaled_unsigned_float(left, right, block)
             {
                 return Ok(product);
@@ -333,37 +445,69 @@ pub fn eval_block(
             left,
             right,
         } => {
-            if let (EvalExpr::Tuple(items), EvalExpr::Literal(Value::Tuple(values))) = (left.as_ref(), right.as_ref())
+            if let (EvalExpr::Tuple(items), EvalExpr::Literal(Value::Tuple(values))) =
+                (left.as_ref(), right.as_ref())
                 && matches!(ty, DataType::UInt8 | DataType::Bool)
                 && let [DataType::Tuple(lhs), DataType::Tuple(rhs)] = call.arg_types()
                 && items.len() == values.len()
-                && items.len() == lhs.elements.len() && items.len() == rhs.elements.len()
+                && items.len() == lhs.elements.len()
+                && items.len() == rhs.elements.len()
             {
-                let terms = items.iter().zip(values.iter()).zip(lhs.elements.iter().zip(&rhs.elements))
-                    .map(|((expr, value), (a,b))| {
-                        let EvalExpr::Column(r) = expr else { return None };
-                        let uint = |t: &DataType| matches!(t, DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64);
-                        if !(uint(a) && uint(b) || a == b && matches!(a, DataType::Date | DataType::DateTime(_))) {
+                let terms = items
+                    .iter()
+                    .zip(values.iter())
+                    .zip(lhs.elements.iter().zip(&rhs.elements))
+                    .map(|((expr, value), (a, b))| {
+                        let EvalExpr::Column(r) = expr else {
+                            return None;
+                        };
+                        let uint = |t: &DataType| {
+                            matches!(
+                                t,
+                                DataType::UInt8
+                                    | DataType::UInt16
+                                    | DataType::UInt32
+                                    | DataType::UInt64
+                            )
+                        };
+                        if !(uint(a) && uint(b)
+                            || a == b && matches!(a, DataType::Date | DataType::DateTime(_)))
+                        {
                             return None;
                         }
                         let column = block.column(*r).ok()?;
                         let (buf, selection) = column.buffer()?;
-                        (column.data_type() == a).then_some((UIntInput::View(buf.view().values, selection), value.as_u64()?))
-                    }).collect::<Option<Vec<_>>>();
-                if let Some(terms) = terms && let Some(((first, bound), rest)) = terms.split_first() {
+                        (column.data_type() == a).then_some((
+                            UIntInput::View(buf.view().values, selection),
+                            value.as_u64()?,
+                        ))
+                    })
+                    .collect::<Option<Vec<_>>>();
+                if let Some(terms) = terms
+                    && let Some(((first, bound), rest)) = terms.split_first()
+                {
                     // Read the remaining columns only for ties on the leading key.
                     let less = u8::from(holds(*op, Some(Ordering::Less)));
                     let greater = u8::from(holds(*op, Some(Ordering::Greater)));
                     let mut mask = map_uint(first.clone(), rows, |x| {
-                        if x < *bound { less } else if x > *bound { greater } else { 2 }
+                        if x < *bound {
+                            less
+                        } else if x > *bound {
+                            greater
+                        } else {
+                            2
+                        }
                     });
                     for (chunk_index, chunk) in mask.chunks_mut(128).enumerate() {
                         if chunk.contains(&2) {
                             for (offset, flag) in chunk.iter_mut().enumerate() {
                                 if *flag == 2 {
                                     let row = chunk_index * 128 + offset;
-                                    let order = rest.iter().map(|(col, bound)| uint_at(col, row).cmp(bound))
-                                        .find(|order| !order.is_eq()).unwrap_or(Ordering::Equal);
+                                    let order = rest
+                                        .iter()
+                                        .map(|(col, bound)| uint_at(col, row).cmp(bound))
+                                        .find(|order| !order.is_eq())
+                                        .unwrap_or(Ordering::Equal);
                                     *flag = u8::from(holds(*op, Some(order)));
                                 }
                             }
@@ -373,9 +517,17 @@ pub fn eval_block(
                 }
             }
             if matches!(ty, DataType::Bool | DataType::UInt8)
-                && let EvalExpr::Arith { op: ArithmeticOp::Modulo, call: remainder, left: source, right: divisor } = left.as_ref()
-                && let (EvalExpr::Column(register), EvalExpr::Literal(Value::UInt64(divisor)), EvalExpr::Literal(Value::UInt64(bound))) =
-                    (source.as_ref(), divisor.as_ref(), right.as_ref())
+                && let EvalExpr::Arith {
+                    op: ArithmeticOp::Modulo,
+                    call: remainder,
+                    left: source,
+                    right: divisor,
+                } = left.as_ref()
+                && let (
+                    EvalExpr::Column(register),
+                    EvalExpr::Literal(Value::UInt64(divisor)),
+                    EvalExpr::Literal(Value::UInt64(bound)),
+                ) = (source.as_ref(), divisor.as_ref(), right.as_ref())
                 && *divisor != 0
                 && match remainder.result_type() {
                     DataType::UInt8 => *divisor - 1 <= u8::MAX as u64,
@@ -409,25 +561,33 @@ pub fn eval_block(
                 && let Some((EvalExpr::Column(b), second)) = constant_string_affix(right)
                 && a == b
                 && let column = block.column(*a)?
-                && matches!(column.data_type(), DataType::String | DataType::FixedString(_))
+                && matches!(
+                    column.data_type(),
+                    DataType::String | DataType::FixedString(_)
+                )
             {
                 // Both predicates are total on this non-null column. Read each
                 // label once, preserving the connective's short-circuit rule.
-                let test = |value: &[u8]| u8::from(if or {
-                    first.matches(value) || second.matches(value)
-                } else {
-                    first.matches(value) && second.matches(value)
-                });
+                let test = |value: &[u8]| {
+                    u8::from(if or {
+                        first.matches(value) || second.matches(value)
+                    } else {
+                        first.matches(value) && second.matches(value)
+                    })
+                };
                 let mask = match column.map_string_cycles(|_, value| Ok(test(value)))? {
                     Some(flags) => flags,
                     None => {
                         let read = column.string_reader();
-                        (0..rows).map(|row| test(read(row).expect("non-null string predicate"))).collect()
+                        (0..rows)
+                            .map(|row| test(read(row).expect("non-null string predicate")))
+                            .collect()
                     }
                 };
                 return Ok(Column::new(Arc::new(ColumnBuffer::from_u8(ty, mask)?)));
             }
-            if or && matches!(ty, DataType::Bool | DataType::UInt8)
+            if or
+                && matches!(ty, DataType::Bool | DataType::UInt8)
                 && let Some(mask) = unsigned_or_mask(expr, block)
             {
                 return Ok(Column::new(Arc::new(ColumnBuffer::from_u8(ty, mask)?)));
@@ -501,13 +661,15 @@ pub fn eval_block(
             ge,
             le,
         } => {
-            let subject_type = expression_type(subject, block)?;
+            let subject_type = ge.arg_types()[0].clone();
             let subject = eval_block(subject, &subject_type, block, ctx)?;
             let low = eval_block(low, &ge.arg_types()[1], block, ctx)?;
             let high = eval_block(high, &le.arg_types()[1], block, ctx)?;
-            let bool_type = ge.result_type();
             if matches!(ty, DataType::UInt8 | DataType::Bool)
-                && matches!(subject_type, DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64)
+                && matches!(
+                    subject_type,
+                    DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64
+                )
                 && number_kind(low.data_type()) == Some(NumberKind::Unsigned)
                 && number_kind(high.data_type()) == Some(NumberKind::Unsigned)
                 && let Some(lower) = low.constant_value().and_then(Value::as_u64)
@@ -519,13 +681,15 @@ pub fn eval_block(
                 });
                 return Ok(Column::new(Arc::new(ColumnBuffer::from_u8(ty, mask)?)));
             }
+            let above_type = comparison_bool_type(ge.result_type());
+            let below_type = comparison_bool_type(le.result_type());
             let above = comparison(
                 ComparisonOp::GreaterOrEquals,
                 false,
                 ge,
                 &subject,
                 &low,
-                bool_type,
+                &above_type,
                 rows,
             )?;
             let below = comparison(
@@ -534,7 +698,7 @@ pub fn eval_block(
                 le,
                 &subject,
                 &high,
-                bool_type,
+                &below_type,
                 rows,
             )?;
             let mut output = ColumnBuffer::new(ty);
@@ -548,16 +712,29 @@ pub fn eval_block(
         EvalExpr::NullIf { left, right, call } => {
             let left_type = expression_type(left, block)?;
             let left = eval_block(left, &left_type, block, ctx)?;
-            if left_type == DataType::UInt8 && ty.remove_nullable() == &DataType::UInt8
-                && ty.is_nullable() && let EvalExpr::Literal(Value::UInt64(bound)) = right.as_ref()
-                && matches!(call.arg_types()[1], DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64)
-                && let Column::Buffer { values, selection: RowSelection::All } = &left
+            if left_type == DataType::UInt8
+                && ty.remove_nullable() == &DataType::UInt8
+                && ty.is_nullable()
+                && let EvalExpr::Literal(Value::UInt64(bound)) = right.as_ref()
+                && matches!(
+                    call.arg_types()[1],
+                    DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64
+                )
+                && let Column::Buffer {
+                    values,
+                    selection: RowSelection::All,
+                } = &left
                 && let ColumnView::UInt8(bytes) = values.view().values
             {
                 // Keep the evaluated byte column when it belongs to this expression. The
                 // equality result is already the null map of NULLIF.
-                let nulls = bytes.iter().map(|&v| u8::from(u64::from(v) == *bound)).collect();
-                let Column::Buffer { values, .. } = left else { unreachable!() };
+                let nulls = bytes
+                    .iter()
+                    .map(|&v| u8::from(u64::from(v) == *bound))
+                    .collect();
+                let Column::Buffer { values, .. } = left else {
+                    unreachable!()
+                };
                 let values = Arc::unwrap_or_clone(values);
                 return Ok(Column::new(Arc::new(values.with_numeric_nulls(nulls)?)));
             }
@@ -666,15 +843,23 @@ pub fn eval_block(
         {
             let column = eval_block(subject, &call.arg_types()[0], block, ctx)?;
             if matches!(ty, DataType::UInt8 | DataType::Bool)
-                && matches!(column.data_type(), DataType::String | DataType::FixedString(_))
+                && matches!(
+                    column.data_type(),
+                    DataType::String | DataType::FixedString(_)
+                )
             {
-                let matches = |bytes: &[u8]| u8::from(matcher.matches(bytes) != call.source().negated);
+                let matches =
+                    |bytes: &[u8]| u8::from(matcher.matches(bytes) != call.source().negated);
                 let flags = match column.map_string_cycles(|_, bytes| Ok(matches(bytes)))? {
                     Some(flags) => flags,
-                    None => matcher.substring_mask(&column, call.source().negated).unwrap_or_else(|| {
-                        let read = column.string_reader();
-                        (0..rows).map(|i| matches(read(i).expect("binary pattern input"))).collect()
-                    }),
+                    None => matcher
+                        .substring_mask(&column, call.source().negated)
+                        .unwrap_or_else(|| {
+                            let read = column.string_reader();
+                            (0..rows)
+                                .map(|i| matches(read(i).expect("binary pattern input")))
+                                .collect()
+                        }),
                 };
                 return Ok(Column::new(Arc::new(ColumnBuffer::from_u8(ty, flags)?)));
             }
@@ -751,10 +936,19 @@ pub fn eval_block(
             eval_fallback(expr, ty, block, ctx)
         }
         EvalExpr::Func { kernel, args, .. } => {
-            if let [EvalExpr::Arith { op: ArithmeticOp::Multiply, left, right, call }] = args.as_slice()
+            if let [
+                EvalExpr::Arith {
+                    op: ArithmeticOp::Multiply,
+                    left,
+                    right,
+                    call,
+                },
+            ] = args.as_slice()
                 && *ty == DataType::Float64
-                && let Some((name @ ("round" | "floor"), [DataType::Float64], _)) = kernel.signature()
-                && let (EvalExpr::Column(register), EvalExpr::Literal(factor)) = (left.as_ref(), right.as_ref())
+                && let Some((name @ ("round" | "floor"), [DataType::Float64], _)) =
+                    kernel.signature()
+                && let (EvalExpr::Column(register), EvalExpr::Literal(factor)) =
+                    (left.as_ref(), right.as_ref())
                 && let [DataType::Float64, factor_type] = call.arg_types()
                 && number_kind(factor_type).is_some()
                 && let Some(factor) = exact_f64_literal(factor)
@@ -764,33 +958,54 @@ pub fn eval_block(
             {
                 // Keep the Float64 product in a register until rounding it.
                 let rounded = if name == "round" {
-                    values.iter().map(|&v| (v * factor).round_ties_even()).collect()
+                    values
+                        .iter()
+                        .map(|&v| (v * factor).round_ties_even())
+                        .collect()
                 } else {
                     values.iter().map(|&v| (v * factor).floor()).collect()
                 };
                 return Ok(Column::new(Arc::new(ColumnBuffer::from_f64(rounded))));
             }
-            if let [EvalExpr::Func { kernel: inner, args: inputs, .. }, EvalExpr::Literal(Value::String(key))] = args.as_slice()
+            if let [
+                EvalExpr::Func {
+                    kernel: inner,
+                    args: inputs,
+                    ..
+                },
+                EvalExpr::Literal(Value::String(key)),
+            ] = args.as_slice()
                 && let Some((name, _, _)) = kernel.signature()
                 && let Some((constructor, types, _)) = inner.signature()
             {
-                if constructor == "concat" && matches!(name, "json_extract_string" | "json_extract_float")
+                if constructor == "concat"
+                    && matches!(name, "json_extract_string" | "json_extract_float")
                     && let Some(column) = constructed_json_field(name, inputs, key, block)?
                 {
                     return Ok(column);
                 }
-                if constructor == "map" && name == "map_contains_key" && *ty == DataType::UInt8
+                if constructor == "map"
+                    && name == "map_contains_key"
+                    && *ty == DataType::UInt8
                     && let Some((_, [DataType::Map(map), DataType::String], _)) = kernel.signature()
-                    && map.key == DataType::String && inputs.len() == types.len()
-                    && inputs.chunks_exact(2).zip(types.chunks_exact(2)).all(|(args, ts)| {
-                        ts[0] == map.key && ts[1] == map.value && matches!(&args[1], EvalExpr::Literal(_) | EvalExpr::Column(_))
-                    })
+                    && map.key == DataType::String
+                    && inputs.len() == types.len()
+                    && inputs
+                        .chunks_exact(2)
+                        .zip(types.chunks_exact(2))
+                        .all(|(args, ts)| {
+                            ts[0] == map.key
+                                && ts[1] == map.value
+                                && matches!(&args[1], EvalExpr::Literal(_) | EvalExpr::Column(_))
+                        })
                 {
                     let mut mask = vec![0; rows];
                     for pair in inputs.chunks_exact(2) {
                         let key_column = eval_block(&pair[0], &DataType::String, block, ctx)?;
                         if let Some(value) = key_column.constant_value() {
-                            if value.as_bytes() == Some(key) { mask.fill(1); }
+                            if value.as_bytes() == Some(key) {
+                                mask.fill(1);
+                            }
                         } else {
                             let read = key_column.string_reader();
                             for (row, found) in mask.iter_mut().enumerate() {
@@ -801,22 +1016,42 @@ pub fn eval_block(
                     return Ok(Column::new(Arc::new(ColumnBuffer::from_u8(ty, mask)?)));
                 }
             }
-            if let [EvalExpr::Case { operand: None, whens, else_expr: Some(otherwise), .. }] = args.as_slice()
+            if let [
+                EvalExpr::Case {
+                    operand: None,
+                    whens,
+                    else_expr: Some(otherwise),
+                    ..
+                },
+            ] = args.as_slice()
                 && let [arm] = whens.as_slice()
                 && arm.cmp.is_none()
-                && let Some(column) = parse_unsigned_case(kernel.as_ref(), arm, otherwise, ty, block, ctx)?
+                && let Some(column) =
+                    parse_unsigned_case(kernel.as_ref(), arm, otherwise, ty, block, ctx)?
             {
                 return Ok(column);
             }
-            if matches!(args.as_slice(), [EvalExpr::Func { .. }, EvalExpr::Literal(_), EvalExpr::Literal(_)])
-                && let Some(output) = hex_slice(kernel.as_ref(), args, ty, block, ctx)?
+            if matches!(
+                args.as_slice(),
+                [
+                    EvalExpr::Func { .. },
+                    EvalExpr::Literal(_),
+                    EvalExpr::Literal(_)
+                ]
+            ) && let Some(output) = hex_slice(kernel.as_ref(), args, ty, block, ctx)?
             {
                 return Ok(output);
             }
             if let Some(column) = arrays::reduce(kernel.as_ref(), args, ty, block, ctx)? {
                 return Ok(column);
             }
-            if let [EvalExpr::Func { kernel: inner, args: inputs, .. }] = args.as_slice()
+            if let [
+                EvalExpr::Func {
+                    kernel: inner,
+                    args: inputs,
+                    ..
+                },
+            ] = args.as_slice()
                 && *ty == DataType::UInt64
                 && kernel.signature().is_some_and(|(name, types, _)| {
                     name.eq_ignore_ascii_case("length_utf8") && types == [DataType::String]
@@ -874,7 +1109,8 @@ pub fn eval_block(
             {
                 if args[0].data_type() == &DataType::String
                     && matches!(ty, DataType::UInt8 | DataType::Bool)
-                    && let Some(mask) = args[0].map_string_cycles(|_, text| Ok(u8::from(text.starts_with(prefix))))?
+                    && let Some(mask) = args[0]
+                        .map_string_cycles(|_, text| Ok(u8::from(text.starts_with(prefix))))?
                 {
                     return Ok(Column::new(Arc::new(ColumnBuffer::from_u8(ty, mask)?)));
                 }
@@ -913,7 +1149,11 @@ fn concat_character_lengths(inputs: &[EvalExpr], block: &Block) -> Result<Option
             }
             EvalExpr::Column(register) => {
                 let column = block.column(*register)?;
-                let count = |s: &[u8]| std::str::from_utf8(s).ok().map(|s| s.chars().count() as u64);
+                let count = |s: &[u8]| {
+                    std::str::from_utf8(s)
+                        .ok()
+                        .map(|s| s.chars().count() as u64)
+                };
                 if let Some(values) = column.map_string_cycles(|_, s| Ok(count(s)))? {
                     for (total, value) in lengths.iter_mut().zip(values) {
                         let Some(value) = value else { return Ok(None) };
@@ -922,26 +1162,46 @@ fn concat_character_lengths(inputs: &[EvalExpr], block: &Block) -> Result<Option
                 } else {
                     let read = column.string_reader();
                     for (row, total) in lengths.iter_mut().enumerate() {
-                        let Some(value) = read(row).and_then(count) else { return Ok(None) };
+                        let Some(value) = read(row).and_then(count) else {
+                            return Ok(None);
+                        };
                         *total += value;
                     }
                 }
             }
             EvalExpr::Func { kernel, args, .. } => {
-                let [EvalExpr::Column(register)] = args.as_slice() else { return Ok(None) };
+                let [EvalExpr::Column(register)] = args.as_slice() else {
+                    return Ok(None);
+                };
                 if !kernel.signature().is_some_and(|(name, types, _)| {
                     name.eq_ignore_ascii_case("to_string")
-                        && matches!(types, [DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64])
-                }) { return Ok(None); }
-                let Some(native) = uint_input(block.column(*register)?) else { return Ok(None) };
-                let digits = map_uint(native, block.rows(), |value| u64::from(value.max(1).ilog10()) + 1);
-                for (total, digits) in lengths.iter_mut().zip(digits) { *total += digits; }
+                        && matches!(
+                            types,
+                            [DataType::UInt8
+                                | DataType::UInt16
+                                | DataType::UInt32
+                                | DataType::UInt64]
+                        )
+                }) {
+                    return Ok(None);
+                }
+                let Some(native) = uint_input(block.column(*register)?) else {
+                    return Ok(None);
+                };
+                let digits = map_uint(native, block.rows(), |value| {
+                    u64::from(value.max(1).ilog10()) + 1
+                });
+                for (total, digits) in lengths.iter_mut().zip(digits) {
+                    *total += digits;
+                }
             }
             _ => return Ok(None),
         }
     }
     if constant != 0 {
-        for total in &mut lengths { *total += constant; }
+        for total in &mut lengths {
+            *total += constant;
+        }
     }
     Ok(Some(Column::new(Arc::new(ColumnBuffer::from_u64(lengths)))))
 }
@@ -1029,13 +1289,17 @@ fn fixed_array_reduction(
     let [lambda] = lambdas.as_slice() else {
         return Ok(None);
     };
-    let Some((name, _, _)) = kernel.signature() else { return Ok(None) };
+    let Some((name, _, _)) = kernel.signature() else {
+        return Ok(None);
+    };
     // A first-match search may skip later elements. Only evaluate all positions
     // together when the comparison has no conversion or execution errors.
-    let first_index = count && name.eq_ignore_ascii_case("array_first_index")
+    let first_index = count
+        && name.eq_ignore_ascii_case("array_first_index")
         && matches!(&lambda.body, EvalExpr::Compare { call, .. }
             if call.arg_types().iter().all(|ty| number_kind(ty).is_some()));
-    if !(first_index || name.eq_ignore_ascii_case(if count { "array_count" } else { "array_map" })) {
+    if !(first_index || name.eq_ignore_ascii_case(if count { "array_count" } else { "array_map" }))
+    {
         return Ok(None);
     }
     let simple_argument =
@@ -1104,26 +1368,38 @@ fn fixed_array_reduction(
                 && let ColumnView::UInt8(mask) = values.view().values
                 && let Some(mask) = match selection {
                     RowSelection::All => Some(mask),
-                    RowSelection::Range { start, end } => Some(&mask[*start as usize..*end as usize]),
+                    RowSelection::Range { start, end } => {
+                        Some(&mask[*start as usize..*end as usize])
+                    }
                     _ => None,
                 }
             {
                 if first_index {
                     for (n, &byte) in counts.iter_mut().zip(mask) {
-                        if *n == 0 && byte != 0 { *n = i as u64 + 1; }
+                        if *n == 0 && byte != 0 {
+                            *n = i as u64 + 1;
+                        }
                     }
                 } else {
-                    for (n, &byte) in counts.iter_mut().zip(mask) { *n += u64::from(byte != 0); }
+                    for (n, &byte) in counts.iter_mut().zip(mask) {
+                        *n += u64::from(byte != 0);
+                    }
                 }
             } else {
                 for (r, n) in counts.iter_mut().enumerate() {
                     if term.as_u64(r).unwrap_or(0) != 0 {
-                        if !first_index { *n += 1; } else if *n == 0 { *n = i as u64 + 1; }
+                        if !first_index {
+                            *n += 1;
+                        } else if *n == 0 {
+                            *n = i as u64 + 1;
+                        }
                     }
                 }
             }
         } else if let Some(values) = dense_f64(&term) {
-            for (sum, &value) in sums.iter_mut().zip(values) { *sum += value; }
+            for (sum, &value) in sums.iter_mut().zip(values) {
+                *sum += value;
+            }
         } else {
             for (r, sum) in sums.iter_mut().enumerate() {
                 *sum += term.as_f64(r).expect("Float64 lambda result");
@@ -1186,21 +1462,40 @@ fn hex_slice(
         // Every complete byte has one of 256 hex spellings. Index their shared
         // strings so grouping can evaluate each spelling once per block.
         static HEX: std::sync::OnceLock<Arc<ColumnBuffer>> = std::sync::OnceLock::new();
-        let dictionary = HEX.get_or_init(|| Arc::new(ColumnBuffer::from_string_rows(257, |i, out| {
-            if let Ok(byte) = u8::try_from(i) { out.extend_from_slice(&coordinator_types::hex_pair(byte)); }
-        })));
+        let dictionary = HEX.get_or_init(|| {
+            Arc::new(ColumnBuffer::from_string_rows(257, |i, out| {
+                if let Ok(byte) = u8::try_from(i) {
+                    out.extend_from_slice(&coordinator_types::hex_pair(byte));
+                }
+            }))
+        });
         let offset = start / 2;
         let indices: Vec<u32> = if let Some((buffer, selection)) = input.buffer()
             && let ColumnView::Fixed { width, bytes, .. } = buffer.view().values
         {
-            if offset >= width { return Ok(Some(Column::constant(ty.clone(), Value::string(b""), block.rows()))); }
-            (0..block.rows()).map(|row| u32::from(bytes[selection.source_row(row) * width + offset])).collect()
+            if offset >= width {
+                return Ok(Some(Column::constant(
+                    ty.clone(),
+                    Value::string(b""),
+                    block.rows(),
+                )));
+            }
+            (0..block.rows())
+                .map(|row| u32::from(bytes[selection.source_row(row) * width + offset]))
+                .collect()
         } else {
-            (0..block.rows()).map(|row| {
-                read(row).expect("binary hex source").get(offset).map_or(256, |&b| u32::from(b))
-            }).collect()
+            (0..block.rows())
+                .map(|row| {
+                    read(row)
+                        .expect("binary hex source")
+                        .get(offset)
+                        .map_or(256, |&b| u32::from(b))
+                })
+                .collect()
         };
-        return Ok(Some(Column::new(Arc::clone(dictionary)).selected(RowSelection::indices(indices))));
+        return Ok(Some(
+            Column::new(Arc::clone(dictionary)).selected(RowSelection::indices(indices)),
+        ));
     }
     let mut output = ColumnBuffer::new(ty);
     output.reserve(block.rows());
@@ -1250,7 +1545,9 @@ fn constructed_map_element(
     else {
         return Ok(None);
     };
-    if !name.eq_ignore_ascii_case("array_element") || map.key != DataType::UInt64 || map.value != *ty
+    if !name.eq_ignore_ascii_case("array_element")
+        || map.key != DataType::UInt64
+        || map.value != *ty
     {
         return Ok(None);
     }
@@ -1302,9 +1599,20 @@ fn constructed_map_element(
         if let Some(range) = range {
             macro_rules! select {
                 ($keys:expr) => {
-                    $keys[range].iter().zip(xs).zip(ys).map(|((&k, &x), &y)| {
-                        if k as u64 == *a { x } else if k as u64 == *b { y } else { 0.0 }
-                    }).collect()
+                    $keys[range]
+                        .iter()
+                        .zip(xs)
+                        .zip(ys)
+                        .map(|((&k, &x), &y)| {
+                            if k as u64 == *a {
+                                x
+                            } else if k as u64 == *b {
+                                y
+                            } else {
+                                0.0
+                            }
+                        })
+                        .collect()
                 };
             }
             let values = match keys.view().values {
@@ -1335,7 +1643,9 @@ fn constructed_map_element(
 /** Borrow the contiguous values of a plain Float64 column. */
 fn dense_f64(column: &Column) -> Option<&[f64]> {
     let (buffer, selection) = column.buffer()?;
-    let ColumnView::Float64(values) = buffer.view().values else { return None; };
+    let ColumnView::Float64(values) = buffer.view().values else {
+        return None;
+    };
     match selection {
         RowSelection::All => Some(values),
         RowSelection::Range { start, end } => Some(&values[*start as usize..*end as usize]),
@@ -1356,7 +1666,13 @@ fn split_element(
         && kernel.signature().is_some_and(|(name, types, _)| {
             name.eq_ignore_ascii_case("to_uint64") && types == [DataType::String]
         })
-        && let [EvalExpr::Func { kernel: inner, args: values, .. }] = args
+        && let [
+            EvalExpr::Func {
+                kernel: inner,
+                args: values,
+                ..
+            },
+        ] = args
     {
         (inner.as_ref(), values.as_slice(), Some(kernel))
     } else if ty == &DataType::String {
@@ -1364,7 +1680,10 @@ fn split_element(
     } else {
         return Ok(None);
     };
-    if !element.signature().is_some_and(|(name, _, _)| name.eq_ignore_ascii_case("array_element")) {
+    if !element
+        .signature()
+        .is_some_and(|(name, _, _)| name.eq_ignore_ascii_case("array_element"))
+    {
         return Ok(None);
     }
     let [
@@ -1380,7 +1699,8 @@ fn split_element(
     let [EvalExpr::Literal(separator), text] = args.as_slice() else {
         return Ok(None);
     };
-    if !name.eq_ignore_ascii_case("split_by_char") || types != [DataType::String, DataType::String] {
+    if !name.eq_ignore_ascii_case("split_by_char") || types != [DataType::String, DataType::String]
+    {
         return Ok(None);
     }
     let Some(&[separator]) = separator.as_bytes() else {
@@ -1396,16 +1716,25 @@ fn split_element(
     };
     let text = eval_block(text, &DataType::String, block, ctx)?;
     let read = text.string_reader();
-    let token = |row| read(row).expect("split text")
-        .split(|&b| b == separator).nth(index).unwrap_or_default();
+    let token = |row| {
+        read(row)
+            .expect("split text")
+            .split(|&b| b == separator)
+            .nth(index)
+            .unwrap_or_default()
+    };
     if let Some(convert) = convert {
         let mut numbers = Vec::with_capacity(block.rows());
         for row in 0..block.rows() {
             let bytes = token(row);
             let value = match coordinator_types::short_unsigned(bytes) {
                 Some(value) => value,
-                None => convert.call(&[Value::string(bytes)], ctx)?.as_u64()
-                    .ok_or_else(|| Error::internal("unsigned conversion returned a different type"))?,
+                None => convert
+                    .call(&[Value::string(bytes)], ctx)?
+                    .as_u64()
+                    .ok_or_else(|| {
+                        Error::internal("unsigned conversion returned a different type")
+                    })?,
             };
             numbers.push(value);
         }
@@ -1413,7 +1742,9 @@ fn split_element(
     }
     let mut out = ColumnBuffer::new(ty);
     out.reserve(block.rows());
-    for row in 0..block.rows() { out.push_bytes(token(row))?; }
+    for row in 0..block.rows() {
+        out.push_bytes(token(row))?;
+    }
     Ok(Some(Column::new(Arc::new(out))))
 }
 
@@ -1454,7 +1785,10 @@ fn constant_string_affix(expr: &EvalExpr) -> Option<(&EvalExpr, StringAffix<'_>)
     } else {
         return None;
     };
-    types.iter().all(|ty| ty.remove_nullable().is_string_or_fixed_string()).then_some((subject, affix))
+    types
+        .iter()
+        .all(|ty| ty.remove_nullable().is_string_or_fixed_string())
+        .then_some((subject, affix))
 }
 
 /** Cast native 64-bit values directly. Exceptional inputs use the bound caster. */
@@ -1554,13 +1888,22 @@ fn typed_in_list(
         let bytes = map_uint(input, rows, |value| {
             u8::from(((value == first) | (value == last)) != negated)
         });
-        return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_u8(ty, bytes)?))));
+        return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_u8(
+            ty, bytes,
+        )?))));
     }
     if matches!(ty, DataType::Bool | DataType::UInt8)
-        && matches!(set.ty, DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64)
+        && matches!(
+            set.ty,
+            DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64
+        )
         && (4..=rows / 4).contains(&set.values.len())
-        && let (Some(low), Some(high)) = (set.values.first().and_then(Value::as_u64), set.values.last().and_then(Value::as_u64))
-        && high.checked_sub(low).is_some_and(|span| span < 65_536) && let Some(input) = uint_input(column)
+        && let (Some(low), Some(high)) = (
+            set.values.first().and_then(Value::as_u64),
+            set.values.last().and_then(Value::as_u64),
+        )
+        && high.checked_sub(low).is_some_and(|span| span < 65_536)
+        && let Some(input) = uint_input(column)
     {
         // Build a bounded membership mask once per block. Wide or sparse domains
         // retain the sorted lookup, and nullable probes retain three-valued logic.
@@ -1574,7 +1917,9 @@ fn typed_in_list(
             let found = key <= high - low && words[key as usize / 64] & (1 << (key % 64)) != 0;
             u8::from(found != negated)
         });
-        return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_u8(ty, mask)?))));
+        return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_u8(
+            ty, mask,
+        )?))));
     }
     let output = match &view.values {
         ColumnView::UInt8(_)
@@ -1620,10 +1965,14 @@ fn typed_in_list(
                     })
                     .is_ok()
             };
-            if view.nulls.is_none() && matches!(ty, DataType::UInt8 | DataType::Bool)
-                && let Some(mask) = column.map_string_cycles(|_, value| Ok(u8::from(contains(value) != negated)))?
+            if view.nulls.is_none()
+                && matches!(ty, DataType::UInt8 | DataType::Bool)
+                && let Some(mask) =
+                    column.map_string_cycles(|_, value| Ok(u8::from(contains(value) != negated)))?
             {
-                return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_u8(ty, mask)?))));
+                return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_u8(
+                    ty, mask,
+                )?))));
             }
             in_list_mask(&view, selection, rows, negated, ty, |row| {
                 contains(view.as_bytes(row).expect("string column"))
@@ -1659,24 +2008,47 @@ fn in_list_mask(
 }
 
 /** Attach condition flags to dense primitive values without converting through scalar values. */
-fn masked_numeric(column: &Column, condition: &Column, ty: &DataType, null_when_true: bool) -> Result<Option<Column>> {
-    if !ty.is_nullable() || column.data_type() != ty.remove_nullable() { return Ok(None); }
-    let Some((buffer, selection)) = column.buffer() else { return Ok(None) };
+fn masked_numeric(
+    column: &Column,
+    condition: &Column,
+    ty: &DataType,
+    null_when_true: bool,
+) -> Result<Option<Column>> {
+    if !ty.is_nullable() || column.data_type() != ty.remove_nullable() {
+        return Ok(None);
+    }
+    let Some((buffer, selection)) = column.buffer() else {
+        return Ok(None);
+    };
     macro_rules! gather {
         ($values:expr) => {
             match selection {
                 RowSelection::All => $values.to_vec(),
-                RowSelection::Range { start, end } => $values[*start as usize..*end as usize].to_vec(),
-                RowSelection::Indices(indices) => indices.iter().map(|&r| $values[r as usize]).collect(),
+                RowSelection::Range { start, end } => {
+                    $values[*start as usize..*end as usize].to_vec()
+                }
+                RowSelection::Indices(indices) => {
+                    indices.iter().map(|&r| $values[r as usize]).collect()
+                }
             }
         };
     }
     let values = match (column.data_type(), buffer.view().values) {
-        (ty @ (DataType::Bool | DataType::UInt8), ColumnView::UInt8(v)) => ColumnBuffer::from_u8(ty, gather!(v))?,
-        (ty @ DataType::UInt16, ColumnView::UInt16(v)) => ColumnBuffer::from_unsigned(ty,
-            (0..column.len()).map(|r| u64::from(v[selection.source_row(r)])).collect())?,
-        (ty @ DataType::UInt32, ColumnView::UInt32(v)) => ColumnBuffer::from_unsigned(ty,
-            (0..column.len()).map(|r| u64::from(v[selection.source_row(r)])).collect())?,
+        (ty @ (DataType::Bool | DataType::UInt8), ColumnView::UInt8(v)) => {
+            ColumnBuffer::from_u8(ty, gather!(v))?
+        }
+        (ty @ DataType::UInt16, ColumnView::UInt16(v)) => ColumnBuffer::from_unsigned(
+            ty,
+            (0..column.len())
+                .map(|r| u64::from(v[selection.source_row(r)]))
+                .collect(),
+        )?,
+        (ty @ DataType::UInt32, ColumnView::UInt32(v)) => ColumnBuffer::from_unsigned(
+            ty,
+            (0..column.len())
+                .map(|r| u64::from(v[selection.source_row(r)]))
+                .collect(),
+        )?,
         (DataType::UInt64, ColumnView::UInt64(v)) => ColumnBuffer::from_u64(gather!(v)),
         (DataType::Int64, ColumnView::Int64(v)) => ColumnBuffer::from_i64(gather!(v)),
         (DataType::Float64, ColumnView::Float64(v)) => ColumnBuffer::from_f64(gather!(v)),
@@ -1684,18 +2056,32 @@ fn masked_numeric(column: &Column, condition: &Column, ty: &DataType, null_when_
     };
     let mut nulls = Vec::with_capacity(column.len());
     if let Some((buffer, rows)) = condition.buffer()
-        && let view = buffer.view() && view.nulls.is_none()
-        && let ColumnView::UInt8(mask) = view.values {
+        && let view = buffer.view()
+        && view.nulls.is_none()
+        && let ColumnView::UInt8(mask) = view.values
+    {
         let flag = |v: u8| u8::from((v != 0) == null_when_true);
         match rows {
             RowSelection::All => nulls.extend(mask.iter().copied().map(flag)),
-            RowSelection::Range { start, end } => nulls.extend(mask[*start as usize..*end as usize].iter().copied().map(flag)),
-            RowSelection::Indices(indices) => nulls.extend(indices.iter().map(|&i| flag(mask[i as usize]))),
+            RowSelection::Range { start, end } => nulls.extend(
+                mask[*start as usize..*end as usize]
+                    .iter()
+                    .copied()
+                    .map(flag),
+            ),
+            RowSelection::Indices(indices) => {
+                nulls.extend(indices.iter().map(|&i| flag(mask[i as usize])))
+            }
         }
     } else {
-        nulls.extend((0..column.len()).map(|r| u8::from((condition.truth(r) == Some(true)) == null_when_true)));
+        nulls.extend(
+            (0..column.len())
+                .map(|r| u8::from((condition.truth(r) == Some(true)) == null_when_true)),
+        );
     }
-    Ok(Some(Column::new(Arc::new(values.with_numeric_nulls(nulls)?))))
+    Ok(Some(Column::new(Arc::new(
+        values.with_numeric_nulls(nulls)?,
+    ))))
 }
 
 /** An unsigned integer survives a decimal text round trip unchanged. For a
@@ -1811,25 +2197,40 @@ fn case_block(
     fn label_condition(expr: &EvalExpr) -> bool {
         match expr {
             EvalExpr::And(a, b) | EvalExpr::Or(a, b) => label_condition(a) && label_condition(b),
-            EvalExpr::Compare { left, right, call, null_safe: false, .. } => {
+            EvalExpr::Compare {
+                left,
+                right,
+                call,
+                null_safe: false,
+                ..
+            } => {
                 let simple = |e: &EvalExpr| matches!(e, EvalExpr::Column(_) | EvalExpr::Literal(_));
-                simple(left) && simple(right) && call.arg_types().iter().all(|ty| ty.number_size().is_some())
+                simple(left)
+                    && simple(right)
+                    && call.arg_types().iter().all(|ty| ty.number_size().is_some())
             }
             _ => false,
         }
     }
     // Literal labels and numeric column comparisons cannot raise errors or observe
     // evaluation order. Assign the labels backwards so the first true arm wins.
-    if operand.is_none() && *ty == DataType::String && rows >= 256
+    if operand.is_none()
+        && *ty == DataType::String
+        && rows >= 256
         && let Some(EvalExpr::Literal(fallback @ Value::String(_))) = else_expr
-        && whens.iter().all(|arm| arm.cmp.is_none()
-            && matches!(arm.then, EvalExpr::Literal(Value::String(_))) && label_condition(&arm.when))
+        && whens.iter().all(|arm| {
+            arm.cmp.is_none()
+                && matches!(arm.then, EvalExpr::Literal(Value::String(_)))
+                && label_condition(&arm.when)
+        })
     {
         let mut labels = ColumnBuffer::new(ty);
         labels.push(fallback.clone())?;
         let mut indices = vec![0u32; rows];
         for arm in whens.iter().rev() {
-            let EvalExpr::Literal(label) = &arm.then else { unreachable!() };
+            let EvalExpr::Literal(label) = &arm.then else {
+                unreachable!()
+            };
             let index = labels.len() as u32;
             labels.push(label.clone())?;
             let condition = eval_block_auto(&arm.when, block, ctx)?;
@@ -1838,11 +2239,15 @@ fn case_block(
                 && let Some(flags) = selection.contiguous(flags)
             {
                 for (slot, &flag) in indices.iter_mut().zip(flags) {
-                    if flag != 0 { *slot = index; }
+                    if flag != 0 {
+                        *slot = index;
+                    }
                 }
             } else {
                 for (row, slot) in indices.iter_mut().enumerate() {
-                    if condition.truth(row) == Some(true) { *slot = index; }
+                    if condition.truth(row) == Some(true) {
+                        *slot = index;
+                    }
                 }
             }
         }
@@ -1850,7 +2255,11 @@ fn case_block(
     }
     // A searched CASE that masks one plain numeric column needs only a null map.
     // No branch expression runs on rows that the condition excludes.
-    if operand.is_none() && ty.is_nullable() && let [arm] = whens && arm.cmp.is_none() {
+    if operand.is_none()
+        && ty.is_nullable()
+        && let [arm] = whens
+        && arm.cmp.is_none()
+    {
         fn register(expr: &EvalExpr) -> Option<usize> {
             match expr {
                 EvalExpr::Column(r) => Some(*r),
@@ -1859,15 +2268,27 @@ fn case_block(
             }
         }
         let source = match (&arm.then, else_expr) {
-            (EvalExpr::Literal(Value::Null), Some(otherwise)) => register(otherwise).map(|r| (r, true)),
-            (then, None | Some(EvalExpr::Literal(Value::Null))) => register(then).map(|r| (r, false)),
+            (EvalExpr::Literal(Value::Null), Some(otherwise)) => {
+                register(otherwise).map(|r| (r, true))
+            }
+            (then, None | Some(EvalExpr::Literal(Value::Null))) => {
+                register(then).map(|r| (r, false))
+            }
             _ => None,
         };
         if let Some((r, null_when_true)) = source
             && let Some(column) = block.columns().get(r).and_then(Option::as_ref)
             && column.data_type() == ty.remove_nullable()
-            && matches!(column.data_type(), DataType::Float64 | DataType::UInt64 | DataType::Int64)
-            && column.buffer().is_some_and(|(b,_)| matches!(b.view().values, ColumnView::Float64(_) | ColumnView::UInt64(_) | ColumnView::Int64(_)))
+            && matches!(
+                column.data_type(),
+                DataType::Float64 | DataType::UInt64 | DataType::Int64
+            )
+            && column.buffer().is_some_and(|(b, _)| {
+                matches!(
+                    b.view().values,
+                    ColumnView::Float64(_) | ColumnView::UInt64(_) | ColumnView::Int64(_)
+                )
+            })
         {
             let condition = eval_block(&arm.when, &expression_type(&arm.when, block)?, block, ctx)?;
             if let Some(masked) = masked_numeric(column, &condition, ty, null_when_true)? {
@@ -1881,7 +2302,10 @@ fn case_block(
     let mut branches = Vec::new();
     let operand = operand
         .map(|operand| {
-            let operand_type = expression_type(operand, block)?;
+            let operand_type = match whens.first().and_then(|arm| arm.cmp.as_ref()) {
+                Some(cmp) => cmp.arg_types()[0].clone(),
+                None => expression_type(operand, block)?,
+            };
             eval_block(operand, &operand_type, block, ctx)
         })
         .transpose()?;
@@ -1898,13 +2322,14 @@ fn case_block(
             let operand = operand.selected(RowSelection::indices(remaining.clone()));
             let when_type = cmp.arg_types()[1].clone();
             let when = eval_block(&arm.when, &when_type, &selected, ctx)?;
+            let result_type = comparison_bool_type(cmp.result_type());
             comparison(
                 ComparisonOp::Equals,
                 false,
                 cmp,
                 &operand,
                 &when,
-                cmp.result_type(),
+                &result_type,
                 selected.rows(),
             )?
         } else {
@@ -1921,10 +2346,15 @@ fn case_block(
             }
         };
         if let Some((buffer, selection)) = condition.buffer()
-            && let ColumnViewWithNulls { values: ColumnView::UInt8(flags), nulls: None } = buffer.view()
+            && let ColumnViewWithNulls {
+                values: ColumnView::UInt8(flags),
+                nulls: None,
+            } = buffer.view()
             && let Some(flags) = selection.contiguous(flags)
         {
-            for (&row, &flag) in remaining.iter().zip(flags) { select(row, flag != 0); }
+            for (&row, &flag) in remaining.iter().zip(flags) {
+                select(row, flag != 0);
+            }
         } else {
             for (position, &row) in remaining.iter().enumerate() {
                 select(row, condition.truth(position) == Some(true));
@@ -1958,16 +2388,26 @@ fn case_block(
 
     if matches!(ty, DataType::String | DataType::FixedString(_))
         && rows >= 4 * (branches.len() + 1)
-        && branches.iter().all(|column| column.constant_value().is_some())
+        && branches
+            .iter()
+            .all(|column| column.constant_value().is_some())
     {
         // Keep one copy of each chosen label. Grouping and string operations
         // can reuse labels by index without rebuilding the same bytes per row.
         let mut labels = ColumnBuffer::new(ty);
         for branch in &branches {
-            labels.push(branch.constant_value().expect("constant CASE branch").clone())?;
+            labels.push(
+                branch
+                    .constant_value()
+                    .expect("constant CASE branch")
+                    .clone(),
+            )?;
         }
         labels.push_default();
-        let indices: Vec<u32> = branch_for_row.into_iter().map(|index| index.min(branches.len()) as u32).collect();
+        let indices: Vec<u32> = branch_for_row
+            .into_iter()
+            .map(|index| index.min(branches.len()) as u32)
+            .collect();
         return Ok(Column::new(Arc::new(labels)).selected(RowSelection::indices(indices)));
     }
     let mut output = ColumnBuffer::new(ty);
@@ -2007,18 +2447,7 @@ pub fn expression_type(expr: &EvalExpr, block: &Block) -> Result<DataType> {
             .get(*register)
             .cloned()
             .ok_or_else(|| Error::internal("column register index out of range")),
-        EvalExpr::Literal(value) => Ok(match value {
-            Value::Null => DataType::Nothing.make_nullable(),
-            Value::UInt64(_) => DataType::UInt64,
-            Value::Int64(_) => DataType::Int64,
-            Value::Float64(_) => DataType::Float64,
-            Value::String(_) => DataType::String,
-            _ => {
-                return Err(Error::internal(
-                    "literal type is not carried by its IR node",
-                ));
-            }
-        }),
+        EvalExpr::Literal(value) => literal_value_type(value),
         EvalExpr::Now(kind) => Ok(match kind {
             NowKind::Date => DataType::Date,
             NowKind::Time => DataType::Time,
@@ -2026,9 +2455,14 @@ pub fn expression_type(expr: &EvalExpr, block: &Block) -> Result<DataType> {
         }),
         EvalExpr::Unary { call, .. } => Ok(call.result_type().clone()),
         EvalExpr::Arith { call, .. } => Ok(call.result_type().clone()),
-        EvalExpr::Compare { call, .. } | EvalExpr::Between { ge: call, .. } => {
-            Ok(call.result_type().clone())
-        }
+        EvalExpr::Compare { call, .. } => Ok(call.result_type().clone()),
+        EvalExpr::Between { ge, le, .. } => Ok(
+            if ge.result_type().holds_null() || le.result_type().holds_null() {
+                DataType::UInt8.make_nullable()
+            } else {
+                DataType::UInt8
+            },
+        ),
         EvalExpr::Logic { call, .. } => Ok(call.result_type().clone()),
         EvalExpr::Like { call, .. } => Ok(call.result_type().clone()),
         EvalExpr::Concat { .. } => Ok(DataType::String),
@@ -2085,8 +2519,57 @@ pub fn expression_type(expr: &EvalExpr, block: &Block) -> Result<DataType> {
             .ok_or_else(|| Error::internal("empty coalesce"))
             .and_then(|item| expression_type(item, block)),
         EvalExpr::NullIf { call, .. } => Ok(call.arg_types()[0].make_nullable()),
+        EvalExpr::Tuple(items) => {
+            let elements = items
+                .iter()
+                .map(|item| expression_type(item, block))
+                .collect::<Result<Vec<_>>>()?;
+            DataType::tuple(elements, None)
+        }
+        EvalExpr::Array(items) => {
+            let elem = match items.first() {
+                Some(first) => expression_type(first, block)?,
+                None => DataType::Nothing,
+            };
+            Ok(DataType::Array(Arc::new(elem)))
+        }
         _ => Err(Error::internal(
             "expression type is not carried by its IR node",
+        )),
+    }
+}
+
+fn comparison_bool_type(ty: &DataType) -> DataType {
+    if ty.holds_null() {
+        DataType::UInt8.make_nullable()
+    } else {
+        DataType::UInt8
+    }
+}
+
+fn literal_value_type(value: &Value) -> Result<DataType> {
+    match value {
+        Value::Null => Ok(DataType::Nothing.make_nullable()),
+        Value::UInt64(_) => Ok(DataType::UInt64),
+        Value::Int64(_) => Ok(DataType::Int64),
+        Value::Float64(_) => Ok(DataType::Float64),
+        Value::String(_) => Ok(DataType::String),
+        Value::Tuple(items) => {
+            let elements = items
+                .iter()
+                .map(literal_value_type)
+                .collect::<Result<Vec<_>>>()?;
+            DataType::tuple(elements, None)
+        }
+        Value::Array(items) => {
+            let elem = match items.first() {
+                Some(first) => literal_value_type(first)?,
+                None => DataType::Nothing,
+            };
+            Ok(DataType::Array(Arc::new(elem)))
+        }
+        _ => Err(Error::internal(
+            "literal type is not carried by its IR node",
         )),
     }
 }
@@ -2383,11 +2866,21 @@ fn uint_at(input: &UIntInput<'_>, row: usize) -> u64 {
 
 fn map_uint<T: Clone>(input: UIntInput<'_>, rows: usize, map: impl Fn(u64) -> T) -> Vec<T> {
     fn selected<I: Copy + Into<u64>, O>(
-        values: &[I], selection: &RowSelection, map: impl Fn(u64) -> O,
+        values: &[I],
+        selection: &RowSelection,
+        map: impl Fn(u64) -> O,
     ) -> Vec<O> {
         match selection {
-            RowSelection::Indices(indices) => indices.iter().map(move |&row| map(values[row as usize].into())).collect(),
-            _ => selection.contiguous(values).expect("contiguous selection").iter().map(move |&v| map(v.into())).collect(),
+            RowSelection::Indices(indices) => indices
+                .iter()
+                .map(move |&row| map(values[row as usize].into()))
+                .collect(),
+            _ => selection
+                .contiguous(values)
+                .expect("contiguous selection")
+                .iter()
+                .map(move |&v| map(v.into()))
+                .collect(),
         }
     }
     match input {
@@ -2428,7 +2921,9 @@ fn binary_uint(
  * power-of-two factor out puts any failed low bits above the largest quotient. */
 fn divisible_mask(input: UIntInput<'_>, divisor: u64, rows: usize, equals: bool) -> Vec<u8> {
     if divisor.is_power_of_two() {
-        return map_uint(input, rows, move |n| u8::from((n & (divisor - 1) == 0) == equals));
+        return map_uint(input, rows, move |n| {
+            u8::from((n & (divisor - 1) == 0) == equals)
+        });
     }
     let shift = divisor.trailing_zeros();
     let odd = divisor >> shift;
@@ -2460,7 +2955,11 @@ fn divisible_mask(input: UIntInput<'_>, divisor: u64, rows: usize, equals: bool)
 /** Compare unsigned remainders with a constant bound. An ordered comparison
  * needs only the fractional part of a reciprocal product when the numerator fits. */
 fn remainder_comparison(
-    input: UIntInput<'_>, divisor: u64, op: ComparisonOp, bound: u64, rows: usize,
+    input: UIntInput<'_>,
+    divisor: u64,
+    op: ComparisonOp,
+    bound: u64,
+    rows: usize,
 ) -> Vec<u8> {
     use ComparisonOp::*;
     let (end, invert) = match op {
@@ -2468,7 +2967,9 @@ fn remainder_comparison(
             if bound == 0 {
                 return divisible_mask(input, divisor, rows, op == Equals);
             }
-            return map_remainders(input, divisor, rows, |r| u8::from((r == bound) == (op == Equals)));
+            return map_remainders(input, divisor, rows, |r| {
+                u8::from((r == bound) == (op == Equals))
+            });
         }
         Less | GreaterOrEquals => (bound, op == GreaterOrEquals),
         LessOrEquals | Greater => (bound.saturating_add(1), op == Greater),
@@ -2484,9 +2985,11 @@ fn remainder_comparison(
         let fits = match &input {
             UIntInput::View(ColumnView::UInt8(_), _) => u64::from(u8::MAX) <= limit,
             UIntInput::View(ColumnView::UInt16(_), _) => u64::from(u16::MAX) <= limit,
-            UIntInput::View(ColumnView::UInt32(v), s) => s.contiguous(v)
+            UIntInput::View(ColumnView::UInt32(v), s) => s
+                .contiguous(v)
                 .is_some_and(|v| u64::from(v.iter().fold(0, |bits, &n| bits | n)) <= limit),
-            UIntInput::Buffer(v, s) => s.contiguous(v)
+            UIntInput::Buffer(v, s) => s
+                .contiguous(v)
                 .is_some_and(|v| v.iter().fold(0, |bits, &n| bits | n) <= limit),
             UIntInput::Constant(n) => *n <= limit,
             _ => false,
@@ -2505,7 +3008,10 @@ fn remainder_comparison(
 
 /** Evaluate a nonzero constant remainder and consume it before writing the output. */
 fn map_remainders<T: Clone>(
-    input: UIntInput<'_>, divisor: u64, rows: usize, map: impl Fn(u64) -> T,
+    input: UIntInput<'_>,
+    divisor: u64,
+    rows: usize,
+    map: impl Fn(u64) -> T,
 ) -> Vec<T> {
     if divisor.is_power_of_two() {
         let mask = divisor - 1;
@@ -2514,14 +3020,20 @@ fn map_remainders<T: Clone>(
     // Products of two 32-bit words fit a native SIMD widening multiply.
     // floor(2^32 / d) underestimates the quotient by at most one for n < 2^32.
     let narrow = match &input {
-        UIntInput::View(ColumnView::UInt8(_) | ColumnView::UInt16(_) | ColumnView::UInt32(_), _) => true,
-        UIntInput::Buffer(values, selection) => selection.contiguous(values)
+        UIntInput::View(
+            ColumnView::UInt8(_) | ColumnView::UInt16(_) | ColumnView::UInt32(_),
+            _,
+        ) => true,
+        UIntInput::Buffer(values, selection) => selection
+            .contiguous(values)
             .is_some_and(|slice| slice.iter().fold(0, |bits, &n| bits | n) <= u64::from(u32::MAX)),
         UIntInput::Constant(value) => *value <= u64::from(u32::MAX),
         _ => false,
     };
     if narrow {
-        let Ok(d) = u32::try_from(divisor) else { return map_uint(input, rows, map) };
+        let Ok(d) = u32::try_from(divisor) else {
+            return map_uint(input, rows, map);
+        };
         let reciprocal = (1_u64 << 32) / divisor;
         return map_uint(input, rows, |value| {
             let n = value as u32;
@@ -2531,14 +3043,18 @@ fn map_remainders<T: Clone>(
         });
     }
     let divider = fastdivide::DividerU64::divide_by(divisor);
-    map_uint(input, rows, |value| map(value - divider.divide(value) * divisor))
+    map_uint(input, rows, |value| {
+        map(value - divider.divide(value) * divisor)
+    })
 }
 
 /** Read consecutive Float64 values and their matching validity flags. */
 fn dense_float_with_nulls(column: &Column) -> Option<(&[f64], Option<&[u8]>)> {
     let (buffer, selection) = column.buffer()?;
     let view = buffer.view();
-    let ColumnView::Float64(values) = view.values else { return None };
+    let ColumnView::Float64(values) = view.values else {
+        return None;
+    };
     let flags = match view.nulls {
         Some(flags) => Some(selection.contiguous(flags)?),
         None => None,
@@ -2553,7 +3069,8 @@ fn dense_arithmetic(
     right: &Column,
     rows: usize,
 ) -> Result<Option<Column>> {
-    if ty == &DataType::Int64 && left.data_type() == &DataType::UInt64
+    if ty == &DataType::Int64
+        && left.data_type() == &DataType::UInt64
         && let Some((buffer, selection)) = left.buffer()
         && let ColumnView::UInt64(values) = buffer.view().values
         && let Some(values) = selection.contiguous(values)
@@ -2564,7 +3081,8 @@ fn dense_arithmetic(
             ArithmeticOp::Multiply => i64::wrapping_mul,
             _ => return Ok(None),
         };
-        let numbers = if let Some(k) = right.constant_value()
+        let numbers = if let Some(k) = right
+            .constant_value()
             .and_then(|v| v.as_i64().or_else(|| v.as_u64().map(|v| v as i64)))
         {
             values.iter().map(|&n| operation(n as i64, k)).collect()
@@ -2573,14 +3091,20 @@ fn dense_arithmetic(
             && let ColumnView::Int32(b) = b.view().values
             && let Some(b) = selection.contiguous(b)
         {
-            values.iter().zip(b).map(|(&x, &y)| operation(x as i64, i64::from(y))).collect()
+            values
+                .iter()
+                .zip(b)
+                .map(|(&x, &y)| operation(x as i64, i64::from(y)))
+                .collect()
         } else {
             return Ok(None);
         };
         return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_i64(numbers)))));
     }
-    if ty == &DataType::Int64 && left.data_type() == ty
-        && let Some((a, sa)) = left.buffer() && let ColumnView::Int64(x) = a.view().values
+    if ty == &DataType::Int64
+        && left.data_type() == ty
+        && let Some((a, sa)) = left.buffer()
+        && let ColumnView::Int64(x) = a.view().values
     {
         let operation = match op {
             ArithmeticOp::Minus => i64::wrapping_sub,
@@ -2588,17 +3112,25 @@ fn dense_arithmetic(
             ArithmeticOp::Multiply => i64::wrapping_mul,
             _ => return Ok(None),
         };
-        let values = if let Some(k) = right.constant_value()
-            .and_then(|v| v.as_i64().or_else(|| v.as_u64().map(|v| v as i64))) {
+        let values = if let Some(k) = right
+            .constant_value()
+            .and_then(|v| v.as_i64().or_else(|| v.as_u64().map(|v| v as i64)))
+        {
             match sa.contiguous(x) {
                 Some(x) => x.iter().map(|&n| operation(n, k)).collect(),
-                None => (0..rows).map(|r| operation(x[sa.source_row(r)], k)).collect(),
+                None => (0..rows)
+                    .map(|r| operation(x[sa.source_row(r)], k))
+                    .collect(),
             }
-        } else if right.data_type() == ty && let Some((b, sb)) = right.buffer()
-            && let ColumnView::Int64(y) = b.view().values {
+        } else if right.data_type() == ty
+            && let Some((b, sb)) = right.buffer()
+            && let ColumnView::Int64(y) = b.view().values
+        {
             match (sa.contiguous(x), sb.contiguous(y)) {
-                (Some(x), Some(y)) => x.iter().zip(y).map(|(&a, &b)| operation(a,b)).collect(),
-                _ => (0..rows).map(|r| operation(x[sa.source_row(r)], y[sb.source_row(r)])).collect(),
+                (Some(x), Some(y)) => x.iter().zip(y).map(|(&a, &b)| operation(a, b)).collect(),
+                _ => (0..rows)
+                    .map(|r| operation(x[sa.source_row(r)], y[sb.source_row(r)]))
+                    .collect(),
             }
         } else {
             return Ok(None);
@@ -2610,7 +3142,8 @@ fn dense_arithmetic(
             // Compute with the physical values once and combine the input null maps.
             // Masked floating-point operations cannot raise arithmetic errors.
             let (Some((a, an)), Some((b, bn))) =
-                (dense_float_with_nulls(left), dense_float_with_nulls(right)) else {
+                (dense_float_with_nulls(left), dense_float_with_nulls(right))
+            else {
                 return Ok(None);
             };
             let nulls = match (an, bn) {
@@ -2618,7 +3151,11 @@ fn dense_arithmetic(
                 (Some(flags), None) | (None, Some(flags)) => flags.to_vec(),
                 (None, None) => vec![0; rows],
             };
-            (FloatInput::Buffer(a, &RowSelection::All), FloatInput::Buffer(b, &RowSelection::All), Some(nulls))
+            (
+                FloatInput::Buffer(a, &RowSelection::All),
+                FloatInput::Buffer(b, &RowSelection::All),
+                Some(nulls),
+            )
         } else {
             let (Some(a), Some(b)) = (float_input(left), float_input(right)) else {
                 return Ok(None);
@@ -2649,7 +3186,9 @@ fn dense_arithmetic(
             && *divisor != 0
         {
             let values = map_remainders(left, *divisor, rows, |value| value);
-            return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_unsigned(ty, values)?))));
+            return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_unsigned(
+                ty, values,
+            )?))));
         }
         if op == ArithmeticOp::Modulo && (0..rows).any(|row| uint_at(&right, row) == 0) {
             return Ok(None);
@@ -2694,17 +3233,27 @@ fn native_arith(op: ArithmeticOp, args: &[DataType], result: &DataType) -> bool 
  * kernel so it retains control over their errors. */
 fn scaled_unsigned_float(left: &EvalExpr, right: &EvalExpr, block: &Block) -> Option<Column> {
     let (value, factor) = match (left, right) {
-        (value, EvalExpr::Literal(factor)) | (EvalExpr::Literal(factor), value) => (value, factor.as_u64()?),
+        (value, EvalExpr::Literal(factor)) | (EvalExpr::Literal(factor), value) => {
+            (value, factor.as_u64()?)
+        }
         _ => return None,
     };
-    let EvalExpr::Func { kernel, args, .. } = value else { return None };
+    let EvalExpr::Func { kernel, args, .. } = value else {
+        return None;
+    };
     let mut signature = kernel.signature()?;
-    let [operand] = args.as_slice() else { return None };
+    let [operand] = args.as_slice() else {
+        return None;
+    };
     let mut input = operand;
     if matches!(signature, ("to_uint64", [DataType::UInt32], _)) {
-        let EvalExpr::Func { kernel, args, .. } = input else { return None };
+        let EvalExpr::Func { kernel, args, .. } = input else {
+            return None;
+        };
         signature = kernel.signature()?;
-        let [inner] = args.as_slice() else { return None };
+        let [inner] = args.as_slice() else {
+            return None;
+        };
         input = inner;
     }
     let narrow = match signature {
@@ -2712,23 +3261,37 @@ fn scaled_unsigned_float(left: &EvalExpr, right: &EvalExpr, block: &Block) -> Op
         ("to_uint64", [DataType::Float64], _) => false,
         _ => return None,
     };
-    let EvalExpr::Column(index) = input else { return None };
+    let EvalExpr::Column(index) = input else {
+        return None;
+    };
     let (buffer, selection) = block.column(*index).ok()?.buffer()?;
     let view = buffer.view();
-    let ColumnView::Float64(values) = view.values else { return None };
-    if view.nulls.is_some() { return None; }
+    let ColumnView::Float64(values) = view.values else {
+        return None;
+    };
+    if view.nulls.is_some() {
+        return None;
+    }
     let convert = |value: f64| {
-        let converted = if narrow { u64::from(value as u32) } else { value as u64 };
+        let converted = if narrow {
+            u64::from(value as u32)
+        } else {
+            value as u64
+        };
         converted.wrapping_mul(factor)
     };
     let products = if let Some(values) = selection.contiguous(values) {
-        if !values.iter().all(|v| v.is_finite()) { return None; }
+        if !values.iter().all(|v| v.is_finite()) {
+            return None;
+        }
         values.iter().copied().map(convert).collect()
     } else {
-        (0..selection.len(values.len())).map(|row| {
-            let value = values[selection.source_row(row)];
-            value.is_finite().then(|| convert(value))
-        }).collect::<Option<Vec<_>>>()?
+        (0..selection.len(values.len()))
+            .map(|row| {
+                let value = values[selection.source_row(row)];
+                value.is_finite().then(|| convert(value))
+            })
+            .collect::<Option<Vec<_>>>()?
     };
     Some(Column::new(Arc::new(ColumnBuffer::from_u64(products))))
 }
@@ -2851,7 +3414,13 @@ fn comparison(
     if matches!(ty, DataType::Bool | DataType::UInt8)
         && left.data_type() == right.data_type()
         && (number_kind(left.data_type()).is_some()
-            || matches!(left.data_type(), DataType::Decimal { precision: 10..=18, .. }))
+            || matches!(
+                left.data_type(),
+                DataType::Decimal {
+                    precision: 10..=18,
+                    ..
+                }
+            ))
         && let (Some((a, sa)), Some((b, sb))) = (left.buffer(), right.buffer())
     {
         let (a, b) = (a.view(), b.view());
@@ -2926,7 +3495,12 @@ fn comparison(
 
 /** Dispatch once per pair of numeric columns and compare contiguous ranges in place. */
 fn compare_numeric_columns<T: PartialOrd>(
-    left: &[T], ls: &RowSelection, right: &[T], rs: &RowSelection, op: ComparisonOp, rows: usize,
+    left: &[T],
+    ls: &RowSelection,
+    right: &[T],
+    rs: &RowSelection,
+    op: ComparisonOp,
+    rows: usize,
 ) -> Vec<u8> {
     fn range(selection: &RowSelection, rows: usize) -> Option<std::ops::Range<usize>> {
         match selection {
@@ -3107,13 +3681,27 @@ fn exact_f64_literal(value: &Value) -> Option<f64> {
  * Only pure equality terms qualify, so all other OR arms keep their lazy evaluation. */
 fn unsigned_or_mask(expr: &EvalExpr, block: &Block) -> Option<Vec<u8>> {
     const MAX_KEYS: usize = 8;
-    fn collect(expr: &EvalExpr, keys: &mut [u64; MAX_KEYS], len: &mut usize, depth: usize) -> Option<usize> {
-        if *len == MAX_KEYS || depth > MAX_KEYS { return None; }
+    fn collect(
+        expr: &EvalExpr,
+        keys: &mut [u64; MAX_KEYS],
+        len: &mut usize,
+        depth: usize,
+    ) -> Option<usize> {
+        if *len == MAX_KEYS || depth > MAX_KEYS {
+            return None;
+        }
         if let EvalExpr::Or(left, right) = expr {
             let column = collect(left, keys, len, depth + 1)?;
             return (collect(right, keys, len, depth + 1)? == column).then_some(column);
         }
-        let EvalExpr::Compare { op: ComparisonOp::Equals, null_safe: false, left, right, call } = expr else {
+        let EvalExpr::Compare {
+            op: ComparisonOp::Equals,
+            null_safe: false,
+            left,
+            right,
+            call,
+        } = expr
+        else {
             return None;
         };
         let (column, literal, side) = match (left.as_ref(), right.as_ref()) {
@@ -3121,8 +3709,10 @@ fn unsigned_or_mask(expr: &EvalExpr, block: &Block) -> Option<Vec<u8>> {
             (EvalExpr::Literal(value), EvalExpr::Column(column)) => (*column, value, 1),
             _ => return None,
         };
-        if !matches!(call.arg_types()[side], DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64)
-            || !call.arg_types()[1 - side].is_integer()
+        if !matches!(
+            call.arg_types()[side],
+            DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64
+        ) || !call.arg_types()[1 - side].is_integer()
         {
             return None;
         }
@@ -3145,9 +3735,13 @@ fn unsigned_or_mask(expr: &EvalExpr, block: &Block) -> Option<Vec<u8>> {
         let first = keys[0];
         keys[len..4].fill(first);
         let [a, b, c, d, ..] = keys;
-        Some(map_uint(input, column.len(), |v| u8::from((v == a) | (v == b) | (v == c) | (v == d))))
+        Some(map_uint(input, column.len(), |v| {
+            u8::from((v == a) | (v == b) | (v == c) | (v == d))
+        }))
     } else {
-        Some(map_uint(input, column.len(), |v| u8::from(keys[..len].contains(&v))))
+        Some(map_uint(input, column.len(), |v| {
+            u8::from(keys[..len].contains(&v))
+        }))
     }
 }
 
@@ -3155,21 +3749,42 @@ fn unsigned_or_mask(expr: &EvalExpr, block: &Block) -> Option<Vec<u8>> {
  * column. Advancing an open endpoint by one representable value preserves NaNs,
  * signed zeros and values immediately adjacent to the bound. */
 pub fn float_range(expr: &EvalExpr) -> Option<(usize, f64, f64)> {
-    let EvalExpr::And(left, right) = expr else { return None };
+    let EvalExpr::And(left, right) = expr else {
+        return None;
+    };
     float_bounds(left, right)
 }
 
 fn float_bounds(left: &EvalExpr, right: &EvalExpr) -> Option<(usize, f64, f64)> {
     fn bound(expr: &EvalExpr) -> Option<(usize, bool, f64)> {
         use ComparisonOp::{Greater, GreaterOrEquals, Less, LessOrEquals};
-        let EvalExpr::Compare { op, call, left, right, null_safe: false } = expr else { return None };
+        let EvalExpr::Compare {
+            op,
+            call,
+            left,
+            right,
+            null_safe: false,
+        } = expr
+        else {
+            return None;
+        };
         let (register, literal, reversed) = match (left.as_ref(), right.as_ref()) {
-            (EvalExpr::Column(i), EvalExpr::Literal(v)) if call.arg_types()[0] == DataType::Float64 => (*i, v, false),
-            (EvalExpr::Literal(v), EvalExpr::Column(i)) if call.arg_types()[1] == DataType::Float64 => (*i, v, true),
+            (EvalExpr::Column(i), EvalExpr::Literal(v))
+                if call.arg_types()[0] == DataType::Float64 =>
+            {
+                (*i, v, false)
+            }
+            (EvalExpr::Literal(v), EvalExpr::Column(i))
+                if call.arg_types()[1] == DataType::Float64 =>
+            {
+                (*i, v, true)
+            }
             _ => return None,
         };
         let literal_type = &call.arg_types()[usize::from(!reversed)];
-        if *literal_type != DataType::Float64 && !literal_type.is_integer() { return None; }
+        if *literal_type != DataType::Float64 && !literal_type.is_integer() {
+            return None;
+        }
         let limit = exact_f64_literal(literal)?;
         if !limit.is_finite() || !matches!(op, Greater | GreaterOrEquals | Less | LessOrEquals) {
             return None;
@@ -3185,7 +3800,9 @@ fn float_bounds(left: &EvalExpr, right: &EvalExpr) -> Option<(usize, f64, f64)> 
     }
     let (a, lower, x) = bound(left)?;
     let (b, other_lower, y) = bound(right)?;
-    if a != b || lower == other_lower { return None; }
+    if a != b || lower == other_lower {
+        return None;
+    }
     Some(if lower { (a, x, y) } else { (a, y, x) })
 }
 
@@ -3209,98 +3826,61 @@ fn compare_const(
         && let Some(literal) = literal.as_bytes()
         && let Some(mask) = column.map_string_cycles(|_, bytes| {
             let order = compare_bytes(bytes, literal, collation);
-            Ok(u8::from(holds(op, Some(if reverse { order.reverse() } else { order }))))
+            Ok(u8::from(holds(
+                op,
+                Some(if reverse { order.reverse() } else { order }),
+            )))
         })?
     {
-        return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_u8(ty, mask)?))));
+        return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_u8(
+            ty, mask,
+        )?))));
     }
     let view = buffer.view();
     let output = match (column.data_type().remove_nullable(), view.values) {
         // Equal decimal scales put both mantissas in the same units.
-        (DataType::Decimal { precision: 10..=18, scale }, ColumnView::Int64(values))
-            if matches!(literal_type, DataType::Decimal { scale: other, .. } if scale == other) =>
-        {
-            literal.as_i64().map(|v| compare_dense(values, v, selection, view.nulls, reverse, op, ty))
+        (
+            DataType::Decimal {
+                precision: 10..=18,
+                scale,
+            },
+            ColumnView::Int64(values),
+        ) if matches!(literal_type, DataType::Decimal { scale: other, .. } if scale == other) => {
+            literal
+                .as_i64()
+                .map(|v| compare_dense(values, v, selection, view.nulls, reverse, op, ty))
         }
-        (DataType::UInt8, ColumnView::UInt8(values)) => literal.as_u64().and_then(|v| u8::try_from(v).ok()).map(|literal| {
-            compare_dense(
-                values,
-                literal,
-                selection,
-                view.nulls,
-                reverse,
-                op,
-                ty,
-            )
-        }),
-        (DataType::UInt16 | DataType::Date, ColumnView::UInt16(values)) => {
-            literal.as_u64().and_then(|v| u16::try_from(v).ok()).map(|literal| {
-                compare_dense(
-                    values,
-                    literal,
-                    selection,
-                    view.nulls,
-                    reverse,
-                    op,
-                    ty,
-                )
-            })
-        }
+        (DataType::UInt8, ColumnView::UInt8(values)) => literal
+            .as_u64()
+            .and_then(|v| u8::try_from(v).ok())
+            .map(|literal| compare_dense(values, literal, selection, view.nulls, reverse, op, ty)),
+        (DataType::UInt16 | DataType::Date, ColumnView::UInt16(values)) => literal
+            .as_u64()
+            .and_then(|v| u16::try_from(v).ok())
+            .map(|literal| compare_dense(values, literal, selection, view.nulls, reverse, op, ty)),
         (DataType::UInt32 | DataType::DateTime(_) | DataType::IPv4, ColumnView::UInt32(values)) => {
-            literal.as_u64().and_then(|v| u32::try_from(v).ok()).map(|literal| {
-                compare_dense(
-                    values,
-                    literal,
-                    selection,
-                    view.nulls,
-                    reverse,
-                    op,
-                    ty,
-                )
-            })
+            literal
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .map(|literal| {
+                    compare_dense(values, literal, selection, view.nulls, reverse, op, ty)
+                })
         }
         (DataType::UInt64, ColumnView::UInt64(values)) => literal
             .as_u64()
             .map(|literal| compare_dense(values, literal, selection, view.nulls, reverse, op, ty)),
-        (DataType::Int8 | DataType::Enum8(_), ColumnView::Int8(values)) => {
-            literal.as_i64().and_then(|v| i8::try_from(v).ok()).map(|literal| {
-                compare_dense(
-                    values,
-                    literal,
-                    selection,
-                    view.nulls,
-                    reverse,
-                    op,
-                    ty,
-                )
-            })
-        }
-        (DataType::Int16 | DataType::Enum16(_), ColumnView::Int16(values)) => {
-            literal.as_i64().and_then(|v| i16::try_from(v).ok()).map(|literal| {
-                compare_dense(
-                    values,
-                    literal,
-                    selection,
-                    view.nulls,
-                    reverse,
-                    op,
-                    ty,
-                )
-            })
-        }
-        (DataType::Int32 | DataType::Date32 | DataType::Time, ColumnView::Int32(values)) => {
-            literal.as_i64().and_then(|v| i32::try_from(v).ok()).map(|literal| {
-                compare_dense(
-                    values,
-                    literal,
-                    selection,
-                    view.nulls,
-                    reverse,
-                    op,
-                    ty,
-                )
-            })
-        }
+        (DataType::Int8 | DataType::Enum8(_), ColumnView::Int8(values)) => literal
+            .as_i64()
+            .and_then(|v| i8::try_from(v).ok())
+            .map(|literal| compare_dense(values, literal, selection, view.nulls, reverse, op, ty)),
+        (DataType::Int16 | DataType::Enum16(_), ColumnView::Int16(values)) => literal
+            .as_i64()
+            .and_then(|v| i16::try_from(v).ok())
+            .map(|literal| compare_dense(values, literal, selection, view.nulls, reverse, op, ty)),
+        (DataType::Int32 | DataType::Date32 | DataType::Time, ColumnView::Int32(values)) => literal
+            .as_i64()
+            .and_then(|v| i32::try_from(v).ok())
+            .map(|literal| compare_dense(values, literal, selection, view.nulls, reverse, op, ty)),
         (
             DataType::Int64
             | DataType::DateTime64(..)
@@ -3311,8 +3891,9 @@ fn compare_const(
             .as_i64()
             .or_else(|| literal.as_u64().and_then(|v| i64::try_from(v).ok()))
             .map(|literal| compare_dense(values, literal, selection, view.nulls, reverse, op, ty)),
-        (DataType::Float32, ColumnView::Float32(values)) => {
-            exact_f64_literal(literal).filter(|&v| (v as f32) as f64 == v).map(|literal| {
+        (DataType::Float32, ColumnView::Float32(values)) => exact_f64_literal(literal)
+            .filter(|&v| (v as f32) as f64 == v)
+            .map(|literal| {
                 compare_dense(
                     values,
                     literal as f32,
@@ -3322,8 +3903,7 @@ fn compare_const(
                     op,
                     ty,
                 )
-            })
-        }
+            }),
         (DataType::Float64, ColumnView::Float64(values)) => exact_f64_literal(literal)
             .map(|literal| compare_dense(values, literal, selection, view.nulls, reverse, op, ty)),
         (DataType::String, values @ ColumnView::Strings { .. }) => {
@@ -3431,7 +4011,9 @@ fn compare_dense<T: PartialOrd>(
     op: ComparisonOp,
     ty: &DataType,
 ) -> Result<Column> {
-    if (nulls.is_none() || ty.is_nullable()) && matches!(ty.remove_nullable(), DataType::Bool | DataType::UInt8) {
+    if (nulls.is_none() || ty.is_nullable())
+        && matches!(ty.remove_nullable(), DataType::Bool | DataType::UInt8)
+    {
         let op = if reverse {
             match op {
                 ComparisonOp::Less => ComparisonOp::Greater,
@@ -3440,43 +4022,35 @@ fn compare_dense<T: PartialOrd>(
                 ComparisonOp::GreaterOrEquals => ComparisonOp::LessOrEquals,
                 other => other,
             }
-        } else { op };
+        } else {
+            op
+        };
         let output = match op {
             ComparisonOp::Equals => {
-                dense_mask(values, &literal, selection, |left, right| {
-                    left == right
-                })
+                dense_mask(values, &literal, selection, |left, right| left == right)
             }
             ComparisonOp::NotEquals => {
-                dense_mask(values, &literal, selection, |left, right| {
-                    left != right
-                })
+                dense_mask(values, &literal, selection, |left, right| left != right)
             }
             ComparisonOp::Less => {
-                dense_mask(values, &literal, selection, |left, right| {
-                    left < right
-                })
+                dense_mask(values, &literal, selection, |left, right| left < right)
             }
             ComparisonOp::Greater => {
-                dense_mask(values, &literal, selection, |left, right| {
-                    left > right
-                })
+                dense_mask(values, &literal, selection, |left, right| left > right)
             }
             ComparisonOp::LessOrEquals => {
-                dense_mask(values, &literal, selection, |left, right| {
-                    left <= right
-                })
+                dense_mask(values, &literal, selection, |left, right| left <= right)
             }
             ComparisonOp::GreaterOrEquals => {
-                dense_mask(values, &literal, selection, |left, right| {
-                    left >= right
-                })
+                dense_mask(values, &literal, selection, |left, right| left >= right)
             }
         };
         let result = if let Some(flags) = nulls {
             let selected = match selection {
                 RowSelection::All => flags.to_vec(),
-                RowSelection::Range { start, end } => flags[*start as usize..*end as usize].to_vec(),
+                RowSelection::Range { start, end } => {
+                    flags[*start as usize..*end as usize].to_vec()
+                }
                 RowSelection::Indices(rows) => rows.iter().map(|&i| flags[i as usize]).collect(),
             };
             ColumnBuffer::from_u8(ty.remove_nullable(), output)?.with_numeric_nulls(selected)?
@@ -3531,8 +4105,14 @@ fn dense_mask<T: PartialOrd>(
     let mask = |v: &T| u8::from(compare(v, literal));
     match selection {
         RowSelection::All => values.iter().map(mask).collect(),
-        RowSelection::Range { start, end } => values[*start as usize..*end as usize].iter().map(mask).collect(),
-        RowSelection::Indices(indices) => indices.iter().map(|&row| mask(&values[row as usize])).collect(),
+        RowSelection::Range { start, end } => values[*start as usize..*end as usize]
+            .iter()
+            .map(mask)
+            .collect(),
+        RowSelection::Indices(indices) => indices
+            .iter()
+            .map(|&row| mask(&values[row as usize]))
+            .collect(),
     }
 }
 
@@ -3646,17 +4226,27 @@ fn connective(
             && let Some(mask) = selection.contiguous(bytes)
         {
             let first = mask[0] != 0;
-            let same = if first { !mask.contains(&0) } else { mask.iter().all(|&v| v == 0) };
+            let same = if first {
+                !mask.contains(&0)
+            } else {
+                mask.iter().all(|&v| v == 0)
+            };
             same.then_some(first)
         } else {
             None
         };
         if let Some(value) = uniform {
             if value == or {
-                return Ok(Column::constant(ty.clone(), Value::UInt64(u64::from(value)), block.rows()));
+                return Ok(Column::constant(
+                    ty.clone(),
+                    Value::UInt64(u64::from(value)),
+                    block.rows(),
+                ));
             }
-            if matches!(right, EvalExpr::Compare { .. } | EvalExpr::And(..) | EvalExpr::Or(..))
-                && expression_type(right, block)? == *ty
+            if matches!(
+                right,
+                EvalExpr::Compare { .. } | EvalExpr::And(..) | EvalExpr::Or(..)
+            ) && expression_type(right, block)? == *ty
             {
                 return eval_block(right, ty, block, ctx);
             }
@@ -3686,7 +4276,10 @@ fn connective(
         }
     }
     if matches!(ty, DataType::Bool | DataType::UInt8) {
-        let flags = truths.into_iter().map(|truth| u8::from(truth == Some(true))).collect();
+        let flags = truths
+            .into_iter()
+            .map(|truth| u8::from(truth == Some(true)))
+            .collect();
         return Ok(Column::new(Arc::new(ColumnBuffer::from_u8(ty, flags)?)));
     }
     let mut output = ColumnBuffer::new(ty);

@@ -46,6 +46,8 @@ pub struct SqlEngine {
     pub(crate) statement_input: Option<Arc<coordinator_functions::TableFunctionBindResources>>,
     /** Buffered persistent system log tables (absent on internal helper sessions). */
     pub(crate) system_logs: Option<Arc<SystemLogService>>,
+    /** Whether `url()` rejects private/loopback networks (SSRF protection). */
+    pub(crate) block_private_url_networks: bool,
 }
 
 struct InputBatch {
@@ -171,7 +173,9 @@ impl SqlEngine {
     ) -> Result<Self> {
         let planner = QueryPlanner::new();
         let files: Arc<dyn FileStore> = match config.recovery_journal.clone() {
-            Some(journal_root) => RecoveryFiles::new(files, Some(journal_root)) as Arc<dyn FileStore>,
+            Some(journal_root) => {
+                RecoveryFiles::new(files, Some(journal_root)) as Arc<dyn FileStore>
+            }
             None => files,
         };
         files.caches().get_with(|| crate::memory::server_memory());
@@ -225,6 +229,7 @@ impl SqlEngine {
             stream_plan: None,
             statement_input: None,
             system_logs: Some(system_logs),
+            block_private_url_networks: config.block_private_url_networks,
         };
         engine.install_compilers();
         if root.is_none() {
@@ -266,7 +271,11 @@ impl SqlEngine {
             input_batch: None,
             stream_plan: None,
             statement_input: None,
-            system_logs: shared.system_logs.clone(),
+            system_logs: shared
+                .system_logs
+                .as_ref()
+                .map(SystemLogService::clone_owner),
+            block_private_url_networks: shared.block_private_url_networks,
         })
     }
 
@@ -309,6 +318,7 @@ impl SqlEngine {
             stream_plan: None,
             statement_input: None,
             system_logs: None,
+            block_private_url_networks: true,
         };
         engine.install_compilers();
         Ok(engine)
@@ -360,13 +370,44 @@ impl SqlEngine {
         }
     }
 
+    /** Restrict per-user system tables to the authenticated user unless they hold `SYSTEM`. */
+    fn sync_system_user_scope(&mut self) {
+        let user = self.rt.user();
+        let can_view_all = self.access.statement_allowed(
+            user,
+            coordinator_plan::Privilege::System,
+            coordinator_system::DATABASE,
+            "*",
+        );
+        let scope = (!can_view_all).then(|| user.to_owned());
+        self.rt.set_system_user_scope(scope);
+    }
+
+    /**
+     * Format options for the current statement, with server confinement applied to
+     * `protobuf_schema_root` whenever the database has a data directory.
+     */
+    pub(crate) fn statement_format_options(
+        &self,
+    ) -> coordinator_fileformat::options::FormatOptions {
+        let mut options = self.rt.query_settings().format_options.clone();
+        if let Some(root) = self.snapshot.data_path() {
+            options.protobuf_schema_root = Some(root.join("user_files"));
+        }
+        options
+    }
+
     pub(crate) fn statement_input_resources(
         &self,
     ) -> Arc<coordinator_functions::TableFunctionBindResources> {
         self.statement_input.clone().unwrap_or_else(|| {
             Arc::new(coordinator_functions::TableFunctionBindResources {
-                format_options: self.rt.query_settings().format_options.clone(),
+                format_options: self.statement_format_options(),
                 spool_root: self.rt.temporary_root(),
+                url: coordinator_functions::UrlConfig {
+                    block_private_networks: self.block_private_url_networks,
+                    ..Default::default()
+                },
                 memory: self.rt.memory().clone(),
                 check: Some(self.rt.statement_check()),
                 ..Default::default()
@@ -721,6 +762,7 @@ impl SqlEngine {
         let source = format!("{prefix} FORMAT {format}");
         self.rt.defer_query_completion(!finish);
         let ran = self.run_with_statement_settings(statement, &source, settings, |engine| {
+            engine.authorize_statement(statement)?;
             if batch.is_none() {
                 engine.refresh_snapshot();
                 let plan = engine.planner.plan_for_snapshot(
@@ -728,7 +770,12 @@ impl SqlEngine {
                     &engine.snapshot,
                     engine.statement_input_resources(),
                     engine.statement_access(),
-                    Some(StorageSet { session: &engine.session }.view()),
+                    Some(
+                        StorageSet {
+                            session: &engine.session,
+                        }
+                        .view(),
+                    ),
                 )?;
                 if plan.input_columns().is_none() {
                     return Err(Error::new(
@@ -950,14 +997,8 @@ impl SqlEngine {
 
 impl Drop for SqlEngine {
     fn drop(&mut self) {
-        if let Some(logs) = self.system_logs.take()
-            && Arc::strong_count(&logs) == 1
-        {
-            logs.shutdown_with_components(
-                &self.catalog,
-                self.session.shared_files(),
-                &self.registry,
-            );
+        if let Some(logs) = self.system_logs.take() {
+            logs.release_owner(&self.catalog, self.session.shared_files(), &self.registry);
         }
         self.session.abort_statement();
         self.session.end_statement();
@@ -972,6 +1013,7 @@ impl Engine for SqlEngine {
 
     fn set_select_access(&mut self, access: Arc<dyn SelectAccess>) {
         self.access = access;
+        self.sync_system_user_scope();
     }
 
     fn reset_for_request(
@@ -979,7 +1021,9 @@ impl Engine for SqlEngine {
         database: Option<&str>,
         access: Arc<dyn SelectAccess>,
     ) -> Result<()> {
-        SqlEngine::reset_for_request(self, database, access)
+        let res = SqlEngine::reset_for_request(self, database, access);
+        self.sync_system_user_scope();
+        res
     }
 
     fn begin_query(
@@ -990,6 +1034,7 @@ impl Engine for SqlEngine {
     ) {
         self.rt.set_query_context(id, client, cancellation);
         self.rt.defer_query_completion(true);
+        self.sync_system_user_scope();
     }
 
     fn finish_query(&mut self) {

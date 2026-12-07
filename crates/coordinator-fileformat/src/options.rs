@@ -140,6 +140,12 @@ pub struct FormatOptions {
     pub regexp_skip_unmatched_lines: bool,
     pub protobuf_schema: String,
     pub protobuf_schema_directory: String,
+    /**
+     * Optional server-enforced confinement root for external Protobuf schemas.
+     * Not settable from SQL; when `Some`, `protobuf_schema_directory` must resolve
+     * inside this canonical directory.
+     */
+    pub protobuf_schema_root: Option<std::path::PathBuf>,
     pub protobuf_generate_schema: bool,
     pub messagepack_columns_per_row: u64,
     pub messagepack_uuid_format: MessagePackUuidFormat,
@@ -158,6 +164,7 @@ impl Default for FormatOptions {
             regexp_skip_unmatched_lines: false,
             protobuf_schema: String::new(),
             protobuf_schema_directory: String::new(),
+            protobuf_schema_root: None,
             protobuf_generate_schema: true,
             messagepack_columns_per_row: 0,
             messagepack_uuid_format: MessagePackUuidFormat::Ext,
@@ -176,6 +183,10 @@ impl FormatOptions {
         self.regexp_pattern.capacity()
             + self.protobuf_schema.capacity()
             + self.protobuf_schema_directory.capacity()
+            + self
+                .protobuf_schema_root
+                .as_ref()
+                .map_or(0, |path| path.as_os_str().len())
     }
 }
 

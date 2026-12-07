@@ -2,6 +2,7 @@
 
 use coordinator::ErrorCode;
 use coordinator_engine::Engine;
+use coordinator_files::FileStore;
 use coordinator_types::Value;
 
 /** Run one statement and include its SQL in a failure. */
@@ -227,7 +228,7 @@ fn column_ttl_replaces_values_and_eliminates_fully_expired_files() {
 
     run(
         &mut db,
-        "CREATE TABLE is_empty(ts DateTime, payload String TTL ts + INTERVAL 1 DAY) \
+        "CREATE TABLE empty(ts DateTime, payload String TTL ts + INTERVAL 1 DAY) \
          ENGINE = MergeColumns ORDER BY ts SETTINGS merge_ttl_delay = 1000000",
     );
     run(
@@ -533,8 +534,12 @@ fn the_configured_default_policy_places_new_parts() {
         .strip_prefix(&cold)
         .unwrap_or_else(|_| panic!("part path {path} is not on the cold disk"))
         .to_path_buf();
-    assert!(std::path::Path::new(&path).join("meta").is_file());
-    assert!(!root.join(relative).exists());
+    let cold_store = coordinator_files::DatabaseDir::open(&cold).unwrap();
+    let meta_rel = relative.join("meta").to_string_lossy().replace('\\', "/");
+    assert!(cold.join("data-1.cdb").is_file());
+    assert!(cold_store.exists(&meta_rel).unwrap());
+    let root_store = coordinator_files::DatabaseDir::open(&root).unwrap();
+    assert!(!root_store.exists(&meta_rel).unwrap());
     drop(db);
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&cold);

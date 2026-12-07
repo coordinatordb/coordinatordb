@@ -3041,7 +3041,7 @@ fn table_names_a_column() {
 }
 
 #[test]
-fn native_foreign_key_declarations_are_consumed_without_an_ast_constraint() {
+fn native_foreign_key_declarations_parse_as_table_constraints() {
     let Statement::CreateTable(table) =
         one("CREATE TABLE t(a Int64, FOREIGN KEY(a) REFERENCES p(id) ON DELETE CASCADE)")
     else {
@@ -3050,15 +3050,27 @@ fn native_foreign_key_declarations_are_consumed_without_an_ast_constraint() {
     let CreateTableBody::Columns { constraints, .. } = table.body else {
         panic!()
     };
-    assert!(constraints.is_empty());
+    assert_eq!(constraints.len(), 1);
+    assert!(matches!(
+        constraints[0].kind,
+        TableConstraintKind::ForeignKey(_)
+    ));
+    let Statement::CreateTable(named) =
+        one("CREATE TABLE t(a Int64, CONSTRAINT fk FOREIGN KEY(a) REFERENCES p(id))")
+    else {
+        panic!()
+    };
+    let CreateTableBody::Columns { constraints, .. } = named.body else {
+        panic!()
+    };
+    assert_eq!(constraints.len(), 1);
+    assert_eq!(constraints[0].name.as_deref(), Some("fk"));
+    assert!(matches!(
+        constraints[0].kind,
+        TableConstraintKind::ForeignKey(_)
+    ));
     assert_eq!(
         parse("CREATE TABLE t(a Int64 REFERENCES p(id))")
-            .unwrap_err()
-            .error_code(),
-        ErrorCode::SyntaxError
-    );
-    assert_eq!(
-        parse("CREATE TABLE t(a Int64, CONSTRAINT fk FOREIGN KEY(a) REFERENCES p(id))")
             .unwrap_err()
             .error_code(),
         ErrorCode::SyntaxError
@@ -3204,12 +3216,30 @@ fn highlight_mask_follows_parser_context() {
     assert_eq!(marked("SHOW TABLES"), ["SHOW", "TABLES"]);
     assert_eq!(marked("SHOW DATABASES"), ["SHOW", "DATABASES"]);
     assert_eq!(marked("SHOW TABLE"), ["SHOW"]);
-    assert_eq!(marked("CREATE TABLE t (id Int32)"), ["CREATE", "TABLE", "Int32"]);
-    assert_eq!(marked("SELECT true, false, null"), ["SELECT", "true", "false", "null"]);
-    assert_eq!(marked("SHOW CREATE DICTIONARY d"), ["SHOW", "CREATE", "DICTIONARY"]);
-    assert_eq!(marked("TRUNCATE TABLE t SYNC"), ["TRUNCATE", "TABLE", "SYNC"]);
-    assert_eq!(marked("OPTIMIZE TABLE t FINAL"), ["OPTIMIZE", "TABLE", "FINAL"]);
-    assert_eq!(marked("SELECT * FROM t SETTINGS max_workers = 2"), ["SELECT", "FROM", "SETTINGS"]);
+    assert_eq!(
+        marked("CREATE TABLE t (id Int32)"),
+        ["CREATE", "TABLE", "Int32"]
+    );
+    assert_eq!(
+        marked("SELECT true, false, null"),
+        ["SELECT", "true", "false", "null"]
+    );
+    assert_eq!(
+        marked("SHOW CREATE DICTIONARY d"),
+        ["SHOW", "CREATE", "DICTIONARY"]
+    );
+    assert_eq!(
+        marked("TRUNCATE TABLE t SYNC"),
+        ["TRUNCATE", "TABLE", "SYNC"]
+    );
+    assert_eq!(
+        marked("OPTIMIZE TABLE t FINAL"),
+        ["OPTIMIZE", "TABLE", "FINAL"]
+    );
+    assert_eq!(
+        marked("SELECT * FROM t SETTINGS max_workers = 2"),
+        ["SELECT", "FROM", "SETTINGS"]
+    );
     assert_eq!(marked("SELECT 1 FORMAT JSON"), ["SELECT", "FORMAT"]);
     assert_eq!(marked("SELECT 1 AS left"), ["SELECT", "AS"]);
 }

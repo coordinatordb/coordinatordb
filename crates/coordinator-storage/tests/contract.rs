@@ -303,16 +303,18 @@ fn a_table_joins_once_and_hears_the_statement() {
     );
     assert_eq!(
         log.take(),
-        ["c finish", "c rolled_back"],
-        "a failed finish stops the calls"
+        ["c finish", "c rolled_back", "d rolled_back"],
+        "a failed finish rolls back the failing and remaining participants"
     );
     assert!(
-        session.has_participants(),
-        "the tables not finished stay in the statement"
+        !session.has_participants(),
+        "rollback ends participation for the failed statement"
     );
-    assert_eq!(session.take_maintenance(), [9]);
+    let mut queued = session.take_maintenance();
+    queued.sort_unstable();
+    assert_eq!(queued, [9, 10]);
     session.abort_statement();
-    assert_eq!(log.take(), ["d rolled_back"]);
+    assert!(log.take().is_empty());
     assert!(!session.has_participants());
     assert_eq!(
         session.take_maintenance(),

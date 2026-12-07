@@ -1,0 +1,19 @@
+# Git hooks shared by the whole workspace. Run `make hooks` (or `lefthook install`) to install them into .git/hooks.
+min_version: 2.0.0
+
+pre-commit:
+  # Jobs run one after another so formatting settles before validation runs
+  jobs:
+    - name: rustfmt
+      run: rustfmt --edition 2024 {staged_files}
+      glob: '*.rs'
+      stage_fixed: true
+
+    - name: knope
+      run: knope --validate
+      glob: '{knope.toml,.changeset/*.md}'
+
+    # Every code change under crates/ ships with a .changeset/<name>.md
+    - name: changeset
+      script: changeset.sh
+      runner: bash

@@ -52,9 +52,13 @@ pub fn plan_table_access(
     })
 }
 
-/** Tables supporting indexed access or exact MergeColumns row filtering. */
+/** Tables supporting indexed access or exact columnar storage row filtering. */
 pub(crate) fn takes_sorting_key_scan(td: &TableDef) -> bool {
-    td.storage.sorting_key.is_some() || td.storage.engine.eq_ignore_ascii_case("MergeColumns")
+    td.storage.sorting_key.is_some()
+        || td
+            .storage
+            .capabilities
+            .contains(coordinator_catalog::Capability::DataSkippingIndex)
 }
 
 /**
@@ -116,7 +120,12 @@ pub(crate) fn sorting_key_access(
                     || matches!(e, EvalExpr::Compare { call, .. } if !call.result_type().holds_null())
             };
             let mut prefix = 0;
-            if base == 0 && td.storage.engine.eq_ignore_ascii_case("MergeColumns") {
+            if base == 0
+                && td
+                    .storage
+                    .capabilities
+                    .contains(coordinator_catalog::Capability::DataSkippingIndex)
+            {
                 // A later false condition must never hide an earlier observable error.
                 let movable = conjuncts
                     .iter()
@@ -380,7 +389,10 @@ pub(crate) fn plain_scan_outputs(td: &TableDef) -> bool {
 
 /** Estimate whether a safe residual filter can save enough payload reads to stage it. */
 pub(crate) fn stage_filter(td: &TableDef, scan: &SortingKeyScan, residual: &EvalExpr) -> bool {
-    if !td.storage.engine.eq_ignore_ascii_case("MergeColumns")
+    if !td
+        .storage
+        .capabilities
+        .contains(coordinator_catalog::Capability::DataSkippingIndex)
         || scan.vector.is_some()
         || scan.text.is_some()
         || scan.qbit.is_some()
@@ -923,9 +935,16 @@ pub fn safe_to_defer(e: &EvalExpr) -> bool {
                 && safe_to_defer(right)
         }
         EvalExpr::Cast { caster, operand } if caster.is_identity() => safe_to_defer(operand),
-        EvalExpr::Case { operand: None, whens, else_expr, .. } => whens.iter().all(|arm| {
-            arm.cmp.is_none() && safe_to_defer(&arm.when) && safe_to_defer(&arm.then)
-        }) && else_expr.as_deref().is_none_or(safe_to_defer),
+        EvalExpr::Case {
+            operand: None,
+            whens,
+            else_expr,
+            ..
+        } => {
+            whens.iter().all(|arm| {
+                arm.cmp.is_none() && safe_to_defer(&arm.when) && safe_to_defer(&arm.then)
+            }) && else_expr.as_deref().is_none_or(safe_to_defer)
+        }
         EvalExpr::IsNull(arg) | EvalExpr::NotNull(arg) => safe_to_defer(arg),
         EvalExpr::Func { kernel, args, .. }
             if matches!(kernel.signature(), Some(("l2_distance", [DataType::Array(a), DataType::Array(b)], _))
@@ -934,9 +953,21 @@ pub fn safe_to_defer(e: &EvalExpr) -> bool {
             // A fixed, equal dimension rules out the distance kernel's length error.
             // Only direct numeric vector elements can pass through the row selection.
             let dimension = |expr: &EvalExpr| match expr {
-                EvalExpr::Array(items) if items.iter().all(|item| matches!(item,
-                    EvalExpr::Column(_) | EvalExpr::Literal(Value::Float64(_)))) => Some(items.len()),
-                EvalExpr::Literal(Value::Array(items)) if items.iter().all(|v| matches!(v, Value::Float64(_))) => Some(items.len()),
+                EvalExpr::Array(items)
+                    if items.iter().all(|item| {
+                        matches!(
+                            item,
+                            EvalExpr::Column(_) | EvalExpr::Literal(Value::Float64(_))
+                        )
+                    }) =>
+                {
+                    Some(items.len())
+                }
+                EvalExpr::Literal(Value::Array(items))
+                    if items.iter().all(|v| matches!(v, Value::Float64(_))) =>
+                {
+                    Some(items.len())
+                }
                 _ => None,
             };
             matches!(args.as_slice(), [left, right]
@@ -1007,9 +1038,13 @@ fn prewhere_safe(e: &EvalExpr) -> bool {
         )
         | EvalExpr::Column(_) => true,
         EvalExpr::Arith {
-            op: coordinator_types::ArithmeticOp::Plus | coordinator_types::ArithmeticOp::Minus
+            op:
+                coordinator_types::ArithmeticOp::Plus
+                | coordinator_types::ArithmeticOp::Minus
                 | coordinator_types::ArithmeticOp::Multiply,
-            left, right, ..
+            left,
+            right,
+            ..
         } => safe_to_defer(e) && prewhere_safe(left) && prewhere_safe(right),
         EvalExpr::Arith { .. } => safe_unsigned_remainder(e),
         EvalExpr::IsNull(operand) | EvalExpr::NotNull(operand) => prewhere_safe(operand),

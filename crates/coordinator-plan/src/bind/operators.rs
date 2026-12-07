@@ -247,14 +247,28 @@ fn logic(op: LogicalOp, l: Bound, r: Bound) -> Result<Bound> {
  * values outside an interval. Leave bare columns available for index analysis. */
 fn outside_unsigned_range(left: &EvalExpr, right: &EvalExpr) -> Option<EvalExpr> {
     fn endpoint(expr: &EvalExpr) -> Option<(&EvalExpr, &DataType, bool, u64)> {
-        let EvalExpr::Compare { op, null_safe: false, call, left, right } = expr else {
+        let EvalExpr::Compare {
+            op,
+            null_safe: false,
+            call,
+            left,
+            right,
+        } = expr
+        else {
             return None;
         };
         let subject = left.as_ref();
-        let EvalExpr::Literal(Value::UInt64(bound)) = right.as_ref() else { return None };
-        let [ty, literal_type] = call.arg_types() else { return None };
+        let EvalExpr::Literal(Value::UInt64(bound)) = right.as_ref() else {
+            return None;
+        };
+        let [ty, literal_type] = call.arg_types() else {
+            return None;
+        };
         if !matches!(subject, EvalExpr::Func { .. })
-            || !matches!(ty, DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64)
+            || !matches!(
+                ty,
+                DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64
+            )
             || !literal_type.is_integer()
         {
             return None;
@@ -272,15 +286,23 @@ fn outside_unsigned_range(left: &EvalExpr, right: &EvalExpr) -> Option<EvalExpr>
 
     let (subject, ty, lower, a) = endpoint(left)?;
     let (other, other_ty, other_lower, b) = endpoint(right)?;
-    if lower == other_lower || ty != other_ty || !coordinator_expr::same_expression(subject, other)
+    if lower == other_lower
+        || ty != other_ty
+        || !coordinator_expr::same_expression(subject, other)
         || !crate::bind::higher_order::deterministic(subject)
     {
         return None;
     }
     let (low, high) = if lower { (a, b) } else { (b, a) };
     let compare = |op| {
-        CompareSource::dispatch(op, Collation::Binary, ArgType::column(ty),
-            ArgType::constant(&DataType::UInt64)).ok().map(Arc::new)
+        CompareSource::dispatch(
+            op,
+            Collation::Binary,
+            ArgType::column(ty),
+            ArgType::constant(&DataType::UInt64),
+        )
+        .ok()
+        .map(Arc::new)
     };
     Some(EvalExpr::Between {
         negated: true,
@@ -1662,8 +1684,7 @@ pub(crate) fn convert(b: Bound, to: &DataType) -> Result<Bound> {
 pub(crate) fn cast_with(b: Bound, to: &DataType, mode: CastMode) -> Result<Bound> {
     let caster = Caster::new(&b.ty, to, mode)?;
     let ty = caster.result_type().clone();
-    if caster.is_identity() {
-        // The values stay as they are (`Int64` into `Nullable(Int64)`): retype, no node.
+    if caster.is_identity() && b.ty == ty {
         return Ok(Bound { ty, ..b });
     }
     if let Some(v) = &b.value {

@@ -67,7 +67,11 @@ fn bind_file(
     for path in &paths {
         super::check_playground_path(host, path)?;
     }
-    let playground_only = !paths.is_empty() && paths.iter().all(|path| super::is_playground_path(path));
+    let playground_only =
+        !paths.is_empty() && paths.iter().all(|path| super::is_playground_path(path));
+    if !playground_only {
+        host.check_external_source("file")?;
+    }
     let root = if playground_only {
         host.playground_files_root()
             .filter(|root| root.exists())
@@ -346,8 +350,14 @@ impl PathCursor {
             .into_iter()
             .flatten()
             .collect::<Vec<_>>();
-        let private = patterns.iter().any(|pattern| super::is_playground_path(pattern));
-        if private && patterns.iter().any(|pattern| !super::is_playground_path(pattern)) {
+        let private = patterns
+            .iter()
+            .any(|pattern| super::is_playground_path(pattern));
+        if private
+            && patterns
+                .iter()
+                .any(|pattern| !super::is_playground_path(pattern))
+        {
             return Err(Error::new(
                 ErrorCode::InvalidArgument,
                 "Cannot mix private Playground and ordinary file globs",
@@ -435,10 +445,41 @@ fn confined_existing_path(root: &Path, path: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
+const MAX_EXPANDED_PATHS: usize = 100_000;
+const MAX_BRACE_DEPTH: usize = 32;
+
 fn expand_braces(pattern: &str) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    let mut remaining = MAX_EXPANDED_PATHS;
+    expand_braces_bounded(pattern, 0, &mut remaining, &mut out)?;
+    Ok(out)
+}
+
+fn expand_braces_bounded(
+    pattern: &str,
+    depth: usize,
+    remaining: &mut usize,
+    out: &mut Vec<String>,
+) -> Result<()> {
     let Some(open) = pattern.find('{') else {
-        return Ok(vec![pattern.to_owned()]);
+        if *remaining == 0 {
+            return Err(Error::new(
+                ErrorCode::SqlLimitExceeded,
+                format!(
+                    "File glob brace expansion exceeds the limit of {MAX_EXPANDED_PATHS} paths"
+                ),
+            ));
+        }
+        *remaining -= 1;
+        out.push(pattern.to_owned());
+        return Ok(());
     };
+    if depth >= MAX_BRACE_DEPTH {
+        return Err(Error::new(
+            ErrorCode::SqlLimitExceeded,
+            format!("File glob brace nesting exceeds the limit of {MAX_BRACE_DEPTH}"),
+        ));
+    }
     let Some(close_relative) = pattern[open + 1..].find('}') else {
         return Err(Error::new(
             ErrorCode::InvalidArgument,
@@ -454,7 +495,7 @@ fn expand_braces(pattern: &str) -> Result<Vec<String>> {
         let end: u64 = end
             .parse()
             .map_err(|_| Error::new(ErrorCode::InvalidArgument, "Invalid file glob range"))?;
-        if end < start || end - start > 100_000 {
+        if end < start || end - start > MAX_EXPANDED_PATHS as u64 {
             return Err(Error::new(
                 ErrorCode::InvalidArgument,
                 "Invalid file glob range",
@@ -464,7 +505,12 @@ fn expand_braces(pattern: &str) -> Result<Vec<String>> {
     } else {
         body.split(',').map(str::to_owned).collect()
     };
-    let mut out = Vec::new();
+    if alternatives.len() > *remaining {
+        return Err(Error::new(
+            ErrorCode::SqlLimitExceeded,
+            format!("File glob brace expansion exceeds the limit of {MAX_EXPANDED_PATHS} paths"),
+        ));
+    }
     for alternative in alternatives {
         let replaced = format!(
             "{}{}{}",
@@ -472,9 +518,9 @@ fn expand_braces(pattern: &str) -> Result<Vec<String>> {
             alternative,
             &pattern[close + 1..]
         );
-        out.extend(expand_braces(&replaced)?);
+        expand_braces_bounded(&replaced, depth + 1, remaining, out)?;
     }
-    Ok(out)
+    Ok(())
 }
 
 fn glob_match(pattern: &str, text: &str) -> bool {

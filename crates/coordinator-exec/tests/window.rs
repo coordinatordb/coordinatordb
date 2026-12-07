@@ -484,7 +484,8 @@ fn sum_over_partition_by_appends_group_total() {
         vec![vint(1), vint(20)],
         vec![vint(2), vint(5)],
     ]);
-    let f = wfunc(agg(sum_of(col(1))), vec![col(0)], vec![], default_frame());
+    let mut f = wfunc(agg(sum_of(col(1))), vec![col(0)], vec![], default_frame());
+    f.partition_types = vec![DataType::Int64.make_nullable()];
     let rows = run(&window_plan(input, vec![f]));
 
     assert_eq!(int(&rows[0][2]), 30);
@@ -597,7 +598,8 @@ fn partition_by_groups_null_keys_together() {
         vec![vint(1), vint(20)],
         vec![Value::Null, vint(30)],
     ]);
-    let f = wfunc(agg(sum_of(col(1))), vec![col(0)], vec![], default_frame());
+    let mut f = wfunc(agg(sum_of(col(1))), vec![col(0)], vec![], default_frame());
+    f.partition_types = vec![DataType::Int64.make_nullable()];
     let rows = run(&window_plan(input, vec![f]));
     assert_eq!(int(&rows[0][2]), 40);
     assert_eq!(int(&rows[1][2]), 20);

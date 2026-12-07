@@ -27,7 +27,7 @@
 
 pub use coordinator_engine::{
     ClientHistoryConfig, ClientInfo, ConnectionSource, EngineConfig, INTERFACE_HTTP, INTERFACE_TCP,
-    MAX_CLIENT_HISTORY_ENTRIES, MIN_CLIENT_HISTORY_FLUSH_INTERVAL_MS, QUERY_SETTINGS, Privilege,
+    MAX_CLIENT_HISTORY_ENTRIES, MIN_CLIENT_HISTORY_FLUSH_INTERVAL_MS, Privilege, QUERY_SETTINGS,
     QueryCancellation, QueryId, QueryStream, ScheduledHandle, SelectAccess, ServerContext,
     StatementPrefix, StreamBatch, StreamBlock, StreamMetadata, SystemConnection,
     format_options_with_settings, is_query_setting, parse_query_setting, schedule_periodic,
@@ -58,9 +58,9 @@ impl Connection {
     /**
      * Open or create a database directory and load its database and table metadata.
      *
-     * Metadata and table data are stored inside rolling 1 GiB `data-N`
-     * container files (`data-1`, `data-2`, ...). The process holds
-     * an exclusive OS lock on `data-1` while any connection uses the database.
+     * Metadata and table data are stored inside rolling 1 GiB `data-N.cdb`
+     * container files (`data-1.cdb`, `data-2.cdb`, ...). The process holds
+     * an exclusive OS lock on `data-1.cdb` while any connection uses the database.
      *
      * # Errors
      *
@@ -445,6 +445,7 @@ impl Connection {
         commands: &[&str],
         recorded_at: u64,
     ) -> Result<usize> {
-        self.engine.append_client_history(user, commands, recorded_at)
+        self.engine
+            .append_client_history(user, commands, recorded_at)
     }
 }

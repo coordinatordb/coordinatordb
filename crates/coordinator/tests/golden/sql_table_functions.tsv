@@ -20,7 +20,7 @@ SELECT * FROM loop(numbers(0)) LIMIT 1	!TOO_MANY_RETRIES_TO_FETCH_PARTS
 SELECT * FROM merge('absent_merge_table')	!CANNOT_EXTRACT_TABLE_STRUCTURE
 SELECT * FROM fileCluster('absent_cluster', 'x.csv', 'CSV', 'a UInt8')	!CLUSTER_DOESNT_EXIST
 SELECT * FROM viewExplain('EXPLAIN', '', (SELECT 1))	String\nOutput: 1\n\nReadFromSystemOne
-SELECT * FROM dictionary('absent')	!BAD_ARGUMENTS
+SELECT * FROM dictionary('absent')	!UNKNOWN_DICTIONARY
 SELECT * FROM input('a UInt8')	!INVALID_USAGE_OF_INPUT
 SELECT * FROM file('a.csv', 'CSV', 'a Int64, b String') ORDER BY a	Int64	String\n1	x\n2	y
 SELECT name, size, type, content FROM filesystem('a.csv')	String	Nullable(UInt64)	Enum8(\'none\' = 0, \'not_found\' = 1, \'regular\' = 2, \'directory\' = 3, \'symlink\' = 4, \'block\' = 5, \'character\' = 6, \'fifo\' = 7, \'socket\' = 8, \'unknown\' = 9)	Nullable(String)\na.csv	8	regular	1,x\n2,y\n

@@ -3,7 +3,10 @@ use std::sync::Arc;
 
 use coordinator_columns::{Block, BlockSchema, Column, ColumnBuffer};
 use coordinator_expr::{SortKey, eval_block};
-use coordinator_types::{DataType, Result, Row, value_bytes};
+use coordinator_types::{DataType, Error, ErrorCode, Result, Row, value_bytes};
+
+/** Output chunk size emitted by `ColumnSort` to avoid monolithic >32-bit blocks and 2x peak RAM. */
+const SORT_OUTPUT_BLOCK_ROWS: usize = 65_536;
 
 use crate::context::EvalCtx;
 use crate::env::Env;
@@ -28,7 +31,10 @@ pub(crate) fn block_sort<'e>(
         retain,
         input: Some(input),
         arena: Vec::new(),
-        output: None,
+        winners: Vec::new(),
+        emit_schema: None,
+        emit_pos: 0,
+        built: false,
         merged: None,
         held: None,
         done: false,
@@ -111,33 +117,50 @@ struct ColumnSort<'e> {
     retain: Option<usize>,
     input: Option<Box<dyn BlockCursor + 'e>>,
     arena: Vec<Block>,
-    output: Option<Block>,
+    winners: Vec<SortItem<'e>>,
+    emit_schema: Option<Arc<BlockSchema>>,
+    emit_pos: usize,
+    built: bool,
     merged: Option<SortedRuns<'e>>,
     held: Option<Reservation>,
     done: bool,
 }
 
-impl ColumnSort<'_> {
-    fn build(&mut self, rt: &mut Runtime) -> Result<Block> {
+impl<'e> ColumnSort<'e> {
+    fn build(&mut self, rt: &mut Runtime) -> Result<()> {
         let mut input = self.input.take().expect("sort input present");
         let mut held = Reservation::batched(rt.memory());
         let mut all = Vec::new();
-        let mut top: Vec<SortItem> = Vec::new();
+        let mut top: Vec<SortItem<'e>> = Vec::new();
         let mut truncated = false;
         let mut sequence = 0u128;
         let bounded = self.retain.is_some();
         // Numeric keys have a fixed-width encoding even when every row is retained.
         // Long strings can force a fallback, so only try packing them for a bounded sort.
-        let mut pack_keys = !self.keys.is_empty() && self.keys.len() <= 3
-            && self.keys.iter().all(|key| super::ranked::packable_key(key)
-                && (bounded || key.ty != DataType::String));
+        let mut pack_keys = !self.keys.is_empty()
+            && self.keys.len() <= 3
+            && self.keys.iter().all(|key| {
+                super::ranked::packable_key(key) && (bounded || key.ty != DataType::String)
+            });
         let mut first_schema = None;
         while let Some(block) = input.next_block(rt)? {
             rt.check_deadline()?;
             if !bounded {
                 held.grow(block.allocated_bytes())?;
             }
-            let block_index = self.arena.len() as u32;
+            let block_index = u32::try_from(self.arena.len()).map_err(|_| {
+                Error::new(
+                    ErrorCode::SqlLimitExceeded,
+                    "In-memory sort exceeded maximum 32-bit block count; enable max_sort_memory spilling",
+                )
+            })?;
+            let block_rows = u32::try_from(block.rows()).map_err(|_| {
+                Error::new(
+                    ErrorCode::SqlLimitExceeded,
+                    "In-memory sort block exceeded maximum 32-bit row count",
+                )
+            })?;
+            let _ = block_rows;
             if first_schema.is_none() {
                 first_schema = Some(Arc::clone(block.schema()));
             }
@@ -162,7 +185,9 @@ impl ColumnSort<'_> {
             };
             // Computed and filtered blocks need the same normalized ordering as storage scans.
             let packed = if pack_keys {
-                self.keys.iter().zip(&key_columns)
+                self.keys
+                    .iter()
+                    .zip(&key_columns)
                     .map(|(key, column)| super::ranked::encode_keys(key, column))
                     .collect::<Result<Option<Vec<_>>>>()?
             } else {
@@ -173,38 +198,60 @@ impl ColumnSort<'_> {
                 // earlier candidates. Reconstruct those keys once, only on this transition.
                 for item in top.iter_mut().chain(&mut all) {
                     let encoded = item.encoded.expect("packed sort candidate");
-                    item.keys = self.keys.iter().zip(encoded)
-                        .map(|(key, bits)| super::ranked::unpack_key(key, bits)).collect();
+                    item.keys = self
+                        .keys
+                        .iter()
+                        .zip(encoded)
+                        .map(|(key, bits)| super::ranked::unpack_key(key, bits))
+                        .collect();
                     held.grow(item.keys.iter().map(BlockKey::bytes).sum())?;
                 }
                 pack_keys = false;
             }
-            let packed_bytes = packed.as_ref().map_or(0, |cols|
-                cols.iter().map(|col| match col {
-                    std::borrow::Cow::Owned(keys) => (keys.capacity() * size_of::<u64>()) as u64,
-                    std::borrow::Cow::Borrowed(_) => 0,
-                }).sum());
+            let packed_bytes = packed.as_ref().map_or(0, |cols| {
+                cols.iter()
+                    .map(|col| match col {
+                        std::borrow::Cow::Owned(keys) => {
+                            (keys.capacity() * size_of::<u64>()) as u64
+                        }
+                        std::borrow::Cow::Borrowed(_) => 0,
+                    })
+                    .sum()
+            });
             held.grow(packed_bytes)?;
-            let encoded_at = |row: usize| packed.as_ref().map(|cols| [
-                cols[0][row], cols.get(1).map_or(0, |v| v[row]), cols.get(2).map_or(0, |v| v[row])
-            ]);
+            let encoded_at = |row: usize| {
+                packed.as_ref().map(|cols| {
+                    [
+                        cols[0][row],
+                        cols.get(1).map_or(0, |v| v[row]),
+                        cols.get(2).map_or(0, |v| v[row]),
+                    ]
+                })
+            };
             let first_sequence = sequence;
             sequence += block.rows() as u128;
             let candidates = if let Some(retain) = self.retain
-                && retain > 0 && block.rows() / 2 > retain && (packed.is_some() || dense.is_some())
+                && retain > 0
+                && block.rows() / 2 > retain
+                && (packed.is_some() || dense.is_some())
             {
                 held.grow((block.rows() * size_of::<u32>()) as u64)?;
                 let mut candidates = (0..block.rows() as u32).collect::<Vec<_>>();
                 if packed.is_some() {
-                    candidates.select_nth_unstable_by_key(retain, |&row| (encoded_at(row as usize), row));
+                    candidates
+                        .select_nth_unstable_by_key(retain, |&row| (encoded_at(row as usize), row));
                 } else if let Some(slices) = &dense {
                     candidates.select_nth_unstable_by(retain, |&a, &b| {
-                        super::sortkey::compare_dense_positions(slices, self.keys, a as usize, b as usize)
+                        super::sortkey::compare_dense_positions(
+                            slices, self.keys, a as usize, b as usize,
+                        )
                     });
                 }
                 candidates.truncate(retain);
                 Some(candidates)
-            } else { None };
+            } else {
+                None
+            };
             for index in 0..candidates.as_ref().map_or(block.rows(), Vec::len) {
                 let row = candidates
                     .as_ref()
@@ -219,9 +266,9 @@ impl ColumnSort<'_> {
                 {
                     let last = &top[retain - 1];
                     let ordering = match &dense {
-                        _ if packed.is_some() && last.encoded.is_some() => {
-                            encoded_at(row).cmp(&last.encoded).then(sequence.cmp(&last.seq))
-                        }
+                        _ if packed.is_some() && last.encoded.is_some() => encoded_at(row)
+                            .cmp(&last.encoded)
+                            .then(sequence.cmp(&last.seq)),
                         Some(slices) => {
                             compare_dense_block_keys(slices, row, &last.keys, self.keys)
                                 .map(|ordering| ordering.then(sequence.cmp(&last.seq)))
@@ -239,7 +286,9 @@ impl ColumnSort<'_> {
                 let keys = if pack_keys {
                     Vec::new()
                 } else {
-                    key_columns.iter().zip(self.keys)
+                    key_columns
+                        .iter()
+                        .zip(self.keys)
                         .map(|(column, key)| crate::keys::column_key(column, row, key.collation))
                         .collect()
                 };
@@ -274,9 +323,12 @@ impl ColumnSort<'_> {
                 // Earlier survivors already own their payload. Read newly retained rows
                 // before releasing this block, after discarding losing candidates.
                 if first_new < top.len() {
-                    let present: Arc<[bool]> = block.columns().iter().map(Option::is_some).collect();
+                    let present: Arc<[bool]> =
+                        block.columns().iter().map(Option::is_some).collect();
                     for item in &mut top[first_new..] {
-                        if item.owned.is_some() { continue; }
+                        if item.owned.is_some() {
+                            continue;
+                        }
                         let mut values = vec![coordinator_types::Value::Null; block.schema().len()];
                         block.fill_row(item.row as usize, &mut values)?;
                         held.grow(values.iter().map(|value| value_bytes(value) as u64).sum())?;
@@ -299,11 +351,32 @@ impl ColumnSort<'_> {
         winners.sort_unstable_by(SortItem::output_cmp);
         let schema =
             first_schema.unwrap_or_else(|| Arc::new(BlockSchema::new(self.input_types.to_vec())));
+        held.settle();
+        self.held = Some(held);
+        self.winners = winners;
+        self.emit_schema = Some(schema);
+        self.emit_pos = 0;
+        self.built = true;
+        Ok(())
+    }
+
+    fn next_chunk(&mut self, rt: &mut Runtime) -> Result<Option<Block>> {
+        if self.emit_pos >= self.winners.len() {
+            self.arena.clear();
+            self.winners.clear();
+            self.held = None;
+            self.done = true;
+            return Ok(None);
+        }
+        let schema = Arc::clone(self.emit_schema.as_ref().expect("sort schema initialized"));
+        let end = (self.emit_pos + SORT_OUTPUT_BLOCK_ROWS).min(self.winners.len());
+        let slice = &self.winners[self.emit_pos..end];
         let mut columns = (0..schema.len()).map(|_| None).collect::<Vec<_>>();
         for register in 0..schema.len() {
+            rt.check_deadline()?;
             let mut output = ColumnBuffer::new(&schema.types()[register]);
-            output.reserve(winners.len());
-            for winner in &winners {
+            output.reserve(slice.len());
+            for winner in slice {
                 match &winner.owned {
                     Some((values, present)) => {
                         if present[register] {
@@ -323,9 +396,15 @@ impl ColumnSort<'_> {
             }
             columns[register] = Some(Column::new(Arc::new(output)));
         }
-        held.settle();
-        self.held = Some(held);
-        Block::new(schema, columns, winners.len())
+        self.emit_pos = end;
+        let block = Block::new(schema, columns, slice.len())?;
+        if self.emit_pos >= self.winners.len() {
+            self.arena.clear();
+            self.winners.clear();
+            self.held = None;
+            self.done = true;
+        }
+        Ok(Some(block))
     }
 }
 
@@ -396,10 +475,9 @@ impl BlockCursor for ColumnSort<'_> {
             self.done = next.is_none();
             return Ok(next);
         }
-        if self.output.is_none() {
-            self.output = Some(self.build(rt)?);
+        if !self.built {
+            self.build(rt)?;
         }
-        self.done = self.merged.is_none();
-        Ok(self.output.take())
+        self.next_chunk(rt)
     }
 }

@@ -7,14 +7,14 @@
  * <coordinator>
  *   <data_dir>data</data_dir>
  *   <host>127.0.0.1</host>
- *   <port>7400</port>
+ *   <port>24700</port>
  *   <tls><enabled>false</enabled></tls>
  *   <audit_log>coordinator-audit.jsonl</audit_log>
  *   <http>
  *     <enabled>true</enabled>
  *     <playground_enabled>true</playground_enabled>
  *     <host>127.0.0.1</host>
- *     <port>7402</port>
+ *     <port>24702</port>
  *     <users_file>users.xml</users_file>
  *     <max_playground_file_size>1G</max_playground_file_size>
  *   </http>
@@ -78,9 +78,9 @@ pub const DEFAULT_COUNT: usize = 1;
 /** The default native-protocol host. */
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 /** The default native-protocol port. */
-pub const DEFAULT_PORT: u16 = 7400;
+pub const DEFAULT_PORT: u16 = 24700;
 /** The default HTTP port. */
-pub const DEFAULT_HTTP_PORT: u16 = 7402;
+pub const DEFAULT_HTTP_PORT: u16 = 24702;
 /** The smallest accepted native-protocol message payload. */
 pub const MIN_MESSAGE_SIZE: u32 = crate::protocol::MIN_FRAME as u32;
 /** The default largest native-protocol message payload. */
@@ -93,7 +93,7 @@ pub struct Config {
     pub data_dir: Option<PathBuf>,
     /** Named local disks, volumes, and policies. */
     pub storage: StorageConfig,
-    /** Maximum byte size of each `data-N` segment file (default 1 GiB). */
+    /** Maximum byte size of each `data-N.cdb` segment file (default 1 GiB). */
     pub max_segment_size: u64,
     /** Optional directory for the physical PITR recovery journal; `None` disables it. */
     pub recovery_journal: Option<PathBuf>,
@@ -487,7 +487,10 @@ fn parse(text: &str, path: &Path) -> CliResult<Config> {
                     .ok_or_else(|| {
                         file.invalid(
                             section,
-                            format_args!("<{}> must be a byte count fitting this platform, not \"{value}\"", name(section)),
+                            format_args!(
+                                "<{}> must be a byte count fitting this platform, not \"{value}\"",
+                                name(section)
+                            ),
                         )
                     })?;
                 if option == RootOption::PartCacheBytes {
@@ -1248,13 +1251,13 @@ mod tests {
                 recovery_journal: None,
                 client_history: coordinator::ClientHistoryConfig::default(),
                 host: "127.0.0.1".into(),
-                port: 7400,
+                port: 24700,
                 tls: TlsConfig::default(),
                 http: HttpConfig {
                     enabled: true,
                     playground_enabled: true,
                     host: "127.0.0.1".into(),
-                    port: 7402,
+                    port: 24702,
                     users_file: Some("/etc/coordinator/users.xml".into()),
                     users_file_explicit: false,
                     max_playground_file_size: 1 << 30,

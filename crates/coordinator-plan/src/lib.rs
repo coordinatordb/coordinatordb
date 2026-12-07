@@ -16,8 +16,8 @@ mod window_functions;
 mod tests;
 
 pub use access::{
-    AggregateProjection, KeyTerm, ProjectionInput, QBitProbe, RangeBound, SeqScan, SortingKeyScan, SystemKey, SystemTableScan,
-    TableFunctionScan, TextProbe, VectorProbe,
+    AggregateProjection, KeyTerm, ProjectionInput, QBitProbe, RangeBound, SeqScan, SortingKeyScan,
+    SystemKey, SystemTableScan, TableFunctionScan, TextProbe, VectorProbe,
 };
 pub use access_control::{AllowAll, Privilege, SelectAccess, StatementAccess};
 
@@ -43,9 +43,11 @@ pub use bind::{
     function_is_aggregate,
 };
 pub use colname::result_column_name;
-pub use compile::ctas::{CtasColumn, ctas_columns, ctas_columns_with_resources};
+pub use compile::ctas::{
+    CtasColumn, ctas_columns, ctas_columns_with_access, ctas_columns_with_resources,
+};
 pub use compile::parallel::runs_anywhere;
-pub use compile::view::{view_columns, view_columns_with_resources};
+pub use compile::view::{view_columns, view_columns_with_access, view_columns_with_resources};
 pub use compile::{Compiled, Relation, compile_result, compile_select, compile_subquery};
 pub use plan_ctx::PlanCtx;
 

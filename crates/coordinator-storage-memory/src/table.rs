@@ -4,6 +4,8 @@
  */
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use coordinator_catalog::{IndexDef, TableDef};
@@ -26,6 +28,25 @@ use crate::version::{Version, VersionChange};
 use crate::write::StatementWrite;
 
 /**
+ * Per-connection shared MVCC snapshot for constrained `Memory` tables opened within one statement.
+ *
+ * All constrained tables opened during a single statement read from the same immutable
+ * `Arc<BTreeMap<u128, Arc<Version>>>` without holding any reader lock across the statement.
+ * Cleared automatically when the statement finishes, rolls back, or drops its last table handle.
+ */
+#[derive(Default)]
+struct ConstraintSessionSnapshot {
+    open_handles: Cell<usize>,
+    versions: RefCell<Option<Arc<BTreeMap<u128, Arc<Version>>>>>,
+}
+
+impl ConstraintSessionSnapshot {
+    fn clear(&self) {
+        *self.versions.borrow_mut() = None;
+    }
+}
+
+/**
  * A `Memory` table opened by one statement. It takes the table's current version at its
  * first read and keeps it to its end, so the statement reads one state of the table whatever
  * others publish meanwhile; what it writes it keeps here too.
@@ -42,6 +63,7 @@ pub struct MemoryTable {
     settings: Cell<Settings>,
     table: Arc<MemTable>,
     constraints: Arc<crate::constraints::ConstraintManager>,
+    session_snapshot: Rc<ConstraintSessionSnapshot>,
     related: bool,
     /** The statement's snapshot, from its first read on. */
     snapshot: RefCell<Option<Arc<Version>>>,
@@ -49,9 +71,18 @@ pub struct MemoryTable {
     write: RefCell<Option<StatementWrite>>,
     mutation: RefCell<Option<Arc<coordinator_storage::DataProgram>>>,
     truncate: Cell<bool>,
-    read_gate: RefCell<Option<crate::constraints::GateGuard>>,
     write_gate: RefCell<Option<crate::constraints::GateGuard>>,
     observer: Option<Arc<dyn Observer>>,
+}
+
+impl Drop for MemoryTable {
+    fn drop(&mut self) {
+        let remaining = self.session_snapshot.open_handles.get().saturating_sub(1);
+        self.session_snapshot.open_handles.set(remaining);
+        if remaining == 0 {
+            self.session_snapshot.clear();
+        }
+    }
 }
 
 impl MemoryTable {
@@ -88,6 +119,10 @@ impl MemoryTable {
         crate::constraints::register(state.files(), table, &shared);
         let constraints = crate::constraints::manager(state.files());
         let related = constraints.related(table.storage.table_id);
+        let session_snapshot = state.get::<ConstraintSessionSnapshot>();
+        session_snapshot
+            .open_handles
+            .set(session_snapshot.open_handles.get() + 1);
         Ok(MemoryTable {
             def: table.clone(),
             stored,
@@ -96,12 +131,12 @@ impl MemoryTable {
             settings: Cell::new(settings),
             table: shared,
             constraints,
+            session_snapshot,
             related,
             snapshot: RefCell::new(None),
             write: RefCell::new(None),
             mutation: RefCell::new(None),
             truncate: Cell::new(false),
-            read_gate: RefCell::new(None),
             write_gate: RefCell::new(None),
             observer,
         })
@@ -131,10 +166,16 @@ impl MemoryTable {
         if let Some(version) = &*self.snapshot.borrow() {
             return Arc::clone(version);
         }
-        if self.related && self.read_gate.borrow().is_none() {
-            *self.read_gate.borrow_mut() = Some(self.constraints.read());
-        }
-        let version = self.table.current();
+        let version = if self.related {
+            let mut group = self.session_snapshot.versions.borrow_mut();
+            let versions = group.get_or_insert_with(|| self.constraints.snapshot());
+            versions
+                .get(&self.id())
+                .cloned()
+                .unwrap_or_else(|| self.table.current())
+        } else {
+            self.table.current()
+        };
         *self.snapshot.borrow_mut() = Some(Arc::clone(&version));
         version
     }
@@ -488,7 +529,12 @@ impl StorageTable for MemoryTable {
                 version,
                 value: (),
             })
-        } else if let Some(write) = self.write.borrow_mut().take().filter(|write| !write.is_empty()) {
+        } else if let Some(write) = self
+            .write
+            .borrow_mut()
+            .take()
+            .filter(|write| !write.is_empty())
+        {
             let settings = self.settings.get();
             let schema = self.table.schema(&self.names, &self.types);
             Some(write.apply(&base, schema, &settings))
@@ -518,7 +564,7 @@ impl StorageTable for MemoryTable {
             self.truncate.set(false);
             self.write_gate.borrow_mut().take();
             *self.snapshot.borrow_mut() = None;
-            self.read_gate.borrow_mut().take();
+            self.session_snapshot.clear();
             return result;
         }
         let _ = ctx;
@@ -547,7 +593,7 @@ impl StorageTable for MemoryTable {
         self.truncate.set(false);
         self.write_gate.borrow_mut().take();
         *self.snapshot.borrow_mut() = None;
-        self.read_gate.borrow_mut().take();
+        self.session_snapshot.clear();
     }
 
     /** Publish an empty version and journal the removal of every block for persistent tables. */

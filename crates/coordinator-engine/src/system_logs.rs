@@ -177,6 +177,12 @@ pub(crate) struct SystemLogService {
     registry: Weak<EngineRegistry>,
     planner: QueryPlanner,
     handle: Mutex<Option<ScheduledHandle>>,
+    /**
+     * Explicit count of owning database/context handles (excluding temporary `Weak::upgrade`
+     * references held by background flush ticks) so shutdown fires deterministically when the
+     * last owner drops even if a background flush tick is concurrently in flight.
+     */
+    owners: std::sync::atomic::AtomicUsize,
 }
 
 impl SystemLogService {
@@ -197,7 +203,29 @@ impl SystemLogService {
             registry: Arc::downgrade(registry),
             planner,
             handle: Mutex::new(None),
+            owners: std::sync::atomic::AtomicUsize::new(1),
         })
+    }
+
+    /** Clone an owning reference to this service (used by `ServerContext` and derived sessions). */
+    pub(crate) fn clone_owner(self: &Arc<Self>) -> Arc<Self> {
+        self.owners.fetch_add(1, Ordering::Relaxed);
+        Arc::clone(self)
+    }
+
+    /**
+     * Release one owning reference; when it is the last owner, stop the scheduler (waiting
+     * for any in-flight flush tick to complete) and flush remaining buffered rows.
+     */
+    pub(crate) fn release_owner(
+        self: &Arc<Self>,
+        catalog: &Arc<AtomicCatalog>,
+        files: &Arc<dyn FileStore>,
+        registry: &Arc<EngineRegistry>,
+    ) {
+        if self.owners.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.shutdown_with_components(catalog, files, registry);
+        }
     }
 
     /** Fast lock-free check used on the query hot path to avoid work when nothing is buffered. */
@@ -216,11 +244,15 @@ impl SystemLogService {
         }
         let weak = Arc::downgrade(self);
         let interval = Duration::from_millis(self.config.flush_interval_ms);
-        *guard = Some(schedule_periodic("system-logs-flush", interval, move || {
-            if let Some(service) = weak.upgrade() {
-                let _ = service.flush_background();
-            }
-        }));
+        *guard = Some(schedule_periodic(
+            "system-logs-flush",
+            interval,
+            move || {
+                if let Some(service) = weak.upgrade() {
+                    let _ = service.flush_background();
+                }
+            },
+        ));
     }
 
     /** Stop the periodic background flusher and wait for any running flush tick to finish. */

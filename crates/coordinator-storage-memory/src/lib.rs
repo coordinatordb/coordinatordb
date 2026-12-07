@@ -158,6 +158,12 @@ impl StorageEngine for MemoryEngine {
             constraints::recover_groups(ctx.files())?;
             for table in tables {
                 recover::recover_tail(ctx.files(), table, &self.observer)?;
+                let shared = ctx
+                    .files()
+                    .caches()
+                    .get::<MemoryStore>()
+                    .table(table.storage.table_id);
+                constraints::sync_version(ctx.files(), table.storage.table_id, &shared);
             }
         }
         Ok(())

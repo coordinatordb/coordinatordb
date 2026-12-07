@@ -1,7 +1,7 @@
 /*! Shared UNIQUE/FOREIGN KEY enforcement and atomic multi-table Memory commits. */
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 use std::thread::ThreadId;
 
 use crate::block::{Block, BlockRef};
@@ -24,12 +24,15 @@ const GROUP_FRAME_HEADER: usize = 16;
 
 #[derive(Default)]
 struct GateState {
-    readers: HashMap<ThreadId, usize>,
-    waiting: usize,
     writer: Option<(ThreadId, usize)>,
 }
 
-/** A statement-wide read/write gate that permits re-entrant acquisition by one thread. */
+/**
+ * A writer-only re-entrant gate serializing constraint-group mutations without blocking readers.
+ *
+ * Readers never acquire this gate; instead they observe a consistent multi-table MVCC snapshot
+ * from [`ConstraintManager::snapshot`], which eliminates read-to-write upgrade deadlocks.
+ */
 #[derive(Default)]
 pub(crate) struct Gate {
     state: Mutex<GateState>,
@@ -41,78 +44,40 @@ impl Gate {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn read(self: &Arc<Self>) -> GateGuard {
-        let current = std::thread::current().id();
-        let mut state = self.state();
-        while state.writer.is_some_and(|(writer, _)| writer != current)
-            || (state.waiting != 0
-                && !state.readers.contains_key(&current)
-                && state.writer.is_none_or(|(writer, _)| writer != current))
-        {
-            state = self
-                .changed
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
-        *state.readers.entry(current).or_default() += 1;
-        GateGuard {
-            gate: Arc::clone(self),
-            write: false,
-        }
-    }
-
     pub(crate) fn write(self: &Arc<Self>) -> GateGuard {
         let current = std::thread::current().id();
         let mut state = self.state();
-        if state.writer == Some((current, 1)) {
-            state.writer = Some((current, 2));
-        } else if let Some((writer, depth)) = state.writer
+        if let Some((writer, depth)) = state.writer
             && writer == current
         {
             state.writer = Some((current, depth + 1));
         } else {
-            state.waiting += 1;
-            while state.writer.is_some()
-                || state
-                    .readers
-                    .iter()
-                    .any(|(reader, count)| *reader != current && *count != 0)
-            {
+            while state.writer.is_some() {
                 state = self
                     .changed
                     .wait(state)
                     .unwrap_or_else(PoisonError::into_inner);
             }
-            state.waiting -= 1;
             state.writer = Some((current, 1));
         }
         GateGuard {
             gate: Arc::clone(self),
-            write: true,
         }
     }
 }
 
 pub(crate) struct GateGuard {
     gate: Arc<Gate>,
-    write: bool,
 }
 
 impl Drop for GateGuard {
     fn drop(&mut self) {
         let current = std::thread::current().id();
         let mut state = self.gate.state();
-        if self.write {
-            if let Some((writer, depth)) = state.writer
-                && writer == current
-            {
-                state.writer = (depth > 1).then_some((current, depth - 1));
-            }
-        } else if let Some(count) = state.readers.get_mut(&current) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                state.readers.remove(&current);
-            }
+        if let Some((writer, depth)) = state.writer
+            && writer == current
+        {
+            state.writer = (depth > 1).then_some((current, depth - 1));
         }
         drop(state);
         self.gate.changed.notify_all();
@@ -364,6 +329,8 @@ pub(crate) struct ConstraintManager {
     indexes: Mutex<BTreeMap<u128, Arc<TableIndex>>>,
     pending: Mutex<HashMap<ThreadId, BTreeMap<u128, PendingWrite>>>,
     journal: Mutex<Option<GroupJournal>>,
+    /** Atomically published MVCC map of current table versions for consistent multi-table reads. */
+    snapshot: RwLock<Arc<BTreeMap<u128, Arc<Version>>>>,
 }
 
 impl ConstraintManager {
@@ -371,33 +338,25 @@ impl ConstraintManager {
         self.pending.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn register(&self, def: &TableDef, table: &Arc<MemTable>) {
-        let _guard = self.gate.write();
-        self.defs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(def.storage.table_id, def.clone());
-        table.set_gate(Arc::clone(&self.gate));
-        self.indexes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&def.storage.table_id);
+    /** Return an immutable multi-table version snapshot without blocking writers. */
+    pub(crate) fn snapshot(&self) -> Arc<BTreeMap<u128, Arc<Version>>> {
+        Arc::clone(&self.snapshot.read().unwrap_or_else(PoisonError::into_inner))
     }
 
-    pub(crate) fn unregister(&self, uuid: u128) {
-        let _guard = self.gate.write();
-        self.defs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&uuid);
-        self.indexes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&uuid);
+    /** Atomically publish updated table versions into the shared MVCC snapshot. */
+    pub(crate) fn publish_versions(&self, updated: impl IntoIterator<Item = (u128, Arc<Version>)>) {
+        let mut guard = self
+            .snapshot
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut next = (**guard).clone();
+        for (uuid, version) in updated {
+            next.insert(uuid, version);
+        }
+        *guard = Arc::new(next);
     }
 
-    pub(crate) fn related(&self, uuid: u128) -> bool {
-        let defs = self.defs.lock().unwrap_or_else(PoisonError::into_inner);
+    fn related_in(defs: &BTreeMap<u128, TableDef>, uuid: u128) -> bool {
         defs.get(&uuid).is_some_and(|def| {
             !def.constraints.uniques.is_empty()
                 || !def.constraints.foreign_keys.is_empty()
@@ -411,8 +370,96 @@ impl ConstraintManager {
         })
     }
 
-    pub(crate) fn read(&self) -> GateGuard {
-        self.gate.read()
+    pub(crate) fn register(
+        self: &Arc<Self>,
+        files: &dyn FileStore,
+        def: &TableDef,
+        table: &Arc<MemTable>,
+    ) {
+        let table_id = def.storage.table_id;
+        // Fast path: skip the global writer gate and keep cached constraint indexes when the
+        // table definition has not changed since it was last registered.
+        {
+            let defs = self.defs.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(existing) = defs.get(&table_id)
+                && existing.storage.metadata_revision == def.storage.metadata_revision
+                && existing.columns.len() == def.columns.len()
+                && existing.constraints == def.constraints
+            {
+                let is_related = Self::related_in(&defs, table_id);
+                if table.has_constraints() == is_related {
+                    return;
+                }
+            }
+        }
+        let _guard = self.gate.write();
+        let mut defs = self.defs.lock().unwrap_or_else(PoisonError::into_inner);
+        let changed = defs.get(&table_id).is_none_or(|existing| {
+            existing.storage.metadata_revision != def.storage.metadata_revision
+                || existing.columns.len() != def.columns.len()
+                || existing.constraints != def.constraints
+        });
+        defs.insert(table_id, def.clone());
+        let is_related = Self::related_in(&defs, table_id);
+        let parent_ids: Vec<u128> = def
+            .constraints
+            .foreign_keys
+            .iter()
+            .filter_map(|key| key.parent_uuid)
+            .collect();
+        drop(defs);
+
+        let mut snapshot_updates = Vec::new();
+        if is_related {
+            table.set_constraints(table_id, Arc::clone(self));
+            snapshot_updates.push((table_id, table.current()));
+        } else {
+            table.clear_constraints();
+        }
+        // If this table adds a foreign key referencing a parent table, attach constraints
+        // to the parent too so direct parent commits stay synchronized with the MVCC snapshot.
+        let store = files.caches().get::<MemoryStore>();
+        for parent_id in parent_ids {
+            if let Some(parent) = store.existing(parent_id) {
+                parent.set_constraints(parent_id, Arc::clone(self));
+                snapshot_updates.push((parent_id, parent.current()));
+            }
+        }
+        if !snapshot_updates.is_empty() {
+            self.publish_versions(snapshot_updates);
+        }
+        if changed {
+            self.indexes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&table_id);
+        }
+    }
+
+    pub(crate) fn unregister(&self, uuid: u128) {
+        let _guard = self.gate.write();
+        self.defs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&uuid);
+        self.indexes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&uuid);
+        let mut guard = self
+            .snapshot
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.contains_key(&uuid) {
+            let mut next = (**guard).clone();
+            next.remove(&uuid);
+            *guard = Arc::new(next);
+        }
+    }
+
+    pub(crate) fn related(&self, uuid: u128) -> bool {
+        let defs = self.defs.lock().unwrap_or_else(PoisonError::into_inner);
+        Self::related_in(&defs, uuid)
     }
 
     pub(crate) fn write(&self) -> GateGuard {
@@ -521,7 +568,12 @@ impl ConstraintManager {
             });
         }
         drop(cache);
+        let published: Vec<(u128, Arc<Version>)> = entries
+            .iter()
+            .map(|entry| (entry.table_id, Arc::clone(&entry.version)))
+            .collect();
         MemTable::commit_group(entries, |records| self.append(files, records))?;
+        self.publish_versions(published);
         let mut cache = self.indexes.lock().unwrap_or_else(PoisonError::into_inner);
         cache.extend(final_indexes);
         Ok(())
@@ -826,6 +878,7 @@ pub(crate) fn recover(files: &dyn FileStore) -> Result<()> {
         for (uuid, commit, change) in decode_group(&bytes, sequence + 1)? {
             if let Some(table) = store.existing(uuid) {
                 table.recover_group_change(commit, &change)?;
+                manager.publish_versions([(uuid, table.current())]);
             }
         }
         sequence += 1;
@@ -888,7 +941,15 @@ pub(crate) fn recover_groups(files: &dyn FileStore) -> Result<()> {
 
 /** Register a table definition and its gate in the shared coordinator. */
 pub(crate) fn register(files: &dyn FileStore, def: &TableDef, table: &Arc<MemTable>) {
-    manager(files).register(def, table);
+    manager(files).register(files, def, table);
+}
+
+/** Sync a table's current version into the constraint manager's MVCC snapshot after recovery. */
+pub(crate) fn sync_version(files: &dyn FileStore, uuid: u128, table: &Arc<MemTable>) {
+    let mgr = manager(files);
+    if mgr.related(uuid) {
+        mgr.publish_versions([(uuid, table.current())]);
+    }
 }
 
 /** Remove a dropped table from the shared coordinator. */

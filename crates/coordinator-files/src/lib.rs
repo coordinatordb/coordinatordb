@@ -1,4 +1,4 @@
-/*! Root-relative file access, segmented `data-N` container storage, shared caches, snapshot pins, and process locking. */
+/*! Root-relative file access, segmented `data-N.cdb` container storage, shared caches, snapshot pins, and process locking. */
 mod caches;
 mod config;
 pub mod container;

@@ -73,11 +73,11 @@ use coordinator_types::{
 };
 
 use crate::RowCursor;
-use crate::ops::aggregate::short_strings::ShortStrings;
 use crate::context::{EvalCtx, PreparedSubquery};
 use crate::env::Env;
 use crate::keys::{BlockKey, CellKey, column_key};
 use crate::memory::{MemoryTracker, Reservation, row_bytes};
+use crate::ops::aggregate::short_strings::ShortStrings;
 use crate::ops::aggregate::{DenseGroups, GroupRows, GroupState, merge_dense_groups};
 use crate::ops::scan::prepare_scan;
 use crate::ops::sort::{BlockHeapItem, SortedRuns};
@@ -270,7 +270,13 @@ pub(crate) fn candidate_explain<'a>(
     let (probe, kind) = if let Some(probe) = &scan.text {
         (probe.index, "Full-text index")
     } else {
-        (scan.vector.as_ref().expect("candidate scan has a probe").index, "Vector index")
+        (
+            scan.vector
+                .as_ref()
+                .expect("candidate scan has a probe")
+                .index,
+            "Vector index",
+        )
     };
     let name = def
         .skipping_indexes()
@@ -473,8 +479,13 @@ impl CandidatePlan {
             return None;
         };
         project.get(*output)?;
-        let mut predicates = Vec::with_capacity(filters.len());
+        let mut predicates =
+            Vec::with_capacity(filters.len() + usize::from(scan.prewhere.is_some()));
         let mut filter_columns = Vec::new();
+        if let Some(prewhere) = &scan.prewhere {
+            filter_columns.extend(column_refs(prewhere));
+            predicates.push(prewhere.clone());
+        }
         for step in filters {
             let Step::Filter(predicate) = step else {
                 return None;
@@ -736,7 +747,9 @@ impl<'e> ParallelCursor<'e> {
             && matches!(a.group_by.as_slice(), [EvalExpr::Func { kernel, .. }]
                 if kernel.signature().is_some_and(|(name, _, _)| name.eq_ignore_ascii_case("start_of_interval")))
             && !a.aggregates.is_empty()
-            && a.aggregates.iter().all(|c| c.func.is_row_count() && c.args.is_empty() && !c.distinct && c.filter.is_none())
+            && a.aggregates.iter().all(|c| {
+                c.func.is_row_count() && c.args.is_empty() && !c.distinct && c.filter.is_none()
+            })
         {
             return self.single();
         }
@@ -825,7 +838,10 @@ impl<'e> ParallelCursor<'e> {
                 seen: {
                     let mut seen = DistinctKeys::with_collations(types, collations);
                     if let DistinctKeys::Float(keys) = &mut seen {
-                        keys.expected = shared.total_rows.and_then(|rows| usize::try_from(rows).ok()).unwrap_or(0);
+                        keys.expected = shared
+                            .total_rows
+                            .and_then(|rows| usize::try_from(rows).ok())
+                            .unwrap_or(0);
                     }
                     seen
                 },
@@ -952,7 +968,9 @@ impl<'e> ParallelCursor<'e> {
             };
             prepare_scan(scan, &mut ctx, self.outer, &settings)?
         };
-        let Some(mut prepared) = prepared.filter(|prepared| prepared.vector.is_some() || prepared.text.is_some()) else {
+        let Some(mut prepared) =
+            prepared.filter(|prepared| prepared.vector.is_some() || prepared.text.is_some())
+        else {
             return Ok(None);
         };
         let def = resolve_base_table(env.catalog, scan.db, &scan.table)?;
@@ -983,169 +1001,165 @@ impl<'e> ParallelCursor<'e> {
                 if fraction <= AUTO_PREFILTER_SELECTIVITY {
                     vector.exact = true;
                 } else {
-                    vector.candidates = automatic_candidates(
-                        vector.candidates,
-                        plan.retain,
-                        fraction,
-                        total_rows,
-                    );
+                    vector.candidates =
+                        automatic_candidates(vector.candidates, plan.retain, fraction, total_rows);
                 }
             }
         }
         let mut search_rounds = 0;
         let (shared, winners, mut stats) = loop {
             search_rounds += 1;
-        let ranges = prepared.ranges();
-        let request = ScanRequest {
-            columns: scan.columns.as_deref(),
-            prewhere: if prepared.vector.as_ref().is_some_and(|probe| probe.exact) {
-                predicate.as_ref()
-            } else {
-                scan.prewhere.as_ref()
-            },
-            key_ranges: &ranges,
-            projection_ranges: &prepared.projection_ranges(),
-            indexes: &scan.indexes,
-            vector: prepared.vector(),
-            text: prepared.text(),
-            qbit: None,
-            null_maps: &scan.null_maps,
-            lengths: &scan.lengths,
-            probe_read_ahead: false,
-        };
-        let Some(morsels) = table.parallel_vector_scan(
-            env.storage.read(scan.db)?,
-            &request,
-            settings.merge_min_rows_per_task,
-        )?
-        else {
-            return Ok(None);
-        };
-        if morsels.len() == 0 {
-            rt.process_total_rows(total_rows);
-            return Ok(Some(State::Candidates {
-                rows: Vec::new().into_iter(),
-                stats: VectorStats {
-                    search_rounds,
-                    exact: prepared.vector.as_ref().is_some_and(|probe| probe.exact),
-                    selectivity,
-                    ..VectorStats::default()
+            let ranges = prepared.ranges();
+            let request = ScanRequest {
+                columns: scan.columns.as_deref(),
+                prewhere: if prepared.vector.as_ref().is_some_and(|probe| probe.exact) {
+                    predicate.as_ref()
+                } else {
+                    scan.prewhere.as_ref()
                 },
-            }));
-        }
-        let requested = settings.workers();
-        let threads = if requested > 1 {
-            requested.min(crate::worker::WorkerPool::capacity().max(1))
-        } else {
-            requested
-        }
-        .min(morsels.len());
-        let shared = Arc::new(Shared {
-            current_database: Arc::from(rt.current_database()),
-            now_ns: rt.now_ns(),
-            strings: None,
-            segment: segment.clone(),
-            scalar_subqueries: None,
-            window: 0,
-            morsels: MorselSource::Vector(morsels),
-            candidate: Some(plan.clone()),
-            next: AtomicUsize::new(0),
-            cancel: AtomicBool::new(false),
-            failed_at: AtomicUsize::new(usize::MAX),
-            memory: rt.memory().clone(),
-            process: rt.query_status(),
-            total_rows,
-            deadline: rt.deadline(),
-            spill: None,
-            ordered: false,
-            routing: Default::default(),
-            worker_budget: 0,
-            exchange: Mutex::new(Exchange {
-                base: 0,
-                slots: VecDeque::new(),
-            }),
-            space: Condvar::new(),
-            ready: Condvar::new(),
-        });
-        let finished = if threads <= 1 {
-            let mut ctx = WorkerCtx::new(0)
-                .with_current_database(&shared.current_database)
-                .with_now_ns(shared.now_ns)
-                .with_resources(
-                    shared.memory.clone(),
-                    shared.deadline,
-                    shared.process.clone(),
-                );
-            let (outcome, error) = candidate_worker(&shared, &mut ctx);
-            if let Some((_, error)) = error {
-                return Err(error);
-            }
-            vec![outcome]
-        } else if let Some(workers) = Workers::spawn(&shared, threads, None) {
-            workers.finish()?
-        } else {
-            let mut ctx = WorkerCtx::new(0)
-                .with_current_database(&shared.current_database)
-                .with_now_ns(shared.now_ns)
-                .with_resources(
-                    shared.memory.clone(),
-                    shared.deadline,
-                    shared.process.clone(),
-                );
-            let (outcome, error) = candidate_worker(&shared, &mut ctx);
-            if let Some((_, error)) = error {
-                return Err(error);
-            }
-            vec![outcome]
-        };
-        let plan = shared
-            .candidate
-            .as_ref()
-            .expect("candidate plan is present");
-        let mut global = CandidateTopK::new(plan.retain);
-        let mut global_held = Reservation::batched(rt.memory());
-        let mut stats = VectorStats::default();
-        for finished in finished {
-            let Outcome::Candidates {
-                items,
-                stats: worker,
-                mut held,
-            } = finished
-            else {
-                continue;
+                key_ranges: &ranges,
+                projection_ranges: &prepared.projection_ranges(),
+                indexes: &scan.indexes,
+                vector: prepared.vector(),
+                text: prepared.text(),
+                qbit: None,
+                null_maps: &scan.null_maps,
+                lengths: &scan.lengths,
+                probe_read_ahead: false,
             };
-            stats.candidates += worker.candidates;
-            stats.rescored += worker.rescored;
-            stats.after_filter += worker.after_filter;
-            for candidate in items {
-                global_held.grow(size_of::<CandidateScore>() as u64)?;
-                if global.offer(candidate).is_some() {
-                    global_held.shrink(size_of::<CandidateScore>() as u64);
-                }
-                held.shrink(size_of::<CandidateScore>() as u64);
+            let Some(morsels) = table.parallel_vector_scan(
+                env.storage.read(scan.db)?,
+                &request,
+                settings.merge_min_rows_per_task,
+            )?
+            else {
+                return Ok(None);
+            };
+            if morsels.len() == 0 {
+                rt.process_total_rows(total_rows);
+                return Ok(Some(State::Candidates {
+                    rows: Vec::new().into_iter(),
+                    stats: VectorStats {
+                        search_rounds,
+                        exact: prepared.vector.as_ref().is_some_and(|probe| probe.exact),
+                        selectivity,
+                        ..VectorStats::default()
+                    },
+                }));
             }
-        }
-        let winners = global.into_sorted();
-        global_held.settle();
-        let MorselSource::Vector(morsels) = &shared.morsels else {
-            unreachable!("candidate source is vector")
-        };
-        let expand = automatic
-            && prepared.vector.as_ref().is_some_and(|probe| !probe.exact)
-            && winners.len() < plan.retain;
-        if expand {
-            if let Some(next) = morsels.next_candidate_limit() {
-                prepared.vector.as_mut().expect("vector probe").candidates = next;
+            let requested = settings.workers();
+            let threads = if requested > 1 {
+                requested.min(crate::worker::WorkerPool::capacity().max(1))
+            } else {
+                requested
+            }
+            .min(morsels.len());
+            let shared = Arc::new(Shared {
+                current_database: Arc::from(rt.current_database()),
+                now_ns: rt.now_ns(),
+                strings: None,
+                segment: segment.clone(),
+                scalar_subqueries: None,
+                window: 0,
+                morsels: MorselSource::Vector(morsels),
+                candidate: Some(plan.clone()),
+                next: AtomicUsize::new(0),
+                cancel: AtomicBool::new(false),
+                failed_at: AtomicUsize::new(usize::MAX),
+                memory: rt.memory().clone(),
+                process: rt.query_status(),
+                total_rows,
+                deadline: rt.deadline(),
+                spill: None,
+                ordered: false,
+                routing: Default::default(),
+                worker_budget: 0,
+                exchange: Mutex::new(Exchange {
+                    base: 0,
+                    slots: VecDeque::new(),
+                }),
+                space: Condvar::new(),
+                ready: Condvar::new(),
+            });
+            let finished = if threads <= 1 {
+                let mut ctx = WorkerCtx::new(0)
+                    .with_current_database(&shared.current_database)
+                    .with_now_ns(shared.now_ns)
+                    .with_resources(
+                        shared.memory.clone(),
+                        shared.deadline,
+                        shared.process.clone(),
+                    );
+                let (outcome, error) = candidate_worker(&shared, &mut ctx);
+                if let Some((_, error)) = error {
+                    return Err(error);
+                }
+                vec![outcome]
+            } else if let Some(workers) = Workers::spawn(&shared, threads, None) {
+                workers.finish()?
+            } else {
+                let mut ctx = WorkerCtx::new(0)
+                    .with_current_database(&shared.current_database)
+                    .with_now_ns(shared.now_ns)
+                    .with_resources(
+                        shared.memory.clone(),
+                        shared.deadline,
+                        shared.process.clone(),
+                    );
+                let (outcome, error) = candidate_worker(&shared, &mut ctx);
+                if let Some((_, error)) = error {
+                    return Err(error);
+                }
+                vec![outcome]
+            };
+            let plan = shared
+                .candidate
+                .as_ref()
+                .expect("candidate plan is present");
+            let mut global = CandidateTopK::new(plan.retain);
+            let mut global_held = Reservation::batched(rt.memory());
+            let mut stats = VectorStats::default();
+            for finished in finished {
+                let Outcome::Candidates {
+                    items,
+                    stats: worker,
+                    mut held,
+                } = finished
+                else {
+                    continue;
+                };
+                stats.candidates += worker.candidates;
+                stats.rescored += worker.rescored;
+                stats.after_filter += worker.after_filter;
+                for candidate in items {
+                    global_held.grow(size_of::<CandidateScore>() as u64)?;
+                    if global.offer(candidate).is_some() {
+                        global_held.shrink(size_of::<CandidateScore>() as u64);
+                    }
+                    held.shrink(size_of::<CandidateScore>() as u64);
+                }
+            }
+            let winners = global.into_sorted();
+            global_held.settle();
+            let MorselSource::Vector(morsels) = &shared.morsels else {
+                unreachable!("candidate source is vector")
+            };
+            let expand = automatic
+                && prepared.vector.as_ref().is_some_and(|probe| !probe.exact)
+                && winners.len() < plan.retain;
+            if expand {
+                if let Some(next) = morsels.next_candidate_limit() {
+                    prepared.vector.as_mut().expect("vector probe").candidates = next;
+                    continue;
+                }
+                prepared.vector.as_mut().expect("vector probe").exact = true;
                 continue;
             }
-            prepared.vector.as_mut().expect("vector probe").exact = true;
-            continue;
-        }
-        stats.search_rounds = search_rounds;
-        stats.exact = prepared.vector.as_ref().is_some_and(|probe| probe.exact);
-        stats.selectivity = selectivity;
-        rt.process_total_rows(shared.total_rows);
-        break (shared, winners, stats);
+            stats.search_rounds = search_rounds;
+            stats.exact = prepared.vector.as_ref().is_some_and(|probe| probe.exact);
+            stats.selectivity = selectivity;
+            rt.process_total_rows(shared.total_rows);
+            break (shared, winners, stats);
         };
         let plan = shared
             .candidate
@@ -1299,8 +1313,11 @@ impl<'e> ParallelCursor<'e> {
                 {
                     let wide_global = matches!(self.input, PlanNode::Aggregate(a) if a.group_by.is_empty())
                         && s.columns.as_ref().map_or(def.columns.len(), Vec::len) >= 3;
-                    let tasks = (settings.workers() as u64).saturating_mul(if wide_global { 1 } else { 2 });
-                    total_rows.unwrap_or_default().div_ceil(tasks)
+                    let tasks =
+                        (settings.workers() as u64).saturating_mul(if wide_global { 1 } else { 2 });
+                    total_rows
+                        .unwrap_or_default()
+                        .div_ceil(tasks)
                         .min(512 * 1024)
                         .max(morsel_rows)
                 } else {
@@ -1682,7 +1699,10 @@ enum Step {
     },
     /** Each tuple has a distinct literal group key. Its fields can be projected
      * as one column batch without allocating a tuple for each expanded row. */
-    TupleGroups { arms: Vec<Vec<EvalExpr>>, schema: Arc<BlockSchema> },
+    TupleGroups {
+        arms: Vec<Vec<EvalExpr>>,
+        schema: Arc<BlockSchema>,
+    },
 }
 
 /** The top of a [`Segment`]. */
@@ -1718,7 +1738,9 @@ pub(super) struct TextIntegerKeys {
 impl TextIntegerKeys {
     /** Include the byte length so embedded and trailing zeros remain part of the key. */
     fn short_label(name: &[u8]) -> Option<u128> {
-        if name.len() > 15 { return None; }
+        if name.len() > 15 {
+            return None;
+        }
         let mut bytes = [0; 16];
         bytes[..name.len()].copy_from_slice(name);
         bytes[15] = name.len() as u8;
@@ -1743,18 +1765,24 @@ impl TextIntegerKeys {
             }
             return Ok(id);
         }
-        if let Some(&id) = self.labels.get(name) { return Ok(id); }
+        if let Some(&id) = self.labels.get(name) {
+            return Ok(id);
+        }
         held.grow((name.len() + size_of::<(Box<[u8]>, usize)>() + 1) as u64)?;
         self.labels.insert(name.into(), id);
         Ok(id)
     }
 
     pub(super) fn prepare(&mut self, numbers: &Column, held: &mut Reservation) -> Result<()> {
-        if self.dense.is_some() || !self.sparse.is_empty() || numbers.len() < 64 { return Ok(()) }
+        if self.dense.is_some() || !self.sparse.is_empty() || numbers.len() < 64 {
+            return Ok(());
+        }
         let mut lo = u64::MAX;
         let mut hi = 0;
         super::aggregate::for_each_u64(numbers, |_, id| {
-            lo = lo.min(id); hi = hi.max(id); Ok(())
+            lo = lo.min(id);
+            hi = hi.max(id);
+            Ok(())
         })?;
         let span = hi - lo;
         if span < 262144 && span < (numbers.len() as u64).saturating_mul(8) {
@@ -1768,23 +1796,38 @@ impl TextIntegerKeys {
      * a block of already interned labels can add rows only outside that range. */
     fn covers_block(&self, numbers: &Column) -> bool {
         use coordinator_columns::ColumnView;
-        let Some((base, words)) = &self.dense else { return false };
+        let Some((base, words)) = &self.dense else {
+            return false;
+        };
         let labels = self.short_labels.len() + self.labels.len();
-        if !(1..=64).contains(&labels) || words.len() > numbers.len() / 8 { return false; }
+        if !(1..=64).contains(&labels) || words.len() > numbers.len() / 8 {
+            return false;
+        }
         let mask = u64::MAX >> (64 - labels);
-        if !words.iter().all(|word| word & mask == mask) { return false; }
+        if !words.iter().all(|word| word & mask == mask) {
+            return false;
+        }
 
-        let Some((buffer, selection)) = numbers.buffer() else { return false };
+        let Some((buffer, selection)) = numbers.buffer() else {
+            return false;
+        };
         fn within<T: Copy + Into<u64>>(
-            values: &[T], selection: &coordinator_columns::RowSelection, base: u64, span: u64,
+            values: &[T],
+            selection: &coordinator_columns::RowSelection,
+            base: u64,
+            span: u64,
         ) -> bool {
             selection.contiguous(values).is_some_and(|values| {
-                values.iter().all(|&value| value.into().wrapping_sub(base) < span)
+                values
+                    .iter()
+                    .all(|&value| value.into().wrapping_sub(base) < span)
             })
         }
         let span = words.len() as u64;
         let view = buffer.view();
-        if view.nulls.is_some() { return false; }
+        if view.nulls.is_some() {
+            return false;
+        }
         match view.values {
             ColumnView::UInt8(v) => within(v, selection, *base, span),
             ColumnView::UInt16(v) => within(v, selection, *base, span),
@@ -1795,9 +1838,17 @@ impl TextIntegerKeys {
     }
 
     #[inline]
-    pub(super) fn insert(&mut self, number: u64, label: usize, held: &mut Reservation) -> Result<bool> {
-        if label < 64 && let Some((lo, words)) = &mut self.dense
-            && let Some(index) = number.checked_sub(*lo).and_then(|i| usize::try_from(i).ok())
+    pub(super) fn insert(
+        &mut self,
+        number: u64,
+        label: usize,
+        held: &mut Reservation,
+    ) -> Result<bool> {
+        if label < 64
+            && let Some((lo, words)) = &mut self.dense
+            && let Some(index) = number
+                .checked_sub(*lo)
+                .and_then(|i| usize::try_from(i).ok())
             && let Some(word) = words.get_mut(index)
         {
             let mask = 1 << label;
@@ -1812,14 +1863,20 @@ impl TextIntegerKeys {
         let before = self.sparse.capacity();
         let fresh = self.sparse.insert((number, label));
         if self.sparse.capacity() > before {
-            held.grow(((self.sparse.capacity() - before) * (size_of::<(u64, usize)>() + 1)) as u64)?;
+            held.grow(
+                ((self.sparse.capacity() - before) * (size_of::<(u64, usize)>() + 1)) as u64,
+            )?;
         }
         Ok(fresh)
     }
 
     pub(super) fn contains(&self, number: u64, label: usize) -> bool {
-        if label < 64 && let Some((base, words)) = &self.dense
-            && let Some(word) = number.checked_sub(*base).and_then(|i| usize::try_from(i).ok()).and_then(|i| words.get(i))
+        if label < 64
+            && let Some((base, words)) = &self.dense
+            && let Some(word) = number
+                .checked_sub(*base)
+                .and_then(|i| usize::try_from(i).ok())
+                .and_then(|i| words.get(i))
         {
             return word & (1 << label) != 0;
         }
@@ -1870,7 +1927,10 @@ impl DistinctKeys {
             return Self::Compact(keys);
         }
         if let Some(text) = text_integer_position(types, collations) {
-            return Self::TextInteger { text, values: Default::default() };
+            return Self::TextInteger {
+                text,
+                values: Default::default(),
+            };
         }
         Self::new(types)
     }
@@ -1930,23 +1990,47 @@ impl DistinctKeys {
 
     /** Set a whole run of consecutive new keys or skip one already represented.
      * Mixed ranges keep the ordinary row-level insertion order. */
-    fn insert_run(column: &Column, direct: &mut Vec<u64>, held: &mut Reservation) -> Result<Option<bool>> {
-        let Some((buffer, selection)) = column.buffer() else { return Ok(None) };
-        let coordinator_columns::ColumnView::UInt64(values) = buffer.view().values else { return Ok(None) };
-        let Some(values) = selection.contiguous(values) else { return Ok(None) };
-        if values.len() < 64 { return Ok(None); }
+    fn insert_run(
+        column: &Column,
+        direct: &mut Vec<u64>,
+        held: &mut Reservation,
+    ) -> Result<Option<bool>> {
+        let Some((buffer, selection)) = column.buffer() else {
+            return Ok(None);
+        };
+        let coordinator_columns::ColumnView::UInt64(values) = buffer.view().values else {
+            return Ok(None);
+        };
+        let Some(values) = selection.contiguous(values) else {
+            return Ok(None);
+        };
+        if values.len() < 64 {
+            return Ok(None);
+        }
         let first = values[0];
         let last = values[values.len() - 1];
-        if last >= Self::DIRECT_KEYS || first.checked_add(values.len() as u64 - 1) != Some(last)
-            || !values.iter().enumerate().all(|(i, &k)| k == first + i as u64)
+        if last >= Self::DIRECT_KEYS
+            || first.checked_add(values.len() as u64 - 1) != Some(last)
+            || !values
+                .iter()
+                .enumerate()
+                .all(|(i, &k)| k == first + i as u64)
         {
             return Ok(None);
         }
         let start = first as usize / 64;
         let end = last as usize / 64;
         let mask = |i| {
-            let low = if i == start { u64::MAX << (first % 64) } else { u64::MAX };
-            let high = if i == end { u64::MAX >> (63 - last % 64) } else { u64::MAX };
+            let low = if i == start {
+                u64::MAX << (first % 64)
+            } else {
+                u64::MAX
+            };
+            let high = if i == end {
+                u64::MAX >> (63 - last % 64)
+            } else {
+                u64::MAX
+            };
             low & high
         };
         let fresh = direct.get(start).is_none_or(|word| word & mask(start) == 0);
@@ -1992,9 +2076,23 @@ impl DistinctKeys {
 
     /** Count common keys without materializing the distinct intersection. */
     pub(super) fn unsigned_overlap(&self, other: &Self) -> usize {
-        let (Self::U64 { direct: a, overflow: left }, Self::U64 { direct: b, overflow: right }) =
-            (self, other) else { unreachable!("unsigned distinct state") };
-        a.iter().zip(b).map(|(&x, &y)| (x & y).count_ones() as usize).sum::<usize>()
+        let (
+            Self::U64 {
+                direct: a,
+                overflow: left,
+            },
+            Self::U64 {
+                direct: b,
+                overflow: right,
+            },
+        ) = (self, other)
+        else {
+            unreachable!("unsigned distinct state")
+        };
+        a.iter()
+            .zip(b)
+            .map(|(&x, &y)| (x & y).count_ones() as usize)
+            .sum::<usize>()
             + left.intersection(right).count()
     }
 
@@ -2014,9 +2112,15 @@ impl DistinctKeys {
     /** Consume one right-hand key after its first match in a distinct intersection. */
     #[inline]
     pub(super) fn take_unsigned(&mut self, key: u64) -> bool {
-        let Self::U64 { direct, overflow } = self else { unreachable!("unsigned distinct state") };
-        if key >= Self::DIRECT_KEYS { return overflow.remove(&key); }
-        let Some(word) = direct.get_mut(key as usize / 64) else { return false };
+        let Self::U64 { direct, overflow } = self else {
+            unreachable!("unsigned distinct state")
+        };
+        if key >= Self::DIRECT_KEYS {
+            return overflow.remove(&key);
+        }
+        let Some(word) = direct.get_mut(key as usize / 64) else {
+            return false;
+        };
         let bit = 1u64 << (key % 64);
         let present = *word & bit != 0;
         *word &= !bit;
@@ -2058,7 +2162,9 @@ impl DistinctKeys {
             Self::Float(keys) => {
                 let old = keys.bytes();
                 let fresh = keys.insert(row[0].as_f64().expect("float key"));
-                if keys.bytes() > old { held.grow((keys.bytes() - old) as u64)?; }
+                if keys.bytes() > old {
+                    held.grow((keys.bytes() - old) as u64)?;
+                }
                 Ok(fresh)
             }
             Self::TextInteger { text, values } => {
@@ -2115,13 +2221,17 @@ impl DistinctKeys {
             Self::Float(_) => {
                 let column = block.column(0)?;
                 for (position, key) in sample.iter_mut().enumerate() {
-                    *key = super::distinct::float_bits(column.as_f64(position * stride).expect("float key"));
+                    *key = super::distinct::float_bits(
+                        column.as_f64(position * stride).expect("float key"),
+                    );
                 }
             }
             Self::TextInteger { text, .. } => {
                 let numbers = block.column(1 - *text)?;
                 for (position, key) in sample.iter_mut().enumerate() {
-                    *key = numbers.as_u64(position * stride).expect("unsigned distinct key");
+                    *key = numbers
+                        .as_u64(position * stride)
+                        .expect("unsigned distinct key");
                 }
             }
             _ => unreachable!(),
@@ -2143,19 +2253,32 @@ impl DistinctKeys {
                 let old = keys.bytes();
                 keys.prepare(column, held);
                 use coordinator_columns::ColumnView;
-                let native = column.buffer().and_then(|(buffer, selection)| match buffer.view().values {
-                    ColumnView::Float32(v) => selection.contiguous(v).map(|v| keys.select(v.iter().copied().map(f64::from))),
-                    ColumnView::Float64(v) => selection.contiguous(v).map(|v| keys.select(v.iter().copied())),
-                    _ => None,
-                });
+                let native =
+                    column
+                        .buffer()
+                        .and_then(|(buffer, selection)| match buffer.view().values {
+                            ColumnView::Float32(v) => selection
+                                .contiguous(v)
+                                .map(|v| keys.select(v.iter().copied().map(f64::from))),
+                            ColumnView::Float64(v) => selection
+                                .contiguous(v)
+                                .map(|v| keys.select(v.iter().copied())),
+                            _ => None,
+                        });
                 let keep = native.unwrap_or_else(|| {
                     keys.select((0..block.rows()).map(|row| column.as_f64(row).expect("float key")))
                 });
                 let new = keys.bytes();
-                if new > old { held.grow((new - old) as u64)?; }
-                else if new < old { held.shrink((old - new) as u64); }
-                if keep.len() == block.rows() { Ok(block) }
-                else { block.selected(coordinator_columns::RowSelection::indices(keep)) }
+                if new > old {
+                    held.grow((new - old) as u64)?;
+                } else if new < old {
+                    held.shrink((old - new) as u64);
+                }
+                if keep.len() == block.rows() {
+                    Ok(block)
+                } else {
+                    block.selected(coordinator_columns::RowSelection::indices(keep))
+                }
             }
             Self::TextInteger { text, values } => {
                 let keys = block.column(*text)?;
@@ -2173,7 +2296,9 @@ impl DistinctKeys {
                             Some(codes) => codes[row],
                             None => values.label(read(row).expect("binary distinct key"), held)?,
                         };
-                        if values.insert(id, label, held)? { retained.push(row as u32); }
+                        if values.insert(id, label, held)? {
+                            retained.push(row as u32);
+                        }
                         Ok(())
                     })?;
                 }
@@ -2186,7 +2311,11 @@ impl DistinctKeys {
             Self::U64 { direct, overflow } => {
                 let column = block.column(0)?;
                 if let Some(fresh) = Self::insert_run(column, direct, held)? {
-                    return if fresh { Ok(block) } else { block.selected(coordinator_columns::RowSelection::range(0..0)) };
+                    return if fresh {
+                        Ok(block)
+                    } else {
+                        block.selected(coordinator_columns::RowSelection::range(0..0))
+                    };
                 }
                 let mut retained = Vec::with_capacity(block.rows());
                 super::aggregate::for_each_u64(column, |row, key| {
@@ -2291,7 +2420,7 @@ impl Segment {
                     input,
                     exprs,
                     types,
-                } => {
+                } if types.len() == exprs.len() => {
                     steps.push(Step::Project {
                         exprs: exprs.clone(),
                         types: types.clone(),
@@ -2460,11 +2589,15 @@ impl Segment {
                 }
                 Step::TupleGroups { arms, schema } => {
                     for fields in arms {
-                        let columns = fields.iter().zip(schema.types())
+                        let columns = fields
+                            .iter()
+                            .zip(schema.types())
                             .map(|(expr, ty)| eval_block(expr, ty, &block, ctx).map(Some))
                             .collect::<Result<Vec<_>>>()?;
                         let arm = block.project(schema.clone(), columns)?;
-                        if !Self::apply_block(&steps[i + 1..], arm, ctx, each)? { return Ok(false); }
+                        if !Self::apply_block(&steps[i + 1..], arm, ctx, each)? {
+                            return Ok(false);
+                        }
                     }
                     return Ok(true);
                 }
@@ -2856,7 +2989,9 @@ impl Workers {
     ) -> Option<Workers> {
         // Reductions produce a private result and never wait on the row exchange.
         // Their caller can scan one lane while the pool processes the others.
-        let inline = threads > 0 && reserved.is_none() && shared.candidate.is_none()
+        let inline = threads > 0
+            && reserved.is_none()
+            && shared.candidate.is_none()
             && matches!(shared.segment.top, Top::Aggregate(_) | Top::Sort { .. });
         let background = threads - usize::from(inline);
         let slots = if let Some(mut slots) = reserved {
@@ -2953,7 +3088,11 @@ impl Drop for Workers {
  * part's top.
  */
 fn work(shared: &Shared, n: usize, on_caller: bool) -> Finished {
-    let _process_thread = shared.process.as_ref().filter(|_| !on_caller).map(QueryStatus::enter_thread);
+    let _process_thread = shared
+        .process
+        .as_ref()
+        .filter(|_| !on_caller)
+        .map(QueryStatus::enter_thread);
     let mut ctx = WorkerCtx::new(n)
         .with_current_database(&shared.current_database)
         .with_now_ns(shared.now_ns)
@@ -3108,9 +3247,13 @@ fn aggregate_worker(shared: &Shared, ctx: &mut WorkerCtx, a: &Aggregate) -> Fini
         while let Some(m) = shared.claim() {
             if let Err((row, error)) = shared.each_block(m, ctx, |ctx, i, block| {
                 let block = if let Some(strings) = &shared.strings {
-                    let Some(rest) = strings.remainder(block, place(m, i))? else { return Ok(true); };
+                    let Some(rest) = strings.remainder(block, place(m, i))? else {
+                        return Ok(true);
+                    };
                     rest
-                } else { block };
+                } else {
+                    block
+                };
                 writer.block(a, &block, place(m, i), ctx)?;
                 Ok(true)
             }) {
@@ -3150,9 +3293,13 @@ fn aggregate_worker(shared: &Shared, ctx: &mut WorkerCtx, a: &Aggregate) -> Fini
         let failed = guarded(|| {
             shared.each_block(m, ctx, |ctx, i, block| {
                 let block = if let Some(strings) = &shared.strings {
-                    let Some(rest) = strings.remainder(block, place(m, i))? else { return Ok(true); };
+                    let Some(rest) = strings.remainder(block, place(m, i))? else {
+                        return Ok(true);
+                    };
                     rest
-                } else { block };
+                } else {
+                    block
+                };
                 let created = super::aggregate::ingest_grouped_block(
                     a,
                     ctx,
@@ -3637,7 +3784,8 @@ fn sort_block_worker(
                     if let Some(crate::ops::sortkey::KeySlice::F64(leading)) =
                         dense.as_ref().and_then(|keys| keys.first())
                         && heap.len() == retain
-                        && let Some(crate::keys::BlockKey::Float(bits)) = heap.peek().and_then(|last| last.keys.first())
+                        && let Some(crate::keys::BlockKey::Float(bits)) =
+                            heap.peek().and_then(|last| last.keys.first())
                     {
                         // Strict comparisons leave ties and NaNs to the complete sort order.
                         let threshold = f64::from_bits(*bits);
@@ -3655,14 +3803,22 @@ fn sort_block_worker(
                         if !key_columns.is_empty() && heap.len() == retain {
                             let last = heap.peek().expect("full top-k heap");
                             let order = match dense.as_ref().and_then(|slices| {
-                                crate::ops::sortkey::compare_dense_block_keys(slices, row, &last.keys, keys)
+                                crate::ops::sortkey::compare_dense_block_keys(
+                                    slices, row, &last.keys, keys,
+                                )
                             }) {
                                 Some(order) => order,
                                 None => crate::ops::sortkey::compare_column_block_keys(
-                                    &key_columns, row, &last.keys, keys,
+                                    &key_columns,
+                                    row,
+                                    &last.keys,
+                                    keys,
                                 )?,
                             };
-                            if !order.then_with(|| place(m, i + row as u64).cmp(&last.seq)).is_lt() {
+                            if !order
+                                .then_with(|| place(m, i + row as u64).cmp(&last.seq))
+                                .is_lt()
+                            {
                                 continue;
                             }
                         }
@@ -3689,7 +3845,8 @@ fn sort_block_worker(
                         if retain == 0 {
                             continue;
                         }
-                        if key_columns.is_empty() && heap.len() >= retain
+                        if key_columns.is_empty()
+                            && heap.len() >= retain
                             && heap.peek().is_some_and(|last: &BlockHeapItem<'_>| {
                                 !crate::keys::compare_key_lists(&values, &last.keys, keys)
                                     .then(sequence.cmp(&last.seq))
@@ -3937,7 +4094,10 @@ impl RowsStream {
                     shared.space.notify_all();
                     continue;
                 }
-                exchange = shared.ready.wait(exchange).unwrap_or_else(|error| error.into_inner());
+                exchange = shared
+                    .ready
+                    .wait(exchange)
+                    .unwrap_or_else(|error| error.into_inner());
             }
         }
     }
@@ -4062,7 +4222,9 @@ impl<'a> WorkerCtx<'a> {
 
     /** What subquery `id` gave, when the context reads a mutation's. */
     fn prepared(&self, id: SubqueryId) -> Result<&PreparedSubquery> {
-        self.scalar_subqueries.as_deref().and_then(|all| all.get(id)?.as_ref())
+        self.scalar_subqueries
+            .as_deref()
+            .and_then(|all| all.get(id)?.as_ref())
             .or_else(|| self.subqueries.as_deref()?.get(id))
             .ok_or_else(no_subquery)
     }
@@ -4166,7 +4328,11 @@ impl EvalContext for WorkerCtx<'_> {
     }
 
     fn eval_in_subquery_column(
-        &mut self, id: SubqueryId, probe: &Column, negated: bool, ty: &DataType,
+        &mut self,
+        id: SubqueryId,
+        probe: &Column,
+        negated: bool,
+        ty: &DataType,
     ) -> Result<Option<Column>> {
         self.prepared(id)?.contains_column(probe, negated, ty)
     }

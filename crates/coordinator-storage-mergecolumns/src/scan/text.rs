@@ -17,7 +17,6 @@ pub(crate) struct TextMorsels {
     index: coordinator_catalog::SkippingIndex,
     probe: OwnedTextScan,
     stats: CorpusStats,
-    loaded: BTreeMap<(usize, u64), Arc<LoadedTextIndex>>,
     tasks: Vec<TextTask>,
 }
 
@@ -64,30 +63,32 @@ impl TextMorsels {
             .cloned()
             .collect();
         let source = PartSource::new(&*files, table_id);
-        let mut loaded = BTreeMap::new();
         let mut tasks = Vec::new();
         let mut terms = None;
         let mut stats = CorpusStats::default();
+        let gran = (index.granularity as u64).max(1);
         for (part_index, part) in parts.iter().enumerate() {
-            if part.deleted != 0 {
-                let reader = source.open(part.name, &schema.shape.def, &schema.shape.key)?;
-                let selected = primary_ranges(&schema.shape.key, ranges, &reader, part)?;
-                let step = morsel_rows.max(1).div_ceil(part.granularity).max(1);
-                for selected in selected {
-                    let mut first = selected.start;
-                    while first < selected.end {
-                        let end = (first + step).min(selected.end);
-                        tasks.push(TextTask::Exact {
-                            part: part_index,
-                            granules: first..end,
-                        });
-                        first = end;
-                    }
-                }
+            let reader = source.open(part.name, &schema.shape.def, &schema.shape.key)?;
+            let selected = primary_ranges(&schema.shape.key, ranges, &reader, part)?;
+            if selected.is_empty() {
                 continue;
             }
-            for ordinal in 0..part.marks.div_ceil(index.granularity as u64) {
-                let reader = source.open(part.name, &schema.shape.def, &schema.shape.key)?;
+            // Collect only the index blocks intersecting the primary-key ranges.
+            let mut ordinals = BTreeSet::new();
+            for range in &selected {
+                if range.start >= range.end {
+                    continue;
+                }
+                let first_ord = range.start / gran;
+                let last_ord = (range.end - 1) / gran;
+                for ord in first_ord..=last_ord {
+                    ordinals.insert(ord);
+                }
+            }
+            let step = morsel_rows.max(1).div_ceil(part.granularity).max(1);
+            for ordinal in ordinals {
+                // Probe the index block via PartCache (search shards) to accumulate lightweight
+                // corpus statistics without pinning every block of the table in this struct.
                 let block = crate::part::skipping::load_text(
                     &reader,
                     &index,
@@ -101,18 +102,26 @@ impl TextMorsels {
                     if let Some(terms) = &terms {
                         block.add_stats(terms, &mut stats);
                     }
-                    loaded.insert((part_index, ordinal), Arc::clone(block));
                     tasks.push(TextTask::Search {
                         part: part_index,
                         ordinal,
                     });
                 } else {
-                    let granules = ordinal * index.granularity as u64
-                        ..((ordinal + 1) * index.granularity as u64).min(part.marks);
-                    tasks.push(TextTask::Exact {
-                        part: part_index,
-                        granules,
-                    });
+                    let block_start = ordinal * gran;
+                    let block_end = ((ordinal + 1) * gran).min(part.marks);
+                    for range in &selected {
+                        let start = range.start.max(block_start);
+                        let end = range.end.min(block_end);
+                        let mut first = start;
+                        while first < end {
+                            let chunk_end = (first + step).min(end);
+                            tasks.push(TextTask::Exact {
+                                part: part_index,
+                                granules: first..chunk_end,
+                            });
+                            first = chunk_end;
+                        }
+                    }
                 }
             }
         }
@@ -129,7 +138,6 @@ impl TextMorsels {
             index,
             probe,
             stats,
-            loaded,
             tasks,
         }))
     }
@@ -174,7 +182,15 @@ impl TextMorsels {
         }
         let bytes = builder.finish()?;
         let index = LoadedTextIndex::load(def, &bytes)?;
-        let scores = index.search(&self.probe.query, &self.stats)?;
+        let effective_stats = if self.stats.documents > 0 {
+            self.stats.clone()
+        } else {
+            let mut local = CorpusStats::default();
+            let terms = index.terms(&self.probe.query)?;
+            index.add_stats(&terms, &mut local);
+            local
+        };
+        let scores = index.search(&self.probe.query, &effective_stats)?;
         let held = score_reservation(&scores, memory)?;
         if filter_columns.is_empty() && self.indexes.is_empty() {
             return Ok(Box::new(AnnCandidates::Addresses {
@@ -200,6 +216,31 @@ impl TextMorsels {
         }))
     }
 
+    /**
+     * Load one cached full-text index block on demand and filter out any rows removed by
+     * the part's delete mask, avoiding eager whole-table pinning and exact-rebuild cliffs.
+     */
+    fn search_block(&self, part: usize, ordinal: u64) -> Result<Option<Vec<(u64, f64)>>> {
+        let entry = &self.parts[part];
+        let source = PartSource::new(&*self.files, self.table_id);
+        let reader = source.open(entry.name, &self.schema.shape.def, &self.schema.shape.key)?;
+        let Some(block) = crate::part::skipping::load_text(
+            &reader,
+            &self.index,
+            ordinal,
+            self.schema.shape.def.storage.metadata_revision,
+        )?
+        else {
+            return Ok(None);
+        };
+        let removed = source.mask(entry)?;
+        let mut scores = block.search(&self.probe.query, &self.stats)?;
+        if let Some(mask) = removed {
+            scores.retain(|(row, _)| !mask.contains(*row));
+        }
+        Ok(Some(scores))
+    }
+
     fn opened(&self, morsel: usize) {
         if let Some(observer) = &self.observer {
             observer.morsel_opened(&self.schema.shape.def.name, morsel);
@@ -218,14 +259,27 @@ impl ScanMorsels for TextMorsels {
         let mut segments = Vec::new();
         match task {
             TextTask::Search { part, ordinal } => {
-                if let Some(block) = self.loaded.get(&(part, ordinal)) {
-                    let scores = block.search(&self.probe.query, &self.stats)?;
+                if let Some(scores) = self.search_block(part, ordinal)? {
                     let layout = self.parts[part].layout();
-                    let granules: BTreeSet<_> = scores
-                        .iter()
-                        .map(|&(row, _)| layout.granule(row))
-                        .collect();
+                    let granules: BTreeSet<_> =
+                        scores.iter().map(|&(row, _)| layout.granule(row)).collect();
                     for granule in granules {
+                        segments.push((
+                            Arc::clone(&self.parts[part]),
+                            PartSelection::Granules(Some(granule..granule + 1)),
+                        ));
+                    }
+                } else {
+                    let first = ordinal * self.index.granularity as u64;
+                    let end = (first + self.index.granularity as u64).min(self.parts[part].marks);
+                    let mut candidates =
+                        self.exact_cursor(part, first..end, &[], &MemoryTracker::unlimited())?;
+                    let layout = self.parts[part].layout();
+                    let mut selected = BTreeSet::new();
+                    while let Some(candidate) = candidates.next_candidate()? {
+                        selected.insert(layout.granule(candidate.address.row));
+                    }
+                    for granule in selected {
                         segments.push((
                             Arc::clone(&self.parts[part]),
                             PartSelection::Granules(Some(granule..granule + 1)),
@@ -285,12 +339,12 @@ impl VectorScanMorsels for TextMorsels {
         self.opened(morsel);
         let (part, scores) = match task {
             TextTask::Search { part, ordinal } => {
-                let Some(block) = self.loaded.get(&(part, ordinal)) else {
+                let Some(scores) = self.search_block(part, ordinal)? else {
                     let first = ordinal * self.index.granularity as u64;
                     let end = (first + self.index.granularity as u64).min(self.parts[part].marks);
                     return self.exact_cursor(part, first..end, filter_columns, memory);
                 };
-                (part, block.search(&self.probe.query, &self.stats)?)
+                (part, scores)
             }
             TextTask::Exact { part, granules } => {
                 return self.exact_cursor(part, granules, filter_columns, memory);

@@ -1,0 +1,35 @@
+# Knope configuration for changeset-based versioning and releases.
+# Docs: https://knope.tech
+
+[package]
+versioned_files = ["Cargo.toml"]
+changelog = "CHANGELOG.md"
+
+[changes]
+# Rely solely on .changeset/*.md files instead of parsing commit messages.
+ignore_conventional_commits = true
+
+[github]
+owner = "coordinatordb"
+repo = "coordinatordb"
+
+[[workflows]]
+name = "document-change"
+help_text = "Create a new changeset file in .changeset/ for the next release"
+
+[[workflows.steps]]
+type = "CreateChangeFile"
+
+[[workflows]]
+name = "prepare-release"
+help_text = "Consume .changeset/ files, bump Cargo.toml version, update CHANGELOG.md, and stage changes"
+
+[[workflows.steps]]
+type = "PrepareRelease"
+
+[[workflows]]
+name = "release"
+help_text = "Create the Git tag and GitHub Release for the current version"
+
+[[workflows.steps]]
+type = "Release"

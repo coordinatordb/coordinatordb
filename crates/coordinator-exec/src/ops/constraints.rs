@@ -114,11 +114,11 @@ mod tests {
             mutates: false,
             generated: vec![],
         };
-        let env = crate::env::Env {
-            catalog: &catalog,
-            storage: coordinator_storage::StorageSet { session: &session }.view(),
-            plan: &plan,
-        };
+        let env = crate::env::Env::new(
+            &catalog,
+            coordinator_storage::StorageSet { session: &session }.view(),
+            &plan,
+        );
         let mut runtime = crate::Runtime::new();
         let mut context = crate::context::EvalCtx {
             rt: &mut runtime,

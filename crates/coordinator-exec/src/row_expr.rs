@@ -143,11 +143,7 @@ pub fn compile_data_commands(
     } else {
         // The subqueries read through the caches of this statement only.
         rt.clear_subquery_cache();
-        let env = Env {
-            catalog,
-            storage: storage.into_view(),
-            plan: &plan.plan,
-        };
+        let env = Env::new(catalog, storage.into_view(), &plan.plan);
         let mut prepared = Vec::with_capacity(plan.plan.subqueries.len());
         for sub in &plan.plan.subqueries {
             prepared.push(PreparedSubquery::run(env, sub, rt)?);

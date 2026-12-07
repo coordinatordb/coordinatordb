@@ -59,7 +59,7 @@ pub struct MemTable {
     gone: AtomicBool,
     schema_generation: AtomicU64,
     schemas: Mutex<Vec<Arc<BlockSchema>>>,
-    gate: Mutex<Option<Arc<crate::constraints::Gate>>>,
+    constraints: Mutex<Option<(u128, Arc<crate::constraints::ConstraintManager>)>>,
 }
 
 /** The DML lock of a table, released on drop. */
@@ -85,20 +85,54 @@ impl MemTable {
         self.schema_generation.fetch_add(1, Ordering::Release);
     }
 
-    /** Attach the shared lock used by every logical write of a constrained table. */
-    pub fn set_gate(&self, gate: Arc<crate::constraints::Gate>) {
-        *self.gate.lock().unwrap_or_else(PoisonError::into_inner) = Some(gate);
+    /** Attach the shared constraint manager to a constrained table. */
+    pub(crate) fn set_constraints(
+        &self,
+        uuid: u128,
+        manager: Arc<crate::constraints::ConstraintManager>,
+    ) {
+        *self
+            .constraints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((uuid, manager));
+    }
+
+    /** Detach the constraint manager from an unconstrained table. */
+    pub(crate) fn clear_constraints(&self) {
+        *self
+            .constraints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /** Whether this table currently participates in constraint-group serialization. */
+    pub(crate) fn has_constraints(&self) -> bool {
+        self.constraints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
     }
 
     fn write_gate(&self) -> Option<crate::constraints::GateGuard> {
-        // Release the `self.gate` mutex before blocking on `gate.write()`, so a thread holding
-        // `Gate::write` (such as `ConstraintManager::register`) can call `set_gate` without ABBA deadlock.
-        let gate = self
-            .gate
+        // Release `self.constraints` before blocking on `manager.write()` to avoid lock cycles.
+        let manager = self
+            .constraints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|(_, manager)| Arc::clone(manager));
+        manager.map(|manager| manager.write())
+    }
+
+    fn publish_constraint_snapshot(&self, version: &Arc<Version>) {
+        let target = self
+            .constraints
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        gate.map(|gate| gate.write())
+        if let Some((uuid, manager)) = target {
+            manager.publish_versions([(uuid, Arc::clone(version))]);
+        }
     }
 
     fn dml_held(&self) -> MutexGuard<'_, bool> {
@@ -262,6 +296,7 @@ impl MemTable {
         let version = Arc::new(prepared.version);
         self.change(name, |current| *current = Arc::clone(&version))?;
         state.sequence = sequence;
+        self.publish_constraint_snapshot(&version);
         if let Some(observer) = observer {
             observer.published(name, version.rows, version.bytes);
             observer.reached(name, Point::Published);
@@ -288,7 +323,10 @@ impl MemTable {
             if !Arc::ptr_eq(&current, &entry.base) {
                 return Err(Error::new(
                     ErrorCode::Unfinished,
-                    format!("table {} changed while its constraint group was prepared", entry.name),
+                    format!(
+                        "table {} changed while its constraint group was prepared",
+                        entry.name
+                    ),
                 ));
             }
             let commit = state
@@ -340,7 +378,9 @@ impl MemTable {
             return Ok(());
         }
         if state.sequence + 1 != commit {
-            return Err(Error::format("Memory constraint group commit is out of sequence"));
+            return Err(Error::format(
+                "Memory constraint group commit is out of sequence",
+            ));
         }
         let version = change.apply(&self.current())?;
         *self.locked() = Arc::new(version);

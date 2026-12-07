@@ -14,7 +14,7 @@ use crate::container::{ContainerConfig, ContainerInner, ContainerStore, format::
 pub const LOCK_FILE_NAME: &str = PRIMARY_DB_FILE;
 
 /**
- * The exclusive OS lock on a database's primary file (`data-1`), shared by
+ * The exclusive OS lock on a database's primary file (`data-1.cdb`), shared by
  * every connection of the process that has the database open.
  */
 #[derive(Debug)]
@@ -49,13 +49,13 @@ fn registry() -> MutexGuard<'static, Registry> {
 
 impl DirectoryLock {
     /**
-     * Lock the database directory `dir` for this process via `data-1`, or share
-     * the lock the process already holds on it. Creates `data-1` when missing.
+     * Lock the database directory `dir` for this process via `data-1.cdb`, or share
+     * the lock the process already holds on it. Creates `data-1.cdb` when missing.
      *
      * # Errors
      *
      * * `DATABASE_IN_USE` - another process holds the lock.
-     * * `IO_ERROR` - `dir` does not exist, or `data-1` cannot be opened or locked.
+     * * `IO_ERROR` - `dir` does not exist, or `data-1.cdb` cannot be opened or locked.
      */
     pub fn acquire(dir: &Path) -> Result<Arc<DirectoryLock>> {
         let cannot_open = |e: std::io::Error| {
@@ -103,7 +103,7 @@ impl DirectoryLock {
 
     /**
      * Return the shared [`ContainerStore`] of this locked database, opening or
-     * initializing `data-1` on the first call under this lock.
+     * initializing `data-1.cdb` on the first call under this lock.
      */
     pub(crate) fn open_container(&self, config: ContainerConfig) -> Result<ContainerStore> {
         let mut slot = self
@@ -137,7 +137,7 @@ impl DirectoryLock {
         Ok(store)
     }
 
-    /** Open and lock `dir/data-1`. */
+    /** Open and lock `dir/data-1.cdb`. */
     fn lock(dir: PathBuf) -> Result<DirectoryLock> {
         let path = dir.join(PRIMARY_DB_FILE);
         let file = OpenOptions::new()
@@ -195,7 +195,7 @@ impl DirectoryLock {
         Ok(())
     }
 
-    /** Whether the open locked primary file is still the one at `dir/data-1`. */
+    /** Whether the open locked primary file is still the one at `dir/data-1.cdb`. */
     fn is_current(&self) -> bool {
         let on_disk = std::fs::metadata(self.dir.join(PRIMARY_DB_FILE));
         match (self.file.metadata(), on_disk) {

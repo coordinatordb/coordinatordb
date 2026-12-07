@@ -454,6 +454,8 @@ struct Server {
     http_address: String,
     /** `<dir>/config.xml` when the server was started with a configuration file. */
     config: Option<PathBuf>,
+    /** The startup records captured before `Ready for connections.`. */
+    startup: Vec<Record>,
     /** The stderr lines of the running server process after its startup. */
     lines: Option<mpsc::Receiver<Line>>,
 }
@@ -498,6 +500,7 @@ impl Server {
             address: String::new(),
             http_address: String::new(),
             config,
+            startup: Vec::new(),
             lines: None,
         };
         server.start();
@@ -527,6 +530,7 @@ impl Server {
         self.child = Some(spawned.child);
         self.address = spawned.address;
         self.http_address = spawned.http_address.unwrap_or_default();
+        self.startup = spawned.startup;
         self.lines = Some(spawned.lines);
     }
 
@@ -1358,12 +1362,11 @@ fn serve_defaults_to_data_db_and_config_xml() {
     let expected = std::fs::canonicalize(&executable_directory).unwrap();
     assert_eq!(std::fs::canonicalize(&spawned.database).unwrap(), expected);
     assert!(
-        expected.join("data-1").is_file(),
-        "data-1 was not created next to the executable"
+        expected.join("data-1.cdb").is_file(),
+        "data-1.cdb was not created next to the executable"
     );
     assert!(
-        !working_directory.join("data-1").exists()
-            && !working_directory.join("data").exists(),
+        !working_directory.join("data-1.cdb").exists() && !working_directory.join("data").exists(),
         "data was created in the working directory"
     );
 
@@ -2329,7 +2332,7 @@ fn repeated_queries_files_positional_sql_formats_and_settings() {
         ),
         (&["--bogus"][..], "unknown option: --bogus", false),
         (
-            &["--query", "SELECT 1", "--addr", "7400"][..],
+            &["--query", "SELECT 1", "--addr", "24700"][..],
             "unknown option: --addr",
             false,
         ),
@@ -3344,7 +3347,7 @@ fn config_selects_the_data_directory_and_listener_without_cli_overrides() {
         std::fs::canonicalize(spawned.database).unwrap(),
         std::fs::canonicalize(directory.join("elsewhere")).unwrap()
     );
-    assert!(directory.join("elsewhere/data-1").is_file());
+    assert!(directory.join("elsewhere/data-1.cdb").is_file());
     assert!(!directory.join("data").exists());
 }
 
@@ -3375,7 +3378,7 @@ fn cli_address_and_data_directory_override_config() {
     cleanup.child = Some(spawned.child);
     let output = run_client(BINARY.as_ref(), &spawned.address, "SELECT 1\n");
     assert!(output.status.success(), "{output:?}");
-    assert!(database.join("data-1").is_file());
+    assert!(database.join("data-1.cdb").is_file());
     assert!(!directory.join("xml-data").exists());
 }
 
@@ -3433,7 +3436,12 @@ fn startup_reports_enabled_playground_and_log_paths() {
         "<coordinator><logger><log>coordinator.log</log><errorlog>coordinator.err.log</errorlog></logger>\
          <http><port>0</port><playground_enabled>true</playground_enabled></http></coordinator>",
     );
-    let output = server.lines().try_iter().collect::<Vec<_>>().join("\n");
+    let output = server
+        .startup
+        .iter()
+        .map(|record| record.message.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(output.contains("Playground: http://"), "{output}");
     assert!(output.contains("/play"), "{output}");
     assert!(output.contains("Log file: "), "{output}");
@@ -5459,7 +5467,7 @@ fn terminal_sessions_keep_their_history_in_system_client_history() {
     assert!(!home.join("cdb-client-history").exists());
     assert!(!server.directory.join("cdb-client-history").exists());
 
-    // Restart the server and verify history persisted inside `data-1` (`system.client_history`).
+    // Restart the server and verify history persisted inside `data-1.cdb` (`system.client_history`).
     server.stop();
     server.start();
 

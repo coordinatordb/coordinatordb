@@ -81,7 +81,7 @@ impl<'a> Parser<'a> {
             self.bump();
             let source = self.parse_qualified_name()?;
             let source_uuid = self.parse_metadata_uuid()?;
-            if !self.at_ident_eq("key") {
+            if !self.check_kw(Keyword::Key) && !self.at_ident_eq("key") {
                 return self.error("expected KEY after dictionary source");
             }
             self.bump();

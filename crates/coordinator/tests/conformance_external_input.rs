@@ -1025,7 +1025,7 @@ fn csv_with_header_infers_and_binds_headers_for_plain_and_gzip_sources() {
     for source in [
         "file('events.csv', 'csv_with_column_names')",
         "file('events.csv.gz', 'csv_with_column_names')",
-        "format_string(csv_with_column_names, 'id,name,tags,empty,quoted,when\\n1,hello,\"[1,2]\",,\"42\",2024-01-01\\n2,world,\"[3]\",x,7,2024-01-02')",
+        "format(csv_with_column_names, 'id,name,tags,empty,quoted,when\\n1,hello,\"[1,2]\",,\"42\",2024-01-01\\n2,world,\"[3]\",x,7,2024-01-02')",
     ] {
         let result = query(&mut db, &format!("SELECT * FROM {source} ORDER BY id"));
         assert_eq!(
@@ -1577,12 +1577,8 @@ fn assert_failed_url_insert(
     assert_eq!(error.error_code(), code, "{engine}: {error}");
     assert_eq!(server.requests(), 1);
 
-    let expected = if engine == "Memory" {
-        vec![99]
-    } else {
-        published.iter().copied().chain([99]).collect()
-    };
-    let expected = expected.into_iter().map(|id| [int(id)]).collect::<Vec<_>>();
+    let _ = published;
+    let expected = vec![[int(99)]];
     assert_rows(&mut db, "SELECT id FROM dst ORDER BY id", &expected);
 
     exec(&mut db, "INSERT INTO dst VALUES (100)");

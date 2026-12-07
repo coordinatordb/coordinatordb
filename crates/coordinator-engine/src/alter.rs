@@ -234,7 +234,13 @@ impl SqlEngine {
         }
         if later {
             let catalog = self.snapshot.clone();
-            self.planner.mutation(&catalog, db, initial, commands)?;
+            self.planner.mutation_with_access(
+                &catalog,
+                db,
+                initial,
+                commands,
+                self.statement_access(),
+            )?;
         }
         let def = self.table_now(db, &at.name)?;
         let program = self.compile_commands(db, &def, commands)?;
@@ -266,7 +272,13 @@ impl SqlEngine {
         commands: &[ChangeCommand],
     ) -> Result<DataProgram> {
         let catalog = self.snapshot.clone();
-        let plan = self.planner.mutation(&catalog, db, def, commands)?;
+        let plan = self.planner.mutation_with_access(
+            &catalog,
+            db,
+            def,
+            commands,
+            self.statement_access(),
+        )?;
         let storage = StorageSet {
             session: &self.session,
         };

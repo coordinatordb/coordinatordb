@@ -83,7 +83,10 @@ pub(super) fn build<'e>(
         return Ok(None);
     };
     if key.primary_len < 2
-        || !def.storage.engine.eq_ignore_ascii_case("MergeColumns")
+        || !def
+            .storage
+            .capabilities
+            .contains(coordinator_catalog::Capability::DataSkippingIndex)
         || !matches!(&key.columns[..2], [x,y] if (x == id && y == label) || (x == label && y == id))
         || def.columns[*id].data_type != UInt64
         || def.columns[*label].data_type != Bytes

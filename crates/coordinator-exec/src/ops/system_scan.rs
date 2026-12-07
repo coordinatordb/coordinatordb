@@ -80,6 +80,7 @@ impl RowCursor for SystemScanCursor<'_> {
             .with_connection_source(rt.connection_source())
             .with_zero_error_values(rt.query_settings().system_events_show_zero_values)
             .with_process_list(rt.process_list())
+            .with_user_scope(rt.system_user_scope())
             .with_table_function_resources(rt.table_function_resources());
         let scan = self.scan.as_mut().expect("opened above");
         loop {
@@ -131,6 +132,7 @@ impl SystemScanCursor<'_> {
             .with_connection_source(rt.connection_source())
             .with_zero_error_values(rt.query_settings().system_events_show_zero_values)
             .with_process_list(rt.process_list())
+            .with_user_scope(rt.system_user_scope())
             .with_table_function_resources(rt.table_function_resources());
         self.scan = Some(SystemScan::open(
             self.node.table,
@@ -155,6 +157,8 @@ pub struct StorageSystem<'e, 'c> {
     show_zero_errors: bool,
     /** The statement's input cache and memory budget for view schema expansion. */
     resources: std::sync::Arc<coordinator_functions::TableFunctionBindResources>,
+    /** Optional authenticated-user filter applied to `client_connections` and `running_queries`. */
+    user_scope: Option<&'c str>,
 }
 
 impl<'e> StorageSystem<'e, 'static> {
@@ -169,6 +173,7 @@ impl<'e> StorageSystem<'e, 'static> {
             resources: std::sync::Arc::new(
                 coordinator_functions::TableFunctionBindResources::default(),
             ),
+            user_scope: None,
         }
     }
 }
@@ -189,6 +194,7 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             processes: self.processes,
             show_zero_errors: self.show_zero_errors,
             resources: self.resources,
+            user_scope: self.user_scope,
         }
     }
 
@@ -212,6 +218,12 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
         self.resources = resources;
         self
     }
+
+    /** Restrict `system.client_connections` and `system.running_queries` to `user`. */
+    pub fn with_user_scope(mut self, user: Option<&'c str>) -> Self {
+        self.user_scope = user;
+        self
+    }
 }
 
 impl<'e, 'c> SystemContext<'e> for StorageSystem<'e, 'c> {
@@ -220,13 +232,22 @@ impl<'e, 'c> SystemContext<'e> for StorageSystem<'e, 'c> {
     }
 
     fn connections(&self) -> Vec<SystemConnection> {
-        self.connections
+        let mut list = self
+            .connections
             .as_ref()
-            .map_or_else(Vec::new, |source| source.snapshot())
+            .map_or_else(Vec::new, |source| source.snapshot());
+        if let Some(user) = self.user_scope {
+            list.retain(|conn| conn.user == user);
+        }
+        list
     }
 
     fn processes(&self) -> Vec<SystemProcess> {
-        self.processes.map_or_else(Vec::new, ProcessList::snapshot)
+        let mut list = self.processes.map_or_else(Vec::new, ProcessList::snapshot);
+        if let Some(user) = self.user_scope {
+            list.retain(|proc| proc.user == user);
+        }
+        list
     }
 
     fn errors(&self, names: Option<&[Vec<u8>]>) -> Vec<SystemError> {

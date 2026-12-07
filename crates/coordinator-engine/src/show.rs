@@ -96,19 +96,21 @@ impl SqlEngine {
             let Some(object) = find_object(&catalog, name, Lookup::Any)? else {
                 return Err(no_such_table(name));
             };
-            if let Object::View { def, .. } = object {
-                self.planner.view_columns_with_resources(
-                    &catalog,
-                    def,
-                    self.statement_input_resources(),
-                )?;
-            }
-            match object {
-                Object::Table { database, def } => (database.name().to_string(), def.name.clone()),
-                Object::View { database, def } => (database.name().to_string(), def.name.clone()),
+            let (database, table, check_access) = match object {
+                Object::Table { database, def } => {
+                    let db_name = database.name().to_string();
+                    let persistent = !db_name.is_empty();
+                    (db_name, def.name.clone(), persistent)
+                }
+                Object::View { database, def } => {
+                    let db_name = database.name().to_string();
+                    let persistent = !db_name.is_empty();
+                    (db_name, def.name.clone(), persistent)
+                }
                 Object::SystemTable(id) => (
                     coordinator_system::DATABASE.to_string(),
                     id.table().name().to_string(),
+                    true,
                 ),
                 Object::Database(_)
                 | Object::Connection(_)
@@ -119,7 +121,19 @@ impl SqlEngine {
                 | Object::Function(_) => {
                     unreachable!("a name finds a table, a view, or a system table")
                 }
+            };
+            if check_access {
+                self.statement_access().check_table(&database, &table)?;
             }
+            if let Object::View { def, .. } = object {
+                self.planner.view_columns_with_access(
+                    &catalog,
+                    def,
+                    self.statement_input_resources(),
+                    self.statement_access(),
+                )?;
+            }
+            (database, table)
         };
         let sql = format!(
             "SELECT column_name AS name, data_type AS type, default_clause_kind AS default_type, \
@@ -151,16 +165,29 @@ impl SqlEngine {
         if object.kind == ObjectKind::Dictionary {
             let db = match &object.name.schema {
                 Some(schema) => catalog.resolve_database(schema).ok_or_else(|| {
-                    Error::new(ErrorCode::UnknownDatabase, format!("unknown database {schema}"))
+                    Error::new(
+                        ErrorCode::UnknownDatabase,
+                        format!("unknown database {schema}"),
+                    )
                 })?,
                 None => self.current,
             };
-            let definition = catalog.dictionary_in(db, &object.name.name)?.ok_or_else(|| {
-                Error::new(
-                    ErrorCode::UnknownDictionary,
-                    format!("Unknown dictionary {}", qualified(&object.name)),
-                )
-            })?;
+            let db_name = object
+                .name
+                .schema
+                .as_deref()
+                .or_else(|| catalog.database_name(db))
+                .unwrap_or(&self.current_name);
+            self.statement_access()
+                .check_dictionary(db_name, &object.name.name)?;
+            let definition = catalog
+                .dictionary_in(db, &object.name.name)?
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::UnknownDictionary,
+                        format!("Unknown dictionary {}", qualified(&object.name)),
+                    )
+                })?;
             let create = coordinator_sql::CreateDictionary {
                 uuid: None,
                 if_not_exists: false,
@@ -201,6 +228,21 @@ impl SqlEngine {
                 }
             }
         };
+        match &found {
+            Object::Table { database, def } if !database.name().is_empty() => {
+                self.statement_access()
+                    .check_table(database.name(), &def.name)?;
+            }
+            Object::View { database, def } if !database.name().is_empty() => {
+                self.statement_access()
+                    .check_table(database.name(), &def.name)?;
+            }
+            Object::SystemTable(id) => {
+                self.statement_access()
+                    .check_table(coordinator_system::DATABASE, id.table().name())?;
+            }
+            _ => {}
+        }
         let storage = StorageView {
             session: &self.session,
         };
@@ -235,6 +277,14 @@ impl SqlEngine {
                     Some(schema) => catalog.resolve_database(schema),
                     None => Some(self.current),
                 };
+                let db_name = object
+                    .name
+                    .schema
+                    .as_deref()
+                    .or_else(|| db.and_then(|id| catalog.database_name(id)))
+                    .unwrap_or(&self.current_name);
+                self.statement_access()
+                    .check_dictionary(db_name, &object.name.name)?;
                 db.is_some_and(|db| {
                     catalog
                         .dictionary_in(db, &object.name.name)
@@ -243,6 +293,11 @@ impl SqlEngine {
             }
             ObjectKind::Database => listed_database(&catalog, &object.name.name).is_ok(),
             ObjectKind::Table | ObjectKind::View => {
+                if !object.temporary {
+                    let db_name = object.name.schema.as_deref().unwrap_or(&self.current_name);
+                    self.statement_access()
+                        .check_table(db_name, &object.name.name)?;
+                }
                 let lookup = if object.temporary {
                     Lookup::Temporary
                 } else {

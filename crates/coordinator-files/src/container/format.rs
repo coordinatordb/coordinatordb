@@ -6,9 +6,9 @@
 use coordinator_types::{Error, ErrorCode, Result};
 
 /** Primary segment filename; also serves as the OS flock lock target. */
-pub const PRIMARY_DB_FILE: &str = "data-1";
+pub const PRIMARY_DB_FILE: &str = "data-1.cdb";
 
-/** Default maximum byte size of each `data-N` segment file (1 GiB). */
+/** Default maximum byte size of each `data-N.cdb` segment file (1 GiB). */
 pub const DEFAULT_MAX_SEGMENT_SIZE: u64 = 1 << 30;
 
 /** Minimum allowed segment size (64 KiB), used primarily by tests and tiny configs. */
@@ -17,10 +17,10 @@ pub const MIN_SEGMENT_SIZE: u64 = 64 * 1024;
 /** Fixed byte size of one superblock slot or overflow segment header. */
 pub const HEADER_SIZE: u64 = 4096;
 
-/** First data byte of `data-1` (immediately after Slot A and Slot B). */
+/** First data byte of `data-1.cdb` (immediately after Slot A and Slot B). */
 pub const PRIMARY_DATA_OFFSET: u64 = HEADER_SIZE * 2;
 
-/** First data byte of overflow segments `data-2` and higher. */
+/** First data byte of overflow segments `data-2.cdb` and higher. */
 pub const SECONDARY_DATA_OFFSET: u64 = HEADER_SIZE;
 
 const SUPERBLOCK_MAGIC: &[u8; 8] = b"CDBDAT01";
@@ -32,18 +32,15 @@ const MAX_CHECKPOINT_EXTENTS: usize = 190;
 const WAL_HEADER_SIZE: usize = 4 + 4 + 8 + 8; // magic + payload_len + generation + seq
 const WAL_TRAILER_SIZE: usize = 4; // crc32c
 
-/** Format the filename of 1-based segment `segment_id` (`data-1`, `data-2`, ...). */
+/** Format the filename of 1-based segment `segment_id` (`data-1.cdb`, `data-2.cdb`, ...). */
 pub fn segment_file_name(segment_id: u32) -> String {
-    format!("data-{segment_id}")
+    format!("data-{segment_id}.cdb")
 }
 
-/** Parse a `data-N` filename into its 1-based segment id, or `None` for other names. */
+/** Parse a `data-N.cdb` filename into its 1-based segment id, or `None` for other names. */
 pub fn parse_segment_file_name(name: &str) -> Option<u32> {
-    let digits = name.strip_prefix("data-")?;
-    if digits.is_empty()
-        || digits.starts_with('0')
-        || !digits.bytes().all(|b| b.is_ascii_digit())
-    {
+    let digits = name.strip_prefix("data-")?.strip_suffix(".cdb")?;
+    if digits.is_empty() || digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     digits.parse::<u32>().ok().filter(|&id| id >= 1)
@@ -75,7 +72,7 @@ pub struct FileExtent {
     pub len: u64,
 }
 
-/** Dual-slot superblock stored at byte 0 (Slot A) and byte 4096 (Slot B) of `data-1`. */
+/** Dual-slot superblock stored at byte 0 (Slot A) and byte 4096 (Slot B) of `data-1.cdb`. */
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Superblock {
     pub db_uuid: [u8; 16],
@@ -171,7 +168,9 @@ impl Superblock {
         let checkpoint_crc32c = cursor.read_u32()?;
         let extent_count = cursor.read_u32()? as usize;
         if extent_count > MAX_CHECKPOINT_EXTENTS {
-            return Err(Error::format("database superblock extent count out of range"));
+            return Err(Error::format(
+                "database superblock extent count out of range",
+            ));
         }
         let mut checkpoint_extents = Vec::with_capacity(extent_count);
         for _ in 0..extent_count {
@@ -246,7 +245,10 @@ impl SegmentHeader {
         }
         let db_uuid = cursor.read_fixed::<16>()?;
         let segment_id = cursor.read_u32()?;
-        Ok(Self { db_uuid, segment_id })
+        Ok(Self {
+            db_uuid,
+            segment_id,
+        })
     }
 }
 

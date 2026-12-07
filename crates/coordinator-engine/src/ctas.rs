@@ -1,7 +1,7 @@
 /*! Create a typed table from a query, then stream its input through the ordinary INSERT. */
 use crate::engine::SqlEngine;
 use coordinator_catalog::Catalog;
-use coordinator_plan::{CtasColumn, ctas_columns_with_resources};
+use coordinator_plan::{CtasColumn, ctas_columns_with_access};
 use coordinator_sql::{
     CreateTable, CreateTableBody, Insert, InsertSource, Select, Statement, StorageClause, parse,
 };
@@ -17,8 +17,12 @@ impl SqlEngine {
         if self.snapshot.table_in(db, &create.name.name)?.is_some() && create.if_not_exists {
             return Ok(None);
         }
-        let columns =
-            ctas_columns_with_resources(select, &self.snapshot, self.statement_input_resources())?;
+        let columns = ctas_columns_with_access(
+            select,
+            &self.snapshot,
+            self.statement_input_resources(),
+            self.statement_access(),
+        )?;
         let sql = render_ctas_ddl(&create.name.name, &columns, create.storage.as_ref());
         let mut typed = create.clone();
         typed.body = parse_ctas_body(&sql)?;

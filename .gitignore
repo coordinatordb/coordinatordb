@@ -4,7 +4,7 @@
 
 # Local server data, backups, logs, and credentials
 /data/
-/data-[0-9]*
+*.cdb
 /data-cold/
 /data-restored/
 /backups/
@@ -28,3 +28,9 @@ flamegraph.svg
 .vscode/
 .idea/
 *.swp
+
+# Lefthook: per-developer hook overrides
+lefthook-local.yml
+
+# Generated release notes body
+release-notes.md

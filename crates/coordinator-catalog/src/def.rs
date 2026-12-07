@@ -158,21 +158,21 @@ pub struct CheckDef {
 }
 
 /** Relational key constraints declared on a table. */
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConstraintDefs {
     pub uniques: Vec<UniqueDef>,
     pub foreign_keys: Vec<ForeignKeyDef>,
 }
 
 /** A UNIQUE constraint over stored column positions. */
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UniqueDef {
     pub name: Option<String>,
     pub columns: Vec<usize>,
 }
 
 /** A FOREIGN KEY whose parent identity remains stable across renames. */
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForeignKeyDef {
     pub name: Option<String>,
     pub columns: Vec<usize>,
@@ -210,7 +210,10 @@ pub struct ProjectionAggregate {
 
 impl TableDef {
     pub fn projections(&self) -> &[ProjectionDef] {
-        self.storage.projections.as_deref().map_or(&[], Vec::as_slice)
+        self.storage
+            .projections
+            .as_deref()
+            .map_or(&[], Vec::as_slice)
     }
 
     /** Block summaries declared on this table, in declaration order. */
