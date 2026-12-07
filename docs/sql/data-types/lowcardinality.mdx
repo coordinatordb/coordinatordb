@@ -1,0 +1,72 @@
+---
+title: "LowCardinality Type"
+description: "Dictionary-encode repetitive column values with LowCardinality(T) for faster comparisons and lower memory usage."
+language: en
+navigation:
+  group: "SQL Data Types"
+  order: 121
+  label: "LowCardinality"
+related:
+  - ./string.mdx
+  - ./enum.mdx
+  - ./nulls.mdx
+  - ./typecasting.mdx
+---
+
+# LowCardinality Type
+
+`LowCardinality(T)` dictionary-encodes a column into integer indexes pointing to a table of unique values. On columns with many repeated values, this shrinks disk and memory usage and speeds up `GROUP BY`, `ORDER BY`, and equality filters.
+
+## Syntax
+
+```sql
+LowCardinality(String)
+LowCardinality(Nullable(String))
+LowCardinality(FixedString(2))
+LowCardinality(UUID)
+```
+
+> Put `Nullable` inside `LowCardinality`, never outside. `LowCardinality(Nullable(String))` is valid, while `Nullable(LowCardinality(String))` raises `INVALID_TYPE_DEFINITION`.
+
+## Examples
+
+```sql
+CREATE TABLE events (
+    id UInt64,
+    event_type LowCardinality(String),
+    country LowCardinality(FixedString(2))
+) ORDER BY id;
+
+INSERT INTO events VALUES
+    (1, 'click', 'US'),
+    (2, 'click', 'US'),
+    (3, 'view', 'DE');
+```
+
+```sql
+SELECT event_type, country, count() AS total
+FROM events
+GROUP BY event_type, country
+ORDER BY total DESC;
+```
+
+::: sql-output
+| event_type | country | total |
+| --- | --- | ---: |
+| click | US | 2 |
+| view | DE | 1 |
+:::
+
+## Supported inner types
+
+By default, `CREATE TABLE` and `CAST` allow `LowCardinality` only around `String`, `FixedString(N)`, `UUID`, and their `Nullable(...)` forms. Declaring columns like `LowCardinality(Int8)` or `LowCardinality(Date)` raises `SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY`, because dictionary indirection on small fixed-width types usually slows queries down.
+
+At the type-system level, `LowCardinality` can wrap numbers, `Bool`, `String`, `FixedString`, `Date`, `Date32`, `DateTime`, `Time`, `UUID`, `IPv4`, `IPv6`, `Interval*`, `Nullable` of those, and `SimpleAggregateFunction` over them. It cannot wrap `Decimal`, `Enum`, `DateTime64`, `Time64`, `Nothing`, or composite types (`Array`, `Tuple`, `Map`, `JSON`, `Variant`, `Dynamic`).
+
+## Expression behavior and caveats
+
+- The default value matches the wrapped type `T` (`''` for `LowCardinality(String)`, `NULL` for `LowCardinality(Nullable(String))`).
+- When a function takes one non-constant `LowCardinality` column and any other arguments are constants (for example, `lower(event_type)` or `event_type LIKE 'page%'`), the result stays `LowCardinality`. When a function combines multiple non-constant columns, or inside `if(...)` and `CASE`, `LowCardinality` unwraps to the base type.
+- Combining two `LowCardinality` types preserves `LowCardinality` (for example, `LowCardinality(String)` and `LowCardinality(Nullable(String))` widen to `LowCardinality(Nullable(String))`). Mixing `LowCardinality(T)` with plain `T` drops `LowCardinality` and yields `T`.
+- `LowCardinality(String)` does not expose `.size` directly (use `length(col)` or cast to `String`), and `LowCardinality(Nullable(T))` does not expose `.null` either (use `IS NULL` or `is_null(col)`).
+- Use `LowCardinality` on string columns with low to moderate cardinality, typically up to tens or hundreds of thousands of distinct values. Avoid it on high-cardinality columns such as unique URLs, timestamps, or random tokens.

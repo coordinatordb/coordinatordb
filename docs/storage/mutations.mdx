@@ -1,0 +1,133 @@
+---
+title: "Mutations and Lightweight Updates"
+description: "Update or delete rows asynchronously or synchronously using CHANGE TABLE, lightweight UPDATE/DELETE, and KILL MUTATION."
+language: en
+navigation:
+  group: "Storage Architecture"
+  order: 49
+  label: "Mutations & Updates"
+related:
+  - ../sql/statements/change-table.mdx
+  - ../sql/statements/update.mdx
+  - ../sql/statements/delete.mdx
+  - ../sql/statements/kill-mutation.mdx
+  - ../sql/system-tables/table-changes.mdx
+  - ./engines/mergecolumns.mdx
+---
+
+# Mutations and Lightweight Updates
+
+CoordinatorDB modifies and deletes existing rows through heavy rewrite mutations (`CHANGE TABLE ... UPDATE` and `DELETE`) and lightweight operations (`UPDATE ... SET ... WHERE ...`, `CHANGE TABLE ... LIGHTWEIGHT UPDATE`, and `DELETE FROM ... WHERE ...`). Because `MergeColumns` parts are immutable, mutations write durable commands and produce new part versions, deletion masks, or sparse patches without blocking concurrent readers.
+
+## Quick examples
+
+Create and populate a sample `events` table:
+
+```sql
+CREATE TABLE events (
+    id UInt64,
+    kind String,
+    amount Int64
+) ORDER BY id;
+
+INSERT INTO events VALUES
+    (7, 'noise', 0),
+    (42, 'retry', 100),
+    (43, 'refund', -5);
+```
+
+Run lightweight deletes and updates directly:
+
+```sql
+DELETE FROM events WHERE id = 7;
+
+UPDATE events SET amount = amount + 10 WHERE id = 42;
+```
+
+Or submit durable `CHANGE TABLE` mutations (add `SETTINGS wait_for_mutations = 2` to wait for completion):
+
+```sql
+CHANGE TABLE events
+    LIGHTWEIGHT UPDATE amount = amount + 5 WHERE kind = 'retry'
+SETTINGS wait_for_mutations = 2;
+
+CHANGE TABLE events
+    UPDATE amount = amount + 1 WHERE kind = 'retry',
+    DELETE WHERE amount < 0
+SETTINGS wait_for_mutations = 2;
+```
+
+## Mutation forms compared
+
+| Statement | Engine Mechanism (`MergeColumns`) | Default Wait Setting | Default Wait Behavior |
+|---|---|---|---|
+| `DELETE FROM t WHERE pred` | Lightweight delete: writes a row-existence deletion mask without rewriting every column file | `wait_for_deletes` | `2` (waits until masks publish) |
+| `UPDATE t SET ... WHERE pred` | Lightweight update: writes sparse patches (falls back to column rewrite if a target or derived stored column is missing or TTL-expired in a part) | Always waits (`2`) | Synchronous (immediately visible) |
+| `CHANGE TABLE t LIGHTWEIGHT UPDATE ... WHERE pred` | Queued lightweight update: writes sparse patches when all batch commands are lightweight updates and all target/derived stored columns exist and are not TTL-expired in the part; otherwise rewrites affected column files | `wait_for_mutations` | `0` (returns immediately; runs in background) |
+| `CHANGE TABLE t UPDATE ... WHERE pred` | Durable mutation rewriting affected parts | `wait_for_mutations` | `0` (returns immediately; runs in background) |
+| `CHANGE TABLE t DELETE WHERE pred` | Durable mutation rewriting affected parts | `wait_for_mutations` | `0` (returns immediately; runs in background) |
+| `CHANGE TABLE t REALIZE INDEX / CLEAR INDEX / REALIZE PROJECTION / REALIZE TTL` | Durable background maintenance mutation | `wait_for_mutations` | `0` (returns immediately; runs in background) |
+| `CHANGE TABLE t DROP / RENAME / type-changing MODIFY COLUMN`, `DROP INDEX`, `DROP PROJECTION` | Metadata change plus background mutation rewriting or cleaning existing parts | `wait_for_alter` | `1` (waits for the alter mutation) |
+| `CHANGE TABLE t ADD COLUMN`, non-type `MODIFY COLUMN`, `ADD INDEX`, `ADD PROJECTION`, `MODIFY SETTING`, `MODIFY / REMOVE TTL` | Metadata-only catalog update (no mutation queued) | None | Synchronous (metadata publishes immediately) |
+
+> On `Memory` tables, all row updates and deletes apply synchronously before the statement returns and never leave pending entries in `system.table_changes`.
+
+## Waiting settings (`wait_for_*`)
+
+Configure wait behavior per session with `SET` or per statement with `SETTINGS`:
+
+| Setting | Default | `0` Behavior | Nonzero (`1`, `2`) Behavior |
+|---|---:|---|---|
+| `wait_for_mutations` | `0` | Return as soon as the mutation is durably queued | Wait until all affected parts apply the mutation (or fail/get killed) |
+| `wait_for_deletes` | `2` | Return as soon as the delete mutation is queued | Wait until deletion masks publish on all affected parts |
+| `wait_for_alter` | `1` | Return after metadata publishes | Wait until background alter mutations (`DROP`/`RENAME`/type-changing `MODIFY COLUMN`, `DROP INDEX`, `DROP PROJECTION`) finish |
+
+```sql
+SET wait_for_mutations = 2;
+CHANGE TABLE events DELETE WHERE kind = 'noise';
+```
+
+## How mutations work on `MergeColumns`
+
+Predicates and assignments (including subqueries) are bound and evaluated once against the statement's catalog snapshot.
+
+Each mutation receives a monotonically increasing block/mutation version. Active readers stay on the part versions they opened, while newly mutated parts hard-link unchanged column files and swap atomically into the active snapshot. For lightweight updates, a part receives a sparse patch file while all base column files remain hard-linked; if a target or derived stored column is absent or TTL-expired in an older part (or if a `CHANGE TABLE` batch mixes `LIGHTWEIGHT UPDATE` with other mutation commands), CoordinatorDB falls back to rewriting the affected column files in that part.
+
+Mutations run in submission order per part. If an earlier mutation fails on a part (for example, due to a runtime cast error), later mutations on that table wait behind it until the failing mutation is resolved or killed.
+
+`DROP COLUMN` or `RENAME COLUMN` on a column read or written by an unfinished mutation fails with `DEPENDENT_OBJECTS_EXIST` until that mutation finishes or is killed.
+
+`MergeColumns` keeps the last `mutation_history_size` (default `100`) completed mutations for inspection in `system.table_changes`.
+
+## Monitoring progress (`system.table_changes`)
+
+Inspect running, completed, and failed mutations in `system.table_changes`:
+
+```sql
+SELECT table_name, mutation_id, is_complete, pending_part_count
+FROM system.table_changes
+WHERE is_complete = 0;
+```
+
+## Cancelling mutations (`KILL MUTATION`)
+
+Use `KILL MUTATION` to stop unfinished or stuck mutations matching a predicate over `system.table_changes`. The statement accepts an optional `SYNC`, `ASYNC`, or `TEST` mode (`SYNC` and `ASYNC` execute identically):
+
+```sql
+-- Preview which mutations would be stopped without changing anything
+KILL MUTATION WHERE table_name = 'events' AND is_complete = 0 TEST;
+
+-- Stop one specific failing mutation
+KILL MUTATION WHERE table_name = 'events' AND mutation_id = 'mutation_7.txt' SYNC;
+```
+
+Parts already rewritten by a killed mutation stay rewritten; parts that have not been rewritten stay untouched, and later queued mutations proceed. Any session currently waiting on a killed mutation fails with `UNFINISHED`.
+
+When one or more mutations match, `KILL MUTATION` returns one row per matched mutation (`kill_status`, `database`, `table`, `mutation_id`, `command`), where `kill_status` is `waiting`, `finished`, or `unknown_status` (under `TEST`), and removes killed mutations immediately from `system.table_changes`. When no mutation matches the predicate, `KILL MUTATION` returns 0 columns and 0 rows.
+
+## Syntax restrictions
+
+- `DELETE FROM` requires a `WHERE` clause and does not accept `WITH` or table aliases.
+- `UPDATE` requires a `WHERE` clause and does not accept `WITH` or correlated subqueries.
+- Row updates (`UPDATE`, `CHANGE TABLE ... UPDATE`, and `CHANGE TABLE ... LIGHTWEIGHT UPDATE`) cannot modify sorting-key or primary-key columns, `REALIZED` or `ALIAS` generated columns, or columns depended on by `REALIZED` key columns.
+- `REALIZE TTL` cannot be combined with row `UPDATE` or `DELETE` commands in the same `CHANGE TABLE` batch.

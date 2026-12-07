@@ -1,0 +1,122 @@
+---
+title: "MCP Documentation Server & AI Exports"
+description: "Connect AI coding assistants to the public CoordinatorDB Streamable HTTP MCP server, or consume /llms.txt, /llms-full.txt, and per-page Markdown sources."
+language: en
+navigation:
+  group: "Clients & Interfaces"
+  order: 20
+  label: "MCP Docs Server"
+related:
+  - ./index.mdx
+  - ./rust-api.mdx
+  - ./http/index.mdx
+  - ../overview.mdx
+  - ../sql/index.mdx
+---
+
+# MCP Documentation Server & AI Exports
+
+CoordinatorDB hosts a public, read-only **Model Context Protocol (MCP)** server so AI coding assistants and agents can search and read the latest documentation directly from your editor or terminal — without authentication or API keys.
+
+```text
+https://mcp.coordinatordb.com/mcp
+```
+
+The endpoint speaks **Streamable HTTP** (supporting both the stateless `2026-07-28` protocol and the `2025` handshake), sends wildcard CORS headers for browser-based MCP clients, and queries a live full-text index synced from `coordinatordb.com/docs`.
+
+## Connect your AI client
+
+:::: tabs
+
+::: tab Claude Code
+
+Register the remote MCP server with the Claude Code CLI:
+
+```bash
+claude mcp add --transport http coordinatordb-docs https://mcp.coordinatordb.com/mcp
+```
+
+Verify the connection inside Claude Code with `/mcp` or by asking a CoordinatorDB SQL question.
+
+:::
+
+::: tab Cursor
+
+Add `coordinatordb-docs` to `.cursor/mcp.json` (project-wide) or `~/.cursor/mcp.json` (global):
+
+```json
+{
+  "mcpServers": {
+    "coordinatordb-docs": {
+      "url": "https://mcp.coordinatordb.com/mcp"
+    }
+  }
+}
+```
+
+:::
+
+::: tab VS Code
+
+Add the server to `.vscode/mcp.json` in your workspace:
+
+```json
+{
+  "servers": {
+    "coordinatordb-docs": {
+      "type": "http",
+      "url": "https://mcp.coordinatordb.com/mcp"
+    }
+  }
+}
+```
+
+:::
+
+::: tab Codex / Other Clients
+
+Configure a remote Streamable HTTP MCP server pointing to `https://mcp.coordinatordb.com/mcp`. For example, in `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.coordinatordb-docs]
+url = "https://mcp.coordinatordb.com/mcp"
+```
+
+No `Authorization` header or OAuth sign-in is required.
+
+:::
+
+::::
+
+## Available MCP tools
+
+The server exposes three read-only documentation tools:
+
+| Tool | Arguments | Returns |
+| --- | --- | --- |
+| `search_docs` | `query` (1–200 chars), `limit` (1–10, default `6`), `path` (optional subtree filter, e.g. `/docs/sql/functions`) | Ranked documentation sections with heading, page title, breadcrumbs, `#anchor` URL, snippet, and `partial` fallback flag. |
+| `get_page` | `url` (full `coordinatordb.com` URL or `/docs/...` path), `section` (optional `#anchor` or heading text) | Clean Markdown for the full page or a single section (including subsections), plus the page's heading `outline`. |
+| `list_pages` | `path` (default `/docs`) | One level of the documentation tree: child pages and folders with titles, descriptions, URLs, and descendant page counts. |
+
+### Search syntax tips
+
+- **All words required by default:** `search_docs` requires every query word to match; when no section matches all terms, it automatically falls back to partial matching and sets `partial: true`.
+- **Exact phrases and exclusions:** Wrap exact phrases in `"double quotes"` and prefix words with `-` to exclude them (for example, `"MergeColumns" -Memory`).
+- **Identifiers preserved:** Snake-case SQL functions and settings such as `avg_if`, `max_query_memory`, and `system.data_parts` can be searched as written.
+- **Section-level reads:** Pass a `#anchor` URL returned by `search_docs` straight to `get_page` to read only the relevant section instead of loading a full reference page.
+
+## Static AI and Markdown exports
+
+If your workflow prefers plain files over MCP, every published page is also exported as clean Markdown without HTML chrome:
+
+| Export | URL | Purpose |
+| --- | --- | --- |
+| Index for LLMs | `https://coordinatordb.com/llms.txt` | Compact directory of every documentation page with one-line descriptions and the MCP endpoint. |
+| Full documentation text | `https://coordinatordb.com/llms-full.txt` | Single Markdown document containing the entire published documentation set. |
+| Single-page Markdown | **View as Markdown** / **Copy page** in the page actions bar | Fetch or copy the exact Markdown source of any individual documentation page. |
+
+## Health check and rate limits
+
+- **Health endpoint:** `GET https://mcp.coordinatordb.com/health` returns JSON with index status (`ok`, `build`, `syncedAt`, `pages`, `sections`).
+- **Rate limit:** Approximately `300` MCP requests per minute per client IP address. Exceeding the limit returns HTTP `429` with a `Retry-After` header.
+- **Request size limit:** JSON-RPC request bodies are capped at `16 KiB`.

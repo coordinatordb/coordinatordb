@@ -1,0 +1,93 @@
+---
+title: "System Tables Overview"
+description: "Inspect live server state, metadata, formats, functions, storage, errors, and client history across system.* tables."
+language: en
+navigation:
+  group: "System Tables"
+  order: 166
+  label: "System Tables"
+related:
+  - ./client-history.mdx
+  - ../statements/show.mdx
+  - ../statements/describe.mdx
+  - ../statements/system.mdx
+  - ../../operations/configuration/query-settings.mdx
+---
+
+# System Tables Overview
+
+The `system` database provides 13 read-only virtual tables that report live catalog metadata, storage layout, running queries, client connections, built-in formats and functions, mutations, and error counters, plus the persistent `MergeColumns` log table [`system.client_history`](./client-history.mdx) (enabled by default). You query all of them with standard SQL `SELECT` statements.
+
+## All system tables
+
+| Table | Engine | Key filter columns | Purpose |
+| --- | --- | --- | --- |
+| [`system.client_connections`](./client-connections.mdx) | `SystemConnections` | None | Open native TCP and HTTP client sessions. |
+| [`system.client_history`](./client-history.mdx) | `MergeColumns` | `user_name`, `entry_id` | Persistent interactive client command history with automatic TTL retention (enabled by default). |
+| [`system.column_catalog`](./column-catalog.mdx) | `SystemColumns` | `database_name`, `table_name` | Columns, types, defaults, sizes, TTLs, and key flags across tables, views, and system tables. |
+| [`system.data_formats`](./data-formats.mdx) | `SystemFormats` | `format_name` | Built-in input/output formats, capabilities, media types, and examples. |
+| [`system.data_parts`](./data-parts.mdx) | `SystemParts` | `database_name`, `table_name` | Active and inactive `MergeColumns` parts, row/byte counts, marks, TTL bounds, and delete masks. |
+| [`system.database_catalog`](./database-catalog.mdx) | `SystemDatabases` | `object_name` (`database_name`) | Persistent databases, UUIDs, engines, and metadata paths. |
+| [`system.errors`](./errors.mdx) | `SystemErrors` | `error_name` | Process-local error code counters, last error messages, and optional stack traces. |
+| [`system.placement_policies`](./placement-policies.mdx) | `SystemStoragePolicies` | `placement_policy` | Configured storage placement policies, volumes, and ordered disk lists. |
+| [`system.running_queries`](./running-queries.mdx) | `SystemProcesses` | `query_id` | Live snapshot of currently executing queries, elapsed time, memory, progress, and settings. |
+| [`system.source_functions`](./source-functions.mdx) | `SystemTableFunctions` | `function_name` | Built-in table functions and read-only availability. |
+| [`system.sql_functions`](./sql-functions.mdx) | `SystemFunctions` | `function_name` | Built-in scalar, aggregate, window, and special-form SQL functions and documentation. |
+| [`system.storage_targets`](./storage-targets.mdx) | `SystemDisks` | `disk_name` | Configured local disks, mount paths, and free/total capacity in decimal GB. |
+| [`system.table_catalog`](./table-catalog.mdx) | `SystemTables` | `database_name`, `object_name` (`table_name`) | Tables, views, and system tables with UUIDs, DDL statements, keys, and storage totals. |
+| [`system.table_changes`](./table-changes.mdx) | `SystemMutations` | `database_name`, `table_name` | Pending, running, completed, and failed `CHANGE TABLE` mutations. |
+
+## Quick examples
+
+List system tables:
+
+```sql
+SELECT object_name, engine_name
+FROM system.table_catalog
+WHERE database_name = 'system'
+ORDER BY object_name
+LIMIT 5;
+```
+
+::: sql-output
+| object_name | engine_name |
+| --- | --- |
+| client_connections | SystemConnections |
+| client_history | MergeColumns |
+| column_catalog | SystemColumns |
+| data_formats | SystemFormats |
+| data_parts | SystemParts |
+:::
+
+*Example output (runtime values vary per run).*
+
+Inspect the columns of a system table:
+
+```sql
+SELECT column_name, data_type, column_comment
+FROM system.column_catalog
+WHERE database_name = 'system'
+  AND table_name = 'database_catalog'
+ORDER BY ordinal
+LIMIT 5;
+```
+
+::: sql-output
+| column_name | data_type | column_comment |
+| --- | --- | --- |
+| object_name | String | Database name. |
+| engine_name | String | Database engine. |
+| data_directory | String | Data path. |
+| definition_path | String | Metadata path. |
+| uuid | UUID | Database UUID. |
+:::
+
+## Rules and performance tips
+
+> Both the `system` database name and every `system.*` table name are lowercase and case-sensitive. Querying `SYSTEM.table_catalog` or `system.TABLE_CATALOG` fails with `UNKNOWN_DATABASE` or `UNKNOWN_TABLE`.
+
+> The 13 virtual system tables are strictly read-only, so `INSERT`, `UPDATE`, `DELETE`, `DROP`, `TRUNCATE`, `RENAME`, and `CHANGE TABLE` against them are rejected. By contrast, `system.client_history` is a persistent `MergeColumns` log table and supports `TRUNCATE TABLE`, `DROP TABLE`, `CHANGE TABLE ... MODIFY TTL`, and `SYSTEM FLUSH LOGS`.
+
+- Filter on key columns when querying catalog and storage tables such as `system.table_catalog`, `system.column_catalog`, `system.data_parts`, or `system.table_changes`. Including `WHERE database_name = '...' AND table_name = '...'` (or `object_name = '...'`) lets CoordinatorDB inspect only matching objects instead of scanning every table on disk.
+- Select only the columns you need. Expensive fields, such as part file sizes in `system.column_catalog` and `system.data_parts` or native symbol resolution in `system.errors`, are computed lazily only when referenced in the query.
+- Remember hidden `ALIAS` columns. Several system tables expose convenience aliases (like `system.table_catalog.table_name`, `system.database_catalog.database_name`, `system.column_catalog.field_name`, and `system.running_queries.setting_names`). `DESCRIBE TABLE` lists them and you can select or filter on them directly, while `SELECT *` omits `ALIAS` columns.

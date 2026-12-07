@@ -1,0 +1,82 @@
+---
+title: "system.errors"
+description: "Inspect process-local error code counts, last messages, and optional zero-count rows."
+language: en
+navigation:
+  group: "System Tables"
+  order: 179
+  label: "system.errors"
+related:
+  - ../../operations/error-codes.mdx
+  - ../../operations/configuration/query-settings.mdx
+  - ./running-queries.mdx
+  - ./index.mdx
+---
+
+# system.errors
+
+`system.errors` reports process-local counters and the latest diagnostic details for every CoordinatorDB error code that has occurred since the server started.
+
+By default, only error codes with `occurrences > 0` are returned. Enable `system_events_show_zero_values = 1` (either per query via `SETTINGS` or per session via `SET`) to include all registered error codes with zero occurrences as well.
+
+## Examples
+
+Show the most frequent errors since server start:
+
+```sql
+SELECT error_name, error_code, occurrences, last_seen_at
+FROM system.errors
+ORDER BY occurrences DESC, error_name ASC
+LIMIT 5;
+```
+
+::: sql-output
+| error_name | error_code | occurrences | last_seen_at |
+| --- | ---: | ---: | --- |
+| CANNOT_PARSE_TEXT | 1043 | 8 | 2026-12-04 06:17:19 |
+| CANNOT_PARSE_UUID | 1056 | 5 | 2026-12-04 06:17:19 |
+| UNKNOWN_COLUMN | 1003 | 1 | 2026-12-04 06:17:18 |
+:::
+
+*Example output (runtime values vary per run).*
+
+Inspect a specific error code even when its count is zero:
+
+```sql
+SELECT error_name, error_code, is_remote_error, occurrences
+FROM system.errors
+WHERE error_name = 'UNKNOWN_TABLE'
+SETTINGS system_events_show_zero_values = 1;
+```
+
+::: sql-output
+| error_name | error_code | is_remote_error | occurrences |
+| --- | ---: | ---: | ---: |
+| UNKNOWN_TABLE | 1002 | 0 | 0 |
+| UNKNOWN_TABLE | 1002 | 1 | 0 |
+:::
+
+*Example output (runtime values vary per run).*
+
+Each error code appears twice when `system_events_show_zero_values = 1`: once with `is_remote_error = 0` for local errors and once with `is_remote_error = 1` for remote errors.
+
+## Columns
+
+| Column | Type | Description |
+| --- | --- | --- |
+| `error_name` | `String` | Symbolic error code name (for example, `UNKNOWN_TABLE`, `SYNTAX_ERROR`). Key filter column. |
+| `error_code` | `Int32` | Numeric error code. |
+| `occurrences` | `UInt64` | Number of times this error has occurred in the current process. |
+| `last_seen_at` | `DateTime` | Timestamp of the most recent occurrence (`1970-01-01 00:00:00` when `occurrences = 0`). |
+| `last_message` | `String` | Formatted error message from the most recent occurrence. |
+| `last_message_template` | `String` | Format template string (empty `''` because CoordinatorDB stores formatted messages). |
+| `stack_addresses` | `Array(UInt64)` | Native instruction addresses captured in the stack trace of the last error. |
+| `is_remote_error` | `UInt8` | `1` if the error was received remotely, `0` for a local error. |
+| `query_id` | `String` | Query ID of the statement that triggered the last error, if available. |
+| `stack_symbols` | `Array(LowCardinality(String))` | Demangled symbol names for `stack_addresses`, resolved lazily when selected. |
+| `stack_locations` | `Array(LowCardinality(String))` | Source file names and line numbers for `stack_addresses`, resolved lazily when selected and debug info is present. |
+
+## Performance notes
+
+- Filtering on `error_name` narrows the snapshot directly.
+- Omit `stack_symbols` and `stack_locations` unless you need symbolized traces, because CoordinatorDB skips native symbol resolution when those two columns are not selected.

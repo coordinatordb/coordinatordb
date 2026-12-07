@@ -1,0 +1,99 @@
+---
+title: "Data Import and Export"
+description: "Overview of streaming data ingestion, external reads, schema inference, and formatted query output in CoordinatorDB."
+language: en
+navigation:
+  group: "Data Import & Export"
+  order: 19
+  label: "Data Import & Export"
+related:
+  - ../sql/statements/insert.mdx
+  - ../sql/functions/table-functions.mdx
+  - ../sql/system-tables/data-formats.mdx
+  - ../clients/cli/output-formats.mdx
+  - ../clients/http/streaming.mdx
+  - ../clients/playground/import.mdx
+---
+
+# Data Import and Export
+
+CoordinatorDB reads and writes data through one shared streaming format pipeline across SQL queries, local files, HTTP(S) URLs, the native TCP CLI, the HTTP API, and Playground. You can query external files directly with `SELECT`, load rows into tables with `INSERT`, or export query results in 18 output formats with `FORMAT`.
+
+## Quick examples
+
+First, create and populate a sample `orders` table:
+
+```sql
+CREATE TABLE orders (
+    id UInt64,
+    name String,
+    amount Float64
+) ORDER BY id;
+
+INSERT INTO orders VALUES
+    (1, 'Alice', 49.95),
+    (2, 'Bob', 150.00);
+```
+
+Query a local CSV file directly without creating a table first:
+
+```sql
+SELECT id, name, amount
+FROM file('orders.csv.gz', 'csv_with_column_names')
+WHERE amount > 100
+LIMIT 10;
+```
+
+Load a remote gzip-compressed dataset straight into `orders`:
+
+```sql
+INSERT INTO orders
+SELECT id, name, amount
+FROM url('https://example.com/orders.jsonl.gz', 'json_lines');
+```
+
+Stream rows into `orders` from stdin using the CLI:
+
+```console
+cat orders.csv | coordinator-db --query "INSERT INTO orders FORMAT csv_with_column_names"
+```
+
+Export query results to Parquet:
+
+```console
+coordinator-db --query "SELECT * FROM orders FORMAT parquet" > orders.parquet
+```
+
+## Ways to move data
+
+| Task | SQL / Tool Entry Point | Best For |
+|---|---|---|
+| Insert inline rows | `INSERT INTO ... VALUES (...)` | Small ad-hoc inserts and test fixtures |
+| Transform and load | `INSERT INTO ... SELECT ...` | Copying between tables, files, or URLs |
+| Stream formatted data | `INSERT INTO ... FORMAT <name>` | Bulk ingestion over CLI stdin, native TCP, or HTTP POST |
+| Transform while streaming | `INSERT INTO ... SELECT ... FROM input(...) FORMAT <name>` | Reshaping, filtering, or casting incoming payloads inline |
+| Query local files | `file()`, `fileCluster()`, `filesystem()` | Reading CSV, TSV, JSON Lines, Parquet, Arrow, NumPy, Protobuf, MessagePack, or binary files under `user_files` |
+| Query remote datasets | `url()` | Streaming HTTP/HTTPS endpoints with automatic gzip or zstd decompression |
+| Union matching tables | `merge([database,] 'tables_regexp')` | Querying multiple tables matching a regular expression as one schema-unified view |
+| Parse inline literals | `format()` | Testing format parsers or parsing constant strings in SQL |
+| Export query results | `SELECT ... FORMAT <name>` or `--format` | Exporting text tables, delimited text, JSON Lines, or binary/columnar files |
+
+## Compression and schema inference
+
+By default, `file()`, `fileCluster()`, and `url()` detect `.gz`/`.gzip` (gzip) and `.zst`/`.zstd` (Zstandard) compression from the path suffix. Both `file()` and `fileCluster()` also accept an explicit compression argument (`auto`, `none`, `gzip`, or `zstd`).
+
+When you omit the format argument in `file()` or `url()`, CoordinatorDB guesses the format from the filename extension after stripping any compression suffix. For example, `events.jsonl.gz` resolves to `json_lines`.
+
+Most input formats also infer column names and types when you omit the `structure` argument. CoordinatorDB reads a bounded preview (up to 8 MiB or 10,000 rows by default) and locks in the schema before streaming the rest of the input. Pass an explicit SQL column list such as `'id UInt64, name String'` when you need exact types, want to read headerless binary or regexp inputs, or want to avoid the extra preview GET request in `url()`.
+
+> On `file()`, `url()`, and streaming `INSERT`, memory usage stays bounded by statement limits (`max_query_memory` and `max_input_temp_file_bytes`) rather than total file size.
+
+## In this section
+
+::: cards
+
+- [Inserting Data](./insert.mdx)
+- [Data Sources](./sources/index.mdx)
+- [Data Formats](./formats/index.mdx)
+
+:::

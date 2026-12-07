@@ -87,8 +87,7 @@ impl Settings {
             Refusal::Constraint(min, max) => setting_constraint(ENGINE_NAME, table, min, max),
         })?;
         if settings.caps()
-            && (!table.constraints.uniques.is_empty()
-                || !table.constraints.foreign_keys.is_empty())
+            && (!table.constraints.uniques.is_empty() || !table.constraints.foreign_keys.is_empty())
         {
             return Err(Error::new(
                 ErrorCode::UnsupportedFeature,

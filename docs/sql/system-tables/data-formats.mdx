@@ -1,0 +1,76 @@
+---
+title: "system.data_formats"
+description: "Inspect built-in input and output data formats, capabilities, content types, and examples."
+language: en
+navigation:
+  group: "System Tables"
+  order: 176
+  label: "system.data_formats"
+related:
+  - ../../data/formats/index.mdx
+  - ../../clients/cli/output-formats.mdx
+  - ../statements/insert.mdx
+  - ./index.mdx
+---
+
+# system.data_formats
+
+`system.data_formats` lists every built-in input and output data format in CoordinatorDB, along with input/output support flags, parallelism flags, HTTP media type, schema-inference support, summary, and usage examples.
+
+## Examples
+
+List formats that support both input and output with schema inference:
+
+```sql
+SELECT format_name, infers_schema, media_type
+FROM system.data_formats
+WHERE supports_input = 1 AND supports_output = 1 AND infers_schema = 1
+ORDER BY format_name
+LIMIT 5;
+```
+
+::: sql-output
+| format_name | infers_schema | media_type |
+| --- | ---: | --- |
+| arrow_file | 1 | application/vnd.apache.arrow.file |
+| arrow_stream | 1 | application/vnd.apache.arrow.stream |
+| binary_column_blocks | 1 | application/octet-stream |
+| binary_rows_with_column_names_and_types | 1 | application/octet-stream |
+| csv | 1 | text/csv; charset=UTF-8; header=absent |
+:::
+
+Inspect capabilities and related formats for `parquet`:
+
+```sql
+SELECT format_name, supports_input, supports_output, related_formats
+FROM system.data_formats
+WHERE format_name = 'parquet';
+```
+
+::: sql-output
+| format_name | supports_input | supports_output | related_formats |
+| --- | ---: | ---: | --- |
+| parquet | 1 | 1 | `['arrow_file','arrow_stream']` |
+:::
+
+## Columns
+
+| Column | Type | Description |
+| --- | --- | --- |
+| `format_name` | `String` | Format name (for example, `csv`, `json_lines`, `parquet`, `pretty_compact`). Key filter column. |
+| `supports_input` | `UInt8` | `1` if the format can be used for data input (`INSERT`, `file()`, `url()`), else `0`. |
+| `supports_output` | `UInt8` | `1` if the format can be used for query output (`FORMAT`), else `0`. |
+| `parallel_input` | `UInt8` | `1` if the format supports parallel input parsing, else `0`. |
+| `parallel_output` | `UInt8` | `1` if the format supports parallel output formatting, else `0`. |
+| `terminal_friendly` | `UInt8` | `1` if the format displays cleanly in a terminal; CLI rejects non-terminal-friendly binary formats unless stdout is redirected. |
+| `media_type` | `String` | HTTP `Content-Type` header associated with the output format. |
+| `supports_random_reads` | `UInt8` | `1` if the input format supports random access, else `0`. |
+| `infers_schema` | `UInt8` | `1` if the format can infer column names and types automatically from headers or data, else `0`. |
+| `supports_predefined_schema` | `UInt8` | `1` if the format has a fixed or externally provided schema (for example, Protobuf), else `0`. |
+| `large_blocks_preferred` | `UInt8` | `1` if the format prefers larger block sizes on input and output, else `0`. |
+| `allows_file_append` | `UInt8` | `1` if new data can be appended to an existing file in this format, else `0`. |
+| `accepts_omitted_columns` | `UInt8` | `1` if the input format can read subsets of columns and fill omitted ones with defaults, else `0`. |
+| `summary` | `String` | High-level description of the format. |
+| `usage_examples` | `String` | Usage examples for the format. |
+| `first_catalog_version` | `String` | Reference catalog version in `major.minor` form where the format first appeared (not a CoordinatorDB release number). |
+| `related_formats` | `Array(String)` | Names of related formats. |

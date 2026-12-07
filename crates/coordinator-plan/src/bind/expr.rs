@@ -1119,19 +1119,20 @@ fn scalar_call(
             ));
         };
         // array_expand_rows returns its argument verbatim. Expand owns the row multiplication.
-        let (expr, array_type) = if name.eq_ignore_ascii_case("array_expand_rows") && args.len() == 1 {
-            let input = args.into_iter().next().expect("one array argument");
-            (input.expr, input.ty)
-        } else {
-            (
-                EvalExpr::Func {
-                    func,
-                    kernel: bound.kernel,
-                    args: exprs(args),
-                },
-                bound.return_type,
-            )
-        };
+        let (expr, array_type) =
+            if name.eq_ignore_ascii_case("array_expand_rows") && args.len() == 1 {
+                let input = args.into_iter().next().expect("one array argument");
+                (input.expr, input.ty)
+            } else {
+                (
+                    EvalExpr::Func {
+                        func,
+                        kernel: bound.kernel,
+                        args: exprs(args),
+                    },
+                    bound.return_type,
+                )
+            };
         let mut expansions = windowing.expansions.borrow_mut();
         if let Some(index) = expansions.iter().position(|(existing, ty)| {
             ty == &array_type && coordinator_expr::same_expression(existing, &expr)

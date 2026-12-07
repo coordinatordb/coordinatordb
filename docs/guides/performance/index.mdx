@@ -1,0 +1,67 @@
+---
+title: "Performance Tuning Overview"
+template: guides
+description: "Optimize CoordinatorDB for high-throughput scans, low memory usage, and multi-trillion-row workloads."
+language: en
+navigation:
+  group: "Performance Guides"
+  order: 56
+  label: "Performance Tuning"
+related:
+  - ../../operations/configuration/query-settings.mdx
+  - ../../operations/configuration/table-settings.mdx
+  - ../../storage/engines/mergecolumns.mdx
+  - ../../storage/projections.mdx
+---
+
+# Performance Tuning Overview
+
+CoordinatorDB targets analytical and search workloads up to multi-trillion-row scale with vectorized execution and bounded memory. Most real-world gains come from five areas: physical layout, pruning, compression, write batching, and memory or parallelism limits.
+
+## How CoordinatorDB executes queries fast
+
+Queries run on typed columnar execution blocks shared in memory without copying every row between operators, passing compact row selections through filters, projections, and joins. Scans read only referenced columns, and when a `WHERE` clause consists of conjunctive comparisons on stored columns, `MergeColumns` evaluates `PREWHERE` columns first and skips opening remaining column files for granules with zero surviving rows.
+
+Before decoding full rows, scans prune data in three layers: sparse primary-key range pruning (`ORDER BY` / `PRIMARY KEY`), data skipping indexes (`minmax`, `set`, `bloom_filter`), and read-only projections. Single ordered parts matching `ORDER BY` skip sorting altogether, bounded `ORDER BY ... LIMIT N` uses Top-N heaps, simple `GROUP BY` uses direct-indexed or flat hash tables with 256-way parallel merge partitions, and large integer-key `INNER JOIN -> GROUP BY` queries use a fused join-aggregate path. `MergeColumns` and `Memory` scans split work into chunks (at least `merge_min_rows_per_task = 16,384` rows) distributed across up to `max_workers` threads.
+
+## Performance checklist
+
+| Goal | Primary lever | Where to learn more |
+|---|---|---|
+| Read fewer rows and granules | Match `ORDER BY` prefix to frequent filters; add `minmax`, `set`, or `bloom_filter` indexes; add `PROJECTION`s for alternate sort or rollups. | [Schema Design and Indexing Best Practices](./indexing.mdx) |
+| Shrink disk I/O and cache footprint | Use `LowCardinality(String)` for repeated labels, choose narrow numeric types, and apply column `CODEC(...)` transforms (`Delta`, `DoubleDelta`, `Gorilla`, `T64` + `LZ4`/`ZSTD`). | [Schema Design and Indexing Best Practices](./indexing.mdx) |
+| Prevent OOM on huge sorts or `GROUP BY` | Set `max_sort_memory` and `max_group_by_memory` so large sorts and aggregations spill incrementally to disk. | [External Disk Spilling](./external-spilling.mdx) |
+| Speed up repeated hot reads | Size `<part_cache_bytes>` for part metadata and search blocks; enable `<uncompressed_cache_bytes>` for hot point/range lookups. | [Memory Limits and Caching](./memory-and-spilling.mdx) |
+| Verify pruning and search paths | Inspect `EXPLAIN SELECT ...` for granule reduction, projection usage, and vector/BM25 candidate statistics. | [Reading EXPLAIN Output](./explain.mdx) |
+| Keep ingest fast and part count low | Batch inserts (tens of thousands to ~1M rows per `INSERT`, up to `max_insert_batch_rows = 1,048,449`) instead of one row per statement; use binary or streaming formats (`parquet`, `arrow_stream`, `binary_rows`). | [Insert Overview](../../data/insert.mdx) |
+
+## Quick wins for large workloads
+
+1. Batch your writes. Every `INSERT` into `MergeColumns` creates at least one immutable part. Inserting 100,000 rows in one streaming request creates 1 part; inserting 100,000 rows one by one creates 100,000 parts and hits `part_limit` (`3,000`, `TOO_MANY_PARTS`).
+2. Select only the columns you need. Avoiding `SELECT *` on wide tables lets columnar storage skip unread `.bin` streams completely.
+3. Inspect live queries in `system.running_queries` for `elapsed_seconds`, `rows_read`, `peak_memory_bytes`, and `query_text` when diagnosing slow statements:
+
+```sql
+SELECT query_id, elapsed_seconds, peak_memory_bytes, query_text
+FROM system.running_queries
+ORDER BY elapsed_seconds DESC;
+```
+
+::: sql-output
+| query_id | elapsed_seconds | peak_memory_bytes | query_text |
+| --- | ---: | ---: | --- |
+| 8ab05156-0dfd-4970-8995-ba0c2cf1382b | 0.000145 | 0 | SELECT query_id, elapsed_seconds, peak_memory_bytes, query_text FROM system.running_queries... |
+:::
+
+*Example output (runtime values vary per run).*
+
+## Guides in this section
+
+::: cards
+
+- [Schema Design and Indexing Best Practices](./indexing.mdx)
+- [Memory Limits and Caching](./memory-and-spilling.mdx)
+- [External Disk Spilling](./external-spilling.mdx)
+- [Reading EXPLAIN Output](./explain.mdx)
+
+:::

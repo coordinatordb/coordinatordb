@@ -1,0 +1,110 @@
+---
+title: "TSV Formats"
+description: "Read and write tsv, tsv_with_column_names, and tsv_with_column_names_and_types tab-separated data."
+language: en
+navigation:
+  group: "Data Formats"
+  order: 28
+  label: "TSV"
+related:
+  - ./index.mdx
+  - ./csv.mdx
+  - ./table-output.mdx
+  - ../../clients/cli/output-formats.mdx
+---
+
+# TSV Formats
+
+CoordinatorDB supports three tab-separated value (TSV) formats for reading and writing escaped tabular data:
+
+| Format | Header Records | Schema Inference | Terminal-Friendly | HTTP `Content-Type` |
+|---|---|---|---|---|
+| `tsv` | None | Yes (`c1`, `c2`, ...) | Yes | `text/tab-separated-values; charset=UTF-8` |
+| `tsv_with_column_names` | 1 row: column names | Yes (uses header names) | No | `text/tab-separated-values; charset=UTF-8; header=present` |
+| `tsv_with_column_names_and_types` | 2 rows: column names, then SQL types | Yes (uses exact header types) | No | `text/tab-separated-values; charset=UTF-8; header=present` |
+
+## Quick examples
+
+First, create and populate a sample `users` table:
+
+```sql
+CREATE TABLE users (
+    id UInt64,
+    name String
+) ORDER BY id;
+
+INSERT INTO users VALUES
+    (1, 'Ada'),
+    (2, 'Grace');
+```
+
+Export query results as TSV (the default format for non-interactive CLI batch queries):
+
+```console
+coordinator-db --query "SELECT id, name FROM users ORDER BY id FORMAT tsv"
+```
+
+Stream additional TSV rows into `users` over stdin:
+
+```console
+printf '3\tLinus\n4\tKen\n' | coordinator-db --query "INSERT INTO users FORMAT tsv"
+```
+
+Query a local TSV file with headers:
+
+```sql
+SELECT *
+FROM file('users.tsv', 'tsv_with_column_names')
+LIMIT 10;
+```
+
+Parse inline TSV data with `format()`:
+
+```sql
+SELECT *
+FROM format('tsv_with_column_names_and_types', 'id\tname\nUInt64\tString\n1\tAda\n2\tGrace\n');
+```
+
+::: sql-output
+| id | name |
+| ---: | --- |
+| 1 | Ada |
+| 2 | Grace |
+:::
+
+## Escaping and NULL rules
+
+Fields are separated by a horizontal tab (`\t`). Input tolerates both LF (`\n`) and CRLF (`\r\n`) line endings; output always ends lines with LF (`\n`).
+
+On input, backslash escapes decode `\a`, `\b`, `\e`, `\f`, `\t`, `\n`, `\r`, `\v`, `\0`, `\'`, `\"`, `` \` ``, `\\`, `\/`, `\=`, and two-digit hex byte escapes (`\xHH`). Three field values parse as `NULL`: `\N`, case-insensitive `NULL`, and an empty field. For non-nullable `String` and `LowCardinality(String)` columns, an empty field decodes as `""` instead of `NULL`.
+
+Base `tsv` output is meant for terminals and shell pipelines: control characters and non-printable bytes are escaped, and `NULL` prints as `NULL`.
+
+The header variants (`tsv_with_column_names` and `tsv_with_column_names_and_types`) are meant for lossless machine interchange: `NULL` prints as `\N`, arbitrary raw bytes inside strings stay intact, and only TSV special characters are escaped.
+
+```sql
+SELECT 1 AS id, 'hello' AS greeting, NULL AS note
+FORMAT tsv_with_column_names_and_types;
+```
+
+::: sql-output TSV Output
+```text
+id	greeting	note
+UInt8	String	Nullable(Nothing)
+1	hello	\N
+```
+:::
+
+> Because `tsv_with_column_names` and `tsv_with_column_names_and_types` preserve arbitrary bytes inside strings, they are marked non-TTY-friendly and require redirecting stdout in the CLI.
+
+## Header column matching
+
+When reading `tsv_with_column_names` or `tsv_with_column_names_and_types`, CoordinatorDB matches header columns case-insensitively by name against the target schema. Duplicate column names in a header are rejected, and for `tsv_with_column_names_and_types` the declared types in the second row are parsed and validated against the target schema.
+
+## Automatic extension detection
+
+In `file()` and `url()`, both `.tsv` and `.tab` extensions resolve to `tsv`, including compressed forms like `.tsv.gz` and `.tsv.zst`:
+
+```sql
+SELECT count(*) FROM file('metrics.tsv.zst');
+```

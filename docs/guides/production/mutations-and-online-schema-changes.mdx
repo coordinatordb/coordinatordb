@@ -1,0 +1,116 @@
+---
+title: "Safe Schema Evolution and Mutations with CHANGE TABLE"
+template: guide
+difficulty: advanced
+description: "Evolve MergeColumns schemas safely, choose between lightweight updates/deletes and heavy rewrites, control wait_for_* settings, and monitor system.table_changes."
+language: en
+navigation:
+  group: "Production Guides"
+  order: 65
+  label: "Schema Changes & Mutations"
+related:
+  - ../../storage/mutations.mdx
+  - ../../sql/statements/change-table.mdx
+  - ../../sql/statements/kill-mutation.mdx
+  - ../../sql/system-tables/table-changes.mdx
+  - ./data-lifecycle-ttl-and-tiers.mdx
+---
+
+# Safe Schema Evolution and Mutations with CHANGE TABLE
+
+Because `MergeColumns` writes immutable sorted parts, modifying schemas or mutating historical rows works differently than in a row-oriented B-tree database. Understanding which operations are **instant metadata updates**, which use **lightweight deletion masks and sparse patches**, and which trigger **background part rewrites** lets you evolve production tables with zero reader downtime.
+
+## Instant metadata changes vs. background mutations
+
+| Operation | Execution model | Default wait setting | Impact on existing parts |
+|---|---|---|---|
+| `ADD COLUMN`, non-type `MODIFY COLUMN`, `ADD INDEX`, `ADD PROJECTION`, `MODIFY TTL` | Metadata-only catalog update | Immediate (no mutation) | Zero rewrite; existing parts synthesize defaults on read until merged. |
+| `DELETE FROM t WHERE pred` | Lightweight delete (row-existence mask) | `wait_for_deletes = 2` | Writes compact deletion masks without rewriting column files. |
+| `UPDATE t SET ... WHERE pred` | Lightweight update (sparse patches) | Always waits (`2`) | Writes sparse patch deltas; falls back to rewrite if column missing/expired. |
+| `CHANGE TABLE t LIGHTWEIGHT UPDATE ...` | Queued lightweight update | `wait_for_mutations = 0` | Asynchronous by default; passes `wait_for_mutations = 2` to wait. |
+| `CHANGE TABLE t UPDATE / DELETE` | Heavy rewrite mutation | `wait_for_mutations = 0` | Rewrites affected data parts asynchronously in background. |
+| `DROP COLUMN`, `RENAME COLUMN`, type-changing `MODIFY COLUMN`, `DROP INDEX`, `DROP PROJECTION` | Metadata + alter mutation | `wait_for_alter = 1` | Publishes new schema and cleans/rewrites existing parts. |
+
+## Adding columns and backfilling indexes safely
+
+Create a sample `events` table, then run a metadata-only `ADD COLUMN`—it finishes immediately even on multi-terabyte tables because existing parts supply the column's `DEFAULT` value on read:
+
+```sql
+CREATE TABLE events (
+    id UInt64,
+    event_type String,
+    trace_id String,
+    amount UInt64,
+    created_at DateTime
+) ENGINE = MergeColumns ORDER BY (created_at, id);
+
+CHANGE TABLE events
+    ADD COLUMN IF NOT EXISTS region String DEFAULT 'unknown';
+```
+
+When adding a secondary index or projection to an existing table, declare it first (metadata-only) and then trigger backfill asynchronously so your migration script does not block:
+
+```sql
+CHANGE TABLE events
+    ADD INDEX idx_trace_id trace_id TYPE bloom_filter(0.01) GRANULARITY 4;
+
+-- Queue background realization without blocking
+CHANGE TABLE events
+    REALIZE INDEX idx_trace_id
+SETTINGS wait_for_mutations = 0;
+```
+
+## Choosing lightweight updates vs. heavy mutations
+
+For targeted row corrections (such as GDPR deletions or fixing a small batch of bad amounts), prefer lightweight `DELETE FROM` and `UPDATE` over full-part rewrites:
+
+```sql
+-- Lightweight delete: publishes a deletion mask and waits until visible
+DELETE FROM events WHERE event_type = 'spam';
+
+-- Lightweight update: writes sparse patches synchronously
+UPDATE events SET amount = 0 WHERE id = 42001;
+```
+
+When modifying millions of rows across historical partitions, batch multiple operations into one `CHANGE TABLE` mutation so CoordinatorDB rewrites each affected part only once:
+
+```sql
+CHANGE TABLE events
+    UPDATE amount = amount * 100 WHERE created_at < '2026-01-01 00:00:00',
+    DELETE WHERE event_type = 'test_noise'
+SETTINGS wait_for_mutations = 2;
+```
+
+## Monitoring progress and cancelling runaway mutations
+
+Every queued or running mutation is visible in `system.table_changes`:
+
+```sql
+SELECT
+    mutation_id,
+    change_command,
+    pending_part_count,
+    is_complete
+FROM system.table_changes
+WHERE database_name = 'default'
+  AND table_name = 'events'
+ORDER BY mutation_id DESC;
+```
+
+If a heavy mutation fails repeatedly (for example, due to a bad cast expression on old rows) or saturates disk I/O during peak traffic, cancel it cleanly with `KILL MUTATION` (requires wildcard `<table>*.*</table>` under `<system>` in `users.xml`):
+
+```sql
+KILL MUTATION
+WHERE database = 'default'
+  AND table = 'events'
+  AND mutation_id = 'mutation_0001';
+```
+
+::: warning Dependency rules for `DROP COLUMN`
+CoordinatorDB blocks `DROP COLUMN` with `DEPENDENT_OBJECTS_EXIST` if any `PROJECTION`, skipping index, or `TTL` rule still references that column. Drop or update the dependent projection/index first, then drop the column.
+:::
+
+## Next steps
+
+- Automate recurring retention deletes and rollups without manual mutations in [Hot-to-Cold Storage Tiering with TTL and Multi-Disk Policies](./data-lifecycle-ttl-and-tiers.mdx).
+- Rehearse recovering from accidental schema or data mutations in [Disaster Recovery with Offline Backups and Point-in-Time Restore](./backup-and-pitr-recovery.mdx).

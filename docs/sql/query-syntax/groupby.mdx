@@ -1,0 +1,159 @@
+---
+title: "GROUP BY Clause"
+description: "Aggregate rows by grouping expressions with parallel execution and optional external spilling."
+language: en
+navigation:
+  group: "SQL Query Syntax"
+  order: 95
+  label: "GROUP BY"
+related:
+  - ./having.mdx
+  - ./filter.mdx
+  - ../functions/aggregates.mdx
+  - ../../guides/performance/memory-and-spilling.mdx
+  - ../../operations/configuration/query-settings.mdx
+---
+
+# GROUP BY Clause
+
+The `GROUP BY` clause partitions rows into groups that share equal values for one or more grouping expressions, then computes aggregate functions once per group.
+
+## Syntax
+
+```sql
+SELECT grouping_expr, agg_func(expr), ...
+FROM table_source
+[WHERE condition]
+GROUP BY expr [, ...]
+[HAVING group_condition]
+```
+
+## Sample data
+
+The examples below query the following `orders` table:
+
+```sql
+CREATE TABLE orders (
+    id UInt64,
+    country String,
+    amount Int64,
+    order_day Date
+)
+ORDER BY id;
+
+INSERT INTO orders VALUES
+    (1, 'US', 120, '2026-01-01'),
+    (2, 'US',  80, '2026-01-01'),
+    (3, 'DE', 200, '2026-01-02'),
+    (4, 'DE', 100, '2026-01-02');
+```
+
+## Examples
+
+### Grouping by columns and expressions
+
+```sql
+SELECT
+    country,
+    count() AS orders,
+    sum(amount) AS revenue
+FROM orders
+GROUP BY country
+ORDER BY revenue DESC;
+```
+
+::: sql-output
+| country | orders | revenue |
+| --- | ---: | ---: |
+| DE | 2 | 300 |
+| US | 2 | 200 |
+:::
+
+You can group by arbitrary expressions, such as computed buckets:
+
+```sql
+SELECT
+    if(amount >= 100, 'large', 'small') AS bucket,
+    count() AS orders
+FROM orders
+GROUP BY if(amount >= 100, 'large', 'small')
+ORDER BY bucket;
+```
+
+::: sql-output
+| bucket | orders |
+| --- | ---: |
+| large | 3 |
+| small | 1 |
+:::
+
+### Grouping by positional ordinals and aliases
+
+A bare positive integer literal in `GROUP BY` refers to the 1-based position of an expression in the `SELECT` list. A bare identifier that does not match an input column from `FROM` resolves to a matching `SELECT`-list alias:
+
+```sql
+SELECT
+    order_day AS day,
+    count() AS orders
+FROM orders
+GROUP BY day
+ORDER BY day;
+```
+
+::: sql-output
+| day | orders |
+| --- | ---: |
+| 2026-01-01 | 2 |
+| 2026-01-02 | 2 |
+:::
+
+```sql
+-- Equivalent using 1-based positional ordinal
+SELECT
+    order_day AS day,
+    count() AS orders
+FROM orders
+GROUP BY 1
+ORDER BY 1;
+```
+
+::: sql-output
+| day | orders |
+| --- | ---: |
+| 2026-01-01 | 2 |
+| 2026-01-02 | 2 |
+:::
+
+> If a `SELECT` alias has the same name as a real column from `FROM`, the input column takes precedence in `GROUP BY`. Only bare unsigned integer literals are treated as ordinals; negative integers and expressions like `1 + 0` are treated as regular grouping expressions.
+
+### Aggregation rules
+
+- Every non-aggregate expression in `SELECT`, `HAVING`, and `ORDER BY` must appear in `GROUP BY` (or be built solely from grouping keys and aggregate calls). Selecting an ungrouped column raises `NOT_AN_AGGREGATE`.
+- `NULL` values are equal for grouping: all rows where a grouping key is `NULL` fall into one group.
+- A query with aggregates and no `GROUP BY` folds the entire input into a single row, even when the input has zero rows (`SELECT count() FROM empty_table` returns `0`). With `GROUP BY`, an empty input returns zero rows.
+- Window functions in a grouped query run after `GROUP BY` and `HAVING`, over the grouped rows.
+
+## Parallel execution and external spilling
+
+CoordinatorDB runs hash aggregation in parallel across worker threads when scanning splittable tables (such as `MergeColumns`), controlled by `max_workers`.
+
+For high-cardinality `GROUP BY` queries that exceed in-memory budgets, set `max_group_by_memory` to enable external disk spilling:
+
+```sql
+SELECT country, sum(amount) AS total
+FROM orders
+GROUP BY country
+ORDER BY country
+SETTINGS max_workers = 4, max_group_by_memory = 134217728;
+```
+
+::: sql-output
+| country | total |
+| --- | ---: |
+| DE | 300 |
+| US | 200 |
+:::
+
+When `max_group_by_memory` is `0` (the default), external spilling is disabled and aggregation stays in memory (subject to `max_query_memory`).
+
+> `GROUP BY` does not guarantee output row order. Always add `ORDER BY` when a deterministic order is required.

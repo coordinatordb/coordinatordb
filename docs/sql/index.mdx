@@ -1,0 +1,108 @@
+---
+title: "SQL Introduction"
+description: "Introduction to CoordinatorDB's strongly typed SQL language, statement structure, and execution model."
+language: en
+navigation:
+  group: "SQL Reference"
+  order: 61
+  label: "SQL Introduction"
+related:
+  - ./dialect/index.mdx
+  - ./statements/index.mdx
+  - ./data-types/index.mdx
+  - ../storage/index.mdx
+---
+
+# SQL Introduction
+
+CoordinatorDB uses a strongly typed, columnar SQL dialect built for analytical queries, streaming ingestion, full-text search, and vector similarity search. The planner checks static types for every expression, column, and operator before execution, and each statement autocommits against a consistent snapshot of the catalog and storage.
+
+## Quick example
+
+Create a table, insert rows, and run an analytical query:
+
+```sql
+CREATE TABLE events (
+    id UInt64,
+    event_type String,
+    amount Float64
+)
+ORDER BY (event_type, id);
+
+INSERT INTO events VALUES
+    (1, 'purchase', 50.0),
+    (2, 'signup', 0.0),
+    (3, 'purchase', 20.0);
+```
+
+```sql
+SELECT
+    event_type,
+    count() AS total_events,
+    sum(amount) AS revenue
+FROM events
+GROUP BY event_type
+ORDER BY revenue DESC;
+```
+
+::: sql-output
+| event_type | total_events | revenue |
+| --- | ---: | ---: |
+| purchase | 2 | 70 |
+| signup | 1 | 0 |
+:::
+
+## Core characteristics
+
+| Aspect | Behavior in CoordinatorDB |
+|---|---|
+| Typing | Strictly typed at bind time. Columns are non-nullable by default unless declared with `Nullable(T)` or `NULL`. |
+| Table engines | Persistent tables default to `MergeColumns` (sorted columnar parts on disk). Temporary tables default to `Memory` (in-RAM blocks). |
+| Table modification | Uses `CHANGE TABLE` for schema changes, settings, TTL rules, index and projection maintenance, and row mutations. |
+| Execution model | Columnar block execution with multi-threaded parallel scans controlled by `max_workers` and `merge_min_rows_per_task`. |
+| Consistency | Statement-level autocommit. Each `SELECT` pins an immutable snapshot for the life of the query; multi-statement transactions are not supported. |
+| Row ordering | Physical `ORDER BY` sorting keys speed up granule pruning and compression, while `SELECT` result order is guaranteed only when the query includes an explicit `ORDER BY` clause. |
+
+## Statement structure
+
+Separate statements with semicolons (`;`). Scripts can contain multiple statements. Empty statements (`;;`) are skipped inside multi-statement scripts and reported as an empty query when submitted on their own.
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics;
+USE analytics;
+SHOW TABLES;
+USE default;
+```
+
+Attach per-statement execution settings with a trailing `SETTINGS` clause to override session defaults configured with `SET`:
+
+```sql
+SELECT count()
+FROM events
+WHERE event_type = 'purchase'
+SETTINGS max_workers = 2;
+```
+
+::: sql-output
+| count() |
+| ---: |
+| 2 |
+:::
+
+In the CLI and HTTP interface, a trailing `FORMAT format_name` clause picks the output format for a query, and `INSERT INTO ... FORMAT format_name` streams formatted payloads directly into a table.
+
+## Explore SQL reference
+
+::: cards
+
+- [SQL Dialect](./dialect/index.mdx)
+- [SQL Statements](./statements/index.mdx)
+- [Query Syntax](./query-syntax/index.mdx)
+- [Data Types](./data-types/index.mdx)
+- [Expressions](./expressions/index.mdx)
+- [Functions](./functions/index.mdx)
+- [Indexes](./indexes/index.mdx)
+- [Constraints](./constraints.mdx)
+- [System Tables](./system-tables/index.mdx)
+
+:::

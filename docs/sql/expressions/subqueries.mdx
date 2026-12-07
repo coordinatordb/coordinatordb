@@ -1,0 +1,163 @@
+---
+title: "Subqueries"
+description: "Use scalar subqueries, derived tables, IN subqueries, and EXISTS predicates."
+language: en
+navigation:
+  group: "SQL Expressions"
+  order: 136
+  label: "Subqueries"
+related:
+  - ./in.mdx
+  - ../query-syntax/with.mdx
+  - ../query-syntax/from.mdx
+  - ../statements/select.mdx
+---
+
+# Subqueries
+
+A subquery is a `SELECT` statement nested inside another query. CoordinatorDB supports scalar subqueries, derived tables in `FROM`, `[NOT] IN` subqueries, and `[NOT] EXISTS` predicates, both uncorrelated and correlated. `LATERAL` subqueries are not supported.
+
+## Examples
+
+### Sample data
+
+Create and populate `users` and `orders` tables used by the queries below:
+
+```sql
+CREATE TABLE users (id UInt64, name String, country String) ORDER BY id;
+CREATE TABLE orders (id UInt64, user_id UInt64, amount Int64) ORDER BY id;
+
+INSERT INTO users VALUES (1, 'Alice', 'DE'), (2, 'Bob', 'US'), (3, 'Carol', 'DE');
+INSERT INTO orders VALUES (101, 1, 100), (102, 1, 200), (103, 2, 60);
+```
+
+### Derived table (`FROM` subquery)
+
+Use a subquery in `FROM` as an inline table, optionally renaming both the table and its output columns:
+
+```sql
+SELECT user_id, total
+FROM (
+    SELECT user_id, sum(amount) AS total
+    FROM orders
+    GROUP BY user_id
+) AS totals
+WHERE total > 100;
+```
+
+::: sql-output
+| user_id | total |
+| ---: | ---: |
+| 1 | 300 |
+:::
+
+```sql
+-- Rename derived table columns with AS alias(col1, col2)
+SELECT k, v
+FROM (SELECT 1, 'a' UNION ALL SELECT 2, 'b') AS pairs(k, v)
+ORDER BY k;
+```
+
+::: sql-output
+| k | v |
+| ---: | --- |
+| 1 | a |
+| 2 | b |
+:::
+
+### Scalar subquery
+
+Use a single-column subquery anywhere a scalar expression is allowed:
+
+```sql
+SELECT
+    id,
+    amount,
+    amount - (SELECT avg(amount) FROM orders) AS diff_from_avg
+FROM orders
+ORDER BY id;
+```
+
+::: sql-output
+| id | amount | diff_from_avg |
+| ---: | ---: | ---: |
+| 101 | 100 | -20 |
+| 102 | 200 | 80 |
+| 103 | 60 | -60 |
+:::
+
+### `EXISTS` and `NOT EXISTS`
+
+Test whether a subquery produces at least one row (commonly correlated with the outer query):
+
+```sql
+SELECT u.id, u.name
+FROM users AS u
+WHERE EXISTS (
+    SELECT 1 FROM orders AS o WHERE o.user_id = u.id
+)
+ORDER BY u.id;
+```
+
+::: sql-output
+| id | name |
+| ---: | --- |
+| 1 | Alice |
+| 2 | Bob |
+:::
+
+### `IN` and `NOT IN` subqueries
+
+Test membership of a single value or a multi-column tuple against subquery rows:
+
+```sql
+SELECT id, amount
+FROM orders
+WHERE user_id IN (SELECT id FROM users WHERE country = 'DE')
+ORDER BY id;
+```
+
+::: sql-output
+| id | amount |
+| ---: | ---: |
+| 101 | 100 |
+| 102 | 200 |
+:::
+
+```sql
+SELECT id
+FROM orders
+WHERE (user_id, amount) IN (SELECT id, 100 FROM users WHERE country = 'DE')
+ORDER BY id;
+```
+
+::: sql-output
+| id |
+| ---: |
+| 101 |
+:::
+
+## Subquery types and semantics
+
+| Form | Column Requirement | Return Type | Empty Result Behavior |
+|---|---|---|---|
+| Derived table `FROM (SELECT ...) [AS t[(c1, ...)]]` | Any number of columns | Table relation | 0 rows |
+| Scalar subquery `(SELECT ...)` | Exactly 1 column (`COLUMN_COUNT_MISMATCH` otherwise) | `Nullable(T)` (or `T` if non-nullable-only) | Returns `NULL`; if `T` cannot hold `NULL` (e.g. `Array`, `Map`), raises `INCORRECT_RESULT_OF_SCALAR_SUBQUERY` |
+| `EXISTS (SELECT ...)` | Any number of columns (column values are ignored) | `UInt8` (`1` or `0`) | `0` (`NOT EXISTS` returns `1`) |
+| `x [NOT] IN (SELECT ...)` | Exactly 1 column (or `N` columns for an `N`-tuple subject) | `UInt8` (or `Nullable(UInt8)` if `x` is `Nullable`) | `0` for `IN`, `1` for `NOT IN` (or `NULL` if `x` is `NULL`) |
+
+### Important scalar subquery behavior
+
+- A scalar subquery returns the first column of its first row and stops pulling additional rows right away. Add an explicit `ORDER BY` (and `LIMIT 1`) whenever the subquery can match multiple rows and you need a deterministic result.
+- If a scalar subquery returns no rows and its column type cannot be wrapped in `Nullable` (such as `Array(T)` or `Map(K, V)`), execution fails with `INCORRECT_RESULT_OF_SCALAR_SUBQUERY`.
+
+## Correlated subqueries and caching
+
+CoordinatorDB detects automatically whether an expression subquery references columns from an enclosing query:
+
+- Uncorrelated subqueries evaluate once per statement and cache their result in memory (counted toward `max_query_memory`). `IN (SELECT ...)` subqueries build a hash set for O(1) lookups; `EXISTS` stops at the first matching row.
+- Correlated subqueries are memoized per distinct tuple of referenced outer column values on deterministic read-only queries. Queries using volatile functions, `INSERT` sources, or recursive CTE working tables skip memoization and re-evaluate per outer row.
+- Filters or projections containing subqueries evaluate on the statement thread, while the underlying table scans can still run across multiple worker threads.
+- In a post-aggregate clause (`SELECT` list or `HAVING` of an aggregate query), a correlated subquery may reference only that aggregate query's own `GROUP BY` columns. Referencing non-grouped outer columns or columns from a further-outer query fails with `UNSUPPORTED_FEATURE`.
+
+> Subqueries are not allowed inside column `DEFAULT` expressions, `REALIZED` or `ALIAS` generated column definitions, column `TTL` expressions, or data skipping index definitions (`INVALID_DEFINITION`). `LATERAL` subqueries are not supported.

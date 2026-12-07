@@ -1,0 +1,103 @@
+---
+title: "EXPLAIN Statement"
+description: "Inspect query plans, granule pruning, projections, and vector or full-text search strategies with EXPLAIN."
+language: en
+navigation:
+  group: "SQL Statements"
+  order: 83
+  label: "EXPLAIN"
+related:
+  - ../../guides/performance/explain.mdx
+  - ../indexes/index.mdx
+  - ../../guides/search/vector-search.mdx
+  - ../../guides/search/hybrid-search.mdx
+---
+
+# EXPLAIN Statement
+
+The `EXPLAIN` statement displays how CoordinatorDB plans to execute a query, including scan inputs, primary-key and data skipping index granule pruning, projection usage, and vector or full-text search stages.
+
+## Examples
+
+Inspect a filtered scan with a data skipping index:
+
+```sql
+CREATE TABLE orders (
+    id UInt64,
+    status String,
+    amount Int64,
+    INDEX idx_amount amount TYPE minmax
+) ORDER BY id;
+
+INSERT INTO orders VALUES
+    (1, 'paid', 150),
+    (2, 'new',   40),
+    (3, 'paid', 220);
+
+EXPLAIN SELECT id, amount
+FROM orders
+WHERE amount > 100;
+```
+
+::: sql-output EXPLAIN Output
+```text
+Output: id, amount
+
+Read from orders
+Index orders.idx_amount: granules 1 -> 1
+```
+:::
+
+Inspect a vector similarity search plan:
+
+```sql
+CREATE TABLE docs (
+    id UInt64,
+    title String,
+    vec Array(Float32),
+    INDEX idx_vec vec TYPE vector_similarity('hnsw', 'cosine_distance', 3)
+) ORDER BY id;
+
+INSERT INTO docs VALUES
+    (1, 'Search',  [1.0, 0.0, 0.0]),
+    (2, 'Vectors', [0.9, 0.1, 0.0]),
+    (3, 'Billing', [0.0, 0.0, 1.0]);
+
+EXPLAIN
+SELECT id, title
+FROM docs
+ORDER BY cosine_distance(vec, [1.0, 0.0, 0.0])
+LIMIT 2;
+```
+
+::: sql-output EXPLAIN Output
+```text
+Output: id, title
+
+Sort
+Read from docs
+Vector index docs.idx_vec: candidates 2, rescored 2, rows after post-filter 2, materialization granules 1, search rounds 1
+```
+:::
+
+## Syntax
+
+```sql
+EXPLAIN select_stmt
+```
+
+`EXPLAIN` only accepts a `SELECT` query; passing a non-`SELECT` statement fails with `UNSUPPORTED_FEATURE`. Plain `EXPLAIN` is the only supported form (`EXPLAIN QUERY PLAN` is rejected).
+
+You can also use `(EXPLAIN SELECT ...)` as a parenthesized subquery source inside a `FROM` clause when you want to filter or count lines of a query plan in SQL.
+
+## What `EXPLAIN` reports
+
+| Section | Meaning |
+| --- | --- |
+| Scan inputs and projections | Which table parts, projections, and columns are read |
+| Primary-key and skipping pruning | Candidate granules before and after each data skipping index, including granules that must be read because index blocks are absent or stale |
+| Vector search (`HNSW`) | Filter strategy (`auto`, `prefilter`, or `postfilter`), estimated filter selectivity, search rounds, approximate candidates, exact rescoring count, rows after post-filter, and selected materialization granules |
+| `QBit` search | Selected bit-plane precision and candidate limit |
+| Full-text (`bm25`) and hybrid search | Candidate counts, post-filter survivors, materialization granules, and reciprocal-rank fusion (`Fusion: reciprocal rank`) |
+
+For `HNSW` top-k queries, `EXPLAIN` runs the candidate phases so it can report exact candidate and granule counts while reading full output columns only for the final top-k winners.

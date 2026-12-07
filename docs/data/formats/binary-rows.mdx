@@ -1,0 +1,99 @@
+---
+title: "Binary Rows Formats"
+description: "Read and write binary_rows, binary_rows_with_column_names, and binary_rows_with_column_names_and_types row-encoded payloads."
+language: en
+navigation:
+  group: "Data Formats"
+  order: 35
+  label: "Binary Rows"
+related:
+  - ./binary-column-blocks.mdx
+  - ./message-pack.mdx
+  - ./index.mdx
+  - ../insert.mdx
+---
+
+# Binary Rows Formats
+
+The binary rows family packs values tightly in row-major order without text formatting or field delimiters. Three variants control whether a binary header precedes the rows:
+
+| Format | Input | Output | Schema Inference | Header Contents |
+|---|:---:|:---:|:---:|---|
+| `binary_rows` | Yes | No | No | None (requires explicit schema) |
+| `binary_rows_with_column_names` | Yes | Yes | No | LEB128 column count + column names |
+| `binary_rows_with_column_names_and_types` | Yes | Yes | Yes | LEB128 column count + column names + SQL type names |
+
+## Quick examples
+
+First, create and populate a sample `users` table:
+
+```sql
+CREATE TABLE users (
+    id Int32,
+    name Nullable(String)
+) ORDER BY id;
+
+INSERT INTO users VALUES
+    (1, 'Ada'),
+    (2, 'Grace'),
+    (3, NULL);
+```
+
+Export query results with names and types embedded in the binary header:
+
+```console
+coordinator-db \
+  --query "SELECT id, name FROM users ORDER BY id FORMAT binary_rows_with_column_names_and_types" \
+  > users.bin
+```
+
+Query that file back with automatic schema inference:
+
+```sql
+SELECT *
+FROM file('users.bin', 'binary_rows_with_column_names_and_types');
+```
+
+Read a headerless `binary_rows` file by supplying an explicit structure:
+
+```sql
+SELECT *
+FROM file('raw.rowbinary', 'binary_rows', 'id Int32, name Nullable(String)');
+```
+
+Stream rows into a table over HTTP:
+
+```console
+curl -X POST --data-binary @users.bin \
+  "http://127.0.0.1:24702/?query=INSERT%20INTO%20users%20FORMAT%20binary_rows_with_column_names_and_types"
+```
+
+## Wire encoding
+
+### Header (header variants only)
+
+When using `binary_rows_with_column_names` or `binary_rows_with_column_names_and_types`, the stream starts with:
+
+1. `column_count`: unsigned LEB128 varint.
+2. `column_count` length-prefixed UTF-8 column names (`LEB128 length` + bytes).
+3. For `binary_rows_with_column_names_and_types` only: `column_count` length-prefixed UTF-8 SQL type names (for example, `Int32`, `Nullable(String)`).
+
+### Row values
+
+Rows follow immediately with no per-row length prefix or separator. Each column value uses the binary layout for its SQL type:
+
+- Fixed-width integers, floats, dates, timestamps, and `IPv4` are written as raw little-endian bytes.
+- `IPv6` is written as 16 bytes in big-endian (network byte order).
+- `UUID` is written as its high 64 bits in little-endian followed by its low 64 bits in little-endian.
+- `FixedString(N)` is written as `N` raw bytes with no length prefix.
+- `String` is written as an unsigned LEB128 byte length followed by raw bytes.
+- `Nullable(T)` is written as a 1-byte null flag (`1` for `NULL`, or `0` followed by the encoded `T` value).
+- `Array(T)` is written as an unsigned LEB128 element count followed by each encoded element.
+
+## Input and output notes
+
+Headerless `binary_rows` is input-only. It requires an explicit `structure` in `file()`, `url()`, or `format()`, or a target table schema in `INSERT INTO ... FORMAT binary_rows`. Recognized extensions for format detection are `.bin` and `.rowbinary`.
+
+When reading `binary_rows_with_column_names` or `binary_rows_with_column_names_and_types` with an explicit structure or target table, header names map input columns to target positions in any order, and the header must match the exact set of target columns.
+
+Both output variants use `application/octet-stream` over HTTP and are non-TTY binary formats, so redirect CLI stdout to a file or pipe. Truncated streams that end mid-header or mid-row fail with `ATTEMPT_TO_READ_AFTER_EOF`.

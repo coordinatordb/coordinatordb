@@ -1,0 +1,211 @@
+---
+title: "Reading EXPLAIN Output"
+template: guide
+difficulty: intermediate
+description: "Interpret EXPLAIN plans to verify granule pruning, projection usage, and vector or full-text search execution."
+language: en
+navigation:
+  group: "Performance Guides"
+  order: 60
+  label: "Reading EXPLAIN"
+related:
+  - ../../sql/statements/explain.mdx
+  - ./indexing.mdx
+  - ../search/vector-search.mdx
+  - ../search/full-text-search.mdx
+  - ../search/hybrid-search.mdx
+---
+
+# Reading EXPLAIN Output
+
+`EXPLAIN SELECT ...` compiles a query and probes the current storage snapshot without returning full table rows. Use it to verify that your sorting key, data skipping indexes, projections, and search indexes are actually reducing I/O.
+
+## Basic plan structure
+
+First, create and populate a sample `events` table with a `bloom_filter` data skipping index:
+
+```sql
+CREATE TABLE events (
+    tenant_id UInt64,
+    category String,
+    status String,
+    INDEX idx_status status TYPE bloom_filter GRANULARITY 1
+) ENGINE = MergeColumns ORDER BY (tenant_id, category);
+```
+
+```sql
+INSERT INTO events VALUES
+    (42, 'auth', 'error'),
+    (42, 'billing', 'ok'),
+    (42, 'billing', 'error'),
+    (7, 'auth', 'ok');
+```
+
+Now inspect the compiled query plan with `EXPLAIN`:
+
+```sql
+EXPLAIN
+SELECT category, count()
+FROM events
+WHERE tenant_id = 42 AND status = 'error'
+GROUP BY category
+ORDER BY count() DESC
+LIMIT 10;
+```
+
+Example output on a multi-granule table:
+
+::: sql-output EXPLAIN Output
+```text
+Output: category, count()
+
+Sort
+Aggregate
+Filter
+  Filter column: (tenant_id = 42) AND (status = 'error')
+Read from events
+Index events.idx_status: granules 128 -> 9
+```
+:::
+
+Read the plan from bottom to top: data flows from `Read from events` upward through `Filter`, `Aggregate`, and `Sort` to `Output`.
+
+### Common plan nodes
+
+| Line | Meaning |
+|---|---|
+| `Output: col1, col2` | Final output column names produced by the query. |
+| `Read from <table>` | Base table scan (`MergeColumns` or `Memory`). |
+| `Read from system.<table>` | Virtual system table scan. |
+| `ReadFromTableFunction` | Scan over a table function (`file()`, `url()`, `numbers()`, `dictionary()`, etc.). |
+| `ReadFromSystemOne` | Constant `SELECT` with no `FROM` clause. |
+| `Filter` / `Filter column: ...` | Row filter predicate applied to the scan. |
+| `Aggregate` | `GROUP BY` or whole-table aggregation. |
+| `Fusion: reciprocal rank` | Printed right above `Aggregate` when combining ranked branches via `rrf_score()`. |
+| `Sort` | Full sort or bounded Top-N sort (`ORDER BY`). |
+| `Distinct` | Deduplication (`SELECT DISTINCT` or aggregate-free `GROUP BY`). |
+| `Window` | Window function evaluation (`OVER (...)`). |
+| `Join` | Join between its two child subtrees (left, then right). |
+| `Set operation` | `UNION ALL`, `UNION DISTINCT`, `INTERSECT`, or `EXCEPT`. |
+| `Subquery` / `Read CTE` | Subquery plan or reference to a cached or recursive CTE. |
+
+## Checking data skipping index pruning
+
+For every data skipping index applied to a `MergeColumns` scan, `EXPLAIN` appends a live snapshot line:
+
+::: sql-output EXPLAIN Output
+```text
+Index events.idx_status: granules 128 -> 9
+```
+:::
+
+The first number (`128`) is the count of candidate granules remaining before this index ran (after primary-key range pruning and earlier indexes). The second number (`9`) is how many granules still have to be read after this index pruned non-matching index blocks.
+
+### Diagnosing poor pruning
+
+If `granules 128 -> 128` shows little or no reduction, check four common causes:
+
+1. New indexes do not cover older parts until you run `CHANGE TABLE <table> REALIZE INDEX <name>`. Missing or stale index blocks always survive pruning so results stay exact.
+2. The query predicate must match the indexed expression (for example, `lower(message) = 'timeout'` for an index on `lower(message)`).
+3. For `minmax`, coarse `GRANULARITY` or randomly scattered values make every block span the full range. Try `bloom_filter` for equality lookups or lower `GRANULARITY`.
+4. For `set(N)`, any index block holding more than `N` distinct values saturates and stops skipping.
+
+## Checking projection usage
+
+When a query matches a table projection (either a re-sorted layout or a pre-aggregated projection), `EXPLAIN` prints how many active data parts use each layout:
+
+::: sql-output EXPLAIN Output
+```text
+Projection orders.by_customer: 6 parts
+Base layout orders: 1 part
+```
+:::
+
+- `Projection orders.by_customer: 6 parts` confirms those 6 parts are served directly from the projection.
+- `Base layout orders: 1 part` indicates 1 older part does not yet contain that projection. Run `CHANGE TABLE orders REALIZE PROJECTION by_customer` to build it across all parts.
+
+## Checking vector, full-text, and QBit search plans
+
+For recognized `vector_similarity` and `full_text` top-k queries, `EXPLAIN` executes the candidate-selection phase on the current snapshot and prints exact execution statistics without reading full non-search output columns.
+
+First, create and populate a sample `documents` table with `full_text` and 3-dimensional `vector_similarity` indexes:
+
+```sql
+CREATE TABLE documents (
+    id UInt64,
+    category String,
+    title String,
+    content String,
+    embedding Array(Float32),
+    INDEX content_ft content TYPE full_text('simple'),
+    INDEX embedding_hnsw embedding TYPE vector_similarity('hnsw', 'cosine_distance', 3)
+) ENGINE = MergeColumns ORDER BY id;
+```
+
+```sql
+INSERT INTO documents VALUES
+    (1, 'engineering', 'Columnar Storage', 'CoordinatorDB is a fast columnar database.', [0.10, -0.05, 0.90]),
+    (2, 'engineering', 'Vector Search', 'HNSW graphs accelerate vector retrieval.', [0.15, -0.02, 0.85]),
+    (3, 'product', 'Release Notes', 'New dashboard widgets are available.', [0.90, 0.30, -0.10]);
+```
+
+Inspect a filtered vector similarity plan:
+
+```sql
+EXPLAIN
+SELECT id, title
+FROM documents
+WHERE category = 'engineering'
+ORDER BY cosine_distance(embedding, [0.12, -0.04, 0.88]) ASC
+LIMIT 10;
+```
+
+Example vector index output on a larger table:
+
+::: sql-output EXPLAIN Output
+```text
+Output: id, title
+
+Sort
+Filter
+  Filter column: category = 'engineering'
+Read from documents
+Vector index documents.embedding_hnsw: candidates 128, rescored 128, rows after post-filter 14, materialization granules 10, search rounds 1, estimated selectivity 0.184000
+```
+:::
+
+When `'auto'` estimates selectivity at `<= 1%` (or when `vector_search_filter_strategy = 'prefilter'`), the probe line switches to `Exact vector scan`:
+
+::: sql-output EXPLAIN Output
+```text
+Exact vector scan documents.embedding_hnsw: candidates 42, rescored 42, rows after post-filter 42, materialization granules 6, search rounds 1, estimated selectivity 0.004200
+```
+:::
+
+For `full_text` BM25 queries:
+
+::: sql-output EXPLAIN Output
+```text
+Full-text index documents.content_ft: candidates 85, rescored 85, rows after post-filter 22, materialization granules 9, search rounds 1
+```
+:::
+
+For `QBit` bit-plane searches, the label prints `<table>.QBit.<precision>` with the requested bit-plane precision:
+
+::: sql-output EXPLAIN Output
+```text
+Vector index embeddings_qbit.QBit.8: candidates 10 (from 64 granules)
+```
+:::
+
+### Interpreting search probe metrics
+
+| Metric | What it tells you |
+|---|---|
+| `Vector index` vs. `Exact vector scan` | Whether HNSW graph traversal or exact prefiltered scanning executed. |
+| `candidates` | Total candidate row IDs retrieved across index blocks. |
+| `rescored` | Candidates scored with exact full-precision distance or global BM25 statistics. |
+| `rows after post-filter` | Candidates that passed the `WHERE` predicate before final `LIMIT`. |
+| `materialization granules` | Distinct granules read in the final late-materialization pass to fetch output columns. |
+| `search rounds` | Number of ANN expansion rounds under `'auto'`. Values `> 1` mean initial rounds returned fewer than `LIMIT` matching rows and automatically doubled the candidate pool. |
+| `estimated selectivity` | Snapshot-sampled fraction of rows matching `WHERE` (`0.0` to `1.0`) used by `'auto'` strategy selection. |

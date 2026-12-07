@@ -1,0 +1,105 @@
+---
+title: "MessagePack Format"
+description: "Read and write row-array MessagePack payloads using the message_pack format and its schema options."
+language: en
+navigation:
+  group: "Data Formats"
+  order: 33
+  label: "MessagePack"
+related:
+  - ./binary-rows.mdx
+  - ./protobuf.mdx
+  - ./index.mdx
+  - ../../operations/configuration/query-settings.mdx
+---
+
+# MessagePack Format
+
+The `message_pack` format encodes each row as one MessagePack array of typed scalar and nested values, concatenated back-to-back without an outer container. It supports input, output, automatic schema inference, and streaming insertion.
+
+## Quick examples
+
+First, create and populate a sample `users` table:
+
+```sql
+CREATE TABLE users (
+    id UInt64,
+    name String
+) ORDER BY id;
+
+INSERT INTO users VALUES
+    (1, 'Ada'),
+    (2, 'Grace');
+```
+
+Export query results to a MessagePack file:
+
+```console
+coordinator-db --query "SELECT id, name FROM users ORDER BY id FORMAT message_pack" > users.msgpack
+```
+
+Query a local `.msgpack` file with automatic schema inference:
+
+```sql
+SELECT *
+FROM file('users.msgpack')
+LIMIT 10;
+```
+
+Parse inline MessagePack bytes with `format()`:
+
+```sql
+SELECT *
+FROM format('message_pack', 'id UInt8', x'9101');
+```
+
+::: sql-output
+| id |
+| ---: |
+| 1 |
+:::
+
+Stream MessagePack rows into `users` from stdin:
+
+```console
+cat users.msgpack | coordinator-db --query "INSERT INTO users FORMAT message_pack"
+```
+
+## Capabilities
+
+| Property | Value |
+|---|---|
+| Input / Output | Both |
+| Schema inference | Yes (infers `c1`, `c2`, ... from row arrays) |
+| Appendable | Yes |
+| HTTP `Content-Type` | `application/octet-stream` |
+| Recognized file extensions | `.msgpk`, `.msgpack` (plus `.gz` / `.zst` variants) |
+
+## Format settings
+
+| Setting | Values | Default | Description |
+|---|---|---|---|
+| `messagepack_columns_per_row` | Integer `>= 0` | `0` | Expected number of columns per MessagePack row array. When nonzero, every decoded row (and any explicit schema) must have exactly this many elements; `0` uses the explicit schema width or the first row's width during inference. |
+| `messagepack_uuid_format` | `'EXT'`, `'STRING'` | `'EXT'` | Controls how `UUID` columns are encoded on output: `'EXT'` writes MessagePack extension type `2` (16 raw bytes), while `'STRING'` writes canonical hyphenated UUID text. |
+
+Example setting `messagepack_columns_per_row` in SQL or `messagepack_uuid_format` on the CLI:
+
+```sql
+SELECT *
+FROM file('users.msgpack', 'message_pack')
+SETTINGS messagepack_columns_per_row = 2;
+```
+
+```console
+coordinator-db --messagepack_uuid_format STRING --query "SELECT generate_uuid_v4() FORMAT message_pack" > ids.msgpack
+```
+
+## Encoding and type rules
+
+Every row is a MessagePack array (`fixarray`, `array16`, or `array32`) whose elements match the columns in order. Values may nest up to 64 levels (`Array`, `Map`, `Tuple`, `Nested`). Records over the 16 MiB input record limit or containing the reserved `0xc1` marker fail with `FORMAT_ERROR`.
+
+On input, `UUID` columns accept three encodings: MessagePack extension type `2` (16 big-endian bytes), canonical hyphenated UUID strings, or 16-byte binary values. Unknown MessagePack extension types fail with `UNSUPPORTED_FEATURE`.
+
+During schema inference, MessagePack booleans infer as `Nullable(UInt8)`. Schema inference on an empty stream returns `CANNOT_EXTRACT_TABLE_STRUCTURE`, so pass an explicit `structure` when inputs may be empty.
+
+CoordinatorDB types not supported by `message_pack` fail with `UNSUPPORTED_FEATURE`: `Time`, `Time64`, `Interval`, `BFloat16`, `Variant`, `Dynamic`, `JSON`, `AggregateFunction`, and `QBit`. Because `message_pack` output is binary, redirect CLI stdout to a file or pipe.

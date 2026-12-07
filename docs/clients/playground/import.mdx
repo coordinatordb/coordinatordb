@@ -1,0 +1,103 @@
+---
+title: "Importing Files in Playground"
+description: "Upload CSV, TSV, JSON Lines, Arrow, Parquet, MessagePack, and NumPy files to create user-private tables automatically."
+language: en
+navigation:
+  group: "Clients & Interfaces"
+  order: 14
+  label: "Importing Files"
+related:
+  - ./index.mdx
+  - ../cli/commands.mdx
+  - ../http/api.mdx
+  - ../../data/formats/index.mdx
+  - ../../data/sources/files.mdx
+---
+
+# Importing Files in Playground
+
+Playground lets you upload local files (through the Import button or drag and drop) and creates a CoordinatorDB table for each file automatically using schema inference.
+
+## How import works
+
+1. Click Import in the Playground header to open the file picker (multiple files are supported), or drag and drop files or entire directories onto the terminal pane.
+2. Playground streams each file to `POST /play/files?name=<relative_path>`. The server validates the filename and format, writes the stream to disk, and returns an opaque upload identifier along with an `import <id>` command.
+3. Playground runs `import <id>` in your active console session. The server executes `CREATE TABLE "<name>" AS SELECT * FROM file(...)` on that native session, using your current database, session settings, and user privileges, and prints the resulting table name:
+
+::: sql-output Console Output
+```text
+Registered: orders.csv (4210 bytes)
+Creating table from: orders.csv
+Created table orders.
+```
+:::
+
+Once `import` creates `orders`, you can inspect its columns with `DESCRIBE orders` and query it immediately. To test the query below without uploading a file first, create and populate the same `orders` table directly:
+
+```sql
+CREATE TABLE IF NOT EXISTS orders (
+    id UInt64,
+    customer String,
+    amount Float64
+) ORDER BY id;
+
+INSERT INTO orders VALUES
+    (1, 'Alice', 49.95),
+    (2, 'Bob', 120.00);
+```
+
+```sql
+SELECT * FROM orders ORDER BY id;
+```
+
+::: sql-output
+| id | customer | amount |
+| ---: | --- | ---: |
+| 1 | Alice | 49.95 |
+| 2 | Bob | 120 |
+:::
+
+## Supported formats and compression
+
+Playground import uses an allow-list of 8 formats that support automatic schema inference, matched by file extension:
+
+| Format | Extensions | Notes |
+| --- | --- | --- |
+| `csv` | `.csv` | Upgraded to `csv_with_column_names` when treating the first row as identifier-like column headers improves inferred column types. |
+| `tsv` | `.tsv`, `.tab` | Upgraded to `tsv_with_column_names` under the same header heuristic. |
+| `json_lines` | `.json`, `.jsonl`, `.ndjson` | One JSON object per line. |
+| `arrow_file` | `.arrow` | Seekable Apache Arrow IPC file. |
+| `arrow_stream` | `.arrowstream` | Apache Arrow IPC stream. |
+| `parquet` | `.parquet` | Apache Parquet file. |
+| `message_pack` | `.msgpk`, `.msgpack` | MessagePack row arrays. |
+| `numpy` | `.npy` | Single-column NumPy `.npy` array. |
+
+Optional `.gz` (gzip) or `.zst` (zstd) compression suffixes after the format extension (such as `events.csv.gz` or `logs.jsonl.zst`) are detected and decompressed automatically during schema inference and table creation.
+
+> Recognized input extensions outside the 8-format allow-list (`.bin` and `.rowbinary` for `binary_rows`, `.native` for `binary_column_blocks`, `.pb` and `.protobuf` for `protobuf`, and `.values` for `sql_values`) fail upload with `UNSUPPORTED_FEATURE`. Unrecognized file extensions fail with `INVALID_ARGUMENT`. Use SQL `file()` or streaming `INSERT` for those formats.
+
+## Table naming and collision handling
+
+- The base table name comes from the filename stem after stripping any `.gz`/`.zst` and format extension. Non-alphanumeric characters become `_`, empty stems become `imported_data`, and stems starting with a digit receive a leading `_`.
+- Existing files are never overwritten: uploading a duplicate filename saves the new file with a `-1`, `-2`, ... suffix.
+- Existing tables are never overwritten: if a table with the derived name already exists in the current database, `import` appends `_1`, `_2`, ... and prints the final table name.
+
+## Isolation, size limits, and lifecycle
+
+Uploaded files are stored outside the database data directory in the OS temp directory at `<temp_dir>/coordinatordb-playground-files-<hash>/.playground/<user_id>/`. Storage is isolated per user so each account can list, download, import, and delete only its own files. Path traversal (`..`), backslashes, symlinks, and control characters are rejected.
+
+`<http><max_playground_file_size>` in `config.xml` controls the maximum upload size (default `1G`, or 1 GiB). Streaming enforces that cap on the fly and aborts oversized uploads with `REQUEST_TOO_LARGE`.
+
+If `import` fails (empty file, schema inference error, parse error, or missing privileges), the server deletes the newly uploaded file and leaves no partial table behind. Pending uploads that are never imported expire after `30 minutes`. Once `import` succeeds, the uploaded file and the created table are completely independent: deleting the file leaves the table intact, and dropping the table leaves the file intact.
+
+## Managing uploaded files
+
+After an upload, Playground prints clickable terminal links for your registered files (`✕` deletes the file; clicking the filename downloads it). You can also manage files programmatically through the browser console helpers or HTTP routes:
+
+| Browser helper | HTTP endpoint | Action |
+| --- | --- | --- |
+| `window.filesAdd()` | `POST /play/files?name=<path>` | Open picker / upload a file. |
+| `window.filesList()` | `GET /play/files` | List your uploaded files and byte sizes. |
+| `window.filesDownload(name)` | `GET /play/files/content?name=<path>` | Stream-download an uploaded file. |
+| `window.filesDrop(name)` | `DELETE /play/files?name=<path>` | Delete one uploaded file (table unchanged). |
+| `window.filesDropAll()` | `DELETE /play/files` | Delete all of your uploaded files (tables unchanged). |

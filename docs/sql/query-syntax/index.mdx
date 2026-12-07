@@ -1,0 +1,139 @@
+---
+title: "Query Syntax Overview"
+description: "Clause order and structure of SELECT queries, CTEs, joins, grouping, windows, and set operations."
+language: en
+navigation:
+  group: "SQL Query Syntax"
+  order: 90
+  label: "Query Syntax"
+related:
+  - ../statements/select.mdx
+  - ../dialect/order-preservation.mdx
+  - ../../operations/configuration/query-settings.mdx
+  - ../expressions/index.mdx
+---
+
+# Query Syntax Overview
+
+A `SELECT` query reads rows from tables, views, subqueries, table functions, or inline `VALUES`, transforms and filters them, and returns typed result columns. CoordinatorDB supports standard analytical SQL clauses, common table expressions (including `WITH RECURSIVE`), window functions, conditional aggregate filters, set operations, and per-query `SETTINGS`.
+
+## Full query structure
+
+```sql
+[WITH [RECURSIVE] cte_name [(col1, col2, ...)] AS [REALIZED] (select_stmt), ...]
+SELECT [DISTINCT | ALL] select_list
+[FROM table_or_join]
+[WHERE condition]
+[GROUP BY grouping_expr, ...]
+[HAVING group_condition]
+[WINDOW window_name AS (window_spec), ...]
+[ORDER BY sort_expr [ASC | DESC] [NULLS FIRST | LAST] [COLLATE 'locale'], ...]
+[LIMIT count [OFFSET skip] | LIMIT skip, count | OFFSET skip]
+[SETTINGS setting_name = value, ...]
+```
+
+An inline `VALUES` clause can also construct rows inside `INSERT`, parenthesized queries (`(VALUES ...)` and `FROM (VALUES ...)`), CTEs, or set-operation arms (bare top-level `VALUES` without parentheses is rejected by the parser):
+
+```sql
+(VALUES (expr1, expr2), (expr3, expr4))
+```
+
+## Example
+
+```sql
+CREATE TABLE orders (
+    id UInt64,
+    country String,
+    status String,
+    amount Int64
+)
+ORDER BY id;
+
+INSERT INTO orders VALUES
+    (1, 'US', 'paid',     120),
+    (2, 'US', 'paid',     200),
+    (3, 'DE', 'refunded',  50),
+    (4, 'DE', 'paid',     180);
+```
+
+```sql
+SELECT
+    country,
+    count() AS orders,
+    sum(amount) AS revenue
+FROM orders
+WHERE status = 'paid'
+GROUP BY country
+ORDER BY revenue DESC
+LIMIT 5;
+```
+
+::: sql-output
+| country | orders | revenue |
+| --- | ---: | ---: |
+| US | 2 | 320 |
+| DE | 1 | 180 |
+:::
+
+## Logical evaluation order
+
+Clauses are written in standard SQL order and evaluated in this sequence:
+
+```mermaid
+flowchart TD
+    accTitle: Logical evaluation order of SELECT query clauses
+    accDescr: SQL clauses evaluate across three stages: first WITH, FROM/JOIN, and WHERE; then GROUP BY, HAVING, WINDOW, SELECT, and DISTINCT; finally per-arm ORDER BY and LIMIT/OFFSET, followed by set operations (INTERSECT, UNION, EXCEPT).
+    subgraph Stage1["1. Sources and Row Filtering"]
+        direction LR
+        With("WITH<br/>CTEs") --> From("FROM / JOIN<br/>Read & join")
+        From --> Where("WHERE<br/>PK pruning & PREWHERE")
+    end
+    subgraph Stage2["2. Grouping, Windows, and Projection"]
+        direction LR
+        GroupBy("GROUP BY<br/>& FILTER") --> Having("HAVING<br/>Filter groups")
+        Having --> Window("WINDOW<br/>OVER (...)")
+        Window --> Select("SELECT<br/>Expressions")
+        Select --> Distinct("DISTINCT<br/>Deduplicate")
+    end
+    subgraph Stage3["3. Per-Arm Slicing and Combining"]
+        direction LR
+        OrderBy("ORDER BY<br/>Sort arm rows") --> Limit("LIMIT / OFFSET<br/>Slice arm output")
+        Limit --> SetOps("Set operations<br/>INTERSECT, UNION, EXCEPT")
+    end
+    Stage1 --> Stage2
+    Stage2 --> Stage3
+```
+
+1. `WITH` defines common table expressions visible to the query body.
+2. `FROM` reads sources and applies `JOIN` operators.
+3. `WHERE` filters input rows, with automatic primary-key range pruning and `PREWHERE` pushdown on `MergeColumns` tables.
+4. `GROUP BY` partitions rows into groups and computes aggregates (including any `FILTER (WHERE ...)` predicates).
+5. `HAVING` filters the resulting groups.
+6. `WINDOW` and `OVER (...)` evaluate window functions over the post-filter or post-aggregate rows.
+7. `SELECT` computes output expressions and aliases.
+8. `DISTINCT` removes duplicate output rows.
+9. `ORDER BY` sorts the rows of the current query arm.
+10. `LIMIT` and `OFFSET` slice the arm's output.
+11. Set operations (`INTERSECT`, `UNION`, `EXCEPT`) combine multiple query arms.
+
+> In compound queries (`UNION ALL`, `UNION DISTINCT`, `INTERSECT`, `EXCEPT`), `ORDER BY` and `LIMIT` belong to the individual query arm they follow. To sort or limit the combined result, wrap the compound query in a subquery: `SELECT * FROM (... UNION ALL ...) ORDER BY ... LIMIT ...`.
+
+> `SETTINGS` is only accepted on top-level `SELECT` statements. It is not allowed inside subqueries, CTE bodies, views, or `INSERT ... SELECT` sources.
+
+## Query clauses
+
+| Clause | Purpose | Reference |
+| --- | --- | --- |
+| `SELECT` | Choose output expressions, wildcards, aliases, and `DISTINCT` | [SELECT Clause](./select.mdx) |
+| `FROM` | Read tables, views, subqueries, and table functions | [FROM Clause](./from.mdx) |
+| `JOIN` | Combine sources with `INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `SEMI`, `ANTI`, and `NATURAL` joins | [JOIN Clauses](./join.mdx) |
+| `WHERE` | Filter rows before grouping and projection | [WHERE Clause](./where.mdx) |
+| `GROUP BY` | Group rows and compute aggregates | [GROUP BY Clause](./groupby.mdx) |
+| `HAVING` | Filter aggregated groups | [HAVING Clause](./having.mdx) |
+| `WINDOW` | Define named windows and compute analytic frames | [WINDOW Clause](./window.mdx) |
+| `FILTER` | Conditionally filter rows entering an aggregate call | [FILTER Clause](./filter.mdx) |
+| `ORDER BY` | Sort rows with direction, `NULLS`, and locale `COLLATE` | [ORDER BY Clause](./orderby.mdx) |
+| `LIMIT` / `OFFSET` | Take or skip leading, trailing, or fractional rows | [LIMIT and OFFSET Clauses](./limit.mdx) |
+| `WITH` | Define reusable, `REALIZED`, and `RECURSIVE` CTEs | [WITH Clause (CTEs)](./with.mdx) |
+| `VALUES` | Construct inline row sets without a table | [VALUES Clause](./values.mdx) |
+| Set operations | Combine query arms with `UNION`, `INTERSECT`, and `EXCEPT` | [Set Operations](./setops.mdx) |

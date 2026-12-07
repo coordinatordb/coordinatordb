@@ -1,0 +1,95 @@
+---
+title: "Table Engines Overview"
+description: "Compare MergeColumns and Memory capabilities, durability, indexing, and constraint support."
+language: en
+navigation:
+  group: "Storage Architecture"
+  order: 41
+  label: "Table Engines"
+related:
+  - ./mergecolumns.mdx
+  - ./memory.mdx
+  - ../../sql/statements/create-table.mdx
+  - ../../sql/constraints.mdx
+  - ../dictionaries.mdx
+---
+
+# Table Engines Overview
+
+A table engine controls how CoordinatorDB stores, reads, modifies, and persists rows. CoordinatorDB ships with two built-in engines, `MergeColumns` and `Memory`. Engine names are case-sensitive and take no arguments or aliases (`ENGINE = MergeColumns` or `ENGINE = Memory`).
+
+`MergeColumns` is the default for regular tables, even on in-memory connections. It writes immutable, sorted columnar parts to disk with sparse primary indexes, background merges, column codecs, data skipping indexes, projections, vector and full-text search, and full TTL lifecycle rules.
+
+`Memory` is the default for `TEMPORARY` tables and can be chosen explicitly for regular tables. It holds uncompressed columnar blocks in RAM for low-latency reads and writes. On persistent databases, non-temporary `Memory` tables are backed by a durable snapshot-and-journal file, with optional size caps and atomic `UNIQUE` and `FOREIGN KEY` constraints.
+
+## Quick examples
+
+Analytical table on disk (`MergeColumns` is the default):
+
+```sql
+CREATE TABLE events (
+    id UInt64,
+    category String,
+    amount Int64
+)
+ENGINE = MergeColumns
+ORDER BY (category, id);
+```
+
+RAM-resident lookup table with a `UNIQUE` constraint:
+
+```sql
+CREATE TABLE users (
+    id UInt64 UNIQUE,
+    name String
+)
+ENGINE = Memory;
+```
+
+## Engine comparison
+
+| Feature | `MergeColumns` | `Memory` |
+|---|---|---|
+| Default for | Regular tables | `CREATE TEMPORARY TABLE` |
+| Primary storage | Compressed columnar parts on disk | Uncompressed columnar blocks in RAM |
+| Persistence across restart | Yes (parts on disk) | Yes for non-temporary tables (`memory.bin` snapshot + journal); no for temporary tables |
+| `ORDER BY` sorting key and sparse primary index | Yes | No |
+| Data skipping indexes (`minmax`, `set`, `bloom_filter`) | Yes | No |
+| Vector (`vector_similarity`) and full-text (`full_text`) indexes | Yes | No |
+| Projections (`PROJECTION`) | Yes | No |
+| Column `CODEC(...)` compression and transforms | Yes | Ignored silently (blocks stay uncompressed in RAM) |
+| Multi-disk and volume placement (`storage_policy`) | Yes | No |
+| Parallel scans | Yes (by granule ranges) | Yes (by block ranges) |
+| Column changes (`CHANGE TABLE ... ADD/DROP/RENAME/MODIFY COLUMN`) | Metadata-only for `ADD COLUMN` and non-type `MODIFY COLUMN`; background mutation for `DROP`, `RENAME`, and type-changing `MODIFY` | Blocks keep historical schemas; missing columns in older blocks read the data-type default (ignoring `DEFAULT`), and `RENAME` does not rewrite older blocks |
+| Row mutations (`CHANGE TABLE ... UPDATE/DELETE`) | Yes (async or sync via `wait_for_mutations`) | Yes (applied before statement returns) |
+| Lightweight `DELETE FROM` and `UPDATE` | Yes (deletion masks and sparse patches) | Yes (cumulative deletion masks and replacement blocks) |
+| `TTL` row `DELETE` and column expiration | Yes | Yes (cannot combine with `UNIQUE` or `FOREIGN KEY`) |
+| `TTL` `GROUP BY`, `TO DISK`, `TO VOLUME`, `RECOMPRESS` | Yes | No |
+| `CHECK` constraints | Yes | Yes |
+| `UNIQUE` and `FOREIGN KEY` constraints | No | Yes (when no row/byte caps or TTL are active) |
+| Usable as a `CREATE DICTIONARY` source | No | Yes (persistent table with `UNIQUE`) |
+| Row and byte eviction caps (`max_rows`, `max_bytes`) | No | Yes |
+
+## Choosing an engine
+
+Pick [`MergeColumns`](./mergecolumns.mdx) for analytical datasets, time-series logs, large tables, range scans, search workloads, and storage tiering.
+
+Pick [`Memory`](./memory.mdx) for hot lookup tables, bounded rolling buffers (`max_rows` and `max_bytes`), dictionary sources, and relational schemas that need `UNIQUE` and `FOREIGN KEY` constraints with `CASCADE`, `SET NULL`, or `SET DEFAULT`.
+
+You can inspect the engine and bound settings of any table with `SHOW CREATE TABLE` or by querying `system.table_catalog`:
+
+```sql
+SELECT table_name, engine_name, engine_clause
+FROM system.table_catalog
+WHERE database_name = current_database()
+ORDER BY table_name;
+```
+
+::: sql-output
+| table_name | engine_name | engine_clause |
+| --- | --- | --- |
+| events | MergeColumns | MergeColumns ORDER BY (category, id) SETTINGS index_step = 8192 |
+| users | Memory | Memory |
+:::
+
+*Example output (runtime values vary per run).*

@@ -1,0 +1,129 @@
+---
+title: "End-to-End Analytics Tutorial"
+description: "Walk through schema design, loading data, adding skipping indexes and projections, verifying query plans with EXPLAIN, and exporting Parquet."
+language: en
+navigation:
+  group: "Get Started"
+  order: 5
+  label: "Analytics Tutorial"
+related:
+  - ./quickstart.mdx
+  - ../guides/performance/indexing.mdx
+  - ../guides/performance/explain.mdx
+  - ../storage/projections.mdx
+  - ../data/formats/parquet.mdx
+---
+
+# End-to-End Analytics Tutorial
+
+This tutorial runs through a practical analytical workflow in CoordinatorDB: creating a sorted `MergeColumns` table, loading rows, querying the data, adding a projection and checking the execution plan with `EXPLAIN`, inspecting stored parts, and exporting to Parquet.
+
+## Step 1: Design an analytical table
+
+Create an `orders` table sorted by `(country, id)`. `MergeColumns` is the default engine and builds a sparse primary index over the `ORDER BY` key so filters on `country` skip non-matching granules automatically:
+
+```sql
+CREATE TABLE orders (
+    id UInt64,
+    country String,
+    status String,
+    amount Int64
+) ORDER BY (country, id);
+```
+
+## Step 2: Load sample rows
+
+Insert a small batch of rows. For larger imports in production, stream files directly with `INSERT INTO orders FORMAT parquet` or `SELECT ... FROM file(...)`.
+
+```sql
+INSERT INTO orders VALUES
+    (1, 'US', 'paid', 150),
+    (2, 'US', 'refunded', 25),
+    (3, 'DE', 'paid', 200),
+    (4, 'DE', 'paid', 80);
+```
+
+## Step 3: Run analytical queries
+
+Aggregate revenue by country and status:
+
+```sql
+SELECT
+    country,
+    status,
+    count() AS order_count,
+    sum(amount) AS revenue
+FROM orders
+GROUP BY country, status
+ORDER BY revenue DESC;
+```
+
+::: sql-output
+| country | status | order_count | revenue |
+| --- | --- | ---: | ---: |
+| DE | paid | 2 | 280 |
+| US | paid | 1 | 150 |
+| US | refunded | 1 | 25 |
+:::
+
+Filter by the leading sorting-key column (`country`):
+
+```sql
+SELECT id, status, amount
+FROM orders
+WHERE country = 'US'
+ORDER BY id;
+```
+
+::: sql-output
+| id | status | amount |
+| ---: | --- | ---: |
+| 1 | paid | 150 |
+| 2 | refunded | 25 |
+:::
+
+## Step 4: Inspect execution plans with `EXPLAIN`
+
+To accelerate repeated summaries on larger tables, add a pre-aggregated projection:
+
+```sql
+CHANGE TABLE orders
+    ADD PROJECTION by_country (
+        SELECT country, status, count(), sum(amount)
+        GROUP BY country, status
+    );
+```
+
+Run `EXPLAIN` to inspect the query plan:
+
+```sql
+EXPLAIN SELECT country, status, count(), sum(amount)
+FROM orders
+GROUP BY country, status;
+```
+
+See [Reading EXPLAIN Output](../guides/performance/explain.mdx) for details on granule pruning counts, `PREWHERE` pushdowns, skipping indexes, and projection matches.
+
+## Step 5: Inspect parts and export to Parquet
+
+Inspect the active columnar data parts stored for `orders` through `system.data_parts`:
+
+```sql
+SELECT data_part_name, row_count, is_active
+FROM system.data_parts
+WHERE table_name = 'orders' AND is_active = 1;
+```
+
+::: sql-output
+| data_part_name | row_count | is_active |
+| --- | ---: | ---: |
+| all_1_1_0 | 4 | 1 |
+:::
+
+Export the summary query directly to a Parquet file from the CLI:
+
+```console
+coordinator-db \
+  --query "SELECT country, status, count() AS order_count, sum(amount) AS revenue FROM orders GROUP BY country, status FORMAT parquet" \
+  > orders_summary.parquet
+```

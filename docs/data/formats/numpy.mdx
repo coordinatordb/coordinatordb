@@ -1,0 +1,85 @@
+---
+title: "NumPy Format"
+description: "Read and write NPY 1.0, 2.0, and 3.0 numeric and Boolean arrays in C-order and Fortran-order using the numpy format."
+language: en
+navigation:
+  group: "Data Formats"
+  order: 34
+  label: "NumPy"
+related:
+  - ./arrow.mdx
+  - ./index.mdx
+  - ../sources/files.mdx
+  - ../../operations/configuration/query-settings.mdx
+---
+
+# NumPy Format
+
+The `numpy` format reads and writes standard NumPy `.npy` binary array files from SQL, the CLI, and HTTP. Each `.npy` file maps to a single column whose elements are numeric or Boolean scalars, or nested fixed-shape `Array(...)` values for multi-dimensional arrays.
+
+## Quick examples
+
+Query a local `.npy` file with automatic schema inference (the inferred column is named `array`):
+
+```sql
+SELECT *
+FROM file('measurements.npy')
+LIMIT 10;
+```
+
+Create a one-column table and load a NumPy array into it:
+
+```sql
+CREATE TABLE readings (val Float64) ORDER BY tuple();
+```
+
+```sql
+INSERT INTO readings
+SELECT * FROM file('measurements.npy', 'numpy', 'val Float64');
+```
+
+Export a single column (or nested uniform array column) as a `.npy` file:
+
+```console
+coordinator-db \
+  --query "SELECT val FROM readings FORMAT numpy" \
+  > readings.npy
+```
+
+Stream a `.npy` file into a table from stdin:
+
+```console
+cat readings.npy | coordinator-db --query "INSERT INTO readings FORMAT numpy"
+```
+
+## Capabilities
+
+| Property | Value |
+|---|---|
+| Input / Output | Both |
+| Schema inference | Yes (single column named `array`) |
+| NPY versions supported | Input: `1.0`, `2.0`, `3.0`; Output: `1.0` (64-byte aligned header) |
+| Memory layouts | Input: C-order (`fortran_order: False`) and Fortran-order (`fortran_order: True`); Output: C-order |
+| HTTP `Content-Type` | `application/octet-stream` |
+| Recognized file extension | `.npy` (plus `.npy.gz` / `.npy.zst` variants) |
+
+## Supported data types
+
+| SQL Type | NumPy `dtype` Descriptor |
+|---|---|
+| `Bool` | `\|b1` |
+| `Int8`, `Int16`, `Int32`, `Int64` | `\|i1`, `<i2`, `<i4`, `<i8` |
+| `UInt8`, `UInt16`, `UInt32`, `UInt64` | `\|u1`, `<u2`, `<u4`, `<u8` |
+| `Float32`, `Float64` | `<f4`, `<f8` |
+
+On input, CoordinatorDB decodes little-endian (`<`), big-endian (`>`), native (`=`), and single-byte (`|`) byte-order prefixes. Multi-dimensional shapes such as `(N, 2, 3)` map to nested arrays (`Array(Array(T))`), with the leading dimension `N` as the row count.
+
+`Nullable(...)` columns are not supported in `numpy`, and 0-D scalar arrays with shape `()` are rejected. Trailing bytes after the array payload fail with `INCORRECT_DATA`.
+
+## Output and spooling rules
+
+`numpy` output requires a query returning exactly one column; zero or multiple columns fail with `COLUMN_COUNT_MISMATCH`. Nested `Array(...)` output columns must have the same inner lengths across every row, or output fails with `UNSUPPORTED_FEATURE`.
+
+C-order `.npy` files stream sequentially without spooling and stop early on `LIMIT`. Multi-dimensional Fortran-order `.npy` files spool payload bytes to a temporary file bounded by `max_input_temp_file_bytes` (default `1 GiB`; set `0` to disable spooling) so rows can be emitted in row order.
+
+Because `numpy` output is binary, redirect CLI stdout to a file or pipe.

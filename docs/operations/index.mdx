@@ -1,0 +1,73 @@
+---
+title: "Operations Manual Overview"
+description: "Operational guidance for running the server, configuration, security, concurrency, disks, backups, logging, limits, and error codes."
+language: en
+navigation:
+  group: "Operations"
+  order: 180
+  label: "Operations Overview"
+related:
+  - ../get-started/installation.mdx
+  - ../get-started/quickstart.mdx
+  - ../guides/performance/index.mdx
+  - ../sql/system-tables/index.mdx
+---
+
+# Operations Manual Overview
+
+This manual covers how to run, configure, secure, back up, and troubleshoot CoordinatorDB on a workstation or in production.
+
+CoordinatorDB ships as a single executable (`coordinator-db`). You can run it as a standalone server (`coordinator-db serve`), an interactive or batch SQL client (`coordinator-db client`), or an offline backup and restore tool (`coordinator-db backup` and `coordinator-db restore`).
+
+## Server architecture
+
+One `coordinator-db serve` process owns a single data directory and shares its catalog, container store, caches, memory tracker, and background maintenance pool across every connected client.
+
+| Listener | Default address | Purpose |
+|---|---|---|
+| Native TCP | `127.0.0.1:24700` | Stateful SQL sessions, Tab completion, streaming inserts, and optional native TLS. |
+| HTTP | `127.0.0.1:24702` | Stateless SQL queries at `/`, health checks at `/ping`, and the embedded Playground at `/play`. |
+
+> The HTTP listener binds only to loopback addresses (`127.0.0.1`, `::1`, or `localhost`). Put an HTTPS reverse proxy in front of it if other machines need HTTP or Playground access.
+
+## Sections in this manual
+
+### Server operations
+
+::: cards
+
+- [Server Overview](./server/index.mdx)
+- [Server Setup and Deployment](./server/setup.mdx)
+- [Authentication and users.xml](./server/security.mdx)
+- [RBAC Roles and Privileges](./server/rbac.mdx)
+- [Native TCP TLS](./server/tls.mdx)
+- [HTTPS Reverse Proxy](./server/reverse-proxy.mdx)
+- [Native Wire Protocol](./server/wire-protocol.mdx)
+
+:::
+
+### Configuration reference
+
+::: cards
+
+- [Configuration Overview](./configuration/index.mdx)
+- [Server Configuration (config.xml)](./configuration/server.mdx)
+- [Query and Session Settings](./configuration/query-settings.mdx)
+- [Table Engine Settings](./configuration/table-settings.mdx)
+
+:::
+
+### Storage, reliability, and diagnostics
+
+::: cards
+
+- [Concurrency and Snapshots](./concurrency.mdx)
+- [Disks, Volumes, and Storage Policies](./disks-and-policies.mdx)
+- [Backup and Point-in-Time Recovery](./backup-and-restore.mdx)
+- [Data Directory Layout](./data-directory-layout.mdx)
+- [Logging and Audit Trail](./logging.mdx)
+- [System and Parser Limits](./limits.mdx)
+- [Error Handling and Diagnostics](./error-handling.mdx)
+- [Error Codes](./error-codes.mdx)
+
+:::

@@ -1,0 +1,95 @@
+---
+title: "FROM Clause"
+description: "Specify tables, views, CTEs, derived subqueries with column aliases, and table functions as query row sources."
+language: en
+navigation:
+  group: "SQL Query Syntax"
+  order: 92
+  label: "FROM"
+related:
+  - ./join.mdx
+  - ../functions/table-functions.mdx
+  - ../expressions/subqueries.mdx
+  - ./with.mdx
+  - ./where.mdx
+---
+
+# FROM Clause
+
+The `FROM` clause specifies the row sources of a query: tables, views, CTEs, derived subqueries, table functions, and joins between them. You can omit `FROM` entirely when evaluating constant expressions or scalar functions.
+
+For combining multiple row sources with `INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `SEMI`, `ANTI`, and `NATURAL` joins, see [JOIN Clauses](./join.mdx).
+
+## Syntax
+
+```sql
+FROM table_source [join_operator table_source [ON condition | USING (col, ...)]] ...
+```
+
+A `table_source` can be:
+
+- `[database.]table_name [[AS] alias]`
+- `(select_stmt) [[AS] alias [(col1, col2, ...)]]`
+- `table_function(arg, ...) [[AS] alias]`
+- `(join_tree)`: a parenthesized join controlling grouping order
+
+::: info Table limit
+A single `FROM` clause supports at most 64 tables. Exceeding 64 tables raises `SQL_LIMIT_EXCEEDED` (`1032`).
+:::
+
+## Subqueries with column aliases
+
+Derived tables can rename their output columns directly in the `FROM` clause with `AS alias(c1, c2, ...)`:
+
+```sql
+CREATE TABLE orders (id UInt64, country String, amount Int64) ORDER BY id;
+
+INSERT INTO orders VALUES (1, 'US', 120), (2, 'US', 80), (3, 'DE', 250);
+```
+
+```sql
+SELECT t.country, t.total
+FROM (
+    SELECT country, sum(amount)
+    FROM orders
+    GROUP BY country
+) AS t(country, total)
+ORDER BY t.total DESC;
+```
+
+::: sql-output
+| country | total |
+| --- | ---: |
+| DE | 250 |
+| US | 200 |
+:::
+
+## Table functions as sources
+
+Table functions (`numbers()`, `file()`, `url()`, `VALUES()`, `merge()`, `dictionary()`, and others) can appear anywhere a table can appear, including inside joins:
+
+```sql
+CREATE TABLE users (id UInt64, name String) ORDER BY id;
+
+INSERT INTO users VALUES (1, 'Alice'), (2, 'Bob');
+```
+
+```sql
+SELECT n.number, u.name
+FROM numbers(1, 3) AS n
+LEFT JOIN users AS u ON u.id = n.number
+ORDER BY n.number;
+```
+
+::: sql-output
+| number | name |
+| ---: | --- |
+| 1 | Alice |
+| 2 | Bob |
+| 3 | NULL |
+:::
+
+## Notes
+
+- Index hints (`INDEXED BY` / `NOT INDEXED`) are not supported and raise a syntax error.
+- See [JOIN Clauses](./join.mdx) for join types, `USING`, `NATURAL`, parenthesized joins, and outer-join nullability rules.

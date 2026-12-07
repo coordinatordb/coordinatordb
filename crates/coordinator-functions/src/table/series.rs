@@ -288,7 +288,8 @@ impl super::TableFunctionMorsels for SeriesMorsels {
     }
 
     fn total_rows(&self) -> Option<u64> {
-        self.remaining.map(|remaining| remaining.min(u128::from(u64::MAX)) as u64)
+        self.remaining
+            .map(|remaining| remaining.min(u128::from(u64::MAX)) as u64)
     }
 
     fn open(

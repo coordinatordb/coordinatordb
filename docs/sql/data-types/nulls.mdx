@@ -1,0 +1,100 @@
+---
+title: "Nullable and Nothing Types"
+description: "Allow missing values with Nullable(T) and understand the internal Nothing type."
+language: en
+navigation:
+  group: "SQL Data Types"
+  order: 122
+  label: "Nullable"
+related:
+  - ./lowcardinality.mdx
+  - ./variant.mdx
+  - ./dynamic.mdx
+  - ../expressions/subcolumns.mdx
+  - ./typecasting.mdx
+---
+
+# Nullable and Nothing Types
+
+Column types in CoordinatorDB are non-nullable by default. Wrap a type in `Nullable(T)` when a column needs to store missing (`NULL`) values alongside values of `T`.
+
+## `Nullable(T)`
+
+`Nullable(T)` stores an extra 1-byte null mask alongside the values of `T`. Its default value is `NULL`.
+
+### Allowed inner types
+
+`Nullable(...)` accepts all scalar types (integers, floats, `Bool`, `Decimal`, `String`, `FixedString`, `Date`, `Date32`, `DateTime`, `DateTime64`, `Time`, `Time64`, `Enum8`, `Enum16`, `UUID`, `IPv4`, `IPv6`, `Interval*`), as well as `JSON`, `QBit`, `Nothing`, and `SimpleAggregateFunction` over a nullable-compatible type.
+
+You cannot wrap `Array`, `Map`, `Nested`, `Nullable` (no double nesting), `LowCardinality` (use `LowCardinality(Nullable(T))` instead), `Variant` (already holds `NULL`), `Dynamic` (already holds `NULL`), `AggregateFunction`, or array-based geometry types (`Ring`, `LineString`, `Polygon`, and so on) in `Nullable`. `Nullable(Tuple(...))` and `Nullable(Point)` are also rejected as table columns and cast targets (`INVALID_TYPE_DEFINITION`).
+
+> `PRIMARY KEY` columns cannot contain `Nullable` at any nesting depth. Neither `Nullable(Int64)` nor `Array(Nullable(Int8))` is permitted in a `PRIMARY KEY`.
+
+### Examples
+
+```sql
+CREATE TABLE users (
+    id UInt64,
+    name String,
+    phone Nullable(String)
+) ORDER BY id;
+
+INSERT INTO users VALUES
+    (1, 'Alice', '555-0100'),
+    (2, 'Bob', NULL);
+```
+
+```sql
+SELECT
+    name,
+    coalesce(phone, 'unknown') AS contact,
+    phone.null AS is_missing
+FROM users
+ORDER BY id;
+```
+
+::: sql-output
+| name | contact | is_missing |
+| --- | --- | ---: |
+| Alice | 555-0100 | 0 |
+| Bob | unknown | 1 |
+:::
+
+### Working with `Nullable` values
+
+For any `Nullable(T)` column `c`, the `c.null` subcolumn returns `UInt8` (`1` when `c` is `NULL`, `0` otherwise). Subcolumns of `T` accessed through `Nullable(T)`, such as `phone.size`, become `Nullable` too (`Nullable(UInt64)`).
+
+Most scalar operators and functions return `NULL` (and a `Nullable` result type) if any argument is `NULL`. Common null-handling functions include:
+
+- `is_null(x)` / `x IS NULL` and `is_not_null(x)` / `x IS NOT NULL`, which always return non-nullable `UInt8`.
+- `coalesce(a, b, ...)`, which returns the first non-`NULL` argument and becomes non-nullable once any argument cannot be `NULL`.
+- `ifNull(a, b)`, which returns `a` unless `a` is `NULL`, and `b` otherwise.
+- `nullIf(a, b)`, which returns `NULL` when `a = b` and `a` otherwise (wrapped in `Nullable`). It rejects types that cannot be wrapped in `Nullable`.
+- `to_nullable(x)`, which wraps `x` in `Nullable`.
+- `assume_not_null(x)`, which unwraps `Nullable(T)` to `T` and converts `NULL` values to `T`'s default value. Passing a bare `NULL` literal (`assume_not_null(NULL)`) fails with `ILLEGAL_TYPE_OF_ARGUMENT`.
+
+`NULL = NULL` evaluates to `NULL` (falsy in `WHERE`); use `IS NOT DISTINCT FROM` (`<=>`) and `IS DISTINCT FROM` for `NULL`-safe equality. In `GROUP BY` and `DISTINCT`, all `NULL` values belong to a single group. In `ORDER BY`, `NULL` values sort last by default (`NULLS LAST`) unless you specify `NULLS FIRST`. During `INSERT`, writing `NULL` into a non-nullable column stores that type's default value (such as `0` or `''`).
+
+## `Nothing`
+
+`Nothing` is an internal type with no concrete values. You encounter it in two places:
+
+1. The `NULL` literal: `toTypeName(NULL)` is `Nullable(Nothing)`.
+2. Empty array literals: `toTypeName([])` is `Array(Nothing)`.
+
+```sql
+SELECT
+    toTypeName(NULL) AS null_type,
+    toTypeName([]) AS empty_array_type,
+    toTypeName(coalesce(NULL, 42)) AS resolved_type;
+```
+
+::: sql-output
+| null_type | empty_array_type | resolved_type |
+| --- | --- | --- |
+| Nullable(Nothing) | Array(Nothing) | UInt8 |
+:::
+
+In supertype resolution, `Nothing` adds no type constraint. Combining `Array(Nothing)` with `Array(Int64)` resolves to `Array(Int64)`, and combining `Nullable(Nothing)` with `String` resolves to `Nullable(String)`.
+
+> `Nothing`, `Nullable(Nothing)`, and arrays of them (`Array(Nothing)`) cannot be used as table column types (`DATA_TYPE_CANNOT_BE_USED_IN_TABLES`).

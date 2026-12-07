@@ -1,0 +1,147 @@
+---
+title: "JOIN Clauses"
+description: "Combine row sources using INNER, LEFT, RIGHT, FULL, CROSS, SEMI, ANTI, and NATURAL joins with ON or USING."
+language: en
+navigation:
+  group: "SQL Query Syntax"
+  order: 93
+  label: "JOIN"
+related:
+  - ./from.mdx
+  - ./where.mdx
+  - ../expressions/subqueries.mdx
+  - ../data-types/nulls.mdx
+---
+
+# JOIN Clauses
+
+Join clauses combine rows from two or more `FROM` sources based on equality conditions (`ON`), shared column names (`USING`, `NATURAL`), or Cartesian products (`CROSS JOIN`).
+
+## Supported join types
+
+| Join syntax | Behavior |
+| --- | --- |
+| `INNER JOIN` or `JOIN` | Keeps pairs of left and right rows matching the join condition. |
+| `LEFT [OUTER] JOIN` | Keeps all left rows; unmatched right columns become `NULL` (or type default when a composite type cannot be wrapped in `Nullable`). |
+| `RIGHT [OUTER] JOIN` | Keeps all right rows; unmatched left columns become `NULL`. |
+| `FULL [OUTER] JOIN` | Keeps all rows from both sides; unmatched columns on either side become `NULL`. |
+| `CROSS JOIN` or `,` | Cartesian product of left and right rows. Comma joins (`,`) take no `ON` or `USING` clause. `CROSS JOIN` is normally written without `ON` or `USING`, though the parser accepts them. |
+| `[LEFT] SEMI JOIN` | Emits each left row once if at least one matching right row exists. |
+| `[LEFT] ANTI JOIN` | Emits each left row once if no matching right row exists. |
+| `NATURAL [INNER \| LEFT \| RIGHT \| FULL] JOIN` | Joins on all columns sharing the same name on both sides (cannot be combined with `ON`, `USING`, or `CROSS`). |
+
+## Sample data
+
+The examples below reuse these `users` and `orders` tables:
+
+```sql
+CREATE TABLE users (user_id UInt64, name String) ORDER BY user_id;
+CREATE TABLE orders (order_id UInt64, user_id UInt64, status String, amount Int64) ORDER BY order_id;
+
+INSERT INTO users VALUES (1, 'Alice'), (2, 'Bob'), (3, 'Carol');
+INSERT INTO orders VALUES (101, 1, 'paid', 120), (102, 1, 'pending', 80), (103, 2, 'paid', 250);
+```
+
+## Inner and left joins
+
+```sql
+SELECT u.name, o.order_id, o.amount
+FROM users AS u
+LEFT JOIN orders AS o ON u.user_id = o.user_id
+ORDER BY u.user_id, o.order_id;
+```
+
+::: sql-output
+| name | order_id | amount |
+| --- | ---: | ---: |
+| Alice | 101 | 120 |
+| Alice | 102 | 80 |
+| Bob | 103 | 250 |
+| Carol | NULL | NULL |
+:::
+
+## Semi and anti joins
+
+Use `SEMI JOIN` to test membership without duplicating left rows, and `ANTI JOIN` to find rows with no match:
+
+```sql
+-- Users who have placed at least one paid order
+SELECT u.user_id, u.name
+FROM users AS u
+SEMI JOIN orders AS o
+    ON u.user_id = o.user_id AND o.status = 'paid'
+ORDER BY u.user_id;
+```
+
+::: sql-output
+| user_id | name |
+| ---: | --- |
+| 1 | Alice |
+| 2 | Bob |
+:::
+
+```sql
+-- Users who have never placed an order
+SELECT u.user_id, u.name
+FROM users AS u
+ANTI JOIN orders AS o ON u.user_id = o.user_id
+ORDER BY u.user_id;
+```
+
+::: sql-output
+| user_id | name |
+| ---: | --- |
+| 3 | Carol |
+:::
+
+## `USING` and `NATURAL` joins
+
+`USING (col, ...)` joins on equal column names and coalesces each shared column into a single unqualified column whose type is the strict least supertype of both sides (wrapped in `Nullable` for `FULL JOIN`):
+
+```sql
+SELECT user_id, u.name, o.amount
+FROM users AS u
+INNER JOIN orders AS o USING (user_id)
+ORDER BY user_id, o.order_id;
+```
+
+::: sql-output
+| user_id | name | amount |
+| ---: | --- | ---: |
+| 1 | Alice | 120 |
+| 1 | Alice | 80 |
+| 2 | Bob | 250 |
+:::
+
+## Parenthesized joins
+
+Joins fold left-to-right by default. Use parentheses to group an explicit join subtree:
+
+```sql
+CREATE TABLE payments (order_id UInt64, method String) ORDER BY order_id;
+
+INSERT INTO payments VALUES (101, 'card'), (103, 'wire');
+```
+
+```sql
+SELECT u.name, o.order_id, p.method
+FROM users AS u
+LEFT JOIN (
+    orders AS o
+    INNER JOIN payments AS p ON o.order_id = p.order_id
+) ON u.user_id = o.user_id
+ORDER BY u.user_id;
+```
+
+::: sql-output
+| name | order_id | method |
+| --- | ---: | --- |
+| Alice | 101 | card |
+| Bob | 103 | wire |
+| Carol | NULL | NULL |
+:::
+
+## Outer joins and nullability
+
+- In `LEFT`, `RIGHT`, `FULL`, and `ANTI` joins, columns from a non-preserved side become `Nullable` where the type supports `Nullable`, and fall back to the type's default value for non-nullable composite types like `Array` or `Map`.
+- A single `FROM` clause supports at most 64 joined tables (`SQL_LIMIT_EXCEEDED`).

@@ -1,0 +1,63 @@
+---
+title: "Native TCP TLS"
+description: "Encrypt CoordinatorDB native TCP connections with PEM certificates and connect with public or private CAs."
+language: en
+navigation:
+  group: "Server Operations"
+  order: 185
+  label: "Native TCP TLS"
+related:
+  - ./security.mdx
+  - ./reverse-proxy.mdx
+  - ./wire-protocol.mdx
+  - ../../clients/connecting.mdx
+---
+
+# Native TCP TLS
+
+Enable `<tls>` in `config.xml` to encrypt all native TCP connections (protocol version 12) before the `HELLO` handshake so passwords and SQL never cross the wire in plaintext.
+
+## Server configuration
+
+Add a `<tls>` section inside `<coordinator>` in `config.xml`:
+
+```xml
+<coordinator>
+  <host>0.0.0.0</host>
+  <port>24700</port>
+
+  <tls>
+    <enabled>true</enabled>
+    <certificate>certs/server-cert.pem</certificate>
+    <private_key>certs/server-key.pem</private_key>
+  </tls>
+</coordinator>
+```
+
+- `<certificate>` must be a PEM file containing the leaf certificate and any intermediate chain.
+- `<private_key>` must be a PEM file containing a single PKCS#8, PKCS#1, or SEC1 private key matching the leaf certificate.
+- Relative PEM paths resolve against the directory containing `config.xml`.
+- Client certificate authentication (mTLS) is not used; clients authenticate with `users.xml` credentials inside the TLS tunnel.
+- When `<tls>` is enabled, the embedded Playground passes `tls=true` automatically and trusts the server's configured certificate when spawning local `coordinator-db client` sessions.
+
+## Connecting with native TLS
+
+Connect with a certificate signed by a public CA (verified against built-in WebPKI roots):
+
+```console
+coordinator-db client 'coordinatordb://alice@db.example.com:24700/default?tls=true' --ask-password
+```
+
+Connect with a self-signed or private-CA certificate using `tls_ca`:
+
+```console
+coordinator-db client 'coordinatordb://alice@127.0.0.1:24700/default?tls=true&tls_ca=certs/ca-cert.pem' --ask-password
+```
+
+::: tip Avoid passwords in shell history
+Use `--ask-password` instead of embedding passwords in connection strings so credentials stay out of shell history and process listings.
+:::
+
+## Exposing HTTP over HTTPS
+
+The built-in HTTP listener binds only to loopback addresses (`127.0.0.1`, `::1`, or `localhost`). To terminate HTTPS for HTTP API and Playground traffic, place a reverse proxy in front of it; see [HTTPS Reverse Proxy](./reverse-proxy.mdx).

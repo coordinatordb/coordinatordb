@@ -1,0 +1,97 @@
+---
+title: "Regular Expression and Pattern Functions"
+description: "Match, search, extract, and split substrings with regular expressions and LIKE patterns."
+language: en
+navigation:
+  group: "SQL Functions"
+  order: 140
+  label: "Regular Expressions"
+related:
+  - ./string.mdx
+  - ../data-types/string.mdx
+  - ./search.mdx
+  - ../expressions/comparison-operators.mdx
+---
+
+# Regular Expression and Pattern Functions
+
+These functions handle regular-expression matching, capture extraction, regex splitting, and SQL `LIKE` pattern matching. Regular expressions are compiled in single-line (dotall) mode so `.` matches newlines. `regex_matches` accepts dynamic (column) patterns, while the extraction and splitting functions require compile-time constant patterns.
+
+## Quick examples
+
+```sql
+-- Check whether a string matches a regular expression or LIKE pattern
+SELECT
+    regex_matches('order-4291', '^order-\d+$') AS re_ok,
+    like('CoordinatorDB', 'Coord%') AS like_ok,
+    'CoordinatorDB' REGEXP '[0-9]' AS has_digit;
+```
+
+::: sql-output
+| re_ok | like_ok | has_digit |
+| ---: | ---: | ---: |
+| 1 | 1 | 0 |
+:::
+
+```sql
+-- Extract the first match or all matches (returns capture group 1 if present)
+SELECT
+    regex_extract('price=42 usd', 'price=(\d+)') AS first_num,
+    regex_extract_all('a12 b34 c56', '(\d+)') AS all_nums;
+```
+
+::: sql-output
+| first_num | all_nums |
+| --- | --- |
+| 42 | `['12','34','56']` |
+:::
+
+```sql
+-- Extract multiple capture groups from the first match or every match
+SELECT
+    regex_extract_groups('host=db1 port=9000', 'host=(\w+) port=(\d+)') AS first_groups,
+    regex_extract_all_groups('a=1,b=2', '(\w+)=(\d+)') AS all_groups;
+```
+
+::: sql-output
+| first_groups | all_groups |
+| --- | --- |
+| `['db1','9000']` | `[['a','1'],['b','2']]` |
+:::
+
+```sql
+-- Split a string by a regular expression
+SELECT split_by_regex('\s*[,;]\s*', 'one, two; three') AS parts;
+```
+
+::: sql-output
+| parts |
+| --- |
+| `['one','two','three']` |
+:::
+
+## Complete reference
+
+All regular expression and pattern functions are case-sensitive.
+
+| Function | Syntax | Description |
+|---|---|---|
+| `regex_matches` | `regex_matches(text, pattern)` | Returns `1` (`UInt8`) if `text` matches the regular expression `pattern`, otherwise `0`. Supports both constant and dynamic `pattern` expressions. Also invoked by `text REGEXP pattern`. |
+| `regex_extract` | `regex_extract(text, pattern)` | Returns the first capture group (or the full match when `pattern` has no capture groups) of the first match in `text`, or `''` if nothing matches. |
+| `regex_extract_all` | `regex_extract_all(text, pattern)` | Returns an `Array(String)` of all non-empty matches in `text` (using capture group 1 when `pattern` defines capture groups). |
+| `regex_extract_groups` | `regex_extract_groups(text, pattern)` | Returns an `Array(String)` containing all capture groups from the first match, or `[]` if nothing matches. `pattern` must contain at least one capture group. |
+| `regex_extract_all_groups` | `regex_extract_all_groups(text, pattern)` | Returns an `Array(Array(String))` containing the array of capture groups for every non-empty match. `pattern` must contain at least one capture group. |
+| `split_by_regex` | `split_by_regex(pattern, text[, max_substrings])` | Splits `text` on matches of `pattern` into `Array(String)`. An empty `pattern` splits into individual UTF-8 characters. Optional constant integer `max_substrings` caps the returned elements. |
+| `like` | `like(haystack, pattern)` | Returns `1` (`UInt8`) if `haystack` matches SQL `LIKE` pattern `pattern` (`%` matches zero or more bytes, `_` matches one byte), otherwise `0`. |
+
+## Pattern operators in SQL
+
+| Operator | Behavior |
+|---|---|
+| `LIKE` / `NOT LIKE` | `haystack LIKE pattern [ESCAPE 'c']` matches case-sensitively using `%` and `_` wildcards, with an optional single-character `ESCAPE` clause. |
+| `REGEXP` / `NOT REGEXP` | `haystack REGEXP pattern` lowers to `regex_matches(haystack, pattern)`. |
+| `ILIKE`, `GLOB`, `MATCH` | Not supported. Use `lower(col) LIKE 'prefix%'` or `(?i)` inside a regex pattern for case-insensitive matching. |
+
+## Constant pattern requirement
+
+`regex_extract`, `regex_extract_all`, `regex_extract_groups`, `regex_extract_all_groups`, and `split_by_regex` require `pattern` to be a compile-time constant string. Passing a column expression to any of those functions fails with `ILLEGAL_TYPE_OF_ARGUMENT`. `regex_matches(text, pattern)` does not have this restriction and accepts per-row pattern expressions. Passing an invalid regular expression fails with `INVALID_ARGUMENT`.

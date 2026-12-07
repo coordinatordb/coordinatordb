@@ -1,0 +1,72 @@
+---
+title: "Bit Functions"
+description: "Perform bitwise logical, shift, and bit-counting operations."
+language: en
+navigation:
+  group: "SQL Functions"
+  order: 147
+  label: "Bit"
+related:
+  - ../data-types/numeric.mdx
+  - ./numeric.mdx
+  - ./encoding.mdx
+  - ./hash.mdx
+---
+
+# Bit Functions
+
+These functions run bitwise logical operations (`bit_and`, `bit_or`, `bit_xor`, `bit_not`), left and right bit shifts (`bit_shift_left`, `bit_shift_right`), and population counts (`bit_count`) on integer types, plus byte-string shifts on `String` and `FixedString`.
+
+## Quick examples
+
+```sql
+-- Bitwise AND, OR, XOR, and NOT
+SELECT
+    bit_and(12, 10) AS b_and,
+    bit_or(12, 10) AS b_or,
+    bit_xor(12, 10) AS b_xor,
+    bit_not(to_uint8(0)) AS b_not;
+```
+
+::: sql-output
+| b_and | b_or | b_xor | b_not |
+| ---: | ---: | ---: | ---: |
+| 8 | 14 | 6 | 255 |
+:::
+
+```sql
+-- Bit shifts and counting set bits
+SELECT
+    bit_shift_left(to_uint8(1), 4) AS shl,
+    bit_shift_right(to_int8(-8), 2) AS shr_signed,
+    bit_count(255) AS popcount;
+```
+
+::: sql-output
+| shl | shr_signed | popcount |
+| ---: | ---: | ---: |
+| 16 | -2 | 8 |
+:::
+
+## Complete reference
+
+All bit functions are case-sensitive.
+
+| Function | Syntax | Description |
+|---|---|---|
+| `bit_and` | `bit_and(a, b)` | Bitwise AND of two integers (or `Bool`, widening to at least `UInt8`). |
+| `bit_or` | `bit_or(a, b)` | Bitwise OR of two integers (or `Bool`, widening to at least `UInt8`). |
+| `bit_xor` | `bit_xor(a, b)` | Bitwise exclusive OR (XOR) of two integers (or `Bool`, widening to at least `UInt8`). |
+| `bit_not` | `bit_not(a)` | Bitwise NOT (ones' complement) of an integer (or `Bool`), preserving the input's type, bit width, and signedness. |
+| `bit_shift_left` | `bit_shift_left(a, n)` | Shifts the bits of integer, `String`, or `FixedString` `a` left by non-negative integer `n` bit positions. |
+| `bit_shift_right` | `bit_shift_right(a, n)` | Shifts the bits of integer, `String`, or `FixedString` `a` right by non-negative integer `n` bit positions. Uses arithmetic (sign-extending) shift for signed integers and logical zero-fill shift for unsigned integers. |
+| `bit_count` | `bit_count(x)` | Counts the `1` bits in the binary representation of integer `x`. Returns `UInt8` for inputs up to 128 bits and `UInt16` for 256-bit integers. |
+
+## Type and shift behavior
+
+| Aspect | Behavior |
+|---|---|
+| Supported integer types | `Bool`, `UInt8` through `UInt256`, and `Int8` through `Int256`. |
+| Result width and `Bool` return types | Binary logical operations (`bit_and`, `bit_or`, `bit_xor`) widen to the common integer width and treat `Bool` as 8-bit unsigned (returning `UInt8` when both inputs are `Bool`). `bit_not`, `bit_shift_left`, and `bit_shift_right` keep the first argument's type. `bit_count` returns `UInt8` for widths up to 128 bits and `UInt16` for 256-bit integers. |
+| String shifts | `bit_shift_left` and `bit_shift_right` also accept `String` (growing or shrinking byte length as needed) and `FixedString(N)` (keeping length `N` and zero-filling shifted-in bits). |
+| Shift count limits | Passing a negative `n` fails with `ARGUMENT_OUT_OF_BOUND`. Passing a 128- or 256-bit integer as the shift count `n` is rejected with `UNSUPPORTED_FEATURE`. |

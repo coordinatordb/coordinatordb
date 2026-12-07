@@ -1,0 +1,83 @@
+---
+title: "Encoding Functions"
+description: "Encode and decode hexadecimal, Base64, and character byte representations."
+language: en
+navigation:
+  group: "SQL Functions"
+  order: 149
+  label: "Encoding"
+related:
+  - ./hash.mdx
+  - ./string.mdx
+  - ../data-types/string.mdx
+  - ./aggregates.mdx
+---
+
+# Encoding Functions
+
+Encoding functions convert values between raw bytes, uppercase hexadecimal strings, RFC 4648 Base64 strings, and numeric byte values.
+
+## Quick examples
+
+```sql
+-- Hexadecimal encoding and decoding
+SELECT
+    hex_encode('ABC') AS str_hex,
+    hex_encode(to_uint16(255)) AS num_hex,
+    hex_decode('414243') AS decoded;
+```
+
+::: sql-output
+| str_hex | num_hex | decoded |
+| --- | --- | --- |
+| 414243 | FF | ABC |
+:::
+
+```sql
+-- Base64 encoding and safe decoding
+SELECT
+    base64_encode('CoordinatorDB') AS b64,
+    base64_decode('Q29vcmRpbmF0b3JEQg==') AS plain,
+    base64_decode_or_empty('not-valid-base64!') AS safe_empty;
+```
+
+::: sql-output
+| b64 | plain | safe_empty |
+| --- | --- | --- |
+| Q29vcmRpbmF0b3JEQg== | CoordinatorDB |  |
+:::
+
+```sql
+-- Build a string from byte values
+SELECT char(72, 105, 33) AS greeting;
+```
+
+::: sql-output
+| greeting |
+| --- |
+| Hi! |
+:::
+
+## Complete reference
+
+Functions below are case-sensitive unless marked *(case-insensitive)*.
+
+| Function | Syntax | Description |
+|---|---|---|
+| `hex_encode` | `hex_encode(x)` | *(case-insensitive)* Returns the uppercase hexadecimal `String` of `x`. Accepts strings, numbers, `Bool`, `Decimal`, `Date`, `DateTime`, `UUID`, `IPv4`, `IPv6`, and `AggregateFunction` states. |
+| `hex_decode` | `hex_decode(s)` | *(case-insensitive)* Decodes a hexadecimal string into raw bytes (`String`). Pairs of hex characters decode to one byte; if the length is odd, the first character forms the leading byte. Invalid non-hex characters are treated as `0xFF`. |
+| `char` | `char(n1[, n2, ...])` | *(case-insensitive)* Builds a `String` of one byte per numeric (or `Bool`) argument, taking each argument's low 8 bits (`char(321)` produces `'A'`). |
+| `base64_encode` | `base64_encode(s)` | Encodes a `String` or `FixedString` using RFC 4648 Base64. |
+| `base64_decode` | `base64_decode(s)` | Decodes an RFC 4648 Base64 string to raw bytes; raises an error on invalid Base64 input. |
+| `base64_decode_or_empty` | `base64_decode_or_empty(s)` | Like `base64_decode`, but returns an empty string `''` when the input is not valid Base64. |
+
+## Byte layout of `hex_encode`
+
+| Input Type | Byte Layout |
+|---|---|
+| `String`, `FixedString(N)`, `AggregateFunction` states | Raw bytes in stored order. |
+| Integers, `Bool`, `Date`, `DateTime`, `IPv4` | Big-endian two's complement bytes with leading `00` bytes stripped (at least one byte). |
+| Floats (`BFloat16`, `Float32`, `Float64`), `Decimal` | Little-endian bytes in full type width. |
+| `UUID`, `IPv6` | All 16 bytes in canonical text order. |
+
+Use `lower(hex_encode(sha256('hello')))` to format raw cryptographic digests from [Hash Functions](./hash.mdx) as lowercase hexadecimal strings.

@@ -1,0 +1,110 @@
+---
+title: "Disaster Recovery with Offline Backups and Point-in-Time Restore"
+template: guide
+difficulty: advanced
+description: "Configure the PITR recovery journal, schedule hermetic offline base backups, and rehearse exact-timestamp restores across single- and multi-disk setups."
+language: en
+navigation:
+  group: "Production Guides"
+  order: 65
+  label: "Backup & PITR Recovery"
+related:
+  - ../../operations/backup-and-restore.mdx
+  - ../../operations/data-directory-layout.mdx
+  - ./data-lifecycle-ttl-and-tiers.mdx
+  - ./securing-deployments-rbac-tls.mdx
+---
+
+# Disaster Recovery with Offline Backups and Point-in-Time Restore
+
+Backups only protect production when you can recover to the exact second **before** an accidental `DROP TABLE` or bad batch `DELETE`. CoordinatorDB pairs consistent offline base backups (`coordinator-db backup`) with an optional physical **point-in-time recovery (PITR) journal** so you can replay committed transactions up to any UTC timestamp.
+
+## Step 1: Enable `<recovery_journal>` in `config.xml`
+
+The PITR journal is disabled by default. Point `<recovery_journal>` at a durable directory—ideally on a separate physical disk or replicated volume from `<data_dir>`:
+
+```xml
+<coordinator>
+  <data_dir>data</data_dir>
+  <recovery_journal>/mnt/backup-vol/recovery-journal</recovery_journal>
+</coordinator>
+```
+
+Once enabled, every committed SQL mutation and background maintenance operation appends its physical operation manifest and file snapshots under `<recovery_journal>/recovery/groups/`.
+
+## Step 2: Take a consistent offline base backup
+
+Because `coordinator-db backup` checkpoints every container segment cleanly, stop `coordinator-db serve` so no server process holds the exclusive `flock` on `data-1.cdb`, then run:
+
+```bash
+coordinator-db backup \
+  --config config.xml \
+  --to /mnt/backup-vol/backups/base-2026-12-07
+```
+
+Passing `--config config.xml` ensures every disk declared in `<storage_configuration>` is flushed and copied together into `disks/<disk_name>/` alongside the `CDBBACKUP2` `manifest`. On success, CoordinatorDB prints the exact base backup timestamp:
+
+::: sql-output CLI Output
+```text
+Backup created at 1796601600000000000: /mnt/backup-vol/backups/base-2026-12-07
+```
+:::
+
+::: info Hermetic backup safeguards
+`coordinator-db backup` refuses to overwrite an existing `--to` directory and rejects symbolic links inside source data directories. If disk space runs out midway, the partial target directory is cleaned up automatically so you never mistake a half-written copy for a valid backup.
+:::
+
+## Step 3: Rehearse a point-in-time restore (`--at`)
+
+Suppose an operator accidentally dropped a critical table at `2026-12-07T14:22:10Z`. Restore into a clean target directory using the last base backup taken before the incident plus the recovery journal, stopping just before the mistake at `2026-12-07T14:22:00Z`:
+
+```bash
+coordinator-db restore \
+  --from /mnt/backup-vol/backups/base-2026-12-07 \
+  --path /mnt/restore-test/data \
+  --journal /mnt/backup-vol/recovery-journal/recovery \
+  --at '2026-12-07T14:22:00Z'
+```
+
+If you only need the exact state of the base backup without replaying later journal groups, omit `--journal` and `--at`:
+
+```bash
+coordinator-db restore \
+  --from /mnt/backup-vol/backups/base-2026-12-07 \
+  --path /mnt/restore-test/data
+```
+
+## Step 4: Validate the restored instance before cutover
+
+Never swap a restored data directory into production blindly. Boot a temporary verification server on alternate loopback ports and run sanity queries:
+
+```bash
+coordinator-db serve \
+  --path /mnt/restore-test/data \
+  --port 25700 \
+  --http-port 25702
+```
+
+In a second terminal, check row counts, active parts, and recent timestamps:
+
+```bash
+coordinator-db --host 127.0.0.1 --port 25700 --query "
+  SELECT database_name, object_name, row_count
+  FROM system.table_catalog
+  WHERE database_name = 'default'
+  ORDER BY object_name
+"
+```
+
+Once verified, stop the verification server, cut over `<data_dir>` (or multi-disk directories), and start the production service.
+
+## Production DR checklist
+
+- **Keep base backups and `<recovery_journal>` on separate fault domains** from primary data disks, and replicate them off-host.
+- **Schedule periodic base backups** so PITR replay chains stay short and recovery time objective (RTO) stays predictable.
+- **Run automated restore drills**: A backup that has never been restored into a fresh directory and queried is an untested assumption.
+
+## Next steps
+
+- Review all on-disk files and container segments in [Data Directory Layout](../../operations/data-directory-layout.mdx).
+- Diagnose startup or recovery errors quickly in [Troubleshooting and FAQ](../troubleshooting.mdx).

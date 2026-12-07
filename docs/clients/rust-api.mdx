@@ -1,0 +1,262 @@
+---
+title: "Embedded Rust API"
+description: "Embed CoordinatorDB directly inside a Rust application with coordinator::Connection, typed QueryResult values, pull-based QueryStream batches, EngineConfig, and shared ServerContext sessions."
+language: en
+navigation:
+  group: "Clients & Interfaces"
+  order: 19
+  label: "Embedded Rust API"
+related:
+  - ./index.mdx
+  - ./connecting.mdx
+  - ../operations/configuration/query-settings.mdx
+  - ../operations/error-codes.mdx
+  - ../storage/engines/mergecolumns.mdx
+  - ../storage/engines/memory.mdx
+---
+
+# Embedded Rust API
+
+Rust applications can run CoordinatorDB in process without starting a network server by linking the `coordinator` facade crate. Embedded sessions execute against the same columnar SQL engine, `MergeColumns` and `Memory` storage engines, data skipping indexes, and container format (`data-N.cdb`) as `coordinator-db serve`.
+
+## Adding the crate
+
+CoordinatorDB targets the **Rust 2024 edition**. Add the `coordinator` crate from a local checkout or workspace path in `Cargo.toml`:
+
+```toml
+[dependencies]
+coordinator = { path = "../coordinatordb/crates/coordinator" }
+```
+
+The `coordinator` crate re-exports the stable public surface:
+
+- `Connection`, `EngineConfig`, `ServerContext`, `SelectAccess`, `Privilege`
+- `QueryResult`, `Row`, `DataType`, `Value`
+- `QueryStream`, `StreamMetadata`, `StreamBatch`, `StreamBlock`
+- `QueryCancellation`, `QueryId`, `ClientInfo`, `parse_query_setting`, `is_query_setting`
+- `Error`, `ErrorCode`, `ErrorCategory`, `Result<T>`
+
+## Quickstart example
+
+Open an in-memory or on-disk connection, execute DDL and writes, and read typed rows:
+
+```rust
+use coordinator::{Connection, DataType, ErrorCode, Result, Value};
+
+fn main() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+
+    db.execute(
+        "CREATE TABLE users (id Int64, name String) ORDER BY id;
+         INSERT INTO users VALUES (1, 'ada'), (2, 'grace');",
+    )?;
+
+    let result = db.query("SELECT id, name FROM users ORDER BY id")?;
+    assert_eq!(result.columns, ["id", "name"]);
+    assert_eq!(result.types, [DataType::Int64, DataType::String]);
+    assert_eq!(result.rows[1], [Value::Int64(2), Value::string("grace")]);
+
+    let err = db.query("SELECT * FROM missing").unwrap_err();
+    assert_eq!(err.error_code(), ErrorCode::UnknownTable);
+    Ok(())
+}
+```
+
+## Opening connections
+
+`Connection` provides four entry points depending on whether you need persistence, custom engine budgets, or shared multi-session access:
+
+| Constructor | Backing storage | Use case |
+| --- | --- | --- |
+| `Connection::open_in_memory()` | Ephemeral in-memory catalog and memory-backed `MergeColumns` files | Unit tests, scratch analytics, short-lived ETL jobs |
+| `Connection::open(path)` | On-disk data directory with rolling 1 GiB `data-N.cdb` container segments | Embedded persistent storage with default settings |
+| `Connection::open_with_config(path, config)` | On-disk data directory with explicit `EngineConfig` | Production embedded workloads requiring memory, cache, spilling, or PITR limits |
+| `Connection::open_with_context(&ctx)` | Lightweight session sharing an existing `ServerContext` | Multi-threaded apps and worker pools sharing one open database |
+
+::: warning Exclusive directory lock
+Opening an on-disk directory acquires an exclusive OS lock (`flock`) on `data-1.cdb` for as long as any connection or `ServerContext` in the process keeps it open. Opening the same directory from a second OS process returns `ErrorCode::DatabaseInUse` (`3002`). Within a single process, create extra sessions with `server_context()` and `Connection::open_with_context(&ctx)`.
+:::
+
+### Configuring the engine (`EngineConfig`)
+
+Use `EngineConfig::default()` and override only the fields you need:
+
+```rust
+use coordinator::{Connection, EngineConfig, Result};
+use std::path::Path;
+
+fn open_embedded() -> Result<Connection> {
+    let mut config = EngineConfig::default();
+    config.max_server_memory = 4 * 1024 * 1024 * 1024; // 4 GiB tracked memory cap
+    config.part_cache_bytes = 128 * 1024 * 1024;       // 128 MiB part metadata cache
+    config.max_sort_memory = 512 * 1024 * 1024;        // spill ORDER BY above 512 MiB
+    config.max_group_by_memory = 512 * 1024 * 1024;    // spill GROUP BY above 512 MiB
+    config.max_query_time = 60;                        // 60-second default deadline
+
+    Connection::open_with_config(Path::new("./app-data"), config)
+}
+```
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `background_threads` | `16` | Threads in the process-wide background maintenance pool (merges, mutations, TTL, compactions). |
+| `background_tasks_per_thread` | `2` | Maximum scheduled maintenance tasks per background worker thread. |
+| `part_cache_bytes` | `64 MiB` (`64 << 20`) | Per-database cache budget for part metadata; `0` disables caching. |
+| `uncompressed_cache_bytes` | `0` (disabled) | Per-database cache budget for decompressed column blocks. |
+| `max_server_memory` | `0` (unlimited) | Process-wide tracked memory limit in bytes. |
+| `max_query_time` | `0` (unlimited) | Default per-statement timeout in seconds. |
+| `max_sort_memory` | `0` (disabled) | Default threshold in bytes before `ORDER BY` spills to temporary disk files. |
+| `max_group_by_memory` | `0` (disabled) | Default threshold in bytes before `GROUP BY` spills to temporary disk files. |
+| `max_segment_size` | `1 GiB` | Maximum byte size of each rolling `data-N.cdb` container segment. |
+| `recovery_journal` | `None` | Optional directory path for the physical PITR recovery journal. |
+| `storage` | Single default disk | Named local disks, volumes, and storage policies. |
+| `block_private_url_networks` | `false` | When `true`, blocks `url()` requests to loopback, RFC1918, CGNAT, and IPv6 ULA hosts (link-local metadata addresses are always blocked). |
+
+::: info Process-wide settings
+The first `open` or `open_with_config` call fixes the process-wide maintenance thread pool (`background_threads`, `background_tasks_per_thread`) and `max_server_memory` budget. Subsequent opens in the same process must pass matching process settings or they return `ErrorCode::ConfigurationError` (`5002`).
+:::
+
+## Executing SQL and reading typed values
+
+Every `Connection` method takes `&mut self`, so a single connection runs one statement at a time.
+
+### Multi-statement programs (`execute` and `query`)
+
+- `execute(&mut self, sql: &str) -> Result<()>` parses the entire SQL string first, runs each semicolon-separated statement in order, and discards result rows.
+- `query(&mut self, sql: &str) -> Result<QueryResult>` runs the program and returns the result of the **last** row-producing statement (or empty `columns`/`rows` if none produced rows).
+- `query_with_settings(&mut self, sql: &str, settings: &[Setting]) -> Result<QueryResult>` applies request-level settings (parsed with `parse_query_setting(name, value)`) below any `SETTINGS` clause in the SQL itself.
+
+Each statement commits atomically on its own snapshot. If a later statement in a multi-statement string fails, earlier statements remain committed and later statements do not run.
+
+### Inspecting `QueryResult` and `Value`
+
+`QueryResult` returns parallel column metadata and owned rows:
+
+```rust
+pub struct QueryResult {
+    pub columns: Vec<String>,
+    pub types: Vec<DataType>,
+    pub rows: Vec<Row>, // type Row = Vec<Value>
+}
+```
+
+`Value` is a compact 24-byte enum. Narrow integer widths (`Int8`–`Int32`, `UInt8`–`UInt32`) and integer-backed types (`Date`, `DateTime`, `Bool`, `Enum8`/`Enum16`) are widened into `Value::Int64` or `Value::UInt64`, so inspect `result.types[col]` alongside `row[col]` when interpreting values:
+
+| `Value` variant | SQL types represented |
+| --- | --- |
+| `Value::Null` | `NULL` in `Nullable(T)`, `Variant`, `Dynamic`, or a `JSON` path |
+| `Value::Int64(i64)` | `Int8`, `Int16`, `Int32`, `Int64`, `Date32`, `Time`, `Time64`, `DateTime64`, `Decimal32`/`Decimal64`, `Enum8`/`Enum16` |
+| `Value::UInt64(u64)` | `UInt8`, `UInt16`, `UInt32`, `UInt64`, `Bool`, `Date`, `DateTime`, `IPv4` |
+| `Value::Float64(f64)` | `Float32`, `Float64` |
+| `Value::Int128([u64; 2])` | `Int128`, `Decimal128` (convert with `as_i128()` / `Value::from_i128()`) |
+| `Value::UInt128([u64; 2])` | `UInt128`, `UUID`, `IPv6` (convert with `as_u128()` / `Value::from_u128()`) |
+| `Value::Int256` / `Value::UInt256` | `Int256`, `Decimal256`, `UInt256` |
+| `Value::String(Box<[u8]>)` | `String`, `FixedString(N)` (construct with `Value::string(...)`) |
+| `Value::Array` / `Tuple` / `Map` | `Array(T)`, `Tuple(...)`, `Map(K, V)` |
+| `Value::Variant` / `Dynamic` / `Json` | `Variant(...)`, `Dynamic`, `JSON` |
+| `Value::AggState(Box<[u8]>)` | `AggregateFunction(...)` serialized state |
+
+## Streaming large result sets
+
+When a query returns many rows, use `query_stream()` instead of materializing all rows into memory with `query()`. Streaming methods accept **a single SQL statement** (empty or multi-statement input returns `ErrorCode::SyntaxError`):
+
+```rust
+use coordinator::{Connection, Result};
+
+fn sum_stream(db: &mut Connection) -> Result<usize> {
+    let mut stream = db.query_stream("SELECT number FROM numbers(10000)")?;
+    assert_eq!(stream.metadata().columns, ["number"]);
+
+    let mut total_rows = 0;
+    while let Some(batch) = stream.next_batch()? {
+        // Each StreamBatch holds up to 1,024 rows along with its `first_row` offset.
+        total_rows += batch.rows.len();
+    }
+    Ok(total_rows)
+}
+```
+
+Additional streaming APIs on `Connection`:
+
+- `query_stream_with_settings(sql, settings)` applies request-level query settings.
+- `query_stream_readonly(sql)` enforces read-only execution and returns `ErrorCode::ReadOnly` (`1017`) for any write or DDL statement.
+- `stream.next_block_batch()` yields `Option<StreamBlock>` with typed columnar blocks directly, avoiding per-row `Value` allocation.
+- Dropping an unfinished `QueryStream` cleans up statement state and leaves the `Connection` reusable for subsequent queries.
+
+## Concurrent sessions with `ServerContext`
+
+Because `Connection` requires `&mut self`, concurrent threads should share one open database through `ServerContext`:
+
+```rust
+use coordinator::{Connection, Result};
+use std::path::Path;
+use std::thread;
+
+fn run_parallel() -> Result<()> {
+    let mut owner = Connection::open(Path::new("./app-data"))?;
+    owner.execute("CREATE TABLE IF NOT EXISTS events (id UInt64) ORDER BY id")?;
+
+    // Extract a lightweight handle to the shared catalog, storage, and caches.
+    let context = owner.server_context()?;
+
+    let handles: Vec<_> = (0..4)
+        .map(|worker| {
+            let ctx = context.clone();
+            thread::spawn(move || -> Result<usize> {
+                let mut session = Connection::open_with_context(&ctx)?;
+                let res = session.query(&format!(
+                    "SELECT count() FROM events WHERE id % 4 = {worker}"
+                ))?;
+                Ok(res.rows.len())
+            })
+        })
+        .collect();
+
+    for handle in handles {
+        handle.join().expect("worker thread panicked")?;
+    }
+    Ok(())
+}
+```
+
+Sessions opened with `Connection::open_with_context(&context)` share persistent tables, caches, and background merges, while isolating session state:
+
+- Current database (`USE <db>`)
+- `TEMPORARY` tables
+- Session settings (`SET ...`)
+
+### Pooling sessions and access policies
+
+For request-oriented servers or connection pools built on top of `coordinator`:
+
+- Call `session.reset_for_request(database, access)` between requests to reset the active database, drop session `TEMPORARY` tables, restore default settings, clear cancellation flags, and install an `Arc<dyn SelectAccess>` authorization policy without reopening the database.
+- Call `session.set_select_access(access)` to attach a custom table/dictionary authorization policy directly.
+- Pair `session.begin_query(QueryId::random(), ClientInfo::default(), cancellation)` and `session.finish_query()` to expose in-flight queries in `system.running_queries` and cancel long-running statements from another thread via `cancellation.cancel()` or `session.cancel_query(id)`.
+
+## Streaming batch inserts
+
+For high-throughput ingestion without assembling giant SQL strings, `Connection` exposes incremental batch methods:
+
+- `query_batch_with_settings(sql, settings, finish)` — execute one chunk of a streaming `INSERT`.
+- `query_batch_records_with_settings(prefix, format, records, settings, finish)` — push pre-split formatted text records.
+- `query_batch_bytes_with_settings(prefix, format, data, settings, finish)` — stream raw binary `input(...)` chunks.
+- `finish_batch()` / `abort_batch()` — publish all staged batches atomically or discard them on error.
+
+## Error handling
+
+Every fallible method returns `coordinator::Result<T>` (`std::result::Result<T, coordinator::Error>`). `Error` is pointer-sized (`8` bytes on 64-bit targets) and carries a stable numeric code rather than relying on message string parsing:
+
+```rust
+use coordinator::{Connection, ErrorCategory, ErrorCode};
+
+let mut db = Connection::open_in_memory().unwrap();
+let err = db.query("SELECT * FROM nonexistent").unwrap_err();
+
+assert_eq!(err.error_code(), ErrorCode::UnknownTable);
+assert_eq!(err.code(), 1002);
+assert_eq!(err.name(), "UNKNOWN_TABLE");
+assert_eq!(err.category(), ErrorCategory::Sql);
+// Display: "CoordinatorDB::Exception [code=1002 name=UNKNOWN_TABLE]: Unknown table nonexistent"
+```
+
+See [Error Codes](../operations/error-codes.mdx) for the complete list of permanent numeric codes across `Sql` (`1000`–`1999`), `Format` (`2000`–`2999`), `Io` (`3000`–`3999`), `Constraint` (`4000`–`4999`), `Server` (`5000`–`5999`), and runtime limit errors (`6000`–`6999`).

@@ -1,0 +1,167 @@
+---
+title: "SQL Functions Overview"
+description: "Overview of CoordinatorDB's built-in scalar, aggregate, window, and table functions, case-sensitivity rules, and aggregate combinators."
+language: en
+navigation:
+  group: "SQL Functions"
+  order: 137
+  label: "Functions"
+related:
+  - ../system-tables/sql-functions.mdx
+  - ../system-tables/source-functions.mdx
+  - ../data-types/index.mdx
+  - ../expressions/index.mdx
+  - ../data-types/aggregate-function.mdx
+---
+
+# SQL Functions Overview
+
+CoordinatorDB ships with 498 built-in SQL functions split across scalar, aggregate, window, special-form, and table-function namespaces. Because those namespaces stay separate, table functions only work in a `FROM` clause, and aggregate functions require grouping or an `OVER` clause.
+
+## Quick examples
+
+```sql
+-- Scalar string, numeric, and date functions
+SELECT
+    upper('coordinator') AS up,
+    round(3.14159, 2) AS rounded,
+    year(to_date('2025-07-04')) AS yr;
+```
+
+::: sql-output
+| up | rounded | yr |
+| --- | ---: | ---: |
+| COORDINATOR | 3.14 | 2025 |
+:::
+
+```sql
+-- Higher-order array transformation with a lambda
+SELECT array_map(x -> x * 10, array_filter(x -> x > 1, [1, 2, 3])) AS res;
+```
+
+::: sql-output
+| res |
+| --- |
+| `[20,30]` |
+:::
+
+```sql
+-- Aggregate with a combinator over a table function
+SELECT sumIf(number, number % 2 = 0) AS even_sum FROM numbers(10);
+```
+
+::: sql-output
+| even_sum |
+| ---: |
+| 20 |
+:::
+
+```sql
+-- Window ranking over inline values
+SELECT
+    name,
+    score,
+    dense_rank() OVER (ORDER BY score DESC) AS rnk
+FROM VALUES('name String, score UInt32', ('Ada', 95), ('Lin', 95), ('Sam', 88));
+```
+
+::: sql-output
+| name | score | rnk |
+| --- | ---: | ---: |
+| Ada | 95 | 1 |
+| Lin | 95 | 1 |
+| Sam | 88 | 2 |
+:::
+
+## Function categories
+
+| Category | Scope | Page |
+|---|---|---|
+| Aggregate functions | Core, statistical, collection, and string aggregation | [Aggregate Functions](./aggregates.mdx) |
+| Quantiles, cardinality, and Top-K | `uniq*`, HyperLogLog, Theta Sketch, `topK`, and exact/t-digest/timing quantiles | [Quantiles, Cardinality, and Top-K](./quantiles-and-cardinality.mdx) |
+| Aggregate combinators | `-If`, `-Distinct`, `-State`, `-Merge`, and `-MergeState` suffixes | [Aggregate Combinators](./aggregate-combinators.mdx) |
+| Array functions | Constructing, slicing, sorting, set operations, and row expansion | [Array Functions](./array.mdx) |
+| Bit functions | Bitwise logical, shift, and population-count operations | [Bit Functions](./bit.mdx) |
+| Date and time functions | Clocks, calendar extraction, interval math, formatting, and time zones | [Date and Time Functions](./date-and-time.mdx) |
+| Encoding functions | Hexadecimal, Base64, and byte-to-string encoding | [Encoding Functions](./encoding.mdx) |
+| Hash functions | Non-cryptographic 64-bit hashes and cryptographic digests | [Hash Functions](./hash.mdx) |
+| IP address functions | Parsing and converting `IPv4` and `IPv6` addresses | [IP Address Functions](./ip.mdx) |
+| JSON functions | Validating, extracting, patching, and serializing JSON | [JSON Functions](./json.mdx) |
+| Lambda and higher-order functions | Arrow lambdas (`x -> expr`) over arrays and maps | [Lambda and Higher-Order Functions](./lambda.mdx) |
+| Map functions | Constructing, filtering, updating, and combining maps | [Map Functions](./map.mdx) |
+| Numeric and math functions | Arithmetic, trigonometry, logarithms, rounding, and random generators | [Numeric and Math Functions](./numeric.mdx) |
+| Regular expression and pattern functions | Regex matching, group extraction, splitting, and `LIKE` | [Regular Expression and Pattern Functions](./regular-expressions.mdx) |
+| Full-text and hybrid search functions | BM25 document ranking and reciprocal-rank fusion (`rrf_score`) | [Full-Text and Hybrid Search Functions](./search.mdx) |
+| String functions | Byte and UTF-8 inspection, slicing, trimming, formatting, and splitting | [String Functions](./string.mdx) |
+| Table functions | `FROM`-clause generators, files, URLs, inline values, and views | [Table Functions](./table-functions.mdx) |
+| Tuple functions | Constructing tuples and accessing positional or named fields | [Tuple Functions](./tuple.mdx) |
+| Type conversion functions | `CAST`, `checked_cast`, `to_*`, and safe `_or_null`/`_or_zero`/`_or_default` casts | [Type Conversion Functions](./type-conversion.mdx) |
+| Conditional, null, and utility functions | Branching, NULL handling, membership, variants, and debugging helpers | [Conditional, Null, and Utility Functions](./utility.mdx) |
+| UUID functions | Generating random UUIDv4 values and parsing UUID strings | [UUID Functions](./uuid.mdx) |
+| Vector distance functions | Exact vector metrics and transposed `QBit` approximate metrics | [Vector Distance Functions](./vector.mdx) |
+| Window functions | Ranking, offset, value, derivative, and aggregate window functions | [Window Functions](./window-functions.mdx) |
+
+## Case-sensitivity rules
+
+Each function declares its own case-matching rule in the function catalog. Case-insensitive functions accept any ASCII casing (for example, `COUNT`, `sum`, `AVG`, `UPPER`, `lower`, `ABS`, `coalesce`, `CAST`, `if`, `ifNull`, `nullIf`, `row_number`, `dense_rank`, and `values`). Case-sensitive functions require their exact spelling (for example, `array_map`, `json_extract_string`, `groupArray`, `quantileExact`, `uniqExact`, `to_int64`, `bm25`, `numbers`, and `multiIf`).
+
+Every reference page marks case-insensitive functions explicitly.
+
+## Aggregate combinators
+
+Aggregate functions accept suffixes that filter rows, deduplicate inputs, or serialize intermediate state:
+
+| Suffix | Effect |
+|---|---|
+| `-If` | Appends a boolean condition argument (equivalent to `FILTER (WHERE condition)`). |
+| `-Distinct` | Aggregates only distinct argument values (equivalent to `DISTINCT`). |
+| `-State` | Returns the intermediate binary state as `AggregateFunction(f, T...)`. |
+| `-Merge` | Merges `AggregateFunction(f, T...)` states and returns the final result. |
+| `-MergeState` | Merges states and returns the combined `AggregateFunction(f, T...)` state. |
+
+To read the final value from a single state without grouping, call the scalar function `finalize_aggregation(state)`. See [Aggregate Combinators](./aggregate-combinators.mdx) for stacking rules and examples.
+
+## NULL handling
+
+Most scalar functions propagate `NULL`: if any argument is `NULL`, the call returns `NULL` with a `Nullable` output type. Functions built specifically for `NULL` handling (`is_null`, `is_not_null`, `is_zero_or_null`, `coalesce`, `ifNull`, `nullIf`, `assume_not_null`, and `to_nullable`) inspect `NULL` directly instead of propagating it.
+
+Most aggregate functions skip rows where a `Nullable` argument is `NULL` and return `NULL` when every row in a group is `NULL`. `count()` and `count(*)` count all rows regardless of `NULL` values.
+
+## Inspecting registered functions
+
+Query the system catalog tables to inspect registered function names, namespaces, case rules, aliases, and read-only availability:
+
+```sql
+SELECT function_name, is_aggregate_or_window, name_is_case_insensitive
+FROM system.sql_functions
+WHERE function_name LIKE 'array_%'
+ORDER BY function_name
+LIMIT 5;
+```
+
+::: sql-output
+| function_name | is_aggregate_or_window | name_is_case_insensitive |
+| --- | ---: | ---: |
+| array_adjacent_differences | 0 | 0 |
+| array_all | 0 | 0 |
+| array_any | 0 | 0 |
+| array_append | 0 | 0 |
+| array_avg | 0 | 0 |
+:::
+
+```sql
+SELECT function_name, allowed_in_read_only_mode
+FROM system.source_functions
+ORDER BY function_name
+LIMIT 5;
+```
+
+::: sql-output
+| function_name | allowed_in_read_only_mode |
+| --- | ---: |
+| SQLStandardValues | 1 |
+| dictionary | 0 |
+| file | 0 |
+| fileCluster | 0 |
+| filesystem | 0 |
+:::

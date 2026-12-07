@@ -1,0 +1,56 @@
+---
+title: "Autocomplete and Syntax Highlighting"
+description: "Use server-backed Tab completion for keywords, databases, tables, and columns in the console."
+language: en
+navigation:
+  group: "Clients & Interfaces"
+  order: 10
+  label: "Autocomplete & Highlighting"
+related:
+  - ./editing.mdx
+  - ./commands.mdx
+  - ../playground/index.mdx
+  - ../../sql/dialect/keywords-and-identifiers.mdx
+---
+
+# Autocomplete and Syntax Highlighting
+
+Interactive `coordinator-db client` sessions offer server-backed Tab completion against your live session catalog, along with parser-aware SQL syntax highlighting in Playground.
+
+## Server-backed Tab completion
+
+When you press `Tab`, the client sends the entire buffered statement (including earlier lines in multiline input) and the cursor byte offset to the server. The server inspects the SQL context on your live session, including your current database (`USE`) and any session `TEMPORARY` tables, and returns matching candidates.
+
+Pressing `Tab` once inserts the longest common prefix of all matching candidates. Pressing `Tab` a second time prints every matching candidate sorted case-insensitively without duplicates. If a catalog or transport error occurs during completion, the console silently returns no candidates instead of interrupting your editing.
+
+### Context-aware completion rules
+
+| Cursor context | Example (`<Tab>` marks cursor) | Candidates offered |
+| --- | --- | --- |
+| Table position (`FROM`, `JOIN`, `INTO`, `UPDATE`, `TABLE`, `VIEW`, `DROP TABLE IF EXISTS`, `CREATE INDEX ... ON`, comma in `FROM` list) | `SELECT * FROM us<Tab>` | Tables and views in the current database, temporary tables, and database names (no keywords). |
+| Qualified member (`name.` or `db.table.`) | `SELECT u.<Tab> FROM users AS u` / `SELECT * FROM system.data<Tab>` | Columns of the referenced table or alias (including `ALIAS` columns), or tables/views inside the named database. |
+| Format clause (`FORMAT`) | `SELECT 1 FORMAT jso<Tab>` / `INSERT INTO users FORMAT sql<Tab>` | Registered output formats on `SELECT`; registered input formats on `INSERT`. |
+| Settings (`SET`, `SETTINGS`, or comma in a settings list) | `SELECT 1 SETTINGS max_<Tab>` | All supported engine query setting names. |
+| General expression / clause | `SELECT na<Tab> FROM users` | SQL keywords, current-database and temporary tables, and columns of all tables referenced anywhere in the statement (even after the cursor). |
+| Suppressed positions | Inside `'...'`, `x'...'`, `--`, `/* ... */`, after `AS`, right after `)`/`]`/literals, or on numbers/parameters (`12ab`, `$x`) | No candidates. |
+
+### Case matching and quoting
+
+Keywords follow the case of the prefix you typed: an all-lowercase prefix (`upd<Tab>`) completes in lowercase (`update`), while uppercase or mixed-case prefixes (`UPD<Tab>`, `Upd<Tab>`) complete in uppercase (`UPDATE`).
+
+Database names before `.` match exact case, matching SQL execution rules (`system.data<Tab>` completes, while `SYSTEM.data<Tab>` does not). Identifiers that contain spaces, special characters, or reserved keywords are quoted automatically (`"my table"`, `"select"`). If you have already opened a quoted identifier with `"`, a backtick, or `[` (for example, `SELECT * FROM "my<Tab>` or `SELECT * FROM [my<Tab>`), completion preserves and closes that delimiter.
+
+## SQL syntax highlighting
+
+CoordinatorDB includes a SQL syntax highlighter driven by the database's own tokenizer and parser rules.
+
+Highlighting turns on automatically in Playground, where the server sets `COORDINATORDB_PLAYGROUND=1` in the console child process environment. Standalone terminal sessions keep plain foreground text by default, though you can export `COORDINATORDB_PLAYGROUND=1` to enable the same highlighting in a local terminal.
+
+Keywords, data types, and boolean or null literals are highlighted only where they are valid in parser context. For example, in `SELECT 1 AS left`, `AS` is highlighted as a keyword while the alias `left` stays in the default foreground color. The highlighter styles:
+
+- Contextual SQL keywords, data types, and `true` / `false` / `null`
+- String and blob literals (`'...'`, `x'...'`)
+- Numeric literals
+- Comments (`--`, `//`, `#!`, `# `, and nested `/* ... */`)
+- Unterminated string literals and invalid tokens (with distinct error styling)
+- Ordinary identifiers and punctuation stay in the terminal's default foreground color

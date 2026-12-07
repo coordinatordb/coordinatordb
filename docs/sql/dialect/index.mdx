@@ -1,0 +1,129 @@
+---
+title: "CoordinatorDB SQL Dialect"
+description: "Key conventions and differences in CoordinatorDB SQL, including CHANGE TABLE, strict UNION, and static typing."
+language: en
+navigation:
+  group: "SQL Reference"
+  order: 62
+  label: "SQL Dialect"
+related:
+  - ../index.mdx
+  - ../statements/index.mdx
+  - ../expressions/index.mdx
+  - ../data-types/index.mdx
+---
+
+# CoordinatorDB SQL Dialect
+
+CoordinatorDB implements a strongly typed, columnar SQL dialect built for analytical workloads, streaming ingestion, and search. Standard SQL queries work as expected, with a few explicit syntax rules that keep parsing unambiguous and execution predictable.
+
+## Key dialect conventions
+
+| Topic | CoordinatorDB behavior |
+|---|---|
+| Table modification | Uses `CHANGE TABLE` for adding, dropping, or modifying columns, updating settings, managing TTL rules, building or dropping indexes and projections, and running row mutations. |
+| Generated columns | Uses `REALIZED expr` (stored on write) and `ALIAS expr` (computed on read). Both are excluded from `*` wildcard expansion and must be selected explicitly. |
+| Strict `UNION` | A bare `UNION` is an error (`EXPECTED_ALL_OR_DISTINCT`). Always write `UNION ALL` or `UNION DISTINCT`. Bare `INTERSECT` and `EXCEPT` default to `ALL`. |
+| Static typing and nullability | Columns are non-nullable unless declared with `Nullable(T)` or `NULL`. Expressions are statically typed at bind time; incompatible types raise errors during planning. |
+| Temporary tables | Requires the full keyword `TEMPORARY` (`CREATE TEMPORARY TABLE`, `DROP TEMPORARY TABLE`, `SHOW TEMPORARY TABLES`). Temporary tables default to the `Memory` engine and are session-local. Temporary views are not supported. |
+| Compound `ORDER BY` / `LIMIT` | `ORDER BY` and `LIMIT` attach to the individual `SELECT` arm they follow. To sort or limit the combined result of a set operation, wrap it in a subquery: `SELECT * FROM (a UNION ALL b) ORDER BY x`. |
+| No multi-statement transactions | Every statement autocommits. `BEGIN TRANSACTION` and `START TRANSACTION` return `UNSUPPORTED_FEATURE`; `COMMIT` and `ROLLBACK` return `INVALID_TRANSACTION_STATE`. |
+| No physical-to-logical sort guarantee | A `MergeColumns` table's `ORDER BY` sorting key does not guarantee `SELECT` output order. Write an explicit `ORDER BY` whenever output order matters. |
+| Collation placement | `COLLATE 'locale'` works only on `ORDER BY` terms, not on column definitions or index keys. |
+| Query parameters | SQL bind parameter placeholders (`?`, `:name`, `@name`) are not supported by the SQL lexer. |
+
+## Quick comparison examples
+
+### `CHANGE TABLE` for table modifications
+
+```sql
+CREATE TABLE events (id UInt64) ORDER BY id;
+
+CHANGE TABLE events
+    ADD COLUMN region String DEFAULT 'US';
+```
+
+### Explicit `UNION ALL` or `UNION DISTINCT`
+
+```sql
+-- Valid
+SELECT 1 AS id
+UNION ALL
+SELECT 2 AS id;
+```
+
+::: sql-output
+| id |
+| ---: |
+| 1 |
+| 2 |
+:::
+
+```sql
+-- Sort the combined result via an outer query
+SELECT id
+FROM (
+    SELECT 2 AS id
+    UNION DISTINCT
+    SELECT 1 AS id
+    UNION DISTINCT
+    SELECT 2 AS id
+)
+ORDER BY id;
+```
+
+::: sql-output
+| id |
+| ---: |
+| 1 |
+| 2 |
+:::
+
+### `REALIZED` and `ALIAS` columns
+
+```sql
+CREATE TABLE items (
+    qty UInt32,
+    price Float64,
+    subtotal Float64 REALIZED qty * price,
+    tax Float64 ALIAS subtotal * 0.1
+)
+ORDER BY qty;
+
+INSERT INTO items (qty, price) VALUES (2, 10), (5, 10);
+```
+
+```sql
+-- Explicit selection is required for REALIZED and ALIAS columns
+SELECT qty, price, subtotal, tax FROM items ORDER BY qty;
+```
+
+::: sql-output
+| qty | price | subtotal | tax |
+| ---: | ---: | ---: | ---: |
+| 2 | 10 | 20 | 2 |
+| 5 | 10 | 50 | 5 |
+:::
+
+### Literal casting with `::`
+
+Postfix `::` casts literal source text directly into the target type (such as `'[1, 2, 3]'::Array(UInt8)` or `[1, 2, 3]::Array(UInt8)`), while `CAST(expr AS Type)` and `CAST(expr, 'Type')` evaluate and convert expressions:
+
+```sql
+SELECT
+    '2026-06-15'::Date AS d,
+    [1, 2, 3]::Array(UInt16) AS arr,
+    CAST(42 AS String) AS label;
+```
+
+::: sql-output
+| d | arr | label |
+| --- | --- | --- |
+| 2026-06-15 | `[1,2,3]` | 42 |
+:::
+
+## Dialect reference pages
+
+- [Keywords, Identifiers, and Comments](./keywords-and-identifiers.mdx): quoting rules, case sensitivity, comment forms, literals, and parser limits.
+- [Row Order and Sorting Guarantees](./order-preservation.mdx): why `ORDER BY` on a query is required for deterministic output order.
+- [Statement Autocommit Model](./transactions.mdx): per-statement publication, failure semantics, and snapshot isolation.

@@ -1,0 +1,70 @@
+---
+title: "Array Type"
+description: "Store typed homogeneous arrays and nested multi-dimensional arrays using Array(T)."
+language: en
+navigation:
+  group: "SQL Data Types"
+  order: 114
+  label: "Array"
+related:
+  - ../functions/array.mdx
+  - ../functions/lambda.mdx
+  - ./nested.mdx
+  - ../expressions/subcolumns.mdx
+---
+
+# Array Type
+
+`Array(T)` stores an ordered, variable-length sequence of elements of type `T`. Arrays can hold scalars, `Nullable` elements, tuples, maps, or nested arrays (`Array(Array(T))`) up to the maximum type nesting depth.
+
+## Syntax and literals
+
+The family name `Array` matches case-insensitively. Build array literals with square brackets `[...]` or the `array(...)` function:
+
+```sql
+CREATE TABLE posts (
+    id UInt64,
+    tags Array(String)
+) ORDER BY id;
+
+INSERT INTO posts VALUES
+    (1, ['sql', 'arrays']),
+    (2, []);
+```
+
+```sql
+SELECT
+    id,
+    tags[1] AS first_tag,
+    tags.size0 AS tag_count
+FROM posts
+ORDER BY id;
+```
+
+::: sql-output
+| id | first_tag | tag_count |
+| ---: | --- | ---: |
+| 1 | sql | 2 |
+| 2 |  | 0 |
+:::
+
+> Array indexing `arr[i]` and `array_element(arr, i)` are 1-based, so `arr[1]` is the first element. Negative indexes count from the end (`arr[-1]` is the last element). An out-of-bounds index returns the element type's default value (`0`, `''`, `NULL`, and so on).
+
+## Default values, nullability, and empty arrays
+
+- The default value of an array column is `[]` (empty array).
+- The literal `[]` has type `Array(Nothing)`. When inserted into a typed column or combined with a typed array (for example, in `CASE` or `UNION ALL`), `Array(Nothing)` widens to `Array(T)`.
+- `Array` itself cannot be placed inside `Nullable` (`INVALID_TYPE_DEFINITION`). Make the elements nullable (`Array(Nullable(T))`), or use an empty array `[]` to represent absence.
+- An array literal like `[1, 300, NULL]` infers its element type as the least supertype of all items (`Array(Nullable(UInt16))`). When items share no lossless common supertype (such as `[1, 'a']`), the element type becomes a `Variant` (`Array(Variant(String, UInt8))`).
+
+## Array subcolumns
+
+Arrays expose length and element subcolumns via dot notation:
+
+- `arr.size0` returns the number of elements in the outermost array (`UInt64`).
+- `matrix.size1` returns the lengths of inner arrays in an `Array(Array(T))` (`Array(UInt64)`). In general, `sizeN` counts the length at nesting depth `N`, zero-based across arrays and maps.
+- Accessing a subcolumn of `T` on `Array(T)` lifts it across every element: `tags.size` on `Array(String)` returns `Array(UInt64)`, and `opt.null` on `Array(Nullable(Int64))` returns `Array(UInt8)`.
+
+## Comparisons and functions
+
+Arrays compare lexicographically element by element when their element types are comparable. Use `array_map`, `array_filter`, `array_fold`, `array_distinct`, `array_sort`, `array_contains`, `array_slice`, `array_concat`, `array_intersect`, and `array_expand_rows` to transform arrays.

@@ -1,0 +1,74 @@
+---
+title: "IP Address Functions"
+description: "Parse and convert IPv4 and IPv6 addresses with default, zero, and nullable error handling."
+language: en
+navigation:
+  group: "SQL Functions"
+  order: 151
+  label: "IP Address"
+related:
+  - ../data-types/ip.mdx
+  - ./type-conversion.mdx
+  - ./uuid.mdx
+---
+
+# IP Address Functions
+
+IP address functions convert strings or integer representations into strongly typed `IPv4` and `IPv6` values, with strict, nullable (`_or_null`), zero (`_or_zero`), and custom-default (`_or_default`) error handling.
+
+## Quick examples
+
+```sql
+-- Strict parsing of IPv4 and IPv6 addresses
+SELECT
+    to_ipv4('192.168.1.10') AS v4,
+    to_ipv6('2001:db8::1') AS v6;
+```
+
+::: sql-output
+| v4 | v6 |
+| --- | --- |
+| 192.168.1.10 | 2001:db8::1 |
+:::
+
+```sql
+-- Safe parsing for dirty input strings
+SELECT
+    to_ipv4_or_null('not-an-ip') AS v4_null,
+    to_ipv4_or_zero('not-an-ip') AS v4_zero,
+    to_ipv4_or_default('not-an-ip', to_ipv4('127.0.0.1')) AS v4_def;
+```
+
+::: sql-output
+| v4_null | v4_zero | v4_def |
+| --- | --- | --- |
+| NULL | 0.0.0.0 | 127.0.0.1 |
+:::
+
+```sql
+-- IPv6 fallbacks
+SELECT
+    to_ipv6_or_null('bad') AS v6_null,
+    to_ipv6_or_zero('bad') AS v6_zero;
+```
+
+::: sql-output
+| v6_null | v6_zero |
+| --- | --- |
+| NULL | :: |
+:::
+
+## Complete reference
+
+All IP address functions are case-sensitive.
+
+| Function | Syntax | Return Type | Description |
+|---|---|---|---|
+| `to_ipv4` | `to_ipv4(x)` | `IPv4` | Converts a `String`, IPv4-mapped `IPv6`, `Bool`, `UInt8`, `UInt16`, `UInt32`, or `UInt64` to `IPv4` (rejects `FixedString`). Raises an error if invalid. |
+| `to_ipv4_or_null` | `to_ipv4_or_null(s)` | `Nullable(IPv4)` | Parses a `String` or `FixedString` as `IPv4`, returning `NULL` on invalid input. |
+| `to_ipv4_or_zero` | `to_ipv4_or_zero(s)` | `IPv4` | Parses a `String` or `FixedString` as `IPv4`, returning `0.0.0.0` on invalid input. |
+| `to_ipv4_or_default` | `to_ipv4_or_default(x[, default])` | `IPv4` | Converts `x` accurately to `IPv4`, returning `default` (an `IPv4` value, or `0.0.0.0` if omitted) on failure. |
+| `to_ipv6` | `to_ipv6(x)` | `IPv6` | Converts a `String`, `FixedString(16)`, `IPv4` (as IPv4-mapped IPv6), or `UInt128` to `IPv6`. Raises an error if invalid. |
+| `to_ipv6_or_null` | `to_ipv6_or_null(s)` | `Nullable(IPv6)` | Parses a `String` or `FixedString` as `IPv6`, returning `NULL` on invalid input. |
+| `to_ipv6_or_zero` | `to_ipv6_or_zero(s)` | `IPv6` | Parses a `String` or `FixedString` as `IPv6`, returning `::` on invalid input. |
+| `to_ipv6_or_default` | `to_ipv6_or_default(x[, default])` | `IPv6` | Converts `x` accurately to `IPv6`, returning `default` (an `IPv6` value, or `::` if omitted) on failure. |

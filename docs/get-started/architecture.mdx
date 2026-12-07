@@ -1,0 +1,63 @@
+---
+title: "Architecture Overview"
+description: "Understand CoordinatorDB's single-binary architecture, columnar block execution, MergeColumns and Memory engines, and segmented container storage."
+language: en
+navigation:
+  group: "Get Started"
+  order: 4
+  label: "Architecture Overview"
+related:
+  - ./quickstart.mdx
+  - ../storage/index.mdx
+  - ../storage/engines/mergecolumns.mdx
+  - ../operations/concurrency.mdx
+  - ../operations/data-directory-layout.mdx
+---
+
+# Architecture Overview
+
+CoordinatorDB is a strongly typed columnar SQL database written in Rust and shipped as a single executable (`coordinator-db`). One process owns a data directory and handles native TCP clients, loopback HTTP SQL requests, and the embedded browser Playground through the same SQL engine, catalog, caches, and memory tracker.
+
+## High-level architecture
+
+```mermaid
+flowchart TD
+    accTitle: CoordinatorDB single-binary architecture
+    accDescr: CLI, Playground, and HTTP clients connect to coordinator-db serve over native TCP or loopback HTTP. Queries pass through users.xml auth and RBAC, static SQL binding and planning, and multi-threaded columnar block execution backed by MergeColumns disk parts and Memory snapshots stored inside segmented data-1.cdb, data-2.cdb container files, with temporary scratch files in the OS temp directory and an optional recovery journal.
+    CLI["CLI Console and Batch<br/>Native TCP (:24700, optional TLS)"] --> Server["coordinator-db serve"]
+    Play["Browser Playground (/play)<br/>HTTP + WebSocket PTY"] --> Server
+    HTTP["HTTP API (/)<br/>Loopback HTTP/1.1 (:24702)"] --> Server
+    Server --> Auth["Authentication and RBAC (users.xml)"]
+    Auth --> Planner["Static Binder and Query Planner<br/>Pruning, PREWHERE, Projections, HNSW/BM25"]
+    Planner --> Exec["Columnar Block Execution<br/>Parallel workers + Memory Tracker + Disk Spilling"]
+    Exec --> MC["MergeColumns Engine<br/>Immutable sorted parts + codecs + TTL"]
+    Exec --> Mem["Memory Engine<br/>In-RAM blocks + durable snapshots + UNIQUE/FK"]
+    MC --> Disk[("ContainerStore (data-1.cdb, data-2.cdb, ...)<br/>A/B superblocks + WAL + flock on data-1.cdb")]
+    Mem --> Disk
+```
+
+## Core design choices
+
+`coordinator-db` packages the server (`serve`), interactive and batch CLI (`client` and `--query`), embedded browser Playground (`/play`), and offline backup and restore tools (`backup` and `restore`) into one binary with no external daemon dependencies.
+
+Query execution processes typed column blocks rather than row objects between operators. Work runs across parallel worker threads (`max_workers`), and large sorts or aggregations can spill to disk when they hit `max_sort_memory` or `max_group_by_memory`. Every column, operator, and function call is statically type-checked at bind time before execution starts, and columns reject `NULL` unless explicitly wrapped in `Nullable(T)`.
+
+Every `SELECT` pins an immutable snapshot of active parts or memory blocks for its entire run. On disk, `DatabaseDir` stores both catalog metadata and table data inside segmented container files (`data-1.cdb`, `data-2.cdb`, and so on, rolling over at 1 GiB by default) managed by `ContainerStore`. `ContainerStore` coordinates crash safety through alternating A/B superblocks plus a write-ahead log (WAL), while the server holds an exclusive OS `flock` on `data-1.cdb` to prevent two processes from opening the same database directory at once. Inside those container segments, CoordinatorDB maintains a virtual directory tree with canonical SQL definitions under `metadata/` and UUID-addressed table data under `store/<uuid-prefix>/<uuid>/`.
+
+Temporary scratch files and Playground working directories live in the OS temp directory rather than inside the data directory. Physical point-in-time recovery logging (`<recovery_journal>`) is opt-in and disabled by default; when enabled, it writes a separate recovery journal stream for offline PITR restore.
+
+Memory is accounted hierarchically against `max_query_memory` and `<max_server_memory>`. That tracking covers query buffers, hash tables, sort runs, part metadata caches (`<part_cache_bytes>`), and optional uncompressed block caches (`<uncompressed_cache_bytes>`).
+
+## Choosing a table engine
+
+| Engine | Storage | Best for | Features |
+|---|---|---|---|
+| `MergeColumns` *(default)* | Sorted immutable columnar parts in container segments | Analytical tables, event logs, time series, full-text and vector search | Sparse primary index, `PREWHERE`, `minmax`/`set`/`bloom_filter`/`full_text`/`vector_similarity` indexes, codecs, projections, TTL, background merges |
+| `Memory` | In-RAM column blocks with durable snapshots | Small lookup tables, dictionaries, relational entities needing uniqueness or referential integrity | `UNIQUE` and `FOREIGN KEY` constraints, fast point updates, backing store for `dictionary()` lookups |
+| `TEMPORARY` (`Memory`) | Session-local RAM | Intermediate staging inside a stateful native TCP session | Dropped automatically when the client disconnects |
+
+## Stateful and stateless interfaces
+
+Native TCP (`127.0.0.1:24700`) backs `coordinator-db client`, batch scripts, and Playground tabs. It keeps session state (`USE database`, `SET` overrides, `TEMPORARY` tables) across statements and supports optional TLS (`?tls=true`).
+
+HTTP (`127.0.0.1:24702`) exposes a loopback-only stateless SQL endpoint (`/`), a health probe (`/ping`), and the Playground UI (`/play`). To expose HTTP remotely, place it behind an [HTTPS Reverse Proxy](../operations/server/reverse-proxy.mdx).

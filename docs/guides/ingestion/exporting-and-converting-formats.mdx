@@ -1,0 +1,92 @@
+---
+title: "Exporting and Converting Between Parquet, Arrow, CSV, and JSON"
+template: guide
+difficulty: beginner
+description: "Export query results in columnar or text formats via CLI and HTTP, and convert local files directly with file() and FORMAT."
+language: en
+navigation:
+  group: "Ingestion Guides"
+  order: 57
+  label: "Exporting & Converting Formats"
+related:
+  - ./importing-csv-json-parquet.mdx
+  - ../../data/formats/index.mdx
+  - ../../data/formats/parquet.mdx
+  - ../../data/formats/arrow.mdx
+  - ../../clients/cli/output-formats.mdx
+---
+
+# Exporting and Converting Between Parquet, Arrow, CSV, and JSON
+
+CoordinatorDB's 21 built-in formats work symmetrically for both reads and writes. You can export query results straight to Parquet, Apache Arrow, CSV, TSV, or JSON Lines—and even convert local files from one format to another in a single SQL command without loading them into a table first.
+
+## Exporting table slices from the CLI
+
+Append a `FORMAT` clause to any `SELECT` statement run through `coordinator-db --query` and redirect stdout to a file:
+
+```bash
+# Export a slice as Parquet for DuckDB, Polars, or Spark
+coordinator-db --query "
+  SELECT id, event_type, amount, created_at
+  FROM events
+  WHERE created_at >= '2026-12-01 00:00:00'
+  ORDER BY created_at
+  FORMAT parquet
+" > events_december.parquet
+```
+
+Export human-readable spreadsheets or newline-delimited JSON just as easily:
+
+```bash
+# CSV with column headers
+coordinator-db --query "SELECT * FROM events LIMIT 1000 FORMAT csv_with_column_names" > sample.csv
+
+# JSON Lines for jq or downstream webhooks
+coordinator-db --query "SELECT * FROM events LIMIT 1000 FORMAT json_lines" > sample.jsonl
+```
+
+## Exporting over the HTTP API
+
+Microservices and scheduled jobs can pull formatted exports directly over HTTP/1.1 using `curl`:
+
+```bash
+curl -fsS "http://127.0.0.1:24702/" \
+  --data-binary "SELECT region, count() AS orders, sum(amount) AS revenue FROM orders GROUP BY region FORMAT arrow_stream" \
+  > region_totals.arrows
+```
+
+Using `arrow_stream` avoids JSON serialization overhead when feeding Python (`pyarrow`), Rust, or Polars consumers.
+
+## Converting files directly without creating a table
+
+Combine the `file()` table function with an output `FORMAT` to filter, aggregate, and convert local files in one streaming pass:
+
+```bash
+# Convert a CSV file into a filtered, sorted Parquet file
+coordinator-db --query "
+  SELECT id, upper(event_type) AS event_type, amount
+  FROM file('raw_events.csv', 'csv_with_column_names')
+  WHERE amount > 0
+  ORDER BY event_type, id
+  FORMAT parquet
+" > clean_events.parquet
+```
+
+## Choosing the right export format
+
+| Output format | Format name | Compression / layout | Best for |
+|---|---|---|---|
+| Parquet | `parquet` | Columnar binary, self-describing schema | Archival exports, BI tools, data lakes, Python/Spark handoffs. |
+| Arrow IPC Stream | `arrow_stream` | Streaming zero-copy columnar batches | Real-time pipelines to `pyarrow`, Polars, or Rust workers. |
+| JSON Lines | `json_lines` | One JSON object per line | Webhooks, `jq` inspection, log shippers, REST integrations. |
+| CSV with header | `csv_with_column_names` | Plain text with header row | Spreadsheets, ad-hoc reporting, and human review. |
+| TSV | `tsv` | Tab-delimited text (CLI batch default) | Lightweight shell scripts using `awk` or `cut`. |
+
+::: tip Inspect available formats at any time
+Run `SELECT format_name, media_type FROM system.data_formats ORDER BY format_name;` to view every format compiled into your CoordinatorDB binary along with its HTTP `Content-Type`.
+:::
+
+## Next steps
+
+- Stream transformations directly into tables without staging in [Streaming ETL Pipelines with input() and HTTP Ingestion](./streaming-etl-with-input.mdx).
+- Query nested attributes inside native JSON columns in [Modeling and Querying Semi-Structured JSON Data](./semi-structured-json-analytics.mdx).

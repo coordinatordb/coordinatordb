@@ -1,0 +1,171 @@
+---
+title: "Subcolumn Access"
+description: "Read typed subcolumns such as .null, .size, .keys, .values, tuple fields, JSON paths, and QBit bit-planes."
+language: en
+navigation:
+  group: "SQL Expressions"
+  order: 135
+  label: "Subcolumn Access"
+related:
+  - ../data-types/json.mdx
+  - ../data-types/qbit.mdx
+  - ../data-types/tuple.mdx
+  - ../data-types/variant.mdx
+  - ../data-types/dynamic.mdx
+  - ../data-types/map.mdx
+  - ../data-types/nested.mdx
+---
+
+# Subcolumn Access
+
+Subcolumn syntax reads structured components of a typed column or expression directly using dot notation, including NULL masks, string/array/map sizes, map keys and values, tuple fields, `Variant` and `Dynamic` typed projections, `JSON` paths, and `QBit` bit-planes. Subcolumns resolve once against the column's static type during planning.
+
+## Examples
+
+### Nullable, String, Array, and Map subcolumns
+
+```sql
+CREATE TABLE items (
+    id UInt64,
+    label Nullable(String),
+    tags Array(String),
+    scores Map(String, Int64)
+)
+ORDER BY id;
+
+INSERT INTO items VALUES
+    (1, 'book', ['web', 'eu'], map('a', 10, 'b', 20)),
+    (2, NULL,   ['app'],       map('a', 5));
+```
+
+```sql
+SELECT
+    label.null AS is_null,
+    label.size AS label_bytes,
+    tags.size0 AS tag_count
+FROM items
+ORDER BY id;
+```
+
+::: sql-output
+| is_null | label_bytes | tag_count |
+| ---: | ---: | ---: |
+| 0 | 4 | 2 |
+| 1 | NULL | 1 |
+:::
+
+```sql
+SELECT
+    scores.keys AS keys,
+    scores.values AS vals
+FROM items
+ORDER BY id;
+```
+
+::: sql-output
+| keys | vals |
+| --- | --- |
+| `['a','b']` | `[10,20]` |
+| `['a']` | `[5]` |
+:::
+
+### Tuple and JSON subcolumns
+
+```sql
+CREATE TABLE docs (
+    id UInt64,
+    point Tuple(x Int64, y Int64),
+    payload JSON(user_id UInt64)
+)
+ORDER BY id;
+
+INSERT INTO docs VALUES
+    (1, (10, 20), '{"user_id": 101, "meta": {"source": "api"}}'),
+    (2, (3, 7),   '{"user_id": 102, "meta": {"source": "ios"}}');
+```
+
+```sql
+SELECT
+    point.x AS x,
+    payload.user_id AS uid,
+    payload.meta.source.:String AS source,
+    payload.^meta AS meta_obj
+FROM docs
+ORDER BY id;
+```
+
+::: sql-output
+| x | uid | source | meta_obj |
+| ---: | ---: | --- | --- |
+| 10 | 101 | api | `{"source":"api"}` |
+| 3 | 102 | ios | `{"source":"ios"}` |
+:::
+
+## Supported subcolumns by type
+
+| Parent Type | Subcolumn Syntax | Result Type | Description |
+|---|---|---|---|
+| `Nullable(T)` | `col.null` | `UInt8` | `1` if the value is `NULL`, else `0` |
+| `Nullable(T)` | `col.<subcolumn_of_T>` | `Nullable(U)` | Propagates any subcolumn of `T` as `Nullable` (for example, `Nullable(String)` `.size` is `Nullable(UInt64)`) |
+| `String` | `col.size` | `UInt64` | Length of the string in bytes |
+| `Array(T)` | `col.size0` | `UInt64` | Number of elements in the outermost array |
+| `Array(Array(T))` | `col.size1` (and `sizeN`) | `Array(UInt64)` | Element counts at nesting depth `N` (counting enclosing arrays and maps) |
+| `Array(T)` | `col.<subcolumn_of_T>` | `Array(U)` | Applies a subcolumn of `T` to every element (for example, `Array(Nullable(UInt8))` `.null` is `Array(UInt8)`) |
+| `Map(K, V)` | `col.size0` | `UInt64` | Number of key-value pairs in the map |
+| `Map(K, V)` | `col.keys` | `Array(K)` | Array of map keys |
+| `Map(K, V)` | `col.values` | `Array(V)` | Array of map values (chains with further subcolumns, e.g. `m.values.null`, `m.values.size1`) |
+| `Tuple(...)` | `col.field`, `col.N`, `col.(expr)` | Element type | Named field, 1-based positional element (`col.1`), or dynamic constant expression (`tuple_element`) |
+| `Variant(T1, T2, ...)` | ``col.`T1` `` / `col.UInt8` | `Nullable(T1)` or `T1` | Value when holding member type `T1`; otherwise `NULL` (or type default if `T1` cannot be `Nullable`, e.g. `Array`) |
+| `Dynamic` | `col.Int64`, ``col.`Array(Int64)` `` | `Nullable(T)` or `T` | Value when holding type `T`; otherwise `NULL` (or type default for non-nullable types) |
+| `JSON` | `col.a.b` | Declared type or `Dynamic` | Value at path `a.b`; declared typed paths return their declared type, undeclared paths return `Dynamic` |
+| `JSON` | `col.a.b.:Type` / ``col.a.b.:`Array(Int64)` `` | `Nullable(Type)` or `Type` | Extracts values of `Type` at an undeclared JSON path (or exact match on a declared path); non-matching rows return `NULL` or the type default. Parameterized types after `.:` must be backtick- or double-quoted. |
+| `JSON` | `col.^a` / `col.^a.b` | `JSON` | Sub-object under path prefix `a` (or `a.b`) with the prefix stripped |
+| `QBit(E, dim[, stride])` | `col.1` .. `col.N` | `FixedString(ceil(dim / 8))` | Bit plane `1` (most significant bit) through `N` (`8` for `Int8`, `16` for `BFloat16`, `32` for `Float32`, `64` for `Float64`) |
+| Geometry (`Point`, `Ring`, ...) | Tuple / Array subcolumns | Storage-type subcolumn | Resolves through the geometry type's underlying `Tuple` / `Array` storage representation (e.g. `point.1`, `ring.size0`) |
+| `Nested(a T1, b T2)` | `n` (group name) or `n.a.size0` | `Array(Tuple(...))` / subcolumn | Referencing the flattened `Nested` group name `n` produces `Array(Tuple(a T1, b T2))`; flattened columns `n.a` support standard `Array` subcolumns |
+
+> `LowCardinality(Nullable(T)).null`, `LowCardinality(String).size`, and `FixedString(N).size` are not supported. Use `IS NULL` / `is_null`, `length(...)`, or an explicit cast to `String` instead.
+
+## Chaining and quoting
+
+Subcolumns compose from left to right:
+
+```sql
+SELECT
+    tags.size AS tag_lengths,
+    scores.keys.size AS key_lengths
+FROM items
+ORDER BY id;
+```
+
+::: sql-output
+| tag_lengths | key_lengths |
+| --- | --- |
+| `[3,2]` | `[1,1]` |
+| `[3]` | `[1]` |
+:::
+
+- Parameterized or complex type names in `Variant`, `Dynamic`, and `JSON` `.:` subcolumns (such as `Array(Int64)` or `Tuple(x UInt8)`) must be quoted with backticks or double quotes: ``v.`Array(UInt8)` ``, ``j.a.:`Array(Int64)` ``.
+- Reserved keywords are allowed directly after a dot without quoting (`n.null`, `m.values`).
+- Numeric steps after a dot (`t.1.2`) tokenize as separate integer positions rather than a floating-point number.
+
+## Name resolution precedence
+
+Because `a.b` can mean either subcolumn `b` of column `a` or column `b` of table `a`, CoordinatorDB resolves dotted names in this order:
+
+1. `column.subcolumn...` (preferring the longest dotted column name first, such as `Nested` column `n.a` before subcolumn `a` of `n`)
+2. `table.column.subcolumn...`
+3. `schema.table.column.subcolumn...`
+
+The first reading whose column exists and defines the remaining subcolumn path wins. If no subcolumn exists on the matched column, planning fails with `UNKNOWN_COLUMN`.
+
+## QBit bit-planes (`v.1` .. `v.N`)
+
+A `QBit(element, dimension[, stride])` column transposes vector elements into bit-planes ordered from most significant bit (`1`) to least significant bit (`N`):
+
+- `QBit(Int8, d)` has planes `v.1` .. `v.8`
+- `QBit(BFloat16, d)` has planes `v.1` .. `v.16`
+- `QBit(Float32, d)` has planes `v.1` .. `v.32`
+- `QBit(Float64, d)` has planes `v.1` .. `v.64`
+
+Each bit-plane subcolumn `v.k` returns a `FixedString(ceil(dimension / 8))` containing bit `k` of every dimension.

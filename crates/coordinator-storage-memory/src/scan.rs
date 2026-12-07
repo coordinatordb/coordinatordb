@@ -178,7 +178,8 @@ impl ScanCursor for BlocksCursor {
             for (requested, source) in self.read.iter().zip(&layout.sources) {
                 columns[requested.position] = Some(match source {
                     crate::columns::ColumnSource::Stored { index, cast: None } => {
-                        Column::new(Arc::clone(&block.block.columns[*index])).selected(selection.clone())
+                        Column::new(Arc::clone(&block.block.columns[*index]))
+                            .selected(selection.clone())
                     }
                     crate::columns::ColumnSource::Stored {
                         index,

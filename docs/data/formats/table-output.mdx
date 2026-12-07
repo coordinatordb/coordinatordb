@@ -1,0 +1,75 @@
+---
+title: "Terminal Output Formats"
+description: "Format query results for human reading using the output-only table and one_field_per_line formats."
+language: en
+navigation:
+  group: "Data Formats"
+  order: 39
+  label: "Terminal Output Formats"
+related:
+  - ./index.mdx
+  - ./tsv.mdx
+  - ../../clients/cli/output-formats.mdx
+  - ../../clients/cli/arguments.mdx
+---
+
+# Terminal Output Formats
+
+CoordinatorDB includes two output-only, terminal-friendly formats for human inspection: `table` for aligned box-drawn grids, and `one_field_per_line` for wide rows printed vertically.
+
+| Format | Layout | Terminal-Friendly | HTTP `Content-Type` | CLI Shortcut |
+|---|---|---:|---|---|
+| `table` | Unicode box-drawing grid with header row | Yes | `text/plain; charset=UTF-8` | Interactive default |
+| `one_field_per_line` | Numbered `Row N:` blocks with aligned `column: value` lines | Yes | `text/plain; charset=UTF-8` | `--vertical` or trailing `\G` |
+
+## `table` format
+
+`table` draws a compact Unicode grid sized to the widest value or column name in each column, accounting for terminal display width (including double-width CJK characters).
+
+```sql
+SELECT 1000 AS id, 'Alice' AS name, NULL AS note
+FORMAT table;
+```
+
+::: sql-output Table Output
+```text
+┌───id─┬─name──┬─note─┐
+│ 1000 │ Alice │ ᴺᵁᴸᴸ │
+└──────┴───────┴──────┘
+```
+:::
+
+### `table` formatting details
+
+Numeric types, `Decimal`, `Date`/`Date32`, `DateTime`/`DateTime64`, `Time`/`Time64`, and `Interval` columns (along with their headers) are right-aligned; strings and other types are left-aligned.
+
+`NULL` renders as `ᴺᵁᴸᴸ` so you can tell it apart from the literal string `'NULL'`. Control characters, escape sequences, and embedded newlines are escaped so every row stays on one terminal line. Whenever a query returns zero rows under `FORMAT table` (in the interactive console, batch CLI, or HTTP), CoordinatorDB prints `Ok.` instead of an empty box.
+
+## `one_field_per_line` format
+
+`one_field_per_line` prints one numbered block per row, with every column name right-padded to a shared width followed by `: value`. It works well for system tables (such as `system.data_parts` or `system.table_changes`) and wide analytical rows.
+
+```sql
+SELECT 1000 AS id, 'Alice' AS name, NULL AS note
+FORMAT one_field_per_line;
+```
+
+::: sql-output Vertical Output
+```text
+Row 1:
+──────
+id  : 1000
+name: Alice
+note: NULL
+```
+:::
+
+In the interactive CLI, you can end any query with `\G` instead of writing `FORMAT one_field_per_line`, or pass `--vertical` on the command line:
+
+```console
+coordinator-db --vertical --query "SELECT * FROM system.data_parts LIMIT 1"
+```
+
+### `one_field_per_line` formatting details
+
+Unlike `table`, which measures the result set before drawing borders, `one_field_per_line` streams each row as batches arrive. `NULL` prints as `NULL`, and both column names and values escape control bytes and ANSI escape sequences so output stays safe in any terminal.

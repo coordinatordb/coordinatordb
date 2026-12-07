@@ -1,0 +1,149 @@
+---
+title: "CHANGE TABLE Statement"
+description: "Modify table columns, settings, TTL rules, indexes, and projections, or run UPDATE and DELETE mutations with CHANGE TABLE."
+language: en
+navigation:
+  group: "SQL Statements"
+  order: 77
+  label: "CHANGE TABLE"
+related:
+  - ./create-table.mdx
+  - ./update.mdx
+  - ./delete.mdx
+  - ./kill-mutation.mdx
+  - ../../storage/mutations.mdx
+  - ../../storage/ttl.mdx
+  - ../../storage/projections.mdx
+  - ../system-tables/table-changes.mdx
+---
+
+# CHANGE TABLE Statement
+
+The `CHANGE TABLE` statement modifies a table's schema, engine settings, TTL lifecycle rules, data skipping indexes, or projections, and submits durable row mutations (`UPDATE`, `LIGHTWEIGHT UPDATE`, `DELETE`). Multiple commands can be chained in a single comma-separated `CHANGE TABLE` statement.
+
+## Examples
+
+Create a sample `items` table:
+
+```sql
+CREATE TABLE items (
+    id UInt64,
+    name String,
+    price Int64
+) ORDER BY id;
+
+INSERT INTO items VALUES
+    (1, 'Pen',  10),
+    (2, 'Book', 30);
+```
+
+Add, rename, or modify columns:
+
+```sql
+CHANGE TABLE items
+    ADD COLUMN IF NOT EXISTS in_stock Bool DEFAULT true,
+    RENAME COLUMN name TO title;
+
+CHANGE TABLE items
+    MODIFY COLUMN title String DEFAULT '';
+```
+
+Update a table setting:
+
+```sql
+CHANGE TABLE items
+    MODIFY SETTING old_parts_retention = 120;
+```
+
+Manage an index on `MergeColumns`:
+
+```sql
+CHANGE TABLE items ADD INDEX IF NOT EXISTS idx_price price TYPE minmax;
+CHANGE TABLE items REALIZE INDEX idx_price SETTINGS wait_for_mutations = 2;
+CHANGE TABLE items DROP INDEX IF EXISTS idx_price;
+```
+
+Add a TTL rule on a table with a date column:
+
+```sql
+CREATE TABLE logs (
+    id UInt64,
+    created Date
+) ORDER BY id;
+
+CHANGE TABLE logs MODIFY TTL created + INTERVAL 30 DAY DELETE;
+```
+
+Run row mutations (`UPDATE` and `DELETE`):
+
+```sql
+CHANGE TABLE items
+    UPDATE price = price + 5 WHERE id = 1
+SETTINGS wait_for_mutations = 2;
+
+CHANGE TABLE items
+    DELETE WHERE price < 20
+SETTINGS wait_for_mutations = 2;
+```
+
+## Syntax
+
+```sql
+CHANGE TABLE [database.]table_name
+    command [, command ...]
+[SETTINGS setting_name = value [, ...]]
+```
+
+## Supported commands
+
+### Column commands
+
+All column commands (`ADD COLUMN`, `DROP COLUMN`, `RENAME COLUMN`, and `MODIFY COLUMN`) require the `COLUMN` keyword on both `MergeColumns` and `Memory` tables.
+
+| Command | Description |
+|---|---|
+| `ADD COLUMN [IF NOT EXISTS] name [type] [constraints...] [FIRST \| AFTER col]` | Adds a new column at the end by default, or positions it with `FIRST` / `AFTER col`. `PRIMARY KEY` is not allowed. |
+| `DROP COLUMN [IF EXISTS] name` | Removes a column. |
+| `RENAME COLUMN [IF EXISTS] old TO new` | Renames a column, waiting for pending mutations first. |
+| `MODIFY COLUMN [IF EXISTS] name [type] [constraints...] [FIRST \| AFTER col]` | Changes a column's type, default or generated expression, codec, TTL, or position. Type changes require a valid `CAST` conversion from the old type (`CANNOT_CONVERT_TYPE` otherwise). `PRIMARY KEY` is not allowed. |
+| `MODIFY COLUMN [IF EXISTS] name REMOVE TTL` | Removes the column-level TTL rule without changing the column's type or other modifiers. |
+
+### Index and projection commands (`MergeColumns` only)
+
+| Command | Description |
+|---|---|
+| `ADD INDEX [IF NOT EXISTS] name expr TYPE kind [GRANULARITY N]` | Declares a new data skipping, full-text, or vector similarity index. |
+| `REALIZE INDEX [IF EXISTS] name` | Builds index blocks on existing parts as a durable mutation. |
+| `CLEAR INDEX [IF EXISTS] name` | Discards stored index blocks while keeping the index definition. |
+| `DROP INDEX [IF EXISTS] name` | Removes both the index definition and its stored blocks. |
+| `ADD PROJECTION [IF NOT EXISTS] name (SELECT ...)` | Declares a new per-part ordering or pre-aggregated projection. |
+| `REALIZE PROJECTION [IF EXISTS] name` | Builds projection data on existing parts as a durable mutation. |
+| `DROP PROJECTION [IF EXISTS] name` | Removes a projection definition and its stored data. |
+
+### TTL and settings commands
+
+| Command | Description |
+|---|---|
+| `MODIFY TTL rule [, ...]` | Replaces the table's ordered TTL lifecycle rules. |
+| `REMOVE TTL` | Stops future table-level TTL processing without restoring already expired data. |
+| `REALIZE TTL` | Applies current table and column TTL rules to existing parts as a durable, cancellable mutation. Cannot be combined with row `UPDATE` / `DELETE` mutations in the same batch. |
+| `MODIFY SETTING name = literal [, ...]` | Updates storage engine settings on the table (`MergeColumns` or `Memory`). Must appear last when chaining commands because it reads the remaining comma-separated `name = literal` pairs. |
+
+### Row mutation commands
+
+| Command | Description |
+|---|---|
+| `UPDATE col1 = expr1 [, ...] WHERE predicate` | Rewrites affected columns on matching rows as a durable mutation. |
+| `LIGHTWEIGHT UPDATE col1 = expr1 [, ...] WHERE predicate` | Writes sparse patches on `MergeColumns` without rewriting untouched column files. Also supported synchronously on `Memory` tables. |
+| `DELETE WHERE predicate` | Physically removes matching rows through a durable mutation. |
+
+## Execution and wait settings
+
+| Setting | Default | Controls |
+|---|---|---|
+| `wait_for_alter` | `1` | Waiting on column-change mutations (`ADD`/`DROP`/`RENAME`/`MODIFY COLUMN`, `DROP INDEX`). `0` returns immediately after updating catalog metadata. |
+| `wait_for_mutations` | `0` | Waiting on row and materialization mutations (`UPDATE`, `DELETE`, `REALIZE INDEX`, `CLEAR INDEX`, `REALIZE PROJECTION`, `REALIZE TTL`). `0` returns immediately; any nonzero value waits until all affected parts finish. |
+
+Column additions, renames, drops, and modifications update catalog metadata atomically and become visible to new queries right away. On `MergeColumns`, background mutations rewrite historical parts to match the new schema.
+
+If you run `DROP COLUMN` or `RENAME COLUMN` on a column still read or written by an unfinished mutation, the statement fails with `DEPENDENT_OBJECTS_EXIST`. Wait for the mutation to finish or cancel it with [`KILL MUTATION`](./kill-mutation.mdx). Running `CHANGE TABLE` on a view fails with `UNSUPPORTED_FEATURE`; use [`RENAME TABLE`](./rename-table.mdx) to rename or move a view.

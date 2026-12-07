@@ -1,0 +1,98 @@
+---
+title: "Merging Multiple Tables"
+description: "Query across multiple tables with schema unification using the merge() table function."
+language: en
+navigation:
+  group: "Data Import & Export"
+  order: 25
+  label: "Merging Tables"
+related:
+  - ./index.mdx
+  - ../../sql/query-syntax/setops.mdx
+  - ../../sql/functions/table-functions.mdx
+  - ../../sql/system-tables/table-catalog.mdx
+---
+
+# Merging Multiple Tables
+
+The `merge()` table function reads every table in a database whose name matches a regular expression and combines their rows into one result with a unified schema. It also adds a `_table` column holding the source table name for each row.
+
+## Quick examples
+
+Create and populate two monthly event tables:
+
+```sql
+CREATE TABLE events_2026_01 (id UInt64, amount Int64) ORDER BY id;
+CREATE TABLE events_2026_02 (id UInt64, amount Int64) ORDER BY id;
+
+INSERT INTO events_2026_01 VALUES (1, 100), (2, 150);
+INSERT INTO events_2026_02 VALUES (3, 200);
+```
+
+Query both tables at once with `merge()`:
+
+```sql
+SELECT _table, count(*) AS rows, sum(amount) AS total
+FROM merge('^events_2026_.*')
+GROUP BY _table
+ORDER BY _table;
+```
+
+::: sql-output
+| _table | rows | total |
+| --- | ---: | ---: |
+| events_2026_01 | 2 | 250 |
+| events_2026_02 | 1 | 200 |
+:::
+
+Create matching tables in another database:
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics;
+CREATE TABLE analytics.orders_north (id UInt64, status String) ORDER BY id;
+CREATE TABLE analytics.orders_south (id UInt64, status String) ORDER BY id;
+
+INSERT INTO analytics.orders_north VALUES (1, 'paid'), (2, 'pending');
+INSERT INTO analytics.orders_south VALUES (3, 'paid');
+```
+
+Pass the database name as the first argument to `merge()`:
+
+```sql
+SELECT id, status, _table
+FROM merge('analytics', 'orders_(north|south)')
+WHERE status = 'paid'
+ORDER BY id;
+```
+
+::: sql-output
+| id | status | _table |
+| ---: | --- | --- |
+| 1 | paid | orders_north |
+| 3 | paid | orders_south |
+:::
+
+## Syntax
+
+```sql
+merge([database_name,] 'tables_regexp')
+```
+
+| Argument | Required | Description |
+|---|:---:|---|
+| `database_name` | No | Constant database name string. Defaults to the session's `current_database()` when omitted. |
+| `tables_regexp` | Yes | Constant regular expression matched against the full table name (`^(?:pattern)$`) in the target database. |
+
+## Schema unification and `_table`
+
+When matching tables have different columns or numeric widths, `merge()` builds a combined schema in discovery order. If a column is missing from one of the tables, rows from that table fill in the column's data-type default value.
+
+When two tables define the same column name (matched case-insensitively) with compatible types such as `Int32` and `Int64`, `merge()` promotes the column to their strict least supertype and casts rows as they are read. Incompatible column types fail during planning.
+
+`merge()` also appends a `String` column named `_table` with the originating table's name, so you can filter, group, or sort by source table.
+
+## Execution and access control
+
+- `merge()` compiles into a `UNION ALL` over scans of all matched tables within the statement's single catalog snapshot.
+- When authentication is enabled, CoordinatorDB checks every matched table against the user's `<select>` access-control allow-list.
+- If no tables in the target database match `tables_regexp`, planning fails with `CANNOT_EXTRACT_TABLE_STRUCTURE`.

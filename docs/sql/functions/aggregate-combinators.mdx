@@ -1,0 +1,85 @@
+---
+title: "Aggregate Function Combinators"
+description: "Modify any aggregate function with -If, -Distinct, -State, -Merge, and -MergeState combinator suffixes."
+language: en
+navigation:
+  group: "SQL Functions"
+  order: 156
+  label: "Aggregate Combinators"
+related:
+  - ./aggregates.mdx
+  - ./quantiles-and-cardinality.mdx
+  - ../data-types/aggregate-function.mdx
+  - ../query-syntax/filter.mdx
+  - ./utility.mdx
+---
+
+# Aggregate Function Combinators
+
+CoordinatorDB supports five exact-case combinator suffixes that alter how an aggregate filters input rows or serializes and merges intermediate states.
+
+## Supported combinators
+
+| Combinator | Example | Behavior |
+|---|---|---|
+| `-If` | `sumIf(x, cond)` | Adds a final boolean condition argument; only rows where `cond` is true enter the aggregate. Equivalent to `sum(x) FILTER (WHERE cond)`. |
+| `-Distinct` | `sumDistinct(x)` | Deduplicates input values before aggregating. Equivalent to `sum(DISTINCT x)`. |
+| `-State` | `sumState(x)` | Returns the serialized intermediate state of type `AggregateFunction(sum, T)`. |
+| `-Merge` | `sumMerge(state)` | Merges `AggregateFunction(sum, T)` states across rows and returns the final aggregate value. |
+| `-MergeState` | `sumMergeState(state)` | Merges `AggregateFunction(sum, T)` states and returns a new merged state of the same `AggregateFunction` type. |
+
+## Conditional and distinct combinators
+
+```sql
+SELECT
+    sumIf(number, number % 2 = 1) AS odd_sum,
+    sumDistinct(number % 3) AS unique_mod_sum
+FROM numbers(10);
+```
+
+::: sql-output
+| odd_sum | unique_mod_sum |
+| ---: | ---: |
+| 25 | 3 |
+:::
+
+## State and merge combinators
+
+Use `-State` and `-Merge` to compute partial aggregates in rollups, projections, or multi-stage CTEs and merge them later without rescanning raw rows:
+
+```sql
+WITH states AS (
+    SELECT number % 2 AS bucket, sumState(number) AS s_state
+    FROM numbers(10)
+    GROUP BY bucket
+)
+SELECT sumMerge(s_state) AS total_sum
+FROM states;
+```
+
+::: sql-output
+| total_sum |
+| ---: |
+| 45 |
+:::
+
+Extract a single row's final value from an `AggregateFunction` state directly using [`finalize_aggregation(state)`](./utility.mdx):
+
+```sql
+SELECT finalize_aggregation(avgState(number)) AS avg_val FROM numbers(1, 5);
+```
+
+::: sql-output
+| avg_val |
+| ---: |
+| 3 |
+:::
+
+## Combinator rules
+
+- `-If` and `-Distinct` can be chained with each other on a plain aggregate (`sumDistinctIf(x, cond)` or `sumIfDistinct(x, cond)`).
+- Chaining `-State`, `-Merge`, or `-MergeState` with each other (such as `sumStateState` or `sumMergeMerge`) fails with `FUNCTION_MISUSE` (`1029`).
+- `-If` and `-Distinct` cannot be stacked with `-State`, `-Merge`, or `-MergeState` in either order (for example, `sumIfState`, `sumStateIf`, `sumDistinctState`, or `sumIfMerge` fail with `Unknown function`).
+- When using combinators or `DISTINCT` with `groupConcat`, only the single-argument form (`groupConcatState(x)`, `groupConcatIf(x, cond)`) is accepted.
+- For parametric aggregates, `-Merge` and `-MergeState` must pass parameters matching the stored state type (for example, `quantileExactMerge(0.95)(q_state)`).
+- An empty `-State` value (zero-length state) represents zero rows when merged with `-Merge`.

@@ -1,0 +1,93 @@
+---
+title: "Quantiles, Cardinality, and Top-K Functions"
+description: "Exact and approximate distinct counting (uniq, HyperLogLog, Theta Sketch), topK frequency sketches, and exact/t-digest/timing quantiles."
+language: en
+navigation:
+  group: "SQL Functions"
+  order: 155
+  label: "Quantiles & Cardinality"
+related:
+  - ./aggregates.mdx
+  - ./aggregate-combinators.mdx
+  - ../query-syntax/groupby.mdx
+  - ../data-types/aggregate-function.mdx
+---
+
+# Quantiles, Cardinality, and Top-K Functions
+
+These analytical aggregate functions cover exact and sketch-based cardinality estimation, frequent-item (`topK`) summaries, and single- or multi-level quantile calculations. All 30 functions on this page are case-sensitive.
+
+## Quick examples
+
+```sql
+-- Parametric quantile and exact distinct count
+SELECT
+    quantileExact(0.5)(number) AS p50,
+    quantilesExact(0.25, 0.75)(number) AS quartiles,
+    uniqExact(number % 3) AS distinct_mod3
+FROM numbers(1, 9);
+```
+
+::: sql-output
+| p50 | quartiles | distinct_mod3 |
+| ---: | --- | ---: |
+| 5 | `[3,7]` | 3 |
+:::
+
+```sql
+-- Most frequent values with topK
+SELECT topK(2)(tag) AS top_tags
+FROM VALUES('tag String', 'a', 'b', 'a', 'c', 'a', 'b');
+```
+
+::: sql-output
+| top_tags |
+| --- |
+| `['a','b']` |
+:::
+
+## Cardinality and Top-K functions
+
+All functions below are case-sensitive.
+
+| Function | Syntax | Description |
+|---|---|---|
+| `uniq` | `uniq(x[, ...])` | Approximate distinct count using adaptive hashing. |
+| `uniqExact` | `uniqExact(x[, ...])` | Exact distinct count using a hash set. |
+| `uniqCombined` | `uniqCombined([precision])(x[, ...])` | Approximate distinct count using array, hash table, and HyperLogLog (`precision` 12–20, default `17`). |
+| `uniqCombined64` | `uniqCombined64([precision])(x[, ...])` | Like `uniqCombined`, using 64-bit hashes (`precision` 12–20, default `17`). |
+| `uniqHLL12` | `uniqHLL12(x[, ...])` | Approximate distinct count using 12-bit HyperLogLog. |
+| `uniqTheta` | `uniqTheta(x[, ...])` | Approximate distinct count using the Theta Sketch algorithm. |
+| `uniqUpTo` | `uniqUpTo([N])(x[, ...])` | Exact distinct count up to threshold `N` (default `5`, max `100`); returns `N + 1` when the group exceeds `N` distinct values. |
+| `topK` | `topK([N[, load_factor[, 'counts']]])(x)` | Returns up to `N` (default `10`) approximately most frequent values sorted by descending frequency. Pass `'counts'` to return `(item, count, error)` tuples. |
+| `topKWeighted` | `topKWeighted([N[, load_factor[, 'counts']]])(x, weight)` | Weighted variant of `topK`, where `weight` is an integer weight per row. |
+
+## Quantile and median functions
+
+Single-level functions accept one optional level parameter (default `0.5`) and return one value; plural `quantiles*` functions accept one or more levels and return an array of results. The `median*` functions are aliases of their corresponding `quantile*` functions.
+
+| Function | Syntax | Description |
+|---|---|---|
+| `quantile` | `quantile([level])(x)` | Approximate quantile using reservoir sampling (default level `0.5`). |
+| `median` | `median([level])(x)` | Alias of `quantile`. |
+| `quantiles` | `quantiles(l1, l2, ...)(x)` | Multiple approximate quantiles using reservoir sampling. |
+| `quantileExact` | `quantileExact([level])(x)` | Exact quantile computed over all values in the group. |
+| `quantilesExact` | `quantilesExact(l1, l2, ...)(x)` | Multiple exact quantiles in a single pass. |
+| `quantileExactWeighted` | `quantileExactWeighted([level])(x, weight)` | Exact weighted quantile taking integer row weights into account. |
+| `medianExactWeighted` | `medianExactWeighted([level])(x, weight)` | Alias of `quantileExactWeighted`. |
+| `quantilesExactWeighted` | `quantilesExactWeighted(l1, l2, ...)(x, weight)` | Multiple exact weighted quantiles in a single pass. |
+| `quantileDeterministic` | `quantileDeterministic([level])(x, determinator)` | Approximate quantile using deterministic reservoir sampling keyed by `determinator`. |
+| `medianDeterministic` | `medianDeterministic([level])(x, determinator)` | Alias of `quantileDeterministic`. |
+| `quantilesDeterministic` | `quantilesDeterministic(l1, l2, ...)(x, determinator)` | Multiple deterministic reservoir-sampled quantiles. |
+| `quantileTDigest` | `quantileTDigest([level])(x)` | Approximate quantile using the t-digest sketch. |
+| `medianTDigest` | `medianTDigest([level])(x)` | Alias of `quantileTDigest`. |
+| `quantilesTDigest` | `quantilesTDigest(l1, l2, ...)(x)` | Multiple t-digest approximate quantiles. |
+| `quantileTDigestWeighted` | `quantileTDigestWeighted([level])(x, weight)` | Weighted t-digest approximate quantile. |
+| `medianTDigestWeighted` | `medianTDigestWeighted([level])(x, weight)` | Alias of `quantileTDigestWeighted`. |
+| `quantilesTDigestWeighted` | `quantilesTDigestWeighted(l1, l2, ...)(x, weight)` | Multiple weighted t-digest approximate quantiles. |
+| `quantileTiming` | `quantileTiming([level])(x)` | Fast fixed-precision quantile tuned for latency/timing measurements. |
+| `medianTiming` | `medianTiming([level])(x)` | Alias of `quantileTiming`. |
+| `quantilesTiming` | `quantilesTiming(l1, l2, ...)(x)` | Multiple timing quantiles in a single pass. |
+| `quantileTimingWeighted` | `quantileTimingWeighted([level])(x, weight)` | Weighted timing quantile. |
+| `medianTimingWeighted` | `medianTimingWeighted([level])(x, weight)` | Alias of `quantileTimingWeighted`. |
+| `quantilesTimingWeighted` | `quantilesTimingWeighted(l1, l2, ...)(x, weight)` | Multiple weighted timing quantiles in a single pass. |

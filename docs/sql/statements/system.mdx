@@ -1,0 +1,81 @@
+---
+title: "SYSTEM Statement"
+description: "Pause or resume background merges with SYSTEM STOP/START MERGES and flush buffered system log tables with SYSTEM FLUSH LOGS."
+language: en
+navigation:
+  group: "SQL Statements"
+  order: 89
+  label: "SYSTEM"
+related:
+  - ./optimize.mdx
+  - ../system-tables/data-parts.mdx
+  - ../../operations/server/security.mdx
+---
+
+# SYSTEM Statement
+
+The `SYSTEM` statement runs server-wide or table-scoped operational commands: pausing and resuming background merges (`SYSTEM STOP MERGES` / `SYSTEM START MERGES`) and flushing buffered system log tables to storage (`SYSTEM FLUSH LOGS`).
+
+## Examples
+
+Pause background merges on a single table so inserted parts stay unmerged:
+
+```sql
+CREATE TABLE events (
+    id UInt64,
+    kind String
+) ORDER BY id;
+
+SYSTEM STOP MERGES events;
+
+INSERT INTO events VALUES (1, 'a');
+```
+
+Inspect the active parts, then resume merges:
+
+```sql
+SELECT data_part_name
+FROM system.data_parts
+WHERE is_active = 1 AND table_name = 'events';
+```
+
+::: sql-output
+| data_part_name |
+| --- |
+| all_1_1_0 |
+:::
+
+*Example output (runtime values vary per run).*
+
+```sql
+SYSTEM START MERGES events;
+```
+
+Pause and resume background merges for every table across all databases:
+
+```sql
+SYSTEM STOP MERGES;
+SYSTEM START MERGES;
+```
+
+Flush buffered system log entries synchronously (either all buffered system log tables or a specific log table such as `system.client_history`):
+
+```sql
+SYSTEM FLUSH LOGS;
+SYSTEM FLUSH LOGS system.client_history;
+```
+
+## Syntax
+
+```sql
+SYSTEM STOP MERGES [[database.]table_name]
+SYSTEM START MERGES [[database.]table_name]
+SYSTEM FLUSH LOGS [[database.]table_name]
+```
+
+## Behavior
+
+- Merge stop state is shared across all sessions and stays active until `SYSTEM START MERGES` runs or the server restarts.
+- Running [`OPTIMIZE TABLE`](./optimize.mdx) on a table whose merges are stopped fails with `MERGES_STOPPED`.
+- `SYSTEM FLUSH LOGS` flushes buffered system log tables (such as `system.client_history`) to storage synchronously before returning. Passing a nonexistent table name returns `UNKNOWN_TABLE`, and passing an existing table that is not a system log table returns `INVALID_ARGUMENT`.
+- When `users.xml` enables role-based access control, running any `SYSTEM` command (`STOP MERGES`, `START MERGES`, or `FLUSH LOGS`) requires the `<system>` privilege on the named table, or on `*` in the current database (or `*.*`) when no table name is given.

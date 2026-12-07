@@ -1,0 +1,112 @@
+---
+title: "Streaming ETL Pipelines with input() and HTTP Ingestion"
+template: guide
+difficulty: intermediate
+description: "Filter, cast, normalize, and enrich incoming CSV, JSON Lines, or Parquet streams inline using input() without staging tables."
+language: en
+navigation:
+  group: "Ingestion Guides"
+  order: 58
+  label: "Streaming ETL with input()"
+related:
+  - ./importing-csv-json-parquet.mdx
+  - ../../data/sources/streaming-input.mdx
+  - ../../clients/http/streaming.mdx
+  - ../../data/insert.mdx
+  - ../performance/indexing.mdx
+---
+
+# Streaming ETL Pipelines with input() and HTTP Ingestion
+
+Real-world feeds rarely match your destination table schema column-for-column: upstream services send noisy fields, mixed casing, negative test values, or missing optional attributes. Instead of landing raw data into a temporary staging table and running a second copy pass, CoordinatorDB lets you reshape streams inline with the `input()` table function.
+
+## How inline streaming ETL works
+
+`input('col1 Type1, col2 Type2, ...')` exposes the decoded rows of a streaming `INSERT ... FORMAT` payload as a virtual table inside `SELECT`. Every transformation runs in vectorized execution blocks before the final `MergeColumns` part is written to disk.
+
+```mermaid
+flowchart LR
+    accTitle: Inline streaming ETL pipeline with input()
+    accDescr: Upstream producer streams CSV, JSON Lines, or Parquet over CLI stdin or HTTP POST. CoordinatorDB decodes the payload against the input() schema, evaluates SQL projections and WHERE filters in flight, and writes a single sorted MergeColumns part.
+    Source("Producer<br/>CLI stdin / HTTP POST") --> Decode("Decode FORMAT<br/>against input() schema")
+    Decode --> Transform("Inline SQL<br/>CAST, coalesce, WHERE")
+    Transform --> Part[("Write sorted<br/>MergeColumns part")]
+```
+
+## Creating a clean destination schema
+
+Suppose your analytics table expects uppercase country codes, non-null plan names, and positive amounts in cents:
+
+```sql
+CREATE TABLE billing_events (
+    id UInt64,
+    country String,
+    plan String,
+    amount UInt64
+)
+ENGINE = MergeColumns
+ORDER BY (country, id);
+```
+
+## Filtering and transforming CSV on the fly
+
+Pipe raw CSV into `coordinator-db --query` while normalizing country codes, discarding zero/negative rows, and converting dollars to integer cents:
+
+```bash
+printf "1,us,pro,49.50\n2,de,,0.00\n3,jp,enterprise,199.00\n" \
+| coordinator-db --query "
+    INSERT INTO billing_events
+    SELECT
+        id,
+        upper(raw_country),
+        coalesce(nullIf(raw_plan, ''), 'starter'),
+        CAST(round(dollars * 100) AS UInt64)
+    FROM input('id UInt64, raw_country String, raw_plan String, dollars Float64')
+    WHERE dollars > 0
+    FORMAT csv
+"
+```
+
+Verify the cleaned rows:
+
+```sql
+SELECT id, country, plan, amount
+FROM billing_events
+ORDER BY id;
+```
+
+::: sql-output
+| id | country | plan | amount |
+| ---: | --- | --- | ---: |
+| 1 | US | pro | 4950 |
+| 3 | JP | enterprise | 19900 |
+:::
+
+_Example output after running the streaming import above._
+
+## Transforming JSON Lines over HTTP
+
+Application workers can push micro-batches directly to the HTTP endpoint while filling missing nullable fields with `coalesce()`:
+
+```bash
+curl -fsS -X POST --data-binary @batch.jsonl \
+  --url-query "query=INSERT INTO billing_events SELECT id, upper(country), coalesce(plan, 'starter'), amount FROM input('id UInt64, country String, plan Nullable(String), amount UInt64') WHERE amount > 0 FORMAT json_lines" \
+  "http://127.0.0.1:24702/"
+```
+
+## Batching strategy for healthy `MergeColumns` parts
+
+Each `INSERT` commits atomically as one sorted part in `MergeColumns`. To keep background compaction light and query latency low:
+
+- **Buffer micro-batches in producers**: Aim for `5,000`–`100,000` rows (or `1`–`32 MiB`) per HTTP `POST` rather than sending one HTTP request per event.
+- **Prefer Arrow or Parquet for high-volume workers**: Switching a producer from `json_lines` to `arrow_stream` eliminates JSON tokenization on both sides.
+- **Monitor active part counts**: Watch `count()` per table in `system.data_parts`—hundreds of tiny unmerged parts signal that your batch size is too small.
+
+::: warning Scope rules for `input()`
+`input()` is only valid inside the `SELECT` source of an `INSERT` statement and may appear at most once per statement. Calling `SELECT * FROM input(...)` outside `INSERT` raises `FUNCTION_MISUSE`.
+:::
+
+## Next steps
+
+- Keep dynamic webhook and telemetry payloads queryable without schema migrations in [Modeling and Querying Semi-Structured JSON Data](./semi-structured-json-analytics.mdx).
+- Tune sorting keys, skipping indexes, and compression codecs in [Schema Design and Indexing Best Practices](../performance/indexing.mdx).

@@ -1,0 +1,90 @@
+---
+title: "Data Directory Layout"
+description: "Understand the segmented data-1.cdb, data-2.cdb container files and the virtual layout stored inside them."
+language: en
+navigation:
+  group: "Operations"
+  order: 193
+  label: "Data Directory Layout"
+related:
+  - ./backup-and-restore.mdx
+  - ./disks-and-policies.mdx
+  - ./concurrency.mdx
+  - ../storage/engines/mergecolumns.mdx
+  - ../storage/engines/memory.mdx
+---
+
+# Data Directory Layout
+
+A CoordinatorDB server stores all persistent databases, table metadata, and data parts inside segmented binary container files (`data-1.cdb`, `data-2.cdb`, and subsequent segments) in the database directory configured by `<data_dir>` in `config.xml` or `--path` on the command line.
+
+If you omit both `--path` and `<data_dir>`, `coordinator-db serve` places `data-1.cdb`, `data-2.cdb`, and any overflow segments directly beside the `coordinator-db` executable.
+
+## On-disk container files
+
+```text
+<database_dir>/
+├── data-1.cdb          # Primary segment (dual 4096-byte superblocks, data from byte 8192, OS flock target)
+├── data-2.cdb          # Overflow segment (4096-byte header, data from byte 4096)
+└── data-N.cdb          # Additional overflow segments as the database grows
+```
+
+- `data-1.cdb` stores two 4096-byte superblock slots (Slot A at byte `0` and Slot B at byte `4096`, each checksummed with CRC32C), so embedded WAL and data bytes start at offset `8192`. It is also the exclusive OS `flock` lock file that prevents two processes from opening the same database directory at once.
+- Overflow segments (`data-2.cdb`, `data-3.cdb`, and up) are created once the active segment reaches `<max_segment_size>` (default `1 GiB`, minimum `64 KiB`). Each overflow segment starts with a 4096-byte header, with data beginning at offset `4096`.
+- Each extra local disk configured under `<storage_configuration>` stores its own `data-1.cdb`, `data-2.cdb`, and overflow segment files.
+- Temporary runtime directories are created lazily under the OS temporary directory using hashed per-instance prefixes: `coordinatordb-tmp-<hash>` for sort/group-by spills and binary input spools, `coordinatordb-playground-<hash>` for Playground workspaces, and `coordinatordb-playground-files-<hash>` for streamed Playground file uploads.
+- When `<recovery_journal>` is explicitly configured in `config.xml`, physical PITR journal groups are written under `<recovery_journal>/recovery/groups/`.
+
+## Virtual layout inside `data-N.cdb`
+
+Inside the segmented container, CoordinatorDB maintains a virtual directory tree:
+
+```text
+metadata/
+├── default.sql
+└── default/
+    ├── events.sql
+    └── dictionaries/
+        └── people.sql
+metadata_dropped/
+store/
+└── 3f1/
+    └── 3f1a9c2e-.../
+        ├── all_1_1_0/
+        ├── all_2_5_1/
+        ├── mutation_1.txt
+        ├── detached/
+        └── memory.bin
+memory_groups.bin
+.disk_moves/
+```
+
+## File and virtual path reference
+
+| Path | Purpose | Safe to delete manually? |
+|---|---|---|
+| `data-1.cdb`, `data-2.cdb`, ... | On-disk segmented container files holding all database metadata, table settings, table data, and embedded WAL. `data-1.cdb` is also the exclusive process lock target. | No (managed by CoordinatorDB). |
+| `metadata/` (virtual) | Canonical SQL definitions and table settings for databases (`<db>.sql`), tables and views (`<db>/<object>.sql`), and dictionaries (`<db>/dictionaries/<name>.sql`). Filenames derived from SQL identifiers are percent-encoded. | No. |
+| `metadata_dropped/` (virtual) | Records for dropped tables awaiting deferred removal after active readers release their snapshots. Resumed automatically on startup. | No. |
+| `store/<prefix>/<uuid>/` (virtual) | Table data directories, keyed by the table's immutable UUID (`<prefix>` is the first 3 characters of the UUID). Renaming a table changes only `metadata/`, never `store/`. | No. |
+| `memory_groups.bin` (virtual) | Atomic group-commit journal for persistent `Memory` tables that participate in `UNIQUE` or `FOREIGN KEY` constraints (including cascades across tables). | No. |
+| `.disk_moves/` (virtual) | Durable intent files (`<id>.intent`) written during multi-disk TTL part moves so interrupted moves recover cleanly on restart. | No. |
+| `<recovery_journal>/recovery/groups/` (optional on disk) | Physical PITR journal (when `<recovery_journal>` is enabled) storing committed operation manifests and file snapshots in sequence directories (`00000000000000000001/`, etc.). Incomplete `tmp_<id>` folders are cleaned at startup. | Only old groups no longer needed for PITR while the server is stopped. |
+
+## Inside a table's `store/<prefix>/<uuid>/` directory
+
+The contents of a table's UUID directory depend on its table engine:
+
+### `MergeColumns` tables
+
+- `all_<min>_<max>_<level>[_<mutation>]/`: immutable sorted data part directories holding column `.bin` streams, `.mrk` granule marks, `primary.idx`, part metadata, optional delete masks, projection subdirectories, and data skipping index blocks (including HNSW vector graphs and full-text inverted index blocks).
+- `tmp_insert_*`, `tmp_merge_*`, `tmp_mutate_*`: staging directories for in-flight inserts, merges, and mutations. Cleaned up automatically on error or restart.
+- `mutation_<version>.txt`: durable mutation command records (up to `mutation_history_size` finished records retained).
+- `detached/`: quarantined broken parts moved aside during recovery when within `max_broken_parts` and `max_broken_parts_bytes`.
+
+### Persistent `Memory` tables
+
+- `memory.bin`: indexed base snapshot followed by an append-only physical delta journal. Compacted automatically when journal bytes reach `max(256 MiB, base bytes)` or explicitly via `OPTIMIZE TABLE`.
+- `memory.bin.tmp`: temporary compaction file atomically renamed to `memory.bin` once synced. Stale copies are removed on startup.
+
+> Temporary tables are session-local and do not write to `store/` or `memory.bin`.

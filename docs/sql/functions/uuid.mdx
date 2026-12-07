@@ -1,0 +1,70 @@
+---
+title: "UUID Functions"
+description: "Generate random UUIDv4 values and parse strings into UUID values."
+language: en
+navigation:
+  group: "SQL Functions"
+  order: 150
+  label: "UUID"
+related:
+  - ../data-types/uuid.mdx
+  - ./type-conversion.mdx
+  - ./ip.mdx
+  - ./hash.mdx
+---
+
+# UUID Functions
+
+UUID functions generate RFC 4122 version 4 random identifiers and convert strings into `UUID` values with strict, nullable, zero, or custom-default fallbacks.
+
+## Quick examples
+
+```sql
+-- Generate a random version 4 UUID
+SELECT generate_uuid_v4() AS id;
+```
+
+::: sql-output
+| id |
+| --- |
+| dca4853a-166b-41c0-bcc4-43d48dcd0a89 |
+:::
+
+*Example output (runtime values vary per run).*
+
+```sql
+-- Parse valid and invalid UUID strings
+SELECT
+    to_uuid('550e8400-e29b-41d4-a716-446655440000') AS parsed,
+    to_uuid_or_null('not-a-uuid') AS safe_null,
+    to_uuid_or_zero('not-a-uuid') AS safe_zero;
+```
+
+::: sql-output
+| parsed | safe_null | safe_zero |
+| --- | --- | --- |
+| 550e8400-e29b-41d4-a716-446655440000 | NULL | 00000000-0000-0000-0000-000000000000 |
+:::
+
+```sql
+-- Provide an explicit fallback UUID
+SELECT to_uuid_or_default('bad', to_uuid('00000000-0000-0000-0000-000000000001')) AS with_default;
+```
+
+::: sql-output
+| with_default |
+| --- |
+| 00000000-0000-0000-0000-000000000001 |
+:::
+
+## Complete reference
+
+All UUID functions are case-sensitive.
+
+| Function | Syntax | Return Type | Description |
+|---|---|---|---|
+| `generate_uuid_v4` | `generate_uuid_v4([expr])` | `UUID` | Generates a random RFC 4122 version 4 `UUID`. Non-deterministic; an optional dummy `expr` prevents deduplicating multiple calls within one row. |
+| `to_uuid` | `to_uuid(x)` | `UUID` | Converts a canonical UUID string, `FixedString(16)` (as 16 raw bytes), or `UUID` into `UUID`; raises an error on invalid input. |
+| `to_uuid_or_null` | `to_uuid_or_null(s)` | `Nullable(UUID)` | Parses a `String` or `FixedString` as `UUID`, returning `NULL` on invalid input. |
+| `to_uuid_or_zero` | `to_uuid_or_zero(s)` | `UUID` | Parses a `String` or `FixedString` as `UUID`, returning `00000000-0000-0000-0000-000000000000` on invalid input. |
+| `to_uuid_or_default` | `to_uuid_or_default(x[, default])` | `UUID` | Converts `x` accurately to `UUID`, returning `default` (a `UUID` value, or the zero UUID if omitted) on failure. |

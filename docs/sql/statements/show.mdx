@@ -1,0 +1,119 @@
+---
+title: "SHOW Statements"
+description: "List databases and tables with SHOW DATABASES and SHOW TABLES, or inspect DDL with SHOW CREATE."
+language: en
+navigation:
+  group: "SQL Statements"
+  order: 85
+  label: "SHOW"
+related:
+  - ./describe.mdx
+  - ./exists.mdx
+  - ../system-tables/database-catalog.mdx
+  - ../system-tables/table-catalog.mdx
+---
+
+# SHOW Statements
+
+`SHOW` statements list databases, list tables and views, or print the canonical `CREATE` DDL of an object.
+
+## Examples
+
+Create a sample database and table:
+
+```sql
+CREATE DATABASE IF NOT EXISTS app;
+
+CREATE TABLE users (
+    id UInt64,
+    name String
+) ORDER BY id;
+```
+
+List databases:
+
+```sql
+SHOW DATABASES;
+```
+
+::: sql-output
+| name |
+| --- |
+| app |
+| default |
+| system |
+:::
+
+List tables in the current database or a named database:
+
+```sql
+SHOW TABLES;
+```
+
+::: sql-output
+| name |
+| --- |
+| users |
+:::
+
+```sql
+SHOW TABLES FROM system LIKE '%catalog%' LIMIT 5;
+```
+
+::: sql-output
+| name |
+| --- |
+| column_catalog |
+| database_catalog |
+| table_catalog |
+:::
+
+Print the canonical DDL of a table or database:
+
+```sql
+SHOW CREATE TABLE users;
+```
+
+::: sql-output DDL Output
+```sql
+CREATE TABLE default.users
+(
+    `id` UInt64,
+    `name` String
+)
+ENGINE = MergeColumns
+ORDER BY id
+SETTINGS index_step = 8192
+```
+:::
+
+```sql
+SHOW CREATE DATABASE default;
+```
+
+::: sql-output DDL Output
+```sql
+CREATE DATABASE default
+ENGINE = Atomic
+```
+:::
+
+## Syntax
+
+```sql
+SHOW DATABASES [[NOT] LIKE 'pattern'] [LIMIT n]
+SHOW TABLES [{FROM | IN} database] [[NOT] LIKE 'pattern'] [LIMIT n]
+SHOW TEMPORARY TABLES [[NOT] LIKE 'pattern'] [LIMIT n]
+SHOW CREATE [TEMPORARY] [TABLE | VIEW] [database.]name
+SHOW CREATE DICTIONARY [database.]name
+SHOW CREATE DATABASE name
+```
+
+## Behavior
+
+- `SHOW TABLES` without `FROM` or `IN` lists tables and views in the session's current database.
+- `SHOW TEMPORARY TABLES` lists only session-local temporary tables and cannot be combined with `FROM` or `IN`.
+- `[NOT] LIKE` accepts only a string literal pattern, not a general expression.
+- `SHOW CREATE` returns the canonical statement stored in the catalog, including bound engine clauses, sorting keys, indexes, projections, TTL rules, and settings.
+- `SHOW CREATE [TABLE]` also matches views and system tables. `SHOW CREATE TEMPORARY DICTIONARY` is not supported because dictionaries are always persistent.
+- `SHOW` statements are read-only and work over HTTP `GET /?query=...`.

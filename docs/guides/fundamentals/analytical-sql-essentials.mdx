@@ -1,0 +1,150 @@
+---
+title: "Analytical SQL Essentials: Aggregations, CTEs, and Window Functions"
+template: guide
+difficulty: beginner
+description: "Write expressive dashboard queries using WITH CTEs, filtered aggregates, -If combinators, quantiles, and OVER window frames."
+language: en
+navigation:
+  group: "Fundamentals Guides"
+  order: 54
+  label: "Analytical SQL Essentials"
+related:
+  - ./first-mergecolumns-table.mdx
+  - ../../sql/query-syntax/with.mdx
+  - ../../sql/query-syntax/window.mdx
+  - ../../sql/functions/quantiles-and-cardinality.mdx
+  - ../../sql/functions/aggregate-combinators.mdx
+---
+
+# Analytical SQL Essentials: Aggregations, CTEs, and Window Functions
+
+Once your data lives in a `MergeColumns` table, most product dashboards and reports come down to four SQL building blocks: **conditional aggregations**, **quantiles and distinct counts**, **Common Table Expressions (`WITH`)**, and **window functions (`OVER`)**. This guide builds a complete revenue and latency analysis using real CoordinatorDB SQL syntax.
+
+## Sample dataset
+
+Create an `orders` table and load four rows across two regions:
+
+```sql
+CREATE TABLE orders (
+    id UInt64,
+    region String,
+    status String,
+    amount UInt64,
+    created_at Date
+)
+ENGINE = MergeColumns
+ORDER BY (region, created_at, id);
+
+INSERT INTO orders VALUES
+    (1, 'US', 'paid',     120, '2026-12-01'),
+    (2, 'US', 'refunded',  45, '2026-12-01'),
+    (3, 'US', 'paid',      80, '2026-12-02'),
+    (4, 'EU', 'paid',     150, '2026-12-01');
+```
+
+## Conditional aggregations with `FILTER` and `-If`
+
+Instead of scanning a table twice to compare paid versus refunded orders, compute both metrics in a single pass. CoordinatorDB supports both standard SQL `FILTER (WHERE ...)` and concise `-If` aggregate combinators:
+
+```sql
+SELECT
+    region,
+    count() AS orders,
+    sum(amount) FILTER (WHERE status = 'paid') AS paid,
+    sumIf(amount, status = 'refunded') AS refunded
+FROM orders
+GROUP BY region
+ORDER BY region;
+```
+
+::: sql-output
+| region | orders | paid | refunded |
+| --- | ---: | ---: | ---: |
+| EU | 1 | 150 | 0 |
+| US | 3 | 200 | 45 |
+:::
+
+## Cardinality and latency percentiles
+
+Averages hide outliers. Pair `uniqExact()` (or approximate `uniq()` for large tables) with `quantileExact()` to inspect distinct counts and p50/p95 order values—or request latencies—in one scan:
+
+```sql
+SELECT
+    region,
+    uniqExact(created_at) AS active_days,
+    quantileExact(0.50)(amount) AS p50,
+    quantileExact(0.95)(amount) AS p95
+FROM orders
+GROUP BY region
+ORDER BY region;
+```
+
+::: sql-output
+| region | active_days | p50 | p95 |
+| --- | ---: | ---: | ---: |
+| EU | 1 | 150 | 150 |
+| US | 2 | 80 | 120 |
+:::
+
+::: tip Exact vs. approximate sketches
+`uniqExact()` and `quantileExact()` keep exact values in memory per group. When grouping over high-cardinality dimensions on billions of rows, switch to `uniqCombined()` or `quantile()` to bound memory usage dramatically.
+:::
+
+## Structuring multi-step queries with `WITH` CTEs
+
+Common Table Expressions break multi-step logic into named, readable stages without creating temporary tables:
+
+```sql
+WITH daily_paid AS (
+    SELECT region, created_at, sum(amount) AS daily_total
+    FROM orders
+    WHERE status = 'paid'
+    GROUP BY region, created_at
+)
+SELECT
+    region,
+    count() AS active_days,
+    max(daily_total) AS best_day
+FROM daily_paid
+GROUP BY region
+ORDER BY region;
+```
+
+::: sql-output
+| region | active_days | best_day |
+| --- | ---: | ---: |
+| EU | 1 | 150 |
+| US | 2 | 120 |
+:::
+
+## Running totals and rankings with `WINDOW`
+
+Window functions compute cumulative totals and rankings without collapsing rows. Declare a `WINDOW` clause when expressions share a partition and sort order:
+
+```sql
+SELECT
+    region,
+    id,
+    amount,
+    sum(amount) OVER by_region AS running_total
+FROM orders
+WHERE status = 'paid'
+WINDOW by_region AS (
+    PARTITION BY region
+    ORDER BY id
+)
+ORDER BY region, id;
+```
+
+::: sql-output
+| region | id | amount | running_total |
+| --- | ---: | ---: | ---: |
+| EU | 4 | 150 | 150 |
+| US | 1 | 120 | 120 |
+| US | 3 | 80 | 200 |
+:::
+
+## Next steps
+
+- Stream real CSV, JSON Lines, and Parquet datasets into your tables in [Importing CSV, JSON Lines, and Parquet Files](../ingestion/importing-csv-json-parquet.mdx).
+- Inspect how CoordinatorDB executes your aggregations and sorts in [Reading EXPLAIN Output](../performance/explain.mdx).

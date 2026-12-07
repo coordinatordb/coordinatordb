@@ -1,0 +1,70 @@
+---
+title: "HTTP and HTTPS URLs"
+description: "Stream remote datasets over HTTP and HTTPS with WebPKI certificate verification and decompression using url()."
+language: en
+navigation:
+  group: "Data Import & Export"
+  order: 23
+  label: "HTTP & HTTPS URLs"
+related:
+  - ./index.mdx
+  - ./files.mdx
+  - ../formats/index.mdx
+  - ../insert.mdx
+---
+
+# HTTP and HTTPS URLs
+
+The `url()` table function streams remote datasets from `http://` and `https://` endpoints into `SELECT` or `INSERT INTO ... SELECT` queries. HTTPS connections check server certificates against public WebPKI roots, and CoordinatorDB decompresses gzip and Zstandard streams on the fly.
+
+## Quick examples
+
+Query a remote gzip-compressed CSV dataset directly:
+
+```sql
+SELECT *
+FROM url('https://example.com/events.csv.gz', 'csv_with_column_names')
+LIMIT 10;
+```
+
+Load a remote JSON Lines dataset into an existing table with an explicit schema so planning skips the extra preview HTTP request:
+
+```sql
+INSERT INTO events
+SELECT *
+FROM url(
+    'https://example.com/events.jsonl.zst',
+    'json_lines',
+    'id UInt64, kind String, amount Float64'
+);
+```
+
+## Syntax
+
+```sql
+url(URL [, format] [, structure])
+```
+
+| Argument | Required | Description |
+|---|:---:|---|
+| `URL` | Yes | Constant absolute `http://` or `https://` URL. |
+| `format` | No | Built-in input format name. When omitted, inferred from the URL path extension after stripping any compression suffix (for example, `/data/events.jsonl.gz` resolves to `json_lines`). |
+| `structure` | No | Explicit SQL column list (`'col1 Type1, col2 Type2'`). When omitted, CoordinatorDB infers the schema from a bounded preview request. |
+
+## Network, inference, and compression behavior
+
+When you pass an explicit `structure`, planning makes no network requests and execution opens a single streaming HTTP `GET`. When you omit `structure`, planning makes one bounded preview `GET` (capped at 8 MiB or 10,000 rows), caches the inferred schema for the statement, and execution opens a second streaming `GET`.
+
+Because remote endpoints do not guarantee snapshots, `url()` is marked non-deterministic. If the remote resource changes between the preview request and execution, the query reads whatever the server returns during execution.
+
+`url()` sends `Accept-Encoding: identity` and detects stream compression from the URL path suffix (`.gz`/`.gzip` for gzip, `.zst`/`.zstd` for Zstandard). It accepts responses with `Content-Encoding: identity` (or omitted), and also accepts `Content-Encoding: gzip` when the URL path ends with `.gz` or `.gzip`. Any other `Content-Encoding` header fails with `UNSUPPORTED_FEATURE`.
+
+HTTPS endpoints verify server certificates against standard WebPKI root certificates; untrusted or self-signed certificates fail with `IO_ERROR`. CoordinatorDB follows up to 10 HTTP or HTTPS redirects (non-HTTP redirect schemes fail). Connect and read timeouts default to 30 seconds each, failing with `TIMEOUT_EXCEEDED` on slow responses or stalled streams.
+
+## Unsupported features
+
+`url()` does not support:
+
+- Arrow and Parquet formats (`arrow_file`, `arrow_stream`, and `parquet`). Use `file()` or streaming `INSERT INTO ... FORMAT` for those formats instead.
+- Writing (`POST`). `url()` is read-only.
+- Custom HTTP headers, authentication, URL globs, and non-HTTP schemes. Only plain `http://` and `https://` URLs are accepted.

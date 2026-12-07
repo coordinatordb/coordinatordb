@@ -1,0 +1,106 @@
+---
+title: "Indexes Overview"
+description: "Accelerate MergeColumns queries with sparse primary keys, data skipping indexes, full-text search indexes, and vector similarity indexes."
+language: en
+navigation:
+  group: "SQL Indexes"
+  order: 159
+  label: "Indexes"
+related:
+  - ./primary-key.mdx
+  - ./minmax.mdx
+  - ./set.mdx
+  - ./bloom-filter.mdx
+  - ./full-text.mdx
+  - ./vector-similarity.mdx
+  - ../statements/create-index.mdx
+  - ../../guides/performance/indexing.mdx
+---
+
+# Indexes Overview
+
+`MergeColumns` tables store data in sorted, immutable columnar parts split into fixed-size granules (8,192 rows by default, controlled by `index_step`). To speed up scans over those parts, CoordinatorDB combines a sparse primary index with five secondary index types defined on columns or expressions.
+
+## Index types
+
+| Index type | Declared with | Purpose | Best for |
+|---|---|---|---|
+| Primary key | `ORDER BY` / `PRIMARY KEY` | Sparse mark per granule | Range scans, equality lookups, and prefix filters on the sort order |
+| `minmax` | `TYPE minmax` | Min and max value summary per index block | Numeric, date/time, string prefix, and range filters on non-primary columns |
+| `set(N)` | `TYPE set(N)` | Bounded set of up to `N` distinct values per index block | Low-cardinality equality and `IN` filters (`status`, `country`, `tenant_id`) |
+| `bloom_filter([p])` | `TYPE bloom_filter([p])` | Probabilistic membership filter per index block | High-cardinality equality, `IN`, array element checks, and map key/value lookups |
+| `full_text` | `TYPE full_text('simple'[, k1, b])` | Inverted index with corpus-wide BM25 scoring | Ranked full-text search via `ORDER BY bm25(col, query) DESC LIMIT N` |
+| `vector_similarity` | `TYPE vector_similarity('hnsw', ...)` | On-disk HNSW graph with quantization and exact rescoring | Approximate nearest-neighbor search over float arrays |
+
+## Granules and index blocks
+
+Every `MergeColumns` part divides its sorted rows into granules of `index_step` rows (default `8192`).
+
+The sparse primary index keeps one mark per granule so the engine can prune whole granules using key ranges before reading column files. A data skipping index summarizes consecutive groups of granules into index blocks, with `GRANULARITY N` setting how many granules each block covers:
+
+- `minmax`, `set`, `bloom_filter`, and `full_text` default to `GRANULARITY 1` (one index block per granule).
+- `vector_similarity` defaults to `GRANULARITY 100000000` (one HNSW graph per part).
+
+A smaller `GRANULARITY` sharpens pruning precision at the expense of more index metadata, while a larger `GRANULARITY` produces fewer, bigger blocks.
+
+```mermaid
+flowchart LR
+    accTitle: Granule pruning pipeline for MergeColumns scans
+    accDescr: A MergeColumns scan narrows all granules in a part through the sparse primary index, then through data skipping index blocks covering GRANULARITY N granules, then through automatic PREWHERE filter columns before reading the remaining output columns.
+    Part[("Part granules<br/>index_step rows each")] --> PK("Primary index<br/>Prune outside<br/>PRIMARY KEY prefix")
+    PK --> Skip("Skipping indexes<br/>minmax, set, bloom_filter<br/>(1 block per GRANULARITY N)")
+    Skip --> Prewhere("Auto PREWHERE<br/>Filter columns first;<br/>skip empty granules")
+    Prewhere --> Read("Read output columns<br/>for surviving granules")
+```
+
+## Declaring and managing indexes
+
+You can declare indexes inline in `CREATE TABLE`, add them later with `CREATE INDEX` or `CHANGE TABLE ... ADD INDEX`, build them over existing parts with `REALIZE INDEX`, drop their data with `CLEAR INDEX`, and remove definitions with `DROP INDEX`:
+
+```sql
+CREATE TABLE events (
+    id UInt64,
+    status String,
+    created Date,
+    INDEX idx_created created TYPE minmax
+)
+ORDER BY id;
+
+INSERT INTO events VALUES
+    (1, 'ok',  '2026-01-10'),
+    (2, 'err', '2026-01-15'),
+    (3, 'ok',  '2026-02-01');
+```
+
+Adding an index to an existing table applies to new inserts and merges automatically without touching older parts. To populate summaries for existing parts right away, run `REALIZE INDEX`:
+
+```sql
+CREATE INDEX idx_status ON events (status) TYPE set(16);
+CHANGE TABLE events REALIZE INDEX idx_status SETTINGS wait_for_mutations = 2;
+```
+
+## Inspecting index pruning
+
+Run `EXPLAIN SELECT` to see which indexes a query consults and how many granules each one eliminates:
+
+```sql
+EXPLAIN SELECT id FROM events WHERE status = 'ok' AND created >= '2026-01-15';
+```
+
+::: sql-output EXPLAIN Output
+```text
+Output: id
+
+Read from events
+Index events.idx_created: granules 1 -> 1
+Index events.idx_status: granules 1 -> 1
+```
+:::
+
+Granules with missing, stale, or unrealized index blocks are never skipped. CoordinatorDB scans them conservatively so query results stay exact.
+
+> Only `MergeColumns` tables support secondary indexes. Declaring a data skipping, full-text, or vector similarity index on a `Memory` table fails because `Memory` does not implement the `DataSkippingIndex` capability.
+
+## Memory accounting
+
+The `<part_cache_bytes>` server setting caps the per-database part metadata cache and the search-index cache independently, so cached part metadata and retained search-index segments (such as HNSW exact-rescoring vectors and inverted full-text blocks) can together use up to `2 * part_cache_bytes`. Both partitions count toward `max_server_memory`, while per-query candidate and materialization buffers are bounded by `max_query_memory`.

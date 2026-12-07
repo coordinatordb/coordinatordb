@@ -1,0 +1,114 @@
+---
+title: "Dictionaries"
+description: "Create persistent UUID-bound lookup dictionaries over UNIQUE Memory tables and query them with dictionary()."
+language: en
+navigation:
+  group: "Storage Architecture"
+  order: 50
+  label: "Dictionaries"
+related:
+  - ../sql/statements/create-dictionary.mdx
+  - ./engines/memory.mdx
+  - ../sql/constraints.mdx
+  - ../data/sources/index.mdx
+  - ../operations/server/security.mdx
+---
+
+# Dictionaries
+
+A dictionary in CoordinatorDB is a persistent catalog object that binds a lookup name to a persistent `Memory` table with a matching `UNIQUE` key. Dictionaries reference their backing table by UUID internally, so renaming the source table never breaks the link. CoordinatorDB queries dictionaries through the `dictionary()` table function (there are no separate scalar dictionary lookup functions or external dictionary sources).
+
+## Quick example
+
+1. Create a persistent `Memory` table with a `UNIQUE` key and register a dictionary over it:
+
+```sql
+CREATE TABLE countries (
+    code String UNIQUE,
+    name String
+) ENGINE = Memory;
+
+INSERT INTO countries VALUES
+    ('US', 'United States'),
+    ('DE', 'Germany'),
+    ('JP', 'Japan');
+
+CREATE DICTIONARY country_lookup
+SOURCE countries
+KEY (code);
+```
+
+2. Query the dictionary directly with `dictionary()`:
+
+```sql
+SELECT code, name
+FROM dictionary('country_lookup')
+WHERE code = 'JP';
+```
+
+::: sql-output
+| code | name |
+| --- | --- |
+| JP | Japan |
+:::
+
+3. Join a table against the dictionary:
+
+```sql
+CREATE TABLE orders (
+    id UInt64,
+    country_code String
+) ORDER BY id;
+
+INSERT INTO orders VALUES (1, 'US'), (2, 'JP');
+
+SELECT o.id, c.name AS country
+FROM orders AS o
+JOIN dictionary('country_lookup') AS c ON o.country_code = c.code
+ORDER BY o.id;
+```
+
+::: sql-output
+| id | country |
+| ---: | --- |
+| 1 | United States |
+| 2 | Japan |
+:::
+
+## Syntax
+
+### Creating a dictionary
+
+```sql
+CREATE DICTIONARY [IF NOT EXISTS] [database.]dictionary_name
+SOURCE [source_database.]source_table
+KEY (col1 [, col2, ...])
+```
+
+Dictionaries are persistent catalog objects with their own UUID, stored at the logical path `metadata/<database>/dictionaries/<dictionary>.sql` inside the `data-N.cdb` container files. Temporary dictionaries are not supported. `SOURCE` can point to a persistent table in the same database or in another database.
+
+### Inspecting and dropping a dictionary
+
+```sql
+EXISTS DICTIONARY [database.]country_lookup;
+
+SHOW CREATE DICTIONARY country_lookup;
+
+DROP DICTIONARY [IF EXISTS] [database.]country_lookup [SYNC];
+```
+
+### Querying with `dictionary()`
+
+```sql
+SELECT * FROM dictionary('dictionary_name');
+SELECT * FROM dictionary('other_db.dictionary_name');
+```
+
+`dictionary()` accepts a constant string (either an unqualified name or `database.name`), reads the underlying source table through a projected scan inside the current statement snapshot, and enforces access-control checks on both the dictionary and its source table.
+
+## Requirements and guarantees
+
+- The source table must be a persistent (non-temporary) table whose `UNIQUE` constraint matches the dictionary's `KEY (...)` columns in the exact same order. Because only `Memory` tables without row/byte caps or `TTL` support `UNIQUE` constraints, dictionary sources are always `Memory` tables.
+- The catalog stores the source table's UUID alongside its name, so `RENAME TABLE` on the backing table preserves the dictionary link across restarts.
+- Dropping a table referenced by one or more dictionaries fails with `DEPENDENT_OBJECTS_EXIST`. Drop the dependent dictionaries first.
+- Every `SELECT` from `dictionary()` reads the same consistent statement snapshot as any other table in the query and projects only the columns referenced by the query.

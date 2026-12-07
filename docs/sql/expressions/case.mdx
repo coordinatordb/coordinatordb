@@ -1,0 +1,160 @@
+---
+title: "CASE Expression"
+description: "Evaluate conditional branches using simple and searched CASE expressions."
+language: en
+navigation:
+  group: "SQL Expressions"
+  order: 131
+  label: "CASE"
+related:
+  - ./index.mdx
+  - ./comparison-operators.mdx
+  - ./logical-operators.mdx
+  - ../functions/utility.mdx
+---
+
+# CASE Expression
+
+The `CASE` expression evaluates a sequence of conditions in order and returns the `THEN` result of the first matching branch, or the `ELSE` result when no branch matches. CoordinatorDB supports both searched `CASE` and simple `CASE` forms.
+
+## Examples
+
+Standalone searched `CASE`:
+
+```sql
+SELECT CASE WHEN 50 >= 100 THEN 'high' ELSE 'low' END AS tier;
+```
+
+::: sql-output
+| tier |
+| --- |
+| low |
+:::
+
+Create a small `orders` table to compare searched `CASE` and simple `CASE`:
+
+```sql
+CREATE TABLE orders (
+    id UInt64,
+    status String,
+    amount Int64
+)
+ORDER BY id;
+
+INSERT INTO orders VALUES
+    (1, 'new', 50),
+    (2, 'paid', 200),
+    (3, 'shipped', 1000);
+```
+
+Searched `CASE` (boolean predicates in each `WHEN` clause):
+
+```sql
+SELECT
+    id,
+    CASE
+        WHEN amount >= 1000 THEN 'enterprise'
+        WHEN amount >= 100 THEN 'pro'
+        ELSE 'starter'
+    END AS tier
+FROM orders
+ORDER BY id;
+```
+
+::: sql-output
+| id | tier |
+| ---: | --- |
+| 1 | starter |
+| 2 | pro |
+| 3 | enterprise |
+:::
+
+Simple `CASE` (comparing one value against candidates):
+
+```sql
+SELECT
+    id,
+    CASE status
+        WHEN 'new' THEN 1
+        WHEN 'paid' THEN 2
+        ELSE 3
+    END AS rank
+FROM orders
+ORDER BY id;
+```
+
+::: sql-output
+| id | rank |
+| ---: | ---: |
+| 1 | 1 |
+| 2 | 2 |
+| 3 | 3 |
+:::
+
+## Syntax
+
+```sql
+-- Searched CASE
+CASE
+    WHEN condition1 THEN result1
+    [WHEN condition2 THEN result2 ...]
+    [ELSE default_result]
+END
+
+-- Simple CASE
+CASE operand
+    WHEN value1 THEN result1
+    [WHEN value2 THEN result2 ...]
+    [ELSE default_result]
+END
+```
+
+- Every `CASE` expression requires at least one `WHEN ... THEN ...` branch and must end with `END`.
+- The `ELSE` clause is optional.
+
+## Evaluation and typing rules
+
+### Result type determination
+
+All `THEN` expressions and the `ELSE` expression (or an implicit `NULL` when `ELSE` is omitted) resolve to a common supertype using `multiIf` conditional typing rules. When branch types have no single lossless scalar supertype, CoordinatorDB falls back to `Variant(...)` containing the branch types. Planning fails with `NO_COMMON_TYPE` only if the resulting `Variant` would exceed its limits (such as more than 255 distinct members).
+
+### Omitted `ELSE` clause
+
+Omitting `ELSE` adds an implicit `NULL` branch:
+
+- When the branch type can be wrapped in `Nullable` (such as scalars or `Nullable(T)`), the result type becomes `Nullable(T)` and returns `NULL` when no `WHEN` branch matches.
+- When the branch type cannot be wrapped in `Nullable` (such as `Array(T)` or `Map(K, V)`), combining it with the implicit `NULL` produces `Variant(Array(...))` (or `Variant(Map(...))`), which also returns `NULL` when no branch matches.
+
+```sql
+SELECT
+    CASE WHEN 1 = 2 THEN 'yes' END AS nullable_str,   -- NULL (Nullable(String))
+    CASE WHEN 1 = 2 THEN [1, 2] END AS nullable_arr;  -- NULL (Variant(Array(UInt8)))
+```
+
+::: sql-output
+| nullable_str | nullable_arr |
+| --- | --- |
+| NULL | NULL |
+:::
+
+### Condition requirements
+
+- In a searched `CASE`, every `WHEN` condition must evaluate to `UInt8`, `Bool`, bare `NULL`, or `Nullable` / `LowCardinality` variants of `UInt8` or `Bool` (otherwise planning fails with `ILLEGAL_TYPE_OF_ARGUMENT`). A `NULL` condition is treated as false and falls through to the next branch.
+- In a simple `CASE`, `operand` is compared with each `WHEN` value using standard SQL equality (`=`) under binary collation. Because `NULL = NULL` evaluates to `NULL` rather than true, `CASE x WHEN NULL THEN ...` never matches. Use a searched `CASE WHEN x IS NULL THEN ...` to test for `NULL`.
+
+### Constant short-circuiting
+
+In a searched `CASE`, leading constant `WHEN` conditions fold at plan time so unreachable constant branches do not fail the query:
+
+```sql
+-- Returns 1; the skipped branch is never evaluated
+SELECT CASE WHEN false THEN to_uint8('invalid') ELSE 1 END;
+```
+
+::: sql-output
+| CASE |
+| ---: |
+| 1 |
+:::
+
+Once a non-constant `WHEN` condition is encountered, subsequent branches are validated and evaluated normally.

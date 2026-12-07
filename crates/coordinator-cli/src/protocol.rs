@@ -223,7 +223,9 @@ pub enum Request<'a> {
         cursor: usize,
     },
     /** Load up to `limit` newest history entries for this session's user. */
-    HistoryLoad { limit: usize },
+    HistoryLoad {
+        limit: usize,
+    },
     /** Append interactive commands to `system.client_history` for this session's user. */
     HistoryAppend(Vec<&'a str>),
     /**
@@ -771,8 +773,7 @@ pub fn decode_request(payload: &[u8]) -> Result<Request<'_>, Error> {
             })
         }
         REQUEST_HISTORY_APPEND => {
-            let entries =
-                decode_history(body).ok_or_else(|| invalid("invalid history request"))?;
+            let entries = decode_history(body).ok_or_else(|| invalid("invalid history request"))?;
             Ok(Request::HistoryAppend(entries))
         }
         REQUEST_HELLO => {
@@ -1656,7 +1657,10 @@ mod tests {
                 "invalid hello request",
             ),
             (b"\x08\x00\x00", "invalid history request"),
-            (b"\x09\x00\x00\x00\x01\x00\x00\x00\x05hi", "invalid history request"),
+            (
+                b"\x09\x00\x00\x00\x01\x00\x00\x00\x05hi",
+                "invalid history request",
+            ),
         ] {
             let error = decode_request(payload).unwrap_err();
             assert_eq!(
@@ -1740,7 +1744,10 @@ mod tests {
         let mut wire = Vec::new();
         write_history_load_with_limit(&mut wire, 250, MAX_FRAME).unwrap();
         let frame = read_frame(&mut wire.as_slice()).unwrap().unwrap();
-        assert_eq!(decode_request(&frame).unwrap(), Request::HistoryLoad { limit: 250 });
+        assert_eq!(
+            decode_request(&frame).unwrap(),
+            Request::HistoryLoad { limit: 250 }
+        );
 
         let entries = vec!["SELECT 1,\n  2".to_owned(), "help exit".to_owned()];
         wire.clear();

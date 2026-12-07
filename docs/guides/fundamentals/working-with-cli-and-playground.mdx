@@ -1,0 +1,108 @@
+---
+title: "Interactive Workflows with the CLI and Browser Playground"
+template: guide
+difficulty: beginner
+description: "Use coordinator-db client, batch --query piping, output formats, and the built-in /play Browser Playground for fast exploration."
+language: en
+navigation:
+  group: "Fundamentals Guides"
+  order: 55
+  label: "CLI & Browser Playground"
+related:
+  - ./first-mergecolumns-table.mdx
+  - ../../clients/cli/index.mdx
+  - ../../clients/playground/index.mdx
+  - ../../clients/http/api.mdx
+  - ../ingestion/importing-csv-json-parquet.mdx
+---
+
+# Interactive Workflows with the CLI and Browser Playground
+
+A single `coordinator-db` executable gives you three complementary interfaces out of the box: the interactive **CLI console**, script-friendly **batch mode**, and the embedded **Browser Playground** at `/play`. Knowing when to use each interface speeds up local prototyping, data inspection, and CI automation.
+
+## Launching the local server
+
+Start `coordinator-db serve` pointing at a local data directory:
+
+```bash
+coordinator-db serve --path ./dev-data
+```
+
+The server starts two loopback listeners automatically:
+
+- **Native TCP** on `127.0.0.1:24700` for `coordinator-db client` and batch `--query` commands.
+- **HTTP + Playground** on `127.0.0.1:24702` (HTTP SQL endpoint at `/`, Browser Playground UI at `/play`).
+
+## Interactive exploration in `coordinator-db client`
+
+Open an interactive session with zero flags when connecting to the local loopback server:
+
+```bash
+coordinator-db client
+```
+
+Inside the interactive console you get:
+
+- **Parser-aware SQL syntax highlighting** as you type multi-line statements.
+- **Server-backed Tab autocomplete** for databases, tables, columns, SQL keywords, and built-in functions.
+- **Persistent history** synced with `system.client_history`.
+- **Aligned Unicode table output** with exact row counts and elapsed wall-clock time.
+
+Switch output formatting directly inside a query with `FORMAT` when inspecting wide columns or copying JSON:
+
+```sql
+SELECT object_name, engine_name, row_count
+FROM system.table_catalog
+WHERE database_name = 'default'
+FORMAT json_lines;
+```
+
+## One-shot queries and shell piping in batch mode
+
+Pass `--query` (or `-q`) to run SQL non-interactively from shell scripts, Makefiles, or CI jobs. Batch mode prints clean tab-separated output by default so tools like `awk`, `jq`, or Python can consume results directly:
+
+```bash
+coordinator-db --query "SELECT count() FROM page_views"
+```
+
+Combine `FORMAT csv_with_column_names` or `FORMAT parquet` to export query results directly to disk:
+
+```bash
+coordinator-db --query "SELECT * FROM page_views WHERE country = 'US' FORMAT parquet" > us_views.parquet
+```
+
+And pipe files straight into a table over stdin:
+
+```bash
+cat us_views.parquet | coordinator-db --query "INSERT INTO page_views FORMAT parquet"
+```
+
+## Exploring visually in the Browser Playground
+
+Open `http://127.0.0.1:24702/play` in any browser while `coordinator-db serve` is running. The Playground embeds full interactive `coordinator-db client` PTY tabs with zero external services required:
+
+- **Multi-tab consoles**: Keep one tab open for schema changes and another for running `EXPLAIN` or monitoring `system.running_queries`.
+- **One-click sample datasets**: Load prebuilt analytical datasets directly from the Playground UI when testing SQL functions or window frames.
+- **Drag-and-drop file import**: Import local CSV, JSON Lines, or Parquet files through the built-in modal without writing shell pipes.
+
+::: tip Choosing the right interface
+| Task | Best interface |
+|---|---|
+| Exploring schemas, testing `EXPLAIN`, inspecting history | `coordinator-db client` or `/play` Browser Playground |
+| Exporting Parquet/CSV, automating migrations, CI checks | `coordinator-db --query` (batch mode) |
+| Application services and micro-batch ingestion | HTTP API (`POST http://127.0.0.1:24702/`) |
+:::
+
+## Querying over HTTP with `curl`
+
+Every SQL query also runs over HTTP/1.1 without installing a driver:
+
+```bash
+curl -sS "http://127.0.0.1:24702/" \
+  --data-binary "SELECT 1 + 1 AS answer FORMAT json_lines"
+```
+
+## Next steps
+
+- Load real files from disk or remote URLs in [Importing CSV, JSON Lines, and Parquet Files](../ingestion/importing-csv-json-parquet.mdx).
+- Build inline ETL streams without staging tables in [Streaming ETL Pipelines with input() and HTTP Ingestion](../ingestion/streaming-etl-with-input.mdx).

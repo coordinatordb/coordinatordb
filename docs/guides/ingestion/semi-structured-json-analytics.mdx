@@ -1,0 +1,111 @@
+---
+title: "Modeling and Querying Semi-Structured JSON Data"
+template: guide
+difficulty: intermediate
+description: "Design JSON columns with typed path hints, SKIP rules, dot-path subcolumns, and typed extractions for fast analytics without reparsing."
+language: en
+navigation:
+  group: "Ingestion Guides"
+  order: 59
+  label: "Semi-Structured JSON"
+related:
+  - ./streaming-etl-with-input.mdx
+  - ../../sql/data-types/json.mdx
+  - ../../sql/data-types/dynamic.mdx
+  - ../../sql/functions/json.mdx
+  - ../performance/indexing.mdx
+---
+
+# Modeling and Querying Semi-Structured JSON Data
+
+Storing JSON blobs inside a plain `String` column forces every analytical query to read and reparse the entire payload text. CoordinatorDB's native `JSON` data type solves this by extracting nested paths into columnar subcolumns on write—giving you schema flexibility for evolving fields alongside columnar scan speed for hot attributes.
+
+## Designing a hybrid schema: fixed columns + `JSON(...)`
+
+The best pattern for telemetry, webhooks, and product analytics is a **hybrid schema**:
+
+1. Promote columns used in `ORDER BY`, `TTL`, or frequent joins to top-level typed columns (`ts`, `event`).
+2. Keep variable event properties in a `JSON(...)` column with **typed path hints** for hot keys and **`SKIP` rules** for noisy debug payloads.
+
+```sql
+CREATE TABLE app_events (
+    ts DateTime,
+    event String,
+    props JSON(
+        max_dynamic_paths = 256,
+        user.country String,
+        http.status UInt16,
+        SKIP debug
+    )
+)
+ENGINE = MergeColumns
+ORDER BY (event, ts);
+```
+
+Look closely at the three controls inside `JSON(...)`:
+
+- **Typed path hints** (`user.country String`, `http.status UInt16`): Stored with fixed static types—zero dynamic dispatch overhead on reads.
+- **Bounded dynamic paths** (`max_dynamic_paths = 256`): Prevents unbounded column explosion if a producer emits random keys.
+- **Skip rules** (`SKIP debug`): Drops verbose or throwaway subtrees during ingestion so they never waste disk or cache memory.
+
+## Loading heterogeneous JSON payloads
+
+Insert three documents with typed fields and arbitrary extra attributes:
+
+```sql
+INSERT INTO app_events VALUES
+    ('2026-12-01 12:00:00', 'checkout', '{"user":{"id":1,"country":"US"},"http":{"status":200},"ms":18.4,"debug":{"raw":"drop"}}'),
+    ('2026-12-01 12:01:00', 'checkout', '{"user":{"id":2,"country":"DE"},"http":{"status":502},"ms":410.0,"retries":3}'),
+    ('2026-12-01 12:02:00', 'signup',   '{"user":{"id":3,"country":"US"},"http":{"status":201},"ms":12.1}');
+```
+
+## Reading dot-paths, typed dynamic fields, and sub-objects
+
+CoordinatorDB gives you three clean subcolumn access operators:
+
+| Operator | Meaning | Return type |
+|---|---|---|
+| `props.user.country` | Read a path directly | Declared static type (`String`) if hinted, otherwise `Dynamic` |
+| `props.ms.:Float64` | Read a dynamic path as a concrete type | `Nullable(Float64)` (returns `NULL` if that row held a different type or omitted the key) |
+| `props.^user` | Extract an entire nested object | `JSON(...)` preserving relative hints and skip rules |
+
+Run an aggregation directly over subcolumns without calling string JSON parsers:
+
+```sql
+SELECT
+    props.user.country AS country,
+    count() AS requests,
+    countIf(props.http.status >= 500) AS errors,
+    avg(props.ms.:Float64) AS avg_ms
+FROM app_events
+GROUP BY country
+ORDER BY requests DESC;
+```
+
+::: sql-output
+| country | requests | errors | avg_ms |
+| --- | ---: | ---: | ---: |
+| US | 2 | 0 | 15.25 |
+| DE | 1 | 1 | 410 |
+:::
+
+Extract nested user objects cleanly for downstream API responses:
+
+```sql
+SELECT
+    ts,
+    props.^user AS user_payload
+FROM app_events
+WHERE props.http.status = 502;
+```
+
+## Avoiding common JSON pitfalls
+
+- **Never put high-cardinality dynamic IDs as JSON object keys** (like `{"user_84921": true}`). Model them as arrays of objects or a `Map(String, ...)` column so `max_dynamic_paths` stays healthy.
+- **Add typed hints for every field you aggregate or sort by frequently**: Casting `Dynamic` values on millions of rows is slower than reading a hinted `UInt64` or `Float64` stream directly.
+- **Keep `ORDER BY` on top-level stored columns**: Use top-level `event` and `ts` columns to prune granules before touching JSON subcolumns.
+
+## Next steps
+
+- Add keyword and semantic retrieval alongside structured filters in [Full-Text Search with BM25](../search/full-text-search.mdx) and [Vector Similarity Search](../search/vector-search.mdx).
+- Speed up alternate access patterns with [Accelerating Secondary Queries with Projections and Dictionaries](../performance/projections-and-dictionaries.mdx).

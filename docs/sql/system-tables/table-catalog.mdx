@@ -1,0 +1,134 @@
+---
+title: "system.table_catalog"
+description: "Inspect tables and views including UUIDs, storage clauses, sizes, and dependencies."
+language: en
+navigation:
+  group: "System Tables"
+  order: 168
+  label: "system.table_catalog"
+related:
+  - ./column-catalog.mdx
+  - ./data-parts.mdx
+  - ./database-catalog.mdx
+  - ../statements/show.mdx
+  - ../statements/create-table.mdx
+---
+
+# system.table_catalog
+
+`system.table_catalog` lists one row per persistent table, session-scoped temporary table, view, and `system.*` table visible to the current connection, ordered by database name and object name. Dictionaries are not listed here.
+
+## Examples
+
+Create a small `orders` table:
+
+```sql
+CREATE TABLE orders (id UInt64, customer String, amount UInt64)
+ENGINE = MergeColumns ORDER BY id;
+
+INSERT INTO orders VALUES (1, 'Ada', 120), (2, 'Grace', 85);
+```
+
+List tables in the `default` database with row and byte totals:
+
+```sql
+SELECT object_name, engine_name, row_count, storage_bytes
+FROM system.table_catalog
+WHERE database_name = 'default'
+ORDER BY object_name;
+```
+
+::: sql-output
+| object_name | engine_name | row_count | storage_bytes |
+| --- | --- | ---: | ---: |
+| orders | MergeColumns | 2 | 326 |
+:::
+
+*Example output (runtime values vary per run).*
+
+Retrieve the `CREATE` statement using the `table_name` alias column:
+
+```sql
+SELECT create_statement
+FROM system.table_catalog
+WHERE database_name = 'default' AND table_name = 'orders';
+```
+
+::: sql-output
+| create_statement |
+| --- |
+| ``CREATE TABLE default.orders (`id` UInt64, `customer` String, `amount` UInt64) ENGINE = MergeColumns ORDER BY id SETTINGS index_step = 8192`` |
+:::
+
+*Example output (runtime values vary per run).*
+
+## Columns
+
+### Identity, engine, and DDL
+
+| Column | Type | Description |
+| --- | --- | --- |
+| `database_name` | `String` | Database name (`''` for session-scoped temporary tables, `'system'` for system tables). Key filter column. |
+| `object_name` | `String` | Table or view name. Key filter column. |
+| `uuid` | `UUID` | Stable UUID of the table or view (nil UUID for temporary tables and virtual `system.*` tables). |
+| `engine_name` | `String` | Engine name without parameters (`MergeColumns`, `Memory`, `View`, `SystemTables`, etc.). |
+| `is_session_scoped` | `UInt8` | `1` for temporary tables/views scoped to the current session, `0` otherwise. |
+| `data_directories` | `Array(String)` | Logical data paths inside the `data-N.cdb` container store (populated for `MergeColumns` and persistent `Memory` tables; empty for views, temporary tables, and virtual system tables). |
+| `definition_path` | `String` | Logical path to the object's metadata definition inside the `data-N.cdb` container store. |
+| `definition_updated_at` | `DateTime` | Timestamp of latest metadata update (`1970-01-01 00:00:00` default). |
+| `definition_version` | `Int32` | Replicated metadata version (`0` for local tables). |
+| `create_statement` | `String` | One-line `CREATE TABLE` or `CREATE VIEW` statement for the object (including recorded table settings). |
+| `engine_clause` | `String` | Full engine clause with parameters and keys (`''` for views). |
+| `view_query` | `String` | Underlying `SELECT` query for a `View` (`''` for tables). |
+| `view_parameters` | `Array(Tuple(name String, type String))` | Parameters of a parameterized view (empty array when none). |
+| `table_comment` | `String` | Table comment (populated for `system.*` tables). |
+| `stores_data` | `UInt8` | `1` for tables that store data (`MergeColumns` and persistent `Memory` tables), `0` for views, temporary tables, and virtual system tables. |
+
+### Keys, indexes, placement, and totals
+
+| Column | Type | Description |
+| --- | --- | --- |
+| `partition_expression` | `String` | Partition key expression (`''` when unpartitioned). |
+| `sort_expression` | `String` | `ORDER BY` sorting key expression. |
+| `primary_key_expression` | `String` | `PRIMARY KEY` expression. |
+| `sample_expression` | `String` | Sampling key expression (`''` when none). |
+| `unique_key_expression` | `String` | Unique key expression (`''` when none). |
+| `skipping_index_types` | `Array(String)` | Distinct `data skipping index` types defined on the table (`minmax`, `set`, `bloom_filter`, `full_text`, `vector_similarity`). |
+| `placement_policy` | `String` | Storage placement policy name (`'default'` for disk-backed tables unless overridden, `''` otherwise). |
+| `row_count` | `Nullable(UInt64)` | Total row count if known directly by the engine, else `NULL` (views and virtual system tables return `NULL`). |
+| `storage_bytes` | `Nullable(UInt64)` | Total bytes on disk (compressed) or approximate in-memory bytes; `NULL` for views and virtual system tables. |
+| `uncompressed_bytes` | `Nullable(UInt64)` | Sum of uncompressed data bytes across active parts for `MergeColumns` tables; `NULL` otherwise. |
+| `part_count` | `Nullable(UInt64)` | Total number of parts on disk (active and inactive) for part-based tables; `NULL` otherwise. |
+| `active_part_count` | `Nullable(UInt64)` | Number of active parts visible to reads; `NULL` otherwise. |
+| `mark_count` | `Nullable(UInt64)` | Total granule marks across all parts on disk; `NULL` otherwise. |
+
+### On-read changes, dependencies, and security
+
+| Column | Type | Description |
+| --- | --- | --- |
+| `on_read_data_change_count` | `UInt64` | Active data mutations (`UPDATE` / `DELETE`) applied on the fly during reads. |
+| `on_read_column_change_count` | `UInt64` | Active column-change mutations applied on the fly during reads. |
+| `on_read_metadata_change_count` | `UInt64` | Active metadata mutations (`RENAME`) applied on the fly during reads. |
+| `column_metadata_cache_size` | `UInt64` | Size of the column metadata cache (`0` default). |
+| `rows_inserted_since_start` | `Nullable(UInt64)` | Rows inserted since server start for buffered tables (`NULL` for standard tables). |
+| `bytes_inserted_since_start` | `Nullable(UInt64)` | Bytes inserted since server start for buffered tables (`NULL` for standard tables). |
+| `dependent_databases` | `Array(String)` | Dependent database names. |
+| `dependent_tables` | `Array(String)` | Dependent table or view names. |
+| `load_prerequisite_databases` | `Array(String)` | Databases that must load before this object. |
+| `load_prerequisite_tables` | `Array(String)` | Objects that must load before this object. |
+| `load_dependent_databases` | `Array(String)` | Databases whose loading depends on this object. |
+| `load_dependent_tables` | `Array(String)` | Objects whose loading depends on this object. |
+| `destination_database` | `String` | Destination database for target-writing views, or `''`. |
+| `destination_table` | `String` | Destination table for target-writing views, or `''`. |
+| `definer_name` | `String` | SQL security definer name, or `''`. |
+
+### Alias columns (hidden from `SELECT *`)
+
+| Alias column | Type | Definition |
+| --- | --- | --- |
+| `table_name` | `String` | `ALIAS object_name` (also pushes down filters on `object_name`) |
+
+## Performance notes
+
+- Filtering on `database_name` and `object_name` (or `table_name`) avoids inspecting unrelated tables.
+- Size, part-count, and `uncompressed_bytes` columns query storage engines lazily only when selected.

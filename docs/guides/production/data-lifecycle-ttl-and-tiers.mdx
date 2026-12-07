@@ -1,0 +1,135 @@
+---
+title: "Hot-to-Cold Storage Tiering with TTL and Multi-Disk Policies"
+template: guide
+difficulty: advanced
+description: "Configure NVMe and HDD disks, volumes, and storage policies in config.xml, then automate column expiration, rollups, volume moves, and ZSTD recompression with TTL."
+language: en
+navigation:
+  group: "Production Guides"
+  order: 63
+  label: "Hot-to-Cold TTL Tiering"
+related:
+  - ../../storage/ttl.mdx
+  - ../../operations/disks-and-policies.mdx
+  - ../../storage/codecs/compression.mdx
+  - ../performance/indexing.mdx
+  - ./backup-and-pitr-recovery.mdx
+---
+
+# Hot-to-Cold Storage Tiering with TTL and Multi-Disk Policies
+
+Keeping six months of raw telemetry on fast NVMe disks is expensive, yet deleting historical metrics breaks year-over-year reporting. CoordinatorDB combines **multi-disk storage policies** in `config.xml` with declarative **`MergeColumns` `TTL` rules** so fresh parts land on NVMe with fast `LZ4` compression, roll up or shed noisy columns as they age, move to high-capacity HDD volumes, and recompress with high-ratio `ZSTD`.
+
+## Architecture of a tiered lifecycle
+
+```mermaid
+flowchart LR
+    accTitle: Multi-tier TTL lifecycle from hot NVMe to cold compressed HDD
+    accDescr: New parts land on fast_nvme. After 7 days debug rows are deleted and payload strings expire. After 30 days rows roll up by tenant and day. After 90 days parts move to cold_volume on cold_hdd. After 180 days cold parts recompress with ZSTD(5).
+    Ingest[("Day 0<br/>hot_policy (fast_nvme)")] --> Cleanup("Day 7<br/>Clear payload +<br/>DELETE debug rows")
+    Cleanup --> Rollup("Day 30<br/>GROUP BY rollup<br/>daily totals")
+    Rollup --> ColdMove[("Day 90<br/>TO VOLUME 'cold_volume'<br/>(cold_hdd)")]
+    ColdMove --> Recompress("Day 180<br/>RECOMPRESS<br/>CODEC(ZSTD(5))")
+```
+
+## Step 1: Declare disks, volumes, and policies in `config.xml`
+
+Define a fast NVMe disk (`fast_nvme`) for fresh writes and a cold HDD (`cold_hdd`) for aged parts:
+
+```xml
+<coordinator>
+  <data_dir>data</data_dir>
+
+  <storage_configuration>
+    <disks>
+      <fast_nvme><path>/mnt/nvme/coordinator</path></fast_nvme>
+      <cold_hdd><path>/mnt/hdd/coordinator</path></cold_hdd>
+    </disks>
+    <volumes>
+      <hot_volume><disk>fast_nvme</disk></hot_volume>
+      <cold_volume><disk>cold_hdd</disk></cold_volume>
+    </volumes>
+    <policies>
+      <hot_policy><volume>hot_volume</volume></hot_policy>
+    </policies>
+  </storage_configuration>
+</coordinator>
+```
+
+Verify that the server loaded your disks and policies after startup:
+
+```sql
+SELECT disk_name, root_path, free_gb, capacity_gb
+FROM system.storage_targets
+ORDER BY disk_name;
+
+SELECT placement_policy, placement_volume, disk_names
+FROM system.placement_policies
+ORDER BY placement_policy, placement_volume;
+```
+
+## Step 2: Combine all five TTL actions on a `MergeColumns` table
+
+Attach column-level and table-level TTL rules directly to your telemetry table. Placing `(tenant_id, day)` as the `PRIMARY KEY` prefix makes the 30-day `GROUP BY` rollup valid:
+
+```sql
+CREATE TABLE telemetry (
+    tenant_id UInt32,
+    day Date,
+    ts DateTime,
+    level String,
+    payload String TTL ts + INTERVAL 7 DAY,
+    bytes UInt64
+)
+ENGINE = MergeColumns
+PRIMARY KEY (tenant_id, day)
+ORDER BY (tenant_id, day, ts)
+TTL
+    ts + INTERVAL 7 DAY DELETE WHERE level = 'debug',
+    ts + INTERVAL 30 DAY GROUP BY tenant_id, day SET bytes = sum(bytes),
+    ts + INTERVAL 90 DAY TO VOLUME 'cold_volume',
+    ts + INTERVAL 180 DAY RECOMPRESS CODEC(ZSTD(5))
+SETTINGS storage_policy = 'hot_policy';
+```
+
+Key validation rules to watch when authoring complex TTL clauses:
+
+- **Deterministic expressions only**: TTL dates, `WHERE` predicates, and rollup expressions must reference stored columns (never `now()`, random functions, or `ALIAS` columns).
+- **Rollup key prefix**: A `GROUP BY` TTL rule must group by a non-empty prefix of `PRIMARY KEY` in exact order, and at most one `GROUP BY` rule is allowed per table.
+- **Whole-part thresholds**: `TO DISK`, `TO VOLUME`, and `RECOMPRESS` trigger only once **every visible row** in a data part has crossed the expiration threshold.
+
+## Step 3: Triggering and verifying TTL transitions
+
+Background merges evaluate TTL lazily (throttled per part by `merge_ttl_delay` and `merge_recompress_delay`, default `14400` seconds). Because expired rows can remain visible until their part is rewritten, always include an explicit time filter in `WHERE` when strict expiration visibility is required.
+
+To force immediate evaluation during a maintenance window or test:
+
+```sql
+-- Execute TTL as a cancellable, waitable mutation
+CHANGE TABLE <table> REALIZE TTL
+SETTINGS wait_for_mutations = 2;
+```
+
+Inspect active parts and disk placement in `system.data_parts` to confirm that aged parts moved onto `cold_hdd` and shrank after `ZSTD(5)` recompression:
+
+```sql
+SELECT
+    data_part_name,
+    storage_disk,
+    row_count,
+    storage_bytes
+FROM system.data_parts
+WHERE database_name = 'default'
+  AND table_name = 'telemetry'
+  AND is_active = 1
+ORDER BY data_part_name;
+```
+
+::: warning Backing up multi-disk deployments
+When `<storage_configuration>` spans multiple disks, always pass `--config config.xml` to `coordinator-db backup` and `coordinator-db restore` so every disk's `data-N.cdb` container segments are checkpointed together.
+:::
+
+## Next steps
+
+- Lock down server access and transport encryption in [Securing Production Deployments with RBAC, TLS, and Reverse Proxies](./securing-deployments-rbac-tls.mdx).
+- Build a tested multi-disk recovery playbook in [Disaster Recovery with Offline Backups and Point-in-Time Restore](./backup-and-pitr-recovery.mdx).

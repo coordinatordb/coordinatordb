@@ -1,0 +1,93 @@
+---
+title: "UPDATE Statement"
+description: "Modify existing rows matching a predicate using lightweight UPDATE."
+language: en
+navigation:
+  group: "SQL Statements"
+  order: 70
+  label: "UPDATE"
+related:
+  - ./delete.mdx
+  - ./change-table.mdx
+  - ../../storage/mutations.mdx
+  - ./kill-mutation.mdx
+  - ../constraints.mdx
+---
+
+# UPDATE Statement
+
+The `UPDATE` statement modifies column values in existing rows that match a `WHERE` predicate. On `MergeColumns` tables, `UPDATE` writes lightweight sparse patches without rewriting untouched column files. On `Memory` tables, it updates blocks in place and enforces `UNIQUE` and `FOREIGN KEY` constraints.
+
+## Examples
+
+Create and populate a sample `items` table:
+
+```sql
+CREATE TABLE items (
+    id UInt64,
+    status String,
+    price Int64
+) ORDER BY id;
+
+INSERT INTO items VALUES
+    (1, 'new',  100),
+    (2, 'new',   40),
+    (3, 'sold', 200);
+```
+
+Update a single column:
+
+```sql
+UPDATE items
+SET status = 'active'
+WHERE id = 1;
+```
+
+Update multiple columns in one statement:
+
+```sql
+UPDATE items
+SET status = 'sale', price = price - 10
+WHERE status = 'new' AND price >= 40;
+```
+
+## Syntax
+
+```sql
+UPDATE [database.]table_name
+SET column1 = expr1 [, column2 = expr2, ...]
+WHERE predicate
+[SETTINGS setting_name = value [, ...]]
+```
+
+| Clause | Requirement | Description |
+|---|---|---|
+| `[database.]table_name` | Required | Target `MergeColumns` or `Memory` table. Views cannot be updated. |
+| `SET col = expr [, ...]` | Required | One or more stored column assignments evaluated against each matching row. `ALIAS`, `REALIZED`, and sorting or primary key columns (as well as columns that a materialized key depends on) cannot be assigned. |
+| `WHERE predicate` | Required | Row filter. To update every row in a table, write `WHERE true`. |
+| `SETTINGS` | Optional | Per-statement query settings such as `max_query_memory` or `max_query_time`. |
+
+> Leading `WITH` CTE clauses are not supported on `UPDATE` (`SYNTAX_ERROR: UPDATE does not take WITH`).
+
+## Engine behavior
+
+### `MergeColumns`
+
+- Runs as a lightweight sparse-patch mutation (`LIGHTWEIGHT UPDATE`) rather than rewriting full column files for the entire part.
+- Waits synchronously until every affected active part receives its patch, so a subsequent `SELECT` immediately sees the updated values.
+- Background merges (or `OPTIMIZE TABLE ... FINAL`) later fold sparse patches into rewritten parts.
+- Existing concurrent readers keep their pinned snapshot and do not see in-flight changes.
+- Progress and history appear in `system.table_changes`.
+
+### `Memory`
+
+- Applies row updates synchronously before returning and appends the physical delta to the table's persistence journal (`memory.bin`).
+- Enforces `UNIQUE` and `FOREIGN KEY` constraints, including `ON UPDATE` referential actions (`NO ACTION`, `RESTRICT`, `CASCADE`, `SET NULL`, `SET DEFAULT`), atomically before publishing changes. `UPDATE` does not evaluate `CHECK` constraints.
+
+## `UPDATE` vs. `CHANGE TABLE ... UPDATE`
+
+| Aspect | `UPDATE ... SET ... WHERE ...` | `CHANGE TABLE ... UPDATE ... WHERE ...` |
+|---|---|---|
+| `MergeColumns` mechanism | Writes lightweight sparse patches | Rewrites affected column files in every part (unless `LIGHTWEIGHT UPDATE` is specified) |
+| Wait behavior | Always waits synchronously before returning | Controlled by `wait_for_mutations` (default `0`, asynchronous) |
+| Combine with other commands | Single update only | Can batch multiple `UPDATE` / `DELETE` commands in one mutation |

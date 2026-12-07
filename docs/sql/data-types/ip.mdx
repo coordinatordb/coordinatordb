@@ -1,0 +1,80 @@
+---
+title: "IPv4 and IPv6 Types"
+description: "Store compact binary network addresses with IPv4 (INET4) and IPv6 (INET6)."
+language: en
+navigation:
+  group: "SQL Data Types"
+  order: 112
+  label: "IPv4 & IPv6"
+related:
+  - ../functions/ip.mdx
+  - ../system-tables/client-connections.mdx
+  - ../system-tables/running-queries.mdx
+  - ./typecasting.mdx
+---
+
+# IPv4 and IPv6 Types
+
+CoordinatorDB stores network addresses in native binary types: `IPv4` (4 bytes) and `IPv6` (16 bytes). Compared to storing addresses as text, native types use less disk space, validate addresses on write, and allow direct range comparisons.
+
+## Type comparison
+
+| Canonical Type | Alias (case-insensitive) | Width | Default Value | Text Format Example |
+| --- | --- | --- | --- | --- |
+| `IPv4` | `INET4` | 4 bytes (`UInt32`) | `0.0.0.0` | `'192.0.2.42'` |
+| `IPv6` | `INET6` | 16 bytes (128-bit) | `::` | `'2001:db8::1'` |
+
+`IPv4` and `IPv6` are case-sensitive, while `INET4` and `INET6` are case-insensitive. Neither type takes arguments.
+
+## Examples
+
+### Creating tables and parsing addresses
+
+```sql
+CREATE TABLE access_logs (
+    id UInt64,
+    client_v4 IPv4,
+    client_v6 IPv6
+) ORDER BY id;
+
+INSERT INTO access_logs VALUES
+    (1, '192.0.2.10', '2001:db8::1'),
+    (2, '198.51.100.7', '::1');
+```
+
+```sql
+SELECT id, client_v4, client_v6
+FROM access_logs
+WHERE client_v4 >= to_ipv4('192.0.2.0')
+  AND client_v4 <= to_ipv4('192.0.2.255');
+```
+
+::: sql-output
+| id | client_v4 | client_v6 |
+| ---: | --- | --- |
+| 1 | 192.0.2.10 | 2001:db8::1 |
+:::
+
+### Handling invalid input strings
+
+Use the `_or_null`, `_or_zero`, and `_or_default` helpers when ingesting untrusted text:
+
+```sql
+SELECT
+    to_ipv4_or_null('999.0.0.1') AS bad_v4_null,
+    to_ipv4_or_zero('999.0.0.1') AS bad_v4_zero,
+    to_ipv6_or_null('not-an-ip') AS bad_v6_null;
+```
+
+::: sql-output
+| bad_v4_null | bad_v4_zero | bad_v6_null |
+| --- | --- | --- |
+| NULL | 0.0.0.0 | NULL |
+:::
+
+## Conversions and compatibility
+
+- `IPv4` and `IPv6` values compare with each other, with strings, and with matching binary widths (`IPv6` compares with `FixedString(16)` as raw 16-byte addresses).
+- `IPv4` is backed by a 32-bit unsigned integer and participates as `UInt32` in numeric supertype resolution.
+- Converting an `IPv4` value to `IPv6` (or passing an IPv4 string to `to_ipv6`) produces an IPv4-mapped IPv6 address such as `::ffff:192.0.2.10`. System tables like `system.client_connections` and `system.running_queries` report peer addresses as `IPv6` so both IPv4 and IPv6 clients fit in one column.
+- Both `Nullable(IPv4)` and `Nullable(IPv6)` are supported.

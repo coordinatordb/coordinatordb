@@ -1,0 +1,112 @@
+---
+title: "QBit Type"
+description: "Store bit-transposed vectors for variable-precision similarity search using QBit(element, dimension[, stride])."
+language: en
+navigation:
+  group: "SQL Data Types"
+  order: 124
+  label: "QBit"
+related:
+  - ../../guides/search/vector-search.mdx
+  - ../functions/vector.mdx
+  - ../indexes/vector-similarity.mdx
+  - ./numeric.mdx
+---
+
+# QBit Type
+
+`QBit(element_type, dimension[, stride])` stores fixed-length numeric vectors in a bit-transposed layout: bit `k` of every dimension is grouped into its own bit plane rather than storing elements back to back. At query time, similarity functions can read only the top `precision` bit planes instead of full floats, trading accuracy for lower I/O and faster vector scans.
+
+## Syntax
+
+```sql
+QBit(element_type, dimension)
+QBit(element_type, dimension, stride)
+```
+
+`QBit` is case-sensitive.
+
+| Parameter | Allowed Values | Notes |
+| --- | --- | --- |
+| `element_type` | `Int8`, `BFloat16`, `Float32`, `Float64` | Determines the number of bit planes: `8`, `16`, `32`, or `64`. |
+| `dimension` | Positive integer (`1` to `2^32 - 1`) | Fixed vector length. |
+| `stride` | Optional positive divisor of `dimension` | Dimensions stored together per group. Defaults to `dimension` (unstrided). When `stride < dimension`, `stride` must be a multiple of `8` and `dimension / stride <= 1024`. |
+
+Canonical output omits `stride` when it equals `dimension`, so `QBit(Float32, 384, 384)` prints as `QBit(Float32, 384)`.
+
+## Examples
+
+### Creating a `QBit` table and running transposed similarity search
+
+```sql
+CREATE TABLE items (
+    title String,
+    vec QBit(Float32, 4)
+) ORDER BY title;
+
+INSERT INTO items VALUES
+    ('alpha', [1.0, 0.0, 0.0, 0.0]),
+    ('beta',  [0.8, 0.2, 0.0, 0.0]),
+    ('gamma', [0.0, 0.0, 1.0, 0.0]);
+```
+
+```sql
+-- Compare using the top 16 bit planes
+SELECT
+    title,
+    l2_distance_transposed(vec, [1.0, 0.0, 0.0, 0.0], 16) AS dist
+FROM items
+ORDER BY dist ASC
+LIMIT 2;
+```
+
+::: sql-output
+| title | dist |
+| --- | ---: |
+| alpha | 0.00390625 |
+| beta | 0.2834660854876719 |
+:::
+
+### Variable-precision distance functions
+
+Three bit-plane distance functions operate directly on `QBit` columns:
+
+- `l2_distance_transposed(vec, reference, precision[, used_dims])`
+- `cosine_distance_transposed(vec, reference, precision[, used_dims])`
+- `dot_product_transposed(vec, reference, precision[, used_dims])`
+
+Raising `precision` (up to the element bit width: `8`, `16`, `32`, or `64`) improves accuracy by reading more bit planes; lowering `precision` speeds up scans.
+
+### Casting arrays to `QBit`
+
+Convert an array literal or expression with `CAST` or `::`:
+
+```sql
+SELECT CAST([1.0, -0.5, 0.25, 0.0] AS QBit(Float32, 4)) AS q;
+```
+
+::: sql-output
+| q |
+| --- |
+| `[1,-0.5,0.25,0]` |
+:::
+
+```sql
+SELECT [1.0, 0.0, 0.0, 0.0]::QBit(BFloat16, 4) AS q16;
+```
+
+::: sql-output
+| q16 |
+| --- |
+| `[1,0,0,0]` |
+:::
+
+An array whose length does not match `dimension` raises `SIZES_OF_ARRAYS_DONT_MATCH`.
+
+## Bit-plane subcolumns and rules
+
+- Each bit plane `1..=element_bits` (with `1` as the most significant bit) maps to a `FixedString(ceil(dimension / 8))` plane holding bit `i` of each dimension.
+- The default value is a vector of `dimension` zeros (for example, `[0, 0, 0, 0]`).
+- `Nullable(QBit(...))` is supported.
+- `QBit` supports equality comparisons (`=`, `!=`), but has no ordering: `<`, `>`, `ORDER BY vec`, `min`, and `max` fail with `ILLEGAL_TYPE_OF_ARGUMENT`. Sort by a distance function such as `l2_distance_transposed(...)` instead.
+- `QBit` cannot appear in `PRIMARY KEY`, `UNIQUE`, standard index keys, or `JSON` typed paths.

@@ -1260,7 +1260,16 @@ fn run_worker(job: WorkerJob, db: &mut Connection) {
     let started = Instant::now();
     let access: Arc<dyn coordinator::SelectAccess> = state.users.clone();
     if let Err(error) = db.reset_for_request(database.as_deref(), access) {
-        send_outcome(&output, id, &peer, &user, statement, &logged, started, Err(error));
+        send_outcome(
+            &output,
+            id,
+            &peer,
+            &user,
+            statement,
+            &logged,
+            started,
+            Err(error),
+        );
         return;
     }
     db.begin_query(id, client, cancellation.clone());
@@ -1284,7 +1293,9 @@ fn run_worker(job: WorkerJob, db: &mut Connection) {
         }
         outcome => outcome,
     };
-    send_outcome(&output, id, &peer, &user, statement, &logged, started, outcome);
+    send_outcome(
+        &output, id, &peer, &user, statement, &logged, started, outcome,
+    );
     let _ = finished.blocking_recv();
     db.finish_query();
 }

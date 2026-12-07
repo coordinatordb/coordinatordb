@@ -1,0 +1,95 @@
+---
+title: "CAST Expression"
+description: "Explicitly convert expressions with CAST(expr AS Type), CAST(expr, 'Type'), and the :: operator."
+language: en
+navigation:
+  group: "SQL Expressions"
+  order: 132
+  label: "CAST"
+related:
+  - ../data-types/typecasting.mdx
+  - ../functions/type-conversion.mdx
+  - ../data-types/index.mdx
+  - ./index.mdx
+---
+
+# CAST Expression
+
+Explicit type conversion transforms an expression into a target CoordinatorDB data type. Three cast forms are supported: standard `CAST(expr AS Type)`, functional `CAST(expr, 'Type')`, and the postfix `::` operator. `TRY_CAST` is not supported; use `checked_cast_or_null`, `checked_cast_or_default`, or `to_<type>_or_null` instead.
+
+## Examples
+
+```sql
+SELECT
+    CAST(42 AS String) AS as_text,
+    CAST('2026-06-15', 'Date') AS as_date,
+    '3.14'::Float64 AS as_float;
+```
+
+::: sql-output
+| as_text | as_date | as_float |
+| --- | --- | ---: |
+| 42 | 2026-06-15 | 3.14 |
+:::
+
+## Syntax
+
+| Form | Syntax | Notes |
+|---|---|---|
+| Standard SQL | `CAST(expr AS Type)` | Evaluates `expr` and converts its value to `Type`. |
+| Functional | `CAST(expr, 'Type')` | Target type is given as a constant `String` expression (including constant expressions like `concat('UInt', '8')`). |
+| Postfix operator | `expr::Type` | Tightest precedence (postfix). Special literal-parsing behavior described below. |
+
+All three forms accept full CoordinatorDB type definitions, including parameterized and nested types such as `Decimal(10, 2)`, `Nullable(Int32)`, `Array(Tuple(id UInt64, name String))`, `Enum8('a' = 1, 'b' = 2)`, and `DateTime64(3, 'UTC')`.
+
+## How `::` differs on literals
+
+When `::` is applied to a literal (a number, signed number, or an array or tuple made purely of numbers, strings, and blobs), CoordinatorDB parses the literal's source text directly as the target type instead of inferring the literal's default type and converting it:
+
+```sql
+SELECT
+    [1, 2, 3]::Array(UInt8) AS small_ints,
+    '{"a": 1}'::JSON AS doc,
+    '-1'::Int8 AS neg_one;
+```
+
+::: sql-output
+| small_ints | doc | neg_one |
+| --- | --- | ---: |
+| `[1,2,3]` | `{"a":1}` | -1 |
+:::
+
+By contrast, applying `::` to a column, function call, or expression (or a literal containing `NULL`, `true`, or `false`) evaluates the expression first and converts the resulting value just like `CAST(expr AS Type)`.
+
+Because `::` has postfix precedence (higher than unary `+` and `-`), `-1` folds into a negative literal before `::` applies:
+
+```sql
+-- Parses '-1' as String => '-1'
+SELECT -1::String AS val;
+```
+
+::: sql-output
+| val |
+| --- |
+| -1 |
+:::
+
+```sql
+-- To negate after casting, use parentheses
+SELECT -(1::Int16) AS val;
+```
+
+::: sql-output
+| val |
+| ---: |
+| -1 |
+:::
+
+## Conversion semantics and errors
+
+- `CAST` fails when no conversion exists between the source and target types (`CANNOT_CONVERT_TYPE`), or when a string cannot be parsed into a non-nullable target type (`CANNOT_PARSE_TEXT`). Casting an unparseable string into `Nullable(T)` (for example, `CAST('abc' AS Nullable(Int32))`) returns `NULL` instead of raising an error.
+- `CAST` wraps integer overflow (for example, `CAST(300 AS UInt8)` returns `44`). Use `checked_cast(x, 'T')` to fail on overflow, or `checked_cast_or_null` / `checked_cast_or_default` to handle overflow and invalid text safely; see [Type Conversion and Supertypes](../data-types/typecasting.mdx) for the full comparison.
+- Constant casts fold during query planning (unless skipped inside a constant `CASE` or `if` branch), so invalid constant casts such as `CAST('abc' AS UInt8)` fail before scanning any table data.
+- Casting a value to an identical runtime representation (such as `Int64` into `Nullable(Int64)`) retypes the expression without a runtime conversion step.
+- Casting serialized bytes into an `AggregateFunction(...)` type validates the state format against the function registry.
+- For lenient string parsing that returns `NULL` or a type default on malformed input, you can also use `to_<type>_or_null` and `to_<type>_or_zero` (such as `to_int64_or_null`, `to_int64_or_zero`, or `to_date_or_null`).

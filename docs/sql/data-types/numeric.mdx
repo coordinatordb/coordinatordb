@@ -1,0 +1,115 @@
+---
+title: "Numeric Types"
+description: "Signed and unsigned integers (8 to 256 bits), Float32, Float64, BFloat16, and fixed-point Decimal(P, S) types."
+language: en
+navigation:
+  group: "SQL Data Types"
+  order: 104
+  label: "Numeric"
+related:
+  - ./typecasting.mdx
+  - ../functions/numeric.mdx
+  - ./qbit.mdx
+  - ./boolean.mdx
+---
+
+# Numeric Types
+
+CoordinatorDB supports fixed-width signed and unsigned integers from 8 to 256 bits, three floating-point types (`BFloat16`, `Float32`, `Float64`), and fixed-point `Decimal(P, S)` numbers with up to 76 decimal digits of precision.
+
+## Integer types
+
+| Canonical Type | Width | Range | Common SQL Aliases (case-insensitive) |
+| --- | --- | --- | --- |
+| `Int8` | 1 byte | `-128` to `127` | `TINYINT`, `TINYINT SIGNED`, `INT1`, `INT1 SIGNED`, `BYTE` |
+| `Int16` | 2 bytes | `-32,768` to `32,767` | `SMALLINT`, `SMALLINT SIGNED` |
+| `Int32` | 4 bytes | `-2,147,483,648` to `2,147,483,647` | `INT`, `INTEGER`, `MEDIUMINT`, `INT SIGNED`, `INTEGER SIGNED`, `MEDIUMINT SIGNED` |
+| `Int64` | 8 bytes | `-9,223,372,036,854,775,808` to `9,223,372,036,854,775,807` | `BIGINT`, `BIGINT SIGNED`, `SIGNED` |
+| `Int128` | 16 bytes | `-2^127` to `2^127 - 1` | None |
+| `Int256` | 32 bytes | `-2^255` to `2^255 - 1` | None |
+| `UInt8` | 1 byte | `0` to `255` | `TINYINT UNSIGNED`, `INT1 UNSIGNED` |
+| `UInt16` | 2 bytes | `0` to `65,535` | `SMALLINT UNSIGNED`, `YEAR` |
+| `UInt32` | 4 bytes | `0` to `4,294,967,295` | `INT UNSIGNED`, `INTEGER UNSIGNED`, `MEDIUMINT UNSIGNED` |
+| `UInt64` | 8 bytes | `0` to `18,446,744,073,709,551,615` | `BIGINT UNSIGNED`, `UNSIGNED`, `BIT`, `SET` |
+| `UInt128` | 16 bytes | `0` to `2^128 - 1` | None |
+| `UInt256` | 32 bytes | `0` to `2^256 - 1` | None |
+
+Integer types from 8 to 64 bits also accept an optional MySQL-style display width `(N)`, such as `INT(11) UNSIGNED`, which is parsed and ignored. 128- and 256-bit integer types take no arguments.
+
+### Numeric literal typing
+
+Unadorned integer literals take the smallest native integer type that fits them:
+
+- Non-negative integers up to `2^64 - 1` use the smallest of `UInt8`, `UInt16`, `UInt32`, and `UInt64`.
+- Negative integers down to `-2^63` use the smallest of `Int8`, `Int16`, `Int32`, and `Int64`.
+- Numbers with a fractional part, exponent, or magnitude beyond 64-bit integers default to `Float64`.
+
+Use `CAST` or `::` when you need a 128-bit, 256-bit, or `Decimal` literal:
+
+```sql
+SELECT
+    toTypeName(42) AS small_uint,
+    toTypeName(-42) AS small_int,
+    toTypeName(1.5) AS float_val,
+    CAST('123456789012345678901234567890' AS UInt128) AS big_id;
+```
+
+::: sql-output
+| small_uint | small_int | float_val | big_id |
+| --- | --- | --- | ---: |
+| UInt8 | Int8 | Float64 | 123456789012345678901234567890 |
+:::
+
+## Floating-point types
+
+| Canonical Type | Width | Precision | Aliases (case-insensitive) |
+| --- | --- | --- | --- |
+| `BFloat16` | 2 bytes | 1 sign bit, 8 exponent bits, 7 fraction bits (truncated upper half of `Float32`) | None |
+| `Float32` | 4 bytes | IEEE 754 single precision (~7 decimal digits) | `FLOAT`, `REAL`, `SINGLE` |
+| `Float64` | 8 bytes | IEEE 754 double precision (~15 to 17 decimal digits) | `DOUBLE`, `DOUBLE PRECISION` |
+
+`FLOAT` and `DOUBLE` accept optional display arguments such as `FLOAT(24)` or `DOUBLE(10, 2)`, which are parsed and ignored.
+
+`BFloat16` is compact for ML embeddings and `QBit` vectors, while `Float32` and `Float64` handle general scientific and analytical calculations. `BFloat16` cannot be used directly as a `WHERE` filter condition (`Float32` and `Float64` can).
+
+## Fixed-point `Decimal` types
+
+Use `Decimal(P, S)` for exact base-10 arithmetic such as currency, accounting, and financial rates.
+
+- `P` (precision) is the total number of decimal digits, from `1` to `76`. It defaults to `10` when written as bare `Decimal`.
+- `S` (scale) is the number of digits after the decimal point, from `0` to `P`. It defaults to `0` when omitted, as in `Decimal(12)`.
+- Case-insensitive aliases include `DECIMAL`, `DEC`, `NUMERIC`, and `FIXED`.
+
+CoordinatorDB chooses the storage width from `P`, or you can write the fixed-precision shorthand aliases directly:
+
+| Shorthand | Equivalent Canonical Type | Underlying Width | Max Precision |
+| --- | --- | --- | --- |
+| `Decimal32(S)` | `Decimal(9, S)` | 4 bytes (`Int32`) | 9 digits |
+| `Decimal64(S)` | `Decimal(18, S)` | 8 bytes (`Int64`) | 18 digits |
+| `Decimal128(S)` | `Decimal(38, S)` | 16 bytes (`Int128`) | 38 digits |
+| `Decimal256(S)` | `Decimal(76, S)` | 32 bytes (`Int256`) | 76 digits |
+
+```sql
+CREATE TABLE items (
+    id UInt64,
+    price Decimal(10, 2),
+    qty UInt32
+) ORDER BY id;
+
+INSERT INTO items VALUES (1, 19.95, 3);
+```
+
+```sql
+SELECT
+    price * qty AS subtotal,
+    toTypeName(price) AS price_type
+FROM items;
+```
+
+::: sql-output
+| subtotal | price_type |
+| ---: | --- |
+| 59.85 | Decimal(10, 2) |
+:::
+
+> `Decimal32` and `Decimal64` arithmetic overflow raises `DECIMAL_OVERFLOW`, whereas `Decimal128` and `Decimal256` multiplication wraps on overflow. Unlike integer `CAST`, which wraps on overflow, out-of-range conversions into `Decimal` raise `DECIMAL_OVERFLOW` unless you use `checked_cast_or_null` or `checked_cast_or_default`. Those checked helpers absorb overflow when converting into `Decimal`, while converting from `Decimal` into a narrower integer still raises `DECIMAL_OVERFLOW`.

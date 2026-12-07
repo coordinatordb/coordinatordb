@@ -1,0 +1,54 @@
+---
+title: "USE Statement"
+description: "Select the active default database for the current SQL session."
+language: en
+navigation:
+  group: "SQL Statements"
+  order: 87
+  label: "USE"
+related:
+  - ./create-database.mdx
+  - ./show.mdx
+  - ../../clients/connecting.mdx
+---
+
+# USE Statement
+
+The `USE` statement changes the active database used to resolve unqualified table, view, and dictionary names in the current session.
+
+## Examples
+
+Create and switch to a new database:
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics;
+USE analytics;
+SELECT current_database();
+```
+
+::: sql-output
+| current_database() |
+| --- |
+| analytics |
+:::
+
+Switch back to the built-in `default` database:
+
+```sql
+USE default;
+```
+
+## Syntax
+
+```sql
+USE database_name
+```
+
+## Behavior
+
+- `database_name` is case-sensitive.
+- Every new session starts in `default` unless you select another database in the connection string (for example, `coordinatordb://127.0.0.1:24700/analytics`) or the HTTP `?database=` query parameter.
+- `USE` affects only the current session. In the CLI and Playground, the prompt updates to show the active database.
+- Unqualified names still check session-local temporary tables before looking in the current database.
+- Switching to a non-existent database fails with `UNKNOWN_DATABASE`.
+- Because each HTTP request runs in a fresh session, pass the `?database=` query parameter or use qualified `db.table` names over HTTP rather than relying on `USE` across requests.

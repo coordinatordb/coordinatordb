@@ -1,0 +1,109 @@
+---
+title: "Changelog"
+description: "Release notes, engine improvements, SQL additions, and bug fixes for CoordinatorDB."
+language: en
+updatedAt: "2026-12-07T00:00:00Z"
+rss: true
+updatesPerPage: 4
+filterTagMatch: any
+navigation:
+  group: "Introduction"
+  order: 20
+  label: "Changelog"
+related:
+  - ./get-started/installation.mdx
+  - ./get-started/quickstart.mdx
+  - ./operations/backup-and-restore.mdx
+---
+
+# Changelog
+
+Track new releases, query engine optimizations, SQL language additions, storage improvements, and bug fixes across CoordinatorDB.
+
+<Update label="December 7, 2026" description="v0.1.0" tags={["Engine", "Search", "Performance"]}>
+  ## Hybrid search with RRF and QBit vector pruning
+
+  CoordinatorDB `v0.1.0` introduces first-class hybrid retrieval combining full-text `bm25()` scoring with HNSW and QBit vector similarity via `rrf_score()`.
+
+  ```sql
+  SELECT
+      id,
+      title,
+      rrf_score(
+          bm25(body, 'columnar sql'),
+          cosineDistance(embedding, [0.12, 0.84, 0.31, 0.45])
+      ) AS score
+  FROM articles
+  ORDER BY score DESC
+  LIMIT 3;
+  ```
+
+  ::: sql-output
+  | id | title | score |
+  | ---: | --- | ---: |
+  | 42 | Columnar Block Execution | 0.0328 |
+  | 17 | Hybrid Retrieval in Practice | 0.0315 |
+  | 89 | Sparse Primary Key Indexes | 0.0294 |
+  :::
+
+  - Added bit-sliced `QBit` pruning to reduce memory bandwidth on high-dimensional float vectors.
+  - Improved parallel block scanning across wide `MergeColumns` parts by up to 1.8x on multi-core hosts.
+  - See [Hybrid Search (RRF)](./guides/search/hybrid-search.mdx) for query patterns and index tuning.
+</Update>
+
+<Update label="December 2, 2026" description="v0.0.9" tags={["Storage", "Fixes"]}>
+  ## Faster MergeColumns background compaction
+
+  - Reduced lock contention when publishing compacted parts to the active snapshot in [MergeColumns](./storage/engines/mergecolumns.mdx).
+  - Fixed an edge case where concurrent `TTL` disk moves could delay segment checkpointing under heavy `INSERT` throughput.
+  - Added stricter CRC32C verification on container superblock recovery after abrupt power loss.
+</Update>
+
+<Update
+  label="November 24, 2026"
+  description="Playground & CLI quality-of-life improvements"
+  tags={["CLI", "Playground"]}
+  rss={{
+    title: "Browser Playground and CLI workflow improvements",
+    description: "Multi-tab PTY consoles, sample dataset loader, and parser-aware SQL syntax highlighting.",
+    date: "2026-11-24"
+  }}
+>
+  ## Multi-tab PTY consoles and one-click datasets
+
+  The embedded [Browser Playground](./clients/playground/index.mdx) now spawns isolated `coordinator-db client` PTY tabs with shared `system.client_history` and built-in CSV dataset imports.
+
+  | Capability | CLI Client | Browser Playground |
+  | --- | --- | --- |
+  | Parser-aware syntax highlighting | Yes | Yes |
+  | Server-backed Tab autocomplete | Yes | Yes |
+  | Drag-and-drop CSV / Parquet import | Via stdin | Built-in modal |
+
+  ::: tip
+  Start the server with `coordinator-db serve` and open `/play` to launch an interactive SQL console with zero extra dependencies.
+  :::
+</Update>
+
+<Update label="November 10, 2026" description="v0.0.8" tags={["SQL", "Engine"]}>
+  ## Window frames, CTE materialization, and external spilling
+
+  - Added full support for `RANGE` and `GROUPS` window frames alongside `QUALIFY` filtering.
+  - Introduced adaptive disk spilling for large `GROUP BY` aggregations and `ORDER BY` sorts when approaching memory limits.
+  - Added `system.running_queries` metrics for peak spilled bytes and active worker threads.
+</Update>
+
+<Update label="October 28, 2026" description="v0.0.7" tags={["Operations", "Fixes"]}>
+  ## Physical PITR backup and restore hardening
+
+  - Fixed timestamp boundary handling when restoring from a recovery journal with `coordinator-db restore --at`.
+  - Added symlink rejection inside source data directories during `coordinator-db backup` to keep offline snapshots hermetic.
+  - Documented full recovery procedures in [Backup & PITR Restore](./operations/backup-and-restore.mdx).
+</Update>
+
+<Update label="October 12, 2026" description="v0.0.6" tags={["SQL", "Storage", "Performance"]}>
+  ## Projections, ZSTD codecs, and Arrow IPC streaming
+
+  - Added table projections for accelerating secondary aggregation and sort orders automatically during query planning.
+  - Enabled column-level `Delta`, `DoubleDelta`, `Gorilla`, and `ZSTD` codec chains on `MergeColumns` tables.
+  - Added native `arrow_file` and `arrow_stream` ingestion and export formats over HTTP and CLI pipes.
+</Update>

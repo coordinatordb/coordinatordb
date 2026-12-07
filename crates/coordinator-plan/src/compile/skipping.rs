@@ -179,8 +179,7 @@ fn collect_filters(
             collect_filters(keys, table, base, left, allow_union, out);
             collect_filters(keys, table, base, right, allow_union, out);
         }
-        EvalExpr::Or(left, right) if allow_union && bounded_disjunction(term) =>
-        {
+        EvalExpr::Or(left, right) if allow_union && bounded_disjunction(term) => {
             let mut lhs = Vec::new();
             let mut rhs = Vec::new();
             collect_filters(keys, table, base, left, true, &mut lhs);
@@ -786,7 +785,8 @@ mod tests {
 
     #[test]
     fn missing_map_key_and_lossy_numeric_comparisons_keep_candidate_blocks() {
-        let ddl = "CREATE TABLE t(m Map(String, Float64), INDEX keys map_keys(m) TYPE bloom_filter)";
+        let ddl =
+            "CREATE TABLE t(m Map(String, Float64), INDEX keys map_keys(m) TYPE bloom_filter)";
         assert!(probes(ddl, "m['key'] = to_float64(-0.0)").is_empty());
         assert!(
             matches!(&probes(ddl,"m['key'] = to_float64(2)")[0], IndexFilter::Probe { predicate: SkipPredicate::HasAny(v), .. } if v == &[Value::string("key")])

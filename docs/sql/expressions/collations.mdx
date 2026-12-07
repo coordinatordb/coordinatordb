@@ -1,0 +1,149 @@
+---
+title: "Collations"
+description: "Sort strings according to Unicode locales using embedded ICU 78.1 / CLDR 48 collations with COLLATE."
+language: en
+navigation:
+  group: "SQL Expressions"
+  order: 133
+  label: "Collations"
+related:
+  - ../query-syntax/orderby.mdx
+  - ../data-types/string.mdx
+  - ./comparison-operators.mdx
+  - ../dialect/order-preservation.mdx
+---
+
+# Collations
+
+By default, CoordinatorDB compares and sorts strings in binary UTF-8 byte order. To sort strings according to language-specific Unicode collation rules, attach `COLLATE 'locale'` to an `ORDER BY` term. CoordinatorDB embeds ICU 78.1 collation data (CLDR 48, Unicode 17) covering 145 base locales directly in the binary, with no external ICU runtime dependency.
+
+## Examples
+
+Sort German and Swedish words using locale tailoring:
+
+```sql
+-- German: 'ä' sorts alongside 'a', before 'b'
+SELECT word
+FROM (VALUES ('b'), ('a'), ('ä'), ('z')) AS t(word)
+ORDER BY word ASC COLLATE 'de';
+```
+
+::: sql-output
+| word |
+| --- |
+| a |
+| ä |
+| b |
+| z |
+:::
+
+```sql
+-- Swedish: 'ä' sorts after 'z'
+SELECT word
+FROM (VALUES ('b'), ('a'), ('ä'), ('z')) AS t(word)
+ORDER BY word ASC COLLATE 'sv';
+```
+
+::: sql-output
+| word |
+| --- |
+| a |
+| b |
+| z |
+| ä |
+:::
+
+Natural numeric sorting (`'item-2'` before `'item-10'`):
+
+```sql
+SELECT code
+FROM (VALUES ('item-10'), ('item-2'), ('item-1')) AS t(code)
+ORDER BY code COLLATE 'en-u-kn';
+```
+
+::: sql-output
+| code |
+| --- |
+| item-1 |
+| item-2 |
+| item-10 |
+:::
+
+Case-insensitive (primary strength) ordering:
+
+```sql
+SELECT name
+FROM (VALUES ('bob'), ('Alice'), ('charlie')) AS t(name)
+ORDER BY name COLLATE 'en-u-ks-level1';
+```
+
+::: sql-output
+| name |
+| --- |
+| Alice |
+| bob |
+| charlie |
+:::
+
+German phonebook order (using BCP 47 `-u-` or ICU `@` syntax):
+
+```sql
+SELECT name
+FROM (VALUES ('Müller'), ('Moser'), ('Meier')) AS t(name)
+ORDER BY name COLLATE 'de-u-co-phonebk';
+```
+
+::: sql-output
+| name |
+| --- |
+| Meier |
+| Moser |
+| Müller |
+:::
+
+## Where `COLLATE` is allowed
+
+```sql
+ORDER BY expr [ASC | DESC] [NULLS FIRST | NULLS LAST] [COLLATE 'locale']
+```
+
+- `COLLATE 'locale'` is supported only on `ORDER BY` terms (including window `ORDER BY` clauses) and must appear last, after `ASC`/`DESC` and `NULLS FIRST`/`NULLS LAST`.
+- Column-level `COLLATE`, indexed-column `COLLATE`, and infix expression `COLLATE` are rejected at parse time.
+- Supported expression types are `String`, `Nullable(String)`, `LowCardinality(String)`, `LowCardinality(Nullable(String))`, `Array` of any of those types, and `Tuple` containing at least one collation-eligible element. Other types fail with `BAD_COLLATION`. For tuple literals, every element must be collation-eligible.
+- The locale name is validated during parsing; an unrecognized base locale, malformed syntax, or invalid keyword value fails with `UNSUPPORTED_COLLATION_LOCALE`.
+- Sort keys are generated in memory for the duration of the sort and are never written to disk, so upgrading collation data never invalidates stored tables. Invalid UTF-8 byte sequences sort as `U+FFFD`.
+
+## Collation name formats
+
+Base locale matching folds ASCII case and treats `-` and `_` identically (for example, `'en'`, `'en_US'`, `'en-us'`, `'sr_Latn_RS'`, `'zh_Hant_TW'`). Three forms are accepted:
+
+1. Base locale ID: `'de'`, `'fr_CA'`, `'ja'`, `'en-US'`. It must match one of the 145 embedded base locales; unenumerated region variants like `'de_DE'` or `'root'` fail with `UNSUPPORTED_COLLATION_LOCALE`.
+2. ICU `@` keyword syntax: `'de@collation=phonebook;colStrength=primary'`.
+3. BCP 47 `-u-` extension tag: `'de-u-co-phonebk-ks-level1'`.
+
+## Supported collation keywords
+
+| ICU `@` Keyword | BCP 47 Key | Allowed Values | Effect |
+|---|---|---|---|
+| `colStrength` | `ks` | `primary` (`level1`), `secondary` (`level2`), `tertiary` (`level3`), `quaternary` (`level4`), `identical` (`identic`) | Controls sensitivity to base letters, accents, case, and punctuation |
+| `colAlternate` | `ka` | `shifted`, `non-ignorable` (`noignore`) | Controls whether variable punctuation/spaces are shifted to quaternary weight |
+| `colCaseLevel` | `kc` | `yes` (`true`), `no` (`false`) | Inserts a separate case level between secondary and tertiary weights |
+| `colCaseFirst` | `kf` | `upper`, `lower`, `no` (`false`) | Orders uppercase before lowercase or vice versa |
+| `colNumeric` | `kn` | `yes` (`true`), `no` (`false`) | Sorts contiguous digit runs by numeric value (`'9'` before `'10'`) |
+| `colNormalization` | `kk` | `yes` (`true`), `no` (`false`) | Enables full canonical normalization check (FCD) |
+| `colBackwards` | `kb` | `yes` (`true`), `no` (`false`) | Compares secondary accent weights right-to-left (default in `'fr_CA'`) |
+| `colReorder` | `kr` | 4-letter script codes (`latn`, `grek`, `cyrl`, `zzzz`) and groups (`space`, `punct`, `symbol`, `currency`, `digit`) separated by `-` | Reorders relative precedence of scripts and symbol groups |
+| `kv` | `kv` | `space`, `punct`, `symbol`, `currency` | Sets the highest variable character group affected by `shifted` |
+| `collation` | `co` | Locale tailoring type (see below) | Selects an alternative collation tailoring |
+
+Notes on keyword parsing:
+
+- In BCP 47 `-u-` tags, omitting a boolean value implies `true` (for example, `'en-u-kn'` enables numeric collation).
+- BCP 47 tags also accept the `@`-form value names (for example, `'en-u-ks-primary'`), while `@`-form keywords require `@`-form values.
+- When a keyword is repeated, the first occurrence wins. Non-collation extensions (such as `-u-nu-arab` or `-x-...`) are ignored.
+- Duplicate scripts or groups in `kr`, or co-sorting script pairs such as `hira-kana`, fail with `UNSUPPORTED_COLLATION_LOCALE`.
+
+### Supported tailoring types (`collation` / `co`)
+
+- All locales accept `search`, `emoji`, and `eor`.
+- Locale-specific tailorings include `phonebook` (`phonebk`) for `de`; `traditional` (`trad`) for `bn`, `es`, `fi`, `kn`, `sv`, `vi`; `dictionary` (`dict`) for `si`; `pinyin`, `stroke`, `zhuyin`, `unihan`, `standard` for `zh`; `unihan` for `ja` and `ko`; `compat` for `ar`; `phonetic` for `ln`; and `searchjl` for `ko` (falls back to `search`).

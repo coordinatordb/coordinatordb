@@ -1,0 +1,142 @@
+---
+title: "Accelerating Secondary Queries with Projections and Dictionaries"
+template: guide
+difficulty: intermediate
+description: "Speed up alternate filter orders and GROUP BY dashboards with MergeColumns PROJECTIONs, and enrich queries via UUID-bound lookup dictionaries."
+language: en
+navigation:
+  group: "Performance Guides"
+  order: 58
+  label: "Projections & Dictionaries"
+related:
+  - ./indexing.mdx
+  - ./explain.mdx
+  - ../../storage/projections.mdx
+  - ../../storage/dictionaries.mdx
+  - ../../sql/statements/create-dictionary.mdx
+---
+
+# Accelerating Secondary Queries with Projections and Dictionaries
+
+A `MergeColumns` table has only one physical `ORDER BY` key. When product dashboards need fast lookups by a second dimension—or need to join billions of fact rows against reference metadata—**projections** and **lookup dictionaries** eliminate full-table scans without duplicating data pipelines outside the database.
+
+## When to use an ordered vs. aggregate `PROJECTION`
+
+A `PROJECTION` lives inside each `MergeColumns` part and is selected automatically by the query planner whenever its cost beats reading base columns:
+
+| Projection kind | Syntax | Best for |
+|---|---|---|
+| Ordered projection | `PROJECTION name (SELECT * ORDER BY col1, col2)` | Point lookups (`WHERE customer_id = 42`), secondary range scans, and bounded `ORDER BY ... LIMIT N`. |
+| Aggregate projection | `PROJECTION name (SELECT key, sum(x), count(*) GROUP BY key)` | Pre-aggregated KPI dashboards (`sum`, `count`, `min`, `max`) over high-volume event tables. |
+
+## Adding projections to a fact table
+
+Create an `orders` table ordered by `(created_at, id)` for time-series ingestion, plus two projections for customer lookups and regional rollups:
+
+```sql
+CREATE TABLE orders (
+    id UInt64,
+    customer_id UInt32,
+    country String,
+    amount Int64,
+    created_at DateTime,
+    PROJECTION by_customer (SELECT * ORDER BY customer_id, created_at),
+    PROJECTION by_country (SELECT country, count(*), sum(amount) GROUP BY country)
+)
+ENGINE = MergeColumns
+ORDER BY (created_at, id);
+```
+
+Insert four sample rows:
+
+```sql
+INSERT INTO orders VALUES
+    (1, 10, 'US', 120, '2026-12-01 08:00:00'),
+    (2, 10, 'US', 200, '2026-12-01 09:00:00'),
+    (3, 20, 'DE', 150, '2026-12-01 10:00:00'),
+    (4, 30, 'JP',  90, '2026-12-01 11:00:00');
+```
+
+On an existing production table, add a projection and backfill existing parts with `REALIZE PROJECTION`:
+
+```sql
+CHANGE TABLE orders
+    ADD PROJECTION by_amount (SELECT * ORDER BY amount);
+
+CHANGE TABLE orders
+    REALIZE PROJECTION by_amount
+SETTINGS wait_for_mutations = 2;
+```
+
+::: info Why `REALIZE PROJECTION` matters for ordered projections
+Regular `INSERT` batches build granule-local ordered projection pages. Running `REALIZE PROJECTION` builds a **part-wide** sorted layout, which makes the planner far more likely to choose the projection for selective secondary filters and top-N queries.
+:::
+
+## Verifying projection selection with `EXPLAIN`
+
+Always confirm that the planner selected your projection rather than falling back to a base scan:
+
+```sql
+EXPLAIN SELECT country, sum(amount), count(*)
+FROM orders
+GROUP BY country;
+```
+
+Keep these eligibility rules in mind if a query falls back to base rows:
+
+- Projection key columns must be stored, non-`Nullable`, and unique within the key list.
+- Aggregate projections support `count(*)`, `count()`, `count(col)`, `sum(col)` on integers, and `min`/`max` on supported key types—queries using `DISTINCT` or `FILTER` scan base columns instead.
+- Any pending column mutation on the table temporarily bypasses projections until the mutation completes.
+
+## Enriching facts with UUID-bound lookup dictionaries
+
+When multiple analytical tables join against small reference tables (countries, currency rates, SKU catalogs), create a persistent `Memory` table with a `UNIQUE` key and bind a `DICTIONARY` to it. Because CoordinatorDB binds dictionaries to their source table by internal UUID, renaming the backing table never breaks downstream queries.
+
+```sql
+-- 1. Create a persistent Memory backing table with a UNIQUE key
+CREATE TABLE countries (
+    code String UNIQUE,
+    name String,
+    region String
+) ENGINE = Memory;
+
+INSERT INTO countries VALUES
+    ('US', 'United States', 'North America'),
+    ('DE', 'Germany', 'Europe'),
+    ('JP', 'Japan', 'Asia');
+
+-- 2. Bind a persistent lookup dictionary
+CREATE DICTIONARY country_lookup
+SOURCE countries
+KEY (code);
+```
+
+Join your `MergeColumns` fact table (or its projected results) against `dictionary('country_lookup')`:
+
+```sql
+SELECT
+    c.region,
+    c.name AS country_name,
+    sum(o.amount) AS total
+FROM orders AS o
+JOIN dictionary('country_lookup') AS c ON o.country = c.code
+GROUP BY c.region, c.name
+ORDER BY total DESC;
+```
+
+::: sql-output
+| region | country_name | total |
+| --- | --- | ---: |
+| North America | United States | 320 |
+| Europe | Germany | 150 |
+| Asia | Japan | 90 |
+:::
+
+::: tip RBAC for dictionaries
+Granting `<select><dictionary>default.country_lookup</dictionary></select>` in `users.xml` lets read-only roles query `dictionary('country_lookup')` cleanly without exposing unrelated tables.
+:::
+
+## Next steps
+
+- Understand memory accounting and part caching in [Memory Limits and Caching](./memory-and-spilling.mdx).
+- Automate part compression and storage tier moves in [Hot-to-Cold Storage Tiering with TTL and Multi-Disk Policies](../production/data-lifecycle-ttl-and-tiers.mdx).

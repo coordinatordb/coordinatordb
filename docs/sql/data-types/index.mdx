@@ -1,0 +1,102 @@
+---
+title: "Data Types Overview"
+description: "Overview of CoordinatorDB's static data types, SQL aliases, default values, and nesting limits."
+language: en
+navigation:
+  group: "SQL Data Types"
+  order: 103
+  label: "Data Types"
+related:
+  - ./typecasting.mdx
+  - ../statements/create-table.mdx
+  - ../system-tables/column-catalog.mdx
+  - ../functions/type-conversion.mdx
+---
+
+# Data Types Overview
+
+Every column and SQL expression in CoordinatorDB has a static, strongly checked data type. Types are non-nullable by default; wrap a type in `Nullable(T)` only when you need to store missing values.
+
+## Type families
+
+| Category | Types | Reference |
+| --- | --- | --- |
+| Numeric | `Int8`..`Int256`, `UInt8`..`UInt256`, `BFloat16`, `Float32`, `Float64`, `Decimal(P, S)` | [Numeric Types](./numeric.mdx) |
+| Boolean | `Bool` (`BOOLEAN`) | [Boolean Type](./boolean.mdx) |
+| Strings | `String`, `FixedString(N)` | [String and FixedString Types](./string.mdx) |
+| Dates & Times | `Date`, `Date32`, `Time`, `Time64(P)`, `DateTime([tz])`, `DateTime64(P[, tz])`, `Interval*` | [Date](./date.mdx), [Time](./time.mdx), [DateTime](./datetime.mdx), [Interval](./interval.mdx) |
+| Enumerations | `Enum8(...)`, `Enum16(...)`, `Enum(...)` | [Enum Types](./enum.mdx) |
+| Identifiers & Network | `UUID`, `IPv4` (`INET4`), `IPv6` (`INET6`) | [UUID Type](./uuid.mdx), [IPv4 and IPv6 Types](./ip.mdx) |
+| Wrappers | `Nullable(T)`, `Nothing`, `LowCardinality(T)` | [Nullable and Nothing](./nulls.mdx), [LowCardinality](./lowcardinality.mdx) |
+| Composite | `Array(T)`, `Tuple(...)`, `Map(K, V)`, `Nested(...)` | [Array](./array.mdx), [Tuple](./tuple.mdx), [Map](./map.mdx), [Nested](./nested.mdx) |
+| Semi-Structured | `Variant(...)`, `Dynamic(max_types=N)`, `JSON(...)` | [Variant](./variant.mdx), [Dynamic](./dynamic.mdx), [JSON](./json.mdx) |
+| Specialized | `AggregateFunction(...)`, `SimpleAggregateFunction(...)`, `QBit(...)`, `Point`..`Geometry` | [AggregateFunction](./aggregate-function.mdx), [QBit](./qbit.mdx), [Geometry](./geometry.mdx) |
+
+## Inspecting types and defaults
+
+Use `toTypeName(expr)` to check the canonical type of any expression, and `default_value_for_type('Type')` to inspect a type's zero or default value:
+
+```sql
+SELECT
+    toTypeName(42) AS int_lit,
+    toTypeName(3.14) AS float_lit,
+    toTypeName(NULL) AS null_lit,
+    toTypeName(CAST('12.34' AS DECIMAL(10, 2))) AS dec_type;
+```
+
+::: sql-output
+| int_lit | float_lit | null_lit | dec_type |
+| --- | --- | --- | --- |
+| UInt8 | Float64 | Nullable(Nothing) | Decimal(10, 2) |
+:::
+
+## Case sensitivity and SQL aliases
+
+Most native CoordinatorDB type names are case-sensitive (`Int32`, `UInt64`, `String`, `UUID`, `Nullable`, `Tuple`, `LowCardinality`). A set of native names and standard SQL aliases are matched case-insensitively:
+
+- Native names matched case-insensitively: `Bool`, `Date`, `Date32`, `DateTime`, `DateTime32`, `DateTime64`, `Decimal`, `Decimal32`, `Decimal64`, `Decimal128`, `Decimal256`, `Enum`, `Array`, `Map`, `JSON`, `Time`, and `Time64` (plus `Enum8` and `Enum16` when written with explicit `'name' = value` elements).
+- Common SQL aliases matched case-insensitively: `BOOLEAN`, `TINYINT`, `INT1`, `SMALLINT`, `MEDIUMINT`, `INT`, `INTEGER`, `BIGINT`, `SIGNED`, `UNSIGNED`, `BYTE`, `BIT`, `YEAR`, `SET`, `FLOAT`, `REAL`, `SINGLE`, `DOUBLE`, `DOUBLE PRECISION`, `NUMERIC`, `DEC`, `FIXED`, `VARCHAR`, `VARCHAR2`, `CHAR`, `CHARACTER`, `CHARACTER VARYING`, `NCHAR`, `NVARCHAR`, `TEXT`, `TINYTEXT`, `MEDIUMTEXT`, `LONGTEXT`, `BLOB`, `BYTEA`, `VARBINARY`, `CLOB`, `BINARY`, `TIMESTAMP`, `INET4`, and `INET6`. See [Numeric Types](./numeric.mdx) and [String and FixedString Types](./string.mdx) for the complete numeric and string alias lists.
+- MySQL-style integer display widths such as `INT(11) UNSIGNED` and `BIGINT(20) SIGNED` are accepted and resolve to `UInt32` and `Int64`.
+
+> `Int32` is valid, while `int32` raises `UNKNOWN_TYPE`. Standard SQL names like `integer` or `varchar(255)` work in any case and normalize to their canonical names (`Int32`, `String`) in `toTypeName` and `system.column_catalog`.
+
+## Default values
+
+When a non-nullable column receives a missing value or a `NULL` during `INSERT`, or when an `*_or_default` conversion falls back, CoordinatorDB fills in the type's default value:
+
+| Type Family | Default Value |
+| --- | --- |
+| Integers, floats, `Decimal`, `Interval*` | `0` (or `0.0`) |
+| `Bool` | `false` |
+| `String` | `''` (empty string) |
+| `FixedString(N)` | `N` zero bytes (`\0`) |
+| `Date` | `1970-01-01` |
+| `Date32` | `1900-01-01` |
+| `DateTime`, `DateTime64` | `1970-01-01 00:00:00` (Unix epoch) |
+| `Time`, `Time64` | `00:00:00` |
+| `UUID` | `00000000-0000-0000-0000-000000000000` |
+| `IPv4`, `IPv6` | `0.0.0.0`, `::` |
+| `Enum8`, `Enum16` | Element with the smallest numeric value |
+| `Nullable(T)`, `Nothing`, `Variant`, `Dynamic`, `Geometry` | `NULL` |
+| `LowCardinality(T)` | Default value of `T` |
+| `Array(T)`, `Nested(...)`, `Map(K, V)` | Empty array `[]` or empty map `{}` |
+| `Tuple(...)` | Tuple of each element's default value |
+| `JSON(...)` | JSON object containing only defaults of its declared typed paths |
+| `QBit(T, D)` | Vector of `D` zeros |
+| `AggregateFunction(...)` | Empty aggregate state (no rows aggregated) |
+| `SimpleAggregateFunction(f, T)` | Default value of `T` |
+
+## Column, index, and nesting limits
+
+Declared SQL type names can nest up to 256 levels deep (`SQL_LIMIT_EXCEEDED` beyond 256). The maximum runtime type depth, including JSON-inferred nested arrays, is 1024.
+
+Table definitions enforce a few extra rules on column types:
+
+- `Nothing`, `Nullable(Nothing)`, and arrays of them cannot be stored as table columns (`DATA_TYPE_CANNOT_BE_USED_IN_TABLES`).
+- `LowCardinality` columns only accept `String`, `FixedString`, `UUID`, or `Nullable` wrappers around those by default (`SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY`).
+- `Variant` members cannot share a lossless common supertype (other than `Bool`), and `Nullable(Tuple(...))` cannot be used as a column or cast target.
+
+Index and primary key definitions add two more restrictions:
+
+- `PRIMARY KEY`, `UNIQUE`, and index keys cannot contain non-comparable types (`Variant`, `Dynamic`, `JSON`, `Geometry`, `AggregateFunction`, `SimpleAggregateFunction`, or `QBit`) at any depth.
+- `PRIMARY KEY` columns cannot contain `Nullable` at any depth (`ILLEGAL_TYPE_OF_ARGUMENT`).

@@ -1,0 +1,93 @@
+---
+title: "UUID Type"
+description: "Store 128-bit universally unique identifiers using the UUID data type."
+language: en
+navigation:
+  group: "SQL Data Types"
+  order: 111
+  label: "UUID"
+related:
+  - ../functions/uuid.mdx
+  - ./lowcardinality.mdx
+  - ./string.mdx
+  - ./typecasting.mdx
+---
+
+# UUID Type
+
+The `UUID` type stores 128-bit universally unique identifiers in 16 bytes of binary rather than 36-byte ASCII strings. That cuts storage and memory overhead and makes equality lookups and sorting faster.
+
+## Properties
+
+| Property | Value |
+| --- | --- |
+| Canonical name | `UUID` (case-sensitive, no arguments) |
+| Width | 16 bytes (128 bits) |
+| Text format | Hyphenated hex `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` (36 characters) |
+| Default value | Nil UUID `00000000-0000-0000-0000-000000000000` |
+| Supported wrappers | `Nullable(UUID)`, `LowCardinality(UUID)`, `LowCardinality(Nullable(UUID))` |
+
+## Examples
+
+### Generating and storing UUIDs
+
+```sql
+CREATE TABLE users (
+    id UUID,
+    name String
+) ORDER BY id;
+
+INSERT INTO users VALUES
+    ('550e8400-e29b-41d4-a716-446655440000', 'Alice'),
+    ('6ba7b810-9dad-11d1-80b4-00c04fd430c8', 'Bob');
+```
+
+```sql
+SELECT id, name
+FROM users
+ORDER BY name;
+```
+
+::: sql-output
+| id | name |
+| --- | --- |
+| 550e8400-e29b-41d4-a716-446655440000 | Alice |
+| 6ba7b810-9dad-11d1-80b4-00c04fd430c8 | Bob |
+:::
+
+Use `generate_uuid_v4()` to create a random UUID (for example, as a column `DEFAULT`):
+
+```sql
+SELECT generate_uuid_v4() AS new_id;
+```
+
+::: sql-output
+| new_id |
+| --- |
+| 6177c46d-8a9d-48b3-aaae-f028e598036a |
+:::
+
+Generated UUIDs vary per run.
+
+### Safe string parsing
+
+Use `to_uuid`, `to_uuid_or_null`, `to_uuid_or_zero`, or `to_uuid_or_default` when converting text to `UUID`:
+
+```sql
+SELECT
+    to_uuid('550e8400-e29b-41d4-a716-446655440000') AS parsed,
+    to_uuid_or_null('not-a-uuid') AS invalid_null,
+    to_uuid_or_zero('not-a-uuid') AS invalid_zero;
+```
+
+::: sql-output
+| parsed | invalid_null | invalid_zero |
+| --- | --- | --- |
+| 550e8400-e29b-41d4-a716-446655440000 | NULL | 00000000-0000-0000-0000-000000000000 |
+:::
+
+## Comparison and casting notes
+
+- `UUID` compares directly with another `UUID` or with a `String`, which is parsed as a `UUID` at runtime.
+- `UUID` does not compare directly with integers or convert implicitly to them (`ILLEGAL_TYPE_OF_ARGUMENT` or `CANNOT_CONVERT_TYPE`). Explicit conversions such as `CAST(uuid AS UInt128)` / `to_uint128(uuid)`, `CAST(uuid AS Bool)`, and `CAST(FixedString(16) AS UUID)` are supported.
+- Alongside `String` and `FixedString`, `UUID` is one of the three base types allowed inside `LowCardinality` table columns by default.

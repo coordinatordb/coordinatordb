@@ -1,0 +1,128 @@
+---
+title: "Aggregate Functions"
+description: "Core, statistical, collection, and string aggregation functions, parametric syntax, and NULL handling."
+language: en
+navigation:
+  group: "SQL Functions"
+  order: 154
+  label: "Core Aggregates"
+related:
+  - ./quantiles-and-cardinality.mdx
+  - ./aggregate-combinators.mdx
+  - ../query-syntax/groupby.mdx
+  - ../query-syntax/filter.mdx
+  - ./window-functions.mdx
+---
+
+# Aggregate Functions
+
+Aggregate functions roll up values across rows into a single result per `GROUP BY` group, or across the whole query when there is no `GROUP BY`. For approximate distinct counts, `topK`, and quantiles, see [Quantiles, Cardinality, and Top-K](./quantiles-and-cardinality.mdx); for `-If`, `-Distinct`, `-State`, and `-Merge` suffixes, see [Aggregate Combinators](./aggregate-combinators.mdx).
+
+## Quick examples
+
+```sql
+-- Basic grouping statistics
+SELECT
+    count() AS rows,
+    sum(number) AS total,
+    avg(number) AS mean
+FROM numbers(1, 5);
+```
+
+::: sql-output
+| rows | total | mean |
+| ---: | ---: | ---: |
+| 5 | 15 | 3 |
+:::
+
+```sql
+-- Collecting and concatenating group values
+SELECT
+    groupArray(name) AS names,
+    groupConcat(name, ', ') AS joined
+FROM VALUES('name String', 'Ada', 'Lin', 'Sam');
+```
+
+::: sql-output
+| names | joined |
+| --- | --- |
+| `['Ada','Lin','Sam']` | Ada, Lin, Sam |
+:::
+
+## Core and statistical functions
+
+All aggregate functions below are case-sensitive unless marked *(case-insensitive)*.
+
+| Function | Syntax | Description |
+|---|---|---|
+| `count` | `count([expr])` or `count(*)` | *(case-insensitive)* Counts all rows (`count()` or `count(*)`) or non-`NULL` values of `expr`. Supports `COUNT(DISTINCT expr)`. Returns `UInt64`. |
+| `sum` | `sum(x)` | *(case-insensitive)* Sums numeric values, widening integer inputs to `Int64`/`UInt64` (or keeping wide types) to avoid overflow. |
+| `sumWithOverflow` | `sumWithOverflow(x)` | Sums numeric values while keeping the input's exact data type (wrapping on overflow). |
+| `sumCount` | `sumCount(x)` | Returns a tuple `(sum, count)` containing the sum and the `UInt64` count of non-`NULL` values. |
+| `avg` | `avg(x)` | *(case-insensitive)* Calculates the arithmetic mean as `Float64`. |
+| `avgWeighted` | `avgWeighted(x, weight)` | Calculates the weighted arithmetic mean `sum(x * weight) / sum(weight)`. |
+| `min` | `min(x)` | *(case-insensitive)* Returns the minimum value in the group (`NaN` is never preferred over finite numbers). |
+| `max` | `max(x)` | *(case-insensitive)* Returns the maximum value in the group (`NaN` is never preferred over finite numbers). |
+| `any` | `any(x)` | Returns the first non-`NULL` value encountered in the group. |
+| `first_value` | `first_value(x)` | *(case-insensitive)* Alias of `any`. |
+| `anyLast` | `anyLast(x)` | Returns the last non-`NULL` value encountered in the group. |
+| `last_value` | `last_value(x)` | *(case-insensitive)* Alias of `anyLast`. |
+| `anyHeavy` | `anyHeavy(x)` | Selects a frequently occurring value using a heavy-hitters algorithm. |
+| `argMin` | `argMin(arg, val)` | Returns `arg` from a row where `val` reaches its minimum. |
+| `argMax` | `argMax(arg, val)` | Returns `arg` from a row where `val` reaches its maximum. |
+| `varPop` | `varPop(x)` | Calculates the population variance. |
+| `varSamp` | `varSamp(x)` | Calculates the sample variance. |
+| `stddevPop` | `stddevPop(x)` | Calculates the population standard deviation. |
+| `stddevSamp` | `stddevSamp(x)` | Calculates the sample standard deviation. |
+| `covarPop` | `covarPop(x, y)` | Calculates the population covariance between `x` and `y`. |
+| `covarSamp` | `covarSamp(x, y)` | Calculates the sample covariance between `x` and `y`. |
+| `corr` | `corr(x, y)` | *(case-insensitive)* Calculates the Pearson correlation coefficient between `x` and `y`. |
+
+## Collection, map, and string concatenation functions
+
+| Function | Syntax | Description |
+|---|---|---|
+| `groupArray` | `groupArray(x)` or `groupArray(max_size)(x)` | Collects non-`NULL` values into an array, optionally capped at `max_size` elements. |
+| `groupUniqArray` | `groupUniqArray(x)` or `groupUniqArray(max_size)(x)` | Collects distinct non-`NULL` values into an array, optionally capped at `max_size`. |
+| `groupArrayLast` | `groupArrayLast(max_size)(x)` | Collects up to the last `max_size` non-`NULL` values into an array. |
+| `groupArraySample` | `groupArraySample(max_size[, seed])(x)` | Collects a reservoir sample of up to `max_size` values, with an optional integer seed. |
+| `groupArraySorted` | `groupArraySorted(N)(x)` | Returns an array containing the smallest `N` values sorted in ascending order. |
+| `groupArrayInsertAt` | `groupArrayInsertAt([default_x[, size]])(x, pos)` | Builds an array by placing each `x` at zero-based unsigned integer index `pos`, filling gaps with `default_x`. |
+| `groupArrayIntersect` | `groupArrayIntersect(arr)` | Returns an array of elements present in every input array in the group. |
+| `groupConcat` | `groupConcat(x[, separator])` | Joins string representations of non-`NULL` values into a `String`. When supplied, `separator` must be a constant `String` literal. |
+| `group_concat` | `group_concat(x[, separator])` | *(case-insensitive)* Alias of `groupConcat`. |
+| `string_agg` | `string_agg(x[, separator])` | *(case-insensitive)* Alias of `groupConcat`. |
+| `sumMapWithOverflow` | `sumMapWithOverflow(keys, values1[, values2, ...])` or `sumMapWithOverflow(Tuple(keys, values1[, ...]))` | Variadic: sums one or more value arrays per key across rows and returns a tuple `(sorted_keys, summed_values1[, ...])` using native-width arithmetic. |
+
+## Parametric aggregate syntax
+
+Parametric aggregates take compile-time constant configuration parameters in the first pair of parentheses and row arguments in the second:
+
+```sql
+SELECT
+    quantileExact(0.95)(number) AS p95,
+    groupArraySorted(3)(100 - number) AS smallest_three
+FROM numbers(100);
+```
+
+::: sql-output
+| p95 | smallest_three |
+| ---: | --- |
+| 95 | `[1,2,3]` |
+:::
+
+## NULL handling
+
+- Most aggregates skip `NULL` rows when given a `Nullable(T)` column and return `NULL` (of a `Nullable` type) if a group contains only `NULL` values.
+- `count()` and `count(*)` count all rows; `count(expr)` skips rows where `expr` is `NULL` and always returns a non-nullable `UInt64`.
+- `sumCount(x)` skips `NULL` rows while keeping a non-nullable tuple result because its count tracks whether any non-`NULL` value was seen.
+- An empty `-State` value (zero-length state) represents zero rows when merged with `-Merge`.
+
+## More aggregate topics
+
+::: cards
+
+- [Quantiles, Cardinality, and Top-K](./quantiles-and-cardinality.mdx)
+- [Aggregate Function Combinators](./aggregate-combinators.mdx)
+
+:::

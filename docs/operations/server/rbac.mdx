@@ -1,0 +1,80 @@
+---
+title: "RBAC Roles and Privileges"
+description: "Grant fine-grained table, view, and dictionary privileges through named roles in users.xml."
+language: en
+navigation:
+  group: "Server Operations"
+  order: 184
+  label: "RBAC & Privileges"
+related:
+  - ./security.mdx
+  - ./tls.mdx
+  - ../logging.mdx
+  - ../error-codes.mdx
+---
+
+# RBAC Roles and Privileges
+
+CoordinatorDB enforces role-based access control (RBAC) across native TCP, HTTP, and Playground sessions using `<roles>` definitions inside `users.xml`.
+
+## Supported privilege tags
+
+A role under `<roles>` grants only the privileges listed inside it. Each privilege contains one or more `<table>database.name</table>` entries, or `<table>*.*</table>` for wildcard access. `<select>` also accepts `<dictionary>database.name</dictionary>`. Granting wildcard `<table>*.*</table>` or `<dictionary>*.*</dictionary>` covers both tables and dictionaries for that privilege.
+
+| Privilege tag | Statements controlled |
+|---|---|
+| `<select>` | `SELECT` over tables, views, and `<dictionary>` sources (and source objects read by `CREATE DICTIONARY`) |
+| `<insert>` | `INSERT INTO` |
+| `<update>` | `UPDATE` |
+| `<delete>` | `DELETE FROM` and `TRUNCATE TABLE` |
+| `<create>` | `CREATE` DDL statements (plus the target name of `RENAME TABLE`) |
+| `<drop>` | `DROP` DDL statements |
+| `<change>` | `CHANGE TABLE` (including `CHANGE TABLE ... UPDATE`, `CHANGE TABLE ... DELETE`, schema, index, projection, and TTL changes) and the source table of `RENAME TABLE` |
+| `<optimize>` | `OPTIMIZE TABLE` |
+| `<system>` | `SYSTEM` maintenance commands and `KILL MUTATION` |
+
+A few statements check more than one privilege or check a wildcard scope:
+
+- `CHANGE TABLE ... UPDATE` and `CHANGE TABLE ... DELETE` check `<change>`, not `<update>` or `<delete>`.
+- `TRUNCATE TABLE` checks `<delete>`.
+- `RENAME TABLE` checks `<change>` on the source table and `<create>` on the target name.
+- `CREATE DICTIONARY` checks `<create>` on the dictionary and `<select>` on its source table or view.
+- `KILL MUTATION` checks `<system>` on `(current_db, "*")`, which requires `<table>*.*</table>` under `<system>`.
+
+## Example role hierarchy
+
+Define read-only and write roles under `<roles>` in `users.xml` (use any of the nine privilege tags above as needed):
+
+```xml
+<coordinator>
+  <roles>
+    <reader>
+      <select>
+        <table>default.events</table>
+        <dictionary>default.people</dictionary>
+      </select>
+    </reader>
+    <writer>
+      <select><table>default.events</table></select>
+      <insert><table>default.events</table></insert>
+    </writer>
+  </roles>
+
+  <users>
+    <alice>
+      <password_sha256_hex>9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08</password_sha256_hex>
+      <roles>
+        <role>reader</role>
+      </roles>
+    </alice>
+  </users>
+</coordinator>
+```
+
+## Access resolution rules
+
+When a user has a `<roles>` element, their object access is the union of all assigned roles, plus any per-user `<select>` allow-list if one is also present. Non-`SELECT` privileges come only from assigned roles, and an empty `<roles/>` element denies every object privilege.
+
+When a user has no `<roles>` element, they keep full non-`SELECT` authority. If `<select>` is also omitted, they keep full `SELECT` authority; adding `<select>` directly under the user restricts `SELECT` to the listed tables, views, and dictionaries.
+
+`SELECT` on `system.*` tables stays available to authenticated users so tooling and introspection continue to work. Any missing privilege is rejected with `ACCESS_DENIED` (`1106`, HTTP `403`), and `viewIfPermitted` falls back to its `ELSE` branch only on `ACCESS_DENIED`.

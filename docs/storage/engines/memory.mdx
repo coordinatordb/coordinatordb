@@ -1,0 +1,100 @@
+---
+title: "Memory Engine"
+description: "RAM-resident columnar blocks with durable snapshot and group-committed journals, size caps, and UNIQUE/FOREIGN KEY enforcement."
+language: en
+navigation:
+  group: "Storage Architecture"
+  order: 43
+  label: "Memory"
+related:
+  - ./index.mdx
+  - ./mergecolumns.mdx
+  - ../../sql/constraints.mdx
+  - ../dictionaries.mdx
+  - ../ttl.mdx
+---
+
+# Memory Engine
+
+The `Memory` table engine keeps uncompressed, immutable columnar blocks in RAM for low-latency reads and writes. On persistent databases, non-temporary `Memory` tables survive restarts through a snapshot-and-journal file (`memory.bin`) stored inside the `data-N.cdb` container files. The engine also supports size-capped ring buffers, temporal `TTL`, atomic `UNIQUE` and `FOREIGN KEY` constraints, and acts as the backing store for `CREATE DICTIONARY`.
+
+## Quick examples
+
+Create a durable in-memory table with `UNIQUE` and `FOREIGN KEY` constraints:
+
+```sql
+CREATE TABLE customers (
+    id UInt64 UNIQUE,
+    name String
+) ENGINE = Memory;
+
+CREATE TABLE orders (
+    id UInt64 UNIQUE,
+    customer_id UInt64,
+    total Decimal(10, 2),
+    FOREIGN KEY (customer_id) REFERENCES customers (id) ON DELETE CASCADE
+) ENGINE = Memory;
+```
+
+Create a bounded rolling buffer that drops the oldest blocks once limits are exceeded:
+
+```sql
+CREATE TABLE recent_logs (
+    at DateTime,
+    message String
+)
+ENGINE = Memory
+SETTINGS min_rows = 10000, max_rows = 100000;
+```
+
+## Durability and compaction
+
+Queries always read from immutable in-memory snapshots and never touch disk during scans.
+
+Every persistent `Memory` table owns a logical `store/<uuid-prefix>/<uuid>/memory.bin` file inside the `data-N.cdb` containers. It holds an indexed base snapshot followed by an append-only journal of physical deltas (inserted blocks, replacement blocks with deletion masks, and removed block IDs). Each RAM version publishes only after its journal record is durable.
+
+Background maintenance compacts `memory.bin` atomically into a fresh snapshot once journal bytes reach `max(256 MiB, base bytes)`, without blocking concurrent readers or writers. You can also run `OPTIMIZE TABLE <name>` (or `OPTIMIZE TABLE <name> FINAL`) to compact sparse deleted blocks and rewrite the base snapshot immediately.
+
+Tables created with `CREATE TEMPORARY TABLE` default to `Memory`, live only for the current session, and write no persistence file.
+
+## Row and byte caps
+
+`Memory` accepts four optional eviction settings to cap retained data:
+
+| Setting | Valid Range | Default | Description |
+|---|---|---:|---|
+| `min_rows` | `>= 0` | `0` | Lower bound: eviction never drops blocks below this many rows. |
+| `max_rows` | `>= 0` | `0` (disabled) | Row cap above which the oldest whole blocks are dropped after publication. |
+| `min_bytes` | `>= 0` | `0` | Lower bound: eviction never drops blocks below this many accounted column bytes. |
+| `max_bytes` | `>= 0` | `0` (disabled) | Byte cap above which the oldest whole blocks are dropped after publication. |
+
+### Cap rules
+
+- Caps drop whole oldest blocks after a statement commits. The newly inserted block itself is always kept, so a single large `INSERT` can temporarily exceed `max_rows` or `max_bytes`.
+- Any nonzero `min_rows` or `min_bytes` requires a corresponding `max_rows` or `max_bytes` that is at least as large (`SETTING_CONSTRAINT_VIOLATION` otherwise).
+- Updating caps with `CHANGE TABLE ... MODIFY SETTING` trims existing oldest blocks immediately when you enable or lower a cap.
+- Caps cannot be combined with `UNIQUE` or `FOREIGN KEY` constraints (`UNSUPPORTED_FEATURE`).
+
+## Relational constraints (`UNIQUE` and `FOREIGN KEY`)
+
+When a `Memory` table has no row/byte caps and no `TTL`, it enforces `UNIQUE` and `FOREIGN KEY` constraints atomically across connected table graphs:
+
+- Parent keys must be explicitly declared `UNIQUE` (single-column or composite).
+- `NULL` values in `UNIQUE` keys are treated as distinct. Composite foreign keys skip validation if any child key column is `NULL`.
+- Supported referential actions for `ON DELETE` and `ON UPDATE` are `NO ACTION`, `RESTRICT`, `CASCADE`, `SET NULL`, and `SET DEFAULT`.
+- CoordinatorDB validates all affected table versions of a statement (including cascades into related tables) before making any change visible, then commits them together as one atomic group record in the logical `memory_groups.bin` file inside `data-N.cdb` before publishing to RAM.
+- Self-referencing foreign keys, cyclic foreign-key graphs, referential actions on tables with generated columns, and computed `SET DEFAULT` expressions are rejected at DDL time.
+
+## Mutations, schema changes, and TTL
+
+`CHANGE TABLE ... UPDATE/DELETE`, `UPDATE`, and `DELETE FROM` apply synchronously before the statement returns, so they never leave pending entries in `system.table_changes`.
+
+`ADD COLUMN`, `DROP COLUMN`, `RENAME COLUMN`, and `MODIFY COLUMN` are supported, but existing blocks keep their original schemas rather than being rewritten in place. Keep three consequences in mind when altering a `Memory` table that already holds rows:
+
+- Reading a newly added column from an older block returns the column's data-type default (`0`, `''`, `NULL` for `Nullable`, and so on), ignoring any `DEFAULT` expression declared on the column.
+- `RENAME COLUMN` updates table metadata only and does not rewrite existing blocks.
+- Running `UPDATE` against a column that is missing from an older block fails with `NOT_FOUND_COLUMN_IN_BLOCK`.
+
+For lifecycle rules, `Memory` supports table-level `TTL expr [DELETE] [WHERE ...]` and column-level `col Type TTL expr` (which resets expired values to the data-type default). `TTL GROUP BY`, `TO DISK`, `TO VOLUME`, and `RECOMPRESS` are not supported, and `TTL` cannot be combined with `UNIQUE` or `FOREIGN KEY`. Expiration runs during background maintenance, `OPTIMIZE TABLE`, and `CHANGE TABLE ... REALIZE TTL`.
+
+`Memory` does not support `ORDER BY`, `PRIMARY KEY`, data skipping indexes, or projections. Column `CODEC(...)` clauses are accepted in DDL but silently ignored because `Memory` blocks stay uncompressed in RAM.

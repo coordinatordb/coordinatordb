@@ -1,0 +1,88 @@
+---
+title: "Map Type"
+description: "Store typed key-value collections with Map(K, V) and access .keys and .values subcolumns."
+language: en
+navigation:
+  group: "SQL Data Types"
+  order: 115
+  label: "Map"
+related:
+  - ../functions/map.mdx
+  - ./array.mdx
+  - ./json.mdx
+  - ../expressions/subcolumns.mdx
+---
+
+# Map Type
+
+`Map(K, V)` stores a typed collection of key-value pairs where every key has type `K` and every value has type `V`. Internally, a map is stored as parallel key and value arrays, so reading `.keys` or `.values` does not deserialize the other side.
+
+## Syntax
+
+```sql
+Map(key_type, value_type)
+```
+
+`Map` matches case-insensitively.
+
+- `key_type` cannot be `Nullable` or `LowCardinality(Nullable(...))` (`INVALID_TYPE_DEFINITION`).
+- `value_type` can be any valid column type, including `Nullable`, `Array`, `Tuple`, or nested `Map`.
+- The default value is an empty map `{}`.
+- `Map(K, V)` cannot be wrapped directly in `Nullable(...)`. Use an empty map for missing maps, or `Map(K, Nullable(V))` for nullable values.
+
+## Examples
+
+### Creating and querying `Map` columns
+
+Build maps with `map(k1, v1, ...)` or `map_from_arrays(keys, values)`, and look up values with bracket indexing `col[key]`:
+
+```sql
+CREATE TABLE events (
+    id UInt64,
+    tags Map(String, String)
+) ORDER BY id;
+
+INSERT INTO events VALUES
+    (1, map('env', 'prod', 'region', 'eu')),
+    (2, map('env', 'dev'));
+```
+
+```sql
+SELECT
+    id,
+    tags['region'] AS region,
+    tags.keys AS keys,
+    tags.size0 AS count
+FROM events
+ORDER BY id;
+```
+
+::: sql-output
+| id | region | keys | count |
+| ---: | --- | --- | ---: |
+| 1 | eu | `['env','region']` | 2 |
+| 2 |  | `['env']` | 1 |
+:::
+
+> Looking up a missing key with `m['missing']` returns the default value of `V` (`''` for `String`, `0` for numbers, `NULL` for `Nullable(V)`). Use `map_contains_key(m, 'k')` to distinguish a missing key from a key mapped to the default value.
+
+## Subcolumns
+
+Maps expose three built-in subcolumns:
+
+| Subcolumn | Result Type | Description |
+| --- | --- | --- |
+| `m.keys` | `Array(K)` | All keys in the map. |
+| `m.values` | `Array(V)` | All values in the map, aligned with `m.keys`. |
+| `m.size0` | `UInt64` | Number of entries in the map. |
+
+You can chain subcolumns on `.keys` and `.values`:
+
+- For `Map(String, Nullable(Int32))`, `m.values.null` has type `Array(UInt8)`.
+- For `Map(String, Array(UInt8))`, `m.values.size1` has type `Array(UInt64)`.
+- For `Array(Map(String, UInt8))`, `a.keys` has type `Array(Array(String))` and `a.size1` has type `Array(UInt64)`.
+
+## Casting and JSON interop
+
+- You can cast a `Tuple(Array(K), Array(V))` or an `Array(Tuple(K, V))` to `Map(K, V)`. If the key and value arrays have different lengths, casting fails with `CANNOT_CONVERT_TYPE`.
+- Inside a `JSON(...)` typed path declaration, only maps with `String` or `LowCardinality(String)` keys are permitted.

@@ -1,0 +1,113 @@
+---
+title: "Set Data Skipping Index"
+description: "Skip MergeColumns granules using bounded distinct-value sets per index block with TYPE set(N)."
+language: en
+navigation:
+  group: "SQL Indexes"
+  order: 162
+  label: "Set Index"
+related:
+  - ./index.mdx
+  - ./minmax.mdx
+  - ./bloom-filter.mdx
+  - ../statements/create-index.mdx
+  - ../statements/change-table.mdx
+---
+
+# Set Data Skipping Index
+
+A `set(N)` data skipping index stores up to `N` distinct encoded values of an expression for each index block in a `MergeColumns` part. At query time, CoordinatorDB binary-searches the sorted set in each block and skips blocks that cannot satisfy equality or `IN` filters.
+
+## Examples
+
+Declare a `set(N)` index inline in `CREATE TABLE`:
+
+```sql
+CREATE TABLE orders (
+    id UInt64,
+    status String,
+    amount Int64,
+    INDEX idx_status status TYPE set(16)
+)
+ORDER BY id;
+
+INSERT INTO orders VALUES
+    (1, 'paid',     120),
+    (2, 'refunded',  85),
+    (3, 'disputed', 240);
+```
+
+Add an unlimited set index (`set(0)`) to an existing table and realize it across existing parts:
+
+```sql
+CREATE INDEX idx_lower_status ON orders (lower(status)) TYPE set(0);
+CHANGE TABLE orders REALIZE INDEX idx_lower_status SETTINGS wait_for_mutations = 2;
+```
+
+Inspect block skipping with `EXPLAIN`:
+
+```sql
+EXPLAIN SELECT count()
+FROM orders
+WHERE status IN ('refunded', 'disputed');
+```
+
+::: sql-output EXPLAIN Output
+```text
+Output: count()
+
+Aggregate
+Read from orders
+Index orders.idx_status: granules 1 -> 1
+```
+:::
+
+## Syntax
+
+```sql
+-- Inline in CREATE TABLE
+INDEX index_name expression TYPE set(N) [GRANULARITY G]
+
+-- On an existing table
+CREATE INDEX [IF NOT EXISTS] index_name
+    ON [database.]table_name (expression)
+    TYPE set(N) [GRANULARITY G]
+
+-- Via CHANGE TABLE
+CHANGE TABLE [database.]table_name
+    ADD INDEX [IF NOT EXISTS] index_name expression TYPE set(N) [GRANULARITY G]
+```
+
+| Parameter | Description | Default |
+|---|---|---|
+| `expression` | Deterministic expression over table columns (no subqueries). | Required |
+| `N` | Maximum number of distinct values stored per index block. Must be a non-negative integer (`0` means unlimited). | Required |
+| `GRANULARITY G` | Positive integer number of table granules summarized by one index block. | `1` |
+
+## How overflow (saturation) works
+
+When an index block holds at most `N` distinct values (or any count when `N = 0`), CoordinatorDB encodes those keys in sorted order inside the block. Lookups binary-search the decoded block directly without allocating a per-query hash table.
+
+If a block contains more than `N` distinct values, its set saturates and CoordinatorDB discards it, storing only a single-byte overflow marker. Saturated blocks cannot be skipped, so queries scan them conservatively.
+
+During key encoding, CoordinatorDB normalizes floating-point `-0.0` to `0.0` and canonicalizes `NaN` payloads to preserve SQL equality semantics.
+
+> Setting `set(0)` removes the per-block cap (subject to a 4 GiB block encoding limit). Only use `set(0)` when you know distinct cardinality per block stays small. For high-cardinality columns, use [`bloom_filter`](./bloom-filter.mdx) to keep index blocks compact.
+
+## Accelerated predicates
+
+A `set(N)` index prunes index blocks for predicates over the exact indexed expression under binary collation:
+
+| Predicate | Behavior |
+|---|---|
+| `expr = c` | Skips block if constant `c` is not in the block's non-saturated value set |
+| `expr IN (c1, c2, ...)` | Skips block if none of the constant values is in the block's value set |
+| `p1 AND p2`, `p1 OR p2` | Combines equality and `IN` probes across conjunctions and bounded disjunctions |
+
+`set(N)` does not accelerate range predicates (`<`, `<=`, `>`, `>=`, `BETWEEN`), `!=`, `LIKE`, or `starts_with`. Use [`minmax`](./minmax.mdx) for range filtering.
+
+## Choosing `N` and `GRANULARITY`
+
+- Use `set(N)` when each index block holds a small number of distinct values (typically tens to a few hundred), even if values are not globally ordered.
+- Set `N` slightly above the expected distinct count per block so blocks do not saturate.
+- If the distinct count climbs fast across consecutive granules, keep `GRANULARITY` small (`1` or `2`) so each block stays below `N`.

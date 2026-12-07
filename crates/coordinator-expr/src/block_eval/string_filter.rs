@@ -43,9 +43,20 @@ pub(super) fn evaluate(
     // the block. This avoids copying one String value per row just to compare it.
     if *ty == DataType::UInt8
         && let EvalExpr::Func { kernel, args, .. } = expr
-        && let [EvalExpr::Column(text), EvalExpr::Func { kernel: inner, args: suffix, .. }] = args.as_slice()
-        && kernel.signature().is_some_and(|(name, _, _)| name == "ends_with")
-        && inner.signature().is_some_and(|(name, _, _)| name == "right")
+        && let [
+            EvalExpr::Column(text),
+            EvalExpr::Func {
+                kernel: inner,
+                args: suffix,
+                ..
+            },
+        ] = args.as_slice()
+        && kernel
+            .signature()
+            .is_some_and(|(name, _, _)| name == "ends_with")
+        && inner
+            .signature()
+            .is_some_and(|(name, _, _)| name == "right")
         && let [EvalExpr::Column(source), EvalExpr::Literal(width)] = suffix.as_slice()
         && let Some(width) = match width {
             Value::Int64(n) if *n >= 0 => Some(*n as usize),
@@ -56,12 +67,16 @@ pub(super) fn evaluate(
         let (text, source) = (block.column(*text)?, block.column(*source)?);
         if text.data_type() == &DataType::String && source.data_type() == &DataType::String {
             let (text, source) = (text.string_reader(), source.string_reader());
-            let flags = (0..block.rows()).map(|row| {
-                let source = source(row).expect("String suffix source");
-                let suffix = &source[source.len().saturating_sub(width)..];
-                u8::from(text(row).expect("String input").ends_with(suffix))
-            }).collect();
-            return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_u8(ty, flags)?))));
+            let flags = (0..block.rows())
+                .map(|row| {
+                    let source = source(row).expect("String suffix source");
+                    let suffix = &source[source.len().saturating_sub(width)..];
+                    u8::from(text(row).expect("String input").ends_with(suffix))
+                })
+                .collect();
+            return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_u8(
+                ty, flags,
+            )?))));
         }
     }
     let source = match expr {

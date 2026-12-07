@@ -1,0 +1,102 @@
+---
+title: "Query and Session Settings"
+description: "Reference for query, resource, mutation, vector search, introspection, and format settings."
+language: en
+navigation:
+  group: "Configuration"
+  order: 188
+  label: "Query & Session Settings"
+related:
+  - ./index.mdx
+  - ./server.mdx
+  - ./table-settings.mdx
+  - ../../sql/statements/set.mdx
+  - ../../guides/performance/memory-and-spilling.mdx
+  - ../../guides/search/vector-search.mdx
+---
+
+# Query and Session Settings
+
+CoordinatorDB provides 27 query settings covering execution parallelism, memory limits, spilling, mutation waiting, vector search, system table output, and data formats.
+
+Set them for a session with `SET`, for one statement with `SETTINGS`, or per CLI invocation with `--<name> VALUE`:
+
+```sql
+CREATE TABLE events (id UInt64, kind String)
+ENGINE = MergeColumns ORDER BY id;
+
+INSERT INTO events VALUES (1, 'click'), (2, 'signup'), (3, 'click');
+```
+
+```sql
+SET max_workers = 4, max_query_memory = 1073741824;
+
+SELECT kind, count()
+FROM events
+GROUP BY kind
+ORDER BY kind
+SETTINGS max_query_time = 30;
+```
+
+::: sql-output
+| kind | count() |
+| --- | ---: |
+| click | 2 |
+| signup | 1 |
+:::
+
+> Setting names are case-sensitive. Boolean settings accept `0`, `1`, `false`, or `true` in SQL (`0` or `1` as CLI flags).
+
+## Execution, memory, and spilling
+
+| Setting | Type / range | Default | Description |
+|---|---|---|---|
+| `max_workers` | Integer (`>= 0`) | `0` | Maximum worker threads per statement. `0` uses the machine's available CPU parallelism. |
+| `max_query_memory` | Integer bytes (`>= 0`) | `0` | Maximum tracked RAM a single statement may hold at once. `0` is unlimited; exceeding it raises `QUERY_MEMORY_LIMIT_EXCEEDED` (`6001`). |
+| `max_query_time` | Integer seconds (`>= 0`) | `0` | Statement execution deadline in seconds (`0` disables timeout). Exceeding it raises `TIMEOUT_EXCEEDED` (`6005`). Server default comes from `<max_query_time>` in `config.xml`. |
+| `max_sort_memory` | Integer bytes (`>= 0`) | `0` | Memory threshold at which `ORDER BY` spills sorted runs to the OS temporary directory (`coordinatordb-tmp-<hash>`). `0` keeps sorts in memory. Server default comes from `<max_sort_memory>`. |
+| `max_group_by_memory` | Integer bytes (`>= 0`) | `0` | Memory threshold at which `GROUP BY` spills hash partitions to the OS temporary directory (`coordinatordb-tmp-<hash>`). `0` keeps aggregations in memory. Server default comes from `<max_group_by_memory>`. |
+| `merge_min_rows_per_task` | Integer (`>= 1`) | `16384` | Minimum rows per parallel scan task (default is 2 granules of 8,192 rows). Tables with no more rows than this are read by one thread. |
+
+## Mutations, deletes, and schema changes
+
+| Setting | Type / range | Default | Description |
+|---|---|---|---|
+| `wait_for_mutations` | Integer (`>= 0`) | `0` | Controls whether `CHANGE TABLE ... UPDATE`, `CHANGE TABLE ... DELETE`, `REALIZE INDEX`, `REALIZE PROJECTION`, and `REALIZE TTL` wait for completion. `0` returns immediately (asynchronous); any nonzero value waits until all affected parts finish. |
+| `wait_for_deletes` | Integer (`>= 0`) | `2` | Controls whether `DELETE FROM` waits for its lightweight deletion mask or mutation. `0` returns immediately; any nonzero value waits. |
+| `wait_for_alter` | Integer (`>= 0`) | `1` | Controls whether `CHANGE TABLE` column mutations wait for completion. `0` returns immediately; any nonzero value waits. |
+
+> If a waited mutation fails or is cancelled via `KILL MUTATION`, the waiting statement fails with `UNFINISHED` (`1098`). Check progress and errors in `system.table_changes`.
+
+## Vector search
+
+| Setting | Type / range | Default | Description |
+|---|---|---|---|
+| `hnsw_candidate_list_size_for_search` | Integer (`>= 1`) | `256` | HNSW candidate list size (`ef_search`) during each graph traversal. Higher values improve recall at higher latency. |
+| `vector_search_index_fetch_multiplier` | Float (`1.0`–`1000.0`) | `1.0` | Oversampling multiplier applied to candidate counts before post-filtering and global top-k selection (mostly relevant under `'postfilter'`). |
+| `max_limit_for_vector_search_queries` | Integer (`>= 1`) | `100` | Maximum `LIMIT` accepted for an indexed ANN vector search query. |
+| `vector_search_filter_strategy` | `'auto'`, `'prefilter'`, `'postfilter'` | `'auto'` | Controls filtered vector search execution: `'auto'` samples selectivity (exact prefilter at `<= 1%`, expanding ANN rounds above that, exact fallback if exhausted); `'prefilter'` forces an exact filtered scan; `'postfilter'` runs fixed-multiplier ANN and then filters. |
+
+## Introspection
+
+| Setting | Type / range | Default | Description |
+|---|---|---|---|
+| `system_events_show_zero_values` | Boolean (`0` / `1`) | `0` (`false`) | When `1`, `system.errors` includes rows for every registered error code even when `occurrences = 0`. |
+
+## Input and output format options
+
+| Setting | Type / range | Default | Description |
+|---|---|---|---|
+| `regexp_pattern` | String | `''` | Regular expression with capture groups used by the `regexp` input format. |
+| `regexp_value_format` | `'CSV'`, `'JSON'`, `'Escaped'`, `'Quoted'`, `'Raw'` (case-insensitive) | `'Raw'` | Escaping and parsing rule applied to each captured group in `regexp` input. |
+| `regexp_skip_unmatched_lines` | Boolean (`0` / `1`) | `0` (`false`) | When `1`, `regexp` input skips lines that do not match `regexp_pattern` instead of raising an error. |
+| `protobuf_schema` | String | `''` | Protobuf schema file and message selector (for example, `'events.proto:Event'`). |
+| `protobuf_schema_directory` | String | `''` | Base directory searched for relative `protobuf_schema` files. |
+| `protobuf_generate_schema` | Boolean (`0` / `1`) | `1` (`true`) | Synthesize a Protobuf schema from the table or query schema when `protobuf_schema` is empty. |
+| `messagepack_columns_per_row` | Integer (`>= 0`) | `0` | Expected column count per MessagePack row during schema inference (`0` infers automatically). |
+| `messagepack_uuid_format` | `'EXT'`, `'STRING'` (case-insensitive) | `'EXT'` | Encoding used for `UUID` columns in MessagePack output (`EXT` binary extension vs. UTF-8 string). |
+| `arrow_compression` | `'none'`, `'lz4_frame'`, `'zstd'` | `'lz4_frame'` | Compression codec used when writing `arrow_stream` and `arrow_file` output. |
+| `parquet_compression` | `'none'`, `'zstd'`, `'gzip'` | `'zstd'` | Compression codec used when writing `parquet` output. |
+| `parquet_rows_per_group` | Integer (`>= 1`) | `1000000` | Maximum rows per Parquet row group on output. |
+| `parquet_bytes_per_group` | Integer bytes (`>= 1`) | `536870912` (`512 MiB`) | Target uncompressed bytes per Parquet row group on output. |
+| `max_input_temp_file_bytes` | Integer bytes (`>= 0`) | `1073741824` (`1 GiB`) | Maximum bytes a statement may spool to a temporary file when reading non-seekable binary sources (such as Parquet over HTTP). `0` disables the limit; exceeding it raises `SQL_LIMIT_EXCEEDED` (`1032`). |

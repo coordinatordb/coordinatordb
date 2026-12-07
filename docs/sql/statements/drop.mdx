@@ -1,0 +1,70 @@
+---
+title: "DROP Statement"
+description: "Remove tables, views, indexes, dictionaries, and databases with optional IF EXISTS and SYNC deletion."
+language: en
+navigation:
+  group: "SQL Statements"
+  order: 79
+  label: "DROP"
+related:
+  - ./create-table.mdx
+  - ./create-database.mdx
+  - ./create-dictionary.mdx
+  - ./truncate.mdx
+---
+
+# DROP Statement
+
+The `DROP` statement removes a table, view, index, dictionary, or database from the catalog.
+
+## Examples
+
+Drop a table if it exists:
+
+```sql
+DROP TABLE IF EXISTS archive;
+```
+
+Drop a session-local temporary table:
+
+```sql
+DROP TEMPORARY TABLE IF EXISTS scratch;
+```
+
+Drop a view, dictionary, or index:
+
+```sql
+CREATE TABLE IF NOT EXISTS events (
+    id UInt64,
+    kind String
+) ORDER BY id;
+
+DROP VIEW IF EXISTS active_users;
+DROP DICTIONARY IF EXISTS people;
+DROP INDEX IF EXISTS events_kind_idx ON events SYNC;
+```
+
+Drop a database and wait for physical cleanup:
+
+```sql
+DROP DATABASE IF EXISTS analytics SYNC;
+```
+
+## Syntax
+
+```sql
+DROP [TEMPORARY] TABLE [IF EXISTS] [database.]name [SYNC]
+DROP VIEW [IF EXISTS] [database.]name [SYNC]
+DROP INDEX [IF EXISTS] [database.]index_name ON [database.]table_name [SYNC]
+DROP DICTIONARY [IF EXISTS] [database.]name [SYNC]
+DROP DATABASE [IF EXISTS] name [SYNC]
+```
+
+## Deletion lifecycle and `SYNC`
+
+- Catalog metadata is removed immediately, so new queries can no longer resolve the dropped object.
+- Physical data files for dropped tables and databases stay on disk for the retention window (`480` seconds by default) and until active snapshot readers finish.
+- Adding `SYNC` waits until all active readers release their snapshots and deletes the underlying data right away.
+- `DROP INDEX ... SYNC` waits until stored index summaries are removed.
+
+> `DROP TEMPORARY TABLE` takes only an unqualified table name and removes only a session-local temporary table. Dropping the built-in `system` database fails with `READ_ONLY`. Dropping a `Memory` table referenced by a dictionary, or dropping a parent table or database still referenced by a child `FOREIGN KEY` constraint, fails with `DEPENDENT_OBJECTS_EXIST` until the dependent objects are dropped first.

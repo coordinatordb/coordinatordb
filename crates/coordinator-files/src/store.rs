@@ -44,7 +44,8 @@ impl QueryIo {
 
     /** Count bytes requested from the file store, including read-ahead and OS cache hits. */
     pub fn add_stream_read(&self, bytes: usize) {
-        self.stream_read_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+        self.stream_read_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
     }
 
     /** Count blocks unpacked on a cache miss. */
@@ -84,12 +85,16 @@ impl QueryIo {
 
     /** Count bytes written to temporary spill streams, including record framing. */
     pub fn add_spill_write(&self, bytes: usize) {
-        self.spill_written_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+        self.spill_written_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
     }
 }
 
 #[derive(Debug)]
-pub struct QueryIoScope(Option<Arc<QueryIo>>, std::marker::PhantomData<std::rc::Rc<()>>);
+pub struct QueryIoScope(
+    Option<Arc<QueryIo>>,
+    std::marker::PhantomData<std::rc::Rc<()>>,
+);
 
 impl Drop for QueryIoScope {
     fn drop(&mut self) {

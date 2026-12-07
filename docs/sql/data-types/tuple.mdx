@@ -1,0 +1,80 @@
+---
+title: "Tuple Type"
+description: "Store positional or named fixed-schema records with Tuple(...)."
+language: en
+navigation:
+  group: "SQL Data Types"
+  order: 116
+  label: "Tuple"
+related:
+  - ../functions/tuple.mdx
+  - ./nested.mdx
+  - ./geometry.mdx
+  - ../expressions/subcolumns.mdx
+---
+
+# Tuple Type
+
+`Tuple(...)` stores a fixed-size, heterogeneous sequence of typed elements. Tuples can be unnamed (accessed by 1-based position) or named (accessed by field name or 1-based position).
+
+## Syntax
+
+```sql
+-- Unnamed tuple
+Tuple(UInt64, String, Float64)
+
+-- Named tuple (every element must have a unique name)
+Tuple(id UInt64, name String, score Float64)
+
+-- Empty tuple (0 elements)
+Tuple()
+```
+
+- `Tuple` is case-sensitive.
+- A trailing comma is allowed (`Tuple(Int8, String,)`).
+- In a named tuple, every element must be named; mixing named and unnamed elements fails with `INVALID_TYPE_DEFINITION`. Element names must be non-empty, unique, and cannot be `'null'` (reserved for null-map subcolumns). Quote names containing spaces or special characters with backticks, as in `` Tuple(`first name` String, age UInt8) ``.
+
+## Examples
+
+### Creating tuple columns and literals
+
+Build tuple literals with `(a, b, ...)`, a 1-element tuple with a trailing comma `(a,)`, an empty tuple `()`, or the `tuple(...)` function:
+
+```sql
+CREATE TABLE orders (
+    id UInt64,
+    address Tuple(city String, zip String)
+) ORDER BY id;
+
+INSERT INTO orders VALUES
+    (1, ('Berlin', '10115')),
+    (2, ('Tokyo', '100-0001'));
+```
+
+```sql
+SELECT
+    id,
+    address.city,
+    address.2 AS zip
+FROM orders
+ORDER BY id;
+```
+
+::: sql-output
+| id | address.city | zip |
+| ---: | --- | --- |
+| 1 | Berlin | 10115 |
+| 2 | Tokyo | 100-0001 |
+:::
+
+### Nested subcolumns on tuples
+
+You can chain dot-path subcolumn access through tuple fields. For example, `address.city.size` returns the byte length of `city`, and `rec.tags.size0` returns the length of an array field inside a tuple.
+
+## Behavior and rules
+
+- The default value of a tuple is a tuple containing each element's default value (for example, `('', '', false)` for `Tuple(String, String, Bool)`).
+- Tuples of the same arity compare lexicographically element by element. If any element comparison can produce `NULL`, the tuple comparison returns `Nullable(UInt8)`; otherwise it returns `UInt8`.
+- Individual tuple fields can be `Nullable(T)` (such as `Tuple(id UInt64, note Nullable(String))`), while wrapping an entire tuple in `Nullable(Tuple(...))` is not allowed for table columns or cast targets (`INVALID_TYPE_DEFINITION`).
+- Two tuples of the same arity widen element by element. If both tuples share identical field names, the names are preserved; if names differ or only one tuple is named, the supertype is an unnamed tuple. Tuples of different arities have no lossless supertype and form a `Variant` under `Variant` supertype mode.
+- Tuples whose elements are all comparable work in `ORDER BY` and `PRIMARY KEY`, as long as no element contains `Nullable` when used in `PRIMARY KEY`.

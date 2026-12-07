@@ -1,0 +1,90 @@
+---
+title: "DESCRIBE Statement"
+description: "Inspect the column names, types, defaults, and metadata of a table or view using DESCRIBE or DESC."
+language: en
+navigation:
+  group: "SQL Statements"
+  order: 84
+  label: "DESCRIBE"
+related:
+  - ./show.mdx
+  - ./exists.mdx
+  - ../system-tables/column-catalog.mdx
+---
+
+# DESCRIBE Statement
+
+The `DESCRIBE` (or `DESC`) statement lists the columns of a table, view, or system table in declaration order.
+
+## Examples
+
+Inspect the columns of a user table:
+
+```sql
+CREATE TABLE users (
+    id UInt64,
+    name String,
+    active Bool DEFAULT true
+) ORDER BY id;
+
+DESCRIBE users;
+```
+
+::: sql-output
+| name | type | default_type | default_expression | comment | codec_expression | ttl_expression |
+| --- | --- | --- | --- | --- | --- | --- |
+| id | UInt64 |  |  |  |  |  |
+| name | String |  |  |  |  |  |
+| active | Bool | DEFAULT | true |  |  |  |
+:::
+
+Inspect a table in another database using the short `DESC TABLE` form:
+
+```sql
+CREATE DATABASE IF NOT EXISTS app;
+CREATE TABLE app.events (
+    id UInt64,
+    kind String
+) ORDER BY id;
+
+DESC TABLE app.events;
+```
+
+::: sql-output
+| name | type | default_type | default_expression | comment | codec_expression | ttl_expression |
+| --- | --- | --- | --- | --- | --- | --- |
+| id | UInt64 |  |  |  |  |  |
+| kind | String |  |  |  |  |  |
+:::
+
+Inspect a built-in system table:
+
+```sql
+DESC TABLE system.database_catalog;
+```
+
+## Syntax
+
+```sql
+{DESCRIBE | DESC} [TABLE] [database.]name
+```
+
+## Output columns
+
+`DESCRIBE` reads metadata from [`system.column_catalog`](../system-tables/column-catalog.mdx) and returns one row per column:
+
+| Column | Description |
+| --- | --- |
+| `name` | Column name |
+| `type` | Static data type, such as `UInt64` or `Nullable(String)` |
+| `default_type` | `DEFAULT`, `REALIZED`, `ALIAS`, or empty string `''` |
+| `default_expression` | Expression text for `DEFAULT`, `REALIZED`, or `ALIAS`, or `''` |
+| `comment` | Column comment (populated for system tables), or `''` |
+| `codec_expression` | Column `CODEC(...)` expression, or `''` |
+| `ttl_expression` | Column `TTL` expiration expression, or `''` |
+
+## Resolution rules
+
+- An unqualified name searches session-local temporary tables first, then the current database.
+- An unknown table returns `UNKNOWN_TABLE`, and an unknown database returns `UNKNOWN_DATABASE`.
+- Describing a view compiles its query; if an underlying table was dropped, `DESCRIBE` returns that query's error.

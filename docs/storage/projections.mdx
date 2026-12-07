@@ -1,0 +1,151 @@
+---
+title: "Projections"
+description: "Maintain alternate sort orders and pre-aggregated summaries inside MergeColumns parts with PROJECTION."
+language: en
+navigation:
+  group: "Storage Architecture"
+  order: 47
+  label: "Projections"
+related:
+  - ./engines/mergecolumns.mdx
+  - ../sql/statements/change-table.mdx
+  - ../sql/statements/explain.mdx
+  - ../sql/system-tables/data-parts.mdx
+  - ./mutations.mdx
+---
+
+# Projections
+
+A `PROJECTION` stores an alternate sort order or pre-aggregated summary inside each `MergeColumns` data part. When a query matches a projection's filter, sort order, or `GROUP BY` and passes cost checks, CoordinatorDB reads the projection pages automatically and combines covered parts with base rows from older uncovered parts.
+
+## Quick examples
+
+Declare projections when creating a table:
+
+```sql
+CREATE TABLE orders (
+    id UInt64,
+    customer_id UInt32,
+    region String,
+    amount Int64,
+    PROJECTION by_customer (SELECT * ORDER BY customer_id, id),
+    PROJECTION region_totals (SELECT region, sum(amount), count(*) GROUP BY region)
+) ORDER BY id;
+
+INSERT INTO orders VALUES
+    (1, 10, 'US', 120),
+    (2, 10, 'US', 200),
+    (3, 20, 'EU', 150),
+    (4, 30, 'EU',  90);
+```
+
+Add and realize a projection on an existing table:
+
+```sql
+CHANGE TABLE orders
+    ADD PROJECTION by_amount (SELECT * ORDER BY amount);
+
+CHANGE TABLE orders
+    REALIZE PROJECTION by_amount
+SETTINGS wait_for_mutations = 2;
+```
+
+## Two projection types
+
+### 1. Ordered projections (`ORDER BY`)
+
+```sql
+PROJECTION name (SELECT * ORDER BY col1 [, col2, ...])
+PROJECTION name (SELECT col1 [, col2, ...] ORDER BY col1 [, col2, ...])
+```
+
+You can write either `SELECT *` or an explicit list of the key columns in an ordered projection. Ordered projections store alternate sort keys paired with physical row addresses inside each part in LZ4-compressed pages of 256 rows. Regular inserts write granule-local ordered pages, while `REALIZE PROJECTION` builds a part-wide sorted layout.
+
+Ordered projections speed up range and equality filters (`WHERE customer_id = 42`) on columns that are not a prefix of the table's primary key, as well as bounded top-N sorts (`ORDER BY amount DESC LIMIT 10 OFFSET 5`) without scanning the full table.
+
+### 2. Aggregate projections (`GROUP BY`)
+
+```sql
+PROJECTION name (
+    SELECT key1 [, key2, ...], agg1(...) [, agg2(...), ...]
+    GROUP BY key1 [, key2, ...]
+)
+```
+
+Aggregate projections store per-granule pre-aggregated group rows inside each part. Every key in `GROUP BY` must appear once in the `SELECT` list.
+
+Supported aggregate functions in projections:
+
+| Aggregate | Supported Input Columns | Stored Result Type |
+|---|---|---|
+| `count(*)`, `count()`, `count(col)` | Any stored column (or no column for `*`) | `UInt64` |
+| `sum(col)` | Signed integers (`Int8` through `Int64`) or unsigned integers (`UInt8` through `UInt64`) | `Int64` (signed) or `UInt64` (unsigned) |
+| `min(col)`, `max(col)` | Any supported key type (see below) | Same as input column |
+
+> Queries that group by a subset of the projection's `GROUP BY` keys (or apply a `WHERE` filter over projection keys) roll up the finer pre-aggregated groups during the final `GROUP BY`.
+
+## Allowed key and column types
+
+- Projection keys and aggregate inputs must be stored columns (not `ALIAS` virtual columns).
+- Projection key columns must be non-`Nullable` and unique within the key list (duplicate key columns are rejected).
+- Supported key types (and `min`/`max` inputs) are `Int8` through `Int64`, `UInt8` through `UInt64`, `Date`, `Date32`, `DateTime`, `DateTime64`, `String`, and `FixedString(N)`.
+- Aggregate queries with `DISTINCT`, aggregate `FILTER`, non-binary collations, or predicates on non-projection columns fall back to scanning base table rows.
+
+## Managing projections
+
+| Command | Effect |
+|---|---|
+| `CHANGE TABLE t ADD PROJECTION [IF NOT EXISTS] p (...)` | Registers `p` in table metadata for future inserted and merged parts; existing parts are not rewritten until realized. |
+| `CHANGE TABLE t REALIZE PROJECTION [IF EXISTS] p` | Queues a mutation to build `p` on existing parts (wait behavior controlled by `wait_for_mutations`). Parts that do not contain one of the projection's input columns are skipped. |
+| `CHANGE TABLE t DROP PROJECTION [IF EXISTS] p` | Removes `p` from table metadata and future parts, and queues a column mutation (wait behavior controlled by `wait_for_alter`, default `1`) to drop the projection files from existing parts. |
+
+Schema evolution rules for tables with projections:
+
+- `RENAME COLUMN` updates projection definitions automatically to point to the new column name.
+- `DROP COLUMN` fails with `DEPENDENT_OBJECTS_EXIST` if any projection still references that column. Drop the projection first.
+- Projections are only supported on `MergeColumns` tables.
+
+## When the planner chooses a projection
+
+Even when a part contains a matching projection, CoordinatorDB checks per-part cost thresholds before using it:
+
+- Aggregate projections are used on a part only when the projection has at least one group row, has strictly fewer than half as many stored group rows as visible base rows in the selected granules (`projection_rows < rows / 2`), and takes fewer total bytes (data plus marks) than scanning the required base columns.
+- Ordered projections are used only when the part has either a part-wide sorted layout (from `REALIZE PROJECTION`) or a granule-local layout where at least 75% of adjacent granules have non-overlapping key ranges, and reading the projection directory, matching pages, and touched base granules costs fewer bytes than scanning the base columns. Granule-local ordered projections also require matching at most a quarter of the selected granules and fewer than half of the rows in the primary range.
+- Any pending column mutation on the table bypasses projections until the mutation finishes.
+- An unfiltered `SELECT count(*) FROM t` (no `WHERE`, `GROUP BY`, `HAVING`, `DISTINCT`, or `FILTER`) reads row counts directly from part metadata rather than opening an aggregate projection.
+
+## Verifying projection usage
+
+Run `EXPLAIN` to check whether a query reads a projection or falls back to base parts:
+
+```sql
+EXPLAIN SELECT region, sum(amount) FROM orders GROUP BY region;
+```
+
+::: sql-output EXPLAIN Output
+```text
+Output: region, sum(amount)
+
+Aggregate
+Read from orders
+Base layout orders: 1 part
+```
+:::
+
+On the 4-row `orders` table above, `region_totals` has 2 groups for 4 base rows (`2` is not strictly less than `4 / 2`, and the projection files are larger than 4 base rows), so the planner picks `Base layout orders: 1 part`. On larger parts where grouping shrinks the row count by more than half and reduces bytes read, `EXPLAIN` reports `Projection orders.region_totals:` (alongside `Base layout orders:` if older parts have not been realized yet).
+
+Inspect which parts currently contain each projection in `system.data_parts`:
+
+```sql
+SELECT data_part_name, projection_names
+FROM system.data_parts
+WHERE table_name = 'orders' AND is_active = 1;
+```
+
+::: sql-output
+| data_part_name | projection_names |
+| --- | --- |
+| all_1_1_0_2 | `['by_customer','region_totals','by_amount']` |
+:::
+
+*Example output (runtime values vary per run).*

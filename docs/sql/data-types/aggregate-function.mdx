@@ -1,0 +1,131 @@
+---
+title: "AggregateFunction Types"
+description: "Persist intermediate mergeable aggregate states with AggregateFunction and SimpleAggregateFunction."
+language: en
+navigation:
+  group: "SQL Data Types"
+  order: 123
+  label: "AggregateFunction"
+related:
+  - ../functions/aggregates.mdx
+  - ../query-syntax/groupby.mdx
+  - ../../storage/engines/mergecolumns.mdx
+  - ../../storage/projections.mdx
+---
+
+# AggregateFunction Types
+
+CoordinatorDB has two types for storing pre-aggregated, mergeable values in tables: `AggregateFunction(...)` for binary aggregate states (such as `avg`, `uniq`, `quantiles`, or `groupConcat`) and `SimpleAggregateFunction(...)` for aggregates whose intermediate state matches their plain scalar or array result (such as `sum`, `min`, or `max`).
+
+## `AggregateFunction`
+
+### Syntax
+
+```sql
+AggregateFunction([version, ]agg_func[(param, ...)], arg_type1 [, arg_type2, ...])
+```
+
+- `AggregateFunction` is case-sensitive.
+- `agg_func` is an unquoted aggregate function name. Aliases normalize to canonical names, such as `SUM` to `sum` and `string_agg` to `groupConcat`.
+- Optional literal parameters follow the function name (for example, `AggregateFunction(quantile(0.95), Float64)`).
+- An optional leading integer `version` selects the binary state format version, and is omitted in canonical printing when `0` or unspecified.
+- The default value is an empty aggregate state (equivalent to aggregating zero rows).
+
+### Combinators: `-State`, `-Merge`, `-MergeState`, and `finalize_aggregation`
+
+Use aggregate combinators to build, merge, and finalize stored states:
+
+| Form | Input | Output |
+| --- | --- | --- |
+| `fState(x)` | Raw column values of type `T` | `AggregateFunction(f, T)` binary state |
+| `fMerge(s)` | `AggregateFunction(f, T)` states | Final result of `f` across all merged states |
+| `fMergeState(s)` | `AggregateFunction(f, T)` states | Merged `AggregateFunction(f, T)` state |
+| `finalize_aggregation(s)` | Single `AggregateFunction(f, T)` state | Final scalar/array result of that one state |
+
+> Combinator stacking rules: `-If` and `-Distinct` can be chained with each other (`sumDistinctIf`, `sumIfDistinct`). `-State`, `-Merge`, and `-MergeState` cannot be chained with each other (`FUNCTION_MISUSE`), and `-If` or `-Distinct` cannot be stacked with `-State`, `-Merge`, or `-MergeState` in either order (`Unknown function`).
+
+### Example
+
+Create a source table and insert a few sales:
+
+```sql
+CREATE TABLE sales (
+    day Date,
+    amount UInt64
+) ORDER BY day;
+
+INSERT INTO sales VALUES
+    ('2026-03-01', 100),
+    ('2026-03-01', 200),
+    ('2026-03-02', 150);
+```
+
+Store per-day aggregate states using the `-State` combinator:
+
+```sql
+CREATE TABLE daily_totals (
+    day Date,
+    total AggregateFunction(sum, UInt64),
+    avg_sale AggregateFunction(avg, UInt64)
+) ORDER BY day;
+
+INSERT INTO daily_totals
+SELECT day, sumState(amount), avgState(amount)
+FROM sales
+GROUP BY day;
+```
+
+Merge the stored states across days with `-Merge`:
+
+```sql
+SELECT
+    sumMerge(total) AS revenue,
+    avgMerge(avg_sale) AS mean_sale
+FROM daily_totals;
+```
+
+::: sql-output
+| revenue | mean_sale |
+| ---: | ---: |
+| 450 | 150 |
+:::
+
+Or combine states with `-MergeState` and extract the final value with `finalize_aggregation`:
+
+```sql
+SELECT finalize_aggregation(sumMergeState(total)) AS revenue
+FROM daily_totals;
+```
+
+::: sql-output
+| revenue |
+| ---: |
+| 450 |
+:::
+
+## `SimpleAggregateFunction`
+
+### Syntax
+
+```sql
+SimpleAggregateFunction(agg_func, ValueType)
+```
+
+`SimpleAggregateFunction` stores plain values of `ValueType` directly with no binary state serialization overhead. It takes one argument type (`ValueType`). Six aggregate functions are registered and usable in `CREATE TABLE` and `CAST`:
+
+- `any`, `anyLast`
+- `min`, `max`
+- `sum`, `sumWithOverflow`
+
+The type grammar recognizes additional aggregate names, but using an unregistered function fails with `UNKNOWN_FUNCTION`.
+
+`SimpleAggregateFunction(f, T)` also requires that `f`'s return type over `T` matches `T` (ignoring `LowCardinality`). For example, `SimpleAggregateFunction(sum, UInt8)` fails with `INVALID_TYPE_DEFINITION` because `sum(UInt8)` returns `UInt64`; declare `SimpleAggregateFunction(sum, UInt64)` instead.
+
+Write plain values into a `SimpleAggregateFunction(f, T)` column (no `-State` suffix) and read or re-aggregate them with the normal aggregate function `f(...)` (no `-Merge` suffix). Its default value is `T`'s default value.
+
+## Restrictions and caveats
+
+- `AggregateFunction` states are not comparable and cannot be used with `=`, `!=`, `<`, `>`, or in `ORDER BY` (`ILLEGAL_TYPE_OF_ARGUMENT`).
+- Neither `AggregateFunction` nor `SimpleAggregateFunction` can appear in `PRIMARY KEY`, `UNIQUE`, or index keys.
+- `AggregateFunction` cannot be wrapped in `Nullable(...)`; wrap its argument type instead (for example, `AggregateFunction(sum, Nullable(UInt64))`). `SimpleAggregateFunction(f, T)` follows the nullability rules of `T`.
+- `AggregateFunction` is not allowed inside `JSON` typed paths. `SimpleAggregateFunction` over a JSON-compatible type is allowed.

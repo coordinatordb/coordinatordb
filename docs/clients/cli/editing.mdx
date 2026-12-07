@@ -1,0 +1,145 @@
+---
+title: "Multiline Editing and History"
+description: "Work with multiline SQL input (-m), line continuations, and server-backed persistent client command history in system.client_history."
+language: en
+navigation:
+  group: "Clients & Interfaces"
+  order: 9
+  label: "Multiline Editing & History"
+related:
+  - ./index.mdx
+  - ./commands.mdx
+  - ./autocomplete.mdx
+---
+
+# Multiline Editing and History
+
+Interactive `coordinator-db client` sessions support immediate single-line submission, trailing-backslash continuations, explicit multiline mode (`-m`), readline-style keyboard shortcuts, and server-backed command history across sessions.
+
+## Sample data
+
+The examples below query a `users` table:
+
+```sql
+CREATE TABLE users (
+    id UInt64,
+    plan String,
+    spend Float64
+) ORDER BY id;
+
+INSERT INTO users VALUES
+    (1, 'free', 0.0),
+    (2, 'pro', 100.0),
+    (3, 'pro', 105.5);
+```
+
+## Single-line and multiline mode (`-m`)
+
+### Default single-line submission
+
+By default, pressing `Enter` submits the line immediately without requiring a trailing semicolon:
+
+```console
+default> SELECT count() FROM users
+┌─count()─┐
+│       3 │
+└─────────┘
+
+1 row in set. Elapsed: 0.001 sec.
+```
+
+To continue a statement across multiple lines in default mode, end a line with a trailing backslash (`\`):
+
+```console
+default> SELECT plan, count() AS members \
+    ...> FROM users \
+    ...> GROUP BY plan
+┌─plan─┬─members─┐
+│ free │       1 │
+│ pro  │       2 │
+└──────┴─────────┘
+
+2 rows in set. Elapsed: 0.001 sec.
+```
+
+The console strips the trailing `\` (and any whitespace after it) and switches to the aligned continuation prompt (`...> `).
+
+### Multiline mode (`-m` / `--multiline`)
+
+Start the client with `-m` (or `--multiline`) to write multiline SQL without backslashes. The console buffers input until the trimmed statement ends with `;`, `\G`, or `\G;`:
+
+```bash
+coordinator-db client -m
+```
+
+```console
+default> SELECT
+    ...>     plan,
+    ...>     count() AS members,
+    ...>     sum(spend) AS total_spend
+    ...> FROM users
+    ...> GROUP BY plan
+    ...> ORDER BY plan;
+┌─plan─┬─members─┬─total_spend─┐
+│ free │       1 │           0 │
+│ pro  │       2 │       205.5 │
+└──────┴─────────┴─────────────┘
+
+2 rows in set. Elapsed: 0.001 sec.
+```
+
+A trailing `\` also continues to the next line in multiline mode.
+
+### Pasting multiline scripts
+
+When you paste multiline SQL (including multiple semicolon-separated statements) into the terminal, it arrives as one submission. Statements run sequentially in order. If an interactive statement fails, the console skips the remaining statements in that paste and returns to the prompt.
+
+## Keyboard shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| `Enter` | Submit the buffer (or add a line until `;`, `\G`, or `\G;` in `-m` mode). |
+| `Tab` | Trigger server-backed autocomplete; press twice to list all candidates. |
+| `Up`, `Down` | Recall previous or next history entry; inside a recalled multiline statement, move between its lines first. |
+| `Ctrl+P`, `Ctrl+N` | Recall previous or next history entry immediately. |
+| `Ctrl+R` | Reverse incremental search through command history. |
+| `Left`, `Right`, `Home`, `End`, `Ctrl+A`, `Ctrl+E` | Move the cursor along the line. |
+| `Ctrl+K` | Delete from the cursor to the end of the line. |
+| `Ctrl+U` | Delete from the start of the line to the cursor. |
+| `Ctrl+W` | Delete the word before the cursor. |
+| `Ctrl+D` | On an empty line, send any buffered unfinished SQL and exit. |
+| `Ctrl+C` | Exit the console immediately. |
+
+## Persistent command history
+
+Interactive sessions store command history on the server in `system.client_history` rather than in a local `cdb-client-history` file. Because history lives in the database, terminal CLI sessions and browser Playground tabs share the same history for a given authenticated user.
+
+`system.client_history` is a real `MergeColumns` table ordered by `(user_name, entry_id)` with a default 30-day TTL on `recorded_at`. When an interactive session connects, the client fetches up to `10,000` newest entries for that user (ordered oldest first so `Up` recalls the most recent command). Multiline statements are stored and recalled whole, consecutive duplicates are ignored, and `exit` (along with any unfinished statement discarded by `exit`) is skipped. Submitted SQL statements (including failed ones, so you can edit and retry them), `help`, and `import` are all recorded.
+
+Buffered history entries flush to `system.client_history` periodically in the background, on reads of `system.client_history`, on interactive client disconnect, and on clean server shutdown. You can also inspect, flush, or clear history using standard SQL:
+
+```sql
+-- Force an immediate flush of buffered history entries
+SYSTEM FLUSH LOGS system.client_history;
+
+-- Inspect recent history
+SELECT entry_id, user_name, database_name, command
+FROM system.client_history
+ORDER BY entry_id DESC
+LIMIT 20;
+
+-- Clear all stored history
+TRUNCATE TABLE system.client_history;
+```
+
+You can tune history retention and flushing under `<client_history>` in `config.xml`:
+
+| Element | Default | Description |
+| --- | --- | --- |
+| `<enabled>` | `true` | Turn persistent `system.client_history` recording on or off. |
+| `<flush_interval_ms>` | `7500` | Periodic background flush interval in milliseconds (minimum `100`). |
+| `<flush_batch_size>` | `256` | Buffered row threshold that triggers an early background flush. |
+| `<ttl_days>` | `30` | `MergeColumns` TTL retention window in days (`0` disables automatic deletion). |
+| `<max_entries_per_user>` | `10000` | Maximum number of newest entries recalled per user at session startup. |
+
+If loading or appending history fails (for example, because of a transport or server error), the client prints the error line once to `stderr` and continues the session with in-memory history only. Batch modes (`--query`, `--queries-file`, and piped stdin) never read or write `system.client_history`.

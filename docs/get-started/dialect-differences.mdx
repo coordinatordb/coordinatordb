@@ -1,0 +1,43 @@
+---
+title: "SQL Dialect Design and Differences"
+description: "How CoordinatorDB's SQL dialect differs from standard SQL and PostgreSQL: CHANGE TABLE, MergeColumns, REALIZED columns, autocommit, static typing, and system tables."
+language: en
+navigation:
+  group: "Get Started"
+  order: 6
+  label: "Dialect Differences"
+related:
+  - ../sql/index.mdx
+  - ../sql/dialect/index.mdx
+  - ../sql/statements/change-table.mdx
+  - ../storage/engines/mergecolumns.mdx
+---
+
+# SQL Dialect Design and Differences
+
+CoordinatorDB uses standard SQL query clauses alongside columnar storage features and strict static typing. If you are coming from PostgreSQL or another ANSI SQL database, the differences below will help you avoid surprises when porting schemas and queries.
+
+## Syntax and DDL differences
+
+| Area | Standard SQL / PostgreSQL | CoordinatorDB |
+|---|---|---|
+| Table modification | Schema alteration statements | Uses [`CHANGE TABLE`](../sql/statements/change-table.mdx) for column changes, table settings, TTL rules, indexes, projections, and mutations. |
+| Default table engine | Row-oriented heap storage | [`MergeColumns`](../storage/engines/mergecolumns.mdx) for persistent tables; [`Memory`](../storage/engines/memory.mdx) for `TEMPORARY` tables. |
+| Stored computed columns | `GENERATED ALWAYS AS (...) STORED` | `column Type REALIZED expr`, computed at write time and persisted on disk; `INSERT` and `UPDATE` cannot write to it directly. |
+| Index backfilling | Separate reindex commands | `CHANGE TABLE ... REALIZE INDEX name`. |
+| Set operations | Bare `UNION` defaults to `UNION DISTINCT` | Bare `UNION` is rejected (`EXPECTED_ALL_OR_DISTINCT`, code `1068`). Always write `UNION ALL` or `UNION DISTINCT`. |
+| System introspection | `pg_catalog` or `information_schema` | `system.table_catalog`, `system.column_catalog`, `system.data_parts`, `system.running_queries`, `system.errors` ([System Tables](../sql/system-tables/index.mdx)). |
+
+## Typing, ordering, and consistency
+
+Columns are non-nullable by default. Unlike PostgreSQL, types such as `UInt64` or `String` reject `NULL` unless you wrap them in `Nullable(T)` or declare them with `NULL`.
+
+Core type family names (`UInt64`, `String`, `DateTime`, `Array`, `Map`) and engine names (`MergeColumns`, `Memory`) are case-sensitive. Common SQL type aliases (`VARCHAR`, `TEXT`, `BLOB`, `INT`) are accepted case-insensitively.
+
+A table's `ORDER BY (...)` clause controls physical sort order inside each immutable data part for granule pruning and compression, not the order returned by queries. Add an explicit `ORDER BY` to your `SELECT` whenever deterministic row ordering matters.
+
+Every statement commits atomically on its own snapshot. CoordinatorDB does not support multi-statement transactions (`BEGIN` / `COMMIT` / `ROLLBACK`), and issuing `COMMIT` or `ROLLBACK` returns `INVALID_TRANSACTION_STATE` (`1014`).
+
+Named `CHECK` constraints work on both `MergeColumns` and `Memory` tables. `UNIQUE` and `FOREIGN KEY` constraints are enforced on [`Memory`](../storage/engines/memory.mdx) tables.
+
+Data format names in `FORMAT`, `file()`, and `url()` use snake_case identifiers matched case-insensitively, such as `json_lines`, `csv_with_column_names`, `parquet`, `arrow_stream`, and `binary_rows`.

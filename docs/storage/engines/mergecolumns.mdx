@@ -1,0 +1,132 @@
+---
+title: "MergeColumns Engine"
+description: "Persistent sorted columnar parts with sparse primary indexes, background merges, data skipping indexes, projections, and TTL."
+language: en
+navigation:
+  group: "Storage Architecture"
+  order: 42
+  label: "MergeColumns"
+related:
+  - ./index.mdx
+  - ../codecs/index.mdx
+  - ../projections.mdx
+  - ../ttl.mdx
+  - ../mutations.mdx
+  - ../../sql/indexes/index.mdx
+  - ../../sql/system-tables/data-parts.mdx
+---
+
+# MergeColumns Engine
+
+`MergeColumns` is CoordinatorDB's default table engine. It stores rows in immutable, sorted columnar parts on disk with CRC32C block checksums, sparse primary indexes, background merges, column codecs, data skipping indexes, vector and full-text search indexes, projections, and TTL lifecycle rules.
+
+## Quick example
+
+```sql
+CREATE TABLE events (
+    tenant UInt64,
+    happened DateTime,
+    kind String,
+    amount Int64
+)
+ENGINE = MergeColumns
+ORDER BY (tenant, happened);
+
+INSERT INTO events VALUES
+    (1, '2026-01-10 09:00:00', 'click', 10),
+    (1, '2026-01-10 09:05:00', 'purchase', 95),
+    (2, '2026-01-11 12:00:00', 'signup', 0);
+```
+
+## How `MergeColumns` works
+
+```mermaid
+flowchart TD
+    accTitle: MergeColumns write, part layout, and background merge lifecycle
+    accDescr: INSERT statements buffer and sort rows into immutable columnar parts divided into granules and compressed CRC32C blocks, publish them via an atomic snapshot swap, and let background workers or OPTIMIZE TABLE merge smaller parts, apply mutations and TTL rules, and retire replaced parts after readers finish.
+    Insert("INSERT batch<br/>Buffer up to max_insert_batch_rows<br/>Sort by ORDER BY") --> Part("Write immutable part<br/>all_min_max_level<br/>Granules (index_step) + primary.idx<br/>LZ4/ZSTD CRC32C blocks")
+    Part --> Publish("Atomic snapshot swap<br/>(durable insert intents for multi-part)")
+    Publish --> Active[("Active parts snapshot<br/>Served to concurrent SELECTs")]
+    Active --> Merge("Background workers / OPTIMIZE TABLE<br/>Merge parts, apply mutations & TTL")
+    Merge --> Publish
+    Merge --> Retire("Replaced parts<br/>Kept while readers pin snapshot<br/>Removed after old_parts_retention")
+```
+
+### Parts and granules
+
+Each `INSERT` buffers rows up to `max_insert_batch_rows` (default `1,048,449`), sorts them by the table's sorting key, and writes a new immutable part named `all_<min>_<max>_<level>[_<mutation>]` (newly inserted parts start at level `0`, such as `all_1_1_0`). Multi-part inserts publish all new parts atomically in a single snapshot swap backed by durable insert intents.
+
+Each part is split into granules of `index_step` rows (default `8192`), or fewer when `max_granule_bytes` is configured. A granule is the smallest unit that the sparse primary index addresses and that a scan reads or skips.
+
+Column files are stored as compressed, CRC32C-checksummed blocks bounded by `min_compression_block_size` (default `256 KiB`) and `max_compression_block_size` (default `1 MiB`). The default block compression codec is `LZ4`. See [Column Codecs Overview](../codecs/index.mdx) for transform and compression options.
+
+`ORDER BY` sets the physical sort order inside every part. It does not enforce uniqueness, and `SELECT` without an explicit `ORDER BY` is not guaranteed to return rows in sorting-key order. When both `PRIMARY KEY` and `ORDER BY` are given, `PRIMARY KEY` must be a prefix of `ORDER BY` and determines which columns go into the sparse primary index. You can also specify `PRIMARY KEY` without `ORDER BY`, in which case the table sorts by the primary key. Omitting both `ORDER BY` and `PRIMARY KEY`, or writing `ORDER BY tuple()`, creates an unsorted table. Key columns must be bare, non-`Nullable`, comparable columns (expressions and `Nullable(...)` columns are not allowed).
+
+### Query acceleration
+
+`MergeColumns` combines several mechanisms to avoid reading unnecessary data:
+
+- `WHERE` predicates that match a prefix of the primary key prune granules outside the qualifying key ranges before any column blocks are read.
+- Automatic `PREWHERE` triggers when a conjunctive `WHERE` compares plain stored columns (not generated columns, not nested columns, and without computed defaults). The scan reads the filter columns first and skips reading the remaining columns for granules with zero matching rows.
+- Data skipping indexes (`minmax`, `set`, `bloom_filter`) skip granules that cannot match a filter, while `vector_similarity` (HNSW) and `full_text` (BM25) indexes run top-k search directly inside parts.
+- `PROJECTION` definitions keep alternate sort orders or pre-aggregated summaries inside each part. See [Projections](../projections.mdx).
+- Per-database caching holds part metadata, marks, primary indexes, and delete masks in `part_cache_bytes` (default `64 MiB`). You can optionally cache decompressed column blocks with `uncompressed_cache_bytes` (default `0`, disabled).
+
+### Background merges and `OPTIMIZE TABLE`
+
+Background worker threads (`background_threads` in `config.xml`) continuously merge smaller parts into larger sorted parts, apply pending mutations, enforce TTL rules, and delete replaced parts once active readers finish and `old_parts_retention` elapses.
+
+You can also trigger merges manually with `OPTIMIZE TABLE`:
+
+```sql
+-- Run one bounded merge if eligible parts exist
+OPTIMIZE TABLE events;
+
+-- Force a complete merge of all eligible parts (also applies due TTL rules)
+OPTIMIZE TABLE events FINAL;
+```
+
+Inspect active and inactive parts in `system.data_parts`:
+
+```sql
+SELECT data_part_name, row_count, storage_bytes, default_codec
+FROM system.data_parts
+WHERE table_name = 'events' AND is_active = 1
+ORDER BY data_part_name;
+```
+
+::: sql-output
+| data_part_name | row_count | storage_bytes | default_codec |
+| --- | ---: | ---: | --- |
+| all_1_1_0 | 3 | 459 | LZ4 |
+:::
+
+*Example output (runtime values vary per run).*
+
+## Table settings
+
+Pass settings in `CREATE TABLE ... SETTINGS ...` or change them later with `CHANGE TABLE ... MODIFY SETTING ...`. Every setting except `index_step` can be updated after table creation.
+
+| Setting | Valid Range | Default | Description |
+|---|---|---:|---|
+| `index_step` | `1` to `1048576` | `8192` | Rows per primary-index granule. Read-only after table creation. |
+| `max_granule_bytes` | `0` to `1073741824` | `0` | Uncompressed byte cap per new granule (for example, `10485760` for 10 MiB); `0` uses `index_step` alone. |
+| `max_insert_batch_rows` | `1` to `4294967295` | `1048449` | Maximum rows buffered and sorted into one inserted part. |
+| `part_limit` | `>= 1` | `3000` | Active part count at which a new `INSERT` fails with `TOO_MANY_PARTS`. |
+| `max_merge_parts` | `2` to `10000` | `100` | Maximum input parts combined by one merge. |
+| `max_merge_bytes` | `>= 1` | `161061273600` (150 GiB) | Maximum input bytes for one merge when worker capacity is available (and for `OPTIMIZE TABLE` without `FINAL`). |
+| `max_merge_bytes_when_busy` | `>= 1` | `1048576` (1 MiB) | Maximum background merge bytes when the maintenance pool has no free slots. |
+| `merge_min_free_slots` | `>= 0` | `8` | Free maintenance-slot threshold below which merge sizes shrink exponentially toward `max_merge_bytes_when_busy`; `0` disables shrinking. |
+| `min_compression_block_size` | `1` to `1073741824` | `262144` (256 KiB) | Byte threshold at which a new granule starts a new compressed block. |
+| `max_compression_block_size` | `1` to `1073741824` | `1048576` (1 MiB) | Maximum uncompressed bytes per compressed block. |
+| `sync_on_insert` | `0` or `1` | `0` | Call `fsync` on inserted part files and mutation masks before publication. |
+| `sync_on_rename` | `0` or `1` | `0` | Call `fsync` on the table directory after part renames. |
+| `old_parts_retention` | `>= 0` | `480` (`0` on in-memory databases) | Seconds replaced parts remain on disk after all readers finish. |
+| `max_broken_parts` | `>= 0` | `100` | Maximum damaged parts quarantined to `detached/` during recovery before refusing to load the table (`TOO_MANY_UNEXPECTED_DATA_PARTS`). |
+| `max_broken_parts_bytes` | `>= 0` | `1073741824` (1 GiB) | Maximum total bytes of damaged parts quarantined during recovery. |
+| `mutation_history_size` | `>= 0` | `100` | Number of completed mutations retained in `system.table_changes` and on disk. |
+| `merge_ttl_delay` | `>= 0` | `14400` (4 h) | Minimum seconds between automatic TTL lifecycle rewrites of a part. |
+| `merge_recompress_delay` | `>= 0` | `14400` (4 h) | Minimum seconds between automatic recompression-only rewrites of a part. |
+| `storage_policy` | Non-empty string | `'default'` | Storage policy selecting the default volume for newly written parts. |
+
+> Metadata publication always syncs catalog files. Set `sync_on_insert = 1` and `sync_on_rename = 1` if newly inserted rows must survive sudden power loss.

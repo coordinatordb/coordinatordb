@@ -1,0 +1,155 @@
+---
+title: "CREATE TABLE Statement"
+description: "Create persistent or temporary tables with typed columns, defaults, constraints, indexes, projections, TTL rules, and CTAS."
+language: en
+navigation:
+  group: "SQL Statements"
+  order: 73
+  label: "CREATE TABLE"
+related:
+  - ./change-table.mdx
+  - ../constraints.mdx
+  - ../indexes/index.mdx
+  - ../../storage/engines/index.mdx
+  - ../../storage/ttl.mdx
+  - ../../storage/projections.mdx
+  - ../../operations/configuration/table-settings.mdx
+---
+
+# CREATE TABLE Statement
+
+The `CREATE TABLE` statement defines a new strongly typed table in either the `MergeColumns` (default for persistent tables) or `Memory` (default for `TEMPORARY` tables) storage engine, either from an explicit column schema or from a `SELECT` query (`CREATE TABLE ... AS SELECT`).
+
+## Examples
+
+Create a basic `MergeColumns` table (the default storage engine):
+
+```sql
+CREATE TABLE products (
+    id UInt64,
+    name String,
+    price Float64
+) ORDER BY id;
+```
+
+Add column defaults and generated columns (`DEFAULT`, `REALIZED`, `ALIAS`):
+
+```sql
+CREATE TABLE orders (
+    id UInt64,
+    price Int64 DEFAULT 0,
+    qty Int64 DEFAULT 1,
+    total Int64 REALIZED price * qty,
+    label String ALIAS concat('order-', to_string(id))
+) ORDER BY id;
+```
+
+Create `Memory` tables with `UNIQUE` and `FOREIGN KEY` constraints:
+
+```sql
+CREATE TABLE users (
+    id UInt64 UNIQUE,
+    name String
+) ENGINE = Memory;
+
+CREATE TABLE user_orders (
+    id UInt64 UNIQUE,
+    user_id UInt64,
+    total Int64,
+    CONSTRAINT fk_user FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+) ENGINE = Memory;
+
+INSERT INTO users VALUES (1, 'Alice'), (2, 'Bob');
+INSERT INTO user_orders VALUES (10, 1, 50), (11, 2, 120);
+```
+
+Create a session-local `TEMPORARY` table or populate a table from a query (CTAS):
+
+```sql
+CREATE TEMPORARY TABLE scratch (
+    k UInt64,
+    v String
+);
+
+CREATE TABLE big_orders ORDER BY id AS
+SELECT id, user_id, total
+FROM user_orders
+WHERE total >= 100;
+```
+
+## Syntax
+
+```sql
+-- Explicit schema
+CREATE [TEMPORARY] TABLE [IF NOT EXISTS] [database.]table_name (
+    column_def | table_constraint | index_def | projection_def
+    [, ...]
+)
+[ENGINE [=] MergeColumns | Memory]
+[PRIMARY KEY key_expr]
+[ORDER BY key_expr]
+[TTL ttl_rule [, ...]]
+[SETTINGS setting_name = literal [, ...]]
+
+-- Create Table As Select (CTAS)
+CREATE [TEMPORARY] TABLE [IF NOT EXISTS] [database.]table_name
+[ENGINE [=] MergeColumns | Memory]
+[PRIMARY KEY key_expr]
+[ORDER BY key_expr]
+[TTL ttl_rule [, ...]]
+[SETTINGS setting_name = literal [, ...]]
+AS SELECT ...
+```
+
+> Always write the full keyword `TEMPORARY`. `CREATE TEMP TABLE` is rejected with `SYNTAX_ERROR`.
+
+## Column definitions
+
+Each column definition has the shape:
+
+```sql
+column_name [data_type]
+    [NULL | NOT NULL]
+    [DEFAULT expr | REALIZED expr | ALIAS expr]
+    [CODEC(codec1 [, codec2, ...])]
+    [TTL temporal_expr]
+    [PRIMARY KEY]
+    [UNIQUE]
+```
+
+| Feature | Behavior |
+|---|---|
+| Type inference | You can omit `data_type` when `DEFAULT`, `REALIZED`, or `ALIAS` is supplied; CoordinatorDB infers the column's static type from the expression. |
+| Nullability | Columns are non-nullable by default. Add `NULL` or wrap the type in `Nullable(T)` to allow `NULL` values. `DEFAULT NULL` automatically makes the column `Nullable`. |
+| `DEFAULT expr` | Evaluated for omitted columns during `INSERT`. Constant defaults fold once; row-dependent defaults (`a + 1`, `CURRENT_TIMESTAMP`) evaluate per row. |
+| `REALIZED expr` | Stored generated column computed automatically on write. Excluded from `*` expansion and cannot be assigned in `INSERT`. |
+| `ALIAS expr` | Virtual generated column computed on read. Takes no storage, is excluded from `*` expansion, and cannot appear in a sorting key, `UNIQUE`, or `FOREIGN KEY`. |
+| `CODEC(...)` | Columnar transform and compression chain such as `Delta`, `DoubleDelta`, `Gorilla`, `T64`, `LZ4`, or `ZSTD(level)`. See [Codecs Overview](../../storage/codecs/index.mdx). |
+| `TTL expr` | Replaces expired column values with the data type's default during merges, `OPTIMIZE TABLE`, or `REALIZE TTL`. |
+| `Nested(a T1, b T2)` | Automatically flattened into paired `Array` columns (`n.a Array(T1)`, `n.b Array(T2)`) with equal-length enforcement on writes. |
+
+Subqueries are forbidden inside `DEFAULT`, `REALIZED`, `ALIAS`, and `TTL` expressions.
+
+## Table-level clauses inside `(...)`
+
+| Clause | Syntax and rules |
+|---|---|
+| Named `CHECK` constraint | `CONSTRAINT name CHECK expr`. Must be named; `false` or `NULL` fails `INSERT` with `CHECK_VIOLATION` (not evaluated on `UPDATE`). |
+| Sparse `PRIMARY KEY` | `PRIMARY KEY (col1, ...)`. Normalized into the `MergeColumns` storage clause; does not enforce uniqueness. |
+| `UNIQUE` (`Memory` only) | `[CONSTRAINT name] UNIQUE (col1, ...)`. |
+| `FOREIGN KEY` (`Memory` only) | `[CONSTRAINT name] FOREIGN KEY (cols) REFERENCES [db.]parent (cols) [ON DELETE action] [ON UPDATE action]`. |
+| Indexes (`MergeColumns` only) | `INDEX name expr TYPE kind [GRANULARITY N]`. |
+| Projections (`MergeColumns` only) | `PROJECTION name (SELECT * ORDER BY k1, ...)` or `PROJECTION name (SELECT k1, count(), sum(v), min(v), max(v) GROUP BY k1)`. |
+
+## Storage clause order
+
+When writing the storage clause after the column list (or before `AS SELECT` in CTAS), keep clauses in this order:
+
+1. `ENGINE [=] MergeColumns` or `ENGINE [=] Memory` (case-sensitive; defaults to `MergeColumns` for persistent tables and `Memory` for `TEMPORARY` tables)
+2. `PRIMARY KEY ...` and `ORDER BY ...` (in either order, `MergeColumns` only)
+3. `TTL ...` (table lifecycle rules: `DELETE [WHERE ...]`, `GROUP BY ... SET ...`, `TO DISK '...'`, `TO VOLUME '...'`, `RECOMPRESS [CODEC(]codec[)]` with a single codec specification)
+4. `SETTINGS name = literal [, ...]` (see [Table Settings](../../operations/configuration/table-settings.mdx))
+
+## `CREATE TABLE ... AS SELECT` (CTAS)
+
+CTAS derives column names and static types from the `SELECT` query, creates the table, and streams the query results into it. If `IF NOT EXISTS` is set and the table already exists, CTAS succeeds right away without running the `SELECT`. If the `SELECT` or `INSERT` fails partway through, CoordinatorDB drops the incomplete table synchronously (`SYNC`).

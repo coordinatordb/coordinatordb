@@ -1,0 +1,151 @@
+---
+title: "Schema Design and Indexing Best Practices"
+template: guide
+difficulty: intermediate
+description: "Choose sorting keys, data skipping indexes, column codecs, LowCardinality, and projections for fast queries."
+language: en
+navigation:
+  group: "Performance Guides"
+  order: 57
+  label: "Schema & Indexing"
+related:
+  - ./explain.mdx
+  - ./memory-and-spilling.mdx
+  - ../../sql/indexes/index.mdx
+  - ../../storage/projections.mdx
+  - ../../storage/codecs/index.mdx
+  - ../../sql/data-types/lowcardinality.mdx
+---
+
+# Schema Design and Indexing Best Practices
+
+The largest speedups in CoordinatorDB come from schema design: ordering rows so queries read only relevant granules, compressing columns tightly, and adding data skipping indexes or projections for secondary access patterns.
+
+## Designing the sorting key (`ORDER BY`)
+
+Every `MergeColumns` table sorts rows inside each data part by its `ORDER BY` key and stores one sparse primary-index entry per granule (`index_step`, default `8,192` rows).
+
+```sql
+CREATE TABLE events (
+    tenant_id UInt32,
+    event_type String,
+    ts DateTime,
+    trace_id String,
+    latency_ms Float32
+)
+ENGINE = MergeColumns
+ORDER BY (tenant_id, event_type, ts);
+```
+
+### Rules of thumb for `ORDER BY`
+
+1. Put frequent equality filter columns first, from lower to higher cardinality. For example, `(tenant_id, event_type, ts)` lets queries filtering on `tenant_id = 42 AND ts >= ...` skip nearly every granule outside that tenant and time window.
+2. Place range-filtered timestamps after equality keys. Putting `ts` first hurts queries filtered by `tenant_id` unless almost every query narrows `ts` tightly.
+3. Reference stored columns only. Expressions, constants, and `ALIAS` columns cannot appear in `ORDER BY` or `PRIMARY KEY` (`SORTING_KEY_ELEMENT_NOT_A_STORED_COLUMN`, `1088`). To sort by a derived value such as `to_date(ts)`, store it in a `REALIZED` column and include that column in `ORDER BY`.
+4. Keep `PRIMARY KEY` shorter than `ORDER BY` when helpful. `PRIMARY KEY` must be a prefix of `ORDER BY`, so a shorter prefix shrinks `primary.idx` while trailing `ORDER BY` columns still improve compression and locality.
+5. Do not rely on `ORDER BY` for uniqueness or output ordering. Add an explicit `ORDER BY` to your `SELECT` whenever output order matters.
+
+### Tuning granule size (`index_step` and `max_granule_bytes`)
+
+- Default `index_step = 8192` works well for typical analytical tables.
+- For tables with very wide columns (large `String`, `JSON`, or high-dimensional vectors), set `max_granule_bytes` (for example, `10485760` for `10 MiB`) so one granule does not hold hundreds of megabytes of uncompressed data:
+
+```sql
+CREATE TABLE documents (
+    id UInt64,
+    body String
+)
+ENGINE = MergeColumns
+ORDER BY id
+SETTINGS index_step = 8192, max_granule_bytes = 10485760;
+```
+
+## Choosing data skipping indexes
+
+When queries filter on columns outside the leading prefix of `ORDER BY`, add a data skipping index so `MergeColumns` can exclude index blocks that cannot contain matching rows:
+
+| Index type | Syntax | Best for | Notes |
+|---|---|---|---|
+| `minmax` | `TYPE minmax GRANULARITY N` | Range predicates (`<`, `<=`, `>`, `>=`, `BETWEEN`, `=`) on correlated or clustered columns (timestamps, IDs, prices). | Tiny storage overhead; ineffective when values scatter randomly across every block. |
+| `set` | `TYPE set(max_rows) GRANULARITY N` | Low-cardinality columns or expressions (`status`, `country`, `region`) with `=`, `IN`. | Stores up to `max_rows` distinct values per index block (`set(0)` stores all distinct values). Saturated blocks are not skipped. |
+| `bloom_filter` | `TYPE bloom_filter([p]) GRANULARITY N` | High-cardinality equality and `IN` lookups (`request_id`, `email`, `lower(message)`). | Default false-positive rate `p = 0.025`. A false positive reads the block; a negative guarantees no match. |
+| `full_text` | `TYPE full_text('simple'[, k1, b])` | BM25 keyword and phrase search on `String`. | See [Full-Text Search with BM25](../search/full-text-search.mdx). |
+| `vector_similarity` | `TYPE vector_similarity('hnsw', ...)` | Nearest-neighbor search on `Float32`/`Float64`/`BFloat16` arrays. | See [Vector Similarity Search](../search/vector-search.mdx). |
+
+Example creating and backfilling a Bloom filter index:
+
+```sql
+CREATE INDEX idx_trace_id ON events (trace_id)
+TYPE bloom_filter(0.01) GRANULARITY 4;
+
+CHANGE TABLE events REALIZE INDEX idx_trace_id
+SETTINGS wait_for_mutations = 1;
+```
+
+> Lower `GRANULARITY` (such as `1`–`4`) gives finer pruning at higher index size; higher `GRANULARITY` shrinks the index at coarser pruning. Always verify actual granule reduction with `EXPLAIN`.
+
+## Using projections for alternate access patterns
+
+If queries filter, sort, or aggregate in a completely different order than the table's primary `ORDER BY`, a projection stores an extra sorted or pre-aggregated layout inside each data part, and the planner picks it automatically:
+
+```sql
+CREATE TABLE orders (
+    id UInt64,
+    customer_id UInt64,
+    region String,
+    created_at DateTime,
+    amount UInt64,
+    PROJECTION by_customer (SELECT * ORDER BY customer_id, created_at),
+    PROJECTION region_totals (SELECT region, count(*), sum(amount) GROUP BY region)
+)
+ENGINE = MergeColumns
+ORDER BY (created_at, id);
+```
+
+Add and backfill a projection on an existing table:
+
+```sql
+CHANGE TABLE orders ADD PROJECTION by_region_date (
+    SELECT * ORDER BY region, created_at
+);
+
+CHANGE TABLE orders REALIZE PROJECTION by_region_date
+SETTINGS wait_for_mutations = 1;
+```
+
+- Re-sorted projections speed up `WHERE` key-range pruning, `PREWHERE`, and bounded `ORDER BY ... LIMIT N` queries.
+- Aggregate projections answer matching `GROUP BY` queries directly from pre-aggregated part blocks.
+
+## Choosing column types and `LowCardinality`
+
+- Pick the narrowest exact numeric type: use `UInt32` or `Int32` over `Int64` when values fit, and use `Date` or `DateTime` instead of `String` for dates and timestamps.
+- Skip `Nullable(...)` unless you genuinely need `NULL`. A `Nullable` column writes an extra null-map stream per block and adds null checks during evaluation.
+- Wrap repeated strings in `LowCardinality(...)`. `LowCardinality(String)`, `LowCardinality(FixedString(N))`, and `LowCardinality(UUID)` store a compact dictionary plus integer codes and evaluate comparisons directly on those codes.
+- Avoid wrapping numbers, dates, intervals, or IPs in `LowCardinality`. CoordinatorDB rejects low-payoff wrappers with `SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY` (`1050`).
+
+## Column compression codecs (`CODEC`)
+
+`MergeColumns` compresses column blocks with `LZ4` or `ZSTD` (or `NONE`), optionally preceded by a lossless byte transform tailored to the column's pattern:
+
+| Transform / codec | Best for | Example |
+|---|---|---|
+| `Delta` + `LZ4`/`ZSTD` | Monotonically increasing integers or timestamps | `ts DateTime CODEC(Delta, LZ4)` |
+| `DoubleDelta` + `LZ4`/`ZSTD` | Regular-interval time-series timestamps or counters | `ts DateTime64(3) CODEC(DoubleDelta, ZSTD(1))` |
+| `Gorilla` + `LZ4`/`ZSTD` | Slowly changing `Float32` or `Float64` metrics/sensor readings | `temperature Float64 CODEC(Gorilla, LZ4)` |
+| `T64` + `LZ4`/`ZSTD` | Integers whose values use far fewer bits than their type width | `small_counter UInt64 CODEC(T64, ZSTD(1))` |
+| `ZSTD(level)` | Text, JSON, logs, or cold data where smaller disk size beats CPU | `body String CODEC(ZSTD(3))` |
+| `LZ4` | General-purpose fast compression and decompression | `user_id UInt64 CODEC(LZ4)` |
+| `NONE` | Already-compressed binary blobs (JPEG, Parquet, gzip payloads) | `blob String CODEC(NONE)` |
+
+Combine fast `LZ4` for fresh data with a TTL `RECOMPRESS` rule to shrink older parts automatically:
+
+```sql
+CREATE TABLE metrics (
+    ts DateTime CODEC(DoubleDelta, LZ4),
+    host String,
+    value Float64 CODEC(Gorilla, LZ4)
+)
+ENGINE = MergeColumns
+ORDER BY (host, ts)
+TTL ts + INTERVAL 14 DAY RECOMPRESS CODEC(ZSTD(5));
+```

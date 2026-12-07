@@ -1,0 +1,149 @@
+---
+title: "SELECT Statement"
+description: "Query data from tables, views, subqueries, CTEs, and table functions using SELECT."
+language: en
+navigation:
+  group: "SQL Statements"
+  order: 68
+  label: "SELECT"
+related:
+  - ../query-syntax/index.mdx
+  - ./explain.mdx
+  - ../dialect/order-preservation.mdx
+  - ../../clients/cli/output-formats.mdx
+---
+
+# SELECT Statement
+
+The `SELECT` statement reads, filters, joins, aggregates, windows, sorts, and transforms typed rows from tables, views, subqueries, common table expressions (CTEs), and table functions.
+
+## Sample data
+
+The examples below reuse these `users` and `orders` tables:
+
+```sql
+CREATE TABLE users (
+    id UInt64,
+    name String,
+    active Bool
+) ORDER BY id;
+
+INSERT INTO users VALUES
+    (1, 'Alice', true),
+    (2, 'Bob',   false),
+    (3, 'Carol', true);
+
+CREATE TABLE orders (
+    id UInt64,
+    region String,
+    amount Int64
+) ORDER BY id;
+
+INSERT INTO orders VALUES
+    (1, 'US', 150),
+    (2, 'US', 220),
+    (3, 'EU', 180),
+    (4, 'EU',  90);
+```
+
+## Examples
+
+Basic filtering, sorting, and `LIMIT`:
+
+```sql
+SELECT id, name
+FROM users
+WHERE active = true
+ORDER BY id
+LIMIT 10;
+```
+
+::: sql-output
+| id | name |
+| ---: | --- |
+| 1 | Alice |
+| 3 | Carol |
+:::
+
+Grouping and filtering groups with `GROUP BY` and `HAVING`:
+
+```sql
+SELECT
+    region,
+    count() AS orders,
+    sum(amount) AS revenue
+FROM orders
+GROUP BY region
+HAVING sum(amount) > 200
+ORDER BY revenue DESC;
+```
+
+::: sql-output
+| region | orders | revenue |
+| --- | ---: | ---: |
+| US | 2 | 370 |
+| EU | 2 | 270 |
+:::
+
+Common table expressions and window functions:
+
+```sql
+WITH ranked AS (
+    SELECT
+        region,
+        amount,
+        row_number() OVER (PARTITION BY region ORDER BY amount DESC) AS rn
+    FROM orders
+)
+SELECT region, amount
+FROM ranked
+WHERE rn = 1
+ORDER BY region;
+```
+
+::: sql-output
+| region | amount |
+| --- | ---: |
+| EU | 180 |
+| US | 220 |
+:::
+
+## Syntax
+
+```sql
+[WITH [RECURSIVE] cte_name [(col, ...)] AS [REALIZED] (select_stmt) [, ...]]
+SELECT [ALL | DISTINCT] result_column [, ...]
+[FROM table_or_join]
+[WHERE predicate]
+[GROUP BY expr [, ...]]
+[HAVING predicate]
+[WINDOW window_name AS (window_spec) [, ...]]
+[ORDER BY expr [ASC | DESC] [NULLS FIRST | NULLS LAST] [COLLATE 'locale'] [, ...]]
+[LIMIT count [OFFSET offset] | LIMIT offset, count | OFFSET offset]
+[UNION {ALL | DISTINCT} | INTERSECT [ALL | DISTINCT] | EXCEPT [ALL | DISTINCT] ...]
+[SETTINGS setting_name = value [, ...]]
+```
+
+## Key clauses
+
+| Clause | Purpose | Reference |
+|---|---|---|
+| `WITH [RECURSIVE]` | Defines temporary named queries (CTEs) scoped to the statement, including recursive traversal (up to 1000 rounds before `TOO_DEEP_RECURSION`). | [WITH Clause](../query-syntax/with.mdx) |
+| `SELECT [DISTINCT]` | Projects expressions, aliases, `*`, or `table.*`. `DISTINCT` removes duplicate result rows. | [SELECT Clause](../query-syntax/select.mdx) |
+| `FROM` / `JOIN` | Reads tables, views, subqueries, table functions (`numbers`, `file`, `url`, `merge`, `dictionary`, `input`, and others), and joins (`INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `[LEFT] SEMI`, `[LEFT] ANTI`, `NATURAL`, comma). | [FROM and JOIN](../query-syntax/from.mdx) |
+| `WHERE` | Filters input rows using three-valued SQL logic (`true` passes; `false` and `NULL` are dropped). Drives primary-key and data skipping index pruning. | [WHERE Clause](../query-syntax/where.mdx) |
+| `GROUP BY` | Groups rows by expressions, column aliases, or 1-based output ordinals. Every selected non-aggregate expression must appear in `GROUP BY`. | [GROUP BY Clause](../query-syntax/groupby.mdx) |
+| `HAVING` | Filters groups after aggregation. | [HAVING Clause](../query-syntax/having.mdx) |
+| `WINDOW` | Declares reusable named window specifications referenced by `OVER window_name`. | [WINDOW Clause](../query-syntax/window.mdx) |
+| `ORDER BY` | Sorts output rows, optionally with `NULLS FIRST`/`NULLS LAST` and ICU `COLLATE 'locale'`. Required whenever deterministic row order matters. | [ORDER BY Clause](../query-syntax/orderby.mdx) |
+| `LIMIT` / `OFFSET` | Bounds returned rows (`LIMIT n OFFSET m`, comma form `LIMIT m, n`, or bare `OFFSET m`). | [LIMIT Clause](../query-syntax/limit.mdx) |
+| Set operations | Combines query arms with `UNION ALL`, `UNION DISTINCT`, `INTERSECT [ALL \| DISTINCT]`, and `EXCEPT [ALL \| DISTINCT]`. `INTERSECT` binds tighter than `UNION` and `EXCEPT`. | [Set Operations](../query-syntax/setops.mdx) |
+| `SETTINGS` | Overrides session query settings (such as `max_workers`, `max_query_memory`, `max_query_time`, and vector search settings) for this statement only. Allowed only on top-level `SELECT`, not inside subqueries, CTEs, or views. | [SET Statement](./set.mdx) |
+
+## Important behaviors
+
+Every `SELECT` pins an immutable snapshot of the catalog and storage versions when it starts, and queries without a top-level `ORDER BY` do not guarantee row ordering.
+
+In a set operation like `a UNION ALL b ORDER BY x LIMIT 5`, `ORDER BY` and `LIMIT` attach only to arm `b`. To sort or limit the combined output, wrap the set operation in a subquery: `SELECT * FROM (a UNION ALL b) ORDER BY x LIMIT 5`.
+
+In CLI and HTTP requests, append `FORMAT format_name` at the end of a `SELECT` to render results in formats such as `json_lines`, `csv`, `tsv`, `parquet`, `arrow_stream`, or `table`.

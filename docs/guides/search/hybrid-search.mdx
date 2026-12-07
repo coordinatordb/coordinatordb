@@ -1,0 +1,199 @@
+---
+title: "Hybrid Search with Reciprocal Rank Fusion"
+template: guide
+difficulty: advanced
+description: "Combine full-text BM25 and vector similarity candidates in one SQL query using CTEs and rrf_score()."
+language: en
+navigation:
+  group: "Search Guides"
+  order: 56
+  label: "Hybrid Search (RRF)"
+related:
+  - ./vector-search.mdx
+  - ./full-text-search.mdx
+  - ../../sql/functions/search.mdx
+  - ../performance/explain.mdx
+  - ../../sql/query-syntax/with.mdx
+---
+
+# Hybrid Search with Reciprocal Rank Fusion
+
+Hybrid search combines lexical matching (`bm25()`) and semantic vector similarity (`cosine_distance()`, `l2_distance()`, or `dot_product()`) so queries retrieve exact keyword matches alongside conceptually similar documents.
+
+CoordinatorDB provides Reciprocal Rank Fusion (RRF) through the `rrf_score(rank[, rank_constant])` scalar function, so you can fuse two or more independently ranked candidate branches in standard SQL.
+
+## Table setup with both indexes
+
+Declare a `full_text` index and a `vector_similarity` index on the same `MergeColumns` table:
+
+```sql
+CREATE TABLE documents (
+    id UInt64,
+    title String,
+    content String,
+    embedding Array(Float32),
+    INDEX content_ft content TYPE full_text('simple'),
+    INDEX embedding_hnsw embedding TYPE vector_similarity('hnsw', 'cosine_distance', 3)
+)
+ENGINE = MergeColumns
+ORDER BY id;
+```
+
+Insert three sample documents:
+
+```sql
+INSERT INTO documents VALUES
+    (1, 'Columnar Storage', 'CoordinatorDB is a fast columnar database for analytics.', [0.10, -0.05, 0.90]),
+    (2, 'Vector Search',    'HNSW graphs speed up semantic vector search.',            [0.15, -0.02, 0.85]),
+    (3, 'Release Notes',    'New dashboard widgets and templates are available.',      [0.90,  0.30, -0.10]);
+```
+
+## How `rrf_score()` works
+
+```text
+rrf_score(rank, k) = 1.0 / (rank + k)
+```
+
+- `rank` is a 1-based positive integer position (typically produced by `row_number() OVER (...)`).
+- `rank_constant` (`k`) is a nonnegative integer smoothing constant that defaults to `60`. Larger values reduce the dominance of top-1 hits and reward documents that appear high across multiple branches.
+- Because RRF uses ranks rather than raw scores, it combines BM25 scores and vector distances directly without score normalization or calibration.
+
+## Complete hybrid search query
+
+Each branch retrieves its top candidates using its specialized index, assigns 1-based ranks with `row_number()`, unions the ranked rows via `UNION ALL`, and sums `rrf_score()` per document ID:
+
+```mermaid
+flowchart TD
+    accTitle: Hybrid search pipeline with Reciprocal Rank Fusion
+    accDescr: Run full-text BM25 and vector HNSW searches over documents, rank each branch with row_number(), combine ranks with UNION ALL, and sum rrf_score() per document ID to return the top 10 titles.
+    Docs[(documents)]
+    Docs --> TextRank("text_ranks<br/>bm25(content, ...) + row_number()")
+    Docs --> VecRank("vector_ranks<br/>cosine_distance(embedding, ...) + row_number()")
+    TextRank --> Union("UNION ALL<br/>(id, title, rank)")
+    VecRank --> Union
+    Union --> Fused("GROUP BY id<br/>sum(rrf_score(rank, 60))<br/>ORDER BY rrf DESC LIMIT 10")
+```
+
+```sql
+WITH
+text_ranks AS (
+    SELECT id, title, row_number() OVER (ORDER BY score DESC) AS rank
+    FROM (
+        SELECT id, title, bm25(content, 'columnar database') AS score
+        FROM documents ORDER BY score DESC LIMIT 20
+    )
+),
+vector_ranks AS (
+    SELECT id, title, row_number() OVER (ORDER BY dist ASC) AS rank
+    FROM (
+        SELECT id, title, cosine_distance(embedding, [0.12, -0.04, 0.88]) AS dist
+        FROM documents ORDER BY dist ASC LIMIT 20
+    )
+)
+SELECT id, any(title) AS title, sum(rrf_score(rank, 60)) AS rrf
+FROM (
+    SELECT id, title, rank FROM text_ranks
+    UNION ALL
+    SELECT id, title, rank FROM vector_ranks
+)
+GROUP BY id
+ORDER BY rrf DESC
+LIMIT 10;
+```
+
+::: sql-output
+| id | title | rrf |
+| ---: | --- | ---: |
+| 1 | Columnar Storage | 0.03278688524590164 |
+| 2 | Vector Search | 0.016129032258064516 |
+| 3 | Release Notes | 0.015873015873015872 |
+:::
+
+> These examples use 3-dimensional vectors so you can copy and run them directly; in production, set `dimensions` to match your embedding model (for example, `1536`) and ensure every inserted and query vector has that exact length.
+
+## Weighted fusion across multiple branches
+
+To give one signal (for example, semantic similarity) higher weight than another, multiply its `rrf_score()` contribution before summing:
+
+```sql
+WITH
+text_ranks AS (
+    SELECT id, row_number() OVER (ORDER BY score DESC) AS rank
+    FROM (SELECT id, bm25(content, 'columnar database') AS score FROM documents ORDER BY score DESC LIMIT 20)
+),
+vector_ranks AS (
+    SELECT id, row_number() OVER (ORDER BY dist ASC) AS rank
+    FROM (SELECT id, cosine_distance(embedding, [0.12, -0.04, 0.88]) AS dist FROM documents ORDER BY dist ASC LIMIT 20)
+)
+SELECT id, sum(weight * rrf_score(rank, 60)) AS score
+FROM (
+    SELECT id, rank, 1.0 AS weight FROM text_ranks
+    UNION ALL
+    SELECT id, rank, 1.5 AS weight FROM vector_ranks
+)
+GROUP BY id
+ORDER BY score DESC
+LIMIT 10;
+```
+
+::: sql-output
+| id | score |
+| ---: | ---: |
+| 1 | 0.04098360655737705 |
+| 2 | 0.024193548387096774 |
+| 3 | 0.023809523809523808 |
+:::
+
+You can fuse more than two branches (for example, `title` BM25 + `body` BM25 + `embedding` HNSW) by adding more ranked CTEs to the `UNION ALL`.
+
+## Sizing candidate branches
+
+- Set each branch's inner `LIMIT` (for example, `50`–`100`) larger than the final `LIMIT` (for example, `10`) so documents ranked #15 in both branches still enter the fusion pool and can climb into the final top 10.
+- If a vector branch uses `LIMIT` above `100`, raise `max_limit_for_vector_search_queries` in the query's `SETTINGS` clause.
+- Apply the same `WHERE` filter inside each candidate branch so both indexes prune before ranking.
+
+## Inspecting hybrid plans with `EXPLAIN`
+
+Run `EXPLAIN` on your hybrid query to confirm that:
+
+1. Both `Full-text index` and `Vector index` (or `Exact vector scan` if selectivity is very low) stages execute.
+2. The aggregation stage displays `Fusion: reciprocal rank`.
+
+```sql
+EXPLAIN
+WITH
+text_ranks AS (
+    SELECT id, row_number() OVER (ORDER BY score DESC) AS rank
+    FROM (SELECT id, bm25(content, 'columnar') AS score FROM documents ORDER BY score DESC LIMIT 20)
+),
+vector_ranks AS (
+    SELECT id, row_number() OVER (ORDER BY dist ASC) AS rank
+    FROM (SELECT id, cosine_distance(embedding, [0.12, -0.04, 0.88]) AS dist FROM documents ORDER BY dist ASC LIMIT 20)
+)
+SELECT id, sum(rrf_score(rank, 60)) AS score
+FROM (SELECT id, rank FROM text_ranks UNION ALL SELECT id, rank FROM vector_ranks)
+GROUP BY id
+ORDER BY score DESC
+LIMIT 10;
+```
+
+::: sql-output EXPLAIN Output
+```text
+Output: id, score
+
+Sort
+Fusion: reciprocal rank
+Aggregate
+Set operation
+text_ranks
+Window
+Sort
+Read from documents
+vector_ranks
+Window
+Sort
+Read from documents
+Full-text index documents.content_ft: candidates 1, rescored 1, rows after post-filter 1, materialization granules 1, search rounds 1
+Exact vector scan documents.embedding_hnsw: candidates 3, rescored 3, rows after post-filter 3, materialization granules 1, search rounds 2
+```
+:::

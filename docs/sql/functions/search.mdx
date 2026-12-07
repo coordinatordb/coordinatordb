@@ -1,0 +1,125 @@
+---
+title: "Full-Text and Hybrid Search Functions"
+description: "Rank text matches with bm25(column, query) and combine ranked lists with rrf_score(rank[, rank_constant])."
+language: en
+navigation:
+  group: "SQL Functions"
+  order: 159
+  label: "Full-Text & Hybrid Search"
+related:
+  - ../../guides/search/full-text-search.mdx
+  - ../../guides/search/hybrid-search.mdx
+  - ../../guides/search/vector-search.mdx
+  - ../indexes/full-text.mdx
+  - ./vector.mdx
+  - ./window-functions.mdx
+---
+
+# Full-Text and Hybrid Search Functions
+
+CoordinatorDB includes two built-in search functions for text relevance ranking and hybrid retrieval: `bm25` scores `String` columns backed by a `full_text` data skipping index, and `rrf_score` calculates Reciprocal Rank Fusion scores to merge independent ranked lists (such as BM25 and vector similarity).
+
+## Quick examples
+
+Create a small `articles` table with full-text and vector indexes:
+
+```sql
+CREATE TABLE articles (
+    id UInt64,
+    title String,
+    body String,
+    embedding Array(Float32),
+    INDEX idx_body body TYPE full_text('simple'),
+    INDEX idx_vec embedding TYPE vector_similarity('hnsw', 'cosine_distance', 3)
+)
+ENGINE = MergeColumns
+ORDER BY id;
+
+INSERT INTO articles VALUES
+    (1, 'Storage', 'Columnar storage compresses tables', [0.1, 0.2, 0.9]),
+    (2, 'Vectors', 'HNSW vector index for search', [0.2, 0.3, 0.8]),
+    (3, 'Hybrid', 'Combine BM25 with vector index', [0.3, 0.2, 0.8]);
+```
+
+Rank matching rows with `bm25`:
+
+```sql
+SELECT id, title, bm25(body, 'columnar storage') AS score
+FROM articles
+ORDER BY bm25(body, 'columnar storage') DESC
+LIMIT 5;
+```
+
+::: sql-output
+| id | title | score |
+| ---: | --- | ---: |
+| 1 | Storage | 2.083416620190426 |
+:::
+
+Compute Reciprocal Rank Fusion scores with `rrf_score` (default `rank_constant = 60`):
+
+```sql
+SELECT rrf_score(1) AS rank1, rrf_score(10, 20) AS rank10;
+```
+
+::: sql-output
+| rank1 | rank10 |
+| ---: | ---: |
+| 0.01639344262295082 | 0.03333333333333333 |
+:::
+
+## Reference
+
+Both search functions are case-sensitive.
+
+| Function | Syntax | Description |
+|---|---|---|
+| `bm25` | `bm25(column, query)` | Ranks `String` documents using BM25 over the table snapshot and returns `Float64`. `query` must be a constant `String` within the statement. Must be used as the single `ORDER BY` key with `DESC` and `LIMIT` over a column carrying a `full_text` data skipping index. |
+| `rrf_score` | `rrf_score(rank[, rank_constant])` | Computes `1.0 / (rank_constant + rank)` as `Float64`. `rank` must be a positive native integer (`>= 1`); `rank_constant` is an optional non-negative native integer (default `60`). |
+
+## BM25 requirements
+
+The full-text index top-K scan executes `bm25(column, query)` directly; it does not run as a standalone row expression. A query using `bm25` must meet three conditions:
+
+1. `column` is a `String` column with a `full_text` data skipping index defined on the table.
+2. `query` is a constant `String` expression within the statement.
+3. `bm25(column, query)` is the single `ORDER BY` key with `DESC` and a `LIMIT N`.
+
+Calling `bm25` without a matching `full_text` index or outside an `ORDER BY bm25(column, query) DESC LIMIT N` query fails with `FUNCTION_MISUSE`.
+
+## Hybrid search with `rrf_score`
+
+Combine independent BM25 and vector similarity candidate lists by assigning each candidate its 1-based `row_number()` rank, computing `rrf_score(rank)` per list, and summing scores by document ID:
+
+```sql
+WITH
+    text_hits AS (
+        SELECT id, bm25(body, 'vector index') AS relevance
+        FROM articles
+        ORDER BY bm25(body, 'vector index') DESC
+        LIMIT 10
+    ),
+    vec_hits AS (
+        SELECT id, cosine_distance(embedding, [0.2, 0.3, 0.8]) AS dist
+        FROM articles
+        ORDER BY dist ASC
+        LIMIT 10
+    )
+SELECT id, sum(score) AS hybrid_score
+FROM (
+    SELECT id, rrf_score(row_number() OVER (ORDER BY relevance DESC)) AS score FROM text_hits
+    UNION ALL
+    SELECT id, rrf_score(row_number() OVER (ORDER BY dist ASC)) AS score FROM vec_hits
+)
+GROUP BY id
+ORDER BY hybrid_score DESC
+LIMIT 5;
+```
+
+::: sql-output
+| id | hybrid_score |
+| ---: | ---: |
+| 2 | 0.03278688524590164 |
+| 3 | 0.03225806451612903 |
+| 1 | 0.015873015873015872 |
+:::

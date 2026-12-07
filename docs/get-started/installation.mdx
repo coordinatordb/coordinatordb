@@ -1,0 +1,81 @@
+---
+title: "Installation"
+description: "Build and install CoordinatorDB and its embedded Playground assets using ./scripts/build.sh."
+language: en
+navigation:
+  group: "Get Started"
+  order: 2
+  label: "Installation"
+related:
+  - ./quickstart.mdx
+  - ../clients/index.mdx
+  - ../operations/server/setup.mdx
+---
+
+# Installation
+
+CoordinatorDB compiles from source into one release binary at `target/release/coordinator-db`. The build bundles the browser Playground UI directly into that executable, so you do not need a separate web server or static asset directory at runtime.
+
+## Prerequisites
+
+You need two toolchains installed before building:
+
+- A Rust toolchain supporting the Rust 2024 edition (`cargo` and `rustc`)
+- Node.js and npm, used to type-check and bundle the Playground frontend in `crates/coordinator-playground/web/`
+
+## Build from source
+
+1. Install the Playground frontend dependencies. Run this on a fresh checkout or whenever `crates/coordinator-playground/web/package.json` or `package-lock.json` changes:
+
+```bash
+npm --prefix crates/coordinator-playground/web ci
+```
+
+2. Build the Playground bundle and the release `coordinator-db` binary:
+
+```bash
+./scripts/build.sh
+```
+
+The script runs two commands in sequence:
+
+```bash
+npm --prefix crates/coordinator-playground/web run build
+cargo build --release -p coordinator-cli "$@"
+```
+
+Any extra flags you pass to `./scripts/build.sh` go straight to `cargo build` (for example, `./scripts/build.sh --locked`).
+
+> Always build `coordinator-db` with `./scripts/build.sh` rather than calling `cargo build` directly. The Rust crate embeds `crates/coordinator-playground/web/dist/` at compile time, so running the script ensures the binary includes up-to-date Playground assets.
+
+## Verify the build
+
+Check the binary version and help output:
+
+```bash
+./target/release/coordinator-db --version
+./target/release/coordinator-db --help
+```
+
+Expected version output:
+
+::: sql-output CLI Output
+```text
+coordinator-db 0.1.0
+```
+:::
+
+## Add to your PATH
+
+To invoke `coordinator-db` from any directory, install it into a directory on your `PATH`:
+
+```bash
+install -m 755 target/release/coordinator-db /usr/local/bin/coordinator-db
+```
+
+If you prefer a user-local install, symlink it into `~/.local/bin`:
+
+```bash
+mkdir -p ~/.local/bin
+ln -sf "$(pwd)/target/release/coordinator-db" ~/.local/bin/coordinator-db
+```

@@ -1,0 +1,86 @@
+---
+title: "Storage Architecture Overview"
+description: "Overview of CoordinatorDB table engines, columnar compression, projections, TTL rules, mutations, and dictionaries."
+language: en
+navigation:
+  group: "Storage Architecture"
+  order: 40
+  label: "Storage Architecture"
+related:
+  - ./engines/index.mdx
+  - ../operations/disks-and-policies.mdx
+  - ../operations/backup-and-restore.mdx
+  - ../operations/concurrency.mdx
+  - ../sql/indexes/index.mdx
+---
+
+# Storage Architecture Overview
+
+CoordinatorDB stores persistent databases as immutable snapshots addressed by permanent UUIDs. The SQL planner binds schemas, defaults, and constraints once per statement, while each table engine controls how rows are written, compacted, mutated, and recovered.
+
+## Physical files and logical layout
+
+On disk, CoordinatorDB packs catalog files and table storage into segmented container files (`data-1.cdb`, `data-2.cdb`, and so on) inside the data directory. On startup, the server acquires an exclusive `flock` lock on `data-1.cdb` so two processes cannot mount the same data directory at once.
+
+Inside those container files, CoordinatorDB maintains a logical namespace where every persistent table, view, and dictionary has a permanent UUID independent of its current database or name:
+
+```text
+<data_dir>/
+  data-1.cdb, data-2.cdb, ...        # Physical segmented container files (flock on data-1.cdb)
+  [recovery/]                        # Optional PITR journal on disk (disabled by default)
+
+Logical namespace inside data-*.cdb:
+  metadata/
+    <database>.sql
+    <database>/
+      <table>.sql
+      dictionaries/<dictionary>.sql
+  metadata_dropped/
+  store/
+    <uuid-prefix>/<uuid>/
+  memory_groups.bin
+```
+
+Catalog entries hold canonical SQL definitions (`CREATE TABLE ... UUID ...`). Updating metadata writes a temporary entry, syncs it, and publishes it with an atomic rename.
+
+Table data lives under `store/<uuid-prefix>/<uuid>/`, where `<uuid-prefix>` is the first three characters of the table UUID. Because data paths are keyed by UUID, `RENAME TABLE` only updates metadata and leaves table storage untouched. Atomic multi-table commits for `Memory` tables with relational constraints are recorded in `memory_groups.bin`.
+
+Active queries pin the snapshot version they start on. Dropped tables, views, and replaced data parts stay readable until active readers finish and retention expires. Use `DROP ... SYNC` when you need the statement to wait for physical removal.
+
+Point-in-time recovery (PITR) is disabled by default. When `<recovery_journal>` is configured in `config.xml`, completed statements and background tasks record physical operations under `recovery/` for offline `coordinator-db backup` and `coordinator-db restore --at`.
+
+## Storage components
+
+| Component | Purpose | Guide |
+|---|---|---|
+| Table engines | Choose between sorted disk-backed `MergeColumns` (default) and RAM-resident durable `Memory` | [Table Engines Overview](./engines/index.mdx) |
+| Column codecs | Combine lossless pre-compression transforms (`Delta`, `DoubleDelta`, `Gorilla`, `T64`) with `NONE`, `LZ4`, or `ZSTD` block compression | [Column Codecs Overview](./codecs/index.mdx) |
+| Projections | Maintain alternate sort orders or pre-aggregated summaries inside `MergeColumns` parts | [Projections](./projections.mdx) |
+| TTL and lifecycle | Automatically delete expired rows, clear columns, roll up aggregates, recompress blocks, or move parts across disks and volumes | [TTL and Data Lifecycle](./ttl.mdx) |
+| Mutations | Update or delete stored rows asynchronously or synchronously with `CHANGE TABLE`, `UPDATE`, `DELETE FROM`, and `KILL MUTATION` | [Mutations and Lightweight Updates](./mutations.mdx) |
+| Dictionaries | Expose persistent `UNIQUE` `Memory` tables as UUID-bound lookup objects queried via `dictionary()` | [Dictionaries](./dictionaries.mdx) |
+
+## In this section
+
+::: cards
+
+- [Table Engines](./engines/index.mdx)
+- [Column Codecs](./codecs/index.mdx)
+- [Projections](./projections.mdx)
+- [TTL and Data Lifecycle](./ttl.mdx)
+- [Mutations and Lightweight Updates](./mutations.mdx)
+- [Dictionaries](./dictionaries.mdx)
+
+:::
+
+## Quick example
+
+```sql
+CREATE TABLE events (
+    happened DateTime,
+    tenant UInt64,
+    amount Int64
+)
+ORDER BY (tenant, happened)
+TTL happened + INTERVAL 90 DAY DELETE;
+```

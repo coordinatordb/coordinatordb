@@ -1,0 +1,146 @@
+---
+title: "Table Functions"
+description: "Reference for built-in table functions including numbers, zeros, generateRandom, file, url, format, input, merge, and dictionary."
+language: en
+navigation:
+  group: "SQL Functions"
+  order: 160
+  label: "Table Functions"
+related:
+  - ../system-tables/source-functions.mdx
+  - ../../data/sources/index.mdx
+  - ../../data/sources/files.mdx
+  - ../../data/sources/urls.mdx
+  - ../../data/sources/streaming-input.mdx
+  - ../../data/sources/merge.mdx
+  - ../../data/formats/index.mdx
+  - ../query-syntax/values.mdx
+  - ../../storage/dictionaries.mdx
+---
+
+# Table Functions
+
+Table functions return temporary streaming relations for `FROM` clauses. CoordinatorDB registers built-in table functions for sequence generation, synthetic test data, inline rows, local files, HTTP(S) URLs, formatted strings, views, dictionaries, and table unions.
+
+## Quick examples
+
+```sql
+-- Generate sequential numbers and descending series
+SELECT number FROM numbers(10, 4);
+```
+
+::: sql-output
+| number |
+| ---: |
+| 10 |
+| 11 |
+| 12 |
+| 13 |
+:::
+
+```sql
+SELECT generate_series FROM generate_series(10, 0, -3);
+```
+
+::: sql-output
+| generate_series |
+| ---: |
+| 10 |
+| 7 |
+| 4 |
+| 1 |
+:::
+
+```sql
+-- Inline typed rows with VALUES
+SELECT * FROM values('id UInt32, label String', (1, 'alpha'), (2, 'beta'));
+```
+
+::: sql-output
+| id | label |
+| ---: | --- |
+| 1 | alpha |
+| 2 | beta |
+:::
+
+```sql
+-- Parse inline JSON Lines with schema inference
+SELECT * FROM format(json_lines, '{"id": 1, "name": "Ada"}\n{"id": 2, "name": "Lin"}');
+```
+
+::: sql-output
+| id | name |
+| ---: | --- |
+| 1 | Ada |
+| 2 | Lin |
+:::
+
+```sql
+-- Generate reproducible random test data
+SELECT * FROM generateRandom('id UInt32, name String', 42, 8) LIMIT 3;
+```
+
+::: sql-output
+| id | name |
+| ---: | --- |
+| 2054032077 |  |
+| 2341811272 | \|v7( |
+| 2714545922 | f9:;5& |
+:::
+
+## Complete table functions reference
+
+All table functions are case-sensitive except `values` *(case-insensitive)*.
+
+| Function | Syntax | Read-Only Safe | Description |
+|---|---|---|---|
+| `numbers` | `numbers([N])` / `numbers(start, size[, step])` | Yes | Streams `UInt64` values in a `number` column. `numbers()` is unbounded; `numbers(N)` yields `0..N-1`; `numbers(start, size, step)` steps by `step` (`>= 1`) across the half-open range `[start, start + size)`, yielding `ceil(size / step)` rows (for example, `numbers(0, 10, 2)` yields `0, 2, 4, 6, 8`). |
+| `numbers_mt` | `numbers_mt([N])` / `numbers_mt(start, size[, step])` | Yes | Multi-threaded variant of `numbers` using the same `[start, start + size)` range span for the 3-argument form; row order is non-deterministic. |
+| `generate_series` | `generate_series(start, stop[, step])` | Yes | Streams inclusive `UInt64` integers from `start` to `stop` in a `generate_series` column. Supports negative `step` for descending sequences. |
+| `generateSeries` | `generateSeries(start, stop[, step])` | Yes | Camel-case alias of `generate_series`. |
+| `zeros` | `zeros(N)` | No | Streams `N` rows of `0` in a single `zero` (`UInt8`) column; useful for benchmarking expressions. Disallowed in read-only mode (`allowed_in_read_only_mode = 0`). |
+| `zeros_mt` | `zeros_mt(N)` | No | Multi-threaded variant of `zeros`. |
+| `generateRandom` | `generateRandom([structure][, seed[, max_string_len[, max_array_len]]])` | Yes | Streams synthetic random rows for a declared or random schema. Supports inline settings `null_ratio`, `max_json_depth`, and `max_json_keys_per_object`. |
+| `values` | `values([structure,] row1, row2, ...)` | Yes | *(case-insensitive)* Builds an in-memory relation from constant tuples or single values. Columns default to `c1`, `c2`, ... when `structure` is omitted. |
+| `SQLStandardValues` | `(VALUES (r1), (r2)) AS t(c1, c2)` | Yes | Internal table function backing SQL standard `FROM (VALUES ...)` clauses. |
+| `null` | `null('col1 Type1, ...')` | Yes | Returns a read-only empty `FROM` source with the declared schema. |
+| `file` | `file(path[, format[, structure[, compression]]])` | No | Reads local files (including globs) inside the configured user-files directory. Infers format from extension and schema from data when omitted. |
+| `fileCluster` | `fileCluster('default', path, format, structure[, compression])` | No | Reads local files via the built-in `'default'` local cluster. Only `'default'` is supported. |
+| `filesystem` | `filesystem([path])` | No | Recursively lists file metadata below the configured user-files directory (`path`, `name`, `type`, `size`, `depth`, `modification_time`, `is_symlink`, `content`, and Unix permission flags). Regular-file `content` is read lazily only when selected. |
+| `url` | `url(http_url[, format[, structure]])` | No | Streams data from an HTTP or HTTPS URL (`SELECT` only). Verifies HTTPS certificates, auto-detects `.gz`/`.zst` compression, and infers schema with a bounded preview GET when `structure` is omitted. Rejects Arrow and Parquet formats with `UNSUPPORTED_FEATURE`. |
+| `format` | `format(format_name, [structure,] data)` | No | Parses an inline constant string `data` using any supported input format, inferring schema if `structure` is omitted. |
+| `input` | `input('col1 Type1, ...')` | Yes | Exposes an `INSERT INTO target SELECT ... FROM input(...) FORMAT ...` payload stream as a typed table so rows can be transformed during ingestion. Valid only in `INSERT ... SELECT`. |
+| `view` | `view(SELECT ...)` | Yes | Exposes a subquery as a streaming table without materializing its rows. |
+| `viewExplain` | `viewExplain('EXPLAIN', SELECT ...)` | No | Returns query-plan rows of an `EXPLAIN` statement. Normally invoked through `SELECT * FROM (EXPLAIN SELECT ...)`. |
+| `viewIfPermitted` | `viewIfPermitted(SELECT ... ELSE fallback_fn(...))` | Yes | Runs the `SELECT` subquery when the current user has permissions, otherwise evaluates the `ELSE` table function. |
+| `merge` | `merge(['db_name',] 'table_regexp')` | Yes | Queries the union of all tables whose names match `table_regexp` in `db_name` (defaulting to the current database). |
+| `loop` | `loop(table)` / `loop(db, table)` / `loop(table_fn(...))` | No | Infinitely repeats rows from a table or another table function until stopped by `LIMIT` or cancellation. |
+| `dictionary` | `dictionary('name')` | No | Reads a persistent dictionary created with `CREATE DICTIONARY` over a `Memory` table with a `UNIQUE` key, applying projection pushdown in the current snapshot. |
+
+## Usage notes
+
+### Sequence generation (`numbers` vs `generate_series`)
+
+- `numbers(start, size)` uses a range span `[start, start + size)`, so with default `step = 1`, `numbers(10, 5)` yields 5 rows: `10, 11, 12, 13, 14`. When you pass a `step`, `numbers(start, size, step)` still spans `[start, start + size)` and yields `ceil(size / step)` rows, so `numbers(0, 10, 2)` yields 5 rows (`0, 2, 4, 6, 8`), not 10.
+- `generate_series(start, stop)` takes an inclusive upper bound, so `generate_series(10, 14)` yields `10, 11, 12, 13, 14`.
+- Prefer bounded calls (`numbers(1000)`) over unbounded `numbers() LIMIT 1000` when the row count is known.
+
+### Transforming data on insert with `input()`
+
+```sql
+INSERT INTO events (id, name_upper)
+SELECT id, upper(name)
+FROM input('id UInt64, name String')
+FORMAT csv_with_column_names;
+```
+
+### Querying local files and remote URLs
+
+```sql
+-- Read local CSV files inside the configured user-files directory
+SELECT * FROM file('logs/*.csv', 'csv_with_column_names') LIMIT 10;
+
+-- Stream a compressed remote dataset with explicit schema (avoids preview GET)
+SELECT count()
+FROM url('https://example.com/events.csv.gz', 'csv_with_column_names', 'id UInt64, ts DateTime');
+```

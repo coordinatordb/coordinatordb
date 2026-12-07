@@ -1,0 +1,122 @@
+---
+title: "Keywords, Identifiers, and Comments"
+description: "Identifier quoting, case-sensitivity rules, comments, literals, and parser limits."
+language: en
+navigation:
+  group: "SQL Reference"
+  order: 63
+  label: "Keywords & Identifiers"
+related:
+  - ./index.mdx
+  - ../expressions/index.mdx
+  - ../data-types/index.mdx
+  - ../../operations/limits.mdx
+---
+
+# Keywords, Identifiers, and Comments
+
+CoordinatorDB enforces strict lexical rules for identifiers, reserved keywords, comments, and typed literals, along with fixed parser limits that protect query threads from oversized or deeply nested inputs.
+
+## Identifiers and quoting
+
+Unquoted identifiers must start with an ASCII letter (`a`–`z`, `A`–`Z`), underscore (`_`), dollar sign (`$`), or any non-ASCII UTF-8 byte. Subsequent characters can also include ASCII digits (`0`–`9`).
+
+To include spaces, punctuation, reserved keywords, or leading digits in a name, quote the identifier with double quotes (`"..."`) or backticks (`` `...` ``):
+
+```sql
+CREATE TABLE "user events" (
+    `select` UInt64,
+    "full name" String,
+    `a.b` Int64
+)
+ORDER BY `select`;
+
+INSERT INTO "user events" VALUES (1, 'Ada Lovelace', 42);
+
+SELECT `select`, "full name", `a.b` FROM "user events";
+```
+
+::: sql-output
+| select | full name | a.b |
+| ---: | --- | ---: |
+| 1 | Ada Lovelace | 42 |
+:::
+
+- Double-quoted text is always an identifier, never a string literal. Use single quotes (`'...'`) for strings.
+- Escape an embedded delimiter by doubling it (`""` inside `"..."`, or doubled backticks inside backticks) or prefixing it with a backslash (`\"`, `` \` ``).
+- Quoted identifiers decode backslash escapes and must produce valid UTF-8, or parsing fails with `SYNTAX_ERROR`.
+- After a dot (`.`), even reserved keywords work unquoted for subcolumns and fields (for example, `col.null` or `map_col.values`).
+
+## Case-sensitivity rules
+
+| Element | Case-sensitive? | Details |
+|---|---|---|
+| SQL keywords | No | `SELECT`, `select`, and `Select` are equivalent. |
+| Database names | Yes | User databases and built-in databases (`default`, `system`) match exact case. |
+| Tables, views, dictionaries, columns, indexes, projections | Case-insensitive lookup, case-preserving storage | Catalog lookups fold ASCII case, while original casing stays in metadata and output column headers. |
+| `system` database and `system.*` tables | Yes | Must be lowercase, such as `system.data_parts` and `system.table_catalog`. |
+| Table engine names | Yes | `MergeColumns` and `Memory` must match exact case. |
+| Query setting names (`SET`, `SETTINGS`) | Yes | Lowercase snake_case, such as `max_workers` (`Max_Workers` fails with `UNKNOWN_SETTING`). |
+| Built-in data types and function names | Mixed / canonical names | Follow canonical documented spellings (`UInt64`, `DateTime`, `String`, `sum`, `bm25`). |
+
+## Reserved keywords
+
+CoordinatorDB defines 139 SQL keywords and keeps only structural clause introducers and operators reserved, so common column names stay usable without quotes.
+
+These reserved keywords require quoting when used as identifiers:
+
+`ADD`, `ALL`, `AND`, `AS`, `AUTOINCREMENT`, `BETWEEN`, `CASE`, `CHANGE`, `CHECK`, `COLLATE`, `COMMIT`, `CONSTRAINT`, `CREATE`, `DEFERRABLE`, `DELETE`, `DISTINCT`, `DROP`, `ELSE`, `ESCAPE`, `EXCEPT`, `EXISTS`, `FOREIGN`, `FROM`, `GROUP`, `HAVING`, `IN`, `INDEX`, `INSERT`, `INTERSECT`, `INTO`, `IS`, `JOIN`, `LIMIT`, `NOT`, `NULL`, `ON`, `OR`, `PRIMARY`, `REFERENCES`, `RETURNING`, `SELECT`, `SET`, `THEN`, `TO`, `TRANSACTION`, `UNION`, `UNIQUE`, `UPDATE`, `USING`, `VALUES`, `WHEN`, `WHERE`, `WITH`.
+
+Non-reserved keywords (such as `TABLE`, `KEY`, `ORDER`, `OVER`, `FILTER`, `WINDOW`, `FIRST`, `LAST`, `LEFT`, `RIGHT`, `FULL`, `INNER`, `OUTER`, `CROSS`, `NATURAL`, `SEMI`, `ANTI`) can be used directly as unquoted column or table names.
+
+> Join keywords (`LEFT`, `RIGHT`, `FULL`, `INNER`, `OUTER`, `CROSS`, `NATURAL`, `SEMI`, `ANTI`) cannot be used as bare aliases without `AS`. Write `FROM users AS left` instead of `FROM users left`.
+
+## Comments
+
+CoordinatorDB supports four single-line comment styles and nested block comments:
+
+```sql
+-- Standard SQL line comment
+// C++-style line comment
+# Shell-style line comment (must be followed by a space or '!')
+#! Hashbang line comment
+
+/* Block comment
+   /* Nested block comments are supported */
+   still commented out */
+SELECT 1;
+```
+
+## Literals
+
+### Numeric literals
+
+| Form | Examples | Typing and rules |
+|---|---|---|
+| Decimal integers | `0`, `42`, `-7` | Smallest integer type that holds the value (`UInt8` to `UInt64` for non-negative values; `Int8` to `Int64` with leading `-`). Values outside `u64` / `i64` become `Float64`. |
+| Hexadecimal integers | `0xFF`, `0X1A2B` | Parsed as integer literals using the same width selection. |
+| Floating-point numbers | `3.14`, `.5`, `2.5e-3`, `1E6` | Typed as `Float64`. |
+| Underscore separators | `1_000_000`, `0xFF_FF`, `1_000.5_5` | A single `_` can sit between two adjacent digits. Leading, trailing, or doubled underscores (`1_`, `1__2`) fail with `SYNTAX_ERROR`. |
+
+### String and byte literals
+
+- Single-quoted strings (`'hello'`, `'it''s fine'`) support backslash escapes: `\n`, `\r`, `\t`, `\0`, `\a`, `\b`, `\e`, `\f`, `\v`, `\'`, `\"`, `` \` ``, `\\`, `\/`, `\=`, and two-digit hex bytes `\xHH`. Unknown escape sequences keep their backslash.
+- Dollar-quoted heredocs (`$tag$raw text with 'quotes' and \backslashes\$tag$`, with any ASCII alphanumeric or underscore tag) read contents verbatim with no escape decoding or semicolon splitting.
+- Hex and binary byte literals (`x'48656C6C6F'`, `X'48656C6C6F'`, `b'01001000'`, `B'01001000'`) decode to raw bytes (`String`).
+
+### Boolean, null, and clock literals
+
+Unquoted `true` and `false` (case-insensitive) have type `Bool`, while quoted `"true"` refers to a column named `true`. `NULL` has type `Nullable(Nothing)`. The clock keywords `CURRENT_DATE` (`Date`) and `CURRENT_TIMESTAMP` (`DateTime`) evaluate against the statement clock.
+
+> Query bind parameters (`?`, `:param`, `@param`) are not supported by the lexer and return `SYNTAX_ERROR`.
+
+## Parser limits
+
+To avoid stack overflow and oversized ASTs, the parser enforces fixed limits and returns `SQL_LIMIT_EXCEEDED` when a query crosses any threshold:
+
+| Limit | Maximum | Applies to |
+|---|---|---|
+| Nesting depth (`MAX_PARSE_DEPTH`) | `32` | Nested parentheses, subqueries, expressions, and parenthesized joins |
+| Expression chain folds (`MAX_EXPR_DEPTH`) | `1000` | Left-associative binary operator folds at one precedence level |
+| Tables per `FROM` join (`MAX_JOIN_TABLES`) | `64` | Comma-joined or `JOIN`-linked tables in a single `FROM` clause |
+| Compound arms (`MAX_COMPOUND_SELECT_TERMS`) | `500` | `SELECT` cores chained with `UNION`, `INTERSECT`, or `EXCEPT` |

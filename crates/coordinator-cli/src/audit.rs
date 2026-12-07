@@ -1,7 +1,7 @@
 /*! Optional structured security audit, one JSON object per completed statement. */
 
-use crate::log::QueryId;
 use crate::CliResult;
+use crate::log::QueryId;
 use coordinator::ErrorCode;
 use std::fmt::Write as _;
 use std::fs::File;
@@ -124,8 +124,11 @@ pub(crate) fn authentication(
         .unwrap_or_default()
         .as_nanos();
     let mut line = String::with_capacity(192);
-    write!(line, "{{\"timestamp_ns\":{timestamp},\"event\":\"authentication\",\"interface\":")
-        .expect("writing JSON to a string");
+    write!(
+        line,
+        "{{\"timestamp_ns\":{timestamp},\"event\":\"authentication\",\"interface\":"
+    )
+    .expect("writing JSON to a string");
     quoted(&mut line, interface);
     line.push_str(",\"user\":");
     quoted(&mut line, user);

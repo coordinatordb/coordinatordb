@@ -1,0 +1,81 @@
+---
+title: "External Disk Spilling"
+template: guide
+difficulty: advanced
+description: "Configure max_sort_memory and max_group_by_memory so large ORDER BY and GROUP BY queries spill incrementally to disk instead of hitting OOM."
+language: en
+navigation:
+  group: "Performance Guides"
+  order: 59
+  label: "External Spilling"
+related:
+  - ./memory-and-spilling.mdx
+  - ../../operations/data-directory-layout.mdx
+  - ../../operations/configuration/query-settings.mdx
+  - ../../sql/system-tables/running-queries.mdx
+---
+
+# External Disk Spilling
+
+When an analytical query sorts or groups more data than fits in RAM, enable external disk spilling so CoordinatorDB streams intermediate runs and hash partitions through the OS temporary directory (`$TMPDIR/coordinatordb-tmp-<hash>/`) instead of failing with `QUERY_MEMORY_LIMIT_EXCEEDED` (`6001`).
+
+## Spill threshold settings
+
+| Setting | Default | Behavior |
+|---|---|---|
+| `max_sort_memory` | `0` (disabled) | When buffered sort blocks exceed this byte threshold, `ORDER BY` writes sorted runs to `$TMPDIR/coordinatordb-tmp-<hash>/coordinator-spill-*` and merges them incrementally. |
+| `max_group_by_memory` | `0` (disabled) | When `GROUP BY` hash state exceeds this byte threshold, CoordinatorDB spills hash partitions to `$TMPDIR/coordinatordb-tmp-<hash>/coordinator-spill-*` and aggregates each partition independently using dense states. |
+
+Configure server-wide defaults in `config.xml` or override them per session or query:
+
+```sql
+CREATE TABLE events (
+    id UInt64,
+    user_id UInt64
+) ENGINE = MergeColumns ORDER BY id;
+
+INSERT INTO events VALUES (1, 101), (2, 102), (3, 101);
+```
+
+```sql
+SELECT user_id, count()
+FROM events
+GROUP BY user_id
+ORDER BY count() DESC
+SETTINGS max_query_memory = 2147483648,
+         max_group_by_memory = 536870912,
+         max_sort_memory = 536870912;
+```
+
+::: sql-output
+| user_id | count() |
+| ---: | ---: |
+| 101 | 2 |
+| 102 | 1 |
+:::
+
+## How budgets and spilling interact
+
+```mermaid
+flowchart TD
+    accTitle: Hierarchical memory budgets and external spilling flow
+    accDescr: The process-wide max_server_memory budget tracks database caches, background maintenance, and every running query's max_query_memory budget. When ORDER BY or GROUP BY hits its spill threshold (capped at half of max_query_memory), it spills runs or hash partitions to the OS temporary directory ($TMPDIR/coordinatordb-tmp-<hash>/) instead of failing with QUERY_MEMORY_LIMIT_EXCEEDED.
+    Server("Server budget<br/>max_server_memory<br/>(exceed -> error 6002)")
+    Server --> Caches("Database caches<br/>part_cache_bytes +<br/>uncompressed_cache_bytes")
+    Server --> Maint("Background maintenance<br/>merges, mutations, TTL")
+    Server --> Query("Per-query budget<br/>max_query_memory<br/>(exceed -> error 6001)")
+    Query --> SpillCheck{"ORDER BY / GROUP BY<br/>spill threshold > 0?"}
+    SpillCheck -->|"No (0 = disabled)"| InRam("Keep all state in RAM<br/>up to max_query_memory")
+    SpillCheck -->|"Yes"| Cap("Cap operator buffer at<br/>min(threshold, max_query_memory / 2)")
+    Cap --> Disk[("Spill sorted runs / hash partitions<br/>$TMPDIR/coordinatordb-tmp-<hash>/coordinator-spill-*<br/>Merge incrementally & delete on finish")]
+```
+
+When both a spill threshold (`max_sort_memory` or `max_group_by_memory`) and `max_query_memory` are nonzero, CoordinatorDB caps the spilling operator's working buffer at `min(threshold, max_query_memory / 2)`. That leaves half of the query's hard memory limit free for merge buffers and sibling operators.
+
+Spill files are deleted as soon as each run finishes reading and when the statement completes, fails, or is cancelled. Any leftover spill files under `$TMPDIR/coordinatordb-tmp-<hash>/` from an abrupt crash are cleaned up automatically on server startup.
+
+Point your OS temporary directory (`TMPDIR` or `/tmp`) at fast SSD or NVMe storage with enough free space to hold temporary sort runs and hash partitions.
+
+::: tip Top-N queries avoid spilling
+`ORDER BY ... LIMIT N` uses a bounded Top-N heap when `N` is small, which keeps only `N` rows in memory and usually avoids spilling altogether.
+:::

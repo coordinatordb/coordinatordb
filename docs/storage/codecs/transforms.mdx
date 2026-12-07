@@ -1,0 +1,54 @@
+---
+title: "Pre-Compression Transforms"
+description: "Improve compression ratios on fixed-width columns using Delta, DoubleDelta, Gorilla, and T64 transforms."
+language: en
+navigation:
+  group: "Storage Architecture"
+  order: 46
+  label: "Pre-Compression Transforms"
+related:
+  - ./index.mdx
+  - ./compression.mdx
+  - ../engines/mergecolumns.mdx
+  - ../../sql/data-types/numeric.mdx
+---
+
+# Pre-Compression Transforms
+
+Pre-compression transforms rewrite sequences of fixed-width column values into byte patterns that compress better before an outer compression codec (`NONE`, `LZ4`, or `ZSTD`) runs. Every transform in CoordinatorDB is strictly lossless: floating-point bit patterns (including `-0.0` and NaN payloads) and integer boundary values round-trip identically.
+
+## Quick example
+
+```sql
+CREATE TABLE sensor_metrics (
+    ts DateTime64(3) CODEC(DoubleDelta, LZ4),
+    seq UInt64 CODEC(Delta, ZSTD(3)),
+    sensor_id UInt32 CODEC(T64, LZ4),
+    voltage Float64 CODEC(Gorilla, LZ4)
+)
+ENGINE = MergeColumns
+ORDER BY (sensor_id, ts);
+```
+
+## Available transforms
+
+All four transforms take no arguments (element width comes from the column's physical type) and are matched case-insensitively.
+
+| Transform | Allowed Element Widths | Best Data Pattern | How It Works |
+|---|---|---|---|
+| `Delta` | `1`, `2`, `4`, `8`, `16` bytes | Steadily increasing or decreasing integers, counters, IDs | Replaces each value with its wrapping first-order difference from the previous value (`v[i] - v[i - 1]`). |
+| `DoubleDelta` | `1`, `2`, `4`, `8`, `16` bytes | Periodic timestamps, regular time-series grids, monotonic sequences with near-constant step | Computes the wrapping difference of consecutive deltas (`(v[i] - v[i - 1]) - (v[i - 1] - v[i - 2])`). Regular intervals collapse to zeros. |
+| `T64` | `1`, `2`, `4`, `8`, `16` bytes | Bounded integers or enum/date values whose min-max spread per block is much narrower than the column width | Subtracts the block minimum (`base`) from every element and packs each difference into only the minimum number of whole bytes needed for the block's largest difference. |
+| `Gorilla` | `4` or `8` bytes (designed for `Float32`, `Float64`) | Smoothly varying or repeated floating-point telemetry and metrics | XORs each element with the previous element and stores only the minimal non-zero trailing byte prefix per value (`0` bytes for exact repeats). |
+
+## Chaining rules
+
+Place 1 to 8 transforms before a final compression codec inside `CODEC(...)`, such as `CODEC(Delta, ZSTD(3))` or `CODEC(T64, NONE)`. On write, transforms run left to right and the outer codec compresses the result. On read, CoordinatorDB verifies the checksum, decompresses the block, and inverts the transforms right to left.
+
+Because `T64` and `Gorilla` shrink payloads on their own, pairing them with `NONE` (`CODEC(T64, NONE)` or `CODEC(Gorilla, NONE)`) saves disk space with minimal CPU cost. `Delta` and `DoubleDelta` keep the same byte length as the input, so pair them with `LZ4` or `ZSTD`.
+
+`Delta`, `DoubleDelta`, and `T64` support fixed-width columns of `1`, `2`, `4`, `8`, or `16` bytes: `Int8` through `Int128`, `UInt8` through `UInt128`, `Bool`, `Date`, `Date32`, `DateTime`, `DateTime64`, `Time`, `Time64`, `Interval` (8 bytes), `Decimal32`/`64`/`128`, `UUID`, `IPv4`, `IPv6`, `Enum8`, `Enum16`, `BFloat16`, `Float32`, `Float64`, and `FixedString(1|2|4|8|16)`. 32-byte fixed-width types (`Int256`, `UInt256`, `Decimal256`) are rejected by all transforms and can only use outer block compression codecs. `Gorilla` accepts any `4`- or `8`-byte fixed-width column (failing with `INVALID_DEFINITION` for other widths) and is designed for `Float32` and `Float64`.
+
+For `Nullable(T)` columns, transforms run on the value stream of `T`, while the null bitmap is compressed with the outer codec alone.
+
+> When a column declares an explicit `CODEC(...)`, CoordinatorDB runs that transform chain and outer codec instead of automatic numeric progression packing.

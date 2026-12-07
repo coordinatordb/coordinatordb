@@ -1,0 +1,120 @@
+---
+title: "Row Order and Sorting Guarantees"
+description: "Understand why physical sorting keys do not guarantee SELECT output order without an explicit ORDER BY."
+language: en
+navigation:
+  group: "SQL Reference"
+  order: 64
+  label: "Order Preservation"
+related:
+  - ../query-syntax/orderby.mdx
+  - ../indexes/primary-key.mdx
+  - ../query-syntax/setops.mdx
+  - ../../storage/engines/mergecolumns.mdx
+  - ../statements/set.mdx
+---
+
+# Row Order and Sorting Guarantees
+
+A `SELECT` query without a top-level `ORDER BY` clause has no guaranteed row order. Even on a `MergeColumns` table with an `ORDER BY` sorting key, rows returned without an explicit `ORDER BY` can come back in different orders from one execution to the next.
+
+## Example
+
+```sql
+CREATE TABLE events (
+    id UInt64,
+    source String,
+    amount Int64
+)
+ORDER BY id;
+
+-- Two separate inserts create two separate parts
+INSERT INTO events VALUES (10, 'web', 120), (20, 'web', 250);
+INSERT INTO events VALUES (5, 'app', 80), (15, 'app', 190);
+```
+
+```sql
+-- Order is NOT guaranteed: parts may be read in any order
+SELECT id, source FROM events;
+```
+
+::: sql-output
+| id | source |
+| ---: | --- |
+| 10 | web |
+| 20 | web |
+| 5 | app |
+| 15 | app |
+:::
+
+```sql
+-- Order IS guaranteed
+SELECT id, source FROM events ORDER BY id;
+```
+
+::: sql-output
+| id | source |
+| ---: | --- |
+| 5 | app |
+| 10 | web |
+| 15 | app |
+| 20 | web |
+:::
+
+## Why physical sorting keys do not guarantee result order
+
+A table's `ORDER BY` sorting key orders rows within each individual disk part so sparse primary-key pruning and columnar compression work well. It does not guarantee global query output order:
+
+1. Each `INSERT` batch creates a new immutable part in `MergeColumns`. Background merges combine parts asynchronously, so active parts can have overlapping key ranges until merges finish.
+2. Scans on both `MergeColumns` and `Memory` split into parallel tasks controlled by `max_workers` and `merge_min_rows_per_task`. Worker threads finish and emit blocks in whatever order the scheduler runs them.
+3. `Memory` tables have no sorting key at all, and background compaction or sparse rewrites can reorganize block layouts.
+
+## Rules across clauses
+
+| Context | Ordering guarantee |
+|---|---|
+| `SELECT ... FROM t` (no `ORDER BY`) | Unspecified. Output order can change across runs, merges, or `max_workers` settings. |
+| `SELECT ... FROM t ORDER BY k` | Guaranteed total order by `k`, with optional `ASC`/`DESC`, `NULLS FIRST`/`NULLS LAST`, and `COLLATE 'locale'`. |
+| `SELECT ... ORDER BY k LIMIT n` | Guaranteed top-`n` rows under `k`. Equal `k` values break ties arbitrarily unless you add a tie-breaker column to `ORDER BY`. |
+| `GROUP BY` without `ORDER BY` | Group output order is unspecified. Add `ORDER BY` to sort aggregated results. |
+| `a UNION ALL b ORDER BY x` | `ORDER BY x` applies only to arm `b`. Wrap the set operation in a subquery (`SELECT * FROM (a UNION ALL b) ORDER BY x`) to sort the combined output. |
+| Order-sensitive aggregates and parallel execution | Under parallel execution (`max_workers != 1`), floating-point `sum` and `avg` can differ in their least-significant bits due to fold order. Order-sensitive aggregates (such as `group_concat`) and `DISTINCT` aggregates fold on the statement thread. |
+
+## Writing deterministic queries
+
+Include an explicit `ORDER BY` with tie-breaker columns whenever output order matters, especially for `LIMIT` / `OFFSET` pagination and tests:
+
+```sql
+SELECT id, source, amount
+FROM events
+ORDER BY amount DESC, id ASC
+LIMIT 2 OFFSET 1;
+```
+
+::: sql-output
+| id | source | amount |
+| ---: | --- | ---: |
+| 15 | app | 190 |
+| 10 | web | 120 |
+:::
+
+To sort the combined result of a `UNION ALL` or `UNION DISTINCT`, put `ORDER BY` on an outer `SELECT`:
+
+```sql
+SELECT id, source
+FROM (
+    SELECT id, source FROM events WHERE source = 'web'
+    UNION ALL
+    SELECT id, source FROM events WHERE source = 'app'
+)
+ORDER BY id;
+```
+
+::: sql-output
+| id | source |
+| ---: | --- |
+| 5 | app |
+| 10 | web |
+| 15 | app |
+| 20 | web |
+:::

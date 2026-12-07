@@ -1,0 +1,50 @@
+---
+title: "system.placement_policies"
+description: "Inspect configured storage placement policies, volumes, and disk assignments."
+language: en
+navigation:
+  group: "System Tables"
+  order: 178
+  label: "system.placement_policies"
+related:
+  - ./storage-targets.mdx
+  - ../../operations/disks-and-policies.mdx
+  - ../../storage/ttl.mdx
+  - ./index.mdx
+---
+
+# system.placement_policies
+
+`system.placement_policies` lists every configured storage placement policy, its volumes, and the ordered list of disks assigned to each volume. Tables select a policy using the `storage_policy` table setting, and TTL `MOVE` rules target disks or volumes defined in the policy.
+
+## Examples
+
+List all storage placement policies and their disks:
+
+```sql
+SELECT placement_policy, placement_volume, disk_names
+FROM system.placement_policies
+ORDER BY placement_policy, placement_volume;
+```
+
+::: sql-output
+| placement_policy | placement_volume | disk_names |
+| --- | --- | --- |
+| default | default | `['default']` |
+:::
+
+Check volumes for a specific policy:
+
+```sql
+SELECT placement_volume, disk_names
+FROM system.placement_policies
+WHERE placement_policy = 'tiered';
+```
+
+## Columns
+
+| Column | Type | Description |
+| --- | --- | --- |
+| `placement_policy` | `String` | Name of the configured storage placement policy (for example, `default`). Filters on this column are applied post-scan in memory. |
+| `placement_volume` | `String` | Name of the volume within the placement policy. |
+| `disk_names` | `Array(String)` | Ordered list of disk names belonging to this volume (each matching `system.storage_targets.disk_name`). |

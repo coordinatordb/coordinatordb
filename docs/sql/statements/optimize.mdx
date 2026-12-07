@@ -1,0 +1,52 @@
+---
+title: "OPTIMIZE TABLE Statement"
+description: "Trigger explicit part merges, TTL evaluation, or Memory journal compaction with OPTIMIZE TABLE [FINAL]."
+language: en
+navigation:
+  group: "SQL Statements"
+  order: 81
+  label: "OPTIMIZE TABLE"
+related:
+  - ./system.mdx
+  - ../../storage/engines/mergecolumns.mdx
+  - ../../storage/engines/memory.mdx
+  - ../../storage/ttl.mdx
+---
+
+# OPTIMIZE TABLE Statement
+
+The `OPTIMIZE TABLE` statement runs a table engine's maintenance immediately instead of waiting for background scheduling.
+
+## Examples
+
+Create a sample table and run a bounded maintenance pass:
+
+```sql
+CREATE TABLE events (
+    id UInt64,
+    kind String
+) ORDER BY id;
+
+OPTIMIZE TABLE events;
+```
+
+Force a full merge and lifecycle rewrite of all active parts:
+
+```sql
+OPTIMIZE TABLE events FINAL;
+```
+
+## Syntax
+
+```sql
+OPTIMIZE TABLE [database.]table_name [FINAL]
+```
+
+## Engine behavior
+
+| Engine | Without `FINAL` | With `FINAL` |
+| --- | --- | --- |
+| `MergeColumns` | Merges eligible parts chosen by the merge selector | Rewrites all active parts into one merged part, applying pending mutations and evaluating due `TTL` rules |
+| `Memory` | Rewrites sparse blocks containing deleted rows and compacts `memory.bin` | Rewrites sparse blocks, evaluates due `TTL` rules, and compacts the live base snapshot into `memory.bin` |
+
+> If background merges were paused with [`SYSTEM STOP MERGES`](./system.mdx), `OPTIMIZE TABLE` fails with `MERGES_STOPPED` until merges are started again.

@@ -1,0 +1,61 @@
+---
+title: "Clients and Interfaces"
+description: "Choose between the CLI console, browser Playground, HTTP API, native TCP protocol, and the embedded Rust API."
+language: en
+navigation:
+  group: "Clients & Interfaces"
+  order: 4
+  label: "Clients & Interfaces"
+related:
+  - ./connecting.mdx
+  - ./cli/index.mdx
+  - ./playground/index.mdx
+  - ./http/index.mdx
+  - ./rust-api.mdx
+  - ./mcp.mdx
+  - ../operations/server/wire-protocol.mdx
+---
+
+# Clients and Interfaces
+
+You can talk to a running CoordinatorDB server through the interactive CLI console, non-interactive CLI batch mode, the built-in browser Playground, or the HTTP API. Every client interface runs against the same SQL engine, catalog, and `users.xml` authentication and authorization rules. Rust applications can also embed CoordinatorDB in process without a network listener through the [Embedded Rust API](./rust-api.mdx) (`coordinator::Connection`).
+
+## Choosing an interface
+
+| Interface | Transport | Default endpoint | Session state | Default output | Best for |
+| --- | --- | --- | --- | --- | --- |
+| [CLI Console](./cli/index.mdx) | Native TCP (optional TLS) | `127.0.0.1:24700` | Stateful | `table` with summary | Interactive querying, Tab completion, `help`, `\G` |
+| [CLI Batch](./cli/index.mdx) | Native TCP (optional TLS) | `127.0.0.1:24700` | Stateful per invocation | `tsv` (undecorated) | Shell scripts, ETL pipelines, streaming stdin `INSERT` |
+| [Playground](./playground/index.mdx) | HTTP + WebSocket over native PTY | `http://127.0.0.1:24702/play` | Stateful per tab | `table` with summary | Browser exploration, multi-tab consoles, drag-and-drop file import |
+| [HTTP API](./http/index.mdx) | Loopback HTTP/1.1 | `http://127.0.0.1:24702/` | Stateless per request | `tsv` | `curl`, services behind a reverse proxy, streaming exports and inserts |
+| [Embedded Rust API](./rust-api.mdx) | In-process Rust crate (`coordinator`) | Local directory or in-memory | Stateful per `Connection` | Typed `QueryResult` / `QueryStream` | Rust apps, zero-network analytics, custom servers, unit tests |
+
+## Stateful sessions and stateless requests
+
+Native TCP sessions (used by `coordinator-db client`, batch mode, and Playground tabs) keep session state across statements on the same connection: the current database selected with `USE`, session settings set with `SET`, and `TEMPORARY` tables.
+
+HTTP requests run on a pool of worker threads that reset their SQL session before each request. Nothing carries over between HTTP requests, so pass `?database=<name>` and per-statement `SETTINGS` on every request that needs them.
+
+## Native TCP wire protocol
+
+The CLI client and Playground talk to `coordinator-db serve` over CoordinatorDB's binary length-prefixed native TCP protocol (protocol version `12`). The protocol supports:
+
+- Authenticated `HELLO` handshakes with per-session database selection
+- Optional TLS encryption (`?tls=true`, with optional `?tls_ca=<path>`) before `HELLO`
+- Typed `RowBinary` result sets rendered on the client in any of the 18 output formats
+- Chunked streaming `INSERT` frames for formatted payloads larger than `max_message_size`
+- Server-backed Tab completion requests
+- Server-backed interactive command history stored in `system.client_history`
+
+## In this section
+
+::: cards
+
+- [Connecting to CoordinatorDB](./connecting.mdx)
+- [CLI Client](./cli/index.mdx)
+- [Browser Playground](./playground/index.mdx)
+- [HTTP Interface](./http/index.mdx)
+- [Embedded Rust API](./rust-api.mdx)
+- [MCP Documentation Server & AI Exports](./mcp.mdx)
+
+:::

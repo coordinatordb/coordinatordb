@@ -1,0 +1,104 @@
+---
+title: "Securing Production Deployments with RBAC, TLS, and Reverse Proxies"
+template: guide
+difficulty: advanced
+description: "Harden CoordinatorDB for production with least-privilege roles in users.xml, SHA-256 credentials, native TCP TLS, HTTPS reverse proxies, and audit logging."
+language: en
+navigation:
+  group: "Production Guides"
+  order: 64
+  label: "Security, RBAC & TLS"
+related:
+  - ../../operations/server/rbac.mdx
+  - ../../operations/server/security.mdx
+  - ../../operations/server/tls.mdx
+  - ../../operations/server/reverse-proxy.mdx
+  - ../../operations/logging.mdx
+---
+
+# Securing Production Deployments with RBAC, TLS, and Reverse Proxies
+
+Out of the box, `coordinator-db serve` binds to loopback (`127.0.0.1`) so local development is frictionless. Before exposing a server to other hosts or application tiers, apply four layers of defense: **native TCP TLS**, **loopback-only HTTP behind an HTTPS reverse proxy**, **hashed credentials**, and **least-privilege RBAC roles** in `users.xml`.
+
+## Step 1: Encrypt native TCP traffic in `config.xml`
+
+Enable `<tls>` so protocol version 12 wraps every connection in TLS before the `HELLO` handshake—preventing credentials and SQL from crossing the network in plaintext:
+
+```xml
+<coordinator>
+  <host>0.0.0.0</host>
+  <port>24700</port>
+  <users_config>users.xml</users_config>
+
+  <tls>
+    <enabled>true</enabled>
+    <certificate>certs/server-cert.pem</certificate>
+    <private_key>certs/server-key.pem</private_key>
+  </tls>
+</coordinator>
+```
+
+The built-in HTTP/Playground listener intentionally binds only to loopback (`127.0.0.1`, `::1`, or `localhost`). To serve HTTP API or `/play` traffic remotely over HTTPS, terminate TLS at a reverse proxy (such as Nginx or Caddy) forwarding to `http://127.0.0.1:24702`.
+
+## Step 2: Define least-privilege roles in `users.xml`
+
+Create focused roles instead of sharing a single superuser account. Hash each password as `password_sha256_hex`:
+
+```bash
+printf '%s' 'replace-with-strong-secret' | sha256sum
+```
+
+Start with a minimal read-only role and user in `users.xml` (see [Role-Based Access Control](../../operations/server/rbac.mdx) for all nine privilege tags):
+
+```xml
+<coordinator>
+  <roles>
+    <analyst_ro>
+      <select>
+        <table>default.telemetry</table>
+        <dictionary>default.country_lookup</dictionary>
+      </select>
+    </analyst_ro>
+  </roles>
+
+  <users>
+    <bi_reader>
+      <password_sha256_hex>YOUR_READER_SHA256_HEX</password_sha256_hex>
+      <roles>
+        <role>analyst_ro</role>
+      </roles>
+    </bi_reader>
+  </users>
+</coordinator>
+```
+
+::: warning Watch subtle privilege boundaries
+- `CHANGE TABLE ... UPDATE` and `CHANGE TABLE ... DELETE` require `<change>`, not `<update>` or `<delete>`.
+- `TRUNCATE TABLE` requires `<delete>`.
+- `RENAME TABLE` requires `<change>` on the source table and `<create>` on the target name.
+- `KILL MUTATION` requires wildcard `<table>*.*</table>` under `<system>`.
+- An empty `<roles/>` element denies every object privilege cleanly, whereas omitting `<roles>` altogether grants unrestricted non-`SELECT` privileges.
+:::
+
+## Step 3: Verify connections and denied access
+
+Connect over TLS with `--ask-password` so secrets never enter shell history or process arguments:
+
+```bash
+# Public CA certificate
+coordinator-db client 'coordinatordb://bi_reader@db.example.com:24700/default?tls=true' --ask-password
+
+# Private CA or self-signed certificate
+coordinator-db client 'coordinatordb://bi_reader@127.0.0.1:24700/default?tls=true&tls_ca=certs/ca-cert.pem' --ask-password
+```
+
+Test that `bi_reader` can read `telemetry` and `dictionary('country_lookup')`, while any unauthorized `INSERT` or `DROP TABLE` is rejected with `ACCESS_DENIED` (`1106`, HTTP `403`). Authenticated users keep read access to `system.*` introspection tables so monitoring tools continue working.
+
+## Step 4: Keep an audit trail
+
+Enable structured server logging in `config.xml` and ship logs to your SIEM or log aggregator. Review authentication failures and `ACCESS_DENIED` (`1106`) spikes alongside `system.errors` to spot misconfigured services or credential probing early.
+
+## Next steps
+
+- Prepare for human mistakes and hardware failures with [Disaster Recovery with Offline Backups and Point-in-Time Restore](./backup-and-pitr-recovery.mdx).
+- Review full XML server options in [Server Config (config.xml)](../../operations/configuration/server.mdx).

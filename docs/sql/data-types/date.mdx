@@ -1,0 +1,73 @@
+---
+title: "Date Types"
+description: "Store calendar dates using Date and extended-range Date32."
+language: en
+navigation:
+  group: "SQL Data Types"
+  order: 107
+  label: "Date"
+related:
+  - ./datetime.mdx
+  - ./time.mdx
+  - ./interval.mdx
+  - ../functions/date-and-time.mdx
+---
+
+# Date Types
+
+CoordinatorDB has two calendar date types with no time-of-day component or time zone: `Date` (2 bytes) for modern dates and `Date32` (4 bytes) for the full 4-digit year calendar.
+
+## Comparison of `Date` and `Date32`
+
+| Type | Width | Storage Representation | Valid Range | Default Value |
+| --- | --- | --- | --- | --- |
+| `Date` | 2 bytes (`UInt16`) | Days since `1970-01-01` | `1970-01-01` to `2149-06-06` | `1970-01-01` |
+| `Date32` | 4 bytes (`Int32`) | Signed days since `1970-01-01` | `0000-01-01` to `9999-12-31` | `1900-01-01` |
+
+Both type names match case-insensitively and take no arguments.
+
+> `Date32` defaults to `1900-01-01`, not `1970-01-01`.
+
+## Examples
+
+```sql
+CREATE TABLE events (
+    id UInt64,
+    event_date Date,
+    birth_date Date32
+) ORDER BY id;
+
+INSERT INTO events VALUES
+    (1, '2026-03-15', '1955-08-12'),
+    (2, '2026-04-01', '1990-11-30');
+```
+
+```sql
+SELECT
+    event_date,
+    event_date + INTERVAL 7 DAY AS next_week,
+    birth_date
+FROM events
+ORDER BY id;
+```
+
+::: sql-output
+| event_date | next_week | birth_date |
+| --- | --- | --- |
+| 2026-03-15 | 2026-03-22 | 1955-08-12 |
+| 2026-04-01 | 2026-04-08 | 1990-11-30 |
+:::
+
+## Parsing, formatting, and saturation rules
+
+Both `Date` and `Date32` format as `YYYY-MM-DD`. Text parsers accept `YYYY<sep>M[M]<sep>D[D]` with any non-digit separator, compact `YYYYMMDD`, or a timestamp like `YYYY-MM-DD hh:mm:ss[.fff...]` (discarding the time portion).
+
+Out-of-range and rollover handling works as follows:
+
+- A day past the end of its month rolls forward into the next month, so `'2024-02-30'` parses as `2024-03-01`.
+- A month outside `1..=12` or a day outside `1..=31` falls back to the type's invalid-date value (`1970-01-01` for `Date`, `1900-01-01` for `Date32`).
+- Under `CAST` or `to_date`, values outside `Date`'s range saturate to `1970-01-01` or `2149-06-06`. Use `checked_cast`, `to_date_or_null`, or `to_date32_or_null` when you want strict error or `NULL` handling.
+
+When converting from numbers, `to_date(n[, tz])` and `to_date32(n[, tz])` treat small numbers in the day-number range as day offsets, and larger numbers as Unix timestamps converted to a calendar date in the optional IANA time zone (or UTC).
+
+`Date` and `Date32` cannot be compared directly with integers (`ILLEGAL_TYPE_OF_ARGUMENT`); compare them with dates, timestamps, or date strings. Mixing `Date` and `Date32` widens to `Date32`. Mixing `Date` with `DateTime` widens to `DateTime`, while mixing `Date32` with `DateTime` widens to `DateTime64(0)`. Neither `Date` nor `Date32` has a common supertype with `Time` or `Time64`.

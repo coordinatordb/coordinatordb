@@ -1,0 +1,108 @@
+---
+title: "CREATE VIEW Statement"
+description: "Create a stored SQL view with preserved creation-database name resolution."
+language: en
+navigation:
+  group: "SQL Statements"
+  order: 74
+  label: "CREATE VIEW"
+related:
+  - ./select.mdx
+  - ./drop.mdx
+  - ./show.mdx
+  - ./describe.mdx
+  - ./rename-table.mdx
+---
+
+# CREATE VIEW Statement
+
+The `CREATE VIEW` statement registers a named `SELECT` query in the catalog. Views store no data rows of their own; querying a view runs its stored definition against the statement's current snapshot.
+
+## Examples
+
+Create a view over a filtered table:
+
+```sql
+CREATE TABLE users (
+    id UInt64,
+    name String,
+    active Bool
+) ORDER BY id;
+
+INSERT INTO users VALUES
+    (1, 'Alice', true),
+    (2, 'Bob',   false),
+    (3, 'Carol', true);
+
+CREATE VIEW active_users AS
+SELECT id, name
+FROM users
+WHERE active = true;
+
+SELECT * FROM active_users ORDER BY id;
+```
+
+::: sql-output
+| id | name |
+| ---: | --- |
+| 1 | Alice |
+| 3 | Carol |
+:::
+
+Create a view with explicit output column names and `IF NOT EXISTS`:
+
+```sql
+CREATE TABLE sales (
+    region String,
+    amount Int64
+) ORDER BY region;
+
+INSERT INTO sales VALUES
+    ('US', 120),
+    ('US',  80),
+    ('EU', 250);
+
+CREATE VIEW IF NOT EXISTS region_totals (region, orders, total) AS
+SELECT region, count(), sum(amount)
+FROM sales
+GROUP BY region;
+
+SELECT * FROM region_totals ORDER BY region;
+```
+
+::: sql-output
+| region | orders | total |
+| --- | ---: | ---: |
+| EU | 1 | 250 |
+| US | 2 | 200 |
+:::
+
+## Syntax
+
+```sql
+CREATE VIEW [IF NOT EXISTS] [database.]view_name [(column1 [, column2, ...])]
+AS SELECT ...
+```
+
+| Clause | Description |
+|---|---|
+| `IF NOT EXISTS` | Succeeds silently if a table or view with the same name already exists in the target database. Without it, a collision fails with `OBJECT_ALREADY_EXISTS`. |
+| `[database.]view_name` | Name of the view. Cannot collide with an existing table or view in the same database. |
+| `(column1, ...)` | Optional list of output column names. When provided, its length must match the number of columns produced by the `SELECT` query. |
+| `AS SELECT ...` | Any valid `SELECT` query, including `WITH` CTEs, joins, aggregations, window functions, and set operations. Trailing `SETTINGS` clauses are not accepted inside a view body. |
+
+## Name resolution and lifecycle rules
+
+`CREATE VIEW` binds and validates the query before persisting metadata, so referencing nonexistent tables or columns fails right away.
+
+Unqualified table names inside a view bind to the session's active database at the time `CREATE VIEW` runs. That binding stays fixed even if you create the view inside another database (for example, `USE app; CREATE VIEW reporting.v AS SELECT * FROM users;`) or move it later with `RENAME TABLE`. A view whose query reads no tables (such as `CREATE VIEW one AS SELECT 1 AS n`) continues to work even if its creation database is later dropped.
+
+- `CREATE TEMPORARY VIEW` is not supported and returns `SYNTAX_ERROR`.
+- Views are read-only; `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `OPTIMIZE`, and `CHANGE TABLE` are refused on views.
+- If a table referenced by a view is dropped later, querying or running `DESCRIBE` on the view fails with `UNKNOWN_TABLE`.
+
+## Inspecting views
+
+- Run `SHOW CREATE VIEW [database.]view_name` to print the stored definition.
+- Run `DESCRIBE [database.]view_name` to list the view's inferred output columns and types.
+- Run `EXISTS VIEW [database.]view_name` to check whether a view exists.

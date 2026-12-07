@@ -1,0 +1,97 @@
+---
+title: "Type Conversion and Supertypes"
+description: "Understand implicit supertype resolution, explicit CAST, and checked_cast conversion rules."
+language: en
+navigation:
+  group: "SQL Data Types"
+  order: 126
+  label: "Typecasting"
+related:
+  - ../expressions/cast.mdx
+  - ../functions/type-conversion.mdx
+  - ./index.mdx
+  - ./variant.mdx
+---
+
+# Type Conversion and Supertypes
+
+CoordinatorDB converts types explicitly via `CAST`, `::`, `checked_cast`, and typed `to_*` functions, and computes implicit common types using least supertype rules whenever a SQL construct combines multiple expressions into one column.
+
+## Explicit conversion forms
+
+| SQL Form | Out-of-Range Numbers | Unparseable / Invalid Value | Result Type |
+| --- | --- | --- | --- |
+| `CAST(x AS T)` / `CAST(x, 'T')` / `x::T` | Wraps integers, truncates floats, saturates `Date`/`DateTime` | Error | `T` |
+| `to_<type>(x)` (e.g., `to_int32(x)`) | Same as `CAST` | Error | `T` |
+| `checked_cast(x, 'T')` | Error (`CANNOT_CONVERT_TYPE`) | Error | `T` |
+| `checked_cast_or_null(x, 'T')` | `NULL` | `NULL` | `Nullable(T)` |
+| `checked_cast_or_default(x, 'T'[, default])` | Default value | Default value | `T` |
+| `to_<type>_or_null(str)` | `NULL` | `NULL` | `Nullable(T)` |
+| `to_<type>_or_zero(str)` | `T`'s default value | `T`'s default value | `T` |
+
+> When `::` is applied directly to a literal, CoordinatorDB parses the literal's source text as the target type instead of converting from the literal's inferred type. For example, `-1::UInt8` behaves like `CAST('-1' AS UInt8)` and fails to parse as unsigned, whereas `CAST(-1 AS UInt8)` converts `Int8(-1)` and wraps to `255`.
+
+### Examples
+
+```sql
+-- Standard CAST wraps overflow; checked_cast_or_null returns NULL
+SELECT
+    CAST(300 AS UInt8) AS wrapped,
+    checked_cast_or_null(300, 'UInt8') AS safe_null,
+    checked_cast_or_default('abc', 'UInt32', 0::UInt32) AS fallback;
+```
+
+::: sql-output
+| wrapped | safe_null | fallback |
+| ---: | ---: | ---: |
+| 44 | NULL | 0 |
+:::
+
+### Conversion errors and `INSERT` behavior
+
+- Pairs with no supported conversion (such as `UInt8` to `Array(String)` or `UUID` to `Int32`) fail immediately at plan time with `CANNOT_CONVERT_TYPE` in every mode.
+- The target type of `checked_cast_or_null` and `checked_cast_or_default` must be able to hold `NULL` (or be a `Tuple` of such types). Passing `Array(Int8)` or `Map(...)` raises `ILLEGAL_TYPE_OF_ARGUMENT`.
+- When `INSERT` writes a `Nullable` source into a non-nullable column of type `T`, `NULL` values become `T`'s default value (`0`, `''`, and so on). Non-`NULL` conversion errors still fail the `INSERT`.
+- Casting a string into `Nullable(Int32)` turns unparseable strings into `NULL` instead of failing. Casting `NULL` into a non-nullable target fails with `CANNOT_CONVERT_TYPE`.
+
+## Implicit supertype resolution
+
+Whenever SQL must pick a single type for several inputs (such as `CASE`, `if`, `multiIf`, `coalesce`, array literals `[a, b]`, `VALUES` columns, `USING` join keys, and compound set operations like `UNION ALL`, `INTERSECT`, and `EXCEPT`), CoordinatorDB resolves the least supertype in this priority order:
+
+1. Equal types (including storage-equivalent domains such as `Bool` with `UInt8`, `Point` with `Tuple(Float64, Float64)`, or `DateTime` with different time zones) keep the first input's type.
+2. `Dynamic` absorbs every other type and keeps the maximum `max_types`.
+3. `Nothing` (for example, `[]` as `Array(Nothing)`) adds no constraint and drops out.
+4. `Array`, `Tuple`, and `Map` inputs must belong to the same container family and resolve recursively element by element. For `Tuple`, matching field names are preserved; differing names produce an unnamed tuple.
+5. `LowCardinality` is preserved only when every input is `LowCardinality`; otherwise it is unwrapped.
+6. If any input is `Nullable` (including `NULL` as `Nullable(Nothing)`), the common inner type is wrapped in `Nullable`, unless the common type is already `Variant` or `Dynamic`.
+7. `JSON` requires all inputs to be `JSON`; typed paths and skip rules intersect, and dynamic limits take the maximum.
+8. Scalar types resolve by family:
+   - Any mix of `String`, `FixedString(N)`, `Enum8`, and `Enum16` widens to `String`.
+   - Temporal types widen as follows: `Date` + `Date32` -> `Date32`; `Date` + `DateTime` -> `DateTime`; `Date32` + `DateTime` -> `DateTime64(0)`; any mix with `DateTime64(P)` -> `DateTime64` at the highest precision `P`; `Time` + `Time64(P)` -> `Time64(P)`. `Date`/`Date32` and `Time`/`Time64` have no common supertype.
+   - `Decimal` combines with other `Decimal` types and integers up to 64 bits (`Bool` as `UInt8`) by taking the maximum scale and widening precision up to 76 digits (`Decimal32`/`64`/`128`/`256`).
+   - Numeric types pick the smallest integer or float holding every input losslessly. Mixing signed and unsigned integers of the same width widens to the next signed width (for example, `UInt8` + `Int8` -> `Int16` and `Int128` + `UInt128` -> `Int256`), except that `Int64` + `UInt64` (128-bit integers are not chosen implicitly) and `Int256` + `UInt256` have no lossless common supertype. Mixing floats with integers uses the smallest float whose mantissa fits (`BFloat16` 8 bits, `Float32` 24 bits, `Float64` 53 bits; 64-bit integers + floats have no lossless supertype).
+   - Fixed intervals (`Nanosecond`..`Week`) resolve to the finest unit, calendar intervals (`Month`..`Year`) resolve to the finest unit, and fixed and calendar intervals do not mix.
+
+### Strict mode vs. `Variant` mode
+
+When no single lossless supertype exists (for example, `Int64` and `String`, or `Int64` and `UInt64`), resolution depends on context:
+
+- `Variant` mode (used by `CASE`, `if`, `multiIf`, array literals `[1, 'a']`, and `UNION` / `INTERSECT` / `EXCEPT`) falls back to `Variant(...)` containing the input types, up to 255 distinct members.
+- Strict mode (used by `VALUES` columns, `USING` / `NATURAL` join keys, and strict comparisons) fails with `NO_COMMON_TYPE`; add an explicit `CAST` to pick the target type.
+
+```sql
+SELECT
+    toTypeName([1, 300]) AS widened_array,
+    toTypeName([1, 'a']) AS variant_array,
+    toTypeName(if(true, to_int8(1), to_uint8(1))) AS signed_unsigned;
+```
+
+::: sql-output
+| widened_array | variant_array | signed_unsigned |
+| --- | --- | --- |
+| Array(UInt16) | Array(Variant(String, UInt8)) | Int16 |
+:::
+
+### Narrowest common subtype
+
+Operations such as `array_intersect` use narrowest common subtype resolution instead of supertype resolution: they pick the narrowest numeric width, drop `LowCardinality`, and keep `Nullable` only when every input array has nullable elements.

@@ -289,11 +289,8 @@ impl SqlEngine {
             let complete = ran.is_err() || !deferred;
             if complete {
                 if status.recovery_dirty()
-                    && let Err(error) = journal.commit(
-                        self.session.files(),
-                        group,
-                        status.recovery_sync(),
-                    )
+                    && let Err(error) =
+                        journal.commit(self.session.files(), group, status.recovery_sync())
                     && ran.is_ok()
                 {
                     ran = Err(error);
@@ -341,7 +338,11 @@ impl SqlEngine {
             self.rt.set_query_settings(session);
             return Err(error);
         }
-        if self.rt.query_status().is_some_and(|status| status.recovery_group() == 0) {
+        if self
+            .rt
+            .query_status()
+            .is_some_and(|status| status.recovery_group() == 0)
+        {
             let group = self
                 .session
                 .files()

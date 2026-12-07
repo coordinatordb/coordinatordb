@@ -1,0 +1,406 @@
+{
+  "sections": {
+    "manual": {
+      "groups": [
+        {
+          "group": "Introduction",
+          "pages": [
+            "overview",
+            {
+              "group": "Get Started",
+              "page": "get-started/index",
+              "expanded": true,
+              "pages": [
+                "get-started/installation",
+                "get-started/quickstart",
+                "get-started/architecture",
+                "get-started/tutorial",
+                "get-started/dialect-differences"
+              ]
+            },
+            "changelog"
+          ]
+        },
+        {
+          "group": "Clients & Interfaces",
+          "pages": [
+            "clients/index",
+            "clients/connecting",
+            {
+              "group": "CLI Client",
+              "page": "clients/cli/index",
+              "pages": [
+                "clients/cli/arguments",
+                "clients/cli/commands",
+                "clients/cli/editing",
+                "clients/cli/autocomplete",
+                "clients/cli/output-formats"
+              ]
+            },
+            {
+              "group": "Browser Playground",
+              "page": "clients/playground/index",
+              "pages": [
+                "clients/playground/datasets",
+                "clients/playground/import",
+                "clients/playground/embedding"
+              ]
+            },
+            {
+              "group": "HTTP Interface",
+              "page": "clients/http/index",
+              "pages": [
+                "clients/http/api",
+                "clients/http/streaming"
+              ]
+            },
+            "clients/rust-api",
+            "clients/mcp"
+          ]
+        },
+        {
+          "group": "Data Import & Export",
+          "pages": [
+            "data/index",
+            "data/insert",
+            {
+              "group": "Data Sources",
+              "page": "data/sources/index",
+              "pages": [
+                "data/sources/files",
+                "data/sources/urls",
+                "data/sources/streaming-input",
+                "data/sources/merge"
+              ]
+            },
+            {
+              "group": "Data Formats",
+              "page": "data/formats/index",
+              "pages": [
+                "data/formats/csv",
+                "data/formats/tsv",
+                "data/formats/json-lines",
+                "data/formats/parquet",
+                "data/formats/arrow",
+                "data/formats/protobuf",
+                "data/formats/message-pack",
+                "data/formats/numpy",
+                "data/formats/binary-rows",
+                "data/formats/binary-column-blocks",
+                "data/formats/regexp",
+                "data/formats/sql-values",
+                "data/formats/table-output"
+              ]
+            }
+          ]
+        },
+        {
+          "group": "Storage Architecture",
+          "pages": [
+            "storage/index",
+            {
+              "group": "Table Engines",
+              "page": "storage/engines/index",
+              "pages": [
+                "storage/engines/mergecolumns",
+                "storage/engines/memory"
+              ]
+            },
+            {
+              "group": "Column Codecs",
+              "page": "storage/codecs/index",
+              "pages": [
+                "storage/codecs/compression",
+                "storage/codecs/transforms"
+              ]
+            },
+            "storage/projections",
+            "storage/ttl",
+            "storage/mutations",
+            "storage/dictionaries"
+          ]
+        },
+        {
+          "group": "Guides & Tuning",
+          "pages": [
+            "guides/index",
+            {
+              "group": "Fundamentals",
+              "page": "guides/fundamentals/index",
+              "pages": [
+                "guides/fundamentals/first-mergecolumns-table",
+                "guides/fundamentals/analytical-sql-essentials",
+                "guides/fundamentals/working-with-cli-and-playground",
+                "guides/fundamentals/querying-system-tables"
+              ]
+            },
+            {
+              "group": "Data & Ingestion",
+              "page": "guides/ingestion/index",
+              "pages": [
+                "guides/ingestion/importing-csv-json-parquet",
+                "guides/ingestion/exporting-and-converting-formats",
+                "guides/ingestion/streaming-etl-with-input",
+                "guides/ingestion/semi-structured-json-analytics"
+              ]
+            },
+            {
+              "group": "Search Workloads",
+              "page": "guides/search/index",
+              "pages": [
+                "guides/search/full-text-search",
+                "guides/search/vector-search",
+                "guides/search/qbit-search",
+                "guides/search/hybrid-search"
+              ]
+            },
+            {
+              "group": "Performance Tuning",
+              "page": "guides/performance/index",
+              "pages": [
+                "guides/performance/indexing",
+                "guides/performance/explain",
+                "guides/performance/projections-and-dictionaries",
+                "guides/performance/memory-and-spilling",
+                "guides/performance/external-spilling"
+              ]
+            },
+            {
+              "group": "Production & Lifecycle",
+              "page": "guides/production/index",
+              "pages": [
+                "guides/production/data-lifecycle-ttl-and-tiers",
+                "guides/production/mutations-and-online-schema-changes",
+                "guides/production/securing-deployments-rbac-tls",
+                "guides/production/backup-and-pitr-recovery"
+              ]
+            },
+            "guides/troubleshooting",
+            "guides/glossary"
+          ]
+        }
+      ]
+    },
+    "sql": {
+      "groups": [
+        {
+          "group": "SQL Reference",
+          "pages": [
+            "sql/index",
+            {
+              "group": "SQL Dialect",
+              "page": "sql/dialect/index",
+              "pages": [
+                "sql/dialect/keywords-and-identifiers",
+                "sql/dialect/order-preservation",
+                "sql/dialect/transactions"
+              ]
+            },
+            "sql/constraints",
+            {
+              "group": "Statements",
+              "page": "sql/statements/index",
+              "pages": [
+                "sql/statements/select",
+                "sql/statements/insert",
+                "sql/statements/update",
+                "sql/statements/delete",
+                "sql/statements/create-database",
+                "sql/statements/create-table",
+                "sql/statements/create-view",
+                "sql/statements/create-dictionary",
+                "sql/statements/create-index",
+                "sql/statements/change-table",
+                "sql/statements/rename-table",
+                "sql/statements/drop",
+                "sql/statements/truncate",
+                "sql/statements/optimize",
+                "sql/statements/kill-mutation",
+                "sql/statements/explain",
+                "sql/statements/describe",
+                "sql/statements/show",
+                "sql/statements/exists",
+                "sql/statements/use",
+                "sql/statements/set",
+                "sql/statements/system"
+              ]
+            },
+            {
+              "group": "Query Syntax",
+              "page": "sql/query-syntax/index",
+              "pages": [
+                "sql/query-syntax/select",
+                "sql/query-syntax/from",
+                "sql/query-syntax/join",
+                "sql/query-syntax/where",
+                "sql/query-syntax/groupby",
+                "sql/query-syntax/having",
+                "sql/query-syntax/orderby",
+                "sql/query-syntax/limit",
+                "sql/query-syntax/with",
+                "sql/query-syntax/window",
+                "sql/query-syntax/filter",
+                "sql/query-syntax/setops",
+                "sql/query-syntax/values"
+              ]
+            },
+            {
+              "group": "Data Types",
+              "page": "sql/data-types/index",
+              "pages": [
+                "sql/data-types/numeric",
+                "sql/data-types/boolean",
+                "sql/data-types/string",
+                "sql/data-types/date",
+                "sql/data-types/time",
+                "sql/data-types/datetime",
+                "sql/data-types/interval",
+                "sql/data-types/uuid",
+                "sql/data-types/ip",
+                "sql/data-types/enum",
+                "sql/data-types/array",
+                "sql/data-types/map",
+                "sql/data-types/tuple",
+                "sql/data-types/nested",
+                "sql/data-types/json",
+                "sql/data-types/dynamic",
+                "sql/data-types/variant",
+                "sql/data-types/lowcardinality",
+                "sql/data-types/nulls",
+                "sql/data-types/aggregate-function",
+                "sql/data-types/qbit",
+                "sql/data-types/geometry",
+                "sql/data-types/typecasting"
+              ]
+            },
+            {
+              "group": "Expressions",
+              "page": "sql/expressions/index",
+              "pages": [
+                "sql/expressions/comparison-operators",
+                "sql/expressions/logical-operators",
+                "sql/expressions/in",
+                "sql/expressions/case",
+                "sql/expressions/cast",
+                "sql/expressions/collations",
+                "sql/expressions/star",
+                "sql/expressions/subcolumns",
+                "sql/expressions/subqueries"
+              ]
+            },
+            {
+              "group": "Functions",
+              "page": "sql/functions/index",
+              "pages": [
+                "sql/functions/numeric",
+                "sql/functions/string",
+                "sql/functions/regular-expressions",
+                "sql/functions/date-and-time",
+                "sql/functions/type-conversion",
+                "sql/functions/array",
+                "sql/functions/map",
+                "sql/functions/tuple",
+                "sql/functions/json",
+                "sql/functions/bit",
+                "sql/functions/hash",
+                "sql/functions/encoding",
+                "sql/functions/uuid",
+                "sql/functions/ip",
+                "sql/functions/lambda",
+                "sql/functions/utility",
+                "sql/functions/aggregates",
+                "sql/functions/quantiles-and-cardinality",
+                "sql/functions/aggregate-combinators",
+                "sql/functions/window-functions",
+                "sql/functions/vector",
+                "sql/functions/search",
+                "sql/functions/table-functions"
+              ]
+            },
+            {
+              "group": "Indexes",
+              "page": "sql/indexes/index",
+              "pages": [
+                "sql/indexes/primary-key",
+                "sql/indexes/minmax",
+                "sql/indexes/set",
+                "sql/indexes/bloom-filter",
+                "sql/indexes/full-text",
+                "sql/indexes/vector-similarity"
+              ]
+            },
+            {
+              "group": "System Tables",
+              "page": "sql/system-tables/index",
+              "pages": [
+                "sql/system-tables/database-catalog",
+                "sql/system-tables/table-catalog",
+                "sql/system-tables/column-catalog",
+                "sql/system-tables/data-parts",
+                "sql/system-tables/table-changes",
+                "sql/system-tables/running-queries",
+                "sql/system-tables/client-connections",
+                "sql/system-tables/sql-functions",
+                "sql/system-tables/source-functions",
+                "sql/system-tables/data-formats",
+                "sql/system-tables/storage-targets",
+                "sql/system-tables/placement-policies",
+                "sql/system-tables/errors",
+                "sql/system-tables/client-history"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "operations": {
+      "groups": [
+        {
+          "group": "Operations Manual",
+          "pages": [
+            "operations/index"
+          ]
+        },
+        {
+          "group": "Server & Security",
+          "pages": [
+            "operations/server/index",
+            "operations/server/setup",
+            "operations/server/security",
+            "operations/server/rbac",
+            "operations/server/tls",
+            "operations/server/reverse-proxy",
+            "operations/server/wire-protocol"
+          ]
+        },
+        {
+          "group": "Configuration",
+          "pages": [
+            "operations/configuration/index",
+            "operations/configuration/server",
+            "operations/configuration/query-settings",
+            "operations/configuration/table-settings"
+          ]
+        },
+        {
+          "group": "Storage & Reliability",
+          "pages": [
+            "operations/concurrency",
+            "operations/disks-and-policies",
+            "operations/backup-and-restore",
+            "operations/data-directory-layout"
+          ]
+        },
+        {
+          "group": "Diagnostics & Errors",
+          "pages": [
+            "operations/logging",
+            "operations/limits",
+            "operations/error-handling",
+            "operations/error-codes"
+          ]
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,69 @@
+---
+title: "CoordinatorDB Documentation"
+description: "Overview of CoordinatorDB, a typed columnar SQL database with MergeColumns and Memory engines, native TCP, HTTP, Playground, and an embedded Rust API."
+language: en
+navigation:
+  group: "Get Started"
+  order: 0
+  label: "Overview"
+related:
+  - ./get-started/installation.mdx
+  - ./get-started/quickstart.mdx
+  - ./clients/index.mdx
+  - ./sql/index.mdx
+---
+
+# CoordinatorDB Documentation
+
+CoordinatorDB is a strongly typed columnar SQL database written in Rust, built for fast analytical queries and predictable memory usage. One `coordinator-db` executable bundles the database server, native TCP and HTTP interfaces, an interactive SQL console, offline backup and point-in-time recovery, and a browser Playground. Rust applications can also embed the engine in process through [`coordinator::Connection`](./clients/rust-api.mdx).
+
+```sql
+CREATE TABLE events (
+    id UInt64,
+    kind String,
+    amount Float64
+) ORDER BY (kind, id);
+
+INSERT INTO events VALUES
+    (1, 'signup', 0.0),
+    (2, 'purchase', 49.5),
+    (3, 'purchase', 19.0);
+
+SELECT kind, count() AS rows, sum(amount) AS total
+FROM events
+GROUP BY kind
+ORDER BY kind;
+```
+
+::: sql-output
+| kind | rows | total |
+| --- | ---: | ---: |
+| purchase | 2 | 68.5 |
+| signup | 1 | 0 |
+:::
+
+## What CoordinatorDB includes
+
+Queries run over typed column blocks and selection vectors instead of materializing row objects between operators. Execution fans out across parallel worker threads and can spill large sorts and aggregations to disk when memory budgets tighten.
+
+Two built-in storage engines cover different workloads. `MergeColumns` (the default) writes sorted, compressed, immutable column parts with background merges, projections, TTL rules, and asynchronous mutations. `Memory` keeps tables in RAM with durable snapshots and enforces `UNIQUE` and `FOREIGN KEY` constraints.
+
+Data access and search are built into the engine: sparse primary key granule pruning, `minmax`, `set`, and Bloom filter skipping indexes, `full_text` inverted indexes with `bm25()`, `vector_similarity` HNSW indexes, and hybrid ranking with `rrf_score()`. For ingestion and export, CoordinatorDB reads and streams CSV, TSV, JSON Lines, Apache Parquet, Apache Arrow IPC (`arrow_file`, `arrow_stream`), Protocol Buffers, MessagePack, NumPy, binary rows and blocks, and regular expressions.
+
+You can connect through the interactive CLI console (`coordinator-db client`), run scripts in batch mode (`coordinator-db --query`), talk directly over native TCP (with optional TLS) or loopback HTTP, open the embedded browser Playground at `/play`, or embed the database inside a Rust program with [`coordinator::Connection`](./clients/rust-api.mdx). AI coding assistants can also query these docs directly via the public [MCP Documentation Server](./clients/mcp.mdx). On the operations side, `config.xml` and `users.xml` handle server settings, accounts, and RBAC roles alongside JSON Lines audit logs, memory and concurrency limits, and offline physical backup and PITR restore.
+
+## Documentation map
+
+::: cards
+
+- [Get Started](./get-started/index.mdx)
+- [Installation](./get-started/installation.mdx)
+- [Quickstart](./get-started/quickstart.mdx)
+- [Clients and Interfaces](./clients/index.mdx)
+- [Data Import and Export](./data/index.mdx)
+- [Storage Architecture](./storage/index.mdx)
+- [SQL Reference](./sql/index.mdx)
+- [How-to Guides](./guides/index.mdx)
+- [Operations Manual](./operations/index.mdx)
+
+:::

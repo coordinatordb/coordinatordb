@@ -345,7 +345,12 @@ fn recover_tail_with_budget(
                         .unwrap_or_default(),
                 })
                 .collect::<Vec<_>>();
-            observer.recovered(&table.name, shared.commit_sequence(), current.next_block, &blocks);
+            observer.recovered(
+                &table.name,
+                shared.commit_sequence(),
+                current.next_block,
+                &blocks,
+            );
             observer.reached(&table.name, Point::RecoveryFinished);
         }
         Ok(())

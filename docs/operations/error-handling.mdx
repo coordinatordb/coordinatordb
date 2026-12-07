@@ -1,0 +1,102 @@
+---
+title: "Error Handling and Diagnostics"
+description: "Understand CoordinatorDB exception format, HTTP status code mapping, error category ranges, and live counters in system.errors."
+language: en
+navigation:
+  group: "Operations"
+  order: 196
+  label: "Error Handling"
+related:
+  - ./error-codes.mdx
+  - ./logging.mdx
+  - ./limits.mdx
+  - ../sql/system-tables/errors.mdx
+  - ./server/wire-protocol.mdx
+---
+
+# Error Handling and Diagnostics
+
+Every error CoordinatorDB reports carries three parts: a stable numeric code (such as `1002`), a symbolic name (such as `UNKNOWN_TABLE`), and a human-readable message. Active codes keep their numbers and names across releases so applications can branch on them safely, even when message wording improves.
+
+For the full list of all 117 registered numeric codes, see [Error Codes](./error-codes.mdx).
+
+## Error line format
+
+The CLI, HTTP responses, native wire protocol, and server logs all format errors as one line:
+
+::: sql-output Error Output
+```text
+CoordinatorDB::Exception [code=1002 name=UNKNOWN_TABLE]: Unknown table users
+```
+:::
+
+- Match errors by numeric code or symbolic name, never by message wording.
+- `0` is not an error code; it indicates success wherever a numeric slot is needed.
+- Control characters (such as newlines inside a quoted identifier) are escaped when printed to terminals or server logs so every error stays on a single line.
+
+## HTTP status mapping
+
+When an error happens before HTTP response streaming starts, the HTTP endpoint maps known codes to HTTP status codes:
+
+| Error codes | HTTP status |
+|---|---|
+| `AUTHENTICATION_REQUIRED` (`5007`), `AUTHENTICATION_FAILED` (`5008`) | `401 Unauthorized` (with `WWW-Authenticate: Basic realm="CoordinatorDB"`) |
+| `READ_ONLY` (`1017`), `ACCESS_DENIED` (`1106`) | `403 Forbidden` |
+| `TOO_MANY_QUERIES` (`6003`), `TOO_MANY_CONNECTIONS` (`6004`) | `503 Service Unavailable` |
+| `TIMEOUT_EXCEEDED` (`6005`) | `504 Gateway Timeout` |
+| `IO_ERROR` (`3000`), `INTERNAL_ERROR` (`5004`) | `500 Internal Server Error` |
+| All other codes | `400 Bad Request` |
+
+## Error categories
+
+The thousands digit identifies the broad error category:
+
+| Range | Category | Meaning |
+|---|---|---|
+| `1000`–`1999` | SQL | The query or SQL statement cannot run as written. |
+| `2000`–`2999` | Format | Catalog metadata, stored table data, or compressed input is corrupt. |
+| `3000`–`3999` | I/O | Storage, filesystem, lock, or network I/O failed. |
+| `4000`–`4999` | Constraint | A write violated a declared `CHECK`, `UNIQUE`, or `FOREIGN KEY` constraint. |
+| `5000`–`5999` | Server | Server configuration, authentication, wire protocol, or an engine invariant failed. |
+| `6000`–`6999` | Resource limit | A statement exceeded a memory, concurrency, timeout, or cancellation limit. |
+
+## Inspecting live error counters
+
+Query `system.errors` to view process-local error counts, latest timestamps, messages, and query IDs:
+
+```sql
+SELECT error_code, error_name, occurrences, last_message
+FROM system.errors
+WHERE occurrences > 0
+ORDER BY error_code;
+```
+
+::: sql-output
+| error_code | error_name | occurrences | last_message |
+| ---: | --- | ---: | --- |
+| 1013 | UNSUPPORTED_FEATURE | 30 | INSERT FORMAT sql_values requires the streaming client protocol |
+:::
+
+*Example output (runtime values vary per run).*
+
+To list all registered error codes including codes with zero occurrences, set `system_events_show_zero_values = 1`. Each error code tracks local and remote counters separately (`is_remote_error = 0` for local errors and `is_remote_error = 1` for remote errors), so the table returns two rows per code (`234` rows total for `117` codes):
+
+```sql
+SELECT error_code, error_name, is_remote_error, occurrences
+FROM system.errors
+ORDER BY error_code, is_remote_error
+SETTINGS system_events_show_zero_values = 1;
+```
+
+::: sql-output
+| error_code | error_name | is_remote_error | occurrences |
+| ---: | --- | ---: | ---: |
+| 1000 | SQL_ERROR | 0 | 0 |
+| 1000 | SQL_ERROR | 1 | 0 |
+| 1001 | SYNTAX_ERROR | 0 | 0 |
+| 1001 | SYNTAX_ERROR | 1 | 0 |
+| 1002 | UNKNOWN_TABLE | 0 | 0 |
+| 1002 | UNKNOWN_TABLE | 1 | 0 |
+:::
+
+*Showing 6 of 234 rows. Example output (runtime values vary per run).*

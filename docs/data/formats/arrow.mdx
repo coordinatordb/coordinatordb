@@ -1,0 +1,107 @@
+---
+title: "Apache Arrow Formats"
+description: "Read and write seekable arrow_file and streaming arrow_stream IPC data with optional lz4_frame or zstd compression."
+language: en
+navigation:
+  group: "Data Formats"
+  order: 31
+  label: "Apache Arrow"
+related:
+  - ./parquet.mdx
+  - ./binary-column-blocks.mdx
+  - ./index.mdx
+  - ../sources/files.mdx
+---
+
+# Apache Arrow Formats
+
+CoordinatorDB supports both Apache Arrow IPC formats: seekable files (`arrow_file`) and incremental streams (`arrow_stream`). Both support input, output, automatic schema inference, column projection, and optional record-batch compression.
+
+| Format | Layout | Random Access | Appendable | HTTP `Content-Type` | Extension |
+|---|---|---|---|---|---|
+| `arrow_file` | Seekable IPC file with schema, record batches, and footer | Yes | No | `application/vnd.apache.arrow.file` | `.arrow` |
+| `arrow_stream` | Sequential IPC stream of schema and record batches | No | Yes | `application/vnd.apache.arrow.stream` | `.arrowstream` |
+
+## Quick examples
+
+First, create and populate a sample `users` table:
+
+```sql
+CREATE TABLE users (
+    id UInt64,
+    name String,
+    amount Float64
+) ORDER BY id;
+
+INSERT INTO users VALUES
+    (1, 'Alice', 49.95),
+    (2, 'Bob', 120.00),
+    (3, 'Carol', 85.50);
+```
+
+Export query results to an Arrow IPC file:
+
+```console
+coordinator-db --query "SELECT id, name FROM users ORDER BY id FORMAT arrow_file" > users.arrow
+```
+
+Query a local Arrow IPC file with automatic schema inference:
+
+```sql
+SELECT id, name
+FROM file('users.arrow', 'arrow_file')
+WHERE id < 100;
+```
+
+Query a compressed Arrow IPC stream:
+
+```sql
+SELECT count(*)
+FROM file('users.arrowstream.zst', 'arrow_stream');
+```
+
+Stream an Arrow IPC stream into `users` from stdin:
+
+```console
+cat users.arrowstream | coordinator-db --query "INSERT INTO users FORMAT arrow_stream"
+```
+
+## Format settings
+
+| Setting | Values | Default | Description |
+|---|---|---|---|
+| `arrow_compression` | `'none'`, `'lz4_frame'`, `'zstd'` (case-sensitive lowercase) | `'lz4_frame'` | Record-batch compression codec for both `arrow_file` and `arrow_stream` output. |
+| `max_input_temp_file_bytes` | Integer `>= 0` | `1073741824` (1 GiB) | Temporary spool file budget used when reading seekable `arrow_file` from a non-seekable source (such as gzip/zstd files, stdin, or HTTP POST). Set `0` to disable spooling. |
+
+Set the output codec per session or per `SELECT` query:
+
+```sql
+SET arrow_compression = 'none';
+SELECT id, amount FROM users FORMAT arrow_stream;
+```
+
+## Type mapping
+
+CoordinatorDB maps SQL types directly to native Arrow types without opaque fallback wrappers, up to 64 nesting levels:
+
+| Category | CoordinatorDB to Arrow Mapping |
+|---|---|
+| Integers, floats, booleans | `Int8` through `Int64`, `UInt8` through `UInt64`, `Float32`, `Float64`, and `Bool` map to their matching Arrow types. `Int128`, `UInt128`, `IPv6`, and `UUID` map to `FixedSizeBinary(16)` (`UUID` adds `arrow.uuid` extension metadata). `Int256` and `UInt256` map to `FixedSizeBinary(32)`. `IPv4` maps to `UInt32`; `Enum8`/`Enum16` map to `Int8`/`Int16`. |
+| Decimals | `Decimal(P, S)` maps to `Decimal128` (`P <= 38`) or `Decimal256` (`P > 38`). |
+| Strings and binary | `String` writes as Arrow `Binary` (preserving arbitrary bytes), and `FixedString(N)` writes as `FixedSizeBinary(N)`. |
+| Dates, times, intervals | `Date` and `Date32` map to `Date32`; `DateTime` and `DateTime64` map to Arrow `Timestamp`; `Time` maps to `Time32`; `Time64` (precisions `0`, `3`, `6`, `9` only) maps to `Time64`; `Interval` maps to Arrow `Interval` / `Duration`. |
+| Nullable and composites | `Nullable(T)` sets Arrow field nullability; `LowCardinality(T)` unwraps to its value type on output; `Array`, `Tuple`, and `Map` map to Arrow `List`, `Struct`, and `Map`. |
+
+On input, CoordinatorDB also accepts Arrow `Utf8`, `LargeUtf8`, `Binary`, and `LargeBinary` (as `String`), `Date64` (as `DateTime64(3)`), `Decimal32` and `Decimal64`, and Arrow `Dictionary` arrays (mapped to `LowCardinality(...)`).
+
+Unsupported CoordinatorDB types fail on Arrow conversion: `BFloat16`, `Variant`, `Dynamic`, `JSON`, `AggregateFunction`, and `QBit`.
+
+Unsupported Arrow input types also fail: `Float16`, `BinaryView`, `Utf8View`, `ListView`, `LargeListView`, `FixedSizeList`, `Union`, and `RunEndEncoded`.
+
+Duplicate column names are rejected on both Arrow input and output.
+
+## Limitations and notes
+
+- Queries reading `arrow_file` or `arrow_stream` through `file()` only decode the columns needed by the query.
+- `url()` does not accept `arrow_file` or `arrow_stream`. Place the file in `user_files` for `file()`, or stream it with `INSERT INTO ... FORMAT arrow_stream` or `arrow_file`.
+- Both Arrow formats are binary, so redirect CLI stdout to a file or pipe.

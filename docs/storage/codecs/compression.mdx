@@ -1,0 +1,107 @@
+---
+title: "Compression Codecs"
+description: "Configure NONE, LZ4, and ZSTD block compression with CRC32C checksums."
+language: en
+navigation:
+  group: "Storage Architecture"
+  order: 45
+  label: "Compression Codecs"
+related:
+  - ./index.mdx
+  - ./transforms.mdx
+  - ../ttl.mdx
+  - ../engines/mergecolumns.mdx
+  - ../../operations/configuration/server.mdx
+---
+
+# Compression Codecs
+
+Every `MergeColumns` column file is written as a sequence of self-contained, CRC32C-checksummed blocks. You can set the compression codec per fixed-width column with `CODEC(...)`, or recompress entire parts over time with `TTL ... RECOMPRESS`.
+
+Per-column `CODEC(...)` supports fixed-width types (`Int8` through `Int256`, `UInt8` through `UInt256`, `Float32`, `Float64`, `BFloat16`, `Bool`, `Date`, `Date32`, `DateTime`, `DateTime64`, `Time`, `Time64`, `Interval`, `Decimal32`/`64`/`128`/`256`, `UUID`, `IPv4`, `IPv6`, `Enum8`, `Enum16`, and `FixedString(N)`). On `MergeColumns`, codec chains are validated when blocks are first written (`INSERT` or merge); on `Memory` tables, `CODEC(...)` is silently ignored.
+
+## Supported compression codecs
+
+| Codec | Arguments | Default Level | Best For |
+|---|---|---:|---|
+| `NONE` | None | None | Already compressed or random data (such as `UUID`s) or maximum read throughput |
+| `LZ4` | None | None | General-purpose default; very fast compression and decompression |
+| `ZSTD` / `ZSTD(level)` | Optional integer `-5` to `22` | `3` | High compression ratios, cold storage, and I/O-bound analytical scans |
+
+Codec names are case-insensitive (`lz4`, `LZ4`, `zstd(5)`, `ZSTD(5)`, `none`).
+
+## Quick examples
+
+Per-column block compression on fixed-width columns:
+
+```sql
+CREATE TABLE measurements (
+    id UInt64 CODEC(NONE),
+    ts DateTime CODEC(ZSTD(3)),
+    value Float64 CODEC(LZ4)
+)
+ENGINE = MergeColumns
+ORDER BY (id, ts);
+```
+
+Part-wide recompression via `TTL` overrides the outer block compression codec across all columns in the part (including `String` and columns with explicit per-column `CODEC(...)` clauses, while preserving any per-column pre-compression transforms). The `CODEC(...)` wrapper around the codec name is optional, so `RECOMPRESS ZSTD(6)` and `RECOMPRESS CODEC(ZSTD(6))` are both valid:
+
+```sql
+CREATE TABLE logs (
+    ts DateTime,
+    service String,
+    payload String
+)
+ENGINE = MergeColumns
+ORDER BY (service, ts)
+TTL ts + INTERVAL 7 DAY RECOMPRESS CODEC(ZSTD(6));
+
+INSERT INTO logs VALUES
+    ('2026-01-10 09:00:00', 'api', 'request completed in 12ms'),
+    ('2026-01-10 09:01:00', 'worker', 'processed batch of 500 events');
+```
+
+Check the active default codec of each part in `system.data_parts`:
+
+```sql
+SELECT data_part_name, default_codec, compressed_bytes, uncompressed_bytes
+FROM system.data_parts
+WHERE database_name = current_database() AND table_name = 'logs' AND is_active = 1;
+```
+
+::: sql-output
+| data_part_name | default_codec | compressed_bytes | uncompressed_bytes |
+| --- | --- | ---: | ---: |
+| all_1_1_0 | LZ4 | 114 | 75 |
+:::
+
+*Example output (runtime values vary per run).*
+
+## Block framing and integrity
+
+Every compressed block begins with a 13-byte little-endian header:
+
+| Offset | Size | Field | Description |
+|---:|---:|---|---|
+| `0` | 4 bytes | `checksum` | CRC32C (Castagnoli) over the remaining header bytes and payload |
+| `4` | 1 byte | `method` | Block encoding method (`0x02` NONE, `0x82` LZ4, `0x90` ZSTD, `0x91` transform chain, `0x92` packed numeric) |
+| `5` | 4 bytes | `compressed` | Payload byte length |
+| `9` | 4 bytes | `decompressed` | Original uncompressed byte length |
+
+Two runtime safeguards apply to every block:
+
+- If `LZ4` or `ZSTD` output is not strictly smaller than the input block, CoordinatorDB writes the block as `NONE` instead so readers do not spend CPU decompressing incompressible data.
+- Every block read verifies the CRC32C checksum before trusting lengths or decompressing bytes. A flipped bit fails with `CHECKSUM_DOESNT_MATCH`, a truncated block fails with `FORMAT_ERROR`, and a corrupt compressed stream fails with `CANNOT_DECOMPRESS`.
+
+## Block size settings
+
+Two `MergeColumns` table settings control compressed block sizes:
+
+| Setting | Default | Meaning |
+|---|---:|---|
+| `min_compression_block_size` | `262144` (256 KiB) | Once the open uncompressed buffer reaches this size, the next granule flushes a new compressed block. |
+| `max_compression_block_size` | `1048576` (1 MiB) | Hard upper bound at which a compressed block is cut, even within a single large granule. |
+
+Smaller blocks cut read amplification on point lookups; larger blocks give better compression ratios on sequential scans.
+
+You can also turn on the server-wide decompressed block cache with `<uncompressed_cache_bytes>` in `config.xml` to avoid re-decompressing hot blocks across repeated queries.

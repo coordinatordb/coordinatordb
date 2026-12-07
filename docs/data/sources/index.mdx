@@ -1,0 +1,87 @@
+---
+title: "Data Sources"
+description: "Query external files, remote HTTP(S) endpoints, inline format() data, streaming INSERT payloads, and multi-table unions directly from SQL."
+language: en
+navigation:
+  group: "Data Import & Export"
+  order: 21
+  label: "Data Sources"
+related:
+  - ../formats/index.mdx
+  - ../insert.mdx
+  - ../../sql/functions/table-functions.mdx
+  - ../../sql/system-tables/source-functions.mdx
+  - ../../storage/dictionaries.mdx
+---
+
+# Data Sources
+
+CoordinatorDB lets you query external datasets, inline literals, incoming `INSERT` streams, and multi-table patterns directly inside a `FROM` clause through built-in table functions. Every external data source shares the same streaming format decoders, compression wrappers, schema inference, and memory accounting.
+
+## Data source table functions
+
+| Table Function | Purpose | Guide |
+|---|---|---|
+| `file(path [, format] [, structure] [, compression])` | Read local files, path arrays, or globs inside `user_files` | [Files and Filesystem](./files.mdx) |
+| `fileCluster('default', path, format, structure [, compression])` | Read local files via the built-in `'default'` cluster | [Files and Filesystem](./files.mdx) |
+| `filesystem([path])` | Inspect directory metadata and read file contents under `user_files` | [Files and Filesystem](./files.mdx) |
+| `url(URL [, format] [, structure])` | Stream remote datasets over `http://` or `https://` | [HTTP and HTTPS URLs](./urls.mdx) |
+| `input('col Type, ...')` | Transform formatted `INSERT` payloads inline with `SELECT` | [Streaming Input](./streaming-input.mdx) |
+| `merge([database,] 'tables_regexp')` | Query a schema-unified union of matching tables | [Merging Multiple Tables](./merge.mdx) |
+| `format(format_name, [structure,] data)` | Parse a constant SQL string or byte literal using any input format | See below |
+
+## Parsing inline data with `format()`
+
+`format()` parses a constant string or binary literal directly in SQL. It is handy for ad-hoc queries, tests, and trying out format options without creating files:
+
+```sql
+-- Infer column names and types automatically
+SELECT *
+FROM format('json_lines',
+$json$
+{"id": 1, "name": "Ada"}
+{"id": 2, "name": "Grace"}
+$json$);
+```
+
+::: sql-output
+| id | name |
+| ---: | --- |
+| 1 | Ada |
+| 2 | Grace |
+:::
+
+```sql
+-- Supply an explicit structure
+SELECT *
+FROM format('csv', 'id UInt64, name String', '1,"Ada"\n2,"Grace"\n');
+```
+
+::: sql-output
+| id | name |
+| ---: | --- |
+| 1 | Ada |
+| 2 | Grace |
+:::
+
+Syntax:
+
+```sql
+format(format_name, [structure,] data)
+```
+
+| Argument | Description |
+|---|---|
+| `format_name` | Any built-in input format name (unquoted identifier or string literal, case-insensitive). |
+| `structure` | Optional SQL column list (`'col1 Type1, col2 Type2, ...'`). Omit it to infer the schema when the format supports inference. |
+| `data` | Constant string or byte literal (`'...'`, `$$...$$`, or `x'...'`). |
+
+`format()` is deterministic and supports every input format in `system.data_formats`, including binary formats passed as hex literals such as `x'9101'`.
+
+## Inspecting source schemas
+
+Run `DESCRIBE` on any table function to inspect the inferred or bound column names and types without scanning the whole dataset:
+
+```sql
+DESCRIBE file('orders.parquet');
+```

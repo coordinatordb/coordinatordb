@@ -232,7 +232,12 @@ fn write_base(
 }
 
 /** Read and validate one complete live-frame prefix. */
-fn live_frame_len(file: &dyn StoreFile, offset: u64, end: u64, expected: u64) -> Result<(u64, u64)> {
+fn live_frame_len(
+    file: &dyn StoreFile,
+    offset: u64,
+    end: u64,
+    expected: u64,
+) -> Result<(u64, u64)> {
     if end - offset < FRAME_HEADER_SIZE as u64 {
         return Err(Error::format("Memory live frame header is truncated"));
     }

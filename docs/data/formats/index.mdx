@@ -1,0 +1,121 @@
+---
+title: "Data Formats"
+description: "Summary of built-in input and output formats, compression support, schema inference rules, and format settings."
+language: en
+navigation:
+  group: "Data Formats"
+  order: 26
+  label: "Data Formats"
+related:
+  - ../../sql/system-tables/data-formats.mdx
+  - ../sources/index.mdx
+  - ../../operations/configuration/query-settings.mdx
+  - ../../clients/cli/output-formats.mdx
+---
+
+# Data Formats
+
+CoordinatorDB includes 21 built-in data formats across delimited text, JSON, columnar interchange (Apache Arrow and Parquet), scientific arrays (NumPy), compact binary encodings (MessagePack, Protocol Buffers, binary rows, binary column blocks), regex extraction, and terminal display tables.
+
+You can inspect every registered format and its live capabilities from SQL:
+
+```sql
+SELECT format_name, supports_input, supports_output, infers_schema
+FROM system.data_formats
+ORDER BY format_name
+LIMIT 6;
+```
+
+::: sql-output
+| format_name | supports_input | supports_output | infers_schema |
+| --- | ---: | ---: | ---: |
+| arrow_file | 1 | 1 | 1 |
+| arrow_stream | 1 | 1 | 1 |
+| binary_column_blocks | 1 | 1 | 1 |
+| binary_rows | 1 | 0 | 0 |
+| binary_rows_with_column_names | 1 | 1 | 0 |
+| binary_rows_with_column_names_and_types | 1 | 1 | 1 |
+:::
+
+## Built-in formats
+
+Only the 21 canonical format names below are accepted (matched case-insensitively; there are no legacy aliases).
+
+| Format | Input | Output | Schema Inference | Omitted Columns | Random Access | Default Extension(s) |
+|---|:---:|:---:|:---:|:---:|:---:|---|
+| [`arrow_file`](./arrow.mdx) | Yes | Yes | Yes | Yes | Yes | `.arrow` |
+| [`arrow_stream`](./arrow.mdx) | Yes | Yes | Yes | Yes | No | `.arrowstream` |
+| [`binary_column_blocks`](./binary-column-blocks.mdx) | Yes | Yes | Yes | No | No | `.native` |
+| [`binary_rows`](./binary-rows.mdx) | Yes | No | No | No | No | `.bin`, `.rowbinary` |
+| [`binary_rows_with_column_names`](./binary-rows.mdx) | Yes | Yes | No | No | No | - |
+| [`binary_rows_with_column_names_and_types`](./binary-rows.mdx) | Yes | Yes | Yes | No | No | - |
+| [`csv`](./csv.mdx) | Yes | Yes | Yes | No | No | `.csv` |
+| [`csv_with_column_names`](./csv.mdx) | Yes | Yes | Yes | No | No | - |
+| [`csv_with_column_names_and_types`](./csv.mdx) | Yes | Yes | Yes | No | No | - |
+| [`json_lines`](./json-lines.mdx) | Yes | Yes | Yes | Yes | No | `.json`, `.jsonl`, `.ndjson` |
+| [`message_pack`](./message-pack.mdx) | Yes | Yes | Yes | No | No | `.msgpk`, `.msgpack` |
+| [`numpy`](./numpy.mdx) | Yes | Yes | Yes | No | No | `.npy` |
+| [`one_field_per_line`](./table-output.mdx) | No | Yes | No | No | No | - |
+| [`parquet`](./parquet.mdx) | Yes | Yes | Yes | Yes | Yes | `.parquet` |
+| [`protobuf`](./protobuf.mdx) | Yes | Yes | Yes | Yes | No | `.pb`, `.protobuf` |
+| [`regexp`](./regexp.mdx) | Yes | No | No | No | No | - |
+| [`sql_values`](./sql-values.mdx) | Yes | No | Yes | No | No | `.values` |
+| [`table`](./table-output.mdx) | No | Yes | No | No | No | - |
+| [`tsv`](./tsv.mdx) | Yes | Yes | Yes | No | No | `.tsv`, `.tab` |
+| [`tsv_with_column_names`](./tsv.mdx) | Yes | Yes | Yes | No | No | - |
+| [`tsv_with_column_names_and_types`](./tsv.mdx) | Yes | Yes | Yes | No | No | - |
+
+> Interactive CLI terminals only print terminal-friendly formats (`table`, `one_field_per_line`, `tsv`, `json_lines`) directly to a TTY. Binary and non-TTY formats require redirecting stdout to a file or pipe.
+
+## Choosing a format
+
+| Workload | Recommended Formats |
+|---|---|
+| Analytics and data lakes | [`parquet`](./parquet.mdx) for compressed disk storage with column projection pushdown; [`arrow_file`](./arrow.mdx) or [`arrow_stream`](./arrow.mdx) for columnar interchange with Python, R, and Rust tools |
+| High-throughput CoordinatorDB transfers | [`binary_column_blocks`](./binary-column-blocks.mdx) or [`binary_rows_with_column_names_and_types`](./binary-rows.mdx) to preserve CoordinatorDB types with minimal parsing overhead |
+| Logs and semi-structured data | [`json_lines`](./json-lines.mdx) for line-delimited JSON objects; [`regexp`](./regexp.mdx) to extract structured columns from raw log lines |
+| Spreadsheets and quick scripts | [`csv_with_column_names`](./csv.mdx) or [`tsv_with_column_names`](./tsv.mdx) |
+| Interactive inspection | [`table`](./table-output.mdx) for wide terminal tables; [`one_field_per_line`](./table-output.mdx) (`\G` in the CLI) for rows with many columns |
+
+## Stream compression
+
+External file and URL readers wrap any input format in streaming decompression before decoding records:
+
+| Value | Recognized Suffixes | Notes |
+|---|---|---|
+| `auto` (default) | `.gz`, `.gzip`, `.zst`, `.zstd` | Infers compression from the path suffix without peeking bytes |
+| `none` | - | Reads raw uncompressed bytes |
+| `gzip` / `gz` | `.gz`, `.gzip` | Multi-member gzip stream decoding |
+| `zstd` / `zst` | `.zst`, `.zstd` | Zstandard frame stream decoding |
+
+CoordinatorDB strips compression suffixes before format extension detection, so `events.csv.gz` resolves to `csv` with `gzip` decompression.
+
+> Formats that need random access (`arrow_file` and `parquet`) can read compressed files by spooling decompressed bytes to a temporary file bounded by `max_input_temp_file_bytes`. `url()` does not support `arrow_file`, `arrow_stream`, or `parquet`.
+
+## Schema inference
+
+When `file()`, `url()`, or `format()` omits the `structure` argument:
+
+- Self-describing formats (`parquet`, `arrow_file`, `arrow_stream`, `binary_column_blocks`, `numpy`, `csv_with_column_names_and_types`, `tsv_with_column_names_and_types`, `binary_rows_with_column_names_and_types`, and external-schema `protobuf`) read their exact schema directly from metadata or headers.
+- Value-inferred formats (`csv`, `csv_with_column_names`, `tsv`, `tsv_with_column_names`, `json_lines`, `message_pack`, `sql_values`) inspect a bounded preview of up to 8 MiB or 10,000 rows, infer column types, and lock in the schema before decoding the rest of the stream.
+- `binary_rows`, `binary_rows_with_column_names`, `regexp`, and autogenerated-schema `protobuf` require an explicit `structure` argument.
+
+## Format settings
+
+You can configure format settings per session with `SET`, via CLI flags, or per `SELECT` query with a `SETTINGS` clause (`INSERT` statements do not accept `SETTINGS`; use `SET` or CLI flags for `INSERT`).
+
+| Setting | Type / Values | Default | Applies To |
+|---|---|---|---|
+| `arrow_compression` | `'none'`, `'lz4_frame'`, `'zstd'` | `'lz4_frame'` | `arrow_file`, `arrow_stream` output |
+| `parquet_compression` | `'none'`, `'zstd'`, `'gzip'` | `'zstd'` | `parquet` output |
+| `parquet_rows_per_group` | Integer `>= 1` | `1000000` | `parquet` output |
+| `parquet_bytes_per_group` | Integer `>= 1` | `536870912` (512 MiB) | `parquet` output |
+| `messagepack_columns_per_row` | Integer `>= 0` | `0` | `message_pack` input |
+| `messagepack_uuid_format` | `'EXT'`, `'STRING'` | `'EXT'` | `message_pack` output |
+| `protobuf_schema` | `'relative/file.proto:Message'` | `''` | `protobuf` input & output |
+| `protobuf_schema_directory` | Directory path | `''` (cwd) | `protobuf` external schema root |
+| `protobuf_generate_schema` | `0` or `1` | `1` | `protobuf` input & output |
+| `regexp_pattern` | Regular expression string | `''` | `regexp` input |
+| `regexp_value_format` | `'Raw'`, `'Escaped'`, `'CSV'`, `'JSON'`, `'Quoted'` | `'Raw'` | `regexp` input |
+| `regexp_skip_unmatched_lines` | `0` or `1` | `0` | `regexp` input |
+| `max_input_temp_file_bytes` | Integer `>= 0` | `1073741824` (1 GiB) | Spooling limit for seekable input (`arrow_file`, `parquet`) and Fortran-order `numpy` |

@@ -1,0 +1,60 @@
+---
+title: "TRUNCATE TABLE Statement"
+description: "Remove all rows from a table while keeping its schema and settings."
+language: en
+navigation:
+  group: "SQL Statements"
+  order: 80
+  label: "TRUNCATE TABLE"
+related:
+  - ./delete.mdx
+  - ./drop.mdx
+  - ./change-table.mdx
+  - ./create-table.mdx
+---
+
+# TRUNCATE TABLE Statement
+
+The `TRUNCATE TABLE` statement removes every row from a table while keeping its schema, UUID identity, indexes, projections, TTL rules, and storage settings. When you want to empty a whole table, it is much faster than `DELETE FROM ... WHERE true`.
+
+## Examples
+
+Empty a table in the current database:
+
+```sql
+CREATE TABLE staging_events (
+    id UInt64,
+    kind String
+) ORDER BY id;
+
+INSERT INTO staging_events VALUES (1, 'boot'), (2, 'ready');
+
+TRUNCATE TABLE staging_events;
+```
+
+Avoid an error if the table does not exist:
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics;
+TRUNCATE TABLE IF EXISTS analytics.daily_temp;
+```
+
+## Syntax
+
+```sql
+TRUNCATE TABLE [IF EXISTS] [database.]table_name [SYNC]
+```
+
+| Clause | Description |
+|---|---|
+| `IF EXISTS` | Succeeds silently if the table does not exist instead of failing with `UNKNOWN_TABLE`. If the name refers to a view, an error is still raised. |
+| `[database.]table_name` | Table to empty. Unqualified names resolve temporary tables first, then persistent tables in the current database. |
+| `SYNC` | Optional keyword accepted for compatibility. |
+
+## Behavior and notes
+
+- Column definitions, defaults, constraints, data skipping indexes, projections, TTL rules, engine settings, and the table UUID all stay intact.
+- Any in-flight background merges or maintenance jobs on the table are cancelled before the rows are cleared.
+- Active concurrent readers pinned to an older version finish reading their snapshot safely, while subsequent queries see an empty table.
+- Requires the `DELETE` privilege on the target table when access control is enabled.
+- Views hold no stored rows and cannot be truncated.

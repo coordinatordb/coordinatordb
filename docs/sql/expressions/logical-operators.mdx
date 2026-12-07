@@ -1,0 +1,111 @@
+---
+title: "Logical Operators"
+description: "Combine Boolean predicates with AND, OR, and NOT using three-valued NULL logic."
+language: en
+navigation:
+  group: "SQL Expressions"
+  order: 129
+  label: "Logical Operators"
+related:
+  - ./index.mdx
+  - ./comparison-operators.mdx
+  - ../data-types/boolean.mdx
+  - ../data-types/nulls.mdx
+  - ../query-syntax/where.mdx
+---
+
+# Logical Operators
+
+Logical operators combine truth values using three-valued SQL logic (`true`, `false`, and `NULL`). CoordinatorDB supports prefix `NOT` and binary `AND` and `OR` with short-circuit evaluation.
+
+## Examples
+
+Combine boolean expressions with `AND`, `OR`, and `NOT`:
+
+```sql
+SELECT
+    true AND false AS and_val,
+    true OR false AS or_val,
+    NOT false AS not_val;
+```
+
+::: sql-output
+| and_val | or_val | not_val |
+| --- | --- | --- |
+| false | true | true |
+:::
+
+Filter rows using grouped predicates:
+
+```sql
+SELECT id, status
+FROM (
+    VALUES
+        (1, 'paid', false),
+        (2, 'shipped', true),
+        (3, 'shipped', false)
+) AS orders(id, status, is_test)
+WHERE (status = 'paid' OR status = 'shipped')
+  AND NOT is_test
+ORDER BY id;
+```
+
+::: sql-output
+| id | status |
+| ---: | --- |
+| 1 | paid |
+| 3 | shipped |
+:::
+
+## Precedence
+
+From highest (tightest) to lowest (loosest):
+
+1. `NOT` (binds looser than comparisons, so `NOT a = b` parses as `NOT (a = b)`, and tighter than `AND`, so `NOT a AND b` parses as `(NOT a) AND b`)
+2. `AND`
+3. `OR`
+
+Use parentheses whenever you mix `AND` and `OR` so the grouping stays clear.
+
+## Three-valued truth table
+
+| `a` | `b` | `a AND b` | `a OR b` | `NOT a` |
+|---|---|---|---|---|
+| `true` (`1`) | `true` (`1`) | `true` (`1`) | `true` (`1`) | `false` (`0`) |
+| `true` (`1`) | `false` (`0`) | `false` (`0`) | `true` (`1`) | `false` (`0`) |
+| `true` (`1`) | `NULL` | `NULL` | `true` (`1`) | `false` (`0`) |
+| `false` (`0`) | `true` (`1`) | `false` (`0`) | `true` (`1`) | `true` (`1`) |
+| `false` (`0`) | `false` (`0`) | `false` (`0`) | `false` (`0`) | `true` (`1`) |
+| `false` (`0`) | `NULL` | `false` (`0`) | `NULL` | `true` (`1`) |
+| `NULL` | `true` (`1`) | `NULL` | `true` (`1`) | `NULL` |
+| `NULL` | `false` (`0`) | `false` (`0`) | `NULL` | `NULL` |
+| `NULL` | `NULL` | `NULL` | `NULL` | `NULL` |
+
+`AND` and `OR` absorb `NULL` whenever the outcome is already decided:
+
+- `false AND NULL` evaluates to `false` (`0`), not `NULL`.
+- `true OR NULL` evaluates to `true` (`1`), not `NULL`.
+- In a `WHERE` or `HAVING` filter, only rows where the predicate evaluates to `true` (non-zero, non-`NULL`) pass; both `false` and `NULL` are filtered out.
+
+## Accepted operand types and result types
+
+Logical operators accept `Bool`, integers up to 64 bits (`Int8`..`Int64`, `UInt8`..`UInt64`), `Float32`, `Float64`, and their `Nullable` or `LowCardinality` wrappers (plus bare `NULL` for `AND` and `OR`). Zero (including `-0.0`) is `false`; any non-zero value (including `NaN`) is `true`.
+
+`BFloat16`, `String`, `Date`, `DateTime`, `Decimal`, 128- and 256-bit integers (`Int128`, `UInt128`, `Int256`, `UInt256`), `Array`, `Tuple`, `Map`, `Variant`, `Dynamic`, and `JSON` fail at bind time with `ILLEGAL_TYPE_OF_ARGUMENT`.
+
+The result type is `Bool` if any operand has base type `Bool`, and `UInt8` otherwise. If any operand is `Nullable`, the result is wrapped in `Nullable(...)`.
+
+```sql
+SELECT
+    true AND false AS bool_result,         -- Bool (false)
+    (1 = 1) AND (2 = 2) AS uint8_result,   -- UInt8 (1)
+    false AND NULL AS nullable_false;      -- Nullable(Bool) (false)
+```
+
+::: sql-output
+| bool_result | uint8_result | nullable_false |
+| --- | ---: | --- |
+| false | 1 | false |
+:::
+
+> SQL does not have an `XOR` operator or functional `and(...)` / `or(...)` / `not(...)` / `xor(...)` wrappers. Emulate boolean XOR with `(a != 0) != (b != 0)` or `NOT (a <=> b)` on `Bool` operands.

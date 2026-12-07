@@ -1,0 +1,119 @@
+---
+title: "Expressions Overview"
+description: "Syntax, typing, and evaluation rules for SQL expressions in CoordinatorDB."
+language: en
+navigation:
+  group: "SQL Expressions"
+  order: 127
+  label: "Expressions"
+related:
+  - ../data-types/index.mdx
+  - ../functions/index.mdx
+  - ../dialect/keywords-and-identifiers.mdx
+---
+
+# Expressions Overview
+
+An expression computes a statically typed value from literals, columns, operators, function calls, conditionals, casts, subcolumns, or subqueries. CoordinatorDB resolves and type-checks every expression once during planning, folds constant subexpressions, and evaluates expressions in columnar blocks.
+
+## Examples
+
+Expressions can be evaluated standalone without a table:
+
+```sql
+SELECT
+    10 * 2 + 5 AS math_val,
+    'Hello' || ' ' || 'SQL' AS greeting,
+    [10, 20, 30][1] AS first_elem;
+```
+
+::: sql-output
+| math_val | greeting | first_elem |
+| ---: | --- | ---: |
+| 25 | Hello SQL | 10 |
+:::
+
+Or against columns in a table:
+
+```sql
+CREATE TABLE items (
+    id UInt64,
+    name String,
+    price Int64
+)
+ORDER BY id;
+
+INSERT INTO items VALUES
+    (1, 'Book', 20),
+    (2, 'Lamp', 80),
+    (3, 'Desk', 200);
+```
+
+```sql
+SELECT
+    name,
+    price * 2 AS double_price,
+    CASE WHEN price >= 100 THEN 'high' ELSE 'low' END AS tier
+FROM items
+WHERE price >= 20
+ORDER BY id;
+```
+
+::: sql-output
+| name | double_price | tier |
+| --- | ---: | --- |
+| Book | 40 | low |
+| Lamp | 160 | low |
+| Desk | 400 | high |
+:::
+
+## Operator precedence
+
+Operators are ordered from highest (tightest binding) to lowest (loosest binding). Operators on the same row associate left-to-right unless noted otherwise.
+
+| Precedence | Operators | Description |
+|---|---|---|
+| 1 (highest) | `expr[i]`, `expr.name`, `expr.N`, `expr.(e)`, `expr.:T`, `expr.^name`, `expr::T` | Subscripts, subcolumns, tuple/JSON paths (parameterized types after `.:` require backticks or double quotes, such as ``j.a.:`Array(Int64)` ``), postfix cast |
+| 2 | Unary `+`, Unary `-` | Numeric identity and negation (`-1` folds into a signed literal) |
+| 3 | `\|\|` | String concatenation (`concat`) |
+| 4 | `*`, `/`, `%` | Multiplication, division, modulo |
+| 5 | `+`, `-` | Addition, subtraction |
+| 6 | `<`, `<=`, `>`, `>=` | Ordering comparisons |
+| 7 | `=`, `==`, `!=`, `<>`, `<=>`, `IS [NOT] NULL`, `IS [NOT] TRUE/FALSE`, `IS [NOT] DISTINCT FROM`, `[NOT] IN`, `[NOT] LIKE`, `REGEXP`, `[NOT] BETWEEN` | Equality, NULL predicates, membership, pattern matching, range test |
+| 8 | Prefix `NOT` | Logical negation |
+| 9 | `AND` | Logical conjunction |
+| 10 | `OR` | Logical disjunction |
+| 11 (lowest) | `->` | Higher-order lambda expression (right-associative; valid only as an argument to higher-order functions) |
+
+> Bitwise infix operators (`&`, `|`, `^`, `~`, `<<`, `>>`) and pattern operators `GLOB` and `MATCH` are not supported in SQL syntax. Use [bit functions](../functions/bit.mdx) (`bit_and`, `bit_or`, `bit_xor`, `bit_not`, `bit_shift_left`, `bit_shift_right`) instead.
+
+## Composite literals and accessors
+
+| Syntax | Meaning | Example |
+|---|---|---|
+| `[e1, e2, ...]` | Array literal (elements promoted to their common supertype, or `Variant` if needed; `[]` is `Array(Nothing)`) | `[1, 2, 3]` |
+| `(e1, e2, ...)`, `(e1,)`, `()` | Tuple literal (`(e1)` without trailing comma is just grouping parentheses) | `(1, 'ok')` |
+| `arr[i]` / `map[k]` | 1-based array element or map key lookup (`array_element`) | `tags[1]`, `attrs['env']` |
+| `t.1`, `t.field`, `t.(expr)` | Tuple element by 1-based position, field name, or constant expression | `point.1`, `rec.name` |
+| `INTERVAL n unit` / `INTERVAL 'n unit'` | Temporal interval (`DAY`, `HOUR`, `MINUTE`, `SECOND`, `MONTH`, `YEAR`, etc.) | `INTERVAL 7 DAY`, `INTERVAL '1 day 2 hours'` |
+| `x -> expr` / `(x, y) -> expr` | Higher-order lambda for array/collection functions | `array_map(x -> x * 2, nums)` |
+
+## Typing and constant folding
+
+- Incompatible operand types (for example, adding a `Date` and a `String`, or filtering `WHERE` with a `String`) fail at bind time with `ILLEGAL_TYPE_OF_ARGUMENT`, `NO_COMMON_TYPE`, or `TYPE_MISMATCH`.
+- Expressions whose inputs are compile-time constants fold during planning. A failing constant expression such as `1 % 0` fails at plan time even when querying an empty table, unless it sits inside an unreachable branch of a constant `CASE`, `if`, or `multiIf`, where constant folding skips it.
+- Most arithmetic and comparison operators return `Nullable(T)` if any operand is `Nullable`. Null-safe operators (`IS [NOT] NULL`, `<=>`, `IS [NOT] DISTINCT FROM`) always return non-null `UInt8`.
+
+## Expression reference pages
+
+| Topic | Page |
+|---|---|
+| Conditional branching (`CASE WHEN ... THEN ... ELSE ... END`) | [CASE Expression](./case.mdx) |
+| Explicit conversions (`CAST`, `::`) | [CAST Expression](./cast.mdx) |
+| Locale-aware string sorting (`COLLATE`) | [Collations](./collations.mdx) |
+| Comparisons, `BETWEEN`, `LIKE`, `REGEXP`, `IS [NOT] NULL`, `<=>` | [Comparison Operators](./comparison-operators.mdx) |
+| Set membership (`[NOT] IN`) | [IN Operator](./in.mdx) |
+| Three-valued logic (`AND`, `OR`, `NOT`) | [Logical Operators](./logical-operators.mdx) |
+| Wildcard expansion (`*`, `table.*`) | [Star Expressions](./star.mdx) |
+| Nested/typed subcolumns (`.null`, `.size0`, `.keys`, JSON, QBit) | [Subcolumn Access](./subcolumns.mdx) |
+| Scalar, derived-table, `IN`, and `EXISTS` subqueries | [Subqueries](./subqueries.mdx) |

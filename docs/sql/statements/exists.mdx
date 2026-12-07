@@ -1,0 +1,82 @@
+---
+title: "EXISTS Statement"
+description: "Check whether a database, table, view, or dictionary exists in the catalog."
+language: en
+navigation:
+  group: "SQL Statements"
+  order: 86
+  label: "EXISTS"
+related:
+  - ./show.mdx
+  - ./describe.mdx
+  - ../system-tables/table-catalog.mdx
+---
+
+# EXISTS Statement
+
+The `EXISTS` statement checks whether a database, table, view, or dictionary exists without raising an error if it is missing.
+
+## Examples
+
+Check whether a table exists (`1` if present, `0` if missing):
+
+```sql
+CREATE TABLE events (id UInt64) ORDER BY id;
+
+EXISTS TABLE events;
+```
+
+::: sql-output
+| result |
+| ---: |
+| 1 |
+:::
+
+```sql
+EXISTS TABLE missing_table;
+```
+
+::: sql-output
+| result |
+| ---: |
+| 0 |
+:::
+
+Check other object kinds (`DATABASE`, `VIEW`, `TEMPORARY TABLE`, `DICTIONARY`):
+
+```sql
+EXISTS DATABASE default;
+```
+
+::: sql-output
+| result |
+| ---: |
+| 1 |
+:::
+
+```sql
+EXISTS VIEW active_users;
+```
+
+::: sql-output
+| result |
+| ---: |
+| 0 |
+:::
+
+## Syntax
+
+```sql
+EXISTS [TEMPORARY] [TABLE | VIEW] [database.]name
+EXISTS DICTIONARY [database.]name
+EXISTS DATABASE name
+```
+
+## Behavior
+
+- Returns one row with a single `UInt8` column named `result`: `1` if the object exists, `0` otherwise.
+- `EXISTS TABLE` (the default when you omit the object keyword) matches a user table, view, or system table.
+- `EXISTS VIEW` matches only views, and `EXISTS DICTIONARY` matches only persistent dictionaries (`EXISTS TEMPORARY DICTIONARY` is not supported).
+- An unqualified name searches the current database and does not match temporary tables; run `EXISTS TEMPORARY TABLE name` to check temporary tables.
+- Passing a non-existent database qualifier returns `0` rather than an error.
+- `EXISTS DATABASE` checks named databases, including `default` and `system`.

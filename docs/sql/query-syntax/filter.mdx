@@ -1,0 +1,113 @@
+---
+title: "FILTER Clause"
+description: "Apply conditional predicates to aggregate and window aggregate calls with FILTER (WHERE ...)."
+language: en
+navigation:
+  group: "SQL Query Syntax"
+  order: 101
+  label: "FILTER"
+related:
+  - ./groupby.mdx
+  - ./window.mdx
+  - ../functions/aggregates.mdx
+  - ../expressions/case.mdx
+---
+
+# FILTER Clause
+
+The `FILTER (WHERE ...)` clause restricts which rows contribute to a specific aggregate function or window aggregate call without filtering out rows for the rest of the query. It provides a cleaner, more readable alternative to wrapping aggregate arguments in `CASE WHEN` or `if(...)`.
+
+## Syntax
+
+```sql
+agg_func([DISTINCT] expr [, ...]) FILTER (WHERE condition)
+agg_func([DISTINCT] expr [, ...]) FILTER (WHERE condition) OVER (window_spec)
+```
+
+## Sample data
+
+The examples below query the following `orders` table:
+
+```sql
+CREATE TABLE orders (
+    id UInt64,
+    user_id UInt64,
+    status String,
+    amount Int64
+)
+ORDER BY id;
+
+INSERT INTO orders VALUES
+    (1, 10, 'paid',     120),
+    (2, 10, 'refunded',  40),
+    (3, 10, 'paid',     200),
+    (4, 20, 'paid',      80);
+```
+
+## Examples
+
+### Conditional pivoting in `GROUP BY`
+
+Compute multiple filtered aggregates in a single scan over `orders`:
+
+```sql
+SELECT
+    user_id,
+    count() AS total_orders,
+    sum(amount) FILTER (WHERE status = 'paid') AS paid_total
+FROM orders
+GROUP BY user_id
+ORDER BY user_id;
+```
+
+::: sql-output
+| user_id | total_orders | paid_total |
+| ---: | ---: | ---: |
+| 10 | 3 | 320 |
+| 20 | 1 | 80 |
+:::
+
+### Combining `FILTER` with `DISTINCT`
+
+When an aggregate uses both `DISTINCT` and `FILTER`, `FILTER` runs first and `DISTINCT` deduplicates only the rows that passed the filter:
+
+```sql
+SELECT count(DISTINCT user_id) FILTER (WHERE amount >= 100) AS high_value_buyers
+FROM orders;
+```
+
+::: sql-output
+| high_value_buyers |
+| ---: |
+| 1 |
+:::
+
+### `FILTER` with window aggregates
+
+Attach `FILTER (WHERE ...)` before `OVER (...)` on aggregate window functions:
+
+```sql
+SELECT
+    id,
+    status,
+    amount,
+    sum(amount) FILTER (WHERE status = 'paid') OVER (ORDER BY id) AS running_paid
+FROM orders
+ORDER BY id;
+```
+
+::: sql-output
+| id | status | amount | running_paid |
+| ---: | --- | ---: | ---: |
+| 1 | paid | 120 | 120 |
+| 2 | refunded | 40 | 120 |
+| 3 | paid | 200 | 320 |
+| 4 | paid | 80 | 400 |
+:::
+
+## Rules and caveats
+
+- `FILTER (WHERE ...)` works on aggregate functions and aggregate window functions (including `first_value` and `last_value`). Using `FILTER` on a scalar function, special form, `nth_value`, `nonNegativeDerivative`, or a ranking or offset window function (such as `row_number()`, `rank()`, or `lag()`) raises `FUNCTION_MISUSE`.
+- The `WHERE` condition inside `FILTER` follows the same type rules as a query `WHERE` clause (`Bool`, integer up to 64 bits, `Float32`, `Float64`, or `Nullable`/`LowCardinality` of one). Rows where the condition evaluates to `0`, `false`, or `NULL` are excluded from that aggregate call.
+- If no row in a group passes the `FILTER` condition, the aggregate returns its normal empty-group result (for example, `0` for `count()` and `sum()` on non-nullable numbers, or `NULL` for nullable aggregates).
+- The condition inside `FILTER` evaluates against pre-aggregate input rows, just like the aggregate's own arguments.

@@ -1,0 +1,143 @@
+---
+title: "Constraints"
+description: "Define and enforce NOT NULL, named CHECK constraints, and UNIQUE and FOREIGN KEY referential actions on Memory tables."
+language: en
+navigation:
+  group: "SQL Reference"
+  order: 66
+  label: "Constraints"
+related:
+  - ./statements/create-table.mdx
+  - ../storage/engines/memory.mdx
+  - ./indexes/primary-key.mdx
+  - ../operations/error-codes.mdx
+---
+
+# Constraints
+
+CoordinatorDB enforces data integrity rules on writes. Column nullability (`NOT NULL` / `NULL`) and named `CHECK` constraints work on both `MergeColumns` and `Memory` tables, while relational `UNIQUE` and `FOREIGN KEY` constraints with referential actions apply to `Memory` tables.
+
+## Examples
+
+Define nullability and named `CHECK` constraints on any table:
+
+```sql
+CREATE TABLE orders (
+    id UInt64 NOT NULL,
+    amount Int64,
+    note String NULL,
+    CONSTRAINT positive_amount CHECK amount > 0
+)
+ORDER BY id;
+```
+
+Define `UNIQUE` keys and `FOREIGN KEY` relationships with cascading actions on `Memory` tables:
+
+```sql
+CREATE TABLE users (
+    id UInt64 UNIQUE,
+    name String
+)
+ENGINE = Memory;
+
+CREATE TABLE user_orders (
+    id UInt64 UNIQUE,
+    user_id UInt64,
+    CONSTRAINT fk_user
+        FOREIGN KEY (user_id) REFERENCES users (id)
+        ON DELETE CASCADE
+)
+ENGINE = Memory;
+```
+
+## Supported constraints by engine
+
+| Constraint | `MergeColumns` | `Memory` | Notes |
+|---|---|---|---|
+| `NOT NULL` / `NULL` | Yes | Yes | Columns are non-nullable by default; `NULL` wraps the type in `Nullable(T)` |
+| `CONSTRAINT name CHECK expr` | Yes | Yes | Named table-level constraint evaluated on `INSERT`; `false` or `NULL` fails the insert |
+| `UNIQUE` | No | Yes | Requires no active row/byte cap (`min_rows`, `max_rows`, `min_bytes`, `max_bytes`) and no `TTL` |
+| `FOREIGN KEY` | No | Yes | Must reference a parent `UNIQUE` constraint on a `Memory` table; acyclic only |
+
+> `PRIMARY KEY` and `ORDER BY` on a `MergeColumns` table define the physical sorting key and sparse granule index. They do not enforce uniqueness. To enforce uniqueness, declare a `UNIQUE` constraint on a `Memory` table.
+
+## Nullability (`NOT NULL` and `NULL`)
+
+Columns in CoordinatorDB are non-nullable unless wrapped in `Nullable(T)` or declared with the `NULL` column modifier:
+
+```sql
+CREATE TABLE profiles (
+    id UInt64 NOT NULL,       -- UInt64 (same as bare UInt64)
+    bio String NULL,          -- Nullable(String)
+    nickname String DEFAULT NULL  -- automatically becomes Nullable(String)
+);
+```
+
+A column can specify at most one `NULL` or `NOT NULL` modifier. Combining either modifier with an explicit `Nullable(T)` type (such as `Nullable(Int64) NOT NULL`) fails with `INVALID_TYPE_DEFINITION`, and composite types that cannot be wrapped in `Nullable` (such as `Array`, `Map`, and `Tuple`) reject the `NULL` modifier.
+
+## Named `CHECK` constraints
+
+Declare `CHECK` constraints as named table-level constraints using `CONSTRAINT name CHECK expr`:
+
+```sql
+CREATE TABLE products (
+    sku String,
+    price Decimal(10, 2),
+    CONSTRAINT sku_nonempty CHECK length(sku) > 0,
+    CONSTRAINT price_nonnegative CHECK price >= 0
+)
+ORDER BY sku;
+```
+
+- The parser rejects unnamed `CHECK (...)` and inline column-level `CHECK` declarations.
+- `CHECK` expressions run on every inserted row during `INSERT` (they are not evaluated during `UPDATE` mutations).
+- Both `false` (`0`) and `NULL` violate a `CHECK` constraint and fail the insert with `CHECK_VIOLATION`.
+- Constraint names (`CHECK`, `UNIQUE`, and `FOREIGN KEY`) must be unique within a table, matched case-insensitively.
+
+## `UNIQUE` constraints (`Memory` only)
+
+A `UNIQUE` constraint prevents duplicate non-NULL key values across a `Memory` table. You can declare it inline on a single column or at table level across one or more columns:
+
+```sql
+CREATE TABLE api_keys (
+    id UInt64 UNIQUE,
+    tenant_id UInt64,
+    key_name String,
+    CONSTRAINT tenant_key_uq UNIQUE (tenant_id, key_name)
+)
+ENGINE = Memory;
+```
+
+Only plain stored column names are allowed: expressions, sort directions (`ASC`/`DESC`), `ALIAS` columns, and duplicate column names in the same key are rejected. `NULL` values are treated as distinct, so multiple rows can hold `NULL` in a `Nullable` unique column or composite key. Declaring `UNIQUE` on a `MergeColumns` table, or on a `Memory` table with a row/byte cap (`max_rows`, `max_bytes`) or `TTL`, fails at DDL time.
+
+## `FOREIGN KEY` constraints (`Memory` only)
+
+A `FOREIGN KEY` links one or more local stored columns to an explicit `UNIQUE` constraint on a parent `Memory` table:
+
+```sql
+[CONSTRAINT name]
+FOREIGN KEY (child_col1 [, child_col2, ...])
+REFERENCES [database.]parent_table (parent_col1 [, parent_col2, ...])
+[ON DELETE action]
+[ON UPDATE action]
+```
+
+### Referential actions
+
+| Action | Behavior on parent `DELETE` or key `UPDATE` |
+|---|---|
+| `NO ACTION` | Default. Rejects the parent change if matching child rows exist. |
+| `RESTRICT` | Rejects the parent change immediately if matching child rows exist. |
+| `CASCADE` | Deletes referencing child rows on `DELETE`, or updates child key columns to the new parent key values on `UPDATE`. |
+| `SET NULL` | Sets referencing child columns to `NULL`. Every child column must be `Nullable`. |
+| `SET DEFAULT` | Sets referencing child columns to their literal `DEFAULT` values. Every child column must have a constant `DEFAULT` (computed defaults are rejected). |
+
+### Validation and execution rules
+
+The parent table must declare a matching `UNIQUE` constraint with the same column count, column order, and exact matching base column data types (ignoring `Nullable(...)` wrappers). A sparse sorting key (`PRIMARY KEY` / `ORDER BY`) does not satisfy a `FOREIGN KEY`.
+
+The catalog binds each `FOREIGN KEY` to the parent table's stable UUID, so running `RENAME TABLE` on the parent preserves the constraint. Dropping a parent table or its database while a child `FOREIGN KEY` still references it fails with `DEPENDENT_OBJECTS_EXIST`.
+
+If any component of a composite child key is `NULL`, the foreign key check is skipped for that row. Self-referential foreign keys and cyclic chains across tables are rejected with `CIRCULAR_REFERENCE`, and `CASCADE`, `SET NULL`, and `SET DEFAULT` cannot be used on tables that define `REALIZED` or `ALIAS` generated columns.
+
+When a statement triggers cascading updates or deletes across multiple `Memory` tables, CoordinatorDB validates every affected table version before publishing and writes them together in one durable group record (`memory_groups.bin`). If any check fails, none of the tables change.

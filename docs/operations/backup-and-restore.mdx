@@ -1,0 +1,145 @@
+---
+title: "Backup and Point-in-Time Recovery"
+description: "Take consistent offline backups with coordinator-db backup and restore to exact timestamps using the PITR recovery journal."
+language: en
+navigation:
+  group: "Operations"
+  order: 192
+  label: "Backup & Restore"
+related:
+  - ./data-directory-layout.mdx
+  - ./disks-and-policies.mdx
+  - ./configuration/table-settings.mdx
+  - ./concurrency.mdx
+---
+
+# Backup and Point-in-Time Recovery
+
+CoordinatorDB supports consistent offline base backups and physical point-in-time recovery (PITR) through `coordinator-db backup` and `coordinator-db restore`.
+
+The PITR recovery journal is disabled by default. To enable it, set `<recovery_journal>` in `config.xml`:
+
+```xml
+<coordinator>
+  <recovery_journal>recovery-journal</recovery_journal>
+</coordinator>
+```
+
+When `<recovery_journal>` is set, every committed SQL statement and background maintenance task that mutates data writes its physical operation manifest and file snapshots under `<recovery_journal>/recovery/groups/`. You can later restore a base backup and replay committed groups up to any timestamp after that backup.
+
+## Taking a base backup
+
+Stop `coordinator-db serve` so no process holds the exclusive `flock` on `data-1.cdb`, then run `coordinator-db backup`:
+
+```console
+coordinator-db backup --path data --to backups/base-2026-12-01
+```
+
+If your deployment uses `config.xml` (especially with multiple disks in `<storage_configuration>`), pass `--config`:
+
+```console
+coordinator-db backup --config config.xml --to backups/base-2026-12-01
+```
+
+### Backup options
+
+| Option | Required | Description |
+|---|---|---|
+| `--to DIRECTORY` | Yes | New destination directory for the backup image. Must not already exist. |
+| `--path PATH` | No | Source data directory. Overrides `<data_dir>` from `--config`; defaults to the directory containing the `coordinator-db` executable when omitted. |
+| `--config PATH` | No | XML server configuration file used to resolve `<data_dir>` and multi-disk `<storage_configuration>`. |
+
+### What a backup contains
+
+Before copying anything, `coordinator-db backup` flushes and checkpoints every container (`default` and all configured extra disks) so each disk's `data-N.cdb` segments hold a consistent state. The resulting backup directory contains:
+
+- `manifest`: the format header (`CDBBACKUP2`), the base backup timestamp in Unix nanoseconds, and the list of backed-up disk names.
+- `disks/<disk_name>/`: copies of only the `data-N.cdb` segment files for each configured disk.
+
+On success, the command prints the exact backup timestamp:
+
+::: sql-output CLI Output
+```text
+Backup created at 1796126400000000000: backups/base-2026-12-01
+```
+:::
+
+> `coordinator-db backup` never overwrites an existing destination directory and refuses to follow symbolic links inside the data directory. If an error occurs midway, the partial destination directory is removed automatically.
+
+## Restoring a backup
+
+### Restore to the base backup only
+
+To restore the exact state of the base backup without replaying later journal entries:
+
+```console
+coordinator-db restore --from backups/base-2026-12-01 --path restored-base
+```
+
+Because the base backup does not include a recovery journal, omitting `--journal` applies zero journal groups and opens the restored directory through standard startup recovery.
+
+### Point-in-time recovery (PITR)
+
+To restore the base backup and replay committed changes from your recovery journal up to a specific timestamp, pass `--journal` (pointing to `<recovery_journal>/recovery`) and `--at`:
+
+```console
+coordinator-db restore \
+  --from backups/base-2026-12-01 \
+  --path restored-pitr \
+  --journal recovery-journal/recovery \
+  --at '2026-12-01T12:30:00Z'
+```
+
+To replay all committed groups up to the current time, omit `--at`:
+
+```console
+coordinator-db restore \
+  --from backups/base-2026-12-01 \
+  --path restored-latest \
+  --journal recovery-journal/recovery
+```
+
+### Restore options
+
+| Option | Required | Description |
+|---|---|---|
+| `--from DIRECTORY` | Yes | Existing backup directory containing `manifest` and `disks/`. |
+| `--path PATH` | No | Target data directory to restore into. Refuses to run if `data-1.cdb` already exists there. Defaults to `<data_dir>` from `--config`, or the directory containing the `coordinator-db` executable. |
+| `--config PATH` | No | XML configuration file providing `<storage_configuration>` for multi-disk restores. |
+| `--journal DIRECTORY` | No | Path to the recovery journal directory (`<recovery_journal>/recovery`, containing `groups/`). Defaults to `<backup>/recovery`. |
+| `--at TIME` | No | Target point in time as an RFC 3339 timestamp (e.g., `2026-12-01T12:30:00Z`) or Unix nanoseconds. Defaults to now. Must not be earlier than the base backup timestamp. |
+
+On success, `restore` prints the target timestamp and how many committed groups were replayed:
+
+::: sql-output CLI Output
+```text
+Restored at 1796128200000000000 with 42 committed groups: restored-pitr
+```
+:::
+
+## How recovery replay works
+
+```mermaid
+flowchart TD
+    accTitle: Backup restore and point-in-time recovery replay pipeline
+    accDescr: Validate the CDBBACKUP2 manifest and target timestamp, ensure data-1.cdb does not exist in the target directory, copy data-N.cdb segments, scan the recovery journal for committed groups in the target window sorted by commit_order, replay them, checkpoint containers if any groups were applied, and finish with native startup recovery.
+    Backup[("Base backup<br/>manifest (CDBBACKUP2) + disks/*")] --> Validate("1. Validate manifest & --at >= base_ts<br/>Verify no data-1.cdb & copy data-N.cdb segments")
+    Journal[("Recovery journal<br/>groups/* (ignore tmp_*)")] --> Filter("2. Select committed groups in<br/>(base_timestamp, at_timestamp]<br/>Sort by commit_order")
+    Validate --> Replay("3. Replay physical file operations<br/>in commit_order sequence")
+    Filter --> Replay
+    Replay --> Checkpoint("4. Flush & checkpoint containers<br/>(when > 0 groups replayed)")
+    Checkpoint --> Startup("5. Native startup recovery<br/>Clean uncommitted insert intents<br/>Replay memory_groups.bin & memory.bin<br/>Quarantine corrupt parts to detached/")
+    Startup --> Ready[("Restored data directory<br/>Ready for coordinator-db serve")]
+```
+
+1. `coordinator-db restore` validates the `CDBBACKUP2` backup `manifest`, checks that `--at` is at or after the backup timestamp, verifies that `data-1.cdb` does not already exist in the target directory, and copies each disk's `data-N.cdb` segments into place.
+2. It scans `<journal>/groups/` for committed group directories, skipping any incomplete `tmp_<id>` staging directories left by crashes.
+3. Groups whose commit timestamp falls in `(base_timestamp, at_timestamp]` are sorted by their exact `commit_order` sequence and replayed in order.
+4. When at least one committed group was replayed, `restore` flushes and checkpoints every container so the replayed state is compacted into `data-N.cdb` before closing the store.
+5. Finally, CoordinatorDB opens the restored directory with full native startup recovery: uncommitted `MergeColumns` inserts are cleaned up via pending intent records, persistent `Memory` tables replay their base snapshots alongside `memory_groups.bin` and `memory.bin` tails, and any corrupted `MergeColumns` parts are quarantined into `detached/` up to `max_broken_parts` and `max_broken_parts_bytes`.
+
+> For multi-disk restores, CoordinatorDB places each restored additional disk under `<path>/disks/<disk_name>/`. Update `<storage_configuration>` in `config.xml` if you start the server directly from the restored directory.
+
+## Durability and `fsync` behavior
+
+When `<recovery_journal>` is enabled, the journal writes file snapshots by streaming 256 KiB chunks through `StoreFile` as newly written virtual files close. Whether committing a recovery group calls `fsync` follows the `MergeColumns` durability settings `sync_on_insert` and `sync_on_rename`. For crash-safe PITR across power loss, enable both `sync_on_insert = 1` and `sync_on_rename = 1` on critical tables.

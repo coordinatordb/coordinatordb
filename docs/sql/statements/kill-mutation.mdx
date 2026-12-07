@@ -1,0 +1,74 @@
+---
+title: "KILL MUTATION Statement"
+description: "Cancel pending or running table mutations selected from system.table_changes with SYNC, ASYNC, or TEST modes."
+language: en
+navigation:
+  group: "SQL Statements"
+  order: 82
+  label: "KILL MUTATION"
+related:
+  - ./change-table.mdx
+  - ../system-tables/table-changes.mdx
+  - ../../storage/mutations.mdx
+---
+
+# KILL MUTATION Statement
+
+The `KILL MUTATION` statement cancels unfinished mutations selected from [`system.table_changes`](../system-tables/table-changes.mdx) and removes their mutation records.
+
+## Examples
+
+Inspect unfinished or failing mutations first:
+
+```sql
+SELECT table_name, mutation_id, is_complete
+FROM system.table_changes
+WHERE is_complete = 0;
+```
+
+Preview which mutations would be cancelled without stopping them:
+
+```sql
+KILL MUTATION
+WHERE table_name = 'events' AND is_complete = 0
+TEST;
+```
+
+Cancel a specific mutation:
+
+```sql
+KILL MUTATION
+WHERE table_name = 'events' AND mutation_id = 'mutation_7.txt';
+```
+
+## Syntax
+
+```sql
+KILL MUTATION WHERE expr [SYNC | ASYNC | TEST]
+```
+
+## Modes
+
+| Mode | Behavior |
+| --- | --- |
+| `ASYNC` (default) | Cancels matching unfinished mutations immediately and returns their status rows |
+| `SYNC` | Executes identically to `ASYNC`: cancels matching unfinished mutations immediately and returns their status rows |
+| `TEST` | Dry-runs the selection and lists matching mutations without cancelling anything (`kill_status = 'unknown_status'`) |
+
+## Output columns
+
+`KILL MUTATION` returns one row per matched mutation (or zero rows if none match):
+
+| Column | Description |
+| --- | --- |
+| `kill_status` | `'waiting'` when cancelled, `'finished'` if already complete, or `'unknown_status'` in `TEST` mode |
+| `database` | Database name |
+| `table` | Table name |
+| `mutation_id` | Mutation identifier |
+| `command` | Mutation SQL command text |
+
+## Behavior
+
+- Parts already rewritten by the mutation stay rewritten; parts not yet processed stay untouched.
+- Any statement currently waiting on a killed mutation (through `wait_for_mutations`) fails with `UNFINISHED`, and later queued mutations continue.
+- Killing a failing mutation unblocks subsequent mutations queued behind it.

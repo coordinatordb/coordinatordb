@@ -1,8 +1,6 @@
 use super::*;
 use coordinator_expr::{EvalExpr, SortKey};
-use coordinator_storage::{
-    RankTraversal, RankVisitor, RankedScan, RowAddress, ScanRequest,
-};
+use coordinator_storage::{RankTraversal, RankVisitor, RankedScan, RowAddress, ScanRequest};
 use coordinator_types::Collation;
 use std::borrow::Cow;
 use std::sync::OnceLock;
@@ -86,13 +84,20 @@ impl RankedParts {
             && let Some(stored) = snapshot.schema.shape.def.columns.get(column)
             && stored.data_type == *ty
         {
-            snapshot.schema.shape.def.skipping_indexes().iter().position(|index| {
-                matches!(index.kind, SkippingIndexKind::MinMax)
-                    && index.data_type == *ty
-                    && index.dependencies == [column]
-                    && matches!(&index.expr, coordinator_sql::Expr::Column { name, .. }
+            snapshot
+                .schema
+                .shape
+                .def
+                .skipping_indexes()
+                .iter()
+                .position(|index| {
+                    matches!(index.kind, SkippingIndexKind::MinMax)
+                        && index.data_type == *ty
+                        && index.dependencies == [column]
+                        && matches!(&index.expr, coordinator_sql::Expr::Column { name, .. }
                         if name.eq_ignore_ascii_case(&stored.name))
-            }).map(|i| (i, desc))
+                })
+                .map(|i| (i, desc))
         } else {
             None
         };
@@ -267,8 +272,6 @@ impl RankedParts {
         cursor.open_part(reverse)?;
         Ok(cursor)
     }
-
-
 }
 
 /** One frontier per sorted part. Its bound is inclusive, so duplicate keys remain eligible. */
@@ -386,15 +389,25 @@ impl RankedScan for RankedParts {
                         if visitor.threshold().is_none() {
                             return Ok(GranuleDecision::Read);
                         }
-                        let row = if *desc { 0 } else { scan.reader.meta().layout().first(granule) };
-                        scan.reader.with_primary_mark(granule + u64::from(*desc), primary, |bound| {
-                            if visitor.competitive(&bound[..bound.len().min(types.len())],
-                                RowAddress { part, row }) {
-                                GranuleDecision::Read
-                            } else {
-                                GranuleDecision::End
-                            }
-                        })
+                        let row = if *desc {
+                            0
+                        } else {
+                            scan.reader.meta().layout().first(granule)
+                        };
+                        scan.reader.with_primary_mark(
+                            granule + u64::from(*desc),
+                            primary,
+                            |bound| {
+                                if visitor.competitive(
+                                    &bound[..bound.len().min(types.len())],
+                                    RowAddress { part, row },
+                                ) {
+                                    GranuleDecision::Read
+                                } else {
+                                    GranuleDecision::End
+                                }
+                            },
+                        )
                     })?
                 } else {
                     cursor.reach_visible_granule(true)?
@@ -423,7 +436,11 @@ impl RankedScan for RankedParts {
                 )?;
                 let visible_edge = if *desc { 0 } else { block.rows() - 1 };
                 let physical_edge = |key| {
-                    let index = scan.columns.stored.iter().position(|col| col.position == key)?;
+                    let index = scan
+                        .columns
+                        .stored
+                        .iter()
+                        .position(|col| col.position == key)?;
                     if scan.compact.get(index) == Some(&true) {
                         return None;
                     }
@@ -431,19 +448,29 @@ impl RankedScan for RankedParts {
                     let edge = if *desc { 0 } else { values.len() - 1 };
                     Some(values.value(edge))
                 };
-                let physical = self.keys.iter().copied().map(physical_edge)
+                let physical = self
+                    .keys
+                    .iter()
+                    .copied()
+                    .map(physical_edge)
                     .collect::<Option<Result<Vec<_>>>>();
                 // All components must come from the same row. If sparse reads
                 // omitted the physical edge, the visible edge is also conservative.
                 head.bound = Cow::Owned(match physical {
                     Some(bound) => bound?,
-                    None => self.keys.iter().map(|&k| block.column(k)?.value(visible_edge))
+                    None => self
+                        .keys
+                        .iter()
+                        .map(|&k| block.column(k)?.value(visible_edge))
                         .collect::<Result<_>>()?,
                 });
                 head.address.row = if *desc {
                     0
                 } else {
-                    scan.reader.meta().layout().first(scan.reader.meta().layout().granule(scan.first) + 1)
+                    scan.reader
+                        .meta()
+                        .layout()
+                        .first(scan.reader.meta().layout().granule(scan.first) + 1)
                 };
                 scan.row = scan.rows;
                 if visitor.competitive(&head.bound, head.address) {
@@ -464,10 +491,11 @@ impl RankedScan for RankedParts {
                             start
                         })
                         .collect::<Vec<_>>();
-                    let files =
-                        SharedFiles::new(self.snapshot.observer.clone(), parts.len(), move |part, granule| {
-                            ((starts[part] + granule) / size) as usize
-                        });
+                    let files = SharedFiles::new(
+                        self.snapshot.observer.clone(),
+                        parts.len(),
+                        move |part, granule| ((starts[part] + granule) / size) as usize,
+                    );
                     let _ = files.memory.set(memory.clone());
                     Arc::new(files)
                 });
@@ -518,11 +546,8 @@ impl RankedScan for RankedParts {
                             }
                             let threshold = visitor.threshold();
                             if let Some(value) = &threshold {
-                                let cmp = crate::key::compare_key_values(
-                                    &index.data_type,
-                                    &bound,
-                                    value,
-                                );
+                                let cmp =
+                                    crate::key::compare_key_values(&index.data_type, &bound, value);
                                 if if desc { cmp.is_lt() } else { cmp.is_gt() } {
                                     continue;
                                 }
@@ -536,9 +561,13 @@ impl RankedScan for RankedParts {
                                 cursor.observer,
                                 scan,
                                 granule,
-                                leading.zip(threshold.as_ref()).map(
-                                    |(leading, threshold)| RankSelection { leading, threshold, visitor },
-                                ),
+                                leading.zip(threshold.as_ref()).map(|(leading, threshold)| {
+                                    RankSelection {
+                                        leading,
+                                        threshold,
+                                        visitor,
+                                    }
+                                }),
                             )?;
                             if scan.rows > 0 {
                                 let block = scan_block(

@@ -1,0 +1,79 @@
+---
+title: "SQL Values Format"
+description: "Parse SQL tuple value lists using the input-only sql_values format."
+language: en
+navigation:
+  group: "Data Formats"
+  order: 38
+  label: "SQL Values"
+related:
+  - ../insert.mdx
+  - ../../sql/query-syntax/values.mdx
+  - ./index.mdx
+---
+
+# SQL Values Format
+
+The `sql_values` format is an input-only format that parses comma-separated, parenthesized SQL row tuples, using the same tuple syntax as `INSERT INTO ... VALUES`.
+
+## Quick examples
+
+Parse inline SQL tuple rows with `format()`:
+
+```sql
+SELECT *
+FROM format('sql_values', 'id UInt64, name String', '(1, ''Ada''), (2, ''Grace'')');
+```
+
+::: sql-output
+| id | name |
+| ---: | --- |
+| 1 | Ada |
+| 2 | Grace |
+:::
+
+Infer column names and types automatically when `structure` is omitted:
+
+```sql
+SELECT *
+FROM format('sql_values', '(10, ''north''), (20, ''south'')');
+```
+
+::: sql-output
+| c1 | c2 |
+| ---: | --- |
+| 10 | north |
+| 20 | south |
+:::
+
+Read a `.values` file from `user_files`:
+
+```sql
+SELECT *
+FROM file('seed.values', 'sql_values', 'id UInt64, tags Array(String)');
+```
+
+Stream `sql_values` rows into a table from stdin:
+
+```console
+printf "(1, 'Ada'), (2, 'Grace')\n" | coordinator-db --query "INSERT INTO users FORMAT sql_values"
+```
+
+## Capabilities
+
+| Property | Value |
+|---|---|
+| Input / Output | Input only |
+| Schema inference | Yes (infers `c1`, `c2`, ... from constant values) |
+| Recognized file extension | `.values` (plus `.values.gz` / `.values.zst` variants) |
+
+## Parsing rules
+
+Each row is a parenthesized, comma-separated list of values such as `(1, 'Ada')`, separated from the next row by a comma with optional whitespace or newlines. Standard SQL line comments, block comments, single-quoted strings (with `''` escapes), and dollar-quoted heredoc strings (`$$...$$`) are recognized while framing records.
+
+Each tuple must match the exact column count of the schema (otherwise `COLUMN_COUNT_MISMATCH`), and values use accurate casting so silent overflows are rejected. Streaming `INSERT INTO ... FORMAT sql_values` expects at least one row tuple; an empty stream fails with `FORMAT_ERROR`.
+
+Expression support depends on where `sql_values` is used:
+
+- Direct `INSERT INTO t VALUES (...)` and direct `INSERT INTO t FORMAT sql_values` both evaluate full SQL scalar expressions (such as `now()`, `1 + 2`, or `concat('a', 'b')`).
+- Table-function and `input()` paths (`format('sql_values', ...)`, `file()`, `url()`, and `INSERT INTO t SELECT ... FROM input(...) FORMAT sql_values`) use the bounded constant-expression decoder, which accepts SQL literals (numbers, single-quoted strings, hex literals, booleans, `NULL`), `Array` literals (`[1, 2, 3]`), nested `Tuple` literals (`(1, 'a')`), and `CAST(expr AS Type)` over constant expressions. Arbitrary function calls or column references on those paths fail with `UNSUPPORTED_FEATURE`.

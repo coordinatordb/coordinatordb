@@ -1,0 +1,125 @@
+---
+title: "Star Expressions"
+description: "Expand all columns from all sources or a qualified source using * and table.*."
+language: en
+navigation:
+  group: "SQL Expressions"
+  order: 134
+  label: "Star Expressions"
+related:
+  - ../query-syntax/select.mdx
+  - ../query-syntax/from.mdx
+  - ../statements/create-table.mdx
+  - ../functions/aggregates.mdx
+---
+
+# Star Expressions
+
+Star expressions (`*` and `table.*`) expand all visible columns from the `FROM` clause into the `SELECT` projection list, or pass all rows to `count(*)`.
+
+## Examples
+
+Create and populate sample `users` and `orders` tables:
+
+```sql
+CREATE TABLE users (id UInt64, name String) ORDER BY id;
+CREATE TABLE orders (id UInt64, user_id UInt64, amount Int64) ORDER BY id;
+
+INSERT INTO users VALUES (1, 'Alice'), (2, 'Bob');
+INSERT INTO orders VALUES (101, 1, 150), (102, 2, 80);
+```
+
+Select all visible columns from a single table, or combine a qualified star with extra columns:
+
+```sql
+SELECT * FROM users ORDER BY id;
+```
+
+::: sql-output
+| id | name |
+| ---: | --- |
+| 1 | Alice |
+| 2 | Bob |
+:::
+
+```sql
+SELECT u.*, o.amount
+FROM users AS u
+JOIN orders AS o ON u.id = o.user_id
+ORDER BY u.id;
+```
+
+::: sql-output
+| id | name | amount |
+| ---: | --- | ---: |
+| 1 | Alice | 150 |
+| 2 | Bob | 80 |
+:::
+
+Count all rows with `count(*)`:
+
+```sql
+SELECT count(*) AS total_rows FROM orders;
+```
+
+::: sql-output
+| total_rows |
+| ---: |
+| 2 |
+:::
+
+## Syntax
+
+```sql
+SELECT * FROM ...
+SELECT table_or_alias.* FROM ...
+SELECT count(*) FROM ...
+```
+
+## Expansion rules
+
+- Using `*` without a `FROM` clause fails with `SYNTAX_ERROR` (`no tables specified`).
+- Qualified `table.*` expands all visible columns of the named table or alias (matched case-insensitively). Referencing an unknown table or alias fails with `UNKNOWN_TABLE`.
+- Generated columns (`REALIZED` and `ALIAS`) are excluded from `*` and `table.*`. Name them explicitly in the `SELECT` list when you want to read them:
+
+```sql
+CREATE TABLE line_items (
+    qty UInt32,
+    price Float64,
+    total Float64 REALIZED qty * price,
+    tax Float64 ALIAS total * 0.1
+)
+ORDER BY qty;
+
+INSERT INTO line_items (qty, price) VALUES
+    (2, 15.0),
+    (4, 10.0);
+
+-- Returns only (qty, price)
+SELECT * FROM line_items ORDER BY qty;
+```
+
+::: sql-output
+| qty | price |
+| ---: | ---: |
+| 2 | 15 |
+| 4 | 10 |
+:::
+
+```sql
+-- Returns (qty, price, total, tax)
+SELECT *, total, tax FROM line_items ORDER BY qty;
+```
+
+::: sql-output
+| qty | price | total | tax |
+| ---: | ---: | ---: | ---: |
+| 2 | 15 | 30 | 3 |
+| 4 | 10 | 40 | 4 |
+:::
+
+- Under an unqualified `*` with `NATURAL JOIN` or `JOIN ... USING (...)`, shared join keys appear once (in the left table's position) as the coalesced value `coalesce(left_key, right_key)`. Under a qualified `table.*`, every column of that single source is returned without dropping shared join columns.
+- Expanding `*` or `table.*` in a `GROUP BY` query is valid only when every expanded column appears in `GROUP BY`.
+- Selecting only the columns you need instead of `*` lets `MergeColumns` skip reading unused column files from disk.
+
+> Star modifiers such as `EXCLUDE`, `EXCEPT`, `REPLACE`, `APPLY`, or `RENAME`, and dynamic `COLUMNS(...)` selectors, are not supported. List columns explicitly when transforming or omitting specific columns.

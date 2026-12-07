@@ -1,0 +1,101 @@
+---
+title: "Concurrency and Snapshots"
+description: "Understand snapshot isolation, concurrent readers and writers, per-table publication, catalog locking, and the exclusive data-1.cdb lock."
+language: en
+navigation:
+  group: "Operations"
+  order: 190
+  label: "Concurrency & Snapshots"
+related:
+  - ./data-directory-layout.mdx
+  - ./server/setup.mdx
+  - ../sql/dialect/transactions.mdx
+  - ../storage/mutations.mdx
+  - ../sql/system-tables/running-queries.mdx
+---
+
+# Concurrency and Snapshots
+
+CoordinatorDB lets many clients read and write at the same time without a server-wide writer lock. Every statement sees a consistent point-in-time snapshot of the catalog and the tables it reads.
+
+## Single-process directory lock
+
+Only one OS process may open a given data directory at a time. When CoordinatorDB opens a data directory, it acquires an exclusive OS `flock` on `data-1.cdb` in the root of `data_dir`.
+
+Inside that process, all native TCP sessions, HTTP worker threads, and background maintenance tasks share the same catalog, container store, caches, and snapshot pins. If a second process (such as another `coordinator-db serve` or an offline `coordinator-db backup`) tries to open the same directory while it is locked, it fails right away with `DATABASE_IN_USE` (`3002`).
+
+> Always stop `coordinator-db serve` before running offline `coordinator-db backup` or `coordinator-db restore` against the same data directory.
+
+## Statement snapshots and isolation
+
+Each statement executes on its own snapshot and commits automatically when it succeeds. CoordinatorDB does not support multi-statement transactions (`COMMIT` or `ROLLBACK` returns `INVALID_TRANSACTION_STATE`, `1014`).
+
+1. At statement start, CoordinatorDB pins a consistent snapshot of the catalog and opens table handles against that snapshot.
+2. Readers never block writers, and writers never block readers. Replaced `MergeColumns` data parts and `Memory` versions remain readable until every pinned reader finishes.
+3. Self-referential writes such as `INSERT INTO t SELECT ... FROM t` read from the snapshot taken before the write starts, so existing rows are appended once without scanning the newly inserted rows.
+4. When a merge, mutation, or `DROP TABLE` replaces or deletes data, CoordinatorDB keeps the old virtual files alive inside `data-N.cdb` while any reader still holds a snapshot pin. `DROP TABLE ... SYNC` waits for active readers to finish and removes the data before returning.
+
+## Concurrent writes and per-table publication
+
+Writes synchronize per table rather than across the entire server, so inserts into different tables proceed in parallel.
+
+### `MergeColumns` publication
+
+- `INSERT` buffers and sorts incoming rows in batches up to `max_insert_batch_rows` (default `1048449`), writing each batch into a temporary virtual part directory.
+- A single part publishes by atomic rename; multi-part inserts use a durable pending/committed intent record so startup recovery either keeps the whole group or cleans up the whole incomplete group.
+- If a later row in a multi-batch `INSERT` fails after earlier full batches were already published, the statement returns an error, keeps the published batches, and discards only the pending batch.
+- Background merges and mutations run asynchronously on the shared maintenance pool without blocking reads or new inserts.
+
+### `Memory` publication and constraints
+
+- A `Memory` table buffers inserted rows privately and publishes a new immutable RAM version when the statement finishes. If the statement fails, unpublished columns are discarded.
+- For persistent `Memory` tables, writers append physical deltas to the virtual `memory.bin` journal with per-database group synchronization and switch the live RAM version only after the journal record is durable.
+- When `UNIQUE` or `FOREIGN KEY` constraints are declared on `Memory` tables, the constraint coordinator acquires statement locks over the related table graph, checks all changes and cascades together, writes one atomic group record to `memory_groups.bin`, and switches all affected RAM versions together.
+
+## Catalog DDL and metadata revisions
+
+Schema changes (`CREATE`, `CHANGE TABLE`, `RENAME TABLE`, `DROP`) use catalog locks and metadata revisions instead of blocking data reads:
+
+- Virtual `metadata/` entries inside `data-N.cdb` are written to temporary virtual paths, synced, and published by atomic rename.
+- Table storage is addressed by immutable UUID rather than SQL name, so `RENAME TABLE` updates metadata without moving or locking table data directories.
+- Every `CHANGE TABLE` checks that the table's UUID and metadata revision still match what it prepared. If another DDL changed the table while an `INSERT` was writing to it, the `INSERT` fails with `CONCURRENT_DDL` (`1108`) and can be retried safely.
+- A background merge started under an older metadata revision is discarded instead of published if the table's schema or TTL rules changed while the merge ran.
+
+## Inspecting live activity
+
+Query `system.running_queries` and `system.client_connections` to monitor active statements and sessions:
+
+```sql
+SELECT query_id, user_name, elapsed_seconds, memory_bytes
+FROM system.running_queries
+ORDER BY elapsed_seconds DESC;
+```
+
+::: sql-output
+| query_id | user_name | elapsed_seconds | memory_bytes |
+| --- | --- | ---: | ---: |
+| d73999c8-1276-46cb-a0ba-83366c798757 | default | 0.000129 | 0 |
+:::
+
+*Example output (runtime values vary per run).*
+
+```sql
+SELECT connection_protocol, user_name, connection_state, connected_at
+FROM system.client_connections;
+```
+
+::: sql-output
+| connection_protocol | user_name | connection_state | connected_at |
+| --- | --- | --- | --- |
+| HTTP | default | active | 2026-12-04 06:17:15 |
+:::
+
+*Example output (runtime values vary per run).*
+
+Check pending background mutations and merges in `system.table_changes` and `system.data_parts`:
+
+```sql
+SELECT table_name, mutation_id, pending_part_count, is_complete
+FROM system.table_changes
+WHERE is_complete = 0;
+```

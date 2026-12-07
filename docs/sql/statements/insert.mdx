@@ -1,0 +1,108 @@
+---
+title: "INSERT Statement"
+description: "Append rows to a table from VALUES, a SELECT query, or a streaming formatted input payload."
+language: en
+navigation:
+  group: "SQL Statements"
+  order: 69
+  label: "INSERT"
+related:
+  - ../../data/insert.mdx
+  - ../../data/formats/index.mdx
+  - ../../data/sources/streaming-input.mdx
+  - ./create-table.mdx
+  - ../constraints.mdx
+---
+
+# INSERT Statement
+
+The `INSERT` statement appends typed rows into a `MergeColumns` or `Memory` table from inline `VALUES`, a `SELECT` query, or a streaming formatted payload (`FORMAT`).
+
+## Examples
+
+Create a table and insert rows with `VALUES`:
+
+```sql
+CREATE TABLE users (
+    id UInt64,
+    name String
+) ORDER BY id;
+
+INSERT INTO users (id, name) VALUES
+    (1, 'Alice'),
+    (2, 'Bob');
+```
+
+Insert rows from a `SELECT` query:
+
+```sql
+CREATE TABLE users_backup (
+    id UInt64,
+    name String
+) ORDER BY id;
+
+INSERT INTO users_backup (id, name)
+SELECT id, name FROM users WHERE id >= 2;
+```
+
+Insert rows using a streaming format payload (`FORMAT`):
+
+```sql
+INSERT INTO users (id, name) FORMAT json_lines
+{"id": 3, "name": "Carol"}
+{"id": 4, "name": "Dan"}
+```
+
+Transform incoming formatted rows on the fly using `SELECT ... FROM input(...) FORMAT`:
+
+```sql
+INSERT INTO users (id, name)
+SELECT id, trim(name)
+FROM input('id UInt64, name String')
+FORMAT csv
+5," Eve "
+```
+
+## Syntax
+
+```sql
+[WITH [RECURSIVE] ...]
+INSERT INTO [database.]table_name [(column_name [, ...])]
+    VALUES (expr [, ...]) [, (expr [, ...]), ...]
+
+[WITH [RECURSIVE] ...]
+INSERT INTO [database.]table_name [(column_name [, ...])]
+    SELECT ...
+
+INSERT INTO [database.]table_name [(column_name [, ...])]
+    FORMAT format_name data
+
+INSERT INTO [database.]table_name [(column_name [, ...])]
+    SELECT ... FROM input('col1 Type1, col2 Type2, ...')
+    FORMAT format_name data
+```
+
+## Column mapping, defaults, and validation
+
+When you omit the column list, values must match all non-generated (`DEFAULT` or plain stored) columns in table definition order. When you specify `(column_name, ...)`, any omitted stored column gets its `DEFAULT` expression (evaluated per row if computed) or its data type's zero value (`0`, `''`, `false`, `[]`, `NULL` for `Nullable`, and so on).
+
+Generated columns cannot be assigned in `INSERT`. `REALIZED` columns are computed automatically on write and stored alongside regular columns; `ALIAS` columns are virtual and evaluated only on read.
+
+Source expressions are converted to each target column's declared type under standard `CAST` rules. Before appending rows, CoordinatorDB verifies `Nested` array-length alignment (`SIZES_OF_ARRAYS_DONT_MATCH`), evaluates all named `CHECK` constraints (`CHECK_VIOLATION`), and checks `UNIQUE` and `FOREIGN KEY` constraints on `Memory` tables.
+
+## Supported input formats
+
+Every input format listed in `system.data_formats` streams in bounded batches through the client and HTTP protocols:
+
+- Text formats: `sql_values`, `csv` (and header variants), `tsv` (and header variants), `json_lines`, `regexp`
+- Binary and columnar formats: `binary_rows` (and header variants), `binary_column_blocks`, `arrow_stream`, `arrow_file`, `parquet`, `numpy`, `message_pack`, `protobuf`
+
+For inline `INSERT ... FORMAT` in SQL scripts, non-`VALUES` inline payloads end at the first blank line or at end of input. You can also pipe text and binary payloads over `stdin` in the CLI or stream them in an HTTP request body.
+
+## Publication and partial failure semantics
+
+`MergeColumns` buffers incoming rows into sorted blocks of up to `max_insert_batch_rows` rows (default `1048449`) and publishes each full part block atomically. If a later row fails validation or hits a limit, blocks already published earlier in the same statement stay committed and only the pending unpublished block is discarded. When the active part count reaches `part_limit` (default `3000`), CoordinatorDB refuses new inserts until background merges bring the count down.
+
+`Memory` buffers all rows for the statement privately in RAM and publishes them atomically at statement completion, writing a journal record for persistent tables. If any row or constraint fails, all buffered rows are discarded.
+
+A self-referencing `INSERT INTO t SELECT * FROM t` reads from the snapshot pinned at statement start, so rows written by the statement are never re-read during the same insert.

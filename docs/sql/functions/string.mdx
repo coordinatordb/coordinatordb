@@ -1,0 +1,147 @@
+---
+title: "String Functions"
+description: "Inspect, concatenate, format, split, trim, search, and replace byte and UTF-8 strings."
+language: en
+navigation:
+  group: "SQL Functions"
+  order: 139
+  label: "String"
+related:
+  - ../data-types/string.mdx
+  - ./regular-expressions.mdx
+  - ./encoding.mdx
+  - ./array.mdx
+  - ./type-conversion.mdx
+---
+
+# String Functions
+
+String functions work on `String` and `FixedString(N)` values for inspection, slicing, padding, trimming, searching, formatting, splitting, and joining. Byte-oriented functions (`length`, `lower`, `upper`, `position`, `reverse`, `substring`) operate on raw bytes, while `*_utf8` variants operate on Unicode code points.
+
+## Quick examples
+
+```sql
+-- Case conversion, concatenation (also via ||), and trimming
+SELECT
+    upper('hello') AS up,
+    concat_with_separator('-', '2025', '07', '04') AS joined,
+    trim('  coordinator  ') AS trimmed;
+```
+
+::: sql-output
+| up | joined | trimmed |
+| --- | --- | --- |
+| HELLO | 2025-07-04 | coordinator |
+:::
+
+```sql
+-- Byte vs UTF-8 length and slicing
+SELECT
+    length('café') AS bytes,
+    length_utf8('café') AS chars,
+    substring('coordinator', 1, 5) AS sub;
+```
+
+::: sql-output
+| bytes | chars | sub |
+| ---: | ---: | --- |
+| 5 | 4 | coord |
+:::
+
+```sql
+-- Formatting with format_string and printf
+SELECT
+    format_string('User {} has {} points', 'Ada', 42) AS fmt,
+    printf('%s: %04d', 'ID', 7) AS c_fmt;
+```
+
+::: sql-output
+| fmt | c_fmt |
+| --- | --- |
+| User Ada has 42 points | ID: 0007 |
+:::
+
+```sql
+-- Splitting and joining strings
+SELECT
+    split_by_char(',', 'a,b,c') AS parts,
+    array_join_to_string(['a', 'b', 'c'], ' | ') AS merged;
+```
+
+::: sql-output
+| parts | merged |
+| --- | --- |
+| `['a','b','c']` | a \| b \| c |
+:::
+
+## Inspection and length
+
+All string functions below are case-sensitive unless marked *(case-insensitive)*.
+
+| Function | Syntax | Description |
+|---|---|---|
+| `length` | `length(s)` | *(case-insensitive)* Returns the byte length of a string (or element count of an `Array` or `Map`) as `UInt64`. |
+| `length_utf8` | `length_utf8(s)` | Returns the number of Unicode code points in a UTF-8 string as `UInt64`. |
+| `is_empty` | `is_empty(s)` | Returns `1` (`UInt8`) if `s` has zero bytes (or zero elements for `Array`/`Map`), otherwise `0`. |
+| `is_not_empty` | `is_not_empty(s)` | Returns `1` (`UInt8`) if `s` has at least one byte (or element for `Array`/`Map`), otherwise `0`. |
+| `ascii` | `ascii(s)` | *(case-insensitive)* Cataloged in `system.sql_functions` as a special form for the ASCII code point of the first character (`Int32`), but calling `ascii(...)` in SQL currently fails with `Unknown function ascii`. |
+
+## Case conversion, concatenation, and formatting
+
+| Function | Syntax | Description |
+|---|---|---|
+| `lower` | `lower(s)` | *(case-insensitive)* Converts ASCII letters `A`–`Z` to lowercase. |
+| `upper` | `upper(s)` | *(case-insensitive)* Converts ASCII letters `a`–`z` to uppercase. |
+| `lower_utf8` | `lower_utf8(s)` | Converts valid UTF-8 text to lowercase using Unicode case mappings. |
+| `upper_utf8` | `upper_utf8(s)` | Converts valid UTF-8 text to uppercase using Unicode case mappings. |
+| `concat` | `concat(s1[, s2, ...])` | *(case-insensitive)* Concatenates one or more strings (binary `\|\|` lowers to `concat`). |
+| `concat_with_separator` | `concat_with_separator(sep[, s1, s2, ...])` | *(case-insensitive)* Joins string arguments with `sep` between them. |
+| `repeat` | `repeat(s, n)` | *(case-insensitive)* Repeats `s` `n` times. |
+| `format_string` | `format_string(pattern, arg0[, arg1, ...])` | Formats `pattern` using `{}` (automatic sequential placeholders) or `{0}`, `{1}` (0-based indexed placeholders). Cannot mix automatic and manual numbering; escape literal braces as `{{` and `}}`. |
+| `printf` | `printf(format[, arg1, ...])` | Formats strings and native numbers using C-style `%` conversion specifiers (`%s`, `%d`, `%f`, `%%`, etc.). |
+
+## Slicing, padding, trimming, and reversing
+
+By default, `trim`, `trim_left`, and `trim_right` strip only ASCII space (`' '`, `0x20`), not tabs, newlines, or other whitespace characters; pass an explicit `characters` string when you need to strip additional bytes. The SQL parser also lowercases `TRIM`, `TRIM_LEFT`, and `TRIM_RIGHT`, so uppercase calls work in SQL even though `system.sql_functions` reports `name_is_case_insensitive = 0`.
+
+| Function | Syntax | Description |
+|---|---|---|
+| `substring` | `substring(s, offset[, length])` | *(case-insensitive)* Returns the byte substring starting at 1-based `offset` (negative counts from the end) with optional byte `length`. |
+| `left` | `left(s, n)` | *(case-insensitive)* Returns the leftmost `n` bytes of `s` (or all but the rightmost `-n` bytes when `n` is negative). |
+| `right` | `right(s, n)` | *(case-insensitive)* Returns the rightmost `n` bytes of `s` (or all but the leftmost `-n` bytes when `n` is negative). |
+| `left_pad` | `left_pad(s, length[, pad_string])` | Pads `s` on the left with spaces (or a constant `pad_string`) to reach `length` bytes, truncating if longer. |
+| `right_pad` | `right_pad(s, length[, pad_string])` | Pads `s` on the right with spaces (or a constant `pad_string`) to reach `length` bytes, truncating if longer. |
+| `trim` | `trim(s[, characters])` | Strips leading and trailing ASCII space (`' '`, `0x20`), or any byte listed in `characters`. |
+| `trim_left` | `trim_left(s[, characters])` | Strips leading ASCII space (`' '`, `0x20`), or any byte listed in `characters`. |
+| `trim_right` | `trim_right(s[, characters])` | Strips trailing ASCII space (`' '`, `0x20`), or any byte listed in `characters`. |
+| `reverse` | `reverse(s)` | *(case-insensitive)* Reverses the byte order of a `String` or `FixedString` (use [`array_reverse`](./array.mdx) for arrays). |
+| `reverse_utf8` | `reverse_utf8(s)` | Reverses the sequence of Unicode code points in a UTF-8 string. |
+
+## Searching and replacing
+
+| Function | Syntax | Description |
+|---|---|---|
+| `position` | `position(haystack, needle[, start_pos])` | *(case-insensitive)* Returns the 1-based byte position of the first match of `needle` in `haystack` (optionally starting at `start_pos`), or `0` if not found. |
+| `position_case_insensitive` | `position_case_insensitive(haystack, needle[, start_pos])` | Case-insensitive ASCII variant of `position`. |
+| `position_utf8` | `position_utf8(haystack, needle[, start_pos])` | UTF-8 code-point variant of `position`. |
+| `instr` | `instr(text, needle)` | *(case-insensitive)* Returns the 1-based byte position of the first ASCII case-insensitive match of `needle` in `text`, or `0` if absent. |
+| `starts_with` | `starts_with(s, prefix)` | Returns `1` (`UInt8`) if `s` starts with `prefix`, otherwise `0`. |
+| `ends_with` | `ends_with(s, suffix)` | Returns `1` (`UInt8`) if `s` ends with `suffix`, otherwise `0`. |
+| `replace_all` | `replace_all(text, needle, replacement)` | *(case-insensitive)* Replaces every occurrence of `needle` in `text` with `replacement`. |
+
+For regular expressions (`regex_matches`, `regex_extract`, `regex_extract_all`, `regex_extract_groups`, `regex_extract_all_groups`) and `like`, see [Regular Expression and Pattern Functions](./regular-expressions.mdx).
+
+## Splitting, joining, and Base64
+
+| Function | Syntax | Description |
+|---|---|---|
+| `split_by_char` | `split_by_char(sep, s[, max_substrings])` | Splits `s` on a constant single-character separator `sep` into `Array(String)`. |
+| `split_by_string` | `split_by_string(sep, s[, max_substrings])` | Splits `s` on a constant multi-character separator `sep` into `Array(String)`. |
+| `split_by_whitespace` | `split_by_whitespace(s[, max_substrings])` | Splits `s` on runs of whitespace into `Array(String)`. |
+| `split_by_regex` | `split_by_regex(pattern, s[, max_substrings])` | Splits `s` on matches of a constant regular expression `pattern` into `Array(String)`. |
+| `array_join_to_string` | `array_join_to_string(arr[, separator])` | Formats and joins array elements into a `String` using an optional constant `separator` (default `''`). |
+| `base64_encode` | `base64_encode(s)` | Encodes bytes to RFC 4648 Base64 text. |
+| `base64_decode` | `base64_decode(encoded)` | Decodes RFC 4648 Base64 text to raw bytes, failing on invalid input. |
+| `base64_decode_or_empty` | `base64_decode_or_empty(encoded)` | Like `base64_decode`, returning `''` instead of failing on invalid input. |
+
+To trim trailing NUL bytes from a `FixedString(N)`, see [`string_before_zero_byte`](./type-conversion.mdx).

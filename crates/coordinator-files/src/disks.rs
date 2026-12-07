@@ -248,7 +248,9 @@ impl DiskRegistry {
 
 impl FileStore for DiskRegistry {
     fn open(&self, path: &str) -> Result<Box<dyn StoreFile>> {
-        if self.disks.len() == 1 { return self.default.open(path); }
+        if self.disks.len() == 1 {
+            return self.default.open(path);
+        }
         if let Some(disk) = self.locations().get(path).cloned() {
             return self.store(&disk)?.open(path);
         }
@@ -269,7 +271,9 @@ impl FileStore for DiskRegistry {
     }
 
     fn open_read(&self, path: &str) -> Result<Arc<dyn StoreFile>> {
-        if self.disks.len() == 1 { return self.default.open_read(path); }
+        if self.disks.len() == 1 {
+            return self.default.open_read(path);
+        }
         if let Some(disk) = self.locations().get(path).cloned() {
             return self.store(&disk)?.open_read(path);
         }
@@ -294,7 +298,9 @@ impl FileStore for DiskRegistry {
     }
 
     fn exists(&self, path: &str) -> Result<bool> {
-        if self.disks.len() == 1 { return self.default.exists(path); }
+        if self.disks.len() == 1 {
+            return self.default.exists(path);
+        }
         if let Some(disk) = self.locations().get(path).cloned() {
             return self.store(&disk)?.exists(path);
         }

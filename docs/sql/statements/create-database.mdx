@@ -1,0 +1,57 @@
+---
+title: "CREATE DATABASE Statement"
+description: "Create a named Atomic database inside the CoordinatorDB data directory."
+language: en
+navigation:
+  group: "SQL Statements"
+  order: 72
+  label: "CREATE DATABASE"
+related:
+  - ./use.mdx
+  - ./drop.mdx
+  - ./show.mdx
+  - ./exists.mdx
+  - ../system-tables/database-catalog.mdx
+---
+
+# CREATE DATABASE Statement
+
+The `CREATE DATABASE` statement creates a server-wide persistent database in the CoordinatorDB storage directory. Databases provide named namespaces for persistent tables, views, and dictionaries.
+
+## Examples
+
+Create a database if it does not already exist:
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics;
+```
+
+Create a database with the explicit `Atomic` engine clause and switch the session to it:
+
+```sql
+CREATE DATABASE metrics ENGINE = Atomic;
+USE metrics;
+```
+
+## Syntax
+
+```sql
+CREATE DATABASE [IF NOT EXISTS] database_name [ENGINE [=] Atomic]
+```
+
+| Clause | Description |
+|---|---|
+| `IF NOT EXISTS` | Succeeds without error if a database with the same name already exists. Without `IF NOT EXISTS`, creating a duplicate database fails with `OBJECT_ALREADY_EXISTS`. |
+| `database_name` | Identifier for the new database. Database names are case-sensitive. |
+| `ENGINE = Atomic` | Optional. `Atomic` is the default and only supported database engine; any other engine name fails with `SYNTAX_ERROR`. |
+
+## Behavior and notes
+
+Every `Atomic` database writes its definition atomically to `metadata/<database>.sql`, and each persistent table inside it stores data under `store/<uuid-prefix>/<uuid>/` so renames never move data files. `CREATE TEMPORARY DATABASE` is not supported and fails with `SYNTAX_ERROR`; temporary tables are session-local and exist outside named databases.
+
+Two built-in databases exist on every server:
+
+- `default` is created automatically on startup and is the initial active database for each new session.
+- `system` is a reserved built-in database. Its built-in virtual introspection tables (`system.table_catalog`, `system.data_parts`, and similar views) are read-only, while persistent system log tables such as `system.client_history` also live in `system`.
+
+List all databases with [`SHOW DATABASES`](./show.mdx) or query [`system.database_catalog`](../system-tables/database-catalog.mdx).

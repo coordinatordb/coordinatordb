@@ -1,0 +1,145 @@
+---
+title: "Disks, Volumes, and Storage Policies"
+description: "Configure multi-disk local storage tiers and placement policies for MergeColumns tables and TTL moves."
+language: en
+navigation:
+  group: "Operations"
+  order: 191
+  label: "Disks & Storage Policies"
+related:
+  - ./configuration/server.mdx
+  - ./backup-and-restore.mdx
+  - ../storage/ttl.mdx
+  - ../sql/system-tables/storage-targets.mdx
+  - ../sql/system-tables/placement-policies.mdx
+---
+
+# Disks, Volumes, and Storage Policies
+
+CoordinatorDB can spread `MergeColumns` data parts across multiple local directories or mount points using disks, volumes, and storage policies. You can keep hot data on fast NVMe storage and let TTL rules move older parts onto larger, cheaper disks automatically.
+
+## Concepts
+
+| Concept | Description |
+|---|---|
+| Disk | A named local directory root holding its own `data-1.cdb`, `data-2.cdb`, ... container segments. The server's `<data_dir>` is registered automatically as the implicit `default` disk. |
+| Volume | A named, ordered list of one or more disks. When CoordinatorDB writes or moves a part into a volume, it picks the disk in that volume with the most free space (breaking ties in declaration order). |
+| Storage policy | A named policy mapped to a volume. A table's `storage_policy` setting picks where new parts are written. |
+
+> The `default` disk, `default` volume, and `default` policy always exist implicitly and do not need to be declared in `config.xml`. All configured disks share the same database caches and snapshot pins.
+
+## Configuring `<storage_configuration>`
+
+Add a `<storage_configuration>` block inside `<coordinator>` in `config.xml`. Relative disk paths resolve against the directory containing `config.xml`.
+
+```xml
+<coordinator>
+  <data_dir>data</data_dir>
+
+  <storage_configuration>
+    <disks>
+      <fast_nvme><path>/mnt/nvme/coordinator</path></fast_nvme>
+      <cold_hdd><path>/mnt/hdd/coordinator</path></cold_hdd>
+    </disks>
+    <volumes>
+      <hot_volume><disk>fast_nvme</disk></hot_volume>
+      <cold_volume><disk>cold_hdd</disk></cold_volume>
+    </volumes>
+    <policies>
+      <hot_policy><volume>hot_volume</volume></hot_policy>
+      <cold_policy><volume>cold_volume</volume></cold_policy>
+    </policies>
+  </storage_configuration>
+</coordinator>
+```
+
+### Validation rules
+
+- Disk names, volume names, and policy names must be unique and non-empty.
+- The `default` disk name is reserved for `<data_dir>`, and the `default` policy cannot be redefined directly under `<policies>`. To route tables with `storage_policy = 'default'` to a custom policy, set `<default_policy>` to that policy's name instead.
+- Every `<disk>` referenced inside a `<volume>` must be `default` or declared under `<disks>`.
+- Every `<volume>` referenced by a policy must be `default` or declared under `<volumes>`.
+- Missing disk directories are created automatically at server startup, and each disk stores its own `data-N.cdb` container segments.
+
+## Assigning policies and moving parts with TTL
+
+Set `storage_policy` on a `MergeColumns` table to control where new parts land, and attach `TTL ... TO VOLUME` or `TTL ... TO DISK` rules to move aged parts between tiers:
+
+```sql
+CREATE TABLE events (
+    happened DateTime,
+    tenant UInt64,
+    payload String
+)
+ENGINE = MergeColumns
+ORDER BY (tenant, happened)
+TTL happened + INTERVAL 30 DAY TO VOLUME 'cold_volume',
+    happened + INTERVAL 365 DAY DELETE
+SETTINGS storage_policy = 'hot_policy';
+```
+
+```mermaid
+flowchart TD
+    accTitle: Storage policy, volume, disk hierarchy, and TTL tier moves
+    accDescr: New parts for the events table use hot_policy, which maps to hot_volume and fast_nvme. After 30 days, TTL moves expired parts to cold_volume on cold_hdd, and after 365 days deletes expired rows.
+    Table("Table: events<br/>storage_policy = 'hot_policy'") --> Hot("Policy: hot_policy<br/>Volume: hot_volume")
+    Hot --> Nvme[("Disk: fast_nvme<br/>/mnt/nvme/coordinator")]
+    Nvme -->|"TTL + 30d<br/>TO VOLUME 'cold_volume'"| ColdVol("Volume: cold_volume")
+    ColdVol --> Hdd[("Disk: cold_hdd<br/>/mnt/hdd/coordinator")]
+    Hdd -->|"TTL + 365d"| Deleted("DELETE expired rows")
+```
+
+### How part moves work
+
+1. A part becomes eligible for `TO DISK` or `TO VOLUME` only when every visible row in that part has expired under the rule.
+2. During background maintenance (or `OPTIMIZE TABLE ... FINAL` / `CHANGE TABLE ... REALIZE TTL`), CoordinatorDB copies the entire part directory into a temporary virtual destination `<part_dir>.move_<id>` inside the target disk's container store and syncs the copied data.
+3. CoordinatorDB writes and syncs a durable move intent entry under the virtual `.disk_moves/` directory inside the `default` disk's container store.
+4. The temporary `<part_dir>.move_<id>` directory is renamed into place on the destination disk, routing updates to the new disk, and only then are the source files and intent entry removed.
+5. If the server crashes mid-move, startup recovery inspects `.disk_moves/` and rolls forward any completed copy without deleting source data when the destination is missing.
+
+> You can change a table's `storage_policy` later with `CHANGE TABLE events MODIFY SETTING storage_policy = 'cold_policy'`. The change applies to new parts written afterward; existing parts stay on their current disks unless moved by TTL or rewrites.
+
+## Inspecting disks, policies, and part placement
+
+List configured disks and free space using `system.storage_targets`:
+
+```sql
+SELECT disk_name, root_path, free_gb, capacity_gb
+FROM system.storage_targets
+ORDER BY disk_name;
+```
+
+::: sql-output
+| disk_name | root_path | free_gb | capacity_gb |
+| --- | --- | ---: | ---: |
+| default | /var/lib/coordinator-db/ | 394.34 | 994.66 |
+:::
+
+*Example output (runtime values vary per run).*
+
+List policies and their volumes using `system.placement_policies`:
+
+```sql
+SELECT placement_policy, placement_volume, disk_names
+FROM system.placement_policies
+ORDER BY placement_policy;
+```
+
+::: sql-output
+| placement_policy | placement_volume | disk_names |
+| --- | --- | --- |
+| default | default | `['default']` |
+:::
+
+Check which disk holds each active data part using `system.data_parts`:
+
+```sql
+SELECT table_name, data_part_name, storage_disk, storage_bytes
+FROM system.data_parts
+WHERE is_active = 1
+ORDER BY table_name, data_part_name;
+```
+
+## Backups with multiple disks
+
+When running `coordinator-db backup` or `coordinator-db restore` with multi-disk storage, pass `--config config.xml` so the tool finds every configured disk and copies or restores each disk's `data-N.cdb` segments.

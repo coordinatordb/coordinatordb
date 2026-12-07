@@ -1,0 +1,127 @@
+---
+title: "Modeling Your First MergeColumns Table"
+template: guide
+difficulty: beginner
+description: "Choose between MergeColumns and Memory, pick tight static column types, define your first ORDER BY sorting key, and inspect stored parts."
+language: en
+navigation:
+  group: "Fundamentals Guides"
+  order: 53
+  label: "First MergeColumns Table"
+related:
+  - ./analytical-sql-essentials.mdx
+  - ../../storage/engines/mergecolumns.mdx
+  - ../../storage/engines/memory.mdx
+  - ../performance/indexing.mdx
+  - ../../sql/system-tables/data-parts.mdx
+---
+
+# Modeling Your First MergeColumns Table
+
+If you are coming from a row-oriented database such as PostgreSQL or MySQL, the single most rewarding mental shift in CoordinatorDB is thinking in **columnar parts sorted by your primary access pattern**. This guide walks through designing a clean first table, inserting sample rows, and verifying how CoordinatorDB lays out the data on disk.
+
+## Choosing a table engine
+
+CoordinatorDB ships with two table engines. Pick the right one up front based on dataset size and mutation pattern:
+
+| Engine | Storage | Sorting & pruning | Best for |
+|---|---|---|---|
+| `MergeColumns` (default) | Disk-backed sorted columnar parts (`data-N.cdb`) | Sparse primary index per granule (`8,192` rows), skipping indexes, projections, TTL | Analytical tables, event logs, metrics, vector & full-text search from thousands to trillions of rows. |
+| `Memory` | Durable in-RAM columnar storage | Full in-memory scans with `UNIQUE` / `FOREIGN KEY` constraints | Small reference tables, lookup tables backing `CREATE DICTIONARY`, or low-latency staging tables. |
+
+For almost every analytical workload, start with `ENGINE = MergeColumns`.
+
+## Picking exact static types
+
+CoordinatorDB is strongly typed and stores each column in its own compressed stream. Choosing narrow, exact types directly shrinks disk footprint and speeds up scans:
+
+- Use `UInt32` or `UInt64` for non-negative identifiers and counters instead of `String`.
+- Use `Date` or `DateTime` for timestamps so range predicates and `TTL` rules work natively.
+- Wrap low-cardinality repeated strings (such as `country`, `event_type`, or `plan`) in `LowCardinality(String)` so CoordinatorDB stores compact dictionary codes instead of repeating text bytes.
+- Avoid `Nullable(...)` unless a column genuinely needs `NULL`; non-nullable columns skip null-map I/O and null checks during aggregation.
+
+```sql
+CREATE TABLE page_views (
+    site_id UInt32,
+    viewed_at DateTime,
+    country String,
+    path String,
+    load_ms UInt32
+)
+ENGINE = MergeColumns
+ORDER BY (site_id, viewed_at);
+```
+
+## Understanding `ORDER BY` as your primary index
+
+Every `MergeColumns` table requires an `ORDER BY` key. Unlike a B-tree primary key in an OLTP database, `ORDER BY` does **not** enforce uniqueness; instead, it sorts rows inside each written data part and writes one sparse primary-index entry every `8,192` rows (one **granule**).
+
+When designing your first `ORDER BY` tuple:
+
+1. Put the column you filter by equality (`site_id = 7`) first.
+2. Put your range-filtered timestamp (`viewed_at >= ...`) second.
+
+::: tip Primary key rules
+`ORDER BY` columns must be stored columns (not `ALIAS` columns or expressions). If you need to sort by a derived date such as `to_date(viewed_at)`, declare a `REALIZED` column and include it in `ORDER BY`.
+:::
+
+## Inserting rows and running your first scan
+
+Insert a batch of page view events:
+
+```sql
+INSERT INTO page_views VALUES
+    (7, '2026-12-01 10:00:00', 'US', '/docs', 42),
+    (7, '2026-12-01 10:05:00', 'US', '/docs/guides', 38),
+    (7, '2026-12-01 10:12:00', 'DE', '/docs', 55),
+    (9, '2026-12-01 10:15:00', 'JP', '/pricing', 61);
+```
+
+Run a filtered aggregation:
+
+```sql
+SELECT
+    country,
+    count() AS views,
+    avg(load_ms) AS avg_load_ms
+FROM page_views
+WHERE site_id = 7
+  AND viewed_at >= '2026-12-01 00:00:00'
+GROUP BY country
+ORDER BY views DESC;
+```
+
+::: sql-output
+| country | views | avg_load_ms |
+| --- | ---: | ---: |
+| US | 2 | 40 |
+| DE | 1 | 55 |
+:::
+
+Notice that the query only reads `site_id`, `viewed_at`, `country`, and `load_ms`—the `path` column is never touched on disk.
+
+## Inspecting stored parts with `system.data_parts`
+
+Every `INSERT` publishes a new immutable part to `MergeColumns`, and background compaction merges small parts into larger sorted ones automatically. You can inspect active parts and their compressed size at any time:
+
+```sql
+SELECT
+    data_part_name,
+    row_count,
+    compressed_bytes,
+    is_active
+FROM system.data_parts
+WHERE database_name = 'default'
+  AND table_name = 'page_views'
+ORDER BY data_part_name;
+```
+
+::: info Batch your writes
+Inserting one row per statement creates many tiny parts that background merges have to compact. Batch hundreds or thousands of rows per `INSERT` (or stream a file via `INSERT INTO ... FORMAT`) for maximum throughput.
+:::
+
+## Next steps
+
+- Learn core aggregation, CTE, and window patterns in [Analytical SQL Essentials](./analytical-sql-essentials.mdx).
+- Explore everyday terminal and browser workflows in [Interactive Workflows with the CLI and Browser Playground](./working-with-cli-and-playground.mdx).
+- Ready to optimize larger tables? Read [Schema Design and Indexing Best Practices](../performance/indexing.mdx).

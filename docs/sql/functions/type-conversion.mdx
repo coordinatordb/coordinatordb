@@ -1,0 +1,160 @@
+---
+title: "Type Conversion Functions"
+description: "Convert values between numeric, string, temporal, and composite types with to_* and checked_cast functions."
+language: en
+navigation:
+  group: "SQL Functions"
+  order: 142
+  label: "Type Conversion"
+related:
+  - ../data-types/typecasting.mdx
+  - ../expressions/cast.mdx
+  - ../data-types/index.mdx
+  - ./date-and-time.mdx
+  - ./uuid.mdx
+  - ./ip.mdx
+---
+
+# Type Conversion Functions
+
+These functions convert values between CoordinatorDB's static data types. Each conversion family separates standard casts (`CAST` and `to_*`), range-checked casts (`checked_cast*`), string parsers with safe fallbacks (`*_or_null` and `*_or_zero`), and exact value fallbacks (`*_or_default`).
+
+## Quick examples
+
+```sql
+-- Standard CAST, shorthand ::, and typed to_* functions
+SELECT
+    CAST('42' AS Int32) AS c1,
+    '42'::UInt16 AS c2,
+    to_date('2025-07-04') AS d;
+```
+
+::: sql-output
+| c1 | c2 | d |
+| ---: | ---: | --- |
+| 42 | 42 | 2025-07-04 |
+:::
+
+```sql
+-- Safe parsing on untrusted strings: _or_null, _or_zero, _or_default
+SELECT
+    to_int32_or_null('abc') AS as_null,
+    to_int32_or_zero('abc') AS as_zero,
+    to_int32_or_default('abc', to_int32(-1)) AS as_default;
+```
+
+::: sql-output
+| as_null | as_zero | as_default |
+| ---: | ---: | ---: |
+| NULL | 0 | -1 |
+:::
+
+```sql
+-- Range-checked conversions catch overflow instead of wrapping
+SELECT
+    checked_cast_or_null(300, 'UInt8') AS overflow_null,
+    checked_cast_or_default(300, 'UInt8', to_uint8(255)) AS clamped;
+```
+
+::: sql-output
+| overflow_null | clamped |
+| ---: | ---: |
+| NULL | 255 |
+:::
+
+```sql
+-- Parametric Decimal, DateTime64, FixedString, and Interval conversions
+SELECT
+    to_decimal64('123.45', 2) AS price,
+    to_datetime64('2025-07-04 12:00:00.250', 3, 'UTC') AS ts,
+    to_interval(7, 'day') AS one_week;
+```
+
+::: sql-output
+| price | ts | one_week |
+| ---: | --- | ---: |
+| 123.45 | 2025-07-04 12:00:00.250 | 7 |
+:::
+
+## Conversion modes: strict, checked, and safe fallbacks
+
+| Family | Accepted Input | On Overflow / Invalid Input | Nullability |
+|---|---|---|---|
+| `CAST(x AS T)` / `x::T` | Any convertible type | Errors on invalid text; numeric casts follow standard conversion rules | Controlled explicitly by `T` |
+| `to_<type>(x)` | Any convertible type | Errors on invalid text; follows `CAST` conversion rules | Preserves input `Nullable` and `LowCardinality` wrappers |
+| `checked_cast(x, 'T')` | Any convertible type | Strict accuracy check: errors on precision loss, overflow, or invalid text | Controlled by `'T'` |
+| `checked_cast_or_null(x, 'T')` | Any convertible type | Returns `NULL` on overflow, precision loss, or invalid text | Returns `Nullable(T)` |
+| `checked_cast_or_default(x, 'T'[, def])` | Any convertible type | Returns `def` (or `T`'s default) on overflow, precision loss, or invalid text | Matches `T` |
+| `to_<type>_or_null(s)` | `String` or `FixedString` only | Returns `NULL` on unparseable or out-of-range text | Returns `Nullable(T)` |
+| `to_<type>_or_zero(s)` | `String` or `FixedString` only | Returns `0` (or the type's zero/epoch bound) on unparseable or out-of-range text | Non-nullable `T` (or `Nullable(T)` when input is `Nullable(String)`, propagating `NULL` while returning zero for unparseable text) |
+| `to_<type>_or_default(x[, def])` | Any convertible type | Converts accurately like `checked_cast_or_null`; returns `def` (must have type `T`) or `T`'s default on failure | Non-nullable `T` |
+
+## Generic cast functions
+
+All functions on this page are case-sensitive unless marked *(case-insensitive)*.
+
+| Function | Syntax | Description |
+|---|---|---|
+| `CAST` | `CAST(x AS T)`, `CAST(x, 'T')`, or `x::T` | *(case-insensitive)* Converts `x` to target type `T` (in two-argument form, `'T'` must be a constant `String`). |
+| `checked_cast` | `checked_cast(x, 'T')` | Strictly converts `x` to constant type name `'T'`, failing on overflow or loss of value. |
+| `checked_cast_or_null` | `checked_cast_or_null(x, 'T')` | Strictly converts `x` to `'T'`, returning `NULL` instead of failing. |
+| `checked_cast_or_default` | `checked_cast_or_default(x, 'T'[, default])` | Strictly converts `x` to `'T'`, returning `default` (or `T`'s default) instead of failing. |
+
+## Signed and unsigned integer conversions
+
+| Target Type | Strict | Or Null (`String`) | Or Zero (`String`) | Or Default (`x[, default]`) |
+|---|---|---|---|---|
+| `Int8` | `to_int8(x)` | `to_int8_or_null(s)` | `to_int8_or_zero(s)` | `to_int8_or_default(x[, d])` |
+| `Int16` | `to_int16(x)` | `to_int16_or_null(s)` | `to_int16_or_zero(s)` | `to_int16_or_default(x[, d])` |
+| `Int32` | `to_int32(x)` | `to_int32_or_null(s)` | `to_int32_or_zero(s)` | `to_int32_or_default(x[, d])` |
+| `Int64` | `to_int64(x)` | `to_int64_or_null(s)` | `to_int64_or_zero(s)` | `to_int64_or_default(x[, d])` |
+| `Int128` | `to_int128(x)` | `to_int128_or_null(s)` | `to_int128_or_zero(s)` | `to_int128_or_default(x[, d])` |
+| `Int256` | `to_int256(x)` | `to_int256_or_null(s)` | `to_int256_or_zero(s)` | `to_int256_or_default(x[, d])` |
+| `UInt8` | `to_uint8(x)` | `to_uint8_or_null(s)` | `to_uint8_or_zero(s)` | `to_uint8_or_default(x[, d])` |
+| `UInt16` | `to_uint16(x)` | `to_uint16_or_null(s)` | `to_uint16_or_zero(s)` | `to_uint16_or_default(x[, d])` |
+| `UInt32` | `to_uint32(x)` | `to_uint32_or_null(s)` | `to_uint32_or_zero(s)` | `to_uint32_or_default(x[, d])` |
+| `UInt64` | `to_uint64(x)` | `to_uint64_or_null(s)` | `to_uint64_or_zero(s)` | `to_uint64_or_default(x[, d])` |
+| `UInt128` | `to_uint128(x)` | `to_uint128_or_null(s)` | `to_uint128_or_zero(s)` | `to_uint128_or_default(x[, d])` |
+| `UInt256` | `to_uint256(x)` | `to_uint256_or_null(s)` | `to_uint256_or_zero(s)` | `to_uint256_or_default(x[, d])` |
+
+## Floating-point, boolean, and decimal conversions
+
+| Target Type | Strict | Or Null (`String`) | Or Zero (`String`) | Or Default (`x[, default]`) |
+|---|---|---|---|---|
+| `Float32` | `to_float32(x)` | `to_float32_or_null(s)` | `to_float32_or_zero(s)` | `to_float32_or_default(x[, d])` |
+| `Float64` | `to_float64(x)` | `to_float64_or_null(s)` | `to_float64_or_zero(s)` | `to_float64_or_default(x[, d])` |
+| `BFloat16` | `to_bfloat16(x)` | `to_bfloat16_or_null(s)` | `to_bfloat16_or_zero(s)` | - |
+| `Bool` | `to_bool(x)` | - | - | - |
+| `Decimal(9, S)` | `to_decimal32(x, S)` | `to_decimal32_or_null(s, S)` | `to_decimal32_or_zero(s, S)` | `to_decimal32_or_default(x, S[, d])` |
+| `Decimal(18, S)` | `to_decimal64(x, S)` | `to_decimal64_or_null(s, S)` | `to_decimal64_or_zero(s, S)` | `to_decimal64_or_default(x, S[, d])` |
+| `Decimal(38, S)` | `to_decimal128(x, S)` | `to_decimal128_or_null(s, S)` | `to_decimal128_or_zero(s, S)` | `to_decimal128_or_default(x, S[, d])` |
+| `Decimal(76, S)` | `to_decimal256(x, S)` | `to_decimal256_or_null(s, S)` | `to_decimal256_or_zero(s, S)` | `to_decimal256_or_default(x, S[, d])` |
+
+## String conversions
+
+| Function | Syntax | Description |
+|---|---|---|
+| `to_string` | `to_string(value[, timezone])` | Formats any value as `String`. Accepts a constant `timezone` argument only when `value` is `DateTime` or `DateTime64`. |
+| `to_fixed_string` | `to_fixed_string(s, N)` | Converts `String` or `FixedString` `s` to `FixedString(N)`, right-padding with NUL bytes; fails if `length(s)` exceeds `N`. |
+| `string_before_zero_byte` | `string_before_zero_byte(s)` | Copies `String` or `FixedString` `s` up to (and excluding) the first NUL (`0x00`) byte. |
+| `toDecimalString` | `toDecimalString(number, scale)` | *(case-insensitive)* Cataloged in `system.sql_functions` as a special form for fixed-scale decimal formatting; use `printf('%.2f', x)` or `to_string(to_decimal64(x, scale))` in queries. |
+
+## Date, time, parsing, and interval conversions
+
+| Target Type / Action | Functions and Syntax |
+|---|---|
+| `Date` | `to_date(x[, tz])`, `date(x[, tz])` *(case-insensitive alias of `to_date`)*, `to_date_or_null(s)`, `to_date_or_zero(s)`, `to_date_or_default(x[, d])` |
+| `Date32` | `to_date32(x[, tz])`, `to_date32_or_null(s)`, `to_date32_or_zero(s)`, `to_date32_or_default(x[, d])` |
+| `DateTime` | `to_datetime(x[, tz])`, `to_datetime32(x[, tz])`, `to_datetime_or_null(s[, tz])`, `to_datetime_or_zero(s[, tz])`, `to_datetime_or_default(x[, tz[, d]])` |
+| `DateTime64(P)` | `to_datetime64(x, P[, tz])`, `to_datetime64_or_null(s[, P[, tz]])`, `to_datetime64_or_zero(s[, P[, tz]])`, `to_datetime64_or_default(x, P[, tz[, d]])` (`P` defaults to `3` when omitted in `_or_null`/`_or_zero`) |
+| `Time` | `to_time(x)`, `to_time_or_null(s)`, `to_time_or_zero(s)` |
+| `Time64(P)` | `to_time64(x, P)`, `to_time64_or_null(s[, P])`, `to_time64_or_zero(s[, P])` (`P` defaults to `3` when omitted in `_or_null`/`_or_zero`) |
+| Best-effort parsing | `parse_datetime_auto(s[, tz])`, `parse_datetime_auto_or_null(s[, tz])`, `parse_datetime_auto_or_zero(s[, tz])`, `parse_datetime_auto_us(s[, tz])`, `parse_datetime_auto_us_or_null(s[, tz])`, `parse_datetime_auto_us_or_zero(s[, tz])` |
+| `Interval*` | `to_interval(n, unit)`, `to_interval_nanosecond(n)`, `to_interval_microsecond(n)`, `to_interval_millisecond(n)`, `to_interval_second(n)`, `to_interval_minute(n)`, `to_interval_hour(n)`, `to_interval_day(n)`, `to_interval_week(n)`, `to_interval_month(n)`, `to_interval_quarter(n)`, `to_interval_year(n)` |
+
+## UUID and IP conversions
+
+| Target Type | Functions | Full Reference |
+|---|---|---|
+| `UUID` | `to_uuid`, `to_uuid_or_null`, `to_uuid_or_zero`, `to_uuid_or_default` | [UUID Functions](./uuid.mdx) |
+| `IPv4` / `IPv6` | `to_ipv4`, `to_ipv4_or_null`, `to_ipv4_or_zero`, `to_ipv4_or_default`, `to_ipv6`, `to_ipv6_or_null`, `to_ipv6_or_zero`, `to_ipv6_or_default` | [IP Address Functions](./ip.mdx) |

@@ -1,0 +1,149 @@
+---
+title: "Vector Similarity Index"
+description: "Build on-disk HNSW graphs with TYPE vector_similarity for approximate nearest-neighbor search and quantization."
+language: en
+navigation:
+  group: "SQL Indexes"
+  order: 165
+  label: "Vector Similarity (HNSW)"
+related:
+  - ./index.mdx
+  - ./full-text.mdx
+  - ../functions/vector.mdx
+  - ../data-types/qbit.mdx
+  - ../../guides/search/vector-search.mdx
+  - ../../guides/search/hybrid-search.mdx
+  - ../statements/set.mdx
+---
+
+# Vector Similarity Index
+
+A `vector_similarity` index builds disk-resident Hierarchical Navigable Small World (HNSW) graphs over a single stored floating-point array column in a `MergeColumns` table. Queries pull approximate nearest-neighbor (ANN) candidates from the graph using compact scalar quantization, then rescore those candidates with full-precision vectors before returning the global top-k rows.
+
+## Examples
+
+Create a table with a cosine-distance HNSW index and query the nearest documents:
+
+```sql
+CREATE TABLE docs (
+    id UInt64,
+    title String,
+    vec Array(Float32),
+    INDEX idx_vec vec TYPE vector_similarity('hnsw', 'cosine_distance', 3)
+)
+ORDER BY id;
+
+INSERT INTO docs VALUES
+    (1, 'Search',  [1.0, 0.0, 0.0]),
+    (2, 'Vectors', [0.9, 0.1, 0.0]),
+    (3, 'Billing', [0.0, 0.0, 1.0]);
+
+SELECT id, title
+FROM docs
+ORDER BY cosine_distance(vec, [1.0, 0.0, 0.0]) ASC
+LIMIT 2;
+```
+
+::: sql-output
+| id | title |
+| ---: | --- |
+| 1 | Search |
+| 2 | Vectors |
+:::
+
+Add an index with explicit quantization, connectivity, and build expansion parameters, then build it over existing parts asynchronously:
+
+```sql
+CHANGE TABLE docs
+    ADD INDEX idx_l2 vec
+    TYPE vector_similarity('hnsw', 'l2_distance', 3, 'i8', 32, 200);
+
+CHANGE TABLE docs REALIZE INDEX idx_l2 SETTINGS wait_for_mutations = 0;
+
+SELECT table_name, mutation_id, is_complete
+FROM system.table_changes
+WHERE table_name = 'docs';
+```
+
+::: sql-output
+| table_name | mutation_id | is_complete |
+| --- | --- | ---: |
+| docs | mutation_2.txt | 0 |
+:::
+
+*Example output (runtime values vary per run).*
+
+## Syntax
+
+```sql
+-- Inline in CREATE TABLE
+INDEX index_name column_name
+    TYPE vector_similarity(
+        'hnsw', metric, dimensions[, quantization[, connectivity[, expansion_add]]]
+    )
+    [GRANULARITY N]
+
+-- On an existing table
+CHANGE TABLE [database.]table_name
+    ADD INDEX [IF NOT EXISTS] index_name column_name
+    TYPE vector_similarity(
+        'hnsw', metric, dimensions[, quantization[, connectivity[, expansion_add]]]
+    )
+    [GRANULARITY N]
+```
+
+### Index parameters
+
+| Parameter | Allowed values | Default | Description |
+|---|---|---|---|
+| `column_name` | Stored `Array(Float32)`, `Array(Float64)`, or `Array(BFloat16)` | Required | Must be a single stored column of a `MergeColumns` table (not `ALIAS` or an expression). |
+| `method` | `'hnsw'` (case-insensitive) | Required | Graph algorithm. |
+| `metric` | `'l2_distance'`, `'cosine_distance'`, `'dot_product'` | Required | Distance or similarity metric. Must match the query's `ORDER BY` function. |
+| `dimensions` | Positive integer (`> 0`) | Required | Fixed vector dimensionality. Query vectors must match this dimension. |
+| `quantization` | `'f64'`, `'f32'`, `'f16'`, `'bf16'`, `'i8'`, `'b1'` | `'bf16'` | Compact scalar representation stored in the HNSW graph. Exact rescoring always preserves the column's original scalar precision. |
+| `connectivity` | Integer `0..=512` (`0` uses default) | `32` | Maximum edges per HNSW node (`M`). Higher values improve recall at the cost of memory and build time. |
+| `expansion_add` | Integer `0..=3200` (`0` uses default) | `128` | Search width during graph construction (`efConstruction`). Higher values produce higher-quality graphs. |
+| `GRANULARITY N` | Positive integer | `100000000` | Number of table granules per HNSW index block. The default keeps one graph per part. |
+
+## Query shape requirements
+
+The planner uses the HNSW index when the query matches the metric's sort direction and three additional rules:
+
+| Metric | Required `ORDER BY` direction |
+|---|---|
+| `l2_distance(col, query_vec)` | `ASC` (default) |
+| `cosine_distance(col, query_vec)` | `ASC` (default) |
+| `dot_product(col, query_vec)` | `DESC` |
+
+- `ORDER BY` must contain only that single distance or similarity expression (or an alias pointing to it).
+- The reference vector `query_vec` must be a constant array expression.
+- The query must include `LIMIT N` with `N <= max_limit_for_vector_search_queries` (default `100`).
+
+## Exact rescoring, deletions, and fallback
+
+Each index block keeps full-precision vectors addressable by row ID next to the quantized HNSW graph. CoordinatorDB rescores ANN candidates directly by row ID without scanning full vector granules, and reads full output columns only for rows in the final global top-k.
+
+Deleted row IDs are filtered out through the part's deletion mask without disabling the HNSW graph or rescanning the old part. If a part's HNSW block is missing, stale, or corrupt, CoordinatorDB falls back to exact vector search for that part.
+
+## Filtered vector search settings
+
+Adjust recall, oversampling, and `WHERE` filter behavior per session (`SET`) or per query (`SETTINGS`):
+
+| Setting | Default | Description |
+|---|---|---|
+| `hnsw_candidate_list_size_for_search` | `256` | HNSW search width (`efSearch`). Higher values improve recall at the cost of query latency. |
+| `vector_search_filter_strategy` | `'auto'` | `'auto'`, `'prefilter'`, or `'postfilter'` (details below). |
+| `vector_search_index_fetch_multiplier` | `1.0` | Oversampling multiplier (`1.0` to `1000.0`) for initial ANN candidates before post-filtering. |
+| `max_limit_for_vector_search_queries` | `100` | Maximum allowed `LIMIT` for indexed vector, full-text, or QBit scans. |
+
+### How `vector_search_filter_strategy` works
+
+| Strategy | Behavior |
+|---|---|
+| `'auto'` (default) | Samples the snapshot to estimate `WHERE` selectivity. If selectivity is `<= 1%`, switches straight to exact `'prefilter'`. Otherwise runs HNSW search with selectivity-aware oversampling, doubling the per-block candidate limit if the global top-k comes up short and falling back to exact prefilter if graphs run dry. Always returns `LIMIT` rows whenever enough matching rows exist. |
+| `'prefilter'` | Runs primary-key and data skipping indexes first, then exact vector distance scoring (100% recall). |
+| `'postfilter'` | Pulls a fixed oversampled candidate count (`LIMIT * vector_search_index_fetch_multiplier`) from the HNSW graph before evaluating `WHERE`. Very selective filters can return fewer than `LIMIT` rows because the candidate budget does not expand. |
+
+Run `EXPLAIN SELECT` to see the chosen strategy, selectivity estimate, search rounds, approximate candidates, rescored rows, and materialized granules.
+
+> Want tunable runtime precision without maintaining an HNSW graph? Look at the [QBit data type](../data-types/qbit.mdx) and its `*_transposed` distance functions.

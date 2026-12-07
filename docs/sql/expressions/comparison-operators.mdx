@@ -1,0 +1,124 @@
+---
+title: "Comparison Operators"
+description: "Compare values with =, !=, <, <=, >, >=, BETWEEN, IS [NOT] NULL, and null-safe <=> / IS [NOT] DISTINCT FROM."
+language: en
+navigation:
+  group: "SQL Expressions"
+  order: 128
+  label: "Comparison Operators"
+related:
+  - ./index.mdx
+  - ./logical-operators.mdx
+  - ./in.mdx
+  - ../data-types/nulls.mdx
+  - ../functions/regular-expressions.mdx
+---
+
+# Comparison Operators
+
+Comparison operators compare two expressions (or test a single expression for `NULL`, boolean equality, range membership, or string pattern matching) and return `UInt8` (`1` for true, `0` for false), or `Nullable(UInt8)` when null-propagating operands can be `NULL`.
+
+## Examples
+
+```sql
+SELECT
+    10 > 5 AS gt,
+    10 = 10 AS eq,
+    10 != 5 AS neq,
+    NULL = NULL AS null_eq;
+```
+
+::: sql-output
+| gt | eq | neq | null_eq |
+| ---: | ---: | ---: | ---: |
+| 1 | 1 | 1 | NULL |
+:::
+
+## Standard comparison operators
+
+| Operator | Meaning | Returns `NULL` on `NULL`? |
+|---|---|---|
+| `=` / `==` | Equal | Yes |
+| `!=` / `<>` | Not equal | Yes |
+| `<` | Less than | Yes |
+| `<=` | Less than or equal | Yes |
+| `>` | Greater than | Yes |
+| `>=` | Greater than or equal | Yes |
+
+- `==` is a synonym for `=`, and `<>` is a synonym for `!=`.
+- If either operand is `NULL`, the result is `NULL` (`Nullable(UInt8)`).
+
+## Null-safe comparison and `NULL` / boolean predicates
+
+| Operator | Meaning | Return Type |
+|---|---|---|
+| `a <=> b` | Null-safe equal (`NULL <=> NULL` is `1`; `NULL <=> 1` is `0`) | `UInt8` |
+| `a IS NOT DISTINCT FROM b` | Synonym for `a <=> b` | `UInt8` |
+| `a IS DISTINCT FROM b` | Null-safe not equal (`NULL IS DISTINCT FROM NULL` is `0`; `NULL IS DISTINCT FROM 1` is `1`) | `UInt8` |
+| `x IS NULL` | `1` when `x` is `NULL`, else `0` | `UInt8` |
+| `x IS NOT NULL` | `1` when `x` is not `NULL`, else `0` | `UInt8` |
+| `x IS [NOT] TRUE` | Null-safe equality/inequality with `true` (`1`), not general truthiness (`2 IS TRUE` returns `0`; `'hello' IS TRUE` raises `TYPE_MISMATCH`) | `UInt8` |
+| `x IS [NOT] FALSE` | Null-safe equality/inequality with `false` (`0`), not general falsiness | `UInt8` |
+
+```sql
+SELECT
+    NULL <=> NULL AS eq_nulls,
+    NULL IS DISTINCT FROM 1 AS diff_null_one,
+    NULL IS TRUE AS null_is_true,
+    NULL IS NOT NULL AS not_null;
+```
+
+::: sql-output
+| eq_nulls | diff_null_one | null_is_true | not_null |
+| ---: | ---: | ---: | ---: |
+| 1 | 1 | 0 | 0 |
+:::
+
+## Range test (`BETWEEN`)
+
+`expr [NOT] BETWEEN low AND high` tests whether `expr` falls within the inclusive range `[low, high]`:
+
+- `expr BETWEEN low AND high` is equivalent to `(expr >= low) AND (expr <= high)`.
+- `expr NOT BETWEEN low AND high` is equivalent to `(expr < low) OR (expr > high)`.
+
+```sql
+SELECT
+    15 BETWEEN 10 AND 20 AS in_range,
+    25 NOT BETWEEN 10 AND 20 AS out_of_range;
+```
+
+::: sql-output
+| in_range | out_of_range |
+| ---: | ---: |
+| 1 | 1 |
+:::
+
+## Pattern matching (`LIKE` and `REGEXP`)
+
+| Operator | Description | Negated Form |
+|---|---|---|
+| `s LIKE pattern [ESCAPE char]` | SQL wildcard match (`%` matches zero or more bytes/characters, `_` matches one). Default escape character is `\`. `ESCAPE` requires a single-character string. Accepts `Enum` on the left-hand side. | `s NOT LIKE pattern [ESCAPE char]` |
+| `s REGEXP pattern` | Regular expression match. | Write `NOT (s REGEXP pattern)` (`NOT REGEXP` is not supported as an infix operator). |
+
+```sql
+SELECT
+    'hello' LIKE 'he%' AS like_match,
+    'a_1' LIKE 'a\_1' ESCAPE '\\' AS escaped,
+    'v12' REGEXP '^v[0-9]+$' AS regex_match;
+```
+
+::: sql-output
+| like_match | escaped | regex_match |
+| ---: | ---: | ---: |
+| 1 | 1 | 1 |
+:::
+
+> `ILIKE`, `RLIKE`, `GLOB`, and `MATCH` are not supported operators (`SYNTAX_ERROR`). Use `lower(x) LIKE ...` for case-insensitive matching, `REGEXP` for regex matching, or see [Regular Expression Functions](../functions/regular-expressions.mdx) and [String Functions](../functions/string.mdx).
+
+## Type compatibility and special rules
+
+- Numbers compare across signed, unsigned, float, and decimal types. Strings compare with strings or with constant-parsed target types. `Date`, `Date32`, `DateTime`, and `DateTime64` compare within their family. `UUID`, `IPv4`/`IPv6`, and matching `Enum` types compare directly.
+- Comparing a typed column against a constant string literal (such as `event_date >= '2026-01-01'` or `user_id = '42'`) parses the string into the column's type during planning. An unparseable string raises a type-specific error (`ATTEMPT_TO_READ_AFTER_EOF`, `CANNOT_PARSE_DATE`, `CANNOT_PARSE_NUMBER`, `CANNOT_READ_ARRAY_FROM_TEXT`, `DECIMAL_OVERFLOW`, or `TYPE_MISMATCH`). An out-of-range integer string literal (such as `uint8_col = '300'`) folds to non-match at plan time (all comparison operators except `!=` fold to `0`, or `NULL` if the column is `NULL`), while a numeric comparison such as `uint8_col = 300` evaluates at runtime.
+- IEEE `NaN` values follow floating-point comparison semantics: `NaN = NaN` is `0`, `NaN != NaN` is `1`, all ordering comparisons (`<`, `<=`, `>`, `>=`) return `0`, and `NaN <=> NaN` is also `0`.
+- Tuples of equal arity compare element by element lexicographically (`(a, b) < (1, 2)`). Arrays compare lexicographically element by element as well.
+- Incompatible type pairs fail at bind time with `ILLEGAL_TYPE_OF_ARGUMENT`.

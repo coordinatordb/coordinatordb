@@ -1,0 +1,166 @@
+---
+title: "Server Configuration (config.xml)"
+description: "Reference for all XML elements under <coordinator>, <client_history>, <http>, <tls>, <logger>, and <storage_configuration>."
+language: en
+navigation:
+  group: "Configuration"
+  order: 187
+  label: "Server Config (config.xml)"
+related:
+  - ./index.mdx
+  - ../server/setup.mdx
+  - ../server/security.mdx
+  - ../server/tls.mdx
+  - ../disks-and-policies.mdx
+  - ../logging.mdx
+---
+
+# Server Configuration (config.xml)
+
+`coordinator-db serve` reads one XML configuration file at startup (`--config PATH`, or `config.xml` in the current working directory, or `config.xml` next to the binary). The root element must be `<coordinator>`.
+
+Every section and option is optional and keeps its built-in default when omitted.
+
+## Strict XML parsing rules
+
+- Unknown or repeated elements fail startup with `CONFIGURATION_ERROR` (`5002`) naming the exact line and column.
+- XML attributes are not allowed on any element.
+- XML comments are allowed anywhere; element text values are trimmed.
+- DTDs are rejected so external entities cannot expand.
+- Relative file and directory paths resolve against the directory containing `config.xml`, not the shell's working directory.
+- Byte size fields accept plain bytes or case-insensitive binary suffixes (powers of 1024) with no space between number and unit: `B`, `K`/`KB`/`KiB`, `M`/`MB`/`MiB`, `G`/`GB`/`GiB`.
+
+## Top-level `<coordinator>` options
+
+| Element | Type / units | Default | Description |
+|---|---|---|---|
+| `<data_dir>` | Path | Directory containing the `coordinator-db` executable | Root data directory holding `data-1.cdb`, `data-2.cdb`, and subsequent segments. Overridden by `--path`. |
+| `<max_segment_size>` | Size (`>= 64K`) | `1G` | Maximum size of each `data-N.cdb` segment file before creating the next segment. |
+| `<recovery_journal>` | Directory path | Disabled | Optional directory for the physical PITR recovery journal. When set, committed groups are written under `<recovery_journal>/recovery/groups/`. |
+| `<host>` | Host / IP | `127.0.0.1` | Native TCP bind host or IP (IPv6 allowed, e.g., `::1`). Overridden by `--addr`. |
+| `<port>` | Integer (`0`–`65535`) | `24700` | Native TCP port (`0` asks the OS for a free port). Overridden by `--addr`. |
+| `<audit_log>` | File path | Disabled | Append-only JSON Lines security audit file (authentication and statement outcomes; no SQL text or passwords). |
+| `<background_threads>` | Integer (`>= 1`) | `16` | Threads in the process-wide maintenance pool (merges, mutations, TTL, Memory compaction). |
+| `<background_tasks_per_thread>` | Integer (`>= 1`) | `2` | Scheduled maintenance task slots per worker thread. |
+| `<part_cache_bytes>` | Size (`>= 0`) | `64M` | Per-database LRU capacity for part metadata, primary indexes, delete masks, and search index blocks (`0` disables caching). |
+| `<uncompressed_cache_bytes>` | Size (`>= 0`) | `0` | Per-database sharded LRU capacity for decompressed column blocks (`0` disables it). Also counts toward `<max_server_memory>`. |
+| `<max_message_size>` | Size (`1K`–`4294967295B`) | `16M` | Maximum native wire-protocol payload advertised during `HELLO`. |
+| `<max_server_memory>` | Size (`>= 0`) | `0` (unlimited) | Process-wide tracked memory budget across queries, caches, and maintenance (`0` is unlimited). Covers explicitly tracked allocations, not total OS RSS. |
+| `<max_running_queries>` | Integer (`>= 0`) | `0` (unlimited) | Maximum concurrent native and HTTP query executions (`0` is unlimited). |
+| `<max_clients>` | Integer (`>= 1`) | `4096` | Maximum simultaneous native TCP sessions and concurrent HTTP SQL requests. |
+| `<collect_connection_metrics>` | `true` / `false` | `true` | Record open sessions in `system.client_connections`. Setting `false` skips per-query registry synchronization and leaves that table empty. |
+| `<max_query_time>` | Seconds (`>= 0`) | `0` (unlimited) | Default per-statement timeout in seconds (`0` disables deadline). |
+| `<max_sort_memory>` | Size (`>= 0`) | `0` (disabled) | Default per-statement `ORDER BY` external spill threshold (`0` keeps sorts in memory). |
+| `<max_group_by_memory>` | Size (`>= 0`) | `0` (disabled) | Default per-statement `GROUP BY` external spill threshold (`0` keeps aggregations in memory). |
+
+## `<client_history>` for interactive command history
+
+Controls persistent interactive client command history stored in the `system.client_history` `MergeColumns` table with automatic TTL retention and periodic background flushes.
+
+| Element | Type / range | Default | Description |
+|---|---|---|---|
+| `<enabled>` | `true` / `false` | `true` | Enable or disable server-side persistence of interactive client history. |
+| `<flush_interval_ms>` | Integer (`>= 100`) | `7500` | Interval in milliseconds between background flushes of buffered history entries. |
+| `<flush_batch_size>` | Integer (`>= 1`) | `256` | Number of queued history entries that trigger an early flush before `<flush_interval_ms>` elapses. |
+| `<ttl_days>` | Integer (`>= 0`) | `30` | Retention window in days for `system.client_history` (`0` disables automatic TTL expiry). |
+| `<max_entries_per_user>` | Integer (`>= 1`) | `10000` | Maximum history entries retained per user. |
+
+```xml
+<client_history>
+  <enabled>true</enabled>
+  <flush_interval_ms>7500</flush_interval_ms>
+  <flush_batch_size>256</flush_batch_size>
+  <ttl_days>30</ttl_days>
+  <max_entries_per_user>10000</max_entries_per_user>
+</client_history>
+```
+
+## `<tls>` for native TCP TLS
+
+Encrypts every native TCP connection before `HELLO`. See [Native TCP TLS](../server/tls.mdx).
+
+| Element | Type | Default | Description |
+|---|---|---|---|
+| `<enabled>` | `true` / `false` | `false` | Require TLS on all native TCP connections. When `true`, both `<certificate>` and `<private_key>` are required. |
+| `<certificate>` | PEM file path | None | Server PEM certificate chain sent to clients. |
+| `<private_key>` | PEM file path | None | Single PKCS#8, PKCS#1, or SEC1 PEM private key matching the leaf certificate. |
+
+```xml
+<tls>
+  <enabled>true</enabled>
+  <certificate>server-cert.pem</certificate>
+  <private_key>server-key.pem</private_key>
+</tls>
+```
+
+## `<http>` for HTTP SQL and Playground
+
+Configures the loopback HTTP listener and the shared `users.xml` location.
+
+| Element | Type / units | Default | Description |
+|---|---|---|---|
+| `<enabled>` | `true` / `false` | `true` | Enable or disable the HTTP listener. Native TCP stays active either way. |
+| `<playground_enabled>` | `true` / `false` | `true` | Enable or disable `/play` Playground routes while keeping HTTP SQL at `/` and `/ping`. |
+| `<host>` | Loopback host / IP | `127.0.0.1` | HTTP bind host. Only loopback addresses (`127.0.0.1`, `::1`, `localhost`) are accepted. |
+| `<port>` | Integer (`0`–`65535`) | `24702` | HTTP bind port (`0` asks the OS for a free port). |
+| `<users_file>` | File path | `users.xml` beside `config.xml` | Shared user and role file for HTTP and native TCP. Loaded even if `<http><enabled>` is `false`. An explicit `<users_file>` must exist. |
+| `<max_playground_file_size>` | Size (`>= 1`) | `1G` | Maximum size of a single streamed Playground file upload. |
+
+```xml
+<http>
+  <enabled>true</enabled>
+  <playground_enabled>true</playground_enabled>
+  <host>127.0.0.1</host>
+  <port>24702</port>
+  <users_file>users.xml</users_file>
+  <max_playground_file_size>1G</max_playground_file_size>
+</http>
+```
+
+## `<logger>` for file logging and rotation
+
+Controls diagnostic log files and size-based rotation. Console (stderr) always receives all records regardless of `<level>`. See [Logging and Audit Trail](../logging.mdx).
+
+| Element | Type / units | Default (omitted) | Sample `config.xml` | Description |
+|---|---|---|---|---|
+| `<level>` | `none`, `fatal`, `error`, `warning`, `information`, `debug` | `debug` | `debug` | Minimum severity written to log files (`none` disables file logging). |
+| `<log>` | File path | None | `logs/coordinator-server.log` | General diagnostic log receiving all records at or above `<level>`. |
+| `<errorlog>` | File path | None | `logs/coordinator-server.err.log` | Error log receiving `Error` and `Fatal` records at or above `<level>`. Must differ from `<log>` and its `.N` archives. |
+| `<size>` | Positive size (`< 2^64`) | `100M` | `1000M` | Rotation threshold per log file. A single record is never split. |
+| `<count>` | Integer (`>= 0`) | `1` | `10` | Maximum numbered archives (`.1` newest) kept per file. `0` truncates on rotation. |
+
+```xml
+<logger>
+  <level>debug</level>
+  <log>logs/coordinator-server.log</log>
+  <errorlog>logs/coordinator-server.err.log</errorlog>
+  <size>1000M</size>
+  <count>10</count>
+</logger>
+```
+
+## `<storage_configuration>` for local disks, volumes, and policies
+
+Declares extra local disks, ordered volumes, and named storage policies for `MergeColumns` tables and TTL moves. The `<data_dir>` disk, `default` volume, and `default` policy always exist implicitly. See [Disks, Volumes, and Storage Policies](../disks-and-policies.mdx).
+
+| Element | Children | Description |
+|---|---|---|
+| `<disks>` | `<disk_name><path>...</path></disk_name>` | Named local disk root directories (relative to `config.xml`). |
+| `<volumes>` | `<volume_name><disk>...</disk></volume_name>` | Named ordered lists of disk names. |
+| `<policies>` | `<policy_name><volume>...</volume></policy_name>` | Named storage policies mapped to volumes. |
+| `<default_policy>` | Policy name | Policy used by tables whose `storage_policy` is `default`. |
+
+```xml
+<storage_configuration>
+  <disks>
+    <cold><path>data-cold</path></cold>
+  </disks>
+  <volumes>
+    <cold_volume><disk>cold</disk></cold_volume>
+  </volumes>
+  <policies>
+    <cold_policy><volume>cold_volume</volume></cold_policy>
+  </policies>
+  <default_policy>default</default_policy>
+</storage_configuration>
+```

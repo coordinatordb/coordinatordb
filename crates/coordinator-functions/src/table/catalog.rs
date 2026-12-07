@@ -50,7 +50,9 @@ impl TableFunction for Dictionary {
             columns: Vec::new(),
             source: TableFunctionSourceSpec::Dictionary {
                 name: coordinator_sql::parse_qualified_name_text(&constant_string(&args[0])?)
-                    .map_err(|error| Error::new(ErrorCode::InvalidArgument, error.message().to_string()))?,
+                    .map_err(|error| {
+                        Error::new(ErrorCode::InvalidArgument, error.message().to_string())
+                    })?,
             },
         })
     }

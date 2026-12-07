@@ -1,0 +1,109 @@
+---
+title: "Importing CSV, JSON Lines, and Parquet Files"
+template: guide
+difficulty: beginner
+description: "Query local and remote files with file() and url(), stream bulk loads through CLI stdin or HTTP POST, and choose the fastest format."
+language: en
+navigation:
+  group: "Ingestion Guides"
+  order: 57
+  label: "Importing CSV, JSON & Parquet"
+related:
+  - ./streaming-etl-with-input.mdx
+  - ../../data/insert.mdx
+  - ../../data/sources/files.mdx
+  - ../../data/sources/urls.mdx
+  - ../../data/formats/parquet.mdx
+---
+
+# Importing CSV, JSON Lines, and Parquet Files
+
+CoordinatorDB ships with 21 built-in formats and automatic decompression so you can explore files in place or bulk-load them into `MergeColumns` tables without writing custom parser scripts. This guide covers the three most common ingestion patterns: `file()`, `url()`, and streaming `INSERT INTO ... FORMAT`.
+
+## Preparing the target table
+
+Create a typed target table before bulk-loading so CoordinatorDB validates every incoming row against exact column types:
+
+```sql
+CREATE TABLE events (
+    id UInt64,
+    event_type String,
+    amount Int64,
+    created_at DateTime
+)
+ENGINE = MergeColumns
+ORDER BY (event_type, created_at);
+```
+
+## Loading local files with `file()`
+
+Use the `file()` table function to inspect a local file directly in SQL before committing to an `INSERT`:
+
+```sql
+SELECT *
+FROM file('events.csv', 'csv_with_column_names')
+LIMIT 5;
+```
+
+Once the columns and types look right, load the file into `events` with `INSERT INTO ... SELECT`:
+
+```sql
+INSERT INTO events (id, event_type, amount, created_at)
+SELECT id, event_type, amount, created_at
+FROM file('events.parquet', 'parquet');
+```
+
+Parquet carries its own schema and columnar encoding, so CoordinatorDB reads only the selected columns and skips text parsing entirely.
+
+## Querying remote HTTP(S) datasets with `url()`
+
+Read remote Parquet, CSV, or JSON Lines files directly over HTTP(S) using `url()`:
+
+```sql
+INSERT INTO events (id, event_type, amount, created_at)
+SELECT id, event_type, amount, created_at
+FROM url('https://data.example.com/exports/events-2026-12.jsonl', 'json_lines');
+```
+
+::: info Inspecting before inserting
+You can run aggregations, `WHERE` filters, or `LIMIT 10` directly on `file(...)` and `url(...)` to sanity-check unfamiliar exports before creating a table or loading millions of rows.
+:::
+
+## Streaming files through CLI stdin and HTTP `POST`
+
+When files live on a client machine rather than the database server host, stream them directly over stdin using `INSERT INTO ... FORMAT`:
+
+```bash
+# Stream JSON Lines via CLI
+cat events.jsonl | coordinator-db --query \
+  "INSERT INTO events FORMAT json_lines"
+
+# Stream Parquet via CLI
+cat events.parquet | coordinator-db --query \
+  "INSERT INTO events FORMAT parquet"
+```
+
+Over the HTTP API, send the payload as the request body with `--data-binary`:
+
+```bash
+curl -X POST --data-binary @events.jsonl \
+  "http://127.0.0.1:24702/?query=INSERT%20INTO%20events%20FORMAT%20json_lines"
+```
+
+## Choosing the right format for bulk loads
+
+| Format | Format name in SQL | Relative speed | Best for |
+|---|---|---|---|
+| Parquet | `parquet` | Fastest (columnar binary) | Data lake exports, Spark/DuckDB/Pandas handoffs, multi-gigabyte backfills. |
+| Arrow IPC | `arrow_stream` / `arrow_file` | Fastest (zero-copy columnar) | Streaming pipelines from Python (`pyarrow`), Rust, or Polars. |
+| JSON Lines | `json_lines` | Medium | Application logs, webhooks, and semi-structured payloads. |
+| CSV / TSV | `csv_with_column_names` / `tsv` | Fast text | Spreadsheets, quick scripts, and legacy exports. |
+
+::: tip Missing fields in `json_lines`
+When inserting `json_lines`, omitted keys on a `Nullable` column become `NULL`, whereas omitted keys on a non-nullable column receive the data type's zero/empty value (`0`, `''`, `[]`) rather than evaluating a table `DEFAULT` expression. Use `input()` if you want explicit `coalesce()` defaults during ingestion.
+:::
+
+## Next steps
+
+- Clean, filter, and reshape streams during ingestion in [Streaming ETL Pipelines with input() and HTTP Ingestion](./streaming-etl-with-input.mdx).
+- Store evolving payloads without brittle schemas in [Modeling and Querying Semi-Structured JSON Data](./semi-structured-json-analytics.mdx).

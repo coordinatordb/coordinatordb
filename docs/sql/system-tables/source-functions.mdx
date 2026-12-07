@@ -1,0 +1,66 @@
+---
+title: "system.source_functions"
+description: "Inspect registered built-in table functions and their documentation."
+language: en
+navigation:
+  group: "System Tables"
+  order: 175
+  label: "system.source_functions"
+related:
+  - ../functions/table-functions.mdx
+  - ./sql-functions.mdx
+  - ../query-syntax/from.mdx
+  - ./index.mdx
+---
+
+# system.source_functions
+
+`system.source_functions` lists all built-in table functions (functions that produce rows in a `FROM` clause, such as `numbers`, `numbers_mt`, `file`, `url`, `merge`, `values`, and `view`), along with a short summary and whether read-only users may invoke them.
+
+## Examples
+
+List built-in table functions and their read-only availability:
+
+```sql
+SELECT function_name, allowed_in_read_only_mode
+FROM system.source_functions
+ORDER BY function_name
+LIMIT 5;
+```
+
+::: sql-output
+| function_name | allowed_in_read_only_mode |
+| --- | ---: |
+| SQLStandardValues | 1 |
+| dictionary | 0 |
+| file | 0 |
+| fileCluster | 0 |
+| filesystem | 0 |
+:::
+
+> `dictionary()` is implemented for CoordinatorDB dictionaries created with `CREATE DICTIONARY`, even though the built-in `summary` text in `system.source_functions` still displays an older stub message. See [Table Functions](../functions/table-functions.mdx) for usage details.
+
+Check specific table functions:
+
+```sql
+SELECT function_name, allowed_in_read_only_mode
+FROM system.source_functions
+WHERE function_name IN ('file', 'numbers', 'values')
+ORDER BY function_name;
+```
+
+::: sql-output
+| function_name | allowed_in_read_only_mode |
+| --- | ---: |
+| file | 0 |
+| numbers | 1 |
+| values | 1 |
+:::
+
+## Columns
+
+| Column | Type | Description |
+| --- | --- | --- |
+| `function_name` | `String` | Name of the table function. Key filter column. |
+| `summary` | `String` | Brief description of what the table function produces. |
+| `allowed_in_read_only_mode` | `UInt8` | `1` if a read-only user is allowed to execute this table function, else `0`. |

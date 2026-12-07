@@ -1,0 +1,114 @@
+---
+title: "MinMax Data Skipping Index"
+description: "Skip MergeColumns granules using per-index-block minimum and maximum value summaries with TYPE minmax."
+language: en
+navigation:
+  group: "SQL Indexes"
+  order: 161
+  label: "MinMax Index"
+related:
+  - ./index.mdx
+  - ./set.mdx
+  - ./bloom-filter.mdx
+  - ../statements/create-index.mdx
+  - ../statements/change-table.mdx
+---
+
+# MinMax Data Skipping Index
+
+A `minmax` data skipping index stores the minimum and maximum value of an expression for every index block in a `MergeColumns` part. At query time, CoordinatorDB checks query predicates against each block's `[min, max]` range and skips blocks that cannot hold matching rows.
+
+## Examples
+
+Declare a `minmax` index inline in `CREATE TABLE`:
+
+```sql
+CREATE TABLE orders (
+    id UInt64,
+    created Date,
+    amount Int64,
+    INDEX idx_amount amount TYPE minmax
+)
+ORDER BY id;
+
+INSERT INTO orders VALUES
+    (1, '2026-01-05',  50),
+    (2, '2026-01-12', 250),
+    (3, '2026-01-20', 480);
+```
+
+Add a `minmax` index to an existing table and build it over existing parts:
+
+```sql
+CREATE INDEX idx_created ON orders (created) TYPE minmax;
+CHANGE TABLE orders REALIZE INDEX idx_created SETTINGS wait_for_mutations = 2;
+```
+
+Verify pruning with `EXPLAIN`:
+
+```sql
+EXPLAIN SELECT count()
+FROM orders
+WHERE created >= '2026-01-10' AND amount BETWEEN 100 AND 500;
+```
+
+::: sql-output EXPLAIN Output
+```text
+Output: count()
+
+Aggregate
+Read from orders
+Index orders.idx_amount: granules 1 -> 1
+Index orders.idx_created: granules 1 -> 1
+```
+:::
+
+## Syntax
+
+```sql
+-- Inline in CREATE TABLE
+INDEX index_name expression TYPE minmax [GRANULARITY N]
+
+-- On an existing table
+CREATE INDEX [IF NOT EXISTS] index_name
+    ON [database.]table_name (expression)
+    TYPE minmax [GRANULARITY N]
+
+-- Via CHANGE TABLE
+CHANGE TABLE [database.]table_name
+    ADD INDEX [IF NOT EXISTS] index_name expression TYPE minmax [GRANULARITY N]
+```
+
+| Parameter | Description | Default |
+|---|---|---|
+| `expression` | Any deterministic expression over columns of the table (including `ALIAS` columns, which expand automatically). Cannot contain subqueries. | Required |
+| `TYPE minmax` | Takes no arguments. Supplying arguments fails with `INVALID_ARGUMENT`. | Required |
+| `GRANULARITY N` | Positive integer number of table granules per index block. | `1` |
+
+## Accelerated predicates
+
+A `minmax` index prunes index blocks for predicates over the exact indexed expression (using binary collation) compared against constant literals:
+
+| Predicate | How `minmax` prunes |
+|---|---|
+| `expr = c` | Skips block if `c < min` or `c > max` |
+| `expr != c` | Skips block if `min = c` and `max = c` (scalar types only: numbers, decimals, strings, dates/datetimes, enums, `Bool`, `UUID`, `IPv4`, `IPv6`) |
+| `expr < c`, `expr <= c` | Skips block if `min >= c` (or `min > c`) |
+| `expr > c`, `expr >= c` | Skips block if `max <= c` (or `max < c`) |
+| `expr BETWEEN lo AND hi` | Combines `>= lo` and `<= hi` bounds |
+| `expr IN (c1, c2, ...)` | Skips block if none of the constant values falls inside `[min, max]` |
+| `expr LIKE 'prefix%'` | For `String` / `FixedString`, converts a non-empty literal prefix into `[prefix, successor)` bounds (supports `ESCAPE`) |
+| `starts_with(expr, 'prefix')` | For `String` / `FixedString`, converts a non-empty literal prefix into `[prefix, successor)` bounds |
+| `p1 AND p2`, `p1 OR p2` | Evaluates conjunctions and bounded disjunctions against the block bounds |
+
+## Tuple expressions and `NULL` handling
+
+When the indexed expression returns a `Tuple`, such as `(user_id, created_at)`, `minmax` stores separate `[min, max]` bounds for each element. Both single-element filters (`WHERE user_id = 42`) and full-tuple filters (`WHERE (user_id, created_at) >= (42, '2026-01-01 00:00:00')`) can prune blocks.
+
+`NULL` values do not participate in `[min, max]` calculations. If every row in a block is `NULL`, the block stores no bounds and CoordinatorDB skips it for non-NULL comparisons. Comparisons against `NULL` are never pruned.
+
+## When to use `minmax`
+
+`minmax` takes very little space, builds quickly, and pays off most when the indexed column correlates with the table's `ORDER BY` sorting key (for instance, `created_at` on a table ordered by an auto-incrementing `id`).
+
+If values scatter randomly across every granule, almost every block's `[min, max]` covers the full domain and very little gets skipped. For those columns, use [`set(N)`](./set.mdx) when per-block cardinality is low or [`bloom_filter`](./bloom-filter.mdx) for high-cardinality equality lookups.

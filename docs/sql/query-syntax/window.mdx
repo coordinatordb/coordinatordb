@@ -1,0 +1,205 @@
+---
+title: "WINDOW Clause"
+description: "Compute analytics across partitions and ROWS, RANGE, or GROUPS frames using named and inline windows."
+language: en
+navigation:
+  group: "SQL Query Syntax"
+  order: 100
+  label: "WINDOW"
+related:
+  - ../functions/window-functions.mdx
+  - ./filter.mdx
+  - ./orderby.mdx
+  - ./groupby.mdx
+---
+
+# WINDOW Clause
+
+Window functions compute ranking, offset, value, and aggregate calculations across a set of rows related to the current row without collapsing rows into one row per group. You can define window specifications inline with `OVER (...)` or declare reusable named windows in the `WINDOW` clause.
+
+## Syntax
+
+```sql
+-- Inline window specification
+func([DISTINCT] args) [FILTER (WHERE predicate)] OVER (
+    [base_window_name]
+    [PARTITION BY expr [, ...]]
+    [ORDER BY sort_expr [ASC | DESC] [NULLS FIRST | NULLS LAST] [COLLATE 'locale'] [, ...]]
+    [frame_spec]
+)
+
+-- Named window reference
+func([DISTINCT] args) [FILTER (WHERE predicate)] OVER window_name
+
+-- Query-level WINDOW clause (placed after HAVING and before ORDER BY)
+WINDOW window_name AS (window_spec) [, ...]
+```
+
+Where `frame_spec` is:
+
+```sql
+{ ROWS | RANGE | GROUPS } frame_start
+{ ROWS | RANGE | GROUPS } BETWEEN frame_start AND frame_end
+```
+
+Supported frame bounds:
+
+- `UNBOUNDED PRECEDING` (start only)
+- `offset PRECEDING`
+- `CURRENT ROW`
+- `offset FOLLOWING`
+- `UNBOUNDED FOLLOWING` (end only)
+
+In the short form without `BETWEEN`, the frame end defaults to `CURRENT ROW`. When no frame is specified at all, the default frame is `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`.
+
+## Sample data
+
+The examples below query the following `sales` table:
+
+```sql
+CREATE TABLE sales (id UInt64, team String, amount Int64) ORDER BY id;
+
+INSERT INTO sales VALUES
+    (1, 'A', 10),
+    (2, 'A', 20),
+    (3, 'A', 30),
+    (4, 'B', 15),
+    (5, 'B', 25);
+```
+
+## Examples
+
+### Running totals and rankings
+
+```sql
+SELECT
+    team,
+    amount,
+    row_number() OVER (PARTITION BY team ORDER BY id) AS rn,
+    sum(amount) OVER (PARTITION BY team ORDER BY id) AS running_total
+FROM sales
+ORDER BY team, id;
+```
+
+::: sql-output
+| team | amount | rn | running_total |
+| --- | ---: | ---: | ---: |
+| A | 10 | 1 | 10 |
+| A | 20 | 2 | 30 |
+| A | 30 | 3 | 60 |
+| B | 15 | 1 | 15 |
+| B | 25 | 2 | 40 |
+:::
+
+### Reusable named windows and window chaining
+
+Declare shared partitions and sort orders in a `WINDOW` clause, and extend a base window inside `OVER (base_name ...)`:
+
+```sql
+SELECT
+    team,
+    amount,
+    avg(amount) OVER w AS running_avg,
+    sum(amount) OVER (w ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS last_2_sum
+FROM sales
+WINDOW w AS (PARTITION BY team ORDER BY id)
+ORDER BY team, id;
+```
+
+::: sql-output
+| team | amount | running_avg | last_2_sum |
+| --- | ---: | ---: | ---: |
+| A | 10 | 10 | 10 |
+| A | 20 | 15 | 30 |
+| A | 30 | 20 | 50 |
+| B | 15 | 15 | 15 |
+| B | 25 | 20 | 40 |
+:::
+
+### Moving averages with `RANGE` and `GROUPS` frames
+
+```sql
+-- Peer-group window: previous peer group through current peer group
+SELECT
+    team,
+    amount,
+    count() OVER (
+        PARTITION BY team
+        ORDER BY amount
+        GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW
+    ) AS nearby
+FROM sales
+ORDER BY team, amount;
+```
+
+::: sql-output
+| team | amount | nearby |
+| --- | ---: | ---: |
+| A | 10 | 1 |
+| A | 20 | 2 |
+| A | 30 | 2 |
+| B | 15 | 1 |
+| B | 25 | 2 |
+:::
+
+```sql
+-- Value-range window: rows within 10 units of the current amount
+SELECT
+    id,
+    amount,
+    sum(amount) OVER (
+        ORDER BY amount
+        RANGE BETWEEN 10 PRECEDING AND 10 FOLLOWING
+    ) AS band_total
+FROM sales
+ORDER BY amount, id;
+```
+
+::: sql-output
+| id | amount | band_total |
+| ---: | ---: | ---: |
+| 1 | 10 | 45 |
+| 4 | 15 | 70 |
+| 2 | 20 | 100 |
+| 5 | 25 | 90 |
+| 3 | 30 | 75 |
+:::
+
+### Window functions over grouped results
+
+In a query with `GROUP BY`, window functions run after `GROUP BY` and `HAVING` over the grouped rows:
+
+```sql
+SELECT
+    team,
+    sum(amount) AS revenue,
+    rank() OVER (ORDER BY sum(amount) DESC) AS revenue_rank
+FROM sales
+GROUP BY team
+ORDER BY revenue_rank;
+```
+
+::: sql-output
+| team | revenue | revenue_rank |
+| --- | ---: | ---: |
+| A | 60 | 1 |
+| B | 40 | 2 |
+:::
+
+## Supported window functions
+
+| Category | Functions |
+| --- | --- |
+| Aggregate functions | Any built-in aggregate (`sum`, `count`, `avg`, `min`, `max`, `groupConcat`, `any`, `anyLast`, and more), with optional `DISTINCT` and `FILTER (WHERE ...)` |
+| Ranking functions | `row_number()`, `rank()`, `dense_rank()`, `percent_rank()`, `cume_dist()`, `ntile(n)` |
+| Offset functions | `lag(expr[, offset[, default]])`, `lead(expr[, offset[, default]])`, `lagInFrame(...)`, `leadInFrame(...)` |
+| Value and rate functions | `first_value(expr)`, `last_value(expr)`, `nth_value(expr, n)`, `nonNegativeDerivative(metric, timestamp[, interval])` |
+
+## Rules and caveats
+
+- Window functions are allowed only in the `SELECT` list and `ORDER BY` clause. Using them in `WHERE`, `GROUP BY`, `HAVING`, or `ON` raises `FUNCTION_MISUSE`.
+- `FILTER (WHERE ...)` is supported on aggregate window functions, including `first_value` and `last_value` (which run as aggregate window functions). Using `FILTER` on `nth_value`, ranking functions, offset functions, or `nonNegativeDerivative` raises `FUNCTION_MISUSE`.
+- `DISTINCT` is supported on aggregate window functions (for example, `count(DISTINCT user_id) OVER (...)`). Passing `DISTINCT` to a dedicated window function raises `FUNCTION_MISUSE`.
+- Frame `EXCLUDE` clauses are rejected.
+- `RANGE` frames with an `offset PRECEDING` or `offset FOLLOWING` bound require exactly one `ORDER BY` key in the window specification.
+- Window `ORDER BY` uses the same default null placement as query `ORDER BY`: `NULL` values sort last unless `NULLS FIRST` is written explicitly.

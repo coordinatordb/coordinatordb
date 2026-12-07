@@ -1,0 +1,119 @@
+---
+title: "system.client_history"
+description: "Query and manage persistent interactive client command history stored in the system.client_history MergeColumns log table."
+language: en
+navigation:
+  group: "System Tables"
+  order: 180
+  label: "system.client_history"
+related:
+  - ./index.mdx
+  - ./client-connections.mdx
+  - ../statements/system.mdx
+  - ../../storage/engines/mergecolumns.mdx
+  - ../../storage/ttl.mdx
+  - ../../operations/configuration/server.mdx
+---
+
+# system.client_history
+
+`system.client_history` stores interactive client command history in a persistent `MergeColumns` table inside the `system` database. Unlike the 13 virtual system tables, `system.client_history` writes real columnar parts inside the server's `data-N.cdb` container store, keeps entries across server restarts, and expires old rows with a `MergeColumns` TTL rule.
+
+CoordinatorDB enables `system.client_history` by default. Interactive terminal sessions load up to `max_entries_per_user` recent commands on startup and append new commands to the server as you work. Non-interactive piped sessions neither read from nor write to `system.client_history`.
+
+## Examples
+
+View the most recent interactive commands:
+
+```sql
+SELECT entry_id, user_name, recorded_at, command
+FROM system.client_history
+ORDER BY entry_id DESC
+LIMIT 10;
+```
+
+::: sql-output
+| entry_id | user_name | recorded_at | command |
+| ---: | --- | --- | --- |
+| 3 | bob | 2026-12-04 06:18:10 | SELECT count() FROM events |
+| 2 | alice | 2026-12-04 06:17:42 | SHOW TABLES |
+| 1 | alice | 2026-12-04 06:17:15 | SELECT 1 |
+:::
+
+*Example output (runtime values vary per run).*
+
+Inspect one user's recent commands in a specific database:
+
+```sql
+SELECT recorded_at, command
+FROM system.client_history
+WHERE user_name = 'alice' AND database_name = 'analytics'
+ORDER BY entry_id DESC
+LIMIT 10;
+```
+
+Flush buffered entries to disk immediately:
+
+```sql
+SYSTEM FLUSH LOGS system.client_history;
+```
+
+Clear all stored client history:
+
+```sql
+TRUNCATE TABLE system.client_history;
+```
+
+## Table definition and columns
+
+When `system.client_history` is enabled, CoordinatorDB creates the table with `ENGINE = MergeColumns ORDER BY (user_name, entry_id)` and, when `ttl_days > 0`, `TTL recorded_at + INTERVAL N DAY DELETE` (30 days by default). Setting `ttl_days` to `0` creates the table without a TTL clause.
+
+| Column | Type | Description |
+| --- | --- | --- |
+| `entry_id` | `UInt64` | Monotonically increasing sequence number assigned per history entry. |
+| `user_name` | `String` | Authenticated username that ran the command. Leading column of the sorting key. |
+| `database_name` | `String` | Session's active database when the command was recorded. |
+| `recorded_at` | `DateTime` | Timestamp when the entry was recorded. Used by the default TTL rule. |
+| `command` | `String` | Raw SQL or client command text, including multiline statements. |
+
+## Buffering and flushing
+
+Interactive commands are appended to an in-memory buffer first so typing commands does not create a tiny part on every line. CoordinatorDB flushes buffered rows into `system.client_history` on any of five triggers:
+
+- Periodic background flushes run on the shared maintenance pool every `flush_interval_ms` milliseconds, or sooner once `flush_batch_size` entries accumulate.
+- Running `SYSTEM FLUSH LOGS` or `SYSTEM FLUSH LOGS system.client_history` flushes buffered rows immediately.
+- Running any `SELECT` against `system.client_history` flushes the buffer before reading so newly recorded commands appear right away.
+- Disconnecting an interactive client flushes pending entries for that session.
+- Clean server shutdown flushes all remaining buffered entries before closing the store.
+
+## Configuration
+
+Configure `system.client_history` under `<client_history>` in `config.xml`:
+
+```xml
+<coordinator>
+    <client_history>
+        <enabled>true</enabled>
+        <flush_interval_ms>7500</flush_interval_ms>
+        <flush_batch_size>256</flush_batch_size>
+        <ttl_days>30</ttl_days>
+        <max_entries_per_user>10000</max_entries_per_user>
+    </client_history>
+</coordinator>
+```
+
+| Setting | Default | Constraints | Description |
+| --- | --- | --- | --- |
+| `enabled` | `true` | `true` or `false` | Turns persistent recording into `system.client_history` on or off. |
+| `flush_interval_ms` | `7500` | Integer `>= 100` | Background flush interval in milliseconds. |
+| `flush_batch_size` | `256` | Positive integer | Buffered row threshold that triggers an early background flush. |
+| `ttl_days` | `30` | Non-negative 32-bit integer | Retention window in days for `TTL recorded_at + INTERVAL N DAY DELETE`. Set to `0` to disable automatic TTL deletion. |
+| `max_entries_per_user` | `10000` | Positive integer | Maximum number of recent commands recalled per user when an interactive client connects. |
+
+## Maintenance operations
+
+Because `system.client_history` is backed by `MergeColumns`, standard table management statements work on it:
+
+- `TRUNCATE TABLE system.client_history` discards buffered entries and clears all stored rows while keeping the table definition.
+- `DROP TABLE system.client_history` discards buffered entries and removes the table (the server recreates it automatically on the next flush if `<enabled>` is still `true`).
+- `CHANGE TABLE system.client_history MODIFY TTL ...` updates the retention rule on an existing table without rebuilding from scratch.

@@ -1,0 +1,136 @@
+---
+title: "JSON Type"
+description: "Store typed and dynamic JSON documents with path hints, skip rules, and dot-path subcolumn access."
+language: en
+navigation:
+  group: "SQL Data Types"
+  order: 118
+  label: "JSON"
+related:
+  - ./dynamic.mdx
+  - ../functions/json.mdx
+  - ../expressions/subcolumns.mdx
+  - ../statements/create-table.mdx
+---
+
+# JSON Type
+
+The `JSON` data type stores structured JSON objects with automatic path extraction, optional typed path hints, skip rules, and dot-path subcolumn access. Queries read JSON paths directly without re-parsing raw JSON text on every scan.
+
+## Syntax
+
+```sql
+JSON
+JSON(
+    [max_dynamic_paths = N,]
+    [max_dynamic_types = M,]
+    [path.to.field DataType,]
+    [SKIP path.to.ignore,]
+    [SKIP REGEXP 'pattern',]
+    ...
+)
+```
+
+`JSON` matches case-insensitively. All arguments inside `JSON(...)` are optional and can appear in any order:
+
+| Parameter | Valid Range / Form | Default | Description |
+| --- | --- | --- | --- |
+| `max_dynamic_paths` | `0` to `10000` | `1024` | Maximum number of dynamic paths tracked as separate subcolumns. |
+| `max_dynamic_types` | `0` to `254` | `32` | Maximum distinct types per dynamic path (same semantics as `Dynamic(max_types=M)`). |
+| `path.to.field Type` | Compound identifier + valid type | None | Declares a fixed static type for that JSON path (always present, using the type's default if absent in input). |
+| `SKIP path.to.ignore` | Compound identifier | None | Drops that path and all nested paths beneath it during parsing. |
+| `SKIP REGEXP 're'` | Regex string literal | None | Drops all paths matching the regular expression. |
+
+## Examples
+
+Store JSON objects directly in a plain `JSON` column and read fields with dot notation:
+
+```sql
+CREATE TABLE users (
+    id UInt64,
+    data JSON
+) ORDER BY id;
+
+INSERT INTO users VALUES
+    (1, '{"name":"Alice","age":30}'),
+    (2, '{"name":"Bob","age":25}');
+```
+
+```sql
+SELECT id, data.name AS name, data.age AS age
+FROM users
+ORDER BY id;
+```
+
+::: sql-output
+| id | name | age |
+| ---: | --- | ---: |
+| 1 | Alice | 30 |
+| 2 | Bob | 25 |
+:::
+
+### Creating a `JSON` column with hints and skip rules
+
+Optionally declare fixed types for hot paths or skip paths you do not need:
+
+```sql
+CREATE TABLE events (
+    id UInt64,
+    data JSON(user.id UInt64, SKIP debug)
+) ORDER BY id;
+
+INSERT INTO events VALUES
+    (1, '{"user":{"id":101,"plan":"pro"},"debug":{"trace":1}}'),
+    (2, '{"user":{"id":102},"score":9.5}');
+```
+
+### Dot-path, typed, and sub-object access
+
+CoordinatorDB supports three subcolumn access forms on `JSON` columns:
+
+| Syntax | Return Type | Behavior |
+| --- | --- | --- |
+| `col.path.to.field` | Declared `Type` if typed, else `Dynamic` | Reads the value at `path.to.field` (`NULL` if absent on a dynamic path; type default on a typed path). |
+| `col.path.to.field.:Type` | `Nullable(Type)` (or `Type` for non-nullable composites) | Reads only values of concrete type `Type` at an undeclared path (`NULL` or default for other types). On a typed path, only its declared type is accepted. |
+| `col.^path` | `JSON(...)` | Returns the nested sub-object under `path` as a `JSON` value (preserving limits, skip rules, and relative typed paths). |
+
+```sql
+SELECT
+    data.user.id AS user_id,
+    data.user.plan AS plan,
+    data.score.:Float64 AS score,
+    data.^user AS user_obj
+FROM events
+ORDER BY id;
+```
+
+::: sql-output
+| user_id | plan | score | user_obj |
+| ---: | --- | ---: | --- |
+| 101 | pro | NULL | `{"id":101,"plan":"pro"}` |
+| 102 | NULL | 9.5 | `{"id":102}` |
+:::
+
+You can chain further subcolumns onto declared or typed paths, such as ``data.tags.:`Array(String)`.size0`` or `data.user.plan.:String.null`. Parameterized types after `.:` must be wrapped in backticks or double quotes.
+
+For JSON expressions (not just table columns), `tuple_element(j, 'path')` reads a path and returns a nested `JSON` inside `Dynamic` when the path points to a sub-object:
+
+```sql
+SELECT
+    tuple_element(CAST('{"a":{"b":1,"c":"x"}}' AS JSON), 'a') AS sub_obj;
+```
+
+::: sql-output
+| sub_obj |
+| --- |
+| `{"b":1,"c":"x"}` |
+:::
+
+## Rules and restrictions
+
+- The default value of a `JSON` column is an object holding only the default values of declared typed paths (`{}` when no typed paths are declared).
+- Typed path declarations reject `Nothing`, `BFloat16`, `Interval*`, `QBit`, `AggregateFunction`, and any `Map` whose key type is not `String` or `LowCardinality(String)` (`INVALID_TYPE_DEFINITION`).
+- A typed path cannot conflict with a `SKIP` prefix; `JSON(a.b UInt8, SKIP a)` raises `INVALID_TYPE_DEFINITION`.
+- `Nullable(JSON)` is supported.
+- `JSON` cannot be used in `PRIMARY KEY`, `UNIQUE`, or index keys (`ILLEGAL_TYPE_OF_ARGUMENT`). To index a JSON field, extract it into a `REALIZED` generated column or a dedicated typed column.
+- Combining two `JSON` types intersects their typed paths (widened via supertype) and skip rules, and takes the maximum `max_dynamic_paths` and `max_dynamic_types`.

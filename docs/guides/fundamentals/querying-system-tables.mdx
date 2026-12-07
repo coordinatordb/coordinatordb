@@ -1,0 +1,109 @@
+---
+title: "Introspecting Your Database with System Tables"
+template: guide
+difficulty: beginner
+description: "Inspect tables, MergeColumns data parts, live running queries, supported formats, and error counters using read-only system.* tables."
+language: en
+navigation:
+  group: "Fundamentals Guides"
+  order: 55
+  label: "System Tables Introspection"
+related:
+  - ./first-mergecolumns-table.mdx
+  - ../../sql/system-tables/index.mdx
+  - ../../sql/system-tables/table-catalog.mdx
+  - ../../sql/system-tables/data-parts.mdx
+  - ../../sql/system-tables/running-queries.mdx
+---
+
+# Introspecting Your Database with System Tables
+
+CoordinatorDB exposes live catalog metadata, storage part statistics, active queries, supported formats, and process error counters as regular SQL tables inside the lowercase `system` database. You do not need external monitoring agents to inspect what the server is doing—just run `SELECT`.
+
+## Key `system.*` tables to know first
+
+| Table | What it shows | Key filter columns |
+|---|---|---|
+| `system.table_catalog` | All persistent tables, temporary tables, views, and system tables with row totals and DDL | `database_name`, `object_name` |
+| `system.column_catalog` | Column types, defaults, codecs, and TTL expressions | `database_name`, `table_name` |
+| `system.data_parts` | Active and inactive `MergeColumns` parts, byte sizes, compression ratios, and delete masks | `database_name`, `table_name` |
+| `system.running_queries` | Currently executing queries, elapsed time, memory, and spilled bytes | `query_id` |
+| `system.table_changes` | Pending, running, completed, and failed `CHANGE TABLE` mutations | `database_name`, `table_name` |
+| `system.errors` | Error code counters and last recorded error messages | `error_name` |
+
+::: info Case-sensitive lowercase names
+Both the `system` database name and every `system.*` table name are strictly lowercase. Always filter catalog and storage tables by `database_name` and `table_name` (or `object_name`) so CoordinatorDB only inspects matching objects.
+:::
+
+## Listing tables and row counts
+
+Inspect every user table in the `default` database along with its engine, sorting key, and row count:
+
+```sql
+SELECT
+    object_name,
+    engine_name,
+    sort_expression,
+    row_count
+FROM system.table_catalog
+WHERE database_name = 'default'
+ORDER BY object_name;
+```
+
+## Measuring storage footprint and compression ratios
+
+Query `system.data_parts` to see how many active parts each table holds and how effectively codecs compress your data:
+
+```sql
+SELECT
+    table_name,
+    count() AS active_parts,
+    sum(row_count) AS rows,
+    sum(storage_bytes) AS disk_bytes
+FROM system.data_parts
+WHERE database_name = 'default'
+  AND is_active = 1
+GROUP BY table_name
+ORDER BY disk_bytes DESC;
+```
+
+A healthy table keeps a modest count of active parts (`active_parts`) because background compaction merges fresh parts together. If `active_parts` grows rapidly into the hundreds, batch more rows per `INSERT`.
+
+## Discovering built-in SQL functions and formats
+
+You never need to guess whether a function or data format exists on your server binary—query the server directly:
+
+```sql
+-- Find built-in formats that support both input and output
+SELECT format_name, media_type
+FROM system.data_formats
+ORDER BY format_name;
+
+-- Search built-in SQL functions by prefix
+SELECT function_name
+FROM system.sql_functions
+WHERE function_name LIKE 'quantile%'
+ORDER BY function_name;
+```
+
+## Checking active queries and recent errors
+
+When debugging slow queries or unexpected client failures, inspect live execution and error counters:
+
+```sql
+-- Active queries right now
+SELECT query_id, elapsed_seconds, peak_memory_bytes, query_text
+FROM system.running_queries
+ORDER BY elapsed_seconds DESC;
+
+-- Most frequent errors since server startup
+SELECT error_name, occurrences, last_message
+FROM system.errors
+ORDER BY occurrences DESC, error_name ASC
+LIMIT 10;
+```
+
+## Next steps
+
+- Learn how to inspect query plans alongside system metrics in [Reading EXPLAIN Output](../performance/explain.mdx).
+- Track background schema changes and mutations in [Safe Schema Evolution and Mutations with CHANGE TABLE](../production/mutations-and-online-schema-changes.mdx).

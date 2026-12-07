@@ -1,0 +1,103 @@
+---
+title: "Nested Type"
+description: "Declare parallel array column groups flattened on table creation using Nested(name Type, ...)."
+language: en
+navigation:
+  group: "SQL Data Types"
+  order: 117
+  label: "Nested"
+related:
+  - ./array.mdx
+  - ./tuple.mdx
+  - ../statements/change-table.mdx
+  - ../functions/array.mdx
+---
+
+# Nested Type
+
+`Nested(field1 T1, field2 T2, ...)` defines a structured list of named sub-fields for each row, like a mini-table embedded in a column. In a table schema, CoordinatorDB flattens a `Nested` declaration into parallel `Array(...)` columns named `col.field1`, `col.field2`, and so on. This preserves columnar compression and lets queries read only the fields they need.
+
+## Syntax
+
+```sql
+Nested(field_name1 Type1, field_name2 Type2, ...)
+```
+
+- `Nested` is case-sensitive and requires at least one `name Type` pair.
+- Field names must be non-empty, unique, and cannot be `'null'`.
+- `Nested` cannot be wrapped directly in `Nullable(...)` (`INVALID_TYPE_DEFINITION`), though individual fields inside `Nested` can be `Nullable(T)`.
+
+## Examples
+
+### Table flattening and reading
+
+When you create a table with a `Nested` column, CoordinatorDB creates one `Array` column per field:
+
+```sql
+CREATE TABLE orders (
+    id UInt64,
+    items Nested(sku String, qty UInt32)
+) ORDER BY id;
+```
+
+Under the hood, the table schema stores two parallel array columns: `` `items.sku` Array(String) `` and `` `items.qty` Array(UInt32) ``.
+
+Insert parallel arrays for each field:
+
+```sql
+INSERT INTO orders (id, `items.sku`, `items.qty`) VALUES
+    (1, ['A', 'B'], [2, 1]),
+    (2, ['C'], [5]);
+```
+
+You can query individual flattened array columns directly, or select the group name `items` to read the whole group as `Array(Tuple(sku String, qty UInt32))`:
+
+```sql
+-- Read only one sub-column (does not read qty)
+SELECT id, `items.sku`
+FROM orders
+ORDER BY id;
+```
+
+::: sql-output
+| id | items.sku |
+| ---: | --- |
+| 1 | `['A','B']` |
+| 2 | `['C']` |
+:::
+
+```sql
+-- Read the whole Nested group as an array of named tuples
+SELECT id, items
+FROM orders
+ORDER BY id;
+```
+
+::: sql-output
+| id | items |
+| ---: | --- |
+| 1 | `[('A',2),('B',1)]` |
+| 2 | `[('C',5)]` |
+:::
+
+### Schema changes with `CHANGE TABLE`
+
+Add a `Nested` column (its fields flatten into parallel array columns):
+
+```sql
+CHANGE TABLE orders ADD COLUMN discounts Nested(code String, percent UInt8);
+```
+
+Drop the group name to remove all flattened array columns in that group at once:
+
+```sql
+CHANGE TABLE orders DROP COLUMN discounts;
+```
+
+## Rules and caveats
+
+- Every `Array` column belonging to the same `Nested` group must have the same number of elements in each row. Writing mismatched lengths fails with `SIZES_OF_ARRAYS_DONT_MATCH`.
+- If an `INSERT` writes some fields of a `Nested` group and omits others, the omitted fields are filled with arrays of the same length containing their element type's default values.
+- Trailing column clauses (`DEFAULT`, `COMMENT`, `CODEC`) written on a `Nested(...)` declaration are applied to each flattened `Array` column. Because `Array` cannot be `Nullable`, `DEFAULT NULL` fails with `INVALID_TYPE_DEFINITION`, and tuple defaults do not match individual array columns; `DEFAULT []` is accepted.
+- Unlike an explicit column list in `CREATE TABLE`, a `Nested(...)` value produced by a `SELECT` expression (for example, `CAST([(1, 'a')] AS Nested(a UInt8, b String))`) keeps its `Nested` type intact, backed by `Array(Tuple(...))`.
+- The default value for each flattened column is `[]`.

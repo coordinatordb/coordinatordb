@@ -1,0 +1,151 @@
+---
+title: "Bloom Filter Data Skipping Index"
+description: "Skip MergeColumns granules for equality and membership filters using probabilistic filters with TYPE bloom_filter([p])."
+language: en
+navigation:
+  group: "SQL Indexes"
+  order: 163
+  label: "Bloom Filter Index"
+related:
+  - ./index.mdx
+  - ./minmax.mdx
+  - ./set.mdx
+  - ../statements/create-index.mdx
+  - ../functions/array.mdx
+  - ../functions/map.mdx
+---
+
+# Bloom Filter Data Skipping Index
+
+A `bloom_filter([p])` data skipping index builds a compact probabilistic membership filter for each index block in a `MergeColumns` part. If the filter reports that a value is absent, no row in that block can match, so CoordinatorDB skips the block. If it reports a possible match (including a false positive at rate `p`), CoordinatorDB scans the block and runs the exact `WHERE` filter.
+
+## Examples
+
+Create a table with a `bloom_filter` index on a high-cardinality column and query it:
+
+```sql
+CREATE TABLE requests (
+    id UInt64,
+    req_id String,
+    INDEX idx_req req_id TYPE bloom_filter(0.01)
+)
+ORDER BY id;
+
+INSERT INTO requests VALUES
+    (1, 'req-101'),
+    (2, 'req-202'),
+    (3, 'req-303');
+
+SELECT id FROM requests WHERE req_id = 'req-101';
+```
+
+::: sql-output
+| id |
+| ---: |
+| 1 |
+:::
+
+Add a Bloom filter on an expression to an existing table and build it for existing parts:
+
+```sql
+CREATE INDEX idx_req_lower ON requests (lower(req_id)) TYPE bloom_filter;
+CHANGE TABLE requests REALIZE INDEX idx_req_lower SETTINGS wait_for_mutations = 2;
+```
+
+Bloom filters also accelerate `Array` element checks and `Map` key/value lookups:
+
+```sql
+CREATE TABLE items (
+    id UInt64,
+    tags Array(String),
+    attrs Map(String, String),
+    INDEX idx_tags tags TYPE bloom_filter,
+    INDEX idx_keys map_keys(attrs) TYPE bloom_filter
+)
+ORDER BY id;
+
+INSERT INTO items VALUES
+    (1, ['sale', 'vip'], map('env', 'prod')),
+    (2, ['sale'],        map('env', 'dev'));
+
+SELECT id FROM items WHERE array_contains(tags, 'vip');
+```
+
+::: sql-output
+| id |
+| ---: |
+| 1 |
+:::
+
+```sql
+SELECT id FROM items WHERE map_contains_key(attrs, 'env') AND attrs['env'] = 'prod';
+```
+
+::: sql-output
+| id |
+| ---: |
+| 1 |
+:::
+
+## Syntax
+
+```sql
+-- Inline in CREATE TABLE
+INDEX index_name expression TYPE bloom_filter[(p)] [GRANULARITY N]
+
+-- On an existing table
+CREATE INDEX [IF NOT EXISTS] index_name
+    ON [database.]table_name (expression)
+    TYPE bloom_filter[(p)] [GRANULARITY N]
+
+-- Via CHANGE TABLE
+CHANGE TABLE [database.]table_name
+    ADD INDEX [IF NOT EXISTS] index_name expression TYPE bloom_filter[(p)] [GRANULARITY N]
+```
+
+| Parameter | Description | Default |
+|---|---|---|
+| `expression` | Deterministic expression over table columns (no subqueries). | Required |
+| `p` | Target false-positive probability, strictly between `0.0` and `1.0` (`0 < p < 1`). Lower `p` uses more bits per distinct key and skips more blocks. | `0.025` |
+| `GRANULARITY N` | Positive integer number of table granules per index block. | `1` |
+
+## Accelerated predicates
+
+All Bloom filter lookups use SipHash-1-3 over canonically encoded keys under binary collation.
+
+### Scalar expressions
+
+| Predicate | Accelerated | Notes |
+|---|---|---|
+| `expr = c` | Yes | Skips block when `c` hashes to a zero bit |
+| `expr IN (c1, c2, ...)` | Yes | Skips block if none of the constant values matches the filter |
+| `p1 AND p2`, `p1 OR p2` | Yes | Evaluates conjunctions and bounded disjunctions over probes |
+| `<`, `<=`, `>`, `>=`, `!=`, `BETWEEN`, `LIKE` | No | Use [`minmax`](./minmax.mdx) for range or prefix filters |
+
+### `Array(T)` expressions
+
+When the indexed expression has type `Array(T)`, CoordinatorDB hashes each element of every array into the block's Bloom filter rather than hashing the whole array:
+
+| Predicate | Accelerated |
+|---|---|
+| `array_contains(expr, val)` | Yes: skips block if `val` is absent from the filter |
+| `array_contains_any(expr, [v1, v2, ...])` | Yes: skips block if none of the elements matches the filter |
+| `array_contains_all(expr, [v1, v2, ...])` | Yes: skips block if any required element is absent from the filter |
+| `expr = [v1, v2]` / `expr IN (...)` | No: an element Bloom filter does not prune whole-array equality |
+
+### `Map(K, V)` expressions
+
+To speed up map lookups, index `map_keys(m)` or `map_values(m)`:
+
+| Index expression | Accelerated predicates |
+|---|---|
+| `map_keys(m)` | `map_contains_key(m, 'k')`, and `m['k'] = v` when constant `v` does not equal the map value type's default (for example, `v != ''` for `String` or `v != 0` for `Int64`) |
+| `map_values(m)` | `m[k] = v` when constant `v` does not equal the map value type's default |
+
+> Missing keys in `m['k']` evaluate to the value type's default (such as `''` or `0`), so `attrs['region'] = ''` can match rows that lack `'region'` altogether. CoordinatorDB skips Bloom-filter pruning whenever the compared literal equals the value type's default.
+
+## Tuning `p` and `GRANULARITY`
+
+- A smaller `p` (such as `0.01` or `0.005`) cuts down false-positive scans on selective point lookups at the cost of larger index blocks.
+- Unlike `set(N)`, a Bloom filter never saturates on high-cardinality columns, so it works well for UUIDs, trace IDs, user IDs, email addresses, and tag arrays.
+- Because CoordinatorDB sizes each filter to the actual distinct item count of its index block when writing the part, `GRANULARITY 2` to `GRANULARITY 4` usually strikes a good balance between block count and pruning selectivity.

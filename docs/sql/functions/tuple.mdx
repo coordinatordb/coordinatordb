@@ -1,0 +1,78 @@
+---
+title: "Tuple Functions"
+description: "Construct tuples and access positional or named elements with tuple() and tuple_element()."
+language: en
+navigation:
+  group: "SQL Functions"
+  order: 145
+  label: "Tuple"
+related:
+  - ../data-types/tuple.mdx
+  - ../expressions/subcolumns.mdx
+  - ./array.mdx
+  - ./json.mdx
+---
+
+# Tuple Functions
+
+Tuple functions group heterogeneous values into fixed-width `Tuple(...)` records and extract individual fields by 1-based position, negative offset from the end, or field name.
+
+## Quick examples
+
+```sql
+-- Construct an unnamed tuple and access elements by position (1-based) or from the end
+SELECT
+    tuple(1, 'hello', 3.5) AS rec,
+    tuple_element(tuple(1, 'hello', 3.5), 2) AS second_val,
+    tuple_element(tuple(1, 'hello', 3.5), -1) AS last_val;
+```
+
+::: sql-output
+| rec | second_val | last_val |
+| --- | --- | ---: |
+| `(1,'hello',3.5)` | hello | 3.5 |
+:::
+
+```sql
+-- Access a named tuple field and fall back to a default if missing
+SELECT
+    tuple_element(t, 'msg') AS msg,
+    tuple_element(t, 'missing', 'n/a') AS fallback
+FROM (SELECT CAST((42, 'ok') AS Tuple(code UInt32, msg String)) AS t);
+```
+
+::: sql-output
+| msg | fallback |
+| --- | --- |
+| ok | n/a |
+:::
+
+```sql
+-- Project a field across an array of tuples
+SELECT tuple_element([('a', 1), ('b', 2)], 2) AS numbers;
+```
+
+::: sql-output
+| numbers |
+| --- |
+| `[1,2]` |
+:::
+
+## Reference
+
+Both tuple functions are case-sensitive.
+
+| Function | Syntax | Description |
+|---|---|---|
+| `tuple` | `tuple([t1, t2, ...])` | Creates an unnamed `Tuple(T1, T2, ...)` grouping its arguments while preserving each argument's exact type (equivalent to `(t1, t2, ...)` for two or more elements). |
+| `tuple_element` | `tuple_element(container, index_or_name[, default_value])` | Extracts an element from a `Tuple`, an `Array` of tuples (at any nesting depth), a `JSON` value, a `Dynamic` value, or a `QBit` bit plane. `index_or_name` must be a constant integer (1-based, or negative from the end) or a constant field name string. When `default_value` is supplied on a tuple, a missing field or out-of-range index returns `default_value` instead of failing (a third `default_value` argument on `JSON` fails with `WRONG_ARGUMENT_COUNT`). |
+
+## Indexing and special inputs
+
+| Input or Access Mode | Behavior |
+|---|---|
+| Positional access | `tuple_element(t, 1)` returns the first element and `tuple_element(t, -1)` returns the last. For unnamed tuples, numeric strings such as `'1'` also refer to element `1`. |
+| Named access | On named tuples (`Tuple(x Int32, y String)`), pass either the field name `'x'` or a 1-based position `1`. Subcolumn dot syntax (`t.x` or `t.1`) also works on tuple columns. |
+| Arrays of tuples | Calling `tuple_element(arr_of_tuples, idx)` extracts that element from every tuple in the array and returns an array of the extracted values. |
+| `JSON` and `Dynamic` values | On a `JSON` column, `tuple_element` extracts a named path (returning the field value, nested sub-object, or `NULL`) and rejects a third `default_value` argument with `WRONG_ARGUMENT_COUNT`. On a `Dynamic` value, it extracts a tuple element as `Dynamic`. |
+| `QBit` values | On a `QBit` column, `tuple_element(qbit_col, plane)` extracts the 1-based bit plane as `FixedString(ceil(dimension / 8))`. |

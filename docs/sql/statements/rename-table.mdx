@@ -1,0 +1,57 @@
+---
+title: "RENAME TABLE Statement"
+description: "Rename a table or move it across databases atomically without moving its underlying UUID data directory."
+language: en
+navigation:
+  group: "SQL Statements"
+  order: 78
+  label: "RENAME TABLE"
+related:
+  - ./create-table.mdx
+  - ./create-database.mdx
+  - ./change-table.mdx
+  - ../../operations/data-directory-layout.mdx
+---
+
+# RENAME TABLE Statement
+
+The `RENAME TABLE` statement renames a persistent table or view, or moves it to another database, by updating catalog metadata only.
+
+## Examples
+
+Rename a table within the current database:
+
+```sql
+CREATE TABLE events_staging (
+    id UInt64,
+    kind String
+) ORDER BY id;
+
+RENAME TABLE events_staging TO events;
+```
+
+Move a table to another database:
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics;
+CREATE TABLE IF NOT EXISTS default.users (
+    id UInt64,
+    name String
+) ORDER BY id;
+
+RENAME TABLE default.users TO analytics.users;
+```
+
+## Syntax
+
+```sql
+RENAME TABLE [database.]source_name TO [database.]target_name
+```
+
+## Behavior
+
+- Every persistent table has an immutable UUID under `store/<uuid-prefix>/<uuid>/`. `RENAME TABLE` updates only the metadata path under `metadata/<database>/<name>.sql`, so no table data files are copied or moved.
+- `RENAME TABLE` also renames and moves persistent views across databases. When renaming a view, CoordinatorDB validates that the new name does not create a circular view reference (`CIRCULAR_REFERENCE`).
+- Temporary tables cannot be renamed with `RENAME TABLE`.
+- Persistent references bound by UUID, including dictionaries (`CREATE DICTIONARY`) and `Memory` `FOREIGN KEY` relationships, remain valid across renames.
+- Active readers pinned to an earlier catalog snapshot continue reading without interruption.

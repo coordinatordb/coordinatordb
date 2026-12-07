@@ -1,0 +1,203 @@
+---
+title: "Vector Similarity Search"
+template: guide
+difficulty: intermediate
+description: "Configure disk-resident HNSW vector_similarity indexes, quantization modes, and prefilter/postfilter/auto filter strategies."
+language: en
+navigation:
+  group: "Search Guides"
+  order: 53
+  label: "Vector Search (HNSW)"
+related:
+  - ./qbit-search.mdx
+  - ./hybrid-search.mdx
+  - ../../sql/indexes/vector-similarity.mdx
+  - ../../sql/functions/vector.mdx
+  - ../performance/explain.mdx
+---
+
+# Vector Similarity Search
+
+CoordinatorDB supports fast approximate nearest-neighbor (ANN) search using disk-resident HNSW graphs (`vector_similarity`) with exact vector rescoring and selectivity-aware relational filtering. If you want dynamic query-time precision without building HNSW graphs, see [Bit-Plane Vector Search with QBit](./qbit-search.mdx).
+
+## Creating an HNSW vector index
+
+Declare a `vector_similarity` index on any stored `Array(Float32)`, `Array(Float64)`, or `Array(BFloat16)` column in a `MergeColumns` table:
+
+```sql
+CREATE TABLE documents (
+    id UInt64,
+    category String,
+    title String,
+    embedding Array(Float32),
+    INDEX embedding_hnsw embedding TYPE vector_similarity('hnsw', 'cosine_distance', 3)
+)
+ENGINE = MergeColumns
+ORDER BY id;
+```
+
+Insert three sample rows:
+
+```sql
+INSERT INTO documents VALUES
+    (1, 'engineering', 'Columnar Storage Guide', [0.10, -0.05, 0.90]),
+    (2, 'engineering', 'Vector Search Architecture', [0.15, -0.02, 0.85]),
+    (3, 'product', 'Release Notes', [0.90, 0.30, -0.10]);
+```
+
+You can also add another index (for example, for `dot_product`) to an existing table and build it across existing parts asynchronously:
+
+```sql
+CHANGE TABLE documents ADD INDEX embedding_dot embedding
+TYPE vector_similarity('hnsw', 'dot_product', 3);
+
+-- Returns immediately; monitor progress in system.table_changes
+CHANGE TABLE documents REALIZE INDEX embedding_dot
+SETTINGS wait_for_mutations = 0;
+```
+
+Set `wait_for_mutations = 1` if you want the statement to block until every existing part has built its HNSW block.
+
+### `vector_similarity` parameters
+
+Syntax: `vector_similarity('hnsw', metric, dimensions[, quantization, connectivity, expansion_add])`
+
+| Position | Parameter | Allowed values | Default | Notes |
+|---:|---|---|---|---|
+| 1 | Method | `'hnsw'` | Required | Disk-resident HNSW graph with row-addressable exact vectors. |
+| 2 | `metric` | `'l2_distance'`, `'cosine_distance'`, `'dot_product'` | Required | Must match the query's `ORDER BY` function. |
+| 3 | `dimensions` | Positive integer | Required | Every inserted vector must match this exact length. |
+| 4 | `quantization` | `'f64'`, `'f32'`, `'f16'`, `'bf16'`, `'i8'`, `'b1'` | `'bf16'` | Scalar representation inside the graph. Exact rescoring always uses the column's original scalar type. |
+| 5 | `connectivity` | `1`–`512` (`0` uses `32`) | `32` | Graph degree (`M`). Higher values increase recall and graph size. |
+| 6 | `expansion_add` | `1`–`3200` (`0` uses `128`) | `128` | Construction search width (`ef_construction`). Higher values improve recall at higher build time. |
+
+::: info Part-level graph granularity
+`GRANULARITY` for `vector_similarity` defaults to `100000000` granules so each data part normally builds a single HNSW graph.
+:::
+
+## Querying nearest neighbors
+
+To activate the HNSW index, write a top-k query ordered by the matching distance function with a constant query vector and `LIMIT`:
+
+```sql
+-- cosine_distance and l2_distance: ASC (smallest distance first)
+SELECT id, title, cosine_distance(embedding, [0.12, -0.04, 0.88]) AS dist
+FROM documents
+ORDER BY dist ASC
+LIMIT 10;
+```
+
+::: sql-output
+| id | title | dist |
+| ---: | --- | ---: |
+| 1 | Columnar Storage Guide | 0.00036000712193284823 |
+| 2 | Vector Search Architecture | 0.0010035517766519009 |
+| 3 | Release Notes | 0.9905670923829286 |
+:::
+
+```sql
+-- dot_product: DESC (largest inner product first)
+SELECT id, title, dot_product(embedding, [0.12, -0.04, 0.88]) AS score
+FROM documents
+ORDER BY score DESC
+LIMIT 10;
+```
+
+::: sql-output
+| id | title | score |
+| ---: | --- | ---: |
+| 1 | Columnar Storage Guide | 0.8059999792277813 |
+| 2 | Vector Search Architecture | 0.7668000216782093 |
+| 3 | Release Notes | 0.007999995350837702 |
+:::
+
+::: tip Production vector dimensions
+These examples use 3-dimensional vectors so you can copy and run them directly; in production, set `dimensions` to match your embedding model (for example, `1536`) and ensure every inserted and query vector has that exact length.
+:::
+
+### How execution works
+
+1. Independent HNSW blocks are searched in parallel across worker threads over shared immutable bytes.
+2. Each block stores row-addressable full-precision vectors alongside the compact graph, so candidates are rescored in the column's original precision without reading full vector granules.
+3. Deleted row IDs are skipped using the part's delete mask without disabling the HNSW graph.
+4. Only after global top-k selection does CoordinatorDB read remaining output columns (`title`, etc.), grouped by part and granule.
+
+## Filtered vector search (`WHERE` + `ORDER BY`)
+
+Combine relational filters with vector search using standard `WHERE` clauses:
+
+```sql
+SELECT id, title
+FROM documents
+WHERE category = 'engineering'
+ORDER BY cosine_distance(embedding, [0.12, -0.04, 0.88]) ASC
+LIMIT 10;
+```
+
+::: sql-output
+| id | title |
+| ---: | --- |
+| 1 | Columnar Storage Guide |
+| 2 | Vector Search Architecture |
+:::
+
+### Choosing `vector_search_filter_strategy`
+
+| Strategy | Behavior | When to use |
+|---|---|---|
+| `'auto'` (default) | Samples filter selectivity on the snapshot. If estimated selectivity is `<= 1%`, runs exact prefilter (`WHERE` evaluated before reading vectors). Otherwise runs selectivity-aware ANN, doubles candidate limits if too few rows survive post-filtering, and falls back to exact prefilter if graphs run out. Always returns `LIMIT` rows when enough matching rows exist. | Recommended default for almost all workloads. |
+| `'prefilter'` | Evaluates `WHERE` first at the part level, then computes exact vector distances only on surviving rows. | Very selective filters or when 100% exact nearest neighbors are mandatory. |
+| `'postfilter'` | Fetches a fixed oversampled ANN candidate pool scaled by `vector_search_index_fetch_multiplier`, then applies `WHERE`. May return fewer than `LIMIT` rows on selective filters. | Strict latency budgets where fixed-cost ANN is preferred over adaptive rounds. |
+
+```mermaid
+flowchart TD
+    accTitle: Filtered vector search execution under the auto strategy
+    accDescr: Estimate WHERE selectivity on the snapshot. When selectivity is 1% or lower, run an exact prefiltered vector scan. Otherwise search HNSW graphs in parallel, rescore with exact vectors, apply WHERE post-filtering, expand candidate rounds or fall back to exact prefilter if fewer than LIMIT rows survive, then materialize output columns for winning granules.
+    Query("Filtered top-k query<br/>WHERE ... ORDER BY distance LIMIT N") --> Sample{"Estimated WHERE<br/>selectivity <= 1%?"}
+    Sample -->|Yes| Exact("Exact vector scan (prefilter)<br/>Evaluate WHERE, then exact distance")
+    Sample -->|No| HNSW("Parallel HNSW ANN search<br/>+ exact rescore (skip delete mask)")
+    HNSW --> PostFilter("Apply WHERE post-filter")
+    PostFilter --> Enough{"At least LIMIT<br/>rows survived?"}
+    Enough -->|Yes| Materialize("Late materialization<br/>Read output columns for winning granules")
+    Enough -->|"No, graph has more"| Expand("Double candidate pool<br/>Next ANN round")
+    Expand --> HNSW
+    Enough -->|"No, graphs exhausted"| Exact
+    Exact --> Materialize
+```
+
+### Query tuning settings
+
+| Setting | Default | Effect |
+|---|---|---|
+| `hnsw_candidate_list_size_for_search` | `256` | Graph traversal queue size (`ef_search`). Raise (e.g., `512`) for higher recall; lower (e.g., `64`) for faster queries. |
+| `vector_search_index_fetch_multiplier` | `1.0` | Oversampling multiplier (`1.0`–`1000.0`) before post-filtering. |
+| `max_limit_for_vector_search_queries` | `100` | Maximum `LIMIT` permitted for an indexed ANN query. Increase if you need larger top-k (for example, `LIMIT 500` for reranking). |
+
+### Verifying with `EXPLAIN`
+
+```sql
+EXPLAIN SELECT id, title
+FROM documents
+WHERE category = 'engineering'
+ORDER BY cosine_distance(embedding, [0.12, -0.04, 0.88]) ASC
+LIMIT 10;
+```
+
+::: sql-output EXPLAIN Output
+```text
+Output: id, title
+
+Sort
+Filter
+  Filter column: category = 'engineering'
+Read from documents
+Exact vector scan documents.embedding_hnsw: candidates 2, rescored 2, rows after post-filter 2, materialization granules 1, search rounds 2
+```
+:::
+
+`EXPLAIN` runs the candidate phase and reports the chosen path (`Vector index` vs. `Exact vector scan`), candidates fetched, rescored rows, rows after post-filter, materialization granules, search rounds, and estimated selectivity.
+
+## Memory and cache accounting
+
+- Loaded HNSW graph blocks and their exact rescore vectors live in the search-index partition of the per-database part cache (bounded independently by `<part_cache_bytes>`) and count toward `<max_server_memory>`.
+- Per-query candidate heaps and materialization buffers obey `max_query_memory`.

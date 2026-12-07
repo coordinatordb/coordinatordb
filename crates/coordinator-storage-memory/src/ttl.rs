@@ -204,7 +204,11 @@ fn run_block(
         let cast = if schema.types[target_index] == *ty {
             None
         } else {
-            Some(Caster::new(&schema.types[target_index], ty, CastMode::Cast)?)
+            Some(Caster::new(
+                &schema.types[target_index],
+                ty,
+                CastMode::Cast,
+            )?)
         };
 
         let mut expired = Vec::with_capacity(rows as usize);
@@ -216,7 +220,8 @@ fn run_block(
             }
             read_row(&sources, &columns, at as usize, &mut row)?;
             let value = rule.expr.eval(&row)?;
-            let is_expired = ttl_expiration(&rule.ty, &value)?.is_some_and(|instant| instant <= now);
+            let is_expired =
+                ttl_expiration(&rule.ty, &value)?.is_some_and(|instant| instant <= now);
             if is_expired
                 && (cast.is_some() || columns[target_index].value(at as usize)? != default)
             {

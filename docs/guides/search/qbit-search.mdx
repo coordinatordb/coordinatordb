@@ -1,0 +1,68 @@
+---
+title: "Bit-Plane Vector Search with QBit"
+template: guide
+difficulty: intermediate
+description: "Store vectors once in QBit columns and tune bit precision and prefix dimensions dynamically at query time without HNSW graphs."
+language: en
+navigation:
+  group: "Search Guides"
+  order: 54
+  label: "QBit Vector Search"
+related:
+  - ./vector-search.mdx
+  - ./hybrid-search.mdx
+  - ../../sql/data-types/qbit.mdx
+  - ../../sql/functions/vector.mdx
+---
+
+# Bit-Plane Vector Search with QBit
+
+When you want to store embeddings once and pick the speed-versus-recall trade-off at query time, without building or caching HNSW graphs, use the `QBit(element_type, dimension[, stride])` data type (`Int8`, `BFloat16`, `Float32`, or `Float64`).
+
+## Creating a `QBit` table
+
+Declare a `QBit` column inside a `MergeColumns` table:
+
+```sql
+CREATE TABLE embeddings_qbit (
+    id UInt64,
+    title String,
+    vec QBit(Float32, 3)
+)
+ENGINE = MergeColumns
+ORDER BY id;
+
+INSERT INTO embeddings_qbit VALUES
+    (1, 'Columnar Storage Guide', [0.10, -0.05, 0.90]),
+    (2, 'Vector Search Architecture', [0.15, -0.02, 0.85]),
+    (3, 'Release Notes', [0.90, 0.30, -0.10]);
+```
+
+## Querying with transposed distance functions
+
+Query `QBit` columns using `l2_distance_transposed`, `cosine_distance_transposed`, or `dot_product_transposed`. Pass how many leading bit planes (`precision`, from `1` up to the element bit width) and optionally how many leading dimensions (`used_dims`, a multiple of `stride`) to evaluate:
+
+```sql
+-- Fast 8-bit prefix scan over Float32 QBit vectors
+SELECT id, title, cosine_distance_transposed(vec, [0.12, -0.04, 0.88], 8) AS dist
+FROM embeddings_qbit
+ORDER BY dist ASC
+LIMIT 10;
+```
+
+::: sql-output
+| id | title | dist |
+| ---: | --- | ---: |
+| 1 | Columnar Storage Guide | 0.0028128566870891936 |
+| 2 | Vector Search Architecture | 0.006422510122613079 |
+| 3 | Release Notes | 0.9400929570811333 |
+:::
+
+## How `QBit` compares with HNSW
+
+| Aspect | `QBit` bit-plane search | HNSW `vector_similarity` index |
+|---|---|---|
+| Index build cost | Zero graph build overhead; stored directly in bit-plane column files. | Builds an HNSW graph per part during `INSERT`, merge, or `REALIZE INDEX`. |
+| Query-time precision | Tunable per query (`1` to full bit width) plus optional Matryoshka prefix (`used_dims`). | Fixed graph quantization (`bf16`, `i8`, `b1`, etc.) with exact candidate rescoring. |
+| I/O pattern | Designed to read only the requested leading bit-plane files and stride groups before materializing winning granules. | Traverses cached HNSW graph blocks and reads exact rescore vectors for candidates. |
+| Best for | Dynamic precision trade-offs, Matryoshka embeddings, and write-heavy tables where graph maintenance is undesirable. | Sub-millisecond top-k ANN search over millions of vectors. |

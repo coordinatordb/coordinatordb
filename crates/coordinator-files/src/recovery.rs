@@ -114,7 +114,14 @@ impl RecoveryJournal {
             let groups = root.join("recovery").join("groups");
             let latest = std::fs::read_dir(groups)
                 .ok()?
-                .filter_map(|entry| entry.ok()?.file_name().to_string_lossy().parse::<u64>().ok())
+                .filter_map(|entry| {
+                    entry
+                        .ok()?
+                        .file_name()
+                        .to_string_lossy()
+                        .parse::<u64>()
+                        .ok()
+                })
                 .max()?;
             Some(latest.saturating_add(1).max(1))
         });
@@ -183,7 +190,9 @@ impl RecoveryJournal {
                 .remove(&id);
             if let Some(root) = &self.root {
                 let _ = std::fs::remove_dir_all(
-                    root.join("recovery").join("groups").join(format!("tmp_{id}")),
+                    root.join("recovery")
+                        .join("groups")
+                        .join(format!("tmp_{id}")),
                 );
             }
         }
@@ -290,9 +299,7 @@ pub struct RecoveryFiles {
 impl RecoveryFiles {
     /** Wrap `inner` and install its one shared journal in the existing store caches. */
     pub fn new(inner: Arc<dyn FileStore>, root: Option<PathBuf>) -> Arc<Self> {
-        let journal = inner
-            .caches()
-            .get_with(|| RecoveryJournal::new(root));
+        let journal = inner.caches().get_with(|| RecoveryJournal::new(root));
         Arc::new(Self { inner, journal })
     }
 
@@ -534,7 +541,10 @@ pub fn restore_groups(
         if reader.take(8)? != MAGIC {
             return Err(Error::new(
                 ErrorCode::FormatError,
-                format!("Recovery manifest {} has an unknown format", directory.display()),
+                format!(
+                    "Recovery manifest {} has an unknown format",
+                    directory.display()
+                ),
             ));
         }
         let committed = reader.u64()?;
@@ -665,12 +675,14 @@ impl<'a> Reader<'a> {
         Self { bytes, at: 0 }
     }
     fn take(&mut self, count: usize) -> Result<&'a [u8]> {
-        let end = self.at.checked_add(count).ok_or_else(|| {
-            Error::new(ErrorCode::FormatError, "Recovery manifest is truncated")
-        })?;
-        let value = self.bytes.get(self.at..end).ok_or_else(|| {
-            Error::new(ErrorCode::FormatError, "Recovery manifest is truncated")
-        })?;
+        let end = self
+            .at
+            .checked_add(count)
+            .ok_or_else(|| Error::new(ErrorCode::FormatError, "Recovery manifest is truncated"))?;
+        let value = self
+            .bytes
+            .get(self.at..end)
+            .ok_or_else(|| Error::new(ErrorCode::FormatError, "Recovery manifest is truncated"))?;
         self.at = end;
         Ok(value)
     }
@@ -678,10 +690,14 @@ impl<'a> Reader<'a> {
         Ok(self.take(1)?[0])
     }
     fn u32(&mut self) -> Result<u32> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().expect("four bytes")))
+        Ok(u32::from_le_bytes(
+            self.take(4)?.try_into().expect("four bytes"),
+        ))
     }
     fn u64(&mut self) -> Result<u64> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into().expect("eight bytes")))
+        Ok(u64::from_le_bytes(
+            self.take(8)?.try_into().expect("eight bytes"),
+        ))
     }
     fn string(&mut self) -> Result<String> {
         let length = self.u32()? as usize;
@@ -744,9 +760,8 @@ fn latest_commit_order(groups: &Path) -> Option<u64> {
             let mut file = std::fs::File::open(path).ok()?;
             let mut header = [0u8; 24];
             std::io::Read::read_exact(&mut file, &mut header).ok()?;
-            (header[..8] == *MAGIC).then(|| {
-                u64::from_le_bytes(header[16..24].try_into().expect("eight bytes"))
-            })
+            (header[..8] == *MAGIC)
+                .then(|| u64::from_le_bytes(header[16..24].try_into().expect("eight bytes")))
         })
         .max()?;
     Some(latest.saturating_add(1).max(1))
@@ -795,24 +810,37 @@ mod tests {
     fn a_committed_group_replays_new_and_modified_files() {
         let root = directory("source");
         let target = directory("target");
-        let source = RecoveryFiles::new(
-            Arc::new(DiskFiles::new(&root)),
-            Some(root.clone()),
-        );
+        let source = RecoveryFiles::new(Arc::new(DiskFiles::new(&root)), Some(root.clone()));
         source.create_dir("base").unwrap();
-        source.create("base/existing").unwrap().write_all_at(b"old", 0).unwrap();
+        source
+            .create("base/existing")
+            .unwrap()
+            .write_all_at(b"old", 0)
+            .unwrap();
         let group = source.journal.begin();
         let io = Arc::new(QueryIo::default());
         io.set_recovery_group(group);
         let scope = io.enter();
-        source.create("base/new").unwrap().write_all_at(b"new", 0).unwrap();
-        source.open("base/existing").unwrap().write_all_at(b"!", 3).unwrap();
+        source
+            .create("base/new")
+            .unwrap()
+            .write_all_at(b"new", 0)
+            .unwrap();
+        source
+            .open("base/existing")
+            .unwrap()
+            .write_all_at(b"!", 3)
+            .unwrap();
         drop(scope);
         source.journal.commit(source.as_ref(), group, true).unwrap();
 
         let target_files = DiskFiles::new(&target);
         target_files.create_dir("base").unwrap();
-        target_files.create("base/existing").unwrap().write_all_at(b"old", 0).unwrap();
+        target_files
+            .create("base/existing")
+            .unwrap()
+            .write_all_at(b"old", 0)
+            .unwrap();
         assert_eq!(
             restore_groups(&target_files, &root.join("recovery"), 0, u64::MAX).unwrap(),
             1
@@ -826,10 +854,7 @@ mod tests {
     #[test]
     fn an_aborted_group_has_no_recovery_record() {
         let root = directory("aborted");
-        let source = RecoveryFiles::new(
-            Arc::new(DiskFiles::new(&root)),
-            Some(root.clone()),
-        );
+        let source = RecoveryFiles::new(Arc::new(DiskFiles::new(&root)), Some(root.clone()));
         let group = source.journal.begin();
         let io = Arc::new(QueryIo::default());
         io.set_recovery_group(group);

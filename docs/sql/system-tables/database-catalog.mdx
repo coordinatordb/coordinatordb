@@ -1,0 +1,72 @@
+---
+title: "system.database_catalog"
+description: "Inspect databases, UUIDs, engines, and metadata paths in the catalog."
+language: en
+navigation:
+  group: "System Tables"
+  order: 167
+  label: "system.database_catalog"
+related:
+  - ../statements/create-database.mdx
+  - ../statements/show.mdx
+  - ./table-catalog.mdx
+  - ./index.mdx
+---
+
+# system.database_catalog
+
+`system.database_catalog` lists every persistent database managed by the current CoordinatorDB instance, including its `Atomic` engine identity, UUID, data directory, and metadata definition path.
+
+## Examples
+
+List all databases and their UUIDs:
+
+```sql
+SELECT object_name, engine_name, uuid
+FROM system.database_catalog
+ORDER BY object_name;
+```
+
+::: sql-output
+| object_name | engine_name | uuid |
+| --- | --- | --- |
+| default | Atomic | 00000000-0000-0000-0000-000000000001 |
+| system | Atomic | 00000000-0000-0000-0000-000000000002 |
+:::
+
+*Example output (runtime values vary per run).*
+
+Filter by the `database_name` alias column:
+
+```sql
+SELECT uuid, engine_clause
+FROM system.database_catalog
+WHERE database_name = 'default';
+```
+
+::: sql-output
+| uuid | engine_clause |
+| --- | --- |
+| 00000000-0000-0000-0000-000000000001 | Atomic |
+:::
+
+*Example output (runtime values vary per run).*
+
+## Columns
+
+| Column | Type | Description |
+| --- | --- | --- |
+| `object_name` | `String` | Database name. Key filter column. |
+| `engine_name` | `String` | Database engine (`Atomic`). |
+| `data_directory` | `String` | Logical path to the database's data directory inside the `data-N.cdb` container store. |
+| `definition_path` | `String` | Logical path to the database's metadata definition inside the `data-N.cdb` container store. |
+| `uuid` | `UUID` | Stable UUID of the database. |
+| `engine_clause` | `String` | Parameters of the database engine (`Atomic`). |
+| `database_comment` | `String` | Database comment (`''` when undefined). |
+| `is_external_database` | `UInt8` | `1` for external catalog databases, `0` for native databases. |
+
+### Alias columns (hidden from `SELECT *`)
+
+| Alias column | Type | Definition |
+| --- | --- | --- |
+| `database_name` | `String` | `ALIAS object_name` (also pushes down filters on `object_name`) |

@@ -1,0 +1,107 @@
+---
+title: "JSON Lines Format"
+description: "Read and write newline-delimited JSON objects using the json_lines format."
+language: en
+navigation:
+  group: "Data Formats"
+  order: 29
+  label: "JSON Lines"
+related:
+  - ./index.mdx
+  - ../../sql/data-types/json.mdx
+  - ../../sql/functions/json.mdx
+  - ../../clients/http/api.mdx
+---
+
+# JSON Lines Format
+
+The `json_lines` format (also called NDJSON) encodes each row as one compact JSON object per line. It supports input, output, automatic schema inference, omitted columns, and terminal-friendly display.
+
+## Quick examples
+
+First, create and populate a sample `users` table:
+
+```sql
+CREATE TABLE users (
+    id UInt64,
+    name String,
+    active Bool
+) ORDER BY id;
+
+INSERT INTO users VALUES
+    (1, 'Ada', true),
+    (2, 'Grace', false);
+```
+
+Export query results as JSON Lines:
+
+```sql
+SELECT id, name FROM users ORDER BY id FORMAT json_lines;
+```
+
+::: sql-output JSON Lines Output
+```json
+{"id":1,"name":"Ada"}
+{"id":2,"name":"Grace"}
+```
+:::
+
+Query a local `.jsonl` file with automatic schema inference:
+
+```sql
+SELECT *
+FROM file('users.jsonl')
+LIMIT 10;
+```
+
+Parse inline JSON Lines data using `format()`:
+
+```sql
+SELECT *
+FROM format('json_lines', 'id UInt64, name String, active Bool',
+$json$
+{"id": 1, "name": "Ada", "active": true}
+{"id": 2, "name": "Grace"}
+$json$);
+```
+
+::: sql-output
+| id | name | active |
+| ---: | --- | --- |
+| 1 | Ada | true |
+| 2 | Grace | false |
+:::
+
+Insert JSON Lines over HTTP:
+
+```console
+curl -X POST --data-binary @users.jsonl \
+  "http://127.0.0.1:24702/?query=INSERT%20INTO%20users%20FORMAT%20json_lines"
+```
+
+## Capabilities
+
+| Property | Value |
+|---|---|
+| Input / Output | Both |
+| Schema inference | Yes |
+| Accepts omitted columns | Yes |
+| Terminal-friendly | Yes |
+| HTTP `Content-Type` | `application/x-ndjson; charset=UTF-8` |
+| Recognized file extensions | `.json`, `.jsonl`, `.ndjson` (plus `.gz` / `.zst` variants) |
+
+## Input rules
+
+Every non-empty line must be valid UTF-8 and parse as a single JSON object. Surrounding ASCII whitespace and blank lines are ignored, while top-level arrays or scalars fail with `INCORRECT_DATA`.
+
+During `INSERT`, table `DEFAULT expr` expressions apply only to columns omitted from the `INSERT INTO t (col1, ...)` column list. If a column is targeted by the `INSERT` (either listed explicitly or targeted because no column list was given) and its key is missing from a JSON object, CoordinatorDB fills it with `NULL` when the column is `Nullable`, or with the data type's zero or empty default otherwise (not the table's `DEFAULT expr`). Extra keys not present in the target schema are ignored.
+
+If a JSON object repeats the same key on a line, the last occurrence wins. A JSON `null` sets a `Nullable` column to `NULL`, and sets a non-nullable column to its data-type default value.
+
+## Output rules
+
+- Result column names become JSON object keys in query projection order.
+- Numbers and booleans are written as native JSON primitives; strings and temporal values (`Date`, `DateTime`, `DateTime64`) are written as JSON strings; arrays and named tuples keep their JSON structure.
+- `NULL` and non-finite floating-point values (`NaN`, `Inf`, `-Inf`) are written as JSON `null`.
+- Every row ends with LF (`\n`). An empty result produces zero bytes.
+- Over HTTP, `json_lines` writes primitive column values directly from typed execution blocks without intermediate row conversion.

@@ -1,0 +1,49 @@
+---
+title: "Embedding Playground"
+description: "Embed the compact Playground interface in same-origin iframes using the ?embed query parameter."
+language: en
+navigation:
+  group: "Clients & Interfaces"
+  order: 15
+  label: "Embedding Playground"
+related:
+  - ./index.mdx
+  - ../http/api.mdx
+  - ../../operations/server/reverse-proxy.mdx
+  - ../../operations/server/security.mdx
+---
+
+# Embedding Playground
+
+Append `?embed` to `/play` to load Playground in a compact layout built for embedding inside a same-origin `<iframe>`.
+
+## Enabling compact embed mode
+
+Load `/play?embed` (Playground checks `URLSearchParams.has("embed")`, so both `?embed` and `?embed=1` turn on embed mode):
+
+```html
+<iframe
+  src="/play?embed"
+  title="CoordinatorDB Playground"
+  width="100%"
+  height="520"
+  style="border: 1px solid #cfd6dd; border-radius: 8px;"
+></iframe>
+```
+
+## What changes in embed mode
+
+When `?embed` is present, Playground adds the `embed` class to the document root (`html.embed`) and strips down the top bar. The top navigation items (New, Import, and Datasets) and the mobile menu button are hidden. The header brand bar (clicking the brand opens a new console tab), light/dark theme toggle, console tab strip (`+` button and per-tab close buttons), full interactive terminal, and drag-and-drop file import stay available.
+
+## Same-origin policy and reverse proxies
+
+CoordinatorDB serves `/play` with strict browser security headers:
+
+- `Content-Security-Policy` includes `frame-ancestors 'self'`, which blocks cross-origin `<iframe>` embedding.
+- Session creation (`POST /play/session`) sets the `coordinatordb_playground` cookie with `HttpOnly; SameSite=Strict`.
+
+Because of those headers, both the host page and `/play?embed` must share the same origin (scheme, host, and port). When placing CoordinatorDB behind a reverse proxy:
+
+- Route `/play` and `/play/*` to CoordinatorDB's loopback HTTP listener (`http://127.0.0.1:24702`).
+- Enable WebSocket forwarding (`Upgrade` and `Connection` headers) for `/play/session/{id}/terminal`.
+- If `users.xml` is enabled, make sure the browser authenticates via HTTP Basic authentication on that same origin so `/play`, `POST /play/session`, and the WebSocket upgrade succeed.

@@ -122,7 +122,9 @@ pub(crate) fn system_ddl(stmt: &Statement, catalog: &CatalogSnapshot) -> Option<
                 DropKind::Table => Some(Err(missing(ErrorCode::UnknownTable, "table"))),
                 DropKind::View => Some(Err(missing(ErrorCode::UnknownView, "view"))),
                 DropKind::Index => Some(Err(missing(ErrorCode::UnknownIndex, "index"))),
-                DropKind::Dictionary => Some(Err(missing(ErrorCode::UnknownDictionary, "dictionary"))),
+                DropKind::Dictionary => {
+                    Some(Err(missing(ErrorCode::UnknownDictionary, "dictionary")))
+                }
             }
         }
         Statement::ChangeTable(at) if in_system(&at.name) && lookup(&at.name.name).is_some() => {

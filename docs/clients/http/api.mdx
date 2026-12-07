@@ -1,0 +1,141 @@
+---
+title: "HTTP API Reference"
+description: "Endpoints (/, /ping, /play/*), GET read-only enforcement, POST execution, Basic authentication, CORS, and error responses."
+language: en
+navigation:
+  group: "Clients & Interfaces"
+  order: 17
+  label: "HTTP API Reference"
+related:
+  - ./index.mdx
+  - ./streaming.mdx
+  - ../playground/index.mdx
+  - ../../operations/error-codes.mdx
+  - ../../operations/server/security.mdx
+---
+
+# HTTP API Reference
+
+CoordinatorDB's HTTP listener exposes a SQL endpoint at `/`, a health check at `/ping`, and the Playground routes under `/play/*`.
+
+## Endpoints
+
+| Method and path | Auth required (`users.xml`) | Description |
+| --- | --- | --- |
+| `GET /ping` | No | Public health check. Returns `200 OK` with `Ok.\n`. |
+| `OPTIONS /` | No | CORS preflight for `/`. Returns `204 No Content` with CORS headers. |
+| `GET /` | Yes | Health check (`Ok.\n`) when `?query` is omitted, or read-only SQL execution when `?query=` is present. |
+| `POST /` | Yes | Full SQL execution (queries, writes, DDL) and streaming formatted `INSERT`. |
+| `GET /play`, `/play/app.js`, `/play/style.css` | Yes | Embedded Playground HTML, JavaScript, and CSS assets (when `<playground_enabled>` is `true`). |
+| `POST /play/session` | Yes | Create or reattach (`X-CoordinatorDB-Session` header) a Playground PTY console. Returns `{"id":"..."}` and sets the `coordinatordb_playground` cookie. |
+| `DELETE /play/session/{id}` | Yes | Close an owned Playground console session (`200 OK` or `404 Not Found`). |
+| `GET /play/session/{id}/terminal` | Session cookie | WebSocket upgrade for raw PTY byte streams (binary frames) and terminal resize messages (`resize:<cols>:<rows>` text frames). |
+| `GET /play/files` | Yes | List the authenticated user's uploaded Playground files as JSON (`[{"fileName":"...","size":123}]`). |
+| `POST /play/files?name=<path>` | Yes | Stream-upload a file and return `{"id","fileName","tableName","command"}`. |
+| `DELETE /play/files[?name=<path>]` | Yes | Delete one uploaded file or all of the user's uploaded files (created tables are untouched). |
+| `GET /play/files/content?name=<path>` | Yes | Stream-download an uploaded file as `application/octet-stream`. |
+
+## SQL endpoint (`/`)
+
+### Query parameters
+
+Only two URL query parameters are accepted on `/`:
+
+| Parameter | Required | Description |
+| --- | --- | --- |
+| `query` | Optional | URL-encoded SQL statement (or `INSERT INTO <table> FORMAT <format>` prefix for streaming `POST` inserts). |
+| `database` | Optional | Target database for this request (defaults to `default`). |
+
+Unknown or repeated query parameters return `400 Bad Request` (`INVALID_ARGUMENT`).
+
+Every HTTP SQL request executes a single statement. Submitting multiple semicolon-separated statements returns `400 Bad Request` (`SYNTAX_ERROR`: `Multi-statements are not allowed`).
+
+### `GET` read-only enforcement
+
+- `GET /` with no `query` parameter returns `200 OK` with `Ok.\n`.
+- `GET /?query=<sql>` runs `<sql>` in read-only mode. Any write or DDL statement (such as `INSERT`, `CREATE TABLE`, `CHANGE TABLE`, `DELETE`, `UPDATE`, or `DROP`) fails with `403 Forbidden` (`READ_ONLY`).
+- `GET /` with a non-empty request body fails with `400 Bad Request` (`INVALID_ARGUMENT`).
+
+```bash
+curl "http://127.0.0.1:24702/?database=default&query=SELECT+count()+FROM+events"
+```
+
+### `POST` execution modes
+
+`POST /` accepts three request shapes:
+
+1. SQL in the request body (with no `?query`): parses and executes the UTF-8 request body as one SQL statement (reads, writes, DDL, or inline formatted `INSERT`).
+2. SQL in `?query=` with an empty body: executes any single statement.
+3. Formatted `INSERT` in `?query=` with data in the body: streams the request body directly into the target table. Sending a non-empty body with a non-`INSERT` `?query=` returns `400 Bad Request`.
+
+```bash
+# 1. SQL in the POST body
+curl -X POST http://127.0.0.1:24702/ \
+  --data-binary "SELECT kind, count() FROM events GROUP BY kind FORMAT csv_with_column_names"
+
+# 2. DDL via ?query= with an empty body
+curl -X POST "http://127.0.0.1:24702/?query=OPTIMIZE+TABLE+events"
+
+# 3. Streaming formatted INSERT via ?query= + binary body
+curl -X POST "http://127.0.0.1:24702/?query=INSERT+INTO+events+FORMAT+csv" \
+  --data-binary @events.csv
+```
+
+### Output formats and `Content-Type`
+
+Without a `FORMAT` clause, `/` returns `tsv` (`text/tab-separated-values; charset=UTF-8`). Appending `FORMAT <name>` selects any of CoordinatorDB's 18 output formats and sets `Content-Type` accordingly:
+
+| Format | `Content-Type` header |
+| --- | --- |
+| `tsv` (default) | `text/tab-separated-values; charset=UTF-8` |
+| `tsv_with_column_names`, `tsv_with_column_names_and_types` | `text/tab-separated-values; charset=UTF-8; header=present` |
+| `csv` | `text/csv; charset=UTF-8; header=absent` |
+| `csv_with_column_names`, `csv_with_column_names_and_types` | `text/csv; charset=UTF-8; header=present` |
+| `json_lines` | `application/x-ndjson; charset=UTF-8` |
+| `table`, `one_field_per_line` | `text/plain; charset=UTF-8` |
+| `arrow_stream` | `application/vnd.apache.arrow.stream` |
+| `arrow_file` | `application/vnd.apache.arrow.file` |
+| `parquet` | `application/vnd.apache.parquet` |
+| `binary_column_blocks`, `binary_rows_with_column_names`, `binary_rows_with_column_names_and_types`, `message_pack`, `numpy`, `protobuf` | `application/octet-stream` |
+
+## Authentication
+
+When no users are configured in `users.xml`, loopback requests run as anonymous `default` with full authority.
+
+When `users.xml` defines users, every route except `GET /ping`, `OPTIONS /`, and the cookie-authenticated WebSocket `/play/session/{id}/terminal` requires HTTP Basic authentication (`Authorization: Basic <base64(user:password)>`). Credentials are never accepted in URL query parameters. Missing or invalid credentials return `401 Unauthorized` with `WWW-Authenticate: Basic realm="CoordinatorDB"`.
+
+```bash
+curl -u analyst:secret "http://127.0.0.1:24702/?query=SELECT+1"
+```
+
+## CORS
+
+Wildcard CORS headers apply to `/` (`GET`, `POST`, and `OPTIONS`) so stateless browser SQL requests work without cookies:
+
+```http
+Access-Control-Allow-Origin: *
+Access-Control-Allow-Methods: GET, POST, OPTIONS
+Access-Control-Allow-Headers: Authorization, Content-Type
+```
+
+`OPTIONS /` returns `204 No Content` without authentication. `/ping` and `/play/*` do not send wildcard CORS headers.
+
+## Error responses and HTTP status codes
+
+Errors occurring before response streaming begins return `text/plain; charset=utf-8` in CoordinatorDB's single-line coded error format:
+
+::: sql-output Error Output
+```text
+CoordinatorDB::Exception [code=1002 name=UNKNOWN_TABLE]: Unknown table nope
+```
+:::
+
+| HTTP status | Error codes and causes |
+| --- | --- |
+| `400 Bad Request` | Syntax errors, unknown tables/columns, invalid arguments, unknown/repeated URL parameters, unsupported features, request too large, and other query/input errors. |
+| `401 Unauthorized` | `AUTHENTICATION_REQUIRED`, `AUTHENTICATION_FAILED` (includes `WWW-Authenticate: Basic realm="CoordinatorDB"`), or missing/expired Playground session cookie. |
+| `403 Forbidden` | `READ_ONLY` (write or DDL over `GET`), `ACCESS_DENIED` (missing table or role privilege). |
+| `404 Not Found` | Unknown paths, `/play/*` routes when `<playground_enabled>false</playground_enabled>`, or `DELETE /play/session/{id}` for a session that does not exist or belongs to another user. |
+| `500 Internal Server Error` | `IO_ERROR`, `INTERNAL_ERROR`. |
+| `503 Service Unavailable` | `TOO_MANY_CONNECTIONS` (`max_clients`), `TOO_MANY_QUERIES` (`max_running_queries`). |
+| `504 Gateway Timeout` | `TIMEOUT_EXCEEDED` (`max_query_time`). |

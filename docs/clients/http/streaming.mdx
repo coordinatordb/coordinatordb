@@ -1,0 +1,103 @@
+---
+title: "HTTP Streaming Reads and Inserts"
+description: "Stream large query responses and formatted INSERT bodies over HTTP with bounded memory usage."
+language: en
+navigation:
+  group: "Clients & Interfaces"
+  order: 18
+  label: "Streaming Reads & Inserts"
+related:
+  - ./index.mdx
+  - ./api.mdx
+  - ../../data/insert.mdx
+  - ../../data/formats/index.mdx
+  - ../../data/sources/streaming-input.mdx
+---
+
+# HTTP Streaming Reads and Inserts
+
+CoordinatorDB streams large HTTP query responses and formatted `INSERT` payloads through bounded channels (`64 KiB` chunks, capacity `2` chunks in flight), keeping server memory bounded even for multi-gigabyte transfers.
+
+Unlike native TCP (which enforces `max_message_size`, default `16 MiB`, per frame), HTTP streaming reads and `?query=INSERT ... FORMAT ...` uploads are not capped by `max_message_size`.
+
+## Streaming reads
+
+When running a `SELECT` over `GET /` or `POST /`, the blocking SQL worker encodes output incrementally into a `64 KiB` buffered channel while the async HTTP runtime writes chunks to the socket.
+
+If the client reads slowly, the bounded output channel pauses the worker instead of buffering the entire result in memory. Closing the HTTP connection cancels the running query on the worker thread.
+
+Response headers (`200 OK` and `Content-Type`) wait until the worker emits either its first `64 KiB` chunk or a clean EOF:
+
+- Small results that finish within the first buffer return `200 OK` with an exact `Content-Length`.
+- Syntax errors, unknown tables, permission errors, and early execution errors return the matching HTTP error status (`400`, `403`, `503`, `504`, etc.) before any `200 OK` header goes out.
+- Larger results switch to HTTP chunked transfer encoding as soon as the first chunk is ready.
+
+If an execution or conversion error happens *after* `200 OK` headers have already been sent, CoordinatorDB terminates the HTTP body stream immediately without finalizing the document footer. That way binary formats such as `arrow_stream` and `parquet` never produce a valid-looking footer over truncated rows. Clients should still check for transport errors or truncated streams.
+
+```mermaid
+flowchart TD
+    accTitle: HTTP streaming read pipeline with bounded backpressure and deferred headers
+    accDescr: The SQL worker encodes SELECT output into a bounded channel of two 64 KiB chunks. The async HTTP runtime pauses the worker on slow clients, holds response headers until the first chunk or EOF so early errors return proper HTTP error codes, sends Content-Length for small results or chunked transfer for large results, and aborts the stream without a footer on mid-stream errors.
+    Worker("SQL worker<br/>Encodes result blocks") -->|"64 KiB chunks<br/>(capacity 2, backpressure)"| Runtime("Async HTTP runtime<br/>Buffers until 1st chunk or EOF")
+    Runtime -->|"Error before<br/>1st chunk"| Err("HTTP 400 / 403 /<br/>503 / 504")
+    Runtime -->|"EOF within<br/>1st chunk"| Small("200 OK + exact<br/>Content-Length")
+    Runtime -->|"More chunks<br/>follow"| Chunked("200 OK + chunked stream<br/>(mid-stream error aborts<br/>without finalizing footer)")
+```
+
+### Streaming read examples
+
+```bash
+# Stream 1,000,000 rows as JSON Lines (fast direct columnar Block writer)
+curl -sS --fail \
+  "http://127.0.0.1:24702/?query=SELECT+number,+number+*+2+AS+doubled+FROM+numbers(1000000)+FORMAT+json_lines" \
+  > numbers.jsonl
+
+# Stream Parquet directly to a file
+curl -sS --fail \
+  "http://127.0.0.1:24702/?query=SELECT+*+FROM+events+FORMAT+parquet" \
+  > events.parquet
+
+# Stream Apache Arrow IPC stream into a downstream consumer
+curl -sS --fail \
+  "http://127.0.0.1:24702/?query=SELECT+*+FROM+events+FORMAT+arrow_stream" \
+  > events.arrowstream
+```
+
+> `json_lines` writes directly from columnar result blocks without allocating intermediate row objects. Two-pass or seekable formats (`table` and `arrow_file`) spool through an unnamed temporary file when rendered on a one-pass HTTP stream.
+
+## Streaming formatted inserts
+
+To stream a large dataset into a table without buffering the whole body in RAM, put `INSERT INTO <table> FORMAT <format>` in the `?query=` URL parameter and send the raw payload as the HTTP `POST` body:
+
+```bash
+# Stream a CSV file
+curl -sS --fail -X POST \
+  "http://127.0.0.1:24702/?query=INSERT+INTO+events+FORMAT+csv" \
+  --data-binary @events.csv
+
+# Stream JSON Lines
+curl -sS --fail -X POST \
+  "http://127.0.0.1:24702/?query=INSERT+INTO+events+FORMAT+json_lines" \
+  --data-binary @events.jsonl
+
+# Stream a binary Parquet or Arrow file
+curl -sS --fail -X POST \
+  "http://127.0.0.1:24702/?query=INSERT+INTO+events+FORMAT+parquet" \
+  --data-binary @events.parquet
+
+# Stream rows directly from a shell pipeline using chunked transfer encoding
+printf '10\tsignup\n11\tpurchase\n' | curl -sS --fail -X POST \
+  -H "Transfer-Encoding: chunked" \
+  --data-binary @- \
+  "http://127.0.0.1:24702/?query=INSERT+INTO+events+FORMAT+tsv"
+```
+
+> Always place `INSERT INTO ... FORMAT ...` in `?query=` for large uploads. Putting SQL and data together in a `POST /` body without `?query=` buffers the full UTF-8 body in memory before parsing.
+
+### Batching, atomicity, and backpressure
+
+Incoming HTTP body frames are sliced into `64 KiB` chunks and fed over a bounded input channel (`2` chunks in flight) to the worker thread, which applies TCP backpressure automatically. If `?query=` contains inline data right after `FORMAT <format>`, those bytes are forwarded ahead of the HTTP request body.
+
+Row-oriented text formats (`csv`, `tsv`, `json_lines`, `regexp`, `sql_values`, and headered variants) decode incrementally and flush batches to storage at `1,000` rows or `1,000,000` bytes. Binary formats (`parquet`, `arrow_file`, `arrow_stream`, `binary_column_blocks`, `binary_rows*`, `message_pack`, `numpy`, and `protobuf`) stream raw bytes directly through the engine's binary batch path.
+
+All rows from one HTTP `INSERT` become visible together once the full body reaches clean EOF and the statement commits. If any chunk fails validation, exceeds limits, or the client disconnects early, the server aborts the batch and publishes no partial rows.

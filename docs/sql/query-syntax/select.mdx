@@ -1,0 +1,123 @@
+---
+title: "SELECT Clause"
+description: "Project expressions, aliases, wildcards, and DISTINCT rows in a SELECT list."
+language: en
+navigation:
+  group: "SQL Query Syntax"
+  order: 91
+  label: "SELECT Clause"
+related:
+  - ../expressions/star.mdx
+  - ./from.mdx
+  - ./orderby.mdx
+  - ../dialect/keywords-and-identifiers.mdx
+---
+
+# SELECT Clause
+
+The `SELECT` clause defines the output columns of a query. Each entry in the select list is an expression with an optional alias, a `*` wildcard, or a table-qualified `table.*` wildcard.
+
+## Syntax
+
+```sql
+SELECT [DISTINCT | ALL] select_item [, ...]
+```
+
+Each `select_item` has one of three forms:
+
+- `expr [[AS] alias]`
+- `*`
+- `table.*`
+
+## Sample data
+
+The examples below reuse these `users` and `orders` tables:
+
+```sql
+CREATE TABLE users (id UInt64, name String, country String) ORDER BY id;
+CREATE TABLE orders (id UInt64, user_id UInt64, amount Int64) ORDER BY id;
+
+INSERT INTO users VALUES (1, 'Alice', 'US'), (2, 'Bob', 'US'), (3, 'Carol', 'DE');
+INSERT INTO orders VALUES (101, 1, 100), (102, 2, 250), (103, 3, 50);
+```
+
+## Examples
+
+### Projecting expressions and aliases
+
+Queries do not require a `FROM` clause when evaluating scalar expressions:
+
+```sql
+SELECT 1 + 2 AS total, 'ok' status;
+```
+
+::: sql-output
+| total | status |
+| ---: | --- |
+| 3 | ok |
+:::
+
+Project columns and computed expressions from a table:
+
+```sql
+SELECT id, amount * 2 AS doubled
+FROM orders
+ORDER BY id;
+```
+
+::: sql-output
+| id | doubled |
+| ---: | ---: |
+| 101 | 200 |
+| 102 | 500 |
+| 103 | 100 |
+:::
+
+### Selecting all columns with wildcards
+
+Use `*` to project every stored non-generated column from every source in `FROM`, or `table.*` to project only the columns of one table or alias:
+
+```sql
+SELECT u.*, o.amount
+FROM users AS u
+INNER JOIN orders AS o ON u.id = o.user_id
+ORDER BY u.id;
+```
+
+::: sql-output
+| id | name | country | amount |
+| ---: | --- | --- | ---: |
+| 1 | Alice | US | 100 |
+| 2 | Bob | US | 250 |
+| 3 | Carol | DE | 50 |
+:::
+
+> In a `USING` or `NATURAL` join, `*` emits each shared join column once as its coalesced value (`coalesce(left_col, right_col)`), matching unqualified column lookup.
+
+> Both `REALIZED` and `ALIAS` generated columns (including hidden alias columns on `system.*` tables) are omitted by `SELECT *` and must be named explicitly when you want them in the result.
+
+### Removing duplicates with `DISTINCT`
+
+`SELECT ALL` (the default) keeps duplicate rows. `SELECT DISTINCT` removes duplicate output rows across all projected columns:
+
+```sql
+SELECT DISTINCT country
+FROM users
+ORDER BY country;
+```
+
+::: sql-output
+| country |
+| --- |
+| DE |
+| US |
+:::
+
+> When `SELECT DISTINCT` is combined with `ORDER BY`, every `ORDER BY` expression must appear in the `SELECT` output list. Ordering by a non-projected expression raises `UNSUPPORTED_FEATURE`.
+
+## Aliases and naming rules
+
+- `AS` is optional for plain identifiers (`SELECT id user_id`), except where a context-sensitive clause keyword follows (such as `OFFSET`, `ORDER BY`, `SETTINGS`, `FORMAT`, `WINDOW`, or a join keyword).
+- With `AS`, the alias can also be a single-quoted string literal (`SELECT count() AS 'total rows'`) or a non-reserved keyword.
+- If an expression has no explicit alias, CoordinatorDB derives a deterministic output column name from the expression text or referenced column name.
+- `SELECT`-list aliases can be referenced in `GROUP BY`, `HAVING`, `ORDER BY`, and window expressions. When an alias shares a name with a real column from `FROM`, the input column wins in `GROUP BY`, `HAVING`, and window clauses.

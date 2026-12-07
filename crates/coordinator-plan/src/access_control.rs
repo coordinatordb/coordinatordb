@@ -83,29 +83,38 @@ impl<'a> StatementAccess<'a> {
         if self.policy.table_allowed(self.user, database, object) {
             return Ok(());
         }
-        Err(access_denied(self.user, Privilege::Select, "table", database, object))
+        Err(access_denied(
+            self.user,
+            Privilege::Select,
+            "table",
+            database,
+            object,
+        ))
     }
 
     pub fn check_dictionary(self, database: &str, object: &str) -> Result<()> {
         if self.policy.dictionary_allowed(self.user, database, object) {
             return Ok(());
         }
-        Err(access_denied(self.user, Privilege::Select, "dictionary", database, object))
+        Err(access_denied(
+            self.user,
+            Privilege::Select,
+            "dictionary",
+            database,
+            object,
+        ))
     }
 
-    pub fn check_statement(
-        self,
-        privilege: Privilege,
-        database: &str,
-        object: &str,
-    ) -> Result<()> {
+    pub fn check_statement(self, privilege: Privilege, database: &str, object: &str) -> Result<()> {
         if self
             .policy
             .statement_allowed(self.user, privilege, database, object)
         {
             return Ok(());
         }
-        Err(access_denied(self.user, privilege, "object", database, object))
+        Err(access_denied(
+            self.user, privilege, "object", database, object,
+        ))
     }
 }
 

@@ -1,0 +1,107 @@
+---
+title: "CREATE INDEX Statement"
+description: "Add a data skipping, full-text, or vector similarity index to an existing MergeColumns table."
+language: en
+navigation:
+  group: "SQL Statements"
+  order: 76
+  label: "CREATE INDEX"
+related:
+  - ../indexes/index.mdx
+  - ./change-table.mdx
+  - ./drop.mdx
+  - ./explain.mdx
+---
+
+# CREATE INDEX Statement
+
+The `CREATE INDEX` statement declares a data skipping index, full-text search index, or vector similarity index on an existing `MergeColumns` table. It is equivalent to `CHANGE TABLE table_name ADD INDEX ...`.
+
+## Examples
+
+Create a table and add a `minmax` index:
+
+```sql
+CREATE TABLE orders (
+    id UInt64,
+    status String,
+    amount Int64
+) ORDER BY id;
+
+CREATE INDEX idx_amount ON orders (amount) TYPE minmax;
+```
+
+Add an expression index with `bloom_filter` and build it over existing parts:
+
+```sql
+CREATE INDEX IF NOT EXISTS idx_status
+    ON orders (lower(status))
+    TYPE bloom_filter(0.01);
+
+CHANGE TABLE orders REALIZE INDEX idx_status SETTINGS wait_for_mutations = 2;
+```
+
+Add `full_text` and `vector_similarity` indexes to a document table:
+
+```sql
+CREATE TABLE docs (
+    id UInt64,
+    body String,
+    vec Array(Float32)
+) ORDER BY id;
+
+CREATE INDEX idx_body ON docs (body) TYPE full_text('simple');
+CHANGE TABLE docs ADD INDEX idx_vec vec TYPE vector_similarity('hnsw', 'cosine_distance', 3);
+```
+
+## Syntax
+
+```sql
+CREATE INDEX [IF NOT EXISTS] [database.]index_name
+    ON [database.]table_name (expression)
+    TYPE index_type
+    [GRANULARITY N]
+```
+
+| Clause | Description |
+|---|---|
+| `IF NOT EXISTS` | Succeeds without error if an index with the same name already exists on the table. |
+| `[database.]index_name` | Name of the index (unique per table, case-insensitive). If schema-qualified, its database must match the table's database (`INVALID_DEFINITION` otherwise). |
+| `[database.]table_name` | Target `MergeColumns` table. `Memory` tables do not support `CREATE INDEX`. |
+| `(expression)` | Deterministic expression over table columns (no subqueries). `full_text` requires one stored `String` column; `vector_similarity` requires one stored `Array(Float32)`, `Array(Float64)`, or `Array(BFloat16)` column. |
+| `TYPE index_type` | Required. One of the five supported index kinds below. |
+| `GRANULARITY N` | Positive integer number of table granules per index block. Defaults to `1` for `minmax`, `set`, `bloom_filter`, and `full_text`, and `100000000` for `vector_similarity`. |
+
+## Supported index types
+
+| `TYPE` clause | Default granularity | Detailed reference |
+|---|---|---|
+| `TYPE minmax` | `1` | [MinMax Data Skipping Index](../indexes/minmax.mdx) |
+| `TYPE set(N)` | `1` | [Set Data Skipping Index](../indexes/set.mdx) |
+| `TYPE bloom_filter[(p)]` | `1` | [Bloom Filter Data Skipping Index](../indexes/bloom-filter.mdx) |
+| `TYPE full_text('simple'[, k1, b])` | `1` | [Full-Text Index](../indexes/full-text.mdx) |
+| `TYPE vector_similarity('hnsw', metric, dimensions[, quantization, connectivity, expansion_add])` | `100000000` | [Vector Similarity Index](../indexes/vector-similarity.mdx) |
+
+## Restrictions
+
+- `CREATE UNIQUE INDEX` is not supported and fails with `UNSUPPORTED_FEATURE`. To enforce uniqueness, declare a `UNIQUE` constraint on a `Memory` table in `CREATE TABLE`.
+- Data skipping indexes cover every row in a part, so partial `WHERE` filters on index definitions are rejected with `INVALID_DEFINITION`.
+- Index expressions must be deterministic; non-deterministic functions and subqueries fail with `INVALID_DEFINITION`.
+
+## Building on existing parts (`REALIZE INDEX`)
+
+`CREATE INDEX` updates table metadata right away without rescanning existing parts. Newly inserted and merged parts build the index automatically. To build index blocks for existing parts now, run `CHANGE TABLE ... REALIZE INDEX`:
+
+```sql
+-- Build asynchronously (returns immediately; monitor via system.table_changes)
+CHANGE TABLE docs REALIZE INDEX idx_vec SETTINGS wait_for_mutations = 0;
+
+-- Or wait until all existing parts finish building
+CHANGE TABLE docs REALIZE INDEX idx_vec SETTINGS wait_for_mutations = 2;
+```
+
+If an older part computes a missing column from a non-constant `DEFAULT` on read, merge the table with `OPTIMIZE TABLE ... FINAL` so the values are stored before realizing the index on that part.
+
+## Removing or clearing indexes
+
+To discard stored blocks while keeping the index definition, run `CHANGE TABLE t CLEAR INDEX idx_name;`. To remove both the definition and its stored blocks, run `DROP INDEX [IF EXISTS] idx_name ON t [SYNC];` or `CHANGE TABLE t DROP INDEX [IF EXISTS] idx_name;`.

@@ -1,0 +1,112 @@
+---
+title: "Connecting to CoordinatorDB"
+description: "Connect to CoordinatorDB using coordinatordb:// connection strings, native TCP with optional TLS, HTTP, and Playground."
+language: en
+navigation:
+  group: "Clients & Interfaces"
+  order: 5
+  label: "Connecting"
+related:
+  - ./cli/index.mdx
+  - ./cli/arguments.mdx
+  - ./http/index.mdx
+  - ./playground/index.mdx
+  - ../operations/server/security.mdx
+  - ../operations/server/reverse-proxy.mdx
+---
+
+# Connecting to CoordinatorDB
+
+Clients connect to CoordinatorDB over native TCP with a `coordinatordb://` connection string, or over HTTP with standard `http://` URLs for the SQL API and Playground.
+
+## Connection string syntax
+
+Native TCP clients accept a URI in this format:
+
+```text
+coordinatordb://[user[:password]@]host[:port][/database][?tls=true[&tls_ca=PATH]]
+```
+
+| Component | Default | Notes |
+| --- | --- | --- |
+| Scheme | `coordinatordb://` | Required. No other scheme is accepted. |
+| `user` | `default` | Percent-encoded UTF-8. |
+| `password` | Empty string | Percent-encoded UTF-8. Prefer `--ask-password` on the CLI. |
+| `host` | `127.0.0.1` (when URI is omitted) | Hostname, IPv4, or bracketed IPv6 (`[::1]`). Required when a URI is provided. |
+| `port` | `24700` | Integer from `1` to `65535`. Port `0` is rejected. |
+| `database` | `default` | Single percent-encoded database name (no extra `/` segments). |
+| `tls` | Disabled | Optional. Only accepts `tls=true`; `tls=false` is rejected. |
+| `tls_ca` | Public WebPKI roots | Optional PEM root certificate chain path. Requires `tls=true`. |
+
+When you omit the connection string in `coordinator-db client` or query mode, the client connects to `coordinatordb://default@127.0.0.1:24700/default`.
+
+### Connection string examples
+
+```bash
+# Default local server (default@127.0.0.1:24700/default)
+coordinator-db client
+
+# Connect to a specific host, port, and database
+coordinator-db client 'coordinatordb://analyst@db.example.com:24700/analytics' --ask-password
+
+# IPv6 loopback with percent-encoded username and database name
+coordinator-db client 'coordinatordb://us%40er@[::1]:7410/data%20base' --ask-password
+
+# Native TLS verified against public WebPKI roots
+coordinator-db client 'coordinatordb://analyst@db.example.com:24700/analytics?tls=true' --ask-password
+
+# Native TLS verified against a custom PEM CA bundle
+coordinator-db client 'coordinatordb://analyst@127.0.0.1:24700/default?tls=true&tls_ca=/etc/coordinator/ca.pem' --ask-password
+```
+
+### Strict URI validation rules
+
+CoordinatorDB validates connection strings before opening a socket:
+
+- Special characters in `user`, `password`, and `database` must be percent-encoded (for example, `%40` for `@` and `%20` for a space). `+` stays literal and is not decoded as a space.
+- Only one database path segment is allowed; paths such as `/a/b`, `/default/`, `/..`, `/%2E%2E`, and `#fragment` are rejected.
+- Ambiguous credentials (such as `@host`, `:password@host`, or an unencoded `@` inside credentials) are rejected.
+- Unknown or repeated query parameters are rejected.
+- Validation errors return `CONFIGURATION_ERROR` and never echo the input URI or password.
+
+## Authentication and passwords
+
+Both native TCP and HTTP authenticate against the same `users.xml` file loaded at server startup. Automatic discovery of a sibling `users.xml` next to `config.xml` happens only when `config.xml` itself is loaded (either via `--config` or via `serve` auto-discovery). If no `config.xml` is loaded, no `users.xml` is auto-discovered.
+
+When no users file is active, the server accepts only the anonymous `default` account with an empty password. Once `users.xml` is configured, every client must provide a valid configured username and password.
+
+> Prefer `--ask-password` over embedding a password in the connection string. Command-line arguments can leak into shell history or process listings. `--ask-password` reads directly from `/dev/tty` with echo disabled and cannot be combined with a password (even an empty `user:@`) in the connection string.
+
+## Native TCP with TLS
+
+To require TLS on the native TCP listener, enable `<tls>` in `config.xml`:
+
+```xml
+<coordinator>
+  <host>0.0.0.0</host>
+  <port>24700</port>
+  <tls>
+    <enabled>true</enabled>
+    <certificate>server-cert.pem</certificate>
+    <private_key>server-key.pem</private_key>
+  </tls>
+</coordinator>
+```
+
+With `<tls>` enabled:
+
+- Every native client completes a TLS handshake before `HELLO`, so credentials never cross plaintext TCP.
+- Clients pass `?tls=true` (to verify against public WebPKI roots) or `?tls=true&tls_ca=<path>` (to verify against the PEM certificate chain in `<path>`). Hostnames and IP addresses (IPv4 and IPv6) are both checked against the server certificate.
+- The built-in Playground automatically connects over native TLS and trusts the server's configured `<certificate>`.
+
+## Connecting over HTTP and Playground
+
+By default, the HTTP listener binds to `127.0.0.1:24702` and serves the SQL API at `/`, the health check at `/ping`, and the Playground UI at `/play`.
+
+HTTP listeners bind to loopback addresses only (`127.0.0.1`, `::1`, or `localhost`). When `users.xml` is configured, send HTTP Basic credentials in the `Authorization` header (never in URL query parameters):
+
+```bash
+curl -u analyst "http://127.0.0.1:24702/?database=analytics&query=SELECT+1"
+```
+
+For remote HTTP or Playground access, put a TLS-terminating reverse proxy in front of the loopback listener.

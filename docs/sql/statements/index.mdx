@@ -1,0 +1,62 @@
+---
+title: "SQL Statements Overview"
+description: "Index of all supported DDL, DML, query, session, and administrative SQL statements in CoordinatorDB."
+language: en
+navigation:
+  group: "SQL Statements"
+  order: 67
+  label: "Statements"
+related:
+  - ../index.mdx
+  - ../dialect/index.mdx
+  - ../query-syntax/index.mdx
+  - ../system-tables/index.mdx
+---
+
+# SQL Statements Overview
+
+CoordinatorDB groups SQL statements into four categories: querying data, modifying data, defining schemas (DDL), and managing sessions or maintenance tasks. Every statement autocommits and runs against active access-control privileges before touching catalog or storage state.
+
+## Querying data
+
+| Statement | Purpose |
+|---|---|
+| [`SELECT`](./select.mdx) | Read, filter, join, aggregate, window, sort, and combine rows from tables, views, CTEs, subqueries, and table functions |
+| [`EXPLAIN`](./explain.mdx) | Inspect the query plan, primary-key and data skipping index pruning, projection usage, and vector or full-text search execution |
+
+## Modifying data (DML)
+
+| Statement | Purpose |
+|---|---|
+| [`INSERT`](./insert.mdx) | Append rows from `VALUES`, a `SELECT` query, or a streaming `FORMAT` payload |
+| [`UPDATE`](./update.mdx) | Modify existing rows matching a `WHERE` predicate using lightweight sparse patches |
+| [`DELETE`](./delete.mdx) | Mark rows matching a `WHERE` predicate removed using lightweight deletion masks |
+| [`TRUNCATE TABLE`](./truncate.mdx) | Remove all rows from a table while keeping its schema, indexes, and settings |
+
+## Schema definition (DDL)
+
+| Statement | Purpose |
+|---|---|
+| [`CREATE DATABASE`](./create-database.mdx) | Create a persistent server-wide `Atomic` database |
+| [`CREATE TABLE`](./create-table.mdx) | Create a persistent or `TEMPORARY` table with typed columns, defaults, generated columns, codecs, constraints, indexes, projections, TTL rules, or `AS SELECT` |
+| [`CREATE VIEW`](./create-view.mdx) | Register a named stored SQL query |
+| [`CREATE INDEX`](./create-index.mdx) | Add a data skipping, full-text, or vector similarity index to an existing `MergeColumns` table |
+| [`CREATE DICTIONARY`](./create-dictionary.mdx) | Create a persistent UUID-bound read-only dictionary over a persistent `Memory` table with a `UNIQUE` key |
+| [`CHANGE TABLE`](./change-table.mdx) | Add, drop, rename, or modify columns; manage indexes, projections, TTL rules, and settings; or run `UPDATE` / `DELETE` mutations |
+| [`DROP`](./drop.mdx) | Drop a table, view, index, dictionary, or database with optional `IF EXISTS` and `SYNC` |
+| [`RENAME TABLE`](./rename-table.mdx) | Atomically rename a table or view, or move it across databases while keeping its UUID and data directory |
+
+## Session, introspection, and maintenance
+
+| Statement | Purpose |
+|---|---|
+| [`USE`](./use.mdx) | Set the active default database for the current session |
+| [`SET`](./set.mdx) | Configure execution, memory, mutation, vector search, and format settings for the current session |
+| [`SHOW`](./show.mdx) | List databases (`SHOW DATABASES`), list tables (`SHOW TABLES`), or inspect DDL (`SHOW CREATE`) |
+| [`DESCRIBE`](./describe.mdx) | Inspect column names, data types, defaults, codecs, and TTL expressions (`DESCRIBE` / `DESC`) |
+| [`EXISTS`](./exists.mdx) | Check whether a table, view, dictionary, or database exists (`1` or `0`) |
+| [`OPTIMIZE TABLE`](./optimize.mdx) | Trigger explicit part merges, TTL processing, or `Memory` journal compaction (`[FINAL]`) |
+| [`SYSTEM`](./system.mdx) | Pause or resume background merges (`SYSTEM STOP MERGES` / `SYSTEM START MERGES`) and flush buffered system logs (`SYSTEM FLUSH LOGS`) |
+| [`KILL MUTATION`](./kill-mutation.mdx) | Cancel pending or failed mutations selected from `system.table_changes` |
+
+> Multi-statement transaction commands (`BEGIN TRANSACTION`, `START TRANSACTION`, `COMMIT`, `ROLLBACK`) are parsed solely to return explicit errors because CoordinatorDB runs in per-statement autocommit mode. See [Statement Autocommit Model](../dialect/transactions.mdx).

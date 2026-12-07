@@ -1,0 +1,119 @@
+---
+title: "CREATE DICTIONARY Statement"
+description: "Create a persistent UUID-bound dictionary backed by a Memory table with a UNIQUE key."
+language: en
+navigation:
+  group: "SQL Statements"
+  order: 75
+  label: "CREATE DICTIONARY"
+related:
+  - ../../storage/dictionaries.mdx
+  - ../../storage/engines/memory.mdx
+  - ../constraints.mdx
+  - ../functions/table-functions.mdx
+  - ./drop.mdx
+  - ./show.mdx
+---
+
+# CREATE DICTIONARY Statement
+
+The `CREATE DICTIONARY` statement registers a persistent, UUID-bound read-only dictionary backed by a persistent `Memory` table that declares a matching `UNIQUE` key. Dictionaries expose fast, schema-checked reference lookups through the `dictionary('name')` table function while remaining linked to their source table across renames.
+
+## Examples
+
+First, create a persistent `Memory` table with a `UNIQUE` key:
+
+```sql
+CREATE TABLE country_codes (
+    code String UNIQUE,
+    name String
+) ENGINE = Memory;
+
+INSERT INTO country_codes VALUES
+    ('US', 'United States'),
+    ('DE', 'Germany'),
+    ('JP', 'Japan');
+```
+
+Declare a dictionary backed by that table:
+
+```sql
+CREATE DICTIONARY IF NOT EXISTS countries
+SOURCE country_codes
+KEY (code);
+```
+
+Query the dictionary with the `dictionary()` table function:
+
+```sql
+SELECT code, name
+FROM dictionary('countries')
+ORDER BY code;
+```
+
+::: sql-output
+| code | name |
+| --- | --- |
+| DE | Germany |
+| JP | Japan |
+| US | United States |
+:::
+
+Create a dictionary with a composite key across databases:
+
+```sql
+CREATE DATABASE IF NOT EXISTS ref;
+CREATE DATABASE IF NOT EXISTS app;
+
+CREATE TABLE ref.fx_rates (
+    base String,
+    quote String,
+    rate Float64,
+    CONSTRAINT pair_uq UNIQUE (base, quote)
+) ENGINE = Memory;
+
+CREATE DICTIONARY app.fx_rates
+SOURCE ref.fx_rates
+KEY (base, quote);
+```
+
+## Syntax
+
+```sql
+CREATE DICTIONARY [IF NOT EXISTS] [database.]dictionary_name
+SOURCE [source_database.]source_table
+KEY (key_column1 [, key_column2, ...])
+```
+
+| Clause | Description |
+|---|---|
+| `IF NOT EXISTS` | Succeeds without error if a dictionary with the same name already exists in the target database (`OBJECT_ALREADY_EXISTS` otherwise). |
+| `[database.]dictionary_name` | Name of the persistent dictionary. Uses the current database when unqualified. |
+| `SOURCE [db.]source_table` | Persistent `Memory` table providing the dictionary's rows and columns. If unqualified, resolves in the dictionary's target database. |
+| `KEY (col1 [, col2, ...])` | Key columns. Must match an explicit `UNIQUE` constraint on `source_table` in the exact same column order. |
+
+## Validation and lifecycle rules
+
+Only persistent `Memory` tables support `UNIQUE` constraints, and `KEY (...)` must match an explicit `UNIQUE` constraint on the source table in the exact same column order (`INVALID_DEFINITION` otherwise). `CREATE TEMPORARY DICTIONARY` fails with `SYNTAX_ERROR`, and pointing `SOURCE` at a temporary table fails with `UNSUPPORTED_FEATURE`.
+
+The catalog stores the source table's UUID inside the dictionary definition, so renaming or moving the source table with `RENAME TABLE` preserves the link automatically. Attempting to `DROP TABLE` on a table still referenced by a dictionary fails with `DEPENDENT_OBJECTS_EXIST`; drop the dictionary first with `DROP DICTIONARY [IF EXISTS] name [SYNC]`.
+
+Dictionaries are read-only live views over their source table. Writes (`INSERT`, `UPDATE`, `DELETE`) go to the underlying source table, and reads through `dictionary('name')` see the statement's current snapshot immediately. Creating a dictionary requires `CREATE` on the dictionary and `SELECT` on the source table.
+
+## Inspecting and removing dictionaries
+
+```sql
+EXISTS DICTIONARY countries;
+```
+
+::: sql-output
+| result |
+| ---: |
+| 1 |
+:::
+
+```sql
+SHOW CREATE DICTIONARY countries;
+
+DROP DICTIONARY IF EXISTS countries;
+```

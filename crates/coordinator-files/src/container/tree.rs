@@ -181,11 +181,7 @@ impl FsTree {
             .values()
             .filter(|slot| slot.refcount > 0)
             .map(|slot| {
-                let body = slot
-                    .inode
-                    .body
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner());
+                let body = slot.inode.body.read().unwrap_or_else(|e| e.into_inner());
                 CheckpointInode {
                     id: slot.inode.id,
                     len: body.len,
@@ -213,11 +209,7 @@ impl FsTree {
     pub fn all_live_extents(&self) -> Vec<PhysExtent> {
         let mut out = Vec::new();
         for slot in self.inodes.values() {
-            let body = slot
-                .inode
-                .body
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
+            let body = slot.inode.body.read().unwrap_or_else(|e| e.into_inner());
             for ext in &body.extents {
                 if ext.reserved_len > 0 {
                     out.push(ext.as_phys_extent());
@@ -496,7 +488,10 @@ impl FsTree {
         }
         let (from_parent, from_name) = split_parent(from);
         let (to_parent, to_name) = split_parent(to);
-        let Some(&id) = self.dir_ref(from_parent).and_then(|d| d.files.get(from_name)) else {
+        let Some(&id) = self
+            .dir_ref(from_parent)
+            .and_then(|d| d.files.get(from_name))
+        else {
             return Err(io_error("hard link", from, "No such file or directory"));
         };
         let Some(to_dir) = self.dir_ref(to_parent) else {
@@ -532,7 +527,9 @@ impl FsTree {
             return Err(io_error("rename", from, "Not a directory"));
         }
         // Prevent moving a directory inside itself.
-        if to == from || (to.len() > from.len() && to.starts_with(from) && to.as_bytes()[from.len()] == b'/') {
+        if to == from
+            || (to.len() > from.len() && to.starts_with(from) && to.as_bytes()[from.len()] == b'/')
+        {
             return Err(io_error(
                 "rename",
                 &format!("{from} to {to}"),

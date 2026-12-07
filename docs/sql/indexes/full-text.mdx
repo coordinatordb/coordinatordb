@@ -1,0 +1,150 @@
+---
+title: "Full-Text Index"
+description: "Build inverted text indexes on String columns with TYPE full_text('simple'[, k1, b]) for BM25 ranked search."
+language: en
+navigation:
+  group: "SQL Indexes"
+  order: 164
+  label: "Full-Text Index"
+related:
+  - ./index.mdx
+  - ./vector-similarity.mdx
+  - ../functions/search.mdx
+  - ../../guides/search/full-text-search.mdx
+  - ../../guides/search/hybrid-search.mdx
+  - ../statements/create-index.mdx
+---
+
+# Full-Text Index
+
+A `full_text` index builds an on-disk inverted index over a single stored `String` column in a `MergeColumns` table to speed up ranked BM25 queries (`ORDER BY bm25(column, query) DESC LIMIT N`). Scores rely on corpus-wide term statistics gathered across all available index blocks in the statement snapshot.
+
+## Examples
+
+Create a table with a `full_text` index and query it with `bm25`:
+
+```sql
+CREATE TABLE docs (
+    id UInt64,
+    title String,
+    body String,
+    INDEX idx_body body TYPE full_text('simple')
+)
+ORDER BY id;
+
+INSERT INTO docs VALUES
+    (1, 'Storage', 'Columnar storage compresses values'),
+    (2, 'Pruning', 'Granule pruning skips columnar blocks'),
+    (3, 'Release', 'New product launch notes');
+
+SELECT id, title
+FROM docs
+ORDER BY bm25(body, 'columnar storage') DESC
+LIMIT 5;
+```
+
+::: sql-output
+| id | title |
+| ---: | --- |
+| 1 | Storage |
+| 2 | Pruning |
+:::
+
+Customize the BM25 tuning parameters (`k1` and `b`) when adding an index to an existing table:
+
+```sql
+CREATE INDEX idx_title ON docs (title) TYPE full_text('simple', 1.5, 0.8);
+CHANGE TABLE docs REALIZE INDEX idx_title SETTINGS wait_for_mutations = 2;
+```
+
+## Syntax
+
+```sql
+-- Inline in CREATE TABLE
+INDEX index_name column_name TYPE full_text('simple'[, k1, b]) [GRANULARITY N]
+
+-- On an existing table
+CREATE INDEX [IF NOT EXISTS] index_name
+    ON [database.]table_name (column_name)
+    TYPE full_text('simple'[, k1, b]) [GRANULARITY N]
+
+-- Via CHANGE TABLE
+CHANGE TABLE [database.]table_name
+    ADD INDEX [IF NOT EXISTS] index_name column_name
+    TYPE full_text('simple'[, k1, b]) [GRANULARITY N]
+```
+
+| Parameter | Type / Allowed values | Default | Description |
+|---|---|---|---|
+| `column_name` | Single stored `String` column | Required | Must be a plain stored `String` column (not `Nullable(String)`, not `ALIAS`, not an expression). Document bytes must be valid UTF-8. |
+| `analyzer` | `'simple'` | Required | Unicode word tokenization with lowercasing and term frequencies/positions. |
+| `k1` | Finite number `>= 0` | `1.2` | BM25 term-frequency saturation parameter. Must be passed together with `b` (either 1 or 3 arguments total). |
+| `b` | Finite number `0 <= b <= 1` | `0.75` | BM25 document-length normalization factor. |
+| `GRANULARITY N` | Positive integer | `1` | Number of table granules per full-text index block. |
+
+## Query requirements and syntax
+
+To trigger the `full_text` index path, a `SELECT` query needs three things:
+
+- One `ORDER BY` key of the form `ORDER BY bm25(column, 'query') DESC` (or an alias pointing to `bm25(...)`). Using `ASC` or extra `ORDER BY` keys bypasses the indexed candidate path.
+- A constant `String` expression as the second argument to `bm25`.
+- A `LIMIT N` clause where `N` does not exceed `max_limit_for_vector_search_queries` (default `100`).
+
+The query string accepts plain terms, quoted exact phrases, and boolean clauses:
+
+```sql
+-- Phrase match
+SELECT id, title
+FROM docs
+ORDER BY bm25(body, '"granule pruning"') DESC
+LIMIT 5;
+```
+
+::: sql-output
+| id | title |
+| ---: | --- |
+| 2 | Pruning |
+:::
+
+```sql
+-- Boolean terms (required and excluded)
+SELECT id, title
+FROM docs
+ORDER BY bm25(body, '+columnar -skips') DESC
+LIMIT 5;
+```
+
+::: sql-output
+| id | title |
+| ---: | --- |
+| 1 | Storage |
+:::
+
+## Scoring, filtering, and fallback
+
+Before scoring candidates, CoordinatorDB aggregates document counts, total token counts, and per-term document frequencies across every available index block in the snapshot. That keeps BM25 scores consistent across multiple parts.
+
+Each index block holds compact numeric term IDs and row IDs instead of duplicating the source text, and the engine reads full output columns only for rows that make the final global top-k. Extra `WHERE` predicates filter candidates after BM25 scoring and before the global `LIMIT` cut.
+
+Parts with deletion masks, or parts whose index blocks are missing, stale, or corrupt, fall back automatically to exact full-text evaluation so results stay accurate. You can also combine `bm25(...)` with vector similarity search using `row_number()` and `rrf_score(rank, k)` as shown in the [Hybrid Search Guide](../../guides/search/hybrid-search.mdx).
+
+## Inspecting execution with `EXPLAIN`
+
+`EXPLAIN SELECT` runs the full-text candidate phase against the current snapshot and prints candidate counts, post-filter rows, and materialized granules:
+
+```sql
+EXPLAIN SELECT id, title
+FROM docs
+ORDER BY bm25(body, 'columnar') DESC
+LIMIT 5;
+```
+
+::: sql-output EXPLAIN Output
+```text
+Output: id, title
+
+Sort
+Read from docs
+Full-text index docs.idx_body: candidates 2, rescored 2, rows after post-filter 2, materialization granules 1, search rounds 1
+```
+:::

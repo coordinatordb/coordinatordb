@@ -1,0 +1,120 @@
+---
+title: "Memory Limits and Caching"
+template: guide
+difficulty: advanced
+description: "Configure hierarchical max_server_memory and max_query_memory budgets, tune part and uncompressed block caches, and monitor live RAM."
+language: en
+navigation:
+  group: "Performance Guides"
+  order: 58
+  label: "Memory & Caching"
+related:
+  - ./external-spilling.mdx
+  - ../../operations/configuration/server.mdx
+  - ../../operations/configuration/query-settings.mdx
+  - ../../sql/system-tables/running-queries.mdx
+  - ./index.mdx
+---
+
+# Memory Limits and Caching
+
+CoordinatorDB tracks operator buffers, hash tables, sort runs, and engine caches with a hierarchical memory tracker so heavy queries stay bounded and do not starve the server. For sorting or grouping datasets larger than RAM, see [External Disk Spilling](./external-spilling.mdx).
+
+## How memory tracking works
+
+CoordinatorDB enforces two nested budgets:
+
+- `<max_server_memory>` in `config.xml` sets the process-wide ceiling across all running queries, database caches (part cache and uncompressed block cache), and background maintenance tasks. Hitting it raises `SERVER_MEMORY_LIMIT_EXCEEDED` (`6002`).
+- `max_query_memory` (via `SET` or `SETTINGS`) sets a per-statement ceiling for one query's buffered rows, hash tables, sort buffers, and search candidate heaps. Hitting it raises `QUERY_MEMORY_LIMIT_EXCEEDED` (`6001`).
+
+Every query allocation counts toward both its own query budget and the server-wide budget. When a query finishes, fails, or is cancelled, all of its reserved memory is released immediately.
+
+::: info Leave headroom for the OS page cache
+Memory limits track explicitly accounted engine buffers and caches rather than total OS RSS, executable memory, or the OS filesystem page cache. Set `<max_server_memory>` below total machine RAM (for example, 70%–80% of physical RAM) to leave room for the OS page cache and runtime overhead.
+:::
+
+## Configuring memory budgets
+
+Set server-wide budgets and cache sizes in `config.xml`:
+
+```xml
+<coordinator>
+  <max_server_memory>24G</max_server_memory>
+  <part_cache_bytes>256M</part_cache_bytes>
+  <uncompressed_cache_bytes>1G</uncompressed_cache_bytes>
+
+  <max_sort_memory>1G</max_sort_memory>
+  <max_group_by_memory>1G</max_group_by_memory>
+</coordinator>
+```
+
+Set a per-session or per-query cap in SQL:
+
+```sql
+CREATE TABLE events (
+    id UInt64,
+    user_id UInt64
+) ENGINE = MergeColumns ORDER BY id;
+
+INSERT INTO events VALUES (1, 101), (2, 102), (3, 101);
+```
+
+```sql
+SET max_query_memory = 4294967296; -- 4 GiB
+
+SELECT user_id, count()
+FROM events
+GROUP BY user_id
+ORDER BY count() DESC
+SETTINGS max_query_memory = 2147483648;
+```
+
+::: sql-output
+| user_id | count() |
+| ---: | ---: |
+| 101 | 2 |
+| 102 | 1 |
+:::
+
+## Tuning server caches
+
+### Part metadata and search index cache (`<part_cache_bytes>`)
+
+Each database keeps two independent in-memory LRU cache partitions, each bounded by `<part_cache_bytes>` (default `64M`; `0` disables caching):
+
+- The metadata partition (32 LRU shards) caches part metadata, parsed primary-key marks, projections, and delete masks. Delete masks larger than 1/4 of capacity are read directly so a single huge mask cannot evict thousands of parts.
+- The search-index partition (4 larger LRU shards) caches loaded `vector_similarity` HNSW graphs (along with their exact rescore vectors) and `full_text` inverted index blocks so larger search blocks are not evicted by small metadata shard limits.
+
+Because each partition gets its own `<part_cache_bytes>` limit, a database's combined part cache can grow up to `2 * part_cache_bytes`, and both partitions count toward `<max_server_memory>`. Raise `<part_cache_bytes>` (for example, `256M` to several GiB) when you host many active data parts, large vector HNSW graphs, or large full-text indexes.
+
+### Uncompressed column block cache (`<uncompressed_cache_bytes>`)
+
+`<uncompressed_cache_bytes>` (default `0`, disabled) enables a sharded LRU cache of decompressed column blocks per database. Cached bytes count toward `<max_server_memory>`.
+
+Leave it at `0` for sequential full-table scans over datasets much larger than RAM, where the OS page cache already caches compressed blocks cleanly. Enable it (for example, `512M`–`4G`) for high-concurrency short point lookups or repeated small range queries hitting the same hot granules so CPU is not spent decompressing the same blocks repeatedly.
+
+## Monitoring query memory
+
+Inspect live memory usage, peak memory, and reclaimable (spillable) bytes in `system.running_queries`:
+
+```sql
+SELECT
+    query_id,
+    memory_bytes,
+    peak_memory_bytes,
+    reclaimable_memory_bytes
+FROM system.running_queries
+ORDER BY memory_bytes DESC;
+```
+
+::: sql-output
+| query_id | memory_bytes | peak_memory_bytes | reclaimable_memory_bytes |
+| --- | ---: | ---: | ---: |
+| c51dd117-3fc2-4827-9d8a-cccb9b3ecddc | 0 | 0 | 0 |
+:::
+
+*Example output (runtime values vary per run).*
+
+- `memory_bytes`: current tracked RAM held by the query.
+- `peak_memory_bytes`: observed peak tracked RAM for this query so far.
+- `reclaimable_memory_bytes`: bytes held by spilling operators that can be flushed to disk.

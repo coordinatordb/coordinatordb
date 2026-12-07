@@ -1,0 +1,124 @@
+---
+title: "Full-Text Search with BM25"
+template: guide
+difficulty: intermediate
+description: "Index String columns with full_text('simple') and rank matching documents using bm25()."
+language: en
+navigation:
+  group: "Search Guides"
+  order: 55
+  label: "Full-Text Search (BM25)"
+related:
+  - ./hybrid-search.mdx
+  - ./vector-search.mdx
+  - ../../sql/indexes/full-text.mdx
+  - ../../sql/functions/search.mdx
+  - ../performance/explain.mdx
+---
+
+# Full-Text Search with BM25
+
+CoordinatorDB includes built-in inverted full-text indexes (`full_text`) and BM25 relevance scoring (`bm25()`) directly on `MergeColumns` `String` columns.
+
+## Creating a full-text index
+
+Declare a `full_text` index in `CREATE TABLE` on any stored `String` column:
+
+```sql
+CREATE TABLE articles (
+    id UInt64,
+    category String,
+    title String,
+    body String,
+    INDEX body_ft body TYPE full_text('simple')
+)
+ENGINE = MergeColumns
+ORDER BY id;
+```
+
+Insert three sample rows:
+
+```sql
+INSERT INTO articles VALUES
+    (1, 'engineering', 'Columnar Storage Guide', 'CoordinatorDB is a fast columnar database engine built for analytics.'),
+    (2, 'engineering', 'Index Tuning', 'Use data skipping indexes and columnar compression to cut query latency.'),
+    (3, 'product', 'Release Notes', 'New dashboard widgets and reporting templates are now available.');
+```
+
+You can tune the BM25 saturation (`k1`, default `1.2`, must be `>= 0`) and length-normalization (`b`, default `0.75`, must be `0.0` to `1.0`) parameters by passing both:
+
+```sql
+CREATE INDEX title_ft ON articles (title)
+TYPE full_text('simple', 1.5, 0.5);
+```
+
+To build the index on data parts that already exist in the table:
+
+```sql
+CHANGE TABLE articles REALIZE INDEX title_ft
+SETTINGS wait_for_mutations = 1;
+```
+
+> `full_text` requires a stored `String` column in a `MergeColumns` table and valid UTF-8 document text.
+
+## Running BM25 search queries
+
+Rank matching documents using `bm25(column, query)` as the sole `ORDER BY ... DESC LIMIT N` key:
+
+```sql
+SELECT id, title, bm25(body, 'columnar database') AS score
+FROM articles
+WHERE category = 'engineering'
+ORDER BY score DESC
+LIMIT 10;
+```
+
+::: sql-output
+| id | title | score |
+| ---: | --- | ---: |
+| 1 | Columnar Storage Guide | 1.4508328822574619 |
+| 2 | Index Tuning | 0.45153187089109975 |
+:::
+
+### Supported query expressions
+
+The second argument to `bm25(column, query)` must be a constant string within the statement. CoordinatorDB parses it as a full-text query with support for multi-term queries (`'columnar storage engine'`), quoted exact phrases (`'"data skipping index"'`), and boolean clauses (`'+rust +columnar -legacy'` or `'vector AND (hnsw OR qbit)'`).
+
+### Query shape requirements
+
+- `bm25(column, query)` must appear in `ORDER BY bm25(column, query) DESC LIMIT N` (or ordered by its projection alias `DESC LIMIT N`).
+- The target column must have a `full_text` index on the table.
+- Calling `bm25()` in `WHERE`, in `SELECT` without `ORDER BY ... DESC LIMIT N`, or with `ASC` ordering fails with `FUNCTION_MISUSE` (`1029`).
+- Extra `WHERE` filters (such as `category = 'engineering'`) run as post-filters after scoring and before final global top-k selection.
+
+## How scoring, caching, and fallbacks work
+
+Before scoring individual parts, CoordinatorDB aggregates document counts, token counts, and term document frequencies across every available index block in the statement snapshot. That keeps BM25 scores comparable across different data parts.
+
+The inverted index stores term postings, compact numeric term IDs, document lengths, and row IDs without duplicating the source document text. Independent worker threads score matching row IDs per block, apply residual `WHERE` filters, and pick the global top `N` rows before reading non-search columns (`title`, `body`, and so on) from disk.
+
+Loaded full-text index blocks stay in the search-index partition of the per-database part cache (bounded independently by `<part_cache_bytes>`) so large inverted indexes are not evicted by small part metadata entries. If a part has a pending deletion mask or a missing, stale, or corrupt full-text block, CoordinatorDB builds a temporary exact index over the affected range so results remain accurate.
+
+## Verifying execution with `EXPLAIN`
+
+```sql
+EXPLAIN SELECT id, title, bm25(body, 'columnar database') AS score
+FROM articles
+WHERE category = 'engineering'
+ORDER BY score DESC
+LIMIT 10;
+```
+
+::: sql-output EXPLAIN Output
+```text
+Output: id, title, score
+
+Sort
+Filter
+  Filter column: category = 'engineering'
+Read from articles
+Full-text index articles.body_ft: candidates 2, rescored 2, rows after post-filter 2, materialization granules 1, search rounds 1
+```
+:::
+
+`EXPLAIN` prints `Full-text index articles.body_ft` along with the candidate count, rescored rows, rows after post-filter, and materialization granules read.

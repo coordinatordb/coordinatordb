@@ -1,0 +1,103 @@
+---
+title: "WHERE Clause"
+description: "Filter rows with Boolean predicates and automatic MergeColumns key-range and PREWHERE pushdown."
+language: en
+navigation:
+  group: "SQL Query Syntax"
+  order: 94
+  label: "WHERE"
+related:
+  - ../expressions/comparison-operators.mdx
+  - ../expressions/logical-operators.mdx
+  - ../expressions/in.mdx
+  - ../../guides/performance/indexing.mdx
+  - ../statements/explain.mdx
+---
+
+# WHERE Clause
+
+The `WHERE` clause filters rows produced by `FROM` before grouping, window evaluation, and projection. Only rows where the predicate evaluates to true (non-zero and non-`NULL`) pass through.
+
+## Syntax
+
+```sql
+SELECT ...
+FROM table_source
+WHERE condition
+```
+
+## Accepted predicate types
+
+A `WHERE` condition must evaluate to a native truth-valued type:
+
+- `Bool`
+- Signed or unsigned integers up to 64 bits (`Int8` through `Int64`, `UInt8` through `UInt64`)
+- `Float32` or `Float64`
+- `Nullable(...)` or `LowCardinality(...)` of any of the above, or `NULL`
+
+Non-zero values are true; `0`, `false`, and `NULL` are filtered out. Strings, dates, `Decimal`, 128/256-bit integers, `BFloat16`, `Variant`, and `Dynamic` expressions cannot be used directly as a `WHERE` filter (`ILLEGAL_TYPE_OF_ARGUMENT`); compare them explicitly instead.
+
+## Sample data
+
+The examples below query the following `orders` table:
+
+```sql
+CREATE TABLE orders (
+    id UInt64,
+    status String,
+    amount Int64,
+    note Nullable(String)
+)
+ORDER BY id;
+
+INSERT INTO orders VALUES
+    (1, 'paid',      150, NULL),
+    (2, 'paid',       80, 'vip'),
+    (3, 'cancelled', 200, 'refund'),
+    (4, 'new',       300, NULL);
+```
+
+## Examples
+
+### Basic row filtering
+
+```sql
+SELECT id, status, amount
+FROM orders
+WHERE status = 'paid' AND amount >= 100
+ORDER BY id;
+```
+
+::: sql-output
+| id | status | amount |
+| ---: | --- | ---: |
+| 1 | paid | 150 |
+:::
+
+### Three-valued logic and `NULL`
+
+Comparisons against `NULL` produce `NULL`, which `WHERE` excludes. Use `IS NULL`, `IS NOT NULL`, or `IS NOT DISTINCT FROM` when matching missing values:
+
+```sql
+SELECT id, status
+FROM orders
+WHERE note IS NULL AND status IN ('paid', 'new')
+ORDER BY id;
+```
+
+::: sql-output
+| id | status |
+| ---: | --- |
+| 1 | paid |
+| 4 | new |
+:::
+
+## Automatic pushdown on `MergeColumns` tables
+
+CoordinatorDB has no separate `PREWHERE` SQL clause. When scanning a `MergeColumns` table, the planner inspects `WHERE` conjunctions (`AND` terms and expanded `BETWEEN` bounds) and pushes filtering into storage in three layers:
+
+1. Equality, range (`<`, `<=`, `>`, `>=`), `BETWEEN`, and `IN` predicates on a prefix of the table's `PRIMARY KEY` / `ORDER BY` key prune entire granules before reading column data, up to 1024 discrete key ranges.
+2. Supported predicates consult table data skipping index blocks (`minmax`, `set`, `bloom_filter`, `full_text`) to skip entire index blocks that cannot match.
+3. Safe, side-effect-free predicates over stored columns are pushed into the storage scan and ordered to evaluate single-column filters first, skipping reads of the other selected columns for granules or rows that fail the filter. Any predicate that could hide an error or cannot be pushed stays as a residual filter in the executor.
+
+Use `EXPLAIN` to inspect which key ranges and storage filters were pushed down for a query.

@@ -141,50 +141,102 @@ pub(super) fn reduce(
     };
     match (name, args) {
         ("array_element", [EvalExpr::Array(items), index]) if *ty == DataType::Float64 => {
-            let [_, index_type] = types else { return Ok(None) };
-            let Some(columns) = floats(items, block) else { return Ok(None) };
-            if !matches!(number_kind(index_type), Some(NumberKind::Unsigned | NumberKind::Signed))
-                || index_type.holds_null() { return Ok(None); }
+            let [_, index_type] = types else {
+                return Ok(None);
+            };
+            let Some(columns) = floats(items, block) else {
+                return Ok(None);
+            };
+            if !matches!(
+                number_kind(index_type),
+                Some(NumberKind::Unsigned | NumberKind::Signed)
+            ) || index_type.holds_null()
+            {
+                return Ok(None);
+            }
             let indices = eval_block(index, index_type, block, ctx)?;
             let length = columns.len() as i128;
-            let values = (0..block.rows()).map(|row| {
-                let index = if number_kind(index_type) == Some(NumberKind::Unsigned) {
-                    i128::from(indices.as_u64(row).expect("unsigned array index"))
-                } else {
-                    i128::from(indices.as_i64(row).expect("signed array index"))
-                };
-                let position = if index < 0 { length + index } else { index - 1 };
-                usize::try_from(position).ok().and_then(|i| columns.get(i))
-                    .map_or(0.0, |column| column[row])
-            }).collect();
+            let values = (0..block.rows())
+                .map(|row| {
+                    let index = if number_kind(index_type) == Some(NumberKind::Unsigned) {
+                        i128::from(indices.as_u64(row).expect("unsigned array index"))
+                    } else {
+                        i128::from(indices.as_i64(row).expect("signed array index"))
+                    };
+                    let position = if index < 0 { length + index } else { index - 1 };
+                    usize::try_from(position)
+                        .ok()
+                        .and_then(|i| columns.get(i))
+                        .map_or(0.0, |column| column[row])
+                })
+                .collect();
             Ok(Some(Column::new(Arc::new(ColumnBuffer::from_f64(values)))))
         }
-        ("array_sum", [EvalExpr::Func { kernel: slice, args, .. }]) if *ty == DataType::Float64
-            && slice.signature().is_some_and(|(name, _, _)| name == "array_slice") =>
+        (
+            "array_sum",
+            [
+                EvalExpr::Func {
+                    kernel: slice,
+                    args,
+                    ..
+                },
+            ],
+        ) if *ty == DataType::Float64
+            && slice
+                .signature()
+                .is_some_and(|(name, _, _)| name == "array_slice") =>
         {
-            let [EvalExpr::Func { kernel: sort, args, .. }, EvalExpr::Literal(offset), EvalExpr::Literal(length)] =
-                args.as_slice() else { return Ok(None) };
-            let [EvalExpr::Array(items)] = args.as_slice() else { return Ok(None) };
-            let Some((name @ ("array_sort" | "array_sort_descending"), _, _)) = sort.signature() else { return Ok(None) };
-            let positive = |v: &Value| v.as_u64().or_else(|| u64::try_from(v.as_i64()?).ok())
-                .and_then(|v| usize::try_from(v).ok());
-            let (Some(start), Some(length)) = (positive(offset).and_then(|i| i.checked_sub(1)), positive(length))
-                else { return Ok(None) };
-            let Some(columns) = floats(items, block) else { return Ok(None) };
+            let [
+                EvalExpr::Func {
+                    kernel: sort, args, ..
+                },
+                EvalExpr::Literal(offset),
+                EvalExpr::Literal(length),
+            ] = args.as_slice()
+            else {
+                return Ok(None);
+            };
+            let [EvalExpr::Array(items)] = args.as_slice() else {
+                return Ok(None);
+            };
+            let Some((name @ ("array_sort" | "array_sort_descending"), _, _)) = sort.signature()
+            else {
+                return Ok(None);
+            };
+            let positive = |v: &Value| {
+                v.as_u64()
+                    .or_else(|| u64::try_from(v.as_i64()?).ok())
+                    .and_then(|v| usize::try_from(v).ok())
+            };
+            let (Some(start), Some(length)) = (
+                positive(offset).and_then(|i| i.checked_sub(1)),
+                positive(length),
+            ) else {
+                return Ok(None);
+            };
+            let Some(columns) = floats(items, block) else {
+                return Ok(None);
+            };
             let start = start.min(items.len());
             let end = start.saturating_add(length).min(items.len());
             let descending = name == "array_sort_descending";
             let mut scratch = vec![0.0; columns.len()];
-            let values = (0..block.rows()).map(|row| {
-                for (dst, column) in scratch.iter_mut().zip(&columns) { *dst = column[row]; }
-                // Both directions put NaNs last; equal elements keep their input order.
-                scratch.sort_by(|a, b| match a.partial_cmp(b) {
-                    Some(order) if descending => order.reverse(),
-                    Some(order) => order,
-                    None => a.is_nan().cmp(&b.is_nan()),
-                });
-                scratch[start..end].iter().fold(0.0, |sum, &value| sum + value)
-            }).collect();
+            let values = (0..block.rows())
+                .map(|row| {
+                    for (dst, column) in scratch.iter_mut().zip(&columns) {
+                        *dst = column[row];
+                    }
+                    // Both directions put NaNs last; equal elements keep their input order.
+                    scratch.sort_by(|a, b| match a.partial_cmp(b) {
+                        Some(order) if descending => order.reverse(),
+                        Some(order) => order,
+                        None => a.is_nan().cmp(&b.is_nan()),
+                    });
+                    scratch[start..end]
+                        .iter()
+                        .fold(0.0, |sum, &value| sum + value)
+                })
+                .collect();
             Ok(Some(Column::new(Arc::new(ColumnBuffer::from_f64(values)))))
         }
         ("l2_distance", [EvalExpr::Array(items), reference])
@@ -276,12 +328,16 @@ pub(super) fn reduce(
                 },
             ],
         ) if *ty == DataType::UInt64 => {
-            if let Some(("array_distinct", [DataType::Array(element)], _)) = intersection.signature()
+            if let Some(("array_distinct", [DataType::Array(element)], _)) =
+                intersection.signature()
                 && **element == DataType::Float64
                 && let [EvalExpr::Array(items)] = arrays.as_slice()
-                && items.len() <= 8 && items.iter().all(pure_numeric_input)
+                && items.len() <= 8
+                && items.iter().all(pure_numeric_input)
             {
-                let columns = items.iter().map(|expr| eval_block(expr, element, block, ctx))
+                let columns = items
+                    .iter()
+                    .map(|expr| eval_block(expr, element, block, ctx))
                     .collect::<Result<Vec<_>>>()?;
                 // Value equality for floating array elements includes the sign of
                 // zero and the NaN payload. Compare their original bits.
@@ -300,17 +356,30 @@ pub(super) fn reduce(
                 let dense = columns.iter().map(dense_f64).collect::<Option<Vec<_>>>();
                 let counts = if let Some(slices) = dense {
                     if let [a, b, c] = slices.as_slice() {
-                        a.iter().zip(*b).zip(*c).map(|((&a, &b), &c)| {
-                            let (a, b, c) = (a.to_bits(), b.to_bits(), c.to_bits());
-                            1 + u64::from(b != a) + u64::from(c != a && c != b)
-                        }).collect()
+                        a.iter()
+                            .zip(*b)
+                            .zip(*c)
+                            .map(|((&a, &b), &c)| {
+                                let (a, b, c) = (a.to_bits(), b.to_bits(), c.to_bits());
+                                1 + u64::from(b != a) + u64::from(c != a && c != b)
+                            })
+                            .collect()
                     } else {
-                        (0..block.rows()).map(|r| count(r, &|i, r| slices[i][r].to_bits())).collect()
+                        (0..block.rows())
+                            .map(|r| count(r, &|i, r| slices[i][r].to_bits()))
+                            .collect()
                     }
                 } else {
-                    (0..block.rows()).map(|r| count(r, &|i, r| {
-                        columns[i].as_f64(r).expect("non-null Float64 array element").to_bits()
-                    })).collect()
+                    (0..block.rows())
+                        .map(|r| {
+                            count(r, &|i, r| {
+                                columns[i]
+                                    .as_f64(r)
+                                    .expect("non-null Float64 array element")
+                                    .to_bits()
+                            })
+                        })
+                        .collect()
                 };
                 return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_u64(counts)))));
             }
@@ -365,10 +434,18 @@ pub(super) fn reduce(
                         };
                     }
                     match buffer.view().values {
-                        ColumnView::UInt8(values) => { mark!(values); }
-                        ColumnView::UInt16(values) => { mark!(values); }
-                        ColumnView::UInt32(values) => { mark!(values); }
-                        ColumnView::UInt64(values) => { mark!(values); }
+                        ColumnView::UInt8(values) => {
+                            mark!(values);
+                        }
+                        ColumnView::UInt16(values) => {
+                            mark!(values);
+                        }
+                        ColumnView::UInt32(values) => {
+                            mark!(values);
+                        }
+                        ColumnView::UInt64(values) => {
+                            mark!(values);
+                        }
                         _ => {}
                     }
                 }
@@ -401,16 +478,35 @@ fn mark_intersection<T: Copy + Into<u64>>(matches: &mut [u64], values: &[T], mas
 fn pure_numeric_input(expr: &EvalExpr) -> bool {
     match expr {
         EvalExpr::Literal(_) | EvalExpr::Column(_) => true,
-        EvalExpr::Arith { op, call, left, right } => {
-            matches!(op, ArithmeticOp::Plus | ArithmeticOp::Minus | ArithmeticOp::Multiply | ArithmeticOp::Divide)
-                && call.result_type() == &DataType::Float64
-                && call.arg_types().iter().all(|ty| number_kind(ty).is_some() && !ty.holds_null())
-                && pure_numeric_input(left) && pure_numeric_input(right)
+        EvalExpr::Arith {
+            op,
+            call,
+            left,
+            right,
+        } => {
+            matches!(
+                op,
+                ArithmeticOp::Plus
+                    | ArithmeticOp::Minus
+                    | ArithmeticOp::Multiply
+                    | ArithmeticOp::Divide
+            ) && call.result_type() == &DataType::Float64
+                && call
+                    .arg_types()
+                    .iter()
+                    .all(|ty| number_kind(ty).is_some() && !ty.holds_null())
+                && pure_numeric_input(left)
+                && pure_numeric_input(right)
         }
         EvalExpr::Cast { caster, operand } => caster.is_identity() && pure_numeric_input(operand),
-        EvalExpr::Func { func, kernel, args } => func.deterministic()
-            && matches!(kernel.signature(), Some(("floor" | "round" | "abs", [DataType::Float64], _)))
-            && args.iter().all(pure_numeric_input),
+        EvalExpr::Func { func, kernel, args } => {
+            func.deterministic()
+                && matches!(
+                    kernel.signature(),
+                    Some(("floor" | "round" | "abs", [DataType::Float64], _))
+                )
+                && args.iter().all(pure_numeric_input)
+        }
         _ => false,
     }
 }
