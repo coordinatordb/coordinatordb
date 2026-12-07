@@ -310,7 +310,7 @@ impl StageSample {
 
     fn start(&self) -> bool {
         self.started
-            .fetch_update(AtomicOrder::Relaxed, AtomicOrder::Relaxed, |n| {
+            .try_update(AtomicOrder::Relaxed, AtomicOrder::Relaxed, |n| {
                 (n < SAMPLE_GRANULES).then_some(n + 1)
             })
             .is_ok()

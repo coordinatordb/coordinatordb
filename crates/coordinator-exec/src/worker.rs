@@ -115,7 +115,7 @@ impl WorkerPool {
         let capacity = Self::capacity();
         let previous = pool
             .reserved
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 let count = requested.min(capacity - used);
                 (count > 0).then_some(used + count)
             })
@@ -140,20 +140,30 @@ impl WorkerPool {
     /** Publish a scan's lanes together so the first waking worker can start
      * without competing with the caller as it enqueues the remaining lanes. */
     pub(crate) fn spawn_lanes(cooperative: bool, lanes: Vec<impl FnOnce() + Send + 'static>) {
-        if lanes.is_empty() { return; }
+        if lanes.is_empty() {
+            return;
+        }
         let pool = Self::global();
         let workers = pool.active.load(Ordering::Acquire);
         let count = lanes.len();
-        let jobs = lanes.into_iter().map(|lane| Job { work: Box::new(lane), cooperative });
+        let jobs = lanes.into_iter().map(|lane| Job {
+            work: Box::new(lane),
+            cooperative,
+        });
         if workers == 0 {
             jobs.for_each(Self::execute);
             return;
         }
-        pool.queue.lock().unwrap_or_else(|p| p.into_inner()).extend(jobs);
+        pool.queue
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .extend(jobs);
         if count >= workers.saturating_sub(1).max(2) {
             pool.ready.notify_all();
         } else {
-            for _ in 0..count { pool.ready.notify_one(); }
+            for _ in 0..count {
+                pool.ready.notify_one();
+            }
         }
     }
 
