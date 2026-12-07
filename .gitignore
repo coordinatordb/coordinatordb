@@ -1,6 +1,5 @@
 # Build and dependencies
 **/target/
-**/Cargo.lock
 
 # Local server data, backups, logs, and credentials
 /data/

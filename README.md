@@ -1,7 +1,8 @@
 <div align="center">
   <img alt="CoordinatorDB logo" src=".github/assets/logo.png" width="600">
 </div>
-<br>
+
+<h3 align="center">Built for trillions of values. Plain SQL. The whole database in a single file.</h3>
 
 <p align="center">
   <a href="https://github.com/coordinatordb/coordinatordb/actions/workflows/release.yml"><img src="https://github.com/coordinatordb/coordinatordb/actions/workflows/release.yml/badge.svg" alt="Release Workflow"></a>
@@ -9,9 +10,9 @@
   <a href="https://coordinatordb.com/docs"><img src="https://img.shields.io/badge/docs-coordinatordb.com-blue" alt="Documentation"></a>
 </p>
 
-## CoordinatorDB
+## Trillions of values, one single file
 
-CoordinatorDB is a strongly typed columnar SQL database written in Rust, built for fast analytical queries and predictable memory usage. One `coordinator-db` executable bundles the database server, native TCP and HTTP interfaces, an interactive SQL console, offline backup and point-in-time recovery, and a browser Playground. Rust applications can also embed the engine in process with no separate server to manage. It provides a rich SQL dialect including correlated subqueries, CTEs, window functions, collations, complex types (arrays, maps, tuples, nested, JSON, dynamic, and variant), and full-text and vector search.
+CoordinatorDB is a strongly typed columnar SQL database written in Rust, built to store and query trillions of values with fast analytical execution and predictable memory usage. The entire database ships in a single `coordinator-db` file — bundling the database server, native TCP and HTTP interfaces, an interactive SQL console, offline backup and point-in-time recovery, and a browser Playground. Rust applications can also embed the engine in process with no separate server to manage. It provides a rich SQL dialect including correlated subqueries, CTEs, window functions, collations, complex types (arrays, maps, tuples, nested, JSON, dynamic, and variant), and full-text and vector search.
 
 CoordinatorDB is available as a [standalone CLI client](https://coordinatordb.com/docs/clients/cli), over [HTTP](https://coordinatordb.com/docs/clients/http) and [native TCP](https://coordinatordb.com/docs/operations/server/wire-protocol), in the embedded [browser Playground](https://coordinatordb.com/docs/clients/playground), as an [embedded Rust library](https://coordinatordb.com/docs/clients/rust-api), and through the public [MCP Documentation Server](https://coordinatordb.com/docs/clients/mcp) for AI coding assistants.
 
@@ -28,7 +29,7 @@ SELECT * FROM file('exports/orders_2026_*.parquet');
 
 Refer to the [Data Import & Export](https://coordinatordb.com/docs/data) documentation for all supported [formats](https://coordinatordb.com/docs/data/formats) and [data sources](https://coordinatordb.com/docs/data/sources).
 
-## Storage engines and search
+## Trillion-scale storage engines and search
 
 Queries execute over typed column blocks and selection vectors across parallel worker threads, automatically [spilling to disk](https://coordinatordb.com/docs/guides/performance/external-spilling) when memory budgets tighten. Two built-in [storage engines](https://coordinatordb.com/docs/storage/engines) cover analytical and low-latency workloads: [`MergeColumns`](https://coordinatordb.com/docs/storage/engines/mergecolumns) writes sorted, compressed, immutable column parts with background merges, [projections](https://coordinatordb.com/docs/storage/projections), [TTL rules](https://coordinatordb.com/docs/storage/ttl), and [mutations](https://coordinatordb.com/docs/storage/mutations); [`Memory`](https://coordinatordb.com/docs/storage/engines/memory) keeps tables in RAM with durable snapshots and enforces `UNIQUE` and `FOREIGN KEY` [constraints](https://coordinatordb.com/docs/sql/constraints).
 
@@ -38,12 +39,12 @@ Data access and search are built into the engine: sparse [primary key](https://c
 
 Production deployments are configured through `config.xml` and `users.xml` with [RBAC roles](https://coordinatordb.com/docs/operations/server/rbac), [TLS](https://coordinatordb.com/docs/operations/server/tls), structured JSON Lines [logging](https://coordinatordb.com/docs/operations/logging), [memory and concurrency limits](https://coordinatordb.com/docs/operations/limits), and offline physical [backup and point-in-time recovery](https://coordinatordb.com/docs/operations/backup-and-restore). See the [Operations Manual](https://coordinatordb.com/docs/operations) for details.
 
-## Installation
+## Single-file installation
 
-Install the latest release on macOS or Linux:
+Install the single `coordinator-db` file into your current directory on macOS or Linux:
 
 ```bash
-curl -fsSL https://coordinatordb.com/install | bash
+curl -fsSL https://coordinatordb.com/install | bash && ./coordinator-db --version
 ```
 
 For supported platforms, options, and manual downloads, see the [installation page](https://coordinatordb.com/docs/get-started/installation) and [quickstart guide](https://coordinatordb.com/docs/get-started/quickstart).

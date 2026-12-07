@@ -30,8 +30,10 @@ jobs:
         include:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
+            build_image: quay.io/pypa/manylinux_2_28_x86_64
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+            build_image: quay.io/pypa/manylinux_2_28_aarch64
           - os: macos-15
             target: aarch64-apple-darwin
           - os: macos-15-intel
@@ -57,9 +59,46 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          key: ${{ matrix.target }}-${{ matrix.build_image && 'glibc228' || 'native' }}
 
-      - name: Build coordinator-db
+      - name: Build coordinator-db (Linux, glibc 2.28)
+        if: matrix.build_image != ''
+        env:
+          TARGET: ${{ matrix.target }}
+          BUILD_IMAGE: ${{ matrix.build_image }}
+        run: |
+          set -euo pipefail
+          # Warm the Cargo cache on the host before entering the manylinux container.
+          cargo fetch --target "$TARGET"
+          CARGO_HOME_REAL="$(realpath "${CARGO_HOME:-$HOME/.cargo}")"
+          RUSTUP_HOME_REAL="$(realpath "${RUSTUP_HOME:-$HOME/.rustup}")"
+          # Build inside manylinux_2_28 so Linux binaries link against glibc 2.28
+          # instead of the runner's glibc 2.39 and run across older distributions.
+          docker run --rm -i \
+            --user "$(id -u):$(id -g)" \
+            -v "$PWD:$PWD" \
+            -v "$CARGO_HOME_REAL:$CARGO_HOME_REAL" \
+            -v "$RUSTUP_HOME_REAL:$RUSTUP_HOME_REAL" \
+            -w "$PWD" \
+            -e CARGO_HOME="$CARGO_HOME_REAL" \
+            -e RUSTUP_HOME="$RUSTUP_HOME_REAL" \
+            -e RUSTUP_TOOLCHAIN \
+            -e HOME=/tmp \
+            -e CARGO_TERM_COLOR=always \
+            -e TARGET="$TARGET" \
+            "$BUILD_IMAGE" \
+            bash -euo pipefail <<'EOF'
+          export PATH="$CARGO_HOME/bin:$PATH"
+          cargo build --release -p coordinator-cli --target "$TARGET"
+          bin="target/$TARGET/release/coordinator-db"
+          "$bin" --version
+          versions="$(readelf --version-info "$bin" | grep -Eo 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sort -uV)"
+          printf 'Required GLIBC versions:\n%s\n' "$versions"
+          printf '%s\n' "$versions" | awk -F_ '{ split($2, v, "."); if (v[1] > 2 || (v[1] == 2 && v[2] > 28)) exit 1 }'
+          EOF
+
+      - name: Build coordinator-db (macOS)
+        if: matrix.build_image == ''
         env:
           TARGET: ${{ matrix.target }}
         run: |

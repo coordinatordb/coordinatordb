@@ -18,19 +18,27 @@ CoordinatorDB ships as a single self-contained executable (`coordinator-db`) wit
 
 ## Quick install
 
-Install the latest release on macOS or Linux with the official install script:
+Download the latest release into your current directory and check its version:
 
 ```bash
-curl -fsSL https://coordinatordb.com/install | bash
+curl -fsSL https://coordinatordb.com/install | bash && ./coordinator-db --version
 ```
 
-The installer detects your operating system and CPU architecture (including Apple Silicon under Rosetta 2), downloads the matching archive from GitHub Releases, verifies its SHA-256 checksum against `SHA256SUMS.txt`, places `coordinator-db` in `~/.coordinatordb/bin/coordinator-db`, and adds that directory to your shell profile (`zsh`, `bash`, or `fish`).
+The installer detects your operating system and CPU architecture (including Apple Silicon under Rosetta 2), downloads the matching archive from GitHub Releases, verifies its SHA-256 checksum against `SHA256SUMS.txt`, and places the executable right in the directory where you ran `curl` (`./coordinator-db`) without modifying your shell profile.
 
 To install a specific release tag, pass it as an argument:
 
 ```bash
-curl -fsSL https://coordinatordb.com/install | bash -s -- 0.1.1
+curl -fsSL https://coordinatordb.com/install | bash -s -- 0.1.2 && ./coordinator-db --version
 ```
+
+Expected version output:
+
+::: sql-output CLI Output
+```text
+coordinator-db 0.1.2
+```
+:::
 
 ## Supported platforms
 
@@ -40,8 +48,8 @@ The installer requires `curl` and `tar` and supports the following prebuilt targ
 | --- | --- | --- |
 | macOS (Apple Silicon) | `aarch64-apple-darwin` | [coordinator-db-aarch64-apple-darwin.tar.gz](https://github.com/coordinatordb/coordinatordb/releases/latest/download/coordinator-db-aarch64-apple-darwin.tar.gz) |
 | macOS (Intel) | `x86_64-apple-darwin` | [coordinator-db-x86_64-apple-darwin.tar.gz](https://github.com/coordinatordb/coordinatordb/releases/latest/download/coordinator-db-x86_64-apple-darwin.tar.gz) |
-| Linux (x86_64, glibc) | `x86_64-unknown-linux-gnu` | [coordinator-db-x86_64-unknown-linux-gnu.tar.gz](https://github.com/coordinatordb/coordinatordb/releases/latest/download/coordinator-db-x86_64-unknown-linux-gnu.tar.gz) |
-| Linux (ARM64, glibc) | `aarch64-unknown-linux-gnu` | [coordinator-db-aarch64-unknown-linux-gnu.tar.gz](https://github.com/coordinatordb/coordinatordb/releases/latest/download/coordinator-db-aarch64-unknown-linux-gnu.tar.gz) |
+| Linux (x86_64, glibc 2.28+) | `x86_64-unknown-linux-gnu` | [coordinator-db-x86_64-unknown-linux-gnu.tar.gz](https://github.com/coordinatordb/coordinatordb/releases/latest/download/coordinator-db-x86_64-unknown-linux-gnu.tar.gz) |
+| Linux (ARM64, glibc 2.28+) | `aarch64-unknown-linux-gnu` | [coordinator-db-aarch64-unknown-linux-gnu.tar.gz](https://github.com/coordinatordb/coordinatordb/releases/latest/download/coordinator-db-aarch64-unknown-linux-gnu.tar.gz) |
 
 > Native Windows binaries are not available yet. On Windows, run CoordinatorDB inside WSL (Linux).
 
@@ -51,57 +59,51 @@ Customize the installation with environment variables:
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `COORDINATORDB_INSTALL` | `~/.coordinatordb` | Directory where `bin/coordinator-db` is installed. |
+| `COORDINATORDB_INSTALL` | `.` (current directory) | Target directory where `coordinator-db` is placed. |
 | `COORDINATORDB_VERSION` | `latest` | Release tag to download (same as passing a positional version argument). |
-| `COORDINATORDB_INSTALL_NO_MODIFY_PATH` | unset | Set to `1` to skip editing shell profile files (useful in CI and containers). |
 | `COORDINATORDB_SKIP_CHECKSUM` | unset | Set to `1` to skip SHA-256 checksum verification. |
 
-For example, to install into `/usr/local` without modifying shell profiles:
+For example, to install directly onto your global `PATH` in `/usr/local/bin`:
 
 ```bash
-curl -fsSL https://coordinatordb.com/install | \
-  COORDINATORDB_INSTALL=/usr/local COORDINATORDB_INSTALL_NO_MODIFY_PATH=1 bash
+curl -fsSL https://coordinatordb.com/install | COORDINATORDB_INSTALL=/usr/local/bin bash && coordinator-db --version
+```
+
+Or move an already downloaded `./coordinator-db` binary into `/usr/local/bin`:
+
+```bash
+install -m 755 ./coordinator-db /usr/local/bin/coordinator-db && coordinator-db --version
 ```
 
 ## Verify the installation
 
-Open a new terminal (or reload your shell profile) and check the binary version and help output:
+Check the binary version and available CLI commands:
 
 ```bash
-coordinator-db --version
-coordinator-db --help
+./coordinator-db --version
+./coordinator-db --help
 ```
-
-Expected version output:
-
-::: sql-output CLI Output
-```text
-coordinator-db 0.1.1
-```
-:::
 
 ## Manual download
 
-If you prefer to download and unpack the binary yourself, fetch the archive for your target and move `coordinator-db` onto your `PATH`:
+If you prefer to download directly from GitHub Releases without the install script, stream-extract the binary into your current directory and verify its version:
 
 ```bash
-curl -fsSLO https://github.com/coordinatordb/coordinatordb/releases/latest/download/coordinator-db-x86_64-unknown-linux-gnu.tar.gz
-tar -xzf coordinator-db-x86_64-unknown-linux-gnu.tar.gz
-install -m 755 coordinator-db /usr/local/bin/coordinator-db
+curl -fsSL https://github.com/coordinatordb/coordinatordb/releases/latest/download/coordinator-db-x86_64-unknown-linux-gnu.tar.gz | tar -xz && ./coordinator-db --version
 ```
 
 Replace `x86_64-unknown-linux-gnu` with the target triple for your machine from the table above.
 
 ## Upgrade and uninstall
 
-Re-run the install command at any time to replace `coordinator-db` with the latest release:
+Re-run the install command in the same directory to replace `./coordinator-db` with the latest release:
 
 ```bash
-curl -fsSL https://coordinatordb.com/install | bash
+curl -fsSL https://coordinatordb.com/install | bash && ./coordinator-db --version
 ```
 
-To uninstall CoordinatorDB, delete the installation directory and remove the `# CoordinatorDB` lines from your shell profile:
+To uninstall CoordinatorDB, delete the binary:
 
 ```bash
-rm -rf ~/.coordinatordb
+rm -f ./coordinator-db
 ```
