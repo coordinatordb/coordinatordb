@@ -27,7 +27,7 @@
  * the outcome to an exit code.
  *
  * Every error the executable prints, on either side, is one stderr line with the
- * error's permanent code and name (see `knowledge/errors.md`), with any control
+ * error's permanent code and name (see `docs/operations/error-codes.mdx`), with any control
  * character of its text escaped (see [`error_line`]):
  *
  * ```text

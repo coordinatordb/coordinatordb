@@ -112,7 +112,7 @@ impl Error {
     /**
      * Build an [`ErrorCode::SqlError`], the fallback of the SQL category. Use it only
      * where the cause of a statement failure is truly unknown; every known cause has
-     * its own code (see `knowledge/errors.md`).
+     * its own code (see `docs/operations/error-codes.mdx`).
      *
      * # Examples
      *

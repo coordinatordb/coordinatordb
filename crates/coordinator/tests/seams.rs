@@ -558,7 +558,7 @@ fn no_fallback_error_codes_outside_tests() {
     assert!(
         offenders.is_empty(),
         "SEAM INVARIANT: engine code raises a fallback error code:\n  {}\n\
-         Name the specific ErrorCode where the error is detected (see knowledge/errors.md).",
+         Name the specific ErrorCode where the error is detected (see docs/operations/error-codes.mdx).",
         offenders.join("\n  ")
     );
 }

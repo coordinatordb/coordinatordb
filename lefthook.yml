@@ -17,3 +17,8 @@ pre-commit:
     - name: changeset
       script: changeset.sh
       runner: bash
+
+    # Consume .changeset/*.md into CHANGELOG.md, bump Cargo.toml version, and clean .changeset/
+    - name: prepare-release
+      script: prepare-release.sh
+      runner: bash

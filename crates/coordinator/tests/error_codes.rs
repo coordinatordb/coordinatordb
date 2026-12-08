@@ -1113,25 +1113,47 @@ fn unknown_storage_when_a_table_names_an_unregistered_engine() {
 }
 
 fn errors_doc() -> String {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../knowledge/errors.md");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/operations/error-codes.mdx");
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path:?}: {e}"))
 }
 
-fn doc_rows(doc: &str, heading: &str) -> BTreeSet<(u16, String, String)> {
-    let start = doc
-        .find(heading)
-        .unwrap_or_else(|| panic!("knowledge/errors.md has no {heading:?}"));
-    let section = &doc[start + heading.len()..];
-    let section = &section[..section.find("\n## ").unwrap_or(section.len())];
-    section
-        .lines()
-        .filter_map(|line| {
+fn doc_rows(doc: &str) -> BTreeSet<(u16, String, String)> {
+    const SECTIONS: &[(&str, &str)] = &[
+        ("\n## SQL errors (`1000`–`1999`)\n", "SQL"),
+        ("\n## Format errors (`2000`–`2999`)\n", "Format"),
+        ("\n## I/O errors (`3000`–`3999`)\n", "I/O"),
+        ("\n## Constraint errors (`4000`–`4999`)\n", "Constraint"),
+        (
+            "\n## Server, protocol, and auth errors (`5000`–`5999`)\n",
+            "Server",
+        ),
+        (
+            "\n## Resource limit errors (`6000`–`6999`)\n",
+            "Resource limit",
+        ),
+    ];
+    let mut rows = BTreeSet::new();
+    for &(heading, category) in SECTIONS {
+        let start = doc
+            .find(heading)
+            .unwrap_or_else(|| panic!("docs/operations/error-codes.mdx has no {heading:?}"));
+        let section = &doc[start + heading.len()..];
+        let section = &section[..section.find("\n## ").unwrap_or(section.len())];
+        for line in section.lines() {
             let cells: Vec<&str> = line.split('|').map(str::trim).collect();
-            let number = cells.get(1)?.parse::<u16>().ok()?;
-            let name = cells.get(2)?.trim_matches('`').to_owned();
-            Some((number, name, cells.get(3)?.to_string()))
-        })
-        .collect()
+            let Some(number) = cells
+                .get(1)
+                .and_then(|s| s.trim_matches('`').parse::<u16>().ok())
+            else {
+                continue;
+            };
+            let Some(name) = cells.get(2).map(|s| s.trim_matches('`').to_owned()) else {
+                continue;
+            };
+            rows.insert((number, name, category.to_owned()));
+        }
+    }
+    rows
 }
 
 #[test]
@@ -1157,8 +1179,8 @@ fn docs_list_exactly_the_registry() {
         })
         .collect();
     assert_eq!(
-        doc_rows(&doc, "\n## Registry\n"),
+        doc_rows(&doc),
         registry,
-        "knowledge/errors.md registry table"
+        "docs/operations/error-codes.mdx registry tables"
     );
 }

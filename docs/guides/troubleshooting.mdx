@@ -22,68 +22,76 @@ Quick answers and fixes for common startup, connectivity, query, and storage iss
 
 ## Startup and configuration
 
-### `DATABASE_IN_USE` (`3002`) on startup
+<AccordionGroup>
+  <Accordion title="`DATABASE_IN_USE` (`3002`) on startup">
+    Another `coordinator-db serve` (or offline `backup` / `restore`) process already holds the exclusive OS lock (`flock`) on `data-1.cdb` inside `<data_dir>`.
 
-Another `coordinator-db serve` (or offline `backup` / `restore`) process already holds the exclusive OS lock (`flock`) on `data-1.cdb` inside `<data_dir>`.
+    Stop the running process cleanly before starting a second server or running offline backup or restore commands against the same directory. Never delete `data-1.cdb`: it is the database container file holding your stored data, not a lockfile.
+  </Accordion>
 
-Stop the running process cleanly before starting a second server or running offline backup or restore commands against the same directory. Never delete `data-1.cdb`: it is the database container file holding your stored data, not a lockfile.
+  <Accordion title="`CONFIGURATION_ERROR` (`5002`) loading `config.xml` or `users.xml`">
+    Both XML files are parsed strictly: XML attributes, unknown tags, duplicate user or role definitions, and non-64-character or uppercase SHA-256 hashes are rejected.
 
-### `CONFIGURATION_ERROR` (`5002`) loading `config.xml` or `users.xml`
+    Remove attributes and unknown elements, verify every `<password_sha256_hex>` is a 64-character lowercase hex digest (`printf '%s' 'pw' | shasum -a 256`), and check [Server Configuration (config.xml)](../operations/configuration/server.mdx) and [Authentication and users.xml](../operations/server/security.mdx).
+  </Accordion>
 
-Both XML files are parsed strictly: XML attributes, unknown tags, duplicate user or role definitions, and non-64-character or uppercase SHA-256 hashes are rejected.
-
-Remove attributes and unknown elements, verify every `<password_sha256_hex>` is a 64-character lowercase hex digest (`printf '%s' 'pw' | shasum -a 256`), and check [Server Configuration (config.xml)](../operations/configuration/server.mdx) and [Authentication and users.xml](../operations/server/security.mdx).
-
-### Edited `users.xml` did not take effect
-
-`users.xml` is loaded once at server startup. Restart `coordinator-db serve` after adding, removing, or modifying users or roles.
+  <Accordion title="Edited `users.xml` did not take effect">
+    `users.xml` is loaded once at server startup. Restart `coordinator-db serve` after adding, removing, or modifying users or roles.
+  </Accordion>
+</AccordionGroup>
 
 ## Connectivity and security
 
-### HTTP API or Playground is unreachable from another machine
+<AccordionGroup>
+  <Accordion title="HTTP API or Playground is unreachable from another machine">
+    By design, the built-in HTTP listener (`:24702`) binds only to loopback addresses (`127.0.0.1`, `::1`, or `localhost`).
 
-By design, the built-in HTTP listener (`:24702`) binds only to loopback addresses (`127.0.0.1`, `::1`, or `localhost`).
-
-Place nginx or another TLS-terminating proxy in front of `127.0.0.1:24702`; see [HTTPS Reverse Proxy](../operations/server/reverse-proxy.mdx). For direct remote SQL access, expose the native TCP listener (`:24700`) with [Native TCP TLS](../operations/server/tls.mdx) enabled.
+    Place nginx or another TLS-terminating proxy in front of `127.0.0.1:24702`; see [HTTPS Reverse Proxy](../operations/server/reverse-proxy.mdx). For direct remote SQL access, expose the native TCP listener (`:24700`) with [Native TCP TLS](../operations/server/tls.mdx) enabled.
+  </Accordion>
+</AccordionGroup>
 
 ## Query behavior and schema errors
 
-### Why does `SELECT` return rows in a different order than the table's `ORDER BY`?
+<AccordionGroup>
+  <Accordion title="Why does `SELECT` return rows in a different order than the table's `ORDER BY`?">
+    A table's `ORDER BY` sorts rows inside each immutable data part, while parallel workers scan parts and granules concurrently.
 
-A table's `ORDER BY` sorts rows inside each immutable data part, while parallel workers scan parts and granules concurrently.
+    Add an explicit `ORDER BY` clause to your `SELECT` statement whenever output order matters. See [Row Order and Sorting Guarantees](../sql/dialect/order-preservation.mdx).
+  </Accordion>
 
-Add an explicit `ORDER BY` clause to your `SELECT` statement whenever output order matters. See [Row Order and Sorting Guarantees](../sql/dialect/order-preservation.mdx).
+  <Accordion title="`SORTING_KEY_ELEMENT_NOT_A_STORED_COLUMN` (`1088`)">
+    An expression, constant, or `ALIAS` column appeared in `ORDER BY` or `PRIMARY KEY`.
 
-### `SORTING_KEY_ELEMENT_NOT_A_STORED_COLUMN` (`1088`)
+    Store the derived expression in a `REALIZED` column (for example, `event_day Date REALIZED to_date(ts)`) and reference that column in `ORDER BY`.
+  </Accordion>
 
-An expression, constant, or `ALIAS` column appeared in `ORDER BY` or `PRIMARY KEY`.
-
-Store the derived expression in a `REALIZED` column (for example, `event_day Date REALIZED to_date(ts)`) and reference that column in `ORDER BY`.
-
-### `EXPECTED_ALL_OR_DISTINCT` (`1068`) on `UNION`
-
-CoordinatorDB requires explicit deduplication intent on set operations. Replace `UNION` with `UNION ALL` (faster, keeps duplicates) or `UNION DISTINCT`.
+  <Accordion title="`EXPECTED_ALL_OR_DISTINCT` (`1068`) on `UNION`">
+    CoordinatorDB requires explicit deduplication intent on set operations. Replace `UNION` with `UNION ALL` (faster, keeps duplicates) or `UNION DISTINCT`.
+  </Accordion>
+</AccordionGroup>
 
 ## Storage, merges, and memory
 
-### `TOO_MANY_PARTS` (`1091`) during `INSERT`
+<AccordionGroup>
+  <Accordion title="`TOO_MANY_PARTS` (`1091`) during `INSERT`">
+    Many small `INSERT` statements created active parts faster than background workers could merge them, hitting `part_limit`.
 
-Many small `INSERT` statements created active parts faster than background workers could merge them, hitting `part_limit`.
+    Batch rows into larger inserts (thousands to hundreds of thousands of rows per `INSERT`), run `OPTIMIZE TABLE <table>`, and confirm merges are not paused (`SYSTEM START MERGES`).
+  </Accordion>
 
-Batch rows into larger inserts (thousands to hundreds of thousands of rows per `INSERT`), run `OPTIMIZE TABLE <table>`, and confirm merges are not paused (`SYSTEM START MERGES`).
+  <Accordion title="`MERGES_STOPPED` (`1095`) on `OPTIMIZE TABLE`">
+    Background and manual merges were previously paused with `SYSTEM STOP MERGES`. Resume them with `SYSTEM START MERGES` (or `SYSTEM START MERGES <table>`).
+  </Accordion>
 
-### `MERGES_STOPPED` (`1095`) on `OPTIMIZE TABLE`
+  <Accordion title="`QUERY_MEMORY_LIMIT_EXCEEDED` (`6001`) or `SERVER_MEMORY_LIMIT_EXCEEDED` (`6002`)">
+    A large `ORDER BY`, `GROUP BY`, or `JOIN` exceeded `max_query_memory` or `<max_server_memory>`.
 
-Background and manual merges were previously paused with `SYSTEM STOP MERGES`. Resume them with `SYSTEM START MERGES` (or `SYSTEM START MERGES <table>`).
+    1. Enable disk spilling (`max_sort_memory` and `max_group_by_memory`) so large sorts and aggregations spill to the OS temporary directory (`$TMPDIR/coordinatordb-tmp-<hash>/`); see [External Disk Spilling](./performance/external-spilling.mdx).
+    2. Add sorting keys, skipping indexes, or projections to reduce scanned rows.
+    3. Inspect live query budgets in [`system.running_queries`](../sql/system-tables/running-queries.mdx).
+  </Accordion>
 
-### `QUERY_MEMORY_LIMIT_EXCEEDED` (`6001`) or `SERVER_MEMORY_LIMIT_EXCEEDED` (`6002`)
-
-A large `ORDER BY`, `GROUP BY`, or `JOIN` exceeded `max_query_memory` or `<max_server_memory>`.
-
-1. Enable disk spilling (`max_sort_memory` and `max_group_by_memory`) so large sorts and aggregations spill to the OS temporary directory (`$TMPDIR/coordinatordb-tmp-<hash>/`); see [External Disk Spilling](./performance/external-spilling.mdx).
-2. Add sorting keys, skipping indexes, or projections to reduce scanned rows.
-3. Inspect live query budgets in [`system.running_queries`](../sql/system-tables/running-queries.mdx).
-
-### `CONCURRENT_DDL` (`1108`) on `INSERT`
-
-A concurrent `CHANGE TABLE` or DDL statement updated the table schema while an `INSERT` was preparing its part. Retry the `INSERT` statement.
+  <Accordion title="`CONCURRENT_DDL` (`1108`) on `INSERT`">
+    A concurrent `CHANGE TABLE` or DDL statement updated the table schema while an `INSERT` was preparing its part. Retry the `INSERT` statement.
+  </Accordion>
+</AccordionGroup>
