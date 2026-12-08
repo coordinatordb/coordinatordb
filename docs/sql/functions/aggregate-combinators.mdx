@@ -24,7 +24,7 @@ CoordinatorDB supports five exact-case combinator suffixes that alter how an agg
 |---|---|---|
 | `-If` | `sumIf(x, cond)` | Adds a final boolean condition argument; only rows where `cond` is true enter the aggregate. Equivalent to `sum(x) FILTER (WHERE cond)`. |
 | `-Distinct` | `sumDistinct(x)` | Deduplicates input values before aggregating. Equivalent to `sum(DISTINCT x)`. |
-| `-State` | `sumState(x)` | Returns the serialized intermediate state of type `AggregateFunction(sum, T)`. |
+| `-State` | `sumState(x)` | Returns the serialized intermediate state of type <Tooltip headline="AggregateFunction(fn, T)" tip="A binary column type storing the partial internal accumulator state of an aggregate so rows can be merged incrementally later.">`AggregateFunction(sum, T)`</Tooltip>. |
 | `-Merge` | `sumMerge(state)` | Merges `AggregateFunction(sum, T)` states across rows and returns the final aggregate value. |
 | `-MergeState` | `sumMergeState(state)` | Merges `AggregateFunction(sum, T)` states and returns a new merged state of the same `AggregateFunction` type. |
 
@@ -45,7 +45,7 @@ FROM numbers(10);
 
 ## State and merge combinators
 
-Use `-State` and `-Merge` to compute partial aggregates in rollups, projections, or multi-stage CTEs and merge them later without rescanning raw rows:
+Use `-State` and `-Merge` to compute partial aggregates in rollups, <Tooltip headline="Projection" tip="An alternate physical sort order or pre-aggregated summary stored inside each MergeColumns data part.">projections</Tooltip>, or multi-stage <Tooltip headline="CTE (Common Table Expression)" tip="A named temporary query block defined in a WITH clause.">CTEs</Tooltip> and merge them later without rescanning raw rows:
 
 ```sql
 WITH states AS (

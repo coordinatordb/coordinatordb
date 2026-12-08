@@ -18,7 +18,7 @@ related:
 
 # Securing Production Deployments with RBAC, TLS, and Reverse Proxies
 
-Out of the box, `coordinator-db serve` binds to loopback (`127.0.0.1`) so local development is frictionless. Before exposing a server to other hosts or application tiers, apply four layers of defense: **native TCP TLS**, **loopback-only HTTP behind an HTTPS reverse proxy**, **hashed credentials**, and **least-privilege RBAC roles** in `users.xml`.
+Out of the box, `coordinator-db serve` binds to <Tooltip headline="Loopback address" tip="A host-local network interface (127.0.0.1, ::1, or localhost) reachable only from processes on the same machine.">loopback</Tooltip> (`127.0.0.1`) so local development is frictionless. Before exposing a server to other hosts or application tiers, apply four layers of defense: **native TCP TLS**, **loopback-only HTTP behind an HTTPS reverse proxy**, **hashed credentials**, and **least-privilege <Tooltip headline="RBAC (Role-Based Access Control)" tip="Grants SQL object privileges to named roles in users.xml and assigns those roles to users.">RBAC</Tooltip> roles** in `users.xml`.
 
 ## Step 1: Encrypt native TCP traffic in `config.xml`
 
@@ -96,7 +96,7 @@ Test that `bi_reader` can read `telemetry` and `dictionary('country_lookup')`, w
 
 ## Step 4: Keep an audit trail
 
-Enable structured server logging in `config.xml` and ship logs to your SIEM or log aggregator. Review authentication failures and `ACCESS_DENIED` (`1106`) spikes alongside `system.errors` to spot misconfigured services or credential probing early.
+Enable structured server logging in `config.xml` and ship logs to your <Tooltip headline="SIEM" tip="Security Information and Event Management: centralized security log aggregation and alerting platform.">SIEM</Tooltip> or log aggregator. Review authentication failures and `ACCESS_DENIED` (`1106`) spikes alongside `system.errors` to spot misconfigured services or credential probing early.
 
 ## Next steps
 

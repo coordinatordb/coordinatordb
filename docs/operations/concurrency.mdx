@@ -20,7 +20,7 @@ CoordinatorDB lets many clients read and write at the same time without a server
 
 ## Single-process directory lock
 
-Only one OS process may open a given data directory at a time. When CoordinatorDB opens a data directory, it acquires an exclusive OS `flock` on `data-1.cdb` in the root of `data_dir`.
+Only one OS process may open a given data directory at a time. When CoordinatorDB opens a data directory, it acquires an exclusive OS <Tooltip headline="flock" tip="An operating-system advisory file lock acquired directly on data-1.cdb (there is no separate LOCK file).">`flock`</Tooltip> on `data-1.cdb` in the root of `data_dir`.
 
 Inside that process, all native TCP sessions, HTTP worker threads, and background maintenance tasks share the same catalog, container store, caches, and snapshot pins. If a second process (such as another `coordinator-db serve` or an offline `coordinator-db backup`) tries to open the same directory while it is locked, it fails right away with `DATABASE_IN_USE` (`3002`).
 
@@ -58,7 +58,7 @@ Schema changes (`CREATE`, `CHANGE TABLE`, `RENAME TABLE`, `DROP`) use catalog lo
 
 - Virtual `metadata/` entries inside `data-N.cdb` are written to temporary virtual paths, synced, and published by atomic rename.
 - Table storage is addressed by immutable UUID rather than SQL name, so `RENAME TABLE` updates metadata without moving or locking table data directories.
-- Every `CHANGE TABLE` checks that the table's UUID and metadata revision still match what it prepared. If another DDL changed the table while an `INSERT` was writing to it, the `INSERT` fails with `CONCURRENT_DDL` (`1108`) and can be retried safely.
+- Every `CHANGE TABLE` checks that the table's UUID and metadata revision still match what it prepared. If another <Tooltip headline="DDL (Data Definition Language)" tip="Schema-modifying SQL statements such as CREATE, CHANGE TABLE, RENAME TABLE, and DROP.">DDL</Tooltip> changed the table while an `INSERT` was writing to it, the `INSERT` fails with `CONCURRENT_DDL` (`1108`) and can be retried safely.
 - A background merge started under an older metadata revision is discarded instead of published if the table's schema or TTL rules changed while the merge ran.
 
 ## Inspecting live activity

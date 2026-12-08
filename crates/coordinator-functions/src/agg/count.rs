@@ -157,9 +157,11 @@ impl GroupAggregate for CountGroups {
         let argument = args.first();
         if let Some((buffer, selection)) = argument.and_then(|column| column.buffer()) {
             let view = buffer.view();
-            if !matches!(view.values, coordinator_columns::ColumnView::Values(_)
-                | coordinator_columns::ColumnView::Dictionary { .. })
-            {
+            if !matches!(
+                view.values,
+                coordinator_columns::ColumnView::Values(_)
+                    | coordinator_columns::ColumnView::Dictionary { .. }
+            ) {
                 if let Some(nulls) = view.nulls.and_then(|flags| selection.contiguous(flags)) {
                     self.add_rows(group_ids, |row| u64::from(nulls[row] == 0));
                     return Ok(());
@@ -218,8 +220,13 @@ impl GroupAggregate for CountGroups {
         Ok(Value::UInt64(self.counts[group]))
     }
 
-    fn numeric_results(&self, range: std::ops::Range<usize>) -> Option<coordinator_columns::ColumnBuffer> {
-        Some(coordinator_columns::ColumnBuffer::from_u64(self.counts[range].to_vec()))
+    fn numeric_results(
+        &self,
+        range: std::ops::Range<usize>,
+    ) -> Option<coordinator_columns::ColumnBuffer> {
+        Some(coordinator_columns::ColumnBuffer::from_u64(
+            self.counts[range].to_vec(),
+        ))
     }
 
     fn heap_bytes(&self) -> usize {

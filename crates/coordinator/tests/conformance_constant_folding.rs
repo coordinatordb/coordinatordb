@@ -101,7 +101,10 @@ fn a_type_parameter_may_be_computed() {
         "to_string(to_datetime(0, concat('Asia/', 'Tokyo')))",
         text("1970-01-01 09:00:00"),
     );
-    assert_eq!(eval_type("to_decimal64(1.5, to_uint8(2))"), "Decimal(18, 2)");
+    assert_eq!(
+        eval_type("to_decimal64(1.5, to_uint8(2))"),
+        "Decimal(18, 2)"
+    );
     eval_eq("to_string(to_decimal64(1.5, to_uint8(2)))", text("1.5"));
 }
 

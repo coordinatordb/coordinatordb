@@ -30,7 +30,7 @@ CoordinatorDB enforces two nested budgets:
 Every query allocation counts toward both its own query budget and the server-wide budget. When a query finishes, fails, or is cancelled, all of its reserved memory is released immediately.
 
 ::: info Leave headroom for the OS page cache
-Memory limits track explicitly accounted engine buffers and caches rather than total OS RSS, executable memory, or the OS filesystem page cache. Set `<max_server_memory>` below total machine RAM (for example, 70%–80% of physical RAM) to leave room for the OS page cache and runtime overhead.
+Memory limits track explicitly accounted engine buffers and caches rather than total OS <Tooltip headline="RSS (Resident Set Size)" tip="Total physical RAM currently mapped into the OS process, including executable code, allocator overhead, and memory outside the engine's explicit query tracker.">RSS</Tooltip>, executable memory, or the OS filesystem page cache. Set `<max_server_memory>` below total machine RAM (for example, 70%–80% of physical RAM) to leave room for the OS page cache and runtime overhead.
 :::
 
 ## Configuring memory budgets
@@ -80,7 +80,7 @@ SETTINGS max_query_memory = 2147483648;
 
 ### Part metadata and search index cache (`<part_cache_bytes>`)
 
-Each database keeps two independent in-memory LRU cache partitions, each bounded by `<part_cache_bytes>` (default `64M`; `0` disables caching):
+Each database keeps two independent in-memory <Tooltip headline="LRU (Least Recently Used)" tip="A cache eviction policy that discards the least recently accessed entries first when the cache reaches its byte budget.">LRU</Tooltip> cache partitions, each bounded by `<part_cache_bytes>` (default `64M`; `0` disables caching):
 
 - The metadata partition (32 LRU shards) caches part metadata, parsed primary-key marks, projections, and delete masks. Delete masks larger than 1/4 of capacity are read directly so a single huge mask cannot evict thousands of parts.
 - The search-index partition (4 larger LRU shards) caches loaded `vector_similarity` HNSW graphs (along with their exact rescore vectors) and `full_text` inverted index blocks so larger search blocks are not evicted by small metadata shard limits.

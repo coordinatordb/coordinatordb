@@ -188,10 +188,7 @@ fn add_materialized_column_computes_values() {
     let mut db = mem();
     exec(&mut db, "CREATE TABLE t(a Int64)");
     exec(&mut db, "INSERT INTO t VALUES (1)");
-    exec(
-        &mut db,
-        "CHANGE TABLE t ADD COLUMN g Int64 REALIZED a + 1",
-    );
+    exec(&mut db, "CHANGE TABLE t ADD COLUMN g Int64 REALIZED a + 1");
     assert_rows(&mut db, "SELECT a, g FROM t", &[vec![int(1), int(2)]]);
     exec(&mut db, "INSERT INTO t(a) VALUES (2)");
     assert_rows(

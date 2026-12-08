@@ -20,7 +20,7 @@ CoordinatorDB enforces fixed safety bounds across its SQL parser, type system, q
 
 ## SQL parser and query limits
 
-Exceeding a SQL parser limit fails before execution with `SQL_LIMIT_EXCEEDED` (`1032`). Exceeding recursive CTE depth fails with `TOO_DEEP_RECURSION` (`1069`).
+Exceeding a SQL parser limit fails before execution with `SQL_LIMIT_EXCEEDED` (`1032`). Exceeding recursive <Tooltip headline="CTE (Common Table Expression)" tip="A named temporary result set defined in a WITH clause that can be referenced by the outer query or recursively by itself.">CTE</Tooltip> depth fails with `TOO_DEEP_RECURSION` (`1069`).
 
 | Limit | Bound | Error code |
 |---|---|---|
@@ -75,7 +75,7 @@ Schema-less table functions (`file()`, `url()`, `format()`) and streaming `INSER
 | Process-wide tracked memory budget | `0` (unlimited) | `0` = unlimited | `<max_server_memory>` |
 | Per-query tracked memory budget | `0` (unlimited) | `0` = unlimited | `max_query_memory` |
 | Statement execution timeout | `0` (unlimited) | Seconds; `0` = unlimited | `<max_query_time>` / `max_query_time` |
-| Vector ANN query `LIMIT` ceiling | `100` | Must be `>= 1` | `max_limit_for_vector_search_queries` |
+| Vector <Tooltip headline="ANN (Approximate Nearest Neighbor)" tip="Graph-based vector search that retrieves near-optimal matches quickly without scanning every vector row.">ANN</Tooltip> query `LIMIT` ceiling | `100` | Must be `>= 1` | `max_limit_for_vector_search_queries` |
 | HTTP streaming chunk size | `64 KiB` | Fixed (`2` chunks buffered per stream) | Fixed |
 | Playground idle session timeout | `30 minutes` | Replay buffer capped at `4 MiB` | Fixed |
 | Client history background flush interval | `7,500 ms` | Must be `>= 100` | `<client_history><flush_interval_ms>` |

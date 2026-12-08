@@ -93,7 +93,10 @@ impl Groups {
     /** A strict loss on the leading field decides the tuple. Ties and unordered
      * floats still follow the full typed comparison. */
     fn step_rows(
-        &mut self, ids: &[u32], values: &Column, fields: &[Column],
+        &mut self,
+        ids: &[u32],
+        values: &Column,
+        fields: &[Column],
         loses: impl Fn(usize, &Value) -> bool,
     ) -> Result<()> {
         for (row, &id) in ids.iter().enumerate() {
@@ -104,7 +107,9 @@ impl Groups {
             {
                 continue;
             }
-            if values.is_null(row) { continue; }
+            if values.is_null(row) {
+                continue;
+            }
             if let Some((_, Value::Tuple(previous))) = previous {
                 let mut order = Ordering::Equal;
                 for ((column, ty), previous) in

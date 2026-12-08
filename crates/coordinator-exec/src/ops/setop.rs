@@ -402,11 +402,17 @@ enum SetMask<'a> {
 
 impl<'a> SetMask<'a> {
     /** Visit matching keys in visible row order, borrowing a dense key slice when possible. */
-    fn visit_keys(keys: &Column, predicates: &[Option<Column>], mut visit: impl FnMut(usize, u64) -> Result<()>) -> Result<()> {
-        let native = keys.buffer().and_then(|(buffer, selection)| match buffer.view().values {
-            ColumnView::UInt64(values) => selection.contiguous(values),
-            _ => None,
-        });
+    fn visit_keys(
+        keys: &Column,
+        predicates: &[Option<Column>],
+        mut visit: impl FnMut(usize, u64) -> Result<()>,
+    ) -> Result<()> {
+        let native = keys
+            .buffer()
+            .and_then(|(buffer, selection)| match buffer.view().values {
+                ColumnView::UInt64(values) => selection.contiguous(values),
+                _ => None,
+            });
         let masks = SetMask::from_columns(predicates);
         SetMask::for_matches(&masks, keys.len(), |row| {
             let key = match native {
@@ -440,14 +446,21 @@ impl<'a> SetMask<'a> {
         Self::Column(column)
     }
 
-    fn for_matches(masks: &[Self], rows: usize, mut visit: impl FnMut(usize) -> Result<()>) -> Result<()> {
+    fn for_matches(
+        masks: &[Self],
+        rows: usize,
+        mut visit: impl FnMut(usize) -> Result<()>,
+    ) -> Result<()> {
         // Each set bit marks the high bit of one nonzero byte, including values other than one.
         fn flags(word: [u8; 8]) -> u64 {
             let x = u64::from_le_bytes(word);
             let low = 0x7f7f_7f7f_7f7f_7f7f;
             (((x & low) + low) | x) & !low
         }
-        fn visit_words(words: impl Iterator<Item=u64>, visit: &mut impl FnMut(usize) -> Result<()>) -> Result<()> {
+        fn visit_words(
+            words: impl Iterator<Item = u64>,
+            visit: &mut impl FnMut(usize) -> Result<()>,
+        ) -> Result<()> {
             for (i, mut mask) in words.enumerate() {
                 while mask != 0 {
                     visit(i * 8 + (mask.trailing_zeros() / 8) as usize)?;
@@ -461,31 +474,45 @@ impl<'a> SetMask<'a> {
                 let (words, tail) = a.as_chunks::<8>();
                 visit_words(words.iter().map(|&w| flags(w)), &mut visit)?;
                 for (i, &flag) in tail.iter().enumerate() {
-                    if flag != 0 { visit(words.len() * 8 + i)?; }
+                    if flag != 0 {
+                        visit(words.len() * 8 + i)?;
+                    }
                 }
             }
             [Self::Bytes(a), Self::Bytes(b)] => {
                 let (left, ltail) = a.as_chunks::<8>();
                 let (right, rtail) = b.as_chunks::<8>();
-                visit_words(left.iter().zip(right).map(|(&x, &y)| flags(x) & flags(y)), &mut visit)?;
+                visit_words(
+                    left.iter().zip(right).map(|(&x, &y)| flags(x) & flags(y)),
+                    &mut visit,
+                )?;
                 for (i, (&x, &y)) in ltail.iter().zip(rtail).enumerate() {
-                    if x != 0 && y != 0 { visit(left.len() * 8 + i)?; }
+                    if x != 0 && y != 0 {
+                        visit(left.len() * 8 + i)?;
+                    }
                 }
             }
             [Self::Bytes(a), Self::Bytes(b), Self::Bytes(c)] => {
                 let (left, ltail) = a.as_chunks::<8>();
                 let (middle, mtail) = b.as_chunks::<8>();
                 let (right, rtail) = c.as_chunks::<8>();
-                let matched = left.iter().zip(middle).zip(right)
+                let matched = left
+                    .iter()
+                    .zip(middle)
+                    .zip(right)
                     .map(|((&x, &y), &z)| flags(x) & flags(y) & flags(z));
                 visit_words(matched, &mut visit)?;
                 for (i, ((&x, &y), &z)) in ltail.iter().zip(mtail).zip(rtail).enumerate() {
-                    if x != 0 && y != 0 && z != 0 { visit(left.len() * 8 + i)?; }
+                    if x != 0 && y != 0 && z != 0 {
+                        visit(left.len() * 8 + i)?;
+                    }
                 }
             }
             _ => {
                 for row in 0..rows {
-                    if masks.iter().all(|m| m.matches(row)) { visit(row)?; }
+                    if masks.iter().all(|m| m.matches(row)) {
+                        visit(row)?;
+                    }
                 }
             }
         }
@@ -509,7 +536,9 @@ impl BlockCursor for SharedSet<'_> {
         if self.held.is_some() {
             // A consumer may already have read part of the ordered output.
             let mut remaining = 0;
-            while let Some(block) = self.next_block(rt)? { remaining += block.rows(); }
+            while let Some(block) = self.next_block(rt)? {
+                remaining += block.rows();
+            }
             return Ok(remaining);
         }
         let held = self.held.insert(Reservation::batched(rt.memory()));
@@ -518,15 +547,21 @@ impl BlockCursor for SharedSet<'_> {
             rt.check_deadline()?;
             let keys = block.column(0)?;
             let (left, right) = block.columns()[1..].split_at(self.split - 1);
-            SetMask::visit_keys(keys, left, |_, key| self.left.insert_unsigned(key, held).map(|_| ()))?;
-            SetMask::visit_keys(keys, right, |_, key| self.right.insert_unsigned(key, held).map(|_| ()))?;
+            SetMask::visit_keys(keys, left, |_, key| {
+                self.left.insert_unsigned(key, held).map(|_| ())
+            })?;
+            SetMask::visit_keys(keys, right, |_, key| {
+                self.right.insert_unsigned(key, held).map(|_| ())
+            })?;
         }
         self.done = true;
         let both = self.left.unsigned_overlap(&self.right);
         Ok(match self.op {
             SetOpKind::IntersectDistinct => both,
             SetOpKind::ExceptDistinct => self.left.unsigned_cardinality() - both,
-            SetOpKind::UnionDistinct => self.left.unsigned_cardinality() - both + self.right.unsigned_cardinality(),
+            SetOpKind::UnionDistinct => {
+                self.left.unsigned_cardinality() - both + self.right.unsigned_cardinality()
+            }
             _ => unreachable!("shared scan requires a distinct set operation"),
         })
     }
@@ -614,11 +649,20 @@ pub(crate) fn block_set_op<'e>(
         && let Some(text) = super::parallel::text_integer_position(lhs.types(), collations)
     {
         return Box::new(PairSetOp {
-            left, right: Some(right), text, intersect: matches!(op, SetOpKind::IntersectDistinct),
-            membership: Default::default(), emitted: Default::default(), held: None,
+            left,
+            right: Some(right),
+            text,
+            intersect: matches!(op, SetOpKind::IntersectDistinct),
+            membership: Default::default(),
+            emitted: Default::default(),
+            held: None,
         });
     }
-    let unsigned = |cursor: &dyn BlockCursor| cursor.schema().is_some_and(|schema| schema.types() == [DataType::UInt64]);
+    let unsigned = |cursor: &dyn BlockCursor| {
+        cursor
+            .schema()
+            .is_some_and(|schema| schema.types() == [DataType::UInt64])
+    };
     if unsigned(&*left) && unsigned(&*right) {
         if matches!(op, SetOpKind::UnionDistinct) {
             let input = block_set_op(SetOpKind::UnionAll, collations, left, right);
@@ -626,9 +670,12 @@ pub(crate) fn block_set_op<'e>(
         }
         if matches!(op, SetOpKind::IntersectDistinct | SetOpKind::ExceptDistinct) {
             return Box::new(UnsignedSetOp {
-                keep_present: matches!(op, SetOpKind::IntersectDistinct), left, right: Some(right),
+                keep_present: matches!(op, SetOpKind::IntersectDistinct),
+                left,
+                right: Some(right),
                 membership: DistinctKeys::new(&[DataType::UInt64]),
-                emitted: DistinctKeys::new(&[DataType::UInt64]), held: None,
+                emitted: DistinctKeys::new(&[DataType::UInt64]),
+                held: None,
             });
         }
     }
@@ -766,7 +813,9 @@ impl BlockCursor for PairSetOp<'_> {
 
 impl UnsignedSetOp<'_> {
     fn build_right(&mut self, rt: &mut Runtime) -> Result<()> {
-        let held = self.held.get_or_insert_with(|| Reservation::batched(rt.memory()));
+        let held = self
+            .held
+            .get_or_insert_with(|| Reservation::batched(rt.memory()));
         if let Some(mut right) = self.right.take() {
             while let Some(block) = right.next_block(rt)? {
                 rt.check_deadline()?;
@@ -784,7 +833,9 @@ impl UnsignedSetOp<'_> {
             // Removing a matched key makes the right set also track duplicates
             // on the left. The first matching row retains its original position.
             return super::aggregate::for_each_u64(keys, |row, key| {
-                if self.membership.take_unsigned(key) { keep(row); }
+                if self.membership.take_unsigned(key) {
+                    keep(row);
+                }
                 Ok(())
             });
         }
@@ -799,7 +850,9 @@ impl UnsignedSetOp<'_> {
 }
 
 impl BlockCursor for UnsignedSetOp<'_> {
-    fn schema(&self) -> Option<Arc<BlockSchema>> { self.left.schema() }
+    fn schema(&self) -> Option<Arc<BlockSchema>> {
+        self.left.schema()
+    }
 
     fn next_block(&mut self, rt: &mut Runtime) -> Result<Option<Block>> {
         self.build_right(rt)?;
@@ -807,8 +860,12 @@ impl BlockCursor for UnsignedSetOp<'_> {
             rt.check_deadline()?;
             let mut keep = Vec::new();
             self.probe(&block, |row| keep.push(row as u32))?;
-            if keep.len() == block.rows() { return Ok(Some(block)); }
-            if !keep.is_empty() { return block.selected(RowSelection::indices(keep)).map(Some); }
+            if keep.len() == block.rows() {
+                return Ok(Some(block));
+            }
+            if !keep.is_empty() {
+                return block.selected(RowSelection::indices(keep)).map(Some);
+            }
         }
         Ok(None)
     }

@@ -124,7 +124,10 @@ impl PendingInsert {
         }
         if complete {
             for (temporary, _) in &self.parts {
-                if files.remove_dir(&part_dir(self.table_id, temporary)).is_err() {
+                if files
+                    .remove_dir(&part_dir(self.table_id, temporary))
+                    .is_err()
+                {
                     complete = false;
                 }
             }
@@ -229,9 +232,7 @@ mod tests {
         (1..=2)
             .map(|number| {
                 let temporary = PartName::tmp_insert(number);
-                files
-                    .create_dir(&part_dir(TABLE, &temporary))
-                    .unwrap();
+                files.create_dir(&part_dir(TABLE, &temporary)).unwrap();
                 (temporary, PartName::new_block(number))
             })
             .collect()

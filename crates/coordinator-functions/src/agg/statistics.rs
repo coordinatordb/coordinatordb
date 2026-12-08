@@ -402,7 +402,8 @@ impl AggregateAccumulator for StatisticsAcc {
         if let [column] = args
             && let Some(x) = NumericInput::of(column)
         {
-            if !self.single && x.view.nulls.is_none()
+            if !self.single
+                && x.view.nulls.is_none()
                 && let ColumnView::Float64(values) = x.view.values
                 && let Some(values) = x.selection.contiguous(values)
             {
@@ -423,11 +424,14 @@ impl AggregateAccumulator for StatisticsAcc {
         if let [left, right] = args
             && let (Some(x), Some(y)) = (NumericInput::of(left), NumericInput::of(right))
         {
-            if self.kind == StatKind::Corr && !self.single
-                && x.view.nulls.is_none() && y.view.nulls.is_none()
+            if self.kind == StatKind::Corr
+                && !self.single
+                && x.view.nulls.is_none()
+                && y.view.nulls.is_none()
                 && let ColumnView::Float64(xs) = x.view.values
                 && let ColumnView::UInt64(ys) = y.view.values
-                && let (Some(xs), Some(ys)) = (x.selection.contiguous(xs), y.selection.contiguous(ys))
+                && let (Some(xs), Some(ys)) =
+                    (x.selection.contiguous(xs), y.selection.contiguous(ys))
             {
                 for (&x, &y) in xs.iter().zip(ys) {
                     let y = y as f64;

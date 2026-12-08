@@ -4,9 +4,9 @@ mod float_distinct;
 mod numeric_pair;
 mod tuple_extremum;
 
+use hashbrown::HashSet;
 use std::borrow::Cow;
 use std::sync::Arc;
-use hashbrown::HashSet;
 
 use coordinator_expr::{
     AggregateAccumulator, AggregateFunction, AggregateKernel, BoundAggregate, FnContext,
@@ -143,22 +143,33 @@ impl AggregateKernel for CollectionKernel {
 
     fn dense_group_aggregate(&self) -> Option<Box<dyn GroupAggregate>> {
         if self.kind == CollectionAgg::UniqExact {
-            if self.types == [DataType::Uuid] { return Some(float_distinct::uuid_groups()); }
-            if matches!(self.types.as_slice(), [DataType::String | DataType::FixedString(_)]) {
+            if self.types == [DataType::Uuid] {
+                return Some(float_distinct::uuid_groups());
+            }
+            if matches!(
+                self.types.as_slice(),
+                [DataType::String | DataType::FixedString(_)]
+            ) {
                 return Some(Box::new(BinaryDistinctGroups::default()));
             }
             unsigned_distinct_groups(&self.types).or_else(|| {
                 float_distinct::Width::from_types(&self.types).map(|width| width.grouped(false))
             })
         } else if self.kind == CollectionAgg::GroupUniqArray && self.types == [DataType::UInt8] {
-            Some(Box::new(ByteArrays { groups: Vec::new(), bytes: 0, limit: self.max.unwrap_or(256).min(256) as usize }))
+            Some(Box::new(ByteArrays {
+                groups: Vec::new(),
+                bytes: 0,
+                limit: self.max.unwrap_or(256).min(256) as usize,
+            }))
         } else {
             None
         }
     }
 
     fn dense_state_groups(&self) -> Option<Box<dyn GroupAggregate>> {
-        if self.kind != CollectionAgg::UniqExact { return None; }
+        if self.kind != CollectionAgg::UniqExact {
+            return None;
+        }
         float_distinct::Width::from_types(&self.types).map(|width| width.grouped(true))
     }
 
@@ -166,7 +177,11 @@ impl AggregateKernel for CollectionKernel {
         if self.kind == CollectionAgg::UniqExact
             && let [ty @ (DataType::String | DataType::FixedString(_))] = self.types.as_slice()
         {
-            return Box::new(BinaryDistinct { ty: ty.clone(), keys: HashSet::new(), bytes: 0 });
+            return Box::new(BinaryDistinct {
+                ty: ty.clone(),
+                keys: HashSet::new(),
+                bytes: 0,
+            });
         }
         if self.kind == CollectionAgg::UniqExact
             && let Some(width) = float_distinct::Width::from_types(&self.types)
@@ -241,12 +256,18 @@ impl AggregateAccumulator for BinaryDistinct {
         Ok(())
     }
 
-    fn step_block(&mut self, args: &[coordinator_columns::Column], _: &mut dyn FnContext) -> Result<()> {
+    fn step_block(
+        &mut self,
+        args: &[coordinator_columns::Column],
+        _: &mut dyn FnContext,
+    ) -> Result<()> {
         let column = &args[0];
         let read = column.string_reader();
         for row in 0..column.len() {
             if !column.data_type().holds_null() || !column.is_null(row) {
-                let key = read(row).ok_or_else(|| coordinator_types::Error::internal("expected binary distinct key"))?;
+                let key = read(row).ok_or_else(|| {
+                    coordinator_types::Error::internal("expected binary distinct key")
+                })?;
                 insert_binary(&mut self.keys, &mut self.bytes, key);
             }
         }
@@ -254,13 +275,21 @@ impl AggregateAccumulator for BinaryDistinct {
     }
 
     fn merge_local(&mut self, other: &mut dyn AggregateAccumulator) -> bool {
-        let Some(other) = (other as &mut dyn std::any::Any).downcast_mut::<Self>() else { return false };
-        if self.ty != other.ty { return false; }
-        if self.keys.len() < other.keys.len() { std::mem::swap(self, other); }
+        let Some(other) = (other as &mut dyn std::any::Any).downcast_mut::<Self>() else {
+            return false;
+        };
+        if self.ty != other.ty {
+            return false;
+        }
+        if self.keys.len() < other.keys.len() {
+            std::mem::swap(self, other);
+        }
         let before = self.keys.capacity();
         for key in other.keys.drain() {
             let len = key.len();
-            if self.keys.insert(key) { self.bytes += len; }
+            if self.keys.insert(key) {
+                self.bytes += len;
+            }
         }
         self.bytes += (self.keys.capacity() - before) * (size_of::<Box<[u8]>>() + 1);
         other.bytes = other.keys.capacity() * (size_of::<Box<[u8]>>() + 1);
@@ -276,8 +305,13 @@ impl AggregateAccumulator for BinaryDistinct {
         for key in &self.keys {
             match &self.ty {
                 DataType::String => super::state::write_string(key, out),
-                DataType::FixedString(width) if key.len() == *width as usize => out.extend_from_slice(key),
-                ty => coordinator_fileformat::value_codec::write_value(ty, &Value::string(key), out).map_err(in_state)?,
+                DataType::FixedString(width) if key.len() == *width as usize => {
+                    out.extend_from_slice(key)
+                }
+                ty => {
+                    coordinator_fileformat::value_codec::write_value(ty, &Value::string(key), out)
+                        .map_err(in_state)?
+                }
             }
         }
         Ok(())
@@ -285,33 +319,53 @@ impl AggregateAccumulator for BinaryDistinct {
 
     fn merge_state(&mut self, input: &mut &[u8]) -> Result<()> {
         let count = read_var_uint(input)?;
-        if count > 1_000_000_000 { return Err(super::state::corrupt("too many values in a collection state")); }
+        if count > 1_000_000_000 {
+            return Err(super::state::corrupt(
+                "too many values in a collection state",
+            ));
+        }
         for _ in 0..count {
-            let key = coordinator_fileformat::value_codec::read_value(&self.ty, input).map_err(in_state)?;
-            insert_binary(&mut self.keys, &mut self.bytes, key.as_bytes().expect("decoded string"));
+            let key = coordinator_fileformat::value_codec::read_value(&self.ty, input)
+                .map_err(in_state)?;
+            insert_binary(
+                &mut self.keys,
+                &mut self.bytes,
+                key.as_bytes().expect("decoded string"),
+            );
         }
         Ok(())
     }
 
-    fn heap_bytes(&self) -> usize { self.bytes }
+    fn heap_bytes(&self) -> usize {
+        self.bytes
+    }
 }
 
 impl GroupAggregate for BinaryDistinctGroups {
-    fn as_any(&self) -> &dyn std::any::Any { self }
-    fn groups(&self) -> usize { self.sets.len() }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn groups(&self) -> usize {
+        self.sets.len()
+    }
     fn add_groups(&mut self, count: usize) {
         self.sets.resize_with(self.sets.len() + count, HashSet::new);
     }
 
     fn step_groups_block(
-        &mut self, ids: &[u32], args: &[coordinator_columns::Column], _: &mut dyn FnContext,
+        &mut self,
+        ids: &[u32],
+        args: &[coordinator_columns::Column],
+        _: &mut dyn FnContext,
     ) -> Result<()> {
         let column = &args[0];
         let nullable = column.data_type().holds_null();
         let read = column.string_reader();
         for (row, &group) in ids.iter().enumerate() {
             if !nullable || !column.is_null(row) {
-                let bytes = read(row).ok_or_else(|| coordinator_types::Error::internal("expected binary distinct key"))?;
+                let bytes = read(row).ok_or_else(|| {
+                    coordinator_types::Error::internal("expected binary distinct key")
+                })?;
                 insert_binary(&mut self.sets[group as usize], &mut self.bytes, bytes);
             }
         }
@@ -319,10 +373,13 @@ impl GroupAggregate for BinaryDistinctGroups {
     }
 
     fn merge_from(&mut self, other: &dyn GroupAggregate, pairs: &[(u32, u32)]) -> Result<()> {
-        let other = other.as_any().downcast_ref::<Self>()
-            .ok_or_else(|| coordinator_types::Error::internal("distinct group state types differ"))?;
+        let other = other.as_any().downcast_ref::<Self>().ok_or_else(|| {
+            coordinator_types::Error::internal("distinct group state types differ")
+        })?;
         for &(from, to) in pairs {
-            for key in &other.sets[from as usize] { insert_binary(&mut self.sets[to as usize], &mut self.bytes, key); }
+            for key in &other.sets[from as usize] {
+                insert_binary(&mut self.sets[to as usize], &mut self.bytes, key);
+            }
         }
         Ok(())
     }
@@ -330,9 +387,15 @@ impl GroupAggregate for BinaryDistinctGroups {
     fn finalize(&mut self, group: usize, _: &mut dyn FnContext) -> Result<Value> {
         Ok(Value::UInt64(self.sets[group].len() as u64))
     }
-    fn numeric_results(&self, range: std::ops::Range<usize>) -> Option<coordinator_columns::ColumnBuffer> {
+    fn numeric_results(
+        &self,
+        range: std::ops::Range<usize>,
+    ) -> Option<coordinator_columns::ColumnBuffer> {
         Some(coordinator_columns::ColumnBuffer::from_u64(
-            self.sets[range].iter().map(|set| set.len() as u64).collect(),
+            self.sets[range]
+                .iter()
+                .map(|set| set.len() as u64)
+                .collect(),
         ))
     }
     fn heap_bytes(&self) -> usize {
@@ -356,7 +419,11 @@ struct ByteArray {
 
 impl ByteArray {
     fn heap_bytes(&self) -> usize {
-        if self.values.spilled() { self.values.capacity() } else { 0 }
+        if self.values.spilled() {
+            self.values.capacity()
+        } else {
+            0
+        }
     }
 }
 
@@ -464,9 +531,16 @@ impl GroupAggregate for ByteArrays {
 
 /** Both exact uniqueness and DISTINCT row counts can use the same unsigned sets. */
 pub(super) fn unsigned_distinct_groups(types: &[DataType]) -> Option<Box<dyn GroupAggregate>> {
-    matches!(types, [DataType::Date | DataType::UInt8 | DataType::UInt16 | DataType::UInt32
-                     | DataType::UInt64 | DataType::DateTime(_)])
-        .then(|| Box::new(UnsignedGroups::default()) as Box<dyn GroupAggregate>)
+    matches!(
+        types,
+        [DataType::Date
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::DateTime(_)]
+    )
+    .then(|| Box::new(UnsignedGroups::default()) as Box<dyn GroupAggregate>)
 }
 
 /** The first 64-key range of each group fits inline. Keep other ranges in one
@@ -493,14 +567,19 @@ struct DistinctGrid {
 
 /** Sample ownership of the 64 bit positions in a word. Each insertion still
  * verifies that its group owns that position before writing to a shared bitmap. */
-fn disjoint_masks(groups: usize, sample: impl Iterator<Item = Option<(u32, u64)>>) -> Option<Vec<u64>> {
+fn disjoint_masks(
+    groups: usize,
+    sample: impl Iterator<Item = Option<(u32, u64)>>,
+) -> Option<Vec<u64>> {
     let mut masks = vec![0; groups];
     let mut used = 0u64;
     for item in sample.take(512) {
         let (group, value) = item?;
         let bit = 1u64 << (value & 63);
         let mask = &mut masks[group as usize];
-        if used & bit != 0 && *mask & bit == 0 { return None; }
+        if used & bit != 0 && *mask & bit == 0 {
+            return None;
+        }
         *mask |= bit;
         used |= bit;
     }
@@ -510,28 +589,57 @@ fn disjoint_masks(groups: usize, sample: impl Iterator<Item = Option<(u32, u64)>
 impl DistinctGrid {
     /** Groups with disjoint low-bit patterns can share a word array. Every
      * later insert checks its mask, so a conflicting value stays in its own group. */
-    fn shared<T: Copy + Into<u64>>(groups: usize, base: u64, stride: usize, ids: &[u32], values: &[T]) -> Option<Self> {
-        if !(2..=64).contains(&groups) || stride > ids.len().saturating_mul(4).min(32768) { return None; }
-        let masks = disjoint_masks(groups, ids.iter().copied().zip(values.iter().copied())
-            .map(|(id, value)| Some((id, value.into()))))?;
+    fn shared<T: Copy + Into<u64>>(
+        groups: usize,
+        base: u64,
+        stride: usize,
+        ids: &[u32],
+        values: &[T],
+    ) -> Option<Self> {
+        if !(2..=64).contains(&groups) || stride > ids.len().saturating_mul(4).min(32768) {
+            return None;
+        }
+        let masks = disjoint_masks(
+            groups,
+            ids.iter()
+                .copied()
+                .zip(values.iter().copied())
+                .map(|(id, value)| Some((id, value.into()))),
+        )?;
         let aligned = base & !63;
         let stride = (stride + (base - aligned) as usize).next_multiple_of(64);
-        Some(Self { groups, base: aligned, stride, words: vec![0; stride], masks })
+        Some(Self {
+            groups,
+            base: aligned,
+            stride,
+            words: vec![0; stride],
+            masks,
+        })
     }
 
-    fn mask(&self, group: usize) -> u64 { self.masks.get(group).copied().unwrap_or(u64::MAX) }
+    fn mask(&self, group: usize) -> u64 {
+        self.masks.get(group).copied().unwrap_or(u64::MAX)
+    }
 
     fn start(&self, group: usize) -> usize {
-        if self.masks.is_empty() { group * self.stride } else { 0 }
+        if self.masks.is_empty() {
+            group * self.stride
+        } else {
+            0
+        }
     }
 
     /** Fill ordinary dense groups until a new group or an outlier needs sparse storage. */
     fn add_dense_prefix<T: Copy + Into<u64>>(&mut self, ids: &[u32], values: &[T]) -> usize {
-        if !self.masks.is_empty() { return 0; }
+        if !self.masks.is_empty() {
+            return 0;
+        }
         for (row, (&group, &value)) in ids.iter().zip(values).enumerate() {
             let value = value.into();
             let offset = (value >> 6).wrapping_sub(self.base);
-            if group as usize >= self.groups || offset >= self.stride as u64 { return row; }
+            if group as usize >= self.groups || offset >= self.stride as u64 {
+                return row;
+            }
             self.words[group as usize * self.stride + offset as usize] |= 1 << (value & 63);
         }
         ids.len().min(values.len())
@@ -551,7 +659,13 @@ impl UnsignedGroups {
     /** Switch to contiguous words once their bounded range is small compared
      * with the observed input. Each word moves out of sparse storage exactly once. */
     fn install_grid(&mut self, base: u64, stride: usize, slots: usize) {
-        let mut grid = DistinctGrid { base, stride, groups: self.groups(), words: vec![0; slots], masks: Vec::new() };
+        let mut grid = DistinctGrid {
+            base,
+            stride,
+            groups: self.groups(),
+            words: vec![0; slots],
+            masks: Vec::new(),
+        };
         for (group, (key, bits)) in self.first.iter_mut().enumerate() {
             if let Some(word) = grid.word(group as u32, *key) {
                 *word |= *bits;
@@ -570,12 +684,16 @@ impl UnsignedGroups {
                 }
             });
             let inline = &mut self.first[group as usize];
-            if inline.1 == 0 && let Some((&key, &bits)) = words.iter().next() {
+            if inline.1 == 0
+                && let Some((&key, &bits)) = words.iter().next()
+            {
                 *inline = (key, bits);
                 self.extra_counts[group as usize] -= u64::from(bits.count_ones());
                 words.remove(&key);
             }
-            if words.is_empty() { return false; }
+            if words.is_empty() {
+                return false;
+            }
             self.extra_slots += words.capacity();
             true
         });
@@ -592,7 +710,9 @@ impl UnsignedGroups {
             if let Some(target) = grid.word(group, base) {
                 *target |= bits & mask;
                 bits &= !mask;
-                if bits == 0 { return; }
+                if bits == 0 {
+                    return;
+                }
             }
         }
         self.insert_sparse_word(group, base, bits);
@@ -628,11 +748,15 @@ impl UnsignedGroups {
     fn count(&self, group: usize) -> u64 {
         let mut count = u64::from(self.first[group].1.count_ones())
             + self.extra_counts.get(group).copied().unwrap_or(0);
-        if let Some(grid) = &self.grid && group < grid.groups {
+        if let Some(grid) = &self.grid
+            && group < grid.groups
+        {
             let start = grid.start(group);
             let mask = grid.mask(group);
-            count += grid.words[start..start + grid.stride].iter()
-                .map(|word| u64::from((word & mask).count_ones())).sum::<u64>();
+            count += grid.words[start..start + grid.stride]
+                .iter()
+                .map(|word| u64::from((word & mask).count_ones()))
+                .sum::<u64>();
         }
         count
     }
@@ -658,13 +782,16 @@ impl UnsignedGroups {
         };
         let Some(&first) = values.first() else { return };
         if self.grid.is_none() && self.extra_slots >= self.next_grid_check {
-            let (min, max) = values.iter().fold((first, first), |(min, max), &v| (min.min(v), max.max(v)));
+            let (min, max) = values
+                .iter()
+                .fold((first, first), |(min, max), &v| (min.min(v), max.max(v)));
             let base = min.into() >> 6;
             let last = max.into() >> 6;
             if let Ok(stride) = usize::try_from(last - base + 1) {
                 if let Some(slots) = stride.checked_mul(self.groups())
                     && (slots <= ids.len().min(32768)
-                        || (self.extra_slots > 0 && slots <= self.extra_slots.saturating_mul(12).min(1 << 20)))
+                        || (self.extra_slots > 0
+                            && slots <= self.extra_slots.saturating_mul(12).min(1 << 20)))
                 {
                     self.install_grid(base, stride, slots);
                 } else if self.sparse_is_empty() {
@@ -673,7 +800,10 @@ impl UnsignedGroups {
             }
             self.next_grid_check = self.extra_slots.saturating_mul(2).max(ids.len());
         }
-        let done = self.grid.as_mut().map_or(0, |grid| grid.add_dense_prefix(ids, values));
+        let done = self
+            .grid
+            .as_mut()
+            .map_or(0, |grid| grid.add_dense_prefix(ids, values));
         for (&id, &value) in ids[done..].iter().zip(&values[done..]) {
             let value = value.into();
             self.insert_word(id, value >> 6, 1 << (value & 63));
@@ -694,7 +824,9 @@ impl GroupAggregate for UnsignedGroups {
         // A single dense word stays cheap as new groups arrive. Every appended
         // group is empty, so no existing inline or overflow bits need moving.
         if let Some(grid) = &mut self.grid
-            && grid.stride == 1 && grid.masks.is_empty() && grid.groups == old
+            && grid.stride == 1
+            && grid.masks.is_empty()
+            && grid.groups == old
             && groups <= 32_768
         {
             grid.words.resize(groups, 0);
@@ -733,14 +865,20 @@ impl GroupAggregate for UnsignedGroups {
         let other = other.as_any().downcast_ref::<Self>().ok_or_else(|| {
             coordinator_types::Error::internal("distinct group state types differ")
         })?;
-        if self.grid.is_none() && let Some(source) = &other.grid && source.masks.is_empty()
+        if self.grid.is_none()
+            && let Some(source) = &other.grid
+            && source.masks.is_empty()
             && let Some(slots) = source.stride.checked_mul(self.groups())
-            && slots <= (1 << 20) && slots <= source.words.len().saturating_mul(2)
+            && slots <= (1 << 20)
+            && slots <= source.words.len().saturating_mul(2)
         {
             self.install_grid(source.base, source.stride, slots);
         }
-        if self.grid.is_none() && let Some(source) = &other.grid && !source.masks.is_empty()
-            && self.groups() <= 64 && self.sparse_is_empty()
+        if self.grid.is_none()
+            && let Some(source) = &other.grid
+            && !source.masks.is_empty()
+            && self.groups() <= 64
+            && self.sparse_is_empty()
         {
             let mut masks = vec![0; self.groups()];
             let mut assigned = 0u64;
@@ -750,16 +888,26 @@ impl GroupAggregate for UnsignedGroups {
                     assigned |= mask;
                 }
             }
-            self.grid = Some(DistinctGrid { groups: masks.len(), base: source.base, stride: source.stride,
-                words: vec![0; source.stride], masks });
+            self.grid = Some(DistinctGrid {
+                groups: masks.len(),
+                base: source.base,
+                stride: source.stride,
+                words: vec![0; source.stride],
+                masks,
+            });
         }
         // With one common 64-value range per group, union is one word OR.
         // Verify that the source has no additional keys before taking this path.
         if let (Some(dest), Some(source)) = (&mut self.grid, &other.grid)
-            && dest.stride == 1 && source.stride == 1 && dest.base == source.base
-            && dest.masks.is_empty() && source.masks.is_empty()
-            && dest.groups == self.first.len() && source.groups == other.first.len()
-            && pairs.len() >= other.first.len().div_ceil(4) && other.sparse_is_empty()
+            && dest.stride == 1
+            && source.stride == 1
+            && dest.base == source.base
+            && dest.masks.is_empty()
+            && source.masks.is_empty()
+            && dest.groups == self.first.len()
+            && source.groups == other.first.len()
+            && pairs.len() >= other.first.len().div_ceil(4)
+            && other.sparse_is_empty()
         {
             for &(from, to) in pairs {
                 dest.words[to as usize] |= source.words[from as usize];
@@ -768,15 +916,21 @@ impl GroupAggregate for UnsignedGroups {
         }
         let mut copied = 0u64;
         if let (Some(dest), Some(source)) = (&mut self.grid, &other.grid)
-            && !dest.masks.is_empty() && !source.masks.is_empty()
-            && dest.base == source.base && dest.stride == source.stride
+            && !dest.masks.is_empty()
+            && !source.masks.is_empty()
+            && dest.base == source.base
+            && dest.stride == source.stride
         {
             for &(from, to) in pairs {
-                if let (Some(src), Some(dst)) = (source.masks.get(from as usize), dest.masks.get(to as usize)) {
+                if let (Some(src), Some(dst)) =
+                    (source.masks.get(from as usize), dest.masks.get(to as usize))
+                {
                     copied |= src & dst;
                 }
             }
-            for (target, &word) in dest.words.iter_mut().zip(&source.words) { *target |= word & copied; }
+            for (target, &word) in dest.words.iter_mut().zip(&source.words) {
+                *target |= word & copied;
+            }
         }
         for &(from, to) in pairs {
             if let Some(grid) = &other.grid
@@ -784,14 +938,25 @@ impl GroupAggregate for UnsignedGroups {
             {
                 let start = grid.start(from as usize);
                 let source = &grid.words[start..start + grid.stride];
-                let target_mask = self.grid.as_ref().and_then(|g| g.masks.get(to as usize)).copied().unwrap_or(0);
+                let target_mask = self
+                    .grid
+                    .as_ref()
+                    .and_then(|g| g.masks.get(to as usize))
+                    .copied()
+                    .unwrap_or(0);
                 let mask = grid.mask(from as usize) & !(copied & target_mask);
-                if let Some(dest) = &mut self.grid && (to as usize) < dest.groups
-                    && grid.masks.is_empty() && dest.masks.is_empty()
-                    && dest.base == grid.base && dest.stride == grid.stride
+                if let Some(dest) = &mut self.grid
+                    && (to as usize) < dest.groups
+                    && grid.masks.is_empty()
+                    && dest.masks.is_empty()
+                    && dest.base == grid.base
+                    && dest.stride == grid.stride
                 {
                     let first = to as usize * dest.stride;
-                    for (target, word) in dest.words[first..first + dest.stride].iter_mut().zip(source) {
+                    for (target, word) in dest.words[first..first + dest.stride]
+                        .iter_mut()
+                        .zip(source)
+                    {
                         *target |= word;
                     }
                 } else if mask != 0 {
@@ -813,12 +978,19 @@ impl GroupAggregate for UnsignedGroups {
     fn finalize(&mut self, group: usize, _: &mut dyn FnContext) -> Result<Value> {
         Ok(Value::UInt64(self.count(group)))
     }
-    fn numeric_results(&self, range: std::ops::Range<usize>) -> Option<coordinator_columns::ColumnBuffer> {
-        Some(coordinator_columns::ColumnBuffer::from_u64(range.map(|group| self.count(group)).collect()))
+    fn numeric_results(
+        &self,
+        range: std::ops::Range<usize>,
+    ) -> Option<coordinator_columns::ColumnBuffer> {
+        Some(coordinator_columns::ColumnBuffer::from_u64(
+            range.map(|group| self.count(group)).collect(),
+        ))
     }
     fn heap_bytes(&self) -> usize {
         self.first.capacity() * size_of::<(u64, u64)>()
-            + self.grid.as_ref().map_or(0, |grid| (grid.words.capacity() + grid.masks.capacity()) * size_of::<u64>())
+            + self.grid.as_ref().map_or(0, |grid| {
+                (grid.words.capacity() + grid.masks.capacity()) * size_of::<u64>()
+            })
             + self.extra_counts.capacity() * size_of::<u64>()
             + self.extra.capacity() * (size_of::<(u32, hashbrown::HashMap<u64, u64>)>() + 1)
             + self.extra_slots * (size_of::<(u64, u64)>() + 1)
@@ -837,7 +1009,10 @@ impl IntegerUniq {
     }
 
     fn count(&self) -> u64 {
-        self.words.values().map(|word| u64::from(word.count_ones())).sum()
+        self.words
+            .values()
+            .map(|word| u64::from(word.count_ones()))
+            .sum()
     }
 }
 
@@ -864,14 +1039,18 @@ impl AggregateAccumulator for IntegerUniq {
     ) -> Result<()> {
         use coordinator_columns::ColumnView;
         if let Some((left, a)) = args[0].buffer()
-            && let lhs = left.view() && lhs.nulls.is_none()
+            && let lhs = left.view()
+            && lhs.nulls.is_none()
             && let ColumnView::UInt64(first) = lhs.values
         {
             if args.len() == 1 {
-                if let Some(values) = a.contiguous(first) && values.len() >= 256 {
-                    let (low, high) = values.iter().copied().fold((u64::MAX, 0), |(lo, hi), n| {
-                        (lo.min(n), hi.max(n))
-                    });
+                if let Some(values) = a.contiguous(first)
+                    && values.len() >= 256
+                {
+                    let (low, high) = values
+                        .iter()
+                        .copied()
+                        .fold((u64::MAX, 0), |(lo, hi), n| (lo.min(n), hi.max(n)));
                     let base = low >> 6;
                     let span = (high >> 6) - base + 1;
                     if span <= values.len().div_ceil(4).min(4096) as u64 {
@@ -882,16 +1061,21 @@ impl AggregateAccumulator for IntegerUniq {
                             words[((value >> 6) - base) as usize] |= 1 << (value & 63);
                         }
                         for (offset, bits) in words.into_iter().enumerate() {
-                            if bits != 0 { *self.words.entry((0, base + offset as u64)).or_default() |= bits; }
+                            if bits != 0 {
+                                *self.words.entry((0, base + offset as u64)).or_default() |= bits;
+                            }
                         }
                         return Ok(());
                     }
                 }
-                for row in 0..args[0].len() { self.insert(first[a.source_row(row)], 0); }
+                for row in 0..args[0].len() {
+                    self.insert(first[a.source_row(row)], 0);
+                }
                 return Ok(());
             }
             if let Some((right, b)) = args[1].buffer()
-                && let rhs = right.view() && rhs.nulls.is_none()
+                && let rhs = right.view()
+                && rhs.nulls.is_none()
                 && let ColumnView::UInt16(second) = rhs.values
             {
                 for row in 0..args[0].len() {
@@ -923,7 +1107,9 @@ impl AggregateAccumulator for IntegerUniq {
         if self.words.len() < other.words.len() {
             std::mem::swap(&mut self.words, &mut other.words);
         }
-        for (key, bits) in other.words.drain() { *self.words.entry(key).or_default() |= bits; }
+        for (key, bits) in other.words.drain() {
+            *self.words.entry(key).or_default() |= bits;
+        }
         true
     }
     fn finalize(&mut self, _: &mut dyn FnContext) -> Result<Value> {
@@ -943,8 +1129,12 @@ impl AggregateAccumulator for IntegerUniq {
                     out.extend_from_slice(&first.to_le_bytes());
                 } else {
                     for (ty, value) in self.types.iter().zip([first, second]) {
-                        coordinator_fileformat::value_codec::write_value(ty, &Value::UInt64(value), out)
-                            .map_err(in_state)?;
+                        coordinator_fileformat::value_codec::write_value(
+                            ty,
+                            &Value::UInt64(value),
+                            out,
+                        )
+                        .map_err(in_state)?;
                     }
                 }
                 remaining &= remaining - 1;
@@ -1189,7 +1379,9 @@ struct ArgExtremumKernel {
 
 impl AggregateKernel for ArgExtremumKernel {
     fn dense_group_aggregate(&self) -> Option<Box<dyn GroupAggregate>> {
-        let DataType::Tuple(tuple) = &self.key else { return None };
+        let DataType::Tuple(tuple) = &self.key else {
+            return None;
+        };
         Some(Box::new(tuple_extremum::Groups::new(self, tuple.clone())))
     }
 
@@ -1351,7 +1543,9 @@ impl ArgExtremumAcc {
                 RowSelection::Range { start, end } => Some(&values[*start as usize..*end as usize]),
                 RowSelection::Indices(_) => None,
             };
-            if let Some(dense) = dense && dense.len() >= 64 {
+            if let Some(dense) = dense
+                && dense.len() >= 64
+            {
                 // Independent partial extrema remove the row-by-row dependency. Locate
                 // the first equal value afterwards so ties preserve the input order.
                 let extreme = if self.max {
@@ -1395,9 +1589,14 @@ fn dense_extreme(values: &[f64], initial: f64, combine: impl Fn(f64, f64) -> f64
     let mut lanes = [initial; 8];
     let mut chunks = values.chunks_exact(lanes.len());
     for chunk in &mut chunks {
-        for (lane, &v) in lanes.iter_mut().zip(chunk) { *lane = combine(*lane, v); }
+        for (lane, &v) in lanes.iter_mut().zip(chunk) {
+            *lane = combine(*lane, v);
+        }
     }
-    lanes.into_iter().chain(chunks.remainder().iter().copied()).fold(initial, combine)
+    lanes
+        .into_iter()
+        .chain(chunks.remainder().iter().copied())
+        .fold(initial, combine)
 }
 
 impl AggregateAccumulator for ArgExtremumAcc {

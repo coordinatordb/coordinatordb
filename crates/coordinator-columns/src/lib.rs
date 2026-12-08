@@ -121,7 +121,9 @@ mod streams;
 
 pub use binary_blocks::{BinaryBlockDecoder, BinaryBlockWriter};
 pub use block::{Block, BlockSchema, Column, RowSelection};
-pub use buffer::{CodesView, ColumnBuffer, ColumnView, ColumnViewWithNulls, OffsetsView, StringCycle};
+pub use buffer::{
+    CodesView, ColumnBuffer, ColumnView, ColumnViewWithNulls, OffsetsView, StringCycle,
+};
 pub use coordinator_types::value_bytes;
 pub use qbit::approximate_qbit;
 

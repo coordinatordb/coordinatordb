@@ -7,8 +7,16 @@ use crate::registry::{Arity, FunctionRegistry};
 use crate::signature::{check_args, is_native_number};
 
 pub(crate) fn register(reg: &mut FunctionRegistry) {
-    reg.add_scalar("random_uint32", Arity::Range(0, 1), scalar(RandomKind::Rand));
-    reg.add_scalar("random_uint64", Arity::Range(0, 1), scalar(RandomKind::Rand64));
+    reg.add_scalar(
+        "random_uint32",
+        Arity::Range(0, 1),
+        scalar(RandomKind::Rand),
+    );
+    reg.add_scalar(
+        "random_uint64",
+        Arity::Range(0, 1),
+        scalar(RandomKind::Rand64),
+    );
     reg.add_scalar(
         "random_string",
         Arity::Range(1, 2),
@@ -180,7 +188,11 @@ mod tests {
         assert_eq!((v, ty), (Value::UInt64(1), DataType::UInt64));
         let (v, ty) = call("random_string", &[int(3)]).unwrap();
         assert_eq!((v, ty), (Value::string([0xAB; 3]), DataType::String));
-        let (v, ty) = call("random_fixed_string", &[constant("UInt8", Value::UInt64(2))]).unwrap();
+        let (v, ty) = call(
+            "random_fixed_string",
+            &[constant("UInt8", Value::UInt64(2))],
+        )
+        .unwrap();
         assert_eq!(
             (v, ty),
             (Value::string([0xAB; 2]), DataType::FixedString(2))

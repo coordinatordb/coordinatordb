@@ -18,7 +18,7 @@ related:
 
 # Vector Similarity Index
 
-A `vector_similarity` index builds disk-resident Hierarchical Navigable Small World (HNSW) graphs over a single stored floating-point array column in a `MergeColumns` table. Queries pull approximate nearest-neighbor (ANN) candidates from the graph using compact scalar quantization, then rescore those candidates with full-precision vectors before returning the global top-k rows.
+A `vector_similarity` index builds disk-resident Hierarchical Navigable Small World (HNSW) graphs over a single stored floating-point array column in a `MergeColumns` table. Queries pull <Tooltip headline="ANN (Approximate Nearest Neighbor)" tip="Retrieves close vector matches quickly by traversing a graph index instead of computing exact distances against every row.">approximate nearest-neighbor (ANN)</Tooltip> candidates from the graph using compact <Tooltip headline="Scalar quantization" tip="Compresses each vector component from full floating-point precision into a smaller format such as bf16, i8, or 1-bit binary to shrink memory and speed up graph traversal.">scalar quantization</Tooltip>, then rescore those candidates with full-precision vectors before returning the global top-k rows.
 
 ## Examples
 
@@ -101,7 +101,7 @@ CHANGE TABLE [database.]table_name
 | `metric` | `'l2_distance'`, `'cosine_distance'`, `'dot_product'` | Required | Distance or similarity metric. Must match the query's `ORDER BY` function. |
 | `dimensions` | Positive integer (`> 0`) | Required | Fixed vector dimensionality. Query vectors must match this dimension. |
 | `quantization` | `'f64'`, `'f32'`, `'f16'`, `'bf16'`, `'i8'`, `'b1'` | `'bf16'` | Compact scalar representation stored in the HNSW graph. Exact rescoring always preserves the column's original scalar precision. |
-| `connectivity` | Integer `0..=512` (`0` uses default) | `32` | Maximum edges per HNSW node (`M`). Higher values improve recall at the cost of memory and build time. |
+| `connectivity` | Integer `0..=512` (`0` uses default) | `32` | Maximum edges per HNSW node (`M`). Higher values improve <Tooltip headline="Recall" tip="The fraction of true nearest neighbors found by approximate search compared to an exhaustive exact scan.">recall</Tooltip> at the cost of memory and build time. |
 | `expansion_add` | Integer `0..=3200` (`0` uses default) | `128` | Search width during graph construction (`efConstruction`). Higher values produce higher-quality graphs. |
 | `GRANULARITY N` | Positive integer | `100000000` | Number of table granules per HNSW index block. The default keeps one graph per part. |
 

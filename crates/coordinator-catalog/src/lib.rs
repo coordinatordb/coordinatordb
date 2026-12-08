@@ -21,9 +21,8 @@ pub use constraints::{check_parent_available, check_source_available};
 pub use coordinator_sql::ProjectionAggregateKind;
 pub use def::{
     CheckDef, ColumnDef, ColumnExpression, ColumnTypeInference, ConstraintDefs, DictionaryDef,
-    ForeignKeyDef,
-    GeneratedColumn, IndexDef, IndexKeyInputs, NestedGroup, ProjectionAggregate, ProjectionDef,
-    SkippingIndex, SkippingIndexKind, TableDef, UniqueDef, ViewDef,
+    ForeignKeyDef, GeneratedColumn, IndexDef, IndexKeyInputs, NestedGroup, ProjectionAggregate,
+    ProjectionDef, SkippingIndex, SkippingIndexKind, TableDef, UniqueDef, ViewDef,
 };
 pub use drop_checks::expr_references_column;
 pub use show_create::{TableHome, TableText, column_default, view_as_select, view_create_query};

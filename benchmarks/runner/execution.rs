@@ -27,7 +27,9 @@ pub fn execute(client: &HttpClient, sql: &str, memory_query: Option<String>) -> 
                     for row in rows {
                         if let Some(object) = row.as_object() {
                             let memory = object.get("peak_memory_bytes").or_else(|| {
-                                (object.len() == 1).then(|| object.values().next()).flatten()
+                                (object.len() == 1)
+                                    .then(|| object.values().next())
+                                    .flatten()
                             });
                             if let Some(bytes) = memory.and_then(serde_json::Value::as_u64) {
                                 observed.store(true, Ordering::Release);

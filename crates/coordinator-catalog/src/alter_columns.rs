@@ -14,8 +14,7 @@ use std::collections::HashSet;
 use coordinator_sql::{
     ChangeCommand, ColumnConstraintKind, ColumnDef, ColumnPosition, CreateTable, CreateTableBody,
     IndexedColumnTarget, Layout, Statement, TableConstraintKind, TtlAction, format_change_command,
-    format_column_def,
-    format_create_table, format_expr, parse,
+    format_column_def, format_create_table, format_expr, parse,
 };
 use coordinator_types::{DataType, Error, ErrorCode, Result, split_nested_name};
 
@@ -718,13 +717,13 @@ pub(crate) fn apply_commands(
                         format!("Wrong column. Cannot find column `{}` to modify.", def.name),
                     ));
                 };
-                let adds_unique = def
-                    .constraints
-                    .iter()
-                    .any(|constraint| matches!(constraint.kind, ColumnConstraintKind::Unique))
-                    && !columns[index].constraints.iter().any(|constraint| {
-                        matches!(constraint.kind, ColumnConstraintKind::Unique)
-                    });
+                let adds_unique =
+                    def.constraints
+                        .iter()
+                        .any(|constraint| matches!(constraint.kind, ColumnConstraintKind::Unique))
+                        && !columns[index].constraints.iter().any(|constraint| {
+                            matches!(constraint.kind, ColumnConstraintKind::Unique)
+                        });
                 if adds_unique {
                     return Err(Error::new(
                         ErrorCode::UnsupportedFeature,

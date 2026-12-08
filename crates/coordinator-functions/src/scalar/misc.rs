@@ -92,7 +92,11 @@ pub(crate) fn register(reg: &mut FunctionRegistry) {
             numeric_predicate(c, a, NumericPredicate::NaN)
         }),
     );
-    reg.add_scalar("hex_encode", Arity::Exact(1), scalar_with(string_defaults, hex));
+    reg.add_scalar(
+        "hex_encode",
+        Arity::Exact(1),
+        scalar_with(string_defaults, hex),
+    );
     reg.add_scalar(
         "hex_decode",
         Arity::Exact(1),

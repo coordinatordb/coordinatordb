@@ -15,7 +15,7 @@ related:
 
 # Apache Arrow Formats
 
-CoordinatorDB supports both Apache Arrow IPC formats: seekable files (`arrow_file`) and incremental streams (`arrow_stream`). Both support input, output, automatic schema inference, column projection, and optional record-batch compression.
+CoordinatorDB supports both Apache <Tooltip headline="Arrow IPC" tip="Apache Arrow Inter-Process Communication: a standardized zero-copy binary format for exchanging columnar record batches across processes and languages.">Arrow IPC</Tooltip> formats: seekable files (`arrow_file`) and incremental streams (`arrow_stream`). Both support input, output, automatic schema inference, <Tooltip headline="Column projection" tip="Reads and decodes only the columns referenced by the SELECT query, skipping unselected columns in the file.">column projection</Tooltip>, and optional record-batch compression.
 
 | Format | Layout | Random Access | Appendable | HTTP `Content-Type` | Extension |
 |---|---|---|---|---|---|

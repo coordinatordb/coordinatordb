@@ -196,7 +196,11 @@ pub(super) fn register(reg: &mut FunctionRegistry) {
         Arity::Exact(1),
         standard_scalar(time_zone_offset),
     );
-    reg.add_scalar("to_timezone", Arity::Exact(2), standard_scalar(to_time_zone));
+    reg.add_scalar(
+        "to_timezone",
+        Arity::Exact(2),
+        standard_scalar(to_time_zone),
+    );
     reg.add_scalar(
         "to_unix_timestamp",
         Arity::Range(1, 2),

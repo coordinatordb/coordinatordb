@@ -17,7 +17,7 @@ related:
 
 # Bloom Filter Data Skipping Index
 
-A `bloom_filter([p])` data skipping index builds a compact probabilistic membership filter for each index block in a `MergeColumns` part. If the filter reports that a value is absent, no row in that block can match, so CoordinatorDB skips the block. If it reports a possible match (including a false positive at rate `p`), CoordinatorDB scans the block and runs the exact `WHERE` filter.
+A `bloom_filter([p])` data skipping index builds a compact probabilistic membership filter for each <Tooltip headline="Index block" tip="A group of consecutive granules within one data part summarized by a single entry of a data skipping index (sized by GRANULARITY).">index block</Tooltip> in a `MergeColumns` part. If the filter reports that a value is absent, no row in that block can match, so CoordinatorDB skips the block. If it reports a possible match (including a <Tooltip headline="False positive" tip="When a Bloom filter reports a value may exist in an index block even though it is absent; CoordinatorDB then scans that block and applies the exact WHERE predicate so results stay exact.">false positive</Tooltip> at rate `p`), CoordinatorDB scans the block and runs the exact `WHERE` filter.
 
 ## Examples
 
@@ -111,7 +111,7 @@ CHANGE TABLE [database.]table_name
 
 ## Accelerated predicates
 
-All Bloom filter lookups use SipHash-1-3 over canonically encoded keys under binary collation.
+All Bloom filter lookups use <Tooltip headline="SipHash-1-3" tip="A fast keyed pseudorandom hash function designed for short keys with strong resistance to hash-flooding collisions.">SipHash-1-3</Tooltip> over canonically encoded keys under binary collation.
 
 ### Scalar expressions
 

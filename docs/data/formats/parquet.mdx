@@ -15,7 +15,7 @@ related:
 
 # Parquet Format
 
-The `parquet` format reads and writes Apache Parquet files directly from SQL, the CLI, and the HTTP API. Reads push column projections down to the Parquet reader so unselected columns are skipped, and writes stream bounded row groups directly to the output sink.
+The `parquet` format reads and writes Apache Parquet files directly from SQL, the CLI, and the HTTP API. Reads push <Tooltip headline="Projection pushdown" tip="Forwards the query's required column list down to the Parquet reader so unselected column chunks are never read or decompressed.">column projections</Tooltip> down to the Parquet reader so unselected columns are skipped, and writes stream bounded <Tooltip headline="Row group" tip="A horizontal partition of rows inside a Parquet file that stores each column in its own contiguous, independently compressed chunk.">row groups</Tooltip> directly to the output sink.
 
 ## Quick examples
 

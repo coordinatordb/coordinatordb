@@ -113,7 +113,7 @@ When a row's column TTL expires, its value resets to the column's data-type defa
 
 - Every TTL expiration expression must evaluate to `Date`, `Date32`, `DateTime`, or `DateTime64` (optionally `Nullable`; `NULL` values never expire).
 - Constant TTL expressions are rejected: each expiration expression must reference at least one stored column.
-- TTL expressions, `WHERE` predicates, and rollup `SET` assignments must be deterministic (no clock functions such as `now()`, no random functions, and no subqueries) and must reference stored columns rather than `ALIAS` virtual columns.
+- TTL expressions, `WHERE` predicates, and rollup `SET` assignments must be deterministic (no clock functions such as `now()`, no random functions, and no subqueries) and must reference stored columns rather than <Tooltip headline="ALIAS column" tip="A virtual generated column evaluated at read time rather than stored on disk.">`ALIAS`</Tooltip> virtual columns.
 - In `GROUP BY` rollups, the grouping columns must be a nonempty prefix of the table's stored `PRIMARY KEY` columns in order. `SET` requires at least one aggregate assignment targeting a stored non-primary-key column; aggregate `FILTER` and `DISTINCT` are supported.
 - `Memory` tables cannot combine `TTL` with `UNIQUE` or `FOREIGN KEY` constraints, and reject `GROUP BY`, `TO DISK`, `TO VOLUME`, and `RECOMPRESS`.
 

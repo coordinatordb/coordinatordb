@@ -16,7 +16,7 @@ related:
 
 # Disks, Volumes, and Storage Policies
 
-CoordinatorDB can spread `MergeColumns` data parts across multiple local directories or mount points using disks, volumes, and storage policies. You can keep hot data on fast NVMe storage and let TTL rules move older parts onto larger, cheaper disks automatically.
+CoordinatorDB can spread `MergeColumns` <Tooltip headline="Data part" tip="A logical immutable, sorted directory of column files stored inside the data-N.cdb container files for a MergeColumns table.">data parts</Tooltip> across multiple local directories or mount points using disks, volumes, and storage policies. You can keep hot data on fast NVMe storage and let <Tooltip headline="TTL (Time-To-Live)" tip="Lifecycle rules that automatically move expired data parts to another disk or volume, recompress them, or delete expired rows.">TTL</Tooltip> rules move older parts onto larger, cheaper disks automatically.
 
 ## Concepts
 

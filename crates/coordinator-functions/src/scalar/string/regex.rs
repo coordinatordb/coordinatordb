@@ -13,7 +13,11 @@ pub(crate) fn register(reg: &mut FunctionRegistry) {
         standard_scalar(split_by_regexp),
     );
     reg.add_scalar("regex_extract", Arity::Exact(2), standard_scalar(extract));
-    reg.add_scalar("regex_extract_all", Arity::Exact(2), standard_scalar(extract_all));
+    reg.add_scalar(
+        "regex_extract_all",
+        Arity::Exact(2),
+        standard_scalar(extract_all),
+    );
     reg.add_scalar(
         "regex_extract_groups",
         Arity::Exact(2),
@@ -135,17 +139,37 @@ fn extract(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
 /** Extract a constant pattern directly into a string column, keeping matches
  * borrowed until their bytes are copied to the output. */
 pub(crate) fn extract_block(
-    call: &Call, types: &[DataType], args: &[coordinator_columns::Column], result: &DataType,
+    call: &Call,
+    types: &[DataType],
+    args: &[coordinator_columns::Column],
+    result: &DataType,
 ) -> Result<Option<coordinator_columns::Column>> {
-    if *result != DataType::String || !matches!(types, [DataType::String | DataType::FixedString(_), DataType::String | DataType::FixedString(_)])
-        || args[0].len() < 128 || !call.is_constant(1) { return Ok(None); }
-    let Some(regex) = compile(call, 1)? else { return Ok(None) };
+    if *result != DataType::String
+        || !matches!(
+            types,
+            [
+                DataType::String | DataType::FixedString(_),
+                DataType::String | DataType::FixedString(_)
+            ]
+        )
+        || args[0].len() < 128
+        || !call.is_constant(1)
+    {
+        return Ok(None);
+    }
+    let Some(regex) = compile(call, 1)? else {
+        return Ok(None);
+    };
     let read = args[0].string_reader();
     let out = coordinator_columns::ColumnBuffer::from_string_rows(args[0].len(), |row, output| {
         let text = String::from_utf8_lossy(read(row).expect("non-null regex input"));
-        if let Some(found) = regex.extract_first(&text) { output.extend_from_slice(found.as_bytes()); }
+        if let Some(found) = regex.extract_first(&text) {
+            output.extend_from_slice(found.as_bytes());
+        }
     });
-    Ok(Some(coordinator_columns::Column::new(std::sync::Arc::new(out))))
+    Ok(Some(coordinator_columns::Column::new(std::sync::Arc::new(
+        out,
+    ))))
 }
 
 fn extract_all(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
@@ -310,7 +334,10 @@ mod tests {
             "12"
         );
         assert_eq!(
-            strings(value("regex_extract_all", &[s("a12b34"), pattern("(\\d+)")])),
+            strings(value(
+                "regex_extract_all",
+                &[s("a12b34"), pattern("(\\d+)")]
+            )),
             ["12", "34"]
         );
         assert_eq!(
@@ -342,9 +369,12 @@ mod tests {
             ErrorCode::InvalidArgument
         );
         assert_eq!(
-            call("regex_extract", &[s("abc"), column("String", Value::string("a"))])
-                .unwrap_err()
-                .error_code(),
+            call(
+                "regex_extract",
+                &[s("abc"), column("String", Value::string("a"))]
+            )
+            .unwrap_err()
+            .error_code(),
             ErrorCode::IllegalTypeOfArgument
         );
         assert_eq!(

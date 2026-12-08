@@ -16,7 +16,7 @@ related:
 
 # Projections
 
-A `PROJECTION` stores an alternate sort order or pre-aggregated summary inside each `MergeColumns` data part. When a query matches a projection's filter, sort order, or `GROUP BY` and passes cost checks, CoordinatorDB reads the projection pages automatically and combines covered parts with base rows from older uncovered parts.
+A `PROJECTION` stores an alternate sort order or pre-aggregated summary inside each `MergeColumns` <Tooltip headline="Data part" tip="A logical immutable, sorted directory of column files stored inside the data-N.cdb container files for a MergeColumns table.">data part</Tooltip>. When a query matches a projection's filter, sort order, or `GROUP BY` and passes cost checks, CoordinatorDB reads the projection pages automatically and combines covered parts with base rows from older uncovered parts.
 
 ## Quick examples
 
@@ -86,7 +86,7 @@ Supported aggregate functions in projections:
 
 ## Allowed key and column types
 
-- Projection keys and aggregate inputs must be stored columns (not `ALIAS` virtual columns).
+- Projection keys and aggregate inputs must be stored columns (not <Tooltip headline="ALIAS column" tip="A virtual generated column evaluated at read time rather than stored on disk.">`ALIAS`</Tooltip> virtual columns).
 - Projection key columns must be non-`Nullable` and unique within the key list (duplicate key columns are rejected).
 - Supported key types (and `min`/`max` inputs) are `Int8` through `Int64`, `UInt8` through `UInt64`, `Date`, `Date32`, `DateTime`, `DateTime64`, `String`, and `FixedString(N)`.
 - Aggregate queries with `DISTINCT`, aggregate `FILTER`, non-binary collations, or predicates on non-projection columns fall back to scanning base table rows.

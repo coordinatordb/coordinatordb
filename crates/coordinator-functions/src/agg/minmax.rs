@@ -186,7 +186,6 @@ impl AggregateKernel for ExtremumKernel {
         self.arbitrary.is_none().then_some(self.max)
     }
 
-
     fn supports_ordered_runs(&self) -> bool {
         self.arbitrary.is_none() && self.collation == Collation::Binary
     }
@@ -211,13 +210,25 @@ impl AggregateKernel for ExtremumKernel {
 
     fn dense_group_aggregate(&self) -> Option<Box<dyn GroupAggregate>> {
         if self.arbitrary.is_none()
-            && matches!(self.ty, DataType::UInt8 | DataType::UInt16 | DataType::UInt32
-                | DataType::Date | DataType::DateTime(_))
+            && matches!(
+                self.ty,
+                DataType::UInt8
+                    | DataType::UInt16
+                    | DataType::UInt32
+                    | DataType::Date
+                    | DataType::DateTime(_)
+            )
         {
             return Some(if self.max {
-                Box::new(UnsignedExtrema::<true> { ty: self.ty.clone(), values: Vec::new() })
+                Box::new(UnsignedExtrema::<true> {
+                    ty: self.ty.clone(),
+                    values: Vec::new(),
+                })
             } else {
-                Box::new(UnsignedExtrema::<false> { ty: self.ty.clone(), values: Vec::new() })
+                Box::new(UnsignedExtrema::<false> {
+                    ty: self.ty.clone(),
+                    values: Vec::new(),
+                })
             });
         }
         let (nulls, wins) = if self.max {
@@ -246,7 +257,11 @@ struct UnsignedExtrema<const MAX: bool> {
 impl<const MAX: bool> UnsignedExtrema<MAX> {
     fn add(&mut self, group: u32, value: u64) {
         let slot = &mut self.values[group as usize];
-        *slot = if MAX { (*slot).max(value) } else { (*slot).min(value) };
+        *slot = if MAX {
+            (*slot).max(value)
+        } else {
+            (*slot).min(value)
+        };
     }
 
     fn step<T: Copy + Into<u64>>(&mut self, ids: &[u32], values: &[T], selection: &RowSelection) {
@@ -261,7 +276,13 @@ impl<const MAX: bool> UnsignedExtrema<MAX> {
         }
     }
 
-    fn runs<T: Copy + Ord + Into<u64>>(&mut self, ids: &[u32], bounds: &[u32], values: &[T], selection: &RowSelection) {
+    fn runs<T: Copy + Ord + Into<u64>>(
+        &mut self,
+        ids: &[u32],
+        bounds: &[u32],
+        values: &[T],
+        selection: &RowSelection,
+    ) {
         let dense = selection.contiguous(values);
         for (&id, bounds) in ids.iter().zip(bounds.windows(2)) {
             let range = bounds[0] as usize..bounds[1] as usize;
@@ -272,7 +293,9 @@ impl<const MAX: bool> UnsignedExtrema<MAX> {
                 let run = range.map(|i| values[selection.source_row(i)]);
                 if MAX { run.max() } else { run.min() }
             };
-            if let Some(value) = best { self.add(id, value.into()); }
+            if let Some(value) = best {
+                self.add(id, value.into());
+            }
         }
     }
 
@@ -283,12 +306,22 @@ impl<const MAX: bool> UnsignedExtrema<MAX> {
 }
 
 impl<const MAX: bool> GroupAggregate for UnsignedExtrema<MAX> {
-    fn as_any(&self) -> &dyn std::any::Any { self }
-    fn groups(&self) -> usize { self.values.len() }
-    fn add_groups(&mut self, count: usize) {
-        self.values.resize(self.groups() + count, if MAX { 0 } else { u64::MAX });
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
     }
-    fn step_groups_block(&mut self, ids: &[u32], args: &[Column], _: &mut dyn FnContext) -> Result<()> {
+    fn groups(&self) -> usize {
+        self.values.len()
+    }
+    fn add_groups(&mut self, count: usize) {
+        self.values
+            .resize(self.groups() + count, if MAX { 0 } else { u64::MAX });
+    }
+    fn step_groups_block(
+        &mut self,
+        ids: &[u32],
+        args: &[Column],
+        _: &mut dyn FnContext,
+    ) -> Result<()> {
         let column = &args[0];
         if let Some((buffer, selection)) = column.buffer() {
             match buffer.view().values {
@@ -299,17 +332,29 @@ impl<const MAX: bool> GroupAggregate for UnsignedExtrema<MAX> {
             }
         }
         for (row, &id) in ids.iter().enumerate() {
-            if let Some(value) = column.as_u64(row) { self.add(id, value); }
+            if let Some(value) = column.as_u64(row) {
+                self.add(id, value);
+            }
         }
         Ok(())
     }
     fn merge_from(&mut self, source: &dyn GroupAggregate, pairs: &[(u32, u32)]) -> Result<()> {
-        let source = source.as_any().downcast_ref::<Self>()
+        let source = source
+            .as_any()
+            .downcast_ref::<Self>()
             .ok_or_else(|| Error::internal("extremum group state types differ"))?;
-        for &(from, to) in pairs { self.add(to, source.values[from as usize]); }
+        for &(from, to) in pairs {
+            self.add(to, source.values[from as usize]);
+        }
         Ok(())
     }
-    fn step_runs(&mut self, ids: &[u32], bounds: &[u32], args: &[Column], _: &mut dyn FnContext) -> Result<()> {
+    fn step_runs(
+        &mut self,
+        ids: &[u32],
+        bounds: &[u32],
+        args: &[Column],
+        _: &mut dyn FnContext,
+    ) -> Result<()> {
         let column = &args[0];
         if let Some((buffer, selection)) = column.buffer() {
             match buffer.view().values {
@@ -321,7 +366,9 @@ impl<const MAX: bool> GroupAggregate for UnsignedExtrema<MAX> {
         }
         for (&id, span) in ids.iter().zip(bounds.windows(2)) {
             for row in span[0]..span[1] {
-                if let Some(value) = column.as_u64(row as usize) { self.add(id, value); }
+                if let Some(value) = column.as_u64(row as usize) {
+                    self.add(id, value);
+                }
             }
         }
         Ok(())
@@ -329,16 +376,24 @@ impl<const MAX: bool> GroupAggregate for UnsignedExtrema<MAX> {
     fn finalize(&mut self, group: usize, _: &mut dyn FnContext) -> Result<Value> {
         Ok(Value::UInt64(self.value(group)))
     }
-    fn numeric_results(&self, range: std::ops::Range<usize>) -> Option<coordinator_columns::ColumnBuffer> {
+    fn numeric_results(
+        &self,
+        range: std::ops::Range<usize>,
+    ) -> Option<coordinator_columns::ColumnBuffer> {
         use coordinator_columns::ColumnBuffer;
         let values = range.map(|i| self.value(i));
         match &self.ty {
             DataType::Date => Some(ColumnBuffer::from_dates(values.map(|v| v as u16).collect())),
-            DataType::DateTime(zone) => Some(ColumnBuffer::from_datetime(values.map(|v| v as u32).collect(), zone.clone())),
+            DataType::DateTime(zone) => Some(ColumnBuffer::from_datetime(
+                values.map(|v| v as u32).collect(),
+                zone.clone(),
+            )),
             ty => ColumnBuffer::from_unsigned(ty, values.collect()).ok(),
         }
     }
-    fn heap_bytes(&self) -> usize { self.values.capacity() * size_of::<u64>() }
+    fn heap_bytes(&self) -> usize {
+        self.values.capacity() * size_of::<u64>()
+    }
 }
 
 struct ExtremumGroups {
@@ -356,11 +411,19 @@ impl ExtremumGroups {
     fn float_runs<const MAX: bool>(&mut self, ids: &[u32], bounds: &[u32], values: &[f64]) {
         let better = |best: f64, next: f64| {
             let wins = if MAX { next > best } else { next < best };
-            if wins || (best.is_nan() && !next.is_nan()) { next } else { best }
+            if wins || (best.is_nan() && !next.is_nan()) {
+                next
+            } else {
+                best
+            }
         };
         for (&id, span) in ids.iter().zip(bounds.windows(2)) {
             let run = &values[span[0] as usize..span[1] as usize];
-            if let Some(value) = run.iter().copied().reduce(if MAX { f64::max } else { f64::min }) {
+            if let Some(value) = run
+                .iter()
+                .copied()
+                .reduce(if MAX { f64::max } else { f64::min })
+            {
                 // Native extrema can reduce independent lanes. Recover the first
                 // representation only when equal values can have different bits.
                 let value = if value == 0.0 {
@@ -380,20 +443,31 @@ impl ExtremumGroups {
     }
 
     /** Keep the first value on ties, including signed zeros and groups of NaNs. */
-    fn step_float<const MAX: bool>(&mut self, ids: &[u32], values: &[f64], positions: &RowSelection) {
+    fn step_float<const MAX: bool>(
+        &mut self,
+        ids: &[u32],
+        values: &[f64],
+        positions: &RowSelection,
+    ) {
         let mut add = |group: u32, value: f64| {
             let slot = &mut self.best[group as usize];
             if let Some(Value::Float64(best)) = slot {
                 let wins = if MAX { value > *best } else { value < *best };
-                if wins || (best.is_nan() && !value.is_nan()) { *best = value; }
+                if wins || (best.is_nan() && !value.is_nan()) {
+                    *best = value;
+                }
             } else {
                 *slot = Some(Value::Float64(value));
             }
         };
         if let Some(values) = positions.contiguous(values) {
-            for (&group, &value) in ids.iter().zip(values) { add(group, value); }
+            for (&group, &value) in ids.iter().zip(values) {
+                add(group, value);
+            }
         } else {
-            for (row, &group) in ids.iter().enumerate() { add(group, values[positions.source_row(row)]); }
+            for (row, &group) in ids.iter().enumerate() {
+                add(group, values[positions.source_row(row)]);
+            }
         }
     }
 
@@ -502,7 +576,8 @@ impl GroupAggregate for ExtremumGroups {
         args: &[coordinator_columns::Column],
         _: &mut dyn FnContext,
     ) -> Result<()> {
-        if self.arbitrary.is_none() && self.ty == DataType::Float64
+        if self.arbitrary.is_none()
+            && self.ty == DataType::Float64
             && let Some((buffer, selection)) = args[0].buffer()
             && let view = buffer.view()
             && view.nulls.is_none()
@@ -568,11 +643,20 @@ impl GroupAggregate for ExtremumGroups {
 
     fn heap_bytes(&self) -> usize {
         let inline = self.best.capacity() * std::mem::size_of::<Option<Value>>();
-        if matches!(self.ty, DataType::Int64 | DataType::Float64 | DataType::UInt16
-            | DataType::UInt32 | DataType::UInt64 | DataType::Date | DataType::DateTime(_)) {
+        if matches!(
+            self.ty,
+            DataType::Int64
+                | DataType::Float64
+                | DataType::UInt16
+                | DataType::UInt32
+                | DataType::UInt64
+                | DataType::Date
+                | DataType::DateTime(_)
+        ) {
             return inline;
         }
-        inline + self
+        inline
+            + self
                 .best
                 .iter()
                 .flatten()

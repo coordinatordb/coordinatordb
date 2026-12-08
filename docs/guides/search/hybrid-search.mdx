@@ -18,7 +18,7 @@ related:
 
 # Hybrid Search with Reciprocal Rank Fusion
 
-Hybrid search combines lexical matching (`bm25()`) and semantic vector similarity (`cosine_distance()`, `l2_distance()`, or `dot_product()`) so queries retrieve exact keyword matches alongside conceptually similar documents.
+Hybrid search combines lexical matching (<Tooltip headline="BM25" tip="Best Matching 25: a probabilistic text relevance ranking function weighting term frequency, inverse document frequency, and document length.">`bm25()`</Tooltip>) and semantic vector similarity (`cosine_distance()`, `l2_distance()`, or `dot_product()`) so queries retrieve exact keyword matches alongside conceptually similar documents.
 
 CoordinatorDB provides Reciprocal Rank Fusion (RRF) through the `rrf_score(rank[, rank_constant])` scalar function, so you can fuse two or more independently ranked candidate branches in standard SQL.
 
@@ -144,7 +144,7 @@ LIMIT 10;
 | 3 | 0.023809523809523808 |
 :::
 
-You can fuse more than two branches (for example, `title` BM25 + `body` BM25 + `embedding` HNSW) by adding more ranked CTEs to the `UNION ALL`.
+You can fuse more than two branches (for example, `title` BM25 + `body` BM25 + `embedding` <Tooltip headline="HNSW" tip="Hierarchical Navigable Small World: a multi-layer proximity graph index for fast approximate nearest-neighbor vector search.">HNSW</Tooltip>) by adding more ranked <Tooltip headline="CTE (Common Table Expression)" tip="A named temporary subquery declared in a WITH clause so complex multi-branch queries stay readable and modular.">CTEs</Tooltip> to the `UNION ALL`.
 
 ## Sizing candidate branches
 

@@ -41,10 +41,13 @@ CoordinatorDB's HTTP listener exposes a SQL endpoint at `/`, a health check at `
 
 Only two URL query parameters are accepted on `/`:
 
-| Parameter | Required | Description |
-| --- | --- | --- |
-| `query` | Optional | URL-encoded SQL statement (or `INSERT INTO <table> FORMAT <format>` prefix for streaming `POST` inserts). |
-| `database` | Optional | Target database for this request (defaults to `default`). |
+<ParamField query="query" type="string">
+  URL-encoded SQL statement (or `INSERT INTO <table> FORMAT <format>` prefix for streaming `POST` inserts).
+</ParamField>
+
+<ParamField query="database" type="string" default="default">
+  Target database for this request.
+</ParamField>
 
 Unknown or repeated query parameters return `400 Bad Request` (`INVALID_ARGUMENT`).
 

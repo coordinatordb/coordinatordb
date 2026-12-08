@@ -592,7 +592,9 @@ impl PartMeta {
                     if version >= 15 {
                         out.push(u8::from(column.bound_rows.is_some()));
                         if let Some(rows) = column.bound_rows {
-                            for row in rows { write_var_uint(row, &mut out); }
+                            for row in rows {
+                                write_var_uint(row, &mut out);
+                            }
                         }
                     }
                 }
@@ -930,21 +932,32 @@ impl PartMeta {
             for column in &mut meta.columns {
                 match read_byte(input)? {
                     0 => {}
-                    1 if matches!(column.ty, DataType::UInt64 | DataType::Int64 | DataType::Float64) => {
-                        let (bytes, tail) = input.split_at_checked(16)
+                    1 if matches!(
+                        column.ty,
+                        DataType::UInt64 | DataType::Int64 | DataType::Float64
+                    ) =>
+                    {
+                        let (bytes, tail) = input
+                            .split_at_checked(16)
                             .ok_or_else(|| Error::format("truncated numeric column bounds"))?;
                         *input = tail;
-                        let bounds = [u64::from_le_bytes(bytes[..8].try_into().unwrap()),
-                                      u64::from_le_bytes(bytes[8..].try_into().unwrap())];
+                        let bounds = [
+                            u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+                            u64::from_le_bytes(bytes[8..].try_into().unwrap()),
+                        ];
                         let valid = match column.ty {
                             DataType::UInt64 => bounds[0] <= bounds[1],
                             DataType::Int64 => (bounds[0] as i64) <= bounds[1] as i64,
                             _ => f64::from_bits(bounds[0]) <= f64::from_bits(bounds[1]),
                         };
-                        if !valid { return Err(Error::format("invalid numeric column bounds")); }
+                        if !valid {
+                            return Err(Error::format("invalid numeric column bounds"));
+                        }
                         // Earlier floating-point bounds do not record which signed zero was first.
-                        if version >= 14 || column.ty != DataType::Float64
-                            || bounds.iter().all(|&v| f64::from_bits(v) != 0.0) {
+                        if version >= 14
+                            || column.ty != DataType::Float64
+                            || bounds.iter().all(|&v| f64::from_bits(v) != 0.0)
+                        {
                             column.bounds = Some(bounds);
                         }
                         if version >= 15 {
@@ -953,11 +966,15 @@ impl PartMeta {
                                 1 => {
                                     let positions = [read_var_uint(input)?, read_var_uint(input)?];
                                     if positions.iter().any(|&r| r >= rows) {
-                                        return Err(Error::format("numeric extremum row outside part"));
+                                        return Err(Error::format(
+                                            "numeric extremum row outside part",
+                                        ));
                                     }
                                     column.bound_rows = Some(positions);
                                 }
-                                _ => return Err(Error::format("invalid numeric extremum row flag")),
+                                _ => {
+                                    return Err(Error::format("invalid numeric extremum row flag"));
+                                }
                             }
                         }
                     }
@@ -968,8 +985,10 @@ impl PartMeta {
         if version >= 16 {
             for column in &mut meta.columns {
                 let period = read_var_uint(input)?;
-                if period > MAX_CYCLE_ROWS as u64 || period > rows
-                    || (period != 0 && column.ty != DataType::String) {
+                if period > MAX_CYCLE_ROWS as u64
+                    || period > rows
+                    || (period != 0 && column.ty != DataType::String)
+                {
                     return Err(Error::format("invalid String cycle length"));
                 }
                 let mut available = MAX_CYCLE_BYTES;

@@ -373,20 +373,27 @@ impl<F: Builtin> ScalarKernel for Bound<F> {
     ) -> Result<Column> {
         // These byte transforms depend only on the first string when the remaining
         // arguments are constants. A gather can reference each converted phase.
-        if matches!(self.0.source().call.name.as_ref(), "to_fixed_string" | "right" | "lower" | "upper")
-            && args[0].data_type() == &DataType::String
+        if matches!(
+            self.0.source().call.name.as_ref(),
+            "to_fixed_string" | "right" | "lower" | "upper"
+        ) && args[0].data_type() == &DataType::String
             && args[1..].iter().all(|c| c.constant_value().is_some())
         {
             let mut output = ColumnBuffer::new(ty);
             let mut values = vec![Value::Null];
-            values.extend(args[1..].iter().map(|c| c.constant_value().expect("constant argument").clone()));
+            values.extend(
+                args[1..]
+                    .iter()
+                    .map(|c| c.constant_value().expect("constant argument").clone()),
+            );
             let mut convert = |bytes: &[u8]| {
                 values[0] = Value::string(bytes);
                 let index = output.len() as u32;
                 output.push(self.call(&values, ctx)?)?;
                 Ok(index)
             };
-            if let Some((buffer, coordinator_columns::RowSelection::Indices(indices))) = args[0].buffer()
+            if let Some((buffer, coordinator_columns::RowSelection::Indices(indices))) =
+                args[0].buffer()
                 && let Some(ranges) = indices.repeated_ranges()
             {
                 // Keep the same repetitions through nested string functions.
@@ -395,7 +402,9 @@ impl<F: Builtin> ScalarKernel for Bound<F> {
                 let mut mapped = Vec::with_capacity(ranges.len());
                 let mut start = 0;
                 for (range, repeats) in ranges {
-                    if *repeats == 0 || range.is_empty() { continue; }
+                    if *repeats == 0 || range.is_empty() {
+                        continue;
+                    }
                     for row in range.clone() {
                         convert(view.as_bytes(row as usize).expect("string input"))?;
                     }
@@ -403,10 +412,12 @@ impl<F: Builtin> ScalarKernel for Bound<F> {
                     mapped.push((start..end, *repeats));
                     start = end;
                 }
-                return Ok(Column::new(Arc::new(output)).selected(coordinator_columns::RowSelection::repeated(mapped)));
+                return Ok(Column::new(Arc::new(output))
+                    .selected(coordinator_columns::RowSelection::repeated(mapped)));
             }
             if let Some(indices) = args[0].map_string_cycles(|_, bytes| convert(bytes))? {
-                return Ok(Column::new(Arc::new(output)).selected(coordinator_columns::RowSelection::indices(indices)));
+                return Ok(Column::new(Arc::new(output))
+                    .selected(coordinator_columns::RowSelection::indices(indices)));
             }
         }
         if let Some(column) =

@@ -36,9 +36,12 @@ fn repeated_groups(ids: &[u32]) -> Option<impl ExactSizeIterator<Item = (usize, 
     }
     let repeats = (ids.len() / period) as u64;
     let tail = ids.len() % period;
-    Some(ids[..period].iter().enumerate().map(move |(position, &id)| {
-        (id as usize, repeats + u64::from(position < tail))
-    }))
+    Some(
+        ids[..period]
+            .iter()
+            .enumerate()
+            .map(move |(position, &id)| (id as usize, repeats + u64::from(position < tail))),
+    )
 }
 
 use self::state::read_flag;
@@ -248,12 +251,18 @@ impl GroupAggregate for SkipNullsGroups {
             && let Some((sums, counts)) = self.inner.float_totals()
         {
             fn accumulate<T: Copy + Into<f64>>(
-                values: &[T], nulls: &[u8], ids: &[u32], sums: &mut [f64],
-                mut counts: Option<&mut [u64]>, seen: &mut [bool],
+                values: &[T],
+                nulls: &[u8],
+                ids: &[u32],
+                sums: &mut [f64],
+                mut counts: Option<&mut [u64]>,
+                seen: &mut [bool],
             ) {
                 // For a small average state, its counts already record which groups
                 // received a value. Update presence once per group after the block.
-                if seen.len() <= ids.len() / 4 && let Some(counts) = counts.as_deref_mut() {
+                if seen.len() <= ids.len() / 4
+                    && let Some(counts) = counts.as_deref_mut()
+                {
                     for ((&group, &flag), &value) in ids.iter().zip(nulls).zip(values) {
                         if flag == 0 {
                             let group = group as usize;
@@ -279,11 +288,25 @@ impl GroupAggregate for SkipNullsGroups {
             }
             match view.values {
                 coordinator_columns::ColumnView::Float64(values) => {
-                    accumulate(selection.contiguous(values).expect("contiguous flags"), nulls, group_ids, sums, counts, &mut self.seen);
+                    accumulate(
+                        selection.contiguous(values).expect("contiguous flags"),
+                        nulls,
+                        group_ids,
+                        sums,
+                        counts,
+                        &mut self.seen,
+                    );
                     return Ok(());
                 }
                 coordinator_columns::ColumnView::Float32(values) => {
-                    accumulate(selection.contiguous(values).expect("contiguous flags"), nulls, group_ids, sums, counts, &mut self.seen);
+                    accumulate(
+                        selection.contiguous(values).expect("contiguous flags"),
+                        nulls,
+                        group_ids,
+                        sums,
+                        counts,
+                        &mut self.seen,
+                    );
                     return Ok(());
                 }
                 _ => {}
@@ -291,7 +314,9 @@ impl GroupAggregate for SkipNullsGroups {
         }
         if all_present(args, &self.nullable) {
             self.inner.step_groups_block(group_ids, args, ctx)?;
-            for &group in group_ids { self.seen[group as usize] = true; }
+            for &group in group_ids {
+                self.seen[group as usize] = true;
+            }
             return Ok(());
         }
         let mut indices = Vec::with_capacity(group_ids.len());
@@ -352,16 +377,25 @@ struct SkipNullsAcc {
 /** Dense values with an empty validity map can pass directly to the inner aggregate. */
 fn all_present(args: &[coordinator_columns::Column], nullable: &[bool]) -> bool {
     args.iter().zip(nullable).all(|(column, &check)| {
-        if !check { return true; }
-        if let Some(value) = column.constant_value() { return !value.is_null(); }
+        if !check {
+            return true;
+        }
+        if let Some(value) = column.constant_value() {
+            return !value.is_null();
+        }
         column.buffer().is_some_and(|(buffer, selection)| {
             use coordinator_columns::{ColumnView, RowSelection};
             let view = buffer.view();
-            if matches!(view.values, ColumnView::Dictionary { .. } | ColumnView::Values(_)) {
+            if matches!(
+                view.values,
+                ColumnView::Dictionary { .. } | ColumnView::Values(_)
+            ) {
                 return false;
             }
             view.nulls.is_none_or(|flags| match selection {
-                RowSelection::Range { start, end } => flags[*start as usize..*end as usize].iter().all(|&v| v == 0),
+                RowSelection::Range { start, end } => flags[*start as usize..*end as usize]
+                    .iter()
+                    .all(|&v| v == 0),
                 _ => flags.iter().all(|&v| v == 0),
             })
         })
@@ -370,26 +404,42 @@ fn all_present(args: &[coordinator_columns::Column], nullable: &[bool]) -> bool 
 
 /** Visit logical rows in input order after applying the aggregate's null checks. */
 fn for_each_present(
-    args: &[coordinator_columns::Column], nullable: &[bool], rows: usize, mut keep: impl FnMut(usize),
+    args: &[coordinator_columns::Column],
+    nullable: &[bool],
+    rows: usize,
+    mut keep: impl FnMut(usize),
 ) {
     use coordinator_columns::ColumnView;
-    if let ([arg], [true]) = (args, nullable) && let Some((buffer, selection)) = arg.buffer()
-        && let view = buffer.view() && let Some(flags) = view.nulls
-        && !matches!(view.values, ColumnView::Values(_) | ColumnView::Dictionary { .. })
+    if let ([arg], [true]) = (args, nullable)
+        && let Some((buffer, selection)) = arg.buffer()
+        && let view = buffer.view()
+        && let Some(flags) = view.nulls
+        && !matches!(
+            view.values,
+            ColumnView::Values(_) | ColumnView::Dictionary { .. }
+        )
     {
         if let Some(flags) = selection.contiguous(flags) {
             for (row, &flag) in flags.iter().enumerate() {
-                if flag == 0 { keep(row); }
+                if flag == 0 {
+                    keep(row);
+                }
             }
         } else {
             for row in 0..rows {
-                if flags[selection.source_row(row)] == 0 { keep(row); }
+                if flags[selection.source_row(row)] == 0 {
+                    keep(row);
+                }
             }
         }
         return;
     }
     for row in 0..rows {
-        if !args.iter().zip(nullable).any(|(arg, &check)| check && arg.is_null(row)) {
+        if !args
+            .iter()
+            .zip(nullable)
+            .any(|(arg, &check)| check && arg.is_null(row))
+        {
             keep(row);
         }
     }

@@ -318,7 +318,9 @@ impl LoadedTextIndex {
                 .last()
                 .is_some_and(|document: &LoadedDocument| document.row >= row)
             {
-                return Err(Error::format("duplicate or unordered full-text document row"));
+                return Err(Error::format(
+                    "duplicate or unordered full-text document row",
+                ));
             }
             documents.push(LoadedDocument {
                 row,
@@ -360,8 +362,7 @@ impl LoadedTextIndex {
                 .iter()
                 .map(|document| std::mem::size_of_val(document.terms.as_ref()))
                 .sum::<usize>()
-            + self.term_ids.capacity()
-                * std::mem::size_of::<(std::ptr::NonNull<String>, u32)>()
+            + self.term_ids.capacity() * std::mem::size_of::<(std::ptr::NonNull<String>, u32)>()
             + self
                 .term_ids
                 .keys()
@@ -399,7 +400,9 @@ impl LoadedTextIndex {
     #[inline]
     fn document(&self, row: u64) -> Option<&LoadedDocument> {
         let first = self.documents.first()?.row;
-        if let Some(position) = row.checked_sub(first).and_then(|row| usize::try_from(row).ok())
+        if let Some(position) = row
+            .checked_sub(first)
+            .and_then(|row| usize::try_from(row).ok())
             && let Some(document) = self.documents.get(position)
             && document.row == row
         {
@@ -425,9 +428,8 @@ impl LoadedTextIndex {
             .into_iter()
             .map(|term| {
                 let documents = stats.frequencies.get(&term).copied().unwrap_or(0) as f64;
-                let inverse = (1.0 + (stats.documents as f64 - documents + 0.5)
-                    / (documents + 0.5))
-                    .ln();
+                let inverse =
+                    (1.0 + (stats.documents as f64 - documents + 0.5) / (documents + 0.5)).ln();
                 QueryTerm {
                     id: self.term_ids.get(&term).copied(),
                     inverse,
@@ -511,8 +513,7 @@ fn score(
             if frequency == 0.0 {
                 return 0.0;
             }
-            term.inverse * frequency * (def.k1 + 1.0)
-                / (frequency + def.k1 * length_normalizer)
+            term.inverse * frequency * (def.k1 + 1.0) / (frequency + def.k1 * length_normalizer)
         })
         .sum()
 }

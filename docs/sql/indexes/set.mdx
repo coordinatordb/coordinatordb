@@ -16,7 +16,7 @@ related:
 
 # Set Data Skipping Index
 
-A `set(N)` data skipping index stores up to `N` distinct encoded values of an expression for each index block in a `MergeColumns` part. At query time, CoordinatorDB binary-searches the sorted set in each block and skips blocks that cannot satisfy equality or `IN` filters.
+A `set(N)` data skipping index stores up to `N` distinct encoded values of an expression for each <Tooltip headline="Index block" tip="A group of consecutive granules within one data part summarized by a single entry of a data skipping index (sized by GRANULARITY).">index block</Tooltip> in a `MergeColumns` part. At query time, CoordinatorDB binary-searches the sorted set in each block and skips blocks that cannot satisfy equality or `IN` filters.
 
 ## Examples
 
@@ -88,7 +88,7 @@ CHANGE TABLE [database.]table_name
 
 When an index block holds at most `N` distinct values (or any count when `N = 0`), CoordinatorDB encodes those keys in sorted order inside the block. Lookups binary-search the decoded block directly without allocating a per-query hash table.
 
-If a block contains more than `N` distinct values, its set saturates and CoordinatorDB discards it, storing only a single-byte overflow marker. Saturated blocks cannot be skipped, so queries scan them conservatively.
+If a block contains more than `N` distinct values, its set <Tooltip headline="Saturation (overflow)" tip="When an index block exceeds N distinct values, its value set is discarded and replaced by an overflow marker so queries scan that block conservatively without skipping.">saturates</Tooltip> and CoordinatorDB discards it, storing only a single-byte overflow marker. Saturated blocks cannot be skipped, so queries scan them conservatively.
 
 During key encoding, CoordinatorDB normalizes floating-point `-0.0` to `0.0` and canonicalizes `NaN` payloads to preserve SQL equality semantics.
 

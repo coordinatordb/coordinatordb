@@ -130,7 +130,17 @@ fn delta(input: &[u8], width: usize, twice: bool) -> Result<Vec<u8>> {
 }
 
 fn undo_delta(input: &[u8], width: usize, twice: bool) -> Result<Vec<u8>> {
-    check_elements(Transform::new(if twice { TransformKind::DoubleDelta } else { TransformKind::Delta }, width as u8)?, input)?;
+    check_elements(
+        Transform::new(
+            if twice {
+                TransformKind::DoubleDelta
+            } else {
+                TransformKind::Delta
+            },
+            width as u8,
+        )?,
+        input,
+    )?;
     let count = input.len() / width;
     let mut out = vec![0; input.len()];
     let mask = mask(width);
@@ -152,10 +162,7 @@ fn undo_delta(input: &[u8], width: usize, twice: bool) -> Result<Vec<u8>> {
             let previous = read_uint(&out[(row - 1) * width..row * width]);
             let before = read_uint(&out[(row - 2) * width..(row - 1) * width]);
             let previous_delta = previous.wrapping_sub(before) & mask;
-            encoded
-                .wrapping_add(previous_delta)
-                .wrapping_add(previous)
-                & mask
+            encoded.wrapping_add(previous_delta).wrapping_add(previous) & mask
         };
         write_uint(value, width, &mut out[row * width..(row + 1) * width]);
     }
@@ -189,12 +196,19 @@ fn undo_t64(input: &[u8], width: usize) -> Result<Vec<u8>> {
         return Err(corrupt("invalid T64 header"));
     }
     let stored = input[1] as usize;
-    if stored > 16 || (stored != 0 && input.len() <= 2 + width) || (input.len() - 2 - width) % stored.max(1) != 0 {
+    if stored > 16
+        || (stored != 0 && input.len() <= 2 + width)
+        || (input.len() - 2 - width) % stored.max(1) != 0
+    {
         return Err(corrupt("invalid T64 payload length"));
     }
     let base = read_uint(&input[2..2 + width]);
     let payload = &input[2 + width..];
-    let count = if stored == 0 { 0 } else { payload.len() / stored };
+    let count = if stored == 0 {
+        0
+    } else {
+        payload.len() / stored
+    };
     let mut out = vec![0; count * width];
     for row in 0..count {
         let difference = read_uint(&payload[row * stored..(row + 1) * stored]);
@@ -284,10 +298,18 @@ mod tests {
             for value in values {
                 input.extend_from_slice(&value.to_le_bytes()[..width]);
             }
-            for kind in [TransformKind::Delta, TransformKind::DoubleDelta, TransformKind::T64] {
+            for kind in [
+                TransformKind::Delta,
+                TransformKind::DoubleDelta,
+                TransformKind::T64,
+            ] {
                 let transform = Transform::new(kind, width as u8).unwrap();
                 let encoded = encode(transform, &input).unwrap();
-                assert_eq!(decode(transform, &encoded).unwrap(), input, "{kind:?} width {width}");
+                assert_eq!(
+                    decode(transform, &encoded).unwrap(),
+                    input,
+                    "{kind:?} width {width}"
+                );
             }
         }
     }
@@ -295,7 +317,10 @@ mod tests {
     #[test]
     fn gorilla_preserves_float_bits_and_repeated_values() {
         for (width, values) in [
-            (4, vec![0u64, 0x8000_0000, 0x7fc0_0001, 0x7fc0_0001, 0xffff_ffff]),
+            (
+                4,
+                vec![0u64, 0x8000_0000, 0x7fc0_0001, 0x7fc0_0001, 0xffff_ffff],
+            ),
             (
                 8,
                 vec![

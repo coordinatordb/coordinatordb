@@ -1040,7 +1040,10 @@ fn memory_supports_lightweight_update_and_delete_across_restarts_and_constraints
         ["3|three", "11|eleven"]
     );
     assert_eq!(
-        rows(&mut reopened, "SELECT id, parent_id FROM children ORDER BY id"),
+        rows(
+            &mut reopened,
+            "SELECT id, parent_id FROM children ORDER BY id"
+        ),
         ["10|11"]
     );
 }

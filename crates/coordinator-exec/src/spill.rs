@@ -1,6 +1,6 @@
 use crate::memory::{MemoryTracker, Reservation};
-use coordinator_files::QueryIo;
 use coordinator_fileformat::{leb128, value_codec};
+use coordinator_files::QueryIo;
 use coordinator_functions::StatementCheck;
 use coordinator_types::{DataType, Error, Result, Value};
 use std::fs::{File, create_dir_all, remove_dir_all};

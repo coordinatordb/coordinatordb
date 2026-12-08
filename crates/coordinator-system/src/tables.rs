@@ -357,9 +357,7 @@ fn table_row(
         let mut total = parts.as_ref().map(|_| 0u64);
         for part in parts.iter().flatten().filter(|part| part.active) {
             match ctx.part_sizes(db, def, &part.name)? {
-                Some(sizes) => {
-                    total = total.map(|bytes| bytes + sizes.data_uncompressed_bytes)
-                }
+                Some(sizes) => total = total.map(|bytes| bytes + sizes.data_uncompressed_bytes),
                 None => total = None,
             }
         }

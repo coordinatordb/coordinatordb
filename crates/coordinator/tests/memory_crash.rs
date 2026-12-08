@@ -235,7 +235,8 @@ fn every_truncated_tail_offset_is_removed_and_the_journal_reused() {
 
     let mut zeroed = original;
     zeroed[second..].fill(0);
-    path.write(&zeroed).expect("zero the unfinished frame header");
+    path.write(&zeroed)
+        .expect("zero the unfinished frame header");
     let mut db = dir.open();
     assert_eq!(rows(&mut db), expected(false));
     assert_eq!(path.len().unwrap(), second as u64);

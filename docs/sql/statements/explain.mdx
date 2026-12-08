@@ -15,7 +15,7 @@ related:
 
 # EXPLAIN Statement
 
-The `EXPLAIN` statement displays how CoordinatorDB plans to execute a query, including scan inputs, primary-key and data skipping index granule pruning, projection usage, and vector or full-text search stages.
+The `EXPLAIN` statement displays how CoordinatorDB plans to execute a query, including scan inputs, primary-key and <Tooltip headline="Data skipping index" tip="An auxiliary index (minmax, set, bloom_filter, full_text, or vector_similarity) summarizing blocks of granules so non-matching blocks are skipped.">data skipping index</Tooltip> <Tooltip headline="Granule" tip="The smallest block of consecutive rows (default 8,192) that a MergeColumns scan can skip via the sparse primary key index.">granule</Tooltip> pruning, <Tooltip headline="Projection" tip="An alternate physical sort order or pre-aggregated summary stored inside each MergeColumns data part.">projection</Tooltip> usage, and vector or full-text search stages.
 
 ## Examples
 
@@ -96,7 +96,7 @@ You can also use `(EXPLAIN SELECT ...)` as a parenthesized subquery source insid
 | --- | --- |
 | Scan inputs and projections | Which table parts, projections, and columns are read |
 | Primary-key and skipping pruning | Candidate granules before and after each data skipping index, including granules that must be read because index blocks are absent or stale |
-| Vector search (`HNSW`) | Filter strategy (`auto`, `prefilter`, or `postfilter`), estimated filter selectivity, search rounds, approximate candidates, exact rescoring count, rows after post-filter, and selected materialization granules |
+| Vector search (`HNSW`) | Filter strategy (`auto`, `prefilter`, or `postfilter`), estimated filter <Tooltip headline="Selectivity" tip="The fraction of rows passing a WHERE filter; low selectivity (<= 1%) favors exact prefiltering over graph traversal.">selectivity</Tooltip>, search rounds, approximate candidates, exact rescoring count, rows after post-filter, and selected materialization granules |
 | `QBit` search | Selected bit-plane precision and candidate limit |
 | Full-text (`bm25`) and hybrid search | Candidate counts, post-filter survivors, materialization granules, and reciprocal-rank fusion (`Fusion: reciprocal rank`) |
 

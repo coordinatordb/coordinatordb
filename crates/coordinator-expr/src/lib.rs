@@ -43,14 +43,16 @@ pub use ir::{
 };
 
 pub use block_eval::{
-    constant_string_prefix, count_block_true, eval_block, eval_block_auto, eval_block_prewhere, expression_type, float_range,
+    constant_string_prefix, count_block_true, eval_block, eval_block_auto, eval_block_prewhere,
+    expression_type, float_range,
 };
 pub use context::{EvalContext, FnContext};
 
 pub use function::{
     AggregateAccumulator, AggregateCall, AggregateFunction, AggregateKernel, BoundAggregate,
-    BoundHigherOrder, BoundScalar, GenericGroupAggregate, GroupAggregate, HigherOrderArg, TupleExtremum,
-    HigherOrderKernel, LambdaBinder, ScalarFunction, ScalarKernel, SliceLength, SortKey, new_group_aggregate,
+    BoundHigherOrder, BoundScalar, GenericGroupAggregate, GroupAggregate, HigherOrderArg,
+    HigherOrderKernel, LambdaBinder, ScalarFunction, ScalarKernel, SliceLength, SortKey,
+    TupleExtremum, new_group_aggregate,
 };
 
 pub use pattern::{LikePattern, like_matches, like_prefix};

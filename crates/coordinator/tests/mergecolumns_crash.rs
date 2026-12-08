@@ -747,7 +747,11 @@ fn a_crash_while_a_part_is_removed_leaves_nothing_behind() {
     let table = test_paths::table_directories(&dir.0)
         .pop()
         .expect("one table directory");
-    table.join(&doomed).join("meta").remove_file().expect("remove meta");
+    table
+        .join(&doomed)
+        .join("meta")
+        .remove_file()
+        .expect("remove meta");
     let mut db = coordinator_engine::open(&dir.0).expect("reopen after the crash");
     assert_eq!(
         rows(&mut db, "SELECT k, v FROM t ORDER BY k"),

@@ -15,7 +15,7 @@ related:
 
 # Pre-Compression Transforms
 
-Pre-compression transforms rewrite sequences of fixed-width column values into byte patterns that compress better before an outer compression codec (`NONE`, `LZ4`, or `ZSTD`) runs. Every transform in CoordinatorDB is strictly lossless: floating-point bit patterns (including `-0.0` and NaN payloads) and integer boundary values round-trip identically.
+Pre-compression transforms rewrite sequences of fixed-width column values into byte patterns that compress better before an outer compression codec (`NONE`, `LZ4`, or `ZSTD`) runs. Every transform in CoordinatorDB is strictly lossless: floating-point bit patterns (including `-0.0` and <Tooltip headline="NaN payload" tip="The non-zero mantissa bits of an IEEE 754 Not-a-Number floating-point value, preserved bit-for-bit across lossless transforms.">NaN payloads</Tooltip>) and integer boundary values round-trip identically.
 
 ## Quick example
 
@@ -49,6 +49,6 @@ Because `T64` and `Gorilla` shrink payloads on their own, pairing them with `NON
 
 `Delta`, `DoubleDelta`, and `T64` support fixed-width columns of `1`, `2`, `4`, `8`, or `16` bytes: `Int8` through `Int128`, `UInt8` through `UInt128`, `Bool`, `Date`, `Date32`, `DateTime`, `DateTime64`, `Time`, `Time64`, `Interval` (8 bytes), `Decimal32`/`64`/`128`, `UUID`, `IPv4`, `IPv6`, `Enum8`, `Enum16`, `BFloat16`, `Float32`, `Float64`, and `FixedString(1|2|4|8|16)`. 32-byte fixed-width types (`Int256`, `UInt256`, `Decimal256`) are rejected by all transforms and can only use outer block compression codecs. `Gorilla` accepts any `4`- or `8`-byte fixed-width column (failing with `INVALID_DEFINITION` for other widths) and is designed for `Float32` and `Float64`.
 
-For `Nullable(T)` columns, transforms run on the value stream of `T`, while the null bitmap is compressed with the outer codec alone.
+For `Nullable(T)` columns, transforms run on the value stream of `T`, while the <Tooltip headline="Null bitmap" tip="A compact 1-bit-per-row mask stored alongside a Nullable column to record which rows are NULL.">null bitmap</Tooltip> is compressed with the outer codec alone.
 
 > When a column declares an explicit `CODEC(...)`, CoordinatorDB runs that transform chain and outer codec instead of automatic numeric progression packing.

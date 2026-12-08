@@ -539,14 +539,21 @@ fn correlated_memo_key(
 }
 
 /** Probe numeric membership sets without materializing individual scalar values. */
-fn membership_column(set: &InSet, probe: &Column, negated: bool, ty: &DataType) -> Result<Option<Column>> {
+fn membership_column(
+    set: &InSet,
+    probe: &Column,
+    negated: bool,
+    ty: &DataType,
+) -> Result<Option<Column>> {
     if matches!(set, InSet::Generic(_)) {
         return Ok(None);
     }
     if *ty == DataType::UInt8 {
-        let mask = set.membership_mask(probe, negated).unwrap_or_else(|| (0..probe.len())
-            .map(|r| u8::from(set.contains_column(probe, r).unwrap_or(false) != negated))
-            .collect());
+        let mask = set.membership_mask(probe, negated).unwrap_or_else(|| {
+            (0..probe.len())
+                .map(|r| u8::from(set.contains_column(probe, r).unwrap_or(false) != negated))
+                .collect()
+        });
         return Ok(Some(Column::new(std::sync::Arc::new(
             ColumnBuffer::from_u8(ty, mask)?,
         ))));
@@ -636,13 +643,24 @@ impl PreparedSubquery {
     pub(crate) fn shared_set(env: Env<'_>, sub: &SubPlan, rt: &mut Runtime) -> Self {
         let result = in_set_key(sub).and_then(|key| {
             let (set, held) = materialize_in_set(env, sub, key, &[], rt)?;
-            Ok(Self::In { set, _held: Some(held), collation: key.collations[0] })
+            Ok(Self::In {
+                set,
+                _held: Some(held),
+                collation: key.collations[0],
+            })
         });
         result.unwrap_or_else(Self::FailedSet)
     }
 
-    pub(crate) fn contains_column(&self, probe: &Column, negated: bool, ty: &DataType) -> Result<Option<Column>> {
-        if probe.len() == 0 || (probe.data_type().holds_null() && (0..probe.len()).all(|i| probe.is_null(i))) {
+    pub(crate) fn contains_column(
+        &self,
+        probe: &Column,
+        negated: bool,
+        ty: &DataType,
+    ) -> Result<Option<Column>> {
+        if probe.len() == 0
+            || (probe.data_type().holds_null() && (0..probe.len()).all(|i| probe.is_null(i)))
+        {
             return Ok(Some(Column::constant(ty.clone(), Value::Null, probe.len())));
         }
         match self {
@@ -818,12 +836,16 @@ fn materialize_in_set<'e>(
 ) -> Result<(InSet, Reservation)> {
     let mut set = InSet::u64();
     let mut held = Reservation::new(rt.memory());
-    if !sub.correlated && let Some(mut blocks) = crate::ops::block::build(&sub.plan, env, &[])? {
+    if !sub.correlated
+        && let Some(mut blocks) = crate::ops::block::build(&sub.plan, env, &[])?
+    {
         while let Some(block) = blocks.next_block(rt)? {
             rt.check_deadline()?;
             let column = block.column(0)?;
-            if column.data_type() == &DataType::UInt64 && key.casters[0].is_identity()
-                && let InSet::U64(keys, _) = &mut set {
+            if column.data_type() == &DataType::UInt64
+                && key.casters[0].is_identity()
+                && let InSet::U64(keys, _) = &mut set
+            {
                 let before = keys.len();
                 for i in 0..column.len() {
                     keys.insert(column.as_u64(i).expect("unsigned candidate"));
@@ -831,7 +853,9 @@ fn materialize_in_set<'e>(
                 held.grow(((keys.len() - before) * size_of::<Value>()) as u64)?;
             } else {
                 for i in 0..column.len() {
-                    if let Some(k) = candidate_key(key, 0, column.value(i)?)? && !set.contains(&k) {
+                    if let Some(k) = candidate_key(key, 0, column.value(i)?)?
+                        && !set.contains(&k)
+                    {
                         held.grow(value_bytes(&k) as u64)?;
                         set.insert(k);
                     }

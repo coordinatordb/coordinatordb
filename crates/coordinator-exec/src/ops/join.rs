@@ -1,6 +1,6 @@
-mod weighted;
-mod totals;
 mod full_keys;
+mod totals;
+mod weighted;
 
 use hashbrown::HashMap;
 use hashbrown::HashTable;
@@ -283,11 +283,14 @@ fn direct_join_aggregate<'e>(
         return Ok(None);
     }
     let left_key = &left_keys[0];
-    let EvalExpr::Column(right_key) = &right_keys[0] else { return Ok(None) };
+    let EvalExpr::Column(right_key) = &right_keys[0] else {
+        return Ok(None);
+    };
     if !matches!(left_key, EvalExpr::Column(_))
         && !matches!(left_key, EvalExpr::Func { kernel, args, .. }
             if matches!(kernel.signature(), Some(("to_date", [DataType::DateTime(_)], _)))
-                && matches!(args.as_slice(), [EvalExpr::Column(_)])) {
+                && matches!(args.as_slice(), [EvalExpr::Column(_)]))
+    {
         return Ok(None);
     }
     let Some(group_registers) = a
@@ -304,7 +307,8 @@ fn direct_join_aggregate<'e>(
     let group_on_left = group_registers.iter().all(|&i| i < j.left_width);
     let mixed = !group_on_left && group_registers.iter().any(|&i| i < j.left_width);
     let safe_argument = |arg: &EvalExpr| {
-        coordinator_plan::safe_to_defer(arg) || matches!(arg, EvalExpr::Func { kernel, args, .. }
+        coordinator_plan::safe_to_defer(arg)
+            || matches!(arg, EvalExpr::Func { kernel, args, .. }
             if !matches!(left_key, EvalExpr::Column(_))
                 && matches!(kernel.signature(), Some(("abs", [DataType::Float64], _)))
                 && args.iter().all(coordinator_plan::safe_to_defer))
@@ -313,9 +317,11 @@ fn direct_join_aggregate<'e>(
         !call.func.merges_in_any_order_with_params(
             &call.params,
             &call.arg_types,
-            call.arg_collations.first().copied().unwrap_or(Collation::Binary),
-        )
-            || call.distinct
+            call.arg_collations
+                .first()
+                .copied()
+                .unwrap_or(Collation::Binary),
+        ) || call.distinct
             || call.filter.as_ref().is_some_and(|expr| {
                 !coordinator_plan::safe_to_defer(expr)
                     || coordinator_expr::column_refs(expr)
@@ -323,9 +329,11 @@ fn direct_join_aggregate<'e>(
                         .any(|&r| r >= j.left_width)
             })
             || call.args.iter().any(|arg| {
-                !safe_argument(arg) || !coordinator_plan::runs_anywhere(arg)
-                    || coordinator_expr::column_refs(arg).into_iter().any(|r|
-                        r >= j.left_width + j.right_width)
+                !safe_argument(arg)
+                    || !coordinator_plan::runs_anywhere(arg)
+                    || coordinator_expr::column_refs(arg)
+                        .into_iter()
+                        .any(|r| r >= j.left_width + j.right_width)
             })
     }) {
         return Ok(None);
@@ -363,7 +371,8 @@ fn direct_join_aggregate<'e>(
         let mut grouped = false;
         loop {
             source = match source {
-                PlanNode::Parallel { input } | PlanNode::Project { input, .. }
+                PlanNode::Parallel { input }
+                | PlanNode::Project { input, .. }
                 | PlanNode::Filter { input, .. } => input,
                 // A non-empty grouping key produces at most one group per input row.
                 PlanNode::Aggregate(a) if !a.group_by.is_empty() => {
@@ -375,7 +384,8 @@ fn direct_join_aggregate<'e>(
         }
         // Build-side measures can share a small grouped payload. Keep ordinary
         // dimension payloads on their projected join when all keys come from it.
-        if (!group_on_left && !mixed && !grouped) || right.schema().is_none()
+        if (!group_on_left && !mixed && !grouped)
+            || right.schema().is_none()
             || estimated_join_rows(source, env)?.is_none_or(|rows| rows >= u32::MAX as u64)
         {
             return Ok(None);
@@ -425,8 +435,16 @@ fn direct_join_aggregate<'e>(
  * A consecutive prefix is implicit until the first missing or repeated key. */
 enum DirectIndex {
     Consecutive,
-    Strided { first: u64, last: u64, mask: u64, shift: u32 },
-    Dense { base: u64, heads: Vec<usize> },
+    Strided {
+        first: u64,
+        last: u64,
+        mask: u64,
+        shift: u32,
+    },
+    Dense {
+        base: u64,
+        heads: Vec<usize>,
+    },
     Sparse(HashMap<u64, usize>),
 }
 
@@ -449,7 +467,11 @@ struct DirectJoinTable {
 impl DirectJoinTable {
     /** Unique keys have no links. Allocate the chain only on finding an actual duplicate. */
     fn link_duplicate(
-        &mut self, position: usize, next: usize, rows: usize, held: &mut Reservation,
+        &mut self,
+        position: usize,
+        next: usize,
+        rows: usize,
+        held: &mut Reservation,
     ) -> Result<()> {
         if self.next_rows.is_empty() {
             held.grow((rows * size_of::<usize>()) as u64)?;
@@ -534,14 +556,18 @@ impl<'e> DirectJoinAggregate<'e> {
             };
             let valid = if keys.data_type().holds_null() {
                 (0..block.rows()).filter(|&r| !keys.is_null(r)).count()
-            } else { block.rows() };
+            } else {
+                block.rows()
+            };
             // Non-null keys retain their input row number in the payload.
             let map_positions = !self.right_args.is_empty() && keys.data_type().holds_null();
             if !self.right_args.is_empty() && !map_positions && block.rows() != 0 {
-                u32::try_from(rows_read + block.rows() - 1)
-                    .map_err(|_| coordinator_types::Error::internal("join build row exceeds block address space"))?;
+                u32::try_from(rows_read + block.rows() - 1).map_err(|_| {
+                    coordinator_types::Error::internal("join build row exceeds block address space")
+                })?;
             }
-            let row_bytes = (usize::from(!group_ids.is_empty()) + usize::from(map_positions)) * size_of::<u32>();
+            let row_bytes = (usize::from(!group_ids.is_empty()) + usize::from(map_positions))
+                * size_of::<u32>();
             held.grow((valid * row_bytes) as u64)?;
             let native = keys.buffer().and_then(|(buffer, selection)| {
                 let view = buffer.view();
@@ -626,19 +652,34 @@ impl<'e> DirectJoinAggregate<'e> {
             let rows = indexed_rows;
             let prefix = rows - tail.len();
             let key_at = |row: usize| {
-                if row < prefix { first_key + row as u64 } else { tail[row - prefix] }
+                if row < prefix {
+                    first_key + row as u64
+                } else {
+                    tail[row - prefix]
+                }
             };
             let span = max.checked_sub(min).and_then(|n| n.checked_add(1));
             // A regularly spaced unique key can address the build payload directly.
             // Checking the last key bounds every intermediate product and rules out wraparound.
-            let stride = tail[0].checked_sub(first_key).filter(|s| s.is_power_of_two());
+            let stride = tail[0]
+                .checked_sub(first_key)
+                .filter(|s| s.is_power_of_two());
             if prefix == 1
                 && let Some(step) = stride
-                && (rows as u64 - 1).checked_mul(step).and_then(|n| first_key.checked_add(n)) == Some(max)
-                && tail.iter().enumerate().all(|(i, &key)| key == first_key + (i as u64 + 1) * step)
+                && (rows as u64 - 1)
+                    .checked_mul(step)
+                    .and_then(|n| first_key.checked_add(n))
+                    == Some(max)
+                && tail
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &key)| key == first_key + (i as u64 + 1) * step)
             {
                 table.index = DirectIndex::Strided {
-                    first: first_key, last: max, mask: step - 1, shift: step.trailing_zeros(),
+                    first: first_key,
+                    last: max,
+                    mask: step - 1,
+                    shift: step.trailing_zeros(),
                 };
             } else if let Some(span) = span
                 && span <= (rows as u64).saturating_mul(2).min(1 << 24)
@@ -646,7 +687,9 @@ impl<'e> DirectJoinAggregate<'e> {
             {
                 let mut heads = vec![usize::MAX; span as usize];
                 for position in (0..rows).rev() {
-                    if position % 8192 == 0 { rt.check_deadline()?; }
+                    if position % 8192 == 0 {
+                        rt.check_deadline()?;
+                    }
                     let slot = (key_at(position) - min) as usize;
                     let next = std::mem::replace(&mut heads[slot], position);
                     if next != usize::MAX {
@@ -657,14 +700,21 @@ impl<'e> DirectJoinAggregate<'e> {
             } else {
                 let mut heads = HashMap::new();
                 for position in (0..rows).rev() {
-                    if position % 8192 == 0 { rt.check_deadline()?; }
+                    if position % 8192 == 0 {
+                        rt.check_deadline()?;
+                    }
                     match heads.entry(key_at(position)) {
                         Entry::Vacant(entry) => {
                             held.grow(size_of::<(u64, usize)>() as u64)?;
                             entry.insert(position);
                         }
                         Entry::Occupied(mut entry) => {
-                            table.link_duplicate(position, entry.insert(position), rows, &mut held)?;
+                            table.link_duplicate(
+                                position,
+                                entry.insert(position),
+                                rows,
+                                &mut held,
+                            )?;
                         }
                     }
                 }
@@ -851,14 +901,19 @@ fn probe_direct_block<C: EvalContext>(
                 && let (Some(payload), Some((first, last))) = (&table.right_payload, table.range)
                 && let Some(keys) = contiguous(values, selection)
                 && let (Some(&start), Some(&end)) = (keys.first(), keys.last())
-                && start >= first && end <= last
+                && start >= first
+                && end <= last
                 && start.checked_add((keys.len() - 1) as u64) == Some(end)
             {
                 let mut consecutive = true;
                 for (i, chunk) in keys.chunks(4096).enumerate() {
                     check_direct_control(table)?;
                     let base = start + (i * 4096) as u64;
-                    if !chunk.iter().enumerate().all(|(j, &key)| key == base + j as u64) {
+                    if !chunk
+                        .iter()
+                        .enumerate()
+                        .all(|(j, &key)| key == base + j as u64)
+                    {
                         consecutive = false;
                         break;
                     }
@@ -882,7 +937,12 @@ fn probe_direct_block<C: EvalContext>(
             }
             // A strided build has exactly one row per matching key. Collect the
             // selected positions directly, without walking duplicate chains.
-            if let DirectIndex::Strided { first, last, mask, shift } = &table.index
+            if let DirectIndex::Strided {
+                first,
+                last,
+                mask,
+                shift,
+            } = &table.index
                 && table.left_groups.is_empty()
                 && let Some(keys) = contiguous(values, selection)
             {
@@ -894,7 +954,9 @@ fn probe_direct_block<C: EvalContext>(
                     check_direct_control(table)?;
                     for (offset, &key) in keys.iter().enumerate() {
                         let delta = key.wrapping_sub(*first);
-                        if delta > last - first || delta & mask != 0 { continue; }
+                        if delta > last - first || delta & mask != 0 {
+                            continue;
+                        }
                         let slot = (delta >> shift) as usize;
                         if !table.mixed {
                             let group = table.row_groups[slot];
@@ -902,12 +964,18 @@ fn probe_direct_block<C: EvalContext>(
                             ids.push(group);
                         }
                         if table.right_payload.is_some() {
-                            build_rows.push(if table.right_positions.is_empty() { slot as u32 } else { table.right_positions[slot] });
+                            build_rows.push(if table.right_positions.is_empty() {
+                                slot as u32
+                            } else {
+                                table.right_positions[slot]
+                            });
                         }
                         rows.push((chunk * 4096 + offset) as u32);
                     }
                 }
-                if rows.is_empty() { return Ok(()); }
+                if rows.is_empty() {
+                    return Ok(());
+                }
                 let selected = select_join_matches(&block, table, rows, build_rows)?;
                 if table.mixed {
                     let created = groups.ingest_block(a, ctx, &selected, scratch)?;
@@ -918,14 +986,18 @@ fn probe_direct_block<C: EvalContext>(
             }
             // A unique consecutive build range maps each matching probe directly
             // to its aggregate group. No joined row addresses or payload are needed.
-            if matches!(table.index, DirectIndex::Consecutive) && !table.mixed
-                && table.left_groups.is_empty() && table.right_payload.is_none()
+            if matches!(table.index, DirectIndex::Consecutive)
+                && !table.mixed
+                && table.left_groups.is_empty()
+                && table.right_payload.is_none()
                 && let Some((first, last)) = table.range
                 && let Some(keys) = contiguous(values, selection)
             {
                 let mut ids = Vec::with_capacity(keys.len());
                 for &key in keys {
-                    if key < first || key > last { break; }
+                    if key < first || key > last {
+                        break;
+                    }
                     ids.push(table.row_groups[(key - first) as usize]);
                 }
                 if ids.len() == keys.len() {
@@ -977,10 +1049,18 @@ fn probe_direct_rows<C: EvalContext>(
         block.rows().min(MATCH_BATCH)
     };
     let mut rows = Vec::with_capacity(capacity);
-    let mut group_ids = if table.mixed { Vec::new() } else { Vec::with_capacity(capacity) };
+    let mut group_ids = if table.mixed {
+        Vec::new()
+    } else {
+        Vec::with_capacity(capacity)
+    };
     let mut right_rows = Vec::new();
     let left_group_ids = prepare_left_groups(table, block, groups)?;
-    let mut ingest = |groups: &mut super::aggregate::DenseGroups, selected: &Block, ids: &[u32], end: u128| -> Result<()> {
+    let mut ingest = |groups: &mut super::aggregate::DenseGroups,
+                      selected: &Block,
+                      ids: &[u32],
+                      end: u128|
+     -> Result<()> {
         if table.mixed {
             let first = ((block_sequence as u128) << 64) | (end - selected.rows() as u128);
             let created = groups.ingest_block(a, ctx, selected, scratch)?;
@@ -1000,24 +1080,46 @@ fn probe_direct_rows<C: EvalContext>(
         };
         let mut current = match &table.index {
             DirectIndex::Consecutive => {
-                let Some((first, last)) = table.range else { continue };
-                if !(first..=last).contains(&key) { continue; }
+                let Some((first, last)) = table.range else {
+                    continue;
+                };
+                if !(first..=last).contains(&key) {
+                    continue;
+                }
                 (key - first) as usize
             }
-            DirectIndex::Strided { first, last, mask, shift } => {
-                if key < *first || key > *last { continue; }
+            DirectIndex::Strided {
+                first,
+                last,
+                mask,
+                shift,
+            } => {
+                if key < *first || key > *last {
+                    continue;
+                }
                 let offset = key - first;
-                if offset & mask != 0 { continue; }
+                if offset & mask != 0 {
+                    continue;
+                }
                 (offset >> shift) as usize
             }
             DirectIndex::Dense { base, heads } => {
-                let Some(offset) = key.checked_sub(*base).and_then(|i| usize::try_from(i).ok()) else { continue };
-                let Some(&head) = heads.get(offset) else { continue };
-                if head == usize::MAX { continue; }
+                let Some(offset) = key.checked_sub(*base).and_then(|i| usize::try_from(i).ok())
+                else {
+                    continue;
+                };
+                let Some(&head) = heads.get(offset) else {
+                    continue;
+                };
+                if head == usize::MAX {
+                    continue;
+                }
                 head
             }
             DirectIndex::Sparse(heads) => {
-                let Some(&head) = heads.get(&key) else { continue };
+                let Some(&head) = heads.get(&key) else {
+                    continue;
+                };
                 head
             }
         };
@@ -1063,7 +1165,10 @@ fn probe_direct_rows<C: EvalContext>(
     if rows.is_empty() {
         return Ok(());
     }
-    let selected = if table.right_payload.is_none() && table.next_rows.is_empty() && rows.len() == block.rows() {
+    let selected = if table.right_payload.is_none()
+        && table.next_rows.is_empty()
+        && rows.len() == block.rows()
+    {
         block.clone()
     } else {
         select_join_matches(block, table, rows, right_rows)?
@@ -1094,7 +1199,10 @@ fn prepare_left_groups(
     if table.left_groups.is_empty() {
         return Ok(Vec::new());
     }
-    let keys = table.left_groups.iter().map(|&i| block.column(i).cloned())
+    let keys = table
+        .left_groups
+        .iter()
+        .map(|&i| block.column(i).cloned())
         .collect::<Result<Vec<_>>>()?;
     let batch = groups.prepare_group_batch(&keys, None)?;
     groups.allocate_first();
@@ -1136,10 +1244,11 @@ impl BlockCursor for DirectJoinAggregate<'_> {
             let has_budget = rt.query_settings().max_group_by_memory > 0
                 || rt.query_settings().max_query_memory > 0;
             if has_budget
-                && (!self.right_args.is_empty() || self
-                    .table
-                    .as_ref()
-                    .is_some_and(|table| table.mixed || !table.left_groups.is_empty()))
+                && (!self.right_args.is_empty()
+                    || self
+                        .table
+                        .as_ref()
+                        .is_some_and(|table| table.mixed || !table.left_groups.is_empty()))
                 && let Some(mut fallback) = projected_join_aggregate(self.a, self.join, self.env)?
             {
                 self.right.take();
@@ -1216,16 +1325,24 @@ fn block_join_projected<'e>(
     } else {
         None
     };
-    if matches!(j.join_type, JoinType::Full) && j.on.is_none()
+    if matches!(j.join_type, JoinType::Full)
+        && j.on.is_none()
         && key_types == &[DataType::UInt64]
         && let (Some((probe, build)), Some(used)) = (direct, required.as_deref())
-        && used.iter().enumerate().all(|(i, &read)| !read || i == probe || i == j.left_width + build)
+        && used
+            .iter()
+            .enumerate()
+            .all(|(i, &read)| !read || i == probe || i == j.left_width + build)
         && let Some(cursor) = full_keys::build(j, env, probe, build, used)?
     {
         return Ok(Some(cursor));
     }
-    if matches!(j.join_type, JoinType::Semi | JoinType::Anti) && j.on.is_none()
-        && matches!(&key_types[..], [DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64])
+    if matches!(j.join_type, JoinType::Semi | JoinType::Anti)
+        && j.on.is_none()
+        && matches!(
+            &key_types[..],
+            [DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64]
+        )
         && let Some((probe, build)) = direct
         && let Some(used) = &required
         && used[j.left_width..].iter().all(|used| !*used)
@@ -1234,11 +1351,23 @@ fn block_join_projected<'e>(
         && let (Some(ls), Some(rs)) = (left.schema(), right.schema())
     {
         let mut types = ls.types().to_vec();
-        types.extend(rs.types().iter().map(|t| if j.right_fill.is_empty() { t.clone() } else { t.make_nullable() }));
+        types.extend(rs.types().iter().map(|t| {
+            if j.right_fill.is_empty() {
+                t.clone()
+            } else {
+                t.make_nullable()
+            }
+        }));
         return Ok(Some(Box::new(MembershipJoin {
-            left, right: Some(right), probe, build, anti: matches!(j.join_type, JoinType::Anti),
-            used: used.clone(), schema: Arc::new(BlockSchema::new(types)),
-            set: crate::runtime::InSet::u64(), held: None,
+            left,
+            right: Some(right),
+            probe,
+            build,
+            anti: matches!(j.join_type, JoinType::Anti),
+            used: used.clone(),
+            schema: Arc::new(BlockSchema::new(types)),
+            set: crate::runtime::InSet::u64(),
+            held: None,
         })));
     }
     let swap = j.on.is_none()
@@ -1259,8 +1388,10 @@ fn block_join_projected<'e>(
     } else {
         (&j.left, &j.right)
     };
-    let parallel_input = matches!(j.join_type, JoinType::Left | JoinType::Right | JoinType::Full)
-        && matches!(&**probe_node, PlanNode::Parallel { .. });
+    let parallel_input = matches!(
+        j.join_type,
+        JoinType::Left | JoinType::Right | JoinType::Full
+    ) && matches!(&**probe_node, PlanNode::Parallel { .. });
     let left = if parallel_input {
         super::block::build(probe_node, env, &[])?
     } else {
@@ -1546,12 +1677,16 @@ struct MembershipJoin<'a> {
 }
 
 impl BlockCursor for MembershipJoin<'_> {
-    fn schema(&self) -> Option<Arc<BlockSchema>> { Some(self.schema.clone()) }
+    fn schema(&self) -> Option<Arc<BlockSchema>> {
+        Some(self.schema.clone())
+    }
 
     fn next_block(&mut self, rt: &mut Runtime) -> Result<Option<Block>> {
         if let Some(mut build) = self.right.take() {
             let held = self.held.insert(Reservation::batched(rt.memory()));
-            let crate::runtime::InSet::U64(keys, _) = &mut self.set else { unreachable!() };
+            let crate::runtime::InSet::U64(keys, _) = &mut self.set else {
+                unreachable!()
+            };
             while let Some(block) = build.next_block(rt)? {
                 rt.check_deadline()?;
                 let column = block.column(self.build)?;
@@ -1574,14 +1709,21 @@ impl BlockCursor for MembershipJoin<'_> {
                     continue;
                 }
                 for row in 0..block.rows() {
-                    if !column.is_null(row) && let Some(key) = column.as_u64(row) && keys.insert(key) {
+                    if !column.is_null(row)
+                        && let Some(key) = column.as_u64(row)
+                        && keys.insert(key)
+                    {
                         held.grow((size_of::<u64>() + 1) as u64)?;
                     }
                 }
             }
             if !self.anti && self.left.accepts_integer_probe(self.probe) {
                 let exact = (keys.len() <= 1024).then(|| keys.iter().copied().collect());
-                let bounds = keys.iter().min().zip(keys.iter().max()).map(|(&lo,&hi)| (lo, hi));
+                let bounds = keys
+                    .iter()
+                    .min()
+                    .zip(keys.iter().max())
+                    .map(|(&lo, &hi)| (lo, hi));
                 self.left.set_integer_probe(self.probe, exact, bounds);
             }
             self.set.prepare_bitmap(held)?;
@@ -1591,19 +1733,48 @@ impl BlockCursor for MembershipJoin<'_> {
             let column = block.column(self.probe)?;
             let mut kept = Vec::new();
             if self.set.stride_rows(column, self.anti, &mut kept).is_none()
-                && self.set.visit_membership(column, self.anti, |row, keep| {
-                if keep { kept.push(row as u32); }
-            }).is_none() {
-                kept.extend((0..block.rows()).filter(|&row| {
-                    (!column.is_null(row) && self.set.contains_column(column, row).expect("unsigned membership set")) != self.anti
-                }).map(|row| row as u32));
+                && self
+                    .set
+                    .visit_membership(column, self.anti, |row, keep| {
+                        if keep {
+                            kept.push(row as u32);
+                        }
+                    })
+                    .is_none()
+            {
+                kept.extend(
+                    (0..block.rows())
+                        .filter(|&row| {
+                            (!column.is_null(row)
+                                && self
+                                    .set
+                                    .contains_column(column, row)
+                                    .expect("unsigned membership set"))
+                                != self.anti
+                        })
+                        .map(|row| row as u32),
+                );
             }
-            if kept.is_empty() { continue; }
-            let block = if kept.len() == block.rows() { block }
-                else { block.selected(RowSelection::indices(kept))? };
-            let columns = self.used.iter().enumerate().map(|(r, &used)| {
-                if used { block.columns()[r].clone() } else { None }
-            }).collect();
+            if kept.is_empty() {
+                continue;
+            }
+            let block = if kept.len() == block.rows() {
+                block
+            } else {
+                block.selected(RowSelection::indices(kept))?
+            };
+            let columns = self
+                .used
+                .iter()
+                .enumerate()
+                .map(|(r, &used)| {
+                    if used {
+                        block.columns()[r].clone()
+                    } else {
+                        None
+                    }
+                })
+                .collect();
             return Ok(Some(block.project(self.schema.clone(), columns)?));
         }
         Ok(None)
@@ -1619,7 +1790,11 @@ struct BlockProbe {
 
 fn integer_value(column: &Column, row: usize) -> Result<Option<u64>> {
     if column.buffer().is_some() {
-        return Ok(if column.is_null(row) { None } else { column.as_u64(row) });
+        return Ok(if column.is_null(row) {
+            None
+        } else {
+            column.as_u64(row)
+        });
     }
     Ok(match column.value(row)? {
         Value::Null => None,
@@ -1677,7 +1852,11 @@ fn block_join_key(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum JoinField { Bytes, Integer, Float }
+enum JoinField {
+    Bytes,
+    Integer,
+    Float,
+}
 
 /** Pack a tuple using lengths for strings and fixed-width integers for numeric keys. */
 fn pack_join_key<'a>(
@@ -1825,8 +2004,14 @@ impl PackedJoinIndex {
         if fields.as_ref() == [JoinField::Integer, JoinField::Float]
             && let Some((pair, held)) = DenseJoinPair::build(&bins, rt)?
         {
-            return Ok(Self { fields, integer_bounds, pair: Some(pair), shards: Vec::new(),
-                filter: OnceLock::new(), _held: vec![held] });
+            return Ok(Self {
+                fields,
+                integer_bounds,
+                pair: Some(pair),
+                shards: Vec::new(),
+                filter: OnceLock::new(),
+                _held: vec![held],
+            });
         }
         let workers = bins.len();
         let jobs = bins
@@ -1936,8 +2121,10 @@ impl PackedJoinIndex {
 
     fn first(&self, hash: u64, key: &[u8], filter: bool) -> usize {
         if let Some(pair) = &self.pair {
-            return pair.first(u64::from_le_bytes(key[..8].try_into().unwrap()),
-                u64::from_le_bytes(key[8..].try_into().unwrap()));
+            return pair.first(
+                u64::from_le_bytes(key[..8].try_into().unwrap()),
+                u64::from_le_bytes(key[8..].try_into().unwrap()),
+            );
         }
         if filter
             && self
@@ -1997,7 +2184,11 @@ fn integer_bin(key: u64, mask: usize) -> usize {
 enum IntegerIndex {
     Hash(HashMap<u64, (usize, usize)>),
     Partitioned(JoinIndex<u64>),
-    Dense { base: u64, heads: Vec<usize>, unique: bool },
+    Dense {
+        base: u64,
+        heads: Vec<usize>,
+        unique: bool,
+    },
 }
 
 impl Default for IntegerIndex {
@@ -2074,7 +2265,11 @@ impl IntegerIndex {
                 heads[(key - min) as usize] = first;
             }
             held.shrink(bytes as u64);
-            return Self::Dense { base: min, heads, unique };
+            return Self::Dense {
+                base: min,
+                heads,
+                unique,
+            };
         }
         Self::Hash(table)
     }
@@ -2152,15 +2347,22 @@ impl IntegerIndex {
                     heads[(key - lo) as usize] = first;
                 }
             }
-            return Ok(Self::Dense { base: lo, heads, unique });
+            return Ok(Self::Dense {
+                base: lo,
+                heads,
+                unique,
+            });
         }
         Ok(Self::Partitioned(index))
     }
 
     #[inline]
     fn dense_head(base: u64, heads: &[usize], key: u64) -> usize {
-        usize::try_from(key.wrapping_sub(base)).ok()
-            .and_then(|index| heads.get(index)).copied().unwrap_or(usize::MAX)
+        usize::try_from(key.wrapping_sub(base))
+            .ok()
+            .and_then(|index| heads.get(index))
+            .copied()
+            .unwrap_or(usize::MAX)
     }
 
     fn first(&self, key: u64) -> usize {
@@ -2329,8 +2531,14 @@ impl BlockHashJoin<'_> {
         let Some(table) = &self.packed_table else {
             return Ok(());
         };
-        if table.pair.is_some() { return Ok(()); }
-        if self.left_keys.iter().any(|key| !matches!(key, EvalExpr::Column(_))) {
+        if table.pair.is_some() {
+            return Ok(());
+        }
+        if self
+            .left_keys
+            .iter()
+            .any(|key| !matches!(key, EvalExpr::Column(_)))
+        {
             return Ok(());
         }
         let keys = self
@@ -2687,7 +2895,9 @@ impl BlockHashJoin<'_> {
         }
         if let (Some(strings), Some(bins)) = (packed_layout, packed_bins) {
             let integer_bounds = if self.all_right_rows.len() <= 4096
-                && let Some(position) = strings.iter().position(|&field| field == JoinField::Integer)
+                && let Some(position) = strings
+                    .iter()
+                    .position(|&field| field == JoinField::Integer)
                 && let EvalExpr::Column(register) = self.right_keys[position]
             {
                 let mut range: Option<(usize, u64, u64)> = None;
@@ -2720,54 +2930,102 @@ impl BlockHashJoin<'_> {
         self.matched_right = vec![false; self.all_right_rows.len()];
         held.grow(self.all_right_rows.len() as u64)?;
         let packed_inputs = self.packed_table.as_ref().map(|table| {
-            let inputs: Arc<[(EvalExpr, DataType)]> = self.left_keys.iter().cloned()
-                .zip(self.key_types.iter().map(DataType::make_nullable_safe)).collect();
+            let inputs: Arc<[(EvalExpr, DataType)]> = self
+                .left_keys
+                .iter()
+                .cloned()
+                .zip(self.key_types.iter().map(DataType::make_nullable_safe))
+                .collect();
             (table.clone(), inputs)
         });
         if (packed_inputs.is_some()
             || (self.direct.is_some()
                 && matches!(
                     self.join_type,
-                    JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full | JoinType::Semi | JoinType::Anti
+                    JoinType::Inner
+                        | JoinType::Left
+                        | JoinType::Right
+                        | JoinType::Full
+                        | JoinType::Semi
+                        | JoinType::Anti
                 )))
-            && (self.residual.is_none() || (matches!(self.join_type, JoinType::Inner)
-                && self.residual.is_some_and(coordinator_plan::runs_anywhere)))
-            && (!matches!(self.join_type, JoinType::Right | JoinType::Full) || self.left_template.is_some())
+            && (self.residual.is_none()
+                || (matches!(self.join_type, JoinType::Inner)
+                    && self.residual.is_some_and(coordinator_plan::runs_anywhere)))
+            && (!matches!(self.join_type, JoinType::Right | JoinType::Full)
+                || self.left_template.is_some())
             && rt.query_settings().workers() > 1
             && crate::worker::WorkerPool::available()
             && let Some(right_schema) = self.right_schema.as_ref()
-            && let Some(slots) = crate::worker::WorkerPool::reserve(
-                if self.parallel_input { rt.query_settings().workers().div_ceil(2) }
-                else { rt.query_settings().workers() }
-            )
+            && let Some(slots) = crate::worker::WorkerPool::reserve(if self.parallel_input {
+                rt.query_settings().workers().div_ceil(2)
+            } else {
+                rt.query_settings().workers()
+            })
         {
             let mut required = self.required.clone();
             if let (Some(used), Some(residual)) = (&mut required, &self.residual_columns) {
-                for (used, &predicate) in used.iter_mut().zip(residual) { *used |= predicate; }
+                for (used, &predicate) in used.iter_mut().zip(residual) {
+                    *used |= predicate;
+                }
             }
             // Small build inputs are gathered many times. A single address space lets
             // each result block share its selection across all projected build columns.
             let rows: usize = self.right_blocks.iter().map(Block::rows).sum();
             if self.right_blocks.len() > 1 && rows <= 262144 {
-                let bytes = self.right_blocks.iter().map(Block::allocated_bytes).sum::<u64>();
-                if rt.memory().limit() == 0 || bytes <= rt.memory().limit().saturating_sub(rt.memory().used()) {
+                let bytes = self
+                    .right_blocks
+                    .iter()
+                    .map(Block::allocated_bytes)
+                    .sum::<u64>();
+                if rt.memory().limit() == 0
+                    || bytes <= rt.memory().limit().saturating_sub(rt.memory().used())
+                {
                     held.grow(bytes)?;
                     let mut offsets = Vec::with_capacity(self.right_blocks.len());
                     let mut offset = 0u32;
-                    for b in &self.right_blocks { offsets.push(offset); offset += b.rows() as u32; }
-                    let merged = super::block::concatenate_blocks(std::mem::take(&mut self.right_blocks),right_schema.clone())?;
-                    for (b,r) in &mut self.all_right_rows { *r += offsets[*b as usize]; *b = 0; }
+                    for b in &self.right_blocks {
+                        offsets.push(offset);
+                        offset += b.rows() as u32;
+                    }
+                    let merged = super::block::concatenate_blocks(
+                        std::mem::take(&mut self.right_blocks),
+                        right_schema.clone(),
+                    )?;
+                    for (b, r) in &mut self.all_right_rows {
+                        *r += offsets[*b as usize];
+                        *b = 0;
+                    }
                     self.right_blocks.push(merged);
                     held.shrink(bytes);
                 }
             }
             let numeric_residual = self.residual.and_then(|expr| {
-                let EvalExpr::Compare { op, null_safe: false, left, right, call } = expr else { return None; };
-                if call.arg_types() != [DataType::Float64, DataType::Float64] { return None; }
-                let (EvalExpr::Column(a), EvalExpr::Column(b)) = (left.as_ref(),right.as_ref()) else { return None; };
-                let (probe,build,reverse) = if *a<self.left_width && *b>=self.left_width { (*a,*b-self.left_width,false) }
-                    else if *b<self.left_width && *a>=self.left_width { (*b,*a-self.left_width,true) } else { return None; };
-                Some((probe,build,*op,reverse))
+                let EvalExpr::Compare {
+                    op,
+                    null_safe: false,
+                    left,
+                    right,
+                    call,
+                } = expr
+                else {
+                    return None;
+                };
+                if call.arg_types() != [DataType::Float64, DataType::Float64] {
+                    return None;
+                }
+                let (EvalExpr::Column(a), EvalExpr::Column(b)) = (left.as_ref(), right.as_ref())
+                else {
+                    return None;
+                };
+                let (probe, build, reverse) = if *a < self.left_width && *b >= self.left_width {
+                    (*a, *b - self.left_width, false)
+                } else if *b < self.left_width && *a >= self.left_width {
+                    (*b, *a - self.left_width, true)
+                } else {
+                    return None;
+                };
+                Some((probe, build, *op, reverse))
             });
             self.parallel_probe = Some(ParallelProbe {
                 slots: Arc::new(slots),
@@ -2779,7 +3037,11 @@ impl BlockHashJoin<'_> {
                 right_width: self.right_width,
                 required: required.map(Arc::from),
                 numeric_residual,
-                residual: self.residual.filter(|_| numeric_residual.is_none()).cloned().map(Arc::new),
+                residual: self
+                    .residual
+                    .filter(|_| numeric_residual.is_none())
+                    .cloned()
+                    .map(Arc::new),
                 database: Arc::from(rt.current_database()),
                 now_ns: rt.now_ns(),
                 process: rt.query_status(),
@@ -2787,13 +3049,15 @@ impl BlockHashJoin<'_> {
                 join_type: self.join_type.clone(),
                 left_fill: Arc::from(self.left_fill),
                 right_fill: Arc::from(self.right_fill),
-                matched_right: matches!(self.join_type, JoinType::Right | JoinType::Full).then(|| {
-                    Arc::new(
-                        (0..self.all_right_rows.len())
-                            .map(|_| AtomicBool::new(false))
-                            .collect(),
-                    )
-                }),
+                matched_right: matches!(self.join_type, JoinType::Right | JoinType::Full).then(
+                    || {
+                        Arc::new(
+                            (0..self.all_right_rows.len())
+                                .map(|_| AtomicBool::new(false))
+                                .collect(),
+                        )
+                    },
+                ),
                 runtime_range: self.runtime_range,
                 table: Arc::new(std::mem::take(&mut self.direct_table)),
                 next_rows: std::mem::take(&mut self.next_rows).into(),
@@ -3170,7 +3434,11 @@ impl BlockHashJoin<'_> {
                 columns.push(None);
                 continue;
             }
-            let fill = self.left_fill.get(register).cloned().unwrap_or_else(|| output_type.default_value());
+            let fill = self
+                .left_fill
+                .get(register)
+                .cloned()
+                .unwrap_or_else(|| output_type.default_value());
             columns.push(Some(Column::constant(output_type, fill, right_rows.len())));
         }
         for register in 0..self.right_width {
@@ -3244,7 +3512,9 @@ fn reorder_output(block: Block, left_width: usize, swap: bool) -> Result<Block> 
 /** A contiguous probe run shares its source columns without building an address vector. */
 fn match_selection(rows: &[u32], source_rows: usize) -> RowSelection {
     if let (Some(&first), Some(&last)) = (rows.first(), rows.last())
-        && last.checked_sub(first).is_some_and(|span| span as usize + 1 == rows.len())
+        && last
+            .checked_sub(first)
+            .is_some_and(|span| span as usize + 1 == rows.len())
         && rows.windows(2).all(|w| w[0].checked_add(1) == Some(w[1]))
     {
         if first == 0 && rows.len() == source_rows {
@@ -3261,17 +3531,27 @@ fn match_selection(rows: &[u32], source_rows: usize) -> RowSelection {
 fn matched_nullable(column: &Column, selection: &RowSelection) -> Result<Option<Column>> {
     let rows = selection.len(column.len());
     if let Some(value) = column.constant_value() {
-        return Ok(Some(Column::constant(column.data_type().make_nullable(), value.clone(), rows)));
+        return Ok(Some(Column::constant(
+            column.data_type().make_nullable(),
+            value.clone(),
+            rows,
+        )));
     }
-    let Some((buffer, source)) = column.buffer() else { return Ok(None) };
+    let Some((buffer, source)) = column.buffer() else {
+        return Ok(None);
+    };
     let view = buffer.view();
-    if view.nulls.is_some() { return Ok(None); }
+    if view.nulls.is_some() {
+        return Ok(None);
+    }
     macro_rules! gather {
         ($values:expr, $constructor:ident) => {{
             let positions = source.select(selection, buffer.len());
             let values = match positions {
                 RowSelection::All => $values.to_vec(),
-                RowSelection::Range { start, end } => $values[start as usize..end as usize].to_vec(),
+                RowSelection::Range { start, end } => {
+                    $values[start as usize..end as usize].to_vec()
+                }
                 RowSelection::Indices(rows) => rows.iter().map(|&i| $values[i as usize]).collect(),
             };
             ColumnBuffer::$constructor(values)
@@ -3283,7 +3563,9 @@ fn matched_nullable(column: &Column, selection: &RowSelection) -> Result<Option<
         (DataType::Float64, ColumnView::Float64(v)) => gather!(v, from_f64),
         _ => return Ok(None),
     };
-    Ok(Some(Column::new(Arc::new(values.with_numeric_nulls(vec![0; rows])?))))
+    Ok(Some(Column::new(Arc::new(
+        values.with_numeric_nulls(vec![0; rows])?,
+    ))))
 }
 
 fn assemble_output(
@@ -3321,7 +3603,8 @@ fn assemble_output(
                     .map(|column| column.selected(left_selection.clone())),
             );
         } else if let Some(column) = &left.columns()[register]
-            && let Some(nullable) = matched_nullable(column, &left_selection)? {
+            && let Some(nullable) = matched_nullable(column, &left_selection)?
+        {
             columns.push(Some(nullable));
         } else {
             let mut output = ColumnBuffer::new(&output_type);
@@ -3337,14 +3620,21 @@ fn assemble_output(
         types.push(output_type);
     }
     let same_block = right_rows
-            .first()
-            .and_then(|first| first.map(|(block, _)| block))
-            .filter(|first| {
-                right_rows
-                    .iter()
-                    .all(|address| address.map(|(block, _)| block) == Some(*first))
-            });
-    let right_selection = same_block.map(|_|RowSelection::indices(right_rows.iter().filter_map(|address|address.map(|(_,row)|row)).collect::<Vec<_>>()));
+        .first()
+        .and_then(|first| first.map(|(block, _)| block))
+        .filter(|first| {
+            right_rows
+                .iter()
+                .all(|address| address.map(|(block, _)| block) == Some(*first))
+        });
+    let right_selection = same_block.map(|_| {
+        RowSelection::indices(
+            right_rows
+                .iter()
+                .filter_map(|address| address.map(|(_, row)| row))
+                .collect::<Vec<_>>(),
+        )
+    });
     for register in 0..right_width {
         let output_type = if right_fill.is_empty() {
             right_schema.types()[register].clone()
@@ -3356,8 +3646,9 @@ fn assemble_output(
             columns.push(None);
             continue;
         }
-        let column = if let (Some(block_index),Some(selection)) = (same_block,&right_selection)
-            && let Some(column) = &right_blocks[block_index as usize].columns()[register] {
+        let column = if let (Some(block_index), Some(selection)) = (same_block, &right_selection)
+            && let Some(column) = &right_blocks[block_index as usize].columns()[register]
+        {
             if right_schema.types()[register] == output_type {
                 Some(column.selected(selection.clone()))
             } else if let Some(nullable) = matched_nullable(column, selection)? {
@@ -3373,7 +3664,12 @@ fn assemble_output(
             output.reserve(right_rows.len());
             for address in right_rows {
                 let Some((block, row)) = address else {
-                    output.push(right_fill.get(register).cloned().unwrap_or_else(|| output_type.default_value()))?;
+                    output.push(
+                        right_fill
+                            .get(register)
+                            .cloned()
+                            .unwrap_or_else(|| output_type.default_value()),
+                    )?;
                     continue;
                 };
                 match &right_blocks[*block as usize].columns()[register] {
@@ -3400,7 +3696,7 @@ struct ParallelProbe {
     left_width: usize,
     right_width: usize,
     residual: Option<Arc<EvalExpr>>,
-    numeric_residual: Option<(usize,usize,coordinator_types::ComparisonOp,bool)>,
+    numeric_residual: Option<(usize, usize, coordinator_types::ComparisonOp, bool)>,
     database: Arc<str>,
     now_ns: i128,
     process: Option<Arc<QueryStatus>>,
@@ -3440,7 +3736,10 @@ impl<'a> FloatOperand<'a> {
         Self { source, dense }
     }
     fn at(&self, row: usize) -> f64 {
-        self.dense.map_or_else(|| self.source.as_f64(row).expect("Float64 join operand"), |v| v[row])
+        self.dense.map_or_else(
+            || self.source.as_f64(row).expect("Float64 join operand"),
+            |v| v[row],
+        )
     }
 }
 
@@ -3484,12 +3783,18 @@ impl ParallelProbe {
             self.required.as_deref(),
         )?;
         let block = if let Some(predicate) = &self.residual {
-            let mut ctx = super::parallel::WorkerCtx::new(0).with_current_database(&self.database)
-                .with_now_ns(self.now_ns).with_resources(self.memory.clone(), self.deadline, self.process.clone());
+            let mut ctx = super::parallel::WorkerCtx::new(0)
+                .with_current_database(&self.database)
+                .with_now_ns(self.now_ns)
+                .with_resources(self.memory.clone(), self.deadline, self.process.clone());
             let filtered = super::block::filtered(&block, predicate, &mut ctx)?;
-            if filtered.is_empty() { return Ok(true); }
+            if filtered.is_empty() {
+                return Ok(true);
+            }
             filtered
-        } else { block };
+        } else {
+            block
+        };
         let block = reorder_output(block, self.left_width, self.swap_output)?;
         let mut held = Reservation::new(&self.memory);
         held.grow(block.allocated_bytes())?;
@@ -3515,16 +3820,22 @@ impl ParallelProbe {
         let mut scratch = Vec::new();
         let mut key_memory = Reservation::new(&self.memory);
         let packed_keys = if let Some((_, inputs)) = &self.packed {
-            let mut ctx = super::parallel::WorkerCtx::new(0).with_current_database(&self.database)
-                .with_now_ns(self.now_ns).with_resources(self.memory.clone(), self.deadline, self.process.clone());
+            let mut ctx = super::parallel::WorkerCtx::new(0)
+                .with_current_database(&self.database)
+                .with_now_ns(self.now_ns)
+                .with_resources(self.memory.clone(), self.deadline, self.process.clone());
             let mut columns = Vec::with_capacity(inputs.len());
             for (expr, ty) in inputs.iter() {
                 let key = eval_block(expr, ty, &left, &mut ctx)?;
-                if !matches!(expr, EvalExpr::Column(_)) { key_memory.grow(key.allocated_bytes())?; }
+                if !matches!(expr, EvalExpr::Column(_)) {
+                    key_memory.grow(key.allocated_bytes())?;
+                }
                 columns.push(key);
             }
             Some(columns)
-        } else { None };
+        } else {
+            None
+        };
         let dense_pair = packed_keys.as_deref().and_then(|keys| {
             let pair = self.packed.as_ref()?.0.pair.as_ref()?;
             let [key, value] = keys else { return None };
@@ -3540,35 +3851,53 @@ impl ParallelProbe {
             Some((pair, kp.contiguous(k)?, vp.contiguous(v)?))
         });
 
-        let unsigned_keys = direct.and_then(|column| column.buffer()).and_then(|(buffer, positions)| {
-            let view = buffer.view();
-            if let ColumnView::UInt64(values) = view.values && view.nulls.is_none() {
-                Some((values, positions))
-            } else {
-                None
-            }
-        });
+        let unsigned_keys =
+            direct
+                .and_then(|column| column.buffer())
+                .and_then(|(buffer, positions)| {
+                    let view = buffer.view();
+                    if let ColumnView::UInt64(values) = view.values
+                        && view.nulls.is_none()
+                    {
+                        Some((values, positions))
+                    } else {
+                        None
+                    }
+                });
         // A unique integer key maps to at most one build row. A filtered probe
         // block can read its selected keys directly without following duplicate links.
-        if matches!(self.join_type, JoinType::Inner) && self.numeric_residual.is_none()
+        if matches!(self.join_type, JoinType::Inner)
+            && self.numeric_residual.is_none()
             && self.matched_right.is_none()
             && let Some((keys, positions)) = unsigned_keys
-            && let IntegerIndex::Dense { base, heads, unique: true } = self.table.as_ref()
+            && let IntegerIndex::Dense {
+                base,
+                heads,
+                unique: true,
+            } = self.table.as_ref()
         {
             for row in 0..left.rows() {
-                if row % 256 == 0 { self.check()?; }
+                if row % 256 == 0 {
+                    self.check()?;
+                }
                 let key = keys[positions.source_row(row)];
                 let head = IntegerIndex::dense_head(*base, heads, key);
-                if head == usize::MAX { continue; }
+                if head == usize::MAX {
+                    continue;
+                }
                 left_rows.push(row as u32);
                 right_rows.push(Some(self.all_right_rows[head]));
                 if left_rows.len() == 65_536 {
-                    if !self.emit(&sender, &left, &left_rows, &right_rows)? { return Ok(()); }
+                    if !self.emit(&sender, &left, &left_rows, &right_rows)? {
+                        return Ok(());
+                    }
                     left_rows.clear();
                     right_rows.clear();
                 }
             }
-            if !left_rows.is_empty() { self.emit(&sender, &left, &left_rows, &right_rows)?; }
+            if !left_rows.is_empty() {
+                self.emit(&sender, &left, &left_rows, &right_rows)?;
+            }
             return Ok(());
         }
         let dense_keys = unsigned_keys.and_then(|(values, positions)| positions.contiguous(values));
@@ -3576,16 +3905,29 @@ impl ParallelProbe {
             IntegerIndex::Dense { base, heads, .. } => Some((*base, heads.as_slice())),
             _ => None,
         };
-        let residual = self.numeric_residual.map(|(p,b,op,rev)| -> Result<_> {
-            Ok((FloatOperand::new(left.column(p)?), self.right_blocks.iter().map(|block| block.column(b).map(FloatOperand::new)).collect::<Result<Vec<_>>>()?,op,rev))
-        }).transpose()?;
+        let residual = self
+            .numeric_residual
+            .map(|(p, b, op, rev)| -> Result<_> {
+                Ok((
+                    FloatOperand::new(left.column(p)?),
+                    self.right_blocks
+                        .iter()
+                        .map(|block| block.column(b).map(FloatOperand::new))
+                        .collect::<Result<Vec<_>>>()?,
+                    op,
+                    rev,
+                ))
+            })
+            .transpose()?;
         for row in 0..left.rows() {
             if row % 256 == 0 {
                 self.check()?;
             }
             let mut current = if let Some((pair, keys, values)) = dense_pair {
                 pair.first(keys[row], values[row].to_bits())
-            } else if let (Some((base, heads)), Some((keys, positions))) = (dense_index, unsigned_keys) {
+            } else if let (Some((base, heads)), Some((keys, positions))) =
+                (dense_index, unsigned_keys)
+            {
                 IntegerIndex::dense_head(base, heads, keys[positions.source_row(row)])
             } else if let Some(keys) = dense_keys {
                 self.table.first(keys[row])
@@ -3610,20 +3952,35 @@ impl ParallelProbe {
                 )?
             };
             let unmatched = current == usize::MAX;
-            if !unmatched && matches!(self.join_type, JoinType::Anti) { continue; }
+            if !unmatched && matches!(self.join_type, JoinType::Anti) {
+                continue;
+            }
             let probe_value = residual.as_ref().map(|(probe, ..)| probe.at(row));
             while current != usize::MAX {
                 if let Some(matched) = &self.matched_right
-                    && !matched[current].load(Ordering::Relaxed) {
+                    && !matched[current].load(Ordering::Relaxed)
+                {
                     matched[current].store(true, Ordering::Relaxed);
                 }
-                if let (Some(mut a), Some((_,build,op,reverse))) = (probe_value, &residual) {
-                    let (b,r) = self.all_right_rows[current];
+                if let (Some(mut a), Some((_, build, op, reverse))) = (probe_value, &residual) {
+                    let (b, r) = self.all_right_rows[current];
                     let mut b = build[b as usize].at(r as usize);
-                    if *reverse { std::mem::swap(&mut a,&mut b); }
+                    if *reverse {
+                        std::mem::swap(&mut a, &mut b);
+                    }
                     use coordinator_types::ComparisonOp::*;
-                    let keep = match op { Equals=>a==b, NotEquals=>a!=b, Less=>a<b, Greater=>a>b, LessOrEquals=>a<=b, GreaterOrEquals=>a>=b };
-                    if !keep { current = self.next_rows[current]; continue; }
+                    let keep = match op {
+                        Equals => a == b,
+                        NotEquals => a != b,
+                        Less => a < b,
+                        Greater => a > b,
+                        LessOrEquals => a <= b,
+                        GreaterOrEquals => a >= b,
+                    };
+                    if !keep {
+                        current = self.next_rows[current];
+                        continue;
+                    }
                 }
                 left_rows.push(row as u32);
                 right_rows.push(Some(self.all_right_rows[current]));
@@ -3641,7 +3998,12 @@ impl ParallelProbe {
                     self.check()?;
                 }
             }
-            if unmatched && matches!(self.join_type, JoinType::Left | JoinType::Full | JoinType::Anti) {
+            if unmatched
+                && matches!(
+                    self.join_type,
+                    JoinType::Left | JoinType::Full | JoinType::Anti
+                )
+            {
                 left_rows.push(row as u32);
                 right_rows.push(None);
                 if left_rows.len() == 65_536 {
@@ -3699,7 +4061,9 @@ impl BlockCursor for BlockHashJoin<'_> {
     fn next_block(&mut self, rt: &mut Runtime) -> Result<Option<Block>> {
         rt.check_deadline()?;
         if self.done {
-            if self.parallel_probe.is_some() && matches!(self.join_type, JoinType::Right | JoinType::Full) {
+            if self.parallel_probe.is_some()
+                && matches!(self.join_type, JoinType::Right | JoinType::Full)
+            {
                 return self.right_unmatched(rt);
             }
             return Ok(None);

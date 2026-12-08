@@ -77,12 +77,12 @@ pub use database_id::{
     table_data_path, uuid_text,
 };
 
+pub use search::{TextAnalyzer, TextIndexDef, reciprocal_rank};
 pub use value::{QueryResult, Row, Value, value_bytes};
 pub use vector::{
     VectorIndexDef, VectorMetric, VectorQuantization, vector_distance, vector_metric_uses_f32,
     vector_uses_f32,
 };
-pub use search::{TextAnalyzer, TextIndexDef, reciprocal_rank};
 
 pub use error::{ConstraintKind, Error, Result};
 pub use error_code::{ErrorCategory, ErrorCode};
@@ -120,8 +120,9 @@ pub use regex::{Regex, RegexScratch};
 pub use subcolumn::{JsonElement, Subcolumn, SubcolumnPart};
 
 pub use text::{
-    TextStyle, read_quoted_checked, read_text, read_text_checked, read_text_constant, read_uuid,
-    read_text_or_null, short_unsigned, checked_unsigned, hex_pair, write_escaped, write_json_string, write_quoted, write_text,
+    TextStyle, checked_unsigned, hex_pair, read_quoted_checked, read_text, read_text_checked,
+    read_text_constant, read_text_or_null, read_uuid, short_unsigned, write_escaped,
+    write_json_string, write_quoted, write_text,
 };
 
 pub use num::{

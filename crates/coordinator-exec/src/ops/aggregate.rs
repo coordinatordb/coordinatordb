@@ -6,8 +6,8 @@
 pub(crate) mod external;
 pub(super) mod short_strings;
 
-use std::collections::HashMap;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -151,7 +151,8 @@ pub(super) fn distinct_key(a: &Aggregate) -> bool {
 fn scan_rows(mut plan: &PlanNode, env: Env<'_>) -> Option<usize> {
     let (db, name) = loop {
         match plan {
-            PlanNode::Filter { input, .. } | PlanNode::Project { input, .. }
+            PlanNode::Filter { input, .. }
+            | PlanNode::Project { input, .. }
             | PlanNode::Parallel { input } => plan = input,
             PlanNode::SeqScan(scan) => break (scan.db, &scan.table),
             PlanNode::SortingKeyScan(scan) => break (scan.db, &scan.table),
@@ -302,7 +303,17 @@ impl<'e> BlockAggregateCursor<'e> {
                             env: self.env,
                             outer: NO_OUTER,
                         };
-                        let Some(filter) = fold_filtered(call, &block, filter, Some(&mut *groups[0].aggs[position].acc), &mut ctx, &mut held)? else { continue };
+                        let Some(filter) = fold_filtered(
+                            call,
+                            &block,
+                            filter,
+                            Some(&mut *groups[0].aggs[position].acc),
+                            &mut ctx,
+                            &mut held,
+                        )?
+                        else {
+                            continue;
+                        };
                         block.selected(filter.true_selection())?
                     } else {
                         block.clone()
@@ -462,7 +473,11 @@ fn step_dense_call<C: EvalContext>(
         let matches = coordinator_expr::count_block_true(filter, block, ctx)?;
         if matches != 0 {
             let total = value.wrapping_mul(matches as u64);
-            state.step_groups_block(&[group], &[Column::constant(DataType::UInt64, Value::UInt64(total), 1)], ctx)?;
+            state.step_groups_block(
+                &[group],
+                &[Column::constant(DataType::UInt64, Value::UInt64(total), 1)],
+                ctx,
+            )?;
         }
         return Ok(());
     }
@@ -472,10 +487,16 @@ fn step_dense_call<C: EvalContext>(
             let kept = condition.true_selection();
             let ids = match &kept {
                 RowSelection::All => Cow::Borrowed(group_ids),
-                RowSelection::Range { start, end } => Cow::Borrowed(&group_ids[*start as usize..*end as usize]),
-                RowSelection::Indices(rows) => Cow::Owned(rows.iter().map(|&r| group_ids[r as usize]).collect()),
+                RowSelection::Range { start, end } => {
+                    Cow::Borrowed(&group_ids[*start as usize..*end as usize])
+                }
+                RowSelection::Indices(rows) => {
+                    Cow::Owned(rows.iter().map(|&r| group_ids[r as usize]).collect())
+                }
             };
-            if ids.is_empty() { return Ok(()); }
+            if ids.is_empty() {
+                return Ok(());
+            }
             (block.selected(kept)?, ids)
         }
         None => (block.clone(), Cow::Borrowed(group_ids)),
@@ -483,17 +504,21 @@ fn step_dense_call<C: EvalContext>(
     if let [value, EvalExpr::Tuple(fields)] = call.args.as_slice()
         && let [value_type, DataType::Tuple(tuple)] = call.arg_types.as_slice()
         && fields.len() == tuple.elements.len()
-        && fields.iter().all(|field| coordinator_plan::safe_to_defer(field)
-            || matches!(field, EvalExpr::Func { kernel, args, func }
+        && fields.iter().all(|field| {
+            coordinator_plan::safe_to_defer(field)
+                || matches!(field, EvalExpr::Func { kernel, args, func }
                 if func.deterministic() && kernel.signature().is_some_and(|(name, types, _)|
                     name == "length" && matches!(types, [ty] if ty.is_string_or_fixed_string()))
-                    && matches!(args.as_slice(), [EvalExpr::Column(_)])))
+                    && matches!(args.as_slice(), [EvalExpr::Column(_)]))
+        })
         && let Some(extremum) = state.tuple_extremum()
     {
         let values = super::block::eval_typed_with(value, value_type, &input, ctx, scratch)?;
-        let keys = fields.iter().zip(&tuple.elements).map(|(expr, ty)| {
-            super::block::eval_typed_with(expr, ty, &input, ctx, scratch)
-        }).collect::<Result<Vec<_>>>()?;
+        let keys = fields
+            .iter()
+            .zip(&tuple.elements)
+            .map(|(expr, ty)| super::block::eval_typed_with(expr, ty, &input, ctx, scratch))
+            .collect::<Result<Vec<_>>>()?;
         return extremum.step_fields(&ids, &values, &keys);
     }
     let mut args = Vec::with_capacity(call.args.len().max(1));
@@ -515,14 +540,22 @@ fn step_dense_call<C: EvalContext>(
 /** Fold a global filtered aggregate using only its input columns. Return the
  * evaluated condition when the caller still needs to select input rows. */
 fn fold_filtered(
-    call: &AggregateCall, block: &Block, expr: &EvalExpr, state: Option<&mut dyn coordinator_expr::AggregateAccumulator>,
-    ctx: &mut dyn EvalContext, held: &mut Reservation,
+    call: &AggregateCall,
+    block: &Block,
+    expr: &EvalExpr,
+    state: Option<&mut dyn coordinator_expr::AggregateAccumulator>,
+    ctx: &mut dyn EvalContext,
+    held: &mut Reservation,
 ) -> Result<Option<Column>> {
     let Some(state) = state.filter(|_| !call.distinct) else {
         return eval_block_auto(expr, block, ctx).map(Some);
     };
     if call.args.is_empty() && call.func.is_row_count() {
-        let count = Column::constant(DataType::UInt8, Value::UInt64(1), coordinator_expr::count_block_true(expr, block, ctx)?);
+        let count = Column::constant(
+            DataType::UInt8,
+            Value::UInt64(1),
+            coordinator_expr::count_block_true(expr, block, ctx)?,
+        );
         state.step_block(&[count], ctx)?;
         return Ok(None);
     }
@@ -530,7 +563,9 @@ fn fold_filtered(
         && let [EvalExpr::Literal(Value::UInt64(value))] = call.args.as_slice()
     {
         let count = coordinator_expr::count_block_true(expr, block, ctx)? as u64;
-        if count != 0 { state.step(&[Value::UInt64(value.wrapping_mul(count))], ctx)?; }
+        if count != 0 {
+            state.step(&[Value::UInt64(value.wrapping_mul(count))], ctx)?;
+        }
         return Ok(None);
     }
     let filter = eval_block_auto(expr, block, ctx)?;
@@ -545,7 +580,9 @@ fn fold_filtered(
         }
         let input = value.selected(filter.true_selection());
         let before = state.heap_bytes();
-        if !input.is_empty() { state.step_block(&[input], ctx)?; }
+        if !input.is_empty() {
+            state.step_block(&[input], ctx)?;
+        }
         held.grow(state.heap_bytes().saturating_sub(before) as u64)?;
         held.shrink(temporary);
         return Ok(None);
@@ -557,7 +594,12 @@ fn fold_filtered(
 pub(super) fn dense_grouping(a: &Aggregate) -> bool {
     !a.group_by.is_empty()
         && a.aggregates.iter().all(|call| {
-            !call.distinct || call.bound.kernel.dense_distinct_groups(&call.arg_types).is_some()
+            !call.distinct
+                || call
+                    .bound
+                    .kernel
+                    .dense_distinct_groups(&call.arg_types)
+                    .is_some()
         })
         && GroupTable::new(&a.group_types, &a.group_collations).is_some()
 }
@@ -780,11 +822,16 @@ fn count_frequencies<T: Copy + Into<u64>>(values: &[T]) -> Option<(RowSelection,
         *lanes[0].get_mut(usize::try_from(value.into()).ok()?)? += 1;
     }
     let [mut counts, b, c, d] = lanes;
-    for bin in 0..counts.len() { counts[bin] += b[bin] + c[bin] + d[bin]; }
+    for bin in 0..counts.len() {
+        counts[bin] += b[bin] + c[bin] + d[bin];
+    }
     Some(frequency_heads(values, counts))
 }
 
-fn frequency_heads<T: Copy + Into<u64>>(values: &[T], mut counts: [u32; 256]) -> (RowSelection, Vec<u32>) {
+fn frequency_heads<T: Copy + Into<u64>>(
+    values: &[T],
+    mut counts: [u32; 256],
+) -> (RowSelection, Vec<u32>) {
     let distinct = counts.iter().filter(|&&n| n != 0).count();
     let mut first = Vec::with_capacity(distinct);
     let mut bounds = vec![0];
@@ -795,7 +842,9 @@ fn frequency_heads<T: Copy + Into<u64>>(values: &[T], mut counts: [u32; 256]) ->
             first.push(row as u32);
             end += count;
             bounds.push(end);
-            if first.len() == distinct { break; }
+            if first.len() == distinct {
+                break;
+            }
         }
     }
     (RowSelection::indices(first), bounds)
@@ -812,7 +861,10 @@ fn count_key_frequencies(key: &Column) -> Option<(RowSelection, Vec<u32>)> {
     {
         let values = selection.contiguous(values)?;
         let &first = values.first()?;
-        let varying = values.iter().take(64).fold(0, |bits, &value| bits | (first ^ value));
+        let varying = values
+            .iter()
+            .take(64)
+            .fold(0, |bits, &value| bits | (first ^ value));
         let shift = varying.trailing_zeros().min(31);
         let slots = (values.len() / 2).clamp(1, 4096).next_power_of_two();
         // Keys that differ only outside the index bits may collide. Keep the
@@ -821,7 +873,10 @@ fn count_key_frequencies(key: &Column) -> Option<(RowSelection, Vec<u32>)> {
         if values.len() >= 64 && values[..64].windows(2).filter(|v| v[0] == v[1]).count() >= 32 {
             // A rounded timestamp often spans adjacent rows. Visit its bin once per run.
             return bounded_frequencies(values.len(), slots, key, |row, value| {
-                1 + values[row + 1..].iter().take_while(|&&next| next == value).count()
+                1 + values[row + 1..]
+                    .iter()
+                    .take_while(|&&next| next == value)
+                    .count()
             });
         }
         return bounded_frequencies(values.len(), slots, key, |_, _| 1);
@@ -838,7 +893,10 @@ fn count_key_frequencies(key: &Column) -> Option<(RowSelection, Vec<u32>)> {
 /** Count a block in bounded scratch space. A collision discards the local result
  * before any aggregate state is changed. Representatives retain first-seen order. */
 fn bounded_frequencies<K: Copy + Default + Eq>(
-    rows: usize, slots: usize, key: impl Fn(usize) -> (usize, K), run_len: impl Fn(usize, K) -> usize,
+    rows: usize,
+    slots: usize,
+    key: impl Fn(usize) -> (usize, K),
+    run_len: impl Fn(usize, K) -> usize,
 ) -> Option<(RowSelection, Vec<u32>)> {
     let mut bins = vec![(K::default(), 0u32); slots];
     let mut first = Vec::new();
@@ -867,47 +925,87 @@ fn bounded_frequencies<K: Copy + Default + Eq>(
 }
 
 /** Count date and label pairs in a local histogram when both ranges are small. */
-fn date_label_frequencies(left: &Column, right: &Column, held: &mut Reservation) -> Result<Option<(RowSelection, Vec<u32>)>> {
-    let (date, label) = if left.data_type() == &DataType::Date { (left, right) } else { (right, left) };
-    if date.data_type() != &DataType::Date || !matches!(label.data_type(), DataType::UInt8 | DataType::String) {
+fn date_label_frequencies(
+    left: &Column,
+    right: &Column,
+    held: &mut Reservation,
+) -> Result<Option<(RowSelection, Vec<u32>)>> {
+    let (date, label) = if left.data_type() == &DataType::Date {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    if date.data_type() != &DataType::Date
+        || !matches!(label.data_type(), DataType::UInt8 | DataType::String)
+    {
         return Ok(None);
     }
-    let Some((labels, ls)) = label.buffer() else { return Ok(None) };
-    if label.data_type() == &DataType::String && labels.string_cycles().is_none() { return Ok(None); }
-    let Some((buffer, selection)) = date.buffer() else { return Ok(None) };
-    let ColumnView::UInt16(values) = buffer.view().values else { return Ok(None) };
-    let Some(dates) = selection.contiguous(values) else { return Ok(None) };
-    let Some((&first, rest)) = dates.split_first() else { return Ok(None) };
-    let (min, max) = rest.iter().copied().fold((first, first), |(min, max), v| (min.min(v), max.max(v)));
+    let Some((labels, ls)) = label.buffer() else {
+        return Ok(None);
+    };
+    if label.data_type() == &DataType::String && labels.string_cycles().is_none() {
+        return Ok(None);
+    }
+    let Some((buffer, selection)) = date.buffer() else {
+        return Ok(None);
+    };
+    let ColumnView::UInt16(values) = buffer.view().values else {
+        return Ok(None);
+    };
+    let Some(dates) = selection.contiguous(values) else {
+        return Ok(None);
+    };
+    let Some((&first, rest)) = dates.split_first() else {
+        return Ok(None);
+    };
+    let (min, max) = rest
+        .iter()
+        .copied()
+        .fold((first, first), |(min, max), v| (min.min(v), max.max(v)));
     let days = usize::from(max - min) + 1;
     let capacity = (dates.len() / 2).min(4096);
     let count = |bytes: &[u8]| {
         let stride = usize::from(bytes.iter().copied().max()?) + 1;
         let slots = days * stride;
-        if slots > capacity { return None; }
-        bounded_frequencies(dates.len(), slots, |i| {
-            let bin = usize::from(dates[i] - min) * stride + usize::from(bytes[i]);
-            (bin, ())
-        }, |_, _| 1)
+        if slots > capacity {
+            return None;
+        }
+        bounded_frequencies(
+            dates.len(),
+            slots,
+            |i| {
+                let bin = usize::from(dates[i] - min) * stride + usize::from(bytes[i]);
+                (bin, ())
+            },
+            |_, _| 1,
+        )
     };
     match (label.data_type(), labels.view().values) {
-        (DataType::UInt8, ColumnView::UInt8(values)) => {
-            Ok(ls.contiguous(values).and_then(count))
-        }
-        (DataType::String, _) if labels.string_cycles().is_some_and(|cycles| {
-            let phases = cycles.iter().map(|cycle| cycle.period).sum::<usize>();
-            phases <= 256 && phases <= capacity / days
-        }) => {
+        (DataType::UInt8, ColumnView::UInt8(values)) => Ok(ls.contiguous(values).and_then(count)),
+        (DataType::String, _)
+            if labels.string_cycles().is_some_and(|cycles| {
+                let phases = cycles.iter().map(|cycle| cycle.period).sum::<usize>();
+                phases <= 256 && phases <= capacity / days
+            }) =>
+        {
             // One verified phase always has the same bytes. Distinct phases can
             // share a label: the persistent group table combines their counts.
             let mut next = 0usize;
             let temporary = dates.len() as u64;
-            if held.grow(temporary).is_err() { return Ok(None); }
-            let result = label.map_string_cycles(|_, _| {
-                let code = next as u8;
-                next += 1;
-                Ok(code)
-            }).map(|bytes| bytes.filter(|_| next <= 256).and_then(|codes| count(&codes)));
+            if held.grow(temporary).is_err() {
+                return Ok(None);
+            }
+            let result = label
+                .map_string_cycles(|_, _| {
+                    let code = next as u8;
+                    next += 1;
+                    Ok(code)
+                })
+                .map(|bytes| {
+                    bytes
+                        .filter(|_| next <= 256)
+                        .and_then(|codes| count(&codes))
+                });
             held.shrink(temporary);
             result
         }
@@ -921,8 +1019,12 @@ fn byte_group_keys(keys: &[Column]) -> Option<Cow<'_, [u8]>> {
     fn bytes(column: &Column) -> Option<&[u8]> {
         let (buffer, selection) = column.buffer()?;
         let view = buffer.view();
-        if view.nulls.is_some() { return None; }
-        let ColumnView::UInt8(values) = view.values else { return None };
+        if view.nulls.is_some() {
+            return None;
+        }
+        let ColumnView::UInt8(values) = view.values else {
+            return None;
+        };
         selection.contiguous(values)
     }
     match keys {
@@ -930,9 +1032,15 @@ fn byte_group_keys(keys: &[Column]) -> Option<Cow<'_, [u8]>> {
         [left, right] => {
             let (left, right) = (bytes(left)?, bytes(right)?);
             let shift = u8::BITS - right.iter().copied().max()?.leading_zeros();
-            if left.iter().copied().max()?.leading_zeros() < shift { return None; }
-            Some(Cow::Owned(left.iter().zip(right).map(|(&a, &b)|
-                ((u16::from(a) << shift) | u16::from(b)) as u8).collect()))
+            if left.iter().copied().max()?.leading_zeros() < shift {
+                return None;
+            }
+            Some(Cow::Owned(
+                left.iter()
+                    .zip(right)
+                    .map(|(&a, &b)| ((u16::from(a) << shift) | u16::from(b)) as u8)
+                    .collect(),
+            ))
         }
         _ => None,
     }
@@ -981,7 +1089,9 @@ impl DenseGroups {
                 .iter()
                 .map(|call| {
                     if call.distinct {
-                        call.bound.kernel.dense_distinct_groups(&call.arg_types)
+                        call.bound
+                            .kernel
+                            .dense_distinct_groups(&call.arg_types)
                             .expect("dense grouping requires a distinct-aware kernel")
                     } else {
                         new_group_aggregate(call.bound.kernel.clone())
@@ -994,18 +1104,37 @@ impl DenseGroups {
     }
 
     fn len(&self) -> usize {
-        self.index.as_ref().and_then(GroupTable::packed_pair_count)
+        self.index
+            .as_ref()
+            .and_then(GroupTable::packed_pair_count)
             .unwrap_or_else(|| self.numeric.as_ref().map_or(self.keys.len(), Vec::len))
     }
 
     /** Each live slot represents a distinct unsigned key. Its k-th occupied slot
      * bounds every key that can survive the final ascending sort, even in another partial. */
     fn key_ceiling(&self, limit: usize) -> Option<u64> {
-        if self.len() <= limit || limit == 0 { return None; }
-        let Some(GroupTable::U64 { direct: Some(slots), .. }) = &self.index else { return None };
-        slots.iter().enumerate().filter(|&(_, &group)| {
-            group != u32::MAX && self.first.get(group as usize).is_some_and(|&pos| pos != u128::MAX)
-        }).nth(limit - 1).map(|(key, _)| key as u64)
+        if self.len() <= limit || limit == 0 {
+            return None;
+        }
+        let Some(GroupTable::U64 {
+            direct: Some(slots),
+            ..
+        }) = &self.index
+        else {
+            return None;
+        };
+        slots
+            .iter()
+            .enumerate()
+            .filter(|&(_, &group)| {
+                group != u32::MAX
+                    && self
+                        .first
+                        .get(group as usize)
+                        .is_some_and(|&pos| pos != u128::MAX)
+            })
+            .nth(limit - 1)
+            .map(|(key, _)| key as u64)
     }
 
     pub(super) fn ingest_block<C: EvalContext>(
@@ -1043,8 +1172,9 @@ impl DenseGroups {
         // For a hash table each run is interned independently, including a key
         // recurring later in the block. Sampling avoids building runs for scattered keys.
         let narrow_runs = matches!(&self.index, Some(GroupTable::Direct { .. }))
-            && a.aggregates.iter().all(|call| !call.distinct && call.filter.is_none()
-                && call.bound.kernel.supports_ordered_runs());
+            && a.aggregates.iter().all(|call| {
+                !call.distinct && call.filter.is_none() && call.bound.kernel.supports_ordered_runs()
+            });
         let runs = if ordered || narrow_runs {
             run_boundaries(&keys, block.rows(), self.index.is_some())
         } else {
@@ -1092,40 +1222,73 @@ impl DenseGroups {
     /** Count short unsigned keys locally. For a byte key, float sums can update a
      * small local table in input order, starting with the exact previous totals. */
     fn reduce_frequencies<C: EvalContext>(
-        &mut self, a: &Aggregate, ctx: &mut C, block: &Block, keys: &[Column],
+        &mut self,
+        a: &Aggregate,
+        ctx: &mut C,
+        block: &Block,
+        keys: &[Column],
     ) -> Result<Option<Vec<usize>>> {
-        if a.aggregates.is_empty() { return Ok(None); }
+        if a.aggregates.is_empty() {
+            return Ok(None);
+        }
         let mut inputs = Vec::with_capacity(a.aggregates.len());
         for (call, state) in a.aggregates.iter().zip(&mut self.states) {
-            if call.distinct || call.filter.is_some() { return Ok(None); }
-            if call.func.is_row_count() && call.args.is_empty() && call.bound.kernel.supports_ordered_runs() {
+            if call.distinct || call.filter.is_some() {
+                return Ok(None);
+            }
+            if call.func.is_row_count()
+                && call.args.is_empty()
+                && call.bound.kernel.supports_ordered_runs()
+            {
                 inputs.push(None);
                 continue;
             }
-            let [EvalExpr::Column(register)] = call.args.as_slice() else { return Ok(None) };
+            let [EvalExpr::Column(register)] = call.args.as_slice() else {
+                return Ok(None);
+            };
             if call.arg_types != [DataType::Float64] || state.float_totals().is_none() {
                 return Ok(None);
             }
-            let Some((buffer, selection)) = block.column(*register)?.buffer() else { return Ok(None) };
+            let Some((buffer, selection)) = block.column(*register)?.buffer() else {
+                return Ok(None);
+            };
             let view = buffer.view();
-            let ColumnView::Float64(values) = view.values else { return Ok(None) };
-            let Some(values) = selection.contiguous(values) else { return Ok(None) };
-            if view.nulls.is_some() { return Ok(None); }
+            let ColumnView::Float64(values) = view.values else {
+                return Ok(None);
+            };
+            let Some(values) = selection.contiguous(values) else {
+                return Ok(None);
+            };
+            if view.nulls.is_some() {
+                return Ok(None);
+            }
             inputs.push(Some(values));
         }
         let byte_keys = byte_group_keys(keys);
         let mut combined = None;
         let frequencies = match (&byte_keys, keys) {
-            (Some(bytes), [_]) if matches!(&self.index, Some(GroupTable::Direct { .. }))
-                && inputs.iter().filter(|v| v.is_some()).count() == 1 => {
-                let (position, values) = inputs.iter().enumerate().find_map(|(i, v)| v.map(|values| (i, values))).unwrap();
-                let Some(GroupTable::Direct { keys: known, .. }) = &self.index else { unreachable!() };
-                let (sums, _) = self.states[position].float_totals().expect("validated float group state");
+            (Some(bytes), [_])
+                if matches!(&self.index, Some(GroupTable::Direct { .. }))
+                    && inputs.iter().filter(|v| v.is_some()).count() == 1 =>
+            {
+                let (position, values) = inputs
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, v)| v.map(|values| (i, values)))
+                    .unwrap();
+                let Some(GroupTable::Direct { keys: known, .. }) = &self.index else {
+                    unreachable!()
+                };
+                let (sums, _) = self.states[position]
+                    .float_totals()
+                    .expect("validated float group state");
                 // Seed each bin with its prior running total, so floating-point
                 // addition keeps the original per-group order across blocks.
                 let mut totals = [0.0; 256];
                 for (id, &key) in known.iter().enumerate() {
-                    if let Some(key) = key { totals[key as usize] = sums[id]; }
+                    if let Some(key) = key {
+                        totals[key as usize] = sums[id];
+                    }
                 }
                 let mut counts = [0u32; 256];
                 for (&key, &value) in bytes.iter().zip(values) {
@@ -1137,15 +1300,29 @@ impl DenseGroups {
             }
             (Some(bytes), _) => count_frequencies(bytes.as_ref()),
             (None, [key]) if inputs.iter().all(Option::is_none) => count_key_frequencies(key),
-            (None, [left, right]) if inputs.iter().all(Option::is_none) => date_label_frequencies(left, right, &mut self.held)?,
+            (None, [left, right]) if inputs.iter().all(Option::is_none) => {
+                date_label_frequencies(left, right, &mut self.held)?
+            }
             _ => None,
         };
-        let Some((first, bounds)) = frequencies else { return Ok(None) };
-        let packed_bytes = match &byte_keys { Some(Cow::Owned(v)) => v.capacity(), _ => 0 };
+        let Some((first, bounds)) = frequencies else {
+            return Ok(None);
+        };
+        let packed_bytes = match &byte_keys {
+            Some(Cow::Owned(v)) => v.capacity(),
+            _ => 0,
+        };
         let bytes = (bounds.capacity() * size_of::<u32>()
-            + packed_bytes + (bounds.len() - 1) * (2 * size_of::<u32>() + size_of::<usize>())) as u64;
-        if self.held.grow(bytes).is_err() { return Ok(None); }
-        let heads = keys.iter().map(|key| key.selected(first.clone())).collect::<Vec<_>>();
+            + packed_bytes
+            + (bounds.len() - 1) * (2 * size_of::<u32>() + size_of::<usize>()))
+            as u64;
+        if self.held.grow(bytes).is_err() {
+            return Ok(None);
+        }
+        let heads = keys
+            .iter()
+            .map(|key| key.selected(first.clone()))
+            .collect::<Vec<_>>();
         let mut batch = self.prepare_group_batch(&heads, None)?;
         for (state, values) in self.states.iter_mut().zip(inputs) {
             let Some(values) = values else {
@@ -1167,11 +1344,14 @@ impl DenseGroups {
             for (i, &id) in batch.ids.iter().enumerate() {
                 sums[id as usize] = totals[keys[first.source_row(i)] as usize];
                 if let Some(counts) = &mut counts {
-                    counts[id as usize] = counts[id as usize].wrapping_add(u64::from(bounds[i + 1] - bounds[i]));
+                    counts[id as usize] =
+                        counts[id as usize].wrapping_add(u64::from(bounds[i + 1] - bounds[i]));
                 }
             }
         }
-        for row in &mut batch.created { *row = first.source_row(*row); }
+        for row in &mut batch.created {
+            *row = first.source_row(*row);
+        }
         self.held.shrink(bytes);
         Ok(Some(batch.created))
     }
@@ -1187,7 +1367,11 @@ impl DenseGroups {
         if let Some(numeric) = &mut self.numeric {
             key_bytes += (batch.created.len() * size_of::<Option<u64>>()) as u64;
             if let Some(GroupTable::U64 { keys: stored, .. }) = &self.index {
-                numeric.extend(stored[numeric.len()..].iter().map(|entry| entry.map(|(key, _)| key)));
+                numeric.extend(
+                    stored[numeric.len()..]
+                        .iter()
+                        .map(|entry| entry.map(|(key, _)| key)),
+                );
             } else {
                 for &row in &batch.created {
                     let key = if keys[0].is_null(row) {
@@ -1198,7 +1382,12 @@ impl DenseGroups {
                     numeric.push(key);
                 }
             }
-        } else if self.index.as_ref().and_then(GroupTable::packed_pair_count).is_none() {
+        } else if self
+            .index
+            .as_ref()
+            .and_then(GroupTable::packed_pair_count)
+            .is_none()
+        {
             for &row in &batch.created {
                 let values = keys
                     .iter()
@@ -1348,7 +1537,11 @@ impl DenseGroups {
         pending: &mut u64,
     ) -> Result<u32> {
         let next_group = self.len();
-        let packed_pair = self.index.as_ref().and_then(GroupTable::packed_pair_count).is_some();
+        let packed_pair = self
+            .index
+            .as_ref()
+            .and_then(GroupTable::packed_pair_count)
+            .is_some();
         let (target, created) = self
             .index
             .as_mut()
@@ -1534,14 +1727,19 @@ pub(super) fn merge_dense_groups<'e>(
     let local_groups = partials
         .iter()
         .fold(0usize, |total, partial| total.saturating_add(partial.len()));
-    if matches!(partials.first().and_then(|p| p.index.as_ref()), Some(GroupTable::NumericPair(_)))
-        && let Some(grid) = partials.iter().find_map(|p| match &p.index {
+    if matches!(
+        partials.first().and_then(|p| p.index.as_ref()),
+        Some(GroupTable::NumericPair(_))
+    ) && let Some(grid) = partials.iter().find_map(|p| match &p.index {
         Some(GroupTable::NumericPair(table)) => table.covering_grid(),
         _ => None,
     }) && grid.slots.len() <= local_groups.saturating_mul(2)
-        && partials.iter().all(|p| p.len() == 0 || matches!(&p.index,
+        && partials.iter().all(|p| {
+            p.len() == 0
+                || matches!(&p.index,
             Some(GroupTable::NumericPair(table)) if table.covering_grid().is_some_and(|other|
-                (other.base, other.width, other.height) == (grid.base, grid.width, grid.height))))
+                (other.base, other.width, other.height) == (grid.base, grid.width, grid.height)))
+        })
     {
         let (base, width, size) = (grid.base, grid.width, grid.slots.len());
         let merged = merge_pair_grid(&merge_plan, partials, rt, base, width, size)?;
@@ -1606,7 +1804,10 @@ pub(super) fn merge_dense_groups<'e>(
                         let key_vals = if source.numeric.is_some() {
                             &[] as &[Value]
                         } else {
-                            source.keys.get(group).map_or(&[] as &[Value], Vec::as_slice)
+                            source
+                                .keys
+                                .get(group)
+                                .map_or(&[] as &[Value], Vec::as_slice)
                         };
                         let target = output.intern_merge(
                             key_vals,
@@ -1687,8 +1888,15 @@ pub(super) fn merge_dense_flat(
         let mut pending = 0u64;
         for group in 0..groups {
             let numeric_key = numeric.as_ref().and_then(|keys| keys[group]);
-            if numeric_key.zip(ceiling).is_some_and(|(key, bound)| key > bound) { continue; }
-            if let Some(target) = numeric_key.and_then(|key| output.index.as_ref()?.indexed_group(key)) {
+            if numeric_key
+                .zip(ceiling)
+                .is_some_and(|(key, bound)| key > bound)
+            {
+                continue;
+            }
+            if let Some(target) =
+                numeric_key.and_then(|key| output.index.as_ref()?.indexed_group(key))
+            {
                 output.first[target as usize] = output.first[target as usize].min(first[group]);
                 pairs.push((group as u32, target));
                 continue;
@@ -1881,7 +2089,10 @@ impl BlockCursor for BlockAggregateCursor<'_> {
         if distinct_key(self.a) {
             let schema = self.output_schema();
             let seen = self.distinct.get_or_insert_with(|| {
-                let mut seen = super::parallel::DistinctKeys::with_collations(&self.a.group_types, &self.a.group_collations);
+                let mut seen = super::parallel::DistinctKeys::with_collations(
+                    &self.a.group_types,
+                    &self.a.group_collations,
+                );
                 if let super::parallel::DistinctKeys::Float(keys) = &mut seen {
                     keys.expected = scan_rows(&self.a.input, self.env).unwrap_or(0);
                 }
@@ -1892,9 +2103,19 @@ impl BlockCursor for BlockAggregateCursor<'_> {
                 .get_or_insert_with(|| Reservation::new(rt.memory()));
             let input = self.input.as_mut().expect("aggregate input present");
             while let Some(block) = input.next_block(rt)? {
-                let mut ctx = EvalCtx { rt, env: self.env, outer: NO_OUTER };
-                let keys = self.a.group_by.iter().zip(&self.a.group_types)
-                    .map(|(expr, ty)| coordinator_expr::eval_block(expr, ty, &block, &mut ctx).map(Some))
+                let mut ctx = EvalCtx {
+                    rt,
+                    env: self.env,
+                    outer: NO_OUTER,
+                };
+                let keys = self
+                    .a
+                    .group_by
+                    .iter()
+                    .zip(&self.a.group_types)
+                    .map(|(expr, ty)| {
+                        coordinator_expr::eval_block(expr, ty, &block, &mut ctx).map(Some)
+                    })
                     .collect::<Result<Vec<_>>>()?;
                 let projected = block.project(schema.clone(), keys)?;
                 let retained = seen.insert_block(projected, &self.a.group_collations, held)?;
@@ -1976,12 +2197,17 @@ impl<'e> GroupRows<'e> {
 
     pub(super) fn dense(a: &'e Aggregate, env: Env<'e>, mut partitions: Vec<DenseGroups>) -> Self {
         if let Some(limit) = a.key_limit
-            && let Some(bound) = partitions.iter().filter_map(|part| part.key_ceiling(limit)).min()
+            && let Some(bound) = partitions
+                .iter()
+                .filter_map(|part| part.key_ceiling(limit))
+                .min()
         {
             for part in &mut partitions {
                 if let Some(keys) = &part.numeric {
                     for (first, key) in part.first.iter_mut().zip(keys) {
-                        if key.is_some_and(|key| key > bound) { *first = u128::MAX; }
+                        if key.is_some_and(|key| key > bound) {
+                            *first = u128::MAX;
+                        }
                     }
                 }
             }
@@ -1997,7 +2223,13 @@ impl<'e> GroupRows<'e> {
     }
 
     pub(super) fn next_row(&mut self, rt: &mut Runtime) -> Result<Option<Row>> {
-        let count_from_set = matches!(self.groups, Groups::Generic { count_from_set: true, .. });
+        let count_from_set = matches!(
+            self.groups,
+            Groups::Generic {
+                count_from_set: true,
+                ..
+            }
+        );
         loop {
             rt.check_deadline()?;
             let state = match &mut self.groups {
@@ -2033,7 +2265,10 @@ impl<'e> GroupRows<'e> {
                         Some(keys) => {
                             vec![numeric_group_value(&self.a.group_types[0], keys[group])]
                         }
-                        None => part.index.as_ref().and_then(|index| index.packed_pair_values(group))
+                        None => part
+                            .index
+                            .as_ref()
+                            .and_then(|index| index.packed_pair_values(group))
                             .unwrap_or_else(|| std::mem::take(&mut part.keys[group])),
                     };
                     for state in &mut part.states {
@@ -2081,12 +2316,23 @@ impl<'e> GroupRows<'e> {
                 if matches!(left.as_ref(), EvalExpr::Column(_)) && matches!(right.as_ref(), EvalExpr::Literal(_))
                     && call.arg_types().iter().all(|ty| ty.base().is_number())));
         loop {
-            let Some(block) = self.read_block(rt, schema.clone(), dense)? else { return Ok(None) };
+            let Some(block) = self.read_block(rt, schema.clone(), dense)? else {
+                return Ok(None);
+            };
             if dense && let Some(predicate) = having {
                 rt.check_deadline()?;
-                let selected = super::block::filtered(&block, predicate,
-                    &mut EvalCtx { rt, env: self.env, outer: NO_OUTER })?;
-                if selected.rows() == 0 { continue; }
+                let selected = super::block::filtered(
+                    &block,
+                    predicate,
+                    &mut EvalCtx {
+                        rt,
+                        env: self.env,
+                        outer: NO_OUTER,
+                    },
+                )?;
+                if selected.rows() == 0 {
+                    continue;
+                }
                 return Ok(Some(selected));
             }
             return Ok(Some(block));
@@ -2111,12 +2357,22 @@ impl<'e> GroupRows<'e> {
             0 => 1 << 20,
             limit => (limit.saturating_sub(rt.memory().used()) / 2).clamp(1, 1 << 20),
         };
-        if dense && let Groups::Dense { partitions, position } = &mut self.groups
+        if dense
+            && let Groups::Dense {
+                partitions,
+                position,
+            } = &mut self.groups
         {
             let key_count = self.a.group_types.len();
-            let mut ctx = EvalCtx { rt, env: self.env, outer: NO_OUTER };
+            let mut ctx = EvalCtx {
+                rt,
+                env: self.env,
+                outer: NO_OUTER,
+            };
             while count < 8192 && held.bytes() < byte_limit {
-                let Some(part) = partitions.front_mut() else { break };
+                let Some(part) = partitions.front_mut() else {
+                    break;
+                };
                 let group = *position;
                 if group == part.len() {
                     partitions.pop_front();
@@ -2125,16 +2381,28 @@ impl<'e> GroupRows<'e> {
                 }
                 // Plain numeric states can return their consecutive groups in one copy.
                 // A routed partition may contain holes belonging to another worker.
-                if count == 0 && let Some(GroupTable::NumericPair(table)) = &part.index {
+                if count == 0
+                    && let Some(GroupTable::NumericPair(table)) = &part.index
+                {
                     let limit = (byte_limit as usize / (schema.len() * 16)).clamp(1, 8192);
                     let range = group..part.len().min(group + limit);
-                    if part.first.get(range.clone()).is_none_or(|first| !first.contains(&u128::MAX))
-                        && let Some(results) = part.states.iter().map(|state| state.numeric_results(range.clone())).collect::<Option<Vec<_>>>()
+                    if part
+                        .first
+                        .get(range.clone())
+                        .is_none_or(|first| !first.contains(&u128::MAX))
+                        && let Some(results) = part
+                            .states
+                            .iter()
+                            .map(|state| state.numeric_results(range.clone()))
+                            .collect::<Option<Vec<_>>>()
                     {
                         ctx.rt.check_deadline()?;
                         let keys = table.result_columns(&self.a.group_types, range.clone())?;
-                        let columns = keys.into_iter().chain(results)
-                            .map(|values| Some(Column::new(Arc::new(values)))).collect();
+                        let columns = keys
+                            .into_iter()
+                            .chain(results)
+                            .map(|values| Some(Column::new(Arc::new(values))))
+                            .collect();
                         let block = Block::new(schema, columns, range.len())?;
                         held.grow(block.allocated_bytes())?;
                         *position = range.end;
@@ -2142,39 +2410,68 @@ impl<'e> GroupRows<'e> {
                     }
                 }
                 if count == 0
-                    && let [ty @ (DataType::UInt64 | DataType::DateTime(_))] = self.a.group_types.as_slice()
+                    && let [ty @ (DataType::UInt64 | DataType::DateTime(_))] =
+                        self.a.group_types.as_slice()
                     && let Some(numeric) = &part.numeric
                 {
                     let limit = (byte_limit as usize / (schema.len() * 16)).clamp(1, 8192);
                     let end = part.len().min(group + limit);
                     let range = group..end;
-                    if part.first.get(range.clone()).is_none_or(|first| !first.contains(&u128::MAX))
-                        && let Some(results) = part.states.iter().map(|state| state.numeric_results(range.clone())).collect::<Option<Vec<_>>>()
+                    if part
+                        .first
+                        .get(range.clone())
+                        .is_none_or(|first| !first.contains(&u128::MAX))
+                        && let Some(results) = part
+                            .states
+                            .iter()
+                            .map(|state| state.numeric_results(range.clone()))
+                            .collect::<Option<Vec<_>>>()
                         && let Some(keys) = match ty {
-                            DataType::DateTime(zone) => numeric[range.clone()].iter().map(|key| key.map(|v| v as u32))
-                                .collect::<Option<Vec<_>>>().map(|v| ColumnBuffer::from_datetime(v, zone.clone())),
-                            _ => numeric[range.clone()].iter().copied().collect::<Option<Vec<_>>>().map(ColumnBuffer::from_u64),
+                            DataType::DateTime(zone) => numeric[range.clone()]
+                                .iter()
+                                .map(|key| key.map(|v| v as u32))
+                                .collect::<Option<Vec<_>>>()
+                                .map(|v| ColumnBuffer::from_datetime(v, zone.clone())),
+                            _ => numeric[range.clone()]
+                                .iter()
+                                .copied()
+                                .collect::<Option<Vec<_>>>()
+                                .map(ColumnBuffer::from_u64),
                         }
                     {
                         ctx.rt.check_deadline()?;
-                        let columns = std::iter::once(keys).chain(results)
-                            .map(|values| Some(Column::new(Arc::new(values)))).collect();
+                        let columns = std::iter::once(keys)
+                            .chain(results)
+                            .map(|values| Some(Column::new(Arc::new(values))))
+                            .collect();
                         let block = Block::new(schema, columns, range.len())?;
                         held.grow(block.allocated_bytes())?;
                         *position = end;
                         return Ok(Some(block.with_reservation(held)));
                     }
                 }
-                if group % 64 == 0 { ctx.rt.check_deadline()?; }
+                if group % 64 == 0 {
+                    ctx.rt.check_deadline()?;
+                }
                 *position += 1;
-                if part.first.get(group) == Some(&u128::MAX) { continue; }
+                if part.first.get(group) == Some(&u128::MAX) {
+                    continue;
+                }
                 let (keys, results) = buffers.split_at_mut(key_count);
                 if let Some(numeric) = &part.numeric {
                     keys[0].push(numeric_group_value(&self.a.group_types[0], numeric[group]))?;
-                } else if let Some(pair) = part.index.as_ref().and_then(|index| index.packed_pair_fields(group)) {
-                    for (field, column) in pair.into_iter().zip(keys) { field.append(column)?; }
+                } else if let Some(pair) = part
+                    .index
+                    .as_ref()
+                    .and_then(|index| index.packed_pair_fields(group))
+                {
+                    for (field, column) in pair.into_iter().zip(keys) {
+                        field.append(column)?;
+                    }
                 } else {
-                    for (value, column) in part.keys[group].drain(..).zip(keys) { column.push(value)?; }
+                    for (value, column) in part.keys[group].drain(..).zip(keys) {
+                        column.push(value)?;
+                    }
                 }
                 for (state, column) in part.states.iter_mut().zip(results) {
                     column.push(state.finalize(group, &mut ctx)?)?;
@@ -2186,19 +2483,19 @@ impl<'e> GroupRows<'e> {
                 }
             }
         } else {
-        while count < 8192 && held.bytes() < byte_limit {
-            let Some(row) = self.next_row(rt)? else { break };
-            if row.len() != buffers.len() {
-                return Err(Error::internal(
-                    "aggregate row width differs from block schema",
-                ));
+            while count < 8192 && held.bytes() < byte_limit {
+                let Some(row) = self.next_row(rt)? else { break };
+                if row.len() != buffers.len() {
+                    return Err(Error::internal(
+                        "aggregate row width differs from block schema",
+                    ));
+                }
+                held.grow(row_bytes(&row))?;
+                for (buffer, value) in buffers.iter_mut().zip(row) {
+                    buffer.push(value)?;
+                }
+                count += 1;
             }
-            held.grow(row_bytes(&row))?;
-            for (buffer, value) in buffers.iter_mut().zip(row) {
-                buffer.push(value)?;
-            }
-            count += 1;
-        }
         }
         if count == 0 {
             return Ok(None);
@@ -2234,16 +2531,27 @@ struct AggregateCursor<'e> {
 impl RowCursor for AggregateCursor<'_> {
     fn next_row(&mut self, rt: &mut Runtime) -> Result<Option<Row>> {
         if distinct_key(self.a) && rt.query_settings().max_group_by_memory == 0 {
-            let seen = self
-                .distinct
-                .get_or_insert_with(|| super::parallel::DistinctKeys::with_collations(&self.a.group_types, &self.a.group_collations));
+            let seen = self.distinct.get_or_insert_with(|| {
+                super::parallel::DistinctKeys::with_collations(
+                    &self.a.group_types,
+                    &self.a.group_collations,
+                )
+            });
             let held = self
                 .held
                 .get_or_insert_with(|| Reservation::new(rt.memory()));
             while let Some(row) = self.input.next_row(rt)? {
                 rt.check_deadline()?;
-                let mut ctx = EvalCtx { rt, env: self.env, outer: &row };
-                let key = self.a.group_by.iter().map(|expr| eval(expr, &row, &mut ctx))
+                let mut ctx = EvalCtx {
+                    rt,
+                    env: self.env,
+                    outer: &row,
+                };
+                let key = self
+                    .a
+                    .group_by
+                    .iter()
+                    .map(|expr| eval(expr, &row, &mut ctx))
                     .collect::<Result<Vec<_>>>()?;
                 if seen.insert_row(&key, &self.a.group_collations, held)? {
                     return Ok(Some(key));
@@ -2604,7 +2912,11 @@ pub(super) fn ingest_grouped_block<C: EvalContext>(
             groups.push(state);
             created.push(0);
         }
-        if a.aggregates.iter().any(|call| call.distinct) { vec![0; block.rows()] } else { Vec::new() }
+        if a.aggregates.iter().any(|call| call.distinct) {
+            vec![0; block.rows()]
+        } else {
+            Vec::new()
+        }
     } else if let Some(table) = typed_index {
         let batch = table.intern_block(&keys, groups.len(), held)?;
         created = batch.created.clone();
@@ -2670,8 +2982,14 @@ pub(super) fn ingest_grouped_block<C: EvalContext>(
         let mut call_bytes = 0u64;
         let global = a.group_by.is_empty() && !call.distinct;
         let selection = if let Some(filter) = &call.filter {
-            let state = if global { Some(&mut *groups[0].aggs[position].acc) } else { None };
-            let Some(filter) = fold_filtered(call, block, filter, state, ctx, held)? else { continue };
+            let state = if global {
+                Some(&mut *groups[0].aggs[position].acc)
+            } else {
+                None
+            };
+            let Some(filter) = fold_filtered(call, block, filter, state, ctx, held)? else {
+                continue;
+            };
             call_bytes += filter.allocated_bytes();
             filter.true_selection()
         } else {
@@ -2680,10 +2998,18 @@ pub(super) fn ingest_grouped_block<C: EvalContext>(
         let mut selected_ids: Cow<'_, [u32]> = match &selection {
             _ if global => Cow::Borrowed(&[]),
             RowSelection::All => Cow::Borrowed(&group_ids),
-            RowSelection::Range { start, end } => Cow::Borrowed(&group_ids[*start as usize..*end as usize]),
-            RowSelection::Indices(indices) => Cow::Owned(indices.iter().map(|&row| group_ids[row as usize]).collect()),
+            RowSelection::Range { start, end } => {
+                Cow::Borrowed(&group_ids[*start as usize..*end as usize])
+            }
+            RowSelection::Indices(indices) => {
+                Cow::Owned(indices.iter().map(|&row| group_ids[row as usize]).collect())
+            }
         };
-        let input = if matches!(selection, RowSelection::All) { block.clone() } else { block.selected(selection)? };
+        let input = if matches!(selection, RowSelection::All) {
+            block.clone()
+        } else {
+            block.selected(selection)?
+        };
         let mut args = Vec::with_capacity(call.args.len().max(1));
         for (expr, ty) in call.args.iter().zip(&call.arg_types) {
             args.push(super::block::eval_typed_with(
@@ -2712,9 +3038,13 @@ pub(super) fn ingest_grouped_block<C: EvalContext>(
         if global {
             let state = &mut groups[0].aggs[position];
             let before = state.acc.heap_bytes();
-            if input.rows() != 0 { state.acc.step_block(&args, ctx)?; }
+            if input.rows() != 0 {
+                state.acc.step_block(&args, ctx)?;
+            }
             let after = state.acc.heap_bytes();
-            if after > before { held.grow((after - before) as u64)?; }
+            if after > before {
+                held.grow((after - before) as u64)?;
+            }
             held.shrink(call_bytes);
             continue;
         }
@@ -2725,13 +3055,23 @@ pub(super) fn ingest_grouped_block<C: EvalContext>(
                     .as_mut()
                     .expect("DISTINCT aggregate state")
                     .insert_block::<false>(&args, call, held)?;
-            } else if call.arg_types == [DataType::UInt64] && groups.len() <= 64 && args[0].len() >= 256 {
-                for_each_u64(&args[0], |row,key| {
-                    let seen = groups[selected_ids[row] as usize].aggs[position].seen.as_mut().expect("distinct history");
+            } else if call.arg_types == [DataType::UInt64]
+                && groups.len() <= 64
+                && args[0].len() >= 256
+            {
+                for_each_u64(&args[0], |row, key| {
+                    let seen = groups[selected_ids[row] as usize].aggs[position]
+                        .seen
+                        .as_mut()
+                        .expect("distinct history");
                     if key < 65536 {
-                        let bitmap = seen.dense_unsigned.get_or_insert_with(|| Box::new(super::parallel::DistinctKeys::new(&call.arg_types)));
-                        bitmap.insert_unsigned(key,held)?;
-                    } else { seen.insert_row(&args,row,call,held)?; }
+                        let bitmap = seen.dense_unsigned.get_or_insert_with(|| {
+                            Box::new(super::parallel::DistinctKeys::new(&call.arg_types))
+                        });
+                        bitmap.insert_unsigned(key, held)?;
+                    } else {
+                        seen.insert_row(&args, row, call, held)?;
+                    }
                     Ok(())
                 })?;
             } else if call.arg_types[0].base().is_string_or_fixed_string()
@@ -2780,16 +3120,28 @@ pub(super) fn ingest_grouped_block<C: EvalContext>(
         if call.distinct {
             let mut retained = Vec::with_capacity(input.rows());
             let mut retained_ids = Vec::with_capacity(input.rows());
-            if matches!(call.arg_types.as_slice(), [DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64])
-                && call.arg_collations.first().copied().unwrap_or(Collation::Binary) == Collation::Binary
+            if matches!(
+                call.arg_types.as_slice(),
+                [DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64]
+            ) && call
+                .arg_collations
+                .first()
+                .copied()
+                .unwrap_or(Collation::Binary)
+                == Collation::Binary
             {
                 // The argument has no nulls. Charge newly retained integer keys together
                 // at the block boundary, as for the grouping table itself.
                 for_each_u64(&args[0], |row, key| {
                     let group = selected_ids[row];
-                    let history = groups[group as usize].aggs[position].seen.as_mut().expect("distinct history");
+                    let history = groups[group as usize].aggs[position]
+                        .seen
+                        .as_mut()
+                        .expect("distinct history");
                     let DistinctValues::U64(values) = &mut history.values else {
-                        return Err(Error::internal("unsigned DISTINCT history has a different type"));
+                        return Err(Error::internal(
+                            "unsigned DISTINCT history has a different type",
+                        ));
                     };
                     if values.insert(key) {
                         retained.push(row as u32);

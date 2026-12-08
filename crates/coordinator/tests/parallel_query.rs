@@ -598,7 +598,10 @@ fn top_n_and_ordered_limit_match_one_thread() {
             .collect::<Vec<_>>()
             .join(", ")
     };
-    run(&mut db, &format!("INSERT INTO s VALUES {}", values(0, 20_000)));
+    run(
+        &mut db,
+        &format!("INSERT INTO s VALUES {}", values(0, 20_000)),
+    );
     for sql in [
         "SELECT k, v FROM s ORDER BY v DESC, k ASC LIMIT 20",
         "SELECT k, v FROM s ORDER BY v DESC, k ASC LIMIT 100 OFFSET 10000",
@@ -621,7 +624,10 @@ fn top_n_and_ordered_limit_match_one_thread() {
         }
     }
     // A second part makes the scan unordered: the conservative answer must still be correct.
-    run(&mut db, &format!("INSERT INTO s VALUES {}", values(20_000, 25_000)));
+    run(
+        &mut db,
+        &format!("INSERT INTO s VALUES {}", values(20_000, 25_000)),
+    );
     for sql in [
         "SELECT k, v FROM s ORDER BY v DESC, k ASC LIMIT 20",
         "SELECT k, v, t FROM s ORDER BY k LIMIT 1000",
@@ -655,7 +661,10 @@ fn union_all_group_by_completes_with_morsels_beyond_the_worker_pool() {
             format!("({}, {})", i + 1, v)
         })
         .collect();
-    run(&mut db, &format!("INSERT INTO e VALUES {}", values.join(", ")));
+    run(
+        &mut db,
+        &format!("INSERT INTO e VALUES {}", values.join(", ")),
+    );
     let sql = "SELECT bucket, count() AS c, sum(v) AS total FROM (\
          SELECT 'low' AS bucket, v FROM e WHERE v < 100 UNION ALL \
          SELECT 'high' AS bucket, v FROM e WHERE v >= 900) AS buckets \

@@ -55,27 +55,81 @@ SHOW CREATE TABLE events;
 
 `MergeColumns` is the default table engine. Its 19 settings control granule sizing, part admission, background merges, compression blocks, durability, recovery, mutations, TTL timing, and storage policy.
 
-| Setting | Valid range | Default | Mutable? | Description |
-|---|---|---|---|---|
-| `index_step` | `1` to `1048576` | `8192` | No (`READONLY_SETTING`) | Maximum rows per primary-index granule. Fixed when the table is created. |
-| `max_granule_bytes` | `0` to `1073741824` (`1 GiB`) | `0` | Yes | Uncompressed byte cap per new granule (for example, `10485760` for `10 MiB`). `0` uses `index_step` alone. Useful for tables with wide `String`, `JSON`, or vector columns. |
-| `max_insert_batch_rows` | `1` to `4294967295` | `1048449` | Yes | Maximum rows buffered, sorted, and written into one inserted data part. |
-| `part_limit` | `>= 1` | `3000` | Yes | Active part count at which `INSERT` or `UPDATE` fails with `TOO_MANY_PARTS` (`1091`). Run `OPTIMIZE TABLE` or increase background merge throughput to bring part count down. |
-| `max_merge_parts` | `2` to `10000` | `100` | Yes | Maximum input parts merged in one background merge task. |
-| `max_merge_bytes` | `>= 1` | `161061273600` (`150 GiB`) | Yes | Maximum total input bytes of one merge when the maintenance pool has enough free slots (and for `OPTIMIZE TABLE` without `FINAL`). |
-| `max_merge_bytes_when_busy` | `>= 1` | `1048576` (`1 MiB`) | Yes | Maximum background merge input size when zero maintenance slots are free. Between `0` and `merge_min_free_slots`, the limit scales exponentially toward `max_merge_bytes`. |
-| `merge_min_free_slots` | `>= 0` | `8` | Yes | Free maintenance pool slot threshold below which background merges shrink exponentially. `0` never shrinks merge sizes. |
-| `min_compression_block_size` | `1` to `1073741824` | `262144` (`256 KiB`) | Yes | Byte threshold at which the next granule starts a new compressed block. |
-| `max_compression_block_size` | `1` to `1073741824` | `1048576` (`1 MiB`) | Yes | Hard uncompressed size at which a compressed block is cut, even mid-granule. |
-| `sync_on_insert` | `0` or `1` | `0` | Yes | Sync the `data-N.cdb` container WAL and segment files (and the PITR recovery journal, when `<recovery_journal>` is enabled) before publishing new parts or delete masks. Prevents losing recent inserts on host power loss. |
-| `sync_on_rename` | `0` or `1` | `0` | Yes | Sync the `data-N.cdb` container WAL and segment files (and PITR commits, when enabled) after publishing renamed parts. |
-| `old_parts_retention` | `>= 0` | `480` | Yes | Seconds replaced (inactive) parts stay stored after all active readers release their snapshots. Always `0` for in-memory connections. |
-| `max_broken_parts` | `>= 0` | `100` | Yes | Maximum broken parts moved to `detached/` during startup recovery before failing the table with `TOO_MANY_UNEXPECTED_DATA_PARTS` (`2003`). |
-| `max_broken_parts_bytes` | `>= 0` | `1073741824` (`1 GiB`) | Yes | Maximum total bytes of broken parts moved to `detached/` during recovery before refusing to load the table. |
-| `mutation_history_size` | `>= 0` | `100` | Yes | Number of completed mutations retained and visible in `system.table_changes`. |
-| `merge_ttl_delay` | `>= 0` | `14400` (`4 h`) | Yes | Minimum seconds between automatic background TTL lifecycle rewrites of a part. |
-| `merge_recompress_delay` | `>= 0` | `14400` (`4 h`) | Yes | Minimum seconds between automatic background `RECOMPRESS` TTL rewrites of a part. |
-| `storage_policy` | Non-empty string | `'default'` | Yes | Storage policy name from `<storage_configuration>` selecting the volume for new parts. |
+<ParamField name="index_step" type="integer (1–1048576)" default={8192} post={["read-only"]}>
+  Maximum rows per primary-index granule. Fixed when the table is created (modifying raises `READONLY_SETTING`).
+</ParamField>
+
+<ParamField name="max_granule_bytes" type="integer bytes (0–1 GiB)" default={0} post={["mutable"]}>
+  Uncompressed byte cap per new granule (for example, `10485760` for `10 MiB`). `0` uses `index_step` alone. Useful for tables with wide `String`, `JSON`, or vector columns.
+</ParamField>
+
+<ParamField name="max_insert_batch_rows" type="integer (1–4294967295)" default={1048449} post={["mutable"]}>
+  Maximum rows buffered, sorted, and written into one inserted data part.
+</ParamField>
+
+<ParamField name="part_limit" type="integer (>= 1)" default={3000} post={["mutable"]}>
+  Active part count at which `INSERT` or `UPDATE` fails with `TOO_MANY_PARTS` (`1091`). Run `OPTIMIZE TABLE` or increase background merge throughput to bring part count down.
+</ParamField>
+
+<ParamField name="max_merge_parts" type="integer (2–10000)" default={100} post={["mutable"]}>
+  Maximum input parts merged in one background merge task.
+</ParamField>
+
+<ParamField name="max_merge_bytes" type="integer bytes (>= 1)" default="161061273600 (150 GiB)" post={["mutable"]}>
+  Maximum total input bytes of one merge when the maintenance pool has enough free slots (and for `OPTIMIZE TABLE` without `FINAL`).
+</ParamField>
+
+<ParamField name="max_merge_bytes_when_busy" type="integer bytes (>= 1)" default="1048576 (1 MiB)" post={["mutable"]}>
+  Maximum background merge input size when zero maintenance slots are free. Between `0` and `merge_min_free_slots`, the limit scales exponentially toward `max_merge_bytes`.
+</ParamField>
+
+<ParamField name="merge_min_free_slots" type="integer (>= 0)" default={8} post={["mutable"]}>
+  Free maintenance pool slot threshold below which background merges shrink exponentially. `0` never shrinks merge sizes.
+</ParamField>
+
+<ParamField name="min_compression_block_size" type="integer bytes (1–1 GiB)" default="262144 (256 KiB)" post={["mutable"]}>
+  Byte threshold at which the next granule starts a new compressed block.
+</ParamField>
+
+<ParamField name="max_compression_block_size" type="integer bytes (1–1 GiB)" default="1048576 (1 MiB)" post={["mutable"]}>
+  Hard uncompressed size at which a compressed block is cut, even mid-granule.
+</ParamField>
+
+<ParamField name="sync_on_insert" type="0 | 1" default={0} post={["mutable"]}>
+  Sync the `data-N.cdb` container WAL and segment files (and the PITR recovery journal, when `<recovery_journal>` is enabled) before publishing new parts or delete masks. Prevents losing recent inserts on host power loss.
+</ParamField>
+
+<ParamField name="sync_on_rename" type="0 | 1" default={0} post={["mutable"]}>
+  Sync the `data-N.cdb` container WAL and segment files (and PITR commits, when enabled) after publishing renamed parts.
+</ParamField>
+
+<ParamField name="old_parts_retention" type="integer seconds (>= 0)" default={480} post={["mutable"]}>
+  Seconds replaced (inactive) parts stay stored after all active readers release their snapshots. Always `0` for in-memory connections.
+</ParamField>
+
+<ParamField name="max_broken_parts" type="integer (>= 0)" default={100} post={["mutable"]}>
+  Maximum broken parts moved to `detached/` during startup recovery before failing the table with `TOO_MANY_UNEXPECTED_DATA_PARTS` (`2003`).
+</ParamField>
+
+<ParamField name="max_broken_parts_bytes" type="integer bytes (>= 0)" default="1073741824 (1 GiB)" post={["mutable"]}>
+  Maximum total bytes of broken parts moved to `detached/` during recovery before refusing to load the table.
+</ParamField>
+
+<ParamField name="mutation_history_size" type="integer (>= 0)" default={100} post={["mutable"]}>
+  Number of completed mutations retained and visible in `system.table_changes`.
+</ParamField>
+
+<ParamField name="merge_ttl_delay" type="integer seconds (>= 0)" default="14400 (4 h)" post={["mutable"]}>
+  Minimum seconds between automatic background TTL lifecycle rewrites of a part.
+</ParamField>
+
+<ParamField name="merge_recompress_delay" type="integer seconds (>= 0)" default="14400 (4 h)" post={["mutable"]}>
+  Minimum seconds between automatic background `RECOMPRESS` TTL rewrites of a part.
+</ParamField>
+
+<ParamField name="storage_policy" type="string" default="'default'" post={["mutable"]}>
+  Storage policy name from `<storage_configuration>` selecting the volume for new parts.
+</ParamField>
 
 > Metadata publication (the virtual `metadata/<db>/<table>.sql` entries stored inside `data-N.cdb`) always syncs the container WAL and segments regardless of `sync_on_insert` and `sync_on_rename`.
 
@@ -93,12 +147,21 @@ ENGINE = Memory
 SETTINGS max_rows = 100000, min_rows = 50000;
 ```
 
-| Setting | Valid range | Default | Mutable? | Description |
-|---|---|---|---|---|
-| `min_bytes` | `>= 0` | `0` | Yes | Lower byte floor: cap trimming never drops blocks below this accounted size. Must be `<= max_bytes`. |
-| `max_bytes` | `>= 0` | `0` (no cap) | Yes | Byte cap: after a write publishes new blocks, oldest blocks are dropped while total bytes exceed `max_bytes` without crossing below `min_bytes`. |
-| `min_rows` | `>= 0` | `0` | Yes | Lower row floor: cap trimming never drops blocks below this row count. Must be `<= max_rows`. |
-| `max_rows` | `>= 0` | `0` (no cap) | Yes | Row cap: after a write publishes new blocks, oldest blocks are dropped while total rows exceed `max_rows` without crossing below `min_rows`. |
+<ParamField name="min_bytes" type="integer bytes (>= 0)" default={0} post={["mutable"]}>
+  Lower byte floor: cap trimming never drops blocks below this accounted size. Must be `<= max_bytes`.
+</ParamField>
+
+<ParamField name="max_bytes" type="integer bytes (>= 0)" default="0 (no cap)" post={["mutable"]}>
+  Byte cap: after a write publishes new blocks, oldest blocks are dropped while total bytes exceed `max_bytes` without crossing below `min_bytes`.
+</ParamField>
+
+<ParamField name="min_rows" type="integer (>= 0)" default={0} post={["mutable"]}>
+  Lower row floor: cap trimming never drops blocks below this row count. Must be `<= max_rows`.
+</ParamField>
+
+<ParamField name="max_rows" type="integer (>= 0)" default="0 (no cap)" post={["mutable"]}>
+  Row cap: after a write publishes new blocks, oldest blocks are dropped while total rows exceed `max_rows` without crossing below `min_rows`.
+</ParamField>
 
 ### `Memory` cap rules
 

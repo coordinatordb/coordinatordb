@@ -17,7 +17,7 @@ related:
 
 # Primary Key and Sorting Key
 
-In a `MergeColumns` table, the sorting key (`ORDER BY`) controls the physical row order inside each part, while the primary key (`PRIMARY KEY`) defines the sparse index built over every granule for range pruning. Unlike a row-store primary key, a `MergeColumns` primary key does not enforce uniqueness.
+In a `MergeColumns` table, the sorting key (`ORDER BY`) controls the physical row order inside each <Tooltip headline="Data part" tip="A logical immutable, sorted directory of column files stored inside the data-N.cdb container files for a MergeColumns table.">part</Tooltip>, while the primary key (`PRIMARY KEY`) defines the sparse index built over every <Tooltip headline="Granule" tip="The smallest group of consecutive rows (default 8,192) that a MergeColumns scan can skip via the sparse primary key index.">granule</Tooltip> for range pruning. Unlike a row-store primary key, a `MergeColumns` primary key does not enforce uniqueness.
 
 ## Examples
 
@@ -74,7 +74,7 @@ You can write a key as a single column (`ORDER BY id`), a parenthesized list (`O
 
 Every column listed in `ORDER BY` or `PRIMARY KEY` must meet five requirements:
 
-- Every key element must be a plain stored column name (including `REALIZED` columns). Arbitrary expressions, constants, and virtual `ALIAS` columns fail with `SORTING_KEY_ELEMENT_NOT_A_STORED_COLUMN`.
+- Every key element must be a plain stored column name (including <Tooltip headline="REALIZED column" tip="A generated column evaluated at write time and persisted on disk; INSERT and UPDATE cannot write to it directly.">`REALIZED`</Tooltip> columns). Arbitrary expressions, constants, and virtual <Tooltip headline="ALIAS column" tip="A virtual generated column evaluated at read time without occupying storage on disk.">`ALIAS`</Tooltip> columns fail with `SORTING_KEY_ELEMENT_NOT_A_STORED_COLUMN`.
 - A column cannot appear twice in `ORDER BY` or `PRIMARY KEY` (`DUPLICATE_SORTING_KEY_COLUMN`).
 - When both clauses are present, `PRIMARY KEY` must be an exact prefix of `ORDER BY` (`PRIMARY_KEY_NOT_PREFIX_OF_SORTING_KEY`).
 - Key columns must be non-nullable and comparable. Types such as `Nullable(T)`, `Variant`, `Dynamic`, `JSON`, `Geometry`, `QBit`, `AggregateFunction`, and `SimpleAggregateFunction` fail with `ILLEGAL_TYPE_OF_ARGUMENT`.

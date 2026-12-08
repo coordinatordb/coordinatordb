@@ -22,7 +22,7 @@ CoordinatorDB hosts a public, read-only **Model Context Protocol (MCP)** server 
 https://mcp.coordinatordb.com/mcp
 ```
 
-The endpoint speaks **Streamable HTTP** (supporting both the stateless `2026-07-28` protocol and the `2025` handshake), sends wildcard CORS headers for browser-based MCP clients, and queries a live full-text index synced from `coordinatordb.com/docs`.
+The endpoint speaks <Tooltip headline="Streamable HTTP" tip="The MCP HTTP transport that sends JSON-RPC requests over standard HTTP POST and streams server responses without needing a separate SSE channel.">**Streamable HTTP**</Tooltip> (supporting both the stateless `2026-07-28` protocol and the `2025` handshake), sends wildcard <Tooltip headline="CORS (Cross-Origin Resource Sharing)" tip="HTTP response headers that permit browser-based web applications on other origins to call the endpoint directly.">CORS</Tooltip> headers for browser-based MCP clients, and queries a live full-text index synced from `coordinatordb.com/docs`.
 
 ## Connect your AI client
 
@@ -92,11 +92,41 @@ No `Authorization` header or OAuth sign-in is required.
 
 The server exposes three read-only documentation tools:
 
-| Tool | Arguments | Returns |
-| --- | --- | --- |
-| `search_docs` | `query` (1–200 chars), `limit` (1–10, default `6`), `path` (optional subtree filter, e.g. `/docs/sql/functions`) | Ranked documentation sections with heading, page title, breadcrumbs, `#anchor` URL, snippet, and `partial` fallback flag. |
-| `get_page` | `url` (full `coordinatordb.com` URL or `/docs/...` path), `section` (optional `#anchor` or heading text) | Clean Markdown for the full page or a single section (including subsections), plus the page's heading `outline`. |
-| `list_pages` | `path` (default `/docs`) | One level of the documentation tree: child pages and folders with titles, descriptions, URLs, and descendant page counts. |
+### `search_docs`
+
+Returns ranked documentation sections with heading, page title, breadcrumbs, `#anchor` URL, snippet, and a `partial` fallback flag.
+
+<ParamField name="query" type="string (1–200 chars)" required>
+  Search query terms, exact phrases in double quotes, or `-excluded` terms.
+</ParamField>
+
+<ParamField name="limit" type="integer (1–10)" default={6}>
+  Maximum number of ranked sections to return.
+</ParamField>
+
+<ParamField name="path" type="string">
+  Optional subtree filter (for example, `/docs/sql/functions`).
+</ParamField>
+
+### `get_page`
+
+Returns clean Markdown for the full page or a single section (including subsections), plus the page's heading `outline`.
+
+<ParamField name="url" type="string" required>
+  Full `coordinatordb.com` URL or `/docs/...` path (optionally including a `#anchor` fragment).
+</ParamField>
+
+<ParamField name="section" type="string">
+  Optional `#anchor` or heading text to read a single section instead of the entire page.
+</ParamField>
+
+### `list_pages`
+
+Returns one level of the documentation tree: child pages and folders with titles, descriptions, URLs, and descendant page counts.
+
+<ParamField name="path" type="string" default="/docs" id="list-pages-path">
+  Documentation subtree path to list.
+</ParamField>
 
 ### Search syntax tips
 
@@ -119,4 +149,4 @@ If your workflow prefers plain files over MCP, every published page is also expo
 
 - **Health endpoint:** `GET https://mcp.coordinatordb.com/health` returns JSON with index status (`ok`, `build`, `syncedAt`, `pages`, `sections`).
 - **Rate limit:** Approximately `300` MCP requests per minute per client IP address. Exceeding the limit returns HTTP `429` with a `Retry-After` header.
-- **Request size limit:** JSON-RPC request bodies are capped at `16 KiB`.
+- **Request size limit:** <Tooltip headline="JSON-RPC" tip="A lightweight stateless remote procedure call protocol encoded in JSON, used by MCP for tool discovery and invocation.">JSON-RPC</Tooltip> request bodies are capped at `16 KiB`.

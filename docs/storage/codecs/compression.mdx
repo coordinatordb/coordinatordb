@@ -16,7 +16,7 @@ related:
 
 # Compression Codecs
 
-Every `MergeColumns` column file is written as a sequence of self-contained, CRC32C-checksummed blocks. You can set the compression codec per fixed-width column with `CODEC(...)`, or recompress entire parts over time with `TTL ... RECOMPRESS`.
+Every `MergeColumns` column file is written as a sequence of self-contained, <Tooltip headline="CRC32C" tip="Castagnoli 32-bit cyclic redundancy check: a hardware-accelerated checksum verified on every block read to detect silent corruption.">CRC32C</Tooltip>-checksummed blocks. You can set the compression codec per fixed-width column with `CODEC(...)`, or recompress entire parts over time with `TTL ... RECOMPRESS`.
 
 Per-column `CODEC(...)` supports fixed-width types (`Int8` through `Int256`, `UInt8` through `UInt256`, `Float32`, `Float64`, `BFloat16`, `Bool`, `Date`, `Date32`, `DateTime`, `DateTime64`, `Time`, `Time64`, `Interval`, `Decimal32`/`64`/`128`/`256`, `UUID`, `IPv4`, `IPv6`, `Enum8`, `Enum16`, and `FixedString(N)`). On `MergeColumns`, codec chains are validated when blocks are first written (`INSERT` or merge); on `Memory` tables, `CODEC(...)` is silently ignored.
 
@@ -26,7 +26,7 @@ Per-column `CODEC(...)` supports fixed-width types (`Int8` through `Int256`, `UI
 |---|---|---:|---|
 | `NONE` | None | None | Already compressed or random data (such as `UUID`s) or maximum read throughput |
 | `LZ4` | None | None | General-purpose default; very fast compression and decompression |
-| `ZSTD` / `ZSTD(level)` | Optional integer `-5` to `22` | `3` | High compression ratios, cold storage, and I/O-bound analytical scans |
+| <Tooltip headline="ZSTD (Zstandard)" tip="A modern lossless compression algorithm offering much higher compression ratios than LZ4 with tunable speed/size levels from -5 to 22.">`ZSTD`</Tooltip> / `ZSTD(level)` | Optional integer `-5` to `22` | `3` | High compression ratios, cold storage, and I/O-bound analytical scans |
 
 Codec names are case-insensitive (`lz4`, `LZ4`, `zstd(5)`, `ZSTD(5)`, `none`).
 
@@ -102,6 +102,6 @@ Two `MergeColumns` table settings control compressed block sizes:
 | `min_compression_block_size` | `262144` (256 KiB) | Once the open uncompressed buffer reaches this size, the next granule flushes a new compressed block. |
 | `max_compression_block_size` | `1048576` (1 MiB) | Hard upper bound at which a compressed block is cut, even within a single large granule. |
 
-Smaller blocks cut read amplification on point lookups; larger blocks give better compression ratios on sequential scans.
+Smaller blocks cut <Tooltip headline="Read amplification" tip="Reading more bytes from disk than the query actually needs because an entire compressed block must be fetched and decompressed to access a few rows.">read amplification</Tooltip> on point lookups; larger blocks give better compression ratios on sequential scans.
 
 You can also turn on the server-wide decompressed block cache with `<uncompressed_cache_bytes>` in `config.xml` to avoid re-decompressing hot blocks across repeated queries.

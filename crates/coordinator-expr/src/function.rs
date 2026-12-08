@@ -216,8 +216,7 @@ pub trait ScalarKernel: std::fmt::Debug + Send + Sync {
     /** Whether this bound kernel reads the byte length of one plain string. */
     fn is_string_length(&self) -> bool {
         self.signature().is_some_and(|(name, types, _)| {
-            types == [DataType::String]
-                && name.eq_ignore_ascii_case("length")
+            types == [DataType::String] && name.eq_ignore_ascii_case("length")
         })
     }
 
@@ -408,10 +407,14 @@ pub trait TupleExtremum {
 /** State of all groups for one aggregate call, allocated independently of individual groups. */
 pub trait GroupAggregate: Send + Sync {
     fn as_any(&self) -> &dyn std::any::Any;
-    fn tuple_extremum(&mut self) -> Option<&mut dyn TupleExtremum> { None }
+    fn tuple_extremum(&mut self) -> Option<&mut dyn TupleExtremum> {
+        None
+    }
     /** Native running sums, and their denominators for a mean. A caller updating
      * these totals must preserve argument order within each group. */
-    fn float_totals(&mut self) -> Option<(&mut [f64], Option<&mut [u64]>)> { None }
+    fn float_totals(&mut self) -> Option<(&mut [f64], Option<&mut [u64]>)> {
+        None
+    }
     fn add_groups(&mut self, count: usize);
     fn groups(&self) -> usize;
     fn step_groups_block(
@@ -524,7 +527,9 @@ pub fn new_group_aggregate(kernel: Arc<dyn AggregateKernel>) -> Box<dyn GroupAgg
 /** The factory of a bound aggregate's per-group accumulators. */
 pub trait AggregateKernel: std::fmt::Debug + Send + Sync {
     /** Whether merging and finalizing an unobserved group can safely be skipped. */
-    fn can_skip_group(&self) -> bool { false }
+    fn can_skip_group(&self) -> bool {
+        false
+    }
 
     /** A fresh accumulator for one group. */
     fn new_accumulator(&self) -> Box<dyn AggregateAccumulator>;
@@ -535,11 +540,14 @@ pub trait AggregateKernel: std::fmt::Debug + Send + Sync {
     }
 
     /** Whether an unfiltered call accepts a stored maximum (true) or minimum; a two-argument call returns the first argument at that key. */
-    fn stored_extremum(&self) -> Option<bool> { None }
-
+    fn stored_extremum(&self) -> Option<bool> {
+        None
+    }
 
     /** Partial UInt64 sums may enter as one wrapping UInt64 value. */
-    fn is_unsigned_sum(&self) -> bool { false }
+    fn is_unsigned_sum(&self) -> bool {
+        false
+    }
 
     /** Accumulates Float64 values in input order, starting at positive zero. */
     fn supports_float64_window_sum(&self) -> bool {
@@ -589,7 +597,9 @@ pub trait AggregateKernel: std::fmt::Debug + Send + Sync {
     }
 
     /** A dense aggregate whose result for each group is its serialized state. */
-    fn dense_state_groups(&self) -> Option<Box<dyn GroupAggregate>> { None }
+    fn dense_state_groups(&self) -> Option<Box<dyn GroupAggregate>> {
+        None
+    }
 
     /** A group state which owns the exact DISTINCT history of its arguments. */
     fn dense_distinct_groups(&self, _types: &[DataType]) -> Option<Box<dyn GroupAggregate>> {

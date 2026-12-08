@@ -2,11 +2,14 @@ use coordinator::{Connection, ErrorCode, Value};
 use std::path::PathBuf;
 
 fn run(db: &mut Connection, sql: &str) {
-    db.execute(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    db.execute(sql)
+        .unwrap_or_else(|error| panic!("{sql}: {error}"));
 }
 
 fn rows(db: &mut Connection, sql: &str) -> Vec<Vec<Value>> {
-    db.query(sql).unwrap_or_else(|error| panic!("{sql}: {error}")).rows
+    db.query(sql)
+        .unwrap_or_else(|error| panic!("{sql}: {error}"))
+        .rows
 }
 
 #[test]
@@ -20,17 +23,25 @@ fn dictionaries_read_their_registered_source_with_projection() {
          CREATE DICTIONARY IF NOT EXISTS people SOURCE people KEY (id)",
     );
     assert_eq!(
-        rows(&mut db, "SELECT id, name FROM dictionary('people') ORDER BY id"),
+        rows(
+            &mut db,
+            "SELECT id, name FROM dictionary('people') ORDER BY id"
+        ),
         [
             vec![Value::UInt64(1), Value::string("Ada")],
             vec![Value::UInt64(2), Value::string("Grace")],
         ]
     );
     assert_eq!(
-        rows(&mut db, "SELECT name FROM dictionary('people') WHERE id = 2"),
+        rows(
+            &mut db,
+            "SELECT name FROM dictionary('people') WHERE id = 2"
+        ),
         [[Value::string("Grace")]]
     );
-    let create = rows(&mut db, "SHOW CREATE DICTIONARY people").remove(0).remove(0);
+    let create = rows(&mut db, "SHOW CREATE DICTIONARY people")
+        .remove(0)
+        .remove(0);
     assert_eq!(
         create,
         Value::string("CREATE DICTIONARY default.people\nSOURCE default.people\nKEY (id)")

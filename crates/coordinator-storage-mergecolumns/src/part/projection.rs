@@ -909,9 +909,7 @@ pub(crate) fn group_candidate<'a>(
         .filter(|p| !p.aggregates.is_empty() && ids.contains(&p.id))
         .filter_map(|p| eligible(meta, table, p).map(|r| (p, r)))
         .filter(|(_, r)| {
-            r.projection_rows > 0
-                && r.projection_rows < rows / 2
-                && r.bytes + r.marks_bytes < base
+            r.projection_rows > 0 && r.projection_rows < rows / 2 && r.bytes + r.marks_bytes < base
         })
         .min_by_key(|(_, r)| r.bytes + r.marks_bytes)
 }
@@ -993,15 +991,21 @@ fn complete_granules(
     let layout = meta.layout();
     let mut complete = Vec::new();
     let mut partial = Vec::new();
-    for indices in pages.chunk_by(|&a, &b| directory.pages[a].granule == directory.pages[b].granule) {
+    for indices in pages.chunk_by(|&a, &b| directory.pages[a].granule == directory.pages[b].granule)
+    {
         let granule = directory.pages[indices[0]].granule;
-        let count = indices.iter().map(|&i| directory.pages[i].count).sum::<usize>();
-        if count == layout.rows(granule) && indices.iter().all(|&i| {
-            let page = &directory.pages[i];
-            ranges.iter().any(|r| {
-                !r.wholly_below(keys, &page.first) && !r.wholly_above(keys, &page.last)
+        let count = indices
+            .iter()
+            .map(|&i| directory.pages[i].count)
+            .sum::<usize>();
+        if count == layout.rows(granule)
+            && indices.iter().all(|&i| {
+                let page = &directory.pages[i];
+                ranges.iter().any(|r| {
+                    !r.wholly_below(keys, &page.first) && !r.wholly_above(keys, &page.last)
+                })
             })
-        }) {
+        {
             complete.push(layout.first(granule)..layout.first(granule + 1));
         } else {
             partial.extend_from_slice(indices);

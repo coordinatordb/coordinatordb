@@ -188,7 +188,11 @@ pub(crate) fn prepare_scan(
     if let Some(limit) = vector_limit
         && limit > settings.max_limit_for_vector_search_queries
     {
-        let kind = if node.text.is_some() { "full-text" } else { "vector" };
+        let kind = if node.text.is_some() {
+            "full-text"
+        } else {
+            "vector"
+        };
         return Err(Error::new(
             coordinator_types::ErrorCode::InvalidArgument,
             format!(

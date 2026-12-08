@@ -31,7 +31,9 @@ impl CorruptViews {
             let store = DatabaseDir::open(&path).expect("open view fixture container");
             for (name, body) in views {
                 let metadata = format!("metadata/default/{name}.sql");
-                let reader = store.open_read(&metadata).expect("read valid view metadata");
+                let reader = store
+                    .open_read(&metadata)
+                    .expect("read valid view metadata");
                 let mut bytes = vec![0u8; reader.len().unwrap() as usize];
                 reader.read_exact_at(&mut bytes, 0).unwrap();
                 drop(reader);

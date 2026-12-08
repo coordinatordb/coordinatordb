@@ -75,35 +75,39 @@ Or move an already downloaded `./coordinator-db` binary into `/usr/local/bin`:
 install -m 755 ./coordinator-db /usr/local/bin/coordinator-db && coordinator-db --version
 ```
 
-## Verify the installation
+## More installation options
 
-Check the binary version and available CLI commands:
+<AccordionGroup>
+  <Accordion title="Verify the installation" id="verify-the-installation">
+    Check the binary version and available CLI commands:
 
-```bash
-./coordinator-db --version
-./coordinator-db --help
-```
+    ```bash
+    ./coordinator-db --version
+    ./coordinator-db --help
+    ```
+  </Accordion>
 
-## Manual download
+  <Accordion title="Manual download (without the install script)" id="manual-download">
+    If you prefer to download directly from GitHub Releases without the install script, stream-extract the binary into your current directory and verify its version:
 
-If you prefer to download directly from GitHub Releases without the install script, stream-extract the binary into your current directory and verify its version:
+    ```bash
+    curl -fsSL https://github.com/coordinatordb/coordinatordb/releases/latest/download/coordinator-db-x86_64-unknown-linux-gnu.tar.gz | tar -xz && ./coordinator-db --version
+    ```
 
-```bash
-curl -fsSL https://github.com/coordinatordb/coordinatordb/releases/latest/download/coordinator-db-x86_64-unknown-linux-gnu.tar.gz | tar -xz && ./coordinator-db --version
-```
+    Replace `x86_64-unknown-linux-gnu` with the target triple for your machine from the table above.
+  </Accordion>
 
-Replace `x86_64-unknown-linux-gnu` with the target triple for your machine from the table above.
+  <Accordion title="Upgrade and uninstall" id="upgrade-and-uninstall">
+    Re-run the install command in the same directory to replace `./coordinator-db` with the latest release:
 
-## Upgrade and uninstall
+    ```bash
+    curl -fsSL https://coordinatordb.com/install | bash && ./coordinator-db --version
+    ```
 
-Re-run the install command in the same directory to replace `./coordinator-db` with the latest release:
+    To uninstall CoordinatorDB, delete the binary:
 
-```bash
-curl -fsSL https://coordinatordb.com/install | bash && ./coordinator-db --version
-```
-
-To uninstall CoordinatorDB, delete the binary:
-
-```bash
-rm -f ./coordinator-db
-```
+    ```bash
+    rm -f ./coordinator-db
+    ```
+  </Accordion>
+</AccordionGroup>

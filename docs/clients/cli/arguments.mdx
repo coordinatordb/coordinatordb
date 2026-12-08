@@ -40,40 +40,91 @@ coordinator-db [--tcp] [CONNECTION_STRING] [--query SQL | --queries-file PATH | 
 
 ## Server, backup, and restore options
 
-| Option | Modes | Description |
-| --- | --- | --- |
-| `--addr HOST:PORT` | `serve` | Override the native TCP listen address (`HOST:PORT`, bracketed IPv6 such as `[::1]:24700`; port `0` picks a free port). Does not override `<http>` in `config.xml`. |
-| `--path PATH` | `serve`, `backup`, `restore` | Storage directory path. Overrides `<data_dir>` in `config.xml` (defaults to the directory containing the `coordinator-db` executable). |
-| `--config PATH` | `serve`, `backup`, `restore` | Path to XML server configuration. For `serve`, omitting `--config` auto-discovers `config.xml` in the current directory or beside the executable if present. `backup` and `restore` do not auto-discover `config.xml`; pass `--config` explicitly if you want them to read it. |
-| `--to DIRECTORY` | `backup` | Destination directory for a new backup image (required). |
-| `--from DIRECTORY` | `restore` | Existing backup image directory to restore from (required). |
-| `--journal DIRECTORY` | `restore` | Committed recovery journal directory; defaults to the journal stored inside the backup. |
-| `--at TIME` | `restore` | Point-in-time recovery target as Unix nanoseconds or RFC 3339 timestamp; defaults to now. |
+<ParamField name="--addr" type="HOST:PORT" post={["serve"]}>
+  Override the native TCP listen address (`HOST:PORT`, bracketed IPv6 such as `[::1]:24700`; port `0` picks a free port). Does not override `<http>` in `config.xml`.
+</ParamField>
+
+<ParamField name="--path" type="PATH" post={["serve", "backup", "restore"]}>
+  Storage directory path. Overrides `<data_dir>` in `config.xml` (defaults to the directory containing the `coordinator-db` executable).
+</ParamField>
+
+<ParamField name="--config" type="PATH" post={["serve", "backup", "restore"]}>
+  Path to XML server configuration. For `serve`, omitting `--config` auto-discovers `config.xml` in the current directory or beside the executable if present. `backup` and `restore` do not auto-discover `config.xml`; pass `--config` explicitly if you want them to read it.
+</ParamField>
+
+<ParamField name="--to" type="DIRECTORY" required post={["backup"]}>
+  Destination directory for a new backup image.
+</ParamField>
+
+<ParamField name="--from" type="DIRECTORY" required post={["restore"]}>
+  Existing backup image directory to restore from.
+</ParamField>
+
+<ParamField name="--journal" type="DIRECTORY" post={["restore"]}>
+  Committed recovery journal directory; defaults to the journal stored inside the backup.
+</ParamField>
+
+<ParamField name="--at" type="TIME" default="now" post={["restore"]}>
+  Point-in-time recovery target as Unix nanoseconds or RFC 3339 timestamp.
+</ParamField>
 
 ## Connection options
 
 Accepted in `client` and query modes:
 
-| Option | Description |
-| --- | --- |
-| `--tcp` | Use the native TCP transport (default; optional). |
-| `CONNECTION_STRING` | `coordinatordb://[user[:password]@]host[:port][/database][?tls=true[&tls_ca=PATH]]`. Defaults to `coordinatordb://default@127.0.0.1:24700/default`. At most one connection string may be supplied. |
-| `--ask-password` | Prompt for a password on `/dev/tty` with echo disabled. Cannot be combined with a password in `CONNECTION_STRING` (including an empty `user:@`). |
+<ParamField name="--tcp" type="flag">
+  Use the native TCP transport (default; optional).
+</ParamField>
+
+<ParamField name="CONNECTION_STRING" type="URI" default="coordinatordb://default@127.0.0.1:24700/default">
+  `coordinatordb://[user[:password]@]host[:port][/database][?tls=true[&tls_ca=PATH]]`. At most one connection string may be supplied.
+</ParamField>
+
+<ParamField name="--ask-password" type="flag">
+  Prompt for a password on `/dev/tty` with echo disabled. Cannot be combined with a password in `CONNECTION_STRING` (including an empty `user:@`).
+</ParamField>
 
 ## Query and session options
 
-| Option | Modes | Description |
-| --- | --- | --- |
-| `-q`, `--query SQL` | Query mode | Execute SQL (may contain multiple `;`-separated statements). May be repeated; runs in argument order. Cannot be combined with `--queries-file` or positional SQL. |
-| `--queries-file PATH` | Query mode | Read and execute SQL from a UTF-8 file. May be repeated; runs in argument order. Cannot be combined with `--query` or positional SQL. |
-| `SQL` (positional) | Query mode | Single positional SQL string (any non-URI, non-flag argument). Cannot be combined with `--query` or `--queries-file`. |
-| `-n`, `--multiquery` | `client`, Query mode | Obsolete no-op; multiple statements are always supported. |
-| `-m`, `--multiline` | `client`, Query mode | Wait for `;`, `\G`, or `\G;` before submitting interactive input. |
-| `--interactive` | `client`, Query mode | Process batch queries, files, or piped stdin first, then enter the interactive console on the same session. |
-| `--ignore-error` | `client`, Query mode | In batch mode, report SQL errors to `stderr`, recover to the next statement, continue executing, and exit with status `0`. |
-| `--format NAME` | `client`, Query mode | Set default output format for statements without an explicit `FORMAT` clause or `\G`. Case-insensitive. |
-| `--output-format NAME` | `client`, Query mode | Alias for `--format`. |
-| `--vertical` | `client`, Query mode | Shorthand for `--format one_field_per_line`. |
+<ParamField name="-q, --query" type="SQL" id="query" post={["Query mode"]}>
+  Execute SQL (may contain multiple `;`-separated statements). May be repeated; runs in argument order. Cannot be combined with `--queries-file` or positional SQL.
+</ParamField>
+
+<ParamField name="--queries-file" type="PATH" post={["Query mode"]}>
+  Read and execute SQL from a UTF-8 file. May be repeated; runs in argument order. Cannot be combined with `--query` or positional SQL.
+</ParamField>
+
+<ParamField name="SQL" type="positional" id="positional-sql" post={["Query mode"]}>
+  Single positional SQL string (any non-URI, non-flag argument). Cannot be combined with `--query` or `--queries-file`.
+</ParamField>
+
+<ParamField name="-n, --multiquery" type="flag" id="multiquery" deprecated post={["client", "Query mode"]}>
+  Obsolete no-op; multiple statements are always supported.
+</ParamField>
+
+<ParamField name="-m, --multiline" type="flag" id="multiline" post={["client", "Query mode"]}>
+  Wait for `;`, `\G`, or `\G;` before submitting interactive input.
+</ParamField>
+
+<ParamField name="--interactive" type="flag" post={["client", "Query mode"]}>
+  Process batch queries, files, or piped stdin first, then enter the interactive console on the same session.
+</ParamField>
+
+<ParamField name="--ignore-error" type="flag" post={["client", "Query mode"]}>
+  In batch mode, report SQL errors to `stderr`, recover to the next statement, continue executing, and exit with status `0`.
+</ParamField>
+
+<ParamField name="--format" type="NAME" post={["client", "Query mode"]}>
+  Set default output format for statements without an explicit `FORMAT` clause or `\G`. Case-insensitive.
+</ParamField>
+
+<ParamField name="--output-format" type="NAME" post={["client", "Query mode"]}>
+  Alias for `--format`.
+</ParamField>
+
+<ParamField name="--vertical" type="flag" post={["client", "Query mode"]}>
+  Shorthand for `--format one_field_per_line`.
+</ParamField>
 
 ## Dynamic query setting flags
 

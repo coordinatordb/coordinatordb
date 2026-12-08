@@ -271,14 +271,15 @@ impl GroupWriter {
                         None => values.as_bytes(row),
                     };
                     let materialized;
-                    let key = if key.is_none() && !values.is_null(row) {
-                        materialized = values.value(row)?;
-                        Some(materialized.as_bytes().ok_or_else(|| {
-                            Error::internal("expected binary string argument")
-                        })?)
-                    } else {
-                        key
-                    };
+                    let key =
+                        if key.is_none() && !values.is_null(row) {
+                            materialized = values.value(row)?;
+                            Some(materialized.as_bytes().ok_or_else(|| {
+                                Error::internal("expected binary string argument")
+                            })?)
+                        } else {
+                            key
+                        };
                     partitions.string_pair(
                         group,
                         key,
@@ -512,8 +513,7 @@ impl GroupWriter {
                 let group = record.key_vals[0]
                     .as_u64()
                     .ok_or_else(|| Error::internal("expected unsigned group key"))?;
-                let key = record.args[0].as_ref()
-                    .and_then(|args| args[0].as_bytes());
+                let key = record.args[0].as_ref().and_then(|args| args[0].as_bytes());
                 return partitions.string_pair(group, key, record.seq, &self.manager, self.budget);
             }
             return partitions.push(a, &record, &self.manager, self.budget);

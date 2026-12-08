@@ -235,7 +235,10 @@ struct SumMapAcc {
 impl SumMapAcc {
     fn add_column(&mut self, keys: &[Value], column: usize, values: &[Value]) -> Result<()> {
         if keys.len() != values.len() {
-            return Err(Error::new(ErrorCode::InvalidArgument, "Sizes of keys and values arrays do not match"));
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "Sizes of keys and values arrays do not match",
+            ));
         }
         for (key, value) in keys.iter().zip(values) {
             self.add(key, column, value)?;
@@ -310,7 +313,11 @@ impl SumMapAcc {
 }
 
 impl AggregateAccumulator for SumMapAcc {
-    fn step_block(&mut self, args: &[coordinator_columns::Column], ctx: &mut dyn FnContext) -> Result<()> {
+    fn step_block(
+        &mut self,
+        args: &[coordinator_columns::Column],
+        ctx: &mut dyn FnContext,
+    ) -> Result<()> {
         use coordinator_columns::{ColumnView, RowSelection};
         if let [keys, weights] = args
             && self.state_types == [DataType::UInt64]
@@ -318,16 +325,23 @@ impl AggregateAccumulator for SumMapAcc {
             && let [Value::UInt64(weight)] = weights.as_ref()
             && let Some((buffer, RowSelection::Indices(indices))) = keys.buffer()
             && buffer.len() <= indices.len() / 4
-            && let view = buffer.view() && view.nulls.is_none()
+            && let view = buffer.view()
+            && view.nulls.is_none()
             && let ColumnView::Values(entries) = view.values
-            && entries.iter().all(|entry| matches!(entry, Value::Array(keys) if keys.len() == 1))
+            && entries
+                .iter()
+                .all(|entry| matches!(entry, Value::Array(keys) if keys.len() == 1))
         {
             // Repeated references to a singleton key contribute the same unsigned
             // weight. Multiplication preserves the sum's native wrapping arithmetic.
             let mut counts = vec![0u64; entries.len()];
-            for &index in indices.iter() { counts[index as usize] += 1; }
+            for &index in indices.iter() {
+                counts[index as usize] += 1;
+            }
             for (entry, count) in entries.iter().zip(counts) {
-                if count != 0 && let Value::Array(keys) = entry {
+                if count != 0
+                    && let Value::Array(keys) = entry
+                {
                     self.add(&keys[0], 0, &Value::UInt64(weight.wrapping_mul(count)))?;
                 }
             }

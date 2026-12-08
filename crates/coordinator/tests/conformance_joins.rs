@@ -923,7 +923,10 @@ fn dense_aggregate_over_hash_join_preserves_duplicate_build_matches() {
 fn partitioned_hash_join_keeps_duplicate_build_rows() {
     let mut db = mem();
     exec(&mut db, "CREATE TABLE probes(k UInt64, kind UInt8)");
-    exec(&mut db, "CREATE TABLE builds(k UInt64, kind UInt8, amount UInt64)");
+    exec(
+        &mut db,
+        "CREATE TABLE builds(k UInt64, kind UInt8, amount UInt64)",
+    );
     exec(
         &mut db,
         "INSERT INTO probes SELECT number, number % 2 FROM numbers(150000)",

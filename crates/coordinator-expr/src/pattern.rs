@@ -89,7 +89,10 @@ impl LikePattern {
             })
             .collect::<Option<String>>();
         Some(Self(match text {
-            None if leading && !trailing && !tokens[start..].iter().any(|t| matches!(t, Token::Any)) => {
+            None if leading
+                && !trailing
+                && !tokens[start..].iter().any(|t| matches!(t, Token::Any)) =>
+            {
                 Matcher::SuffixPattern(tokens.into_iter().skip(start).rev().collect())
             }
             None => Matcher::Wildcards(tokens),
@@ -117,30 +120,48 @@ impl LikePattern {
 
     /** Search contiguous string data for a literal substring. Row ends prevent a
      * match from crossing a value, including a run of zero-length values. */
-    pub(crate) fn substring_mask(&self, column: &coordinator_columns::Column, negated: bool) -> Option<Vec<u8>> {
+    pub(crate) fn substring_mask(
+        &self,
+        column: &coordinator_columns::Column,
+        negated: bool,
+    ) -> Option<Vec<u8>> {
         use coordinator_columns::{ColumnView, RowSelection};
-        let Matcher::Contains(finder) = &self.0 else { return None };
+        let Matcher::Contains(finder) = &self.0 else {
+            return None;
+        };
         let (buffer, selection) = column.buffer()?;
         let view = buffer.view();
-        if view.nulls.is_some() { return None; }
-        let ColumnView::Strings { ends, bytes } = view.values else { return None };
+        if view.nulls.is_some() {
+            return None;
+        }
+        let ColumnView::Strings { ends, bytes } = view.values else {
+            return None;
+        };
         let (start, end) = match selection {
             RowSelection::All => (0, column.len()),
             RowSelection::Range { start, end } => (*start as usize, *end as usize),
             RowSelection::Indices(_) => return None,
         };
         let width = finder.needle().len();
-        if width == 0 { return Some(vec![u8::from(!negated); end - start]); }
+        if width == 0 {
+            return Some(vec![u8::from(!negated); end - start]);
+        }
         let mut mask = vec![u8::from(negated); end - start];
-        if start == end { return Some(mask); }
+        if start == end {
+            return Some(mask);
+        }
         let mut pos = start.checked_sub(1).map_or(0, |row| ends.end(row));
         let limit = ends.end(end - 1);
         let mut row = start;
         while let Some(offset) = finder.find(&bytes[pos..limit]) {
             let hit = pos + offset;
-            while ends.end(row) <= hit { row += 1; }
+            while ends.end(row) <= hit {
+                row += 1;
+            }
             pos = ends.end(row);
-            if hit + width <= pos { mask[row - start] = u8::from(!negated); }
+            if hit + width <= pos {
+                mask[row - start] = u8::from(!negated);
+            }
             row += 1;
         }
         Some(mask)
@@ -151,7 +172,9 @@ impl LikePattern {
  * the end, preserving one-character wildcards and lossy UTF-8 decoding. */
 fn matches_suffix(mut bytes: &[u8], reversed: &[Token]) -> bool {
     for (index, token) in reversed.iter().enumerate() {
-        let Some((&last, prefix)) = bytes.split_last() else { return false };
+        let Some((&last, prefix)) = bytes.split_last() else {
+            return false;
+        };
         if !last.is_ascii() {
             let text = String::from_utf8_lossy(bytes);
             let mut chars = text.chars().rev();
@@ -163,7 +186,9 @@ fn matches_suffix(mut bytes: &[u8], reversed: &[Token]) -> bool {
                 })
             });
         }
-        if let Token::Literal(expected) = token && char::from(last) != *expected {
+        if let Token::Literal(expected) = token
+            && char::from(last) != *expected
+        {
             return false;
         }
         bytes = prefix;

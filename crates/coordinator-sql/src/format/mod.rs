@@ -53,7 +53,10 @@ mod ddl;
 mod expr;
 mod query;
 
-pub use ddl::{TypedColumn, format_create_dictionary, format_create_table, format_create_view, format_storage_clause};
+pub use ddl::{
+    TypedColumn, format_create_dictionary, format_create_table, format_create_view,
+    format_storage_clause,
+};
 
 use coordinator_types::{DataType, TextStyle, Value, write_quoted, write_text};
 

@@ -95,9 +95,18 @@ fn insert_states(db: &mut Connection, filter: &str) {
 fn states_are_reference_bytes() {
     let mut db = mem();
     for (sql, hex) in [
-        ("SELECT hex_encode(sumState(to_uint64(5)))", "0500000000000000"),
-        ("SELECT hex_encode(sumState(to_int8(-1)))", "FFFFFFFFFFFFFFFF"),
-        ("SELECT hex_encode(sumState(to_float32(1.5)))", "000000000000F83F"),
+        (
+            "SELECT hex_encode(sumState(to_uint64(5)))",
+            "0500000000000000",
+        ),
+        (
+            "SELECT hex_encode(sumState(to_int8(-1)))",
+            "FFFFFFFFFFFFFFFF",
+        ),
+        (
+            "SELECT hex_encode(sumState(to_float32(1.5)))",
+            "000000000000F83F",
+        ),
         (
             "SELECT hex_encode(sumState(to_decimal32(1.5, 2)))",
             "96000000000000000000000000000000",
@@ -110,14 +119,20 @@ fn states_are_reference_bytes() {
             "SELECT hex_encode(countState(*)) FROM (SELECT 1 UNION ALL SELECT 2)",
             "02",
         ),
-        ("SELECT hex_encode(avgState(to_uint8(3)))", "030000000000000001"),
+        (
+            "SELECT hex_encode(avgState(to_uint8(3)))",
+            "030000000000000001",
+        ),
         (
             "SELECT hex_encode(avgState(to_decimal32(1.5, 2)))",
             "9600000000000000000000000000000001",
         ),
         ("SELECT hex_encode(minState('ab'))", "03000000616200"),
         ("SELECT hex_encode(maxState(to_int32(7)))", "0107000000"),
-        ("SELECT hex_encode(maxState(to_float64(2.5)))", "010000000000000440"),
+        (
+            "SELECT hex_encode(maxState(to_float64(2.5)))",
+            "010000000000000440",
+        ),
         (
             "SELECT hex_encode(groupConcatState(x)) FROM (SELECT 'a' AS x UNION ALL SELECT 'b')",
             "026162",

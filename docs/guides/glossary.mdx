@@ -21,60 +21,84 @@ Definitions for the terms used across CoordinatorDB documentation, SQL syntax, a
 
 ## Architecture and interfaces
 
-**Connection string**
-A `coordinatordb://` URI carrying the host, port, optional user and password, database name, and TLS query parameters (`tls=true`, `tls_ca=PATH`) that a native client uses to connect to a server.
+<AccordionGroup>
+  <Accordion title="Connection string">
+    A `coordinatordb://` URI carrying the host, port, optional user and password, database name, and TLS query parameters (`tls=true`, `tls_ca=PATH`) that a native client uses to connect to a server.
+  </Accordion>
 
-**Database**
-A named namespace of tables, views, and dictionaries selected for a SQL session via `USE` or the connection string.
+  <Accordion title="Database">
+    A named namespace of tables, views, and dictionaries selected for a SQL session via `USE` or the connection string.
+  </Accordion>
 
-**Data directory**
-The local filesystem directory (`<data_dir>` or `--path`) where CoordinatorDB stores its rolling segmented container files (`data-1.cdb`, `data-2.cdb`, and so on) and acquires an exclusive OS `flock` directly on `data-1.cdb` (there is no separate `LOCK` file). Logical `metadata/` and `store/` trees live inside those container files. The physical point-in-time recovery journal (`<recovery_journal>`) is opt-in and disabled by default, while temporary spill files and Playground scratch directories live in the OS temporary directory (`$TMPDIR/coordinatordb-tmp-<hash>/`).
+  <Accordion title="Data directory">
+    The local filesystem directory (`<data_dir>` or `--path`) where CoordinatorDB stores its rolling segmented container files (`data-1.cdb`, `data-2.cdb`, and so on) and acquires an exclusive OS `flock` directly on `data-1.cdb` (there is no separate `LOCK` file). Logical `metadata/` and `store/` trees live inside those container files. The physical point-in-time recovery journal (`<recovery_journal>`) is opt-in and disabled by default, while temporary spill files and Playground scratch directories live in the OS temporary directory (`$TMPDIR/coordinatordb-tmp-<hash>/`).
+  </Accordion>
 
-**Playground**
-The built-in web interface served at `/play` for running an interactive CoordinatorDB console in a browser.
+  <Accordion title="Playground">
+    The built-in web interface served at `/play` for running an interactive CoordinatorDB console in a browser.
+  </Accordion>
 
-**Playground session**
-Interactive state for one Playground browser tab (backed by a real `coordinator-db client` session on a pseudo-terminal) that keeps the active database, `SET` settings, and temporary tables between commands.
+  <Accordion title="Playground session">
+    Interactive state for one Playground browser tab (backed by a real `coordinator-db client` session on a pseudo-terminal) that keeps the active database, `SET` settings, and temporary tables between commands.
+  </Accordion>
 
-**Playground import**
-Uploading a tabular file through Playground so the server stores the file and creates a CoordinatorDB table from it automatically.
+  <Accordion title="Playground import">
+    Uploading a tabular file through Playground so the server stores the file and creates a CoordinatorDB table from it automatically.
+  </Accordion>
+</AccordionGroup>
 
 ## Storage and indexing
 
-**Data part**
-A logical immutable, sorted directory of column files stored inside the `data-N.cdb` container store for a `MergeColumns` table (named `all_<min>_<max>_<level>[_<mutation>]`). Inserts create new parts, and background merges combine smaller parts into larger ones.
+<AccordionGroup>
+  <Accordion title="Data part">
+    A logical immutable, sorted directory of column files stored inside the `data-N.cdb` container store for a `MergeColumns` table (named `all_<min>_<max>_<level>[_<mutation>]`). Inserts create new parts, and background merges combine smaller parts into larger ones.
+  </Accordion>
 
-**Data skipping index**
-An auxiliary index declared on a `MergeColumns` table (`minmax`, `set`, `bloom_filter`, `full_text`, or `vector_similarity`) that summarizes values across blocks of granules so queries can skip non-matching blocks or fetch top-k search candidates directly.
+  <Accordion title="Data skipping index">
+    An auxiliary index declared on a `MergeColumns` table (`minmax`, `set`, `bloom_filter`, `full_text`, or `vector_similarity`) that summarizes values across blocks of granules so queries can skip non-matching blocks or fetch top-k search candidates directly.
+  </Accordion>
 
-**Granule**
-The smallest group of consecutive rows in a `MergeColumns` data part that a scan can skip as a unit through the sparse primary key index. Controlled by `index_step` (default `8,192` rows) and optionally `max_granule_bytes`.
+  <Accordion title="Granule">
+    The smallest group of consecutive rows in a `MergeColumns` data part that a scan can skip as a unit through the sparse primary key index. Controlled by `index_step` (default `8,192` rows) and optionally `max_granule_bytes`.
+  </Accordion>
 
-**Index block**
-A group of consecutive granules within one data part summarized by a single entry of a data skipping index. The index's `GRANULARITY` parameter sets the maximum number of granules per index block.
+  <Accordion title="Index block">
+    A group of consecutive granules within one data part summarized by a single entry of a data skipping index. The index's `GRANULARITY` parameter sets the maximum number of granules per index block.
+  </Accordion>
 
-**Projection**
-An extra physical layout stored inside each `MergeColumns` data part, either re-sorted by a different `ORDER BY` key or pre-aggregated by a `GROUP BY` query. The planner selects matching projections automatically to speed up `SELECT` queries.
+  <Accordion title="Projection">
+    An extra physical layout stored inside each `MergeColumns` data part, either re-sorted by a different `ORDER BY` key or pre-aggregated by a `GROUP BY` query. The planner selects matching projections automatically to speed up `SELECT` queries.
+  </Accordion>
 
-**REALIZED column**
-A generated column whose expression is evaluated at write time and stored on disk (`column Type REALIZED expr`). Unlike a `DEFAULT` column, `INSERT` and `UPDATE` cannot write to a `REALIZED` column directly.
+  <Accordion title="REALIZED column">
+    A generated column whose expression is evaluated at write time and stored on disk (`column Type REALIZED expr`). Unlike a `DEFAULT` column, `INSERT` and `UPDATE` cannot write to a `REALIZED` column directly.
+  </Accordion>
 
-**Storage policy**
-A named placement rule in `config.xml` that maps a `MergeColumns` table's `storage_policy` setting to a local volume of one or more disks.
+  <Accordion title="Storage policy">
+    A named placement rule in `config.xml` that maps a `MergeColumns` table's `storage_policy` setting to a local volume of one or more disks.
+  </Accordion>
 
-**TTL (Time-To-Live)**
-Lifecycle rules on a table or column that expire old rows (`DELETE`), clear column values, roll up rows (`GROUP BY ... SET`), recompress parts (`RECOMPRESS`), or move parts to another disk or volume (`TO DISK` / `TO VOLUME`) during merges or `REALIZE TTL`.
+  <Accordion title="TTL (Time-To-Live)">
+    Lifecycle rules on a table or column that expire old rows (`DELETE`), clear column values, roll up rows (`GROUP BY ... SET`), recompress parts (`RECOMPRESS`), or move parts to another disk or volume (`TO DISK` / `TO VOLUME`) during merges or `REALIZE TTL`.
+  </Accordion>
+</AccordionGroup>
 
 ## Query execution and memory
 
-**Execution block**
-A bounded batch of rows held in columnar memory buffers and passed between query operators so columns can be shared without copying every row into generic values.
+<AccordionGroup>
+  <Accordion title="Execution block">
+    A bounded batch of rows held in columnar memory buffers and passed between query operators so columns can be shared without copying every row into generic values.
+  </Accordion>
 
-**Observed peak query memory**
-The highest tracked memory usage recorded during a statement's execution (reported as `peak_memory_bytes` in `system.running_queries`). It covers explicitly tracked query buffers and states rather than total OS process RSS.
+  <Accordion title="Observed peak query memory">
+    The highest tracked memory usage recorded during a statement's execution (reported as `peak_memory_bytes` in `system.running_queries`). It covers explicitly tracked query buffers and states rather than total OS process RSS.
+  </Accordion>
 
-**Selection**
-A compact range or array of row indexes identifying active rows inside an execution block. Operators such as `Filter`, `Project`, and `Join` pass selections along without copying underlying column buffers.
+  <Accordion title="Selection">
+    A compact range or array of row indexes identifying active rows inside an execution block. Operators such as `Filter`, `Project`, and `Join` pass selections along without copying underlying column buffers.
+  </Accordion>
 
-**Snapshot**
-An immutable point-in-time view of the catalog and table versions pinned at the start of a statement so concurrent writes, merges, and drops do not interfere with running reads.
+  <Accordion title="Snapshot">
+    An immutable point-in-time view of the catalog and table versions pinned at the start of a statement so concurrent writes, merges, and drops do not interfere with running reads.
+  </Accordion>
+</AccordionGroup>

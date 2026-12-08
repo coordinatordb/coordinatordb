@@ -299,7 +299,10 @@ fn text_header_failures_have_exact_codes_in_every_new_family() {
             assert_eq!(error.error_code(), expected, "{format}: {header:?}");
         }
     }
-    for format in ["csv_with_column_names_and_types", "tsv_with_column_names_and_types"] {
+    for format in [
+        "csv_with_column_names_and_types",
+        "tsv_with_column_names_and_types",
+    ] {
         for (data_type, expected) in [
             ("Unknown", ErrorCode::UnknownType),
             ("Int64", ErrorCode::CannotConvertType),

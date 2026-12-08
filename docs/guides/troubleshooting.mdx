@@ -24,7 +24,7 @@ Quick answers and fixes for common startup, connectivity, query, and storage iss
 
 <AccordionGroup>
   <Accordion title="`DATABASE_IN_USE` (`3002`) on startup">
-    Another `coordinator-db serve` (or offline `backup` / `restore`) process already holds the exclusive OS lock (`flock`) on `data-1.cdb` inside `<data_dir>`.
+    Another `coordinator-db serve` (or offline `backup` / `restore`) process already holds the exclusive OS lock (<Tooltip headline="flock" tip="An operating-system advisory file lock held directly on data-1.cdb so only one CoordinatorDB process can open a data directory at a time.">`flock`</Tooltip>) on `data-1.cdb` inside `<data_dir>`.
 
     Stop the running process cleanly before starting a second server or running offline backup or restore commands against the same directory. Never delete `data-1.cdb`: it is the database container file holding your stored data, not a lockfile.
   </Accordion>
@@ -54,15 +54,15 @@ Quick answers and fixes for common startup, connectivity, query, and storage iss
 
 <AccordionGroup>
   <Accordion title="Why does `SELECT` return rows in a different order than the table's `ORDER BY`?">
-    A table's `ORDER BY` sorts rows inside each immutable data part, while parallel workers scan parts and granules concurrently.
+    A table's `ORDER BY` sorts rows inside each immutable <Tooltip headline="Data part" tip="A logical immutable, sorted directory of column files stored inside the data-N.cdb container files for a MergeColumns table.">data part</Tooltip>, while parallel workers scan parts and <Tooltip headline="Granule" tip="The smallest group of consecutive rows (default 8,192) that a MergeColumns scan reads or skips as a unit.">granules</Tooltip> concurrently.
 
     Add an explicit `ORDER BY` clause to your `SELECT` statement whenever output order matters. See [Row Order and Sorting Guarantees](../sql/dialect/order-preservation.mdx).
   </Accordion>
 
   <Accordion title="`SORTING_KEY_ELEMENT_NOT_A_STORED_COLUMN` (`1088`)">
-    An expression, constant, or `ALIAS` column appeared in `ORDER BY` or `PRIMARY KEY`.
+    An expression, constant, or <Tooltip headline="ALIAS column" tip="A virtual generated column evaluated at read time without occupying disk storage.">`ALIAS`</Tooltip> column appeared in `ORDER BY` or `PRIMARY KEY`.
 
-    Store the derived expression in a `REALIZED` column (for example, `event_day Date REALIZED to_date(ts)`) and reference that column in `ORDER BY`.
+    Store the derived expression in a <Tooltip headline="REALIZED column" tip="A generated column evaluated at write time and stored on disk so it can participate in sorting keys and indexes.">`REALIZED`</Tooltip> column (for example, `event_day Date REALIZED to_date(ts)`) and reference that column in `ORDER BY`.
   </Accordion>
 
   <Accordion title="`EXPECTED_ALL_OR_DISTINCT` (`1068`) on `UNION`">

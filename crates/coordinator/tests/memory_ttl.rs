@@ -81,7 +81,11 @@ fn memory_ttl_validation_refuses_unsupported_actions_and_relational_constraints(
         "CREATE TABLE bad(ts DateTime, id Int64, v String TTL ts + INTERVAL 1 DAY, UNIQUE (id)) \
          ENGINE = Memory",
     ] {
-        assert_eq!(failure(&mut db, sql), ErrorCode::UnsupportedFeature, "{sql}");
+        assert_eq!(
+            failure(&mut db, sql),
+            ErrorCode::UnsupportedFeature,
+            "{sql}"
+        );
     }
 
     run(
@@ -107,7 +111,11 @@ fn memory_ttl_validation_refuses_unsupported_actions_and_relational_constraints(
         "CHANGE TABLE plain MODIFY TTL ts + INTERVAL 1 DAY RECOMPRESS CODEC(LZ4)",
         "CHANGE TABLE plain MODIFY TTL ts + INTERVAL 1 DAY GROUP BY ts SET v = any(v)",
     ] {
-        assert_eq!(failure(&mut db, sql), ErrorCode::UnsupportedFeature, "{sql}");
+        assert_eq!(
+            failure(&mut db, sql),
+            ErrorCode::UnsupportedFeature,
+            "{sql}"
+        );
     }
 
     run(
@@ -198,7 +206,10 @@ fn memory_column_ttl_resets_expired_values_and_optimize_persists_it() {
             ["1|", "2|null_never_expires", "3|fresh"]
         );
 
-        run(&mut db, "CHANGE TABLE items MODIFY COLUMN secret REMOVE TTL");
+        run(
+            &mut db,
+            "CHANGE TABLE items MODIFY COLUMN secret REMOVE TTL",
+        );
         run(
             &mut db,
             "INSERT INTO items VALUES (4, to_datetime('2020-01-01 00:00:00'), 'kept')",

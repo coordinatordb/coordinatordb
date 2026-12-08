@@ -34,15 +34,15 @@ Add a `<tls>` section inside `<coordinator>` in `config.xml`:
 </coordinator>
 ```
 
-- `<certificate>` must be a PEM file containing the leaf certificate and any intermediate chain.
-- `<private_key>` must be a PEM file containing a single PKCS#8, PKCS#1, or SEC1 private key matching the leaf certificate.
+- `<certificate>` must be a <Tooltip headline="PEM (Privacy-Enhanced Mail)" tip="A Base64-encoded text container format for X.509 certificates and private keys framed by BEGIN/END headers.">PEM</Tooltip> file containing the leaf certificate and any intermediate chain.
+- `<private_key>` must be a PEM file containing a single <Tooltip headline="PKCS#8 / PKCS#1 / SEC1" tip="Standard ASN.1 private key encoding formats: PKCS#8 (algorithm-agnostic), PKCS#1 (RSA), and SEC1 (elliptic-curve).">PKCS#8, PKCS#1, or SEC1</Tooltip> private key matching the leaf certificate.
 - Relative PEM paths resolve against the directory containing `config.xml`.
-- Client certificate authentication (mTLS) is not used; clients authenticate with `users.xml` credentials inside the TLS tunnel.
+- Client certificate authentication (<Tooltip headline="mTLS (Mutual TLS)" tip="Two-way TLS authentication where the client also presents an X.509 certificate verified by the server.">mTLS</Tooltip>) is not used; clients authenticate with `users.xml` credentials inside the TLS tunnel.
 - When `<tls>` is enabled, the embedded Playground passes `tls=true` automatically and trusts the server's configured certificate when spawning local `coordinator-db client` sessions.
 
 ## Connecting with native TLS
 
-Connect with a certificate signed by a public CA (verified against built-in WebPKI roots):
+Connect with a certificate signed by a public <Tooltip headline="CA (Certificate Authority)" tip="A trusted entity that signs and issues digital TLS certificates to verify server identities.">CA</Tooltip> (verified against built-in <Tooltip headline="WebPKI" tip="The Mozilla/standard root certificate bundle bundled into the binary so TLS verification works without relying on OS certificate stores.">WebPKI</Tooltip> roots):
 
 ```console
 coordinator-db client 'coordinatordb://alice@db.example.com:24700/default?tls=true' --ask-password

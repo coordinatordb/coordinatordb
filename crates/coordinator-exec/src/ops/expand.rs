@@ -83,7 +83,10 @@ pub(super) struct Expansion {
 enum Elements {
     Columns(Vec<Column>),
     Filtered(Vec<(Column, Column)>),
-    FloatMatches { columns: Vec<Column>, matches: Vec<u64> },
+    FloatMatches {
+        columns: Vec<Column>,
+        matches: Vec<u64>,
+    },
     Arrays {
         column: Column,
         items: Option<Box<[Value]>>,
@@ -93,8 +96,12 @@ enum Elements {
 fn float_slice(column: &Column) -> Option<&[f64]> {
     let (buffer, positions) = column.buffer()?;
     let view = buffer.view();
-    if view.nulls.is_some() { return None; }
-    let coordinator_columns::ColumnView::Float64(values) = view.values else { return None };
+    if view.nulls.is_some() {
+        return None;
+    }
+    let coordinator_columns::ColumnView::Float64(values) = view.values else {
+        return None;
+    };
     positions.contiguous(values)
 }
 
@@ -203,7 +210,10 @@ impl Expansion {
 
     fn batch(&mut self, limit: usize) -> Result<(Vec<u32>, ColumnBuffer)> {
         if let Elements::FloatMatches { columns, matches } = &mut self.source {
-            let fields: Vec<_> = columns.iter().map(|c| float_slice(c).expect("dense filter input")).collect();
+            let fields: Vec<_> = columns
+                .iter()
+                .map(|c| float_slice(c).expect("dense filter input"))
+                .collect();
             let capacity = limit.min((self.input.rows() - self.row).saturating_mul(fields.len()));
             let mut indices = Vec::with_capacity(capacity);
             let mut elements = Vec::with_capacity(capacity);
@@ -217,7 +227,9 @@ impl Expansion {
                     elements.push(fields[position][self.row]);
                     indices.push(self.row as u32);
                 }
-                if *bits == 0 { self.row += 1; }
+                if *bits == 0 {
+                    self.row += 1;
+                }
             }
             return Ok((indices, ColumnBuffer::from_f64(elements)));
         }
@@ -280,7 +292,9 @@ impl Expansion {
     }
 
     pub(super) fn next(&mut self, memory: &MemoryTracker) -> Result<Option<Block>> {
-        if self.row == self.input.rows() { return Ok(None); }
+        if self.row == self.input.rows() {
+            return Ok(None);
+        }
         let (indices, mut elements) = self.batch(8192)?;
         if indices.is_empty() {
             return Ok(None);

@@ -25,28 +25,50 @@ pub(super) fn grouped<'e>(
     let PlanNode::SortingKeyScan(scan) = input else {
         return Ok(None);
     };
-    if aggregate.group_by.is_empty() && aggregate.having.is_none()
-        && !aggregate.aggregates.is_empty() && scan.prewhere.is_none() && scan.key.is_empty()
-        && scan.projection_keys.is_empty() && scan.indexes.is_empty() && scan.vector.is_none()
-        && scan.text.is_none() && scan.qbit.is_none()
-        && let Some(columns) = aggregate.aggregates.iter().map(|call| {
-            use coordinator_expr::EvalExpr::Column;
-            let (key, argument) = match call.args.as_slice() {
-                [Column(key)] => (*key, None),
-                [Column(arg), Column(key)] => (*key, Some(*arg)),
-                _ => return None,
-            };
-            if call.distinct || call.filter.is_some() || !call.params.is_empty() { return None; }
-            Some(coordinator_storage::Extremum { key, maximum: call.bound.kernel.stored_extremum()?, argument })
-        }).collect::<Option<Vec<_>>>()
+    if aggregate.group_by.is_empty()
+        && aggregate.having.is_none()
+        && !aggregate.aggregates.is_empty()
+        && scan.prewhere.is_none()
+        && scan.key.is_empty()
+        && scan.projection_keys.is_empty()
+        && scan.indexes.is_empty()
+        && scan.vector.is_none()
+        && scan.text.is_none()
+        && scan.qbit.is_none()
+        && let Some(columns) = aggregate
+            .aggregates
+            .iter()
+            .map(|call| {
+                use coordinator_expr::EvalExpr::Column;
+                let (key, argument) = match call.args.as_slice() {
+                    [Column(key)] => (*key, None),
+                    [Column(arg), Column(key)] => (*key, Some(*arg)),
+                    _ => return None,
+                };
+                if call.distinct || call.filter.is_some() || !call.params.is_empty() {
+                    return None;
+                }
+                Some(coordinator_storage::Extremum {
+                    key,
+                    maximum: call.bound.kernel.stored_extremum()?,
+                    argument,
+                })
+            })
+            .collect::<Option<Vec<_>>>()
     {
         let def = resolve_base_table(env.catalog, scan.db, &scan.table)?;
         let table = env.storage.table(env.catalog, scan.db, def)?;
         if let Some(row) = table.extrema(env.storage.read(scan.db)?, &columns)? {
             let schema = Arc::new(BlockSchema::new(
-                aggregate.aggregates.iter().map(|call| call.bound.return_type.clone()).collect::<Vec<_>>()
+                aggregate
+                    .aggregates
+                    .iter()
+                    .map(|call| call.bound.return_type.clone())
+                    .collect::<Vec<_>>(),
             ));
-            return Ok(Some(Box::new(super::block::SingleBlock::from_row(schema, row)?)));
+            return Ok(Some(Box::new(super::block::SingleBlock::from_row(
+                schema, row,
+            )?)));
         }
     }
     let Some(plan) = &scan.aggregate_projection else {
@@ -59,8 +81,12 @@ pub(super) fn grouped<'e>(
     let table = env.storage.table(env.catalog, scan.db, def)?;
     let ctx = env.storage.read(scan.db)?;
     let Some(groups) = table.projection_groups(
-        ctx, &plan.ids(), &plan.base_columns(), &super::scan::borrow_ranges(&bounds),
-    )? else {
+        ctx,
+        &plan.ids(),
+        &plan.base_columns(),
+        &super::scan::borrow_ranges(&bounds),
+    )?
+    else {
         return Ok(None);
     };
     let source = GroupInput {

@@ -485,7 +485,8 @@ pub fn same_expression(left: &EvalExpr, right: &EvalExpr) -> bool {
                 items: bi,
             },
         ) => {
-            at == bt && an == bn
+            at == bt
+                && an == bn
                 && a_set.ty == b_set.ty
                 && a_set.collation == b_set.collation
                 && a_set.values == b_set.values
@@ -547,7 +548,8 @@ pub fn same_expression(left: &EvalExpr, right: &EvalExpr) -> bool {
                 else_expr: be,
             },
         ) => {
-            at == bt && same_opt(ao.as_deref(), bo.as_deref())
+            at == bt
+                && same_opt(ao.as_deref(), bo.as_deref())
                 && same_opt(ae.as_deref(), be.as_deref())
                 && aw.len() == bw.len()
                 && aw.iter().zip(bw).all(|(a, b)| {

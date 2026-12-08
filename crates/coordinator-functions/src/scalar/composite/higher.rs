@@ -104,7 +104,12 @@ pub(super) fn register(reg: &mut FunctionRegistry) {
         reverse_sort_higher,
         UnaryKind::Sort(true)
     );
-    unary!("array_cumulative_sum", cum_sum, cum_sum_higher, UnaryKind::CumSum);
+    unary!(
+        "array_cumulative_sum",
+        cum_sum,
+        cum_sum_higher,
+        UnaryKind::CumSum
+    );
     unary!("array_min", min, min_higher, UnaryKind::Min(false));
     unary!("array_max", max, max_higher, UnaryKind::Min(true));
     unary!("array_sum", sum, sum_higher, UnaryKind::Sum);

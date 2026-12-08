@@ -19,7 +19,11 @@ pub(crate) fn register(reg: &mut FunctionRegistry) {
         .resolve_scalar("to_date", 1)
         .expect("conversion functions precede date aliases");
     reg.add_scalar("date", Arity::Range(1, 2), date);
-    reg.add_scalar("time_diff_seconds", Arity::Exact(2), standard_scalar(time_diff));
+    reg.add_scalar(
+        "time_diff_seconds",
+        Arity::Exact(2),
+        standard_scalar(time_diff),
+    );
     extract::register(reg);
     arithmetic::register(reg);
     parse::register(reg);

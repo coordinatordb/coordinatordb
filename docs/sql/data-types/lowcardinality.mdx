@@ -15,7 +15,7 @@ related:
 
 # LowCardinality Type
 
-`LowCardinality(T)` dictionary-encodes a column into integer indexes pointing to a table of unique values. On columns with many repeated values, this shrinks disk and memory usage and speeds up `GROUP BY`, `ORDER BY`, and equality filters.
+`LowCardinality(T)` <Tooltip headline="Dictionary encoding" tip="Replaces repeated values with compact integer IDs referencing a per-block or per-column dictionary of unique values.">dictionary-encodes</Tooltip> a column into integer indexes pointing to a table of unique values. On columns with many repeated values, this shrinks disk and memory usage and speeds up `GROUP BY`, `ORDER BY`, and equality filters.
 
 ## Syntax
 
@@ -69,4 +69,4 @@ At the type-system level, `LowCardinality` can wrap numbers, `Bool`, `String`, `
 - When a function takes one non-constant `LowCardinality` column and any other arguments are constants (for example, `lower(event_type)` or `event_type LIKE 'page%'`), the result stays `LowCardinality`. When a function combines multiple non-constant columns, or inside `if(...)` and `CASE`, `LowCardinality` unwraps to the base type.
 - Combining two `LowCardinality` types preserves `LowCardinality` (for example, `LowCardinality(String)` and `LowCardinality(Nullable(String))` widen to `LowCardinality(Nullable(String))`). Mixing `LowCardinality(T)` with plain `T` drops `LowCardinality` and yields `T`.
 - `LowCardinality(String)` does not expose `.size` directly (use `length(col)` or cast to `String`), and `LowCardinality(Nullable(T))` does not expose `.null` either (use `IS NULL` or `is_null(col)`).
-- Use `LowCardinality` on string columns with low to moderate cardinality, typically up to tens or hundreds of thousands of distinct values. Avoid it on high-cardinality columns such as unique URLs, timestamps, or random tokens.
+- Use `LowCardinality` on string columns with low to moderate <Tooltip headline="Cardinality" tip="The number of distinct unique values present in a column.">cardinality</Tooltip>, typically up to tens or hundreds of thousands of distinct values. Avoid it on high-cardinality columns such as unique URLs, timestamps, or random tokens.

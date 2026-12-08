@@ -445,8 +445,7 @@ fn check_header(def: VectorIndexDef, scalar: VectorScalar, bytes: &[u8]) -> Resu
     if bytes.len() < HEADER || &bytes[..4] != MAGIC {
         return Err(Error::format("invalid vector index header"));
     }
-    if VectorScalar::from_tag(bytes[6])? != scalar || bytes[7] != 0 || bytes[36..HEADER] != [0; 4]
-    {
+    if VectorScalar::from_tag(bytes[6])? != scalar || bytes[7] != 0 || bytes[36..HEADER] != [0; 4] {
         return Err(Error::format("vector index scalar metadata is invalid"));
     }
     let expected = header(def, scalar, 0, 0);

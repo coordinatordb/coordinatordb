@@ -250,15 +250,20 @@ fn zero_precision_calendar_ranges_accept_arbitrary_binary_ticks() {
         ],
     );
     assert_eq!(
-        db.query("SELECT ts FROM raw_ticks WHERE enabled = 0").unwrap().rows,
+        db.query("SELECT ts FROM raw_ticks WHERE enabled = 0")
+            .unwrap()
+            .rows,
         [vec![Value::Int64(i64::MIN)]]
     );
     // Filter the extreme row before rounding it. Both debug and release builds
     // must visit its granule, since rounding arbitrary whole seconds can overflow.
     watch.reset();
     assert_eq!(
-        rows(&mut db, "SELECT count() FROM raw_ticks WHERE enabled = 1 AND
-              start_of_day(ts) >= to_datetime('2024-01-01 00:00:00')"),
+        rows(
+            &mut db,
+            "SELECT count() FROM raw_ticks WHERE enabled = 1 AND
+              start_of_day(ts) >= to_datetime('2024-01-01 00:00:00')"
+        ),
         ["1"]
     );
     assert_eq!(watch.granules(), 3);

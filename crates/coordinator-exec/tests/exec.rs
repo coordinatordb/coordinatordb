@@ -178,7 +178,10 @@ fn seqscan_project_sort_ascending() {
         input: Box::new(PlanNode::Project {
             input: Box::new(seqscan("t", 2)),
             exprs: vec![col(0), col(1)],
-            types: vec![DataType::Int64.make_nullable(), DataType::String.make_nullable()],
+            types: vec![
+                DataType::Int64.make_nullable(),
+                DataType::String.make_nullable(),
+            ],
         }),
         input_types: vec![
             DataType::Int64.make_nullable(),
@@ -593,7 +596,10 @@ fn sort_multi_key_second_key_breaks_ties() {
         input: Box::new(PlanNode::Project {
             input: Box::new(seqscan("t", 2)),
             exprs: vec![col(0), col(1)],
-            types: vec![DataType::Int64.make_nullable(), DataType::String.make_nullable()],
+            types: vec![
+                DataType::Int64.make_nullable(),
+                DataType::String.make_nullable(),
+            ],
         }),
         input_types: vec![
             DataType::Int64.make_nullable(),

@@ -19,7 +19,7 @@ related:
 
 # Schema Design and Indexing Best Practices
 
-The largest speedups in CoordinatorDB come from schema design: ordering rows so queries read only relevant granules, compressing columns tightly, and adding data skipping indexes or projections for secondary access patterns.
+The largest speedups in CoordinatorDB come from schema design: ordering rows so queries read only relevant <Tooltip headline="Granule" tip="The smallest block of consecutive rows (default 8,192) that a MergeColumns scan can skip via the sparse primary key index.">granules</Tooltip>, compressing columns tightly, and adding <Tooltip headline="Data skipping index" tip="An auxiliary index (minmax, set, bloom_filter, full_text, or vector_similarity) summarizing blocks of granules so non-matching blocks are skipped.">data skipping indexes</Tooltip> or <Tooltip headline="Projection" tip="An alternate physical sort order or pre-aggregated summary stored inside each MergeColumns data part and selected automatically by the planner.">projections</Tooltip> for secondary access patterns.
 
 ## Designing the sorting key (`ORDER BY`)
 
@@ -120,7 +120,7 @@ SETTINGS wait_for_mutations = 1;
 
 - Pick the narrowest exact numeric type: use `UInt32` or `Int32` over `Int64` when values fit, and use `Date` or `DateTime` instead of `String` for dates and timestamps.
 - Skip `Nullable(...)` unless you genuinely need `NULL`. A `Nullable` column writes an extra null-map stream per block and adds null checks during evaluation.
-- Wrap repeated strings in `LowCardinality(...)`. `LowCardinality(String)`, `LowCardinality(FixedString(N))`, and `LowCardinality(UUID)` store a compact dictionary plus integer codes and evaluate comparisons directly on those codes.
+- Wrap repeated strings in <Tooltip headline="LowCardinality(T)" tip="Dictionary-encodes repeated string, FixedString, or UUID values into compact integer codes so storage shrinks and comparisons run on integer IDs.">`LowCardinality(...)`</Tooltip>. `LowCardinality(String)`, `LowCardinality(FixedString(N))`, and `LowCardinality(UUID)` store a compact dictionary plus integer codes and evaluate comparisons directly on those codes.
 - Avoid wrapping numbers, dates, intervals, or IPs in `LowCardinality`. CoordinatorDB rejects low-payoff wrappers with `SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY` (`1050`).
 
 ## Column compression codecs (`CODEC`)

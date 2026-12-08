@@ -16,7 +16,7 @@ related:
 
 # Dictionaries
 
-A dictionary in CoordinatorDB is a persistent catalog object that binds a lookup name to a persistent `Memory` table with a matching `UNIQUE` key. Dictionaries reference their backing table by UUID internally, so renaming the source table never breaks the link. CoordinatorDB queries dictionaries through the `dictionary()` table function (there are no separate scalar dictionary lookup functions or external dictionary sources).
+A dictionary in CoordinatorDB is a persistent catalog object that binds a lookup name to a persistent `Memory` table with a matching `UNIQUE` key. Dictionaries reference their backing table by <Tooltip headline="UUID" tip="Universally Unique Identifier: a 128-bit stable internal ID assigned to each catalog object so renaming a table never breaks dependent references.">UUID</Tooltip> internally, so renaming the source table never breaks the link. CoordinatorDB queries dictionaries through the `dictionary()` table function (there are no separate scalar dictionary lookup functions or external dictionary sources).
 
 ## Quick example
 
@@ -104,7 +104,7 @@ SELECT * FROM dictionary('dictionary_name');
 SELECT * FROM dictionary('other_db.dictionary_name');
 ```
 
-`dictionary()` accepts a constant string (either an unqualified name or `database.name`), reads the underlying source table through a projected scan inside the current statement snapshot, and enforces access-control checks on both the dictionary and its source table.
+`dictionary()` accepts a constant string (either an unqualified name or `database.name`), reads the underlying source table through a projected scan inside the current statement <Tooltip headline="Snapshot" tip="An immutable point-in-time view of catalog metadata and table versions pinned at the start of a statement.">snapshot</Tooltip>, and enforces access-control checks on both the dictionary and its source table.
 
 ## Requirements and guarantees
 

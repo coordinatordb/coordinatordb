@@ -188,7 +188,9 @@ impl BlockFile {
         self.block.clear();
         write_block_chain(transforms, method, level, data, &mut self.block)?;
         if let Some(stream) = self.numeric
-            && transforms.is_empty() && method == Method::Lz4 {
+            && transforms.is_empty()
+            && method == Method::Lz4
+        {
             coordinator_blocks::pack_numeric(stream, data, &mut self.block);
         }
         self.file
@@ -282,9 +284,14 @@ impl ColumnsWriter {
                 .collect::<Result<Vec<_>>>()?;
             if files_of.len() == 1 {
                 files_of[0].numeric = match ty {
-                    DataType::Int32 | DataType::UInt32 | DataType::DateTime(_)
-                    | DataType::Date32 | DataType::IPv4 => Some(coordinator_blocks::NumericStream::Integer32),
-                    DataType::Int64 | DataType::UInt64 => Some(coordinator_blocks::NumericStream::Integer),
+                    DataType::Int32
+                    | DataType::UInt32
+                    | DataType::DateTime(_)
+                    | DataType::Date32
+                    | DataType::IPv4 => Some(coordinator_blocks::NumericStream::Integer32),
+                    DataType::Int64 | DataType::UInt64 => {
+                        Some(coordinator_blocks::NumericStream::Integer)
+                    }
                     DataType::Float64 => Some(coordinator_blocks::NumericStream::Float),
                     _ => None,
                 };
@@ -337,7 +344,9 @@ impl ColumnsWriter {
             if specs.is_empty() {
                 continue;
             }
-            for file in &mut writer.files { file.numeric = None; }
+            for file in &mut writer.files {
+                file.numeric = None;
+            }
             let (outer, transforms) = specs.split_last().ok_or_else(|| {
                 Error::internal("a nonempty codec chain has no outer compression")
             })?;
@@ -417,7 +426,8 @@ impl ColumnsWriter {
             )));
         }
         for (column, buffer) in self.columns.iter_mut().zip(columns) {
-            if column.ty == DataType::String && (self.rows == 0 || !column.string_cycle.is_empty()) {
+            if column.ty == DataType::String && (self.rows == 0 || !column.string_cycle.is_empty())
+            {
                 column.observe_string_cycle(buffer, rows, self.rows);
             }
             column.include_bounds(buffer, rows, self.rows);
@@ -563,8 +573,13 @@ impl ColumnWriter {
         if start == 0 {
             let sample = &rows[..rows.len().min(2 * MAX_CYCLE_ROWS)];
             let Some(period) = (1..=sample.len() / 2).find(|&p| {
-                sample[p..].iter().zip(sample).all(|(&a, &b)| at(a) == at(b))
-            }) else { return };
+                sample[p..]
+                    .iter()
+                    .zip(sample)
+                    .all(|(&a, &b)| at(a) == at(b))
+            }) else {
+                return;
+            };
             let prefix = &sample[..period];
             if prefix.iter().map(|&row| at(row).len()).sum::<usize>() > MAX_CYCLE_BYTES {
                 return;
@@ -579,7 +594,9 @@ impl ColumnWriter {
                 return;
             }
             next += 1;
-            if next == period { next = 0; }
+            if next == period {
+                next = 0;
+            }
         }
     }
 
@@ -588,15 +605,22 @@ impl ColumnWriter {
     fn include_bounds(&mut self, buffer: &ColumnBuffer, rows: &[u32], start: u64) {
         use coordinator_columns::ColumnView;
         let Some(&first) = rows.first() else { return };
-        if !matches!(self.ty, DataType::UInt64 | DataType::Int64 | DataType::Float64) {
+        if !matches!(
+            self.ty,
+            DataType::UInt64 | DataType::Int64 | DataType::Float64
+        ) {
             return;
         }
         macro_rules! track {
             ($values:expr, $decode:expr, $encode:expr, $invalid:expr) => {{
                 let values = $values;
-                let [mut lo, mut hi] = self.bounds.map(|pair| pair.map($decode))
+                let [mut lo, mut hi] = self
+                    .bounds
+                    .map(|pair| pair.map($decode))
                     .unwrap_or([values[first as usize]; 2]);
-                if $invalid(lo) { return; }
+                if $invalid(lo) {
+                    return;
+                }
                 for (offset, &source) in rows.iter().enumerate() {
                     let value = values[source as usize];
                     if $invalid(value) {

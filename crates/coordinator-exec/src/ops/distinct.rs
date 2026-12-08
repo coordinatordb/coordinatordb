@@ -44,8 +44,11 @@ impl FloatKeys {
         let len = self.spill.len();
         // Wait for a sizeable, mostly unique prefix. A filtered scan or a LIMIT
         // can yield far fewer rows than the storage estimate.
-        if (8192..=1 << 21).contains(&self.expected) && held.limit() == 0
-            && len >= 4096 && len >= self.expected / 32 && len >= self.observed - self.observed / 8
+        if (8192..=1 << 21).contains(&self.expected)
+            && held.limit() == 0
+            && len >= 4096
+            && len >= self.expected / 32
+            && len >= self.observed - self.observed / 8
         {
             self.direct = FloatSlots::from_sample(&mut self.spill, self.expected, column);
             self.expected = 0;
@@ -56,7 +59,9 @@ impl FloatKeys {
     #[inline]
     pub(super) fn insert(&mut self, value: f64) -> bool {
         let bits = float_bits(value);
-        if let Some(direct) = &mut self.direct && let Some(fresh) = direct.insert(value, bits) {
+        if let Some(direct) = &mut self.direct
+            && let Some(fresh) = direct.insert(value, bits)
+        {
             return fresh;
         }
         self.spill.insert(bits)
@@ -67,18 +72,23 @@ impl FloatKeys {
         let mut keep = Vec::with_capacity(values.len());
         if self.direct.is_some() {
             for (row, value) in values.enumerate() {
-                if self.insert(value) { keep.push(row as u32); }
+                if self.insert(value) {
+                    keep.push(row as u32);
+                }
             }
         } else {
             for (row, value) in values.enumerate() {
-                if self.spill.insert(float_bits(value)) { keep.push(row as u32); }
+                if self.spill.insert(float_bits(value)) {
+                    keep.push(row as u32);
+                }
             }
         }
         keep
     }
 
     pub(super) fn bytes(&self) -> usize {
-        self.spill.capacity() * (size_of::<u64>() + 1) + self.direct.as_ref().map_or(0, FloatSlots::bytes)
+        self.spill.capacity() * (size_of::<u64>() + 1)
+            + self.direct.as_ref().map_or(0, FloatSlots::bytes)
     }
 }
 
@@ -92,29 +102,50 @@ struct FloatSlots {
 }
 
 impl FloatSlots {
-    fn from_sample(keys: &mut hashbrown::HashSet<u64>, expected: usize, upcoming: &coordinator_columns::Column) -> Option<Self> {
+    fn from_sample(
+        keys: &mut hashbrown::HashSet<u64>,
+        expected: usize,
+        upcoming: &coordinator_columns::Column,
+    ) -> Option<Self> {
         // The sample only predicts the range. Unseen outliers remain exact in the hash set.
-        let (low, high) = keys.iter().take(1024).map(|&bits| f64::from_bits(bits)).filter(|v| v.is_finite())
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), v| (low.min(v), high.max(v)));
+        let (low, high) = keys
+            .iter()
+            .take(1024)
+            .map(|&bits| f64::from_bits(bits))
+            .filter(|v| v.is_finite())
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), v| {
+                (low.min(v), high.max(v))
+            });
         let count = expected.checked_next_power_of_two()?;
         let span = high - low;
         let factor = (count - 1) as f64 / span;
-        if span <= 0.0 || !span.is_finite() || !factor.is_finite() { return None; }
+        if span <= 0.0 || !span.is_finite() || !factor.is_finite() {
+            return None;
+        }
         // Probe a later block against the observed range. A sorted scan can
         // have many distinct values while its next block is entirely outside it.
         let samples = upcoming.len().min(256);
         let mut inside = 0;
         let mut bins = 0u32;
         for i in 0..samples {
-            let value = upcoming.as_f64(i * (upcoming.len() / samples)).expect("float key");
+            let value = upcoming
+                .as_f64(i * (upcoming.len() / samples))
+                .expect("float key");
             if (low..=high).contains(&value) {
                 inside += 1;
                 let bin = (((value - low) / span * 31.0) as u32).min(31);
                 bins |= 1 << bin;
             }
         }
-        if inside < samples - samples / 8 || bins.count_ones() < 24 { return None; }
-        let mut table = Self { low, high, factor, slots: vec![0; count] };
+        if inside < samples - samples / 8 || bins.count_ones() < 24 {
+            return None;
+        }
+        let mut table = Self {
+            low,
+            high,
+            factor,
+            slots: vec![0; count],
+        };
         keys.retain(|&key| table.insert(f64::from_bits(key), key).is_none());
         keys.shrink_to_fit();
         Some(table)
@@ -123,7 +154,9 @@ impl FloatSlots {
     #[inline]
     fn insert(&mut self, value: f64, bits: u64) -> Option<bool> {
         // Positive zero is the empty marker and lives in the spill set.
-        if bits == 0 || !(self.low..=self.high).contains(&value) { return None; }
+        if bits == 0 || !(self.low..=self.high).contains(&value) {
+            return None;
+        }
         let index = ((value - self.low) * self.factor) as usize;
         let slot = self.slots.get_mut(index)?;
         if *slot == 0 {
@@ -136,7 +169,9 @@ impl FloatSlots {
         }
     }
 
-    fn bytes(&self) -> usize { self.slots.capacity() * size_of::<u64>() }
+    fn bytes(&self) -> usize {
+        self.slots.capacity() * size_of::<u64>()
+    }
 }
 
 impl CompactKeys {

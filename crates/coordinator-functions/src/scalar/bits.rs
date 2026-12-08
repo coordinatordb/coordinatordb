@@ -367,9 +367,12 @@ mod tests {
             Value::Int64(16)
         );
         assert_eq!(
-            call("bit_shift_right", &[column("Int8", Value::Int64(-8)), int(2)])
-                .unwrap()
-                .0,
+            call(
+                "bit_shift_right",
+                &[column("Int8", Value::Int64(-8)), int(2)]
+            )
+            .unwrap()
+            .0,
             Value::Int64(-2)
         );
         assert_eq!(

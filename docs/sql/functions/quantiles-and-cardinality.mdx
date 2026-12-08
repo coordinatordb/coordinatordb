@@ -15,7 +15,7 @@ related:
 
 # Quantiles, Cardinality, and Top-K Functions
 
-These analytical aggregate functions cover exact and sketch-based cardinality estimation, frequent-item (`topK`) summaries, and single- or multi-level quantile calculations. All 30 functions on this page are case-sensitive.
+These analytical aggregate functions cover exact and sketch-based <Tooltip headline="Cardinality" tip="The number of distinct unique values in a column or expression across a group.">cardinality</Tooltip> estimation, frequent-item (`topK`) summaries, and single- or multi-level quantile calculations. All 30 functions on this page are case-sensitive.
 
 ## Quick examples
 
@@ -54,10 +54,10 @@ All functions below are case-sensitive.
 |---|---|---|
 | `uniq` | `uniq(x[, ...])` | Approximate distinct count using adaptive hashing. |
 | `uniqExact` | `uniqExact(x[, ...])` | Exact distinct count using a hash set. |
-| `uniqCombined` | `uniqCombined([precision])(x[, ...])` | Approximate distinct count using array, hash table, and HyperLogLog (`precision` 12–20, default `17`). |
+| `uniqCombined` | `uniqCombined([precision])(x[, ...])` | Approximate distinct count using array, hash table, and <Tooltip headline="HyperLogLog (HLL)" tip="A probabilistic cardinality sketch that estimates distinct counts in fixed kilobytes of memory using leading-zero patterns of hashed values.">HyperLogLog</Tooltip> (`precision` 12–20, default `17`). |
 | `uniqCombined64` | `uniqCombined64([precision])(x[, ...])` | Like `uniqCombined`, using 64-bit hashes (`precision` 12–20, default `17`). |
 | `uniqHLL12` | `uniqHLL12(x[, ...])` | Approximate distinct count using 12-bit HyperLogLog. |
-| `uniqTheta` | `uniqTheta(x[, ...])` | Approximate distinct count using the Theta Sketch algorithm. |
+| `uniqTheta` | `uniqTheta(x[, ...])` | Approximate distinct count using the <Tooltip headline="Theta Sketch" tip="A probabilistic distinct-count sketch based on tracking the smallest k hash values below a threshold theta, supporting set operations and merging.">Theta Sketch</Tooltip> algorithm. |
 | `uniqUpTo` | `uniqUpTo([N])(x[, ...])` | Exact distinct count up to threshold `N` (default `5`, max `100`); returns `N + 1` when the group exceeds `N` distinct values. |
 | `topK` | `topK([N[, load_factor[, 'counts']]])(x)` | Returns up to `N` (default `10`) approximately most frequent values sorted by descending frequency. Pass `'counts'` to return `(item, count, error)` tuples. |
 | `topKWeighted` | `topKWeighted([N[, load_factor[, 'counts']]])(x, weight)` | Weighted variant of `topK`, where `weight` is an integer weight per row. |
@@ -68,7 +68,7 @@ Single-level functions accept one optional level parameter (default `0.5`) and r
 
 | Function | Syntax | Description |
 |---|---|---|
-| `quantile` | `quantile([level])(x)` | Approximate quantile using reservoir sampling (default level `0.5`). |
+| `quantile` | `quantile([level])(x)` | Approximate quantile using <Tooltip headline="Reservoir sampling" tip="Maintains a bounded random sample of values in one streaming pass so memory stays constant regardless of input size.">reservoir sampling</Tooltip> (default level `0.5`). |
 | `median` | `median([level])(x)` | Alias of `quantile`. |
 | `quantiles` | `quantiles(l1, l2, ...)(x)` | Multiple approximate quantiles using reservoir sampling. |
 | `quantileExact` | `quantileExact([level])(x)` | Exact quantile computed over all values in the group. |
@@ -79,7 +79,7 @@ Single-level functions accept one optional level parameter (default `0.5`) and r
 | `quantileDeterministic` | `quantileDeterministic([level])(x, determinator)` | Approximate quantile using deterministic reservoir sampling keyed by `determinator`. |
 | `medianDeterministic` | `medianDeterministic([level])(x, determinator)` | Alias of `quantileDeterministic`. |
 | `quantilesDeterministic` | `quantilesDeterministic(l1, l2, ...)(x, determinator)` | Multiple deterministic reservoir-sampled quantiles. |
-| `quantileTDigest` | `quantileTDigest([level])(x)` | Approximate quantile using the t-digest sketch. |
+| `quantileTDigest` | `quantileTDigest([level])(x)` | Approximate quantile using the <Tooltip headline="t-digest" tip="A compact merging quantile sketch that clusters values more tightly near the 0th and 100th percentiles for high tail accuracy (such as p95 and p99).">t-digest</Tooltip> sketch. |
 | `medianTDigest` | `medianTDigest([level])(x)` | Alias of `quantileTDigest`. |
 | `quantilesTDigest` | `quantilesTDigest(l1, l2, ...)(x)` | Multiple t-digest approximate quantiles. |
 | `quantileTDigestWeighted` | `quantileTDigestWeighted([level])(x, weight)` | Weighted t-digest approximate quantile. |

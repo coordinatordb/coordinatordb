@@ -18,7 +18,10 @@ pub(super) enum Width {
 
 impl Width {
     fn bytes(self) -> usize {
-        match self { Self::Single => 4, Self::Double => 8 }
+        match self {
+            Self::Single => 4,
+            Self::Double => 8,
+        }
     }
 
     pub(super) fn from_types(types: &[DataType]) -> Option<Self> {
@@ -69,7 +72,13 @@ impl Width {
             });
         }
         if !state && self == Self::Double {
-            Box::new(FloatGridGroups { spill: groups, grid: None, sparse: Vec::new(), sparse_bytes: 0, sampled: false })
+            Box::new(FloatGridGroups {
+                spill: groups,
+                grid: None,
+                sparse: Vec::new(),
+                sparse_bytes: 0,
+                sampled: false,
+            })
         } else {
             Box::new(groups)
         }
@@ -133,21 +142,33 @@ impl FloatSet {
     }
 
     fn integer_bits(words: &[u64]) -> impl Iterator<Item = u64> + '_ {
-        words.iter().copied().enumerate().flat_map(|(index, mut word)| {
-            std::iter::from_fn(move || {
-                if word == 0 { return None; }
-                let value = index * 64 + word.trailing_zeros() as usize;
-                word &= word - 1;
-                Some((value as f64).to_bits())
+        words
+            .iter()
+            .copied()
+            .enumerate()
+            .flat_map(|(index, mut word)| {
+                std::iter::from_fn(move || {
+                    if word == 0 {
+                        return None;
+                    }
+                    let value = index * 64 + word.trailing_zeros() as usize;
+                    word &= word - 1;
+                    Some((value as f64).to_bits())
+                })
             })
-        })
     }
 
     fn len(&self) -> usize {
         match self {
             Self::Hash(keys) => keys.len(),
             Self::Integers(words) => words.iter().map(|w| w.count_ones() as usize).sum(),
-            Self::Decimal(grid, extra) => grid.group(0).iter().map(|w| w.count_ones() as usize).sum::<usize>() + extra.len(),
+            Self::Decimal(grid, extra) => {
+                grid.group(0)
+                    .iter()
+                    .map(|w| w.count_ones() as usize)
+                    .sum::<usize>()
+                    + extra.len()
+            }
         }
     }
 
@@ -162,7 +183,9 @@ impl FloatSet {
             keys.extend(Self::integer_bits(words));
             *self = Self::Hash(keys);
         }
-        let Self::Hash(keys) = self else { unreachable!() };
+        let Self::Hash(keys) = self else {
+            unreachable!()
+        };
         keys
     }
 
@@ -170,21 +193,33 @@ impl FloatSet {
      * set, and the caller replays the block including any already inserted prefix. */
     fn insert_block(&mut self, values: &[f64]) -> bool {
         if let Self::Hash(keys) = self {
-            if !keys.is_empty() || values.len() < 256 { return false; }
+            if !keys.is_empty() || values.len() < 256 {
+                return false;
+            }
             let limit = values.len().saturating_mul(64).min(1 << 20);
             let mut max = 0;
             for &value in values.iter().step_by(values.len() / 32) {
-                let Some(n) = Self::integer(value) else { return false };
-                if n as usize >= limit { return false; }
+                let Some(n) = Self::integer(value) else {
+                    return false;
+                };
+                if n as usize >= limit {
+                    return false;
+                }
                 max = max.max(n as usize);
             }
             let span = (max + 1).next_power_of_two();
             *self = Self::Integers(vec![0; span.div_ceil(64)]);
         }
-        let Self::Integers(words) = self else { unreachable!() };
+        let Self::Integers(words) = self else {
+            unreachable!()
+        };
         for &value in values {
-            let Some(n) = Self::integer(value) else { return false };
-            let Some(word) = words.get_mut(n as usize / 64) else { return false };
+            let Some(n) = Self::integer(value) else {
+                return false;
+            };
+            let Some(word) = words.get_mut(n as usize / 64) else {
+                return false;
+            };
             *word |= 1 << (n % 64);
         }
         true
@@ -208,7 +243,8 @@ impl AggregateAccumulator for FloatDistinct {
             && matches!(&self.keys, FloatSet::Integers(_) | FloatSet::Hash(_))
             && !matches!(&self.keys, FloatSet::Hash(keys) if !keys.is_empty())
             && let Some((buffer, rows)) = args[0].buffer()
-            && let view = buffer.view() && view.nulls.is_none()
+            && let view = buffer.view()
+            && view.nulls.is_none()
             && let ColumnView::Float64(values) = view.values
             && let Some(values) = rows.contiguous(values)
             && self.keys.insert_block(values)
@@ -240,8 +276,12 @@ impl AggregateAccumulator for FloatDistinct {
             std::mem::swap(&mut self.keys, &mut other.keys);
             return true;
         }
-        if matches!(&other.keys, FloatSet::Hash(keys) if keys.is_empty()) { return true; }
-        if matches!(&other.keys, FloatSet::Decimal(..)) && !matches!(&self.keys, FloatSet::Decimal(..)) {
+        if matches!(&other.keys, FloatSet::Hash(keys) if keys.is_empty()) {
+            return true;
+        }
+        if matches!(&other.keys, FloatSet::Decimal(..))
+            && !matches!(&self.keys, FloatSet::Decimal(..))
+        {
             std::mem::swap(&mut self.keys, &mut other.keys);
         }
         if let FloatSet::Decimal(left, extra) = &mut self.keys {
@@ -249,31 +289,51 @@ impl AggregateAccumulator for FloatDistinct {
             match source {
                 FloatSet::Decimal(right, spill) => {
                     let end = right.base_word + right.stride as i64 - 1;
-                    if left.scale == right.scale && left.cover_scalar(right.base_word, end, right.stride, extra) {
+                    if left.scale == right.scale
+                        && left.cover_scalar(right.base_word, end, right.stride, extra)
+                    {
                         let offset = (right.base_word - left.base_word) as usize;
-                        for (word, bits) in left.words[offset..].iter_mut().zip(right.words) { *word |= bits; }
+                        for (word, bits) in left.words[offset..].iter_mut().zip(right.words) {
+                            *word |= bits;
+                        }
                     } else {
-                        for key in right.keys(0) { left.insert_scalar(key, extra); }
+                        for key in right.keys(0) {
+                            left.insert_scalar(key, extra);
+                        }
                     }
-                    for key in spill { left.insert_scalar(key, extra); }
+                    for key in spill {
+                        left.insert_scalar(key, extra);
+                    }
                 }
                 FloatSet::Integers(words) => {
-                    for key in FloatSet::integer_bits(&words) { left.insert_scalar(key, extra); }
+                    for key in FloatSet::integer_bits(&words) {
+                        left.insert_scalar(key, extra);
+                    }
                 }
                 FloatSet::Hash(keys) => {
-                    for key in keys { left.insert_scalar(key, extra); }
+                    for key in keys {
+                        left.insert_scalar(key, extra);
+                    }
                 }
             }
             return true;
         }
-        if let (FloatSet::Integers(left), FloatSet::Integers(right)) = (&mut self.keys, &mut other.keys) {
-            if left.len() < right.len() { std::mem::swap(left, right); }
-            for (word, source) in left.iter_mut().zip(right.drain(..)) { *word |= source; }
+        if let (FloatSet::Integers(left), FloatSet::Integers(right)) =
+            (&mut self.keys, &mut other.keys)
+        {
+            if left.len() < right.len() {
+                std::mem::swap(left, right);
+            }
+            for (word, source) in left.iter_mut().zip(right.drain(..)) {
+                *word |= source;
+            }
             return true;
         }
         let left = self.keys.hash();
         let right = other.keys.hash();
-        if left.len() < right.len() { std::mem::swap(left, right); }
+        if left.len() < right.len() {
+            std::mem::swap(left, right);
+        }
         for key in right.drain() {
             left.insert(key);
         }
@@ -288,7 +348,9 @@ impl AggregateAccumulator for FloatDistinct {
         match &self.keys {
             FloatSet::Hash(keys) => keys.capacity() * (size_of::<u64>() + 1),
             FloatSet::Integers(words) => words.capacity() * size_of::<u64>(),
-            FloatSet::Decimal(grid, extra) => grid.words.capacity() * size_of::<u64>() + extra.capacity() * (size_of::<u64>() + 1),
+            FloatSet::Decimal(grid, extra) => {
+                grid.words.capacity() * size_of::<u64>() + extra.capacity() * (size_of::<u64>() + 1)
+            }
         }
     }
 
@@ -296,10 +358,15 @@ impl AggregateAccumulator for FloatDistinct {
         match &self.keys {
             FloatSet::Hash(keys) => self.width.write_set(keys, out),
             FloatSet::Integers(words) => {
-                self.width.write_keys(self.keys.len(), FloatSet::integer_bits(words), out);
+                self.width
+                    .write_keys(self.keys.len(), FloatSet::integer_bits(words), out);
             }
             FloatSet::Decimal(grid, extra) => {
-                self.width.write_keys(self.keys.len(), grid.keys(0).chain(extra.iter().copied()), out);
+                self.width.write_keys(
+                    self.keys.len(),
+                    grid.keys(0).chain(extra.iter().copied()),
+                    out,
+                );
             }
         }
         Ok(())
@@ -310,8 +377,11 @@ impl AggregateAccumulator for FloatDistinct {
         if count > 1_000_000_000 {
             return Err(corrupt("too many values in a collection state"));
         }
-        let length = usize::try_from(count).ok().and_then(|n| n.checked_mul(self.width.bytes()));
-        let (payload, rest) = length.and_then(|n| input.split_at_checked(n))
+        let length = usize::try_from(count)
+            .ok()
+            .and_then(|n| n.checked_mul(self.width.bytes()));
+        let (payload, rest) = length
+            .and_then(|n| input.split_at_checked(n))
             .ok_or_else(|| corrupt("the state ends inside a number"))?;
         *input = rest;
         // A serialized set already has distinct entries. Its size is a lower
@@ -367,36 +437,70 @@ impl DecimalGrid {
 
     fn sample(column: &Column, groups: usize, width: Width, ids: &[u32]) -> Option<Self> {
         const SAMPLE: usize = 64;
-        if !(1..=64).contains(&groups) || column.len() < 2048 { return None; }
+        if !(1..=64).contains(&groups) || column.len() < 2048 {
+            return None;
+        }
         let mut sample = [0.0; SAMPLE];
         for (i, value) in sample.iter_mut().enumerate() {
             let row = i * column.len() / SAMPLE;
-            if column.is_null(row) { return None; }
+            if column.is_null(row) {
+                return None;
+            }
             *value = column.as_f64(row)?;
         }
         for scale in [1., 10., 100., 1_000., 10_000., 100_000., 1_000_000.] {
             let mut integers = [0i32; SAMPLE];
             if !integers.iter_mut().zip(sample).all(|(out, value)| {
-                Self::integer(value, scale, width).is_some_and(|integer| { *out = integer; true })
-            }) { continue; }
+                Self::integer(value, scale, width).is_some_and(|integer| {
+                    *out = integer;
+                    true
+                })
+            }) {
+                continue;
+            }
             integers.sort_unstable();
-            if integers.windows(2).filter(|pair| pair[0] != pair[1]).count() < 16 { return None; }
+            if integers
+                .windows(2)
+                .filter(|pair| pair[0] != pair[1])
+                .count()
+                < 16
+            {
+                return None;
+            }
             let low = i64::from(integers[0]) >> 6;
             let high = i64::from(integers[SAMPLE - 1]) >> 6;
             let stride = ((high - low + 1) as usize).next_power_of_two();
-            let (slots, masks) = if stride * groups <= column.len().saturating_mul(16).min(1 << 17) {
+            let (slots, masks) = if stride * groups <= column.len().saturating_mul(16).min(1 << 17)
+            {
                 (stride * groups, Vec::new())
             } else if groups > 1 && stride <= ids.len().saturating_mul(4).min(32768) {
-                let masks = super::disjoint_masks(groups, ids.iter().enumerate().map(|(row, &id)| {
-                    let value = Self::integer(column.as_f64(row)?, scale, width)?;
-                    Some((id, value as u64))
-                }))?;
+                let masks = super::disjoint_masks(
+                    groups,
+                    ids.iter().enumerate().map(|(row, &id)| {
+                        let value = Self::integer(column.as_f64(row)?, scale, width)?;
+                        Some((id, value as u64))
+                    }),
+                )?;
                 (stride, masks)
-            } else { return None };
+            } else {
+                return None;
+            };
             // Align independent partials to a common window when possible.
             let aligned = low.div_euclid(stride as i64) * stride as i64;
-            let base_word = if high - aligned < stride as i64 { aligned } else { low };
-            return Some(Self { scale, width, base_word, stride, groups, words: vec![0; slots], masks });
+            let base_word = if high - aligned < stride as i64 {
+                aligned
+            } else {
+                low
+            };
+            return Some(Self {
+                scale,
+                width,
+                base_word,
+                stride,
+                groups,
+                words: vec![0; slots],
+                masks,
+            });
         }
         None
     }
@@ -404,44 +508,79 @@ impl DecimalGrid {
     #[inline]
     fn word(&mut self, group: usize, key: i64) -> Option<&mut u64> {
         let offset = key.wrapping_sub(self.base_word) as usize;
-        if group >= self.groups || offset >= self.stride { return None; }
-        let start = if self.masks.is_empty() { group * self.stride } else { 0 };
+        if group >= self.groups || offset >= self.stride {
+            return None;
+        }
+        let start = if self.masks.is_empty() {
+            group * self.stride
+        } else {
+            0
+        };
         Some(&mut self.words[start + offset])
     }
 
     #[inline]
     fn insert<const SHARED: bool>(&mut self, group: usize, bits: u64) -> bool {
-        let Some(key) = Self::integer(f64::from_bits(bits), self.scale, self.width) else { return false };
+        let Some(key) = Self::integer(f64::from_bits(bits), self.scale, self.width) else {
+            return false;
+        };
         let offset = ((i64::from(key) >> 6) - self.base_word) as usize;
-        if group >= self.groups || offset >= self.stride { return false; }
+        if group >= self.groups || offset >= self.stride {
+            return false;
+        }
         let bit = 1u64 << (key & 63);
         let start = if SHARED {
-            if self.masks[group] & bit == 0 { return false; }
+            if self.masks[group] & bit == 0 {
+                return false;
+            }
             0
-        } else { group * self.stride };
+        } else {
+            group * self.stride
+        };
         self.words[start + offset] |= bit;
         true
     }
 
     /** The layout is fixed for the whole block. Only unrepresentable values
      * enter the exact overflow set. Both paths retain the original float bits. */
-    fn insert_block<const SHARED: bool>(&mut self, ids: &[u32], values: &Column, spill: &mut FixedGroups<u64>) -> Result<()> {
+    fn insert_block<const SHARED: bool>(
+        &mut self,
+        ids: &[u32],
+        values: &Column,
+        spill: &mut FixedGroups<u64>,
+    ) -> Result<()> {
         visit(values, |row, bits| {
             let group = ids[row] as usize;
-            if !self.insert::<SHARED>(group, bits) { spill.insert_key(group, bits); }
+            if !self.insert::<SHARED>(group, bits) {
+                spill.insert_key(group, bits);
+            }
         })
     }
 
     /** Grow a scalar bitmap for adjacent blocks while bounding both its absolute
      * size and the space spent crossing a gap. Move newly covered spill keys exactly once. */
-    fn cover_scalar(&mut self, first: i64, last: i64, source_words: usize, extra: &mut HashSet<u64>) -> bool {
+    fn cover_scalar(
+        &mut self,
+        first: i64,
+        last: i64,
+        source_words: usize,
+        extra: &mut HashSet<u64>,
+    ) -> bool {
         let old_end = self.base_word + self.stride as i64;
-        if first >= self.base_word && last < old_end { return true; }
+        if first >= self.base_word && last < old_end {
+            return true;
+        }
         let low = first.min(self.base_word);
         let end = (last + 1).max(old_end);
         let size = ((end - low) as usize).next_power_of_two();
-        if size > (1 << 17) || size > 4 * (self.stride + source_words) { return false; }
-        let base = if low < self.base_word { end - size as i64 } else { low };
+        if size > (1 << 17) || size > 4 * (self.stride + source_words) {
+            return false;
+        }
+        let base = if low < self.base_word {
+            end - size as i64
+        } else {
+            low
+        };
         let offset = (self.base_word - base) as usize;
         self.words.resize(size, 0);
         if offset > 0 {
@@ -459,7 +598,10 @@ impl DecimalGrid {
         if let Some(key) = Self::integer(f64::from_bits(bits), self.scale, self.width) {
             let index = i64::from(key) >> 6;
             let mask = 1u64 << (key & 63);
-            if let Some(word) = self.words.get_mut(index.wrapping_sub(self.base_word) as usize) {
+            if let Some(word) = self
+                .words
+                .get_mut(index.wrapping_sub(self.base_word) as usize)
+            {
                 *word |= mask;
                 return;
             }
@@ -472,8 +614,14 @@ impl DecimalGrid {
     }
 
     fn group(&self, id: usize) -> &[u64] {
-        if id >= self.groups { return &[]; }
-        let start = if self.masks.is_empty() { id * self.stride } else { 0 };
+        if id >= self.groups {
+            return &[];
+        }
+        let start = if self.masks.is_empty() {
+            id * self.stride
+        } else {
+            0
+        };
         &self.words[start..start + self.stride]
     }
 
@@ -482,15 +630,22 @@ impl DecimalGrid {
     }
 
     fn keys(&self, group: usize) -> impl Iterator<Item = u64> + '_ {
-        self.group(group).iter().copied().enumerate().flat_map(move |(i, mut word)| {
-            word &= self.mask(group);
-            std::iter::from_fn(move || {
-                if word == 0 { return None; }
-                let integer = (self.base_word + i as i64) * 64 + i64::from(word.trailing_zeros());
-                word &= word - 1;
-                Some(Self::restore(integer, self.scale, self.width))
+        self.group(group)
+            .iter()
+            .copied()
+            .enumerate()
+            .flat_map(move |(i, mut word)| {
+                word &= self.mask(group);
+                std::iter::from_fn(move || {
+                    if word == 0 {
+                        return None;
+                    }
+                    let integer =
+                        (self.base_word + i as i64) * 64 + i64::from(word.trailing_zeros());
+                    word &= word - 1;
+                    Some(Self::restore(integer, self.scale, self.width))
+                })
             })
-        })
     }
 }
 
@@ -523,7 +678,9 @@ impl SparseFloatKeys {
         if let Self::Buffered(buffer) = self
             && buffer.len() < MAX_PENDING_KEYS
         {
-            if buffer.last() == Some(&key) { return; }
+            if buffer.last() == Some(&key) {
+                return;
+            }
             if buffer.len() < buffer.capacity() {
                 buffer.push(key);
                 return;
@@ -535,10 +692,14 @@ impl SparseFloatKeys {
     /** Bound the number of buffered keys, including duplicates across partials.
      * Charge only the active representation's heap capacity to the aggregate. */
     fn append(&mut self, keys: &[u64], heap_bytes: &mut usize) {
-        if keys.is_empty() { return; }
+        if keys.is_empty() {
+            return;
+        }
         match self {
             Self::Buffered(buffer) => {
-                if let [key] = keys && (buffer.last() == Some(key) || (!buffer.spilled() && buffer.contains(key))) {
+                if let [key] = keys
+                    && (buffer.last() == Some(key) || (!buffer.spilled() && buffer.contains(key)))
+                {
                     return;
                 }
                 if buffer.len() + keys.len() > MAX_PENDING_KEYS {
@@ -546,23 +707,35 @@ impl SparseFloatKeys {
                     buffer.dedup();
                 }
                 if buffer.len() + keys.len() <= MAX_PENDING_KEYS {
-                    let old_slots = if buffer.spilled() { buffer.capacity() } else { 0 };
+                    let old_slots = if buffer.spilled() {
+                        buffer.capacity()
+                    } else {
+                        0
+                    };
                     buffer.extend_from_slice(keys);
                     if buffer.spilled() {
                         *heap_bytes += (buffer.capacity() - old_slots) * size_of::<u64>();
                     }
                     return;
                 }
-                let old_bytes = if buffer.spilled() { buffer.capacity() * size_of::<u64>() } else { 0 };
+                let old_bytes = if buffer.spilled() {
+                    buffer.capacity() * size_of::<u64>()
+                } else {
+                    0
+                };
                 let mut set = HashSet::with_capacity(buffer.len() + keys.len());
                 set.extend(buffer.iter().copied());
-                for &key in keys { set.insert(key); }
+                for &key in keys {
+                    set.insert(key);
+                }
                 *heap_bytes = *heap_bytes - old_bytes + set.capacity() * (size_of::<u64>() + 1);
                 *self = Self::Hashed(set);
             }
             Self::Hashed(set) => {
                 let old_capacity = set.capacity();
-                for &key in keys { set.insert(key); }
+                for &key in keys {
+                    set.insert(key);
+                }
                 *heap_bytes += (set.capacity() - old_capacity) * (size_of::<u64>() + 1);
             }
         }
@@ -591,8 +764,14 @@ impl FloatGridGroups {
 
     fn insert(&mut self, group: usize, bits: u64) {
         if let Some(grid) = &mut self.grid {
-            let inserted = if grid.masks.is_empty() { grid.insert::<false>(group, bits) } else { grid.insert::<true>(group, bits) };
-            if inserted { return; }
+            let inserted = if grid.masks.is_empty() {
+                grid.insert::<false>(group, bits)
+            } else {
+                grid.insert::<true>(group, bits)
+            };
+            if inserted {
+                return;
+            }
         }
         if let Some(keys) = self.sparse.get_mut(group) {
             keys.push(bits, &mut self.sparse_bytes);
@@ -602,25 +781,41 @@ impl FloatGridGroups {
     }
 
     fn count(&self, group: usize, scratch: &mut [u64; MAX_PENDING_KEYS]) -> u64 {
-        if let Some(keys) = self.sparse.get(group) { return keys.count(scratch) as u64; }
-        let dense = self.grid.as_ref().map_or(0, |grid|
-            grid.group(group).iter().map(|word| u64::from((word & grid.mask(group)).count_ones())).sum());
+        if let Some(keys) = self.sparse.get(group) {
+            return keys.count(scratch) as u64;
+        }
+        let dense = self.grid.as_ref().map_or(0, |grid| {
+            grid.group(group)
+                .iter()
+                .map(|word| u64::from((word & grid.mask(group)).count_ones()))
+                .sum()
+        });
         self.spill.sets[group].len() as u64 + dense
     }
 }
 
 impl GroupAggregate for FloatGridGroups {
-    fn as_any(&self) -> &dyn Any { self }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
     fn add_groups(&mut self, count: usize) {
         if self.sparse.is_empty() {
             self.spill.add_groups(count);
         } else {
-            self.sparse.resize_with(self.sparse.len() + count, SparseFloatKeys::empty);
+            self.sparse
+                .resize_with(self.sparse.len() + count, SparseFloatKeys::empty);
         }
     }
-    fn groups(&self) -> usize { self.sparse.len() + self.spill.groups() }
+    fn groups(&self) -> usize {
+        self.sparse.len() + self.spill.groups()
+    }
 
-    fn step_groups_block(&mut self, ids: &[u32], args: &[Column], ctx: &mut dyn FnContext) -> Result<()> {
+    fn step_groups_block(
+        &mut self,
+        ids: &[u32],
+        args: &[Column],
+        ctx: &mut dyn FnContext,
+    ) -> Result<()> {
         if !self.sampled && !ids.is_empty() {
             self.sampled = true;
             if self.groups() >= 128 && self.groups() >= ids.len().div_ceil(8) {
@@ -634,30 +829,48 @@ impl GroupAggregate for FloatGridGroups {
                 self.sparse[ids[row] as usize].push(key, &mut self.sparse_bytes);
             });
         }
-        let Some(grid) = &mut self.grid else { return self.spill.step_groups_block(ids, args, ctx); };
-        if grid.masks.is_empty() { grid.insert_block::<false>(ids, &args[0], &mut self.spill) }
-        else { grid.insert_block::<true>(ids, &args[0], &mut self.spill) }
+        let Some(grid) = &mut self.grid else {
+            return self.spill.step_groups_block(ids, args, ctx);
+        };
+        if grid.masks.is_empty() {
+            grid.insert_block::<false>(ids, &args[0], &mut self.spill)
+        } else {
+            grid.insert_block::<true>(ids, &args[0], &mut self.spill)
+        }
     }
 
     fn merge_from(&mut self, other: &dyn GroupAggregate, pairs: &[(u32, u32)]) -> Result<()> {
-        let source = other.as_any().downcast_ref::<Self>()
+        let source = other
+            .as_any()
+            .downcast_ref::<Self>()
             .ok_or_else(|| Error::internal("distinct group state types differ"))?;
         self.sampled = true;
         if let Some(grid) = &source.grid
-            && self.grid.is_none() && self.sparse.is_empty() && self.spill.slots == 0
+            && self.grid.is_none()
+            && self.sparse.is_empty()
+            && self.spill.slots == 0
             && grid.masks.is_empty()
             && let Some(slots) = self.groups().checked_mul(grid.stride)
-            && slots <= grid.words.len() && slots != 0
+            && slots <= grid.words.len()
+            && slots != 0
         {
             // An empty merge destination can combine compatible words directly.
             // Existing spill keys must stay disjoint from any adopted bitmap.
             self.grid = Some(DecimalGrid {
-                scale: grid.scale, width: grid.width, base_word: grid.base_word,
-                stride: grid.stride, groups: self.groups(), words: vec![0; slots], masks: Vec::new(),
+                scale: grid.scale,
+                width: grid.width,
+                base_word: grid.base_word,
+                stride: grid.stride,
+                groups: self.groups(),
+                words: vec![0; slots],
+                masks: Vec::new(),
             });
         }
-        if let Some(grid) = &source.grid && !grid.masks.is_empty()
-            && self.grid.is_none() && self.sparse.is_empty() && self.spill.slots == 0
+        if let Some(grid) = &source.grid
+            && !grid.masks.is_empty()
+            && self.grid.is_none()
+            && self.sparse.is_empty()
+            && self.spill.slots == 0
             && (1..=64).contains(&self.groups())
         {
             let mut masks = vec![0; self.groups()];
@@ -669,27 +882,44 @@ impl GroupAggregate for FloatGridGroups {
                 }
             }
             self.grid = Some(DecimalGrid {
-                scale: grid.scale, width: grid.width, base_word: grid.base_word, stride: grid.stride,
-                groups: masks.len(), words: vec![0; grid.stride], masks,
+                scale: grid.scale,
+                width: grid.width,
+                base_word: grid.base_word,
+                stride: grid.stride,
+                groups: masks.len(),
+                words: vec![0; grid.stride],
+                masks,
             });
         }
-        if self.grid.is_none() && self.sparse.is_empty() && !source.sparse.is_empty()
-            && self.spill.slots == 0 && self.groups() >= 128
+        if self.grid.is_none()
+            && self.sparse.is_empty()
+            && !source.sparse.is_empty()
+            && self.spill.slots == 0
+            && self.groups() >= 128
         {
             self.start_sparse();
         }
-        if self.grid.is_none() && source.grid.is_none() && self.sparse.is_empty() && source.sparse.is_empty() {
+        if self.grid.is_none()
+            && source.grid.is_none()
+            && self.sparse.is_empty()
+            && source.sparse.is_empty()
+        {
             return self.spill.merge_from(&source.spill, pairs);
         }
         let mut copied = 0;
         if let (Some(dest), Some(src)) = (&mut self.grid, &source.grid)
-            && !dest.masks.is_empty() && !src.masks.is_empty()
-            && dest.scale == src.scale && dest.base_word == src.base_word && dest.stride == src.stride
+            && !dest.masks.is_empty()
+            && !src.masks.is_empty()
+            && dest.scale == src.scale
+            && dest.base_word == src.base_word
+            && dest.stride == src.stride
         {
             // A bit position belongs to exactly one source and destination group.
             // Merge all their compatible positions in one pass over the shared words.
             for &(from, to) in pairs {
-                if let (Some(a), Some(b)) = (src.masks.get(from as usize), dest.masks.get(to as usize)) {
+                if let (Some(a), Some(b)) =
+                    (src.masks.get(from as usize), dest.masks.get(to as usize))
+                {
                     copied |= a & b;
                 }
             }
@@ -704,25 +934,40 @@ impl GroupAggregate for FloatGridGroups {
                     SparseFloatKeys::Buffered(keys) => match self.sparse.get_mut(to) {
                         Some(target) => target.append(keys, &mut self.sparse_bytes),
                         None => {
-                            for &key in keys { self.insert(to, key); }
+                            for &key in keys {
+                                self.insert(to, key);
+                            }
                         }
                     },
                     SparseFloatKeys::Hashed(keys) => {
-                        for &key in keys { self.insert(to, key); }
+                        for &key in keys {
+                            self.insert(to, key);
+                        }
                     }
                 }
                 continue;
             }
-            let copied_for_group = if copied == 0 { 0 } else {
-                copied & self.grid.as_ref().and_then(|grid| grid.masks.get(to)).copied().unwrap_or(0)
+            let copied_for_group = if copied == 0 {
+                0
+            } else {
+                copied
+                    & self
+                        .grid
+                        .as_ref()
+                        .and_then(|grid| grid.masks.get(to))
+                        .copied()
+                        .unwrap_or(0)
             };
-            if let Some(grid) = &source.grid && let source_mask = grid.mask(from) & !copied_for_group
+            if let Some(grid) = &source.grid
+                && let source_mask = grid.mask(from) & !copied_for_group
                 && source_mask != 0
             {
                 for (i, &bits) in grid.group(from).iter().enumerate() {
                     let key = grid.base_word + i as i64;
                     let mut bits = bits & source_mask;
-                    if let Some(target) = &mut self.grid && target.scale == grid.scale {
+                    if let Some(target) = &mut self.grid
+                        && target.scale == grid.scale
+                    {
                         let covered = target.mask(to);
                         if let Some(word) = target.word(to, key) {
                             *word |= bits & covered;
@@ -738,7 +983,9 @@ impl GroupAggregate for FloatGridGroups {
                     }
                 }
             }
-            for &key in &source.spill.sets[from] { self.insert(to, key); }
+            for &key in &source.spill.sets[from] {
+                self.insert(to, key);
+            }
         }
         Ok(())
     }
@@ -747,13 +994,21 @@ impl GroupAggregate for FloatGridGroups {
         Ok(Value::UInt64(self.count(group, &mut [0; MAX_PENDING_KEYS])))
     }
     fn numeric_results(&self, range: Range<usize>) -> Option<ColumnBuffer> {
-        if self.grid.is_none() && self.sparse.is_empty() { return self.spill.numeric_results(range); }
+        if self.grid.is_none() && self.sparse.is_empty() {
+            return self.spill.numeric_results(range);
+        }
         let mut scratch = [0; MAX_PENDING_KEYS];
-        Some(ColumnBuffer::from_u64(range.map(|i| self.count(i, &mut scratch)).collect()))
+        Some(ColumnBuffer::from_u64(
+            range.map(|i| self.count(i, &mut scratch)).collect(),
+        ))
     }
     fn heap_bytes(&self) -> usize {
-        self.spill.heap_bytes() + self.sparse.capacity() * size_of::<SparseFloatKeys>() + self.sparse_bytes
-            + self.grid.as_ref().map_or(0, |grid| (grid.words.capacity() + grid.masks.capacity()) * size_of::<u64>())
+        self.spill.heap_bytes()
+            + self.sparse.capacity() * size_of::<SparseFloatKeys>()
+            + self.sparse_bytes
+            + self.grid.as_ref().map_or(0, |grid| {
+                (grid.words.capacity() + grid.masks.capacity()) * size_of::<u64>()
+            })
     }
 }
 
@@ -766,19 +1021,28 @@ impl FixedKey for u64 {
 impl FixedKey for [u8; 16] {
     fn visit(column: &Column, mut insert: impl FnMut(usize, Self)) -> Result<()> {
         if let Some((buffer, selection)) = column.buffer()
-            && let ColumnView::Fixed { width: 16, bytes, .. } = buffer.view().values
+            && let ColumnView::Fixed {
+                width: 16, bytes, ..
+            } = buffer.view().values
         {
             let (keys, tail) = bytes.as_chunks::<16>();
             debug_assert!(tail.is_empty());
             if let Some(slice) = selection.contiguous(keys) {
-                for (row, &key) in slice.iter().enumerate() { insert(row, key); }
+                for (row, &key) in slice.iter().enumerate() {
+                    insert(row, key);
+                }
             } else {
-                for row in 0..column.len() { insert(row, keys[selection.source_row(row)]); }
+                for row in 0..column.len() {
+                    insert(row, keys[selection.source_row(row)]);
+                }
             }
             return Ok(());
         }
         for row in 0..column.len() {
-            let value = column.value(row)?.as_u128().ok_or_else(|| Error::internal("expected UUID key"))?;
+            let value = column
+                .value(row)?
+                .as_u128()
+                .ok_or_else(|| Error::internal("expected UUID key"))?;
             // UUID columns encode the high little-endian limb before the low limb.
             insert(row, value.rotate_left(64).to_le_bytes());
         }
@@ -808,7 +1072,12 @@ impl FixedGroups<u64> {
 
 impl<K> FixedGroups<K> {
     fn new(ty: DataType) -> Self {
-        Self { ty, sets: Vec::new(), slots: 0, write: None }
+        Self {
+            ty,
+            sets: Vec::new(),
+            slots: 0,
+            write: None,
+        }
     }
 }
 
@@ -839,13 +1108,17 @@ impl<K: FixedKey> GroupAggregate for FixedGroups<K> {
                 // New distinct keys in the prefix estimate growth per group,
                 // including very uneven group sizes and duplicate-heavy inputs.
                 let mut before = [0; 8];
-                for (size, set) in before.iter_mut().zip(&self.sets) { *size = set.len(); }
+                for (size, set) in before.iter_mut().zip(&self.sets) {
+                    *size = set.len();
+                }
                 K::visit(&args[0], |row, key| {
                     self.sets[ids[row] as usize].insert(key);
                     if row + 1 == SAMPLE {
                         for (set, size) in self.sets.iter_mut().zip(before) {
                             let growth = set.len() - size;
-                            if growth >= 8 { set.reserve(growth * ((ids.len() - SAMPLE) / SAMPLE)); }
+                            if growth >= 8 {
+                                set.reserve(growth * ((ids.len() - SAMPLE) / SAMPLE));
+                            }
                         }
                     }
                 })?;
@@ -887,14 +1160,18 @@ impl<K: FixedKey> GroupAggregate for FixedGroups<K> {
                 // Disjoint partial aggregates can grow the table repeatedly during a
                 // merge. Check for overlap before reserving space for the remainder.
                 let before = target.len();
-                for key in keys.by_ref().take(64) { target.insert(key); }
+                for key in keys.by_ref().take(64) {
+                    target.insert(key);
+                }
                 if target.len() == before + 64 {
                     target.reserve(keys.len());
                 } else {
                     target.reserve(source.len().saturating_sub(target.len()));
                 }
             }
-            for key in keys { target.insert(key); }
+            for key in keys {
+                target.insert(key);
+            }
             self.slots += target.capacity() - old;
         }
         Ok(())
@@ -912,7 +1189,9 @@ impl<K: FixedKey> GroupAggregate for FixedGroups<K> {
     }
 
     fn numeric_results(&self, range: Range<usize>) -> Option<ColumnBuffer> {
-        if self.write.is_some() { return None; }
+        if self.write.is_some() {
+            return None;
+        }
         Some(ColumnBuffer::from_u64(
             range.map(|i| self.sets[i].len() as u64).collect(),
         ))

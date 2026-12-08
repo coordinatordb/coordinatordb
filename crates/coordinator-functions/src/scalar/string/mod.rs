@@ -11,9 +11,10 @@ pub(crate) fn character_count(bytes: &[u8]) -> u64 {
     if bytes.is_ascii() {
         return bytes.len() as u64;
     }
-    bytes.utf8_chunks().map(|chunk| {
-        chunk.valid().chars().count() as u64 + u64::from(!chunk.invalid().is_empty())
-    }).sum()
+    bytes
+        .utf8_chunks()
+        .map(|chunk| chunk.valid().chars().count() as u64 + u64::from(!chunk.invalid().is_empty()))
+        .sum()
 }
 
 use coordinator_types::{
@@ -34,7 +35,11 @@ const MAX_LEN: usize = 1_000_000_000;
 
 /** Register the string scalar family. */
 pub(crate) fn register(reg: &mut FunctionRegistry) {
-    reg.add_scalar("regex_matches", Arity::Exact(2), standard_scalar(regex_match));
+    reg.add_scalar(
+        "regex_matches",
+        Arity::Exact(2),
+        standard_scalar(regex_match),
+    );
     reg.add_scalar(
         "length",
         Arity::Exact(1),
@@ -314,10 +319,13 @@ pub(crate) fn substring_block(
                     let first = output.len() as u32;
                     for row in cycle.start..cycle.start + cycle.period {
                         let bytes = view.as_bytes(row).expect("verified string period");
-                        append(&mut output, match length {
-                            Some(length) => slice(bytes, offset, length)?,
-                            None => slice_unbounded(bytes, offset),
-                        })?;
+                        append(
+                            &mut output,
+                            match length {
+                                Some(length) => slice(bytes, offset, length)?,
+                                None => slice_unbounded(bytes, offset),
+                            },
+                        )?;
                     }
                     ranges.push((first..output.len() as u32, len / cycle.period));
                     if len % cycle.period != 0 {
@@ -325,7 +333,9 @@ pub(crate) fn substring_block(
                     }
                 }
                 let selection = coordinator_columns::RowSelection::repeated(ranges);
-                return Ok(Some(Column::new(std::sync::Arc::new(output)).selected(selection)));
+                return Ok(Some(
+                    Column::new(std::sync::Arc::new(output)).selected(selection),
+                ));
             }
             output.reserve(args[0].len());
             for row in 0..args[0].len() {

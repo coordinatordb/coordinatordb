@@ -422,14 +422,18 @@ impl QueryStatus {
                 };
                 (value != 0).then(|| (event.name().to_owned(), value))
             })
-            .chain([
-                ("StreamReadBytes", &self.io.stream_read_bytes),
-                ("StreamBlocksDecoded", &self.io.stream_blocks_decoded),
-                ("SpillWrittenBytes", &self.io.spill_written_bytes),
-            ].into_iter().filter_map(|(name, counter)| {
-                let value = counter.load(Ordering::Relaxed);
-                (value != 0).then(|| (name.to_owned(), value))
-            }))
+            .chain(
+                [
+                    ("StreamReadBytes", &self.io.stream_read_bytes),
+                    ("StreamBlocksDecoded", &self.io.stream_blocks_decoded),
+                    ("SpillWrittenBytes", &self.io.spill_written_bytes),
+                ]
+                .into_iter()
+                .filter_map(|(name, counter)| {
+                    let value = counter.load(Ordering::Relaxed);
+                    (value != 0).then(|| (name.to_owned(), value))
+                }),
+            )
             .collect();
         SystemProcess {
             is_initial_query: self.info.client.is_initial_query,

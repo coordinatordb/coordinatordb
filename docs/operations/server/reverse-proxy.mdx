@@ -60,21 +60,6 @@ server {
 }
 ```
 
-## Exposing SQL only (without Playground)
-
-To expose only the SQL HTTP API and health check while turning Playground off completely, set `<playground_enabled>false</playground_enabled>` in `config.xml`:
-
-```xml
-<coordinator>
-  <http>
-    <playground_enabled>false</playground_enabled>
-    <users_file>users.xml</users_file>
-  </http>
-</coordinator>
-```
-
-When `<playground_enabled>` is `false`, none of the `/play` routes are mounted.
-
 ## Verifying the proxy
 
 Check health without credentials:
@@ -89,8 +74,27 @@ Run an authenticated SQL query over HTTPS:
 curl -s -u alice:secret 'https://db.example.com/?query=SELECT+1'
 ```
 
-## Notes on CORS, headers, and logging
+## Optional settings and notes
 
-- The root SQL endpoint (`/`) sends `Access-Control-Allow-Origin: *`, `Access-Control-Allow-Methods: GET, POST, OPTIONS`, and `Access-Control-Allow-Headers: Authorization, Content-Type`. `OPTIONS /` preflight requests succeed with `204 No Content` without authentication.
-- If you want to restrict browser origins, override or strip CORS headers in the reverse proxy.
-- CoordinatorDB logs the direct socket peer (`127.0.0.1:<port>`) in its diagnostic and audit logs; keep reverse-proxy access logs if you need client IP correlation.
+<AccordionGroup>
+  <Accordion title="Exposing SQL only (without Playground)" id="exposing-sql-only-without-playground">
+    To expose only the SQL HTTP API and health check while turning Playground off completely, set `<playground_enabled>false</playground_enabled>` in `config.xml`:
+
+    ```xml
+    <coordinator>
+      <http>
+        <playground_enabled>false</playground_enabled>
+        <users_file>users.xml</users_file>
+      </http>
+    </coordinator>
+    ```
+
+    When `<playground_enabled>` is `false`, none of the `/play` routes are mounted.
+  </Accordion>
+
+  <Accordion title="Notes on CORS, headers, and logging" id="notes-on-cors-headers-and-logging">
+    - The root SQL endpoint (`/`) sends `Access-Control-Allow-Origin: *`, `Access-Control-Allow-Methods: GET, POST, OPTIONS`, and `Access-Control-Allow-Headers: Authorization, Content-Type`. `OPTIONS /` preflight requests succeed with `204 No Content` without authentication.
+    - If you want to restrict browser origins, override or strip CORS headers in the reverse proxy.
+    - CoordinatorDB logs the direct socket peer (`127.0.0.1:<port>`) in its diagnostic and audit logs; keep reverse-proxy access logs if you need client IP correlation.
+  </Accordion>
+</AccordionGroup>

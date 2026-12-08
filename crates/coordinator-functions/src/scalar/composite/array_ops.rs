@@ -110,9 +110,14 @@ impl UnaryPlan {
         match self.kind {
             UnaryKind::Sort(descending) => {
                 let mut out = values.to_vec();
-                if matches!(self.input, DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64) {
+                if matches!(
+                    self.input,
+                    DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64
+                ) {
                     out.sort_unstable_by_key(|v| v.as_u64().expect("unsigned array element"));
-                    if descending { out.reverse(); }
+                    if descending {
+                        out.reverse();
+                    }
                     return Ok(Value::Array(out.into_boxed_slice()));
                 }
                 out.sort_by(|a, b| {

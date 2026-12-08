@@ -39,7 +39,11 @@ pub(crate) fn register(reg: &mut FunctionRegistry) {
         standard_scalar(reverse_utf8),
     );
     reg.add_scalar("split_by_char", Arity::Range(2, 3), standard_scalar(split));
-    reg.add_scalar("split_by_string", Arity::Range(2, 3), standard_scalar(split));
+    reg.add_scalar(
+        "split_by_string",
+        Arity::Range(2, 3),
+        standard_scalar(split),
+    );
     reg.add_scalar(
         "split_by_whitespace",
         Arity::Range(1, 2),
@@ -629,7 +633,10 @@ mod tests {
             .0,
             Value::UInt64(1)
         );
-        assert_eq!(call("length_utf8", &[s("ábc")]).unwrap().0, Value::UInt64(3));
+        assert_eq!(
+            call("length_utf8", &[s("ábc")]).unwrap().0,
+            Value::UInt64(3)
+        );
         assert_eq!(crate::testing::text("upper_utf8", &[s("ßẞΣİ")]), "SSẞΣİ");
         assert_eq!(crate::testing::text("lower_utf8", &[s("ßẞΣİ")]), "ßßσi̇");
         assert_eq!(crate::testing::text("lower_utf8", &[s("AΣ")]), "aς");
@@ -766,14 +773,27 @@ mod tests {
             crate::testing::text("base64_decode", &[s(" Zm\t9v\n")]),
             "foo"
         );
-        assert_eq!(crate::testing::text("base64_decode_or_empty", &[s("!!!")]), "");
-        assert_eq!(crate::testing::text("base64_decode_or_empty", &[s("Zm9=")]), "fo");
-        assert_eq!(crate::testing::text("base64_decode_or_empty", &[s("foo")]), "");
+        assert_eq!(
+            crate::testing::text("base64_decode_or_empty", &[s("!!!")]),
+            ""
+        );
+        assert_eq!(
+            crate::testing::text("base64_decode_or_empty", &[s("Zm9=")]),
+            "fo"
+        );
+        assert_eq!(
+            crate::testing::text("base64_decode_or_empty", &[s("foo")]),
+            ""
+        );
         assert_eq!(
             call("base64_decode", &[s("foo")]).unwrap_err().error_code(),
             ErrorCode::IncorrectData
         );
-        let (v, ty) = call("random_fixed_string", &[constant("UInt8", Value::UInt64(1))]).unwrap();
+        let (v, ty) = call(
+            "random_fixed_string",
+            &[constant("UInt8", Value::UInt64(1))],
+        )
+        .unwrap();
         assert_eq!((v, ty), (Value::string([0xAB]), DataType::FixedString(1)));
     }
 }

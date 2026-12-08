@@ -29,7 +29,7 @@ When `<recovery_journal>` is set, every committed SQL statement and background m
 
 ## Taking a base backup
 
-Stop `coordinator-db serve` so no process holds the exclusive `flock` on `data-1.cdb`, then run `coordinator-db backup`:
+Stop `coordinator-db serve` so no process holds the exclusive <Tooltip headline="flock" tip="An operating-system advisory file lock held directly on data-1.cdb so only one process can open the database directory at a time.">`flock`</Tooltip> on `data-1.cdb`, then run `coordinator-db backup`:
 
 ```console
 coordinator-db backup --path data --to backups/base-2026-12-01
@@ -107,7 +107,7 @@ coordinator-db restore \
 | `--path PATH` | No | Target data directory to restore into. Refuses to run if `data-1.cdb` already exists there. Defaults to `<data_dir>` from `--config`, or the directory containing the `coordinator-db` executable. |
 | `--config PATH` | No | XML configuration file providing `<storage_configuration>` for multi-disk restores. |
 | `--journal DIRECTORY` | No | Path to the recovery journal directory (`<recovery_journal>/recovery`, containing `groups/`). Defaults to `<backup>/recovery`. |
-| `--at TIME` | No | Target point in time as an RFC 3339 timestamp (e.g., `2026-12-01T12:30:00Z`) or Unix nanoseconds. Defaults to now. Must not be earlier than the base backup timestamp. |
+| `--at TIME` | No | Target point in time as an <Tooltip headline="RFC 3339" tip="Standardized ISO-8601 internet timestamp format with timezone offset or trailing Z for UTC, such as 2026-12-01T12:30:00Z.">RFC 3339</Tooltip> timestamp (e.g., `2026-12-01T12:30:00Z`) or Unix nanoseconds. Defaults to now. Must not be earlier than the base backup timestamp. |
 
 On success, `restore` prints the target timestamp and how many committed groups were replayed:
 
@@ -142,4 +142,4 @@ flowchart TD
 
 ## Durability and `fsync` behavior
 
-When `<recovery_journal>` is enabled, the journal writes file snapshots by streaming 256 KiB chunks through `StoreFile` as newly written virtual files close. Whether committing a recovery group calls `fsync` follows the `MergeColumns` durability settings `sync_on_insert` and `sync_on_rename`. For crash-safe PITR across power loss, enable both `sync_on_insert = 1` and `sync_on_rename = 1` on critical tables.
+When `<recovery_journal>` is enabled, the journal writes file snapshots by streaming 256 KiB chunks through `StoreFile` as newly written virtual files close. Whether committing a recovery group calls <Tooltip headline="fsync" tip="Flushes operating-system page cache buffers to durable storage so committed data survives sudden power loss.">`fsync`</Tooltip> follows the `MergeColumns` durability settings `sync_on_insert` and `sync_on_rename`. For crash-safe PITR across power loss, enable both `sync_on_insert = 1` and `sync_on_rename = 1` on critical tables.

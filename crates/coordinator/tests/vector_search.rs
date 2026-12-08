@@ -255,7 +255,9 @@ fn auto_filters_choose_a_strategy_and_fill_the_limit() {
     let (mut db, watch) = observed();
     run(
         &mut db,
-        &["CREATE TABLE vectors(id UInt64, vec Array(Float32), INDEX ann vec TYPE vector_similarity('hnsw', 'l2_distance', 2) GRANULARITY 1) ENGINE = MergeColumns ORDER BY id SETTINGS index_step = 1"],
+        &[
+            "CREATE TABLE vectors(id UInt64, vec Array(Float32), INDEX ann vec TYPE vector_similarity('hnsw', 'l2_distance', 2) GRANULARITY 1) ENGINE = MergeColumns ORDER BY id SETTINGS index_step = 1",
+        ],
     );
     let values = (0..256)
         .map(|id| format!("({id}, [{id}, 0])"))
@@ -292,11 +294,17 @@ fn auto_filters_choose_a_strategy_and_fill_the_limit() {
             .map(|line| String::from_utf8_lossy(line).into_owned())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(explanation.contains("estimated selectivity"), "{explanation}");
+        assert!(
+            explanation.contains("estimated selectivity"),
+            "{explanation}"
+        );
         if predicate == "id % 128 = 0" {
             assert!(explanation.contains("Exact vector scan"), "{explanation}");
         } else {
-            assert!(explanation.contains("Vector index vectors.ann"), "{explanation}");
+            assert!(
+                explanation.contains("Vector index vectors.ann"),
+                "{explanation}"
+            );
         }
     }
 }

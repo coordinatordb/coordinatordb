@@ -98,7 +98,12 @@ impl PairRef<'_> {
 
 /** Compare full keys on hash matches. Return false before inserting if the table
  * or string bytes would exceed the working budget. */
-fn insert_pair(table: &mut PairTable, held: &mut Reservation, budget: u64, pair: PairRef<'_>) -> bool {
+fn insert_pair(
+    table: &mut PairTable,
+    held: &mut Reservation,
+    budget: u64,
+    pair: PairRef<'_>,
+) -> bool {
     if let Some(key) = table.find_mut(pair.hash, |key| {
         key.group == pair.group && key.value.as_deref() == pair.value
     }) {
@@ -117,7 +122,11 @@ fn insert_pair(table: &mut PairTable, held: &mut Reservation, budget: u64, pair:
         old.saturating_mul(2)
     };
     let charge = payload.saturating_add(if grows { next } else { 0 });
-    if held.bytes().saturating_add(payload).saturating_add(next - old) > budget
+    if held
+        .bytes()
+        .saturating_add(payload)
+        .saturating_add(next - old)
+        > budget
         || held.grow(charge).is_err()
     {
         return false;
@@ -349,7 +358,10 @@ impl Input {
         Ok(true)
     }
 
-    fn visit_pairs(&mut self, mut consume: impl FnMut(PairRef<'_>) -> Result<bool>) -> Result<bool> {
+    fn visit_pairs(
+        &mut self,
+        mut consume: impl FnMut(PairRef<'_>) -> Result<bool>,
+    ) -> Result<bool> {
         if let Self::Pairs(pairs, _held) = self {
             for pair in pairs {
                 if !consume(pair.borrowed())? {
@@ -377,7 +389,8 @@ pub(super) fn reduce(
     let manager = rt.spill_manager()?;
     let string_distinct = batches.first().is_some_and(|batch| batch.string_distinct);
     let mut bins: [Vec<Input>; RADIX] = Default::default();
-    let flush = !string_distinct && batches.iter().map(|b| b.held.bytes()).sum::<u64>() > budget / 4;
+    let flush =
+        !string_distinct && batches.iter().map(|b| b.held.bytes()).sum::<u64>() > budget / 4;
     for batch in batches {
         for (bin, mut parts) in bins.iter_mut().zip(batch.finish(&manager, flush)?) {
             bin.append(&mut parts);
@@ -469,7 +482,9 @@ fn decode<'a>(a: &Aggregate, frame: &'a [u8]) -> Result<(u128, Row, Updates<'a>)
             Ok((
                 pair.first,
                 vec![Value::UInt64(pair.group)],
-                Updates::Raw(vec![Some(vec![pair.value.map_or(Value::Null, Value::string)])]),
+                Updates::Raw(vec![Some(vec![
+                    pair.value.map_or(Value::Null, Value::string),
+                ])]),
             ))
         }
         _ => Err(Error::format("invalid aggregate partition record")),

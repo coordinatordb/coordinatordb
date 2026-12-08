@@ -16,7 +16,7 @@ related:
 
 # MinMax Data Skipping Index
 
-A `minmax` data skipping index stores the minimum and maximum value of an expression for every index block in a `MergeColumns` part. At query time, CoordinatorDB checks query predicates against each block's `[min, max]` range and skips blocks that cannot hold matching rows.
+A `minmax` data skipping index stores the minimum and maximum value of an expression for every <Tooltip headline="Index block" tip="A group of consecutive granules within one data part summarized by a single entry of a data skipping index (sized by GRANULARITY).">index block</Tooltip> in a `MergeColumns` part. At query time, CoordinatorDB checks query predicates against each block's `[min, max]` range and skips blocks that cannot hold matching rows.
 
 ## Examples
 
@@ -81,7 +81,7 @@ CHANGE TABLE [database.]table_name
 
 | Parameter | Description | Default |
 |---|---|---|
-| `expression` | Any deterministic expression over columns of the table (including `ALIAS` columns, which expand automatically). Cannot contain subqueries. | Required |
+| `expression` | Any deterministic expression over columns of the table (including <Tooltip headline="ALIAS column" tip="A virtual generated column evaluated at read time without occupying disk storage.">`ALIAS`</Tooltip> columns, which expand automatically). Cannot contain subqueries. | Required |
 | `TYPE minmax` | Takes no arguments. Supplying arguments fails with `INVALID_ARGUMENT`. | Required |
 | `GRANULARITY N` | Positive integer number of table granules per index block. | `1` |
 

@@ -27,16 +27,37 @@ Native TCP clients accept a URI in this format:
 coordinatordb://[user[:password]@]host[:port][/database][?tls=true[&tls_ca=PATH]]
 ```
 
-| Component | Default | Notes |
-| --- | --- | --- |
-| Scheme | `coordinatordb://` | Required. No other scheme is accepted. |
-| `user` | `default` | Percent-encoded UTF-8. |
-| `password` | Empty string | Percent-encoded UTF-8. Prefer `--ask-password` on the CLI. |
-| `host` | `127.0.0.1` (when URI is omitted) | Hostname, IPv4, or bracketed IPv6 (`[::1]`). Required when a URI is provided. |
-| `port` | `24700` | Integer from `1` to `65535`. Port `0` is rejected. |
-| `database` | `default` | Single percent-encoded database name (no extra `/` segments). |
-| `tls` | Disabled | Optional. Only accepts `tls=true`; `tls=false` is rejected. |
-| `tls_ca` | Public WebPKI roots | Optional PEM root certificate chain path. Requires `tls=true`. |
+<ParamField name="scheme" type="string" default="coordinatordb://" required>
+  No other URI scheme is accepted.
+</ParamField>
+
+<ParamField name="user" type="string" default="default">
+  Percent-encoded UTF-8 username.
+</ParamField>
+
+<ParamField name="password" type="string" default="empty">
+  Percent-encoded UTF-8 password. Prefer `--ask-password` on the CLI.
+</ParamField>
+
+<ParamField name="host" type="string" default="127.0.0.1" required>
+  Hostname, IPv4 address, or bracketed IPv6 address (`[::1]`). Required when a URI is provided; defaults to `127.0.0.1` when the URI is omitted.
+</ParamField>
+
+<ParamField name="port" type="integer (1–65535)" default="24700">
+  Native TCP port number. Port `0` is rejected.
+</ParamField>
+
+<ParamField path="database" type="string" default="default">
+  Single percent-encoded target database name (no extra `/` path segments).
+</ParamField>
+
+<ParamField query="tls" type="boolean" default="false">
+  Enable native TLS encryption. Only accepts `tls=true`; `tls=false` is rejected.
+</ParamField>
+
+<ParamField query="tls_ca" type="string" default="Public WebPKI roots">
+  Optional <Tooltip headline="PEM" tip="Base64-encoded X.509 certificate format framed by BEGIN/END CERTIFICATE markers.">PEM</Tooltip> root certificate chain path (defaults to public <Tooltip headline="WebPKI" tip="The standard public Certificate Authority root bundle compiled into the binary for verifying TLS certificates.">WebPKI</Tooltip> roots). Requires `tls=true`.
+</ParamField>
 
 When you omit the connection string in `coordinator-db client` or query mode, the client connects to `coordinatordb://default@127.0.0.1:24700/default`.
 
@@ -59,15 +80,15 @@ coordinator-db client 'coordinatordb://analyst@db.example.com:24700/analytics?tl
 coordinator-db client 'coordinatordb://analyst@127.0.0.1:24700/default?tls=true&tls_ca=/etc/coordinator/ca.pem' --ask-password
 ```
 
-### Strict URI validation rules
+<Accordion title="Strict URI validation rules" id="strict-uri-validation-rules">
+  CoordinatorDB validates connection strings before opening a socket:
 
-CoordinatorDB validates connection strings before opening a socket:
-
-- Special characters in `user`, `password`, and `database` must be percent-encoded (for example, `%40` for `@` and `%20` for a space). `+` stays literal and is not decoded as a space.
-- Only one database path segment is allowed; paths such as `/a/b`, `/default/`, `/..`, `/%2E%2E`, and `#fragment` are rejected.
-- Ambiguous credentials (such as `@host`, `:password@host`, or an unencoded `@` inside credentials) are rejected.
-- Unknown or repeated query parameters are rejected.
-- Validation errors return `CONFIGURATION_ERROR` and never echo the input URI or password.
+  - Special characters in `user`, `password`, and `database` must be percent-encoded (for example, `%40` for `@` and `%20` for a space). `+` stays literal and is not decoded as a space.
+  - Only one database path segment is allowed; paths such as `/a/b`, `/default/`, `/..`, `/%2E%2E`, and `#fragment` are rejected.
+  - Ambiguous credentials (such as `@host`, `:password@host`, or an unencoded `@` inside credentials) are rejected.
+  - Unknown or repeated query parameters are rejected.
+  - Validation errors return `CONFIGURATION_ERROR` and never echo the input URI or password.
+</Accordion>
 
 ## Authentication and passwords
 
@@ -103,7 +124,7 @@ With `<tls>` enabled:
 
 By default, the HTTP listener binds to `127.0.0.1:24702` and serves the SQL API at `/`, the health check at `/ping`, and the Playground UI at `/play`.
 
-HTTP listeners bind to loopback addresses only (`127.0.0.1`, `::1`, or `localhost`). When `users.xml` is configured, send HTTP Basic credentials in the `Authorization` header (never in URL query parameters):
+HTTP listeners bind to <Tooltip headline="Loopback address" tip="A host-local network interface (127.0.0.1, ::1, or localhost) reachable only from the same machine, never directly from external networks.">loopback addresses</Tooltip> only (`127.0.0.1`, `::1`, or `localhost`). When `users.xml` is configured, send HTTP Basic credentials in the `Authorization` header (never in URL query parameters):
 
 ```bash
 curl -u analyst "http://127.0.0.1:24702/?database=analytics&query=SELECT+1"

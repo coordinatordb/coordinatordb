@@ -77,7 +77,7 @@ When an explicit column list `cte_name(col1, col2, ...)` is supplied, it renames
 
 ### `REALIZED` CTEs
 
-CoordinatorDB accepts `AS REALIZED` syntactically on CTE definitions, while the planner currently decides whether to materialize a CTE based on its reference count:
+CoordinatorDB accepts `AS REALIZED` syntactically on CTE definitions, while the planner currently decides whether to <Tooltip headline="Materialize" tip="Compute a subquery or CTE once into an in-memory buffer and reuse its result across multiple references instead of re-evaluating it.">materialize</Tooltip> a CTE based on its reference count:
 
 ```sql
 WITH big_orders AS REALIZED (

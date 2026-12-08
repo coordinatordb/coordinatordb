@@ -19,7 +19,8 @@ mod write;
 
 pub(crate) use read::text_read_order;
 pub use read::{
-    read_quoted_checked, read_text, read_text_checked, read_text_constant, read_text_or_null, read_uuid,
+    read_quoted_checked, read_text, read_text_checked, read_text_constant, read_text_or_null,
+    read_uuid,
 };
 pub use write::{TextStyle, write_escaped, write_json_string, write_quoted, write_text};
 
@@ -29,7 +30,9 @@ use crate::{Error, ErrorCode};
  * Other forms use the bound numeric conversion, including its overflow and error rules. */
 #[inline]
 pub fn short_unsigned(input: &[u8]) -> Option<u64> {
-    if input.is_empty() || input.len() > 19 { return None; }
+    if input.is_empty() || input.len() > 19 {
+        return None;
+    }
     input.iter().try_fold(0u64, |n, &b| {
         b.is_ascii_digit().then(|| n * 10 + u64::from(b - b'0'))
     })
@@ -39,7 +42,10 @@ pub fn short_unsigned(input: &[u8]) -> Option<u64> {
 #[inline]
 pub fn hex_pair(byte: u8) -> [u8; 2] {
     const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
-    [DIGITS[usize::from(byte >> 4)], DIGITS[usize::from(byte & 15)]]
+    [
+        DIGITS[usize::from(byte >> 4)],
+        DIGITS[usize::from(byte & 15)],
+    ]
 }
 
 /** Parse a whole unsigned decimal, accepting a leading plus and rejecting overflow.

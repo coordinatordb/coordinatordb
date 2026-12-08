@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use coordinator_columns::{Column, ColumnView, RowSelection};
 use coordinator_expr::{
-    AggregateAccumulator, AggregateFunction, AggregateKernel, BoundAggregate, FnContext, GroupAggregate,
+    AggregateAccumulator, AggregateFunction, AggregateKernel, BoundAggregate, FnContext,
+    GroupAggregate,
 };
 use coordinator_types::{
     AggregateParam, Collation, DataType, I256, NullOrder, Result, U256, Value, compare_values,
@@ -434,10 +435,15 @@ struct QuantileKernel {
 
 impl AggregateKernel for QuantileKernel {
     fn dense_group_aggregate(&self) -> Option<Box<dyn GroupAggregate>> {
-        (self.kind == QuantileKind::Exact && !self.many && self.ty == DataType::Float64)
-            .then(|| Box::new(ExactFloatGroups {
-                level: self.levels[0], groups: Vec::new(), capacity: 0,
-            }) as Box<dyn GroupAggregate>)
+        (self.kind == QuantileKind::Exact && !self.many && self.ty == DataType::Float64).then(
+            || {
+                Box::new(ExactFloatGroups {
+                    level: self.levels[0],
+                    groups: Vec::new(),
+                    capacity: 0,
+                }) as Box<dyn GroupAggregate>
+            },
+        )
     }
 
     fn new_accumulator(&self) -> Box<dyn AggregateAccumulator> {
@@ -471,27 +477,41 @@ struct ExactFloatGroups {
 }
 
 impl GroupAggregate for ExactFloatGroups {
-    fn as_any(&self) -> &dyn std::any::Any { self }
-    fn groups(&self) -> usize { self.groups.len() }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn groups(&self) -> usize {
+        self.groups.len()
+    }
     fn add_groups(&mut self, count: usize) {
         self.groups.resize_with(self.groups.len() + count, Vec::new);
     }
 
-    fn step_groups_block(&mut self, ids: &[u32], args: &[Column], _: &mut dyn FnContext) -> Result<()> {
+    fn step_groups_block(
+        &mut self,
+        ids: &[u32],
+        args: &[Column],
+        _: &mut dyn FnContext,
+    ) -> Result<()> {
         let column = &args[0];
         let mut append = |id: u32, value: f64| {
-            if value.is_nan() { return; }
+            if value.is_nan() {
+                return;
+            }
             let group = &mut self.groups[id as usize];
             let previous = group.capacity();
             group.push(value);
             self.capacity += group.capacity() - previous;
         };
         if let Some((buffer, selection)) = column.buffer()
-            && let view = buffer.view() && view.nulls.is_none()
+            && let view = buffer.view()
+            && view.nulls.is_none()
             && let ColumnView::Float64(values) = view.values
             && let Some(values) = selection.contiguous(values)
         {
-            for (&id, &value) in ids.iter().zip(values) { append(id, value); }
+            for (&id, &value) in ids.iter().zip(values) {
+                append(id, value);
+            }
         } else {
             for (row, &id) in ids.iter().enumerate() {
                 if !column.is_null(row) {
@@ -503,8 +523,9 @@ impl GroupAggregate for ExactFloatGroups {
     }
 
     fn merge_from(&mut self, other: &dyn GroupAggregate, pairs: &[(u32, u32)]) -> Result<()> {
-        let other = other.as_any().downcast_ref::<Self>()
-            .ok_or_else(|| coordinator_types::Error::internal("exact quantile group state types differ"))?;
+        let other = other.as_any().downcast_ref::<Self>().ok_or_else(|| {
+            coordinator_types::Error::internal("exact quantile group state types differ")
+        })?;
         for &(from, to) in pairs {
             let group = &mut self.groups[to as usize];
             let previous = group.capacity();
@@ -517,7 +538,9 @@ impl GroupAggregate for ExactFloatGroups {
     fn finalize(&mut self, group: usize, _: &mut dyn FnContext) -> Result<Value> {
         let values = &mut self.groups[group];
         let rows = values.len();
-        if rows == 0 { return Ok(Value::Float64(f64::NAN)); }
+        if rows == 0 {
+            return Ok(Value::Float64(f64::NAN));
+        }
         if rows >= 65_536 {
             let mut result = [Value::Null];
             if select_float_buckets(&mut [values], rows, &[self.level], &[0], &mut result) {
@@ -562,18 +585,29 @@ struct FloatBins {
 
 impl FloatBins {
     fn new(values: &[f64]) -> Option<Box<Self>> {
-        let magnitude = values.iter().step_by(values.len().div_ceil(64).max(1))
-            .map(|x| x.abs()).fold(0.0, f64::max);
-        if !magnitude.is_finite() || magnitude == 0.0 { return None; }
+        let magnitude = values
+            .iter()
+            .step_by(values.len().div_ceil(64).max(1))
+            .map(|x| x.abs())
+            .fold(0.0, f64::max);
+        if !magnitude.is_finite() || magnitude == 0.0 {
+            return None;
+        }
         let scale = 2.0_f64.powi(7 - magnitude.log2().ceil() as i32);
-        (scale.is_finite() && scale != 0.0)
-            .then(|| Box::new(Self { scale, counts: [0; 256], tags: Vec::new() }))
+        (scale.is_finite() && scale != 0.0).then(|| {
+            Box::new(Self {
+                scale,
+                counts: [0; 256],
+                tags: Vec::new(),
+            })
+        })
     }
 
     fn add(&mut self, values: &[f64]) {
         let scale = self.scale;
         let start = self.tags.len();
-        self.tags.extend(values.iter().map(|&v| (v * scale + 128.0) as u8));
+        self.tags
+            .extend(values.iter().map(|&v| (v * scale + 128.0) as u8));
         count_bins(&self.tags[start..], |tag| tag, &mut self.counts);
     }
 }
@@ -1170,7 +1204,9 @@ impl QuantileAcc {
                 extend_exact(out, values, selection, view.nulls, None);
             }
             (ExactSamples::Float64(out), ColumnView::Float64(values), DataType::Float64) => {
-                if view.nulls.is_none() && let Some(dense) = selection.contiguous(values) {
+                if view.nulls.is_none()
+                    && let Some(dense) = selection.contiguous(values)
+                {
                     let start = out.len();
                     if dense.iter().all(|v| !v.is_nan()) {
                         out.extend_from_slice(dense);
@@ -1178,8 +1214,12 @@ impl QuantileAcc {
                         out.extend(dense.iter().copied().filter(|v| !v.is_nan()));
                     }
                     let appended = &out[start..];
-                    if start == 0 && self.float_parts.is_empty() && appended.len() >= 8192
-                        && self.float_bins.is_none() && self.levels.len() <= 32 {
+                    if start == 0
+                        && self.float_parts.is_empty()
+                        && appended.len() >= 8192
+                        && self.float_bins.is_none()
+                        && self.levels.len() <= 32
+                    {
                         self.float_bins = FloatBins::new(appended);
                     }
                     if let Some(histogram) = &mut self.float_bins {
@@ -1253,12 +1293,24 @@ impl QuantileAcc {
             // Any exact selection can permute the samples, including the small-input path.
             let histogram = self.float_bins.take();
             if rows >= 65536 && levels.len() <= 32 {
-                let mut parts: Vec<_> = self.float_parts.iter_mut().map(Vec::as_mut_slice)
-                    .chain(std::iter::once(values.as_mut_slice())).collect();
+                let mut parts: Vec<_> = self
+                    .float_parts
+                    .iter_mut()
+                    .map(Vec::as_mut_slice)
+                    .chain(std::iter::once(values.as_mut_slice()))
+                    .collect();
                 if let Some(histogram) = histogram
                     && histogram.tags.len() == rows
-                    && select_counted_bins(&mut parts, rows, levels, &order, &mut results,
-                        &histogram.counts, Some(&histogram.tags), |v| (v * histogram.scale + 128.0) as u8)
+                    && select_counted_bins(
+                        &mut parts,
+                        rows,
+                        levels,
+                        &order,
+                        &mut results,
+                        &histogram.counts,
+                        Some(&histogram.tags),
+                        |v| (v * histogram.scale + 128.0) as u8,
+                    )
                 {
                     return results;
                 }
@@ -1467,8 +1519,12 @@ impl QuantileAcc {
                 let rows = self.exact.len() + self.float_parts.iter().map(Vec::len).sum::<usize>();
                 write_var_uint(rows as u64, out);
                 for value in self.float_parts.iter().flatten() {
-                    coordinator_fileformat::value_codec::write_value(&self.ty, &Value::Float64(*value), out)
-                        .map_err(in_state)?;
+                    coordinator_fileformat::value_codec::write_value(
+                        &self.ty,
+                        &Value::Float64(*value),
+                        out,
+                    )
+                    .map_err(in_state)?;
                 }
                 for index in 0..self.exact.len() {
                     coordinator_fileformat::value_codec::write_value(
@@ -1621,16 +1677,30 @@ impl QuantileAcc {
 /** Restrict exact selections to the bins containing the requested ranks. Sampled
  * bounds only choose bin widths. The histogram counts every value, including
  * outliers in the two edge bins. Swapping retains all samples for future reads. */
-fn select_float_buckets(parts: &mut [&mut [f64]], rows: usize, levels: &[f64], order: &[usize], out: &mut [Value]) -> bool {
+fn select_float_buckets(
+    parts: &mut [&mut [f64]],
+    rows: usize,
+    levels: &[f64],
+    order: &[usize],
+    out: &mut [Value],
+) -> bool {
     const BINS: usize = 256;
-    let (lo, hi) = parts.iter().flat_map(|part| part.iter().step_by(rows.div_ceil(128)))
-        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+    let (lo, hi) = parts
+        .iter()
+        .flat_map(|part| part.iter().step_by(rows.div_ceil(128)))
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &v| {
+            (lo.min(v), hi.max(v))
+        });
     let scale = BINS as f64 / (hi - lo);
-    if !scale.is_finite() || scale <= 0.0 { return false; }
+    if !scale.is_finite() || scale <= 0.0 {
+        return false;
+    }
     // A saturating byte conversion includes both outlying tails in the edge bins.
     let bin = |v: f64| ((v - lo) * scale) as u8;
     let mut counts = [0usize; BINS];
-    for part in parts.iter() { count_bins(part, bin, &mut counts); }
+    for part in parts.iter() {
+        count_bins(part, bin, &mut counts);
+    }
     select_counted_bins(parts, rows, levels, order, out, &counts, None, bin)
 }
 
@@ -1642,9 +1712,13 @@ fn count_bins<T: Copy>(values: &[T], bin: impl Fn(T) -> u8 + Copy, totals: &mut 
             counts[usize::from(slot)] += 1;
         }
     }
-    for &v in tail { lanes[0][usize::from(bin(v))] += 1; }
+    for &v in tail {
+        lanes[0][usize::from(bin(v))] += 1;
+    }
     for lane in lanes {
-        for (total, count) in totals.iter_mut().zip(lane) { *total += count; }
+        for (total, count) in totals.iter_mut().zip(lane) {
+            *total += count;
+        }
     }
 }
 
@@ -1668,7 +1742,9 @@ fn visit_tags(tags: &[u8], bins: &[u8], wanted: &[bool; 256], mut visit: impl Fn
             }
         }
         for (i, tag) in tail.iter().enumerate() {
-            if bins.contains(tag) { visit(words.len() * 8 + i); }
+            if bins.contains(tag) {
+                visit(words.len() * 8 + i);
+            }
         }
     }
     match bins {
@@ -1677,21 +1753,33 @@ fn visit_tags(tags: &[u8], bins: &[u8], wanted: &[bool; 256], mut visit: impl Fn
         [a, b, c] => scan(tags, [*a, *b, *c], &mut visit),
         _ => {
             for (i, &tag) in tags.iter().enumerate() {
-                if wanted[tag as usize] { visit(i); }
+                if wanted[tag as usize] {
+                    visit(i);
+                }
             }
         }
     }
 }
 
-fn select_counted_bins(parts: &mut [&mut [f64]], rows: usize, levels: &[f64], order: &[usize],
-                       out: &mut [Value], counts: &[usize; 256], tags: Option<&[u8]>, bin: impl Fn(f64) -> u8) -> bool {
+fn select_counted_bins(
+    parts: &mut [&mut [f64]],
+    rows: usize,
+    levels: &[f64],
+    order: &[usize],
+    out: &mut [Value],
+    counts: &[usize; 256],
+    tags: Option<&[u8]>,
+    bin: impl Fn(f64) -> u8,
+) -> bool {
     let mut wanted = [false; 256];
     let mut positions = Vec::with_capacity(order.len());
     let (mut index, mut preceding, mut included) = (0, 0, 0);
     for &result in order {
         let rank = ((levels[result] * rows as f64) as usize).min(rows - 1);
         while preceding + counts[index] <= rank {
-            if wanted[index] { included += counts[index]; }
+            if wanted[index] {
+                included += counts[index];
+            }
             preceding += counts[index];
             index += 1;
         }
@@ -1699,8 +1787,15 @@ fn select_counted_bins(parts: &mut [&mut [f64]], rows: usize, levels: &[f64], or
         positions.push(included + (rank - preceding));
     }
     let size = included + counts[index];
-    let largest = parts.iter().enumerate().max_by_key(|(_, part)| part.len()).unwrap().0;
-    if size > rows / 4 || size > parts[largest].len() { return false; }
+    let largest = parts
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, part)| part.len())
+        .unwrap()
+        .0;
+    if size > rows / 4 || size > parts[largest].len() {
+        return false;
+    }
     // Only the bins containing requested ranks move into one worker's existing buffer.
     let mut chunks = tags.map(|mut tags| {
         let mut chunks = Vec::with_capacity(parts.len());
@@ -1745,8 +1840,9 @@ fn select_counted_bins(parts: &mut [&mut [f64]], rows: usize, levels: &[f64], or
     }
     let mut start = 0;
     for (&target, rank) in order.iter().zip(positions) {
-        let (_, v, _) = values[start..kept].select_nth_unstable_by(rank - start,
-            |a,b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+        let (_, v, _) = values[start..kept].select_nth_unstable_by(rank - start, |a, b| {
+            a.partial_cmp(b).unwrap_or(Ordering::Equal)
+        });
         out[target] = Value::Float64(*v);
         start = rank;
     }
@@ -1756,7 +1852,9 @@ fn select_counted_bins(parts: &mut [&mut [f64]], rows: usize, levels: &[f64], or
 impl AggregateAccumulator for QuantileAcc {
     /** Local partials already contain typed samples in the state format's insertion order. */
     fn merge_local(&mut self, other: &mut dyn AggregateAccumulator) -> bool {
-        let Some(other) = (other as &mut dyn std::any::Any).downcast_mut::<Self>() else { return false };
+        let Some(other) = (other as &mut dyn std::any::Any).downcast_mut::<Self>() else {
+            return false;
+        };
         if self.kind != QuantileKind::Exact || other.kind != self.kind || self.ty != other.ty {
             return false;
         }
@@ -1773,7 +1871,9 @@ impl AggregateAccumulator for QuantileAcc {
                 if let (Some(to), Some(mut from)) = (&mut self.float_bins, other.float_bins.take())
                     && to.scale == from.scale
                 {
-                    for (dst, src) in to.counts.iter_mut().zip(from.counts) { *dst += src; }
+                    for (dst, src) in to.counts.iter_mut().zip(from.counts) {
+                        *dst += src;
+                    }
                     to.tags.append(&mut from.tags);
                 }
                 if b.len() >= 8192 || !other.float_parts.is_empty() {
@@ -1844,7 +1944,10 @@ impl AggregateAccumulator for QuantileAcc {
     ) -> Result<()> {
         let rows = args.first().map_or(0, coordinator_columns::Column::len);
         if self.kind == QuantileKind::Exact {
-            if args.first().is_some_and(|column| self.step_exact_block(column)) {
+            if args
+                .first()
+                .is_some_and(|column| self.step_exact_block(column))
+            {
                 return Ok(());
             }
             for row in 0..rows {
@@ -1898,9 +2001,16 @@ impl AggregateAccumulator for QuantileAcc {
 
     fn heap_bytes(&self) -> usize {
         self.exact.heap_bytes()
-            + self.float_bins.as_ref().map_or(0, |bins| size_of::<FloatBins>() + bins.tags.capacity())
+            + self
+                .float_bins
+                .as_ref()
+                .map_or(0, |bins| size_of::<FloatBins>() + bins.tags.capacity())
             + self.float_parts.capacity() * size_of::<Vec<f64>>()
-            + self.float_parts.iter().map(|part| part.capacity() * size_of::<f64>()).sum::<usize>()
+            + self
+                .float_parts
+                .iter()
+                .map(|part| part.capacity() * size_of::<f64>())
+                .sum::<usize>()
             + self
                 .reservoir
                 .samples

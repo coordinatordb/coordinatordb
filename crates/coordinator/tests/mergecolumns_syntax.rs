@@ -427,10 +427,7 @@ fn skipping_index_preserves_results_through_update_clear_and_rebuild() {
     assert_eq!(rows(&mut db, query), ["1", "3", "4"]);
     run(&mut db, &["CHANGE TABLE events CLEAR INDEX by_status"]);
     assert_eq!(rows(&mut db, query), ["1", "3", "4"]);
-    run(
-        &mut db,
-        &["CHANGE TABLE events REALIZE INDEX by_status"],
-    );
+    run(&mut db, &["CHANGE TABLE events REALIZE INDEX by_status"]);
     assert_eq!(rows(&mut db, query), ["1", "3", "4"]);
     assert!(
         rows(&mut db, &explain)

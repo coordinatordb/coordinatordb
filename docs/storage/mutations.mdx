@@ -17,7 +17,7 @@ related:
 
 # Mutations and Lightweight Updates
 
-CoordinatorDB modifies and deletes existing rows through heavy rewrite mutations (`CHANGE TABLE ... UPDATE` and `DELETE`) and lightweight operations (`UPDATE ... SET ... WHERE ...`, `CHANGE TABLE ... LIGHTWEIGHT UPDATE`, and `DELETE FROM ... WHERE ...`). Because `MergeColumns` parts are immutable, mutations write durable commands and produce new part versions, deletion masks, or sparse patches without blocking concurrent readers.
+CoordinatorDB modifies and deletes existing rows through heavy rewrite mutations (`CHANGE TABLE ... UPDATE` and `DELETE`) and lightweight operations (`UPDATE ... SET ... WHERE ...`, `CHANGE TABLE ... LIGHTWEIGHT UPDATE`, and `DELETE FROM ... WHERE ...`). Because `MergeColumns` parts are immutable, mutations write durable commands and produce new part versions, <Tooltip headline="Deletion mask" tip="A lightweight row-existence bitmap attached to an existing MergeColumns part so deleted rows are filtered out at read time without rewriting every column file.">deletion masks</Tooltip>, or <Tooltip headline="Sparse patch" tip="A compact overlay file storing only the updated row values for a MergeColumns part while keeping the base column files untouched.">sparse patches</Tooltip> without blocking concurrent readers.
 
 ## Quick examples
 
@@ -129,5 +129,5 @@ When one or more mutations match, `KILL MUTATION` returns one row per matched mu
 
 - `DELETE FROM` requires a `WHERE` clause and does not accept `WITH` or table aliases.
 - `UPDATE` requires a `WHERE` clause and does not accept `WITH` or correlated subqueries.
-- Row updates (`UPDATE`, `CHANGE TABLE ... UPDATE`, and `CHANGE TABLE ... LIGHTWEIGHT UPDATE`) cannot modify sorting-key or primary-key columns, `REALIZED` or `ALIAS` generated columns, or columns depended on by `REALIZED` key columns.
+- Row updates (`UPDATE`, `CHANGE TABLE ... UPDATE`, and `CHANGE TABLE ... LIGHTWEIGHT UPDATE`) cannot modify sorting-key or primary-key columns, <Tooltip headline="REALIZED column" tip="A generated column evaluated at write time and stored on disk; INSERT and UPDATE cannot write to it directly.">`REALIZED`</Tooltip> or <Tooltip headline="ALIAS column" tip="A virtual computed column evaluated on the fly when referenced in a query, taking no storage on disk.">`ALIAS`</Tooltip> generated columns, or columns depended on by `REALIZED` key columns.
 - `REALIZE TTL` cannot be combined with row `UPDATE` or `DELETE` commands in the same `CHANGE TABLE` batch.

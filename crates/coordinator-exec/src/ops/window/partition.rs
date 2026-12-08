@@ -142,9 +142,15 @@ impl Partition {
                     values[a] <= values[b]
                 }
             }) {
-                if usize::BITS == 64 && values.len() <= u32::MAX as usize
-                    && first_numeric.as_ref().is_some_and(|column| matches!(column.data_type(),
-                        coordinator_types::DataType::DateTime(_) | coordinator_types::DataType::UInt32))
+                if usize::BITS == 64
+                    && values.len() <= u32::MAX as usize
+                    && first_numeric.as_ref().is_some_and(|column| {
+                        matches!(
+                            column.data_type(),
+                            coordinator_types::DataType::DateTime(_)
+                                | coordinator_types::DataType::UInt32
+                        )
+                    })
                 {
                     // The timestamp and original row index fit in one word. Sort
                     // those words in place, retaining physical row order on ties.
@@ -154,7 +160,9 @@ impl Partition {
                         *row = ((u64::from(key) << 32) | *row as u64) as usize;
                     }
                     ordered.sort_unstable();
-                    for row in &mut ordered { *row = *row as u32 as usize; }
+                    for row in &mut ordered {
+                        *row = *row as u32 as usize;
+                    }
                 } else {
                     ordered.sort_unstable_by_key(|&row| {
                         (if *desc { !values[row] } else { values[row] }, row)
@@ -241,13 +249,21 @@ impl Partition {
             counts: &mut [u64],
             read: impl Fn(usize) -> f64,
         ) {
-            let Some(&first) = part.ordered.first() else { return };
+            let Some(&first) = part.ordered.first() else {
+                return;
+            };
             let mut lo = 0;
             let mut lower = read(first);
             let mut group = |start: usize, end: usize| {
                 let value = read(part.ordered[start]);
                 let threshold = if desc { value + offset } else { value - offset };
-                while lo < start && (if desc { lower > threshold } else { lower < threshold }) {
+                while lo < start
+                    && (if desc {
+                        lower > threshold
+                    } else {
+                        lower < threshold
+                    })
+                {
                     lo += 1;
                     lower = read(part.ordered[lo]);
                 }
@@ -268,7 +284,9 @@ impl Partition {
                 if let Some(values) = selection.contiguous($values) {
                     sweep(self, offset, desc, counts, |row| values[row] as f64);
                 } else {
-                    sweep(self, offset, desc, counts, |row| $values[selection.source_row(row)] as f64);
+                    sweep(self, offset, desc, counts, |row| {
+                        $values[selection.source_row(row)] as f64
+                    });
                 }
             };
         }

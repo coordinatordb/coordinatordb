@@ -15,7 +15,7 @@ related:
 
 # QBit Type
 
-`QBit(element_type, dimension[, stride])` stores fixed-length numeric vectors in a bit-transposed layout: bit `k` of every dimension is grouped into its own bit plane rather than storing elements back to back. At query time, similarity functions can read only the top `precision` bit planes instead of full floats, trading accuracy for lower I/O and faster vector scans.
+`QBit(element_type, dimension[, stride])` stores fixed-length numeric vectors in a <Tooltip headline="Bit-transposed layout" tip="Groups bit k across all vector dimensions into a dedicated bit plane (MSB first), allowing scans to read only the top N most significant bits at query time.">bit-transposed layout</Tooltip>: bit `k` of every dimension is grouped into its own bit plane rather than storing elements back to back. At query time, similarity functions can read only the top `precision` bit planes instead of full floats, trading accuracy for lower I/O and faster vector scans.
 
 ## Syntax
 
@@ -28,7 +28,7 @@ QBit(element_type, dimension, stride)
 
 | Parameter | Allowed Values | Notes |
 | --- | --- | --- |
-| `element_type` | `Int8`, `BFloat16`, `Float32`, `Float64` | Determines the number of bit planes: `8`, `16`, `32`, or `64`. |
+| `element_type` | `Int8`, <Tooltip headline="BFloat16 (Brain Floating Point)" tip="A 16-bit floating-point format keeping Float32's 8-bit exponent range with 7 mantissa bits, widely used for ML embeddings.">`BFloat16`</Tooltip>, `Float32`, `Float64` | Determines the number of bit planes: `8`, `16`, `32`, or `64`. |
 | `dimension` | Positive integer (`1` to `2^32 - 1`) | Fixed vector length. |
 | `stride` | Optional positive divisor of `dimension` | Dimensions stored together per group. Defaults to `dimension` (unstrided). When `stride < dimension`, `stride` must be a multiple of `8` and `dimension / stride <= 1024`. |
 

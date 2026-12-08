@@ -71,7 +71,9 @@ pub(super) fn compute_partition(
     results: &mut dyn WindowOutput,
 ) -> Result<()> {
     if let RankingKind::Integer(rank) = kind {
-        return rank.write(part, |row, value| results.set(row, column, Value::UInt64(value)));
+        return rank.write(part, |row, value| {
+            results.set(row, column, Value::UInt64(value))
+        });
     }
     let len = part.len();
     for position in 0..len {

@@ -34,7 +34,10 @@ fn timediff_compares_native_seconds_and_fractional_boundaries() {
         int(1),
     );
     eval_eq("time_diff_seconds(NULL, to_datetime(1))", null());
-    assert_eq!(eval_type("time_diff_seconds(to_datetime(0), to_datetime(1))"), "Int64");
+    assert_eq!(
+        eval_type("time_diff_seconds(to_datetime(0), to_datetime(1))"),
+        "Int64"
+    );
     assert_query_error(
         &mut mem(),
         "SELECT time_diff_seconds('2024-01-01', '2024-01-02')",

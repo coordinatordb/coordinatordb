@@ -187,14 +187,21 @@ fn pack_words<const N: usize>(
  * verifies the checksum and the parameters of each accessed block. */
 pub fn is_progression_stream(mut bytes: &[u8]) -> bool {
     while !bytes.is_empty() {
-        let Ok(header) = super::BlockHeader::read(bytes) else { return false };
+        let Ok(header) = super::BlockHeader::read(bytes) else {
+            return false;
+        };
         let layout = bytes.get(HEADER_SIZE + 1).copied().map(usize::from);
         if header.method != Method::Packed as u8
-            || !matches!((layout, header.compressed), (Some(0), 18) | (Some(MODULAR), 34))
+            || !matches!(
+                (layout, header.compressed),
+                (Some(0), 18) | (Some(MODULAR), 34)
+            )
         {
             return false;
         }
-        let Some(rest) = bytes.get(header.block_len()..) else { return false };
+        let Some(rest) = bytes.get(header.block_len()..) else {
+            return false;
+        };
         bytes = rest;
     }
     true
@@ -260,7 +267,10 @@ pub(super) fn unpack<T: bytemuck::Pod>(data: &[u8], size: usize, out: &mut Vec<T
     let exp = data[0];
     let width = data[1] as usize;
     let word_size = if exp == INTEGER32 { 4 } else { 8 };
-    if !size.is_multiple_of(word_size) || size_of::<T>() == 0 || !size.is_multiple_of(size_of::<T>()) {
+    if !size.is_multiple_of(word_size)
+        || size_of::<T>() == 0
+        || !size.is_multiple_of(size_of::<T>())
+    {
         return Err(bad());
     }
     let count = size / word_size;
@@ -290,7 +300,11 @@ pub(super) fn unpack<T: bytemuck::Pod>(data: &[u8], size: usize, out: &mut Vec<T
             return Err(bad());
         }
         if step != 0 && step.min(modulus - step) <= modulus / 32 {
-            run_step = if step <= modulus / 32 { step as i64 } else { -((modulus - step) as i64) };
+            run_step = if step <= modulus / 32 {
+                step as i64
+            } else {
+                -((modulus - step) as i64)
+            };
         }
         stride = (u128::from(step) * 8 % u128::from(modulus)) as u64;
         let mut next = first;
@@ -329,17 +343,27 @@ pub(super) fn unpack<T: bytemuck::Pod>(data: &[u8], size: usize, out: &mut Vec<T
                     let mut offset = lanes[0];
                     let mut remaining = dest;
                     while !remaining.is_empty() {
-                        let distance = if run_step > 0 { modulus - 1 - offset } else { offset };
+                        let distance = if run_step > 0 {
+                            modulus - 1 - offset
+                        } else {
+                            offset
+                        };
                         let count = (distance / magnitude + 1).min(remaining.len() as u64);
                         let (run, rest) = remaining.split_at_mut(count as usize);
                         let first = base.wrapping_add(offset as i64);
                         for (i, slot) in run.iter_mut().enumerate() {
-                            slot.write(restore(first.wrapping_add(run_step.wrapping_mul(i as i64))));
+                            slot.write(restore(
+                                first.wrapping_add(run_step.wrapping_mul(i as i64)),
+                            ));
                         }
                         remaining = rest;
                         if !remaining.is_empty() {
                             let span = count * magnitude;
-                            offset = if run_step > 0 { offset + span - modulus } else { modulus + offset - span };
+                            offset = if run_step > 0 {
+                                offset + span - modulus
+                            } else {
+                                modulus + offset - span
+                            };
                         }
                     }
                 }
@@ -353,7 +377,11 @@ pub(super) fn unpack<T: bytemuck::Pod>(data: &[u8], size: usize, out: &mut Vec<T
                         for (slot, offset) in chunk.iter_mut().zip(&mut offsets) {
                             slot.write(restore(base.wrapping_add(i64::from(*offset))));
                             let next = *offset + stride;
-                            *offset = if next >= modulus { next - modulus } else { next };
+                            *offset = if next >= modulus {
+                                next - modulus
+                            } else {
+                                next
+                            };
                         }
                     }
                     for (slot, offset) in tail.iter_mut().zip(offsets) {

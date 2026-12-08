@@ -406,12 +406,17 @@ impl AggregateAccumulator for StateAcc {
         self.0.step_many(n, args, ctx)
     }
 
-    fn step_block(&mut self, args: &[coordinator_columns::Column], ctx: &mut dyn FnContext) -> Result<()> {
+    fn step_block(
+        &mut self,
+        args: &[coordinator_columns::Column],
+        ctx: &mut dyn FnContext,
+    ) -> Result<()> {
         self.0.step_block(args, ctx)
     }
 
     fn merge_local(&mut self, other: &mut dyn AggregateAccumulator) -> bool {
-        (other as &mut dyn std::any::Any).downcast_mut::<Self>()
+        (other as &mut dyn std::any::Any)
+            .downcast_mut::<Self>()
             .is_some_and(|other| self.0.merge_local(&mut *other.0))
     }
 

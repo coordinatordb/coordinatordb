@@ -136,7 +136,9 @@ impl BlockCursor for BlockLimit<'_> {
     }
 
     fn sorted_by(&self, keys: &[SortKey]) -> bool {
-        self.input.as_ref().is_some_and(|input| input.sorted_by(keys))
+        self.input
+            .as_ref()
+            .is_some_and(|input| input.sorted_by(keys))
     }
 
     fn next_block(&mut self, rt: &mut Runtime) -> Result<Option<Block>> {

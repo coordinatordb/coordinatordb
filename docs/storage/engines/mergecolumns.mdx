@@ -18,7 +18,7 @@ related:
 
 # MergeColumns Engine
 
-`MergeColumns` is CoordinatorDB's default table engine. It stores rows in immutable, sorted columnar parts on disk with CRC32C block checksums, sparse primary indexes, background merges, column codecs, data skipping indexes, vector and full-text search indexes, projections, and TTL lifecycle rules.
+`MergeColumns` is CoordinatorDB's default table engine. It stores rows in immutable, sorted columnar parts on disk with <Tooltip headline="CRC32C" tip="Castagnoli 32-bit cyclic redundancy check: a hardware-accelerated checksum stored on each compressed block to detect data corruption on read.">CRC32C</Tooltip> block checksums, sparse primary indexes, background merges, column codecs, data skipping indexes, vector and full-text search indexes, projections, and <Tooltip headline="TTL (Time-To-Live)" tip="Lifecycle rules that automatically delete expired rows, roll up rows, recompress parts, or move parts between disks and volumes.">TTL</Tooltip> lifecycle rules.
 
 ## Quick example
 
@@ -58,7 +58,7 @@ Each `INSERT` buffers rows up to `max_insert_batch_rows` (default `1,048,449`), 
 
 Each part is split into granules of `index_step` rows (default `8192`), or fewer when `max_granule_bytes` is configured. A granule is the smallest unit that the sparse primary index addresses and that a scan reads or skips.
 
-Column files are stored as compressed, CRC32C-checksummed blocks bounded by `min_compression_block_size` (default `256 KiB`) and `max_compression_block_size` (default `1 MiB`). The default block compression codec is `LZ4`. See [Column Codecs Overview](../codecs/index.mdx) for transform and compression options.
+Column files are stored as compressed, CRC32C-checksummed blocks bounded by `min_compression_block_size` (default `256 KiB`) and `max_compression_block_size` (default `1 MiB`). The default block compression codec is <Tooltip headline="LZ4" tip="A fast lossless compression algorithm prioritizing high decompression speed over maximum compression ratio.">`LZ4`</Tooltip>. See [Column Codecs Overview](../codecs/index.mdx) for transform and compression options.
 
 `ORDER BY` sets the physical sort order inside every part. It does not enforce uniqueness, and `SELECT` without an explicit `ORDER BY` is not guaranteed to return rows in sorting-key order. When both `PRIMARY KEY` and `ORDER BY` are given, `PRIMARY KEY` must be a prefix of `ORDER BY` and determines which columns go into the sparse primary index. You can also specify `PRIMARY KEY` without `ORDER BY`, in which case the table sorts by the primary key. Omitting both `ORDER BY` and `PRIMARY KEY`, or writing `ORDER BY tuple()`, creates an unsorted table. Key columns must be bare, non-`Nullable`, comparable columns (expressions and `Nullable(...)` columns are not allowed).
 
@@ -67,8 +67,8 @@ Column files are stored as compressed, CRC32C-checksummed blocks bounded by `min
 `MergeColumns` combines several mechanisms to avoid reading unnecessary data:
 
 - `WHERE` predicates that match a prefix of the primary key prune granules outside the qualifying key ranges before any column blocks are read.
-- Automatic `PREWHERE` triggers when a conjunctive `WHERE` compares plain stored columns (not generated columns, not nested columns, and without computed defaults). The scan reads the filter columns first and skips reading the remaining columns for granules with zero matching rows.
-- Data skipping indexes (`minmax`, `set`, `bloom_filter`) skip granules that cannot match a filter, while `vector_similarity` (HNSW) and `full_text` (BM25) indexes run top-k search directly inside parts.
+- Automatic <Tooltip headline="PREWHERE" tip="Reads selective filter columns first and skips reading the remaining columns for granules where no rows match.">`PREWHERE`</Tooltip> triggers when a conjunctive `WHERE` compares plain stored columns (not generated columns, not nested columns, and without computed defaults). The scan reads the filter columns first and skips reading the remaining columns for granules with zero matching rows.
+- Data skipping indexes (`minmax`, `set`, `bloom_filter`) skip granules that cannot match a filter, while `vector_similarity` (<Tooltip headline="HNSW" tip="Hierarchical Navigable Small World: a multi-layer proximity graph index for fast approximate nearest-neighbor vector search.">HNSW</Tooltip>) and `full_text` (<Tooltip headline="BM25" tip="Best Matching 25: a probabilistic text relevance ranking function based on term frequency, inverse document frequency, and document length.">BM25</Tooltip>) indexes run top-k search directly inside parts.
 - `PROJECTION` definitions keep alternate sort orders or pre-aggregated summaries inside each part. See [Projections](../projections.mdx).
 - Per-database caching holds part metadata, marks, primary indexes, and delete masks in `part_cache_bytes` (default `64 MiB`). You can optionally cache decompressed column blocks with `uncompressed_cache_bytes` (default `0`, disabled).
 
@@ -119,7 +119,7 @@ Pass settings in `CREATE TABLE ... SETTINGS ...` or change them later with `CHAN
 | `merge_min_free_slots` | `>= 0` | `8` | Free maintenance-slot threshold below which merge sizes shrink exponentially toward `max_merge_bytes_when_busy`; `0` disables shrinking. |
 | `min_compression_block_size` | `1` to `1073741824` | `262144` (256 KiB) | Byte threshold at which a new granule starts a new compressed block. |
 | `max_compression_block_size` | `1` to `1073741824` | `1048576` (1 MiB) | Maximum uncompressed bytes per compressed block. |
-| `sync_on_insert` | `0` or `1` | `0` | Call `fsync` on inserted part files and mutation masks before publication. |
+| `sync_on_insert` | `0` or `1` | `0` | Call <Tooltip headline="fsync" tip="An operating-system call that flushes buffered file data and metadata to durable storage before returning.">`fsync`</Tooltip> on inserted part files and mutation masks before publication. |
 | `sync_on_rename` | `0` or `1` | `0` | Call `fsync` on the table directory after part renames. |
 | `old_parts_retention` | `>= 0` | `480` (`0` on in-memory databases) | Seconds replaced parts remain on disk after all readers finish. |
 | `max_broken_parts` | `>= 0` | `100` | Maximum damaged parts quarantined to `detached/` during recovery before refusing to load the table (`TOO_MANY_UNEXPECTED_DATA_PARTS`). |

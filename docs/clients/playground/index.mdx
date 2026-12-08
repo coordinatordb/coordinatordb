@@ -17,7 +17,7 @@ related:
 
 # Playground Overview
 
-CoordinatorDB Playground is a built-in browser console served at `/play`. Instead of simulating SQL in JavaScript, each Playground tab connects over WebSocket to a real `coordinator-db client` process running inside a server-managed pseudo-terminal (PTY).
+CoordinatorDB Playground is a built-in browser console served at `/play`. Instead of simulating SQL in JavaScript, each Playground tab connects over WebSocket to a real `coordinator-db client` process running inside a server-managed <Tooltip headline="PTY (Pseudo-Terminal)" tip="A virtual terminal device pair managed by the OS so interactive CLI features like Tab completion, line editing, and ANSI color work over WebSocket.">pseudo-terminal (PTY)</Tooltip>.
 
 ## Opening Playground
 
@@ -65,4 +65,4 @@ Set `<playground_enabled>false</playground_enabled>` to disable all `/play` rout
 
 When `users.xml` is configured, all `/play` HTTP routes require HTTP Basic authentication. Session creation (`POST /play/session`) issues a 256-bit token in an `HttpOnly; SameSite=Strict` cookie (`coordinatordb_playground`, scoped to `/play/session/{id}`) to authenticate the WebSocket upgrade at `/play/session/{id}/terminal`.
 
-Playground responses include `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, and a strict `Content-Security-Policy` with `frame-ancestors 'self'`. Closing a Playground console disconnects its native client socket, which cancels any query running on that session.
+Playground responses include `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, and a strict <Tooltip headline="Content-Security-Policy (CSP)" tip="An HTTP security header restricting which scripts, styles, and framing origins the browser is allowed to load for the page.">`Content-Security-Policy`</Tooltip> with `frame-ancestors 'self'`. Closing a Playground console disconnects its native client socket, which cancels any query running on that session.

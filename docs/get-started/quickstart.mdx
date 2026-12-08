@@ -66,7 +66,7 @@ default>
 
 ## 3. Create a table and insert rows
 
-Create a `users` table with the default `MergeColumns` engine and insert three rows:
+Create a `users` table with the default <Tooltip headline="MergeColumns" tip="CoordinatorDB's default columnar engine: stores immutable sorted data parts and compacts them asynchronously in the background.">`MergeColumns`</Tooltip> engine and insert three rows:
 
 ```sql
 CREATE TABLE users (
@@ -146,4 +146,4 @@ curl "http://127.0.0.1:24702/?query=SELECT+name,+spend+FROM+users+ORDER+BY+id+FO
 
 ## 6. Explore in Playground
 
-Open `http://127.0.0.1:24702/play` in your browser to use the built-in Playground. Each tab connects to a real `coordinator-db client` console with Tab completion, SQL syntax highlighting, drag-and-drop file import, and sample datasets.
+Open `http://127.0.0.1:24702/play` in your browser to use the built-in <Tooltip headline="Playground" tip="An embedded browser SQL console backed by a real stateful coordinator-db client session over a WebSocket PTY.">Playground</Tooltip>. Each tab connects to a real `coordinator-db client` console with Tab completion, SQL syntax highlighting, drag-and-drop file import, and sample datasets.

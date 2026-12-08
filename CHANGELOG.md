@@ -1,4 +1,12 @@
 # Changelog
+## 0.1.6 (2026-12-08)
+
+### Fixes
+
+#### Improve documentation components and format Rust sources
+
+Added interactive glossary tooltips, structured parameter fields, and collapsible accordion sections across documentation pages, and formatted Rust source files across the workspace with `rustfmt`.
+
 ## 0.1.5 (2026-12-08)
 
 ### Fixes

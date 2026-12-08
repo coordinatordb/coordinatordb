@@ -539,11 +539,7 @@ fn a_reader_keeps_its_parts_while_a_merge_replaces_them() {
         assert_eq!(parts(&mut db), ["all_1_5_1"]);
         assert_eq!(rows(&mut db, "SELECT count() FROM t"), ["5"]);
         std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(
-            table.list().len(),
-            6,
-            "the reader holds the inputs"
-        );
+        assert_eq!(table.list().len(), 6, "the reader holds the inputs");
         watch.release_scan();
         assert_eq!(reader.join().unwrap(), FIVE_ROWS);
     });

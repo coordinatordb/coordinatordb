@@ -819,25 +819,26 @@ impl PartSet {
             return Ok(());
         }
         let _commit = self.commit();
-        let first = (|| {
-            let mut inner = self.inner();
-            self.ensure_loaded(files, &mut inner)?;
-            self.check_there(&inner, to.table)?;
-            if inner.shape.as_ref().is_some_and(|shape| {
-                shape.def.storage.metadata_revision != to.metadata_revision
-            }) {
-                return Err(Error::new(
-                    ErrorCode::ConcurrentDdl,
-                    format!(
-                        "table {} changed while the statement ran; retry the INSERT",
-                        to.table
-                    ),
-                ));
-            }
-            let first = inner.next_block;
-            inner.next_block += blocks.len() as u64;
-            Ok(first)
-        })();
+        let first =
+            (|| {
+                let mut inner = self.inner();
+                self.ensure_loaded(files, &mut inner)?;
+                self.check_there(&inner, to.table)?;
+                if inner.shape.as_ref().is_some_and(|shape| {
+                    shape.def.storage.metadata_revision != to.metadata_revision
+                }) {
+                    return Err(Error::new(
+                        ErrorCode::ConcurrentDdl,
+                        format!(
+                            "table {} changed while the statement ran; retry the INSERT",
+                            to.table
+                        ),
+                    ));
+                }
+                let first = inner.next_block;
+                inner.next_block += blocks.len() as u64;
+                Ok(first)
+            })();
         let first = match first {
             Ok(first) => first,
             Err(error) => {

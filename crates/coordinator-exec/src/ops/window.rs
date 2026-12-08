@@ -363,9 +363,14 @@ impl OrderedWindow {
         // With a 32-bit leading key, the complete order then fits in one word.
         let packed = match (order_values.as_slice(), wf.order_by.first()) {
             ([(desc, leading), (tail_desc, tail)], Some(key))
-                if scratch.limit() == 0 && matches!(key.ty, DataType::DateTime(_) | DataType::UInt32)
-                    && tail.windows(2).all(|v| if *tail_desc { v[0] > v[1] } else { v[0] < v[1] }) =>
-                Some((*desc, leading)),
+                if scratch.limit() == 0
+                    && matches!(key.ty, DataType::DateTime(_) | DataType::UInt32)
+                    && tail
+                        .windows(2)
+                        .all(|v| if *tail_desc { v[0] > v[1] } else { v[0] < v[1] }) =>
+            {
+                Some((*desc, leading))
+            }
             _ => None,
         };
         let mut index = hashbrown::HashMap::<&[u8], Vec<u32>>::new();
@@ -409,18 +414,23 @@ impl OrderedWindow {
             if let Some((desc, leading)) = packed {
                 let bytes = (rows.len() * size_of::<u64>()) as u64;
                 scratch.grow(bytes)?;
-                let mut keys: Vec<_> = rows.iter().map(|&row| {
-                    let key = leading[row as usize] as u32;
-                    let key = if desc { !key } else { key };
-                    (u64::from(key) << 32) | u64::from(row)
-                }).collect();
+                let mut keys: Vec<_> = rows
+                    .iter()
+                    .map(|&row| {
+                        let key = leading[row as usize] as u32;
+                        let key = if desc { !key } else { key };
+                        (u64::from(key) << 32) | u64::from(row)
+                    })
+                    .collect();
                 if needed < keys.len() {
                     keys.select_nth_unstable(needed);
                     keys.truncate(needed);
                 }
                 keys.sort_unstable();
                 rows.truncate(needed);
-                for (row, key) in rows.iter_mut().zip(keys) { *row = key as u32; }
+                for (row, key) in rows.iter_mut().zip(keys) {
+                    *row = key as u32;
+                }
                 scratch.shrink(bytes);
             } else {
                 if needed < rows.len() {
@@ -541,8 +551,14 @@ enum PartitionIds<'a> {
 impl PartitionIds<'_> {
     fn visit(&self, mut row: impl FnMut(usize, usize)) {
         match self {
-            Self::Native(ids) => ids.iter().enumerate().for_each(|(i, &id)| row(i, id as usize)),
-            Self::Mapped(ids) => ids.iter().enumerate().for_each(|(i, &id)| row(i, id as usize)),
+            Self::Native(ids) => ids
+                .iter()
+                .enumerate()
+                .for_each(|(i, &id)| row(i, id as usize)),
+            Self::Mapped(ids) => ids
+                .iter()
+                .enumerate()
+                .for_each(|(i, &id)| row(i, id as usize)),
         }
     }
 
@@ -702,7 +718,9 @@ fn partition_aggregates(
                     group[1] += 1.0;
                 });
                 for [sum, count] in &mut means {
-                    if *count != 0.0 { *sum /= *count; }
+                    if *count != 0.0 {
+                        *sum /= *count;
+                    }
                 }
                 ids.gather(&means, |group| group[0])
             }
@@ -748,7 +766,9 @@ fn partition_endpoints(
     use std::cmp::Ordering;
     let Some(((leading, desc), tail)) = order.split_first() else {
         ids.visit(|r, id| {
-            if last || positions[id] == u32::MAX { positions[id] = r as u32; }
+            if last || positions[id] == u32::MAX {
+                positions[id] = r as u32;
+            }
         });
         return Ok(());
     };
@@ -756,7 +776,9 @@ fn partition_endpoints(
         && keys.len() < u32::MAX as usize
         && let Some(reverse_rows) = match tail {
             [] => Some(false),
-            [(ColumnView::UInt64(ties), reverse)] if ties.windows(2).all(|w| w[0] < w[1]) => Some(*reverse),
+            [(ColumnView::UInt64(ties), reverse)] if ties.windows(2).all(|w| w[0] < w[1]) => {
+                Some(*reverse)
+            }
             _ => None,
         }
     {
@@ -774,13 +796,19 @@ fn partition_endpoints(
             best[id] = best[id].min(rank);
         });
         for (position, rank) in positions.iter_mut().zip(best) {
-            if rank != u64::MAX { *position = ((rank as u32) ^ row_mask) - 1; }
+            if rank != u64::MAX {
+                *position = ((rank as u32) ^ row_mask) - 1;
+            }
         }
         return Ok(());
     }
     fn select(
-        ids: &PartitionIds<'_>, positions: &mut [u32], last: bool, desc: bool,
-        tail: &[(ColumnView<'_>, bool)], compare: impl Fn(usize, usize) -> Ordering,
+        ids: &PartitionIds<'_>,
+        positions: &mut [u32],
+        last: bool,
+        desc: bool,
+        tail: &[(ColumnView<'_>, bool)],
+        compare: impl Fn(usize, usize) -> Ordering,
     ) {
         ids.visit(|row, id| {
             let best = positions[id];
@@ -788,12 +816,16 @@ fn partition_endpoints(
                 let other = best as usize;
                 let cmp = compare(row, other);
                 let cmp = (if desc { cmp.reverse() } else { cmp }).then_with(|| {
-                    tail.iter().find_map(|(column, desc)| {
-                        let cmp = column.as_u64(row).cmp(&column.as_u64(other));
-                        (!cmp.is_eq()).then_some(if *desc { cmp.reverse() } else { cmp })
-                    }).unwrap_or(Ordering::Greater)
+                    tail.iter()
+                        .find_map(|(column, desc)| {
+                            let cmp = column.as_u64(row).cmp(&column.as_u64(other));
+                            (!cmp.is_eq()).then_some(if *desc { cmp.reverse() } else { cmp })
+                        })
+                        .unwrap_or(Ordering::Greater)
                 });
-                if last != cmp.is_gt() { return; }
+                if last != cmp.is_gt() {
+                    return;
+                }
             }
             positions[id] = row as u32;
         });
@@ -803,7 +835,9 @@ fn partition_endpoints(
         ColumnView::UInt16(v) => select(ids, positions, last, *desc, tail, |a, b| v[a].cmp(&v[b])),
         ColumnView::UInt32(v) => select(ids, positions, last, *desc, tail, |a, b| v[a].cmp(&v[b])),
         ColumnView::UInt64(v) => select(ids, positions, last, *desc, tail, |a, b| v[a].cmp(&v[b])),
-        _ => select(ids, positions, last, *desc, tail, |a, b| leading.as_u64(a).cmp(&leading.as_u64(b))),
+        _ => select(ids, positions, last, *desc, tail, |a, b| {
+            leading.as_u64(a).cmp(&leading.as_u64(b))
+        }),
     }
     Ok(())
 }
@@ -1211,7 +1245,14 @@ fn total_navigation_input(expr: &EvalExpr) -> bool {
 
 impl PreparedFunction {
     /** Apply a constant lag or lead to non-null strings without a heap allocation per row. */
-    fn offset_strings(&self, source: &Column, fill: &[u8], shift: i64, rt: &mut Runtime, held: &mut Reservation) -> Result<Column> {
+    fn offset_strings(
+        &self,
+        source: &Column,
+        fill: &[u8],
+        shift: i64,
+        rt: &mut Runtime,
+        held: &mut Reservation,
+    ) -> Result<Column> {
         // Resolve navigation once, then append borrowed strings in input order.
         // The sentinel is outside the valid row indices even in the largest block.
         let len = source.len();
@@ -1335,9 +1376,10 @@ impl PreparedFunction {
                     continue;
                 }
                 for i in 0..part.len() {
-                    output[part.input_index(i)] = frame::frame_positions(part, i, frame, &wf.order_by)
-                        .range()
-                        .map_or(0, |(lo, hi)| (hi - lo + 1) as u64);
+                    output[part.input_index(i)] =
+                        frame::frame_positions(part, i, frame, &wf.order_by)
+                            .range()
+                            .map_or(0, |(lo, hi)| (hi - lo + 1) as u64);
                 }
             }
             return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_u64(output)))));
@@ -1355,7 +1397,8 @@ impl PreparedFunction {
                 WindowFuncKind::Lag { expr, default, .. } => (expr, default, -*offset),
                 _ => unreachable!(),
             };
-            if let (EvalExpr::Column(register), EvalExpr::Literal(Value::String(fill))) = (expr, default)
+            if let (EvalExpr::Column(register), EvalExpr::Literal(Value::String(fill))) =
+                (expr, default)
                 && let source = input.column(*register)?
                 && source.data_type() == &DataType::String
             {
@@ -1435,7 +1478,8 @@ impl PreparedFunction {
                         let selected = input.selected(RowSelection::indices(rows.to_vec()))?;
                         let values = eval_block(arg, &DataType::Int64, &selected, &mut ctx)?;
                         for (i, &row) in dest.iter().enumerate() {
-                            output[row as usize] = values.as_i64(i).expect("Int64 navigation argument");
+                            output[row as usize] =
+                                values.as_i64(i).expect("Int64 navigation argument");
                         }
                     }
                 }
@@ -1576,10 +1620,19 @@ impl PreparedFunction {
                     let Self::Aggregate { wf, frame, .. } = self else {
                         unreachable!()
                     };
-                    sliding_extremum(read, maximum, frame, &wf.order_by, part, &mut queue, &mut queue_memory, |row, v| {
-                        output[row] = v;
-                        Ok(())
-                    })?;
+                    sliding_extremum(
+                        read,
+                        maximum,
+                        frame,
+                        &wf.order_by,
+                        part,
+                        &mut queue,
+                        &mut queue_memory,
+                        |row, v| {
+                            output[row] = v;
+                            Ok(())
+                        },
+                    )?;
                 }
                 Operation::First | Operation::Last | Operation::Mean | Operation::Sum => {
                     let value = match operation {
@@ -1789,7 +1842,10 @@ fn prepare_function<I: WindowInput + ?Sized>(
                     env,
                     outer: NO_OUTER,
                 };
-                Some((all_rows.eval_column(&call.args[0], &DataType::Float64, &mut ctx)?, maximum))
+                Some((
+                    all_rows.eval_column(&call.args[0], &DataType::Float64, &mut ctx)?,
+                    maximum,
+                ))
             } else {
                 None
             };
@@ -1814,12 +1870,15 @@ fn prepare_function<I: WindowInput + ?Sized>(
                 WindowFuncKind::DenseRank => RankingKind::Integer(IntegerRank::DenseRank),
                 WindowFuncKind::PercentRank => RankingKind::PercentRank,
                 WindowFuncKind::CumeDist => RankingKind::CumeDist,
-                WindowFuncKind::Ntile(expr) => RankingKind::Integer(IntegerRank::Ntile(
-                    ranking::eval_ntile_n(expr, env, rt)?,
-                )),
+                WindowFuncKind::Ntile(expr) => {
+                    RankingKind::Integer(IntegerRank::Ntile(ranking::eval_ntile_n(expr, env, rt)?))
+                }
                 _ => unreachable!(),
             };
-            PreparedFunction::Ranking { kind, layout: layout(rt)? }
+            PreparedFunction::Ranking {
+                kind,
+                layout: layout(rt)?,
+            }
         }
         WindowFuncKind::Lag { .. } | WindowFuncKind::Lead { .. } => {
             let args = match &wf.kind {
@@ -1978,18 +2037,31 @@ fn partition_rows<I: WindowInput + ?Sized>(
         {
             let mut labels = hashbrown::HashMap::<Box<[u8]>, usize>::new();
             if let Some(ids) = key.map_string_cycles(|_, bytes| {
-                if let Some(&id) = labels.get(bytes) { return Ok(id); }
+                if let Some(&id) = labels.get(bytes) {
+                    return Ok(id);
+                }
                 let id = labels.len();
-                held.grow((bytes.len() + size_of::<(Box<[u8]>, usize)>() + size_of::<Vec<usize>>()) as u64)?;
+                held.grow(
+                    (bytes.len() + size_of::<(Box<[u8]>, usize)>() + size_of::<Vec<usize>>())
+                        as u64,
+                )?;
                 labels.insert(bytes.into(), id);
                 groups.push(Vec::new());
                 Ok(id)
             })? {
                 held.grow((ids.len() * size_of::<usize>()) as u64)?;
-                for (row, id) in ids.into_iter().enumerate() { groups[id].push(row); }
+                for (row, id) in ids.into_iter().enumerate() {
+                    groups[id].push(row);
+                }
                 held.shrink((count * size_of::<usize>()) as u64);
             } else {
-                group_by(count, |row| key.as_bytes(row), &mut groups, &mut held, |_| size_of::<&[u8]>() as u64)?;
+                group_by(
+                    count,
+                    |row| key.as_bytes(row),
+                    &mut groups,
+                    &mut held,
+                    |_| size_of::<&[u8]>() as u64,
+                )?;
             }
         }
         _ => group_by(
@@ -2028,14 +2100,19 @@ fn partition_rows<I: WindowInput + ?Sized>(
         for (column, key) in order_columns.iter().zip(&wf.order_by) {
             if unsigned_window_key(column.data_type()) {
                 let dense = column.buffer().and_then(|(buffer, selection)| {
-                    let ColumnView::UInt64(values) = buffer.view().values else { return None };
+                    let ColumnView::UInt64(values) = buffer.view().values else {
+                        return None;
+                    };
                     selection.contiguous(values)
                 });
                 let values = match dense {
                     Some(values) => Cow::Borrowed(values),
                     None => {
                         let mut values = Vec::with_capacity(count);
-                        visit_unsigned_window_keys(column, |_, key| { values.push(key); Ok(()) })?;
+                        visit_unsigned_window_keys(column, |_, key| {
+                            values.push(key);
+                            Ok(())
+                        })?;
                         Cow::Owned(values)
                     }
                 };
@@ -2063,7 +2140,8 @@ fn partition_rows<I: WindowInput + ?Sized>(
                     left.iter().zip(right).fold(true, |ok, (a, b)| ok & (a < b))
                 }
             };
-            values[..values.len().saturating_sub(1)].chunks(64)
+            values[..values.len().saturating_sub(1)]
+                .chunks(64)
                 .zip(values.get(1..).unwrap_or_default().chunks(64))
                 .all(|(left, right)| ordered(left, right))
         };
@@ -2075,7 +2153,9 @@ fn partition_rows<I: WindowInput + ?Sized>(
         }
         let partitions = groups
             .into_iter()
-            .map(|rows| Partition::from_numeric(rows, &keys, unique_order, ordered_tail, first.clone()))
+            .map(|rows| {
+                Partition::from_numeric(rows, &keys, unique_order, ordered_tail, first.clone())
+            })
             .collect();
         return Ok((partitions, held));
     }
@@ -2099,14 +2179,23 @@ fn partition_rows<I: WindowInput + ?Sized>(
 }
 
 /** Read native numeric partition and ordering keys in logical input order. */
-fn visit_unsigned_window_keys(column: &Column, mut visit: impl FnMut(usize, u64) -> Result<()>) -> Result<()> {
+fn visit_unsigned_window_keys(
+    column: &Column,
+    mut visit: impl FnMut(usize, u64) -> Result<()>,
+) -> Result<()> {
     fn walk<T: Copy + Into<u64>>(
-        values: &[T], selection: &RowSelection, visit: &mut impl FnMut(usize, u64) -> Result<()>,
+        values: &[T],
+        selection: &RowSelection,
+        visit: &mut impl FnMut(usize, u64) -> Result<()>,
     ) -> Result<()> {
         if let RowSelection::Indices(indices) = selection {
-            for (row, &source) in indices.iter().enumerate() { visit(row, values[source as usize].into())?; }
+            for (row, &source) in indices.iter().enumerate() {
+                visit(row, values[source as usize].into())?;
+            }
         } else if let Some(slice) = selection.contiguous(values) {
-            for (row, &value) in slice.iter().enumerate() { visit(row, value.into())?; }
+            for (row, &value) in slice.iter().enumerate() {
+                visit(row, value.into())?;
+            }
         }
         Ok(())
     }
@@ -2209,9 +2298,27 @@ fn sliding_extremum(
     write: impl FnMut(usize, f64) -> Result<()>,
 ) -> Result<()> {
     if maximum {
-        slide_by(read, frame, keys, part, queue, held, write, |value, previous| value > previous)
+        slide_by(
+            read,
+            frame,
+            keys,
+            part,
+            queue,
+            held,
+            write,
+            |value, previous| value > previous,
+        )
     } else {
-        slide_by(read, frame, keys, part, queue, held, write, |value, previous| value < previous)
+        slide_by(
+            read,
+            frame,
+            keys,
+            part,
+            queue,
+            held,
+            write,
+            |value, previous| value < previous,
+        )
     }
 }
 
@@ -2272,7 +2379,9 @@ fn slide_by(
         let mut result = 0.0;
         let range = if let Some((start, end)) = short {
             let lo = (position as i64).saturating_add(start).max(0);
-            let hi = (position as i64).saturating_add(end).min(part.len() as i64 - 1);
+            let hi = (position as i64)
+                .saturating_add(end)
+                .min(part.len() as i64 - 1);
             (lo <= hi).then_some((lo as usize, hi as usize))
         } else {
             frame::frame_positions(part, position, frame, keys).range()

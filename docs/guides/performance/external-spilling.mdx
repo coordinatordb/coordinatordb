@@ -23,8 +23,8 @@ When an analytical query sorts or groups more data than fits in RAM, enable exte
 
 | Setting | Default | Behavior |
 |---|---|---|
-| `max_sort_memory` | `0` (disabled) | When buffered sort blocks exceed this byte threshold, `ORDER BY` writes sorted runs to `$TMPDIR/coordinatordb-tmp-<hash>/coordinator-spill-*` and merges them incrementally. |
-| `max_group_by_memory` | `0` (disabled) | When `GROUP BY` hash state exceeds this byte threshold, CoordinatorDB spills hash partitions to `$TMPDIR/coordinatordb-tmp-<hash>/coordinator-spill-*` and aggregates each partition independently using dense states. |
+| `max_sort_memory` | `0` (disabled) | When buffered sort blocks exceed this byte threshold, `ORDER BY` writes <Tooltip headline="Sorted run" tip="A pre-sorted temporary slice of rows flushed to disk so CoordinatorDB can combine all runs via a low-memory k-way merge.">sorted runs</Tooltip> to `$TMPDIR/coordinatordb-tmp-<hash>/coordinator-spill-*` and merges them incrementally. |
+| `max_group_by_memory` | `0` (disabled) | When `GROUP BY` hash state exceeds this byte threshold, CoordinatorDB spills <Tooltip headline="Hash partition" tip="A bucket of grouped rows routed by hash of the GROUP BY keys so each partition can be aggregated independently in bounded RAM.">hash partitions</Tooltip> to `$TMPDIR/coordinatordb-tmp-<hash>/coordinator-spill-*` and aggregates each partition independently using dense states. |
 
 Configure server-wide defaults in `config.xml` or override them per session or query:
 

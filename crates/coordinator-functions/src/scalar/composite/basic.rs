@@ -120,12 +120,7 @@ pub(super) fn register(reg: &mut FunctionRegistry) {
         };
     }
     add!("array_concat", concat, Arity::AtLeast(1), Kind::Concat);
-    add!(
-        "array_indices",
-        enumerate,
-        Arity::Exact(1),
-        Kind::Enumerate
-    );
+    add!("array_indices", enumerate, Arity::Exact(1), Kind::Enumerate);
     add!("array_reverse", reverse, Arity::Exact(1), Kind::Reverse);
     add!("array_slice", slice, Arity::Range(2, 3), Kind::Slice);
     add!("array_append", push_back, Arity::Exact(2), Kind::PushBack);
@@ -135,8 +130,18 @@ pub(super) fn register(reg: &mut FunctionRegistry) {
         Arity::Exact(2),
         Kind::PushFront
     );
-    add!("array_remove_last", pop_back, Arity::Exact(1), Kind::PopBack);
-    add!("array_remove_first", pop_front, Arity::Exact(1), Kind::PopFront);
+    add!(
+        "array_remove_last",
+        pop_back,
+        Arity::Exact(1),
+        Kind::PopBack
+    );
+    add!(
+        "array_remove_first",
+        pop_front,
+        Arity::Exact(1),
+        Kind::PopFront
+    );
     add!("array_resize", resize, Arity::Range(2, 3), Kind::Resize);
     add!("array_distinct", distinct, Arity::Exact(1), Kind::Distinct);
     add!("array_count_distinct", uniq, Arity::AtLeast(1), Kind::Uniq);
@@ -165,11 +170,21 @@ pub(super) fn register(reg: &mut FunctionRegistry) {
     add!("array_remove", remove, Arity::Exact(2), Kind::Remove);
     reg.add_scalar("array_shuffle", Arity::Range(1, 2), scalar(Shuffle));
     add!("array_index_of", index_of, Arity::Exact(2), Kind::IndexOf);
-    add!("array_count_equal", count_equal, Arity::Exact(2), Kind::CountEqual);
+    add!(
+        "array_count_equal",
+        count_equal,
+        Arity::Exact(2),
+        Kind::CountEqual
+    );
     add!("array_contains", has, Arity::Exact(2), Kind::Has);
     add!("array_contains_all", has_all, Arity::Exact(2), Kind::HasAll);
     add!("array_contains_any", has_any, Arity::Exact(2), Kind::HasAny);
-    add!("array_contains_sequence", has_substr, Arity::Exact(2), Kind::HasSubstr);
+    add!(
+        "array_contains_sequence",
+        has_substr,
+        Arity::Exact(2),
+        Kind::HasSubstr
+    );
 }
 
 fn build(call: &Call, args: &[DataType], kind: Kind) -> Result<(Body, DataType)> {

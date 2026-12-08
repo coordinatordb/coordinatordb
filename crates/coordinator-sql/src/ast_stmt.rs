@@ -3,7 +3,9 @@
  * operations, transactions, and maintenance commands.
  */
 
-use crate::ast_ddl::{ChangeTable, CreateDictionary, CreateIndex, CreateTable, CreateView, Drop, Setting};
+use crate::ast_ddl::{
+    ChangeTable, CreateDictionary, CreateIndex, CreateTable, CreateView, Drop, Setting,
+};
 use crate::ast_dml::{Delete, Insert, Update};
 use crate::ast_expr::Expr;
 use crate::ast_select::Select;

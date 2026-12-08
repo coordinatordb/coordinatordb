@@ -27,9 +27,9 @@ A role under `<roles>` grants only the privileges listed inside it. Each privile
 | `<insert>` | `INSERT INTO` |
 | `<update>` | `UPDATE` |
 | `<delete>` | `DELETE FROM` and `TRUNCATE TABLE` |
-| `<create>` | `CREATE` DDL statements (plus the target name of `RENAME TABLE`) |
+| `<create>` | `CREATE` <Tooltip headline="DDL (Data Definition Language)" tip="Schema-defining SQL statements such as CREATE TABLE, CHANGE TABLE, RENAME TABLE, and DROP.">DDL</Tooltip> statements (plus the target name of `RENAME TABLE`) |
 | `<drop>` | `DROP` DDL statements |
-| `<change>` | `CHANGE TABLE` (including `CHANGE TABLE ... UPDATE`, `CHANGE TABLE ... DELETE`, schema, index, projection, and TTL changes) and the source table of `RENAME TABLE` |
+| `<change>` | `CHANGE TABLE` (including `CHANGE TABLE ... UPDATE`, `CHANGE TABLE ... DELETE`, schema, index, projection, and <Tooltip headline="TTL (Time-To-Live)" tip="Lifecycle rules that expire rows, roll up data, recompress parts, or move parts between disks and volumes.">TTL</Tooltip> changes) and the source table of `RENAME TABLE` |
 | `<optimize>` | `OPTIMIZE TABLE` |
 | `<system>` | `SYSTEM` maintenance commands and `KILL MUTATION` |
 

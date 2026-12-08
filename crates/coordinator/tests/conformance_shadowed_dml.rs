@@ -6,10 +6,7 @@ use conformance::*;
 #[test]
 fn generated_stored_insert_uses_target_namespace_program_under_temp_shadow() {
     let mut db = mem();
-    exec(
-        &mut db,
-        "CREATE TABLE t(a Int64 NULL,  c REALIZED (a + 1))",
-    );
+    exec(&mut db, "CREATE TABLE t(a Int64 NULL,  c REALIZED (a + 1))");
     exec(
         &mut db,
         "CREATE TEMPORARY TABLE t(a Int64 NULL, c REALIZED (a + 100))",
@@ -30,10 +27,7 @@ fn generated_stored_insert_uses_target_namespace_program_under_temp_shadow() {
 #[test]
 fn generated_stored_insert_uses_target_namespace_program_in_another_database() {
     let mut db = mem();
-    exec(
-        &mut db,
-        "CREATE TABLE t(a Int64 NULL,  c REALIZED (a + 1))",
-    );
+    exec(&mut db, "CREATE TABLE t(a Int64 NULL,  c REALIZED (a + 1))");
     exec(&mut db, "CREATE DATABASE aux");
     exec(
         &mut db,
@@ -50,10 +44,7 @@ fn generated_stored_insert_uses_target_namespace_program_in_another_database() {
 #[test]
 fn generated_stored_update_uses_target_namespace_program_under_temp_shadow() {
     let mut db = mem();
-    exec(
-        &mut db,
-        "CREATE TABLE t(a Int64 NULL,  c REALIZED (a * 2))",
-    );
+    exec(&mut db, "CREATE TABLE t(a Int64 NULL,  c REALIZED (a * 2))");
     exec(&mut db, "INSERT INTO t(a) VALUES(3)");
     exec(
         &mut db,

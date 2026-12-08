@@ -20,7 +20,7 @@ The native TCP listener (`127.0.0.1:24700` by default) uses a compact, length-pr
 
 ## Connection lifecycle
 
-1. The client opens a TCP connection with `TCP_NODELAY` enabled. When `<tls><enabled>true</enabled></tls>` is configured on the server, both sides complete a full TLS handshake before sending any protocol bytes.
+1. The client opens a TCP connection with <Tooltip headline="TCP_NODELAY" tip="A socket option that disables Nagle's algorithm so small request frames are transmitted immediately without buffering delay.">`TCP_NODELAY`</Tooltip> enabled. When `<tls><enabled>true</enabled></tls>` is configured on the server, both sides complete a full TLS handshake before sending any protocol bytes.
 2. If the server has already reached `<max_clients>`, it sends a `STATUS_ERROR` frame carrying `TOO_MANY_CONNECTIONS` (`6004`) and closes the socket.
 3. The client's first frame must be `REQUEST_HELLO` (`2`) carrying protocol version `12`, client metadata, username, password, and target database.
 4. After a successful `HELLO` response, the session enters request-response mode: the client sends one request and waits for its response before sending the next. The selected database, `SET` overrides, and temporary tables stay alive for the lifetime of the socket.
@@ -69,9 +69,12 @@ When a payload exceeds the negotiated ceiling:
 - The server replaces an oversized query result or error message with `RESPONSE_TOO_LARGE` (`5003`).
 - If an incoming frame header announces a length above the limit, the receiver rejects it with `PROTOCOL_ERROR` (`5001`) and closes the connection without allocating the payload.
 
-## Request types
+## Binary payload reference
 
-Every request payload starts with a 1-byte kind identifier:
+Every request payload starts with a 1-byte kind identifier (`0`–`9`), and every response payload starts with a 1-byte status code: `0` (`STATUS_OK`) or `1` (`STATUS_ERROR`).
+
+<AccordionGroup>
+  <Accordion title="Request types (bytes `0`–`9`)" id="request-types">
 
 | Kind byte | Constant | Payload layout |
 |---:|---|---|
@@ -86,32 +89,33 @@ Every request payload starts with a 1-byte kind identifier:
 | `8` | `REQUEST_HISTORY_LOAD` | 4-byte big-endian `u32` limit; fetches up to `limit` newest entries for the authenticated user from `system.client_history`. |
 | `9` | `REQUEST_HISTORY_APPEND` | 4-byte big-endian `u32` entry count followed by `count` entries, each a 4-byte big-endian byte length + UTF-8 command text. Appends entries to `system.client_history`; a count of `0` flushes pending entries written by the current session. |
 
-## Response types
+  </Accordion>
 
-Every response payload starts with a 1-byte status code: `0` (`STATUS_OK`) when the request succeeded, or `1` (`STATUS_ERROR`) when it failed.
-
-### `STATUS_OK` bodies
+  <Accordion title="`STATUS_OK` response bodies" id="status_ok-bodies">
 
 | Request | Body layout after `0x00` |
 |---|---|
 | `REQUEST_HELLO` | 4-byte server protocol version (`12`), 4-byte `<max_message_size>`, `u16` BE length + UTF-8 server version, trailing UTF-8 selected database name. |
-| `REQUEST_QUERY` / `REQUEST_QUERY_SETTINGS` / `REQUEST_INSERT_END` | Unsigned LEB128 column count; for each column, varint-prefixed UTF-8 column name and canonical data type name; then zero or more rows, each as a varint byte length followed by typed `RowBinary` values. Statements with no result set return `0x00 0x00` (zero columns, zero rows). |
+| `REQUEST_QUERY` / `REQUEST_QUERY_SETTINGS` / `REQUEST_INSERT_END` | Unsigned <Tooltip headline="LEB128 (Little Endian Base 128)" tip="A compact variable-length integer encoding that uses 7 data bits per byte and the high bit as a continuation flag.">LEB128</Tooltip> column count; for each column, varint-prefixed UTF-8 column name and canonical data type name; then zero or more rows, each as a varint byte length followed by typed `RowBinary` values. Statements with no result set return `0x00 0x00` (zero columns, zero rows). |
 | `REQUEST_COMPLETE` | 4-byte big-endian start byte offset + UTF-8 completion candidates separated by `\n`. |
 | `REQUEST_IMPORT` | Raw UTF-8 name of the newly created table (including any collision-free numeric suffix). |
 | `REQUEST_HISTORY_LOAD` | 4-byte big-endian `u32` entry count followed by `count` entries, each a 4-byte big-endian byte length + UTF-8 command text, ordered oldest first. If all entries do not fit in `<max_message_size>`, the oldest entries are dropped so the newest suffix fits in one frame. |
 | `REQUEST_HISTORY_APPEND` | Empty body (the frame carries only the `0x00` status byte). |
 
-### `STATUS_ERROR` body
+  </Accordion>
 
-Error responses keep the same layout across protocol versions so version mismatches can always be decoded and printed cleanly:
+  <Accordion title="`STATUS_ERROR` response body" id="status_error-body">
+    Error responses keep the same layout across protocol versions so version mismatches can always be decoded and printed cleanly:
 
-```text
-00 00 00 4B  01  03 EA  "CoordinatorDB::Exception [code=1002 name=UNKNOWN_TABLE]: Unknown table t"
-```
+    ```text
+    00 00 00 4B  01  03 EA  "CoordinatorDB::Exception [code=1002 name=UNKNOWN_TABLE]: Unknown table t"
+    ```
 
-1. Status byte `0x01` (`STATUS_ERROR`).
-2. 2-byte big-endian numeric error code (for example, `0x03 0xEA` = `1002`).
-3. Full UTF-8 error text.
+    1. Status byte `0x01` (`STATUS_ERROR`).
+    2. 2-byte big-endian numeric error code (for example, `0x03 0xEA` = `1002`).
+    3. Full UTF-8 error text.
+  </Accordion>
+</AccordionGroup>
 
 ## Streaming formatted `INSERT`
 

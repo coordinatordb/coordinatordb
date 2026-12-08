@@ -54,7 +54,7 @@ ORDER BY (site_id, viewed_at);
 
 ## Understanding `ORDER BY` as your primary index
 
-Every `MergeColumns` table requires an `ORDER BY` key. Unlike a B-tree primary key in an OLTP database, `ORDER BY` does **not** enforce uniqueness; instead, it sorts rows inside each written data part and writes one sparse primary-index entry every `8,192` rows (one **granule**).
+Every `MergeColumns` table requires an `ORDER BY` key. Unlike a B-tree primary key in an <Tooltip headline="OLTP (Online Transaction Processing)" tip="Row-oriented transactional workloads optimized for high-frequency point reads and single-row updates rather than wide analytical scans.">OLTP</Tooltip> database, `ORDER BY` does **not** enforce uniqueness; instead, it sorts rows inside each written <Tooltip headline="Data part" tip="A logical immutable, sorted directory of column files stored inside the data-N.cdb container files for a MergeColumns table.">data part</Tooltip> and writes one sparse primary-index entry every `8,192` rows (one <Tooltip headline="Granule" tip="The smallest group of consecutive rows (default 8,192) that a MergeColumns scan can skip via the sparse primary key index.">**granule**</Tooltip>).
 
 When designing your first `ORDER BY` tuple:
 
@@ -62,7 +62,7 @@ When designing your first `ORDER BY` tuple:
 2. Put your range-filtered timestamp (`viewed_at >= ...`) second.
 
 ::: tip Primary key rules
-`ORDER BY` columns must be stored columns (not `ALIAS` columns or expressions). If you need to sort by a derived date such as `to_date(viewed_at)`, declare a `REALIZED` column and include it in `ORDER BY`.
+`ORDER BY` columns must be stored columns (not <Tooltip headline="ALIAS column" tip="A virtual generated column evaluated at read time without occupying disk storage.">`ALIAS`</Tooltip> columns or expressions). If you need to sort by a derived date such as `to_date(viewed_at)`, declare a <Tooltip headline="REALIZED column" tip="A generated column evaluated at write time and persisted on disk so it can participate in ORDER BY and PRIMARY KEY.">`REALIZED`</Tooltip> column and include it in `ORDER BY`.
 :::
 
 ## Inserting rows and running your first scan

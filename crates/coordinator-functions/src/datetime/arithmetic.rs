@@ -26,7 +26,12 @@ pub(super) fn register(reg: &mut FunctionRegistry) {
     movement!("add_years", add_years, IntervalKind::Year, false);
     movement!("subtract_days", subtract_days, IntervalKind::Day, true);
     movement!("subtract_weeks", subtract_weeks, IntervalKind::Week, true);
-    movement!("subtract_months", subtract_months, IntervalKind::Month, true);
+    movement!(
+        "subtract_months",
+        subtract_months,
+        IntervalKind::Month,
+        true
+    );
     movement!(
         "subtract_quarters",
         subtract_quarters,
@@ -449,18 +454,26 @@ pub(crate) fn start_interval_block(
             let floor = |&second: &u32| {
                 let quotient = ((u64::from(second) * reciprocal) >> 32) as u32;
                 let boundary = quotient * step;
-                if second - boundary >= step { boundary + step } else { boundary }
+                if second - boundary >= step {
+                    boundary + step
+                } else {
+                    boundary
+                }
             };
             if let Some(seconds) = selection.contiguous(seconds) {
                 match step {
                     60 => seconds.iter().map(|s| s / 60 * 60).collect(),
                     3600 => seconds.iter().map(|s| s / 3600 * 3600).collect(),
                     86400 => seconds.iter().map(|s| s / 86400 * 86400).collect(),
-                    step if step.is_power_of_two() => seconds.iter().map(|s| s & !(step - 1)).collect(),
+                    step if step.is_power_of_two() => {
+                        seconds.iter().map(|s| s & !(step - 1)).collect()
+                    }
                     _ => seconds.iter().map(floor).collect(),
                 }
             } else {
-                (0..args[0].len()).map(|row| floor(&seconds[selection.source_row(row)])).collect()
+                (0..args[0].len())
+                    .map(|row| floor(&seconds[selection.source_row(row)]))
+                    .collect()
             }
         } else {
             vec![0; args[0].len()]

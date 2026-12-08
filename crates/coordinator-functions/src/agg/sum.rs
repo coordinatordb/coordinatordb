@@ -140,7 +140,9 @@ struct FloatGroups<const MEAN: bool> {
 }
 
 impl<const MEAN: bool> GroupAggregate for FloatGroups<MEAN> {
-    fn as_any(&self) -> &dyn std::any::Any { self }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
 
     fn float_totals(&mut self) -> Option<(&mut [f64], Option<&mut [u64]>)> {
         Some((&mut self.sums, MEAN.then_some(self.counts.as_mut_slice())))
@@ -149,12 +151,21 @@ impl<const MEAN: bool> GroupAggregate for FloatGroups<MEAN> {
     fn add_groups(&mut self, count: usize) {
         let groups = self.sums.len() + count;
         self.sums.resize(groups, 0.0);
-        if MEAN { self.counts.resize(groups, 0); }
+        if MEAN {
+            self.counts.resize(groups, 0);
+        }
     }
 
-    fn groups(&self) -> usize { self.sums.len() }
+    fn groups(&self) -> usize {
+        self.sums.len()
+    }
 
-    fn step_groups_block(&mut self, ids: &[u32], args: &[coordinator_columns::Column], _: &mut dyn FnContext) -> Result<()> {
+    fn step_groups_block(
+        &mut self,
+        ids: &[u32],
+        args: &[coordinator_columns::Column],
+        _: &mut dyn FnContext,
+    ) -> Result<()> {
         let column = &args[0];
         let mut count_rows = MEAN;
         if MEAN && let Some(groups) = super::repeated_groups(ids) {
@@ -182,7 +193,9 @@ impl<const MEAN: bool> GroupAggregate for FloatGroups<MEAN> {
                         *sum = self.sums[group as usize];
                     }
                     for chunk in values.chunks(cycle.len()) {
-                        for (sum, &value) in slots.iter_mut().zip(chunk) { *sum += value; }
+                        for (sum, &value) in slots.iter_mut().zip(chunk) {
+                            *sum += value;
+                        }
                     }
                     for ((group, rows), &sum) in groups.zip(slots.iter()) {
                         self.sums[group] = sum;
@@ -231,11 +244,15 @@ impl<const MEAN: bool> GroupAggregate for FloatGroups<MEAN> {
     }
 
     fn step_runs(
-        &mut self, ids: &[u32], bounds: &[u32], args: &[coordinator_columns::Column],
+        &mut self,
+        ids: &[u32],
+        bounds: &[u32],
+        args: &[coordinator_columns::Column],
         ctx: &mut dyn FnContext,
     ) -> Result<()> {
         if let Some((buffer, selection)) = args[0].buffer()
-            && let view = buffer.view() && view.nulls.is_none()
+            && let view = buffer.view()
+            && view.nulls.is_none()
         {
             macro_rules! fold_runs {
                 ($values:expr) => {
@@ -243,31 +260,45 @@ impl<const MEAN: bool> GroupAggregate for FloatGroups<MEAN> {
                         for (&group, range) in ids.iter().zip(bounds.windows(2)) {
                             let group = group as usize;
                             let values = &values[range[0] as usize..range[1] as usize];
-                            self.sums[group] = values.iter().fold(self.sums[group], |sum, &v| sum + f64::from(v));
-                            if MEAN { self.counts[group] = self.counts[group].wrapping_add(values.len() as u64); }
+                            self.sums[group] = values
+                                .iter()
+                                .fold(self.sums[group], |sum, &v| sum + f64::from(v));
+                            if MEAN {
+                                self.counts[group] =
+                                    self.counts[group].wrapping_add(values.len() as u64);
+                            }
                         }
                         return Ok(());
                     }
                 };
             }
             match view.values {
-                ColumnView::Float64(values) => { fold_runs!(values); }
-                ColumnView::Float32(values) => { fold_runs!(values); }
+                ColumnView::Float64(values) => {
+                    fold_runs!(values);
+                }
+                ColumnView::Float32(values) => {
+                    fold_runs!(values);
+                }
                 _ => {}
             }
         }
         let mut expanded = Vec::with_capacity(bounds.last().copied().unwrap_or(0) as usize);
-        for (&id, &end) in ids.iter().zip(&bounds[1..]) { expanded.resize(end as usize, id); }
+        for (&id, &end) in ids.iter().zip(&bounds[1..]) {
+            expanded.resize(end as usize, id);
+        }
         self.step_groups_block(&expanded, args, ctx)
     }
 
     fn merge_from(&mut self, other: &dyn GroupAggregate, pairs: &[(u32, u32)]) -> Result<()> {
-        let other = other.as_any().downcast_ref::<Self>()
+        let other = other
+            .as_any()
+            .downcast_ref::<Self>()
             .ok_or_else(|| Error::internal("floating-point group state types differ"))?;
         for &(from, to) in pairs {
             self.sums[to as usize] += other.sums[from as usize];
             if MEAN {
-                self.counts[to as usize] = self.counts[to as usize].wrapping_add(other.counts[from as usize]);
+                self.counts[to as usize] =
+                    self.counts[to as usize].wrapping_add(other.counts[from as usize]);
             }
         }
         Ok(())
@@ -275,13 +306,23 @@ impl<const MEAN: bool> GroupAggregate for FloatGroups<MEAN> {
 
     fn finalize(&mut self, group: usize, _: &mut dyn FnContext) -> Result<Value> {
         let sum = self.sums[group];
-        Ok(Value::Float64(if MEAN { sum / self.counts[group] as f64 } else { sum }))
+        Ok(Value::Float64(if MEAN {
+            sum / self.counts[group] as f64
+        } else {
+            sum
+        }))
     }
 
-    fn numeric_results(&self, range: std::ops::Range<usize>) -> Option<coordinator_columns::ColumnBuffer> {
+    fn numeric_results(
+        &self,
+        range: std::ops::Range<usize>,
+    ) -> Option<coordinator_columns::ColumnBuffer> {
         let values = if MEAN {
-            self.sums[range.clone()].iter().zip(&self.counts[range])
-                .map(|(&sum, &count)| sum / count as f64).collect()
+            self.sums[range.clone()]
+                .iter()
+                .zip(&self.counts[range])
+                .map(|(&sum, &count)| sum / count as f64)
+                .collect()
         } else {
             self.sums[range].to_vec()
         };
@@ -418,10 +459,20 @@ impl GroupAggregate for SumGroups {
 struct SumAcc(Running);
 
 impl AggregateAccumulator for SumAcc {
-    fn step_masked(&mut self, value: &coordinator_columns::Column, mask: &coordinator_columns::Column) -> bool {
-        let Running::F64(sum) = &mut self.0 else { return false };
-        let Some((total, count)) = masked_float_sum(value, mask) else { return false };
-        if count != 0 { *sum += total; }
+    fn step_masked(
+        &mut self,
+        value: &coordinator_columns::Column,
+        mask: &coordinator_columns::Column,
+    ) -> bool {
+        let Running::F64(sum) = &mut self.0 else {
+            return false;
+        };
+        let Some((total, count)) = masked_float_sum(value, mask) else {
+            return false;
+        };
+        if count != 0 {
+            *sum += total;
+        }
         true
     }
 
@@ -455,7 +506,9 @@ impl AggregateAccumulator for SumAcc {
                             .iter()
                             .fold(0 as $wide, |sum, &value| sum.wrapping_add(value as $wide));
                         *$sum = $sum.wrapping_add(total);
-                    } else if view.nulls.is_none() && let RowSelection::Indices(indices) = selection {
+                    } else if view.nulls.is_none()
+                        && let RowSelection::Indices(indices) = selection
+                    {
                         let total = indices.iter().fold(0 as $wide, |sum, &row| {
                             sum.wrapping_add(values[row as usize] as $wide)
                         });
@@ -546,7 +599,9 @@ impl AggregateAccumulator for SumAcc {
             }
             return Ok(());
         }
-        if let (Running::U64(sum), Some(Value::UInt64(value))) = (&mut self.0, column.constant_value()) {
+        if let (Running::U64(sum), Some(Value::UInt64(value))) =
+            (&mut self.0, column.constant_value())
+        {
             // Repeated unsigned addition wraps exactly like multiplication by the row count.
             *sum = sum.wrapping_add(value.wrapping_mul(column.len() as u64));
             return Ok(());
@@ -932,7 +987,9 @@ struct AvgKernel {
 }
 
 impl AggregateKernel for AvgKernel {
-    fn supports_ordered_runs(&self) -> bool { matches!(self.adder, Adder::F64) }
+    fn supports_ordered_runs(&self) -> bool {
+        matches!(self.adder, Adder::F64)
+    }
 
     fn supports_float64_window_mean(&self) -> bool {
         matches!(self.adder, Adder::F64) && matches!(self.mean, Mean::Float { scale: 0 })
@@ -1042,9 +1099,17 @@ struct AvgAcc {
 }
 
 impl AggregateAccumulator for AvgAcc {
-    fn step_masked(&mut self, value: &coordinator_columns::Column, mask: &coordinator_columns::Column) -> bool {
-        let Running::F64(sum) = &mut self.sum else { return false };
-        let Some((total, count)) = masked_float_sum(value, mask) else { return false };
+    fn step_masked(
+        &mut self,
+        value: &coordinator_columns::Column,
+        mask: &coordinator_columns::Column,
+    ) -> bool {
+        let Running::F64(sum) = &mut self.sum else {
+            return false;
+        };
+        let Some((total, count)) = masked_float_sum(value, mask) else {
+            return false;
+        };
         if count != 0 {
             *sum += total;
             self.count += count as u64;
@@ -1232,7 +1297,9 @@ enum Running {
 fn selected_has_nulls(nulls: Option<&[u8]>, selection: &RowSelection) -> bool {
     nulls.is_some_and(|flags| match selection {
         RowSelection::All => flags.iter().any(|&v| v != 0),
-        RowSelection::Range { start, end } => flags[*start as usize..*end as usize].iter().any(|&v| v != 0),
+        RowSelection::Range { start, end } => flags[*start as usize..*end as usize]
+            .iter()
+            .any(|&v| v != 0),
         RowSelection::Indices(indices) => indices.iter().any(|&i| flags[i as usize] != 0),
     })
 }
@@ -1385,16 +1452,28 @@ fn sum_f64_selected(values: &[f64], selection: &RowSelection) -> f64 {
 
 /** Consume true positions directly. Contiguous matches and gathered matches
  * use the same addition order as their respective ordinary selections. */
-fn masked_float_sum(value: &coordinator_columns::Column, mask: &coordinator_columns::Column) -> Option<(f64, usize)> {
+fn masked_float_sum(
+    value: &coordinator_columns::Column,
+    mask: &coordinator_columns::Column,
+) -> Option<(f64, usize)> {
     let (buffer, selection) = value.buffer()?;
     let (predicate, visible) = mask.buffer()?;
     let (value, mask) = (buffer.view(), predicate.view());
-    if value.nulls.is_some() || mask.nulls.is_some() { return None; }
-    let (ColumnView::Float64(values), ColumnView::UInt8(flags)) = (value.values, mask.values) else { return None };
+    if value.nulls.is_some() || mask.nulls.is_some() {
+        return None;
+    }
+    let (ColumnView::Float64(values), ColumnView::UInt8(flags)) = (value.values, mask.values)
+    else {
+        return None;
+    };
     let values = selection.contiguous(values)?;
     let flags = visible.contiguous(flags)?;
-    if values.len() != flags.len() { return None; }
-    let Some(start) = flags.iter().position(|&flag| flag != 0) else { return Some((0.0, 0)) };
+    if values.len() != flags.len() {
+        return None;
+    }
+    let Some(start) = flags.iter().position(|&flag| flag != 0) else {
+        return Some((0.0, 0));
+    };
     let end = flags.iter().rposition(|&flag| flag != 0)? + 1;
     let (values, flags) = (&values[start..end], &flags[start..end]);
     if !flags.contains(&0) {
@@ -1407,7 +1486,9 @@ fn masked_float_sum(value: &coordinator_columns::Column, mask: &coordinator_colu
         pending[count % 4] = value;
         count += 1;
         if count % 4 == 0 {
-            for i in 0..4 { partial[i] += pending[i]; }
+            for i in 0..4 {
+                partial[i] += pending[i];
+            }
         }
     };
     let (words, tail) = flags.as_chunks::<8>();
@@ -1421,9 +1502,13 @@ fn masked_float_sum(value: &coordinator_columns::Column, mask: &coordinator_colu
         }
     }
     for (&flag, &value) in tail.iter().zip(&values[words.len() * 8..]) {
-        if flag != 0 { add(value); }
+        if flag != 0 {
+            add(value);
+        }
     }
-    let total = pending[..count % 4].iter().fold(partial.into_iter().sum::<f64>(), |sum, value| sum + value);
+    let total = pending[..count % 4]
+        .iter()
+        .fold(partial.into_iter().sum::<f64>(), |sum, value| sum + value);
     Some((total, count))
 }
 
@@ -1801,8 +1886,11 @@ impl AggregateKernel for AvgWeightedKernel {
     }
 
     fn dense_group_aggregate(&self) -> Option<Box<dyn GroupAggregate>> {
-        matches!(self.denominator, OverflowKind::U8 | OverflowKind::U16 | OverflowKind::U32 | OverflowKind::U64)
-            .then(|| Box::new(WeightedUnsignedGroups(Vec::new())) as _)
+        matches!(
+            self.denominator,
+            OverflowKind::U8 | OverflowKind::U16 | OverflowKind::U32 | OverflowKind::U64
+        )
+        .then(|| Box::new(WeightedUnsignedGroups(Vec::new())) as _)
     }
 }
 
@@ -1810,13 +1898,25 @@ impl AggregateKernel for AvgWeightedKernel {
 struct WeightedUnsignedGroups(Vec<(u64, u64)>);
 
 impl GroupAggregate for WeightedUnsignedGroups {
-    fn as_any(&self) -> &dyn std::any::Any { self }
-    fn groups(&self) -> usize { self.0.len() }
-    fn add_groups(&mut self, count: usize) { self.0.resize(self.0.len() + count, (0, 0)); }
-    fn heap_bytes(&self) -> usize { self.0.capacity() * size_of::<(u64, u64)>() }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn groups(&self) -> usize {
+        self.0.len()
+    }
+    fn add_groups(&mut self, count: usize) {
+        self.0.resize(self.0.len() + count, (0, 0));
+    }
+    fn heap_bytes(&self) -> usize {
+        self.0.capacity() * size_of::<(u64, u64)>()
+    }
 
-    fn step_groups_block(&mut self, ids: &[u32], args: &[coordinator_columns::Column],
-                         _: &mut dyn FnContext) -> Result<()> {
+    fn step_groups_block(
+        &mut self,
+        ids: &[u32],
+        args: &[coordinator_columns::Column],
+        _: &mut dyn FnContext,
+    ) -> Result<()> {
         let mut add = |id: u32, value: u64, weight: u64| {
             let (total, weights) = &mut self.0[id as usize];
             *total = total.wrapping_add(value.wrapping_mul(weight));
@@ -1834,8 +1934,11 @@ impl GroupAggregate for WeightedUnsignedGroups {
                             }
                         } else {
                             for (row, &id) in ids.iter().enumerate() {
-                                add(id, $values[xr.source_row(row)] as u64,
-                                    u64::from($weights[wr.source_row(row)]));
+                                add(
+                                    id,
+                                    $values[xr.source_row(row)] as u64,
+                                    u64::from($weights[wr.source_row(row)]),
+                                );
                             }
                         }
                         return Ok(());
@@ -1861,13 +1964,19 @@ impl GroupAggregate for WeightedUnsignedGroups {
             }
         }
         for (row, &id) in ids.iter().enumerate() {
-            add(id, weighted_u64(&args[0].value(row)?), weighted_u64(&args[1].value(row)?));
+            add(
+                id,
+                weighted_u64(&args[0].value(row)?),
+                weighted_u64(&args[1].value(row)?),
+            );
         }
         Ok(())
     }
 
     fn merge_from(&mut self, other: &dyn GroupAggregate, pairs: &[(u32, u32)]) -> Result<()> {
-        let other = other.as_any().downcast_ref::<Self>()
+        let other = other
+            .as_any()
+            .downcast_ref::<Self>()
             .ok_or_else(|| Error::internal("weighted average group state types differ"))?;
         for &(from, to) in pairs {
             let (x, w) = other.0[from as usize];

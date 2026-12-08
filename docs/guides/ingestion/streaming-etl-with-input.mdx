@@ -22,7 +22,7 @@ Real-world feeds rarely match your destination table schema column-for-column: u
 
 ## How inline streaming ETL works
 
-`input('col1 Type1, col2 Type2, ...')` exposes the decoded rows of a streaming `INSERT ... FORMAT` payload as a virtual table inside `SELECT`. Every transformation runs in vectorized execution blocks before the final `MergeColumns` part is written to disk.
+`input('col1 Type1, col2 Type2, ...')` exposes the decoded rows of a streaming `INSERT ... FORMAT` payload as a virtual table inside `SELECT`. Every transformation runs in vectorized <Tooltip headline="Execution block" tip="A bounded batch of rows held in columnar memory buffers and passed between query operators without copying row objects.">execution blocks</Tooltip> before the final `MergeColumns` <Tooltip headline="Data part" tip="A logical immutable, sorted directory of column files written on insert and compacted by background merges.">part</Tooltip> is written to disk.
 
 ```mermaid
 flowchart LR

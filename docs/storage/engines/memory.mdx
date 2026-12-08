@@ -16,7 +16,7 @@ related:
 
 # Memory Engine
 
-The `Memory` table engine keeps uncompressed, immutable columnar blocks in RAM for low-latency reads and writes. On persistent databases, non-temporary `Memory` tables survive restarts through a snapshot-and-journal file (`memory.bin`) stored inside the `data-N.cdb` container files. The engine also supports size-capped ring buffers, temporal `TTL`, atomic `UNIQUE` and `FOREIGN KEY` constraints, and acts as the backing store for `CREATE DICTIONARY`.
+The `Memory` table engine keeps uncompressed, immutable columnar blocks in RAM for low-latency reads and writes. On persistent databases, non-temporary `Memory` tables survive restarts through a snapshot-and-journal file (`memory.bin`) stored inside the `data-N.cdb` container files. The engine also supports size-capped ring buffers, temporal <Tooltip headline="TTL (Time-To-Live)" tip="Automatic expiration rules that delete expired rows or reset expired column values to their type default.">`TTL`</Tooltip>, atomic `UNIQUE` and `FOREIGN KEY` constraints, and acts as the backing store for `CREATE DICTIONARY`.
 
 ## Quick examples
 
@@ -83,7 +83,7 @@ When a `Memory` table has no row/byte caps and no `TTL`, it enforces `UNIQUE` an
 - `NULL` values in `UNIQUE` keys are treated as distinct. Composite foreign keys skip validation if any child key column is `NULL`.
 - Supported referential actions for `ON DELETE` and `ON UPDATE` are `NO ACTION`, `RESTRICT`, `CASCADE`, `SET NULL`, and `SET DEFAULT`.
 - CoordinatorDB validates all affected table versions of a statement (including cascades into related tables) before making any change visible, then commits them together as one atomic group record in the logical `memory_groups.bin` file inside `data-N.cdb` before publishing to RAM.
-- Self-referencing foreign keys, cyclic foreign-key graphs, referential actions on tables with generated columns, and computed `SET DEFAULT` expressions are rejected at DDL time.
+- Self-referencing foreign keys, cyclic foreign-key graphs, referential actions on tables with generated columns, and computed `SET DEFAULT` expressions are rejected at <Tooltip headline="DDL (Data Definition Language)" tip="Schema-defining SQL statements such as CREATE TABLE, CHANGE TABLE, and DROP TABLE.">DDL</Tooltip> time.
 
 ## Mutations, schema changes, and TTL
 

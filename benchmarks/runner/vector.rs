@@ -163,7 +163,12 @@ pub fn run(root: &Path, config: Config) -> Result<bool> {
                             diagnostics = explain(&coordinator, case, query, workers)?;
                         }
                         scenarios.push(summarize(
-                            case, query, cache, workers, attempts, diagnostics,
+                            case,
+                            query,
+                            cache,
+                            workers,
+                            attempts,
+                            diagnostics,
                         ));
                     }
                 }

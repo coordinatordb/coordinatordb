@@ -131,7 +131,10 @@ pub fn table_def_from_ast(
             let definition = build_projection(&table, projection).map_err(|error| {
                 error.with_context(format_args!("projection {}", projection.name))
             })?;
-            let projections = table.storage.projections.get_or_insert_with(Default::default);
+            let projections = table
+                .storage
+                .projections
+                .get_or_insert_with(Default::default);
             std::sync::Arc::make_mut(projections).push(definition);
         }
     }
@@ -245,7 +248,10 @@ fn build_projection(
         ));
     }
     if declaration.keys.is_empty() {
-        return Err(Error::new(ErrorCode::InvalidDefinition, "Projection requires at least one key"));
+        return Err(Error::new(
+            ErrorCode::InvalidDefinition,
+            "Projection requires at least one key",
+        ));
     }
     let stored_column = |name: &str| {
         let column = key_column(table, name)?;

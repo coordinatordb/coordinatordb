@@ -44,7 +44,7 @@ curl "http://127.0.0.1:24702/?query=SELECT+1+AS+one,+2+AS+two+FORMAT+json_lines"
 ```
 :::
 
-Execute DDL or writes with `POST`:
+Execute <Tooltip headline="DDL (Data Definition Language)" tip="Schema-defining SQL statements such as CREATE TABLE, CHANGE TABLE, and DROP TABLE.">DDL</Tooltip> or writes with `POST`:
 
 ```bash
 curl -X POST http://127.0.0.1:24702/ \
@@ -71,16 +71,31 @@ The HTTP listener is independent of native TCP (`--addr` on `coordinator-db serv
 </coordinator>
 ```
 
-| Option | Default | Description |
-| --- | --- | --- |
-| `<enabled>` | `true` | Enable or disable the HTTP listener (`true` or `false`). |
-| `<playground_enabled>` | `true` | Enable or disable `/play` routes while keeping SQL at `/` active. |
-| `<host>` | `127.0.0.1` | Bind host or IP. Must resolve exclusively to loopback addresses (`127.0.0.1`, `::1`, `localhost`). |
-| `<port>` | `24702` | TCP port (`0` to `65535`; `0` asks the OS for a free port). |
-| `<users_file>` | `users.xml` beside `config.xml` (only when `config.xml` is loaded) | Shared user and role file for both HTTP and native TCP. Implicit sibling discovery happens only when `config.xml` is loaded; when `<users_file>` is set explicitly, a missing file fails startup. |
-| `<max_playground_file_size>` | `1G` | Maximum size of a single streamed Playground file upload (`1 GiB`). |
+<ParamField name="<enabled>" type="boolean" default="true">
+  Enable or disable the HTTP listener (`true` or `false`).
+</ParamField>
 
-> CoordinatorDB refuses to bind HTTP to any non-loopback address (`CONFIGURATION_ERROR`). To expose HTTP or Playground over a network, place a TLS-terminating reverse proxy in front of the loopback listener.
+<ParamField name="<playground_enabled>" type="boolean" default="true">
+  Enable or disable `/play` routes while keeping SQL at `/` active.
+</ParamField>
+
+<ParamField name="<host>" type="string" default="127.0.0.1">
+  Bind host or IP. Must resolve exclusively to loopback addresses (`127.0.0.1`, `::1`, `localhost`).
+</ParamField>
+
+<ParamField name="<port>" type="integer (0–65535)" default="24702">
+  TCP port (`0` asks the OS for a free port).
+</ParamField>
+
+<ParamField name="<users_file>" type="string" default="users.xml">
+  Shared user and role file for both HTTP and native TCP. Implicit sibling discovery beside `config.xml` happens only when `config.xml` is loaded; when `<users_file>` is set explicitly, a missing file fails startup.
+</ParamField>
+
+<ParamField name="<max_playground_file_size>" type="size" default="1G">
+  Maximum size of a single streamed Playground file upload (`1 GiB`).
+</ParamField>
+
+> CoordinatorDB refuses to bind HTTP to any non-<Tooltip headline="Loopback address" tip="A host-local network address (127.0.0.1, ::1, or localhost) reachable only from processes on the same machine.">loopback</Tooltip> address (`CONFIGURATION_ERROR`). To expose HTTP or Playground over a network, place a TLS-terminating reverse proxy in front of the loopback listener.
 
 ## Execution model
 

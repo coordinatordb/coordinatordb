@@ -198,7 +198,10 @@ fn concat_writes_each_value_as_its_text() {
 
 #[test]
 fn concat_ws_puts_the_separator_between_arguments() {
-    assert_eq!(text("concat_with_separator", &[s(","), int(1), s("x"), s("")]), "1,x,");
+    assert_eq!(
+        text("concat_with_separator", &[s(","), int(1), s("x"), s("")]),
+        "1,x,"
+    );
     assert_eq!(text("concat_with_separator", &[s(",")]), "");
     assert_eq!(
         value(
@@ -223,7 +226,10 @@ fn native_formatters_keep_their_distinct_syntax_and_null_rules() {
         ),
         "hi|-3|-12.5"
     );
-    assert_eq!(text("format_string", &[s("{1}:{0}"), int(12), s("hi")]), "hi:12");
+    assert_eq!(
+        text("format_string", &[s("{1}:{0}"), int(12), s("hi")]),
+        "hi:12"
+    );
     let (v, t) = call("printf", &[column("Nullable(String)", Value::Null), int(1)]).unwrap();
     assert_eq!(
         (v, t.to_string()),

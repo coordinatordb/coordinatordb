@@ -5,7 +5,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use coordinator_expr::{
-    AggregateAccumulator, AggregateFunction, AggregateKernel, BoundAggregate, FnContext, GroupAggregate,
+    AggregateAccumulator, AggregateFunction, AggregateKernel, BoundAggregate, FnContext,
+    GroupAggregate,
 };
 use coordinator_types::{
     AggregateParam, CastMode, Caster, Collation, DataType, Error, ErrorCode, NullOrder, Result,
@@ -463,12 +464,19 @@ struct BoundedKernel {
 
 impl AggregateKernel for BoundedKernel {
     fn dense_group_aggregate(&self) -> Option<Box<dyn GroupAggregate>> {
-        if self.kind != BoundedKind::Sorted || !matches!(self.ty,
-            DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64)
+        if self.kind != BoundedKind::Sorted
+            || !matches!(
+                self.ty,
+                DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64
+            )
         {
             return None;
         }
-        Some(Box::new(SortedUnsignedGroups { heaps: Vec::new(), max: self.max as usize, slots: 0 }))
+        Some(Box::new(SortedUnsignedGroups {
+            heaps: Vec::new(),
+            max: self.max as usize,
+            slots: 0,
+        }))
     }
 
     fn new_accumulator(&self) -> Box<dyn AggregateAccumulator> {
@@ -512,15 +520,25 @@ impl SortedUnsignedGroups {
 }
 
 impl GroupAggregate for SortedUnsignedGroups {
-    fn as_any(&self) -> &dyn std::any::Any { self }
-
-    fn groups(&self) -> usize { self.heaps.len() }
-
-    fn add_groups(&mut self, count: usize) {
-        self.heaps.resize_with(self.heaps.len() + count, BinaryHeap::new);
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
     }
 
-    fn step_groups_block(&mut self, ids: &[u32], args: &[coordinator_columns::Column], _: &mut dyn FnContext) -> Result<()> {
+    fn groups(&self) -> usize {
+        self.heaps.len()
+    }
+
+    fn add_groups(&mut self, count: usize) {
+        self.heaps
+            .resize_with(self.heaps.len() + count, BinaryHeap::new);
+    }
+
+    fn step_groups_block(
+        &mut self,
+        ids: &[u32],
+        args: &[coordinator_columns::Column],
+        _: &mut dyn FnContext,
+    ) -> Result<()> {
         let input = &args[0];
         if let Some((buffer, selection)) = input.buffer()
             && let coordinator_columns::ColumnView::UInt64(values) = buffer.view().values
@@ -537,10 +555,14 @@ impl GroupAggregate for SortedUnsignedGroups {
                     }
                     if let Some(bound) = cutoff {
                         for (&group, &value) in groups.iter().zip(values) {
-                            if value < bound { self.add(group as usize, value); }
+                            if value < bound {
+                                self.add(group as usize, value);
+                            }
                         }
                     } else {
-                        for (&group, &value) in groups.iter().zip(values) { self.add(group as usize, value); }
+                        for (&group, &value) in groups.iter().zip(values) {
+                            self.add(group as usize, value);
+                        }
                     }
                 }
                 return Ok(());
@@ -550,24 +572,33 @@ impl GroupAggregate for SortedUnsignedGroups {
             }
         } else {
             for (row, &group) in ids.iter().enumerate() {
-                self.add(group as usize, input.as_u64(row).expect("unsigned collection input"));
+                self.add(
+                    group as usize,
+                    input.as_u64(row).expect("unsigned collection input"),
+                );
             }
         }
         Ok(())
     }
 
     fn merge_from(&mut self, other: &dyn GroupAggregate, pairs: &[(u32, u32)]) -> Result<()> {
-        let other = other.as_any().downcast_ref::<Self>()
+        let other = other
+            .as_any()
+            .downcast_ref::<Self>()
             .ok_or_else(|| Error::internal("sorted array group state types differ"))?;
         for &(source, dest) in pairs {
-            for &value in &other.heaps[source as usize] { self.add(dest as usize, value); }
+            for &value in &other.heaps[source as usize] {
+                self.add(dest as usize, value);
+            }
         }
         Ok(())
     }
 
     fn finalize(&mut self, group: usize, _: &mut dyn FnContext) -> Result<Value> {
         let values = self.heaps[group].clone().into_sorted_vec();
-        Ok(Value::Array(values.into_iter().map(Value::UInt64).collect()))
+        Ok(Value::Array(
+            values.into_iter().map(Value::UInt64).collect(),
+        ))
     }
 
     fn heap_bytes(&self) -> usize {

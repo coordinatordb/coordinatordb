@@ -12,7 +12,11 @@ use crate::signature::{check_args, is_native_integer, is_string};
 use crate::{Arity, FunctionRegistry};
 
 pub(crate) fn register(reg: &mut FunctionRegistry) {
-    reg.add_scalar("json_array_length", Arity::Exact(1), scalar_with(defaults, array_length));
+    reg.add_scalar(
+        "json_array_length",
+        Arity::Exact(1),
+        scalar_with(defaults, array_length),
+    );
     reg.add_scalar("is_valid_json", Arity::Exact(1), standard_scalar(valid));
     reg.add_scalar(
         "to_json_string",
@@ -57,7 +61,11 @@ pub(crate) fn register(reg: &mut FunctionRegistry) {
     reg.add_scalar("json_length", Arity::AtLeast(1), standard_scalar(length));
     reg.add_scalar("json_has_path", Arity::AtLeast(1), standard_scalar(has));
     reg.add_scalar("json_type", Arity::AtLeast(1), standard_scalar(json_type));
-    reg.add_scalar("json_extract_keys", Arity::AtLeast(1), standard_scalar(keys));
+    reg.add_scalar(
+        "json_extract_keys",
+        Arity::AtLeast(1),
+        standard_scalar(keys),
+    );
     reg.add_scalar(
         "json_extract_keys_and_values",
         Arity::AtLeast(2),
@@ -159,7 +167,9 @@ pub(crate) fn extract_int_block(
     else {
         return Ok(None);
     };
-    let Some(compact) = IntegerPath::new(&path) else { return Ok(None) };
+    let Some(compact) = IntegerPath::new(&path) else {
+        return Ok(None);
+    };
     let mut output = Vec::with_capacity(args[0].len());
     let input = args[0].string_reader();
     for row in 0..args[0].len() {
@@ -168,13 +178,12 @@ pub(crate) fn extract_int_block(
             output.push(0);
             continue;
         }
-        let n = compact.read(bytes)
-            .unwrap_or_else(|| {
-                selected_bytes(bytes, &path)
-                    .and_then(|n| extract_json(&DataType::Int64, &n).ok())
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0)
-            });
+        let n = compact.read(bytes).unwrap_or_else(|| {
+            selected_bytes(bytes, &path)
+                .and_then(|n| extract_json(&DataType::Int64, &n).ok())
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0)
+        });
         output.push(n);
     }
     Ok(Some(coordinator_columns::Column::new(Arc::new(
@@ -190,27 +199,39 @@ struct IntegerPath {
 
 impl IntegerPath {
     fn new(path: &[Value]) -> Option<Self> {
-        if path.len() >= 64 { return None; }
+        if path.len() >= 64 {
+            return None;
+        }
         let mut prefix = Vec::new();
         for key in path {
             let key = key.as_bytes()?;
-            if !key.iter().all(|&b| (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\') {
+            if !key
+                .iter()
+                .all(|&b| (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\')
+            {
                 return None;
             }
             prefix.extend_from_slice(b"{\"");
             prefix.extend_from_slice(key);
             prefix.extend_from_slice(b"\":");
         }
-        Some(Self { prefix, suffix: vec![b'}'; path.len()] })
+        Some(Self {
+            prefix,
+            suffix: vec![b'}'; path.len()],
+        })
     }
 
     #[inline]
     fn read(&self, bytes: &[u8]) -> Option<i64> {
-        let token = bytes.strip_prefix(self.prefix.as_slice())?.strip_suffix(self.suffix.as_slice())?;
+        let token = bytes
+            .strip_prefix(self.prefix.as_slice())?
+            .strip_suffix(self.suffix.as_slice())?;
         if token.is_empty() || token.len() > 18 || (token.len() > 1 && token[0] == b'0') {
             return None;
         }
-        token.iter().try_fold(0i64, |n, &b| b.is_ascii_digit().then(|| n * 10 + i64::from(b - b'0')))
+        token.iter().try_fold(0i64, |n, &b| {
+            b.is_ascii_digit().then(|| n * 10 + i64::from(b - b'0'))
+        })
     }
 }
 
@@ -279,7 +300,10 @@ fn length(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
     check_json_args(call, args, false)?;
     Ok((
         body(|values| {
-            Ok(Value::UInt64(container_length(selected(&values[0], &values[1..]))))
+            Ok(Value::UInt64(container_length(selected(
+                &values[0],
+                &values[1..],
+            ))))
         }),
         DataType::UInt64,
     ))
@@ -328,18 +352,36 @@ pub(crate) fn has_block(
     if *result != DataType::UInt8 || types.first() != Some(&DataType::String) {
         return Ok(None);
     }
-    let Some(path) = args[1..].iter().map(|arg| arg.constant_value().cloned()).collect::<Option<Vec<_>>>() else {
+    let Some(path) = args[1..]
+        .iter()
+        .map(|arg| arg.constant_value().cloned())
+        .collect::<Option<Vec<_>>>()
+    else {
         return Ok(None);
     };
-    let first_key = path.first().and_then(Value::as_bytes)
-        .filter(|key| !key.is_empty()).map(memchr::memmem::Finder::new);
+    let first_key = path
+        .first()
+        .and_then(Value::as_bytes)
+        .filter(|key| !key.is_empty())
+        .map(memchr::memmem::Finder::new);
     let compact = IntegerPath::new(&path);
     let contains = |bytes: &[u8]| {
-        if bytes == b"{}" || bytes == b"[]" { return u8::from(path.is_empty()); }
-        if compact.as_ref().is_some_and(|path| path.read(bytes).is_some()) { return 1; }
+        if bytes == b"{}" || bytes == b"[]" {
+            return u8::from(path.is_empty());
+        }
+        if compact
+            .as_ref()
+            .is_some_and(|path| path.read(bytes).is_some())
+        {
+            return 1;
+        }
         // Without JSON escapes, a matching object key must occur verbatim. A
         // byte match still needs the parser to check its location and validity.
-        if first_key.as_ref().is_some_and(|key| key.find(bytes).is_none()) && !bytes.contains(&b'\\') {
+        if first_key
+            .as_ref()
+            .is_some_and(|key| key.find(bytes).is_none())
+            && !bytes.contains(&b'\\')
+        {
             return 0;
         }
         u8::from(selected_bytes(bytes, &path).is_some())
@@ -348,7 +390,9 @@ pub(crate) fn has_block(
         Some(mask) => mask,
         None => {
             let read = args[0].string_reader();
-            (0..args[0].len()).map(|row| contains(read(row).expect("string JSON input"))).collect()
+            (0..args[0].len())
+                .map(|row| contains(read(row).expect("string JSON input")))
+                .collect()
         }
     };
     Ok(Some(coordinator_columns::Column::new(Arc::new(

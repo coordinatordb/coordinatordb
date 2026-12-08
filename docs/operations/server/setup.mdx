@@ -89,30 +89,32 @@ Use `/ping` for liveness and readiness probes. It needs no authentication and re
 curl -s http://127.0.0.1:24702/ping
 ```
 
-Example `systemd` unit file (`/etc/systemd/system/coordinatordb.service`):
+<AccordionGroup>
+  <Accordion title="Example `systemd` unit file (`/etc/systemd/system/coordinatordb.service`)">
+    ```ini
+    [Unit]
+    Description=CoordinatorDB Server
+    After=network-online.target
+    Wants=network-online.target
 
-```ini
-[Unit]
-Description=CoordinatorDB Server
-After=network-online.target
-Wants=network-online.target
+    [Service]
+    Type=simple
+    User=coordinatordb
+    Group=coordinatordb
+    ExecStart=/usr/local/bin/coordinator-db serve --config /etc/coordinatordb/config.xml
+    Restart=on-failure
+    RestartSec=5
+    LimitNOFILE=65536
 
-[Service]
-Type=simple
-User=coordinatordb
-Group=coordinatordb
-ExecStart=/usr/local/bin/coordinator-db serve --config /etc/coordinatordb/config.xml
-Restart=on-failure
-RestartSec=5
-LimitNOFILE=65536
+    [Install]
+    WantedBy=multi-user.target
+    ```
 
-[Install]
-WantedBy=multi-user.target
-```
+    > Raise `LimitNOFILE` (open file descriptors) on busy servers. CoordinatorDB keeps `data-N.cdb` container segments open across configured disks alongside active client sockets, Playground PTYs, and optional PITR recovery journal files.
+  </Accordion>
 
-> Raise `LimitNOFILE` (open file descriptors) on busy servers. CoordinatorDB keeps `data-N.cdb` container segments open across configured disks alongside active client sockets, Playground PTYs, and optional PITR recovery journal files.
-
-## Startup error exit codes
-
-- If `config.xml` parsing or opening `<log>`, `<errorlog>`, or `<audit_log>` fails before the logger starts, `coordinator-db serve` prints one `CoordinatorDB::Exception` line to stderr and exits with code `1`.
-- If loading `users.xml`, loading TLS certificates or private keys, binding a socket, or opening and locking `<data_dir>` fails after the logger starts, the server writes a `Fatal` log record (`Application`) and exits with code `1`.
+  <Accordion title="Startup error exit codes" id="startup-error-exit-codes">
+    - If `config.xml` parsing or opening `<log>`, `<errorlog>`, or `<audit_log>` fails before the logger starts, `coordinator-db serve` prints one `CoordinatorDB::Exception` line to stderr and exits with code `1`.
+    - If loading `users.xml`, loading TLS certificates or private keys, binding a socket, or opening and locking `<data_dir>` fails after the logger starts, the server writes a `Fatal` log record (`Application`) and exits with code `1`.
+  </Accordion>
+</AccordionGroup>

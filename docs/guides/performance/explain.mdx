@@ -70,7 +70,7 @@ Index events.idx_status: granules 128 -> 9
 
 Read the plan from bottom to top: data flows from `Read from events` upward through `Filter`, `Aggregate`, and `Sort` to `Output`.
 
-### Common plan nodes
+<Accordion title="Common plan nodes" id="common-plan-nodes">
 
 | Line | Meaning |
 |---|---|
@@ -89,6 +89,8 @@ Read the plan from bottom to top: data flows from `Read from events` upward thro
 | `Set operation` | `UNION ALL`, `UNION DISTINCT`, `INTERSECT`, or `EXCEPT`. |
 | `Subquery` / `Read CTE` | Subquery plan or reference to a cached or recursive CTE. |
 
+</Accordion>
+
 ## Checking data skipping index pruning
 
 For every data skipping index applied to a `MergeColumns` scan, `EXPLAIN` appends a live snapshot line:
@@ -101,14 +103,14 @@ Index events.idx_status: granules 128 -> 9
 
 The first number (`128`) is the count of candidate granules remaining before this index ran (after primary-key range pruning and earlier indexes). The second number (`9`) is how many granules still have to be read after this index pruned non-matching index blocks.
 
-### Diagnosing poor pruning
+<Accordion title="Diagnosing poor pruning (`granules 128 -> 128`)" id="diagnosing-poor-pruning">
+  If `granules 128 -> 128` shows little or no reduction, check four common causes:
 
-If `granules 128 -> 128` shows little or no reduction, check four common causes:
-
-1. New indexes do not cover older parts until you run `CHANGE TABLE <table> REALIZE INDEX <name>`. Missing or stale index blocks always survive pruning so results stay exact.
-2. The query predicate must match the indexed expression (for example, `lower(message) = 'timeout'` for an index on `lower(message)`).
-3. For `minmax`, coarse `GRANULARITY` or randomly scattered values make every block span the full range. Try `bloom_filter` for equality lookups or lower `GRANULARITY`.
-4. For `set(N)`, any index block holding more than `N` distinct values saturates and stops skipping.
+  1. New indexes do not cover older parts until you run `CHANGE TABLE <table> REALIZE INDEX <name>`. Missing or stale index blocks always survive pruning so results stay exact.
+  2. The query predicate must match the indexed expression (for example, `lower(message) = 'timeout'` for an index on `lower(message)`).
+  3. For `minmax`, coarse `GRANULARITY` or randomly scattered values make every block span the full range. Try `bloom_filter` for equality lookups or lower `GRANULARITY`.
+  4. For `set(N)`, any index block holding more than `N` distinct values saturates and stops skipping.
+</Accordion>
 
 ## Checking projection usage
 

@@ -15,7 +15,7 @@ related:
 
 # JSON Type
 
-The `JSON` data type stores structured JSON objects with automatic path extraction, optional typed path hints, skip rules, and dot-path subcolumn access. Queries read JSON paths directly without re-parsing raw JSON text on every scan.
+The `JSON` data type stores structured JSON objects with automatic path extraction, optional typed path hints, skip rules, and dot-path <Tooltip headline="Subcolumn" tip="A nested physical column stream (such as a JSON field or Nullable null map) read directly from disk without decoding the parent composite column.">subcolumn</Tooltip> access. Queries read JSON paths directly without re-parsing raw JSON text on every scan.
 
 ## Syntax
 
@@ -132,5 +132,5 @@ SELECT
 - Typed path declarations reject `Nothing`, `BFloat16`, `Interval*`, `QBit`, `AggregateFunction`, and any `Map` whose key type is not `String` or `LowCardinality(String)` (`INVALID_TYPE_DEFINITION`).
 - A typed path cannot conflict with a `SKIP` prefix; `JSON(a.b UInt8, SKIP a)` raises `INVALID_TYPE_DEFINITION`.
 - `Nullable(JSON)` is supported.
-- `JSON` cannot be used in `PRIMARY KEY`, `UNIQUE`, or index keys (`ILLEGAL_TYPE_OF_ARGUMENT`). To index a JSON field, extract it into a `REALIZED` generated column or a dedicated typed column.
+- `JSON` cannot be used in `PRIMARY KEY`, `UNIQUE`, or index keys (`ILLEGAL_TYPE_OF_ARGUMENT`). To index a JSON field, extract it into a <Tooltip headline="REALIZED column" tip="A generated column evaluated at write time and stored on disk so it can participate in sorting keys and indexes.">`REALIZED`</Tooltip> generated column or a dedicated typed column.
 - Combining two `JSON` types intersects their typed paths (widened via supertype) and skip rules, and takes the maximum `max_dynamic_paths` and `max_dynamic_types`.

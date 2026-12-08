@@ -110,11 +110,18 @@ impl Regex {
         program.push(Inst::Match);
         let suffix = match &node {
             Node::Concat(parts) => match parts.as_slice() {
-                [Node::Repeat { node, min, max: None, .. }, Node::Assert(Assertion::End { multi_line: false })] =>
-                    match node.as_ref() {
-                        Node::Class(class) => Some((class.clone(), *min as usize)),
-                        _ => None,
+                [
+                    Node::Repeat {
+                        node,
+                        min,
+                        max: None,
+                        ..
                     },
+                    Node::Assert(Assertion::End { multi_line: false }),
+                ] => match node.as_ref() {
+                    Node::Class(class) => Some((class.clone(), *min as usize)),
+                    _ => None,
+                },
                 _ => None,
             },
             _ => None,
@@ -222,7 +229,9 @@ impl Regex {
         if let Some((class, min)) = &self.suffix {
             let begin = start + class.suffix_start(&text[start..], *min)?;
             return (!full || begin == 0).then(|| RegexMatch {
-                start: begin, end: text.len(), groups: Box::new([Some((begin, text.len()))]),
+                start: begin,
+                end: text.len(),
+                groups: Box::new([Some((begin, text.len()))]),
             });
         }
         let mut chars = Vec::with_capacity(text.len());
@@ -373,21 +382,27 @@ struct Class {
 
 impl Class {
     fn suffix_start(&self, text: &str, min: usize) -> Option<usize> {
-        if !self.fold_case && !self.negated
+        if !self.fold_case
+            && !self.negated
             && let [(lo, hi)] = self.ranges.as_slice()
             && hi.is_ascii()
         {
             // Every matching character occupies one byte. A non-ASCII
             // character stops the scan before any of its bytes are consumed.
             let range = *lo as u8..=*hi as u8;
-            let start = text.as_bytes().iter().rposition(|b| !range.contains(b))
+            let start = text
+                .as_bytes()
+                .iter()
+                .rposition(|b| !range.contains(b))
                 .map_or(0, |i| i + 1);
             return (text.len() - start >= min).then_some(start);
         }
         let mut start = text.len();
         let mut count = 0;
         for (offset, ch) in text.char_indices().rev() {
-            if !self.contains(ch) { break; }
+            if !self.contains(ch) {
+                break;
+            }
             start = offset;
             count += 1;
         }

@@ -892,7 +892,10 @@ impl Keyword {
      */
     pub fn is_join_keyword(self) -> bool {
         use Keyword::*;
-        matches!(self, Natural | Left | Right | Full | Inner | Outer | Cross | Semi | Anti)
+        matches!(
+            self,
+            Natural | Left | Right | Full | Inner | Outer | Cross | Semi | Anti
+        )
     }
 }
 

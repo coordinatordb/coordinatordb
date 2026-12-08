@@ -667,7 +667,10 @@ mod tests {
         match reg.resolve_scalar("hex_decode", 3) {
             Err(e) => {
                 assert_eq!(e.error_code(), ErrorCode::WrongArgumentCount);
-                assert_eq!(e.message(), "wrong number of arguments to function hex_decode()");
+                assert_eq!(
+                    e.message(),
+                    "wrong number of arguments to function hex_decode()"
+                );
             }
             other => panic!("expected wrong-arity Sql error, got {other:?}"),
         }

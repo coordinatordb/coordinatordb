@@ -97,20 +97,53 @@ fn open_embedded() -> Result<Connection> {
 }
 ```
 
-| Field | Default | Description |
-| --- | --- | --- |
-| `background_threads` | `16` | Threads in the process-wide background maintenance pool (merges, mutations, TTL, compactions). |
-| `background_tasks_per_thread` | `2` | Maximum scheduled maintenance tasks per background worker thread. |
-| `part_cache_bytes` | `64 MiB` (`64 << 20`) | Per-database cache budget for part metadata; `0` disables caching. |
-| `uncompressed_cache_bytes` | `0` (disabled) | Per-database cache budget for decompressed column blocks. |
-| `max_server_memory` | `0` (unlimited) | Process-wide tracked memory limit in bytes. |
-| `max_query_time` | `0` (unlimited) | Default per-statement timeout in seconds. |
-| `max_sort_memory` | `0` (disabled) | Default threshold in bytes before `ORDER BY` spills to temporary disk files. |
-| `max_group_by_memory` | `0` (disabled) | Default threshold in bytes before `GROUP BY` spills to temporary disk files. |
-| `max_segment_size` | `1 GiB` | Maximum byte size of each rolling `data-N.cdb` container segment. |
-| `recovery_journal` | `None` | Optional directory path for the physical PITR recovery journal. |
-| `storage` | Single default disk | Named local disks, volumes, and storage policies. |
-| `block_private_url_networks` | `false` | When `true`, blocks `url()` requests to loopback, RFC1918, CGNAT, and IPv6 ULA hosts (link-local metadata addresses are always blocked). |
+<ParamField name="background_threads" type="usize" default={16}>
+  Threads in the process-wide background maintenance pool (merges, mutations, TTL, compactions).
+</ParamField>
+
+<ParamField name="background_tasks_per_thread" type="usize" default={2}>
+  Maximum scheduled maintenance tasks per background worker thread.
+</ParamField>
+
+<ParamField name="part_cache_bytes" type="usize" default="64 MiB">
+  Per-database cache budget (`64 << 20`) for part metadata; `0` disables caching.
+</ParamField>
+
+<ParamField name="uncompressed_cache_bytes" type="usize" default={0}>
+  Per-database cache budget for decompressed column blocks (`0` disables caching).
+</ParamField>
+
+<ParamField name="max_server_memory" type="usize" default={0}>
+  Process-wide tracked memory limit in bytes (`0` is unlimited).
+</ParamField>
+
+<ParamField name="max_query_time" type="u64" default={0}>
+  Default per-statement timeout in seconds (`0` is unlimited).
+</ParamField>
+
+<ParamField name="max_sort_memory" type="usize" default={0}>
+  Default threshold in bytes before `ORDER BY` spills to temporary disk files (`0` disables spilling).
+</ParamField>
+
+<ParamField name="max_group_by_memory" type="usize" default={0}>
+  Default threshold in bytes before `GROUP BY` spills to temporary disk files (`0` disables spilling).
+</ParamField>
+
+<ParamField name="max_segment_size" type="u64" default="1 GiB">
+  Maximum byte size of each rolling `data-N.cdb` container segment.
+</ParamField>
+
+<ParamField name="recovery_journal" type="Option<PathBuf>" default="None">
+  Optional directory path for the physical PITR recovery journal.
+</ParamField>
+
+<ParamField name="storage" type="StorageConfig" default="Single default disk">
+  Named local disks, volumes, and storage policies.
+</ParamField>
+
+<ParamField name="block_private_url_networks" type="bool" default={false}>
+  When `true`, blocks `url()` requests to loopback, RFC1918, CGNAT, and IPv6 ULA hosts (link-local metadata addresses are always blocked).
+</ParamField>
 
 ::: info Process-wide settings
 The first `open` or `open_with_config` call fixes the process-wide maintenance thread pool (`background_threads`, `background_tasks_per_thread`) and `max_server_memory` budget. Subsequent opens in the same process must pass matching process settings or they return `ErrorCode::ConfigurationError` (`5002`).

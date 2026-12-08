@@ -52,7 +52,9 @@ impl<'t> TableWriter<'t> {
     /** How a publication of this table is checked, observed, and made durable. */
     pub fn publish_to(&self) -> PublishTo<'_> {
         if let Some(io) = QueryIo::current() {
-            io.set_recovery_avoid_sync(!(self.settings.sync_on_insert || self.settings.sync_on_rename));
+            io.set_recovery_avoid_sync(
+                !(self.settings.sync_on_insert || self.settings.sync_on_rename),
+            );
         }
         PublishTo {
             table: &self.table.name,

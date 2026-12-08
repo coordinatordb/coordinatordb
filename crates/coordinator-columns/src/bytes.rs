@@ -159,13 +159,17 @@ pub(crate) fn values_bytes(ty: &DataType, values: &[&Value]) -> u64 {
 
 /** Fixed-width numeric array elements occupy one stream regardless of their values. */
 pub(crate) fn primitive_array_bytes<'a>(
-    element: &DataType, rows: impl Iterator<Item = &'a Value>, count: u64,
+    element: &DataType,
+    rows: impl Iterator<Item = &'a Value>,
+    count: u64,
 ) -> Option<u64> {
     let width = element.number_size()?;
-    let elements = rows.map(|row| match row {
-        Value::Array(items) => items.len() as u64,
-        _ => 0,
-    }).sum();
+    let elements = rows
+        .map(|row| match row {
+            Value::Array(items) => items.len() as u64,
+            _ => 0,
+        })
+        .sum();
     Some(pod_bytes(count, 8) + pod_bytes(elements, width as u64))
 }
 

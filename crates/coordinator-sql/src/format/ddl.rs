@@ -649,10 +649,7 @@ impl Writer {
         self.push("FOREIGN KEY (");
         self.names(&key.columns);
         self.push(") REFERENCES ");
-        self.qualified(
-            key.references.schema.as_deref(),
-            &key.references.name,
-        );
+        self.qualified(key.references.schema.as_deref(), &key.references.name);
         if let Some(uuid) = key.referenced_uuid {
             self.push(" UUID '");
             self.push(&coordinator_types::uuid_text(uuid));
@@ -661,10 +658,7 @@ impl Writer {
         self.push(" (");
         self.names(&key.referenced_columns);
         self.push(")");
-        for (event, action) in [
-            ("DELETE", key.on_delete),
-            ("UPDATE", key.on_update),
-        ] {
+        for (event, action) in [("DELETE", key.on_delete), ("UPDATE", key.on_update)] {
             if action == ReferentialAction::NoAction {
                 continue;
             }

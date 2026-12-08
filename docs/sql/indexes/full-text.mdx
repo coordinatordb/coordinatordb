@@ -17,7 +17,7 @@ related:
 
 # Full-Text Index
 
-A `full_text` index builds an on-disk inverted index over a single stored `String` column in a `MergeColumns` table to speed up ranked BM25 queries (`ORDER BY bm25(column, query) DESC LIMIT N`). Scores rely on corpus-wide term statistics gathered across all available index blocks in the statement snapshot.
+A `full_text` index builds an on-disk <Tooltip headline="Inverted index" tip="A mapping from each normalized term to the list of row IDs and term frequencies where it appears, enabling fast text search without scanning every document.">inverted index</Tooltip> over a single stored `String` column in a `MergeColumns` table to speed up ranked <Tooltip headline="BM25" tip="Best Matching 25: a probabilistic text relevance ranking function weighting term frequency, inverse document frequency, and document length.">BM25</Tooltip> queries (`ORDER BY bm25(column, query) DESC LIMIT N`). Scores rely on corpus-wide term statistics gathered across all available index blocks in the statement snapshot.
 
 ## Examples
 
@@ -126,7 +126,7 @@ Before scoring candidates, CoordinatorDB aggregates document counts, total token
 
 Each index block holds compact numeric term IDs and row IDs instead of duplicating the source text, and the engine reads full output columns only for rows that make the final global top-k. Extra `WHERE` predicates filter candidates after BM25 scoring and before the global `LIMIT` cut.
 
-Parts with deletion masks, or parts whose index blocks are missing, stale, or corrupt, fall back automatically to exact full-text evaluation so results stay accurate. You can also combine `bm25(...)` with vector similarity search using `row_number()` and `rrf_score(rank, k)` as shown in the [Hybrid Search Guide](../../guides/search/hybrid-search.mdx).
+Parts with <Tooltip headline="Deletion mask" tip="A lightweight row-existence bitmap attached to a MergeColumns part for rows removed by DELETE FROM.">deletion masks</Tooltip>, or parts whose index blocks are missing, stale, or corrupt, fall back automatically to exact full-text evaluation so results stay accurate. You can also combine `bm25(...)` with vector similarity search using `row_number()` and `rrf_score(rank, k)` as shown in the [Hybrid Search Guide](../../guides/search/hybrid-search.mdx).
 
 ## Inspecting execution with `EXPLAIN`
 

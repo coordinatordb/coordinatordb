@@ -444,8 +444,10 @@ fn body_of_texts(texts: &[String]) -> Body {
         };
         for command in commands {
             match command {
-                ChangeCommand::DropIndex { .. } | ChangeCommand::AddIndex { .. }
-                | ChangeCommand::DropProjection { .. } | ChangeCommand::AddProjection { .. } => {}
+                ChangeCommand::DropIndex { .. }
+                | ChangeCommand::AddIndex { .. }
+                | ChangeCommand::DropProjection { .. }
+                | ChangeCommand::AddProjection { .. } => {}
                 ChangeCommand::DropColumn { name, .. } => columns.push(ColumnCommand::Drop(name)),
                 ChangeCommand::RenameColumn { from, to, .. } => {
                     columns.push(ColumnCommand::Rename { from, to })

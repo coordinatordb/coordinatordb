@@ -114,15 +114,13 @@ impl MergeColumnsEngine {
 
     fn part_cache(&self, files: &dyn FileStore) -> Arc<PartCache> {
         let server = files.caches().get::<MemoryTracker>();
-        files
-            .caches()
-            .get_with(|| {
-                PartCache::with_blocks(
-                    self.part_cache_bytes,
-                    self.uncompressed_cache_bytes,
-                    server.as_ref().clone(),
-                )
-            })
+        files.caches().get_with(|| {
+            PartCache::with_blocks(
+                self.part_cache_bytes,
+                self.uncompressed_cache_bytes,
+                server.as_ref().clone(),
+            )
+        })
     }
 }
 

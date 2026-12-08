@@ -68,10 +68,7 @@ pub fn highlight_keywords(sql: &str) -> Vec<bool> {
         }
     }
     let _ = parser.parse_program();
-    parser
-        .keyword_highlight
-        .expect("initialized")
-        .into_inner()
+    parser.keyword_highlight.expect("initialized").into_inner()
 }
 
 /**

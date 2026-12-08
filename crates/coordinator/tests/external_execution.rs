@@ -178,10 +178,14 @@ fn unsigned_groups_return_each_evaluated_key_once() {
                 &mut db,
                 "SELECT (k + id) % 5 FROM keys WHERE id % 3 = 1 GROUP BY (k + id) % 5",
             );
-            let mut keys: Vec<_> = result.rows.into_iter().map(|row| match row.as_slice() {
-                [Value::UInt64(key)] => *key,
-                other => panic!("unexpected group {other:?}"),
-            }).collect();
+            let mut keys: Vec<_> = result
+                .rows
+                .into_iter()
+                .map(|row| match row.as_slice() {
+                    [Value::UInt64(key)] => *key,
+                    other => panic!("unexpected group {other:?}"),
+                })
+                .collect();
             keys.sort_unstable();
             assert_eq!(keys, [0, 1, 2, 3, 4]);
         }
