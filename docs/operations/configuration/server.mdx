@@ -17,7 +17,7 @@ related:
 
 # Server Configuration (config.xml)
 
-`coordinator-db serve` reads one XML configuration file at startup (`--config PATH`, or `config.xml` in the current working directory, or `config.xml` next to the binary). The root element must be `<coordinator>`.
+`coordinator-db serve` reads one XML configuration file at startup (`--config PATH`, or `config.xml` in the current working directory, or `config.xml` next to the binary). When no `config.xml` is found, the server runs on built-in defaults and logs a startup hint. Run `coordinator-db init` (optionally with `--path DIRECTORY` or `--force`) to write the embedded starter `config.xml` and `users.xml.example` files. The root element must be `<coordinator>`.
 
 Every section and option is optional and keeps its built-in default when omitted.
 

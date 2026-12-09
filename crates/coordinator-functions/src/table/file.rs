@@ -85,7 +85,13 @@ fn bind_file(
             "Local file sources require a configured data directory",
         )
     })?;
-    let root = root.canonicalize()?;
+    // An absent `user_files` directory behaves like an empty directory for globs;
+    // direct paths still fail when opening the requested file.
+    let root = match root.canonicalize() {
+        Ok(canonical) => canonical,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => root,
+        Err(error) => return Err(error.into()),
+    };
     let format = match args.get(1) {
         Some(arg) => InputFormat::resolve(&constant_name(arg)?)?,
         None => InputFormat::for_path(paths.first().map(String::as_str).unwrap_or_default())?,
@@ -382,7 +388,17 @@ impl PathCursor {
             let mut directories = vec![self.root.clone()];
             let mut matched = Vec::new();
             while let Some(directory) = directories.pop() {
-                for entry in std::fs::read_dir(directory)? {
+                let entries = match std::fs::read_dir(&directory) {
+                    Ok(entries) => entries,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::NotFound
+                            && directory == self.root =>
+                    {
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                for entry in entries {
                     let entry = entry?;
                     let path = entry.path();
                     if self.skip_playground

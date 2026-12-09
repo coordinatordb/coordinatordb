@@ -2,6 +2,9 @@
  * `coordinator` — the command-line executable: a database server with native TCP
  * and HTTP listeners, and an interactive SQL client that talks to it over native TCP.
  *
+ * - `coordinator-db init [--path DIRECTORY] [--force]` writes the embedded starter
+ *   `config.xml` and `users.xml.example` files into the working directory or
+ *   `DIRECTORY` (see [`init`]).
  * - `coordinator-db serve [--addr HOST:PORT] [--path PATH] [--config PATH]` opens one
  *   server data directory and serves every client on its own connection (see
  *   [`server`]).
@@ -76,6 +79,7 @@ mod error_line;
 mod help;
 mod history;
 mod http;
+mod init;
 mod input;
 mod log;
 mod playground;
@@ -145,6 +149,7 @@ fn main() -> ExitCode {
             println!("{PRODUCT} {VERSION}");
             Ok(true)
         }
+        Command::Init { directory, force } => init::init(directory.as_deref(), force),
         Command::Serve { addr, db, config } => server::serve(addr.as_deref(), db, config),
         Command::Backup { db, config, to } => (|| {
             let database = backup::database(db, config.as_deref())?;

@@ -34,6 +34,7 @@ By default, the server opens two loopback listeners: native TCP on `127.0.0.1:24
 2026.12.03 09:30:00.120410 [ 12345 ] {} <Information> Application: Starting CoordinatorDB 0.1.0
 2026.12.03 09:30:00.120512 [ 12345 ] {} <Information> Application: OS name: Linux
 2026.12.03 09:30:00.120605 [ 12345 ] {} <Information> Application: Available RAM: 16.00 GiB (17179869184 bytes)
+2026.12.03 09:30:00.120680 [ 12345 ] {} <Information> Application: No config.xml found; using built-in defaults. Run 'coordinator-db init' to generate config.xml and users.xml.example.
 2026.12.03 09:30:00.124812 [ 12345 ] {} <Information> Application: Opening database /path/to/my-data
 2026.12.03 09:30:00.130201 [ 12345 ] {} <Information> Application: Listening for native protocol (tcp): 127.0.0.1:24700
 2026.12.03 09:30:00.130544 [ 12345 ] {} <Information> Application: Listening for HTTP protocol (http): 127.0.0.1:24702
@@ -42,7 +43,7 @@ By default, the server opens two loopback listeners: native TCP on `127.0.0.1:24
 ```
 :::
 
-> If a `config.xml` file sits in the current directory or beside the executable, `coordinator-db serve` picks it up automatically. Pass `--config <path>` to load a specific file instead.
+> If a `config.xml` file sits in the current directory or beside the executable, `coordinator-db serve` picks it up automatically. Run `coordinator-db init` to generate starter `config.xml` and `users.xml.example` files, or pass `--config <path>` to load a specific file instead.
 
 ## 2. Open the interactive CLI
 

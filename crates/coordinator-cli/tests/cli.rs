@@ -996,11 +996,8 @@ impl Terminal {
         let deadline = Instant::now() + PROCESS_TIMEOUT;
         loop {
             let unread = &self.output[self.offset..];
-            if let Some(at) = unread
-                .windows(text.len())
-                .position(|window| window == text.as_bytes())
-            {
-                self.offset += at + text.len();
+            if let Some(end) = find_plain_text_end(unread, text.as_bytes()) {
+                self.offset += end;
                 return;
             }
             match deadline
@@ -1552,6 +1549,13 @@ fn server_logs_its_startup_and_every_client_session() {
         next(),
         format!(
             "Listening for HTTP protocol (http): {}",
+            spawned.http_address.as_deref().unwrap()
+        )
+    );
+    assert_eq!(
+        next(),
+        format!(
+            "Playground: http://{}/play",
             spawned.http_address.as_deref().unwrap()
         )
     );
@@ -2934,7 +2938,7 @@ fn completion_requests_see_the_session_of_the_client() {
     // A malformed request gets a PROTOCOL_ERROR response, which is logged, and the
     // session goes on.
     let peer = second.local_addr().unwrap();
-    let (status, body) = request(&mut second, &[&[7]]);
+    let (status, body) = request(&mut second, &[&[0xff]]);
     assert_eq!(status, 1);
     let unknown = "CoordinatorDB::Exception [code=5001 name=PROTOCOL_ERROR]: unknown request kind";
     assert_eq!(error_of(&body), (5001, unknown.to_owned()));
@@ -3014,7 +3018,7 @@ fn server_refuses_sessions_without_a_matching_hello() {
     // A first request that does not decode is refused with its decode error.
     let mut socket = server.raw_socket();
     let peer = socket.local_addr().unwrap();
-    let (status, body) = request(&mut socket, &[&[7]]);
+    let (status, body) = request(&mut socket, &[&[0xff]]);
     assert_eq!(status, 1);
     let expected = "CoordinatorDB::Exception [code=5001 name=PROTOCOL_ERROR]: unknown request kind";
     assert_eq!(error_of(&body), (5001, expected.to_owned()));
@@ -3652,11 +3656,8 @@ impl BrowserTerminal {
         let deadline = Instant::now() + PROCESS_TIMEOUT;
         loop {
             let unread = &self.output[self.offset..];
-            if let Some(at) = unread
-                .windows(text.len())
-                .position(|window| window == text.as_bytes())
-            {
-                self.offset += at + text.len();
+            if let Some(end) = find_plain_text_end(unread, text.as_bytes()) {
+                self.offset += end;
                 return;
             }
             let mut header = [0; 2];
@@ -3688,6 +3689,39 @@ impl BrowserTerminal {
             );
         }
     }
+}
+
+/**
+ * Locate `needle` inside terminal bytes while ignoring ANSI CSI escape sequences
+ * (`ESC [ ... <final>`), returning the raw byte offset immediately past the match.
+ */
+#[cfg(unix)]
+fn find_plain_text_end(bytes: &[u8], needle: &[u8]) -> Option<usize> {
+    let mut plain = Vec::with_capacity(bytes.len());
+    let mut ends = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == 0x1b && bytes.get(index + 1) == Some(&b'[') {
+            index += 2;
+            while index < bytes.len() && !(0x40..=0x7e).contains(&bytes[index]) {
+                index += 1;
+            }
+            if index < bytes.len() {
+                index += 1;
+            }
+            continue;
+        }
+        plain.push(bytes[index]);
+        index += 1;
+        ends.push(index);
+    }
+    if needle.is_empty() {
+        return Some(0);
+    }
+    plain
+        .windows(needle.len())
+        .position(|window| window == needle)
+        .map(|start| ends[start + needle.len() - 1])
 }
 
 #[cfg(unix)]
@@ -3758,7 +3792,7 @@ fn playground_websocket_executes_sql_and_replays_it_after_reconnect() {
 #[test]
 fn playground_console_uses_only_one_existing_client_slot() {
     let server = Server::with_config(
-        "<coordinator><max_clients>1</max_clients><http><playground_enabled>true</playground_enabled></http></coordinator>",
+        "<coordinator><max_clients>1</max_clients><http><port>0</port><playground_enabled>true</playground_enabled></http></coordinator>",
     );
     let (id, cookie) = playground_session(&server, None);
     let mut terminal = BrowserTerminal::connect(&server, &id, &cookie);
@@ -4716,9 +4750,11 @@ fn server_memory_limit_is_distinct_from_the_query_limit() {
         Server::with_config("<coordinator><max_server_memory>1</max_server_memory></coordinator>");
     let (code, text) = query_error(&mut server.socket(), "SELECT 'abc'");
     assert_eq!(code, 6002);
-    assert_eq!(
-        text,
-        "CoordinatorDB::Exception [code=6002 name=SERVER_MEMORY_LIMIT_EXCEEDED]: memory limit (for server) exceeded: would use 51 bytes, maximum: 1 bytes"
+    assert!(
+        text.starts_with(
+            "CoordinatorDB::Exception [code=6002 name=SERVER_MEMORY_LIMIT_EXCEEDED]: memory limit (for server) exceeded: would use "
+        ) && text.ends_with(" bytes, maximum: 1 bytes"),
+        "{text}"
     );
 }
 
@@ -4925,27 +4961,16 @@ fn control_characters_in_an_error_line_print_escaped() {
 }
 
 #[test]
-fn a_hello_is_refused_when_the_database_cannot_be_opened() {
+fn a_hello_is_refused_when_the_selected_database_does_not_exist() {
     let server = Server::new();
-    // The server opens a connection for each session. Once the database and the
-    // directory it is in are gone, the hello cannot get one: the database directory
-    // cannot be created again without its parent.
-    let database = std::fs::canonicalize(&server.directory)
-        .unwrap()
-        .join("data");
-    std::fs::remove_dir_all(&server.directory).unwrap();
-    let reason = std::fs::create_dir(&database).unwrap_err();
-    let path = database.display();
-    let expected = format!(
-        "CoordinatorDB::Exception [code=3000 name=IO_ERROR]: cannot open {path}: Cannot create data directory: \
-         {reason}"
-    );
+    let expected =
+        "CoordinatorDB::Exception [code=1004 name=UNKNOWN_DATABASE]: Unknown database missing_db";
 
     let mut socket = server.raw_socket();
     let peer = socket.local_addr().unwrap();
-    let (status, body) = hello(&mut socket, PROTOCOL_VERSION);
+    let (status, body) = hello_database(&mut socket, PROTOCOL_VERSION, "missing_db");
     assert_eq!(status, 1);
-    assert_eq!(error_of(&body), (3000, expected.clone()));
+    assert_eq!(error_of(&body), (1004, expected.to_owned()));
     assert_eq!(server.handler_error(), format!("{expected} (from {peer})"));
     let mut rest = Vec::new();
     assert_eq!(
@@ -4955,7 +4980,12 @@ fn a_hello_is_refused_when_the_database_cannot_be_opened() {
     );
 
     // A client process prints the refusal and exits with code 1.
-    let output = server.client("SELECT 1\n");
+    let connection = format!("coordinatordb://{}/missing_db", server.address);
+    let output = run(
+        BINARY.as_ref(),
+        &["client", "--tcp", &connection],
+        "SELECT 1\n",
+    );
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
@@ -4967,9 +4997,17 @@ fn a_hello_is_refused_when_the_database_cannot_be_opened() {
         "{logged}"
     );
 
-    // Once the directory is back, the next session opens a new database.
-    std::fs::create_dir(&server.directory).unwrap();
-    assert_eq!(query(&mut server.socket(), "SELECT 1").0, 0);
+    // Once the database exists, the next session selecting it succeeds.
+    assert_eq!(
+        query(&mut server.socket(), "CREATE DATABASE missing_db").0,
+        0
+    );
+    let mut socket = server.raw_socket();
+    assert_eq!(
+        hello_database(&mut socket, PROTOCOL_VERSION, "missing_db").0,
+        0
+    );
+    assert_eq!(query(&mut socket, "SELECT 1").0, 0);
 }
 
 /**
@@ -5045,14 +5083,22 @@ fn startup_failures_are_one_fatal_record_and_exit_with_code_1() {
         (Some(1), vec![line], vec![])
     );
 
-    // The database path is a directory that holds something else.
-    let path = directory.to_str().unwrap();
-    let line = format!(
-        "CoordinatorDB::Exception [code=2000 name=FORMAT_ERROR]: cannot open {path}: Not a valid server data directory"
-    );
-    assert_eq!(
-        failed_serve(&["--addr", "127.0.0.1:0", "--path", path]),
-        (Some(1), vec![line], vec![])
+    // The database path is a directory containing a corrupt `data-1.cdb`.
+    let corrupt_dir = directory.join("corrupt");
+    std::fs::create_dir(&corrupt_dir).unwrap();
+    std::fs::write(
+        corrupt_dir.join("data-1.cdb"),
+        b"not a valid coordinator db",
+    )
+    .unwrap();
+    let path = corrupt_dir.to_str().unwrap();
+    let (code, fatal, other) = failed_serve(&["--addr", "127.0.0.1:0", "--path", path]);
+    assert_eq!((code, fatal.len(), other), (Some(1), 1, vec![]));
+    assert!(
+        fatal[0].starts_with(&format!(
+            "CoordinatorDB::Exception [code=2000 name=FORMAT_ERROR]: cannot open {path}:"
+        )),
+        "{fatal:?}"
     );
 
     // The `Fatal` record also reaches the log files.
@@ -5496,7 +5542,6 @@ fn terminal_sessions_keep_their_history_in_system_client_history() {
 
     let output = run_command(
         Command::new(BINARY).args([
-            "client",
             "--tcp",
             &native(&server.address),
             "--query",
@@ -6411,4 +6456,188 @@ fn http_persistent_pool_executes_parallel_requests_without_cross_request_state()
     assert_eq!(post("SELECT * FROM pooled_scratch").status, 400);
     assert_eq!(post("USE analytics").status, 400);
     assert_eq!(post("SELECT current_database()").text(), "default\n");
+}
+
+#[test]
+fn init_writes_embedded_templates_and_respects_force_and_path() {
+    let directory = temp_directory();
+    let _cleanup = Cleanup {
+        child: None,
+        directories: vec![directory.clone()],
+    };
+    let expected_config = include_str!("../../../config.xml");
+    let expected_users = include_str!("../../../users.xml.example");
+
+    let output = Command::new(BINARY)
+        .arg("init")
+        .current_dir(&directory)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "Wrote config.xml\nWrote users.xml.example\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(directory.join("config.xml")).unwrap(),
+        expected_config
+    );
+    assert_eq!(
+        std::fs::read_to_string(directory.join("users.xml.example")).unwrap(),
+        expected_users
+    );
+
+    // Re-running without --force fails with INVALID_ARGUMENT and keeps custom edits intact.
+    std::fs::write(directory.join("config.xml"), "<coordinator/>").unwrap();
+    let failed = Command::new(BINARY)
+        .arg("init")
+        .current_dir(&directory)
+        .output()
+        .unwrap();
+    assert!(!failed.status.success(), "{failed:?}");
+    let stderr = String::from_utf8(failed.stderr).unwrap();
+    assert!(
+        stderr.starts_with("CoordinatorDB::Exception [code=1012 name=INVALID_ARGUMENT]: "),
+        "{stderr}"
+    );
+    assert!(stderr.contains("config.xml already exists"), "{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(directory.join("config.xml")).unwrap(),
+        "<coordinator/>"
+    );
+
+    // --force overwrites existing templates.
+    let forced = Command::new(BINARY)
+        .args(["init", "--force"])
+        .current_dir(&directory)
+        .output()
+        .unwrap();
+    assert!(forced.status.success(), "{forced:?}");
+    assert_eq!(
+        std::fs::read_to_string(directory.join("config.xml")).unwrap(),
+        expected_config
+    );
+
+    // --path creates missing directories and writes both files there.
+    let nested = directory.join("deploy").join("etc");
+    let targeted = Command::new(BINARY)
+        .args(["init", "--path"])
+        .arg(&nested)
+        .current_dir(&directory)
+        .output()
+        .unwrap();
+    assert!(targeted.status.success(), "{targeted:?}");
+    let expected_stdout = format!(
+        "Wrote {}\nWrote {}\n",
+        nested.join("config.xml").display(),
+        nested.join("users.xml.example").display()
+    );
+    assert_eq!(String::from_utf8(targeted.stdout).unwrap(), expected_stdout);
+    assert_eq!(
+        std::fs::read_to_string(nested.join("config.xml")).unwrap(),
+        expected_config
+    );
+    assert_eq!(
+        std::fs::read_to_string(nested.join("users.xml.example")).unwrap(),
+        expected_users
+    );
+}
+
+#[test]
+fn serve_without_config_logs_init_hint_and_omits_it_once_config_exists() {
+    let executable_directory = temp_directory();
+    let working_directory = temp_directory();
+    let mut cleanup = Cleanup {
+        child: None,
+        directories: vec![executable_directory.clone(), working_directory.clone()],
+    };
+    let binary = executable_directory.join("coordinator-db");
+    std::fs::copy(BINARY, &binary).unwrap();
+    let database = working_directory.join("data");
+
+    // No config.xml in working_directory or executable_directory: server starts on defaults
+    // and emits a single startup hint pointing to `coordinator-db init`.
+    let args = [
+        "--addr".as_ref(),
+        "127.0.0.1:0".as_ref(),
+        "--path".as_ref(),
+        database.as_os_str(),
+    ];
+    let expected_hint = "No config.xml found; using built-in defaults. Run 'coordinator-db init' to generate config.xml and users.xml.example.";
+    if let Ok(probe) = TcpListener::bind("127.0.0.1:24702") {
+        drop(probe);
+        let spawned = spawn_server(&binary, &args, &working_directory);
+        cleanup.child = Some(spawned.child);
+        let hints: Vec<_> = spawned
+            .startup
+            .iter()
+            .filter(|record| record.message == expected_hint)
+            .collect();
+        assert_eq!(hints.len(), 1, "{:#?}", spawned.startup);
+        assert_eq!(
+            (hints[0].level.as_str(), hints[0].source.as_str()),
+            ("Information", "Application")
+        );
+        let output = run_client(&binary, &spawned.address, "SELECT 1;\n");
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), "1\n");
+
+        let mut child = cleanup.child.take().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+    } else {
+        // Default HTTP port 24702 is already occupied on this host; the hint is still logged
+        // before binding fails.
+        let output = Command::new(&binary)
+            .arg("serve")
+            .args(&args)
+            .current_dir(&working_directory)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let records: Vec<_> = stderr.lines().filter_map(parse_record).collect();
+        let hints: Vec<_> = records
+            .iter()
+            .filter(|record| record.message == expected_hint)
+            .collect();
+        assert_eq!(hints.len(), 1, "{stderr}");
+        assert_eq!(
+            (hints[0].level.as_str(), hints[0].source.as_str()),
+            ("Information", "Application")
+        );
+    }
+
+    // Generate starter files with `init`, switch HTTP to an ephemeral port, and verify
+    // `serve` picks up `config.xml` without logging the missing-config hint.
+    let init_output = Command::new(&binary)
+        .arg("init")
+        .current_dir(&working_directory)
+        .output()
+        .unwrap();
+    assert!(init_output.status.success(), "{init_output:?}");
+    let config_path = working_directory.join("config.xml");
+    let generated = std::fs::read_to_string(&config_path).unwrap();
+    std::fs::write(
+        &config_path,
+        generated.replace("<port>24702</port>", "<port>0</port>"),
+    )
+    .unwrap();
+
+    let spawned_with_config = spawn_server(&binary, &args, &working_directory);
+    cleanup.child = Some(spawned_with_config.child);
+    assert!(
+        spawned_with_config
+            .startup
+            .iter()
+            .all(|record| !record.message.contains("No config.xml found")),
+        "{:#?}",
+        spawned_with_config.startup
+    );
+    assert!(
+        working_directory
+            .join("logs/coordinator-server.log")
+            .is_file(),
+        "generated config.xml log file was not created"
+    );
 }

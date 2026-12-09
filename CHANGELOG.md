@@ -1,4 +1,12 @@
 # Changelog
+## 0.1.7 (2026-12-09)
+
+### Features
+
+#### Add `coordinator-db init` command and missing-config startup hint
+
+Added `coordinator-db init [--path DIRECTORY] [--force]` to write the embedded starter `config.xml` and `users.xml.example` files without overwriting existing files unless `--force` is passed. Also added a startup log hint when `coordinator-db serve` runs on built-in defaults without a `config.xml`, fixed `file()` glob handling when `user_files` has not been created yet, and updated CLI integration tests and documentation.
+
 ## 0.1.6 (2026-12-08)
 
 ### Fixes

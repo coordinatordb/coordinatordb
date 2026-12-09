@@ -7,6 +7,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 pub const HELP: &str = "Usage:
+  coordinator-db init [--path DIRECTORY] [--force]
   coordinator-db serve [--addr HOST:PORT] [--path PATH] [--config PATH]
   coordinator-db backup [--path PATH] [--config PATH] --to DIRECTORY
   coordinator-db restore --from DIRECTORY [--path PATH] [--config PATH] [--journal DIRECTORY] [--at TIME]
@@ -17,7 +18,8 @@ Options:
   --tcp               Use native TCP (the default)
   --ask-password      Prompt for a password on the terminal without echoing it
   --addr HOST:PORT    Native listen address for serve (port 0 picks a free port)
-  --path PATH         Database directory for serve
+  --path PATH         Target directory for init, or database directory for serve/backup/restore
+  --force             Overwrite existing config.xml and users.xml.example in init
   --config PATH       XML server configuration
   --to DIRECTORY      New backup destination (required for backup)
   --from DIRECTORY    Existing backup image (required for restore)
@@ -53,7 +55,8 @@ In batch mode the first error stops execution and gives a nonzero exit status.
 
 Serve listens on native TCP at 127.0.0.1:24700 and HTTP at 127.0.0.1:24702 by default.
 --addr overrides only native TCP; <http> in the XML configures HTTP independently.
-HTTP SQL is at / and Playground is at /play. See config.xml and users.xml.example.";
+HTTP SQL is at / and Playground is at /play. Run 'coordinator-db init' to generate
+config.xml and users.xml.example.";
 
 /** Options shared by batch and interactive query processing. */
 #[derive(Debug, Default)]
@@ -69,6 +72,10 @@ pub struct ConsoleOptions {
 pub enum Command {
     Help,
     Version,
+    Init {
+        directory: Option<PathBuf>,
+        force: bool,
+    },
     Serve {
         addr: Option<String>,
         db: Option<PathBuf>,
@@ -115,6 +122,7 @@ fn usage(message: impl Into<Cow<'static, str>>, show_help: bool) -> UsageError {
 
 #[derive(PartialEq)]
 enum Mode {
+    Init,
     Serve,
     Backup,
     Restore,
@@ -131,6 +139,7 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
     let mode = match first.to_str() {
         Some("-h" | "--help") => return Ok(Command::Help),
         Some("-v" | "--version") => return Ok(Command::Version),
+        Some("init") => Mode::Init,
         Some("serve") => Mode::Serve,
         Some("backup") => Mode::Backup,
         Some("restore") => Mode::Restore,
@@ -140,8 +149,10 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
     if mode != Mode::Query {
         args.next();
     }
+    let is_client_mode = matches!(mode, Mode::Client | Mode::Query);
     let mut addr = None;
     let mut db = None;
+    let mut force = false;
     let mut config = None;
     let mut to = None;
     let mut from = None;
@@ -167,15 +178,16 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
                 check_addr(&value)?;
                 addr = Some(value);
             }
-            Some("--tcp") if mode != Mode::Serve => {}
-            Some("--ask-password") if mode != Mode::Serve => ask_password = true,
-            Some("--path") if mode != Mode::Client && mode != Mode::Query => {
+            Some("--tcp") if is_client_mode => {}
+            Some("--ask-password") if is_client_mode => ask_password = true,
+            Some("--path") if !is_client_mode => {
                 db = Some(PathBuf::from(
                     args.next()
                         .ok_or_else(|| usage("--path requires a path", false))?,
                 ));
             }
-            Some("--config") if mode != Mode::Client && mode != Mode::Query => {
+            Some("--force") if mode == Mode::Init => force = true,
+            Some("--config") if matches!(mode, Mode::Serve | Mode::Backup | Mode::Restore) => {
                 config = Some(PathBuf::from(
                     args.next()
                         .ok_or_else(|| usage("--config requires a path", false))?,
@@ -221,14 +233,14 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
                         usage("--queries-file requires a path", false)
                     })?));
             }
-            Some("-n" | "--multiquery") if mode != Mode::Serve => {}
-            Some("-m" | "--multiline") if mode != Mode::Serve => options.multiline = true,
-            Some("--interactive") if mode != Mode::Serve => options.interactive = true,
-            Some("--ignore-error") if mode != Mode::Serve => options.ignore_error = true,
-            Some("--vertical") if mode != Mode::Serve => {
+            Some("-n" | "--multiquery") if is_client_mode => {}
+            Some("-m" | "--multiline") if is_client_mode => options.multiline = true,
+            Some("--interactive") if is_client_mode => options.interactive = true,
+            Some("--ignore-error") if is_client_mode => options.ignore_error = true,
+            Some("--vertical") if is_client_mode => {
                 options.format = Some("one_field_per_line".to_owned());
             }
-            Some("--format" | "--output-format") if mode != Mode::Serve => {
+            Some("--format" | "--output-format") if is_client_mode => {
                 options.format = Some(
                     args.next()
                         .ok_or_else(|| usage("--format requires a name", false))?
@@ -237,7 +249,7 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
                 );
             }
             Some(name)
-                if mode != Mode::Serve
+                if is_client_mode
                     && name.starts_with("--")
                     && coordinator::is_query_setting(&name[2..]) =>
             {
@@ -255,7 +267,7 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
                     })?;
                 options.settings.push(setting);
             }
-            _ if mode != Mode::Serve && !option.to_string_lossy().starts_with('-') => {
+            _ if is_client_mode && !option.to_string_lossy().starts_with('-') => {
                 let value = option
                     .into_string()
                     .map_err(|_| usage("positional argument must be UTF-8", false))?;
@@ -326,6 +338,10 @@ pub fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, Usage
         None
     };
     Ok(match mode {
+        Mode::Init => Command::Init {
+            directory: db,
+            force,
+        },
         Mode::Serve => Command::Serve { addr, db, config },
         Mode::Backup => Command::Backup {
             db,
@@ -550,6 +566,46 @@ mod tests {
         };
         assert!(connection.tls);
         assert_eq!(connection.tls_ca, Some(PathBuf::from("ca.pem")));
+    }
+
+    #[test]
+    fn init_accepts_path_and_force_and_rejects_other_options() {
+        let command = parse_args(["init"].into_iter().map(OsString::from)).unwrap();
+        assert!(matches!(
+            command,
+            Command::Init {
+                directory: None,
+                force: false
+            }
+        ));
+
+        let command = parse_args(
+            ["init", "--path", "/etc/coordinatordb", "--force"]
+                .into_iter()
+                .map(OsString::from),
+        )
+        .unwrap();
+        let Command::Init { directory, force } = command else {
+            panic!("expected init mode")
+        };
+        assert_eq!(directory, Some(PathBuf::from("/etc/coordinatordb")));
+        assert!(force);
+
+        for invalid in [
+            &["init", "--path"][..],
+            &["init", "--config", "config.xml"][..],
+            &["init", "--addr", "127.0.0.1:24700"][..],
+            &["init", "--tcp"][..],
+            &["init", "--format", "csv"][..],
+            &["init", "extra"][..],
+        ] {
+            let error = parse_args(invalid.iter().copied().map(OsString::from)).unwrap_err();
+            assert_eq!(
+                error.error.error_code(),
+                ErrorCode::ConfigurationError,
+                "{invalid:?}"
+            );
+        }
     }
 
     #[test]

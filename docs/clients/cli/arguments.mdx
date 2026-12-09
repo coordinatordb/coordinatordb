@@ -21,6 +21,7 @@ The `coordinator-db` executable covers server operation, offline backup and rest
 ## Subcommands
 
 ```text
+coordinator-db init [--path DIRECTORY] [--force]
 coordinator-db serve [--addr HOST:PORT] [--path PATH] [--config PATH]
 coordinator-db backup [--path PATH] [--config PATH] --to DIRECTORY
 coordinator-db restore --from DIRECTORY [--path PATH] [--config PATH] [--journal DIRECTORY] [--at TIME]
@@ -30,6 +31,7 @@ coordinator-db [--tcp] [CONNECTION_STRING] [--query SQL | --queries-file PATH | 
 
 | Mode | Purpose |
 | --- | --- |
+| `init` | Write the embedded starter `config.xml` and `users.xml.example` files into the current directory or `--path`. |
 | `serve` | Open a data directory and listen for native TCP (`127.0.0.1:24700`) and HTTP (`127.0.0.1:24702`) connections. |
 | `backup` | Create an offline physical backup image of a data directory. |
 | `restore` | Restore a backup image, optionally replaying the recovery journal to a target timestamp. |
@@ -38,14 +40,18 @@ coordinator-db [--tcp] [CONNECTION_STRING] [--query SQL | --queries-file PATH | 
 | `-h`, `--help` | Print command-line help and exit `0`. |
 | `-v`, `--version` | Print `coordinator-db <version>` and exit `0`. |
 
-## Server, backup, and restore options
+## Server, init, backup, and restore options
 
 <ParamField name="--addr" type="HOST:PORT" post={["serve"]}>
   Override the native TCP listen address (`HOST:PORT`, bracketed IPv6 such as `[::1]:24700`; port `0` picks a free port). Does not override `<http>` in `config.xml`.
 </ParamField>
 
-<ParamField name="--path" type="PATH" post={["serve", "backup", "restore"]}>
-  Storage directory path. Overrides `<data_dir>` in `config.xml` (defaults to the directory containing the `coordinator-db` executable).
+<ParamField name="--path" type="PATH" post={["init", "serve", "backup", "restore"]}>
+  Target directory for `init` (defaults to the current directory; created if missing), or storage directory path for `serve`, `backup`, and `restore` (overrides `<data_dir>` in `config.xml`; defaults to the directory containing the `coordinator-db` executable).
+</ParamField>
+
+<ParamField name="--force" type="flag" post={["init"]}>
+  Overwrite existing `config.xml` and `users.xml.example` files instead of failing with `INVALID_ARGUMENT`.
 </ParamField>
 
 <ParamField name="--config" type="PATH" post={["serve", "backup", "restore"]}>

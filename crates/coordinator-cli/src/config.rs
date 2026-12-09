@@ -1240,8 +1240,7 @@ mod tests {
 
     #[test]
     fn the_sample_configuration_parses() {
-        let text = include_str!("../../../config.xml");
-        let config = parse_text(text).unwrap();
+        let config = parse_text(crate::init::SAMPLE_CONFIG).unwrap();
         assert_eq!(
             config,
             Config {

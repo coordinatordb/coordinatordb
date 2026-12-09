@@ -56,6 +56,7 @@ use crate::complete::complete;
 use crate::connections::{ConnectionGuard, Connections, client_info, unix_seconds};
 use crate::error_line::{KeepLines, OneLine};
 use crate::http::HttpServer;
+use crate::init::{CONFIG_FILE, USERS_EXAMPLE_FILE};
 use crate::log::{Level, Logger, QueryId};
 use crate::playground::PlaygroundManager;
 use crate::protocol::{
@@ -65,7 +66,7 @@ use crate::protocol::{
     read_frame_with_limit, result_response_with_limit, write_frame_with_limit,
 };
 use crate::summary::summary;
-use crate::{CliResult, VERSION, config, log, system, users};
+use crate::{CliResult, PRODUCT, VERSION, config, log, system, users};
 use coordinator::{
     ClientInfo, Connection, EngineConfig, Error, ErrorCode, ErrorQueryContext, QueryCancellation,
     QueryResult, ServerContext,
@@ -103,12 +104,6 @@ pub(crate) const EXECUTE_QUERY: Logger = Logger::new("executeQuery");
 
 /** The source of the records about the other failures of a session. */
 const TCP_HANDLER: Logger = Logger::new("TCPHandler");
-
-/**
- * The name of the configuration file `serve` looks for when `--config` is not given
- * (see [`default_config`]).
- */
-const CONFIG_FILE: &str = "config.xml";
 
 #[derive(Clone)]
 pub(crate) struct Counter {
@@ -187,7 +182,8 @@ pub(crate) struct Admission {
  *
  * First the configuration is read: `config`, or else the first `config.xml` found
  * in the current directory and next to the executable (see [`default_config`]);
- * without one, the server logs to the console only. The log files it names are
+ * without one, the server logs to the console only and emits a startup hint
+ * pointing to `coordinator-db init`. The log files it names are
  * opened (see `log::init`) before the first record, so the files hold the whole
  * startup. Then the server starts (see [`listen`]).
  *
@@ -278,6 +274,7 @@ pub fn serve(
         &values.http,
         &values.tls,
         &values.logger,
+        config.is_some(),
     ) {
         APPLICATION.fatal(format_args!("{}", OneLine(&error)));
         return Ok(false);
@@ -340,6 +337,7 @@ fn listen(
     http: &config::HttpConfig,
     tls: &config::TlsConfig,
     logger: &config::LoggerConfig,
+    config_loaded: bool,
 ) -> CliResult<()> {
     APPLICATION.information(format_args!("Starting {SERVER_NAME} {VERSION}"));
     APPLICATION.information(format_args!("OS name: {}", system::os_name()));
@@ -347,6 +345,11 @@ fn listen(
         APPLICATION.information(format_args!(
             "Available RAM: {} ({bytes} bytes)",
             binary_size(bytes)
+        ));
+    }
+    if !config_loaded {
+        APPLICATION.information(format_args!(
+            "No {CONFIG_FILE} found; using built-in defaults. Run '{PRODUCT} init' to generate {CONFIG_FILE} and {USERS_EXAMPLE_FILE}."
         ));
     }
     let database = match database {

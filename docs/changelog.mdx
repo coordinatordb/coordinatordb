@@ -2,7 +2,7 @@
 title: "Changelog"
 description: "Release notes, engine improvements, SQL additions, and bug fixes for CoordinatorDB."
 language: en
-updatedAt: "2026-12-07T00:00:00Z"
+updatedAt: "2026-12-09T00:00:00Z"
 rss: true
 updatesPerPage: 4
 filterTagMatch: any
@@ -19,6 +19,29 @@ related:
 # Changelog
 
 Track new releases, query engine optimizations, SQL language additions, storage improvements, and bug fixes across CoordinatorDB.
+
+<Update label="December 9, 2026" description="v0.1.7" tags={["CLI", "Operations"]}>
+  ## Starter config generation with `coordinator-db init`
+
+  You can now generate starter server and user configuration files directly from the single `coordinator-db` executable without downloading separate templates.
+
+  ```bash
+  coordinator-db init
+  coordinator-db init --path /etc/coordinatordb --force
+  ```
+
+  ::: sql-output CLI Output
+  ```text
+  Wrote config.xml
+  Wrote users.xml.example
+  ```
+  :::
+
+  - Added `coordinator-db init [--path DIRECTORY] [--force]` to write the embedded `config.xml` and `users.xml.example` templates. Existing files are never overwritten unless `--force` is passed.
+  - Updated `coordinator-db serve` to log an informational startup hint pointing to `coordinator-db init` whenever no `config.xml` is loaded, while keeping zero-config defaults unchanged.
+  - Fixed `file()` glob queries when `user_files` has not been created yet so unmatched globs return `CANNOT_EXTRACT_TABLE_STRUCTURE` instead of `IO_ERROR`.
+  - See [CLI Arguments & Options](./clients/cli/arguments.mdx) and [Server Configuration (`config.xml`)](./operations/configuration/server.mdx) for details.
+</Update>
 
 <Update label="December 7, 2026" description="v0.1.0" tags={["Engine", "Search", "Performance"]}>
   ## Hybrid search with RRF and QBit vector pruning
