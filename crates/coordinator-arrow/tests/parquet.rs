@@ -683,3 +683,15 @@ fn row_time_io_errors_keep_their_exact_code() {
     let error = reader.next_batch().unwrap_err();
     assert_eq!(error.error_code(), ErrorCode::IoError);
 }
+
+#[test]
+fn inferred_projection_reads_non_leading_columns() {
+    let bytes = include_bytes!("../../coordinator/tests/golden/formats/simple.parquet");
+    let projected = ParquetReader::new(Cursor::new(bytes.as_slice()), None, Some(vec![1]), 8)
+        .expect("inferred projection on non-leading column");
+    assert_eq!(projected.schema(), &columns()[1..2]);
+    assert_eq!(
+        collect(projected).unwrap(),
+        vec![vec![Value::string("one")], vec![Value::Null]]
+    );
+}

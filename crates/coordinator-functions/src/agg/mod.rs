@@ -133,16 +133,21 @@ fn bind_skipping_nulls_impl(
     }
     let inner: Vec<DataType> = types.iter().map(|t| t.remove_nullable().clone()).collect();
     let (return_type, kernel) = rule(&inner)?;
+    let return_type = if legacy {
+        return_type
+    } else {
+        return_type.make_nullable()
+    };
+    // Composite results such as `Array` or `Map` cannot be wrapped in `Nullable`; an empty or
+    // all-NULL group must return the inner aggregate's empty value rather than `Value::Null`.
+    let returns_null = !legacy && return_type.holds_null();
     Ok(BoundAggregate {
-        return_type: if legacy {
-            return_type
-        } else {
-            return_type.make_nullable()
-        },
+        return_type,
         kernel: Arc::new(SkipNulls {
             inner: kernel,
             nullable,
             legacy,
+            returns_null,
         }),
     })
 }
@@ -189,6 +194,8 @@ struct SkipNulls {
     nullable: Arc<[bool]>,
     /** Preserve the non-nullable result and unflagged state used by legacy aggregates. */
     legacy: bool,
+    /** Whether an empty/all-NULL group returns `Value::Null` (false for non-nullable outputs). */
+    returns_null: bool,
 }
 
 impl AggregateKernel for SkipNulls {
@@ -202,6 +209,7 @@ impl AggregateKernel for SkipNulls {
             nullable: self.nullable.clone(),
             seen: false,
             legacy: self.legacy,
+            returns_null: self.returns_null,
         })
     }
 
@@ -210,7 +218,7 @@ impl AggregateKernel for SkipNulls {
             inner: self.inner.dense_group_aggregate()?,
             nullable: self.nullable.clone(),
             seen: Vec::new(),
-            legacy: self.legacy,
+            returns_null: self.returns_null,
         }))
     }
 }
@@ -219,7 +227,7 @@ struct SkipNullsGroups {
     inner: Box<dyn GroupAggregate>,
     nullable: Arc<[bool]>,
     seen: Vec<bool>,
-    legacy: bool,
+    returns_null: bool,
 }
 
 impl GroupAggregate for SkipNullsGroups {
@@ -351,7 +359,7 @@ impl GroupAggregate for SkipNullsGroups {
     }
 
     fn finalize(&mut self, group: usize, ctx: &mut dyn FnContext) -> Result<Value> {
-        if self.seen[group] || self.legacy {
+        if self.seen[group] || !self.returns_null {
             self.inner.finalize(group, ctx)
         } else {
             Ok(Value::Null)
@@ -372,6 +380,7 @@ struct SkipNullsAcc {
     /** A row has been folded, so the group is not NULL. */
     seen: bool,
     legacy: bool,
+    returns_null: bool,
 }
 
 /** Dense values with an empty validity map can pass directly to the inner aggregate. */
@@ -500,7 +509,7 @@ impl AggregateAccumulator for SkipNullsAcc {
     }
 
     fn finalize(&mut self, ctx: &mut dyn FnContext) -> Result<Value> {
-        if self.seen || self.legacy {
+        if self.seen || !self.returns_null {
             self.inner.finalize(ctx)
         } else {
             Ok(Value::Null)
@@ -638,6 +647,47 @@ mod tests {
         );
         // Not Nullable: the empty set's value of the aggregate.
         assert_eq!(agg1("sum", "Int32", &[]), (Value::Int64(0), "Int64".into()));
+    }
+
+    #[test]
+    fn non_nullable_composite_aggregates_return_empty_value_for_all_null_groups() {
+        let reg = FunctionRegistry::builtins();
+        let mut ctx = crate::testing::Ctx::default();
+
+        // Scalar accumulator path: argMin(Array(Int64), Nullable(Int64)) returns Array(Int64).
+        let (value, ty) = aggregate(
+            "arg_min",
+            &["Array(Int64)", "Nullable(Int64)"],
+            &[vec![Value::Array(Box::new([Value::Int64(1)])), Value::Null]],
+        )
+        .unwrap();
+        assert_eq!(ty, DataType::Array(Box::new(DataType::Int64).into()));
+        assert_eq!(value, Value::Array(Box::new([])));
+
+        // Dense group aggregate path: groupArraySorted(3)(Nullable(UInt64)) returns Array(UInt64).
+        let sorted = reg.resolve_aggregate("groupArraySorted", 1).unwrap();
+        let bound = sorted
+            .bind_with_params(
+                "groupArraySorted",
+                &[coordinator_types::AggregateParam::UInt(3)],
+                &[DataType::UInt64.make_nullable()],
+                coordinator_types::Collation::Binary,
+            )
+            .unwrap();
+        assert_eq!(
+            bound.return_type,
+            DataType::Array(Box::new(DataType::UInt64).into())
+        );
+        let mut acc = bound.kernel.new_accumulator();
+        acc.step(&[Value::Null], &mut ctx).unwrap();
+        assert_eq!(acc.finalize(&mut ctx).unwrap(), Value::Array(Box::new([])));
+
+        let mut groups = bound.kernel.dense_group_aggregate().unwrap();
+        groups.add_groups(1);
+        assert_eq!(
+            groups.finalize(0, &mut ctx).unwrap(),
+            Value::Array(Box::new([]))
+        );
     }
 
     /** Each name resolves to the right implementation (`sum` is not `total`, `min` not `max`). */

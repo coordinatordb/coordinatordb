@@ -1274,6 +1274,14 @@ impl ContainerStore {
     }
 
     /**
+     * Whether this handle is the sole remaining owner of the underlying container state
+     * (no open file handles or concurrent callers hold a clone).
+     */
+    pub(crate) fn has_exclusive_handle(&self) -> bool {
+        Arc::strong_count(&self.inner) == 1
+    }
+
+    /**
      * Return whether this database container still holds any entries under `metadata/`
      * or any table directories under `store/<3hex>/`.
      */

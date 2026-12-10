@@ -110,6 +110,41 @@ fn ttl_validation_rejects_unsafe_or_unsupported_definitions() {
         ),
         ErrorCode::InvalidDefinition
     );
+    assert_eq!(
+        failure(
+            &mut db,
+            "CREATE TABLE bad(ts DateTime, v Int64, flag UInt8 ALIAS v > 0) ENGINE = MergeColumns \
+             ORDER BY ts TTL ts + INTERVAL 1 DAY DELETE WHERE flag = 1",
+        ),
+        ErrorCode::InvalidDefinition
+    );
+    assert_eq!(
+        failure(
+            &mut db,
+            "CREATE TABLE bad(ts DateTime, id UInt64, v Int64, doubled Int64 ALIAS v * 2) \
+             ENGINE = MergeColumns ORDER BY (id, ts) \
+             TTL ts + INTERVAL 1 DAY GROUP BY id SET v = sum(doubled)",
+        ),
+        ErrorCode::InvalidDefinition
+    );
+    assert_eq!(
+        failure(
+            &mut db,
+            "CREATE TABLE bad(ts DateTime, id UInt64, v Int64, pos UInt8 ALIAS v > 0) \
+             ENGINE = MergeColumns ORDER BY (id, ts) \
+             TTL ts + INTERVAL 1 DAY GROUP BY id SET v = sum(v) FILTER (WHERE pos = 1)",
+        ),
+        ErrorCode::InvalidDefinition
+    );
+    assert_eq!(
+        failure(
+            &mut db,
+            "CREATE TABLE bad(ts DateTime, id UInt64, v Int64) ENGINE = MergeColumns \
+             PRIMARY KEY (id) ORDER BY (id, ts) \
+             TTL ts + INTERVAL 1 DAY GROUP BY id SET ts = min(ts), v = sum(v)",
+        ),
+        ErrorCode::InvalidDefinition
+    );
 }
 
 /** Render every returned row as `|`-joined display text. */

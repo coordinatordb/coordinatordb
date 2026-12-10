@@ -82,6 +82,22 @@ pub(crate) fn extract(ty: &DataType, node: &Node, exact: bool) -> Result<Value> 
         },
         DataType::Tuple(def) => tuple(def, node, exact),
         DataType::Map(def) => map(def, node, exact),
+        DataType::QBit(def) => match node {
+            Node::Array(items) => {
+                if items.len() != def.dimension as usize {
+                    return Err(incorrect(format!(
+                        "cannot read {ty} value from JSON array of length {}",
+                        items.len()
+                    )));
+                }
+                let mut values = Vec::with_capacity(items.len());
+                for item in items {
+                    values.push(extract(&def.element, item, exact)?);
+                }
+                Ok(Value::Array(values.into_boxed_slice()))
+            }
+            other => Err(cannot_read(&ty.to_string(), other)),
+        },
         DataType::Variant(def) => variant(&def.members, node),
         DataType::Dynamic { .. } => Ok(dynamic_value(node)),
         DataType::Json(def) => match node {
@@ -119,7 +135,7 @@ fn scalar(ty: &DataType, node: &Node, exact: bool) -> Result<Value> {
         | DataType::Int64
         | DataType::Int128
         | DataType::Int256 => integer(ty, node, exact),
-        DataType::Float32 | DataType::Float64 => float(ty, node),
+        DataType::BFloat16 | DataType::Float32 | DataType::Float64 => float(ty, node),
         DataType::Decimal { precision, scale } => decimal(*precision, *scale, node),
         DataType::String => Ok(Value::String(string_or_text(node).into_boxed_slice())),
         DataType::FixedString(n) => {
@@ -218,18 +234,17 @@ fn scalar(ty: &DataType, node: &Node, exact: bool) -> Result<Value> {
         | DataType::Array(_)
         | DataType::Tuple(_)
         | DataType::Map(_)
+        | DataType::QBit(_)
         | DataType::Variant(_)
         | DataType::Dynamic { .. }
         | DataType::Json(_) => Err(Error::internal(format!(
             "the container type {ty} was read as a scalar"
         ))),
-        DataType::Nothing
-        | DataType::BFloat16
-        | DataType::Interval(_)
-        | DataType::QBit(_)
-        | DataType::AggregateFunction(_) => Err(Error::internal(format!(
-            "a JSON path of type {ty} was not refused when the type was made"
-        ))),
+        DataType::Nothing | DataType::Interval(_) | DataType::AggregateFunction(_) => {
+            Err(Error::internal(format!(
+                "a JSON path of type {ty} was not refused when the type was made"
+            )))
+        }
     }
 }
 
@@ -378,10 +393,10 @@ fn float(ty: &DataType, node: &Node) -> Result<Value> {
         })?,
         other => return Err(cannot_read(&ty.to_string(), other)),
     };
-    Ok(Value::Float64(if FloatTy::of(ty) == Some(FloatTy::F32) {
-        x as f32 as f64
-    } else {
-        x
+    Ok(Value::Float64(match FloatTy::of(ty) {
+        Some(FloatTy::BF16) => crate::round_to_bf16(x),
+        Some(FloatTy::F32) => x as f32 as f64,
+        _ => x,
     }))
 }
 
@@ -470,16 +485,23 @@ fn tuple(def: &TupleDef, node: &Node, exact: bool) -> Result<Value> {
     }
 }
 
-/** A `Map(String, T)` from an object, the keys as strings. */
+/** A `Map(K, V)` from an object, parsing keys into `def.key`. */
 fn map(def: &MapDef, node: &Node, exact: bool) -> Result<Value> {
     let Node::Object(members) = node else {
         return Err(cannot_read("Map", node));
     };
+    let string_key = matches!(def.key.remove_low_cardinality(), DataType::String);
     let mut pairs = Vec::with_capacity(members.len());
     for (key, value) in members {
+        let parsed_key = if string_key {
+            Value::String(key.as_bytes().into())
+        } else {
+            extract(&def.key, &Node::String(key.as_bytes().to_vec()), exact)
+                .map_err(|e| e.with_suffix(format_args!("(during reading key \"{key}\")")))?
+        };
         let value = extract(&def.value, value, exact)
             .map_err(|e| e.with_suffix(format_args!("(during reading value of key \"{key}\")")))?;
-        pairs.push((Value::String(key.as_bytes().into()), value));
+        pairs.push((parsed_key, value));
     }
     Ok(Value::Map(pairs.into()))
 }
@@ -686,6 +708,19 @@ mod tests {
         );
         assert_eq!(read("Point", "[1,2]").unwrap(), "[1,2]");
         assert_eq!(read("Nullable(UInt8)", "null").unwrap(), "null");
+        // Table-level JSONEachRow inputs can target non-String Map keys, BFloat16, and QBit.
+        assert_eq!(
+            read("Map(UInt64, String)", r#"{"42":"ok"}"#).unwrap(),
+            r#"{"42":"ok"}"#
+        );
+        assert_eq!(
+            read("Map(FixedString(4), UInt8)", r#"{"ab":7}"#).unwrap(),
+            r#"{"ab\u0000\u0000":7}"#
+        );
+        assert!(read("Map(UInt64, String)", r#"{"bad":"x"}"#).is_err());
+        assert_eq!(read("BFloat16", "1.5").unwrap(), "1.5");
+        assert_eq!(read("QBit(Float32, 2)", "[1.5, -2]").unwrap(), "[1.5,-2]");
+        assert!(read("QBit(Float32, 2)", "[1.5]").is_err());
     }
 
     #[test]

@@ -1640,10 +1640,14 @@ fn constructed_map_element(
     Ok(Some(Column::new(Arc::new(out))))
 }
 
-/** Borrow the contiguous values of a plain Float64 column. */
+/** Borrow the contiguous values of a plain non-null Float64 column. */
 fn dense_f64(column: &Column) -> Option<&[f64]> {
     let (buffer, selection) = column.buffer()?;
-    let ColumnView::Float64(values) = buffer.view().values else {
+    let view = buffer.view();
+    if view.nulls.is_some() {
+        return None;
+    }
+    let ColumnView::Float64(values) = view.values else {
         return None;
     };
     match selection {
@@ -2235,7 +2239,10 @@ fn case_block(
             labels.push(label.clone())?;
             let condition = eval_block_auto(&arm.when, block, ctx)?;
             if let Some((buffer, selection)) = condition.buffer()
-                && let ColumnView::UInt8(flags) = buffer.view().values
+                && let ColumnViewWithNulls {
+                    values: ColumnView::UInt8(flags),
+                    nulls: None,
+                } = buffer.view()
                 && let Some(flags) = selection.contiguous(flags)
             {
                 for (slot, &flag) in indices.iter_mut().zip(flags) {
@@ -3822,6 +3829,7 @@ fn compare_const(
         return Ok(None);
     };
     if column.data_type() == &DataType::String
+        && literal_type == &DataType::String
         && matches!(ty.remove_nullable(), DataType::Bool | DataType::UInt8)
         && let Some(literal) = literal.as_bytes()
         && let Some(mask) = column.map_string_cycles(|_, bytes| {
@@ -3836,8 +3844,15 @@ fn compare_const(
             ty, mask,
         )?))));
     }
+    let plain_int_literal = literal_type.is_integer() || matches!(literal_type, DataType::Bool);
+    let plain_num_literal = plain_int_literal
+        || matches!(
+            literal_type,
+            DataType::BFloat16 | DataType::Float32 | DataType::Float64
+        );
     let view = buffer.view();
-    let output = match (column.data_type().remove_nullable(), view.values) {
+    let column_type = column.data_type().remove_nullable();
+    let output = match (column_type, view.values) {
         // Equal decimal scales put both mantissas in the same units.
         (
             DataType::Decimal {
@@ -3850,15 +3865,31 @@ fn compare_const(
                 .as_i64()
                 .map(|v| compare_dense(values, v, selection, view.nulls, reverse, op, ty))
         }
-        (DataType::UInt8, ColumnView::UInt8(values)) => literal
+        (DataType::UInt8, ColumnView::UInt8(values)) if plain_int_literal => literal
             .as_u64()
             .and_then(|v| u8::try_from(v).ok())
             .map(|literal| compare_dense(values, literal, selection, view.nulls, reverse, op, ty)),
-        (DataType::UInt16 | DataType::Date, ColumnView::UInt16(values)) => literal
+        (DataType::UInt16, ColumnView::UInt16(values)) if plain_int_literal => literal
             .as_u64()
             .and_then(|v| u16::try_from(v).ok())
             .map(|literal| compare_dense(values, literal, selection, view.nulls, reverse, op, ty)),
-        (DataType::UInt32 | DataType::DateTime(_) | DataType::IPv4, ColumnView::UInt32(values)) => {
+        (DataType::Date, ColumnView::UInt16(values))
+            if literal_type == &DataType::Date || plain_int_literal =>
+        {
+            literal
+                .as_u64()
+                .and_then(|v| u16::try_from(v).ok())
+                .map(|literal| {
+                    compare_dense(values, literal, selection, view.nulls, reverse, op, ty)
+                })
+        }
+        (DataType::UInt32, ColumnView::UInt32(values)) if plain_int_literal => literal
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .map(|literal| compare_dense(values, literal, selection, view.nulls, reverse, op, ty)),
+        (DataType::DateTime(_), ColumnView::UInt32(values))
+            if matches!(literal_type, DataType::DateTime(_)) || plain_int_literal =>
+        {
             literal
                 .as_u64()
                 .and_then(|v| u32::try_from(v).ok())
@@ -3866,47 +3897,113 @@ fn compare_const(
                     compare_dense(values, literal, selection, view.nulls, reverse, op, ty)
                 })
         }
-        (DataType::UInt64, ColumnView::UInt64(values)) => literal
+        (DataType::IPv4, ColumnView::UInt32(values)) if literal_type == &DataType::IPv4 => literal
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .map(|literal| compare_dense(values, literal, selection, view.nulls, reverse, op, ty)),
+        (DataType::UInt64, ColumnView::UInt64(values)) if plain_int_literal => literal
             .as_u64()
             .map(|literal| compare_dense(values, literal, selection, view.nulls, reverse, op, ty)),
-        (DataType::Int8 | DataType::Enum8(_), ColumnView::Int8(values)) => literal
+        (DataType::Int8, ColumnView::Int8(values)) if plain_int_literal => literal
             .as_i64()
             .and_then(|v| i8::try_from(v).ok())
             .map(|literal| compare_dense(values, literal, selection, view.nulls, reverse, op, ty)),
-        (DataType::Int16 | DataType::Enum16(_), ColumnView::Int16(values)) => literal
+        (DataType::Enum8(_), ColumnView::Int8(values))
+            if literal_type == column_type || plain_int_literal =>
+        {
+            literal
+                .as_i64()
+                .and_then(|v| i8::try_from(v).ok())
+                .map(|literal| {
+                    compare_dense(values, literal, selection, view.nulls, reverse, op, ty)
+                })
+        }
+        (DataType::Int16, ColumnView::Int16(values)) if plain_int_literal => literal
             .as_i64()
             .and_then(|v| i16::try_from(v).ok())
             .map(|literal| compare_dense(values, literal, selection, view.nulls, reverse, op, ty)),
-        (DataType::Int32 | DataType::Date32 | DataType::Time, ColumnView::Int32(values)) => literal
+        (DataType::Enum16(_), ColumnView::Int16(values))
+            if literal_type == column_type || plain_int_literal =>
+        {
+            literal
+                .as_i64()
+                .and_then(|v| i16::try_from(v).ok())
+                .map(|literal| {
+                    compare_dense(values, literal, selection, view.nulls, reverse, op, ty)
+                })
+        }
+        (DataType::Int32, ColumnView::Int32(values)) if plain_int_literal => literal
             .as_i64()
             .and_then(|v| i32::try_from(v).ok())
             .map(|literal| compare_dense(values, literal, selection, view.nulls, reverse, op, ty)),
-        (
-            DataType::Int64
-            | DataType::DateTime64(..)
-            | DataType::Time64(_)
-            | DataType::Interval(_),
-            ColumnView::Int64(values),
-        ) => literal
+        (DataType::Date32, ColumnView::Int32(values))
+            if literal_type == &DataType::Date32 || plain_int_literal =>
+        {
+            literal
+                .as_i64()
+                .and_then(|v| i32::try_from(v).ok())
+                .map(|literal| {
+                    compare_dense(values, literal, selection, view.nulls, reverse, op, ty)
+                })
+        }
+        (DataType::Time, ColumnView::Int32(values))
+            if literal_type == &DataType::Time || plain_int_literal =>
+        {
+            literal
+                .as_i64()
+                .and_then(|v| i32::try_from(v).ok())
+                .map(|literal| {
+                    compare_dense(values, literal, selection, view.nulls, reverse, op, ty)
+                })
+        }
+        (DataType::Int64, ColumnView::Int64(values)) if plain_int_literal => literal
             .as_i64()
             .or_else(|| literal.as_u64().and_then(|v| i64::try_from(v).ok()))
             .map(|literal| compare_dense(values, literal, selection, view.nulls, reverse, op, ty)),
-        (DataType::Float32, ColumnView::Float32(values)) => exact_f64_literal(literal)
-            .filter(|&v| (v as f32) as f64 == v)
-            .map(|literal| {
-                compare_dense(
-                    values,
-                    literal as f32,
-                    selection,
-                    view.nulls,
-                    reverse,
-                    op,
-                    ty,
-                )
-            }),
-        (DataType::Float64, ColumnView::Float64(values)) => exact_f64_literal(literal)
-            .map(|literal| compare_dense(values, literal, selection, view.nulls, reverse, op, ty)),
-        (DataType::String, values @ ColumnView::Strings { .. }) => {
+        (DataType::DateTime64(scale, _), ColumnView::Int64(values)) if matches!(literal_type, DataType::DateTime64(other, _) if other == scale) => {
+            literal.as_i64().map(|literal| {
+                compare_dense(values, literal, selection, view.nulls, reverse, op, ty)
+            })
+        }
+        (DataType::Time64(scale), ColumnView::Int64(values)) if matches!(literal_type, DataType::Time64(other) if other == scale) => {
+            literal.as_i64().map(|literal| {
+                compare_dense(values, literal, selection, view.nulls, reverse, op, ty)
+            })
+        }
+        (DataType::Interval(kind), ColumnView::Int64(values))
+            if matches!(literal_type, DataType::Interval(other) if other == kind)
+                || plain_int_literal =>
+        {
+            literal
+                .as_i64()
+                .or_else(|| literal.as_u64().and_then(|v| i64::try_from(v).ok()))
+                .map(|literal| {
+                    compare_dense(values, literal, selection, view.nulls, reverse, op, ty)
+                })
+        }
+        (DataType::Float32, ColumnView::Float32(values)) if plain_num_literal => {
+            exact_f64_literal(literal)
+                .filter(|&v| (v as f32) as f64 == v)
+                .map(|literal| {
+                    compare_dense(
+                        values,
+                        literal as f32,
+                        selection,
+                        view.nulls,
+                        reverse,
+                        op,
+                        ty,
+                    )
+                })
+        }
+        (DataType::Float64, ColumnView::Float64(values)) if plain_num_literal => {
+            exact_f64_literal(literal).map(|literal| {
+                compare_dense(values, literal, selection, view.nulls, reverse, op, ty)
+            })
+        }
+        (DataType::String, values @ ColumnView::Strings { .. })
+            if literal_type == &DataType::String =>
+        {
             literal.as_bytes().map(|literal| {
                 compare_string_const(
                     values,

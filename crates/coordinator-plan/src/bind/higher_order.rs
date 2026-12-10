@@ -5,7 +5,7 @@ use coordinator_sql::Expr;
 use coordinator_types::{Collation, DataType, Error, ErrorCode, Result};
 
 use crate::bind::expr::bind_typed;
-use crate::bind::fold::fold_constant;
+use crate::bind::fold::{constant_failed, fold_constant};
 use crate::bind::operators::check_states;
 use crate::bind::scope::{Scope, Source, SynthCol};
 use crate::bind::typed::{Bound, all_constant, exprs};
@@ -81,9 +81,13 @@ pub(crate) fn bind_call<'s, 'p, 'ctx, 'e>(
     };
     let result = Bound::with_constness(expr, bound.return_type, constant);
     let result = if constant {
-        match fold_constant(&result)? {
-            Some(value) => Bound::known(value, result.ty),
-            None => result,
+        match fold_constant(&result) {
+            Ok(Some(value)) => Bound::known(value, result.ty),
+            Ok(None) => result,
+            Err(error) => {
+                constant_failed(error)?;
+                result
+            }
         }
     } else {
         result
@@ -144,12 +148,18 @@ impl LambdaBinder for CallBinder<'_, '_, '_, '_, '_> {
             windowing: None,
             set_returning: None,
         };
-        let bound = bind_typed(&scope, self.ctx, body)?;
+        let mut bound = bind_typed(&scope, self.ctx, body)?;
         let (captures, deterministic) = facts(&bound.expr, base);
+        let parameter_base = if !captures && base > 0 {
+            rebase_lambda_expr(&mut bound.expr, base);
+            0
+        } else {
+            base
+        };
         let lambda = BoundLambda {
             body: bound.expr,
             parameters: parameters.len(),
-            parameter_base: base,
+            parameter_base,
             return_type: bound.ty,
             captures,
             deterministic,
@@ -198,9 +208,16 @@ fn facts(expr: &EvalExpr, base: usize) -> (bool, bool) {
             let mut out = children(args);
             out.1 &= func.deterministic();
             for lambda in lambdas {
-                let inner = facts(&lambda.body, lambda.parameter_base);
-                out.0 |= inner.0 || lambda.captures;
-                out.1 &= inner.1 && lambda.deterministic;
+                // Non-capturing nested lambdas are already self-contained at base 0 and
+                // cannot reference registers below `base`. Capturing nested lambdas keep
+                // their own parameter base >= `base`, so any column < `base` is an outer
+                // capture of the enclosing lambda rather than its own parameter.
+                if lambda.captures {
+                    let inner = facts(&lambda.body, base);
+                    out.0 |= inner.0;
+                    out.1 &= inner.1;
+                }
+                out.1 &= lambda.deterministic;
             }
             out
         }
@@ -287,6 +304,110 @@ fn facts(expr: &EvalExpr, base: usize) -> (bool, bool) {
                 out.1 &= other.1;
             }
             out
+        }
+    }
+}
+
+/**
+ * Shift all column registers in a non-capturing lambda body down by `delta` so its
+ * parameter base becomes 0. Non-capturing nested lambdas are already self-contained at
+ * base 0 and are left untouched; capturing nested lambdas shift both their `parameter_base`
+ * and their body down by `delta`.
+ */
+fn rebase_lambda_expr(expr: &mut EvalExpr, delta: usize) {
+    match expr {
+        EvalExpr::Column(index) => *index -= delta,
+        EvalExpr::Literal(_)
+        | EvalExpr::Now(_)
+        | EvalExpr::ScalarSubquery(_)
+        | EvalExpr::Exists { .. } => {}
+        EvalExpr::Unary { operand, .. }
+        | EvalExpr::IsNull(operand)
+        | EvalExpr::NotNull(operand)
+        | EvalExpr::Cast { operand, .. }
+        | EvalExpr::Subcolumn { operand, .. } => rebase_lambda_expr(operand, delta),
+        EvalExpr::Arith { left, right, .. }
+        | EvalExpr::Concat { left, right }
+        | EvalExpr::Compare { left, right, .. }
+        | EvalExpr::NullIf { left, right, .. }
+        | EvalExpr::And(left, right)
+        | EvalExpr::Or(left, right) => {
+            rebase_lambda_expr(left, delta);
+            rebase_lambda_expr(right, delta);
+        }
+        EvalExpr::Between {
+            subject, low, high, ..
+        } => {
+            rebase_lambda_expr(subject, delta);
+            rebase_lambda_expr(low, delta);
+            rebase_lambda_expr(high, delta);
+        }
+        EvalExpr::Logic { args, .. }
+        | EvalExpr::Coalesce(args)
+        | EvalExpr::Array(args)
+        | EvalExpr::Tuple(args)
+        | EvalExpr::Func { args, .. } => {
+            for arg in args {
+                rebase_lambda_expr(arg, delta);
+            }
+        }
+        EvalExpr::HigherOrderFunc { args, lambdas, .. } => {
+            for arg in args {
+                rebase_lambda_expr(arg, delta);
+            }
+            for lambda in lambdas {
+                if lambda.captures {
+                    lambda.parameter_base -= delta;
+                    rebase_lambda_expr(&mut lambda.body, delta);
+                }
+            }
+        }
+        EvalExpr::InList { subject, items, .. } => {
+            rebase_lambda_expr(subject, delta);
+            for item in items {
+                rebase_lambda_expr(item, delta);
+            }
+        }
+        EvalExpr::InSubquery { subject, .. } => rebase_lambda_expr(subject, delta),
+        EvalExpr::InSubqueryRow { subjects, .. } => {
+            for subject in subjects {
+                rebase_lambda_expr(subject, delta);
+            }
+        }
+        EvalExpr::Map(entries) => {
+            for (key, value) in entries {
+                rebase_lambda_expr(key, delta);
+                rebase_lambda_expr(value, delta);
+            }
+        }
+        EvalExpr::Case {
+            operand,
+            whens,
+            else_expr,
+            ..
+        } => {
+            if let Some(operand) = operand {
+                rebase_lambda_expr(operand, delta);
+            }
+            for when in whens {
+                rebase_lambda_expr(&mut when.when, delta);
+                rebase_lambda_expr(&mut when.then, delta);
+            }
+            if let Some(other) = else_expr {
+                rebase_lambda_expr(other, delta);
+            }
+        }
+        EvalExpr::Like {
+            subject,
+            pattern,
+            escape,
+            ..
+        } => {
+            rebase_lambda_expr(subject, delta);
+            rebase_lambda_expr(pattern, delta);
+            if let Some(escape) = escape {
+                rebase_lambda_expr(escape, delta);
+            }
         }
     }
 }

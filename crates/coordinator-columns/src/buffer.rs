@@ -495,14 +495,9 @@ impl<'a> ColumnViewWithNulls<'a> {
     }
 }
 
-fn bytes_of<T>(values: &[T], row: usize) -> &[u8] {
+fn bytes_of<T: bytemuck::NoUninit>(values: &[T], row: usize) -> &[u8] {
     debug_assert!(cfg!(target_endian = "little"));
-    unsafe {
-        std::slice::from_raw_parts(
-            values.as_ptr().add(row) as *const u8,
-            std::mem::size_of::<T>(),
-        )
-    }
+    bytemuck::bytes_of(&values[row])
 }
 
 fn width_of<T>(_: &[T]) -> usize {

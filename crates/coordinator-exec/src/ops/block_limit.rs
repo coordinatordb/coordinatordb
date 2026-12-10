@@ -48,7 +48,7 @@ struct BlockLimit<'e> {
     input: Option<Box<dyn BlockCursor + 'e>>,
     state: Option<State>,
     collected: Vec<Block>,
-    output: VecDeque<Block>,
+    output: VecDeque<(Block, u64)>,
     held: Option<Reservation>,
 }
 
@@ -114,18 +114,22 @@ impl BlockLimit<'_> {
         let (lo, hi) = slice(total, limit, offset);
         let mut base = 0u64;
         for block in self.collected.drain(..) {
+            let block_bytes = block.allocated_bytes();
             let rows = block.rows() as u64;
             let start = lo.max(base);
             let end = hi.min(base + rows);
             base += rows;
             if start < end {
-                self.output.push_back(
+                self.output.push_back((
                     block
                         .slice((start - (base - rows)) as usize..(end - (base - rows)) as usize)?,
-                );
+                    block_bytes,
+                ));
+            } else {
+                held.shrink(block_bytes);
             }
         }
-        self.held = Some(held);
+        self.held = (!self.output.is_empty()).then_some(held);
         Ok(())
     }
 }
@@ -146,7 +150,13 @@ impl BlockCursor for BlockLimit<'_> {
         if self.state.is_none() {
             self.state = Some(self.init(rt)?);
         }
-        if let Some(block) = self.output.pop_front() {
+        if let Some((block, bytes)) = self.output.pop_front() {
+            if let Some(held) = &mut self.held {
+                held.shrink(bytes);
+            }
+            if self.output.is_empty() {
+                self.held = None;
+            }
             return Ok(Some(block));
         }
         match self.state.as_mut().expect("state initialized") {
@@ -184,7 +194,16 @@ impl BlockCursor for BlockLimit<'_> {
                 let (limit, offset) = (*limit, *offset);
                 self.collect(rt, limit, offset)?;
                 self.state = Some(State::Done);
-                Ok(self.output.pop_front())
+                let next = self.output.pop_front().map(|(block, bytes)| {
+                    if let Some(held) = &mut self.held {
+                        held.shrink(bytes);
+                    }
+                    if self.output.is_empty() {
+                        self.held = None;
+                    }
+                    block
+                });
+                Ok(next)
             }
             State::Done => Ok(None),
         }

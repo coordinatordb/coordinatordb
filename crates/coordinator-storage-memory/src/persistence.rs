@@ -112,6 +112,8 @@ pub struct Persistence {
     pub(crate) path: String,
     pub(crate) base: u64,
     pub offset: u64,
+    /** Highest commit sequence persisted in this file (base snapshot or last ordinary frame). */
+    pub(crate) last_commit: u64,
     pub(crate) failed: bool,
     group: Arc<GroupCommit>,
 }
@@ -130,6 +132,7 @@ impl Persistence {
             path,
             base: base.len() as u64,
             offset: base.len() as u64,
+            last_commit: 0,
             failed: false,
             group: files.caches().get::<GroupCommit>(),
         })
@@ -141,6 +144,7 @@ impl Persistence {
         path: String,
         base: u64,
         offset: u64,
+        last_commit: u64,
         group: Arc<GroupCommit>,
     ) -> Persistence {
         Persistence {
@@ -148,6 +152,7 @@ impl Persistence {
             path,
             base,
             offset,
+            last_commit,
             failed: false,
             group,
         }
@@ -283,6 +288,7 @@ mod tests {
             "test".into(),
             0,
             3,
+            0,
             group,
         );
         (persistence, state)

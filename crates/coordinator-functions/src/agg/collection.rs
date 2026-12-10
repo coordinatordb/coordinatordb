@@ -847,15 +847,21 @@ impl GroupAggregate for UnsignedGroups {
     ) -> Result<()> {
         use coordinator_columns::ColumnView;
         if let Some((buffer, selection)) = args[0].buffer() {
-            match buffer.view().values {
-                ColumnView::UInt8(v) => return Ok(self.step_values(ids, v, selection)),
-                ColumnView::UInt16(v) => return Ok(self.step_values(ids, v, selection)),
-                ColumnView::UInt32(v) => return Ok(self.step_values(ids, v, selection)),
-                ColumnView::UInt64(v) => return Ok(self.step_values(ids, v, selection)),
-                _ => {}
+            let view = buffer.view();
+            if view.nulls.is_none() {
+                match view.values {
+                    ColumnView::UInt8(v) => return Ok(self.step_values(ids, v, selection)),
+                    ColumnView::UInt16(v) => return Ok(self.step_values(ids, v, selection)),
+                    ColumnView::UInt32(v) => return Ok(self.step_values(ids, v, selection)),
+                    ColumnView::UInt64(v) => return Ok(self.step_values(ids, v, selection)),
+                    _ => {}
+                }
             }
         }
         for (row, &id) in ids.iter().enumerate() {
+            if args[0].is_null(row) {
+                continue;
+            }
             let value = args[0].as_u64(row).expect("unsigned group argument");
             self.insert_word(id, value / 64, 1 << (value % 64));
         }
@@ -1535,7 +1541,7 @@ impl ArgExtremumAcc {
             } => (values, nulls),
             _ => return None,
         };
-        let value_nullable = self.value_type.is_nullable();
+        let value_nullable = self.value_type.holds_null();
         if nulls.is_none() && !value_nullable {
             use coordinator_columns::RowSelection;
             let dense = match selection {
@@ -1839,5 +1845,76 @@ mod tests {
                 row_acc.finalize(&mut ctx).unwrap()
             );
         }
+    }
+
+    #[test]
+    fn uniq_exact_dense_groups_skip_nulls_for_unsigned_and_uuid() {
+        let registry = FunctionRegistry::builtins();
+        let function = registry.resolve_aggregate("uniqExact", 1).unwrap();
+        let mut ctx = crate::testing::Ctx::default();
+
+        // Nullable(UInt64): group 0 has [1, NULL, 1] -> 1, group 1 has [NULL, NULL] -> 0.
+        let u64_ty = DataType::from_name("Nullable(UInt64)").unwrap();
+        let bound = function
+            .bind(
+                "uniqExact",
+                std::slice::from_ref(&u64_ty),
+                Collation::Binary,
+            )
+            .unwrap();
+        let mut groups = bound.kernel.dense_group_aggregate().unwrap();
+        groups.add_groups(2);
+        let mut buf = coordinator_columns::ColumnBuffer::new(&u64_ty);
+        for v in [
+            Value::UInt64(1),
+            Value::Null,
+            Value::UInt64(1),
+            Value::Null,
+            Value::Null,
+        ] {
+            buf.push(v).unwrap();
+        }
+        let col = coordinator_columns::Column::new(std::sync::Arc::new(buf));
+        groups
+            .step_groups_block(&[0, 0, 0, 1, 1], &[col], &mut ctx)
+            .unwrap();
+        // Constant NULL block must not panic or increment counts.
+        let const_null = coordinator_columns::Column::constant(u64_ty, Value::Null, 2);
+        groups
+            .step_groups_block(&[0, 1], &[const_null], &mut ctx)
+            .unwrap();
+        assert_eq!(groups.finalize(0, &mut ctx).unwrap(), Value::UInt64(1));
+        assert_eq!(groups.finalize(1, &mut ctx).unwrap(), Value::UInt64(0));
+
+        // Nullable(UUID): group 0 has [uuid1, NULL, uuid1] -> 1, group 1 has [NULL] -> 0.
+        let uuid_ty = DataType::from_name("Nullable(UUID)").unwrap();
+        let bound = function
+            .bind(
+                "uniqExact",
+                std::slice::from_ref(&uuid_ty),
+                Collation::Binary,
+            )
+            .unwrap();
+        let mut groups = bound.kernel.dense_group_aggregate().unwrap();
+        groups.add_groups(2);
+        let mut buf = coordinator_columns::ColumnBuffer::new(&uuid_ty);
+        for v in [
+            Value::from_u128(1),
+            Value::Null,
+            Value::from_u128(1),
+            Value::Null,
+        ] {
+            buf.push(v).unwrap();
+        }
+        let col = coordinator_columns::Column::new(std::sync::Arc::new(buf));
+        groups
+            .step_groups_block(&[0, 0, 0, 1], &[col], &mut ctx)
+            .unwrap();
+        let const_null = coordinator_columns::Column::constant(uuid_ty, Value::Null, 2);
+        groups
+            .step_groups_block(&[0, 1], &[const_null], &mut ctx)
+            .unwrap();
+        assert_eq!(groups.finalize(0, &mut ctx).unwrap(), Value::UInt64(1));
+        assert_eq!(groups.finalize(1, &mut ctx).unwrap(), Value::UInt64(0));
     }
 }

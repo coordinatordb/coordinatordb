@@ -381,7 +381,10 @@ impl ParquetReader {
             },
         );
         let inner = builder.build().map_err(map_read_error)?;
-        let binding = Binding::new(&schema, expected, projection.as_deref())?;
+        // When `expected` is absent, `schema` is already pruned to `selected_roots`, so
+        // `Binding` must not re-apply the original full-schema projection indices to it.
+        let binding_projection = expected.as_ref().and(projection.as_deref());
+        let binding = Binding::new(&schema, expected, binding_projection)?;
         Ok(Self {
             inner,
             source,

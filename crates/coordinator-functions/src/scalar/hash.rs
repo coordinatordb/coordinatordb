@@ -127,32 +127,41 @@ pub(crate) fn city_integer_hash(ty: &DataType, value: &Value) -> u64 {
 }
 
 fn integer_hash(ty: &DataType, value: &Value, salt: u64) -> u64 {
-    let limbs = if matches!(
-        ty,
-        DataType::Float32 | DataType::Float64 | DataType::BFloat16
-    ) {
-        let bits = match ty {
-            DataType::BFloat16 => {
-                coordinator_types::bf16_from_f64(value.as_f64().unwrap_or_default()) as u64
+    match ty {
+        DataType::BFloat16 => {
+            let bits = coordinator_types::bf16_from_f64(value.as_f64().unwrap_or_default()) as u64;
+            int_hash64(bits ^ salt)
+        }
+        DataType::Float32 => {
+            let bits = (value.as_f64().unwrap_or_default() as f32).to_bits() as u64;
+            int_hash64(bits ^ salt)
+        }
+        DataType::Float64 => int_hash64(value.as_f64().unwrap_or_default().to_bits() ^ salt),
+        _ => match value {
+            Value::UInt64(n) => int_hash64(*n ^ salt),
+            Value::Int64(n) => int_hash64((*n as u64) ^ salt),
+            Value::UInt128(limbs) | Value::Int128(limbs) => {
+                hash128to64(
+                    W(int_hash64(limbs[1] ^ salt)),
+                    W(int_hash64(limbs[0] ^ salt)),
+                )
+                .0
             }
-            DataType::Float32 => (value.as_f64().unwrap_or_default() as f32).to_bits() as u64,
-            _ => value.as_f64().unwrap_or_default().to_bits(),
-        };
-        return int_hash64(bits ^ salt);
-    } else if matches!(
-        ty,
-        DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::Int128
-            | DataType::Int256
-    ) {
-        value.as_i256().unwrap_or_default().0
-    } else {
-        value.as_u256().unwrap_or_default().0
-    };
-    int_hash64(limbs[0] ^ limbs[1] ^ limbs[2] ^ limbs[3] ^ salt)
+            Value::UInt256(n) => {
+                let low = hash128to64(W(int_hash64(n.0[1] ^ salt)), W(int_hash64(n.0[0] ^ salt))).0;
+                let high =
+                    hash128to64(W(int_hash64(n.0[3] ^ salt)), W(int_hash64(n.0[2] ^ salt))).0;
+                hash128to64(W(high), W(low)).0
+            }
+            Value::Int256(n) => {
+                let low = hash128to64(W(int_hash64(n.0[1] ^ salt)), W(int_hash64(n.0[0] ^ salt))).0;
+                let high =
+                    hash128to64(W(int_hash64(n.0[3] ^ salt)), W(int_hash64(n.0[2] ^ salt))).0;
+                hash128to64(W(high), W(low)).0
+            }
+            _ => int_hash64(salt),
+        },
+    }
 }
 
 /** The engine's MurmurHash finalizer used for integer CityHash inputs. */
@@ -325,5 +334,20 @@ mod tests {
         let combined = value("cityhash64", &[s("a"), s("b")]);
         assert_ne!(combined, value("cityhash64", &[s("ab")]));
         assert_eq!(text("upper", &[s("hash")]), "HASH");
+
+        // Negative signed integers must not collide with their bitwise complement, and
+        // signed domains (Decimal, Date32, DateTime64) must hash their actual values.
+        assert_ne!(
+            value("cityhash64", &[column("Int64", Value::Int64(-1))]),
+            value("cityhash64", &[column("Int64", Value::Int64(0))])
+        );
+        assert_ne!(
+            value("cityhash64", &[column("Decimal(9, 2)", Value::Int64(100))]),
+            value("cityhash64", &[column("Decimal(9, 2)", Value::Int64(200))])
+        );
+        assert_ne!(
+            value("cityhash64", &[column("Date32", Value::Int64(10))]),
+            value("cityhash64", &[column("Date32", Value::Int64(-10))])
+        );
     }
 }

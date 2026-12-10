@@ -207,7 +207,7 @@ impl ZoneRules {
         } else {
             self.offsets[n - 1]
         };
-        local - offset as i64
+        local.saturating_sub(offset as i64)
     }
 }
 
@@ -316,24 +316,40 @@ impl<'a> Reader<'a> {
         })
     }
 
-    fn block_len(h: &Header, time_size: usize) -> usize {
-        h.timecnt * (time_size + 1)
-            + h.typecnt * 6
-            + h.charcnt
-            + h.leapcnt * (time_size + 4)
-            + h.isstdcnt
-            + h.isutcnt
+    fn block_len(h: &Header, time_size: usize) -> Option<usize> {
+        let mut total = h.timecnt.checked_mul(time_size + 1)?;
+        total = total.checked_add(h.typecnt.checked_mul(6)?)?;
+        total = total.checked_add(h.charcnt)?;
+        total = total.checked_add(h.leapcnt.checked_mul(time_size + 4)?)?;
+        total = total.checked_add(h.isstdcnt)?;
+        total.checked_add(h.isutcnt)
     }
 
     fn skip_block(&mut self, h: &Header, time_size: usize) -> Result<(), TzifError> {
-        self.take(Self::block_len(h, time_size)).map(|_| ())
+        let len = Self::block_len(h, time_size).ok_or(TzifError("truncated TZif file"))?;
+        self.take(len).map(|_| ())
     }
 
     fn block(&mut self, h: &Header, time_size: usize) -> Result<Block, TzifError> {
-        let times = self.take(h.timecnt * time_size)?;
+        let time_bytes = h
+            .timecnt
+            .checked_mul(time_size)
+            .ok_or(TzifError("truncated TZif file"))?;
+        let type_bytes = h
+            .typecnt
+            .checked_mul(6)
+            .ok_or(TzifError("truncated TZif file"))?;
+        let tail_bytes = h
+            .leapcnt
+            .checked_mul(time_size + 4)
+            .and_then(|n| n.checked_add(h.charcnt))
+            .and_then(|n| n.checked_add(h.isstdcnt))
+            .and_then(|n| n.checked_add(h.isutcnt))
+            .ok_or(TzifError("truncated TZif file"))?;
+        let times = self.take(time_bytes)?;
         let indexes = self.take(h.timecnt)?;
-        let types = self.take(h.typecnt * 6)?;
-        self.take(h.charcnt + h.leapcnt * (time_size + 4) + h.isstdcnt + h.isutcnt)?;
+        let types = self.take(type_bytes)?;
+        self.take(tail_bytes)?;
         let utoff = |i: usize| i32::from_be_bytes(types[i * 6..i * 6 + 4].try_into().unwrap());
         let mut changes = Vec::with_capacity(h.timecnt);
         for i in 0..h.timecnt {
@@ -441,7 +457,10 @@ impl PosixRule {
     fn parse(text: &[u8]) -> Result<PosixRule, TzifError> {
         let mut p = PosixParser { s: text, i: 0 };
         p.name()?;
-        let std_offset = -p.offset()?;
+        let std_offset = p
+            .offset()?
+            .checked_neg()
+            .ok_or(TzifError("malformed POSIX TZ rule"))?;
         if p.at_end() {
             return Ok(PosixRule {
                 std_offset,
@@ -453,9 +472,13 @@ impl PosixRule {
             .peek()
             .is_some_and(|c| c == b'+' || c == b'-' || c.is_ascii_digit())
         {
-            -p.offset()?
+            p.offset()?
+                .checked_neg()
+                .ok_or(TzifError("malformed POSIX TZ rule"))?
         } else {
-            std_offset + 3600
+            std_offset
+                .checked_add(3600)
+                .ok_or(TzifError("malformed POSIX TZ rule"))?
         };
         let (start, end) = if p.at_end() {
             // POSIX leaves the default rule to the implementation; the US rule is the usual one.
@@ -498,11 +521,12 @@ impl PosixRule {
 
     /** The offset at `utc`, evaluating the rule for its year (used past the generated range). */
     fn offset_at(&self, utc: i64) -> i32 {
-        let year = year_of(utc + self.std_offset as i64);
+        let year = year_of(utc.saturating_add(self.std_offset as i64));
         let mut offset = self.std_offset;
-        // The last change at or before `utc` among this year's and the previous year's.
+        // Include `year + 1` as well as `year - 1`: a transition near Jan 1 with a
+        // positive offset or negative RFC 8536 transition time can fall in late Dec.
         let mut best = i64::MIN;
-        for y in [year - 1, year] {
+        for y in [year - 1, year, year + 1] {
             for (t, off) in self.transitions_in(y) {
                 if t <= utc && t > best {
                     best = t;
@@ -518,17 +542,17 @@ impl PosixRule {
         let year = year_of(local);
         let mut offset = self.std_offset;
         let mut best = i64::MIN;
-        let previous_of = |t: i64| self.offset_at(t - 1);
-        for y in [year - 1, year] {
+        let previous_of = |t: i64| self.offset_at(t.saturating_sub(1));
+        for y in [year - 1, year, year + 1] {
             for (t, off) in self.transitions_in(y) {
-                let threshold = t + previous_of(t) as i64;
+                let threshold = t.saturating_add(previous_of(t) as i64);
                 if threshold <= local && threshold > best {
                     best = threshold;
                     offset = off;
                 }
             }
         }
-        local - offset as i64
+        local.saturating_sub(offset as i64)
     }
 }
 
@@ -604,15 +628,26 @@ impl PosixParser<'_> {
             }
             _ => 1,
         };
-        let mut seconds = self.number()? * 3600;
+        let mut seconds = self
+            .number()?
+            .checked_mul(3600)
+            .ok_or(TzifError("malformed POSIX TZ rule"))?;
         for scale in [60, 1] {
             if self.peek() != Some(b':') {
                 break;
             }
             self.i += 1;
-            seconds += self.number()? * scale;
+            let part = self
+                .number()?
+                .checked_mul(scale)
+                .ok_or(TzifError("malformed POSIX TZ rule"))?;
+            seconds = seconds
+                .checked_add(part)
+                .ok_or(TzifError("malformed POSIX TZ rule"))?;
         }
-        Ok(sign * seconds)
+        seconds
+            .checked_mul(sign)
+            .ok_or(TzifError("malformed POSIX TZ rule"))
     }
 
     fn date_time(&mut self) -> Result<(DayRule, i32), TzifError> {
@@ -720,9 +755,25 @@ mod tests {
             "CET-1CEST,M13.1.0,M10.5.0",
             "CET-1CEST,M3.5.0",
             "CET-1x",
+            "FOO9999999",
         ] {
             assert!(ZoneRules::from_posix(bad).is_err(), "{bad:?}");
         }
+        // Extreme header counts must return truncated error without arithmetic overflow.
+        let mut bad_header = b"TZif\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".to_vec();
+        for count in [0u32, 0, 0, u32::MAX, 1, 0] {
+            bad_header.extend_from_slice(&count.to_be_bytes());
+        }
+        assert!(parse_tzif(&bad_header).is_err());
+        // Early-Jan transitions with positive offset or negative RFC 8536 time past year 2300.
+        let early_jan = ZoneRules::from_posix("STD0DST-1,M1.1.0/-12,M7.1.0/0").unwrap();
+        assert_eq!(early_jan.offset_at(utc(2400, 1, 1, 12, 0)), 3600);
+        let plus_year_boundary = ZoneRules::from_posix("STD-11DST-12,M1.1.1/0,M7.1.1/0").unwrap();
+        // 2401-01-01 is Monday: M1.1.1/0 in STD (+11h) is 2400-12-31 13:00 UTC.
+        assert_eq!(
+            plus_year_boundary.offset_at(utc(2400, 12, 31, 13, 0)),
+            12 * 3600
+        );
         assert_eq!(
             ZoneRules::from_posix("<+0545>-5:45").unwrap().offset_at(0),
             5 * 3600 + 45 * 60

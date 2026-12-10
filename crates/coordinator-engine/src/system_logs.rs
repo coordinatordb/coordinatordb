@@ -469,13 +469,13 @@ impl SystemLogService {
             return Ok(());
         }
 
-        let mut internal = SqlEngine::open_internal(
-            Arc::clone(catalog),
-            Arc::clone(files),
-            Arc::clone(registry),
-            self.planner.clone(),
-        )?;
         let write_result = (|| -> Result<()> {
+            let mut internal = SqlEngine::open_internal(
+                Arc::clone(catalog),
+                Arc::clone(files),
+                Arc::clone(registry),
+                self.planner.clone(),
+            )?;
             ensure_client_history_table(&mut internal, &self.config)?;
             if !batch.is_empty() {
                 append_rows_to_table(&mut internal, &batch)?;

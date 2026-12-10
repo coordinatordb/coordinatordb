@@ -18,7 +18,6 @@ const themes: Record<"light" | "dark", ITheme> = {
 };
 const dark = () => document.documentElement.classList.contains("dark");
 const encoder = new TextEncoder();
-const decoder = new TextDecoder();
 
 interface TerminalOptions {
   sessionId: string | null;
@@ -109,6 +108,7 @@ export function mountTerminal(element: HTMLElement, options: TerminalOptions): S
       options.onSessionChange(session.id);
       const scheme = location.protocol === "https:" ? "wss" : "ws";
       const next = new WebSocket(`${scheme}://${location.host}/play/session/${session.id}/terminal`);
+      const decoder = new TextDecoder();
       next.binaryType = "arraybuffer";
       socket = next;
       next.onopen = () => {

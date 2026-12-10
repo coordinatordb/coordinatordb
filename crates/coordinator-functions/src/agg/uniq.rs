@@ -269,6 +269,18 @@ impl UniqAcc {
         }
     }
 
+    /** Whether small/medium hash containers store 64-bit hashes rather than 32-bit hashes. */
+    fn is_wide(&self) -> bool {
+        self.kind == UniqAgg::Combined64
+            || self.kind == UniqAgg::Hll12
+            || (self.kind == UniqAgg::Combined
+                && (self.types.len() > 1
+                    || matches!(
+                        self.types.first(),
+                        Some(DataType::String | DataType::FixedString(_) | DataType::IPv6)
+                    )))
+    }
+
     fn insert(&mut self, key: u64) {
         match self.kind {
             UniqAgg::Uniq => self
@@ -277,26 +289,11 @@ impl UniqAcc {
                 .unwrap()
                 .insert(key, self.types.len() == 1),
             UniqAgg::Combined | UniqAgg::Combined64 => {
-                let key = if self.kind == UniqAgg::Combined
-                    && self.types.len() == 1
-                    && !matches!(
-                        self.types[0],
-                        DataType::String | DataType::FixedString(_) | DataType::IPv6
-                    ) {
-                    u64::from(key as u32)
-                } else {
-                    key
-                };
+                let wide = self.is_wide();
+                let key = if wide { key } else { u64::from(key as u32) };
                 if !self.hll.registers.is_empty() {
                     self.hll.insert(key);
                 } else if !self.medium.is_empty() {
-                    let wide = self.kind == UniqAgg::Combined64
-                        || self.types.iter().any(|ty| {
-                            matches!(
-                                ty,
-                                DataType::String | DataType::FixedString(_) | DataType::IPv6
-                            )
-                        });
                     let limit = if wide {
                         1 << (self.hll.precision - 5)
                     } else {
@@ -343,18 +340,12 @@ impl UniqAcc {
         match self.kind {
             UniqAgg::Uniq => self.uniques.as_ref().unwrap().write(out),
             UniqAgg::Combined | UniqAgg::Combined64 | UniqAgg::Hll12 => {
+                let wide = self.is_wide();
                 if !self.hll.registers.is_empty() {
                     out.push(if combined(self.kind) { 3 } else { 1 });
                     self.hll.write(out);
                 } else if combined(self.kind) && !self.medium.is_empty() {
                     out.push(2);
-                    let wide = self.kind == UniqAgg::Combined64
-                        || self.types.iter().any(|ty| {
-                            matches!(
-                                ty,
-                                DataType::String | DataType::FixedString(_) | DataType::IPv6
-                            )
-                        });
                     write_var_uint(self.medium.len() as u64, out);
                     for value in &self.medium {
                         if wide {
@@ -366,15 +357,6 @@ impl UniqAcc {
                 } else {
                     out.push(u8::from(combined(self.kind)));
                     write_var_uint(self.small.len() as u64, out);
-                    let wide = self.kind == UniqAgg::Combined64
-                        || matches!(self.kind, UniqAgg::Hll12)
-                        || (combined(self.kind)
-                            && self.types.iter().any(|ty| {
-                                matches!(
-                                    ty,
-                                    DataType::String | DataType::FixedString(_) | DataType::IPv6
-                                )
-                            }));
                     for value in &self.small {
                         if wide {
                             out.extend_from_slice(&value.to_le_bytes());
@@ -394,6 +376,7 @@ impl UniqAcc {
             UniqAgg::Uniq => self.uniques.as_mut().unwrap().read(input),
             UniqAgg::Combined | UniqAgg::Combined64 | UniqAgg::Hll12 => {
                 let mode = read_array::<1>(input)?[0];
+                let wide = self.is_wide();
                 if mode == 0 || (mode == 1 && combined(self.kind)) {
                     if combined(self.kind) != (mode == 1) {
                         return Err(super::state::corrupt(
@@ -406,15 +389,6 @@ impl UniqAcc {
                             "too many values in a small cardinality state",
                         ));
                     }
-                    let wide = self.kind == UniqAgg::Combined64
-                        || matches!(self.kind, UniqAgg::Hll12)
-                        || (combined(self.kind)
-                            && self.types.iter().any(|ty| {
-                                matches!(
-                                    ty,
-                                    DataType::String | DataType::FixedString(_) | DataType::IPv6
-                                )
-                            }));
                     for _ in 0..count {
                         self.insert(if wide {
                             u64::from_le_bytes(read_array(input)?)
@@ -430,13 +404,6 @@ impl UniqAcc {
                             "too many values in a medium cardinality state",
                         ));
                     }
-                    let wide = self.kind == UniqAgg::Combined64
-                        || self.types.iter().any(|ty| {
-                            matches!(
-                                ty,
-                                DataType::String | DataType::FixedString(_) | DataType::IPv6
-                            )
-                        });
                     for _ in 0..count {
                         self.insert(if wide {
                             u64::from_le_bytes(read_array(input)?)
@@ -1142,6 +1109,12 @@ impl Hll {
         if other.zeros > other.buckets() as u32 {
             return Err(super::state::corrupt("invalid HyperLogLog zero count"));
         }
+        let max_rank = self.hash_bits() - self.precision + 1;
+        for bucket in 0..other.buckets() {
+            if other.rank(bucket) > max_rank {
+                return Err(super::state::corrupt("invalid HyperLogLog register rank"));
+            }
+        }
         self.merge(&other);
         Ok(())
     }
@@ -1295,5 +1268,46 @@ mod tests {
         let mut state = Vec::new();
         hll.write(&mut state);
         assert_eq!(state.len(), 98_504);
+    }
+
+    #[test]
+    fn multi_arg_uniq_combined_state_round_trips_and_hll_rejects_out_of_range_rank() {
+        let registry = crate::FunctionRegistry::builtins();
+        let bound = registry
+            .resolve_aggregate("uniqCombined", 2)
+            .unwrap()
+            .bind(
+                "uniqCombined",
+                &[DataType::UInt64, DataType::UInt64],
+                Collation::Binary,
+            )
+            .unwrap();
+        let mut ctx = crate::testing::Ctx::default();
+        let mut left = bound.kernel.new_accumulator();
+        let mut right = bound.kernel.new_accumulator();
+        for n in 0..25u64 {
+            let row = [Value::UInt64(n), Value::UInt64(n + 100)];
+            if n < 10 {
+                left.step(&row, &mut ctx).unwrap();
+            } else {
+                right.step(&row, &mut ctx).unwrap();
+            }
+        }
+        let mut state = Vec::new();
+        right.write_state(&mut state).unwrap();
+        left.merge_state(&mut &state[..]).unwrap();
+        assert_eq!(left.finalize(&mut ctx).unwrap(), Value::UInt64(25));
+
+        // Corrupt an HLL register to hold rank 31 (> max_rank = 16 for precision 17, 32-bit).
+        let mut valid = super::Hll::new(17, true, false);
+        valid.insert(1);
+        let mut bytes = Vec::new();
+        valid.write(&mut bytes);
+        bytes[0] = 0x1F;
+        let mut target = super::Hll::new(17, true, false);
+        assert_eq!(
+            target.read(&mut &bytes[..]).unwrap_err().error_code(),
+            coordinator_types::ErrorCode::FormatError
+        );
     }
 }

@@ -700,11 +700,19 @@ impl BlockCursor for NativeScan<'_> {
     fn accepts_integer_probe(&self, key: usize) -> bool {
         matches!(self.state, ScanState::Pending)
             && self.total_rows.is_some_and(|rows| rows >= 32_768)
-            && self
-                .schema
-                .types()
-                .get(key)
-                .is_some_and(|ty| ty.base().is_integer())
+            && self.schema.types().get(key).is_some_and(|ty| {
+                matches!(
+                    ty.base(),
+                    DataType::UInt8
+                        | DataType::UInt16
+                        | DataType::UInt32
+                        | DataType::UInt64
+                        | DataType::Int8
+                        | DataType::Int16
+                        | DataType::Int32
+                        | DataType::Int64
+                )
+            })
             && self.sorted.is_some_and(|scan| {
                 self.probe_columns_are_stored(scan)
                     && if self.primary_probe(key) {
@@ -733,6 +741,7 @@ impl BlockCursor for NativeScan<'_> {
         if !self.primary_probe(key) {
             if let Some(mut keys) = values {
                 keys.sort_unstable_by_key(|&key| order(key));
+                keys.dedup();
                 let Ok(return_type) = coordinator_types::in_result_type(
                     coordinator_types::ArgType::column(&self.schema.types()[key]),
                 ) else {
@@ -762,6 +771,7 @@ impl BlockCursor for NativeScan<'_> {
             return;
         };
         keys.sort_unstable_by_key(|&key| order(key));
+        keys.dedup();
         let mut spans = Vec::<(u64, u64)>::new();
         for key in keys {
             if let Some((_, high)) = spans.last_mut()

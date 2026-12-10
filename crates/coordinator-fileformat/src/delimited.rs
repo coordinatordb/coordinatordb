@@ -24,6 +24,7 @@ struct ValuesState {
     quote_escape: bool,
     quote_doubled: bool,
     block_comment: usize,
+    block_comment_prev: Option<u8>,
     line_comment: bool,
     heredoc: Option<Vec<u8>>,
 }
@@ -97,13 +98,17 @@ impl DelimitedDecoder {
 
     fn push_csv(&mut self, bytes: &[u8], limit: usize) -> Result<Vec<InputRecord>> {
         let mut rows = Vec::new();
+        if bytes.is_empty() || limit == 0 {
+            return Ok(rows);
+        }
         let mut index = 0usize;
         if self.csv.pending_cr {
             self.csv.pending_cr = false;
-            rows.push(csv_record(&mut self.csv));
-            if bytes.first() == Some(&b'\n') {
+            if bytes[0] == b'\n' {
+                self.check_size(self.csv.size + 1)?;
                 index = 1;
             }
+            rows.push(csv_record(&mut self.csv));
         }
         while index < bytes.len() {
             if rows.len() == limit {
@@ -156,11 +161,12 @@ impl DelimitedDecoder {
                         self.csv.pending_cr = true;
                         break;
                     }
-                    rows.push(csv_record(&mut self.csv));
-                    if byte == b'\r' && bytes.get(index + 1) == Some(&b'\n') {
-                        self.csv.size += 1;
+                    let has_lf = byte == b'\r' && bytes.get(index + 1) == Some(&b'\n');
+                    if has_lf {
+                        self.check_size(self.csv.size + 1)?;
                         index += 1;
                     }
+                    rows.push(csv_record(&mut self.csv));
                 }
                 _ => {
                     self.csv.field.bytes.push(byte);
@@ -240,11 +246,16 @@ impl DelimitedDecoder {
                 continue;
             }
             if self.values.block_comment != 0 {
+                let prev = self.values.block_comment_prev;
                 self.values.row.push(*byte);
-                if *byte == b'/' && self.values.previous_byte() == Some(b'*') {
+                if prev == Some(b'/') && *byte == b'*' {
                     self.values.block_comment += 1;
-                } else if *byte == b'*' && self.values.previous_byte() == Some(b'/') {
+                    self.values.block_comment_prev = None;
+                } else if prev == Some(b'*') && *byte == b'/' {
                     self.values.block_comment -= 1;
+                    self.values.block_comment_prev = None;
+                } else {
+                    self.values.block_comment_prev = Some(*byte);
                 }
                 continue;
             }
@@ -281,16 +292,21 @@ impl DelimitedDecoder {
                 continue;
             }
             match *byte {
-                b'/' if self.values.previous_byte() == Some(b'*') => {
+                b'*' if self.values.previous_byte() == Some(b'/') => {
                     self.values.block_comment = 1;
+                    self.values.block_comment_prev = None;
                     self.values.row.push(*byte);
                 }
-                b'-' | b'/' | b'#'
+                b'-' | b'/'
                     if matches!(
                         (*byte, self.values.previous_byte()),
-                        (b'-', Some(b'-')) | (b'/', Some(b'/')) | (b'#', Some(b'!' | b' '))
+                        (b'-', Some(b'-')) | (b'/', Some(b'/'))
                     ) =>
                 {
+                    self.values.line_comment = true;
+                    self.values.row.push(*byte);
+                }
+                b'!' | b' ' if self.values.previous_byte() == Some(b'#') => {
                     self.values.line_comment = true;
                     self.values.row.push(*byte);
                 }
@@ -582,6 +598,41 @@ mod tests {
                 InputRecord::Text("(2, concat('x','y'))".into()),
                 InputRecord::Text("(3, $tag$(z)$tag$)".into()),
             ]
+        );
+    }
+
+    #[test]
+    fn csv_crlf_at_eof_and_empty_chunks_do_not_emit_phantom_rows() {
+        let data = b"1,2\r\n3,4\r\n";
+        let rows = decode(FormatFamily::Csv, &[data]).unwrap();
+        assert_eq!(rows.len(), 2);
+        for split in 0..=data.len() {
+            assert_eq!(
+                decode(FormatFamily::Csv, &[&data[..split], b"", &data[split..]]).unwrap(),
+                rows,
+                "split {split}"
+            );
+        }
+    }
+
+    #[test]
+    fn values_block_and_hash_comments_ignore_parentheses() {
+        let rows = decode(
+            FormatFamily::SqlValues,
+            &[b"(1 /* ) /* nested ) */ */, 2), (3 # )\n, 4)"],
+        )
+        .unwrap();
+        assert_eq!(
+            rows,
+            [
+                InputRecord::Text("(1 /* ) /* nested ) */ */, 2)".into()),
+                InputRecord::Text("(3 # )\n, 4)".into()),
+            ]
+        );
+        // `/*/` must not prematurely close the block comment.
+        assert_eq!(
+            decode(FormatFamily::SqlValues, &[b"(1 /*/ ) */)"]).unwrap(),
+            [InputRecord::Text("(1 /*/ ) */)".into())]
         );
     }
 

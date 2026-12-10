@@ -1149,6 +1149,8 @@ impl AtomicCatalog {
     }
     fn plan_columns(
         &self,
+        snapshot: &CatalogSnapshot,
+        db: DatabaseId,
         before: &Entry,
         commands: &[ChangeCommand],
     ) -> Result<ColumnCommandsPlan> {
@@ -1306,6 +1308,21 @@ impl AtomicCatalog {
         def.storage.database_name = Arc::clone(&before.table.storage.database_name);
         def.storage.table_id = before.table.storage.table_id;
         def.name = before.table.name.clone();
+        crate::constraints::link_constraints(snapshot, db, &mut def)?;
+        if let CreateTableBody::Columns { constraints, .. } = &mut create.body {
+            for (constraint, bound) in constraints
+                .iter_mut()
+                .filter_map(|constraint| match &mut constraint.kind {
+                    TableConstraintKind::ForeignKey(key) => Some(key),
+                    _ => None,
+                })
+                .zip(&def.constraints.foreign_keys)
+            {
+                constraint.references = bound.parent.clone();
+                constraint.referenced_uuid = bound.parent_uuid;
+                constraint.referenced_columns = bound.parent_columns.clone();
+            }
+        }
         def.storage.metadata_revision = new_uuid()?;
         let sql = format!(
             "{}\n-- revision: {}\n",
@@ -1331,7 +1348,7 @@ impl AtomicCatalog {
             .tables
             .get(&(db, name.to_ascii_lowercase()))
             .ok_or_else(|| Error::new(ErrorCode::UnknownTable, format!("Unknown table {name}")))?;
-        self.plan_columns(entry, commands)
+        self.plan_columns(&snapshot, db, entry, commands)
     }
     pub fn alter_columns(
         &self,
@@ -1353,7 +1370,7 @@ impl AtomicCatalog {
             snapshot.state.tables.get(&key).ok_or_else(|| {
                 Error::new(ErrorCode::UnknownTable, format!("Unknown table {name}"))
             })?;
-        let plan = self.plan_columns(entry, commands)?;
+        let plan = self.plan_columns(&snapshot, db, entry, commands)?;
         if let Err(error) = prepare(&entry.table, &plan) {
             let _ = self.prepare();
             return Err(error);
@@ -2147,7 +2164,8 @@ impl TemporaryCatalog {
             .tables
             .get(&name.to_ascii_lowercase())
             .ok_or_else(|| Error::new(ErrorCode::UnknownTable, format!("Unknown table {name}")))?;
-        catalog.plan_columns(entry, commands)
+        let snapshot = catalog.snapshot(DatabaseId::DEFAULT, self);
+        catalog.plan_columns(&snapshot, DatabaseId::DEFAULT, entry, commands)
     }
 
     pub fn create_table(
@@ -2253,7 +2271,8 @@ impl TemporaryCatalog {
                 format!("Unknown temporary table {name}"),
             )
         })?;
-        let plan = catalog.plan_columns(entry, commands)?;
+        let snapshot = catalog.snapshot(DatabaseId::DEFAULT, self);
+        let plan = catalog.plan_columns(&snapshot, DatabaseId::DEFAULT, entry, commands)?;
         prepare(&entry.table, &plan)?;
         let def = plan.def;
         Arc::make_mut(&mut self.tables).insert(

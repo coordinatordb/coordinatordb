@@ -194,7 +194,7 @@ fn ensure_supported(ty: &DataType) -> Result<()> {
         DataType::Nullable(inner) | DataType::LowCardinality(inner) | DataType::Array(inner) => {
             ensure_supported(inner)
         }
-        DataType::Tuple(def) => {
+        DataType::Tuple(def) | DataType::Nested(def) => {
             for element in &def.elements {
                 ensure_supported(element)?;
             }
@@ -488,6 +488,16 @@ fn random_column(
                 offset += length;
             }
         }
+        DataType::Nested(def) => {
+            return random_column(
+                &DataType::array(DataType::Tuple(Arc::clone(def))),
+                rows,
+                rng,
+                max_string,
+                max_array,
+                null_threshold,
+            );
+        }
         DataType::Tuple(def) => {
             let elements = def
                 .elements
@@ -720,5 +730,39 @@ mod tests {
         };
         assert_eq!(bytes.len(), 17);
         assert!(bytes.iter().all(|byte| (32..=126).contains(byte)));
+    }
+
+    #[test]
+    fn nested_inside_composite_types_and_random_schemas_are_supported() {
+        struct Seed(u64);
+        impl TableFunctionBindContext for Seed {
+            fn schema_seed(&self) -> u64 {
+                self.0
+            }
+        }
+
+        let function = crate::FunctionRegistry::builtins()
+            .resolve_table("generateRandom", 1)
+            .unwrap();
+        let structure = TableFunctionArgument {
+            data_type: DataType::String,
+            constant: true,
+            value: Some(Value::string(
+                "a Array(Nested(x Int32, y String)), b Tuple(Nested(k UInt8))",
+            )),
+            kind: TableFunctionArgumentKind::Expression,
+        };
+        let bound = function
+            .bind("generateRandom", &[structure], &Seed(0))
+            .unwrap();
+        assert_eq!(bound.columns.len(), 2);
+
+        let unseeded = crate::FunctionRegistry::builtins()
+            .resolve_table("generateRandom", 0)
+            .unwrap();
+        for seed in 0..32 {
+            let bound = unseeded.bind("generateRandom", &[], &Seed(seed)).unwrap();
+            assert!(!bound.columns.is_empty(), "seed {seed}");
+        }
     }
 }

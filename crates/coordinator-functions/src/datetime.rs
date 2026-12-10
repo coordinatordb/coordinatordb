@@ -119,7 +119,7 @@ pub(crate) fn parts_number(ty: &DataType, integer: i64, zone: &TimeZone) -> Resu
     }
 }
 
-pub(super) fn integer(value: &Value) -> i128 {
+pub(crate) fn integer(value: &Value) -> i128 {
     match value {
         Value::UInt64(value) => i128::from(*value),
         Value::Int64(value) => i128::from(*value),

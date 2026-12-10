@@ -273,6 +273,11 @@ impl NodeCoordinator {
             let current_db = local.current_database().to_owned();
             let route =
                 classify_statement(stmt, &current_db, |name| local.has_temporary_object(name))?;
+            if !matches!(route, RoutePlan::LocalOnly) {
+                // Enforce session RBAC before forwarding any write/DML/DDL to remote shards
+                // that authenticate with the privileged inter-node secret.
+                local.authorize_statement(stmt)?;
+            }
             last_result = match route {
                 RoutePlan::LocalOnly => local.query_local(stmt_sql, settings)?,
                 RoutePlan::DdlBroadcast {
@@ -334,13 +339,15 @@ impl NodeCoordinator {
             return Ok(StreamingInsertTarget::Local);
         }
         let current_db = local.current_database().to_owned();
-        let Some((target_db, table)) =
+        let Some((stmt, target_db, table)) =
             extract_streaming_insert_target(prefix, format, &current_db, |name| {
                 local.has_temporary_object(name)
             })
         else {
             return Ok(StreamingInsertTarget::Local);
         };
+        // Enforce INSERT privilege before routing streaming data to a remote shard.
+        local.authorize_statement(&stmt)?;
 
         let candidates = self.select_insert_targets()?;
         let mut create_sql_cache: Option<String> = None;
@@ -1333,5 +1340,98 @@ mod tests {
         let targets = coord.select_insert_targets().unwrap();
         assert_eq!(targets.len(), 1);
         assert!(matches!(&targets[0], InsertCandidate::Remote(m) if m.endpoint.id == "node-2"));
+    }
+
+    #[test]
+    fn unauthorized_writes_are_rejected_before_contacting_remote_shards() {
+        struct DeniedLocal;
+        impl LocalExecutor for DeniedLocal {
+            fn current_database(&self) -> &str {
+                "default"
+            }
+            fn has_temporary_object(&self, _name: &str) -> bool {
+                false
+            }
+            fn authorize_statement(
+                &self,
+                _statement: &coordinator_sql::Statement,
+            ) -> Result<(), Error> {
+                Err(Error::new(ErrorCode::AccessDenied, "denied"))
+            }
+            fn query_local(
+                &mut self,
+                _sql: &str,
+                _settings: &[Setting],
+            ) -> Result<QueryResult, Error> {
+                panic!("unauthorized statement must not execute locally or remotely")
+            }
+            fn insert_local_tsv(
+                &mut self,
+                _prefix: &str,
+                _tsv_bytes: &[u8],
+                _settings: &[Setting],
+            ) -> Result<(), Error> {
+                panic!("unauthorized statement must not execute locally or remotely")
+            }
+        }
+
+        let cfg = ClusterConfig {
+            self_node: SelfNodeConfig {
+                id: "node-1".into(),
+                max_disk_usage_percent: 50, // local excluded -> remote shard would be chosen
+                ..SelfNodeConfig::default()
+            },
+            placement: PlacementKind::MostFree,
+            health_interval_ms: 60_000,
+            remote_shards: vec![RemoteShardConfig {
+                id: "node-2".into(),
+                primary: endpoint("node-2", 90),
+                replicas: Vec::new(),
+            }],
+            ..ClusterConfig::default()
+        };
+        let transport = MockTransport::new(vec![(
+            "node-2",
+            MockNodeBehavior {
+                status: Ok(NodeStatusInfo {
+                    free_bytes: 800,
+                    total_bytes: 1000,
+                    readonly: false,
+                    node_id: "node-2".into(),
+                    server_version: "0.1.8".into(),
+                }),
+                query_rows: Ok(Vec::new()),
+            },
+        )]);
+        let coord = NodeCoordinator::start(
+            cfg,
+            "0.1.8",
+            Arc::clone(&transport) as Arc<dyn NodeTransport>,
+            Arc::new(MockDisk(DiskSpace {
+                free: 400,
+                total: 1000,
+            })),
+            noop_log(),
+        );
+        coord.probe_all_nodes();
+
+        let mut local = DeniedLocal;
+        for sql in [
+            "INSERT INTO items VALUES (1)",
+            "DELETE FROM items WHERE id = 1",
+            "UPDATE items SET id = 2 WHERE id = 1",
+        ] {
+            let err = coord.execute_query(&mut local, sql, &[]).unwrap_err();
+            assert_eq!(err.error_code(), ErrorCode::AccessDenied, "{sql}");
+        }
+        let stream_err = coord
+            .begin_streaming_insert(&mut local, "INSERT INTO items", "TSV", &[])
+            .err()
+            .expect("streaming insert must be denied");
+        assert_eq!(stream_err.error_code(), ErrorCode::AccessDenied);
+        assert!(
+            transport.calls.lock().unwrap().is_empty(),
+            "remote shards must never be contacted for unauthorized writes"
+        );
     }
 }

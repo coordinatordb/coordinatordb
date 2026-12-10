@@ -533,9 +533,9 @@ fn compare_ints(a: Int, b: Int) -> Ordering {
 
 /** The order of the integer `i` to the float `f` by their exact values, `None` when `f` is NaN. */
 fn compare_int_float(i: Int, f: f64) -> Option<Ordering> {
-    // 2^256 and -2^255 bound every integer of every family.
-    const ABOVE: f64 = 1.157_920_892_373_162e77;
-    const BELOW: f64 = -5.789_604_461_865_809e76;
+    // 2^256 and -2^255 bound every integer of every family (exact IEEE-754 powers of two).
+    const ABOVE: f64 = f64::from_bits(0x4FF0_0000_0000_0000);
+    const BELOW: f64 = f64::from_bits(0xCFE0_0000_0000_0000);
     if f.is_nan() {
         return None;
     }

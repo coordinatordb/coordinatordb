@@ -797,13 +797,120 @@ pub fn scalar_subquery_refs(expr: &EvalExpr) -> Vec<SubqueryId> {
     ids
 }
 
-/** Move the selected register references by `amount`, leaving every other column untouched. */
+/**
+ * Move the selected outer register references by `amount`, leaving every other column and
+ * every lambda parameter untouched.
+ */
 pub fn shift_columns(expr: &mut EvalExpr, columns: &[usize], amount: usize) {
-    replace_columns(expr, &mut |index| {
-        columns
-            .contains(&index)
-            .then(|| EvalExpr::Column(index.wrapping_add(amount)))
-    });
+    shift_columns_below(expr, columns, amount, usize::MAX);
+}
+
+fn shift_columns_below(expr: &mut EvalExpr, columns: &[usize], amount: usize, limit: usize) {
+    use EvalExpr as E;
+    let shift = |expr: &mut E| shift_columns_below(expr, columns, amount, limit);
+    match expr {
+        E::Column(index) => {
+            if *index < limit && columns.contains(index) {
+                *index = index.wrapping_add(amount);
+            }
+        }
+        E::Literal(_) | E::Now(_) | E::ScalarSubquery(_) | E::Exists { .. } => {}
+        E::Unary { operand, .. }
+        | E::Cast { operand, .. }
+        | E::Subcolumn { operand, .. }
+        | E::IsNull(operand)
+        | E::NotNull(operand) => shift(operand),
+        E::Arith { left, right, .. }
+        | E::Concat { left, right }
+        | E::Compare { left, right, .. }
+        | E::NullIf { left, right, .. }
+        | E::And(left, right)
+        | E::Or(left, right) => {
+            shift(left);
+            shift(right);
+        }
+        E::Logic { args, .. } | E::Coalesce(args) | E::Array(args) | E::Tuple(args) => {
+            for arg in args {
+                shift(arg);
+            }
+        }
+        E::Between {
+            subject, low, high, ..
+        } => {
+            shift(subject);
+            shift(low);
+            shift(high);
+        }
+        E::InList { subject, items, .. } => {
+            shift(subject);
+            for item in items {
+                shift(item);
+            }
+        }
+        E::InSubquery { subject, .. } => shift(subject),
+        E::InSubqueryRow { subjects, .. } => {
+            for subject in subjects {
+                shift(subject);
+            }
+        }
+        E::Case {
+            operand,
+            whens,
+            else_expr,
+            ..
+        } => {
+            if let Some(operand) = operand {
+                shift(operand);
+            }
+            for when in whens {
+                shift(&mut when.when);
+                shift(&mut when.then);
+            }
+            if let Some(otherwise) = else_expr {
+                shift(otherwise);
+            }
+        }
+        E::Like {
+            subject,
+            pattern,
+            escape,
+            ..
+        } => {
+            shift(subject);
+            shift(pattern);
+            if let Some(escape) = escape {
+                shift(escape);
+            }
+        }
+        E::Func { args, .. } => {
+            for arg in args {
+                shift(arg);
+            }
+        }
+        E::HigherOrderFunc { args, lambdas, .. } => {
+            for arg in args {
+                shift(arg);
+            }
+            for lambda in lambdas {
+                // A non-capturing lambda references only its own parameters; a capturing
+                // lambda references outer registers strictly below `parameter_base`.
+                if lambda.captures {
+                    shift_columns_below(
+                        &mut lambda.body,
+                        columns,
+                        amount,
+                        limit.min(lambda.parameter_base),
+                    );
+                }
+            }
+        }
+        E::Map(entries) => {
+            for (key, value) in entries {
+                shift(key);
+                shift(value);
+            }
+        }
+    }
 }
 
 /** Substitute register references in an expression, leaving other nodes intact. */

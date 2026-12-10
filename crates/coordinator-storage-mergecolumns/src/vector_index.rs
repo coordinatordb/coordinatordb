@@ -8,8 +8,8 @@ use coordinator_types::{
 };
 use usearch::{Index, IndexOptions, MetricKind, ScalarKind};
 
-const MAGIC: &[u8; 4] = b"CVI\x02";
-const HEADER: usize = 40;
+const MAGIC: &[u8; 4] = b"CVI\x03";
+const HEADER: usize = 44;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VectorScalar {
@@ -97,6 +97,7 @@ pub(crate) struct VectorBuilder {
     scalar: VectorScalar,
     index: Index,
     exact: Vec<u8>,
+    row_ids: Vec<u64>,
     rows: u64,
 }
 
@@ -114,11 +115,17 @@ impl VectorBuilder {
             scalar: VectorScalar::from_data_type(data_type)?,
             index,
             exact: Vec::new(),
+            row_ids: Vec::new(),
             rows: 0,
         })
     }
 
     pub fn push(&mut self, row: u64, value: &Value) -> Result<()> {
+        if self.row_ids.last().is_some_and(|&last| row <= last) {
+            return Err(Error::internal(
+                "duplicate or unordered row in vector index block",
+            ));
+        }
         let Value::Array(elements) = value else {
             return Err(Error::new(
                 ErrorCode::IllegalTypeOfArgument,
@@ -165,6 +172,7 @@ impl VectorBuilder {
             .rows
             .checked_add(1)
             .ok_or_else(|| Error::internal("vector index row count overflow"))?;
+        self.row_ids.push(row);
         self.exact.extend(exact);
         Ok(())
     }
@@ -185,10 +193,28 @@ impl VectorBuilder {
                 "vector index exact payload has the wrong size",
             ));
         }
-        let mut bytes = header(self.def, self.scalar, graph.len() as u64, self.rows);
-        bytes.reserve(graph.len() + self.exact.len());
+        let first_row = self.row_ids.first().copied().unwrap_or(0);
+        let sparse = self
+            .row_ids
+            .last()
+            .is_some_and(|&last| last - first_row + 1 != self.rows);
+        let row_bytes = if sparse { self.row_ids.len() * 8 } else { 0 };
+        let mut bytes = header(
+            self.def,
+            self.scalar,
+            sparse,
+            graph.len() as u64,
+            self.rows,
+            first_row,
+        );
+        bytes.reserve(graph.len() + self.exact.len() + row_bytes);
         bytes.extend(graph);
         bytes.extend(self.exact);
+        if sparse {
+            for row in self.row_ids {
+                bytes.extend(row.to_le_bytes());
+            }
+        }
         Ok(bytes)
     }
 }
@@ -197,6 +223,9 @@ pub(crate) struct LoadedVectorIndex {
     def: VectorIndexDef,
     scalar: VectorScalar,
     rows: u64,
+    first_row: u64,
+    /** Stored only when deleted rows leave gaps in the block's physical row range. */
+    row_ids: Option<Arc<[u64]>>,
     graph: Arc<[u8]>,
     exact: Arc<[u8]>,
 }
@@ -204,23 +233,65 @@ pub(crate) struct LoadedVectorIndex {
 impl LoadedVectorIndex {
     pub fn load(def: VectorIndexDef, data_type: &DataType, bytes: &[u8]) -> Result<Self> {
         let scalar = VectorScalar::from_data_type(data_type)?;
-        let (rows, graph_len) = check_header(def, scalar, bytes)?;
+        let (rows, graph_len, first_row, sparse) = check_header(def, scalar, bytes)?;
         let graph_end = HEADER
             .checked_add(graph_len)
             .ok_or_else(|| Error::format("vector index graph payload overflows its address"))?;
         if graph_end > bytes.len() {
             return Err(Error::format("vector index graph payload is truncated"));
         }
-        let exact = &bytes[graph_end..];
-        if exact.len() != exact_len(rows, def.dimensions, scalar)? {
+        let exact_bytes = exact_len(rows, def.dimensions, scalar)?;
+        let exact_end = graph_end
+            .checked_add(exact_bytes)
+            .ok_or_else(|| Error::format("vector index exact payload overflows its address"))?;
+        if exact_end > bytes.len() {
             return Err(Error::format(
                 "vector index exact payload does not match its dimensions and rows",
             ));
         }
+        let exact = &bytes[graph_end..exact_end];
+        let trailing = &bytes[exact_end..];
+        let row_ids = if sparse {
+            let expected_ids = usize::try_from(
+                rows.checked_mul(8)
+                    .ok_or_else(|| Error::format("vector index row-id payload size overflow"))?,
+            )
+            .map_err(|_| Error::format("vector index row-id payload is too large"))?;
+            if trailing.len() != expected_ids {
+                return Err(Error::format(
+                    "vector index row-id payload does not match its row count",
+                ));
+            }
+            let mut ids = Vec::with_capacity(rows as usize);
+            for chunk in trailing.chunks_exact(8) {
+                let row = u64::from_le_bytes(chunk.try_into().expect("eight bytes"));
+                if ids.last().is_some_and(|&last| row <= last) {
+                    return Err(Error::format(
+                        "duplicate or unordered row in vector index payload",
+                    ));
+                }
+                ids.push(row);
+            }
+            if ids.first().copied() != Some(first_row) {
+                return Err(Error::format(
+                    "vector index first row does not match its row-id payload",
+                ));
+            }
+            Some(Arc::from(ids))
+        } else {
+            if !trailing.is_empty() {
+                return Err(Error::format(
+                    "vector index exact payload does not match its dimensions and rows",
+                ));
+            }
+            None
+        };
         let loaded = Self {
             def,
             scalar,
             rows,
+            first_row,
+            row_ids,
             graph: Arc::from(&bytes[HEADER..graph_end]),
             exact: Arc::from(exact),
         };
@@ -235,7 +306,12 @@ impl LoadedVectorIndex {
     }
 
     pub fn memory_usage(&self) -> usize {
-        self.graph.len() + self.exact.len()
+        self.graph.len()
+            + self.exact.len()
+            + self
+                .row_ids
+                .as_ref()
+                .map_or(0, |ids| std::mem::size_of_val(ids.as_ref()))
     }
 
     pub fn rows(&self) -> u64 {
@@ -286,6 +362,25 @@ impl LoadedVectorIndex {
                 distance: f64::from(distance),
             })
             .collect())
+    }
+
+    /** Rescore one physical row address with the arithmetic selected once for this block. */
+    pub fn distance_for_row(&self, row: u64, query: &[f64], single: bool) -> Result<f64> {
+        let ordinal = match &self.row_ids {
+            Some(ids) => ids
+                .binary_search(&row)
+                .map(|index| index as u64)
+                .map_err(|_| {
+                    Error::format("vector index candidate is outside its exact payload")
+                })?,
+            None => row
+                .checked_sub(self.first_row)
+                .filter(|&index| index < self.rows)
+                .ok_or_else(|| {
+                    Error::format("vector index candidate is outside its exact payload")
+                })?,
+        };
+        self.distance(ordinal, query, single)
     }
 
     /** Rescore one block-local row with the arithmetic selected once for this block. */
@@ -414,7 +509,14 @@ fn options(def: VectorIndexDef) -> IndexOptions {
     }
 }
 
-fn header(def: VectorIndexDef, scalar: VectorScalar, graph_len: u64, rows: u64) -> Vec<u8> {
+fn header(
+    def: VectorIndexDef,
+    scalar: VectorScalar,
+    sparse: bool,
+    graph_len: u64,
+    rows: u64,
+    first_row: u64,
+) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(HEADER);
     bytes.extend(MAGIC);
     bytes.push(match def.metric {
@@ -431,24 +533,33 @@ fn header(def: VectorIndexDef, scalar: VectorScalar, graph_len: u64, rows: u64) 
         VectorQuantization::B1 => 6,
     });
     bytes.push(scalar.tag());
-    bytes.push(0);
+    bytes.push(u8::from(sparse));
     bytes.extend(def.dimensions.to_le_bytes());
     bytes.extend(def.connectivity.to_le_bytes());
     bytes.extend(def.expansion_add.to_le_bytes());
     bytes.extend(graph_len.to_le_bytes());
     bytes.extend(rows.to_le_bytes());
-    bytes.extend([0; 4]);
+    bytes.extend(first_row.to_le_bytes());
     bytes
 }
 
-fn check_header(def: VectorIndexDef, scalar: VectorScalar, bytes: &[u8]) -> Result<(u64, usize)> {
+fn check_header(
+    def: VectorIndexDef,
+    scalar: VectorScalar,
+    bytes: &[u8],
+) -> Result<(u64, usize, u64, bool)> {
     if bytes.len() < HEADER || &bytes[..4] != MAGIC {
         return Err(Error::format("invalid vector index header"));
     }
-    if VectorScalar::from_tag(bytes[6])? != scalar || bytes[7] != 0 || bytes[36..HEADER] != [0; 4] {
+    let sparse = match bytes[7] {
+        0 => false,
+        1 => true,
+        _ => return Err(Error::format("vector index scalar metadata is invalid")),
+    };
+    if VectorScalar::from_tag(bytes[6])? != scalar {
         return Err(Error::format("vector index scalar metadata is invalid"));
     }
-    let expected = header(def, scalar, 0, 0);
+    let expected = header(def, scalar, sparse, 0, 0, 0);
     if bytes[..20] != expected[..20] {
         return Err(Error::format(
             "vector index parameters do not match its catalog generation",
@@ -456,9 +567,15 @@ fn check_header(def: VectorIndexDef, scalar: VectorScalar, bytes: &[u8]) -> Resu
     }
     let graph_len = u64::from_le_bytes(bytes[20..28].try_into().expect("graph length"));
     let rows = u64::from_le_bytes(bytes[28..36].try_into().expect("row count"));
+    let first_row = u64::from_le_bytes(bytes[36..HEADER].try_into().expect("first row"));
+    if rows == 0 && (sparse || first_row != 0) {
+        return Err(Error::format(
+            "vector index empty-block metadata is invalid",
+        ));
+    }
     let graph_len = usize::try_from(graph_len)
         .map_err(|_| Error::format("vector index graph payload is too large"))?;
-    Ok((rows, graph_len))
+    Ok((rows, graph_len, first_row, sparse))
 }
 
 fn dimension_error(expected: u32, actual: usize) -> Error {
@@ -555,6 +672,46 @@ mod tests {
         wrong_scalar[6] = 1;
         assert_eq!(
             LoadedVectorIndex::load(definition(), &data_type, &wrong_scalar)
+                .err()
+                .unwrap()
+                .error_code(),
+            ErrorCode::FormatError
+        );
+    }
+
+    #[test]
+    fn sparse_physical_row_ids_rescore_exact_vectors() {
+        let data_type = DataType::from_name("Array(Float64)").unwrap();
+        let mut builder = VectorBuilder::new(definition(), &data_type).unwrap();
+        builder.push(40, &array(&[1.0, 2.0])).unwrap();
+        builder.push(43, &array(&[4.0, 6.0])).unwrap();
+        builder.push(50, &array(&[1.0, 5.0])).unwrap();
+        let bytes = builder.finish().unwrap();
+        let loaded = LoadedVectorIndex::load(definition(), &data_type, &bytes).unwrap();
+        assert_eq!(loaded.rows(), 3);
+        assert_eq!(
+            loaded.distance_for_row(40, &[1.0, 2.0], false).unwrap(),
+            0.0
+        );
+        assert_eq!(
+            loaded.distance_for_row(43, &[1.0, 2.0], false).unwrap(),
+            5.0
+        );
+        assert_eq!(
+            loaded.distance_for_row(50, &[1.0, 2.0], false).unwrap(),
+            3.0
+        );
+        assert_eq!(
+            loaded
+                .distance_for_row(41, &[1.0, 2.0], false)
+                .unwrap_err()
+                .error_code(),
+            ErrorCode::FormatError
+        );
+        let mut truncated = bytes;
+        truncated.pop();
+        assert_eq!(
+            LoadedVectorIndex::load(definition(), &data_type, &truncated)
                 .err()
                 .unwrap()
                 .error_code(),

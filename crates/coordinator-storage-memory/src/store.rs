@@ -131,6 +131,7 @@ impl MemTable {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         if let Some((uuid, manager)) = target {
+            manager.invalidate_index(uuid);
             manager.publish_versions([(uuid, Arc::clone(version))]);
         }
     }
@@ -286,6 +287,7 @@ impl MemTable {
                     observer.reached(name, Point::Appended);
                 }
             })?;
+            persistence.last_commit = sequence;
             if let Some(observer) = observer {
                 observer.reached(name, Point::Synced);
             }
@@ -347,12 +349,9 @@ impl MemTable {
         Ok(())
     }
 
-    /** Apply an ordinary frame after all earlier constraint groups were recovered. */
+    /** Apply an ordinary frame in strict sequence order relative to recovered snapshots and groups. */
     pub fn recover_ordinary_change(&self, commit: u64, change: &VersionChange) -> Result<()> {
         let mut state = self.lock_commit();
-        if state.sequence >= commit {
-            return Ok(());
-        }
         let expected = state
             .sequence
             .checked_add(1)
@@ -372,11 +371,12 @@ impl MemTable {
         self.lock_commit().sequence
     }
 
-    /** Match the writer to the complete prefix left by tail recovery. */
-    pub fn set_recovered_offset(&self, offset: u64) {
+    /** Match the writer to the complete prefix and highest commit left by tail recovery. */
+    pub fn set_recovered_offset(&self, offset: u64, last_commit: u64) {
         let mut state = self.lock_commit();
         if let Some(persistence) = &mut state.persistence {
             persistence.offset = offset;
+            persistence.last_commit = last_commit;
         }
     }
 
@@ -386,7 +386,11 @@ impl MemTable {
         if state.sequence >= commit {
             return Ok(());
         }
-        if state.sequence + 1 != commit {
+        let expected = state
+            .sequence
+            .checked_add(1)
+            .ok_or_else(|| Error::format("Memory journal commit sequence overflows"))?;
+        if expected != commit {
             return Err(Error::format(
                 "Memory constraint group commit is out of sequence",
             ));

@@ -796,7 +796,11 @@ impl<'a> PartsCursor<'a> {
             point_suffix,
             &self.schema,
         );
-        if let Some(leading) = leading {
+        if let Some(leading) = leading
+            && stages.len() == 1
+            && stages[0].positions.len() > 1
+            && stages[0].positions.contains(&leading)
+        {
             stages[0].positions.retain(|&position| position != leading);
             stages.insert(0, ReadStage::payload(vec![leading], 0));
         }
@@ -1084,25 +1088,35 @@ fn prepare_granule(
                 .iter()
                 .position(|column| column.position == rank.leading)
             {
-                Column::new(Arc::clone(&scan.values[i])).selected(selection.clone())
+                Some(Column::new(Arc::clone(&scan.values[i])).selected(selection.clone()))
             } else if let Some((_, value)) = scan
                 .columns
                 .constants
                 .iter()
                 .find(|(position, _)| *position == rank.leading)
             {
-                Column::constant(
+                Some(Column::constant(
                     block_schema.types()[rank.leading].clone(),
                     value.clone(),
                     rows,
-                )
+                ))
+            } else if scan
+                .columns
+                .computed
+                .iter()
+                .any(|(position, _)| *position == rank.leading)
+            {
+                // A computed default column on an old part is materialized by `scan_block`.
+                None
             } else {
                 return Err(coordinator_types::Error::internal(
                     "missing leading sort column",
                 ));
             };
-            let matching = rank.visitor.leading_rows(&column, rank.threshold)?;
-            selection = selection.select(&matching, physical);
+            if let Some(column) = column {
+                let matching = rank.visitor.leading_rows(&column, rank.threshold)?;
+                selection = selection.select(&matching, physical);
+            }
         }
         if let Some(expr) = &scan.stages[stage].predicate {
             let rows = selection.len(physical);
@@ -2510,8 +2524,7 @@ impl VectorMorsels {
                     "HNSW candidate is outside its index block",
                 ));
             }
-            let local = candidate.row - first_row;
-            let exact = match graph.distance(local, &self.reference, single) {
+            let exact = match graph.distance_for_row(candidate.row, &self.reference, single) {
                 Ok(distance) => distance,
                 Err(error) if error.error_code() == coordinator_types::ErrorCode::FormatError => {
                     return Ok(VectorSearch::Exact(granules));

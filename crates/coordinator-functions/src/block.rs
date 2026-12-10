@@ -3,10 +3,10 @@ use std::sync::Arc;
 use coordinator_columns::{Column, ColumnBuffer};
 use coordinator_expr::FnContext;
 use coordinator_types::time::{SECONDS_PER_DAY, days_from_civil, iso_weekday};
-use coordinator_types::{DataType, Result, Value};
+use coordinator_types::{DataType, Error, ErrorCode, Result, Value};
 
 use crate::builtin::Call;
-use crate::datetime::{civil, optional_zone, parts_number, zone_of};
+use crate::datetime::{civil, integer, optional_zone, parts_number, zone_of};
 
 /** Evaluate a contiguous logarithm with the system vector math library. */
 #[cfg(target_os = "macos")]
@@ -643,8 +643,8 @@ pub(crate) fn call(
             if *result == DataType::String
                 && types[0].is_string_or_fixed_string()
                 && let Some(width) = args[1].constant_value().and_then(|value| match value {
-                    Value::UInt64(n) => Some(*n as i64),
-                    Value::Int64(n) => Some(*n),
+                    Value::UInt64(n) => Some(*n),
+                    Value::Int64(n) => Some((*n).max(0) as u64),
                     _ => None,
                 })
                 && let Some(&byte) = match args.get(2) {
@@ -660,7 +660,13 @@ pub(crate) fn call(
                     }
                 } =>
         {
-            let width = width.max(0) as usize;
+            if rows > 0 && width > crate::scalar::string::MAX_PAD_LEN as u64 {
+                return Err(Error::new(
+                    ErrorCode::TooLargeStringSize,
+                    "Too large string size",
+                ));
+            }
+            let width = width as usize;
             let left = name == "left_pad";
             let read = args[0].string_reader();
             let padded = ColumnBuffer::from_string_rows(rows, |row, out| {
@@ -733,6 +739,10 @@ pub(crate) fn call(
                     continue;
                 }
                 match kind {
+                    DataType::Bool => {
+                        let value = args[0].as_u64(row).expect("boolean column");
+                        output.push_bytes(if value != 0 { b"true" } else { b"false" })?;
+                    }
                     DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => {
                         let value = args[0].as_i64(row).expect("signed integer column");
                         output.push_bytes(number.format(value).as_bytes())?;
@@ -852,12 +862,23 @@ pub(crate) fn call(
             Ok(Some(Column::new(Arc::new(output))))
         }
         "to_date" | "to_date32"
-            if args.len() <= 2 && matches!(types[0].remove_nullable(), DataType::DateTime(_)) =>
+            if args.len() <= 2
+                && matches!(
+                    types[0]
+                        .remove_low_cardinality_recursive()
+                        .remove_nullable(),
+                    DataType::DateTime(_)
+                )
+                && !types[1..]
+                    .iter()
+                    .any(|ty| ty.holds_null() || matches!(ty, DataType::LowCardinality(_))) =>
         {
+            let storage = types[0].remove_low_cardinality_recursive();
+            let base = storage.remove_nullable();
             let zone = if args.len() == 2 {
                 optional_zone(call, types, 1)?
             } else {
-                zone_of(&types[0])
+                zone_of(base)
             };
             if *result == DataType::Date
                 && zone.is_utc()
@@ -892,7 +913,7 @@ pub(crate) fn call(
                     output.push_default();
                     continue;
                 };
-                let days = parts_number(&types[0], value, &zone)?.days;
+                let days = parts_number(base, value, &zone)?.days;
                 if date32 {
                     output.push_i64(days.clamp(i64::from(i32::MIN), i64::from(i32::MAX)))?;
                 } else {
@@ -903,15 +924,28 @@ pub(crate) fn call(
         }
         "year" | "quarter" | "month" | "day_of_month" | "day_of_week" | "day_of_year" | "hour"
         | "minute" | "second" | "to_yyyymm" | "to_yyyymmdd" | "to_yyyymmdd_hhmmss" => {
+            let storage = types[0].remove_low_cardinality_recursive();
+            let base = storage.remove_nullable();
+            if !base.is_date_or_date_time()
+                || types[1..]
+                    .iter()
+                    .any(|ty| ty.holds_null() || matches!(ty, DataType::LowCardinality(_)))
+            {
+                return Ok(None);
+            }
             let zone_index = if call.name.as_ref() == "day_of_week" {
                 2
             } else {
                 1
             };
+            if call.name.as_ref() == "day_of_week" && args.len() == 3 && call.constant(2).is_none()
+            {
+                return Ok(None);
+            }
             let zone = if args.len() > zone_index {
                 optional_zone(call, types, zone_index)?
             } else {
-                zone_of(&types[0])
+                zone_of(base)
             };
             let mut output = ColumnBuffer::new(result);
             output.reserve(rows);
@@ -920,7 +954,7 @@ pub(crate) fn call(
                     output.push_default();
                     continue;
                 };
-                let parts = parts_number(&types[0], value, &zone)?;
+                let parts = parts_number(base, value, &zone)?;
                 let date = civil(&parts);
                 let year = date.year as i64;
                 let month = i64::from(date.month);
@@ -966,6 +1000,15 @@ pub(crate) fn call(
         }
         "start_of_day" | "start_of_week" | "start_of_month" | "start_of_quarter"
         | "start_of_year" => {
+            let storage = types[0].remove_low_cardinality_recursive();
+            let base = storage.remove_nullable();
+            if !base.is_date_or_date_time()
+                || types[1..]
+                    .iter()
+                    .any(|ty| ty.holds_null() || matches!(ty, DataType::LowCardinality(_)))
+            {
+                return Ok(None);
+            }
             let zone_index = if call.name.as_ref() == "start_of_week" {
                 2
             } else {
@@ -974,10 +1017,13 @@ pub(crate) fn call(
             let zone = if args.len() > zone_index {
                 optional_zone(call, types, zone_index)?
             } else {
-                zone_of(&types[0])
+                zone_of(base)
             };
             let week_mode = if call.name.as_ref() == "start_of_week" && args.len() > 1 {
-                call.constant(1).and_then(Value::as_i64).unwrap_or_default()
+                let Some(value) = call.constant(1) else {
+                    return Ok(None);
+                };
+                integer(value)
             } else {
                 0
             };
@@ -988,7 +1034,7 @@ pub(crate) fn call(
                     output.push_default();
                     continue;
                 };
-                let parts = parts_number(&types[0], value, &zone)?;
+                let parts = parts_number(base, value, &zone)?;
                 let date = civil(&parts);
                 let days = match call.name.as_ref() {
                     "start_of_day" => parts.days,
@@ -1020,7 +1066,18 @@ pub(crate) fn call(
             }
             Ok(Some(Column::new(Arc::new(output))))
         }
-        "to_unix_timestamp" if args.len() <= 2 && !types[0].is_string_or_fixed_string() => {
+        "to_unix_timestamp"
+            if args.len() <= 2
+                && types[0]
+                    .remove_low_cardinality_recursive()
+                    .remove_nullable()
+                    .is_date_or_date_time()
+                && !types[1..]
+                    .iter()
+                    .any(|ty| ty.holds_null() || matches!(ty, DataType::LowCardinality(_))) =>
+        {
+            let storage = types[0].remove_low_cardinality_recursive();
+            let base = storage.remove_nullable();
             let zone = optional_zone(call, types, 1)?;
             if matches!(types[0], DataType::DateTime(_))
                 && result == &DataType::UInt32
@@ -1042,7 +1099,7 @@ pub(crate) fn call(
                     output.push_default();
                     continue;
                 };
-                let seconds = parts_number(&types[0], value, &zone)?.seconds;
+                let seconds = parts_number(base, value, &zone)?.seconds;
                 output.push_u64(seconds.clamp(0, i64::from(u32::MAX)) as u64)?;
             }
             Ok(Some(Column::new(Arc::new(output))))
@@ -1103,4 +1160,154 @@ fn date_difference(ty: &DataType, unit: &[u8], left: &Column, right: &Column) ->
             ))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use coordinator_columns::{Column, ColumnBuffer};
+    use coordinator_expr::FnContext;
+    use coordinator_types::{ArgType, Collation, DataType, Value};
+
+    use crate::FunctionRegistry;
+
+    struct Ctx;
+    impl FnContext for Ctx {
+        fn now_unix_millis(&self) -> i64 {
+            0
+        }
+        fn random_i64(&mut self) -> i64 {
+            0
+        }
+        fn fill_random(&mut self, buf: &mut [u8]) {
+            buf.fill(0);
+        }
+    }
+
+    fn eval_block(name: &str, arg_types: &[ArgType<'_>], cols: &[Column]) -> Vec<Value> {
+        let reg = FunctionRegistry::builtins();
+        let func = reg.resolve_scalar(name, arg_types.len()).unwrap();
+        let bound = func.bind(name, arg_types, Collation::Binary).unwrap();
+        let rows = cols.first().map_or(0, Column::len);
+        let out = bound
+            .kernel
+            .call_block(cols, rows, &bound.return_type, &mut Ctx)
+            .unwrap();
+        (0..out.len()).map(|row| out.value(row).unwrap()).collect()
+    }
+
+    fn col(ty: &DataType, values: &[Value]) -> Column {
+        let mut buf = ColumnBuffer::new(ty);
+        for v in values {
+            buf.push(v.clone()).unwrap();
+        }
+        Column::new(Arc::new(buf))
+    }
+
+    #[test]
+    fn to_string_block_formats_bool_as_true_and_false() {
+        let bool_ty = DataType::Bool;
+        let nullable_ty = DataType::Bool.make_nullable();
+        assert_eq!(
+            eval_block(
+                "to_string",
+                &[ArgType::column(&bool_ty)],
+                &[col(&bool_ty, &[Value::UInt64(0), Value::UInt64(1)])],
+            ),
+            vec![Value::string("false"), Value::string("true")]
+        );
+        assert_eq!(
+            eval_block(
+                "to_string",
+                &[ArgType::column(&nullable_ty)],
+                &[col(
+                    &nullable_ty,
+                    &[Value::Null, Value::UInt64(1), Value::UInt64(0)]
+                )],
+            ),
+            vec![Value::Null, Value::string("true"), Value::string("false")]
+        );
+    }
+
+    #[test]
+    fn temporal_blocks_handle_nullable_inputs_unsigned_week_mode_and_dynamic_zones() {
+        // 2024-01-03 20:00:00 UTC is Wednesday (day 19725). In Asia/Tokyo (+9h) it is
+        // 2024-01-04 05:00:00 (Thursday, day 19726).
+        let ts = 1_704_312_000u64;
+        let dt_tokyo = DataType::from_name("Nullable(DateTime('Asia/Tokyo'))").unwrap();
+        let dt_col = col(&dt_tokyo, &[Value::UInt64(ts), Value::Null]);
+
+        // to_date and year on Nullable(DateTime('Asia/Tokyo')) preserve timezone and NULL.
+        assert_eq!(
+            eval_block("to_date", &[ArgType::column(&dt_tokyo)], &[dt_col.clone()]),
+            vec![Value::UInt64(19_726), Value::Null]
+        );
+        assert_eq!(
+            eval_block("year", &[ArgType::column(&dt_tokyo)], &[dt_col.clone()]),
+            vec![Value::UInt64(2024), Value::Null]
+        );
+        assert_eq!(
+            eval_block(
+                "day_of_month",
+                &[ArgType::column(&dt_tokyo)],
+                &[dt_col.clone()]
+            ),
+            vec![Value::UInt64(4), Value::Null]
+        );
+
+        // start_of_week with unsigned constant mode 1 starts on Monday (2024-01-01 = 19723),
+        // not Sunday (2023-12-31 = 19722).
+        let date_ty = DataType::Date;
+        let date_col = col(&date_ty, &[Value::UInt64(19_725)]);
+        let mode_val = Value::UInt64(1);
+        let mode_col = Column::constant(DataType::UInt8, mode_val.clone(), 1);
+        assert_eq!(
+            eval_block(
+                "start_of_week",
+                &[
+                    ArgType::column(&date_ty),
+                    ArgType::known(&DataType::UInt8, &mode_val),
+                ],
+                &[date_col, mode_col],
+            ),
+            vec![Value::UInt64(19_723)]
+        );
+
+        // day_of_week with a non-constant timezone column falls back cleanly instead of erroring.
+        let dt_utc = DataType::from_name("DateTime('UTC')").unwrap();
+        let dt_vals = col(&dt_utc, &[Value::UInt64(ts), Value::UInt64(ts)]);
+        let mode_zero = Column::constant(DataType::UInt8, Value::UInt64(0), 2);
+        let tz_col = col(
+            &DataType::String,
+            &[Value::string("UTC"), Value::string("Asia/Tokyo")],
+        );
+        assert_eq!(
+            eval_block(
+                "day_of_week",
+                &[
+                    ArgType::column(&dt_utc),
+                    ArgType::column(&DataType::UInt8),
+                    ArgType::column(&DataType::String),
+                ],
+                &[dt_vals, mode_zero, tz_col],
+            ),
+            vec![Value::UInt64(3), Value::UInt64(4)]
+        );
+
+        // to_unix_timestamp on Nullable(String) parses text rather than failing temporal decode.
+        let nullable_str = DataType::String.make_nullable();
+        let str_col = col(
+            &nullable_str,
+            &[Value::string("2024-01-03 20:00:00"), Value::Null],
+        );
+        assert_eq!(
+            eval_block(
+                "to_unix_timestamp",
+                &[ArgType::column(&nullable_str)],
+                &[str_col]
+            ),
+            vec![Value::UInt64(ts), Value::Null]
+        );
+    }
 }

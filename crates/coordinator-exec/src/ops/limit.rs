@@ -129,6 +129,8 @@ impl RowCursor for LimitCursor<'_> {
             }
             State::HoldBack { held, back, take } => {
                 if *take == Some(0) {
+                    held.clear();
+                    self.held = None;
                     return Ok(None);
                 }
                 let budget = self
@@ -139,16 +141,21 @@ impl RowCursor for LimitCursor<'_> {
                     held.push_back(row);
                     // More than `back` rows held: the oldest is not one of the last `back`.
                     if held.len() as u64 > *back {
-                        if let Some(n) = take {
-                            *n -= 1;
-                        }
                         let row = held.pop_front();
                         budget.shrink(row.as_deref().map_or(0, row_bytes));
+                        if let Some(n) = take {
+                            *n -= 1;
+                            if *n == 0 {
+                                held.clear();
+                                self.held = None;
+                            }
+                        }
                         return Ok(row);
                     }
                 }
                 // The input ended: every held row is one of the last `back`.
                 held.clear();
+                self.held = None;
                 *take = Some(0);
                 Ok(None)
             }
@@ -182,12 +189,33 @@ impl RowCursor for LimitCursor<'_> {
                 );
                 let lo = lo.max(first);
                 let hi = hi.max(lo);
-                rows.truncate((hi - first) as usize);
-                rows.drain(..(lo - first) as usize);
+                let keep_end = (hi - first) as usize;
+                while rows.len() > keep_end {
+                    if let Some(dropped) = rows.pop_back() {
+                        budget.shrink(row_bytes(&dropped));
+                    }
+                }
+                for dropped in rows.drain(..(lo - first) as usize) {
+                    budget.shrink(row_bytes(&dropped));
+                }
+                if rows.is_empty() {
+                    self.held = None;
+                }
                 *state = State::Drain(rows.into_iter());
                 self.next_row(rt)
             }
-            State::Drain(rows) => Ok(rows.next()),
+            State::Drain(rows) => {
+                let row = rows.next();
+                match &row {
+                    Some(row) => {
+                        if let Some(budget) = &mut self.held {
+                            budget.shrink(row_bytes(row));
+                        }
+                    }
+                    None => self.held = None,
+                }
+                Ok(row)
+            }
         }
     }
 }
@@ -464,5 +492,49 @@ mod tests {
         .0
         .unwrap_err();
         assert_eq!(err.error_code(), ErrorCode::UnsupportedFeature);
+    }
+
+    #[test]
+    fn hold_back_and_collect_release_memory_once_drained() {
+        for (limit_bound, offset_bound) in [
+            (known(RowCount::Head(2)), known(RowCount::Tail(2))),
+            (None, known(RowCount::Tail(2))),
+            (known(RowCount::Tail(2)), known(RowCount::Tail(1))),
+            (known(RowCount::Fraction(0.4)), known(RowCount::Head(2))),
+        ] {
+            let cat = CatalogSnapshot::single(coordinator_types::DatabaseId::DEFAULT, vec![]);
+            let plan = Plan {
+                root: PlanNode::SingleRow,
+                result_columns: Vec::new(),
+                result_types: Vec::new(),
+                ctes: Vec::new(),
+                subqueries: Vec::new(),
+                mutates: false,
+                generated: Vec::new(),
+            };
+            let session = coordinator_storage::StorageSession::new(
+                std::sync::Arc::new(coordinator_storage::EngineRegistry::new()),
+                std::sync::Arc::new(coordinator_files::MemFiles::new()),
+            );
+            let env = Env::new(
+                &cat,
+                coordinator_storage::StorageSet { session: &session }.view(),
+                &plan,
+            );
+            let source = CountingSource {
+                pulls: Rc::new(Cell::new(0)),
+                next: 1,
+                last: 5,
+            };
+            let mut cur = limit(
+                env,
+                limit_bound.as_ref(),
+                offset_bound.as_ref(),
+                Box::new(source),
+            );
+            let mut rt = Runtime::new();
+            while cur.next_row(&mut rt).unwrap().is_some() {}
+            assert_eq!(rt.memory().used(), 0);
+        }
     }
 }

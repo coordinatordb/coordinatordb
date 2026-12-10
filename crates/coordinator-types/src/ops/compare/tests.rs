@@ -87,6 +87,25 @@ fn the_kernel_compares_plain_operands_exactly() {
             .unwrap(),
         Value::UInt64(0)
     );
+    let eq = compare(ComparisonOp::Equals, Collation::Binary, "Int256", "Float64").unwrap();
+    let min_i256 = Value::Int256(Box::new(crate::I256::MIN));
+    let exact_min_f64 = Value::Float64(f64::from_bits(0xCFE0_0000_0000_0000));
+    assert_eq!(
+        eq.apply(&[min_i256.clone(), exact_min_f64.clone()])
+            .unwrap(),
+        Value::UInt64(1)
+    );
+    let gt = compare(
+        ComparisonOp::Greater,
+        Collation::Binary,
+        "Int256",
+        "Float64",
+    )
+    .unwrap();
+    assert_eq!(
+        gt.apply(&[min_i256, exact_min_f64]).unwrap(),
+        Value::UInt64(0)
+    );
 }
 
 #[test]

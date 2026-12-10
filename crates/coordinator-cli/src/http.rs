@@ -474,10 +474,18 @@ async fn create_playground_session(
     let existing = headers
         .get("x-coordinatordb-session")
         .and_then(|value| value.to_str().ok());
-    let ticket = existing
-        .and_then(|id| state.playground.attach(id, &credentials.username))
-        .map(Ok)
-        .unwrap_or_else(|| state.playground.create(credentials));
+    let ticket = match existing.and_then(|id| state.playground.attach(id, &credentials.username)) {
+        Some(ticket) => Ok(ticket),
+        None => {
+            let playground = Arc::clone(&state.playground);
+            match tokio::task::spawn_blocking(move || playground.create(credentials)).await {
+                Ok(result) => result,
+                Err(error) => Err(Error::internal(format!(
+                    "Playground session task failed: {error}"
+                ))),
+            }
+        }
+    };
     match ticket {
         Ok(ticket) => {
             let cookie = format!(
@@ -502,7 +510,11 @@ async fn close_playground_session(
     UrlPath(id): UrlPath<String>,
     Extension(credentials): Extension<ConsoleCredentials>,
 ) -> Response {
-    if state.playground.close(&id, &credentials.username) {
+    let playground = Arc::clone(&state.playground);
+    let closed = tokio::task::spawn_blocking(move || playground.close(&id, &credentials.username))
+        .await
+        .unwrap_or(false);
+    if closed {
         Response::new(Body::empty())
     } else {
         text_response(StatusCode::NOT_FOUND, "Playground session not found\n")
@@ -1463,12 +1475,17 @@ fn execute_insert(
         }
     }
     let result = insert_inner(db, prefix, format, &mut input, cancellation);
-    if result.is_err() {
-        db.abort_batch();
-    } else if let Some(nodes) = nodes {
-        nodes.note_local_written_bytes(4096);
+    match result {
+        Ok(written_bytes) => {
+            if let Some(nodes) = nodes {
+                nodes.note_local_written_bytes(written_bytes);
+            }
+        }
+        Err(error) => {
+            db.abort_batch();
+            return Err(error);
+        }
     }
-    result?;
     Ok(WorkerSuccess {
         rows: 0,
         content_type: Format::TSV.content_type(),
@@ -1483,7 +1500,7 @@ fn insert_inner(
     format: &str,
     input: &mut async_mpsc::Receiver<InputEvent>,
     cancellation: &QueryCancellation,
-) -> coordinator::Result<()> {
+) -> coordinator::Result<u64> {
     let mut decoder = InsertDecoder::new(format)?;
     let initial = if decoder.is_binary() {
         db.query_batch_bytes_with_settings(prefix, format, &[], &[], false)
@@ -1497,12 +1514,14 @@ fn insert_inner(
     }
     let mut rows = Vec::new();
     let mut batch_bytes = 0usize;
+    let mut written_bytes = 0u64;
     loop {
         if cancellation.is_cancelled() {
             return Err(cancelled_error());
         }
         match input.blocking_recv() {
             Some(InputEvent::Data(data)) => {
+                written_bytes = written_bytes.saturating_add(data.len() as u64);
                 if decoder.is_binary() {
                     db.query_batch_bytes_with_settings(prefix, format, &data, &[], false)?;
                 } else {
@@ -1534,7 +1553,7 @@ fn insert_inner(
                     )?;
                     flush_insert_rows(db, prefix, format, &[], &mut rows, true)?;
                 }
-                return Ok(());
+                return Ok(written_bytes);
             }
             Some(InputEvent::Failed(error)) => return Err(error),
             None => return Err(cancelled_error()),

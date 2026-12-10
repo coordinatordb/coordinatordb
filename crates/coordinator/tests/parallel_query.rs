@@ -393,6 +393,11 @@ fn a_query_past_its_memory_limit_fails_on_any_number_of_threads() {
                 &format!("SELECT DISTINCT s FROM {t} {settings}"),
                 limit,
             );
+            exceeds(
+                &mut db,
+                &format!("SELECT uniqExact(s) FROM {t} {settings}"),
+                limit,
+            );
         }
     }
     // The limit was the statement's: the next statement runs without it.

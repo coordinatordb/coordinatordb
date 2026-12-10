@@ -46,9 +46,18 @@ impl TableFunction for Values {
             .and_then(|arg| constant_string(arg).ok())
             .and_then(|text| super::structure::parse(&text).ok());
         let row_args = if explicit.is_some() { &args[1..] } else { args };
+        let single_tuple_column = explicit.as_ref().is_some_and(|columns| {
+            columns.len() == 1 && matches!(columns[0].data_type.base(), DataType::Tuple(_))
+        });
         let tuple_rows = row_args
             .first()
-            .is_some_and(|arg| matches!(arg.data_type.base(), DataType::Tuple(_)));
+            .is_some_and(|arg| match arg.data_type.base() {
+                DataType::Tuple(def) if single_tuple_column => {
+                    def.elements.len() == 1 && matches!(def.elements[0].base(), DataType::Tuple(_))
+                }
+                DataType::Tuple(_) => true,
+                _ => false,
+            });
         let mut rows = Vec::with_capacity(row_args.len());
         for arg in row_args {
             let (_, constant, value) = arg.expression().ok_or_else(|| {

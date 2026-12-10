@@ -10,6 +10,7 @@ use coordinator_types::{CastMode, Caster, DataType, Error, ErrorCode, Result};
 
 use crate::bind::expr::bind_ttl_aggregate;
 use crate::bind::{Scope, Source, bind_condition, bind_typed};
+use crate::compile::generated::collect_column_refs;
 use crate::compile::mutation::PlannedRowExpr;
 use crate::plan_ctx::PlanCtx;
 
@@ -95,7 +96,7 @@ pub(crate) fn compile_ttl(ctx: &mut PlanCtx, def: &TableDef) -> Result<PlannedTt
                 TtlAction::Delete { predicate } => PlannedTtlAction::Delete {
                     predicate: predicate
                         .as_ref()
-                        .map(|expr| self::predicate(&scope, ctx, expr))
+                        .map(|expr| self::predicate(&scope, ctx, def, expr))
                         .transpose()?,
                 },
                 TtlAction::Rollup { group_by, set } => {
@@ -184,15 +185,11 @@ fn temporal(
             "{owner} expiration expression must read a table column"
         )));
     }
-    if planned
-        .reads
-        .iter()
-        .any(|&position| !def.stores_column(position))
-    {
-        return Err(invalid(format!(
-            "{owner} expiration expression cannot read a virtual column"
-        )));
-    }
+    reject_virtual_reads(
+        def,
+        &planned.reads,
+        &format!("{owner} expiration expression"),
+    )?;
     Ok(PlannedTemporal {
         expr: planned,
         ty: bound.ty,
@@ -200,11 +197,26 @@ fn temporal(
 }
 
 /** Bind an optional deterministic row predicate. */
-fn predicate(scope: &Scope, ctx: &mut PlanCtx, expr: &Expr) -> Result<PlannedRowExpr> {
+fn predicate(
+    scope: &Scope,
+    ctx: &mut PlanCtx,
+    def: &TableDef,
+    expr: &Expr,
+) -> Result<PlannedRowExpr> {
     let expr = bind_condition(scope, ctx, expr, "TTL WHERE")?;
     reject_subqueries(ctx, "TTL WHERE")?;
     reject_nondeterministic(scope, "TTL WHERE")?;
-    Ok(PlannedRowExpr::of(expr))
+    let planned = PlannedRowExpr::of(expr);
+    reject_virtual_reads(def, &planned.reads, "TTL WHERE")?;
+    Ok(planned)
+}
+
+/** Reject lifecycle expressions that read virtual (`ALIAS`) columns absent from stored rows. */
+fn reject_virtual_reads(def: &TableDef, reads: &[usize], owner: &str) -> Result<()> {
+    if reads.iter().any(|&position| !def.stores_column(position)) {
+        return Err(invalid(format!("{owner} cannot read a virtual column")));
+    }
+    Ok(())
 }
 
 /** Reject a lifecycle expression that would need an external subquery result. */
@@ -284,11 +296,14 @@ fn rollup_assignments(
     if assignments.is_empty() {
         return Err(invalid("TTL GROUP BY requires at least one SET assignment"));
     }
-    let primary = def
+    // Reject every sorting key column, not just the primary key prefix: rollup output is
+    // emitted after kept rows in its group, so rewriting a sorting-key suffix would break
+    // merged part ordering.
+    let sorting_key = def
         .storage
         .sorting_key
         .as_ref()
-        .map(|key| key.primary())
+        .map(|key| key.columns.as_slice())
         .unwrap_or(&[]);
     let mut seen = HashSet::new();
     let mut out = Vec::with_capacity(assignments.len());
@@ -308,9 +323,9 @@ fn rollup_assignments(
                 "TTL SET assigns column {name} more than once"
             )));
         }
-        if primary.contains(&position) {
+        if sorting_key.contains(&position) {
             return Err(invalid(format!(
-                "TTL SET cannot assign primary-key column {name}"
+                "TTL SET cannot assign sorting key column {name}"
             )));
         }
         if !def.stores_column(position) {
@@ -321,6 +336,14 @@ fn rollup_assignments(
         let (call, result) = bind_ttl_aggregate(scope, ctx, expr)?;
         reject_subqueries(ctx, "TTL SET")?;
         reject_nondeterministic(scope, "TTL SET")?;
+        let mut reads = Vec::new();
+        for arg in &call.args {
+            collect_column_refs(arg, &mut reads);
+        }
+        if let Some(filter) = &call.filter {
+            collect_column_refs(filter, &mut reads);
+        }
+        reject_virtual_reads(def, &reads, "TTL SET")?;
         Caster::new(&result, &def.columns[position].data_type, CastMode::Cast)?;
         out.push((position, call));
     }

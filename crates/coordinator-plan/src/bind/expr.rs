@@ -499,11 +499,15 @@ pub(crate) fn aggregate_call(
         });
     }
     let distinct = distinct || modifier_distinct;
+    // Only rewrite `sum(CASE WHEN cond THEN val ELSE 0 END)` to a filtered sum when the
+    // result cannot be NULL: for a Nullable branch, `ELSE 0` yields a non-NULL zero so an
+    // all-false group must return `0` rather than `NULL`.
     if name.eq_ignore_ascii_case("sum")
         && !distinct
         && filter.is_none()
         && params.is_empty()
         && args.len() == 1
+        && !args[0].ty.holds_null()
         && let Some((value, condition)) = conditional_sum_argument(&args[0])
     {
         args[0].expr = value;

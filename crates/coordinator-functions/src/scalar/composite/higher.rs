@@ -352,7 +352,9 @@ fn fold(
     let name = call.name.clone();
     Ok((
         Box::new(move |values, lambdas, regs, ctx| {
-            if values.iter().any(Value::is_null) {
+            // A NULL initial accumulator must still flow into the lambda; only a NULL array
+            // argument short-circuits the fold.
+            if values[..values.len() - 1].iter().any(Value::is_null) {
                 return Ok(Value::Null);
             }
             let mut accumulator = values[values.len() - 1].clone();

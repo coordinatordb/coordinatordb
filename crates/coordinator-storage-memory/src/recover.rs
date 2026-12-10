@@ -246,6 +246,7 @@ fn recover_with_budget(
             path.clone(),
             base.journal,
             len,
+            base.commit,
             files.caches().get::<GroupCommit>(),
         );
         let shared = MemTable::recovered(version, base.commit, persistence);
@@ -259,110 +260,165 @@ fn recover_with_budget(
     result.map_err(|error: Error| error.with_context(context))
 }
 
-/** Replay ordinary frames after the shared constraint-group recovery phase. */
-pub fn recover_tail(
-    files: &dyn FileStore,
-    table: &TableDef,
-    observer: &Option<Arc<dyn Observer>>,
-) -> Result<()> {
-    recover_tail_with_budget(files, table, observer, Budget::default())
+/**
+ * Incremental reader for one table's ordinary journal tail (`memory.bin`).
+ *
+ * Allows recovery to interleave per-table ordinary frames with shared constraint-group frames
+ * in strict commit-sequence order, while preserving bounded parallel frame decoding and
+ * incomplete-tail truncation.
+ */
+pub(crate) struct TailReader {
+    name: String,
+    context: String,
+    file: Box<dyn StoreFile>,
+    shared: Arc<MemTable>,
+    len: u64,
+    offset: u64,
+    valid: u64,
+    last_seen_commit: u64,
+    budget: Budget,
+    exhausted: bool,
 }
 
-fn recover_tail_with_budget(
-    files: &dyn FileStore,
-    table: &TableDef,
-    observer: &Option<Arc<dyn Observer>>,
-    budget: Budget,
-) -> Result<()> {
-    let directory = table_data_path(table.storage.table_id);
-    let path = format!("{directory}/memory.bin");
-    let context = format!("Memory table {} journal {path}", table.name);
-    let result = (|| {
-        let file = files.open(&path)?;
-        let mut header = vec![0; format::BASE_SIZE];
-        file.read_exact_at(&mut header, 0)?;
-        let base = format::read_base(&header, table.storage.table_id)?;
-        let shared = files
-            .caches()
-            .get::<MemoryStore>()
-            .existing(table.storage.table_id)
-            .ok_or_else(|| Error::internal("Memory base was not installed before tail recovery"))?;
-        let len = file.len()?;
-        let mut offset = base.journal;
-        let mut valid = offset;
-        let mut last_seen_commit = base.commit;
-        while offset < len {
-            let mut frames = Vec::new();
-            let mut encoded = 0u64;
-            while offset < len
-                && frames.len() < budget.journal_frames
-                && (frames.is_empty() || encoded < budget.encoded_bytes as u64)
-            {
-                let remaining = len - offset;
-                if remaining < format::FRAME_HEADER_SIZE as u64 {
+impl TailReader {
+    /** Open a table's journal tail immediately after its base snapshot was installed. */
+    pub(crate) fn open(files: &dyn FileStore, table: &TableDef) -> Result<TailReader> {
+        let directory = table_data_path(table.storage.table_id);
+        let path = format!("{directory}/memory.bin");
+        let context = format!("Memory table {} journal {path}", table.name);
+        let result = (|| {
+            let file = files.open(&path)?;
+            let mut header = vec![0; format::BASE_SIZE];
+            file.read_exact_at(&mut header, 0)?;
+            let base = format::read_base(&header, table.storage.table_id)?;
+            let shared = files
+                .caches()
+                .get::<MemoryStore>()
+                .existing(table.storage.table_id)
+                .ok_or_else(|| {
+                    Error::internal("Memory base was not installed before tail recovery")
+                })?;
+            let len = file.len()?;
+            Ok(TailReader {
+                name: table.name.clone(),
+                context: context.clone(),
+                file,
+                shared,
+                len,
+                offset: base.journal,
+                valid: base.journal,
+                last_seen_commit: base.commit,
+                budget: Budget::default(),
+                exhausted: false,
+            })
+        })();
+        result.map_err(|error: Error| error.with_context(context))
+    }
+
+    /**
+     * Replay complete ordinary frames whose commit is strictly less than `limit`, or every
+     * remaining complete frame when `limit` is `None`.
+     */
+    pub(crate) fn replay_before(&mut self, limit: Option<u64>) -> Result<()> {
+        let context = self.context.clone();
+        let result = (|| {
+            while !self.exhausted && self.offset < self.len {
+                let mut frames = Vec::new();
+                let mut encoded = 0u64;
+                let mut hit_limit = false;
+                while self.offset < self.len
+                    && frames.len() < self.budget.journal_frames
+                    && (frames.is_empty() || encoded < self.budget.encoded_bytes as u64)
+                {
+                    let remaining = self.len - self.offset;
+                    if remaining < format::FRAME_HEADER_SIZE as u64 {
+                        self.exhausted = true;
+                        break;
+                    }
+                    let mut prefix = [0u8; format::FRAME_HEADER_SIZE];
+                    self.file.read_exact_at(&mut prefix, self.offset)?;
+                    let frame_len = format::frame_len(&prefix)?;
+                    if frame_len < format::FRAME_HEADER_SIZE as u64 || frame_len > remaining {
+                        self.exhausted = true;
+                        break;
+                    }
+                    let commit =
+                        u64::from_le_bytes(prefix[8..16].try_into().expect("frame header"));
+                    if commit <= self.last_seen_commit {
+                        return Err(Error::format(format!(
+                            "Memory journal commit {commit} does not follow the recovered sequence"
+                        )));
+                    }
+                    if let Some(limit) = limit
+                        && commit >= limit
+                    {
+                        hit_limit = true;
+                        break;
+                    }
+                    self.last_seen_commit = commit;
+                    frames.push(JournalFrame {
+                        offset: self.offset,
+                        len: frame_len,
+                        commit,
+                    });
+                    encoded += frame_len;
+                    self.offset += frame_len;
+                    self.valid = self.offset;
+                }
+                if frames.is_empty() {
                     break;
                 }
-                let mut prefix = [0u8; format::FRAME_HEADER_SIZE];
-                file.read_exact_at(&mut prefix, offset)?;
-                let frame_len = format::frame_len(&prefix)?;
-                if frame_len < format::FRAME_HEADER_SIZE as u64 || frame_len > remaining {
+                let changes = decode_journal(&*self.file, &frames, self.budget.workers)?;
+                for (frame, change) in frames.iter().zip(changes) {
+                    self.shared.recover_ordinary_change(frame.commit, &change)?;
+                }
+                if hit_limit {
                     break;
                 }
-                let commit = u64::from_le_bytes(prefix[8..16].try_into().expect("frame header"));
-                if commit <= last_seen_commit {
-                    return Err(Error::format(format!(
-                        "Memory journal commit {commit} does not follow the recovered sequence"
-                    )));
-                }
-                last_seen_commit = commit;
-                frames.push(JournalFrame {
-                    offset,
-                    len: frame_len,
-                    commit,
-                });
-                encoded += frame_len;
-                offset += frame_len;
-                valid = offset;
             }
-            let changes = decode_journal(&*file, &frames, budget.workers)?;
-            for (frame, change) in frames.iter().zip(changes) {
-                shared.recover_ordinary_change(frame.commit, &change)?;
+            Ok(())
+        })();
+        result.map_err(|error: Error| error.with_context(context))
+    }
+
+    /** Replay all remaining ordinary frames, truncate any incomplete tail, and notify the observer. */
+    pub(crate) fn finish(mut self, observer: &Option<Arc<dyn Observer>>) -> Result<()> {
+        self.replay_before(None)?;
+        let context = self.context.clone();
+        let result = (|| {
+            if self.valid != self.len {
+                self.file.set_len(self.valid)?;
+                self.file.sync()?;
             }
-            if frames.is_empty() {
-                break;
+            self.shared
+                .set_recovered_offset(self.valid, self.last_seen_commit);
+            let current = self.shared.current();
+            if let Some(observer) = observer {
+                let blocks = current
+                    .blocks
+                    .iter()
+                    .map(|block| RecoveredBlock {
+                        id: block.id(),
+                        rows: block.block.rows,
+                        removed: block
+                            .removed
+                            .as_ref()
+                            .map(|mask| mask.iter().collect())
+                            .unwrap_or_default(),
+                    })
+                    .collect::<Vec<_>>();
+                observer.recovered(
+                    &self.name,
+                    self.shared.commit_sequence(),
+                    current.next_block,
+                    &blocks,
+                );
+                observer.reached(&self.name, Point::RecoveryFinished);
             }
-        }
-        if valid != len {
-            file.set_len(valid)?;
-            file.sync()?;
-        }
-        shared.set_recovered_offset(valid);
-        let current = shared.current();
-        if let Some(observer) = observer {
-            let blocks = current
-                .blocks
-                .iter()
-                .map(|block| RecoveredBlock {
-                    id: block.id(),
-                    rows: block.block.rows,
-                    removed: block
-                        .removed
-                        .as_ref()
-                        .map(|mask| mask.iter().collect())
-                        .unwrap_or_default(),
-                })
-                .collect::<Vec<_>>();
-            observer.recovered(
-                &table.name,
-                shared.commit_sequence(),
-                current.next_block,
-                &blocks,
-            );
-            observer.reached(&table.name, Point::RecoveryFinished);
-        }
-        Ok(())
-    })();
-    result.map_err(|error: Error| error.with_context(context))
+            Ok(())
+        })();
+        result.map_err(|error: Error| error.with_context(context))
+    }
 }
 
 #[cfg(test)]
@@ -498,5 +554,180 @@ mod tests {
                 right.block.value(0, 0).unwrap()
             );
         }
+    }
+
+    #[test]
+    fn recovery_interleaves_ordinary_and_group_commits_in_sequence_order() {
+        use std::collections::BTreeMap;
+
+        use coordinator_catalog::{
+            Capabilities, ColumnDef, ConstraintDefs, StorageBinding, TableDef,
+        };
+        use coordinator_columns::ColumnBuffer;
+        use coordinator_files::DiskFiles;
+        use coordinator_types::{DataType, Value};
+
+        use crate::block::BlockSchema;
+        use crate::persistence::Persistence;
+        use crate::store::MemTable;
+        use crate::version::{Version, VersionChange};
+
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "coordinator-memory-interleaved-{}-{}",
+            std::process::id(),
+            coordinator_types::new_uuid().unwrap()
+        )));
+        let files: Arc<dyn FileStore> = Arc::new(DiskFiles::new(&dir.0));
+        let table_def = TableDef {
+            name: "t".into(),
+            columns: vec![ColumnDef::new("k", DataType::Int64)],
+            checks: Vec::new(),
+            constraints: ConstraintDefs::default(),
+            storage: StorageBinding {
+                database_name: Arc::from("default"),
+                metadata_revision: 1,
+                engine: "Memory".into(),
+                capabilities: Capabilities::EMPTY,
+                own_files: true,
+                table_id: 77,
+                clause: None,
+                sorting_key: None,
+                key_error: None,
+                skipping_indexes: Vec::new(),
+                projections: None,
+            },
+        };
+        files
+            .create_dir(&table_data_path(table_def.storage.table_id))
+            .unwrap();
+        let persistence = Persistence::create(&*files, table_def.storage.table_id).unwrap();
+        let shared = Arc::new(MemTable::recovered(Version::default(), 0, persistence));
+        let schema = Arc::new(BlockSchema {
+            names: vec!["k".into()],
+            types: vec![DataType::Int64],
+        });
+
+        let make_add = |base: &Version, value: i64| {
+            let mut next = base.clone();
+            let mut col = ColumnBuffer::new(&DataType::Int64);
+            col.push(Value::Int64(value)).unwrap();
+            let id = next.next_block;
+            next.append(Arc::clone(&schema), vec![col]);
+            let mut change = VersionChange::new(base);
+            change.next_block = next.next_block;
+            change.adds.push(next.blocks.get(id).unwrap().clone());
+            (next, change)
+        };
+
+        // Commit 1 (group): k = 10
+        let base0 = shared.current();
+        let (v1, c1) = make_add(&base0, 10);
+        let mgr = crate::constraints::manager(&*files);
+        MemTable::commit_group(
+            vec![crate::store::GroupWrite {
+                table_id: table_def.storage.table_id,
+                name: table_def.name.clone(),
+                table: Arc::clone(&shared),
+                base: base0,
+                version: Arc::new(v1),
+                change: c1,
+                observer: None,
+            }],
+            |records| mgr.append_for_test(&*files, records),
+        )
+        .unwrap();
+
+        // Commit 2 (ordinary in `memory.bin`): k = 20
+        shared
+            .commit("t", &None, |base| {
+                let (version, change) = make_add(base, 20);
+                Ok(crate::store::Prepared {
+                    version,
+                    change,
+                    value: (),
+                })
+            })
+            .unwrap();
+
+        // Commit 3 (group): k = 30
+        let base2 = shared.current();
+        let (v3, c3) = make_add(&base2, 30);
+        MemTable::commit_group(
+            vec![crate::store::GroupWrite {
+                table_id: table_def.storage.table_id,
+                name: table_def.name.clone(),
+                table: Arc::clone(&shared),
+                base: base2,
+                version: Arc::new(v3),
+                change: c3,
+                observer: None,
+            }],
+            |records| mgr.append_for_test(&*files, records),
+        )
+        .unwrap();
+
+        // Commit 4 (ordinary in `memory.bin`): k = 40
+        shared
+            .commit("t", &None, |base| {
+                let (version, change) = make_add(base, 40);
+                Ok(crate::store::Prepared {
+                    version,
+                    change,
+                    value: (),
+                })
+            })
+            .unwrap();
+
+        // Reopen the same on-disk directory with fresh in-memory caches and recover.
+        drop(shared);
+        drop(mgr);
+        drop(files);
+        let fresh: Arc<dyn FileStore> = Arc::new(DiskFiles::new(&dir.0));
+        recover_table(&*fresh, &table_def, &None).unwrap();
+        let mut tails = BTreeMap::new();
+        tails.insert(
+            table_def.storage.table_id,
+            TailReader::open(&*fresh, &table_def).unwrap(),
+        );
+        crate::constraints::recover_groups(&*fresh, |uuid, commit| {
+            if let Some(tail) = tails.get_mut(&uuid) {
+                tail.replay_before(Some(commit))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        tails
+            .remove(&table_def.storage.table_id)
+            .unwrap()
+            .finish(&None)
+            .unwrap();
+
+        let restored = fresh
+            .caches()
+            .get::<MemoryStore>()
+            .existing(table_def.storage.table_id)
+            .unwrap();
+        assert_eq!(restored.commit_sequence(), 4);
+        let values: Vec<Value> = restored
+            .current()
+            .blocks
+            .iter()
+            .map(|block| block.block.value(0, 0).unwrap())
+            .collect();
+        assert_eq!(
+            values,
+            vec![
+                Value::Int64(10),
+                Value::Int64(20),
+                Value::Int64(30),
+                Value::Int64(40),
+            ]
+        );
     }
 }

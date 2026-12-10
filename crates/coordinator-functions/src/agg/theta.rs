@@ -280,6 +280,9 @@ impl Theta {
         }
         if longs == 3 {
             theta = u64::from_le_bytes(read_array(&mut rest)?);
+            if theta == 0 || theta > MAX_THETA {
+                return Err(super::state::corrupt("invalid theta sketch threshold"));
+            }
         }
         if rest.len() != count * 8 {
             return Err(super::state::corrupt("wrong compact theta sketch length"));
@@ -320,5 +323,19 @@ mod tests {
         let mut merged = Theta::default();
         merged.read(&mut &state[..]).unwrap();
         assert_eq!(merged.size(), 1);
+
+        // A compact theta sketch with theta == 0 must be rejected as corrupt.
+        let mut bad = Vec::new();
+        let mut body = vec![3, 3, 3, 0, 0, 0x1a];
+        body.extend_from_slice(&seed_hash().to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.extend_from_slice(&0u64.to_le_bytes());
+        write_var_uint(body.len() as u64, &mut bad);
+        bad.extend_from_slice(&body);
+        assert_eq!(
+            merged.read(&mut &bad[..]).unwrap_err().error_code(),
+            coordinator_types::ErrorCode::FormatError
+        );
     }
 }

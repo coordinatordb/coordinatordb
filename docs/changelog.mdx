@@ -2,7 +2,7 @@
 title: "Changelog"
 description: "Release notes, engine improvements, SQL additions, and bug fixes for CoordinatorDB."
 language: en
-updatedAt: "2026-12-09T00:00:00Z"
+updatedAt: "2026-12-10T00:00:00Z"
 rss: true
 updatesPerPage: 4
 filterTagMatch: any
@@ -19,6 +19,36 @@ related:
 # Changelog
 
 Track new releases, query engine optimizations, SQL language additions, storage improvements, and bug fixes across CoordinatorDB.
+
+<Update label="December 10, 2026" description="v0.1.9" tags={["Fixes", "Engine", "Storage", "SQL", "Playground"]}>
+  ## Engine, storage, cluster, and SQL correctness hardening
+
+  CoordinatorDB `v0.1.9` delivers a broad reliability, security, and correctness release across query planning, block execution, storage recovery, distributed routing, SQL functions, and file formats.
+
+  ### Security, Cluster & Playground
+
+  - **Distributed RBAC enforcement:** Authorize `INSERT` (SQL and streaming `FORMAT`), `UPDATE`, `DELETE`, and `CHANGE TABLE` on the coordinator before forwarding requests to remote shards.
+  - **Distributed query fixes:** Fixed `GROUP BY` ordinal/alias resolution with `avg()` expansion, merged `Int256`/`UInt256`/`Decimal` partial sums cleanly, rejected unsupported distributed `WITH` (CTE) queries explicitly, fixed HTTP local `INSERT` byte accounting, and preserved UTF-8 boundaries when truncating node status fields.
+  - **Playground isolation & responsiveness:** Enforced session and upload ownership inside locks, enforced `file()` namespace isolation after brace expansion, validated upload paths, moved blocking PTY session creation/teardown off the HTTP Tokio runtime, woke failed console starts immediately, and isolated UTF-8 `TextDecoder` state per WebSocket stream.
+
+  ### Storage, Indexes & Recovery
+
+  - **MergeColumns reliability:** Fixed full-text and vector similarity index physical row addressing on parts with lightweight deletes, staged multi-part `INSERT` intent files atomically before rename, handled mutation patches across type mismatches and TTL-expired columns, activated two-stage top-K late materialization in ranked scans, fixed aggressive `OPTIMIZE TABLE` merge selection ratios and part limits, woke mutation waiters on directory sync errors, and prevented MinMax skipping index false-negative pruning on `!= NaN`.
+  - **Durable Memory engine & constraints:** Fixed snapshotting and commit-ordered interleaved recovery for constrained durable `Memory` tables, fixed multi-row `ON UPDATE CASCADE` overlapping updates and swaps, invalidated cached constraint indexes after compaction, and hardened group journal recovery.
+  - **Catalog & database lifecycle:** Eliminated a race condition when retiring empty per-database container files (`<db>-head.cdb` / `<db>-data-N.cdb`), fixed unqualified `FOREIGN KEY` resolution and AST-based `RENAME COLUMN` rewriting in `CHANGE TABLE`, and rejected invalid `TTL` virtual column reads or non-primary sorting-key rewrites.
+
+  ### Query Engine & Memory Accounting
+
+  - **Memory tracking & spilling:** Tracked accumulator heap growth consistently across ungrouped, grouped, parallel, and external-spill aggregation paths; spilled or re-partitioned instead of failing early on budget pressure; fell back to exact byte reservations when speculative batch-ahead exceeds the server budget; and released buffered reservations in `LIMIT` and Arrow/Parquet decoders.
+  - **Planner & block execution:** Fixed outer/anti `BlockHashJoin` schemaless-child handling and serial EOF draining, recursive CTE frame cleanup on errors, correlated `VALUES` subqueries, post-window `array_expand_rows` relocation, aggregate detection in window/`ORDER BY` clauses, cross-type constant comparisons in block evaluation, sorting-key pruning for `FixedString` and `Enum`-vs-`String` predicates, QBit transposed pruning dispatch, and guarded candidate scan rewrites in correlated subqueries or under `NULLS FIRST` / `LIMIT 0`.
+  - **Safety & system logs:** Replaced unchecked raw pointer reads in `coordinator-columns` with `bytemuck::bytes_of`, capped regex group nesting depth at 256 levels to prevent stack overflows, and preserved in-flight `system.client_history` rows if opening an internal flush session fails.
+
+  ### SQL Functions, Types & File Formats
+
+  - **Aggregates & sketches:** Fixed `NULL` handling in `uniqExact` dense accumulators, `argMin`/`argMax` `Float64` fast paths, `DistinctSet` row-path `NULL` insertion, `Date32` quantiles, `-Null` aggregates with non-nullable outputs, signed integer/domain hashing in `cityhash64`/`uniqCombined`, and HLL/theta sketch validation.
+  - **Scalar functions & types:** Fixed `array_fold`, `array_product`, `array_contains*`, `array_index_of`, and `array_remove` edge cases; fixed higher-order lambda constant folding and captures; fixed `bit_shift_left`/signed right shifts, `format_datetime` ISO weeks and negative years, `start_of_interval` timezones, `date_diff`/`age`, `to_string(Bool)` block evaluation, string padding/splitting/regex edge cases, `Int256::MIN` vs `Float64` comparison, temporal cast bounds, and TZif/POSIX timezone parsing.
+  - **Formats & Arrow/Parquet:** Fixed CSV CRLF trailing empty rows, `LowCardinality(Nullable(T))` delimited decoding, overlapping tuple CSV headers, SQL `VALUES` comments, streaming `binary_rows` prefix compaction, `extract_json` typed map keys / `BFloat16` / `QBit` support, Arrow/Parquet projections, IPC `EofReader`, `UUID`/interval decoding, and empty T64 block/transform chain validation.
+</Update>
 
 <Update label="December 9, 2026" description="v0.1.7" tags={["CLI", "Operations"]}>
   ## Starter config generation with `coordinator-db init`

@@ -950,7 +950,7 @@ fn compile_merge(
                         caster: Arc::new(Caster::new(
                             &source.data_type,
                             &column.data_type,
-                            CastMode::AccurateOrNull,
+                            CastMode::Cast,
                         )?),
                         operand: Box::new(value),
                     });
@@ -1814,6 +1814,10 @@ fn inline_derived_filter(
         PlanNode::SortingKeyScan(scan)
             if scan.key.is_empty()
                 && scan.prewhere.is_none()
+                && scan.projection_keys.is_empty()
+                && scan.aggregate_projection.is_none()
+                && scan.null_maps.is_empty()
+                && scan.lengths.is_empty()
                 && scan.indexes.is_empty()
                 && scan.vector.is_none()
                 && scan.text.is_none()
@@ -3399,7 +3403,12 @@ fn mark_sides(
                 mark_sides(arg, ranges, saw_left, saw_right, saw_other);
             }
             for lambda in lambdas {
-                mark_sides(&lambda.body, ranges, saw_left, saw_right, saw_other);
+                // Non-capturing lambdas reference only their own parameters; capturing
+                // lambdas bind `parameter_base` to the full combined row width and must
+                // not be pushed or rebased onto a narrower standalone side.
+                if lambda.captures {
+                    *saw_other = true;
+                }
             }
         }
     }
@@ -3519,7 +3528,11 @@ fn rebase_columns(e: &mut EvalExpr, shift: usize) {
                 rebase_columns(arg, shift);
             }
             for lambda in lambdas {
-                rebase_columns(&mut lambda.body, shift);
+                // Non-capturing lambdas have no outer-row column references; capturing
+                // lambdas are excluded by `mark_sides`.
+                if lambda.captures {
+                    rebase_columns(&mut lambda.body, shift);
+                }
             }
         }
     }
@@ -4720,6 +4733,50 @@ mod tests {
             s[0].collation,
             Collation::Binary,
             "an expression's collation is BINARY"
+        );
+    }
+
+    #[test]
+    fn join_side_classification_handles_non_capturing_and_capturing_lambdas() {
+        let c = TestCatalog::single(
+            coordinator_types::DatabaseId::DEFAULT,
+            vec![
+                tdef("a", vec![col("id", "Int64"), col("arr", "Array(Int64)")]),
+                tdef("b", vec![col("id", "Int64"), col("arr", "Array(Int64)")]),
+            ],
+        );
+        let plan_with = |sql: &str| {
+            let ast = parse(sql).expect("parse ok");
+            let stmt = ast.statements.first().expect("one statement");
+            QueryPlanner::new().plan(stmt, &c).expect("plan ok")
+        };
+
+        // Non-capturing lambda on the right side is RightOnly, so the join uses a hash
+        // key and preserves the lambda parameter register (`Column(0)`) instead of
+        // mistaking it for left-table column 0 or rebasing it.
+        let p = plan_with("SELECT a.id FROM a JOIN b ON a.arr = array_map(x -> x + 1, b.arr)");
+        let j = expect_join(under_project(&p.root));
+        let JoinStrategy::Hash { right_keys, .. } = &j.strategy else {
+            panic!("expected hash join, got {:?}", j.strategy);
+        };
+        let EvalExpr::HigherOrderFunc { args, lambdas, .. } = &right_keys[0] else {
+            panic!(
+                "expected HigherOrderFunc right key, got {:?}",
+                right_keys[0]
+            );
+        };
+        assert!(matches!(args[0], EvalExpr::Column(1)), "b.arr rebased to 1");
+        assert!(!lambdas[0].captures);
+        assert_eq!(lambdas[0].parameter_base, 0);
+
+        // Capturing lambda whose body ignores its parameter still depends on the full
+        // combined row width (`parameter_base`), so it must stay in the combined `on`
+        // rather than rebasing onto a narrower standalone right row.
+        let p = plan_with("SELECT a.id FROM a JOIN b ON a.arr = array_map(x -> b.id, b.arr)");
+        let j = expect_join(under_project(&p.root));
+        assert!(
+            matches!(j.strategy, JoinStrategy::NestedLoop),
+            "capturing lambda must not be rebased into a standalone right hash key"
         );
     }
 }

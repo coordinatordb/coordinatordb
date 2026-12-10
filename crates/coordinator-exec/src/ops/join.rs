@@ -1403,7 +1403,9 @@ fn block_join_projected<'e>(
     };
     let left_schema = left.schema();
     let right_schema = right.schema();
-    if j.on.is_some() && (left_schema.is_none() || right_schema.is_none()) {
+    if (j.on.is_some() || !matches!(j.join_type, JoinType::Inner | JoinType::Semi))
+        && (left_schema.is_none() || right_schema.is_none())
+    {
         // An empty child cannot supply a missing schema for an outer row.
         return Ok(None);
     }
@@ -4061,9 +4063,7 @@ impl BlockCursor for BlockHashJoin<'_> {
     fn next_block(&mut self, rt: &mut Runtime) -> Result<Option<Block>> {
         rt.check_deadline()?;
         if self.done {
-            if self.parallel_probe.is_some()
-                && matches!(self.join_type, JoinType::Right | JoinType::Full)
-            {
+            if matches!(self.join_type, JoinType::Right | JoinType::Full) {
                 return self.right_unmatched(rt);
             }
             return Ok(None);
@@ -4088,14 +4088,12 @@ impl BlockCursor for BlockHashJoin<'_> {
         loop {
             if self.probe.is_none() {
                 let Some(block) = self.left.next_block(rt)? else {
+                    self.done = true;
                     if matches!(self.join_type, JoinType::Right | JoinType::Full)
                         && !self.right_unmatched_done
                     {
-                        if let Some(output) = self.right_unmatched(rt)? {
-                            return Ok(Some(output));
-                        }
+                        return self.right_unmatched(rt);
                     }
-                    self.done = true;
                     return Ok(None);
                 };
                 if self.left_template.is_none() {
@@ -5016,5 +5014,208 @@ impl RowCursor for HashJoinCursor<'_> {
         }
         self.cur_left = None;
         Ok(count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use coordinator_catalog::{CatalogSnapshot, ColumnDef, StorageBinding, TableDef};
+    use coordinator_plan::Plan;
+    use coordinator_storage::StorageSet;
+    use coordinator_types::DatabaseId;
+
+    struct OneShotEmptyLeft {
+        schema: Arc<BlockSchema>,
+        eof_returned: bool,
+    }
+
+    impl BlockCursor for OneShotEmptyLeft {
+        fn schema(&self) -> Option<Arc<BlockSchema>> {
+            Some(Arc::clone(&self.schema))
+        }
+
+        fn next_block(&mut self, _rt: &mut Runtime) -> Result<Option<Block>> {
+            assert!(
+                !self.eof_returned,
+                "BlockHashJoin must not re-poll left after EOF while draining unmatched right rows"
+            );
+            self.eof_returned = true;
+            Ok(None)
+        }
+    }
+
+    struct MultiBatchRight {
+        schema: Arc<BlockSchema>,
+        remaining: usize,
+    }
+
+    impl BlockCursor for MultiBatchRight {
+        fn schema(&self) -> Option<Arc<BlockSchema>> {
+            Some(Arc::clone(&self.schema))
+        }
+
+        fn next_block(&mut self, _rt: &mut Runtime) -> Result<Option<Block>> {
+            if self.remaining == 0 {
+                return Ok(None);
+            }
+            let count = self.remaining.min(4096);
+            self.remaining -= count;
+            let mut col = ColumnBuffer::new(&DataType::Int64);
+            for i in 0..count {
+                col.push(Value::Int64(i as i64))?;
+            }
+            Ok(Some(Block::new(
+                Arc::clone(&self.schema),
+                vec![Some(Column::new(Arc::new(col)))],
+                count,
+            )?))
+        }
+    }
+
+    fn test_plan() -> Plan {
+        Plan {
+            root: PlanNode::SingleRow,
+            result_columns: Vec::new(),
+            result_types: Vec::new(),
+            ctes: Vec::new(),
+            subqueries: Vec::new(),
+            mutates: false,
+            generated: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn outer_and_anti_block_join_decline_schemaless_children() {
+        let table = TableDef {
+            name: "t".to_string(),
+            columns: vec![ColumnDef::new("id", DataType::Int64)],
+            checks: Vec::new(),
+            constraints: Default::default(),
+            storage: StorageBinding::default(),
+        };
+        let catalog = CatalogSnapshot::single(DatabaseId::DEFAULT, vec![table]);
+        let session = coordinator_storage::StorageSession::new(
+            Arc::new(coordinator_storage::EngineRegistry::new()),
+            Arc::new(coordinator_files::MemFiles::new()),
+        );
+        let plan = test_plan();
+        let env = Env::new(&catalog, StorageSet { session: &session }.view(), &plan);
+        let scan = PlanNode::SeqScan(coordinator_plan::SeqScan {
+            table: "t".to_string(),
+            db: DatabaseId::DEFAULT,
+            column_count: 1,
+            columns: None,
+            source: None,
+        });
+        let schemaless = PlanNode::RecursiveScan { column_count: 1 };
+
+        for join_type in [
+            JoinType::Left,
+            JoinType::Right,
+            JoinType::Full,
+            JoinType::Anti,
+        ] {
+            let join = Join {
+                join_type: join_type.clone(),
+                left: Box::new(schemaless.clone()),
+                right: Box::new(scan.clone()),
+                on: None,
+                strategy: JoinStrategy::Hash {
+                    left_keys: vec![EvalExpr::Column(0)],
+                    right_keys: vec![EvalExpr::Column(0)],
+                    key_types: vec![DataType::Int64],
+                    key_collations: vec![Collation::Binary],
+                },
+                left_width: 1,
+                right_width: 1,
+                left_fill: vec![Value::Null],
+                right_fill: vec![Value::Null],
+            };
+            assert!(
+                block_join(&join, env).expect("build ok").is_none(),
+                "{join_type:?} must fall back when a child has no upfront schema"
+            );
+        }
+    }
+
+    #[test]
+    fn serial_right_join_does_not_repoll_left_after_eof() {
+        let catalog = CatalogSnapshot::single(DatabaseId::DEFAULT, vec![]);
+        let session = coordinator_storage::StorageSession::new(
+            Arc::new(coordinator_storage::EngineRegistry::new()),
+            Arc::new(coordinator_files::MemFiles::new()),
+        );
+        let plan = test_plan();
+        let env = Env::new(&catalog, StorageSet { session: &session }.view(), &plan);
+        let schema = Arc::new(BlockSchema::new(vec![DataType::Int64]));
+        let left_keys = [EvalExpr::Column(0)];
+        let right_keys = [EvalExpr::Column(0)];
+        let key_types = [DataType::Int64];
+        let key_collations = [Collation::Binary];
+        let left_fill = [Value::Null];
+        let right_fill: [Value; 0] = [];
+        let mut cursor = BlockHashJoin {
+            env,
+            left: Box::new(OneShotEmptyLeft {
+                schema: Arc::clone(&schema),
+                eof_returned: false,
+            }),
+            right: Some(Box::new(MultiBatchRight {
+                schema: Arc::clone(&schema),
+                remaining: 9000,
+            })),
+            left_keys: &left_keys,
+            right_keys: &right_keys,
+            key_types: &key_types,
+            key_collations: &key_collations,
+            join_type: JoinType::Right,
+            left_fill: &left_fill,
+            right_fill: &right_fill,
+            left_width: 1,
+            right_width: 1,
+            direct: Some((0, 0)),
+            required: None,
+            residual: None,
+            residual_columns: None,
+            residual_matched: false,
+            swap_output: false,
+            build_rows: None,
+            direct_table: IntegerIndex::default(),
+            parallel_probe: None,
+            parallel_input: false,
+            runtime_range: None,
+            right_blocks: Vec::new(),
+            right_schema: Some(Arc::clone(&schema)),
+            left_template: Some(Block::new(Arc::clone(&schema), vec![None], 0).unwrap()),
+            all_right_rows: Vec::new(),
+            matched_right: Vec::new(),
+            right_unmatched_done: false,
+            unmatched_position: 0,
+            table: JoinIndex::default(),
+            packed_table: None,
+            packed_key: Vec::new(),
+            packed_sampled: 0,
+            packed_sample_blocks: 0,
+            packed_rejected: 0,
+            packed_filter: false,
+            next_rows: Vec::new(),
+            probe_key: Vec::new(),
+            probe: None,
+            tasks: VecDeque::new(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            built: false,
+            done: false,
+            held: None,
+        };
+        let mut rt = Runtime::new();
+        let mut settings = rt.query_settings().clone();
+        settings.max_workers = 1;
+        rt.set_query_settings(settings);
+        let mut total = 0;
+        while let Some(block) = cursor.next_block(&mut rt).expect("next_block ok") {
+            total += block.rows();
+        }
+        assert_eq!(total, 9000);
     }
 }

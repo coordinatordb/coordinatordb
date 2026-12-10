@@ -831,3 +831,115 @@ fn parent_arrays_stay_reserved_until_the_last_slice() {
     assert_eq!(reader.next_batch().unwrap().unwrap().rows.len(), 1);
     assert_eq!(memory.used(), 0);
 }
+
+#[test]
+fn inferred_physical_projection_reads_non_leading_columns_and_rejects_duplicates() {
+    let bytes = include_bytes!("../../coordinator/tests/golden/formats/simple.arrow");
+    let reader = FileReader::with_projection(Cursor::new(&bytes[..]), None, Some(vec![1]), 8)
+        .expect("inferred projection on non-leading column");
+    assert_eq!(reader.schema(), &columns()[1..2]);
+    assert_eq!(
+        collect(reader),
+        vec![vec![Value::string("one")], vec![Value::Null]]
+    );
+
+    let error = FileReader::with_projection(Cursor::new(&bytes[..]), None, Some(vec![0, 0]), 8)
+        .err()
+        .expect("duplicate projection index must be rejected");
+    assert_eq!(error.error_code(), ErrorCode::InvalidArgument);
+}
+
+#[test]
+fn eof_reader_caps_reads_at_metadata_and_body_boundaries() {
+    let bytes = include_bytes!("../../coordinator/tests/golden/formats/simple.arrowstream");
+    let mut reader = coordinator_arrow::EofReader::new(Cursor::new(&bytes[..]));
+    let mut collected = Vec::new();
+    let mut scratch = [0u8; 4096];
+    loop {
+        let n = reader.read(&mut scratch).unwrap();
+        if n == 0 {
+            break;
+        }
+        collected.extend_from_slice(&scratch[..n]);
+    }
+    assert_eq!(collected, bytes);
+}
+
+#[test]
+fn fixed_binary_uuid_uses_big_endian_and_string_targets_still_parse_text() {
+    use arrow::array::{FixedSizeBinaryArray, StringArray};
+
+    let uuid_bytes = 0x0011_2233_4455_6677_8899_aabb_ccdd_eeff_u128.to_be_bytes();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("raw_uuid", ArrowType::FixedSizeBinary(16), false),
+        Field::new("text_u128", ArrowType::Utf8, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(
+                FixedSizeBinaryArray::try_from_iter([uuid_bytes.as_slice()].into_iter()).unwrap(),
+            ) as ArrayRef,
+            Arc::new(StringArray::from(vec!["1000000000000000"])) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    let mut bytes = Vec::new();
+    let mut writer = ReferenceStreamWriter::try_new(&mut bytes, schema.as_ref()).unwrap();
+    writer.write(&batch).unwrap();
+    writer.finish().unwrap();
+
+    let target = vec![
+        InputColumn::new("raw_uuid", DataType::Uuid),
+        InputColumn::new("text_u128", DataType::UInt128),
+    ];
+    let reader = StreamReader::new(Cursor::new(bytes), Some(target), None, 8).unwrap();
+    assert_eq!(
+        collect(reader),
+        vec![vec![
+            Value::from_u128(0x0011_2233_4455_6677_8899_aabb_ccdd_eeff),
+            Value::from_u128(1_000_000_000_000_000),
+        ]]
+    );
+
+    let zero_schema = Schema::new(vec![Field::new(
+        "empty",
+        ArrowType::FixedSizeBinary(0),
+        false,
+    )]);
+    let err = coordinator_arrow::schema::from_arrow_schema(&zero_schema).unwrap_err();
+    assert_eq!(err.error_code(), ErrorCode::UnsupportedFeature);
+}
+
+#[test]
+fn arrow_year_month_and_day_time_intervals_decode() {
+    use arrow::array::{IntervalDayTimeArray, IntervalYearMonthArray};
+    use arrow::datatypes::{IntervalDayTime, IntervalUnit};
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new(
+            "months",
+            ArrowType::Interval(IntervalUnit::YearMonth),
+            false,
+        ),
+        Field::new("days", ArrowType::Interval(IntervalUnit::DayTime), false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(IntervalYearMonthArray::from(vec![14])) as ArrayRef,
+            Arc::new(IntervalDayTimeArray::from(vec![IntervalDayTime::new(3, 0)])) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    let mut bytes = Vec::new();
+    let mut writer = ReferenceStreamWriter::try_new(&mut bytes, schema.as_ref()).unwrap();
+    writer.write(&batch).unwrap();
+    writer.finish().unwrap();
+
+    let reader = StreamReader::new(Cursor::new(bytes), None, None, 8).unwrap();
+    assert_eq!(
+        collect(reader),
+        vec![vec![Value::Int64(14), Value::Int64(3)]]
+    );
+}

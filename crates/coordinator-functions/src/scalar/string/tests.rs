@@ -244,3 +244,56 @@ fn native_formatters_keep_their_distinct_syntax_and_null_rules() {
         ErrorCode::InvalidArgument
     );
 }
+
+#[test]
+fn byte_sum_includes_partial_trailing_string_cycle() {
+    use std::sync::Arc;
+
+    use coordinator_columns::{Column, ColumnBuffer};
+    use coordinator_types::{Collation, DataType};
+
+    use crate::builtin::Call;
+
+    let mut buffer = ColumnBuffer::new(&DataType::String);
+    for i in 0..33 {
+        let value: &[u8] = if i % 2 == 0 { b"xa" } else { b"bbb" };
+        buffer.push_bytes(value).unwrap();
+    }
+    buffer.find_string_cycle();
+    assert!(buffer.string_cycles().is_some());
+    let column = Column::new(Arc::new(buffer));
+
+    let pos_call = Call {
+        name: "position".into(),
+        collation: Collation::Binary,
+        constants: [None, Some(Value::string("a"))].into(),
+        constant: [false, true].into(),
+    };
+    let pos_sum = super::byte_sum(
+        &pos_call,
+        &[DataType::String, DataType::String],
+        &column,
+        false,
+    )
+    .unwrap()
+    .unwrap();
+    // 17 occurrences of "xa" (position 2) + 16 occurrences of "bbb" (position 0).
+    assert_eq!(pos_sum, 17 * 2);
+
+    let sub_call = Call {
+        name: "substring".into(),
+        collation: Collation::Binary,
+        constants: [None, Some(Value::Int64(1)), Some(Value::Int64(3))].into(),
+        constant: [false, true, true].into(),
+    };
+    let sub_sum = super::byte_sum(
+        &sub_call,
+        &[DataType::String, DataType::Int64, DataType::Int64],
+        &column,
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    // 17 occurrences of len("xa") == 2 + 16 occurrences of len("bbb") == 3.
+    assert_eq!(sub_sum, 17 * 2 + 16 * 3);
+}

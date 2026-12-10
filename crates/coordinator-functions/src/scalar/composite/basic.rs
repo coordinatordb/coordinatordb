@@ -358,7 +358,11 @@ fn build(call: &Call, args: &[DataType], kind: Kind) -> Result<(Body, DataType)>
             args[0].clone()
         }
         Kind::Remove | Kind::IndexOf | Kind::CountEqual | Kind::Has => {
-            target = Some(Caster::new(&args[1], first_element, CastMode::Cast)?);
+            target = if !first_element.holds_null() && args[1].is_only_null() {
+                None
+            } else {
+                Some(Caster::new(&args[1], first_element, CastMode::Cast)?)
+            };
             match kind {
                 Kind::Remove => args[0].clone(),
                 Kind::IndexOf => DataType::UInt64,
@@ -422,9 +426,14 @@ fn build(call: &Call, args: &[DataType], kind: Kind) -> Result<(Body, DataType)>
     Ok((
         Box::new(move |values, ctx: &mut dyn FnContext| {
             let null_input = match kind {
-                Kind::PushBack | Kind::PushFront | Kind::Slice | Kind::Resize => {
-                    values[0].is_null()
-                }
+                Kind::PushBack
+                | Kind::PushFront
+                | Kind::Slice
+                | Kind::Resize
+                | Kind::Remove
+                | Kind::IndexOf
+                | Kind::CountEqual
+                | Kind::Has => values[0].is_null(),
                 _ => values.iter().any(Value::is_null),
             };
             if null_input {
@@ -673,11 +682,21 @@ impl Plan {
                 Ok(Value::Array(out.into_boxed_slice()))
             }
             Kind::Remove | Kind::IndexOf | Kind::CountEqual | Kind::Has => {
-                let needle = self
-                    .target
-                    .as_ref()
-                    .expect("membership caster")
-                    .cast(values[1].clone())?;
+                if values[1].is_null() && !self.element.holds_null() {
+                    return Ok(match self.kind {
+                        Kind::Remove => Value::Array(arrays[0].to_vec().into_boxed_slice()),
+                        Kind::IndexOf | Kind::CountEqual | Kind::Has => Value::UInt64(0),
+                        _ => unreachable!(),
+                    });
+                }
+                let needle = if values[1].is_null() {
+                    Value::Null
+                } else {
+                    self.target
+                        .as_ref()
+                        .expect("membership caster")
+                        .cast(values[1].clone())?
+                };
                 let matches = arrays[0]
                     .iter()
                     .map(|value| self.equal(value, &needle))
@@ -733,9 +752,8 @@ impl Plan {
                         return Err(error.clone());
                     }
                     let found = match self.kind {
-                        Kind::HasAll => true,
+                        Kind::HasAll | Kind::HasSubstr => arrays[1].is_empty(),
                         Kind::HasAny => false,
-                        Kind::HasSubstr => arrays[1].is_empty(),
                         _ => unreachable!(),
                     };
                     return Ok(Value::UInt64(u64::from(found)));

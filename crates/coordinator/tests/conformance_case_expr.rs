@@ -1,7 +1,7 @@
 mod conformance;
 
 use conformance::*;
-use coordinator::ErrorCode;
+use coordinator::{ErrorCode, Value};
 
 // ---------------------------------------------------------------------------
 // Searched CASE (no base expression): first WHEN that is TRUE wins.
@@ -231,5 +231,38 @@ fn nested_case_in_else() {
     eval_eq(
         "CASE WHEN 0 THEN 'a' ELSE CASE WHEN 1 THEN 'd' ELSE 'e' END END",
         text("d"),
+    );
+}
+
+#[test]
+fn sum_case_else_zero_with_nullable_branch_returns_zero_not_null() {
+    let mut db = mem();
+    exec(
+        &mut db,
+        "CREATE TABLE t(cond UInt8, x Nullable(Int64)) ENGINE = Memory;
+         INSERT INTO t VALUES (0, 5), (0, NULL)",
+    );
+    assert_rows(
+        &mut db,
+        "SELECT sum(CASE WHEN cond THEN x ELSE 0 END) FROM t",
+        &[&[int(0)]],
+    );
+}
+
+#[test]
+fn coalesce_and_ifnull_with_null_and_composite_arguments_succeed() {
+    eval_eq(
+        "coalesce(NULL, [1, 2])",
+        Value::Array(Box::new([uint(1), uint(2)])),
+    );
+    eval_eq(
+        "ifNull(NULL, [1, 2])",
+        Value::Array(Box::new([uint(1), uint(2)])),
+    );
+    let mut db = mem();
+    assert_rows(
+        &mut db,
+        "SELECT coalesce(x, [1, 2]) FROM (SELECT NULL AS x)",
+        &[&[Value::Array(Box::new([uint(1), uint(2)]))]],
     );
 }

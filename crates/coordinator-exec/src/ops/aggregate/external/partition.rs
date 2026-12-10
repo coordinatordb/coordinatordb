@@ -133,7 +133,13 @@ fn insert_pair(
     }
     if grows {
         table.reserve(1, |key| key.hash);
-        held.shrink(next + old - table.allocation_size() as u64);
+        let reserved = next.saturating_add(old);
+        let actual = table.allocation_size() as u64;
+        if actual < reserved {
+            held.shrink(reserved - actual);
+        } else if actual > reserved {
+            let _ = held.grow(actual - reserved);
+        }
     }
     table.insert_unique(
         pair.hash,
@@ -259,7 +265,13 @@ impl Partitions {
         if self.held.bytes().saturating_add(bytes) > budget / 2 {
             self.flush(manager)?;
         }
-        self.held.grow(bytes)?;
+        if let Err(error) = self.held.grow(bytes) {
+            if self.held.bytes() == 0 {
+                return Err(error);
+            }
+            self.flush(manager)?;
+            self.held.grow(bytes)?;
+        }
         self.bins[slot].records.push(frame);
         Ok(())
     }
@@ -614,7 +626,9 @@ impl Reducer<'_, '_, '_> {
                     std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                     std::collections::hash_map::Entry::Vacant(e) => {
                         let group = GroupState::new(key_vals.clone(), &self.a.aggregates);
-                        held.grow(group.held_bytes(e.key()) as u64)?;
+                        if held.grow(group.held_bytes(e.key()) as u64).is_err() {
+                            return Ok(false);
+                        }
                         e.insert(group)
                     }
                 };
@@ -650,14 +664,18 @@ impl Reducer<'_, '_, '_> {
                                 if !seen.insert_key(key) {
                                     continue;
                                 }
-                                held.grow(bytes)?;
+                                if held.grow(bytes).is_err() {
+                                    return Ok(false);
+                                }
                             }
                             agg.acc.step(args, self.ctx)?;
                         }
                     }
                     let heap = agg.acc.heap_bytes();
                     if heap > agg.heap {
-                        held.grow((heap - agg.heap) as u64)?;
+                        if held.grow((heap - agg.heap) as u64).is_err() {
+                            return Ok(false);
+                        }
                     } else {
                         held.shrink((agg.heap - heap) as u64);
                     }

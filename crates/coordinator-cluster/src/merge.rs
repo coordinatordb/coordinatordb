@@ -18,8 +18,8 @@ use coordinator_sql::{
     TableOrSubquery, UnaryOp, format_expr, format_select,
 };
 use coordinator_types::{
-    AGGREGATE_SPELLINGS, Collation, DataType, Error, ErrorCode, QueryResult, Result, Row,
-    SortOrder, Value,
+    AGGREGATE_SPELLINGS, Collation, DataType, Error, ErrorCode, I256, QueryResult, Result, Row,
+    SortOrder, Value, decimal_to_f64,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -202,6 +202,12 @@ fn plan_core(
             "VALUES query cannot be merged as a distributed SELECT",
         ));
     };
+
+    if with_clause.is_some() {
+        return Err(unsupported(
+            "WITH (CTE) across distributed peers is not supported yet",
+        ));
+    }
 
     if let Some(from_clause) = from {
         validate_from_clause(from_clause)?;
@@ -480,13 +486,23 @@ fn plan_aggregate_query(
     }
 
     // Ensure every GROUP BY expression is projected by the node query so groups merge cleanly.
+    // Ordinals (1-based positions) and SELECT aliases are resolved against the original SELECT
+    // list so `avg()` column expansion cannot shift `GROUP BY <n>` and ordinal literals are
+    // never projected as constant group keys.
     let mut group_key_indices = Vec::with_capacity(group_by.len());
+    let mut node_group_by = Vec::with_capacity(group_by.len());
     for (g_pos, g_expr) in group_by.iter().enumerate() {
-        if let Some((_, existing_idx)) = expr_to_node_idx
+        if let Some((resolved_node_idx, resolved_expr)) =
+            resolve_group_by_target(g_expr, columns, &outputs)
+        {
+            group_key_indices.push(resolved_node_idx);
+            node_group_by.push(resolved_expr);
+        } else if let Some((_, existing_idx)) = expr_to_node_idx
             .iter()
             .find(|(e, _)| expr_matches_loosely(e, g_expr))
         {
             group_key_indices.push(*existing_idx);
+            node_group_by.push(g_expr.clone());
         } else {
             let node_idx = node_columns.len();
             node_columns.push(ResultColumn::Expr {
@@ -494,6 +510,7 @@ fn plan_aggregate_query(
                 alias: Some(format!("{HIDDEN_GROUP_PREFIX}{g_pos}")),
             });
             group_key_indices.push(node_idx);
+            node_group_by.push(g_expr.clone());
         }
     }
 
@@ -541,7 +558,7 @@ fn plan_aggregate_query(
             columns: node_columns,
             from: from.clone(),
             where_clause: where_clause.clone(),
-            group_by: group_by.to_vec(),
+            group_by: node_group_by,
             having: None,
             windows: Vec::new(),
             order_by: Vec::new(),
@@ -917,11 +934,11 @@ fn accumulate_row(
             }
             (AggState::Avg { sum, count }, AggOutputKind::Avg { sum_idx, count_idx }) => {
                 let c = row[count_idx].as_u64().unwrap_or(0);
-                if c > 0 {
-                    if let Some(s) = value_as_f64(&row[sum_idx]) {
-                        *sum = Some(sum.unwrap_or(0.0) + s);
-                        *count = count.saturating_add(c);
-                    }
+                if c > 0
+                    && let Some(s) = value_as_f64(&row[sum_idx], Some(&node_types[sum_idx]))
+                {
+                    *sum = Some(sum.unwrap_or(0.0) + s);
+                    *count = count.saturating_add(c);
                 }
             }
             _ => {}
@@ -990,20 +1007,35 @@ fn add_numeric_values(a: &Value, b: &Value) -> Value {
                 .unwrap_or(0)
                 .wrapping_add(b.as_i128().unwrap_or(0)),
         ),
-        _ => match (value_as_f64(a), value_as_f64(b)) {
+        (Value::UInt256(x), Value::UInt256(y)) => Value::UInt256(Box::new(x.wrapping_add(**y))),
+        (Value::Int256(x), Value::Int256(y)) => Value::Int256(Box::new(x.wrapping_add(**y))),
+        _ => match (value_as_f64(a, None), value_as_f64(b, None)) {
             (Some(x), Some(y)) => Value::Float64(x + y),
             _ => a.clone(),
         },
     }
 }
 
-fn value_as_f64(v: &Value) -> Option<f64> {
+fn value_as_f64(v: &Value, ty: Option<&DataType>) -> Option<f64> {
+    if let Some(DataType::Decimal { scale, .. }) = ty.map(DataType::remove_nullable) {
+        let unscaled = match v {
+            Value::Int64(x) => Some(I256::from_i64(*x)),
+            Value::Int128(_) => v.as_i128().map(I256::from_i128),
+            Value::Int256(x) => Some(**x),
+            _ => None,
+        };
+        if let Some(u) = unscaled {
+            return Some(decimal_to_f64(u, *scale));
+        }
+    }
     match v {
         Value::UInt64(x) => Some(*x as f64),
         Value::Int64(x) => Some(*x as f64),
         Value::Float64(x) => Some(*x),
         Value::UInt128(_) => v.as_u128().map(|x| x as f64),
         Value::Int128(_) => v.as_i128().map(|x| x as f64),
+        Value::UInt256(x) => Some(x.to_f64()),
+        Value::Int256(x) => Some(x.to_f64()),
         _ => None,
     }
 }
@@ -1144,6 +1176,52 @@ fn resolve_row_sort_target(
                 && expr_matches_loosely(expr, sort_expr)
             {
                 return Some(SortTarget::VisibleIndex(idx));
+            }
+        }
+    }
+
+    None
+}
+
+/**
+ * Resolve a `GROUP BY` ordinal (`GROUP BY 1`) or SELECT-list alias (`GROUP BY grp`) against
+ * the original SELECT columns, returning `(node_column_index, rewritten_group_expr)` when
+ * the key matches a projected `GroupKey` column.
+ */
+fn resolve_group_by_target(
+    group_expr: &Expr,
+    columns: &[ResultColumn],
+    outputs: &[AggOutputSpec],
+) -> Option<(usize, Expr)> {
+    // 1. Bare positive integer literal is a 1-based ordinal into the original SELECT list.
+    if let Expr::Literal(Literal::Number(num)) = group_expr
+        && let NumberValue::UInt64(pos) = num.value
+        && pos >= 1
+        && (pos as usize) <= outputs.len()
+    {
+        let idx = (pos as usize) - 1;
+        if let AggOutputKind::GroupKey { node_idx } = outputs[idx].kind
+            && let ResultColumn::Expr { expr, .. } = &columns[idx]
+        {
+            return Some((node_idx, expr.clone()));
+        }
+    }
+
+    // 2. Bare unqualified identifier matching an explicit SELECT alias of a GroupKey column.
+    if let Expr::Column {
+        schema: None,
+        table: None,
+        name,
+    } = group_expr
+    {
+        for (idx, col) in columns.iter().enumerate() {
+            if let ResultColumn::Expr {
+                alias: Some(alias), ..
+            } = col
+                && alias.eq_ignore_ascii_case(name)
+                && let AggOutputKind::GroupKey { node_idx } = outputs[idx].kind
+            {
+                return Some((node_idx, group_expr.clone()));
             }
         }
     }
@@ -1702,9 +1780,111 @@ mod tests {
             "SELECT * FROM (SELECT id FROM a)",
             "SELECT id FROM a UNION ALL SELECT id FROM b",
             "SELECT uniq(id) FROM a",
+            "WITH c AS (SELECT count() AS n FROM a) SELECT * FROM c",
         ] {
             let err = plan_sql(sql).expect_err(sql);
             assert_eq!(err.error_code(), ErrorCode::UnsupportedFeature, "{sql}");
         }
+    }
+
+    #[test]
+    fn group_by_ordinal_and_alias_preserve_distinct_groups_after_avg_expansion() {
+        let plan = plan_sql("SELECT avg(v) AS a, k FROM t GROUP BY 2 ORDER BY k ASC").unwrap();
+        assert!(
+            !plan.node_sql.contains(HIDDEN_GROUP_PREFIX),
+            "ordinal GROUP BY must not emit a constant hidden key: {}",
+            plan.node_sql
+        );
+        assert!(
+            plan.node_sql.contains("GROUP BY k"),
+            "ordinal GROUP BY must rewrite to source expression so avg() expansion cannot shift it: {}",
+            plan.node_sql
+        );
+
+        let n1 = QueryResult {
+            columns: vec![
+                "__cdb_avg_sum_0".into(),
+                "__cdb_avg_cnt_1".into(),
+                "k".into(),
+            ],
+            types: vec![DataType::Int64, DataType::UInt64, DataType::String],
+            rows: vec![
+                vec![Value::Int64(10), Value::UInt64(2), Value::string("a")],
+                vec![Value::Int64(30), Value::UInt64(1), Value::string("b")],
+            ],
+        };
+        let n2 = QueryResult {
+            columns: n1.columns.clone(),
+            types: n1.types.clone(),
+            rows: vec![vec![Value::Int64(20), Value::UInt64(2), Value::string("a")]],
+        };
+        let merged = plan.merge(vec![n1, n2]).unwrap();
+        assert_eq!(merged.rows.len(), 2);
+        assert_eq!(merged.rows[0][0], Value::Float64(7.5));
+        assert_eq!(merged.rows[0][1], Value::string("a"));
+        assert_eq!(merged.rows[1][0], Value::Float64(30.0));
+        assert_eq!(merged.rows[1][1], Value::string("b"));
+
+        let alias_plan = plan_sql("SELECT toDate(ts) AS d, count() FROM t GROUP BY d").unwrap();
+        assert!(
+            !alias_plan.node_sql.contains(HIDDEN_GROUP_PREFIX),
+            "alias GROUP BY must reuse the projected column: {}",
+            alias_plan.node_sql
+        );
+    }
+
+    #[test]
+    fn sum_and_avg_merge_decimal_and_256bit_values_accurately() {
+        use coordinator_types::U256;
+
+        let plan = plan_sql("SELECT sum(price), avg(price), sum(big) FROM orders").unwrap();
+        let dec_ty = DataType::Decimal {
+            precision: 38,
+            scale: 2,
+        };
+        // Node 1: 1 row with price = 10.00 (unscaled 1000), big = 100
+        let n1 = QueryResult {
+            columns: vec![
+                "sum(price)".into(),
+                "__cdb_avg_sum_1".into(),
+                "__cdb_avg_cnt_2".into(),
+                "sum(big)".into(),
+                HIDDEN_COUNT_COL.into(),
+            ],
+            types: vec![
+                dec_ty.clone(),
+                dec_ty.clone(),
+                DataType::UInt64,
+                DataType::UInt256,
+                DataType::UInt64,
+            ],
+            rows: vec![vec![
+                Value::from_i128(1000),
+                Value::from_i128(1000),
+                Value::UInt64(1),
+                Value::UInt256(Box::new(U256::from_u64(100))),
+                Value::UInt64(1),
+            ]],
+        };
+        // Node 2: 1 row with price = 20.50 (unscaled 2050), big = 250
+        let n2 = QueryResult {
+            columns: n1.columns.clone(),
+            types: n1.types.clone(),
+            rows: vec![vec![
+                Value::from_i128(2050),
+                Value::from_i128(2050),
+                Value::UInt64(1),
+                Value::UInt256(Box::new(U256::from_u64(250))),
+                Value::UInt64(1),
+            ]],
+        };
+        let merged = plan.merge(vec![n1, n2]).unwrap();
+        assert_eq!(merged.rows.len(), 1);
+        assert_eq!(merged.rows[0][0], Value::from_i128(3050));
+        assert_eq!(merged.rows[0][1], Value::Float64(15.25));
+        assert_eq!(
+            merged.rows[0][2],
+            Value::UInt256(Box::new(U256::from_u64(350)))
+        );
     }
 }

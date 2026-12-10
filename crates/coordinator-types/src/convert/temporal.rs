@@ -30,12 +30,16 @@ const MIN_TIMESTAMP: i64 = -62_167_219_200;
 
 /** The day of the timestamp `seconds` in `zone`. */
 fn day_of(seconds: i64, zone: &TimeZone) -> i64 {
-    (seconds + zone.offset_at(seconds) as i64).div_euclid(SECONDS_PER_DAY)
+    seconds
+        .saturating_add(zone.offset_at(seconds) as i64)
+        .div_euclid(SECONDS_PER_DAY)
 }
 
 /** The second of the day of the timestamp `seconds` in `zone`. */
 fn second_of_day(seconds: i64, zone: &TimeZone) -> i64 {
-    (seconds + zone.offset_at(seconds) as i64).rem_euclid(SECONDS_PER_DAY)
+    seconds
+        .saturating_add(zone.offset_at(seconds) as i64)
+        .rem_euclid(SECONDS_PER_DAY)
 }
 
 /** The timestamp of the first second of `day` in `zone`. */
@@ -161,7 +165,7 @@ fn number_kernel(from: &DataType, to: &DataType, source: Source, zone: TimeZone)
                 } else if int.is_negative() {
                     DATE32_MIN_DAY
                 } else {
-                    day_of(MAX_TIMESTAMP, &zone)
+                    day_of(MAX_TIMESTAMP, &zone).clamp(DATE32_MIN_DAY, DATE32_MAX_DAY)
                 })
             }),
             (Source::Float, _) => Kernel::map(move |v| {
@@ -170,6 +174,7 @@ fn number_kernel(from: &DataType, to: &DataType, source: Source, zone: TimeZone)
                     DATE32_MIN_DAY
                 } else if x > DATE32_MAX_DAY as f64 {
                     day_of(x.min(MAX_TIMESTAMP as f64) as i64, &zone)
+                        .clamp(DATE32_MIN_DAY, DATE32_MAX_DAY)
                 } else {
                     x as i64
                 })
@@ -227,7 +232,7 @@ fn number_kernel(from: &DataType, to: &DataType, source: Source, zone: TimeZone)
 
 /** The day of the timestamp `seconds` in `zone`, as a `Date`. */
 fn timestamp_day(seconds: i64, zone: &TimeZone) -> u64 {
-    day_of(seconds, zone) as u64
+    day_of(seconds, zone).clamp(0, DATE_MAX_DAY) as u64
 }
 
 /**
@@ -257,7 +262,7 @@ fn date32_of(v: i64, zone: &TimeZone) -> i64 {
     if v < DATE32_MIN_DAY {
         DATE32_MIN_DAY
     } else if v > DATE32_MAX_DAY {
-        day_of(v.min(MAX_TIMESTAMP), zone)
+        day_of(v.min(MAX_TIMESTAMP), zone).clamp(DATE32_MIN_DAY, DATE32_MAX_DAY)
     } else {
         v
     }
@@ -295,7 +300,10 @@ fn from_temporal(from: &DataType, to: &DataType) -> Result<Kernel> {
             Int::from_i64(day_start(v.as_i64().unwrap_or_default(), &to_zone)).wrap(IntTy::U32)
         }),
         (DataType::DateTime(_), DataType::Date) => Kernel::map(move |v| {
-            Value::UInt64(day_of(v.as_u64().unwrap_or_default() as i64, &from_zone) as u64)
+            Value::UInt64(
+                day_of(v.as_u64().unwrap_or_default() as i64, &from_zone).clamp(0, DATE_MAX_DAY)
+                    as u64,
+            )
         }),
         (DataType::DateTime(_), DataType::Date32) => Kernel::map(move |v| {
             Value::Int64(day_of(v.as_u64().unwrap_or_default() as i64, &from_zone))
@@ -537,7 +545,12 @@ fn rescale(from_scale: u8, precision: u8, bounds: Bounds) -> Kernel {
         .low_i64();
         let (whole, fraction) = (ticks / bounds.multiplier, ticks % bounds.multiplier);
         let whole = whole.clamp(bounds.min_whole, bounds.max_whole);
-        Ok(Value::Int64(whole * bounds.multiplier + fraction))
+        Ok(Value::Int64(
+            whole
+                .saturating_mul(bounds.multiplier)
+                .saturating_add(fraction)
+                .clamp(bounds.min_ticks, bounds.max_ticks),
+        ))
     })
 }
 

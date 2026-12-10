@@ -106,12 +106,8 @@ impl crate::builtin::Builtin for RandomKind {
                         "First argument for function random_fixed_string must be constant unsigned integer",
                     ));
                 };
-                let n = usize::try_from(*n).map_err(|_| {
-                    Error::new(ErrorCode::TooLargeStringSize, "Too large string size")
-                })?;
-                let ty = DataType::FixedString(u32::try_from(n).map_err(|_| {
-                    Error::new(ErrorCode::TooLargeStringSize, "Too large string size")
-                })?);
+                let ty = DataType::fixed_string(*n)?;
+                let n = *n as usize;
                 Ok((
                     Box::new(move |_, context| {
                         let mut out = vec![0; n];
@@ -133,20 +129,24 @@ impl crate::builtin::Builtin for RandomKind {
                                 "Too large string size in random string function",
                             ));
                         }
-                        let padded = if printable { n.div_ceil(4) * 4 } else { n };
-                        let mut out = vec![0; padded];
-                        context.fill_random(&mut out);
-                        if printable {
-                            for chunk in out.chunks_mut(4) {
-                                let source: [u8; 4] = chunk.try_into().unwrap();
-                                for (i, byte) in chunk.iter_mut().enumerate() {
-                                    let at = i / 2 * 2;
-                                    let x = u16::from_le_bytes([source[at], source[at + 1]]);
-                                    *byte = 32 + ((u32::from(x) * 95) >> 16) as u8;
+                        let out = if printable {
+                            let mut out = Vec::with_capacity(n);
+                            let mut buf = [0u8; 1024];
+                            while out.len() < n {
+                                let take = (n - out.len()).min(buf.len() / 2);
+                                let slice = &mut buf[..take * 2];
+                                context.fill_random(slice);
+                                for pair in slice.chunks_exact(2) {
+                                    let x = u16::from_le_bytes([pair[0], pair[1]]);
+                                    out.push(32 + ((u32::from(x) * 95) >> 16) as u8);
                                 }
                             }
-                            out.truncate(n);
-                        }
+                            out
+                        } else {
+                            let mut out = vec![0; n];
+                            context.fill_random(&mut out);
+                            out
+                        };
                         Ok(Value::String(out.into()))
                     }),
                     DataType::String,
@@ -214,6 +214,55 @@ mod tests {
                 &[column("Nullable(Nothing)", Value::Null)]
             )
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn random_printable_ascii_uses_independent_bytes_and_fixed_string_validates_size() {
+        use coordinator_expr::FnContext;
+        use coordinator_types::{ArgType, Collation, ErrorCode};
+
+        struct Ramp(u8);
+        impl FnContext for Ramp {
+            fn now_unix_millis(&self) -> i64 {
+                0
+            }
+            fn random_i64(&mut self) -> i64 {
+                0
+            }
+            fn fill_random(&mut self, buf: &mut [u8]) {
+                for b in buf {
+                    *b = self.0;
+                    self.0 = self.0.wrapping_add(17);
+                }
+            }
+        }
+
+        let reg = crate::FunctionRegistry::builtins();
+        let func = reg.resolve_scalar("random_printable_ascii", 1).unwrap();
+        let bound = func
+            .bind(
+                "random_printable_ascii",
+                &[ArgType::column(&DataType::Int64)],
+                Collation::Binary,
+            )
+            .unwrap();
+        let mut ctx = Ramp(0);
+        let value = bound.kernel.call(&[Value::Int64(8)], &mut ctx).unwrap();
+        let bytes = value.as_bytes().unwrap();
+        assert_eq!(bytes.len(), 8);
+        assert!(bytes.iter().all(|b| (32..=126).contains(b)));
+        assert_ne!(bytes[0], bytes[1]);
+        assert_ne!(bytes[2], bytes[3]);
+
+        assert_eq!(
+            call(
+                "random_fixed_string",
+                &[constant("UInt8", Value::UInt64(0))]
+            )
+            .unwrap_err()
+            .error_code(),
+            ErrorCode::InvalidTypeDefinition
         );
     }
 }

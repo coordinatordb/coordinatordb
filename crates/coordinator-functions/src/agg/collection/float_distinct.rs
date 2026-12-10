@@ -1020,25 +1020,31 @@ impl FixedKey for u64 {
 
 impl FixedKey for [u8; 16] {
     fn visit(column: &Column, mut insert: impl FnMut(usize, Self)) -> Result<()> {
-        if let Some((buffer, selection)) = column.buffer()
-            && let ColumnView::Fixed {
-                width: 16, bytes, ..
-            } = buffer.view().values
-        {
-            let (keys, tail) = bytes.as_chunks::<16>();
-            debug_assert!(tail.is_empty());
-            if let Some(slice) = selection.contiguous(keys) {
-                for (row, &key) in slice.iter().enumerate() {
-                    insert(row, key);
+        if let Some((buffer, selection)) = column.buffer() {
+            let view = buffer.view();
+            if view.nulls.is_none()
+                && let ColumnView::Fixed {
+                    width: 16, bytes, ..
+                } = view.values
+            {
+                let (keys, tail) = bytes.as_chunks::<16>();
+                debug_assert!(tail.is_empty());
+                if let Some(slice) = selection.contiguous(keys) {
+                    for (row, &key) in slice.iter().enumerate() {
+                        insert(row, key);
+                    }
+                } else {
+                    for row in 0..column.len() {
+                        insert(row, keys[selection.source_row(row)]);
+                    }
                 }
-            } else {
-                for row in 0..column.len() {
-                    insert(row, keys[selection.source_row(row)]);
-                }
+                return Ok(());
             }
-            return Ok(());
         }
         for row in 0..column.len() {
+            if column.is_null(row) {
+                continue;
+            }
             let value = column
                 .value(row)?
                 .as_u128()

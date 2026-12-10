@@ -1,3 +1,5 @@
+use std::cell::{Cell, RefCell};
+
 use coordinator_sql::Expr;
 use coordinator_types::{DataType, Error, ErrorCode, Result, SupertypeMode, least_supertype};
 
@@ -16,6 +18,9 @@ use crate::plan_ctx::PlanCtx;
  * * `ctx` - The statement's compile context; binding may allocate subquery slots in it.
  * * `rows` - The parsed rows, one expression per term.
  * * `parent` - An optional enclosing expression scope for correlated values.
+ * * `correlated_out` / `correlated_cols_out` / `nondet_out` - Optional collectors that
+ *   record outer column references and non-deterministic expressions for expression
+ *   subqueries.
  *
  * # Returns
  *
@@ -31,12 +36,22 @@ use crate::plan_ctx::PlanCtx;
  * * `NO_COMMON_TYPE` - a column's terms have no common type.
  * * Any binder error from an expression propagates unchanged.
  */
-pub fn compile_values(
+pub(crate) fn compile_values(
     ctx: &mut PlanCtx,
     rows: &[Vec<Expr>],
     parent: Option<&Scope>,
+    correlated_out: Option<&Cell<bool>>,
+    correlated_cols_out: Option<&RefCell<Vec<usize>>>,
+    nondet_out: Option<&Cell<bool>>,
 ) -> Result<Relation> {
-    let (bound, width) = bind_values_rows(ctx, rows, parent)?;
+    let (bound, width) = bind_values_rows_scoped(
+        ctx,
+        rows,
+        parent,
+        correlated_out,
+        correlated_cols_out,
+        nondet_out,
+    )?;
     let mut types = Vec::with_capacity(width);
     for column in 0..width {
         let terms: Vec<DataType> = bound.iter().map(|row| row[column].ty.clone()).collect();
@@ -76,12 +91,34 @@ pub(crate) fn bind_values_rows(
     rows: &[Vec<Expr>],
     parent: Option<&Scope>,
 ) -> Result<(Vec<Vec<Bound>>, usize)> {
+    bind_values_rows_scoped(ctx, rows, parent, None, None, None)
+}
+
+fn bind_values_rows_scoped(
+    ctx: &mut PlanCtx,
+    rows: &[Vec<Expr>],
+    parent: Option<&Scope>,
+    correlated_out: Option<&Cell<bool>>,
+    correlated_cols_out: Option<&RefCell<Vec<usize>>>,
+    nondet_out: Option<&Cell<bool>>,
+) -> Result<(Vec<Vec<Bound>>, usize)> {
     if rows.is_empty() {
         return Err(Error::internal("VALUES must have at least one row"));
     }
     let width = rows[0].len();
-    // VALUES has no local sources; an optional enclosing scope provides correlated columns.
-    let scope = Scope::with_parent(&[], parent);
+    // VALUES has no local sources; an optional enclosing scope provides correlated columns
+    // and receives correlation/determinism tracking for expression subqueries.
+    let scope = Scope {
+        sources: &[],
+        coalesced: &[],
+        parent,
+        grouping: None,
+        saw_correlated: correlated_out,
+        correlated_cols: correlated_cols_out,
+        nondeterministic: nondet_out,
+        windowing: None,
+        set_returning: None,
+    };
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         if row.len() != width {

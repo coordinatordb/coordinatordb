@@ -52,6 +52,14 @@ fn values_and_standard_values_have_native_rows_and_aliases() {
         "SELECT id, val FROM (VALUES (1, 'x'), (2, 'y')) AS t(id, val) ORDER BY id",
         &[[int(1), text("x")], [int(2), text("y")]],
     );
+    assert_rows(
+        &mut db,
+        "SELECT * FROM VALUES('t Tuple(UInt8, String)', (1, 'a'), (2, 'b')) ORDER BY t",
+        &[
+            [Value::Tuple(vec![uint(1), text("a")].into())],
+            [Value::Tuple(vec![uint(2), text("b")].into())],
+        ],
+    );
     assert_query_error(
         &mut db,
         "SELECT * FROM values((1, 2), (3))",
@@ -206,6 +214,21 @@ fn views_loops_null_and_merge_execute_as_relations() {
         &[
             [uint(1), text(""), text("m1")],
             [uint(2), text("x"), text("m2")],
+        ],
+    );
+    exec(
+        &mut db,
+        "CREATE TABLE ma1(xs Array(UInt8)) ENGINE = Memory;
+         CREATE TABLE ma2(xs Array(UInt16)) ENGINE = Memory;
+         INSERT INTO ma1 VALUES ([1, 2]);
+         INSERT INTO ma2 VALUES ([300])",
+    );
+    assert_rows(
+        &mut db,
+        "SELECT xs, _table FROM merge('ma[12]') ORDER BY _table",
+        &[
+            [Value::Array(vec![uint(1), uint(2)].into()), text("ma1")],
+            [Value::Array(vec![uint(300)].into()), text("ma2")],
         ],
     );
     assert_query_error(

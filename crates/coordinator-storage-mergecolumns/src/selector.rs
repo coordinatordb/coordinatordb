@@ -185,7 +185,7 @@ impl Selector {
             let mut min_age = parts[begin].age;
             for end in begin + 2..=count {
                 let part = parts[end - 1];
-                sum += part.size;
+                sum = sum.saturating_add(part.size);
                 max = max.max(part.size);
                 min_age = min_age.min(part.age);
                 if end - begin > max_parts || sum > self.max_bytes {
@@ -229,7 +229,9 @@ impl Selector {
         } else {
             let fill = ((count - self.merge_ratio) / (throw - self.merge_ratio))
                 .powi(MERGE_PART_LIMIT_POWER);
-            (self.merge_ratio + (self.max_parts as f64 - self.merge_ratio) * (1.0 - fill)) as usize
+            ((self.merge_ratio + (self.max_parts as f64 - self.merge_ratio) * (1.0 - fill))
+                as usize)
+                .max(2)
         };
         lowered.min(self.max_parts)
     }
@@ -249,9 +251,12 @@ impl Selector {
         let max_age = lerp(MAX_RELAX_AGE_SMALL, MAX_RELAX_AGE_LARGE, size_normalized);
         let age_normalized = unit(min_age, MIN_RELAX_AGE, max_age);
         let count_normalized = unit(count, MIN_RELAX_PARTS, MAX_RELAX_PARTS);
+        // Age and part count only relax the required ratio; aggressive selection (1.0)
+        // must never be tightened upward toward `MIN_MERGE_RATIO` (2.0).
+        let target = MIN_MERGE_RATIO.min(self.merge_ratio);
         let ratio = lerp(
             self.merge_ratio,
-            MIN_MERGE_RATIO,
+            target,
             (age_normalized + count_normalized).min(1.0),
         );
         (sum + size as f64 * MERGE_PART_OVERHEAD) / (max + MERGE_PART_OVERHEAD) >= ratio
@@ -439,5 +444,27 @@ mod tests {
         assert_eq!(selector.max_parts(3000), 5);
         assert!(selector.max_parts(2900) < 100 && selector.max_parts(2900) > 5);
         assert_eq!(selector.max_parts(100), 99);
+    }
+
+    #[test]
+    fn aggressive_selection_stays_active_for_aged_unbalanced_parts_and_near_part_limit() {
+        let aggressive = Selector::aggressive(100, 3000, u64::MAX);
+        // Unbalanced old parts must still be accepted by aggressive OPTIMIZE selection.
+        let aged_unbalanced = [
+            Candidate {
+                size: 10 * 1024 * MIB,
+                age: 30 * 86400,
+            },
+            Candidate {
+                size: MIB,
+                age: 30 * 86400,
+            },
+        ];
+        assert_eq!(aggressive.select(&aged_unbalanced), Some(0..2));
+        // Right below `part_limit`, `max_parts` must not drop below 2 and stall merges.
+        assert_eq!(aggressive.max_parts(2999), 2);
+        assert_eq!(aggressive.max_parts(3000), 2);
+        let near_limit = Selector::aggressive(10, 100, u64::MAX);
+        assert!(near_limit.select(&parts(&[MIB; 99])).is_some());
     }
 }

@@ -75,6 +75,18 @@ pub trait LocalExecutor {
     /** Whether `name` is a session-local `TEMPORARY` table or view. */
     fn has_temporary_object(&self, name: &str) -> bool;
 
+    /**
+     * Verify that the current session user is authorized to execute `statement` before any
+     * remote shard receives forwarded traffic.
+     *
+     * # Errors
+     *
+     * Returns `ACCESS_DENIED` when the session lacks the required privilege.
+     */
+    fn authorize_statement(&self, _statement: &coordinator_sql::Statement) -> Result<(), Error> {
+        Ok(())
+    }
+
     /** Execute `sql` strictly on the local node. */
     fn query_local(&mut self, sql: &str, settings: &[Setting]) -> Result<QueryResult, Error>;
 

@@ -1395,8 +1395,18 @@ pub(crate) fn bind_if(args: Vec<Bound>) -> Result<Bound> {
  */
 pub(crate) fn bind_coalesce(op: ConditionalOp, mut args: Vec<Bound>) -> Result<Bound> {
     let ty = conditional_result_type(op, &args.iter().map(Bound::arg).collect::<Vec<_>>())?;
-    if let Some(last) = args.iter().position(|a| !a.ty.holds_null()) {
+    if let Some(last) = args
+        .iter()
+        .position(|a| !a.ty.holds_null() || a.value.as_ref().is_some_and(|v| !v.is_null()))
+    {
         args.truncate(last + 1);
+    }
+    // Always-NULL arguments (`Nullable(Nothing)` or known NULL constants) cannot supply a
+    // value and must be dropped before conversion so a non-Nullable composite target
+    // (`Array`, `Tuple`, `Map`) does not reject converting `NULL` to it.
+    args.retain(|a| !a.ty.is_only_null() && !matches!(a.value, Some(Value::Null)));
+    if args.is_empty() {
+        return Ok(Bound::known(Value::Null, ty));
     }
     let constant = all_constant(&args);
     if args.len() == 1 {
@@ -1992,5 +2002,28 @@ mod tests {
         );
         let b = bind_if(vec![cond, then]).unwrap();
         assert_eq!(b.ty.to_string(), "Variant(Array(UInt8))");
+    }
+
+    #[test]
+    fn coalesce_drops_always_null_arguments_before_non_nullable_composites() {
+        let null_lit = Bound::known(Value::Null, DataType::Nothing.make_nullable());
+        let null_col = Bound::new(EvalExpr::Column(0), DataType::Nothing.make_nullable());
+        let arr = Bound::known(
+            Value::Array(Box::new([Value::UInt64(1), Value::UInt64(2)])),
+            t("Array(UInt8)"),
+        );
+        let bound =
+            bind_coalesce(ConditionalOp::Coalesce, vec![null_lit.clone(), arr.clone()]).unwrap();
+        assert_eq!(bound.ty, t("Array(UInt8)"));
+        assert_eq!(bound.value, arr.value);
+
+        let bound = bind_coalesce(ConditionalOp::IfNull, vec![null_col, arr.clone()]).unwrap();
+        assert_eq!(bound.ty, t("Array(UInt8)"));
+        assert_eq!(bound.value, arr.value);
+
+        let all_null =
+            bind_coalesce(ConditionalOp::Coalesce, vec![null_lit.clone(), null_lit]).unwrap();
+        assert_eq!(all_null.ty, DataType::Nothing.make_nullable());
+        assert_eq!(all_null.value, Some(Value::Null));
     }
 }

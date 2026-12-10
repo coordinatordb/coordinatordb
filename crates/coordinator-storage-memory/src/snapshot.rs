@@ -170,6 +170,7 @@ pub fn compact(
         persistence.file = Arc::from(tmp);
         persistence.base = base_len;
         persistence.offset = new_offset;
+        persistence.last_commit = persistence.last_commit.max(plan.sequence);
         reached(observer, name, Point::SnapshotRenamed);
         if let Err(error) = files.sync_dir(&table_data_path(table_id)) {
             persistence.failed = true;
@@ -267,41 +268,43 @@ fn copy_tail(
     if old_base.journal != persistence.base || old_base.commit > pinned || pinned > current {
         return Err(Error::format("Memory snapshot sequence is inconsistent"));
     }
+    // Constrained tables write group commits to `memory_groups.bin`, so `memory.bin` can
+    // legitimately skip commit numbers and stop before `current`. Walk the live ordinary
+    // tail in one pass: skip frames at or below `pinned`, copy every frame strictly above
+    // `pinned`, and verify that the file ends at `persistence.last_commit`.
     let mut read_offset = old_base.journal;
     let mut sequence = old_base.commit;
-    while sequence < pinned {
-        let (len, commit) = live_frame_len(
-            &*persistence.file,
-            read_offset,
-            persistence.offset,
-            sequence + 1,
-        )?;
-        read_offset += len;
-        sequence = commit;
-    }
     let mut write_offset = base_len;
     while read_offset < persistence.offset {
         if cancel.is_cancelled() {
             return Ok(None);
         }
+        let expected = sequence
+            .checked_add(1)
+            .ok_or_else(|| Error::format("Memory journal commit sequence overflows"))?;
         let (len, commit) = live_frame_len(
             &*persistence.file,
             read_offset,
             persistence.offset,
-            sequence + 1,
+            expected,
         )?;
-        let size = usize::try_from(len)
-            .map_err(|_| Error::format("Memory live frame length is out of range"))?;
-        let mut frame = vec![0; size];
-        persistence.file.read_exact_at(&mut frame, read_offset)?;
-        tmp.write_all_at(&frame, write_offset)?;
+        if commit > current {
+            return Err(Error::format("Memory live journal is inconsistent"));
+        }
+        if commit > pinned {
+            let size = usize::try_from(len)
+                .map_err(|_| Error::format("Memory live frame length is out of range"))?;
+            let mut frame = vec![0; size];
+            persistence.file.read_exact_at(&mut frame, read_offset)?;
+            tmp.write_all_at(&frame, write_offset)?;
+            write_offset = write_offset
+                .checked_add(len)
+                .ok_or_else(|| Error::internal("Memory snapshot tail offset overflow"))?;
+        }
         read_offset += len;
-        write_offset = write_offset
-            .checked_add(len)
-            .ok_or_else(|| Error::internal("Memory snapshot tail offset overflow"))?;
         sequence = commit;
     }
-    if sequence != current {
+    if sequence != persistence.last_commit {
         return Err(Error::format("Memory snapshot tail has a commit gap"));
     }
     Ok(Some(write_offset))
@@ -380,5 +383,87 @@ mod tests {
             None,
         );
         assert!(automatic.is_some(), "the threshold plans background work");
+    }
+
+    #[test]
+    fn snapshot_handles_group_commits_absent_from_the_table_journal_and_preserves_later_ordinary_frames()
+     {
+        let files: Arc<dyn FileStore> = Arc::new(MemFiles::new());
+        let table_id = 19;
+        files.create_dir(&table_data_path(table_id)).unwrap();
+        let persistence = crate::persistence::Persistence::create(&*files, table_id).unwrap();
+        let mut version = Version::default();
+        let mut column = ColumnBuffer::new(&DataType::Int64);
+        column.push(Value::Int64(1)).unwrap();
+        version.append(
+            Arc::new(BlockSchema {
+                names: vec!["k".into()],
+                types: vec![DataType::Int64],
+            }),
+            vec![column],
+        );
+        // Simulate commit 1 persisted in `memory_groups.bin` (so `memory.bin` still has
+        // `old_base.commit == 0` and zero ordinary frames, while `state.sequence == 1`).
+        let table = Arc::new(MemTable::recovered(version, 1, persistence));
+        let plan = table.snapshot_plan(true).unwrap();
+        assert_eq!(plan.sequence, 1);
+
+        // Concurrently append an ordinary commit 2 to `memory.bin` after the snapshot pinned 1.
+        table
+            .commit("m", &None, |base| {
+                let mut next = base.clone();
+                let mut col = ColumnBuffer::new(&DataType::Int64);
+                col.push(Value::Int64(2))?;
+                let id = next.next_block;
+                next.append(
+                    Arc::new(BlockSchema {
+                        names: vec!["k".into()],
+                        types: vec![DataType::Int64],
+                    }),
+                    vec![col],
+                );
+                let mut change = crate::version::VersionChange::new(base);
+                change.next_block = next.next_block;
+                change.adds.push(next.blocks.get(id).unwrap().clone());
+                Ok(crate::store::Prepared {
+                    version: next,
+                    change,
+                    value: (),
+                })
+            })
+            .unwrap();
+
+        assert!(matches!(
+            compact(
+                &files,
+                &table,
+                "m",
+                table_id,
+                &plan,
+                &None,
+                &Cancel::default()
+            )
+            .unwrap(),
+            Ran::Done
+        ));
+
+        let file = files
+            .open(&format!("{}/{FILE_NAME}", table_data_path(table_id)))
+            .unwrap();
+        let mut header = vec![0; BASE_SIZE];
+        file.read_exact_at(&mut header, 0).unwrap();
+        let base = format::read_base(&header, table_id).unwrap();
+        assert_eq!(base.commit, 1);
+        assert!(
+            file.len().unwrap() > base.journal,
+            "ordinary frame 2 after pinned group commit 1 must be copied into the new tail"
+        );
+        let mut prefix = [0u8; FRAME_HEADER_SIZE];
+        file.read_exact_at(&mut prefix, base.journal).unwrap();
+        assert_eq!(
+            u64::from_le_bytes(prefix[8..16].try_into().unwrap()),
+            2,
+            "copied tail frame must carry commit 2"
+        );
     }
 }

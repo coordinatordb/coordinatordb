@@ -356,6 +356,14 @@ impl ConstraintManager {
         *guard = Arc::new(next);
     }
 
+    /** Drop any cached constraint index for `uuid` after an out-of-band rewrite (e.g. compaction). */
+    pub(crate) fn invalidate_index(&self, uuid: u128) {
+        self.indexes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&uuid);
+    }
+
     fn related_in(defs: &BTreeMap<u128, TableDef>, uuid: u128) -> bool {
         defs.get(&uuid).is_some_and(|def| {
             !def.constraints.uniques.is_empty()
@@ -588,6 +596,15 @@ impl ConstraintManager {
             .ok_or_else(|| Error::new(ErrorCode::UnknownTable, "Memory table is unavailable"))
     }
 
+    #[cfg(test)]
+    pub(crate) fn append_for_test(
+        &self,
+        files: &dyn FileStore,
+        records: &[(u128, u64, VersionChange)],
+    ) -> Result<()> {
+        self.append(files, records)
+    }
+
     fn append(&self, files: &dyn FileStore, records: &[(u128, u64, VersionChange)]) -> Result<()> {
         if !files.durable() {
             return Ok(());
@@ -623,6 +640,10 @@ fn apply_referential_actions(
         let parent = &defs[&parent_uuid];
         let old = &old_indexes[&parent_uuid];
         let new = Arc::clone(&new_indexes[&parent_uuid]);
+        // Accumulate all child row changes for this parent pass before mutating any child
+        // version or index, so multi-row updates like `id = id + 1` or key swaps never
+        // re-match rows already cascaded within the same pass.
+        let mut per_child: BTreeMap<u128, BTreeMap<RowId, RowAction>> = BTreeMap::new();
         for (unique_position, unique) in parent.constraints.uniques.iter().enumerate() {
             for (old_key, row_id) in &old.unique[unique_position] {
                 let new_key = new.unique_rows[unique_position].get(row_id);
@@ -654,7 +675,7 @@ fn apply_referential_actions(
                         } else {
                             foreign.on_delete
                         };
-                        let mut changes = BTreeMap::new();
+                        let changes = per_child.entry(*child_uuid).or_default();
                         for child_row in rows {
                             let change = match (action, new_key) {
                                 (ReferentialAction::NoAction | ReferentialAction::Restrict, _) => {
@@ -700,19 +721,23 @@ fn apply_referential_actions(
                                 }
                             }
                         }
-                        let version = versions.get_mut(child_uuid).ok_or_else(|| {
-                            Error::internal("cascade reached a table without a prepared version")
-                        })?;
-                        apply_actions(child, version, &changes)?;
-                        new_indexes.insert(*child_uuid, TableIndex::build(child, version)?);
-                        if !changes.is_empty() {
-                            changed.insert(*child_uuid);
-                            if !dirty.contains(child_uuid) {
-                                dirty.push_back(*child_uuid);
-                            }
-                        }
                     }
                 }
+            }
+        }
+        for (child_uuid, changes) in per_child {
+            if changes.is_empty() {
+                continue;
+            }
+            let child = &defs[&child_uuid];
+            let version = versions.get_mut(&child_uuid).ok_or_else(|| {
+                Error::internal("cascade reached a table without a prepared version")
+            })?;
+            apply_actions(child, version, &changes)?;
+            new_indexes.insert(child_uuid, TableIndex::build(child, version)?);
+            changed.insert(child_uuid);
+            if !dirty.contains(&child_uuid) {
+                dirty.push_back(child_uuid);
             }
         }
     }
@@ -812,6 +837,11 @@ fn decode_group(
         }
         let (frame, rest) = bytes.split_at(len);
         bytes = rest;
+        if frame.len() < 16 {
+            return Err(Error::format(
+                "Memory constraint group record frame is truncated",
+            ));
+        }
         let commit = u64::from_le_bytes(frame[8..16].try_into().expect("frame header"));
         let format::Frame::Complete(change) = format::decode_frame(frame, commit)? else {
             return Err(Error::format(
@@ -830,8 +860,15 @@ fn read_at(file: &dyn StoreFile, offset: u64, bytes: &mut [u8]) -> Result<()> {
     file.read_exact_at(bytes, offset)
 }
 
-/** Apply every complete group record not already represented by a table snapshot. */
-pub(crate) fn recover(files: &dyn FileStore) -> Result<()> {
+/**
+ * Apply every complete group record not already represented by a table snapshot, invoking
+ * `before_group(uuid, commit)` before each group record so earlier ordinary journal frames
+ * for that table are replayed first in strict commit-sequence order.
+ */
+pub(crate) fn recover(
+    files: &dyn FileStore,
+    mut before_group: impl FnMut(u128, u64) -> Result<()>,
+) -> Result<()> {
     if !files.durable() {
         return Ok(());
     }
@@ -875,13 +912,19 @@ pub(crate) fn recover(files: &dyn FileStore) -> Result<()> {
             usize::try_from(frame_len).map_err(|_| Error::format("Memory group is too large"))?;
         let mut bytes = vec![0u8; size];
         read_at(&*file, offset, &mut bytes)?;
-        for (uuid, commit, change) in decode_group(&bytes, sequence + 1)? {
+        let next_sequence = sequence
+            .checked_add(1)
+            .ok_or_else(|| Error::format("Memory constraint group sequence overflows"))?;
+        for (uuid, commit, change) in decode_group(&bytes, next_sequence)? {
             if let Some(table) = store.existing(uuid) {
+                if table.commit_sequence() < commit {
+                    before_group(uuid, commit)?;
+                }
                 table.recover_group_change(commit, &change)?;
                 manager.publish_versions([(uuid, table.current())]);
             }
         }
-        sequence += 1;
+        sequence = next_sequence;
         offset += frame_len;
     }
     if offset != len {
@@ -894,6 +937,7 @@ pub(crate) fn recover(files: &dyn FileStore) -> Result<()> {
             GROUP_FILE.to_string(),
             0,
             offset,
+            sequence,
             files.caches().get::<GroupCommit>(),
         ),
         sequence,
@@ -916,16 +960,51 @@ fn open_group_journal(files: &dyn FileStore) -> Result<GroupJournal> {
         file.sync()?;
     }
     let file = files.open(GROUP_FILE)?;
-    let offset = file.len()?;
+    let mut header = [0u8; GROUP_BASE as usize];
+    read_at(&*file, 0, &mut header)?;
+    if &header[..8] != GROUP_MAGIC
+        || u32::from_le_bytes(header[8..12].try_into().expect("version")) != GROUP_VERSION
+        || header[12..16] != [0; 4]
+    {
+        return Err(Error::format("invalid Memory constraint group header"));
+    }
+    let len = file.len()?;
+    let mut offset = GROUP_BASE;
+    let mut sequence = 0u64;
+    while offset < len {
+        if len - offset < GROUP_FRAME_HEADER as u64 {
+            break;
+        }
+        let mut prefix = [0u8; GROUP_FRAME_HEADER];
+        read_at(&*file, offset, &mut prefix)?;
+        let frame_len = u64::from_le_bytes(prefix[..8].try_into().expect("length"));
+        if frame_len < GROUP_FRAME_HEADER as u64 || frame_len > len - offset {
+            break;
+        }
+        let frame_seq = u64::from_le_bytes(prefix[8..16].try_into().expect("sequence"));
+        let next_sequence = sequence
+            .checked_add(1)
+            .ok_or_else(|| Error::format("Memory constraint group sequence overflows"))?;
+        if frame_seq != next_sequence {
+            return Err(Error::format("Memory constraint group sequence is invalid"));
+        }
+        sequence = frame_seq;
+        offset += frame_len;
+    }
+    if offset != len {
+        file.set_len(offset)?;
+        file.sync()?;
+    }
     Ok(GroupJournal {
         persistence: Persistence::recovered(
             file,
             GROUP_FILE.to_string(),
             0,
             offset,
+            sequence,
             files.caches().get::<GroupCommit>(),
         ),
-        sequence: 0,
+        sequence,
     })
 }
 
@@ -935,8 +1014,11 @@ pub(crate) fn manager(files: &dyn FileStore) -> Arc<ConstraintManager> {
 }
 
 /** Recover group journals after every individual Memory table was restored. */
-pub(crate) fn recover_groups(files: &dyn FileStore) -> Result<()> {
-    recover(files)
+pub(crate) fn recover_groups(
+    files: &dyn FileStore,
+    before_group: impl FnMut(u128, u64) -> Result<()>,
+) -> Result<()> {
+    recover(files, before_group)
 }
 
 /** Register a table definition and its gate in the shared coordinator. */
@@ -955,4 +1037,25 @@ pub(crate) fn sync_version(files: &dyn FileStore, uuid: u128, table: &Arc<MemTab
 /** Remove a dropped table from the shared coordinator. */
 pub(crate) fn unregister(files: &dyn FileStore, uuid: u128) {
     manager(files).unregister(uuid);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_group_rejects_short_record_frame_without_panicking() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&1u64.to_le_bytes());
+        write_var_uint(1, &mut bytes);
+        bytes.extend_from_slice(&42u128.to_le_bytes());
+        bytes.extend_from_slice(&4u64.to_le_bytes());
+        bytes.extend_from_slice(&[1, 2, 3, 4]);
+        let len = bytes.len() as u64;
+        bytes[..8].copy_from_slice(&len.to_le_bytes());
+
+        let err = decode_group(&bytes, 1).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::FormatError);
+    }
 }

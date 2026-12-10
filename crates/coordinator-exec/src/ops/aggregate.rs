@@ -307,7 +307,7 @@ impl<'e> BlockAggregateCursor<'e> {
                             call,
                             &block,
                             filter,
-                            Some(&mut *groups[0].aggs[position].acc),
+                            Some(&mut groups[0].aggs[position]),
                             &mut ctx,
                             &mut held,
                         )?
@@ -327,6 +327,7 @@ impl<'e> BlockAggregateCursor<'e> {
                                 outer: NO_OUTER,
                             },
                         )?;
+                        groups[0].aggs[position].track_heap(&mut held)?;
                         continue;
                     }
                     let mut args = Vec::with_capacity(call.args.len().max(1));
@@ -368,6 +369,7 @@ impl<'e> BlockAggregateCursor<'e> {
                         outer: NO_OUTER,
                     };
                     groups[0].aggs[position].acc.step_block(&args, &mut ctx)?;
+                    groups[0].aggs[position].track_heap(&mut held)?;
                 }
             } else {
                 let mut ctx = EvalCtx {
@@ -543,7 +545,7 @@ fn fold_filtered(
     call: &AggregateCall,
     block: &Block,
     expr: &EvalExpr,
-    state: Option<&mut dyn coordinator_expr::AggregateAccumulator>,
+    state: Option<&mut AggState>,
     ctx: &mut dyn EvalContext,
     held: &mut Reservation,
 ) -> Result<Option<Column>> {
@@ -556,7 +558,8 @@ fn fold_filtered(
             Value::UInt64(1),
             coordinator_expr::count_block_true(expr, block, ctx)?,
         );
-        state.step_block(&[count], ctx)?;
+        state.acc.step_block(&[count], ctx)?;
+        state.track_heap(held)?;
         return Ok(None);
     }
     if call.bound.kernel.is_unsigned_sum()
@@ -564,7 +567,10 @@ fn fold_filtered(
     {
         let count = coordinator_expr::count_block_true(expr, block, ctx)? as u64;
         if count != 0 {
-            state.step(&[Value::UInt64(value.wrapping_mul(count))], ctx)?;
+            state
+                .acc
+                .step(&[Value::UInt64(value.wrapping_mul(count))], ctx)?;
+            state.track_heap(held)?;
         }
         return Ok(None);
     }
@@ -574,16 +580,16 @@ fn fold_filtered(
         let temporary = filter.allocated_bytes();
         held.grow(temporary)?;
         let value = block.column(*register)?;
-        if state.step_masked(value, &filter) {
+        if state.acc.step_masked(value, &filter) {
+            state.track_heap(held)?;
             held.shrink(temporary);
             return Ok(None);
         }
         let input = value.selected(filter.true_selection());
-        let before = state.heap_bytes();
         if !input.is_empty() {
-            state.step_block(&[input], ctx)?;
+            state.acc.step_block(&[input], ctx)?;
+            state.track_heap(held)?;
         }
-        held.grow(state.heap_bytes().saturating_sub(before) as u64)?;
         held.shrink(temporary);
         return Ok(None);
     }
@@ -2854,16 +2860,7 @@ pub(crate) fn ingest_row<C: EvalContext>(
         }
 
         ag.acc.step(&args, ctx)?;
-
-        if held.counts() {
-            let heap = ag.acc.heap_bytes();
-            if heap > ag.heap {
-                held.grow((heap - ag.heap) as u64)?;
-            } else {
-                held.shrink((ag.heap - heap) as u64);
-            }
-            ag.heap = heap;
-        }
+        ag.track_heap(held)?;
     }
     Ok(())
 }
@@ -2983,7 +2980,7 @@ pub(super) fn ingest_grouped_block<C: EvalContext>(
         let global = a.group_by.is_empty() && !call.distinct;
         let selection = if let Some(filter) = &call.filter {
             let state = if global {
-                Some(&mut *groups[0].aggs[position].acc)
+                Some(&mut groups[0].aggs[position])
             } else {
                 None
             };
@@ -3037,13 +3034,9 @@ pub(super) fn ingest_grouped_block<C: EvalContext>(
         held.grow(call_bytes)?;
         if global {
             let state = &mut groups[0].aggs[position];
-            let before = state.acc.heap_bytes();
             if input.rows() != 0 {
                 state.acc.step_block(&args, ctx)?;
-            }
-            let after = state.acc.heap_bytes();
-            if after > before {
-                held.grow((after - before) as u64)?;
+                state.track_heap(held)?;
             }
             held.shrink(call_bytes);
             continue;
@@ -3256,14 +3249,7 @@ fn step_touched_groups<C: EvalContext>(
         let contiguous = if touched.is_empty() { usize::MAX } else { 0 };
         let ids = range.take(contiguous).chain(touched.iter().copied());
         for group in ids {
-            let aggregate = &mut groups[group as usize].aggs[position];
-            let heap = aggregate.acc.heap_bytes();
-            if heap > aggregate.heap {
-                held.grow((heap - aggregate.heap) as u64)?;
-            } else {
-                held.shrink((aggregate.heap - heap) as u64);
-            }
-            aggregate.heap = heap;
+            groups[group as usize].aggs[position].track_heap(held)?;
         }
     }
     Ok(())
@@ -3363,6 +3349,12 @@ pub(super) fn ingest_numeric_block<C: EvalContext>(
         call.bound
             .kernel
             .step_groups_block(&mut accumulators, &group_ids, &args, ctx)?;
+        drop(accumulators);
+        if held.counts() {
+            for group in groups.iter_mut() {
+                group.aggs[position].track_heap(held)?;
+            }
+        }
     }
     Ok(created)
 }
@@ -3498,16 +3490,10 @@ pub(super) fn ingest_string_block<C: EvalContext>(
         call.bound
             .kernel
             .step_groups_block(&mut accumulators, &group_ids, &args, ctx)?;
-        for group in groups.iter_mut() {
-            let aggregate = &mut group.aggs[position];
-            if held.counts() {
-                let heap = aggregate.acc.heap_bytes();
-                if heap > aggregate.heap {
-                    held.grow((heap - aggregate.heap) as u64)?;
-                } else {
-                    held.shrink((aggregate.heap - heap) as u64);
-                }
-                aggregate.heap = heap;
+        drop(accumulators);
+        if held.counts() {
+            for group in groups.iter_mut() {
+                group.aggs[position].track_heap(held)?;
             }
         }
     }
@@ -3915,7 +3901,9 @@ impl DistinctSet {
         let key = key.pop();
         match (&mut self.values, key) {
             (_, None) => false,
-            (_, Some(BlockKey::Null)) => !std::mem::replace(&mut self.null, true),
+            (_, Some(BlockKey::Null | BlockKey::Value(Value::Null))) => {
+                !std::mem::replace(&mut self.null, true)
+            }
             (DistinctValues::U64(values), Some(BlockKey::Unsigned(key))) => values.insert(key),
             (DistinctValues::I64(values), Some(BlockKey::Signed(key))) => values.insert(key),
             (DistinctValues::F64(values), Some(BlockKey::Float(key))) => values.insert(key),
@@ -4080,5 +4068,46 @@ impl AggState {
     /** The bytes the state's accumulator takes: itself and what it holds on the heap. */
     fn bytes(&self) -> usize {
         size_of_val(&*self.acc) + self.heap
+    }
+
+    /** Reconcile the accumulator's current heap usage with the operator's memory reservation. */
+    pub(super) fn track_heap(&mut self, held: &mut Reservation) -> Result<()> {
+        if !held.counts() {
+            return Ok(());
+        }
+        let heap = self.acc.heap_bytes();
+        if heap > self.heap {
+            held.grow((heap - self.heap) as u64)?;
+        } else {
+            held.shrink((self.heap - heap) as u64);
+        }
+        self.heap = heap;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distinct_set_insert_key_admits_first_wrapped_null_once() {
+        let mut set = DistinctSet {
+            values: DistinctValues::I64(DistinctHashSet::default()),
+            dense_unsigned: None,
+            null: false,
+        };
+        assert!(
+            set.insert_key(vec![BlockKey::Value(Value::Null)]),
+            "first NULL arriving via BlockKey::Value must be admitted"
+        );
+        assert!(
+            !set.insert_key(vec![BlockKey::Value(Value::Null)]),
+            "subsequent NULLs must be deduplicated"
+        );
+        assert!(
+            !set.insert_key(vec![BlockKey::Null]),
+            "BlockKey::Null shares the same NULL slot"
+        );
     }
 }

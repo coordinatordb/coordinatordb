@@ -1170,3 +1170,54 @@ fn primary_ranges_keep_duplicates_across_index_pages() {
         assert_eq!(rows(&mut db, &sql), ["9"]);
     }
 }
+
+#[test]
+fn minmax_ranked_scan_defers_tiebreak_column_to_second_stage() {
+    let (mut db, watch) = open();
+    run(
+        &mut db,
+        &[
+            "CREATE TABLE ranked_stage(k UInt64, score Int64, tie Int64, \
+             INDEX score_mm score TYPE minmax GRANULARITY 2) \
+             ENGINE = MergeColumns ORDER BY k SETTINGS index_step = 2",
+            "INSERT INTO ranked_stage VALUES (1, 100, 1), (2, 100, 2), (3, 50, 3), (4, 40, 4)",
+        ],
+    );
+    watch.reset();
+    assert_eq!(
+        rows(
+            &mut db,
+            "SELECT score, tie FROM ranked_stage ORDER BY score DESC, tie ASC LIMIT 1 \
+             SETTINGS max_workers = 1"
+        ),
+        ["100|1"]
+    );
+    let stages = watch.stages.lock().unwrap();
+    assert_eq!(stages.iter().filter(|cols| cols.contains(&1)).count(), 2);
+    assert_eq!(stages.iter().filter(|cols| cols.contains(&2)).count(), 1);
+}
+
+#[test]
+fn minmax_ranked_scan_handles_computed_default_leading_column() {
+    let (mut db, _) = open();
+    run(
+        &mut db,
+        &[
+            "CREATE TABLE default_ranked(k UInt64, payload String) \
+             ENGINE = MergeColumns ORDER BY k SETTINGS index_step = 2",
+            "INSERT INTO default_ranked VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')",
+            "CHANGE TABLE default_ranked ADD COLUMN score Int64 DEFAULT k * 10 \
+             SETTINGS wait_for_mutations = 2",
+            "CREATE INDEX score_mm ON default_ranked(score) TYPE minmax GRANULARITY 1",
+            "CHANGE TABLE default_ranked REALIZE INDEX score_mm SETTINGS wait_for_mutations = 2",
+        ],
+    );
+    assert_eq!(
+        rows(
+            &mut db,
+            "SELECT score, payload FROM default_ranked ORDER BY score DESC, payload ASC LIMIT 1 \
+             SETTINGS max_workers = 1"
+        ),
+        ["40|d"]
+    );
+}

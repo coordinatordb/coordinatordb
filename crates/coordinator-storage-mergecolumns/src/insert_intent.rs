@@ -12,6 +12,7 @@ use coordinator_types::{Error, Result};
 use crate::part::{PartName, part_dir, table_dir};
 
 const HEADER: &str = "CoordinatorDB INSERT transaction 1\n";
+const STAGE_PREFIX: &str = "tmp_insert_stage_";
 const PENDING_PREFIX: &str = "tmp_insert_transaction_";
 const COMMITTED_PREFIX: &str = "insert_transaction_";
 
@@ -39,6 +40,7 @@ impl PendingInsert {
         sync_file: bool,
         sync_dir: bool,
     ) -> Result<Self> {
+        let stage = format!("{STAGE_PREFIX}{serial}");
         let pending = format!("{PENDING_PREFIX}{serial}");
         let committed = format!("{COMMITTED_PREFIX}{serial}");
         let mut text = String::from(HEADER);
@@ -48,20 +50,25 @@ impl PendingInsert {
             text.push_str(&name.to_string());
             text.push('\n');
         }
+        let stage_path = part_dir(table_id, &stage);
         let path = part_dir(table_id, &pending);
         let result = (|| {
-            let file = files.create(&path)?;
+            let file = files.create(&stage_path)?;
             file.write_all_at(text.as_bytes(), 0)?;
             if sync_file {
                 file.sync()?;
             }
             drop(file);
+            // Publish the intent atomically so a crash during write never leaves a
+            // truncated pending record that would block recovery on restart.
+            files.rename_new(&stage_path, &path)?;
             if sync_dir {
                 files.sync_dir(&table_dir(table_id))?;
             }
             Ok(())
         })();
         if let Err(error) = result {
+            let _ = files.remove_file(&stage_path);
             let _ = files.remove_file(&path);
             return Err(error);
         }
@@ -156,6 +163,10 @@ impl CommittedInsert {
 pub(crate) fn recover(files: &dyn FileStore, table_id: u128) -> Result<()> {
     let directory = table_dir(table_id);
     for entry in files.list(&directory)? {
+        if entry.starts_with(STAGE_PREFIX) {
+            files.remove_file(&part_dir(table_id, &entry))?;
+            continue;
+        }
         let committed = entry.starts_with(COMMITTED_PREFIX);
         if !committed && !entry.starts_with(PENDING_PREFIX) {
             continue;
@@ -295,5 +306,24 @@ mod tests {
                 .exists(&part_dir(TABLE, "insert_transaction_10"))
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn a_truncated_staging_intent_is_removed_during_recovery() {
+        let files = MemFiles::new();
+        let parts = staged(&files);
+        let stage = part_dir(TABLE, "tmp_insert_stage_11");
+        files
+            .create(&stage)
+            .unwrap()
+            .write_all_at(b"Co", 0)
+            .unwrap();
+
+        recover(&files, TABLE).unwrap();
+
+        assert!(!files.exists(&stage).unwrap());
+        for (temporary, _) in parts {
+            assert!(files.exists(&part_dir(TABLE, &temporary)).unwrap());
+        }
     }
 }

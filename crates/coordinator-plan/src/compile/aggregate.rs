@@ -22,7 +22,10 @@ use std::collections::HashMap;
 
 use coordinator_expr::{AggregateCall, EvalExpr};
 use coordinator_functions::FunctionRegistry;
-use coordinator_sql::{Expr, FunctionArgs, InRhs, OrderingTerm, ResultColumn, WindowSpec};
+use coordinator_sql::{
+    Expr, FrameBound as AstFrameBound, FunctionArgs, InRhs, OrderingTerm, OverClause, ResultColumn,
+    WindowSpec,
+};
 use coordinator_types::{Collation, DataType, Error, ErrorCode, Result};
 
 use crate::bind::{
@@ -195,9 +198,13 @@ pub fn compile_result(
     order_by: &[OrderingTerm],
     input: PlanNode,
 ) -> Result<Compiled> {
+    let named: &[(String, WindowSpec)] = scope.windowing.map_or(&[], |w| w.named);
     let is_agg = !group_by.is_empty()
         || having.is_some()
-        || columns_contain_aggregate(ctx.registry, columns);
+        || columns_contain_aggregate(ctx.registry, columns, named)
+        || order_by
+            .iter()
+            .any(|term| expr_contains_aggregate(ctx.registry, &term.expr, named));
     if is_agg {
         compile_aggregate(ctx, scope, columns, group_by, having, order_by, input)
     } else {
@@ -835,14 +842,15 @@ fn compile_aggregate(
         group_by_bound.push(bound.expr);
     }
 
-    let num_keys = group_by.len();
-    // Count projection and HAVING aggregates before binding correlated subqueries.
-    // ORDER BY and window expressions may widen this provisional output row.
-    let subplan_outer_width = num_keys + count_aggregates(ctx.registry, columns, &having_resolved);
-
     // A post-aggregate `OVER window-name` resolves against the query's `WINDOW` clause,
     // carried on the FROM-scope's windowing context (built in `compile::select`).
     let named: &[(String, WindowSpec)] = scope.windowing.map_or(&[], |w| w.named);
+
+    let num_keys = group_by.len();
+    // Count projection and HAVING aggregates before binding correlated subqueries.
+    // ORDER BY and window expressions may widen this provisional output row.
+    let subplan_outer_width =
+        num_keys + count_aggregates(ctx.registry, columns, &having_resolved, named);
 
     // PASS 1 (trial): bind the projection + HAVING, collecting aggregates and
     // post-aggregate window calls. The window input width is provisional
@@ -1232,15 +1240,16 @@ fn count_aggregates(
     reg: &FunctionRegistry,
     columns: &[ResultColumn],
     having: &Option<Expr>,
+    named: &[(String, WindowSpec)],
 ) -> usize {
     let mut n = 0usize;
     for col in columns {
         if let ResultColumn::Expr { expr, .. } = col {
-            walk_agg_calls(reg, expr, &mut |_| n += 1);
+            walk_agg_calls(reg, named, expr, &mut |_| n += 1);
         }
     }
     if let Some(h) = having {
-        walk_agg_calls(reg, h, &mut |_| n += 1);
+        walk_agg_calls(reg, named, h, &mut |_| n += 1);
     }
     n
 }
@@ -1347,10 +1356,19 @@ fn is_bare_column_named(e: &Expr, name: &str) -> bool {
 }
 
 /** Visit aggregate calls in source order, without descending into their arguments or into subqueries. This is shared by aggregate detection and provisional row sizing.*/
-fn walk_agg_calls(reg: &FunctionRegistry, e: &Expr, f: &mut impl FnMut(&str)) {
+fn walk_agg_calls(
+    reg: &FunctionRegistry,
+    named: &[(String, WindowSpec)],
+    e: &Expr,
+    f: &mut impl FnMut(&str),
+) {
     match e {
         Expr::Function {
-            name, args, over, ..
+            name,
+            args,
+            filter,
+            over,
+            ..
         } => {
             if function_is_aggregate(reg, name, args, over.is_some()) {
                 f(name);
@@ -1358,38 +1376,51 @@ fn walk_agg_calls(reg: &FunctionRegistry, e: &Expr, f: &mut impl FnMut(&str)) {
             }
             if let FunctionArgs::List(list) = args {
                 for a in list {
-                    walk_agg_calls(reg, a, f);
+                    walk_agg_calls(reg, named, a, f);
+                }
+            }
+            if let Some(filter) = filter.as_deref() {
+                walk_agg_calls(reg, named, filter, f);
+            }
+            if let Some(over) = over {
+                match over {
+                    OverClause::Spec(spec) => {
+                        walk_window_spec(reg, named, spec, &mut Vec::new(), f);
+                    }
+                    OverClause::WindowName(window_name) => {
+                        walk_named_window(reg, named, window_name, &mut Vec::new(), f);
+                    }
                 }
             }
         }
         Expr::Unary { expr, .. } | Expr::Lambda { body: expr, .. } | Expr::Cast { expr, .. } => {
-            walk_agg_calls(reg, expr, f)
+            walk_agg_calls(reg, named, expr, f)
         }
         Expr::Binary { left, right, .. } => {
-            walk_agg_calls(reg, left, f);
-            walk_agg_calls(reg, right, f);
+            walk_agg_calls(reg, named, left, f);
+            walk_agg_calls(reg, named, right, f);
         }
         Expr::Like {
             lhs, rhs, escape, ..
         } => {
-            walk_agg_calls(reg, lhs, f);
-            walk_agg_calls(reg, rhs, f);
+            walk_agg_calls(reg, named, lhs, f);
+            walk_agg_calls(reg, named, rhs, f);
             if let Some(x) = escape.as_deref() {
-                walk_agg_calls(reg, x, f);
+                walk_agg_calls(reg, named, x, f);
             }
         }
         Expr::Between {
             expr, low, high, ..
         } => {
-            walk_agg_calls(reg, expr, f);
-            walk_agg_calls(reg, low, f);
-            walk_agg_calls(reg, high, f);
+            walk_agg_calls(reg, named, expr, f);
+            walk_agg_calls(reg, named, low, f);
+            walk_agg_calls(reg, named, high, f);
         }
         Expr::In { expr, rhs, .. } => {
-            walk_agg_calls(reg, expr, f);
+            walk_agg_calls(reg, named, expr, f);
             if let InRhs::List(items) = rhs {
                 for x in items {
-                    walk_agg_calls(reg, x, f);
+                    walk_agg_calls(reg, named, x, f);
                 }
             }
         }
@@ -1399,28 +1430,87 @@ fn walk_agg_calls(reg: &FunctionRegistry, e: &Expr, f: &mut impl FnMut(&str)) {
             else_expr,
         } => {
             if let Some(o) = operand.as_deref() {
-                walk_agg_calls(reg, o, f);
+                walk_agg_calls(reg, named, o, f);
             }
             for (w, t) in whens {
-                walk_agg_calls(reg, w, f);
-                walk_agg_calls(reg, t, f);
+                walk_agg_calls(reg, named, w, f);
+                walk_agg_calls(reg, named, t, f);
             }
             if let Some(e) = else_expr.as_deref() {
-                walk_agg_calls(reg, e, f);
+                walk_agg_calls(reg, named, e, f);
             }
         }
-        Expr::IsNull(x) | Expr::NotNull(x) => walk_agg_calls(reg, x, f),
+        Expr::IsNull(x) | Expr::NotNull(x) => walk_agg_calls(reg, named, x, f),
         Expr::Parenthesized(list) | Expr::Array(list) => {
             for x in list {
-                walk_agg_calls(reg, x, f);
+                walk_agg_calls(reg, named, x, f);
             }
         }
-        Expr::Element { expr, .. } | Expr::Interval { expr, .. } => walk_agg_calls(reg, expr, f),
+        Expr::Element { expr, .. } | Expr::Interval { expr, .. } => {
+            walk_agg_calls(reg, named, expr, f)
+        }
         Expr::Subscript { expr, index } => {
-            walk_agg_calls(reg, expr, f);
-            walk_agg_calls(reg, index, f);
+            walk_agg_calls(reg, named, expr, f);
+            walk_agg_calls(reg, named, index, f);
         }
         Expr::Literal(_) | Expr::Column { .. } | Expr::Exists { .. } | Expr::Subquery(_) => {}
+    }
+}
+
+/** Visit aggregate calls inside a window specification's base chain, PARTITION BY, ORDER BY, and frame bounds. */
+fn walk_window_spec(
+    reg: &FunctionRegistry,
+    named: &[(String, WindowSpec)],
+    spec: &WindowSpec,
+    visited: &mut Vec<usize>,
+    f: &mut impl FnMut(&str),
+) {
+    if let Some(base) = &spec.base {
+        walk_named_window(reg, named, base, visited, f);
+    }
+    for p in &spec.partition_by {
+        walk_agg_calls(reg, named, p, f);
+    }
+    for term in &spec.order_by {
+        walk_agg_calls(reg, named, &term.expr, f);
+    }
+    if let Some(frame) = &spec.frame {
+        walk_frame_bound(reg, named, &frame.start, f);
+        if let Some(end) = &frame.end {
+            walk_frame_bound(reg, named, end, f);
+        }
+    }
+}
+
+/** Visit aggregate calls inside a named window while guarding against cyclic base references. */
+fn walk_named_window(
+    reg: &FunctionRegistry,
+    named: &[(String, WindowSpec)],
+    window_name: &str,
+    visited: &mut Vec<usize>,
+    f: &mut impl FnMut(&str),
+) {
+    if let Some((idx, (_, spec))) = named
+        .iter()
+        .enumerate()
+        .find(|(_, (k, _))| k.eq_ignore_ascii_case(window_name))
+        && !visited.contains(&idx)
+    {
+        visited.push(idx);
+        walk_window_spec(reg, named, spec, visited, f);
+        visited.pop();
+    }
+}
+
+/** Visit aggregate calls inside a window frame boundary offset expression. */
+fn walk_frame_bound(
+    reg: &FunctionRegistry,
+    named: &[(String, WindowSpec)],
+    bound: &AstFrameBound,
+    f: &mut impl FnMut(&str),
+) {
+    if let AstFrameBound::Preceding(expr) | AstFrameBound::Following(expr) = bound {
+        walk_agg_calls(reg, named, expr, f);
     }
 }
 
@@ -1428,9 +1518,13 @@ fn walk_agg_calls(reg: &FunctionRegistry, e: &Expr, f: &mut impl FnMut(&str)) {
  * Whether any result column contains an aggregate call (not descending into
  * subqueries, whose aggregation is their own).
  */
-fn columns_contain_aggregate(reg: &FunctionRegistry, columns: &[ResultColumn]) -> bool {
+fn columns_contain_aggregate(
+    reg: &FunctionRegistry,
+    columns: &[ResultColumn],
+    named: &[(String, WindowSpec)],
+) -> bool {
     columns.iter().any(|c| match c {
-        ResultColumn::Expr { expr, .. } => expr_contains_aggregate(reg, expr),
+        ResultColumn::Expr { expr, .. } => expr_contains_aggregate(reg, expr, named),
         _ => false,
     })
 }
@@ -1441,9 +1535,13 @@ fn columns_contain_aggregate(reg: &FunctionRegistry, columns: &[ResultColumn]) -
  * aggregate-reachability traversal in this file — so it can never disagree with the
  * pre-scan (or, transitively, the binder) about which calls are aggregates.
  */
-pub(crate) fn expr_contains_aggregate(reg: &FunctionRegistry, e: &Expr) -> bool {
+pub(crate) fn expr_contains_aggregate(
+    reg: &FunctionRegistry,
+    e: &Expr,
+    named: &[(String, WindowSpec)],
+) -> bool {
     let mut found = false;
-    walk_agg_calls(reg, e, &mut |_| found = true);
+    walk_agg_calls(reg, named, e, &mut |_| found = true);
     found
 }
 
@@ -1642,5 +1740,32 @@ mod tests {
         assert_eq!(ordinal_suffix(111), "th");
         assert_eq!(ordinal_suffix(112), "th");
         assert_eq!(ordinal_suffix(113), "th");
+    }
+
+    #[test]
+    fn aggregate_only_in_window_over_filter_named_window_or_order_by_plans_as_aggregate() {
+        let cat = cat_t();
+        for sql in [
+            "SELECT row_number() OVER (ORDER BY count(*)) FROM t",
+            "SELECT row_number() OVER (PARTITION BY sum(a)) FROM t",
+            "SELECT sum(1) FILTER (WHERE count(*) > 0) OVER () FROM t",
+            "SELECT row_number() OVER w FROM t WINDOW w AS (ORDER BY count(*))",
+            "SELECT 1 FROM t ORDER BY count(*)",
+        ] {
+            let plan = plan_sql(sql, &cat)
+                .unwrap_or_else(|err| panic!("expected aggregate plan for `{sql}`, got {err}"));
+            fn has_aggregate(node: &PlanNode) -> bool {
+                match node {
+                    PlanNode::Aggregate(_) => true,
+                    PlanNode::Project { input, .. }
+                    | PlanNode::Sort { input, .. }
+                    | PlanNode::Limit { input, .. }
+                    | PlanNode::Distinct { input, .. } => has_aggregate(input),
+                    PlanNode::Window(window) => has_aggregate(&window.input),
+                    _ => false,
+                }
+            }
+            assert!(has_aggregate(&plan.root), "missing Aggregate in `{sql}`");
+        }
     }
 }

@@ -28,6 +28,11 @@ pub(crate) fn optimize(ctx: &PlanCtx, node: &mut PlanNode, projections: &[EvalEx
     let [key] = keys.as_slice() else {
         return;
     };
+    // ANN, QBit, and BM25 candidate scans rank finite matching scores and do not
+    // prioritize NaN/NULL rows; NULLS FIRST or LIMIT 0 must keep the ordinary sort path.
+    if key.nulls_first == Some(true) || limit.retain == 0 {
+        return;
+    }
     let PlanNode::Project { input, .. } = input.as_mut() else {
         return;
     };
@@ -38,7 +43,7 @@ pub(crate) fn optimize(ctx: &PlanCtx, node: &mut PlanNode, projections: &[EvalEx
     let PlanNode::SortingKeyScan(scan) = scan_input else {
         return;
     };
-    if scan.vector.is_some() || scan.text.is_some() {
+    if scan.vector.is_some() || scan.text.is_some() || scan.qbit.is_some() {
         return;
     }
     let EvalExpr::Column(output) = &key.expr else {
@@ -76,13 +81,16 @@ pub(crate) fn optimize(ctx: &PlanCtx, node: &mut PlanNode, projections: &[EvalEx
         restore_candidate_filter(scan_input);
         return;
     }
-    let metric = VectorMetric::from_name(name).or_else(|| match name {
+    let (metric, transposed) = if let Some(metric) = VectorMetric::from_name(name) {
+        (metric, false)
+    } else if let Some(metric) = match name {
         "l2_distance_transposed" => Some(VectorMetric::L2Distance),
         "cosine_distance_transposed" => Some(VectorMetric::CosineDistance),
         "dot_product_transposed" => Some(VectorMetric::DotProduct),
         _ => None,
-    });
-    let Some(metric) = metric else {
+    } {
+        (metric, true)
+    } else {
         return;
     };
     if key.desc != metric.descending() {
@@ -97,7 +105,7 @@ pub(crate) fn optimize(ctx: &PlanCtx, node: &mut PlanNode, projections: &[EvalEx
     let Ok(Some(table)) = ctx.catalog.table_in(scan.db, &scan.table) else {
         return;
     };
-    if name.ends_with("Transposed") {
+    if transposed {
         let supported_reference = matches!(
             types.get(1),
             Some(DataType::Array(element))

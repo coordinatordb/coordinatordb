@@ -188,6 +188,13 @@ impl ConsoleSession {
                 }
                 if let Some(session) = weak.upgrade() {
                     session.alive.store(false, Ordering::Release);
+                    // Wake any startup password wait immediately instead of waiting for timeout.
+                    let _guard = session
+                        .password_prompt
+                        .0
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    session.password_prompt.1.notify_all();
                 }
             })?;
         if ask_password {
@@ -199,7 +206,9 @@ impl ConsoleSession {
             let prompted = session
                 .password_prompt
                 .1
-                .wait_timeout_while(prompted, Duration::from_secs(5), |prompted| !*prompted)
+                .wait_timeout_while(prompted, Duration::from_secs(5), |prompted| {
+                    !*prompted && session.alive.load(Ordering::Acquire)
+                })
                 .map_err(|error| Error::new(ErrorCode::TimeoutExceeded, error.to_string()))?;
             if !*prompted.0 {
                 return Err(Error::new(
@@ -398,22 +407,16 @@ impl PlaygroundManager {
 
     /** Close a console after authenticating its owner through the normal HTTP policy. */
     pub(crate) fn close(&self, id: &str, user: &str) -> bool {
-        let removed = self
-            .sessions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(id);
-        if let Some(session) = removed {
-            if session.user != user {
-                self.sessions
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(id.to_owned(), session);
-                return false;
+        let removed = {
+            let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            if sessions.get(id).is_some_and(|session| session.user == user) {
+                sessions.remove(id)
+            } else {
+                None
             }
-            return true;
-        }
-        false
+        };
+        // Drop outside `self.sessions` so `child.wait()` in `ConsoleSession::drop` never blocks other users.
+        removed.is_some()
     }
 
     /** Create a unique temporary destination; the request body never chooses a host path. */
@@ -483,6 +486,11 @@ impl PlaygroundManager {
                     };
                     let relative_path =
                         format!(".playground/{}/{relative}", user_directory(&target.user));
+                    let table_base = if suffix == 0 {
+                        stem
+                    } else {
+                        format!("{stem}_{suffix}")
+                    };
                     let format = import_format(&file, format);
                     self.uploads
                         .lock()
@@ -494,7 +502,7 @@ impl PlaygroundManager {
                                 file,
                                 target: ImportTarget {
                                     relative_path,
-                                    table_base: stem.clone(),
+                                    table_base: table_base.clone(),
                                     format,
                                 },
                                 created: Instant::now(),
@@ -503,11 +511,7 @@ impl PlaygroundManager {
                     return Ok(UploadedFile {
                         id: target.id,
                         file_name: relative,
-                        table_base: if suffix == 0 {
-                            stem
-                        } else {
-                            format!("{stem}_{suffix}")
-                        },
+                        table_base,
                     });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -530,12 +534,14 @@ impl PlaygroundManager {
 
     /** Commit the file on success or remove the new file after any failed import. */
     pub(crate) fn finish_import(&self, id: &str, user: &str, succeeded: bool) {
-        let pending = self
-            .uploads
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(id)
-            .filter(|pending| pending.user == user);
+        let pending = {
+            let mut uploads = self.uploads.lock().unwrap_or_else(PoisonError::into_inner);
+            if uploads.get(id).is_some_and(|pending| pending.user == user) {
+                uploads.remove(id)
+            } else {
+                None
+            }
+        };
         if let Some(pending) = pending
             && !succeeded
         {
@@ -603,19 +609,20 @@ impl PlaygroundManager {
     }
 
     fn reap(&self) {
-        let expired: Vec<String> = self
-            .sessions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .filter(|(_, session)| session.expired())
-            .map(|(id, _)| id.clone())
-            .collect();
-        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
-        for id in expired {
-            sessions.remove(&id);
-        }
-        drop(sessions);
+        // Collect expired sessions under the lock and drop them outside so `child.wait()`
+        // never stalls concurrent session lookups or creation.
+        let expired: Vec<Arc<ConsoleSession>> = {
+            let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            let ids: Vec<String> = sessions
+                .iter()
+                .filter(|(_, session)| session.expired())
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| sessions.remove(&id))
+                .collect()
+        };
+        drop(expired);
         let expired_uploads: Vec<PendingImport> = {
             let mut uploads = self.uploads.lock().unwrap_or_else(PoisonError::into_inner);
             let expired: Vec<String> = uploads
@@ -644,10 +651,14 @@ impl Drop for PlaygroundManager {
         if let Some(reaper) = reaper {
             reaper.stop();
         }
-        self.sessions
+        let drained: Vec<Arc<ConsoleSession>> = self
+            .sessions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+            .drain()
+            .map(|(_, session)| session)
+            .collect();
+        drop(drained);
     }
 }
 
@@ -677,6 +688,8 @@ fn random_token() -> String {
 fn validate_file_name(name: &str) -> Result<(), Error> {
     let valid = !name.is_empty()
         && name.len() <= 4096
+        && !name.ends_with('/')
+        && !name.contains("//")
         && !name.contains(['\\', '\0'])
         && !name.chars().any(char::is_control)
         && Path::new(name).components().all(|component| {
@@ -863,5 +876,76 @@ impl ConsoleConnection {
 
     pub(crate) fn is_alive(&self) -> bool {
         self.session.alive.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_manager(base: &Path) -> Arc<PlaygroundManager> {
+        PlaygroundManager::start(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            base,
+            false,
+            None,
+            1024 * 1024,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn validate_file_name_rejects_trailing_and_empty_segments() {
+        assert!(validate_file_name("sales.csv").is_ok());
+        assert!(validate_file_name("dir/sales.csv").is_ok());
+        assert!(validate_file_name("dir/").is_err());
+        assert!(validate_file_name("dir//sales.csv").is_err());
+        assert!(validate_file_name("../sales.csv").is_err());
+    }
+
+    #[test]
+    fn duplicate_upload_keeps_matching_table_base_and_owner_isolation() {
+        let dir = std::env::temp_dir().join(format!("coordinatordb_pg_{}", random_token()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let manager = test_manager(&dir);
+
+        let first = manager.begin_upload("alice", "sales.csv").unwrap();
+        std::fs::write(&first.temporary, b"a,b\n1,2\n").unwrap();
+        let first_done = manager.finish_upload(first, "sales.csv").unwrap();
+        assert_eq!(first_done.table_base, "sales");
+        assert_eq!(
+            manager
+                .import_target(&first_done.id, "alice")
+                .unwrap()
+                .table_base,
+            "sales"
+        );
+
+        let second = manager.begin_upload("alice", "sales.csv").unwrap();
+        std::fs::write(&second.temporary, b"a,b\n3,4\n").unwrap();
+        let second_done = manager.finish_upload(second, "sales.csv").unwrap();
+        assert_eq!(second_done.table_base, "sales_1");
+        assert_eq!(
+            manager
+                .import_target(&second_done.id, "alice")
+                .unwrap()
+                .table_base,
+            "sales_1"
+        );
+
+        // Another user must not be able to remove alice's pending import.
+        manager.finish_import(&second_done.id, "bob", false);
+        assert_eq!(
+            manager
+                .import_target(&second_done.id, "alice")
+                .unwrap()
+                .table_base,
+            "sales_1"
+        );
+
+        manager.finish_import(&first_done.id, "alice", true);
+        manager.finish_import(&second_done.id, "alice", true);
+        drop(manager);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

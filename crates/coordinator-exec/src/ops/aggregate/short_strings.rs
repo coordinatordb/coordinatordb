@@ -115,11 +115,11 @@ impl ShortStrings {
             let strings = v.view();
             let mut complete = true;
             for cycle in cycles {
-                let mut mask = 0;
-                for (index, chunk) in group[cycle.start..cycle.end]
-                    .chunks_exact(cycle.period)
-                    .enumerate()
-                {
+                let mut mask = 0u64;
+                let chunks = group[cycle.start..cycle.end].chunks_exact(cycle.period);
+                let tail = chunks.remainder();
+                let tail_start = cycle.end - tail.len();
+                for (index, chunk) in chunks.enumerate() {
                     let id = chunk[0];
                     if id >= 8 || !chunk.iter().all(|&other| other == id) {
                         complete = false;
@@ -132,8 +132,30 @@ impl ShortStrings {
                 if !complete {
                     break;
                 }
-                for row in cycle.start..cycle.start + cycle.period {
-                    if !self.insert(strings.as_bytes(row).expect("plain string cycle"), mask) {
+                if mask != 0 {
+                    for row in cycle.start..cycle.start + cycle.period {
+                        if !self.insert(strings.as_bytes(row).expect("plain string cycle"), mask) {
+                            complete = false;
+                            break;
+                        }
+                    }
+                }
+                if !complete {
+                    break;
+                }
+                for (offset, &id) in tail.iter().enumerate() {
+                    if id >= 8 {
+                        complete = false;
+                        break;
+                    }
+                    let pos = tail_start + offset;
+                    earliest[id as usize] = earliest[id as usize].min(first + pos as u128);
+                    if !self.insert(
+                        strings
+                            .as_bytes(cycle.start + offset)
+                            .expect("plain string cycle"),
+                        0x80u64 << (id * 8),
+                    ) {
                         complete = false;
                         break;
                     }
@@ -258,5 +280,70 @@ impl StringCounts {
             groups,
             false,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use coordinator_columns::{Block, BlockSchema, Column, ColumnBuffer};
+    use coordinator_types::DataType;
+
+    use super::*;
+
+    fn repeating_block(groups: &[u8]) -> Block {
+        let mut group_buf = ColumnBuffer::new(&DataType::UInt8);
+        let mut str_buf = ColumnBuffer::new(&DataType::String);
+        for (i, &g) in groups.iter().enumerate() {
+            group_buf.push_u64(u64::from(g)).unwrap();
+            let text: &[u8] = if i % 2 == 0 { b"aa" } else { b"bb" };
+            str_buf.push_bytes(text).unwrap();
+        }
+        str_buf.find_string_cycle();
+        assert!(str_buf.string_cycles().is_some());
+        let schema = Arc::new(BlockSchema::new(vec![DataType::UInt8, DataType::String]));
+        Block::new(
+            schema,
+            vec![
+                Some(Column::new(Arc::new(group_buf))),
+                Some(Column::new(Arc::new(str_buf))),
+            ],
+            groups.len(),
+        )
+        .unwrap()
+    }
+
+    fn test_short_strings() -> ShortStrings {
+        let tracker = crate::memory::MemoryTracker::new(0);
+        ShortStrings {
+            group: 0,
+            value: 1,
+            slots: (0..1024).map(|_| AtomicU64::new(0)).collect(),
+            first: Mutex::new([u128::MAX; 256]),
+            held: Reservation::new(&tracker),
+        }
+    }
+
+    #[test]
+    fn remainder_accounts_for_trailing_cycle_rows() {
+        // 33 rows with period 2: rows 0..32 belong to group 0, trailing row 32 belongs to group 1.
+        let mut groups = vec![0u8; 33];
+        groups[32] = 1;
+        let table = test_short_strings();
+        let left = table.remainder(repeating_block(&groups), 0).unwrap();
+        assert!(left.is_none());
+        let counts = table.into_counts();
+        assert_eq!(counts.counts[0], 2);
+        assert_eq!(counts.counts[1], 1);
+        assert_eq!(counts.first[1], 32);
+
+        // Trailing row belonging to group >= 8 must be forwarded to the remainder block.
+        groups[32] = 9;
+        let table = test_short_strings();
+        let left = table.remainder(repeating_block(&groups), 0).unwrap();
+        let left = left.expect("trailing group >= 8 row must not be dropped");
+        assert_eq!(left.rows(), 1);
+        assert_eq!(left.column(0).unwrap().as_u64(0), Some(9));
     }
 }

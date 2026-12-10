@@ -209,6 +209,7 @@ impl RankedParts {
         range: Option<Range<u64>>,
         reverse: bool,
         task: Option<Arc<TaskLease>>,
+        leading: Option<usize>,
     ) -> Result<PartsCursor<'_>> {
         let snapshot = &self.snapshot;
         let p = &snapshot.parts[part];
@@ -269,7 +270,7 @@ impl RankedParts {
                 vec![(p.clone(), PartSelection::Rows((*selected.rows).clone()))].into_iter();
         }
         cursor.shared_files = task;
-        cursor.open_part(reverse)?;
+        cursor.open_part_with_leading(reverse, leading)?;
         Ok(cursor)
     }
 }
@@ -381,7 +382,7 @@ impl RankedScan for RankedParts {
                 held.shrink(head.key_bytes());
                 let part = head.address.part;
                 if head.cursor.is_none() {
-                    head.cursor = Some(Box::new(self.cursor(part, None, *desc, None)?));
+                    head.cursor = Some(Box::new(self.cursor(part, None, *desc, None, None)?));
                 }
                 let cursor = head.cursor.as_mut().unwrap();
                 let ready = if self.filtered && !primary.is_empty() {
@@ -514,19 +515,18 @@ impl RankedScan for RankedParts {
                 if lo >= hi || !may_hold(&self.snapshot.schema.shape.key, &self.ranges, p) {
                     continue;
                 }
-                let mut cursor = self.cursor(part, Some(lo..hi), false, task.clone())?;
-                let mut leading = None;
-                if !self.filtered
+                let threshold_schedule = !self.filtered
                     && self.ranges.is_empty()
                     && self.snapshot.indexes.is_empty()
                     && self
                         .projection_rows
                         .get(part)
                         .is_none_or(|rows| rows.is_none())
-                    && let Some((index, desc)) = self.threshold_index
-                {
-                    leading = (self.binary_columns && self.read.len() > 1).then(|| self.keys[0]);
-                    cursor.open_part_with_leading(false, leading)?;
+                    && self.threshold_index.is_some();
+                let leading = (threshold_schedule && self.binary_columns && self.read.len() > 1)
+                    .then(|| self.keys[0]);
+                let mut cursor = self.cursor(part, Some(lo..hi), false, task.clone(), leading)?;
+                if threshold_schedule && let Some((index, desc)) = self.threshold_index {
                     let def = &self.snapshot.schema.shape.def;
                     let index = &def.skipping_indexes()[index];
                     let mut held = Reservation::new(memory);

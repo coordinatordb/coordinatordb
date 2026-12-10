@@ -1448,7 +1448,7 @@ impl<'e> ParallelCursor<'e> {
         let mut merged = Vec::new();
         let mut index: HashMap<Vec<CellKey>, usize> = HashMap::new();
         let mut state = Vec::new();
-        let mut distinct_held = Reservation::batched(rt.memory());
+        let mut merge_held = Reservation::batched(rt.memory());
         for outcome in finished {
             let Outcome::Groups {
                 groups,
@@ -1476,9 +1476,9 @@ impl<'e> ParallelCursor<'e> {
                         merged.push(group);
                     }
                     Some(&j) => {
-                        // The group folds into one merged already and goes: its bytes
-                        // leave the budget, so the merge holds no more than its result
-                        // and the groups not merged yet.
+                        // The group folds into one merged already and goes: reserve any
+                        // heap growth on the destination accumulator before releasing the
+                        // merged source group's reservation so live memory stays accounted for.
                         let bytes = group.held_bytes(&key);
                         merge_group(
                             a,
@@ -1487,7 +1487,7 @@ impl<'e> ParallelCursor<'e> {
                             &mut state,
                             self.env,
                             rt,
-                            &mut distinct_held,
+                            &mut merge_held,
                         )?;
                         held.shrink(bytes as u64);
                     }
@@ -1495,7 +1495,8 @@ impl<'e> ParallelCursor<'e> {
             }
             self.held.push(held);
         }
-        self.held.push(distinct_held);
+        merge_held.settle();
+        self.held.push(merge_held);
         Ok(GroupRows::generic(a, self.env, merged, true))
     }
 
@@ -1614,7 +1615,7 @@ fn merge_group(
     state: &mut Vec<u8>,
     env: Env<'_>,
     rt: &mut Runtime,
-    distinct_held: &mut Reservation,
+    merge_held: &mut Reservation,
 ) -> Result<()> {
     for (position, (to, mut from)) in into.aggs.iter_mut().zip(from.aggs).enumerate() {
         match (&mut to.seen, from.seen) {
@@ -1623,7 +1624,7 @@ fn merge_group(
                     to_seen.union_count(from_seen)?;
                     continue;
                 }
-                let added = to_seen.merge(from_seen, distinct_held)?;
+                let added = to_seen.merge(from_seen, merge_held)?;
                 if added.is_empty() {
                     continue;
                 }
@@ -1645,15 +1646,16 @@ fn merge_group(
                         outer: &[],
                     },
                 )?;
+                to.track_heap(merge_held)?;
             }
             (None, None) => {
-                if to.acc.merge_local(from.acc.as_mut()) {
-                    continue;
+                if !to.acc.merge_local(from.acc.as_mut()) {
+                    state.clear();
+                    from.acc.write_state(state)?;
+                    let mut input = &state[..];
+                    to.acc.merge_state(&mut input)?;
                 }
-                state.clear();
-                from.acc.write_state(state)?;
-                let mut input = &state[..];
-                to.acc.merge_state(&mut input)?;
+                to.track_heap(merge_held)?;
             }
             _ => {
                 return Err(Error::internal(
@@ -2538,7 +2540,10 @@ impl Segment {
         let mut ids = Vec::new();
         for step in &self.steps {
             match step {
-                Step::Filter(EvalExpr::InSubquery { id, .. }) => ids.push(*id),
+                Step::Filter(EvalExpr::InSubquery { subject, id, .. }) => {
+                    ids.push(*id);
+                    ids.extend(scalar_subquery_refs(subject));
+                }
                 Step::TupleGroups { .. } => {}
                 Step::Filter(predicate) | Step::Expand(predicate, _) => {
                     ids.extend(scalar_subquery_refs(predicate))
@@ -3678,6 +3683,10 @@ fn aggregate_global_worker(shared: &Shared, ctx: &mut WorkerCtx, a: &Aggregate) 
     index.insert(Vec::new(), 0);
     let mut first = Vec::new();
     let mut held = Reservation::batched(&shared.memory);
+    if let Err(e) = held.grow(groups[0].held_bytes(&[]) as u64) {
+        shared.failed_at.fetch_min(0, Atomic::Relaxed);
+        return (Outcome::Rows, Some((0, e)));
+    }
     let mut error = None;
     let mut scratch = Vec::new();
     while let Some(m) = shared.claim() {
@@ -3691,6 +3700,7 @@ fn aggregate_global_worker(shared: &Shared, ctx: &mut WorkerCtx, a: &Aggregate) 
                         groups[0].aggs[position]
                             .acc
                             .step(&[Value::UInt64(sum)], ctx)?;
+                        groups[0].aggs[position].track_heap(&mut held)?;
                         continue;
                     }
                     let mut args = Vec::with_capacity(call.args.len().max(1));
@@ -3711,6 +3721,7 @@ fn aggregate_global_worker(shared: &Shared, ctx: &mut WorkerCtx, a: &Aggregate) 
                         ));
                     }
                     groups[0].aggs[position].acc.step_block(&args, ctx)?;
+                    groups[0].aggs[position].track_heap(&mut held)?;
                 }
                 Ok(true)
             })?;

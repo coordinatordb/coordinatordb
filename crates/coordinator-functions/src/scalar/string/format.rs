@@ -356,9 +356,20 @@ impl Program {
         let mut out = Vec::new();
         for piece in &self.pieces {
             match piece {
-                Piece::Literal(text) => out.extend_from_slice(text),
+                Piece::Literal(text) => {
+                    let end = out.len().checked_add(text.len()).ok_or_else(too_long)?;
+                    if end >= MAX_FIELD {
+                        return Err(too_long());
+                    }
+                    out.extend_from_slice(text);
+                }
                 Piece::Brace(index) => {
-                    out.extend_from_slice(&text_of(&types[*index], &values[*index]))
+                    let text = text_of(&types[*index], &values[*index]);
+                    let end = out.len().checked_add(text.len()).ok_or_else(too_long)?;
+                    if end >= MAX_FIELD {
+                        return Err(too_long());
+                    }
+                    out.extend_from_slice(&text);
                 }
                 Piece::Print {
                     flags,
@@ -380,6 +391,14 @@ impl Program {
                         let bytes = &bytes
                             [..precision.map_or(bytes.len(), |p| (p as usize).min(bytes.len()))];
                         let padding = (width.unsigned_abs() as usize).saturating_sub(bytes.len());
+                        let end = out
+                            .len()
+                            .checked_add(bytes.len())
+                            .and_then(|len| len.checked_add(padding))
+                            .ok_or_else(too_long)?;
+                        if end >= MAX_FIELD {
+                            return Err(too_long());
+                        }
                         let left = width < 0 || flags.contains('-');
                         if !left {
                             out.resize(out.len() + padding, b' ');

@@ -148,3 +148,32 @@ fn reciprocal_rank_fusion_combines_independent_text_and_vector_branches() {
         "{text}"
     );
 }
+
+#[test]
+fn realize_full_text_index_after_lightweight_delete_keeps_physical_rows() {
+    let mut db = coordinator_engine::open_in_memory().expect("open in memory");
+    run(
+        &mut db,
+        &[
+            "CREATE TABLE docs(id UInt64, content String) ENGINE = MergeColumns ORDER BY id SETTINGS index_step = 2",
+            "INSERT INTO docs VALUES (1, 'deleted alpha'), (2, 'kept beta'), (3, 'kept rust database')",
+            "DELETE FROM docs WHERE id = 1",
+            "CREATE INDEX docs_content ON docs(content) TYPE full_text('simple') GRANULARITY 1",
+            "CHANGE TABLE docs REALIZE INDEX docs_content SETTINGS wait_for_mutations = 2",
+        ],
+    );
+    assert_eq!(
+        ids(
+            &mut db,
+            "SELECT id FROM docs ORDER BY bm25(content, 'rust') DESC LIMIT 2"
+        ),
+        [3]
+    );
+    assert_eq!(
+        ids(
+            &mut db,
+            "SELECT id FROM docs ORDER BY bm25(content, 'beta') DESC LIMIT 2"
+        ),
+        [2]
+    );
+}

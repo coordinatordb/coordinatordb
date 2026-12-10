@@ -476,7 +476,9 @@ impl BlockRecursiveCteScan<'_> {
     }
 
     fn refill(&mut self, rt: &mut Runtime) -> Result<bool> {
-        let frontier = self.working.take().expect("recursive frontier present");
+        let Some(frontier) = self.working.take() else {
+            return Ok(false);
+        };
         if frontier.rows() == 0 {
             return Ok(false);
         }
@@ -496,7 +498,9 @@ impl BlockRecursiveCteScan<'_> {
             row_recursive_frontier: false,
             ..self.env
         };
-        let result = match super::block::build(self.step, step_env, NO_OUTER)? {
+        // Evaluate the whole step inside a closure so every error still pops the
+        // recursive frame and clears working-table subquery caches.
+        let result = (|| match super::block::build(self.step, step_env, NO_OUTER)? {
             Some(input) => self.drain(input, rt),
             None => {
                 let mut input = build_cursor(self.step, step_env, NO_OUTER)?;
@@ -509,7 +513,7 @@ impl BlockRecursiveCteScan<'_> {
                 }
                 Block::from_rows(Arc::clone(&self.schema), rows).map(|block| (block, held))
             }
-        };
+        })();
         rt.pop_recursive_frame();
         rt.forget_subqueries(&self.readers);
         let (rows, held) = result?;
@@ -671,5 +675,91 @@ impl BlockCursor for BlockCteScan<'_> {
             self.next += 1;
         }
         Ok(block)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use coordinator_catalog::CatalogSnapshot;
+    use coordinator_expr::EvalExpr;
+    use coordinator_plan::{CtePlan, Plan, PlanNode};
+    use coordinator_types::{ArgType, ArithSource, ArithmeticOp, DataType, DatabaseId};
+
+    #[test]
+    fn block_recursive_cte_pops_frame_when_step_errors() {
+        let ty = DataType::Int64;
+        let div_call = ArithSource::dispatch(
+            ArithmeticOp::IntDiv,
+            ArgType::column(&ty),
+            ArgType::column(&ty),
+        )
+        .unwrap();
+        let div_by_zero = EvalExpr::Arith {
+            op: ArithmeticOp::IntDiv,
+            call: Arc::new(div_call),
+            left: Box::new(EvalExpr::Column(0)),
+            right: Box::new(EvalExpr::Literal(Value::Int64(0))),
+        };
+        let seed = PlanNode::Project {
+            input: Box::new(PlanNode::SingleRow),
+            exprs: vec![EvalExpr::Literal(Value::Int64(1))],
+            types: vec![DataType::Int64],
+        };
+        let catalog = CatalogSnapshot::single(DatabaseId::DEFAULT, vec![]);
+        let session = coordinator_storage::StorageSession::new(
+            Arc::new(coordinator_storage::EngineRegistry::new()),
+            Arc::new(coordinator_files::MemFiles::new()),
+        );
+        let run_failing_step = |step: PlanNode, expected: ErrorCode| {
+            let plan = Plan {
+                root: PlanNode::CteScan {
+                    id: 0,
+                    column_count: 1,
+                },
+                result_columns: vec!["n".into()],
+                result_types: vec![DataType::Int64],
+                ctes: vec![CtePlan::Recursive {
+                    name: "r".into(),
+                    column_count: 1,
+                    seed: seed.clone(),
+                    step,
+                }],
+                subqueries: vec![],
+                mutates: false,
+                generated: vec![],
+            };
+            let env = Env::new(
+                &catalog,
+                coordinator_storage::StorageSet { session: &session }.view(),
+                &plan,
+            );
+            let mut cursor = block_cte_scan(0, env)
+                .unwrap()
+                .expect("block recursive CTE");
+            let mut rt = Runtime::new();
+            assert!(cursor.next_block(&mut rt).unwrap().is_some());
+            let err = cursor.next_block(&mut rt).unwrap_err();
+            assert_eq!(err.error_code(), expected);
+            assert!(rt.current_recursive_frame().is_err());
+        };
+
+        // Step failing during `block::build` (invalid nested CTE id).
+        run_failing_step(
+            PlanNode::CteScan {
+                id: 99,
+                column_count: 1,
+            },
+            ErrorCode::InternalError,
+        );
+        // Step failing during execution (division by zero).
+        run_failing_step(
+            PlanNode::Project {
+                input: Box::new(PlanNode::RecursiveScan { column_count: 1 }),
+                exprs: vec![div_by_zero],
+                types: vec![DataType::Int64],
+            },
+            ErrorCode::IllegalDivision,
+        );
     }
 }

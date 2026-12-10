@@ -241,37 +241,75 @@ fn limbs_shr(input: [u64; 4], shift: u32, signed: bool) -> [u64; 4] {
 
 /** Shift the big-endian bit string, growing on the left only for a variable String. */
 fn shift_string(input: &[u8], shift: u64, left: bool, fixed: Option<usize>) -> Result<Vec<u8>> {
+    let total = 8u128 * input.len() as u128;
+    if u128::from(shift) >= total {
+        return Ok(match fixed {
+            Some(n) => vec![0u8; n],
+            None => Vec::new(),
+        });
+    }
     let whole = (shift / 8) as usize;
-    let bits = shift % 8;
-    let length = match (left, fixed) {
-        (true, Some(n)) => n,
-        (true, None) => input
-            .len()
-            .checked_add(whole + usize::from(bits != 0))
-            .ok_or_else(|| {
-                Error::new(ErrorCode::TooLargeStringSize, "shifted string is too large")
-            })?,
-        (false, Some(n)) => n,
-        (false, None) => input.len().saturating_sub(whole),
-    };
-    if length > 1 << 30 {
-        return Err(Error::new(
-            ErrorCode::TooLargeStringSize,
-            "shifted string is too large",
-        ));
-    }
-    let mut out = vec![0u8; length];
-    for target in 0..length * 8 {
-        let source = if left || fixed.is_some() {
-            target.checked_sub(shift as usize)
-        } else {
-            target.checked_sub(bits as usize)
-        };
-        if let Some(source) = source.filter(|source| *source < input.len() * 8) {
-            let bit = (input[source / 8] >> (7 - source % 8)) & 1;
-            out[target / 8] |= bit << (7 - target % 8);
+    let bits = (shift % 8) as u32;
+    let out = match (left, fixed) {
+        (true, None) => {
+            let length = input
+                .len()
+                .checked_add(whole + usize::from(bits != 0))
+                .ok_or_else(|| {
+                    Error::new(ErrorCode::TooLargeStringSize, "shifted string is too large")
+                })?;
+            if length > 1 << 30 {
+                return Err(Error::new(
+                    ErrorCode::TooLargeStringSize,
+                    "shifted string is too large",
+                ));
+            }
+            let mut out = Vec::with_capacity(length);
+            if bits == 0 {
+                out.extend_from_slice(input);
+            } else {
+                let mut previous = 0u8;
+                for &byte in input {
+                    out.push((byte >> (8 - bits)) | previous);
+                    previous = byte << bits;
+                }
+                out.push(previous);
+            }
+            out.resize(out.len() + whole, 0);
+            out
         }
-    }
+        (true, Some(n)) => {
+            let mut out = vec![0u8; n];
+            let kept = &input[whole..];
+            for (i, &byte) in kept.iter().enumerate().take(n) {
+                let next = kept
+                    .get(i + 1)
+                    .map_or(0, |&next| if bits == 0 { 0 } else { next >> (8 - bits) });
+                out[i] = (byte << bits) | next;
+            }
+            out
+        }
+        (false, fixed) => {
+            let kept = &input[..input.len() - whole];
+            let mut out = Vec::with_capacity(fixed.unwrap_or(kept.len()));
+            if fixed.is_some() {
+                out.resize(whole, 0);
+            }
+            for (i, &byte) in kept.iter().enumerate() {
+                let carry = if i == 0 || bits == 0 {
+                    0
+                } else {
+                    kept[i - 1] << (8 - bits)
+                };
+                out.push((byte >> bits) | carry);
+            }
+            if let Some(n) = fixed {
+                out.truncate(n);
+                out.resize(n, 0);
+            }
+            out
+        }
+    };
     Ok(out)
 }
 
@@ -295,16 +333,19 @@ fn shift(call: &Call, args: &[DataType], left: bool) -> Result<(Body, DataType)>
     })?;
     let name = call.name.clone();
     let result = args[0].clone();
-    if let Some((_, signed)) = integer_type(&args[0]) {
+    if let Some((width, signed)) = integer_type(&args[0]) {
         let value_type = result.clone();
         return Ok((
             body(move |values| {
                 let count = shift_count(&name, &values[1])?;
+                if count >= u64::from(width) {
+                    return Ok(value_of(&value_type, [0; 4]));
+                }
                 let input = limbs(&values[0], signed);
                 let output = if left {
-                    limbs_shl(input, count.min(256) as u32)
+                    limbs_shl(input, count as u32)
                 } else {
-                    limbs_shr(input, count.min(256) as u32, signed)
+                    limbs_shr(input, count as u32, signed)
                 };
                 Ok(value_of(&value_type, output))
             }),
@@ -380,6 +421,32 @@ mod tests {
             Value::string([0x06, 0x16, 0x26, 0x30])
         );
         assert_eq!(
+            call("bit_shift_left", &[s("abc"), int(9)]).unwrap().0,
+            Value::string([0x00, 0xC2, 0xC4, 0xC6, 0x00])
+        );
+        assert_eq!(
+            call("bit_shift_left", &[s("abc"), int(24)]).unwrap().0,
+            Value::string([])
+        );
+        assert_eq!(
+            call(
+                "bit_shift_left",
+                &[column("FixedString(3)", Value::string("abc")), int(4)]
+            )
+            .unwrap()
+            .0,
+            Value::string([0x16, 0x26, 0x30])
+        );
+        assert_eq!(
+            call(
+                "bit_shift_left",
+                &[column("FixedString(3)", Value::string("abc")), int(9)]
+            )
+            .unwrap()
+            .0,
+            Value::string([0xC4, 0xC6, 0x00])
+        );
+        assert_eq!(
             call("bit_shift_right", &[s("abc"), int(12)]).unwrap().0,
             Value::string([0x06, 0x16])
         );
@@ -391,6 +458,15 @@ mod tests {
             .unwrap()
             .0,
             Value::string([0x00, 0x06, 0x16])
+        );
+        assert_eq!(
+            call(
+                "bit_shift_right",
+                &[column("Int8", Value::Int64(-8)), int(8)]
+            )
+            .unwrap()
+            .0,
+            Value::Int64(0)
         );
         assert_eq!(
             call("bit_shift_left", &[int(1), int(-1)])

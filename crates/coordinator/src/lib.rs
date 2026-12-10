@@ -175,6 +175,18 @@ impl Connection {
         self.engine.set_select_access(access);
     }
 
+    /**
+     * Check write or administrative privileges for `statement` against the session access policy
+     * without executing it.
+     *
+     * # Errors
+     *
+     * Returns `ACCESS_DENIED` when the session user lacks the required privilege.
+     */
+    pub fn authorize_statement(&self, statement: &coordinator_engine::Statement) -> Result<()> {
+        self.engine.authorize_statement(statement)
+    }
+
     /** Restore independent request state without reopening shared server state. */
     pub fn reset_for_request(
         &mut self,

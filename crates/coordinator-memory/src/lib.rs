@@ -186,6 +186,10 @@ impl MemoryTracker {
             && let Err(error) = parent.reserve(taken)
         {
             self.release_own(taken);
+            if taken > bytes {
+                self.reserve(bytes)?;
+                return Ok(bytes);
+            }
             return Err(error);
         }
         Ok(taken)
@@ -387,5 +391,16 @@ mod tests {
         assert_eq!((memory.used(), memory.spillable()), (70, 70));
         drop(held);
         assert_eq!((memory.used(), memory.spillable()), (0, 0));
+    }
+
+    #[test]
+    fn batched_reservation_falls_back_to_exact_bytes_when_parent_rejects_ahead_batch() {
+        let server = MemoryTracker::new_server(1024);
+        let query = MemoryTracker::with_parent(BATCH_BYTES * 4, &server);
+        let mut held = Reservation::batched(&query);
+        held.grow(512).unwrap();
+        assert_eq!((query.used(), server.used(), held.bytes()), (512, 512, 512));
+        drop(held);
+        assert_eq!((query.used(), server.used()), (0, 0));
     }
 }

@@ -51,12 +51,24 @@ impl Pending {
 
     fn next(&mut self) -> Option<Row> {
         let row = self.rows.pop_front()?;
-        let bytes = row_bytes(&row) as usize;
+        let release = if self.rows.is_empty() {
+            self.held_bytes
+        } else {
+            (row_bytes(&row) as usize).min(self.held_bytes)
+        };
         if let Some(held) = &mut self.held {
-            held.shrink(bytes as u64);
+            held.shrink(release as u64);
         }
-        self.held_bytes = self.held_bytes.saturating_sub(bytes);
+        self.held_bytes -= release;
         Some(row)
+    }
+
+    fn take_all(&mut self) -> Vec<Row> {
+        if let Some(held) = &mut self.held {
+            held.shrink(self.held_bytes as u64);
+        }
+        self.held_bytes = 0;
+        self.rows.drain(..).collect()
     }
 }
 
@@ -402,7 +414,7 @@ impl ArrowDecoder {
                     source.0.borrow_mut().compact()?;
                     let additional = pending.rows.iter().map(|row| row_bytes(row)).sum::<u64>();
                     output_held.grow(additional)?;
-                    rows.extend(pending.rows.drain(..));
+                    rows.extend(pending.take_all());
                 }
                 None => {
                     source.0.borrow_mut().compact()?;
@@ -626,7 +638,7 @@ impl NativeArrowDecoder {
                     return Ok(Vec::new());
                 };
                 self.decoder.pending_mut().push(batch)?;
-                Ok(self.decoder.pending_mut().rows.drain(..).collect())
+                Ok(self.decoder.pending_mut().take_all())
             }
         }
     }
@@ -951,5 +963,62 @@ mod tests {
         .unwrap();
         let error = decoder.push(&(-2_i32).to_le_bytes()).unwrap_err();
         assert_eq!(error.error_code(), ErrorCode::FormatError);
+    }
+
+    #[test]
+    fn native_arrow_releases_batch_memory_after_push_and_finish() {
+        let memory = MemoryTracker::new(1024 * 1024);
+        let input = vec![
+            InputColumn::new("id", DataType::Int32),
+            InputColumn::new("name", DataType::String.make_nullable()),
+        ];
+        let mut stream_decoder = NativeArrowDecoder::new(
+            InputFormat::resolve("arrow_stream").unwrap(),
+            input.clone(),
+            InputConfig::default(),
+            &FormatOptions::default(),
+            None,
+            memory.clone(),
+        )
+        .unwrap();
+        let decoded = stream_decoder
+            .push(include_bytes!(
+                "../../../coordinator/tests/golden/formats/simple.arrowstream"
+            ))
+            .unwrap();
+        assert!(!decoded.is_empty());
+        assert_eq!(memory.used(), 0);
+        assert!(stream_decoder.finish().unwrap().is_empty());
+        assert_eq!(memory.used(), 0);
+
+        let mut parquet_decoder = NativeArrowDecoder::new(
+            InputFormat::resolve("parquet").unwrap(),
+            input,
+            InputConfig::default(),
+            &FormatOptions::default(),
+            None,
+            memory.clone(),
+        )
+        .unwrap();
+        assert!(
+            parquet_decoder
+                .push(include_bytes!(
+                    "../../../coordinator/tests/golden/formats/simple.parquet"
+                ))
+                .unwrap()
+                .is_empty()
+        );
+        let mut total = 0;
+        loop {
+            let batch = parquet_decoder.finish().unwrap();
+            assert_eq!(parquet_decoder.decoder.pending_mut().held_bytes, 0);
+            if batch.is_empty() {
+                break;
+            }
+            total += batch.len();
+        }
+        assert!(total > 0);
+        drop(parquet_decoder);
+        assert_eq!(memory.used(), 0);
     }
 }

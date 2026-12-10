@@ -431,13 +431,23 @@ pub(crate) fn byte_sum(
             && let Some(cycles) = buffer.string_cycles()
         {
             for cycle in cycles {
+                let count = cycle.end - cycle.start;
+                let whole = count / cycle.period;
+                let tail = count % cycle.period;
+                let distinct = count.min(cycle.period);
                 let mut subtotal = 0u64;
-                for row in cycle.start..cycle.start + cycle.period {
-                    subtotal = subtotal.wrapping_add(f(&bytes[bound(row)..bound(row + 1)])?);
+                let mut remainder = 0u64;
+                for offset in 0..distinct {
+                    let row = cycle.start + offset;
+                    let value = f(&bytes[bound(row)..bound(row + 1)])?;
+                    subtotal = subtotal.wrapping_add(value);
+                    if offset < tail {
+                        remainder = remainder.wrapping_add(value);
+                    }
                 }
-                sum = sum.wrapping_add(
-                    subtotal.wrapping_mul(((cycle.end - cycle.start) / cycle.period) as u64),
-                );
+                sum = sum
+                    .wrapping_add(subtotal.wrapping_mul(whole as u64))
+                    .wrapping_add(remainder);
             }
         } else {
             for row in 0..source.len() {
@@ -474,7 +484,7 @@ pub(crate) fn byte_sum(
     Ok(None)
 }
 
-pub(crate) use daily::{position_block, right_bytes};
+pub(crate) use daily::{MAX_PAD_LEN, position_block, right_bytes};
 
 /**
  * A native number's value: a `UInt64` wraps into

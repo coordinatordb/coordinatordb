@@ -53,6 +53,20 @@ fn array_element(ty: &DataType) -> Option<&DataType> {
 
 /** SQL equality admits both signs of zero. Nested values can contain the same
  * exception, and array comparisons can also equate NaNs with different payloads. */
+fn contains_nan(value: &Value) -> bool {
+    match value {
+        Value::Float64(x) => x.is_nan(),
+        Value::Tuple(items) | Value::Array(items) => items.iter().any(contains_nan),
+        Value::Map(items) => items
+            .iter()
+            .any(|(k, v)| contains_nan(k) || contains_nan(v)),
+        Value::Variant(item) => contains_nan(&item.1),
+        Value::Dynamic(item) => contains_nan(&item.1),
+        Value::Json(object) => object.paths.iter().any(|(_, v)| contains_nan(v)),
+        _ => false,
+    }
+}
+
 fn normalized_float(x: f64) -> f64 {
     if x == 0.0 {
         0.0
@@ -421,7 +435,7 @@ impl<'a> Block<'a> {
         value: &Value,
         scratch: &mut Vec<u8>,
     ) -> Result<bool> {
-        if value.is_null() {
+        if value.is_null() || (op == ComparisonOp::NotEquals && contains_nan(value)) {
             return Ok(true);
         }
         Ok(match self {
@@ -552,6 +566,25 @@ mod tests {
             op: ComparisonOp::Equals,
             value,
         }
+    }
+
+    #[test]
+    fn minmax_does_not_prune_nan_not_equals_nan() {
+        let kind = SkippingIndexKind::MinMax;
+        let ty = DataType::Float64;
+        let mut builder = BlockBuilder::new(&kind, &ty).unwrap();
+        builder.push(&Value::Float64(f64::NAN)).unwrap();
+        let encoded = builder.finish().unwrap();
+
+        let predicate = SkipPredicate::Compare {
+            component: None,
+            op: ComparisonOp::NotEquals,
+            value: Value::Float64(f64::NAN),
+        };
+        assert!(
+            may_match(&kind, &ty, &encoded, &predicate).unwrap(),
+            "NaN != NaN is true in SQL, so MinMax must not prune a NaN block"
+        );
     }
 
     #[test]

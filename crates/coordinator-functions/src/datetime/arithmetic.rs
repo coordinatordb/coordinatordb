@@ -306,7 +306,7 @@ impl IntervalRound {
                     let local = i128::from(value) * nanos_per_tick
                         + i128::from(zone.offset_at(parts.seconds)) * nanos_per_second;
                     let origin_local = origin_nanos.map(|nanos| {
-                        let seconds = (nanos / nanos_per_second) as i64;
+                        let seconds = nanos.div_euclid(nanos_per_second) as i64;
                         nanos + i128::from(zone.offset_at(seconds)) * nanos_per_second
                     });
                     let unit_nanos = match unit {
@@ -514,15 +514,19 @@ fn align_days(
     });
     match unit {
         IntervalKind::Day | IntervalKind::Week => {
-            let step = count * if unit == IntervalKind::Week { 7 } else { 1 };
+            let step = if unit == IntervalKind::Week {
+                count.saturating_mul(7)
+            } else {
+                count
+            };
             (parts.days - origin_days).div_euclid(step) * step + origin_days
         }
         IntervalKind::Month | IntervalKind::Quarter | IntervalKind::Year => {
             let date = civil(parts);
             let months = match unit {
                 IntervalKind::Month => count,
-                IntervalKind::Quarter => count * 3,
-                _ => count * 12,
+                IntervalKind::Quarter => count.saturating_mul(3),
+                _ => count.saturating_mul(12),
             };
             let index = i64::from(date.year) * 12 + i64::from(date.month) - 1;
             let origin_index = origin.map_or(
@@ -561,18 +565,19 @@ fn align_seconds(
     });
     match unit {
         IntervalKind::Second | IntervalKind::Minute if origin.is_none() => {
-            align_epoch_seconds(parts.seconds, unit, count)
+            align_epoch_seconds(local, unit, count)
         }
         IntervalKind::Hour if origin.is_none() => {
             let day = parts.days * 86_400;
-            (local - day).div_euclid(3600 * count) * (3600 * count) + day
+            let step = count.saturating_mul(3600);
+            (local - day).div_euclid(step) * step + day
         }
         IntervalKind::Second | IntervalKind::Minute | IntervalKind::Hour => {
             let seconds = match unit {
-                IntervalKind::Second => 1,
-                IntervalKind::Minute => 60,
-                _ => 3600,
-            } * count;
+                IntervalKind::Second => count,
+                IntervalKind::Minute => count.saturating_mul(60),
+                _ => count.saturating_mul(3600),
+            };
             (local - origin_local).div_euclid(seconds) * seconds + origin_local
         }
         _ => {
@@ -638,8 +643,8 @@ fn difference(call: &Call, args: &[DataType], age: bool) -> Result<(Body, DataTy
                     IntervalKind::Microsecond => 1_000,
                     _ => 1_000_000,
                 };
-                ((timestamp_nanos(&end, &values[2]) - timestamp_nanos(&start, &values[1])) / scale)
-                    as i64
+                ((timestamp_nanos(&end, &values[2], &b) - timestamp_nanos(&start, &values[1], &a))
+                    / scale) as i64
             } else {
                 unit_difference(&a, &b, unit, age)
             };
@@ -684,13 +689,14 @@ fn unit_difference(start: &super::Parts, end: &super::Parts, unit: IntervalKind,
     }
 }
 
-/** Exact timestamp in nanoseconds, retaining a DateTime64 value's fractional ticks. */
-fn timestamp_nanos(ty: &DataType, value: &Value) -> i128 {
-    let precision = match ty {
-        DataType::DateTime64(precision, _) => *precision,
-        _ => 0,
-    };
-    integer(value) * i128::from(ticks_per_second(9 - precision))
+/** Exact timestamp in nanoseconds, converting Date/Date32 via their UTC seconds. */
+fn timestamp_nanos(ty: &DataType, value: &Value, parts: &super::Parts) -> i128 {
+    match ty {
+        DataType::DateTime64(precision, _) => {
+            integer(value) * i128::from(ticks_per_second(9 - *precision))
+        }
+        _ => i128::from(parts.seconds) * 1_000_000_000,
+    }
 }
 
 fn adjust_age(start: &super::Parts, end: &super::Parts, unit: IntervalKind, raw: i64) -> i64 {
@@ -803,4 +809,36 @@ fn from_unix(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
             DataType::String
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_of_interval_in_non_utc_zone_does_not_double_apply_offset() {
+        let moscow = TimeZone::get("Etc/GMT-3").unwrap();
+        // 2024-01-01 09:05:30 UTC == 2024-01-01 12:05:30 +03:00
+        let ts = 1_704_099_930i64;
+        let round = IntervalRound {
+            source: DataType::DateTime(Some(moscow.clone())),
+            unit: IntervalKind::Minute,
+            zone: moscow,
+            calendar_date: false,
+        };
+        assert_eq!(round.align(ts, 1, None).unwrap(), 1_704_099_900);
+    }
+
+    #[test]
+    fn date_diff_subsecond_converts_date_days_to_nanoseconds() {
+        let utc = TimeZone::utc();
+        let d1 = Value::UInt64(19_723); // 2024-01-01
+        let d2 = Value::UInt64(19_724); // 2024-01-02
+        let p1 = parts(&DataType::Date, &d1, &utc).unwrap();
+        let p2 = parts(&DataType::Date, &d2, &utc).unwrap();
+        let diff_ms = ((timestamp_nanos(&DataType::Date, &d2, &p2)
+            - timestamp_nanos(&DataType::Date, &d1, &p1))
+            / 1_000_000) as i64;
+        assert_eq!(diff_ms, 86_400_000);
+    }
 }

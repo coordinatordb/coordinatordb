@@ -340,18 +340,20 @@ fn build_indexes(
             return Ok(None);
         }
         let count = reader.granule_rows(granule);
-        skips.load(mask, reader.meta().layout().first(granule), count);
+        let first = reader.meta().layout().first(granule);
+        skips.load(mask, first, count);
         let mut at = skips.next_kept(0);
         if at < count {
             rows.load(granule)?;
         }
         while at < count {
             rows.take_into(at, &mut row)?;
+            let physical_row = first + at as u64;
             for writer in &mut writers {
-                writer.push(&row)?;
+                writer.push(&row, physical_row)?;
             }
             for writer in &mut projections {
-                writer.push(&row, reader.meta().layout().first(granule) + at as u64)?;
+                writer.push(&row, physical_row)?;
             }
             at = skips.next_kept(at + 1);
         }
@@ -510,7 +512,7 @@ fn mutate_columns(
             ColumnCommand::DropIndex(_) | ColumnCommand::BuildIndex(_) => {}
             ColumnCommand::Drop(column) => planned.retain(|c| c.name != *column),
             ColumnCommand::Rename { from, to } => {
-                if planned.iter().any(|c| c.name == *from) {
+                if from != to && planned.iter().any(|c| c.name == *from) {
                     planned.retain(|c| c.name != *to);
                     if let Some(column) = planned.iter_mut().find(|c| c.name == *from) {
                         column.name = to.clone();
@@ -527,7 +529,10 @@ fn mutate_columns(
     let (old_dir, dir) = (part_dir(id, &part.name.to_string()), part_dir(id, tmp_dir));
     files.place_on_disk(&files.disk_of(&part_dir(id, &part.name.to_string()))?, &dir)?;
     files.create_dir(&dir)?;
-    let rewrites: Vec<&Planned<'_>> = planned.iter().filter(|c| c.ty != c.old.ty).collect();
+    let rewrites: Vec<&Planned<'_>> = planned
+        .iter()
+        .filter(|c| !c.old.expired && c.ty != c.old.ty)
+        .collect();
     let (mut written, open) = if rewrites.is_empty() || meta.granules == 0 {
         (Vec::new(), Vec::new())
     } else {
@@ -544,6 +549,21 @@ fn mutate_columns(
     }
     let mut columns = Vec::with_capacity(planned.len());
     for column in &planned {
+        if column.old.expired {
+            // An expired column has no stored values; reads synthesize the target type's default.
+            columns.push(ColumnMeta {
+                name: column.name.clone(),
+                ty: column.ty.clone(),
+                expired: true,
+                marks_bytes: 0,
+                streams: Vec::new(),
+                string_marks: Vec::new(),
+                bounds: None,
+                bound_rows: None,
+                string_cycle: Vec::new(),
+            });
+            continue;
+        }
         if column.ty != column.old.ty {
             if meta.granules > 0 {
                 columns.push(written.remove(0));
@@ -570,36 +590,23 @@ fn mutate_columns(
             &format!("{dir}/{MASK_FILE}"),
         )?;
     }
-    let mut patch = if meta.patch_bytes == 0 {
-        Patch::default()
-    } else {
-        source
-            .open(part.name, w.table, w.key)?
-            .patch()?
-            .as_ref()
-            .clone()
-    };
-    for command in commands {
-        match command {
-            ColumnCommand::Drop(name) => patch.columns.retain(|column| column.name != *name),
-            ColumnCommand::Rename { from, to } => {
-                if let Some(column) = patch.columns.iter_mut().find(|column| column.name == *from) {
-                    Arc::make_mut(column).name = to.clone();
-                }
+    // Derive the successor patch directly from `planned` so dropped, rewritten, or renamed
+    // columns stay strictly consistent with the part's stored column metadata.
+    let mut patch = Patch::default();
+    if meta.patch_bytes > 0 {
+        let old_patch = source.open(part.name, w.table, w.key)?.patch()?;
+        for column in &planned {
+            if column.old.expired || column.ty != column.old.ty {
+                continue;
             }
-            ColumnCommand::Modify { name, .. }
-                if planned
-                    .iter()
-                    .any(|column| column.name == *name && column.ty != column.old.ty) =>
-            {
-                patch.columns.retain(|column| column.name != *name);
+            if let Some(patched) = old_patch.column(&column.old.name) {
+                let mut patched = patched.as_ref().clone();
+                patched.name = column.name.clone();
+                patch.columns.push(Arc::new(patched));
             }
-            ColumnCommand::Modify { .. }
-            | ColumnCommand::DropIndex(_)
-            | ColumnCommand::BuildIndex(_) => {}
         }
+        patch.normalize();
     }
-    patch.normalize();
     let patch_bytes = store_patch(files, &dir, &patch, w.settings.sync_on_insert)?;
     let mut meta = PartMeta {
         columns,
@@ -694,12 +701,7 @@ fn convert_columns(
             .find_column(&column.old.name, 0)
             .ok_or_else(|| Error::internal(format!("part has no column {}", column.old.name)))?;
         sources.push((
-            if column.old.expired {
-                None
-            } else {
-                Some(reader.column(index)?)
-            },
-            column.old.ty.default_value(),
+            reader.column(index)?,
             Caster::new(&column.old.ty, &column.ty, CastMode::Cast)?,
         ));
     }
@@ -709,14 +711,10 @@ fn convert_columns(
     let mut order: Vec<u32> = Vec::new();
     for granule in 0..meta.granules {
         let rows = reader.granule_rows(granule);
-        for ((column, default, cast), buffer) in sources.iter_mut().zip(&mut buffers) {
+        for ((column, cast), buffer) in sources.iter_mut().zip(&mut buffers) {
             buffer.clear();
             values.clear();
-            if let Some(column) = column {
-                column.read_granule(granule, &mut values)?;
-            } else {
-                values.resize(rows, default.clone());
-            }
+            column.read_granule(granule, &mut values)?;
             for value in values.drain(..) {
                 buffer.push(cast.cast(value)?)?;
             }
@@ -1127,7 +1125,10 @@ fn mutate_rows(
                         version,
                         *position,
                     )
-                    .is_some_and(|at| !meta.columns[at].expired)
+                    .is_some_and(|at| {
+                        let stored = &meta.columns[at];
+                        !stored.expired && stored.ty == column.data_type
+                    })
             })
         });
     if patchable {
@@ -1490,4 +1491,160 @@ fn link_part_files(
     link_patch(files, &old_dir, &dir, meta.patch_bytes)?;
     skipping::link(files, &old_dir, &dir, &meta.indexes)?;
     Ok(mask)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::key::Key;
+    use crate::part::writer::PartWriter;
+    use crate::patch::PatchColumn;
+    use crate::settings::Settings;
+    use coordinator_catalog::{SortingKey, TableDef};
+    use coordinator_files::MemFiles;
+    use coordinator_sql::{Statement, parse};
+
+    fn test_table() -> TableDef {
+        let sql = "CREATE TABLE t(k Int64, a Int32, b Int32)";
+        let Statement::CreateTable(stmt) = &parse(sql).unwrap().statements[0] else {
+            unreachable!()
+        };
+        let mut def = coordinator_catalog::table_def_from_ast(stmt, None).unwrap();
+        def.storage.table_id = 7;
+        def.storage.sorting_key = Some(SortingKey {
+            columns: vec![0],
+            primary_len: 1,
+        });
+        def
+    }
+
+    fn write_patched_part(files: &MemFiles, table: &TableDef, key: &Key) -> PartEntry {
+        let dir = part_dir(table.storage.table_id, "all_1_1_0");
+        let mut writer =
+            PartWriter::create(files, &dir, table, key, &Settings::default(), "default").unwrap();
+        let mut columns: Vec<ColumnBuffer> = table
+            .columns
+            .iter()
+            .map(|c| ColumnBuffer::new(&c.data_type))
+            .collect();
+        for row in [
+            [Value::Int64(1), Value::Int64(10), Value::Int64(100)],
+            [Value::Int64(2), Value::Int64(20), Value::Int64(200)],
+        ] {
+            for (column, value) in columns.iter_mut().zip(row) {
+                column.push(value).unwrap();
+            }
+        }
+        writer.write_granule(&columns, &[0, 1]).unwrap();
+        let finished = writer.finish().unwrap();
+        let patch = Patch {
+            columns: vec![
+                Arc::new(PatchColumn {
+                    name: "a".into(),
+                    ty: DataType::Int32,
+                    rows: vec![(0, Value::Int64(99))],
+                }),
+                Arc::new(PatchColumn {
+                    name: "b".into(),
+                    ty: DataType::Int32,
+                    rows: vec![(1, Value::Int64(250))],
+                }),
+            ],
+        };
+        let patch_bytes = store_patch(files, &dir, &patch, false).unwrap();
+        let mut meta = PartMeta::read(files, &dir).unwrap();
+        meta.patch_bytes = patch_bytes;
+        let (meta, len) = write_meta(files, &dir, meta, 0, false).unwrap();
+        let _ = finished;
+        PartEntry::of_meta(PartName::new_block(1), meta, len)
+    }
+
+    #[test]
+    fn mutate_columns_keeps_patch_consistent_on_modify_and_rename() {
+        let files = MemFiles::new();
+        let table = test_table();
+        let key = Key::of(&table).unwrap();
+        let entry = write_patched_part(&files, &table, &key);
+        let fills = Fills::default();
+        let ttl = crate::ttl::Ttls::default();
+        let indexes = crate::part::skipping::Programs::default();
+        let writer = TableWriter {
+            table: &table,
+            key: &key,
+            settings: Settings::default(),
+            stored: &[0, 1, 2],
+            fills: &fills,
+            ttl: &ttl,
+            indexes: &indexes,
+            observer: None,
+        };
+        let source = PartSource::new(&files, table.storage.table_id);
+
+        // Modify + rename the same column: `a` is converted (materializing its patch) and
+        // renamed to `b`, overwriting `b` without leaving a stale Int32 patch on `b`.
+        let commands = vec![
+            ColumnCommand::Modify {
+                name: "a".into(),
+                ty: DataType::Int64,
+            },
+            ColumnCommand::Rename {
+                from: "a".into(),
+                to: "b".into(),
+            },
+        ];
+        let next = mutate_part(
+            &writer,
+            &source,
+            &entry,
+            2,
+            &MutationBody::Columns(commands),
+            &[],
+            "tmp_mod_rename",
+            None,
+        )
+        .unwrap()
+        .expect("not cancelled");
+        let dir = part_dir(table.storage.table_id, &next.tmp_dir);
+        let reader = PartReader::open(&files, &dir, &table, &key).unwrap();
+        assert!(reader.patch().unwrap().is_empty());
+        let col_b = reader.meta().find_column("b", 1).unwrap();
+        assert_eq!(reader.meta().columns[col_b].ty, DataType::Int64);
+        let mut values = Vec::new();
+        reader
+            .column(col_b)
+            .unwrap()
+            .read_granule(0, &mut values)
+            .unwrap();
+        assert_eq!(values, vec![Value::Int64(99), Value::Int64(20)]);
+
+        // Rename `a` over existing patched `b`: drops `b`'s patch and keeps `a`'s under `b`.
+        let next = mutate_part(
+            &writer,
+            &source,
+            &entry,
+            3,
+            &MutationBody::Columns(vec![ColumnCommand::Rename {
+                from: "a".into(),
+                to: "b".into(),
+            }]),
+            &[],
+            "tmp_rename_overwrite",
+            None,
+        )
+        .unwrap()
+        .expect("not cancelled");
+        let dir = part_dir(table.storage.table_id, &next.tmp_dir);
+        let reader = PartReader::open(&files, &dir, &table, &key).unwrap();
+        let patch = reader.patch().unwrap();
+        assert_eq!(patch.columns.len(), 1);
+        assert_eq!(patch.columns[0].name, "b");
+        let col_b = reader.meta().find_column("b", 1).unwrap();
+        let mut values = Vec::new();
+        reader
+            .column(col_b)
+            .unwrap()
+            .read_granule(0, &mut values)
+            .unwrap();
+        assert_eq!(values, vec![Value::Int64(99), Value::Int64(20)]);
+    }
 }

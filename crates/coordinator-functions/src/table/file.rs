@@ -64,11 +64,7 @@ fn bind_file(
 ) -> Result<BoundTableFunction> {
     let resources = host.resources();
     let paths = constant_paths(&args[0])?;
-    for path in &paths {
-        super::check_playground_path(host, path)?;
-    }
-    let playground_only =
-        !paths.is_empty() && paths.iter().all(|path| super::is_playground_path(path));
+    let (resolved, playground_only) = resolve_paths(paths, host)?;
     if !playground_only {
         host.check_external_source("file")?;
     }
@@ -92,9 +88,15 @@ fn bind_file(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => root,
         Err(error) => return Err(error.into()),
     };
+    let first_path = resolved
+        .direct
+        .first()
+        .or_else(|| resolved.patterns.first())
+        .map(String::as_str)
+        .unwrap_or_default();
     let format = match args.get(1) {
         Some(arg) => InputFormat::resolve(&constant_name(arg)?)?,
-        None => InputFormat::for_path(paths.first().map(String::as_str).unwrap_or_default())?,
+        None => InputFormat::for_path(first_path)?,
     };
     let compression = match args.get(3) {
         Some(arg) => Compression::resolve(&constant_name(arg)?)?,
@@ -103,7 +105,7 @@ fn bind_file(
     let columns = match args.get(2) {
         Some(arg) => super::structure::parse(&constant_string(arg)?)?,
         None => {
-            let mut paths_cursor = PathCursor::new(root.clone(), paths.clone())?;
+            let mut paths_cursor = PathCursor::new(root.clone(), resolved.clone());
             let first = paths_cursor.next_path()?.ok_or_else(|| {
                 Error::new(
                     ErrorCode::CannotExtractTableStructure,
@@ -137,7 +139,7 @@ fn bind_file(
         columns.clone(),
         Arc::new(FileSource {
             root,
-            paths,
+            paths: resolved,
             format,
             columns,
             compression,
@@ -208,7 +210,7 @@ fn open_access(path: &Path, compression: Compression, access: AccessKind) -> Res
 #[derive(Debug)]
 struct FileSource {
     root: PathBuf,
-    paths: Vec<String>,
+    paths: ResolvedPaths,
     format: InputFormat,
     columns: Vec<TableFunctionColumn>,
     compression: Compression,
@@ -234,7 +236,7 @@ impl TableFunctionSource for FileSource {
         block_size: Option<usize>,
     ) -> Result<Box<dyn TableFunctionCursor>> {
         Ok(Box::new(FileCursor {
-            paths: PathCursor::new(self.root.clone(), self.paths.clone())?,
+            paths: PathCursor::new(self.root.clone(), self.paths.clone()),
             format: self.format,
             schema: super::input::to_input_schema(&self.columns),
             compression: self.compression,
@@ -333,6 +335,70 @@ impl TableFunctionCursor for FileCursor {
     }
 }
 
+#[derive(Debug, Clone)]
+struct ResolvedPaths {
+    direct: Vec<String>,
+    patterns: Vec<String>,
+    skip_playground: bool,
+}
+
+/**
+ * Partition direct file paths from glob patterns, expand brace expressions once,
+ * and enforce Playground namespace isolation on every expanded candidate.
+ *
+ * # Errors
+ *
+ * * `ACCESS_DENIED` - any expanded path targets another user's `.playground` namespace.
+ * * `INVALID_ARGUMENT` - brace syntax is malformed or mixes Playground and ordinary globs.
+ * * `SQL_LIMIT_EXCEEDED` - brace expansion exceeds the configured path or depth bound.
+ */
+fn resolve_paths(
+    paths: Vec<String>,
+    host: &dyn TableFunctionBindContext,
+) -> Result<(ResolvedPaths, bool)> {
+    let (direct, raw_patterns): (Vec<_>, Vec<_>) = paths.into_iter().partition(|pattern| {
+        !pattern
+            .bytes()
+            .any(|byte| matches!(byte, b'*' | b'?' | b'{'))
+    });
+    let mut patterns = Vec::new();
+    let mut remaining = MAX_EXPANDED_PATHS;
+    for pattern in &raw_patterns {
+        expand_braces_bounded(pattern, 0, &mut remaining, &mut patterns)?;
+    }
+    // Validate after brace expansion so patterns like `{.playground}/**/*.csv` cannot bypass
+    // Playground namespace isolation before directory traversal begins.
+    for path in direct.iter().chain(&patterns) {
+        super::check_playground_path(host, path)?;
+    }
+    let private_glob = patterns
+        .iter()
+        .any(|pattern| super::is_playground_path(pattern));
+    if private_glob
+        && patterns
+            .iter()
+            .any(|pattern| !super::is_playground_path(pattern))
+    {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            "Cannot mix private Playground and ordinary file globs",
+        ));
+    }
+    let playground_only = (!direct.is_empty() || !patterns.is_empty())
+        && direct
+            .iter()
+            .chain(&patterns)
+            .all(|path| super::is_playground_path(path));
+    Ok((
+        ResolvedPaths {
+            direct,
+            patterns,
+            skip_playground: !private_glob,
+        },
+        playground_only,
+    ))
+}
+
 struct PathCursor {
     root: PathBuf,
     direct: VecDeque<String>,
@@ -343,40 +409,15 @@ struct PathCursor {
 }
 
 impl PathCursor {
-    fn new(root: PathBuf, paths: Vec<String>) -> Result<Self> {
-        let (direct, patterns): (Vec<_>, Vec<_>) = paths.into_iter().partition(|pattern| {
-            !pattern
-                .bytes()
-                .any(|byte| matches!(byte, b'*' | b'?' | b'{'))
-        });
-        let patterns = patterns
-            .iter()
-            .map(|pattern| expand_braces(pattern))
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>();
-        let private = patterns
-            .iter()
-            .any(|pattern| super::is_playground_path(pattern));
-        if private
-            && patterns
-                .iter()
-                .any(|pattern| !super::is_playground_path(pattern))
-        {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                "Cannot mix private Playground and ordinary file globs",
-            ));
-        }
-        Ok(Self {
+    fn new(root: PathBuf, resolved: ResolvedPaths) -> Self {
+        Self {
             root,
-            direct: direct.into(),
-            patterns,
+            direct: resolved.direct.into(),
+            patterns: resolved.patterns,
             matched: VecDeque::new(),
             scanned: false,
-            skip_playground: !private,
-        })
+            skip_playground: resolved.skip_playground,
+        }
     }
 
     fn next_path(&mut self) -> Result<Option<PathBuf>> {
@@ -464,13 +505,6 @@ fn confined_existing_path(root: &Path, path: &Path) -> Result<PathBuf> {
 const MAX_EXPANDED_PATHS: usize = 100_000;
 const MAX_BRACE_DEPTH: usize = 32;
 
-fn expand_braces(pattern: &str) -> Result<Vec<String>> {
-    let mut out = Vec::new();
-    let mut remaining = MAX_EXPANDED_PATHS;
-    expand_braces_bounded(pattern, 0, &mut remaining, &mut out)?;
-    Ok(out)
-}
-
 fn expand_braces_bounded(
     pattern: &str,
     depth: usize,
@@ -539,25 +573,115 @@ fn expand_braces_bounded(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum GlobToken {
+    Literal(u8),
+    AnyNonSlash,
+    StarNonSlash,
+    DoubleStar,
+    DoubleStarSlash,
+}
+
+/**
+ * Match a normalized forward-slash relative path against a glob pattern using linear-memory DP.
+ *
+ * Single `*` and `?` stay within one path segment (never crossing `/`), `**` spans across `/`,
+ * and a segment-leading double-star directory wildcard matches zero or more directory levels.
+ */
 fn glob_match(pattern: &str, text: &str) -> bool {
-    fn matches(pattern: &[u8], text: &[u8]) -> bool {
-        match pattern.split_first() {
-            None => text.is_empty(),
-            Some((b'*', rest)) => {
-                let double = rest.first() == Some(&b'*');
-                let rest = if double { &rest[1..] } else { rest };
-                if double && rest.is_empty() {
-                    return true;
+    let mut tokens = Vec::new();
+    let pattern_bytes = pattern.as_bytes();
+    let mut i = 0;
+    while i < pattern_bytes.len() {
+        match pattern_bytes[i] {
+            b'*' => {
+                let start = i;
+                while i < pattern_bytes.len() && pattern_bytes[i] == b'*' {
+                    i += 1;
                 }
-                (0..=text.len()).any(|index| {
-                    (double || text.get(index) != Some(&b'/')) && matches(rest, &text[index..])
-                })
+                if i - start >= 2 {
+                    let at_segment_start = start == 0 || pattern_bytes[start - 1] == b'/';
+                    if at_segment_start && pattern_bytes.get(i) == Some(&b'/') {
+                        i += 1;
+                        tokens.push(GlobToken::DoubleStarSlash);
+                    } else {
+                        tokens.push(GlobToken::DoubleStar);
+                    }
+                } else {
+                    tokens.push(GlobToken::StarNonSlash);
+                }
             }
-            Some((b'?', rest)) => !text.is_empty() && text[0] != b'/' && matches(rest, &text[1..]),
-            Some((byte, rest)) => text.first() == Some(byte) && matches(rest, &text[1..]),
+            b'?' => {
+                i += 1;
+                tokens.push(GlobToken::AnyNonSlash);
+            }
+            byte => {
+                i += 1;
+                tokens.push(GlobToken::Literal(byte));
+            }
         }
     }
-    matches(pattern.as_bytes(), text.as_bytes())
+
+    let text_bytes = text.as_bytes();
+    let n = text_bytes.len();
+    let mut dp = vec![false; n + 1];
+    let mut next = vec![false; n + 1];
+    dp[0] = true;
+
+    for token in tokens {
+        next.fill(false);
+        match token {
+            GlobToken::Literal(byte) => {
+                for j in 0..n {
+                    if dp[j] && text_bytes[j] == byte {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+            GlobToken::AnyNonSlash => {
+                for j in 0..n {
+                    if dp[j] && text_bytes[j] != b'/' {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+            GlobToken::StarNonSlash => {
+                let mut active = false;
+                for j in 0..=n {
+                    if dp[j] {
+                        active = true;
+                    }
+                    next[j] = active;
+                    if j < n && text_bytes[j] == b'/' {
+                        active = false;
+                    }
+                }
+            }
+            GlobToken::DoubleStar => {
+                let mut active = false;
+                for j in 0..=n {
+                    if dp[j] {
+                        active = true;
+                    }
+                    next[j] = active;
+                }
+            }
+            GlobToken::DoubleStarSlash => {
+                let mut seen = false;
+                for j in 0..=n {
+                    if dp[j] {
+                        seen = true;
+                        next[j] = true;
+                    } else if seen && j > 0 && text_bytes[j - 1] == b'/' {
+                        next[j] = true;
+                    }
+                }
+            }
+        }
+        std::mem::swap(&mut dp, &mut next);
+    }
+
+    dp[n]
 }
 
 fn constant_paths(arg: &TableFunctionArgument) -> Result<Vec<String>> {
@@ -634,6 +758,14 @@ fn constant_string(arg: &TableFunctionArgument) -> Result<String> {
 mod tests {
     use super::*;
 
+    struct PlaygroundHost(&'static str);
+
+    impl TableFunctionBindContext for PlaygroundHost {
+        fn playground_files_namespace(&self) -> Option<String> {
+            Some(self.0.to_owned())
+        }
+    }
+
     #[test]
     fn compression_and_format_come_from_compound_extensions() {
         assert_eq!(
@@ -645,5 +777,58 @@ mod tests {
             Compression::Zstd
         );
         assert_eq!(Compression::Auto.for_path("events.csv"), Compression::None);
+    }
+
+    #[test]
+    fn glob_match_respects_path_segments_and_double_star() {
+        assert!(glob_match("*.csv", "a.csv"));
+        assert!(!glob_match("*.csv", "sub/a.csv"));
+        assert!(glob_match("*/a.csv", "sub/a.csv"));
+        assert!(!glob_match("*/a.csv", "sub/deep/a.csv"));
+        assert!(glob_match("a*/*.csv", "a/b.csv"));
+        assert!(glob_match("nested/*.jsonl", "nested/b.jsonl"));
+        assert!(!glob_match("nested/*.jsonl", "nested/sub/b.jsonl"));
+
+        assert!(glob_match("**/*.csv", "a.csv"));
+        assert!(glob_match("**/*.csv", "sub/a.csv"));
+        assert!(glob_match("**/*.csv", "sub/deep/a.csv"));
+        assert!(glob_match("dir/**/a.csv", "dir/a.csv"));
+        assert!(glob_match("dir/**/a.csv", "dir/x/y/a.csv"));
+        assert!(!glob_match("dir/**/a.csv", "dir/xa.csv"));
+        assert!(!glob_match("a**/b.csv", "ab.csv"));
+        assert!(glob_match("a**/b.csv", "ax/y/b.csv"));
+
+        // Pathological wildcard patterns must complete in polynomial time.
+        assert!(!glob_match(
+            "*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ));
+    }
+
+    #[test]
+    fn brace_expansion_cannot_bypass_playground_isolation() {
+        let bob = PlaygroundHost("626f62");
+        for attempt in [
+            "{.playground/616c696365/private.csv}",
+            "{.playground}/**/*.csv",
+            "{.,.}/.playground/616c696365/private.csv",
+        ] {
+            let error = resolve_paths(vec![attempt.to_owned()], &bob)
+                .unwrap_err()
+                .error_code();
+            assert_eq!(error, ErrorCode::AccessDenied, "attempt: {attempt}");
+        }
+
+        let (own, playground_only) = resolve_paths(
+            vec!["{.playground/626f62/a.csv,.playground/626f62/b.csv}".to_owned()],
+            &bob,
+        )
+        .unwrap();
+        assert!(playground_only);
+        assert!(!own.skip_playground);
+        assert_eq!(
+            own.patterns,
+            vec![".playground/626f62/a.csv", ".playground/626f62/b.csv"]
+        );
     }
 }

@@ -54,7 +54,6 @@ pub(crate) struct IndexWriter {
     builder: Option<BlockBuilder>,
     vector: Option<VectorBuilder>,
     text: Option<TextBuilder>,
-    row: u64,
     data: Box<dyn StoreFile>,
     marks: Box<dyn StoreFile>,
     meta: IndexMeta,
@@ -96,7 +95,6 @@ impl IndexWriter {
             builder: None,
             vector,
             text,
-            row: 0,
             granules: 0,
         })
     }
@@ -106,11 +104,9 @@ impl IndexWriter {
         self.meta.default_revision = Some(revision);
     }
 
-    /** Observe one logical row, with dependencies at their schema positions. */
-    pub fn push(&mut self, row: &[Value]) -> Result<()> {
+    /** Observe one logical row at its physical part row address. */
+    pub fn push(&mut self, row: &[Value], physical_row: u64) -> Result<()> {
         let value = self.program.expression.eval(row)?;
-        let physical_row = self.row;
-        self.row += 1;
         if let SkippingIndexKind::VectorSimilarity(def) = self.program.index.kind {
             if self.vector.is_none() {
                 self.vector = Some(VectorBuilder::new(def, &self.program.index.data_type)?);
@@ -219,6 +215,7 @@ impl IndexWriter {
             }
         }
         for granule in 0..reader.meta().granules {
+            let first = reader.meta().layout().first(granule);
             for (_, column, values) in &mut inputs {
                 values.clear();
                 column.read_granule(granule, values)?;
@@ -227,7 +224,7 @@ impl IndexWriter {
                 for (position, _, values) in &mut inputs {
                     row[*position] = std::mem::replace(&mut values[at], Value::Null);
                 }
-                writer.push(row)?;
+                writer.push(row, first + at as u64)?;
             }
             writer.end_granule()?;
         }

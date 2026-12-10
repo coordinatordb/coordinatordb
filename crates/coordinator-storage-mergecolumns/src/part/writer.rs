@@ -1136,11 +1136,12 @@ impl<'f> PartWriter<'f> {
                     stats.column_value(index, &rule.ty, &value)?;
                 }
             }
+            let physical_row = self.rows + offset as u64;
             for index in &mut self.indexes {
-                index.push(&self.row)?;
+                index.push(&self.row, physical_row)?;
             }
             for writer in &mut self.projections {
-                writer.push(&self.row, self.rows + offset as u64)?;
+                writer.push(&self.row, physical_row)?;
             }
         }
         for writer in &mut self.projections {

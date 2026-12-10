@@ -795,7 +795,16 @@ pub fn infer_date_time(text: &[u8]) -> Option<crate::DataType> {
     if !parsed.fractional && (0..=DATE_TIME_MAX_SECONDS).contains(&parsed.seconds) {
         return Some(crate::DataType::DateTime(None));
     }
-    parsed.seconds.checked_mul(ticks_per_second(9))?;
+    let (fraction, digits) = parsed.fraction;
+    let fraction_ns = if digits > 9 {
+        fraction / ticks_per_second(digits - 9)
+    } else {
+        fraction * ticks_per_second(9 - digits)
+    };
+    parsed
+        .seconds
+        .checked_mul(ticks_per_second(9))
+        .and_then(|t| t.checked_add(fraction_ns))?;
     Some(crate::DataType::DateTime64(9, None))
 }
 
@@ -964,8 +973,11 @@ fn best_effort(
                 }
                 9 | 10 if bare => {
                     if want_fraction && c.check(b'.') {
-                        let mut more = [0u8; 19];
-                        let count = c.digits(&mut more).min(18);
+                        let mut more = [0u8; 18];
+                        let count = c.digits(&mut more);
+                        while c.peek().is_some_and(|b| b.is_ascii_digit()) {
+                            c.pos += 1;
+                        }
                         fraction = (number(&more[..count]), count as u8);
                     }
                     return timestamp(&digits, n, 0, fraction, c.pos);
@@ -1132,7 +1144,10 @@ fn best_effort(
                 }
                 has_fraction = true;
                 c.pos += 1;
-                let count = c.digits(&mut digits).min(18);
+                let count = c.digits(&mut digits[..18]);
+                while c.peek().is_some_and(|b| b.is_ascii_digit()) {
+                    c.pos += 1;
+                }
                 if want_fraction {
                     fraction = (number(&digits[..count]), count as u8);
                 }
@@ -1474,6 +1489,21 @@ mod tests {
         );
         assert_eq!(read("2262-04-12", 9), Err(ErrorCode::DecimalOverflow));
         assert_eq!(read(".5", 3), Err(ErrorCode::CannotParseDatetime));
+        // Fractions longer than 19 digits are truncated to the requested precision.
+        assert_eq!(
+            read("2024-01-05 10:20:30.123456789012345678901234", 3),
+            Ok(1_704_450_030_123)
+        );
+        assert_eq!(
+            read("1704450030.123456789012345678901234", 3),
+            Ok(1_704_450_030_123)
+        );
+        // Seconds alone fit i64 at scale 9, but adding .900000000 overflows i64.
+        assert_eq!(infer_date_time(b"2262-04-11 23:47:16.900000000"), None);
+        assert_eq!(
+            infer_date_time(b"2262-04-11 23:47:16.854775807"),
+            Some(crate::DataType::DateTime64(9, None))
+        );
     }
 
     #[test]

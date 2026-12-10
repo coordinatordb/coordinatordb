@@ -170,17 +170,21 @@ pub fn write_block_with_level(
             data.len()
         ))
     })?;
-    let start = out.len();
-    out.resize(start + HEADER_SIZE, 0);
-    let mut used = Method::None;
     match method {
-        Method::None => {}
         Method::Packed => return Err(Error::internal("packed blocks require a numeric stream")),
         Method::Chain => {
             return Err(Error::internal(
                 "a transform chain requires write_block_chain",
             ));
         }
+        _ => {}
+    }
+    let start = out.len();
+    out.resize(start + HEADER_SIZE, 0);
+    let mut used = Method::None;
+    match method {
+        Method::None => {}
+        Method::Packed | Method::Chain => unreachable!(),
         Method::Lz4 => {
             let bound = lz4_flex::block::get_maximum_output_size(data.len());
             out.resize(start + HEADER_SIZE + bound, 0);
@@ -193,8 +197,10 @@ pub fn write_block_with_level(
             }
         }
         Method::Zstd => {
-            let compressed = zstd::bulk::compress(data, level)
-                .map_err(|error| Error::internal(format!("cannot compress block: {error}")))?;
+            let compressed = zstd::bulk::compress(data, level).map_err(|error| {
+                out.truncate(start);
+                Error::internal(format!("cannot compress block: {error}"))
+            })?;
             if compressed.len() < data.len() {
                 out.extend_from_slice(&compressed);
                 used = Method::Zstd;
@@ -246,7 +252,10 @@ pub fn write_block_chain(
         out.push(transform.width);
     }
     out.extend_from_slice(&inner);
-    let compressed = (out.len() - start - HEADER_SIZE) as u32;
+    let compressed = u32::try_from(out.len() - start - HEADER_SIZE).map_err(|_| {
+        out.truncate(start);
+        Error::internal("a transformed block is longer than 4 GiB")
+    })?;
     out[start + 4] = Method::Chain as u8;
     out[start + 5..start + 9].copy_from_slice(&compressed.to_le_bytes());
     out[start + 9..start + 13].copy_from_slice(&decompressed.to_le_bytes());
@@ -342,6 +351,11 @@ pub fn read_block(bytes: &[u8], out: &mut Vec<u8>) -> Result<usize> {
             let Some(&count) = data.first() else {
                 return Err(cannot_decompress("a transform chain has no header"));
             };
+            if count == 0 || count > 8 {
+                return Err(cannot_decompress(format!(
+                    "a transform chain has {count} transforms, expected 1..=8"
+                )));
+            }
             let mut at = 1;
             let mut transforms = Vec::with_capacity(count as usize);
             for _ in 0..count {
@@ -356,8 +370,15 @@ pub fn read_block(bytes: &[u8], out: &mut Vec<u8>) -> Result<usize> {
                 transforms.push(transform);
                 at += 2;
             }
+            let inner = &data[at..];
+            let inner_header = BlockHeader::read(inner)?;
+            if matches!(Method::from_byte(inner_header.method), Some(Method::Chain)) {
+                return Err(cannot_decompress(
+                    "a transform chain cannot nest another chain",
+                ));
+            }
             let mut decoded = Vec::new();
-            let used = read_block(&data[at..], &mut decoded)?;
+            let used = read_block(inner, &mut decoded)?;
             if at + used != data.len() {
                 return Err(cannot_decompress("bytes follow an inner transformed block"));
             }
@@ -550,5 +571,50 @@ mod tests {
             err.message(),
             "cannot decompress block: unknown method 0xff"
         );
+    }
+
+    #[test]
+    fn chain_rejects_zero_transforms_too_many_transforms_and_nested_chains() {
+        let mut inner = Vec::new();
+        write_block(Method::None, &[1, 0, 0, 0], &mut inner).unwrap();
+
+        let wrap_chain = |payload: &[u8], decompressed: u32| {
+            let mut block = vec![0; HEADER_SIZE];
+            block.extend_from_slice(payload);
+            block[4] = Method::Chain as u8;
+            block[5..9].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+            block[9..13].copy_from_slice(&decompressed.to_le_bytes());
+            reseal(&mut block);
+            block
+        };
+
+        let mut zero_payload = vec![0u8];
+        zero_payload.extend_from_slice(&inner);
+        let err = read_block(&wrap_chain(&zero_payload, 4), &mut Vec::new()).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::CannotDecompress);
+
+        let mut too_many = vec![9u8];
+        for _ in 0..9 {
+            too_many.push(TransformKind::Delta as u8);
+            too_many.push(4);
+        }
+        too_many.extend_from_slice(&inner);
+        let err = read_block(&wrap_chain(&too_many, 4), &mut Vec::new()).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::CannotDecompress);
+
+        let transform = Transform::new(TransformKind::Delta, 4).unwrap();
+        let mut inner_chain = Vec::new();
+        write_block_chain(
+            &[transform],
+            Method::None,
+            0,
+            &[1, 0, 0, 0],
+            &mut inner_chain,
+        )
+        .unwrap();
+        let mut nested_payload = vec![1u8, TransformKind::Delta as u8, 4];
+        nested_payload.extend_from_slice(&inner_chain);
+        let err = read_block(&wrap_chain(&nested_payload, 4), &mut Vec::new()).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::CannotDecompress);
     }
 }

@@ -164,6 +164,34 @@ fn utf8_case(call: &Call, args: &[DataType], upper: bool) -> Result<(Body, DataT
     ))
 }
 
+/** Maximum byte length produced by `left_pad` and `right_pad` (1 GiB, matching `repeat`). */
+pub(crate) const MAX_PAD_LEN: usize = 1 << 30;
+
+/** Byte offset of the `skip_chars`-th UTF-8 scalar value (counting each malformed sequence as one). */
+fn utf8_byte_offset(bytes: &[u8], mut skip_chars: usize) -> usize {
+    let mut offset = 0;
+    for chunk in bytes.utf8_chunks() {
+        if skip_chars == 0 {
+            return offset;
+        }
+        for (at, _) in chunk.valid().char_indices() {
+            if skip_chars == 0 {
+                return offset + at;
+            }
+            skip_chars -= 1;
+        }
+        offset += chunk.valid().len();
+        if !chunk.invalid().is_empty() {
+            if skip_chars == 0 {
+                return offset;
+            }
+            skip_chars -= 1;
+            offset += chunk.invalid().len();
+        }
+    }
+    bytes.len()
+}
+
 fn find(haystack: &[u8], needle: &[u8], fold: bool, from: usize) -> Option<usize> {
     if from > haystack.len() || needle.len() > haystack.len().saturating_sub(from) {
         return None;
@@ -200,10 +228,7 @@ fn position(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
             let from = if start == 0 {
                 0
             } else if utf8 {
-                String::from_utf8_lossy(haystack)
-                    .char_indices()
-                    .nth(start.saturating_sub(1))
-                    .map_or(haystack.len(), |(i, _)| i)
+                utf8_byte_offset(haystack, start.saturating_sub(1))
             } else {
                 start.saturating_sub(1).min(haystack.len())
             };
@@ -211,11 +236,11 @@ fn position(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
                 return Ok(Value::UInt64(0));
             };
             let position = if utf8 {
-                String::from_utf8_lossy(&haystack[..found]).chars().count() + 1
+                super::character_count(&haystack[..found]) + 1
             } else {
-                found + 1
+                (found + 1) as u64
             };
-            Ok(Value::UInt64(position as u64))
+            Ok(Value::UInt64(position))
         }),
         DataType::UInt64,
     ))
@@ -382,6 +407,14 @@ fn right(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
     ))
 }
 
+fn non_negative_size(value: &Value) -> u64 {
+    match value {
+        Value::UInt64(n) => *n,
+        Value::Int64(n) => (*n).max(0) as u64,
+        _ => 0,
+    }
+}
+
 fn pad(call: &Call, args: &[DataType], left: bool) -> Result<(Body, DataType)> {
     check_string(call, &args[..1], false)?;
     check_args(&call.name, &args[1..2], |_, ty| is_native_integer(ty))?;
@@ -395,7 +428,14 @@ fn pad(call: &Call, args: &[DataType], left: bool) -> Result<(Body, DataType)> {
     Ok((
         body(move |values| {
             let text = bytes(&values[0]);
-            let target = signed(&values[1]).max(0) as usize;
+            let target = non_negative_size(&values[1]);
+            if target > MAX_PAD_LEN as u64 {
+                return Err(Error::new(
+                    ErrorCode::TooLargeStringSize,
+                    "Too large string size",
+                ));
+            }
+            let target = target as usize;
             if target <= text.len() {
                 return Ok(Value::string(&text[..target]));
             }
@@ -432,7 +472,7 @@ fn repeat(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
     check_args(&call.name, &args[1..], |_, ty| is_native_integer(ty))?;
     Ok((
         body(|values| {
-            let count = signed(&values[1]);
+            let count = non_negative_size(&values[1]);
             if count > 1_000_000 {
                 return Err(Error::new(
                     ErrorCode::TooLargeStringSize,
@@ -440,14 +480,14 @@ fn repeat(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
                 ));
             }
             let text = bytes(&values[0]);
-            let size = text.len() as u128 * count.max(0) as u128;
+            let size = text.len() as u128 * count as u128;
             if size > 1 << 30 {
                 return Err(Error::new(
                     ErrorCode::TooLargeStringSize,
                     "Too large string size",
                 ));
             }
-            Ok(Value::string(text.repeat(count.max(0) as usize)))
+            Ok(Value::string(text.repeat(count as usize)))
         }),
         DataType::String,
     ))
@@ -527,7 +567,13 @@ fn split(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
         max_position.map_or(0, |position| signed(&values[position]).max(0) as usize)
     };
     if kind != "split_by_whitespace" {
-        check_args(&call.name, &args[..1], |_, ty| *ty == DataType::String)?;
+        check_args(&call.name, &args[..2], |i, ty| {
+            if i == 0 {
+                *ty == DataType::String
+            } else {
+                is_string(ty)
+            }
+        })?;
         let separator = constant_separator(call)?;
         if kind == "split_by_char" && separator.len() != 1 {
             return Err(Error::new(
@@ -758,6 +804,81 @@ mod tests {
             vec![s_value("a"), s_value("b")]
         );
         assert_eq!(array("split_by_char", &[comma(), s("")]), vec![s_value("")]);
+        assert_eq!(
+            call(
+                "split_by_char",
+                &[comma(), column("Int64", Value::Int64(123))]
+            )
+            .unwrap_err()
+            .error_code(),
+            ErrorCode::IllegalTypeOfArgument
+        );
+        assert_eq!(
+            call(
+                "split_by_string",
+                &[colons(), column("Int64", Value::Int64(123))]
+            )
+            .unwrap_err()
+            .error_code(),
+            ErrorCode::IllegalTypeOfArgument
+        );
+    }
+
+    #[test]
+    fn pad_repeat_and_position_utf8_handle_bounds_and_invalid_utf8() {
+        assert_eq!(
+            call(
+                "left_pad",
+                &[s("a"), column("Int64", Value::Int64(i64::MAX))]
+            )
+            .unwrap_err()
+            .error_code(),
+            ErrorCode::TooLargeStringSize
+        );
+        assert_eq!(
+            call(
+                "right_pad",
+                &[s("a"), column("UInt64", Value::UInt64(u64::MAX))]
+            )
+            .unwrap_err()
+            .error_code(),
+            ErrorCode::TooLargeStringSize
+        );
+        assert_eq!(
+            call(
+                "repeat",
+                &[s("a"), column("UInt64", Value::UInt64(u64::MAX))]
+            )
+            .unwrap_err()
+            .error_code(),
+            ErrorCode::TooLargeStringSize
+        );
+        assert_eq!(
+            call(
+                "position_utf8",
+                &[
+                    column("String", Value::String(b"\xffabc".to_vec().into())),
+                    s("a"),
+                    column("UInt8", Value::UInt64(2)),
+                ]
+            )
+            .unwrap()
+            .0,
+            Value::UInt64(2)
+        );
+        assert_eq!(
+            call(
+                "position_utf8",
+                &[
+                    column("String", Value::String(b"\xffabc".to_vec().into())),
+                    s("b"),
+                    column("UInt8", Value::UInt64(2)),
+                ]
+            )
+            .unwrap()
+            .0,
+            Value::UInt64(3)
+        );
     }
 
     fn s_value(text: &str) -> Value {

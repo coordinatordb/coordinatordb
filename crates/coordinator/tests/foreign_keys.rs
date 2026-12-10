@@ -153,3 +153,185 @@ fn unsupported_engines_and_caps_refuse_constraints() {
         .unwrap_err();
     assert_eq!(error.error_code(), ErrorCode::UnsupportedFeature);
 }
+
+#[test]
+fn unqualified_foreign_key_resolves_parent_in_child_database() {
+    let mut db = Connection::open_in_memory().unwrap();
+    run(
+        &mut db,
+        "CREATE DATABASE app;
+         CREATE TABLE app.parent(id UInt64 UNIQUE) ENGINE = Memory;
+         CREATE TABLE app.child(
+             pid UInt64,
+             FOREIGN KEY (pid) REFERENCES parent(id)
+         ) ENGINE = Memory;
+         INSERT INTO app.parent VALUES (1);
+         INSERT INTO app.child VALUES (1)",
+    );
+    let error = db.query("INSERT INTO app.child VALUES (2)").unwrap_err();
+    assert_eq!(error.error_code(), ErrorCode::ForeignKeyViolation);
+}
+
+#[test]
+fn change_table_revalidates_constraints_and_preserves_renamed_parent() {
+    let mut db = Connection::open_in_memory().unwrap();
+    run(
+        &mut db,
+        "CREATE TABLE p(id UInt64 UNIQUE) ENGINE = Memory;
+         CREATE TABLE c(
+             id UInt64,
+             pid UInt64 DEFAULT 1,
+             x UInt64,
+             FOREIGN KEY (pid) REFERENCES p(id) ON DELETE SET DEFAULT
+         ) ENGINE = Memory;
+         CREATE TABLE u(k UInt64 UNIQUE, x UInt64) ENGINE = Memory",
+    );
+
+    let error = db
+        .execute("CHANGE TABLE c ADD COLUMN g UInt64 ALIAS x + 1")
+        .unwrap_err();
+    assert_eq!(error.error_code(), ErrorCode::UnsupportedFeature);
+
+    let error = db
+        .execute("CHANGE TABLE c MODIFY COLUMN pid UInt64 DEFAULT x + 1")
+        .unwrap_err();
+    assert_eq!(error.error_code(), ErrorCode::InvalidDefinition);
+
+    let error = db
+        .execute("CHANGE TABLE u MODIFY COLUMN k UInt64 ALIAS x + 1")
+        .unwrap_err();
+    assert_eq!(error.error_code(), ErrorCode::InvalidDefinition);
+
+    run(
+        &mut db,
+        "RENAME TABLE p TO p2;
+         CHANGE TABLE c ADD COLUMN note String;
+         CHANGE TABLE c RENAME COLUMN id TO child_id",
+    );
+    let create = rows(&mut db, "SHOW CREATE TABLE c").remove(0).remove(0);
+    let create_sql = std::str::from_utf8(create.as_bytes().unwrap()).unwrap();
+    assert!(
+        create_sql.contains("REFERENCES default.p2 (id)"),
+        "{create_sql}"
+    );
+}
+
+#[test]
+fn multi_row_on_update_cascade_and_optimize_keep_child_references_consistent() {
+    let mut db = Connection::open_in_memory().unwrap();
+    run(
+        &mut db,
+        "CREATE TABLE p(id UInt64 UNIQUE) ENGINE = Memory;
+         CREATE TABLE c(
+             label String,
+             pid UInt64,
+             FOREIGN KEY (pid) REFERENCES p(id) ON UPDATE CASCADE ON DELETE CASCADE
+         ) ENGINE = Memory;
+         INSERT INTO p VALUES (1), (2);
+         INSERT INTO c VALUES ('first', 1), ('second', 2);
+         CHANGE TABLE p UPDATE id = id + 1 WHERE 1 = 1",
+    );
+    assert_eq!(
+        rows(&mut db, "SELECT label, pid FROM c ORDER BY label"),
+        vec![
+            vec![Value::string("first"), Value::UInt64(2)],
+            vec![Value::string("second"), Value::UInt64(3)],
+        ]
+    );
+
+    // Swap keys simultaneously: 2 <-> 3.
+    run(
+        &mut db,
+        "CHANGE TABLE p UPDATE id = CASE WHEN id = 2 THEN 3 ELSE 2 END WHERE 1 = 1",
+    );
+    assert_eq!(
+        rows(&mut db, "SELECT label, pid FROM c ORDER BY label"),
+        vec![
+            vec![Value::string("first"), Value::UInt64(3)],
+            vec![Value::string("second"), Value::UInt64(2)],
+        ]
+    );
+
+    // Delete one parent row, compact the sparse block via OPTIMIZE TABLE, then update the
+    // surviving parent row whose physical row index shifted: ON UPDATE CASCADE must update
+    // the child instead of mistaking the shifted RowId for a deletion.
+    run(
+        &mut db,
+        "CHANGE TABLE p DELETE WHERE id = 2;
+         OPTIMIZE TABLE p;
+         CHANGE TABLE p UPDATE id = 30 WHERE id = 3",
+    );
+    assert_eq!(
+        rows(&mut db, "SELECT label, pid FROM c ORDER BY label"),
+        vec![vec![Value::string("first"), Value::UInt64(30)]]
+    );
+}
+
+#[test]
+fn durable_constrained_tables_survive_optimize_interleaved_compaction_and_reopen() {
+    let dir = Dir::new();
+    {
+        let mut db = Connection::open(&dir.0).unwrap();
+        run(
+            &mut db,
+            "CREATE TABLE p(id UInt64 UNIQUE) ENGINE = Memory;
+             CREATE TABLE c(
+                 label String,
+                 pid UInt64,
+                 FOREIGN KEY (pid) REFERENCES p(id) ON UPDATE CASCADE ON DELETE CASCADE
+             ) ENGINE = Memory;
+             INSERT INTO p VALUES (1), (2), (3), (4);
+             INSERT INTO c VALUES ('one', 1), ('two', 2), ('three', 3), ('four', 4)",
+        );
+        // Snapshot when all prior commits live exclusively in `memory_groups.bin`
+        // (zero ordinary frames in `p/memory.bin`).
+        run(&mut db, "OPTIMIZE TABLE p");
+        // Delete rows so `p` has sparse blocks, rewrite + snapshot via `OPTIMIZE TABLE`,
+        // then follow with group commits (cascading UPDATE + INSERT) before reopening.
+        run(
+            &mut db,
+            "CHANGE TABLE p DELETE WHERE id IN (2, 4);
+             OPTIMIZE TABLE p;
+             CHANGE TABLE p UPDATE id = 30 WHERE id = 3;
+             INSERT INTO p VALUES (5);
+             INSERT INTO c VALUES ('five', 5)",
+        );
+    }
+
+    let mut db = Connection::open(&dir.0).unwrap();
+    assert_eq!(
+        rows(&mut db, "SELECT id FROM p ORDER BY id"),
+        vec![
+            vec![Value::UInt64(1)],
+            vec![Value::UInt64(5)],
+            vec![Value::UInt64(30)],
+        ]
+    );
+    assert_eq!(
+        rows(&mut db, "SELECT label, pid FROM c ORDER BY pid"),
+        vec![
+            vec![Value::string("one"), Value::UInt64(1)],
+            vec![Value::string("five"), Value::UInt64(5)],
+            vec![Value::string("three"), Value::UInt64(30)],
+        ]
+    );
+
+    // Another OPTIMIZE + reopen after recovery must continue working cleanly.
+    run(
+        &mut db,
+        "CHANGE TABLE p UPDATE id = 10 WHERE id = 1;
+         OPTIMIZE TABLE p;
+         OPTIMIZE TABLE c",
+    );
+    drop(db);
+
+    let mut db = Connection::open(&dir.0).unwrap();
+    assert_eq!(
+        rows(&mut db, "SELECT label, pid FROM c ORDER BY pid"),
+        vec![
+            vec![Value::string("five"), Value::UInt64(5)],
+            vec![Value::string("one"), Value::UInt64(10)],
+            vec![Value::string("three"), Value::UInt64(30)],
+        ]
+    );
+}

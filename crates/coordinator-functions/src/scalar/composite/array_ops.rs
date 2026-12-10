@@ -194,12 +194,18 @@ impl UnaryPlan {
                 if values.is_empty() {
                     return Ok(Value::Float64(0.0));
                 }
+                // Scale each decimal element before multiplying so long arrays do not overflow
+                // both the product and 10^(scale * len) into Inf / Inf = NaN.
+                let scale = decimal_scale(&self.input);
                 let mut product = 1.0;
                 for value in values {
-                    product *= number(value);
+                    product *= if scale == 1.0 {
+                        number(value)
+                    } else {
+                        number(value) / scale
+                    };
                 }
-                let scale = decimal_scale(&self.input).powi(values.len() as i32);
-                Ok(Value::Float64(product / scale))
+                Ok(Value::Float64(product))
             }
             UnaryKind::Count => Ok(Value::UInt64(
                 values

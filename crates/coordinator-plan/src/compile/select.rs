@@ -841,8 +841,17 @@ fn compile_core(
             order_by,
             limit,
         } => {
-            // INSERT VALUES expressions may resolve through the caller's scope.
-            let Relation { node, names, types } = compile_values(ctx, rows, parent)?;
+            // Forward correlation and determinism collectors so a `VALUES` subquery (or a
+            // compound arm) reading outer columns or non-deterministic calls is tracked like
+            // a SELECT core.
+            let Relation { node, names, types } = compile_values(
+                ctx,
+                rows,
+                parent,
+                correlated_out,
+                correlated_cols_out,
+                nondet_out,
+            )?;
             let node = apply_values_tail(ctx, node, &names, &types, order_by, limit.as_deref())?;
             // VALUES uses binary string equality in set operations.
             if let Some(out) = col_collations_out {
@@ -1280,7 +1289,7 @@ fn assemble_output(
     order_by: &[OrderingTerm],
     limit: Option<&Limit>,
     compiled: Compiled,
-    _base_offset: usize,
+    base_offset: usize,
 ) -> Result<Relation> {
     let Compiled {
         input,
@@ -1364,7 +1373,7 @@ fn assemble_output(
             .windowing
             .map(|windowing| (windowing.input_width, windowing.result_columns.take()));
     }
-    let (where_count, projection_expansions) = scope.windowing.map_or((0, Vec::new()), |w| {
+    let (where_count, mut projection_expansions) = scope.windowing.map_or((0, Vec::new()), |w| {
         let where_count = w.where_expansions.get();
         (where_count, w.expansions.borrow()[where_count..].to_vec())
     });
@@ -1377,7 +1386,12 @@ fn assemble_output(
                 .map(|index| w.input_width + index)
                 .collect::<Vec<_>>()
         });
-        for expr in &mut projections {
+        // Both projections and post-window `Expand` expressions (e.g., nested set-returning
+        // calls) run after `Window` appends its columns, so relocate both together.
+        for expr in projections
+            .iter_mut()
+            .chain(projection_expansions.iter_mut().map(|(expr, _)| expr))
+        {
             coordinator_expr::shift_columns(expr, &expansion_columns, window_count);
         }
     }
@@ -1385,7 +1399,10 @@ fn assemble_output(
         let expansion_count = if is_agg { 0 } else { where_count };
         let amount =
             (input_width + expansion_count).wrapping_sub(crate::bind::Windowing::RESULT_BASE);
-        for expr in &mut projections {
+        for expr in projections
+            .iter_mut()
+            .chain(projection_expansions.iter_mut().map(|(expr, _)| expr))
+        {
             coordinator_expr::shift_columns(expr, &columns, amount);
         }
     }
@@ -1500,7 +1517,9 @@ fn assemble_output(
             types: types.clone(),
         };
     }
-    super::vector::optimize(ctx, &mut node, &projections);
+    if base_offset == 0 {
+        super::vector::optimize(ctx, &mut node, &projections);
+    }
     types.truncate(num_out);
     Ok(Relation { node, names, types })
 }
@@ -2796,5 +2815,69 @@ mod tests {
             p.subqueries.iter().all(|s| !s.deterministic),
             "the CURRENT_TIMESTAMP in the inner subquery makes both levels non-deterministic"
         );
+    }
+
+    #[test]
+    fn correlated_values_subquery_records_correlation_and_nondeterminism() {
+        // A VALUES subquery reading outer `t.b` (reg 1) must be marked correlated with
+        // `correlated_cols == [1]` and `outer_width == 2`.
+        let p = plan("SELECT (VALUES (t.b)) FROM t");
+        let sub = only_sub(&p);
+        assert!(sub.correlated, "VALUES referencing t.b must be correlated");
+        assert_eq!(sub.correlated_cols, vec![1], "records outer t.b register");
+        assert_eq!(sub.outer_width, 2);
+        assert!(sub.deterministic);
+
+        // In a compound subquery, a VALUES arm reading `t.b` must add reg 1 alongside the
+        // SELECT arm's `t.id` (reg 0) so subquery caching never ignores the VALUES dependency.
+        let p = plan("SELECT (SELECT u.x FROM u WHERE u.k = t.id UNION ALL VALUES (t.b)) FROM t");
+        let sub = only_sub(&p);
+        assert!(sub.correlated);
+        assert_eq!(sub.correlated_cols, vec![0, 1]);
+
+        // A non-deterministic expression in VALUES must mark the subplan non-deterministic.
+        let p = plan("SELECT (VALUES (CURRENT_TIMESTAMP)) FROM t");
+        let sub = only_sub(&p);
+        assert!(!sub.correlated);
+        assert!(!sub.deterministic);
+    }
+
+    #[test]
+    fn window_and_nested_expansion_relocate_expand_expressions() {
+        // An expansion whose input expression reads a window result must relocate the
+        // provisional window register into the post-window slot (column 2 for `t(id, b)`).
+        let p = plan("SELECT array_expand_rows([row_number() OVER ()]) FROM t");
+        assert_eq!(reg(&project_exprs(&p.root)[0]), 3);
+        let PlanNode::Expand { expr, input, .. } = project_input(&p.root) else {
+            panic!("expected Expand under Project, got {:?}", p.root);
+        };
+        assert!(matches!(input.as_ref(), PlanNode::Window(_)));
+        let EvalExpr::Array(items) = expr else {
+            panic!("expected Array expansion input, got {expr:?}");
+        };
+        assert_eq!(reg(&items[0]), 2, "window result relocated to col 2");
+
+        // Nested expansions alongside a window function must shift the outer Expand's
+        // reference to the inner Expand past the appended window column.
+        let p = plan(
+            "SELECT row_number() OVER (), array_expand_rows(array_expand_rows([[t.id]])) FROM t",
+        );
+        let proj = project_exprs(&p.root);
+        assert_eq!(reg(&proj[0]), 2, "row_number at col 2");
+        assert_eq!(reg(&proj[1]), 4, "outer expansion at col 4");
+        let PlanNode::Expand {
+            expr: outer_expr,
+            input: inner_node,
+            ..
+        } = project_input(&p.root)
+        else {
+            panic!("expected outer Expand under Project, got {:?}", p.root);
+        };
+        assert_eq!(
+            reg(outer_expr),
+            3,
+            "outer Expand reads inner Expand at col 3 (shifted past window col 2)"
+        );
+        assert!(matches!(inner_node.as_ref(), PlanNode::Expand { .. }));
     }
 }

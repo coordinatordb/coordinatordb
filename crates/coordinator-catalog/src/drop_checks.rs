@@ -229,6 +229,255 @@ mod tests {
     }
 }
 
+/**
+ * Rename free column references to `from` into `to` inside a table DDL expression
+ * (`DEFAULT`, generated column, `CHECK`, `TTL`, or storage key).
+ *
+ * Function names, cast target types, interval units, string literals, and names shadowed by
+ * enclosing lambda parameters are left untouched.
+ */
+pub(crate) fn rename_column_in_expr(expr: &mut Expr, owner: &str, from: &str, to: &str) {
+    rename_column_in_expr_with_params(expr, owner, from, to, &[]);
+}
+
+fn rename_column_in_expr_with_params(
+    expr: &mut Expr,
+    owner: &str,
+    from: &str,
+    to: &str,
+    parameters: &[String],
+) {
+    match expr {
+        Expr::Column { .. } => {
+            if let Some(renamed) = rename_expr_column(expr, owner, from, to, parameters) {
+                *expr = renamed;
+            }
+        }
+        Expr::Unary { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::Interval { expr, .. }
+        | Expr::Element { expr, .. }
+        | Expr::IsNull(expr)
+        | Expr::NotNull(expr) => {
+            rename_column_in_expr_with_params(expr, owner, from, to, parameters)
+        }
+        Expr::Binary { left, right, .. } => {
+            rename_column_in_expr_with_params(left, owner, from, to, parameters);
+            rename_column_in_expr_with_params(right, owner, from, to, parameters);
+        }
+        Expr::Subscript { expr, index } => {
+            rename_column_in_expr_with_params(expr, owner, from, to, parameters);
+            rename_column_in_expr_with_params(index, owner, from, to, parameters);
+        }
+        Expr::Lambda {
+            parameters: inner,
+            body,
+        } => {
+            let mut scope = parameters.to_vec();
+            scope.extend_from_slice(inner);
+            rename_column_in_expr_with_params(body, owner, from, to, &scope);
+        }
+        Expr::Function { args, filter, .. } => {
+            if let FunctionArgs::List(args) = args {
+                for arg in args {
+                    rename_column_in_expr_with_params(arg, owner, from, to, parameters);
+                }
+            }
+            if let Some(filter) = filter {
+                rename_column_in_expr_with_params(filter, owner, from, to, parameters);
+            }
+        }
+        Expr::Like {
+            lhs, rhs, escape, ..
+        } => {
+            rename_column_in_expr_with_params(lhs, owner, from, to, parameters);
+            rename_column_in_expr_with_params(rhs, owner, from, to, parameters);
+            if let Some(escape) = escape {
+                rename_column_in_expr_with_params(escape, owner, from, to, parameters);
+            }
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            rename_column_in_expr_with_params(expr, owner, from, to, parameters);
+            rename_column_in_expr_with_params(low, owner, from, to, parameters);
+            rename_column_in_expr_with_params(high, owner, from, to, parameters);
+        }
+        Expr::In { expr, rhs, .. } => {
+            rename_column_in_expr_with_params(expr, owner, from, to, parameters);
+            match rhs {
+                InRhs::List(values) => {
+                    for value in values {
+                        rename_column_in_expr_with_params(value, owner, from, to, parameters);
+                    }
+                }
+                InRhs::Table { name, args } => {
+                    if name.schema.is_none()
+                        && args.is_empty()
+                        && name.name.eq_ignore_ascii_case(from)
+                        && !parameters
+                            .iter()
+                            .any(|p| p.eq_ignore_ascii_case(&name.name))
+                    {
+                        name.name = to.to_owned();
+                    }
+                    for arg in args {
+                        rename_column_in_expr_with_params(arg, owner, from, to, parameters);
+                    }
+                }
+                InRhs::Select(_) => {}
+            }
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_expr,
+        } => {
+            if let Some(operand) = operand {
+                rename_column_in_expr_with_params(operand, owner, from, to, parameters);
+            }
+            for (when, then) in whens {
+                rename_column_in_expr_with_params(when, owner, from, to, parameters);
+                rename_column_in_expr_with_params(then, owner, from, to, parameters);
+            }
+            if let Some(other) = else_expr {
+                rename_column_in_expr_with_params(other, owner, from, to, parameters);
+            }
+        }
+        Expr::Parenthesized(items) | Expr::Array(items) => {
+            for item in items {
+                rename_column_in_expr_with_params(item, owner, from, to, parameters);
+            }
+        }
+        Expr::Literal(_) | Expr::Subquery(_) | Expr::Exists { .. } => {}
+    }
+}
+
+fn rename_expr_column(
+    expr: &Expr,
+    owner: &str,
+    from: &str,
+    to: &str,
+    parameters: &[String],
+) -> Option<Expr> {
+    let Expr::Column {
+        schema,
+        table,
+        name,
+    } = expr
+    else {
+        return None;
+    };
+    let head = schema
+        .as_deref()
+        .or(table.as_deref())
+        .unwrap_or(name.as_str());
+    if parameters.iter().any(|p| p.eq_ignore_ascii_case(head)) {
+        return None;
+    }
+    let lambda_qualifier = || {
+        parameters
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(to))
+            .then(|| owner.to_owned())
+    };
+    match (schema.as_deref(), table.as_deref()) {
+        (None, None) if name.eq_ignore_ascii_case(from) => Some(Expr::Column {
+            schema: None,
+            table: lambda_qualifier(),
+            name: to.to_owned(),
+        }),
+        (None, Some(tbl)) if format!("{tbl}.{name}").eq_ignore_ascii_case(from) => {
+            Some(Expr::Column {
+                schema: None,
+                table: lambda_qualifier(),
+                name: to.to_owned(),
+            })
+        }
+        (None, Some(tbl)) if tbl.eq_ignore_ascii_case(owner) && name.eq_ignore_ascii_case(from) => {
+            Some(Expr::Column {
+                schema: None,
+                table: Some(tbl.to_owned()),
+                name: to.to_owned(),
+            })
+        }
+        (None, Some(tbl)) if tbl.eq_ignore_ascii_case(from) && !tbl.eq_ignore_ascii_case(owner) => {
+            let qualifier = lambda_qualifier();
+            if qualifier.is_none() && !to.contains('.') {
+                Some(Expr::Column {
+                    schema: None,
+                    table: Some(to.to_owned()),
+                    name: name.clone(),
+                })
+            } else {
+                Some(Expr::Element {
+                    expr: Box::new(Expr::Column {
+                        schema: None,
+                        table: qualifier,
+                        name: to.to_owned(),
+                    }),
+                    step: coordinator_sql::ElementStep::Name(name.clone()),
+                })
+            }
+        }
+        (Some(sch), Some(tbl))
+            if sch.eq_ignore_ascii_case(owner)
+                && format!("{tbl}.{name}").eq_ignore_ascii_case(from) =>
+        {
+            Some(Expr::Column {
+                schema: None,
+                table: Some(sch.to_owned()),
+                name: to.to_owned(),
+            })
+        }
+        (Some(sch), Some(tbl))
+            if sch.eq_ignore_ascii_case(owner) && tbl.eq_ignore_ascii_case(from) =>
+        {
+            if !to.contains('.') {
+                Some(Expr::Column {
+                    schema: Some(sch.to_owned()),
+                    table: Some(to.to_owned()),
+                    name: name.clone(),
+                })
+            } else {
+                Some(Expr::Element {
+                    expr: Box::new(Expr::Column {
+                        schema: None,
+                        table: Some(sch.to_owned()),
+                        name: to.to_owned(),
+                    }),
+                    step: coordinator_sql::ElementStep::Name(name.clone()),
+                })
+            }
+        }
+        (Some(sch), Some(tbl))
+            if sch.eq_ignore_ascii_case(from) && !sch.eq_ignore_ascii_case(owner) =>
+        {
+            let qualifier = lambda_qualifier();
+            if qualifier.is_none() && !to.contains('.') {
+                Some(Expr::Column {
+                    schema: Some(to.to_owned()),
+                    table: Some(tbl.to_owned()),
+                    name: name.clone(),
+                })
+            } else {
+                Some(Expr::Element {
+                    expr: Box::new(Expr::Element {
+                        expr: Box::new(Expr::Column {
+                            schema: None,
+                            table: qualifier,
+                            name: to.to_owned(),
+                        }),
+                        step: coordinator_sql::ElementStep::Name(tbl.to_owned()),
+                    }),
+                    step: coordinator_sql::ElementStep::Name(name.clone()),
+                })
+            }
+        }
+        _ => None,
+    }
+}
+
 /** Rename only free column references in a validated deterministic index expression. */
 pub(crate) fn rename_index_column(
     expr: &mut Expr,

@@ -1043,7 +1043,14 @@ impl PartSet {
         }
         let replaced: Vec<PartName> = inputs.iter().map(|p| p.name).collect();
         let settled = self.swap_with_notify(vec![new.entry], &replaced, notify);
-        synced?;
+        if let Err(error) = synced {
+            // The mutation is already settled in memory; wake waiters now because the
+            // caller will not receive `Ok((_, true))` to perform a deferred notify.
+            if settled && !notify {
+                self.notify_mutations_changed();
+            }
+            return Err(error);
+        }
         to.notify(Point::PartsPublished);
         Ok((MergeOutcome::Published, settled))
     }

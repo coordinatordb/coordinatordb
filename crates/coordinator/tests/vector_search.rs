@@ -75,6 +75,14 @@ fn hnsw_and_qbit_select_candidates_and_skip_deleted_rows() {
         ),
         [1]
     );
+    let qbit_explain = db
+        .query("EXPLAIN SELECT id FROM qvectors ORDER BY l2_distance_transposed(vec, [1, 0], 16) LIMIT 1")
+        .expect("explain qbit search");
+    assert!(qbit_explain.rows.iter().flatten().any(|value| {
+        value
+            .as_bytes()
+            .is_some_and(|text| text.windows(7).any(|w| w == b"QBit.16"))
+    }));
 
     run(
         &mut db,
@@ -348,4 +356,61 @@ fn float64_l2_and_bfloat16_dot_product_keep_their_metric_direction() {
             .rows;
         assert_eq!(actual, exact, "{table} recall");
     }
+}
+
+#[test]
+fn vector_optimizer_skips_nulls_first_and_correlated_outer_columns() {
+    let (mut db, _) = observed();
+    run(
+        &mut db,
+        &[
+            "CREATE TABLE v(vec Array(Float32), id UInt64, INDEX ann vec TYPE vector_similarity('hnsw', 'cosine_distance', 2) GRANULARITY 1) ENGINE = MergeColumns ORDER BY id SETTINGS index_step = 1",
+            "INSERT INTO v VALUES ([1, 0], 1), ([0, 0], 2), ([0, 1], 3)",
+            "CREATE TABLE q(outer_vec Array(Float32)) ENGINE = MergeColumns ORDER BY ()",
+            "INSERT INTO q VALUES ([1, 0])",
+        ],
+    );
+    // Zero vector produces NaN cosine distance, which must come first under NULLS FIRST.
+    let nulls_first = db
+        .query("SELECT id FROM v ORDER BY cosine_distance(vec, [1, 0]) ASC NULLS FIRST LIMIT 1")
+        .expect("nulls first query")
+        .rows;
+    assert_eq!(nulls_first, vec![vec![Value::UInt64(2)]]);
+    // Outer column at register 0 must not be mistaken for v's indexed column 0.
+    let correlated = db
+        .query(
+            "EXPLAIN SELECT (SELECT id FROM v ORDER BY cosine_distance(q.outer_vec, [1, 0]) ASC LIMIT 1) FROM q",
+        )
+        .expect("explain correlated query")
+        .rows
+        .iter()
+        .flatten()
+        .filter_map(Value::as_bytes)
+        .map(|line| String::from_utf8_lossy(line).into_owned())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !correlated.contains("Vector index"),
+        "correlated subquery must not attach ANN probe to outer column: {correlated}"
+    );
+}
+
+#[test]
+fn realize_vector_index_after_lightweight_delete_keeps_physical_rows() {
+    let (mut db, _) = observed();
+    run(
+        &mut db,
+        &[
+            "CREATE TABLE v(id UInt64, vec Array(Float64)) ENGINE = MergeColumns ORDER BY id SETTINGS index_step = 2",
+            "INSERT INTO v VALUES (1, [10, 0]), (2, [0, 1]), (3, [20, 0]), (4, [0, 0])",
+            "DELETE FROM v WHERE id IN (1, 3)",
+            "CREATE INDEX ann ON v(vec) TYPE vector_similarity('hnsw', 'l2_distance', 2) GRANULARITY 1",
+            "CHANGE TABLE v REALIZE INDEX ann SETTINGS wait_for_mutations = 2",
+        ],
+    );
+    let actual = db
+        .query("SELECT id FROM v ORDER BY l2_distance(vec, [0, 0]) ASC LIMIT 2")
+        .expect("vector search after lightweight delete")
+        .rows;
+    assert_eq!(actual, vec![vec![Value::UInt64(4)], vec![Value::UInt64(2)]]);
 }

@@ -301,3 +301,90 @@ fn blob_with_null_operand_yields_null() {
     eval_eq("x'00'<>NULL", null());
     eval_eq("x'00'<NULL", null());
 }
+
+#[test]
+fn block_compare_const_respects_cross_type_semantics() {
+    let mut db = mem();
+    db.execute(
+        "CREATE TABLE t(
+            i Int64,
+            f Float64,
+            d Date,
+            dt DateTime('UTC'),
+            dt64 DateTime64(3, 'UTC'),
+            s String
+        ) ENGINE = Memory;
+        INSERT INTO t VALUES (
+            1,
+            1.0,
+            toDate('2020-01-01'),
+            toDateTime('2020-01-01 00:00:00', 'UTC'),
+            toDateTime64('2020-01-01 00:00:00.000', 3, 'UTC'),
+            'a'
+        )",
+    )
+    .unwrap();
+
+    // Int64 / Float64 column compared to scaled Decimal64 constant.
+    assert_rows(
+        &mut db,
+        "SELECT i = toDecimal64(1, 2), f = toDecimal64(1, 2) FROM t",
+        &[[uint(1), uint(1)]],
+    );
+    // DateTime column compared to Date constant (seconds vs days must convert, not compare raw).
+    assert_rows(
+        &mut db,
+        "SELECT dt < toDate('2025-01-01'), dt = toDate('2020-01-01'), d < toDateTime('1970-01-01 00:05:00', 'UTC') FROM t",
+        &[[uint(1), uint(1), uint(0)]],
+    );
+    // DateTime64(3) column compared to DateTime64(6), DateTime, and Date constants.
+    assert_rows(
+        &mut db,
+        "SELECT dt64 = toDateTime64('2020-01-01 00:00:00.000000', 6, 'UTC'), \
+                dt64 = toDateTime('2020-01-01 00:00:00', 'UTC'), \
+                dt64 < toDate('2025-01-01') FROM t",
+        &[[uint(1), uint(1), uint(1)]],
+    );
+    // String column compared to FixedString constant must use zero-padded equality.
+    assert_rows(
+        &mut db,
+        "SELECT s = CAST('a' AS FixedString(4)) FROM t",
+        &[[uint(1)]],
+    );
+}
+
+#[test]
+fn sorting_key_pruning_preserves_fixed_string_and_enum_string_order() {
+    let mut db = mem();
+    db.execute(
+        "CREATE TABLE s_key(s String) ENGINE = MergeColumns ORDER BY s;
+         INSERT INTO s_key VALUES ('a'), ('b');
+         CREATE TABLE e_key(e Enum8('z' = 1, 'a' = 2)) ENGINE = MergeColumns ORDER BY e;
+         INSERT INTO e_key VALUES ('z'), ('a')",
+    )
+    .unwrap();
+
+    // Padded FixedString comparison on a String sorting key must not prune 'a'.
+    assert_rows(
+        &mut db,
+        "SELECT s FROM s_key WHERE s = CAST('a' AS FixedString(4))",
+        &[[text("a")]],
+    );
+    assert_rows(
+        &mut db,
+        "SELECT s FROM s_key WHERE s >= CAST('a' AS FixedString(4)) ORDER BY s",
+        &[[text("a")], [text("b")]],
+    );
+
+    // Enum compared to String uses lexical member-name order ('a' < 'z'), not Enum code order (1 < 2).
+    assert_rows(
+        &mut db,
+        "SELECT toString(e) FROM e_key WHERE e < 'z'",
+        &[[text("a")]],
+    );
+    assert_rows(
+        &mut db,
+        "SELECT toString(e) FROM e_key WHERE e = 'z'",
+        &[[text("z")]],
+    );
+}

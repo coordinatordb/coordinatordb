@@ -47,7 +47,7 @@ pub use coordinator_catalog::Catalog;
 pub use coordinator_exec::{Executor, RowCursor};
 pub use coordinator_plan::{Plan, Planner};
 pub use coordinator_plan::{Privilege, SelectAccess};
-pub use coordinator_sql::{Setting, StatementPrefix, parse};
+pub use coordinator_sql::{Setting, Statement, StatementPrefix, parse};
 pub use coordinator_system::{
     ClientInfo, ConnectionSource, INTERFACE_HTTP, INTERFACE_TCP, NodeSource, QueryCancellation,
     QueryId, SystemConnection, SystemNode, thread_id,
@@ -157,6 +157,11 @@ pub trait Engine {
 
     /** Install the SELECT authorization policy used by later statements. */
     fn set_select_access(&mut self, _access: std::sync::Arc<dyn coordinator_plan::SelectAccess>) {}
+
+    /** Check write or administrative privileges for `statement` against the session access policy. */
+    fn authorize_statement(&self, _statement: &coordinator_sql::Statement) -> Result<()> {
+        Ok(())
+    }
 
     /** Restore an independent request session over shared server state. */
     fn reset_for_request(

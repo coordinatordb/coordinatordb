@@ -131,7 +131,10 @@ fn bind_parent(
                     })?;
                     snapshot.table_in(db, &key.parent.name)?
                 }
-                None => snapshot.table(&key.parent.name)?,
+                None => match snapshot.table_in(DatabaseId::TEMPORARY, &key.parent.name)? {
+                    Some(table) => Some(table),
+                    None => snapshot.table_in(database, &key.parent.name)?,
+                },
             }
             .ok_or_else(|| {
                 Error::new(

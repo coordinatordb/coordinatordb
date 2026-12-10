@@ -248,3 +248,130 @@ fn cut_is_static_cast_between_integers() {
     );
     assert_eq!(cut([1, 2, 3, 4], 256, true), [1, 2, 3, 4]);
 }
+
+#[test]
+fn array_membership_and_remove_handle_null_needles_without_returning_null() {
+    let nullable_items = || {
+        column(
+            "Array(Nullable(UInt8))",
+            Value::Array(Box::new([
+                Value::UInt64(1),
+                Value::Null,
+                Value::UInt64(2),
+                Value::Null,
+            ])),
+        )
+    };
+
+    for null_type in ["Nullable(Nothing)", "Nullable(UInt8)"] {
+        assert_eq!(
+            call(
+                "array_contains",
+                &[nullable_items(), column(null_type, Value::Null)]
+            )
+            .unwrap()
+            .0,
+            Value::UInt64(1)
+        );
+        assert_eq!(
+            call(
+                "array_index_of",
+                &[nullable_items(), column(null_type, Value::Null)]
+            )
+            .unwrap()
+            .0,
+            Value::UInt64(2)
+        );
+        assert_eq!(
+            call(
+                "array_count_equal",
+                &[nullable_items(), column(null_type, Value::Null)]
+            )
+            .unwrap()
+            .0,
+            Value::UInt64(2)
+        );
+        assert_eq!(
+            call(
+                "array_remove",
+                &[nullable_items(), column(null_type, Value::Null)]
+            )
+            .unwrap()
+            .0,
+            Value::Array(Box::new([Value::UInt64(1), Value::UInt64(2)]))
+        );
+
+        assert_eq!(
+            call(
+                "array_contains",
+                &[array_of(&[1, 2]), column(null_type, Value::Null)]
+            )
+            .unwrap()
+            .0,
+            Value::UInt64(0)
+        );
+        assert_eq!(
+            call(
+                "array_index_of",
+                &[array_of(&[1, 2]), column(null_type, Value::Null)]
+            )
+            .unwrap()
+            .0,
+            Value::UInt64(0)
+        );
+        assert_eq!(
+            call(
+                "array_count_equal",
+                &[array_of(&[1, 2]), column(null_type, Value::Null)]
+            )
+            .unwrap()
+            .0,
+            Value::UInt64(0)
+        );
+        assert_eq!(
+            call(
+                "array_remove",
+                &[array_of(&[1, 2]), column(null_type, Value::Null)]
+            )
+            .unwrap()
+            .0,
+            Value::Array(Box::new([Value::UInt64(1), Value::UInt64(2)]))
+        );
+    }
+}
+
+#[test]
+fn array_contains_all_on_empty_left_with_incompatible_non_empty_right_is_false() {
+    let empty_ints = column("Array(Int64)", Value::Array(Box::new([])));
+    let strings = column(
+        "Array(String)",
+        Value::Array(Box::new([Value::string("a")])),
+    );
+    let empty_strings = column("Array(String)", Value::Array(Box::new([])));
+    let ints = column("Array(Int64)", Value::Array(Box::new([Value::Int64(1)])));
+
+    assert_eq!(
+        call("array_contains_all", &[empty_ints, strings])
+            .unwrap()
+            .0,
+        Value::UInt64(0)
+    );
+    assert_eq!(
+        call("array_contains_all", &[ints, empty_strings])
+            .unwrap()
+            .0,
+        Value::UInt64(1)
+    );
+}
+
+#[test]
+fn array_product_scales_each_decimal_element_without_inf_over_inf_nan() {
+    let ones = column(
+        "Array(Decimal(18, 18))",
+        Value::Array(vec![Value::Int64(1_000_000_000_000_000_000); 20].into_boxed_slice()),
+    );
+    assert_eq!(
+        call("array_product", &[ones]).unwrap().0,
+        Value::Float64(1.0)
+    );
+}

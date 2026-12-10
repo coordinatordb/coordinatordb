@@ -686,7 +686,7 @@ pub(crate) fn apply_commands(
                 let from = &columns[index].name;
                 renamed_from.insert(from.to_ascii_lowercase());
                 renamed_to.insert(to.to_ascii_lowercase());
-                out.sql = rename_table_column(&create, &out.sql, owner, &types, from, to)?;
+                out.sql = rename_table_column(&create, owner, &types, from, to)?;
                 out.changes.push(ColumnChange::Rename {
                     from: from.clone(),
                     to: to.clone(),
@@ -843,64 +843,160 @@ fn part_object(kind: &TableConstraintKind, projection: bool, name: &str) -> Opti
     }
 }
 
-/** Rewrite index expressions structurally so an index or a function can share the column's name. */
+/**
+ * Rewrite column definitions, constraints, and storage expressions structurally on
+ * `RENAME COLUMN`, leaving data types, engines, settings, function names, and parent
+ * table/column names in `FOREIGN KEY` clauses untouched.
+ */
 fn rename_table_column(
     create: &CreateTable,
-    sql: &str,
     owner: &str,
     types: &ColumnTypes<'_>,
     from: &str,
     to: &str,
 ) -> Result<String> {
     let mut create = create.clone();
-    if !matches!(&create.body, CreateTableBody::Columns { constraints, .. } if constraints.iter()
-        .any(|c| matches!(c.kind, TableConstraintKind::Index(_) | TableConstraintKind::Projection(_))))
-    {
-        return alter_rewrite::rename_column_in_create(sql, from, to);
-    }
-    let mut checked = create.clone();
-    checked.name.name = owner.to_owned();
-    let table = crate::table_def_from_ast(&checked, types.inference)?;
-    let inference = types
-        .inference
-        .ok_or_else(|| Error::internal("Index keys require expression type inference"))?;
-    let CreateTableBody::Columns { constraints, .. } = &mut create.body else {
-        unreachable!()
+    let has_indexes = matches!(
+        &create.body,
+        CreateTableBody::Columns { constraints, .. }
+            if constraints
+                .iter()
+                .any(|c| matches!(c.kind, TableConstraintKind::Index(_)))
+    );
+    let index_context = if has_indexes {
+        let mut checked = create.clone();
+        checked.name.name = owner.to_owned();
+        let table = crate::table_def_from_ast(&checked, types.inference)?;
+        let inference = types
+            .inference
+            .ok_or_else(|| Error::internal("Index keys require expression type inference"))?;
+        Some((table, inference))
+    } else {
+        None
     };
-    let (mut indexes, others): (Vec<_>, _) =
-        std::mem::take(constraints).into_iter().partition(|c| {
-            matches!(
-                c.kind,
-                TableConstraintKind::Index(_) | TableConstraintKind::Projection(_)
-            )
-        });
-    *constraints = others;
-    for constraint in &mut indexes {
-        if let TableConstraintKind::Projection(p) = &mut constraint.kind {
-            for column in p.keys.iter_mut().chain(
-                p.aggregates
-                    .iter_mut()
-                    .filter_map(|(_, column)| column.as_mut()),
-            ) {
-                if column.eq_ignore_ascii_case(from) {
-                    *column = to.to_owned();
+
+    let rename_expr = |expr: &mut coordinator_sql::Expr| {
+        crate::drop_checks::rename_column_in_expr(expr, owner, from, to);
+    };
+
+    let CreateTableBody::Columns {
+        columns,
+        constraints,
+    } = &mut create.body
+    else {
+        return Err(Error::internal("a stored CREATE TABLE has no column list"));
+    };
+
+    for column in columns {
+        if column.name.eq_ignore_ascii_case(from) {
+            column.name = to.to_owned();
+        }
+        for constraint in &mut column.constraints {
+            match &mut constraint.kind {
+                ColumnConstraintKind::Default(coordinator_sql::DefaultValue::Expr {
+                    expr,
+                    sql,
+                }) => {
+                    rename_expr(expr);
+                    *sql = format_expr(expr);
                 }
+                ColumnConstraintKind::Generated { expr, .. } | ColumnConstraintKind::Ttl(expr) => {
+                    rename_expr(expr)
+                }
+                ColumnConstraintKind::PrimaryKey
+                | ColumnConstraintKind::NotNull
+                | ColumnConstraintKind::Null
+                | ColumnConstraintKind::Unique
+                | ColumnConstraintKind::Default(coordinator_sql::DefaultValue::Literal(_))
+                | ColumnConstraintKind::Codec(_) => {}
             }
         }
-        if let TableConstraintKind::Index(index) = &mut constraint.kind {
-            crate::drop_checks::rename_index_column(&mut index.expr, &table, inference, from, to)?;
+    }
+
+    for constraint in constraints {
+        match &mut constraint.kind {
+            TableConstraintKind::Check(expr) => rename_expr(expr),
+            TableConstraintKind::PrimaryKey { columns }
+            | TableConstraintKind::Unique { columns } => {
+                for column in columns {
+                    match &mut column.target {
+                        IndexedColumnTarget::Name(name) if name.eq_ignore_ascii_case(from) => {
+                            *name = to.to_owned();
+                        }
+                        IndexedColumnTarget::Name(_) => {}
+                        IndexedColumnTarget::Expr(expr) => rename_expr(expr),
+                    }
+                }
+            }
+            TableConstraintKind::ForeignKey(key) => {
+                // Only local columns belong to this table; parent table and columns stay intact.
+                for column in &mut key.columns {
+                    if column.eq_ignore_ascii_case(from) {
+                        *column = to.to_owned();
+                    }
+                }
+            }
+            TableConstraintKind::Projection(projection) => {
+                for column in projection.keys.iter_mut().chain(
+                    projection
+                        .aggregates
+                        .iter_mut()
+                        .filter_map(|(_, column)| column.as_mut()),
+                ) {
+                    if column.eq_ignore_ascii_case(from) {
+                        *column = to.to_owned();
+                    }
+                }
+            }
+            TableConstraintKind::Index(index) => {
+                let (table, inference) = index_context
+                    .as_ref()
+                    .expect("index context built when indexes exist");
+                crate::drop_checks::rename_index_column(
+                    &mut index.expr,
+                    table,
+                    *inference,
+                    from,
+                    to,
+                )?;
+            }
         }
     }
-    let sql = alter_rewrite::rename_column_in_create(
-        &format_create_table(&create, Layout::MultiLine),
-        from,
-        to,
-    )?;
-    let mut create = parse_create(&sql)?;
-    let CreateTableBody::Columns { constraints, .. } = &mut create.body else {
-        unreachable!()
-    };
-    constraints.extend(indexes);
+
+    if let Some(storage) = &mut create.storage {
+        for key in storage
+            .primary_key
+            .iter_mut()
+            .chain(storage.order_by.iter_mut())
+        {
+            for expr in &mut key.elements {
+                rename_expr(expr);
+            }
+        }
+        for rule in &mut storage.ttl {
+            rename_expr(&mut rule.expr);
+            match &mut rule.action {
+                TtlAction::Delete { predicate } => {
+                    if let Some(expr) = predicate {
+                        rename_expr(expr);
+                    }
+                }
+                TtlAction::Rollup { group_by, set } => {
+                    for expr in group_by {
+                        rename_expr(expr);
+                    }
+                    for (target, expr) in set {
+                        if target.eq_ignore_ascii_case(from) {
+                            *target = to.to_owned();
+                        }
+                        rename_expr(expr);
+                    }
+                }
+                TtlAction::MoveDisk(_) | TtlAction::MoveVolume(_) | TtlAction::Recompress(_) => {}
+            }
+        }
+    }
+
     Ok(format_create_table(&create, Layout::MultiLine))
 }
 
@@ -928,4 +1024,127 @@ fn rename_and_modify(name: &str) -> Error {
         ErrorCode::UnsupportedFeature,
         format!("Cannot rename and modify the same column `{name}` in a single ALTER query."),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rename_sql(create_sql: &str, owner: &str, from: &str, to: &str) -> CreateTable {
+        let create = parse_create(create_sql).unwrap();
+        let out = rename_table_column(&create, owner, &ColumnTypes { inference: None }, from, to)
+            .unwrap();
+        parse_create(&out).unwrap()
+    }
+
+    #[test]
+    fn rename_column_preserves_types_engines_settings_functions_and_foreign_key_targets() {
+        // Renaming a column whose name matches a type name, engine name, setting name,
+        // function name, constraint name, or FOREIGN KEY parent table/column must only
+        // rename column definitions and column references of this table.
+        let sql = "\
+            CREATE TABLE _ ( \
+                id Int64, \
+                string String, \
+                memory Int64, \
+                length Int64, \
+                index_step Int64, \
+                parent Int64, \
+                pid Int64, \
+                g Int64 ALIAS length(string), \
+                CONSTRAINT chk CHECK (length(string) > 0 AND memory > 0 AND string <> 'string'), \
+                FOREIGN KEY (pid) REFERENCES parent (id) \
+            ) ENGINE = Memory SETTINGS index_step = 8192";
+
+        let renamed = rename_sql(sql, "child", "string", "text_val");
+        let CreateTableBody::Columns { columns, .. } = &renamed.body else {
+            unreachable!();
+        };
+        let col = columns.iter().find(|c| c.name == "text_val").unwrap();
+        assert_eq!(col.type_name.as_deref(), Some("String"));
+
+        let renamed = rename_sql(sql, "child", "memory", "mem");
+        assert_eq!(
+            renamed
+                .storage
+                .as_ref()
+                .unwrap()
+                .engine
+                .as_ref()
+                .unwrap()
+                .name,
+            "Memory"
+        );
+
+        let renamed = rename_sql(sql, "child", "index_step", "step");
+        assert_eq!(
+            renamed.storage.as_ref().unwrap().settings[0].name,
+            "index_step"
+        );
+
+        let renamed = rename_sql(sql, "child", "length", "len_col");
+        let CreateTableBody::Columns {
+            columns,
+            constraints,
+        } = &renamed.body
+        else {
+            unreachable!();
+        };
+        let g = columns.iter().find(|c| c.name == "g").unwrap();
+        assert!(
+            format_column_def(g).contains("length(string)"),
+            "function call must not be renamed: {}",
+            format_column_def(g)
+        );
+        let check_sql = format_create_table(&renamed, Layout::OneLine);
+        assert!(check_sql.contains("length(string) > 0"), "{check_sql}");
+        assert!(!constraints.is_empty());
+
+        let renamed = rename_sql(sql, "child", "parent", "parent_col");
+        let CreateTableBody::Columns { constraints, .. } = &renamed.body else {
+            unreachable!();
+        };
+        let fk = constraints
+            .iter()
+            .find_map(|c| match &c.kind {
+                TableConstraintKind::ForeignKey(fk) => Some(fk),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(fk.references.name, "parent");
+        assert_eq!(fk.referenced_columns, ["id"]);
+
+        let renamed = rename_sql(sql, "child", "id", "child_id");
+        let CreateTableBody::Columns { constraints, .. } = &renamed.body else {
+            unreachable!();
+        };
+        let fk = constraints
+            .iter()
+            .find_map(|c| match &c.kind {
+                TableConstraintKind::ForeignKey(fk) => Some(fk),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(fk.referenced_columns, ["id"]);
+    }
+
+    #[test]
+    fn rename_column_rewrites_ttl_and_respects_lambda_shadowing() {
+        let sql = "\
+            CREATE TABLE _ ( \
+                ts DateTime, \
+                val Int64, \
+                arr Array(Int64), \
+                mapped Array(Int64) ALIAS arrayMap(val -> val + 1, arr) \
+            ) ENGINE = MergeColumns ORDER BY ts \
+            TTL ts + INTERVAL 1 DAY DELETE WHERE val > 0";
+
+        let renamed = rename_sql(sql, "t", "val", "amount");
+        let rendered = format_create_table(&renamed, Layout::OneLine);
+        assert!(rendered.contains("DELETE WHERE amount > 0"), "{rendered}");
+        assert!(
+            rendered.contains("arrayMap(val -> val + 1, arr)"),
+            "lambda parameter must not be renamed: {rendered}"
+        );
+    }
 }

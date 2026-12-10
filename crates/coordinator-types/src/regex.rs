@@ -40,6 +40,9 @@ const MAX_REPEAT: u32 = 1000;
 /** The most instructions a compiled pattern may have, so a pattern cannot grow without bound. */
 const MAX_PROGRAM: usize = 100_000;
 
+/** Maximum group nesting depth so deeply nested patterns cannot overflow the call stack. */
+const MAX_DEPTH: usize = 256;
+
 /**
  * A compiled regular expression (see the module documentation). Two are equal, and
  * ordered, as their patterns are: the program is a function of the pattern.
@@ -97,6 +100,7 @@ impl Regex {
             pos: 0,
             flags: Flags::default(),
             captures: 0,
+            depth: 0,
         };
         let node = parser.alternation()?;
         if parser.pos < parser.chars.len() {
@@ -494,6 +498,7 @@ struct Parser {
     pos: usize,
     flags: Flags,
     captures: usize,
+    depth: usize,
 }
 
 impl Parser {
@@ -657,6 +662,9 @@ impl Parser {
 
     /** A group after its `(`: capturing, noncapturing, or a flag group. */
     fn group(&mut self) -> Result<Option<Node>, String> {
+        if self.depth >= MAX_DEPTH {
+            return Err("the pattern is nested too deeply".to_string());
+        }
         let outer = self.flags;
         let capturing = if self.eat('?') {
             if self.eat('P') || self.peek() == Some('<') {
@@ -693,7 +701,10 @@ impl Parser {
             self.captures += 1;
         }
         let group = self.captures;
-        let node = self.alternation()?;
+        self.depth += 1;
+        let node = self.alternation();
+        self.depth -= 1;
+        let node = node?;
         if !self.eat(')') {
             return Err("a group is not closed".to_string());
         }
@@ -1103,5 +1114,14 @@ mod tests {
         ] {
             assert!(Regex::new(pattern).is_err(), "{pattern} should not compile");
         }
+        let deep = format!(
+            "{}a{}",
+            "(".repeat(MAX_DEPTH + 1),
+            ")".repeat(MAX_DEPTH + 1)
+        );
+        assert!(
+            Regex::new(&deep).is_err(),
+            "excessive nesting must be rejected"
+        );
     }
 }

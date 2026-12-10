@@ -818,6 +818,11 @@ pub(crate) fn exact_key(v: &Value, from: &DataType, to: &DataType) -> Option<Val
     if from == to {
         return Some(v.clone());
     }
+    // Comparing against a `FixedString` pads the shorter operand with zero bytes, while
+    // `String` (and different-width `FixedString`) keys compare raw unpadded bytes.
+    if matches!(from, DataType::FixedString(_)) || matches!(to, DataType::FixedString(_)) {
+        return None;
+    }
     let key = Caster::new(from, to, CastMode::AccurateOrNull)
         .ok()?
         .cast(v.clone())
@@ -848,6 +853,11 @@ fn range_key(
     side: &Side,
     inclusive: bool,
 ) -> Option<(Value, bool)> {
+    // Enum sorting keys are ordered by their numeric codes, whereas comparing an Enum
+    // against a string orders lexicographically by member name.
+    if to.is_enum() && from.base().is_string_or_fixed_string() {
+        return None;
+    }
     if let Some(key) = exact_key(v, from, to) {
         return Some((key, inclusive));
     }
@@ -870,6 +880,12 @@ fn range_key(
  * key equals it (an equality seek of NULL reaches no row it keeps).
  */
 fn converted_key(value: &EvalExpr, from: &DataType, to: &DataType) -> Option<EvalExpr> {
+    if from.base() != to
+        && (matches!(from.base(), DataType::FixedString(_))
+            || matches!(to, DataType::FixedString(_)))
+    {
+        return None;
+    }
     let caster = Caster::new(from, to, CastMode::AccurateOrNull).ok()?;
     if caster.is_identity() {
         return Some(value.clone());

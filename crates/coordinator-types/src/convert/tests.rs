@@ -453,3 +453,48 @@ fn composites_convert_to_json_through_their_json_text() {
         r#"{"1":2}"#
     );
 }
+
+#[test]
+fn temporal_casts_stay_within_target_bounds_and_variant_trims_fixed_string() {
+    // Epoch 0 in UTC-5 is 1969-12-31 locally; Date must saturate to 0 rather than wrap to u64::MAX.
+    assert_eq!(
+        cast(
+            "DateTime('Etc/GMT+5')",
+            "Date",
+            CastMode::Cast,
+            Value::UInt64(0)
+        )
+        .unwrap(),
+        Value::UInt64(0)
+    );
+    // Negative sub-second Decimal below 0000-01-01 must saturate at 0000-01-01 00:00:00.000.
+    assert_eq!(
+        cast(
+            "Decimal(18, 3)",
+            "DateTime64(3, 'UTC')",
+            CastMode::Cast,
+            Value::Int64(-62_167_219_201_500),
+        )
+        .unwrap(),
+        Value::Int64(-62_167_219_200_000)
+    );
+    // Large timestamp in UTC+14 must stay within Date32 max (9999-12-31).
+    let east14 = TimeZone::get("Etc/GMT-14").unwrap();
+    let date32_caster =
+        Caster::new_in_zone(&DataType::Int64, &DataType::Date32, CastMode::Cast, &east14).unwrap();
+    assert_eq!(
+        date32_caster.cast(Value::Int64(i64::MAX)).unwrap(),
+        Value::Int64(crate::time::DATE32_MAX_DAY)
+    );
+    // FixedString padding is trimmed before parsing into a Variant.
+    assert_eq!(
+        cast(
+            "FixedString(4)",
+            "Variant(Int64, Float64)",
+            CastMode::Cast,
+            s("12\0\0"),
+        )
+        .unwrap(),
+        Value::Variant(Box::new((1, Value::Int64(12))))
+    );
+}

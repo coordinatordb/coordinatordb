@@ -531,6 +531,9 @@ fn read_other(byte: u8, input: &mut &[u8], depth: usize, eof: ErrorCode) -> Resu
                 typed.push((path, child(input)?));
             }
             typed.sort_by(|a, b| a.0.cmp(&b.0));
+            if typed.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+                return Err(corrupt("JSON type repeats a typed path"));
+            }
             def.typed_paths = typed.into();
             def.skip_paths = read_strings(input, eof)?;
             // The patterns compiled when the type was declared; one that does not compile now
@@ -782,6 +785,22 @@ mod tests {
             &[index::INTERVAL, 11],
             &[index::CUSTOM, 3, b'B', b'o', b'x'],
             &[index::NULLABLE, index::ARRAY, index::UINT8],
+            // JSON type with duplicate typed path `a`.
+            &[
+                index::JSON,
+                JSON_VERSION,
+                0,
+                0,
+                2,
+                1,
+                b'a',
+                index::UINT8,
+                1,
+                b'a',
+                index::STRING,
+                0,
+                0,
+            ],
             &deep,
         ] {
             let err = read_type(&mut &bytes[..]).unwrap_err();

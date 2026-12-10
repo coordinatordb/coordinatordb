@@ -765,6 +765,7 @@ impl Deterministic {
             DataType::Int32
             | DataType::UInt32
             | DataType::Float32
+            | DataType::Date32
             | DataType::DateTime(_)
             | DataType::Decimal {
                 precision: 0..=9, ..
@@ -1370,8 +1371,8 @@ impl QuantileAcc {
             number(&samples[left]) * left_weight + number(&samples[right]) * right_weight
         };
         match self.ty {
-            DataType::Date | DataType::Date32 | DataType::DateTime(_) => Value::UInt64(mean as u64),
-            DataType::DateTime64(..) => Value::Int64(mean as i64),
+            DataType::Date | DataType::DateTime(_) => Value::UInt64(mean as u64),
+            DataType::Date32 | DataType::DateTime64(..) => Value::Int64(mean as i64),
             _ => Value::Float64(mean),
         }
     }
@@ -1388,9 +1389,7 @@ impl QuantileAcc {
         let mean = self.digest.quantile(level);
         if temporal(&self.ty) {
             match self.ty {
-                DataType::Date | DataType::Date32 | DataType::DateTime(_) => {
-                    Value::UInt64(mean as u64)
-                }
+                DataType::Date | DataType::DateTime(_) => Value::UInt64(mean as u64),
                 _ => Value::Int64(mean as i64),
             }
         } else {
@@ -1478,7 +1477,8 @@ impl QuantileAcc {
             number(&samples[left].0) * left_weight + number(&samples[right].0) * right_weight
         };
         match self.ty {
-            DataType::Date | DataType::Date32 | DataType::DateTime(_) => Value::UInt64(mean as u64),
+            DataType::Date | DataType::DateTime(_) => Value::UInt64(mean as u64),
+            DataType::Date32 | DataType::DateTime64(..) => Value::Int64(mean as i64),
             _ => Value::Float64(mean),
         }
     }
@@ -2477,5 +2477,46 @@ mod tests {
                 .0,
             Value::Float64(4.0)
         );
+    }
+
+    #[test]
+    fn date32_quantiles_return_signed_int64_and_round_trip_deterministic_state() {
+        let rows = vec![vec![Value::Int64(-100)], vec![Value::Int64(-50)]];
+        assert_eq!(
+            aggregate("quantile", &["Date32"], &rows).unwrap().0,
+            Value::Int64(-75)
+        );
+        assert_eq!(
+            aggregate("quantileTDigest", &["Date32"], &rows).unwrap().0,
+            Value::Int64(-75)
+        );
+
+        let registry = crate::FunctionRegistry::builtins();
+        let function = registry
+            .resolve_aggregate("quantileDeterministic", 2)
+            .unwrap();
+        let bound = function
+            .bind_with_params(
+                "quantileDeterministic",
+                &[AggregateParam::Float(0.5)],
+                &[DataType::Date32, DataType::UInt64],
+                Collation::Binary,
+            )
+            .unwrap();
+        let mut acc = bound.kernel.new_accumulator();
+        let mut ctx = crate::testing::Ctx::default();
+        for (day, det) in [(-100, 1), (-50, 2)] {
+            acc.step(&[Value::Int64(day), Value::UInt64(det)], &mut ctx)
+                .unwrap();
+        }
+        assert_eq!(acc.finalize(&mut ctx).unwrap(), Value::Int64(-75));
+
+        let mut bytes = Vec::new();
+        acc.write_state(&mut bytes).unwrap();
+        let mut merged = bound.kernel.new_accumulator();
+        let mut slice = bytes.as_slice();
+        merged.merge_state(&mut slice).unwrap();
+        assert!(slice.is_empty());
+        assert_eq!(merged.finalize(&mut ctx).unwrap(), Value::Int64(-75));
     }
 }

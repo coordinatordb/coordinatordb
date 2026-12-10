@@ -1,5 +1,6 @@
 /*! Incremental Arrow IPC stream and seekable file readers and writers. */
 
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -190,12 +191,13 @@ impl<R: Read> Read for EofReader<R> {
                 Ok(read)
             }
             EofState::Metadata { remaining, bytes } => {
-                let read = self.inner.read(out)?;
+                let wanted = (*remaining).min(out.len());
+                let read = self.inner.read(&mut out[..wanted])?;
                 self.read_bytes.fetch_add(read as u64, Ordering::Relaxed);
                 if read == 0 {
                     return Err(unexpected_eof());
                 }
-                *remaining = remaining.saturating_sub(read);
+                *remaining -= read;
                 bytes.extend_from_slice(&out[..read]);
                 if *remaining == 0 {
                     let body = arrow::ipc::root_as_message(bytes)
@@ -220,12 +222,13 @@ impl<R: Read> Read for EofReader<R> {
                 Ok(read)
             }
             EofState::Body(remaining) => {
-                let read = self.inner.read(out)?;
+                let wanted = (*remaining).min(out.len());
+                let read = self.inner.read(&mut out[..wanted])?;
                 self.read_bytes.fetch_add(read as u64, Ordering::Relaxed);
                 if read == 0 {
                     return Err(unexpected_eof());
                 }
-                *remaining = remaining.saturating_sub(read);
+                *remaining -= read;
                 if *remaining == 0 {
                     self.state = EofState::Prefix(Vec::new());
                 }
@@ -294,6 +297,7 @@ fn open_projected_file<R: ReadSeek>(
     let source = initial.schema();
     let inferred = from_arrow_schema(&source)?;
     let target = expected.unwrap_or(&inferred);
+    let mut seen = HashSet::with_capacity(target_projection.len());
     let mut projection = Vec::with_capacity(target_projection.len());
     for index in target_projection {
         let column = target.get(*index).ok_or_else(|| {
@@ -302,6 +306,12 @@ fn open_projected_file<R: ReadSeek>(
                 "Arrow projection contains an invalid or duplicate column index",
             )
         })?;
+        if !seen.insert(*index) {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "Arrow projection contains an invalid or duplicate column index",
+            ));
+        }
         if let Some(index) = source
             .fields()
             .iter()
@@ -310,6 +320,8 @@ fn open_projected_file<R: ReadSeek>(
             projection.push(index);
         }
     }
+    projection.sort_unstable();
+    projection.dedup();
     let reader = initial
         .get_mut()
         .get_mut()
@@ -532,7 +544,10 @@ impl<R: ReadSeek> FileReader<R> {
         inner.get_mut().finish_read();
         // See the stream constructor: every array is fully validated before typed access.
         let inner = unsafe { inner.with_skip_validation(true) };
-        let binding = Binding::new(&inner.schema(), expected, target_projection.as_deref())?;
+        // When `expected` is absent, `open_projected_file` already pruned the Arrow schema to
+        // the validated projected columns, so `Binding` must not re-index into the pruned schema.
+        let binding_projection = expected.as_ref().and(target_projection.as_deref());
+        let binding = Binding::new(&inner.schema(), expected, binding_projection)?;
         Ok(Self {
             inner,
             binding,

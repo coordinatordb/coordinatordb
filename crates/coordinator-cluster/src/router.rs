@@ -267,7 +267,7 @@ pub(crate) fn classify_statement(
 }
 
 /**
- * Extract `(db, table)` from a streaming formatted `INSERT` prefix (`INSERT INTO [db.]t ...`).
+ * Extract `(statement, db, table)` from a streaming formatted `INSERT` prefix (`INSERT INTO [db.]t ...`).
  *
  * Returns `None` when the target is a `system.*` or temporary table (must stay local) or
  * when the prefix cannot be parsed as an `INSERT`.
@@ -277,16 +277,21 @@ pub(crate) fn extract_streaming_insert_target(
     format: &str,
     current_db: &str,
     is_temp: impl Fn(&str) -> bool,
-) -> Option<(String, String)> {
+) -> Option<(Statement, String, String)> {
     let probe_sql = format!("{prefix} FORMAT {format}");
-    let ast = parse(&probe_sql).ok()?;
-    let [Statement::Insert(ins)] = ast.statements.as_slice() else {
+    let mut ast = parse(&probe_sql).ok()?;
+    if ast.statements.len() != 1 {
+        return None;
+    }
+    let stmt = ast.statements.pop()?;
+    let Statement::Insert(ref ins) = stmt else {
         return None;
     };
     if is_local_object(&ins.table, current_db, &is_temp) {
         return None;
     }
-    Some(resolve_table(&ins.table, current_db))
+    let (db, table) = resolve_table(&ins.table, current_db);
+    Some((stmt, db, table))
 }
 
 /** Whether `select` references any non-system, non-temporary table (ignoring CTE names). */
@@ -298,11 +303,16 @@ pub(crate) fn select_references_user_table(
     let mut cte_names: Vec<String> = Vec::new();
     if let Some(with) = &select.with {
         for cte in &with.ctes {
+            if with.recursive {
+                cte_names.push(cte.name.to_ascii_lowercase());
+            }
             if select_references_user_table_with_ctes(&cte.select, current_db, is_temp, &cte_names)
             {
                 return true;
             }
-            cte_names.push(cte.name.to_ascii_lowercase());
+            if !with.recursive {
+                cte_names.push(cte.name.to_ascii_lowercase());
+            }
         }
     }
     body_references_user_table(&select.body, current_db, is_temp, &cte_names)
@@ -317,10 +327,15 @@ fn select_references_user_table_with_ctes(
     let mut ctes = outer_ctes.to_vec();
     if let Some(with) = &select.with {
         for cte in &with.ctes {
+            if with.recursive {
+                ctes.push(cte.name.to_ascii_lowercase());
+            }
             if select_references_user_table_with_ctes(&cte.select, current_db, is_temp, &ctes) {
                 return true;
             }
-            ctes.push(cte.name.to_ascii_lowercase());
+            if !with.recursive {
+                ctes.push(cte.name.to_ascii_lowercase());
+            }
         }
     }
     body_references_user_table(&select.body, current_db, is_temp, &ctes)
@@ -464,7 +479,9 @@ fn expr_references_user_table(
                         select_references_user_table_with_ctes(s, current_db, is_temp, ctes)
                     }
                     InRhs::Table { name, args } => {
-                        !is_local_object(name, current_db, is_temp)
+                        let is_cte = name.schema.is_none()
+                            && ctes.iter().any(|c| c.eq_ignore_ascii_case(&name.name));
+                        (!is_cte && !is_local_object(name, current_db, is_temp))
                             || args
                                 .iter()
                                 .any(|a| expr_references_user_table(a, current_db, is_temp, ctes))
@@ -564,6 +581,7 @@ mod tests {
             "SET max_threads = 4",
             "CREATE TEMPORARY TABLE tmp_docs (id UInt64)",
             "INSERT INTO tmp_docs VALUES (1)",
+            "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 5) SELECT * FROM r",
         ] {
             let plan = classify(sql, "default", "tmp_docs").unwrap();
             assert!(matches!(plan, RoutePlan::LocalOnly), "{sql} => {plan:?}");
@@ -614,17 +632,18 @@ mod tests {
                 "JSONEachRow",
                 "default",
                 |_| false
-            ),
+            )
+            .map(|(_, db, table)| (db, table)),
             Some(("analytics".to_owned(), "docs".to_owned()))
         );
-        assert_eq!(
+        assert!(
             extract_streaming_insert_target("INSERT INTO tmp_t", "TSV", "default", |n| n
-                == "tmp_t"),
-            None
+                == "tmp_t")
+            .is_none()
         );
-        assert_eq!(
-            extract_streaming_insert_target("INSERT INTO system.logs", "TSV", "default", |_| false),
-            None
+        assert!(
+            extract_streaming_insert_target("INSERT INTO system.logs", "TSV", "default", |_| false)
+                .is_none()
         );
     }
 }

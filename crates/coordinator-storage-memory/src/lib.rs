@@ -16,6 +16,7 @@ mod ttl;
 mod version;
 mod write;
 
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -155,9 +156,23 @@ impl StorageEngine for MemoryEngine {
             constraints::register(ctx.files(), table, &shared);
         }
         if ctx.files().durable() {
-            constraints::recover_groups(ctx.files())?;
+            let mut tails = BTreeMap::new();
             for table in tables {
-                recover::recover_tail(ctx.files(), table, &self.observer)?;
+                tails.insert(
+                    table.storage.table_id,
+                    recover::TailReader::open(ctx.files(), table)?,
+                );
+            }
+            constraints::recover_groups(ctx.files(), |uuid, commit| {
+                if let Some(tail) = tails.get_mut(&uuid) {
+                    tail.replay_before(Some(commit))?;
+                }
+                Ok(())
+            })?;
+            for table in tables {
+                if let Some(tail) = tails.remove(&table.storage.table_id) {
+                    tail.finish(&self.observer)?;
+                }
                 let shared = ctx
                     .files()
                     .caches()

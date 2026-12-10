@@ -63,6 +63,10 @@ fn array_fold_threads_the_accumulator_through_every_lambda_call() {
         "array_fold((acc,x,y) -> acc + x * y, [1,2,3], [4,5,6], 0::Int64)",
         int(32),
     );
+    eval_eq(
+        "array_fold((acc, x) -> to_nullable(coalesce(acc, 0::Int64) + x::Int64), [10, 20], CAST(NULL AS Nullable(Int64)))",
+        int(30),
+    );
 }
 
 #[test]
@@ -97,5 +101,76 @@ fn array_join_and_window_results_use_distinct_registers() {
         &mut db,
         "SELECT array_expand_rows(a), row_number() OVER () FROM (SELECT [10,20] AS a)",
         &[&[uint(10), uint(1)], &[uint(20), uint(1)]],
+    );
+}
+
+#[test]
+fn constant_nested_and_skipped_higher_order_calls_work_over_tables_and_windows() {
+    let mut db = mem();
+    exec(
+        &mut db,
+        "CREATE TABLE t(id Int64) ENGINE = Memory;
+         INSERT INTO t VALUES (1), (2)",
+    );
+    // Constant higher-order call over a table with outer columns must fold without
+    // failing on parameter_base > 0.
+    assert_rows(
+        &mut db,
+        "SELECT id, array_map(x -> x + 1, [1, 2]) FROM t ORDER BY id",
+        &[
+            &[int(1), Value::Array(Box::new([uint(2), uint(3)]))],
+            &[int(2), Value::Array(Box::new([uint(2), uint(3)]))],
+        ],
+    );
+    // Nested lambda capturing only the outer lambda parameter (not the table row).
+    assert_rows(
+        &mut db,
+        "SELECT id, array_map(x -> array_map(y -> x + y, [10, 20]), [1, 2]) FROM t ORDER BY id",
+        &[
+            &[
+                int(1),
+                Value::Array(Box::new([
+                    Value::Array(Box::new([uint(11), uint(21)])),
+                    Value::Array(Box::new([uint(12), uint(22)])),
+                ])),
+            ],
+            &[
+                int(2),
+                Value::Array(Box::new([
+                    Value::Array(Box::new([uint(11), uint(21)])),
+                    Value::Array(Box::new([uint(12), uint(22)])),
+                ])),
+            ],
+        ],
+    );
+    // Failing constant higher-order call inside an untaken conditional branch must not fail.
+    eval_eq(
+        "if(1, [1], array_map(x -> int_div(1, x), [0]))",
+        Value::Array(Box::new([uint(1)])),
+    );
+    // Shifting expansion columns alongside a window must not shift lambda parameters.
+    assert_rows(
+        &mut db,
+        "SELECT array_expand_rows([10, 20]) AS e, row_number() OVER (), array_map(x -> x + 1, [e])",
+        &[
+            &[uint(10), uint(1), Value::Array(Box::new([uint(11)]))],
+            &[uint(20), uint(1), Value::Array(Box::new([uint(21)]))],
+        ],
+    );
+    // Expanding an array built from a window result and nesting expansions alongside a window
+    // must relocate the Expand input expressions after Window appends its columns.
+    assert_rows(
+        &mut db,
+        "SELECT array_expand_rows([row_number() OVER (), row_number() OVER () + 10])",
+        &[&[uint(1)], &[uint(11)]],
+    );
+    assert_rows(
+        &mut db,
+        "SELECT row_number() OVER (), array_expand_rows(array_expand_rows([[10, 20], [30]]))",
+        &[
+            &[uint(1), uint(10)],
+            &[uint(1), uint(20)],
+            &[uint(1), uint(30)],
+        ],
     );
 }

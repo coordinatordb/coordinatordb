@@ -511,3 +511,49 @@ fn derived_table_of_aggregate_single_row() {
         int(40),
     );
 }
+
+#[test]
+fn correlated_values_subqueries_evaluate_outer_columns() {
+    let mut db = fixture();
+    // Scalar correlated VALUES returns the evaluated VALUES expression (t.v), not outer t.id.
+    assert_rows(
+        &mut db,
+        "SELECT id, (VALUES (t.v)) FROM t ORDER BY id",
+        &[
+            vec![int(1), int(10)],
+            vec![int(2), int(20)],
+            vec![int(3), int(30)],
+            vec![int(4), int(40)],
+        ],
+    );
+    // Multi-row correlated VALUES with ORDER BY + LIMIT sorts on its own column 0.
+    assert_rows(
+        &mut db,
+        "SELECT id, (VALUES (t.id), (t.v) ORDER BY 1 DESC LIMIT 1) FROM t ORDER BY id",
+        &[
+            vec![int(1), int(10)],
+            vec![int(2), int(20)],
+            vec![int(3), int(30)],
+            vec![int(4), int(40)],
+        ],
+    );
+    // Correlated IN (VALUES (...)) probes against the evaluated VALUES rows.
+    assert_rows(
+        &mut db,
+        "SELECT id FROM t WHERE t.v IN (VALUES (t.id * 10), (99)) ORDER BY id",
+        &ids(&[1, 2, 3, 4]),
+    );
+    // Compound subquery combining SELECT and correlated VALUES keeps matching row widths
+    // and includes the VALUES outer column in the correlation key.
+    assert_rows(
+        &mut db,
+        "SELECT id, (SELECT s.id FROM s WHERE s.id = t.id UNION ALL VALUES (t.v) ORDER BY 1 DESC LIMIT 1) \
+         FROM t ORDER BY id",
+        &[
+            vec![int(1), int(10)],
+            vec![int(2), int(20)],
+            vec![int(3), int(30)],
+            vec![int(4), int(40)],
+        ],
+    );
+}

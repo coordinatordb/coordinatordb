@@ -116,18 +116,11 @@ fn split_by_regexp(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
 
 fn extract(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
     check_strings(call, args)?;
-    let regex = if call.is_constant(1) {
-        compile(call, 1)?
-    } else {
-        None
-    };
+    let regex = compile(call, 1)?;
     Ok((
         body(move |values| {
             let Some(regex) = &regex else {
-                return Err(Error::new(
-                    ErrorCode::IllegalTypeOfArgument,
-                    "regular expression must be a constant string",
-                ));
+                return Ok(Value::string(""));
             };
             let text = String::from_utf8_lossy(values[0].as_bytes().unwrap_or_default());
             Ok(Value::string(regex.extract_first(&text).unwrap_or("")))
@@ -332,6 +325,10 @@ mod tests {
         assert_eq!(
             crate::testing::text("regex_extract", &[s("a12b"), pattern("(\\d+)")]),
             "12"
+        );
+        assert_eq!(
+            crate::testing::text("regex_extract", &[s("abc"), pattern("")]),
+            ""
         );
         assert_eq!(
             strings(value(

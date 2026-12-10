@@ -1037,10 +1037,9 @@ pub fn decode_node_status(body: &[u8]) -> Option<NodeStatusPayload> {
 }
 
 fn push_short_str(buf: &mut Vec<u8>, s: &str) {
-    let bytes = s.as_bytes();
-    let len = bytes.len().min(usize::from(u16::MAX));
+    let len = s.floor_char_boundary(usize::from(u16::MAX));
     buf.extend_from_slice(&(len as u16).to_be_bytes());
-    buf.extend_from_slice(&bytes[..len]);
+    buf.extend_from_slice(&s.as_bytes()[..len]);
 }
 
 fn read_short_str(rest: &mut &[u8]) -> Option<String> {
@@ -2103,5 +2102,15 @@ mod tests {
         let decoded = decode_node_status(&encoded[1..]).expect("decode node status");
         assert_eq!(decoded, status);
         assert_eq!(decode_node_status(&encoded[1..10]), None);
+
+        // A multi-byte UTF-8 string longer than u16::MAX must truncate on a char boundary.
+        let wide = "é".repeat(usize::from(u16::MAX));
+        let truncated = NodeStatusPayload {
+            node_id: wide,
+            ..status
+        };
+        let encoded = node_status_response(&truncated);
+        let decoded = decode_node_status(&encoded[1..]).expect("valid UTF-8 truncation");
+        assert!(decoded.node_id.len() <= usize::from(u16::MAX));
     }
 }

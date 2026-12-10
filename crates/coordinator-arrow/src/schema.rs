@@ -7,8 +7,9 @@ use arrow::array::{
     Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Date64Array, Decimal32Array,
     Decimal64Array, Decimal128Array, Decimal256Array, DurationMicrosecondArray,
     DurationMillisecondArray, DurationNanosecondArray, DurationSecondArray, FixedSizeBinaryArray,
-    Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, LargeBinaryArray,
-    LargeListArray, LargeStringArray, ListArray, MapArray, NullArray, StringArray, StructArray,
+    Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
+    IntervalDayTimeArray, IntervalYearMonthArray, LargeBinaryArray, LargeListArray,
+    LargeStringArray, ListArray, MapArray, NullArray, StringArray, StructArray,
     Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray, Time64NanosecondArray,
     TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
     TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
@@ -260,11 +261,12 @@ fn from_arrow_type(ty: &ArrowType, field: &FieldRef, depth: usize) -> Result<Dat
                 }
                 DataType::Uuid
             } else {
-                DataType::FixedString(
-                    u32::try_from(*width).map_err(|_| {
-                        unsupported("Arrow fixed-size binary width must be positive")
-                    })?,
-                )
+                if *width <= 0 {
+                    return Err(unsupported(
+                        "Arrow fixed-size binary width must be positive",
+                    ));
+                }
+                DataType::FixedString(*width as u32)
             }
         }
         ArrowType::Date32 => DataType::Date32,
@@ -462,7 +464,9 @@ impl Binding {
                 } else {
                     decode_value(array, index, &bound.source_type, 0)?
                 };
-                if let Some(converted) = convert_fixed_binary(&value, &target.data_type)? {
+                if let Some(converted) =
+                    convert_fixed_binary(&value, &bound.source_type, &target.data_type)?
+                {
                     value = converted;
                 } else if let Some(caster) = &bound.caster {
                     value = caster.cast(value).map_err(|error| {
@@ -476,7 +480,14 @@ impl Binding {
     }
 }
 
-fn convert_fixed_binary(value: &Value, target: &DataType) -> Result<Option<Value>> {
+fn convert_fixed_binary(
+    value: &Value,
+    source: &DataType,
+    target: &DataType,
+) -> Result<Option<Value>> {
+    if !matches!(source.base(), DataType::FixedString(_)) {
+        return Ok(None);
+    }
     let Value::String(bytes) = value else {
         return Ok(None);
     };
@@ -502,12 +513,12 @@ fn convert_fixed_binary(value: &Value, target: &DataType) -> Result<Option<Value
     let unsigned256 = || (bytes.len() == 32).then(|| Value::UInt256(Box::new(U256(limbs(bytes)))));
     let signed256 = || (bytes.len() == 32).then(|| Value::Int256(Box::new(I256(limbs(bytes)))));
     let converted = match target.base() {
-        DataType::IPv6 => (bytes.len() == 16).then(|| {
+        DataType::IPv6 | DataType::Uuid => (bytes.len() == 16).then(|| {
             Value::from_u128(u128::from_be_bytes(
                 (&bytes[..]).try_into().expect("sixteen bytes"),
             ))
         }),
-        DataType::Uuid | DataType::UInt128 => unsigned128(),
+        DataType::UInt128 => unsigned128(),
         DataType::Int128 => signed128(),
         DataType::UInt256 => unsigned256(),
         DataType::Int256 => signed256(),
@@ -670,6 +681,28 @@ fn decode_value(array: &ArrayRef, index: usize, ty: &DataType, depth: usize) -> 
         }
         ArrowType::Duration(TimeUnit::Nanosecond) => {
             primitive!(DurationNanosecondArray, Value::Int64)
+        }
+        ArrowType::Interval(IntervalUnit::YearMonth) => {
+            primitive!(IntervalYearMonthArray, |value| Value::Int64(value as i64))
+        }
+        ArrowType::Interval(IntervalUnit::DayTime) => {
+            let values = array
+                .as_any()
+                .downcast_ref::<IntervalDayTimeArray>()
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::IncorrectData,
+                        "Arrow physical array does not match its schema",
+                    )
+                })?;
+            let interval = values.value(index);
+            if interval.milliseconds != 0 {
+                return Err(Error::new(
+                    ErrorCode::CannotConvertType,
+                    "Arrow day-time interval contains sub-day milliseconds",
+                ));
+            }
+            Ok(Value::Int64(interval.days as i64))
         }
         ArrowType::List(_) => {
             let values = array

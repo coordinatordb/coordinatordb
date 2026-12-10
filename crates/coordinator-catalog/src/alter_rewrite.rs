@@ -1,6 +1,4 @@
-use coordinator_sql::{
-    ColumnPosition, Keyword, Setting, Statement, Token, TokenKind, parse, tokenize,
-};
+use coordinator_sql::{ColumnPosition, Keyword, Setting, Token, TokenKind, tokenize};
 use coordinator_types::{DataType, Error, Result};
 
 /**
@@ -258,20 +256,6 @@ fn is_table_constraint_lead(item: &[Token], sql: &str) -> bool {
                 | Keyword::Foreign
         )
     )
-}
-
-pub(crate) fn rename_column_in_create(create_sql: &str, from: &str, to: &str) -> Result<String> {
-    let toks = tokenize_stored(create_sql)?;
-    let open_idx = toks
-        .iter()
-        .position(|t| t.kind == TokenKind::LParen)
-        .ok_or_else(|| Error::format("CREATE TABLE has no column list"))?;
-    let close_idx = matching_close_paren(&toks, open_idx)?;
-    // Start inside the column list and continue through trailing storage clauses so
-    // keys and lifecycle expressions use the new name. The table name stays untouched.
-    let region = &toks[open_idx + 1..];
-    let _ = close_idx;
-    replace_matching_idents(create_sql, region, from, to)
 }
 
 pub(crate) fn remove_column_from_create(create_sql: &str, col: &str) -> Result<String> {
@@ -662,93 +646,6 @@ fn column_def_name(item: &[Token], sql: &str) -> Option<String> {
 }
 
 /**
- * Whether the keyword token `tok` of the stored statement `sql` is used as a name - a
- * column named like a non-reserved keyword, such as `key` - rather than as syntax, such
- * as the `KEY` of `PRIMARY KEY`.
- *
- * The grammar decides, not the neighbouring tokens: the token is a name exactly when
- * `sql` parses to the same statement with the token written as a backtick-quoted
- * identifier, which can only be a name. A reserved keyword cannot be a name, so it is
- * answered without parsing.
- *
- * Cost: one parse of `sql` per call, plus one of the original, cached in `original`
- * across calls. Only a keyword spelled like the column being renamed is classified,
- * which only a keyword-named column has, during an `CHANGE TABLE`.
- *
- * # Errors
- *
- * * `FORMAT_ERROR` - `sql` does not parse (a corrupt schema row).
- *
- * # Examples
- *
- * ```text
- * CREATE TABLE t(key, PRIMARY KEY(key))
- *                ^^^ name     ^^^ syntax  ^^^ name
- * ```
- */
-fn keyword_is_name(sql: &str, tok: &Token, original: &mut Option<Vec<Statement>>) -> Result<bool> {
-    if !tok.keyword().is_some_and(Keyword::can_be_identifier) {
-        return Ok(false);
-    }
-    let original = match original {
-        Some(statements) => statements,
-        None => {
-            let ast = parse(sql).map_err(|error| {
-                let message = error.message();
-                Error::format(format!("cannot parse a stored CREATE statement: {message}"))
-            })?;
-            original.insert(ast.statements)
-        }
-    };
-    let quoted = format!(
-        "{}`{}`{}",
-        &sql[..tok.start],
-        tok.text(sql),
-        &sql[tok.end..]
-    );
-    Ok(parse(&quoted).is_ok_and(|ast| ast.statements == *original))
-}
-
-/**
- * Splice `sql`, replacing the byte span of every token in `region` that names `from`
- * (ASCII case-insensitive) with `to`, quoted only if needed. A token names `from` when
- * it is a bare identifier spelled `from`, a quoted identifier whose decoded value is
- * `from`, or a keyword spelled `from` that the grammar reads as a name there (see
- * [`keyword_is_name`]). `region` is a contiguous token slice of `sql`; tokens outside
- * it (and non-matching tokens inside it) are copied verbatim, so all whitespace,
- * comments, and unrelated identifiers are preserved. The walk is left-to-right and
- * each replaced span is disjoint, so byte offsets stay valid as the output is built.
- *
- * # Errors
- *
- * * `FORMAT_ERROR` - a keyword spelled `from` has to be classified and `sql` does not
- *   parse.
- */
-fn replace_matching_idents(sql: &str, region: &[Token], from: &str, to: &str) -> Result<String> {
-    let replacement = quote_ident_if_needed(to);
-    let mut out = String::with_capacity(sql.len());
-    let mut cursor = 0usize;
-    let mut original = None;
-    for t in region {
-        let names_from = match &t.kind {
-            TokenKind::Ident => t.text(sql).eq_ignore_ascii_case(from),
-            TokenKind::QuotedIdent { value, .. } => value.eq_ignore_ascii_case(from),
-            TokenKind::Keyword(_) => {
-                t.text(sql).eq_ignore_ascii_case(from) && keyword_is_name(sql, t, &mut original)?
-            }
-            _ => false,
-        };
-        if names_from {
-            out.push_str(&sql[cursor..t.start]);
-            out.push_str(&replacement);
-            cursor = t.end;
-        }
-    }
-    out.push_str(&sql[cursor..]);
-    Ok(out)
-}
-
-/**
  * Render `name` as a SQL identifier: bare when it is a plain identifier that is not
  * a keyword, else double-quoted with any embedded `"` doubled. Quoting a keyword or
  * a name with unusual characters is what keeps the rewritten `sql` re-parseable.
@@ -790,6 +687,7 @@ fn is_terminator(kind: &TokenKind) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use coordinator_sql::{Statement, parse};
 
     // --- extract_add_column_def ------------------------------------------------
 
@@ -936,150 +834,6 @@ mod tests {
     // --- rewrite_index_table_name ---------------------------------------------
 
     // --- rewrite_trigger_table_name -------------------------------------------
-
-    // --- rename_column_in_create ----------------------------------------------
-
-    #[test]
-    fn rename_column_renames_the_definition_name() {
-        assert_eq!(
-            rename_column_in_create("CREATE TABLE t(a, b)", "b", "c").unwrap(),
-            "CREATE TABLE t(a, c)"
-        );
-        // Case-insensitive match on `from`; the def keeps the `to` spelling verbatim.
-        assert_eq!(
-            rename_column_in_create("CREATE TABLE t(a, B TEXT)", "b", "c").unwrap(),
-            "CREATE TABLE t(a, c TEXT)"
-        );
-    }
-
-    #[test]
-    fn rename_column_updates_table_constraints_and_generated_exprs() {
-        // Every reference within the column-list/constraint region is renamed: the
-        // column def, a table-level PRIMARY KEY / UNIQUE / CHECK / FOREIGN KEY naming
-        // it, and a generated-column expression referencing it.
-        assert_eq!(
-            rename_column_in_create("CREATE TABLE t(a, b, PRIMARY KEY(b))", "b", "c").unwrap(),
-            "CREATE TABLE t(a, c, PRIMARY KEY(c))"
-        );
-        assert_eq!(
-            rename_column_in_create("CREATE TABLE t(a, b, UNIQUE(b))", "b", "c").unwrap(),
-            "CREATE TABLE t(a, c, UNIQUE(c))"
-        );
-        assert_eq!(
-            rename_column_in_create(
-                "CREATE TABLE t(a, b, CONSTRAINT chk CHECK(b > 0))",
-                "b",
-                "c"
-            )
-            .unwrap(),
-            "CREATE TABLE t(a, c, CONSTRAINT chk CHECK(c > 0))"
-        );
-        assert_eq!(
-            rename_column_in_create(
-                "CREATE TABLE t(a, b, FOREIGN KEY(b) REFERENCES u(x))",
-                "b",
-                "c"
-            )
-            .unwrap(),
-            "CREATE TABLE t(a, c, FOREIGN KEY(c) REFERENCES u(x))"
-        );
-        assert_eq!(
-            rename_column_in_create("CREATE TABLE t(a, b, g ALIAS (b + a))", "b", "c").unwrap(),
-            "CREATE TABLE t(a, c, g ALIAS (c + a))"
-        );
-    }
-
-    #[test]
-    fn rename_column_leaves_the_table_name_and_string_literals_alone() {
-        // A table named the same as the column is NOT renamed (it is before the `(`),
-        // and a string literal that spells the column name is not an identifier.
-        assert_eq!(
-            rename_column_in_create("CREATE TABLE b(a, b)", "b", "c").unwrap(),
-            "CREATE TABLE b(a, c)"
-        );
-        assert_eq!(
-            rename_column_in_create(
-                "CREATE TABLE t(a, b, CONSTRAINT chk CHECK(a <> 'b'))",
-                "b",
-                "c"
-            )
-            .unwrap(),
-            "CREATE TABLE t(a, c, CONSTRAINT chk CHECK(a <> 'b'))"
-        );
-    }
-
-    #[test]
-    fn rename_column_quotes_when_needed_and_matches_quoted_source() {
-        // A keyword / spaced target is quoted so the result re-parses.
-        assert_eq!(
-            rename_column_in_create("CREATE TABLE t(a, b)", "b", "select").unwrap(),
-            "CREATE TABLE t(a, \"select\")"
-        );
-        // A quoted source column name is matched by its decoded value.
-        assert_eq!(
-            rename_column_in_create("CREATE TABLE t(a, \"my col\" INT)", "my col", "c").unwrap(),
-            "CREATE TABLE t(a, c INT)"
-        );
-    }
-
-    #[test]
-    fn rename_column_result_reparses_with_the_new_name() {
-        // Property: the rewrite re-parses and the renamed column is present under `to`.
-        let out = rename_column_in_create(
-            "CREATE TABLE t(a INT, b TEXT, CONSTRAINT chk CHECK(length(b)>0))",
-            "b",
-            "c",
-        )
-        .unwrap();
-        let ast = coordinator_sql::parse(&out)
-            .unwrap_or_else(|e| panic!("rewritten sql {out:?} must re-parse: {e}"));
-        let ct = match ast.statements.as_slice() {
-            [coordinator_sql::Statement::CreateTable(ct)] => ct,
-            other => panic!("expected one CREATE TABLE, got {other:?}"),
-        };
-        let cols = match &ct.body {
-            coordinator_sql::CreateTableBody::Columns { columns, .. } => columns,
-            other => panic!("expected a column-list body, got {other:?}"),
-        };
-        assert_eq!(
-            cols.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
-            ["a", "c"]
-        );
-    }
-
-    #[test]
-    fn rename_column_named_like_a_keyword_renames_names_but_not_syntax() {
-        // `key` is a keyword token everywhere; the grammar reads it as a name in the
-        // column def, the CHECK, and the key list, and as syntax after PRIMARY/FOREIGN.
-        assert_eq!(
-            rename_column_in_create(
-                "CREATE TABLE t(a Int8, key Int8, b Int8, PRIMARY KEY(key), CONSTRAINT chk CHECK(b > key))",
-                "key",
-                "k"
-            )
-            .unwrap(),
-            "CREATE TABLE t(a Int8, k Int8, b Int8, PRIMARY KEY(k), CONSTRAINT chk CHECK(b > k))"
-        );
-        let create = "CREATE TABLE t(key Int8, action String, FOREIGN KEY(key) REFERENCES p(id) \
-                      ON DELETE NO ACTION)";
-        assert_eq!(
-            rename_column_in_create(create, "KEY", "k").unwrap(),
-            "CREATE TABLE t(k Int8, action String, FOREIGN KEY(k) REFERENCES p(id) ON DELETE NO ACTION)"
-        );
-        assert_eq!(
-            rename_column_in_create(create, "action", "act").unwrap(),
-            "CREATE TABLE t(key Int8, act String, FOREIGN KEY(key) REFERENCES p(id) ON DELETE NO ACTION)"
-        );
-        // A stored statement that does not parse is a corrupt schema row.
-        let corrupt = "CREATE TABLE t(key Int8, PRIMARY KEY key)";
-        let error = rename_column_in_create(corrupt, "key", "k").unwrap_err();
-        assert_eq!(
-            error.error_code(),
-            coordinator_types::ErrorCode::FormatError
-        );
-    }
-
-    // --- rename_column_in_index -----------------------------------------------
 
     // --- remove_column_from_create --------------------------------------------
 

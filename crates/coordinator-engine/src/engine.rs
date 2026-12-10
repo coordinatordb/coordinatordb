@@ -1012,6 +1012,10 @@ impl Engine for SqlEngine {
         self.sync_system_user_scope();
     }
 
+    fn authorize_statement(&self, statement: &coordinator_sql::Statement) -> Result<()> {
+        SqlEngine::authorize_statement(self, statement)
+    }
+
     fn reset_for_request(
         &mut self,
         database: Option<&str>,

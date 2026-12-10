@@ -180,7 +180,11 @@ fn t64(input: &[u8], width: usize) -> Result<Vec<u8>> {
         .map(|value| value.wrapping_sub(base) & mask(width))
         .collect::<Vec<_>>();
     let largest = differences.iter().copied().max().unwrap_or(0);
-    let stored = (((128 - largest.leading_zeros() as usize) + 7) / 8).max(1);
+    let stored = if count == 0 {
+        0
+    } else {
+        (((128 - largest.leading_zeros() as usize) + 7) / 8).max(1)
+    };
     let mut out = Vec::with_capacity(2 + width + stored * count);
     out.push(width as u8);
     out.push(stored as u8);
@@ -196,20 +200,23 @@ fn undo_t64(input: &[u8], width: usize) -> Result<Vec<u8>> {
         return Err(corrupt("invalid T64 header"));
     }
     let stored = input[1] as usize;
-    if stored > 16
-        || (stored != 0 && input.len() <= 2 + width)
-        || (input.len() - 2 - width) % stored.max(1) != 0
+    let payload = &input[2 + width..];
+    if stored > width
+        || (stored == 0 && !payload.is_empty())
+        || (stored != 0 && (payload.is_empty() || payload.len() % stored != 0))
     {
         return Err(corrupt("invalid T64 payload length"));
     }
     let base = read_uint(&input[2..2 + width]);
-    let payload = &input[2 + width..];
     let count = if stored == 0 {
         0
     } else {
         payload.len() / stored
     };
-    let mut out = vec![0; count * width];
+    let output_len = count
+        .checked_mul(width)
+        .ok_or_else(|| corrupt("a T64 output length overflows"))?;
+    let mut out = vec![0; output_len];
     for row in 0..count {
         let difference = read_uint(&payload[row * stored..(row + 1) * stored]);
         write_uint(
@@ -340,5 +347,42 @@ mod tests {
             let encoded = encode(transform, &input).unwrap();
             assert_eq!(decode(transform, &encoded).unwrap(), input);
         }
+    }
+
+    #[test]
+    fn every_transform_round_trips_empty_input() {
+        for width in [1usize, 2, 4, 8, 16] {
+            for kind in [
+                TransformKind::Delta,
+                TransformKind::DoubleDelta,
+                TransformKind::T64,
+            ] {
+                let transform = Transform::new(kind, width as u8).unwrap();
+                let encoded = encode(transform, &[]).unwrap();
+                assert_eq!(
+                    decode(transform, &encoded).unwrap(),
+                    Vec::<u8>::new(),
+                    "{kind:?} width {width}"
+                );
+            }
+        }
+        for width in [4u8, 8] {
+            let transform = Transform::new(TransformKind::Gorilla, width).unwrap();
+            let encoded = encode(transform, &[]).unwrap();
+            assert_eq!(decode(transform, &encoded).unwrap(), Vec::<u8>::new());
+        }
+    }
+
+    #[test]
+    fn t64_rejects_trailing_bytes_when_stored_is_zero_and_oversized_stored_width() {
+        let transform = Transform::new(TransformKind::T64, 4).unwrap();
+        let mut with_trailing = encode(transform, &[]).unwrap();
+        with_trailing.push(0xaa);
+        let err = decode(transform, &with_trailing).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::CannotDecompress);
+
+        let oversized_stored = vec![4, 5, 0, 0, 0, 0, 1, 2, 3, 4, 5];
+        let err = decode(transform, &oversized_stored).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::CannotDecompress);
     }
 }

@@ -219,7 +219,7 @@ impl FieldDecoder {
 
     pub(crate) fn decode(&self, field: &InputField) -> Result<Value> {
         if field.null {
-            if self.target.is_nullable() {
+            if self.target.is_nullable_or_lc_nullable() {
                 return Ok(Value::Null);
             }
             if is_string_target(&self.target) && trim_ascii(&field.bytes).is_empty() {
@@ -416,6 +416,20 @@ impl InputDecoder {
         Ok(())
     }
 
+    /** Compact already-consumed prefix bytes so streaming binary_rows stays bounded. */
+    fn append_binary(&mut self, bytes: &[u8]) {
+        if self.binary_offset == self.binary.len() {
+            self.binary.clear();
+            self.binary_offset = 0;
+        } else if self.binary_offset > 0
+            && (self.binary_offset >= 64 * 1024 || self.binary_offset * 2 >= self.binary.len())
+        {
+            self.binary.drain(..self.binary_offset);
+            self.binary_offset = 0;
+        }
+        self.binary.extend_from_slice(bytes);
+    }
+
     /** Decode arbitrary plain-byte boundaries into complete typed rows. */
     pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<Row>> {
         if let Some(decoder) = &mut self.messagepack {
@@ -425,11 +439,7 @@ impl InputDecoder {
             return decoder.push(bytes, false);
         }
         if self.format.family() == FormatFamily::BinaryRows {
-            if self.binary_offset == self.binary.len() {
-                self.binary.clear();
-                self.binary_offset = 0;
-            }
-            self.binary.extend_from_slice(bytes);
+            self.append_binary(bytes);
             return self.decode_binary(false);
         }
         let records = self.records.push(bytes)?;
@@ -472,11 +482,7 @@ impl InputDecoder {
         }
         if self.format.family() == FormatFamily::BinaryRows {
             if !bytes.is_empty() {
-                if self.binary_offset == self.binary.len() {
-                    self.binary.clear();
-                    self.binary_offset = 0;
-                }
-                self.binary.extend_from_slice(bytes);
+                self.append_binary(bytes);
                 let rows = self.decode_binary(false)?;
                 self.pending_rows.extend(rows);
             }
@@ -830,7 +836,7 @@ fn bind_header(
     }
     let mut names = HashSet::new();
     let mut mapping = Vec::with_capacity(fields.len());
-    let mut used = HashSet::new();
+    let mut used: HashSet<(usize, Vec<usize>)> = HashSet::new();
     let mut covered = HashSet::new();
     for field in fields {
         let name = header_name(field, &mut names)?;
@@ -846,12 +852,16 @@ fn bind_header(
             )
         })?;
         let candidate = &candidates[target];
-        if !used.insert((candidate.column, candidate.path.clone())) {
+        if used.iter().any(|(col, path)| {
+            *col == candidate.column
+                && (path.starts_with(&candidate.path) || candidate.path.starts_with(path))
+        }) {
             return Err(Error::new(
                 ErrorCode::DuplicateColumn,
                 format!("Duplicate column {name} in input header"),
             ));
         }
+        used.insert((candidate.column, candidate.path.clone()));
         covered.insert(candidate.column);
         mapping.push(FieldTarget {
             column: candidate.column,
@@ -2135,5 +2145,59 @@ mod tests {
             Some(vec![Value::UInt64(2)])
         );
         assert!(decoder.finish_next().unwrap().is_none());
+    }
+
+    #[test]
+    fn low_cardinality_nullable_and_overlapping_headers_and_binary_compaction() {
+        let format = InputFormat::resolve("csv").unwrap();
+        let schema = vec![
+            InputColumn::new(
+                "n",
+                DataType::from_name("LowCardinality(Nullable(Int64))").unwrap(),
+            ),
+            InputColumn::new(
+                "s",
+                DataType::from_name("LowCardinality(Nullable(String))").unwrap(),
+            ),
+        ];
+        let mut decoder = InputDecoder::new(format, schema, InputConfig::default()).unwrap();
+        let mut rows = decoder.push(b"\\N,\n1,hi\n").unwrap();
+        rows.extend(decoder.finish().unwrap());
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::Null, Value::Null],
+                vec![Value::Int64(1), Value::string("hi")],
+            ]
+        );
+
+        let format = InputFormat::resolve("csv_with_column_names").unwrap();
+        let tuple_schema = vec![InputColumn::new(
+            "t",
+            DataType::from_name("Tuple(a UInt8, b UInt8)").unwrap(),
+        )];
+        let mut decoder = InputDecoder::new(format, tuple_schema, InputConfig::default()).unwrap();
+        let error = decoder.push(b"t,t.a,t.b\n\"(1,2)\",3,4\n").unwrap_err();
+        assert_eq!(error.error_code(), ErrorCode::DuplicateColumn);
+
+        // Streaming RowBinary across unaligned chunks must compact consumed prefix bytes.
+        let format = InputFormat::resolve("binary_rows").unwrap();
+        let schema = vec![InputColumn::new("id", DataType::UInt64)];
+        let mut decoder = InputDecoder::new(format, schema, InputConfig::default()).unwrap();
+        let mut stream = Vec::new();
+        for i in 0..200u64 {
+            stream.extend_from_slice(&i.to_le_bytes());
+        }
+        let mut total = 0usize;
+        for chunk in stream.chunks(7) {
+            total += decoder.push(chunk).unwrap().len();
+            assert!(
+                decoder.binary.len() <= 64,
+                "binary buffer grew unboundedly to {}",
+                decoder.binary.len()
+            );
+        }
+        total += decoder.finish().unwrap().len();
+        assert_eq!(total, 200);
     }
 }

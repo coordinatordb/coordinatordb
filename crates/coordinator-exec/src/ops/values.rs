@@ -14,7 +14,9 @@ use crate::runtime::Runtime;
 
 /**
  * Build a `VALUES` source: each inner `Vec<EvalExpr>` is one row; every expression
- * is evaluated with the `outer` row as its registers. Emits `outer ++ local`.
+ * is evaluated with the `outer` row as its registers. Emits only the evaluated `VALUES`
+ * columns (unlike `FROM` leaves, `PlanNode::Values` already represents projected output
+ * rows with no enclosing `Project` to strip `outer`).
  *
  * Rows are evaluated lazily, one per pull, so a long `VALUES` list is never
  * materialized. An expression error is returned from `next_row` for the row that
@@ -39,7 +41,7 @@ struct ValuesCursor<'a> {
     env: Env<'a>,
     /** The literal rows, one expression list per row. */
     rows: &'a [Vec<EvalExpr>],
-    /** Correlation prefix: the registers the expressions read and the emitted row prefix. */
+    /** Enclosing outer row the expressions read when `VALUES` is correlated. */
     outer: &'a [Value],
     /** Index of the next row in `rows` to evaluate. */
     idx: usize,
@@ -60,7 +62,7 @@ impl RowCursor for ValuesCursor<'_> {
         for e in exprs {
             local.push(eval(e, self.outer, &mut ctx)?);
         }
-        Ok(Some(with_outer(self.outer, local)))
+        Ok(Some(local))
     }
 }
 

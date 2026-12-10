@@ -275,17 +275,17 @@ impl DatabaseHub {
         let hub = Arc::clone(self);
         let target = prefix.to_owned();
         self.snapshots.retire_after_readers(move || {
-            let removed = {
-                let mut map = hub
-                    .databases
-                    .write()
-                    .unwrap_or_else(PoisonError::into_inner);
-                match map.get(&target) {
-                    Some(store) if store.is_empty_of_database_state() => map.remove(&target),
-                    _ => None,
-                }
-            };
-            if let Some(store) = removed {
+            // Keep the databases write lock held across removal, handle drop, and file
+            // unlinking so a concurrent CREATE DATABASE for the same prefix cannot create
+            // a fresh `<db>-head.cdb` only for this callback to unlink the new files.
+            let mut map = hub
+                .databases
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            let can_retire = map.get(&target).is_some_and(|store| {
+                store.has_exclusive_handle() && store.is_empty_of_database_state()
+            });
+            if can_retire && let Some(store) = map.remove(&target) {
                 let dir = store.dir().to_path_buf();
                 let prefix = store.prefix().to_owned();
                 drop(store);
@@ -324,7 +324,7 @@ impl DatabaseHub {
     fn cross_container_rename(
         self: &Arc<Self>,
         src_prefix: &str,
-        src: &ContainerStore,
+        src: ContainerStore,
         dst: &ContainerStore,
         from: &str,
         to: &str,
@@ -382,6 +382,7 @@ impl DatabaseHub {
         src.remove_file(from)?;
         let src_parent = from.rsplit_once('/').map_or("", |(p, _)| p);
         let _ = src.sync_dir(src_parent);
+        drop(src);
         self.maybe_retire_empty_database(src_prefix);
         Ok(())
     }
@@ -628,6 +629,7 @@ impl FileStore for DatabaseDir {
             return Ok(());
         };
         store.remove_file(path)?;
+        drop(store);
         self.hub.maybe_retire_empty_database(&prefix);
         Ok(())
     }
@@ -638,6 +640,7 @@ impl FileStore for DatabaseDir {
             let bucket_prefix = format!("{}/", &path["store/".len()..]);
             for (prefix, store) in self.hub.all_containers() {
                 store.remove_dir(path)?;
+                drop(store);
                 self.hub.maybe_retire_empty_database(&prefix);
             }
             self.hub
@@ -651,6 +654,7 @@ impl FileStore for DatabaseDir {
             return Ok(());
         };
         store.remove_dir(path)?;
+        drop(store);
         if let Some(key) = store_table_key(path)
             && path == format!("store/{key}")
         {
@@ -695,7 +699,7 @@ impl FileStore for DatabaseDir {
             src.rename(from, to)
         } else {
             self.hub
-                .cross_container_rename(&src_prefix, &src, &dst, from, to, false)
+                .cross_container_rename(&src_prefix, src, &dst, from, to, false)
         }
     }
 
@@ -713,7 +717,7 @@ impl FileStore for DatabaseDir {
             src.rename_new(from, to)
         } else {
             self.hub
-                .cross_container_rename(&src_prefix, &src, &dst, from, to, true)
+                .cross_container_rename(&src_prefix, src, &dst, from, to, true)
         }
     }
 
@@ -810,6 +814,7 @@ impl FileStore for DatabaseDir {
                     }
                     _ => store.remove_file(path),
                 };
+                drop(store);
                 hub.maybe_retire_empty_database(&prefix);
             }
         });

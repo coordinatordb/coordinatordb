@@ -202,9 +202,6 @@ fn number(out: &mut Vec<u8>, value: i64, width: usize) {
 }
 
 fn signed_year(out: &mut Vec<u8>, year: i32) {
-    if year < 0 {
-        out.push(b'-');
-    }
     number(out, i64::from(year), 4);
 }
 
@@ -224,7 +221,7 @@ fn offset(out: &mut Vec<u8>, offset: i32, colon: bool) {
 
 fn iso_year_week(date: CivilDate) -> (i64, i64) {
     let days = date.to_days();
-    let thursday = days + i64::from(4 - iso_weekday(days));
+    let thursday = days + (4 - i64::from(iso_weekday(days)));
     let year = CivilDate::from_days(thursday).year as i64;
     let jan4 = days_from_civil(year, 1, 4);
     let week1 = jan4 - i64::from(iso_weekday(jan4) - 1);
@@ -258,3 +255,43 @@ const MONTHS_LONG: [&str; 12] = [
     "November",
     "December",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_handles_fridays_weekends_iso_weeks_and_negative_years() {
+        let utc = TimeZone::utc();
+        // 2024-01-05 is Friday (iso_weekday = 5); must not underflow u8 in iso_year_week.
+        let friday = CivilDate {
+            year: 2024,
+            month: 1,
+            day: 5,
+        };
+        assert_eq!(
+            String::from_utf8(format(b"%F %G-W%V-%u", friday, 0, 0, 0, &utc).unwrap()).unwrap(),
+            "2024-01-05 2024-W01-5"
+        );
+        // 2023-01-01 is Sunday of ISO week 2022-W52.
+        let sunday = CivilDate {
+            year: 2023,
+            month: 1,
+            day: 1,
+        };
+        assert_eq!(
+            String::from_utf8(format(b"%F %G-W%V-%u", sunday, 0, 0, 0, &utc).unwrap()).unwrap(),
+            "2023-01-01 2022-W52-7"
+        );
+        // Negative years must render with a single leading minus sign.
+        let neg = CivilDate {
+            year: -1,
+            month: 12,
+            day: 31,
+        };
+        assert_eq!(
+            String::from_utf8(format(b"%Y %F", neg, 0, 0, 0, &utc).unwrap()).unwrap(),
+            "-0001 -0001-12-31"
+        );
+    }
+}

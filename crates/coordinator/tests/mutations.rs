@@ -1004,6 +1004,49 @@ fn lightweight_update_materializes_a_column_missing_from_an_old_part() {
 }
 
 #[test]
+fn lightweight_update_rewrites_column_after_killed_modify_mutation() {
+    let dir = Dir::new();
+    let mut db = dir.open();
+    run(
+        &mut db,
+        &[
+            "CREATE TABLE t(k Int64, v Int32) ENGINE = MergeColumns ORDER BY k",
+            "INSERT INTO t VALUES (1, 10), (2, 20)",
+            "SYSTEM STOP MERGES t",
+            "CHANGE TABLE t MODIFY COLUMN v Int64 SETTINGS wait_for_alter = 0",
+            "KILL MUTATION WHERE table_name = 't'",
+            "SYSTEM START MERGES t",
+            "UPDATE t SET v = 5000000000 WHERE k = 1",
+        ],
+    );
+    assert_eq!(
+        rows(&mut db, "SELECT k, v FROM t ORDER BY k"),
+        ["1|5000000000", "2|20"]
+    );
+}
+
+#[test]
+fn modify_column_type_on_ttl_expired_column_succeeds() {
+    let dir = Dir::new();
+    let mut db = dir.open();
+    run(
+        &mut db,
+        &[
+            "CREATE TABLE t(k Int64, ts DateTime, s String TTL ts + INTERVAL 1 DAY) \
+             ENGINE = MergeColumns ORDER BY k",
+            "INSERT INTO t VALUES (1, '2020-01-01 00:00:00', 'abc'), \
+             (2, '2020-01-01 00:00:00', 'def')",
+            "CHANGE TABLE t REALIZE TTL SETTINGS wait_for_mutations = 2",
+            "CHANGE TABLE t MODIFY COLUMN s Int64 SETTINGS wait_for_mutations = 2",
+        ],
+    );
+    assert_eq!(
+        rows(&mut db, "SELECT k, s FROM t ORDER BY k"),
+        ["1|0", "2|0"]
+    );
+}
+
+#[test]
 fn memory_supports_lightweight_update_and_delete_across_restarts_and_constraints() {
     let dir = Dir::new();
     {

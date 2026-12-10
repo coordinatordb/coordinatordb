@@ -421,7 +421,9 @@ fn read_composite(ty: &DataType, input: &mut &[u8], depth: usize, eof: ErrorCode
             Value::Array(items)
         }
         DataType::Nested(def) => {
-            let count = read_count(input, 1, eof)?;
+            let min_size =
+                usize::from(def.elements.iter().map(fixed_size).sum::<Option<usize>>() != Some(0));
+            let count = read_count(input, min_size, eof)?;
             let mut items = Vec::with_capacity(count);
             for _ in 0..count {
                 items.push(Value::Tuple(read_tuple(&def.elements, input, depth, eof)?));
@@ -797,6 +799,10 @@ mod tests {
         round_trip(
             &ty("Array(Tuple())"),
             Value::Array(vec![Value::Tuple(Box::new([])); 3].into()),
+        );
+        round_trip(
+            &ty("Nested(a Tuple())"),
+            Value::Array(vec![Value::Tuple(Box::new([Value::Tuple(Box::new([]))])); 2].into()),
         );
         let dynamic = Value::Dynamic(Box::new((
             ty("Array(Dynamic)"),
