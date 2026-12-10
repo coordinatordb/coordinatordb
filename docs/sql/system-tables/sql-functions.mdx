@@ -1,6 +1,6 @@
 ---
 title: "system.sql_functions"
-description: "Inspect registered scalar, aggregate, window, and special-form SQL functions, aliases, case rules, and documentation."
+description: "Inspect built-in and SQL user-defined scalar, aggregate, window, and special-form functions, aliases, case rules, definitions, and documentation."
 language: en
 navigation:
   group: "System Tables"
@@ -8,6 +8,7 @@ navigation:
   label: "system.sql_functions"
 related:
   - ../functions/index.mdx
+  - ../statements/create-function.mdx
   - ./source-functions.mdx
   - ../functions/aggregates.mdx
   - ../functions/window-functions.mdx
@@ -15,7 +16,7 @@ related:
 
 # system.sql_functions
 
-`system.sql_functions` lists every built-in scalar, aggregate, window, and special-form SQL function in CoordinatorDB, including its case-sensitivity rule, alias target, signature, category, determinism flag, higher-order (lambda) flag, and inline documentation. Table functions live separately in [`system.source_functions`](./source-functions.mdx).
+`system.sql_functions` lists every built-in scalar, aggregate, window, and special-form SQL function as well as every persistent SQL user-defined function created with [`CREATE FUNCTION`](../statements/create-function.mdx). Built-in rows carry `function_origin = 'System'` and inline documentation; user-defined rows carry `function_origin = 'SQLUserDefined'` and their canonical `create_statement`. Table functions live separately in [`system.source_functions`](./source-functions.mdx).
 
 ## Examples
 
@@ -73,6 +74,23 @@ LIMIT 5;
 | argMin |  | argMin(arg, val) |
 :::
 
+List user-defined SQL functions and their stored definitions:
+
+```sql
+CREATE FUNCTION double_array AS (arr) -> array_map(x -> x * 2, arr);
+
+SELECT function_name, function_origin, create_statement
+FROM system.sql_functions
+WHERE function_origin = 'SQLUserDefined'
+ORDER BY function_name;
+```
+
+::: sql-output
+| function_name | function_origin | create_statement |
+| --- | --- | --- |
+| double_array | SQLUserDefined | CREATE FUNCTION double_array AS (arr) -> array_map(x -> x * 2, arr) |
+:::
+
 ## Columns
 
 | Column | Type | Description |
@@ -81,8 +99,8 @@ LIMIT 5;
 | `is_aggregate_or_window` | `UInt8` | `1` if the function is an aggregate or window function, `0` for scalar and special-form functions. |
 | `name_is_case_insensitive` | `UInt8` | `1` if the function name can be written in any letter case, `0` if it is case-sensitive. |
 | `alias_target` | `String` | Canonical function name when this entry is an alias, or `''` for primary names. |
-| `create_statement` | `String` | Empty string `''` (reserved for compatibility). |
-| `function_origin` | `Enum8('System' = 0, 'SQLUserDefined' = 1, 'ExecutableUserDefined' = 2, 'WasmUserDefined' = 3)` | Function origin (`'System'` for built-in functions). |
+| `create_statement` | `String` | Canonical `CREATE FUNCTION` statement for a user-defined function, or `''` for built-in functions. |
+| `function_origin` | `Enum8('System' = 0, 'SQLUserDefined' = 1, 'ExecutableUserDefined' = 2, 'WasmUserDefined' = 3)` | Function origin (`'System'` for built-in functions, `'SQLUserDefined'` for functions created with `CREATE FUNCTION`). |
 | `summary` | `String` | High-level description of what the function does. |
 | `signature` | `String` | Call syntax signature. |
 | `argument_descriptions` | `String` | Description of the function's arguments. |

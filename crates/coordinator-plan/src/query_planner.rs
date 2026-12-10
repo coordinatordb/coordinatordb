@@ -69,6 +69,37 @@ impl QueryPlanner {
     }
 
     /**
+     * Validate a `CREATE [OR REPLACE] FUNCTION` definition against built-in functions
+     * and the current catalog snapshot (arity, lexical parameter scope, no cycles).
+     *
+     * # Errors
+     *
+     * See [`crate::bind::validate_user_function`].
+     */
+    pub fn validate_user_function(
+        &self,
+        create: &coordinator_sql::CreateFunction,
+        catalog: &dyn Catalog,
+    ) -> Result<()> {
+        crate::bind::validate_user_function(create, &self.registry, catalog)
+    }
+
+    /**
+     * Return names of user-defined functions in `catalog` whose body calls `target`.
+     *
+     * # Errors
+     *
+     * Propagates catalog lookup errors.
+     */
+    pub fn dependent_user_functions(
+        &self,
+        target: &str,
+        catalog: &dyn Catalog,
+    ) -> Result<Vec<String>> {
+        crate::bind::find_dependent_user_functions(target, catalog)
+    }
+
+    /**
      * The names and types of the columns of `view`, as a query of it returns them, bound
      * with this planner's functions ([`view_columns`](crate::view_columns)).
      *
@@ -239,14 +270,32 @@ impl QueryPlanner {
         def: &TableDef,
     ) -> Result<Vec<(usize, crate::compile::mutation::PlannedRowExpr)>> {
         let catalog = coordinator_catalog::CatalogSnapshot::single(DatabaseId::DEFAULT, Vec::new());
-        let mut ctx = PlanCtx::new(&self.registry, &catalog);
+        self.computed_columns_in(&catalog, def)
+    }
+
+    /** Same as [`Self::computed_columns`], resolving user-defined functions from `catalog`. */
+    pub fn computed_columns_in(
+        &self,
+        catalog: &dyn Catalog,
+        def: &TableDef,
+    ) -> Result<Vec<(usize, crate::compile::mutation::PlannedRowExpr)>> {
+        let mut ctx = PlanCtx::new(&self.registry, catalog);
         crate::compile::mutation::compile_computed_columns(&mut ctx, def)
     }
 
     /** Validate and bind the lifecycle rules stored in `def`. */
     pub fn ttl(&self, def: &TableDef) -> Result<crate::compile::ttl::PlannedTtl> {
         let catalog = coordinator_catalog::CatalogSnapshot::single(DatabaseId::DEFAULT, Vec::new());
-        let mut ctx = PlanCtx::new(&self.registry, &catalog);
+        self.ttl_in(&catalog, def)
+    }
+
+    /** Same as [`Self::ttl`], resolving user-defined functions from `catalog`. */
+    pub fn ttl_in(
+        &self,
+        catalog: &dyn Catalog,
+        def: &TableDef,
+    ) -> Result<crate::compile::ttl::PlannedTtl> {
+        let mut ctx = PlanCtx::new(&self.registry, catalog);
         crate::compile::ttl::compile_ttl(&mut ctx, def)
     }
 
@@ -411,6 +460,7 @@ fn stmt_kind(s: &Statement) -> &'static str {
         Statement::CreateIndex(_) => "CREATE INDEX",
         Statement::CreateView(_) => "CREATE VIEW",
         Statement::CreateDictionary(_) => "CREATE DICTIONARY",
+        Statement::CreateFunction(_) => "CREATE FUNCTION",
 
         Statement::Drop(_) => "DROP",
         Statement::ChangeTable(_) => "CHANGE TABLE",

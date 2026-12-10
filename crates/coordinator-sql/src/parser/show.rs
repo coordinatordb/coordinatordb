@@ -147,13 +147,22 @@ impl Parser<'_> {
         } else if !temporary && self.at_ident_eq("dictionary") {
             self.bump();
             ObjectKind::Dictionary
+        } else if !temporary && self.at_ident_eq("function") && self.name_follows() {
+            self.bump();
+            ObjectKind::Function
         } else if !temporary && self.eat_object_word(Keyword::Database) {
             ObjectKind::Database
         } else {
             ObjectKind::Table
         };
         let name = match kind {
-            ObjectKind::Database => QualifiedName::bare(self.parse_ident()?),
+            ObjectKind::Database | ObjectKind::Function => {
+                let ident = self.parse_ident()?;
+                if self.check(&TokenKind::Dot) {
+                    return self.error("Function or database names cannot be qualified");
+                }
+                QualifiedName::bare(ident)
+            }
             ObjectKind::Table | ObjectKind::View | ObjectKind::Dictionary => {
                 self.parse_qualified_name()?
             }
@@ -165,17 +174,21 @@ impl Parser<'_> {
         })
     }
 
+    /** Whether the next token after the cursor can start an object name. */
+    fn name_follows(&self) -> bool {
+        match self.kind_at(1) {
+            TokenKind::Ident | TokenKind::QuotedIdent { .. } => true,
+            TokenKind::Keyword(next) => next.can_be_identifier(),
+            _ => false,
+        }
+    }
+
     /**
      * Consume the object word `kw` when a name follows it; whether it did. Before
      * anything else the word is the name itself (`DESCRIBE table`).
      */
     fn eat_object_word(&mut self, kw: Keyword) -> bool {
-        let name_follows = match self.kind_at(1) {
-            TokenKind::Ident | TokenKind::QuotedIdent { .. } => true,
-            TokenKind::Keyword(next) => next.can_be_identifier(),
-            _ => false,
-        };
-        name_follows && self.eat_kw(kw)
+        self.name_follows() && self.eat_kw(kw)
     }
 
     /**

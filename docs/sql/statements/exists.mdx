@@ -1,6 +1,6 @@
 ---
 title: "EXISTS Statement"
-description: "Check whether a database, table, view, or dictionary exists in the catalog."
+description: "Check whether a database, table, view, dictionary, or user-defined function exists in the catalog."
 language: en
 navigation:
   group: "SQL Statements"
@@ -14,7 +14,7 @@ related:
 
 # EXISTS Statement
 
-The `EXISTS` statement checks whether a database, table, view, or dictionary exists without raising an error if it is missing.
+The `EXISTS` statement checks whether a database, table, view, dictionary, or user-defined SQL function exists without raising an error if it is missing.
 
 ## Examples
 
@@ -42,7 +42,7 @@ EXISTS TABLE missing_table;
 | 0 |
 :::
 
-Check other object kinds (`DATABASE`, `VIEW`, `TEMPORARY TABLE`, `DICTIONARY`):
+Check other object kinds (`DATABASE`, `VIEW`, `TEMPORARY TABLE`, `DICTIONARY`, `FUNCTION`):
 
 ```sql
 EXISTS DATABASE default;
@@ -69,6 +69,7 @@ EXISTS VIEW active_users;
 ```sql
 EXISTS [TEMPORARY] [TABLE | VIEW] [database.]name
 EXISTS DICTIONARY [database.]name
+EXISTS FUNCTION name
 EXISTS DATABASE name
 ```
 
@@ -80,3 +81,4 @@ EXISTS DATABASE name
 - An unqualified name searches the current database and does not match temporary tables; run `EXISTS TEMPORARY TABLE name` to check temporary tables.
 - Passing a non-existent database qualifier returns `0` rather than an error.
 - `EXISTS DATABASE` checks named databases, including `default` and `system`.
+- `EXISTS FUNCTION` checks global user-defined SQL functions by exact case-sensitive name (it returns `0` for built-in functions).

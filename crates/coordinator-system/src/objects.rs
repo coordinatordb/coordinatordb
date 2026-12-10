@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use coordinator_catalog::{Catalog, TableDef, ViewDef};
+use coordinator_catalog::{Catalog, TableDef, UserFunctionDef, ViewDef};
 use coordinator_fileformat::format::FormatInfo;
 use coordinator_functions::FunctionName;
 use coordinator_sql::QualifiedName;
@@ -102,6 +102,7 @@ pub enum Object<'c> {
     Process(Box<SystemProcess>),
     Format(&'static FormatInfo),
     Function(&'static FunctionName),
+    UserFunction(&'c UserFunctionDef),
     Table {
         database: Database<'c>,
         def: &'c TableDef,
@@ -232,6 +233,7 @@ pub(crate) fn object_name<'a, 'c: 'a>(object: &'a Object<'c>) -> &'a str {
         Object::Process(process) => &process.query_id,
         Object::Format(format) => format.name,
         Object::Function(function) => function.name,
+        Object::UserFunction(function) => &function.name,
         Object::Table { def, .. } => &def.name,
         Object::View { def, .. } => &def.name,
     }

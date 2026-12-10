@@ -64,6 +64,8 @@ pub struct PlanCtx<'a> {
      * by `compile/cte.rs` (the `WITH` clause) and `compile/from.rs` (inline `FROM (…)`).
      */
     pub ctes: Vec<CtePlan>,
+    /** Active user-defined SQL function call stack for cycle and depth protection. */
+    pub udf_stack: Vec<String>,
 }
 
 /**
@@ -126,6 +128,7 @@ impl<'a> PlanCtx<'a> {
             input_resources,
             subqueries: Vec::new(),
             ctes: Vec::new(),
+            udf_stack: Vec::new(),
         }
     }
 

@@ -481,6 +481,21 @@ pub struct Drop {
     pub name: QualifiedName,
 }
 
+/** `CREATE [OR REPLACE] FUNCTION [IF NOT EXISTS] name AS (params) -> body`. */
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateFunction {
+    /** Whether `OR REPLACE` was written. */
+    pub or_replace: bool,
+    /** Whether `IF NOT EXISTS` was written. */
+    pub if_not_exists: bool,
+    /** Global function name (unqualified). */
+    pub name: String,
+    /** Declared parameter names in positional order; unique. */
+    pub parameters: Vec<String>,
+    /** Scalar SQL expression body evaluated against `parameters`. */
+    pub body: Box<Expr>,
+}
+
 /** A named read-only relation over a local table with a UNIQUE key. */
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateDictionary {
@@ -520,6 +535,8 @@ pub enum DropKind {
     Index,
     /** `DROP VIEW`. */
     View,
+    /** `DROP FUNCTION`. */
+    Function,
 }
 
 // ---------------------------------------------------------------------------

@@ -922,6 +922,7 @@ fn compile_core(
                 nondeterministic: nondet_out,
                 windowing: None,
                 set_returning: None,
+                udf_frame: None,
             };
             let (output_names, output_asts) = output_columns(&scope, columns)?;
             let windowing = Windowing::new(
@@ -986,6 +987,7 @@ fn compile_core(
                 nondeterministic: nondet_out,
                 windowing: Some(&windowing),
                 set_returning: Some(&windowing),
+                udf_frame: None,
             };
 
             let compiled = compile_result(ctx, &wscope, columns, group_by, having, order_by, node)?;
@@ -1445,6 +1447,7 @@ fn assemble_output(
         nondeterministic: None,
         windowing: None,
         set_returning: None,
+        udf_frame: None,
     };
     let bound_limit = match limit {
         Some(limit) => Some(plan_limit(ctx, &limit_scope, limit)?),

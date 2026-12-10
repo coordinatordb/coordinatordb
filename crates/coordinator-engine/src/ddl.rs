@@ -2,7 +2,7 @@
 use crate::background::cancel_table_maintenance;
 use crate::engine::SqlEngine;
 use coordinator_catalog::Catalog;
-use coordinator_sql::{CreateIndex, CreateTable, CreateView, Drop, DropKind};
+use coordinator_sql::{CreateFunction, CreateIndex, CreateTable, CreateView, Drop, DropKind};
 use coordinator_types::{DatabaseId, Error, ErrorCode, Result};
 impl SqlEngine {
     pub(crate) fn create_table(&mut self, create: &CreateTable) -> Result<()> {
@@ -25,13 +25,33 @@ impl SqlEngine {
             create.storage = Some(clause);
         }
         let proposed = self.catalog.build_table(&create, 0)?;
-        self.planner.computed_columns(&proposed)?;
-        self.planner.ttl(&proposed)?;
+        self.planner
+            .computed_columns_in(&self.snapshot, &proposed)?;
+        self.planner.ttl_in(&self.snapshot, &proposed)?;
         if db == DatabaseId::TEMPORARY {
             self.temporary.create_table(&self.catalog, &create)?
         } else {
             self.catalog.create_table(db, &create)?
         };
+        self.refresh_snapshot();
+        Ok(())
+    }
+    /**
+     * Validate and persist a global SQL user-defined function (`CREATE [OR REPLACE] FUNCTION`).
+     *
+     * # Errors
+     *
+     * * `OBJECT_ALREADY_EXISTS` - collides with a built-in function, or already exists
+     *   without `OR REPLACE` / `IF NOT EXISTS`.
+     * * Any validation error from [`coordinator_plan::QueryPlanner::validate_user_function`].
+     */
+    pub(crate) fn create_function(&mut self, create: &CreateFunction) -> Result<()> {
+        if create.if_not_exists && self.snapshot.user_function(&create.name)?.is_some() {
+            return Ok(());
+        }
+        self.planner
+            .validate_user_function(create, &self.snapshot)?;
+        self.catalog.create_user_function(create)?;
         self.refresh_snapshot();
         Ok(())
     }
@@ -190,6 +210,25 @@ impl SqlEngine {
                 .as_deref()
                 .is_some_and(|name| self.db_of_schema(name).is_none())
         {
+            return Ok(());
+        }
+        if drop.kind == DropKind::Function {
+            let dependents = self
+                .planner
+                .dependent_user_functions(&drop.name.name, &self.snapshot)?;
+            if !dependents.is_empty() {
+                return Err(Error::new(
+                    ErrorCode::DependentObjectsExist,
+                    format!(
+                        "Cannot drop function {}: referenced by {}",
+                        drop.name.name,
+                        dependents.join(", ")
+                    ),
+                ));
+            }
+            self.catalog
+                .drop_user_function(&drop.name.name, drop.if_exists)?;
+            self.refresh_snapshot();
             return Ok(());
         }
         if drop.kind == DropKind::Dictionary {

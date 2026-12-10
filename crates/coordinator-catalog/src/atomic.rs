@@ -1,13 +1,13 @@
 /*! Atomic metadata files, shared immutable catalog snapshots, and UUID table identities. */
 use crate::{
     BindPurpose, Catalog, ColumnChange, ColumnTypeInference, DictionaryDef, StorageBinder,
-    TableDef, ViewDef, required_capabilities, table_def_from_ast,
+    TableDef, UserFunctionDef, ViewDef, required_capabilities, table_def_from_ast,
 };
 use coordinator_files::{FileStore, MemFiles};
 use coordinator_sql::{
-    ChangeCommand, CreateDatabase, CreateDictionary, CreateTable, CreateTableBody, CreateView,
-    Layout, QualifiedName, Statement, TableConstraintKind, format_create_dictionary,
-    format_create_table, format_create_view, format_statement, parse,
+    ChangeCommand, CreateDatabase, CreateDictionary, CreateFunction, CreateTable, CreateTableBody,
+    CreateView, Layout, QualifiedName, Statement, TableConstraintKind, format_create_dictionary,
+    format_create_function, format_create_table, format_create_view, format_statement, parse,
 };
 use coordinator_types::{
     DataType, DatabaseId, DatabaseInfo, Error, ErrorCode, Result, new_uuid, parse_uuid,
@@ -66,6 +66,25 @@ fn dictionary_path(database: &str, name: &str) -> String {
         db_dir(database),
         encode_filename(name)
     )
+}
+fn function_path(name: &str) -> String {
+    format!("user_defined/{}.sql", encode_filename(name))
+}
+/** Build a canonical `UserFunctionDef` without `OR REPLACE` or `IF NOT EXISTS` modifiers. */
+fn user_function_def(create: &CreateFunction) -> UserFunctionDef {
+    let canonical = CreateFunction {
+        or_replace: false,
+        if_not_exists: false,
+        name: create.name.clone(),
+        parameters: create.parameters.clone(),
+        body: create.body.clone(),
+    };
+    UserFunctionDef {
+        name: create.name.clone(),
+        parameters: create.parameters.clone(),
+        body: (*create.body).clone(),
+        sql: format_create_function(&canonical, Layout::OneLine),
+    }
 }
 /** Seconds a dropped on-disk table or database waits before its files are removed. */
 const DROP_DELAY: u64 = 480;
@@ -188,6 +207,8 @@ struct State {
     tables: ObjectMap<Entry>,
     views: ObjectMap<Arc<ViewDef>>,
     dictionaries: ObjectMap<Arc<DictionaryDef>>,
+    /** Global SQL user-defined functions keyed by exact case-sensitive name. */
+    user_functions: Arc<BTreeMap<String, Arc<UserFunctionDef>>>,
 }
 impl State {
     /** Rebuild lookup positions only when database DDL changes the sorted list. */
@@ -272,6 +293,21 @@ impl CatalogSnapshot {
             state: Arc::new(state),
             temporary: TemporaryCatalog::default(),
             current: database,
+            current_name: None,
+            root: None,
+        }
+    }
+    /** Build a minimal snapshot holding only global user-defined SQL functions. */
+    pub fn with_user_functions(functions: &[Arc<UserFunctionDef>]) -> Self {
+        let mut state = State::default();
+        let map = Arc::make_mut(&mut state.user_functions);
+        for function in functions {
+            map.insert(function.name.clone(), Arc::clone(function));
+        }
+        Self {
+            state: Arc::new(state),
+            temporary: TemporaryCatalog::default(),
+            current: DatabaseId::DEFAULT,
             current_name: None,
             root: None,
         }
@@ -504,6 +540,17 @@ impl Catalog for CatalogSnapshot {
     fn data_path(&self) -> Option<&Path> {
         self.root.as_deref().map(|path| path.as_path())
     }
+    fn user_function(&self, name: &str) -> Result<Option<&UserFunctionDef>> {
+        Ok(self.state.user_functions.get(name).map(|def| &**def))
+    }
+    fn user_functions(&self) -> Result<Vec<&UserFunctionDef>> {
+        Ok(self
+            .state
+            .user_functions
+            .values()
+            .map(|def| &**def)
+            .collect())
+    }
 }
 /** A fully validated replacement definition and its storage mutation commands. */
 pub struct ColumnCommandsPlan {
@@ -608,11 +655,31 @@ impl AtomicCatalog {
         self.files.create_dir("metadata")?;
         self.files.create_dir("store")?;
         self.files.create_dir("metadata_dropped")?;
+        self.files.create_dir("user_defined")?;
         // Each top-level directory entry must survive before metadata can refer into it.
         self.files.sync_dir("")?;
         self.finish_metadata_rename()?;
         self.finish_database_drops()?;
         let mut state = State::default();
+        // Load global SQL user-defined functions before tables so column DEFAULT/ALIAS/REALIZED
+        // expressions can resolve user-defined functions during catalog recovery.
+        for file in self.files.list("user_defined")? {
+            let Some(stem) = file.strip_suffix(".sql") else {
+                continue;
+            };
+            let name = decode_filename(stem)?;
+            let sql = read_text(&*self.files, &format!("user_defined/{file}"))?;
+            let ast = parse(&sql)?;
+            let [Statement::CreateFunction(create)] = ast.statements.as_slice() else {
+                return Err(Error::format(
+                    "User function metadata is not CREATE FUNCTION",
+                ));
+            };
+            let mut create = (**create).clone();
+            create.name = name;
+            let def = user_function_def(&create);
+            Arc::make_mut(&mut state.user_functions).insert(def.name.clone(), Arc::new(def));
+        }
         for file in self.files.list("metadata")? {
             let Some(stem) = file.strip_suffix(".sql") else {
                 continue;
@@ -683,7 +750,8 @@ impl AtomicCatalog {
                             .uuid
                             .ok_or_else(|| Error::format("Table metadata has no UUID"))?;
                         validate_part_generations(&create)?;
-                        let mut def = self.build_table(&create, uuid)?;
+                        let mut def =
+                            self.build_table_with_functions(&create, uuid, &state.user_functions)?;
                         def.storage.metadata_revision = revision(&sql)?;
                         def.storage.database_name = Arc::from(database.name.as_str());
                         if uuid == 0 || state.contains_uuid(uuid) {
@@ -822,8 +890,26 @@ impl AtomicCatalog {
         self.remove_orphans()?;
         Ok(())
     }
-    pub fn build_table(&self, create: &CreateTable, uuid: u128) -> Result<TableDef> {
-        let mut def = table_def_from_ast(create, Some(&*self.inference))?;
+    fn inference_for(
+        &self,
+        functions: &BTreeMap<String, Arc<UserFunctionDef>>,
+    ) -> Arc<dyn ColumnTypeInference> {
+        if functions.is_empty() {
+            return Arc::clone(&self.inference);
+        }
+        let list: Vec<Arc<UserFunctionDef>> = functions.values().cloned().collect();
+        self.inference
+            .with_user_functions(&list)
+            .unwrap_or_else(|| Arc::clone(&self.inference))
+    }
+    fn build_table_with_functions(
+        &self,
+        create: &CreateTable,
+        uuid: u128,
+        functions: &BTreeMap<String, Arc<UserFunctionDef>>,
+    ) -> Result<TableDef> {
+        let inference = self.inference_for(functions);
+        let mut def = table_def_from_ast(create, Some(&*inference))?;
         def.storage = self.binder.bind(
             &def,
             create.storage.as_ref(),
@@ -833,6 +919,17 @@ impl AtomicCatalog {
         )?;
         def.storage.table_id = uuid;
         Ok(def)
+    }
+    pub fn build_table(&self, create: &CreateTable, uuid: u128) -> Result<TableDef> {
+        let functions = Arc::clone(
+            &self
+                .shared
+                .state
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .user_functions,
+        );
+        self.build_table_with_functions(create, uuid, &functions)
     }
     fn prepare(&self) -> Result<()> {
         if self.shared.metadata_rename_pending.load(Ordering::Acquire) {
@@ -1166,12 +1263,13 @@ impl AtomicCatalog {
                         .map(|&column| before.table.columns[column].name.clone())
                         .collect()
                 });
+        let inference = self.inference_for(&snapshot.state.user_functions);
         let mut applied = crate::alter_columns::apply_commands(
             &before.sql,
             &before.table.name,
             &keys,
             ColumnTypes {
-                inference: Some(&*self.inference),
+                inference: Some(&*inference),
             },
             commands,
         )?;
@@ -1182,7 +1280,7 @@ impl AtomicCatalog {
         let mut create = (**create).clone();
         let mut checked = create.clone();
         checked.name.name = before.table.name.clone();
-        let mut def = table_def_from_ast(&checked, Some(&*self.inference))?;
+        let mut def = table_def_from_ast(&checked, Some(&*inference))?;
         record_index_expressions(&mut create, &def);
         // Values under a new type cannot use summaries written with the old type.
         // This also covers indexes that read the changed column through an alias.
@@ -1670,6 +1768,92 @@ impl AtomicCatalog {
         }
         Ok(())
     }
+    /**
+     * Atomically persist a global SQL user-defined function under `user_defined/<name>.sql`.
+     *
+     * # Errors
+     *
+     * * `OBJECT_ALREADY_EXISTS` - a user-defined function with the same name already exists
+     *   and neither `OR REPLACE` nor `IF NOT EXISTS` was specified.
+     * * `IO_ERROR` - writing or syncing the metadata file failed.
+     */
+    pub fn create_user_function(&self, create: &CreateFunction) -> Result<UserFunctionDef> {
+        let _guard = self
+            .shared
+            .ddl
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.prepare()?;
+        let snapshot = self.plain_snapshot();
+        if let Some(existing) = snapshot.state.user_functions.get(&create.name) {
+            if create.if_not_exists {
+                return Ok((**existing).clone());
+            }
+            if !create.or_replace {
+                return Err(Error::new(
+                    ErrorCode::ObjectAlreadyExists,
+                    format!("Function {} already exists", create.name),
+                ));
+            }
+        }
+        let def = user_function_def(create);
+        let sync_error = write_atomic(&*self.files, &function_path(&def.name), &def.sql)?;
+        Arc::make_mut(
+            &mut Arc::make_mut(
+                &mut self
+                    .shared
+                    .state
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            )
+            .user_functions,
+        )
+        .insert(def.name.clone(), Arc::new(def.clone()));
+        sync_error.map_or(Ok(def), Err)
+    }
+
+    /**
+     * Remove a global SQL user-defined function from `user_defined/<name>.sql` and live state.
+     *
+     * # Errors
+     *
+     * * `UNKNOWN_FUNCTION` - no user-defined function has that name and `if_exists` is `false`.
+     * * `IO_ERROR` - removing or syncing the metadata entry failed.
+     */
+    pub fn drop_user_function(&self, name: &str, if_exists: bool) -> Result<()> {
+        let _guard = self
+            .shared
+            .ddl
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.prepare()?;
+        let snapshot = self.plain_snapshot();
+        if !snapshot.state.user_functions.contains_key(name) {
+            return if if_exists {
+                Ok(())
+            } else {
+                Err(Error::new(
+                    ErrorCode::UnknownFunction,
+                    format!("Unknown function {name}"),
+                ))
+            };
+        }
+        self.files.remove_file(&function_path(name))?;
+        let sync_error = self.files.sync_dir("user_defined").err();
+        Arc::make_mut(
+            &mut Arc::make_mut(
+                &mut self
+                    .shared
+                    .state
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            )
+            .user_functions,
+        )
+        .remove(name);
+        sync_error.map_or(Ok(()), Err)
+    }
+
     /** Publish a dictionary after validating its persistent source and UNIQUE key. */
     pub fn create_dictionary(
         &self,

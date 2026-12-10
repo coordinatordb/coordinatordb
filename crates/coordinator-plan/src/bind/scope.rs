@@ -713,6 +713,19 @@ pub struct ResolvedColumn {
  * # }
  * ```
  */
+/**
+ * Active parameter bindings while lowering the body of a global SQL user-defined
+ * scalar function. Unqualified identifiers resolve strictly against `params` (never
+ * leaking caller table columns), and `outer_row_width` preserves the caller's row width
+ * so nested lambdas place their parameters above any register captured in a bound argument.
+ */
+pub struct UdfFrame<'a> {
+    /** Declared parameter names paired with their caller-bound expressions. */
+    pub params: &'a [(&'a str, Bound)],
+    /** Register width of the caller's row; nested lambdas allocate parameters starting here. */
+    pub outer_row_width: usize,
+}
+
 pub struct Scope<'a> {
     /** The FROM-clause sources, each at its own register `base`. */
     pub sources: &'a [Source<'a>],
@@ -780,6 +793,8 @@ pub struct Scope<'a> {
     pub windowing: Option<&'a Windowing<'a>>,
     /** Set-returning collection, also available in WHERE where window calls are forbidden. */
     pub set_returning: Option<&'a Windowing<'a>>,
+    /** Active SQL user-defined function parameter bindings, when binding a UDF body. */
+    pub udf_frame: Option<&'a UdfFrame<'a>>,
 }
 
 /**
@@ -928,6 +943,7 @@ impl<'a> Scope<'a> {
             nondeterministic: None,
             windowing: None,
             set_returning: None,
+            udf_frame: None,
         }
     }
 
@@ -948,6 +964,7 @@ impl<'a> Scope<'a> {
             nondeterministic: None,
             windowing: None,
             set_returning: None,
+            udf_frame: None,
         }
     }
 
@@ -963,6 +980,7 @@ impl<'a> Scope<'a> {
             nondeterministic: None,
             windowing: None,
             set_returning: None,
+            udf_frame: None,
         }
     }
 
@@ -984,6 +1002,7 @@ impl<'a> Scope<'a> {
             nondeterministic: self.nondeterministic,
             windowing: self.windowing,
             set_returning: self.set_returning,
+            udf_frame: self.udf_frame,
         }
     }
 
@@ -1005,6 +1024,7 @@ impl<'a> Scope<'a> {
             nondeterministic: self.nondeterministic,
             windowing: None,
             set_returning: None,
+            udf_frame: self.udf_frame,
         }
     }
 
@@ -1020,6 +1040,7 @@ impl<'a> Scope<'a> {
             nondeterministic: self.nondeterministic,
             windowing: None,
             set_returning: self.set_returning,
+            udf_frame: self.udf_frame,
         }
     }
 
@@ -1087,6 +1108,9 @@ impl<'a> Scope<'a> {
      * in one place is what makes deep nesting under a grouping parent compose correctly.
      */
     pub(crate) fn outer_row_width_for_child(&self) -> usize {
+        if let Some(frame) = self.udf_frame {
+            return frame.outer_row_width;
+        }
         match self.grouping {
             Some(g) => g.subplan_outer_width.get(),
             None => self.total_width(),
@@ -1176,16 +1200,41 @@ impl<'a> Scope<'a> {
         table: Option<&str>,
         name: &str,
     ) -> Result<Option<Bound>> {
-        let Some(rc) = self.try_resolve_column(table, name)? else {
-            return Ok(None);
-        };
-        let expr = match table {
-            None => self
-                .coalesced_value(name)
-                .unwrap_or(EvalExpr::Column(rc.reg)),
-            Some(_) => EvalExpr::Column(rc.reg),
-        };
-        Ok(Some(Bound::new(expr, rc.data_type)))
+        if let Some(frame) = self.udf_frame {
+            if table.is_some() {
+                return Ok(None);
+            }
+            return Ok(frame
+                .params
+                .iter()
+                .find(|(param, _)| *param == name)
+                .map(|(_, bound)| bound.clone()));
+        }
+        if let Some(rc) = self.try_resolve_column(table, name)? {
+            let expr = match table {
+                None => self
+                    .coalesced_value(name)
+                    .unwrap_or(EvalExpr::Column(rc.reg)),
+                Some(_) => EvalExpr::Column(rc.reg),
+            };
+            return Ok(Some(Bound::new(expr, rc.data_type)));
+        }
+        // Nested lambdas inside a user-defined function body resolve their own parameters
+        // via `sources` above and fall back here to capture enclosing UDF parameters.
+        if table.is_none() {
+            let mut ancestor = self.parent;
+            while let Some(scope) = ancestor {
+                if let Some(frame) = scope.udf_frame {
+                    return Ok(frame
+                        .params
+                        .iter()
+                        .find(|(param, _)| *param == name)
+                        .map(|(_, bound)| bound.clone()));
+                }
+                ancestor = scope.parent;
+            }
+        }
+        Ok(None)
     }
 
     /**
@@ -2062,6 +2111,7 @@ mod tests {
             nondeterministic: None,
             windowing: None,
             set_returning: None,
+            udf_frame: None,
         }
     }
 

@@ -1,5 +1,6 @@
 /*! The built-in scalar, aggregate, window, and special-form function catalog. */
 
+use coordinator_catalog::UserFunctionDef;
 use coordinator_functions::{FUNCTION_NAMES, FunctionKind, FunctionName};
 use coordinator_types::{Result, Row, Value};
 
@@ -28,11 +29,15 @@ const COLUMNS: &[SystemColumn] = &[
         "String",
         "The original function name, if the function name is an alias.",
     ),
-    SystemColumn::new("create_statement", "String", "Obsolete."),
+    SystemColumn::new(
+        "create_statement",
+        "String",
+        "The CREATE FUNCTION statement for a user-defined function; empty for built-in functions.",
+    ),
     SystemColumn::new(
         "function_origin",
         "Enum8('System' = 0, 'SQLUserDefined' = 1, 'ExecutableUserDefined' = 2, 'WasmUserDefined' = 3)",
-        "Obsolete.",
+        "Origin of the function: System for built-in functions, SQLUserDefined for SQL user-defined functions.",
     ),
     SystemColumn::new(
         "summary",
@@ -102,17 +107,23 @@ impl SystemTable for Functions {
 
     fn objects<'c>(
         &self,
-        _ctx: &dyn SystemContext<'c>,
+        ctx: &dyn SystemContext<'c>,
         filter: &SystemFilter,
     ) -> Result<Vec<Object<'c>>> {
-        Ok(FUNCTION_NAMES
+        let mut out: Vec<Object<'c>> = FUNCTION_NAMES
             .iter()
             .filter(|function| {
                 function.kind != FunctionKind::Table
                     && filter.allows(NAME, function.name.as_bytes())
             })
             .map(Object::Function)
-            .collect())
+            .collect();
+        for function in ctx.catalog().user_functions()? {
+            if filter.allows(NAME, function.name.as_bytes()) {
+                out.push(Object::UserFunction(function));
+            }
+        }
+        Ok(out)
     }
 
     fn rows<'c>(
@@ -122,10 +133,11 @@ impl SystemTable for Functions {
         need: &Need,
         out: &mut Vec<Row>,
     ) -> Result<()> {
-        let Object::Function(function) = object else {
-            return Ok(());
-        };
-        out.push(row(function, need));
+        match object {
+            Object::Function(function) => out.push(row(function, need)),
+            Object::UserFunction(function) => out.push(user_row(function, need)),
+            _ => {}
+        }
         Ok(())
     }
 }
@@ -155,6 +167,28 @@ fn row(function: &'static FunctionName, need: &Need) -> Row {
         .put(|| string(docs.categories))
         .put(|| nullable_flag(docs.deterministic))
         .put(|| nullable_flag(docs.higher_order));
+    row.finish()
+}
+
+/** Materialize one metadata row for a SQL user-defined function. */
+fn user_row(function: &UserFunctionDef, need: &Need) -> Row {
+    let mut row = Cells::new(need);
+    row.put(|| string(&function.name))
+        .put(|| flag(false))
+        .put(|| flag(false))
+        .put(|| string(""))
+        .put(|| string(&function.sql))
+        .put(|| Value::Int64(1))
+        .put(|| string(""))
+        .put(|| string(""))
+        .put(|| string(""))
+        .put(|| string(""))
+        .put(|| string(""))
+        .put(|| string(""))
+        .put(|| string(""))
+        .put(|| string(""))
+        .put(|| Value::Null)
+        .put(|| Value::Null);
     row.finish()
 }
 

@@ -54,8 +54,8 @@ mod expr;
 mod query;
 
 pub use ddl::{
-    TypedColumn, format_create_dictionary, format_create_table, format_create_view,
-    format_storage_clause,
+    TypedColumn, format_create_dictionary, format_create_function, format_create_table,
+    format_create_view, format_storage_clause,
 };
 
 use coordinator_types::{DataType, TextStyle, Value, write_quoted, write_text};
@@ -100,6 +100,9 @@ pub fn format_statement(stmt: &Statement, layout: Layout) -> Option<String> {
         Statement::CreateView(view) => w.create_view(view, None),
         Statement::CreateDictionary(create) => {
             return Some(format_create_dictionary(create, layout));
+        }
+        Statement::CreateFunction(create) => {
+            return Some(format_create_function(create, layout));
         }
         Statement::CreateDatabase(database) => {
             w.push("CREATE DATABASE ");

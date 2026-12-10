@@ -109,7 +109,7 @@ pub(crate) fn system_ddl(stmt: &Statement, catalog: &CatalogSnapshot) -> Option<
         }
         Statement::Drop(drop)
             if !drop.temporary
-                && drop.kind != DropKind::Index
+                && !matches!(drop.kind, DropKind::Index | DropKind::Function)
                 && in_system(&drop.name)
                 && lookup(&drop.name.name).is_some() =>
         {
@@ -125,6 +125,7 @@ pub(crate) fn system_ddl(stmt: &Statement, catalog: &CatalogSnapshot) -> Option<
                 DropKind::Dictionary => {
                     Some(Err(missing(ErrorCode::UnknownDictionary, "dictionary")))
                 }
+                DropKind::Function => None,
             }
         }
         Statement::ChangeTable(at) if in_system(&at.name) && lookup(&at.name.name).is_some() => {

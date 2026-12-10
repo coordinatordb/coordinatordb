@@ -16,9 +16,11 @@ pub(crate) mod operators;
 pub mod scope;
 pub(crate) mod subcolumn;
 pub mod typed;
+pub(crate) mod user_function;
 
 pub use column_type::ColumnTypeBinder;
 pub(crate) use expr::{bind_condition, builds_tuple, ordinal_literal, term_sort_key};
 pub use expr::{bind_expr, bind_typed, function_is_aggregate};
 pub use scope::{Coalesced, Grouping, ResolvedColumn, Scope, Source, Windowing};
 pub use typed::Bound;
+pub use user_function::{find_dependent_user_functions, validate_user_function};

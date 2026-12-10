@@ -112,6 +112,21 @@ pub trait ColumnTypeInference: Send + Sync {
      */
     fn check_aggregate_states(&self, ty: &DataType) -> Result<()>;
 
+    /**
+     * Return a binder that also resolves the supplied user-defined SQL functions.
+     *
+     * Catalog implementations call this when building or recovering table definitions
+     * whose column expressions (`DEFAULT`, `ALIAS`, `REALIZED`, index keys) may invoke
+     * user-defined functions. Test stubs that do not bind user functions may keep the
+     * default `None`.
+     */
+    fn with_user_functions(
+        &self,
+        _functions: &[std::sync::Arc<UserFunctionDef>],
+    ) -> Option<std::sync::Arc<dyn ColumnTypeInference>> {
+        None
+    }
+
     /** Test whether dropping a table qualifier preserves this reference's exact binding. */
     fn same_index_reference(&self, _: &TableDef, _: &Expr, _: &Expr) -> Result<bool> {
         Ok(false)
@@ -494,5 +509,18 @@ pub struct ViewDef {
     pub uuid: u128,
     pub name: String,
     /** The header schema records the creation-session database, independent of its owner. */
+    pub sql: String,
+}
+
+/** A global SQL user-defined scalar function stored in the catalog. */
+#[derive(Debug, Clone)]
+pub struct UserFunctionDef {
+    /** Exact case-sensitive function name. */
+    pub name: String,
+    /** Declared parameter names in positional order; unique. */
+    pub parameters: Vec<String>,
+    /** Pre-parsed scalar expression body evaluated against `parameters`. */
+    pub body: Expr,
+    /** Canonical single-line `CREATE FUNCTION ...` text for metadata and introspection. */
     pub sql: String,
 }

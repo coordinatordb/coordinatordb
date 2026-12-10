@@ -220,7 +220,8 @@ impl SystemTable for Columns {
             | Object::Error(_)
             | Object::Process(_)
             | Object::Format(_)
-            | Object::Function(_) => Ok(()),
+            | Object::Function(_)
+            | Object::UserFunction(_) => Ok(()),
         }
     }
 }

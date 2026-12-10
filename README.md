@@ -53,6 +53,14 @@ For supported platforms, options, and manual downloads, see the [installation pa
 
 The documentation contains a complete [SQL reference](https://coordinatordb.com/docs/sql), including [statements](https://coordinatordb.com/docs/sql/statements), [data types](https://coordinatordb.com/docs/sql/data-types), [functions](https://coordinatordb.com/docs/sql/functions), and [system tables](https://coordinatordb.com/docs/sql/system-tables).
 
+Reusable server-wide scalar SQL functions can be defined with `CREATE [OR REPLACE] FUNCTION`, inspected via `SHOW CREATE FUNCTION`, `EXISTS FUNCTION`, and `system.sql_functions` (`function_origin = 'SQLUserDefined'`), and removed with `DROP FUNCTION`:
+
+```sql
+CREATE FUNCTION double_array AS (arr) -> array_map(x -> x * 2, arr);
+SELECT double_array([1, 2, 3]);
+SELECT function_name, create_statement FROM system.sql_functions WHERE function_origin = 'SQLUserDefined';
+```
+
 ## Development
 
 Building from source requires a Rust toolchain supporting the Rust 2024 edition (`cargo` and `rustc`), along with Node.js and npm for the embedded Playground frontend. On a fresh checkout, install the frontend dependencies with `npm --prefix crates/coordinator-playground/web ci`, then run `./scripts/build.sh` to bundle the Playground assets and compile the release binary at `target/release/coordinator-db`. Run `cargo test --workspace` to verify changes across all crates.

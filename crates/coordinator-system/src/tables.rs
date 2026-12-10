@@ -309,7 +309,8 @@ impl SystemTable for Tables {
             | Object::Error(_)
             | Object::Process(_)
             | Object::Format(_)
-            | Object::Function(_) => return Ok(()),
+            | Object::Function(_)
+            | Object::UserFunction(_) => return Ok(()),
         };
         out.push(row);
         Ok(())
@@ -585,6 +586,7 @@ pub fn create_query_of<'c>(
         Object::Function(_) => Err(Error::internal(
             "function metadata has no CREATE TABLE statement",
         )),
+        Object::UserFunction(function) => Ok(function.sql.clone()),
         Object::Database(database) => {
             let name = quote_identifier(database.name());
             Ok(match layout {

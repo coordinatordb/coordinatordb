@@ -147,6 +147,7 @@ impl LambdaBinder for CallBinder<'_, '_, '_, '_, '_> {
             nondeterministic: self.scope.nondeterministic,
             windowing: None,
             set_returning: None,
+            udf_frame: None,
         };
         let mut bound = bind_typed(&scope, self.ctx, body)?;
         let (captures, deterministic) = facts(&bound.expr, base);

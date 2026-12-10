@@ -119,7 +119,8 @@ impl SqlEngine {
                 | Object::Node(_)
                 | Object::Process(_)
                 | Object::Format(_)
-                | Object::Function(_) => {
+                | Object::Function(_)
+                | Object::UserFunction(_) => {
                     unreachable!("a name finds a table, a view, or a system table")
                 }
             };
@@ -163,6 +164,19 @@ impl SqlEngine {
      */
     pub(crate) fn exec_show_create(&mut self, object: &ObjectRef) -> Result<Option<QueryResult>> {
         let catalog = self.snapshot.clone();
+        if object.kind == ObjectKind::Function {
+            let definition = catalog.user_function(&object.name.name)?.ok_or_else(|| {
+                Error::new(
+                    ErrorCode::UnknownFunction,
+                    format!("Unknown function {}", object.name.name),
+                )
+            })?;
+            return Ok(Some(single_value(
+                "statement",
+                DataType::String,
+                Value::string(&definition.sql),
+            )));
+        }
         if object.kind == ObjectKind::Dictionary {
             let db = match &object.name.schema {
                 Some(schema) => catalog.resolve_database(schema).ok_or_else(|| {
@@ -208,7 +222,7 @@ impl SqlEngine {
             )));
         }
         let found = match object.kind {
-            ObjectKind::Dictionary => unreachable!("handled above"),
+            ObjectKind::Dictionary | ObjectKind::Function => unreachable!("handled above"),
             ObjectKind::Database => Object::Database(listed_database(&catalog, &object.name.name)?),
             ObjectKind::Table | ObjectKind::View => {
                 let lookup = if object.temporary {
@@ -273,6 +287,7 @@ impl SqlEngine {
     pub(crate) fn exec_exists(&mut self, object: &ObjectRef) -> Result<Option<QueryResult>> {
         let catalog = self.snapshot.clone();
         let exists = match object.kind {
+            ObjectKind::Function => catalog.user_function(&object.name.name)?.is_some(),
             ObjectKind::Dictionary => {
                 let db = match &object.name.schema {
                     Some(schema) => catalog.resolve_database(schema),
@@ -316,7 +331,7 @@ impl SqlEngine {
                     None
                 };
                 match object.kind {
-                    ObjectKind::Dictionary => unreachable!("handled above"),
+                    ObjectKind::Dictionary | ObjectKind::Function => unreachable!("handled above"),
                     ObjectKind::View => matches!(found, Some(Object::View { .. })),
                     _ => found.is_some(),
                 }

@@ -2,9 +2,10 @@
 
 use crate::ast_ddl::{
     ChangeCommand, ChangeTable, CodecSpec, ColumnConstraint, ColumnConstraintKind, ColumnDef,
-    ColumnPosition, CreateIndex, CreateTable, CreateTableBody, CreateView, DefaultValue, DropKind,
-    EngineSpec, IndexDeclaration, IndexType, IndexedColumn, IndexedColumnTarget, Setting,
-    StorageClause, StorageKey, TableConstraint, TableConstraintKind, TtlAction, TtlRule,
+    ColumnPosition, CreateFunction, CreateIndex, CreateTable, CreateTableBody, CreateView,
+    DefaultValue, DropKind, EngineSpec, IndexDeclaration, IndexType, IndexedColumn,
+    IndexedColumnTarget, Setting, StorageClause, StorageKey, TableConstraint, TableConstraintKind,
+    TtlAction, TtlRule,
 };
 use crate::ast_expr::{Expr, Literal, UnaryOp};
 use crate::ast_select::SortOrder;
@@ -41,10 +42,50 @@ impl<'a> Parser<'a> {
      */
     pub(crate) fn parse_create(&mut self) -> Result<Statement> {
         self.expect_kw(Keyword::Create)?;
+        let or_replace = if self.eat_kw(Keyword::Or) {
+            self.expect_kw(Keyword::Replace)?;
+            true
+        } else {
+            false
+        };
         if self.check_kw(Keyword::Temp) {
             return self.error("expected TEMPORARY");
         }
         let temp = self.eat_kw(Keyword::Temporary);
+
+        if self.at_ident_eq("function") {
+            if temp {
+                return self.error("A function cannot be temporary");
+            }
+            self.bump();
+            let if_not_exists = self.parse_if_not_exists()?;
+            if or_replace && if_not_exists {
+                return self.error("OR REPLACE and IF NOT EXISTS cannot be used together");
+            }
+            let name = self.parse_ident()?;
+            if self.check(&TokenKind::Dot) {
+                return self.error("Function names cannot be qualified with a database");
+            }
+            self.expect_kw(Keyword::As)?;
+            let expr = self.parse_expr()?;
+            let Expr::Lambda { parameters, body } = &expr else {
+                return Err(Error::new(
+                    ErrorCode::SyntaxError,
+                    "CREATE FUNCTION requires a lambda expression: (params) -> expr",
+                ));
+            };
+            return Ok(Statement::CreateFunction(Box::new(CreateFunction {
+                or_replace,
+                if_not_exists,
+                name,
+                parameters: parameters.clone(),
+                body: body.clone(),
+            })));
+        }
+
+        if or_replace {
+            return self.error("OR REPLACE is only supported for CREATE FUNCTION");
+        }
 
         if self.eat_kw(Keyword::Database) {
             if temp {
@@ -1308,10 +1349,16 @@ impl<'a> Parser<'a> {
             DropKind::Index
         } else if self.eat_kw(Keyword::View) {
             DropKind::View
+        } else if self.at_ident_eq("function") {
+            if temporary {
+                return self.error("A function cannot be temporary");
+            }
+            self.bump();
+            DropKind::Function
         } else if self.check_kw(Keyword::Trigger) {
-            return self.error("expected TABLE, VIEW or INDEX after DROP");
+            return self.error("expected TABLE, VIEW, INDEX or FUNCTION after DROP");
         } else {
-            return self.error("expected TABLE, INDEX, VIEW or TRIGGER after DROP");
+            return self.error("expected TABLE, INDEX, VIEW, DICTIONARY or FUNCTION after DROP");
         };
         let if_exists = if self.eat_kw(Keyword::If) {
             self.expect_kw(Keyword::Exists)?;
@@ -1319,7 +1366,15 @@ impl<'a> Parser<'a> {
         } else {
             false
         };
-        let name = self.parse_qualified_name()?;
+        let name = if kind == DropKind::Function {
+            let ident = self.parse_ident()?;
+            if self.check(&TokenKind::Dot) {
+                return self.error("Function names cannot be qualified with a database");
+            }
+            crate::ast_stmt::QualifiedName::bare(ident)
+        } else {
+            self.parse_qualified_name()?
+        };
         let table = if kind == DropKind::Index {
             self.expect_kw(Keyword::On)?;
             Some(self.parse_qualified_name()?)

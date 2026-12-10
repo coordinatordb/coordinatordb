@@ -7,6 +7,7 @@ navigation:
   order: 137
   label: "Functions"
 related:
+  - ../statements/create-function.mdx
   - ../system-tables/sql-functions.mdx
   - ../system-tables/source-functions.mdx
   - ../data-types/index.mdx
@@ -126,6 +127,17 @@ To read the final value from a single state without grouping, call the scalar fu
 Most scalar functions propagate `NULL`: if any argument is `NULL`, the call returns `NULL` with a `Nullable` output type. Functions built specifically for `NULL` handling (`is_null`, `is_not_null`, `is_zero_or_null`, `coalesce`, `ifNull`, `nullIf`, `assume_not_null`, and `to_nullable`) inspect `NULL` directly instead of propagating it.
 
 Most aggregate functions skip rows where a `Nullable` argument is `NULL` and return `NULL` when every row in a group is `NULL`. `count()` and `count(*)` count all rows regardless of `NULL` values.
+
+## User-defined SQL functions
+
+In addition to built-in functions, you can register persistent server-wide scalar SQL functions with [`CREATE FUNCTION`](../statements/create-function.mdx) using lambda syntax:
+
+```sql
+CREATE FUNCTION double_array AS (arr) -> array_map(x -> x * 2, arr);
+SELECT double_array([1, 2, 3]);
+```
+
+User-defined functions are case-sensitive, cannot shadow built-in functions, and appear alongside built-in functions in [`system.sql_functions`](../system-tables/sql-functions.mdx) with `function_origin = 'SQLUserDefined'`.
 
 ## Inspecting registered functions
 

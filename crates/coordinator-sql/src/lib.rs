@@ -33,8 +33,9 @@ pub use ast_select::*;
 pub use ast_stmt::*;
 pub use format::{
     Layout, TypedColumn, back_quote, format_change_command, format_column_def,
-    format_create_dictionary, format_create_table, format_create_view, format_expr, format_number,
-    format_select, format_statement, format_storage_clause, quote_identifier, quote_string,
+    format_create_dictionary, format_create_function, format_create_table, format_create_view,
+    format_expr, format_number, format_select, format_statement, format_storage_clause,
+    quote_identifier, quote_string,
 };
 pub use keyword::Keyword;
 pub use normalized::{

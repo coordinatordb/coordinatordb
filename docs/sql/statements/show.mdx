@@ -7,6 +7,7 @@ navigation:
   order: 85
   label: "SHOW"
 related:
+  - ./create-function.mdx
   - ./describe.mdx
   - ./exists.mdx
   - ../system-tables/database-catalog.mdx
@@ -98,6 +99,16 @@ ENGINE = Atomic
 ```
 :::
 
+```sql
+SHOW CREATE FUNCTION double_array;
+```
+
+::: sql-output DDL Output
+```sql
+CREATE FUNCTION double_array AS (arr) -> array_map(x -> x * 2, arr)
+```
+:::
+
 ## Syntax
 
 ```sql
@@ -106,6 +117,7 @@ SHOW TABLES [{FROM | IN} database] [[NOT] LIKE 'pattern'] [LIMIT n]
 SHOW TEMPORARY TABLES [[NOT] LIKE 'pattern'] [LIMIT n]
 SHOW CREATE [TEMPORARY] [TABLE | VIEW] [database.]name
 SHOW CREATE DICTIONARY [database.]name
+SHOW CREATE FUNCTION name
 SHOW CREATE DATABASE name
 ```
 
@@ -115,5 +127,6 @@ SHOW CREATE DATABASE name
 - `SHOW TEMPORARY TABLES` lists only session-local temporary tables and cannot be combined with `FROM` or `IN`.
 - `[NOT] LIKE` accepts only a string literal pattern, not a general expression.
 - `SHOW CREATE` returns the canonical statement stored in the catalog, including bound engine clauses, sorting keys, indexes, projections, TTL rules, and settings.
-- `SHOW CREATE [TABLE]` also matches views and system tables. `SHOW CREATE TEMPORARY DICTIONARY` is not supported because dictionaries are always persistent.
+- `SHOW CREATE [TABLE]` also matches views and system tables. `SHOW CREATE TEMPORARY DICTIONARY` and `SHOW CREATE TEMPORARY FUNCTION` are not supported because dictionaries and user-defined functions are always persistent.
+- `SHOW CREATE FUNCTION` prints the canonical single-line `CREATE FUNCTION` definition for a user-defined function, or fails with `UNKNOWN_FUNCTION` if it does not exist.
 - `SHOW` statements are read-only and work over HTTP `GET /?query=...`.

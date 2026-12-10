@@ -357,6 +357,19 @@ impl FunctionRegistry {
     }
 
     /**
+     * Whether `name` collides with any built-in function: scalar, aggregate (including
+     * combinator suffixes such as `sumState` or `countIf`), window, table function, or
+     * special form (`if`, `coalesce`, `CAST`, ...). Used by `CREATE FUNCTION` so a
+     * user-defined SQL function can never shadow a built-in.
+     */
+    pub fn is_builtin_name(&self, name: &str) -> bool {
+        let key = function_key(name);
+        crate::names::canonical_function_name(name).is_some()
+            || self.is_known(name)
+            || self.tables.contains_key(key.as_ref())
+    }
+
+    /**
      * Check the aggregate functions the type `ty` names, at any depth
      * when it builds such a type: an `AggregateFunction(f, T...)` must name an aggregate
      * `f` of this registry that takes the arguments `T...`, and a

@@ -1144,6 +1144,7 @@ pub(crate) fn derived_schema_with(
                 nondeterministic: None,
                 windowing: None,
                 set_returning: None,
+                udf_frame: None,
             };
             let mut out = Vec::new();
             for col in columns {
@@ -1474,6 +1475,7 @@ fn build_subjoin(
         nondeterministic: None,
         windowing: None,
         set_returning: None,
+        udf_frame: None,
     };
 
     let mut local_next = 0usize;

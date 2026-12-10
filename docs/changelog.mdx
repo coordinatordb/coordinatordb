@@ -20,6 +20,26 @@ related:
 
 Track new releases, query engine optimizations, SQL language additions, storage improvements, and bug fixes across CoordinatorDB.
 
+<Update label="December 10, 2026" description="v0.2.0" tags={["SQL", "Engine", "Catalog", "Cluster"]}>
+  ## Global SQL user-defined scalar functions
+
+  You can now define reusable server-wide scalar SQL functions with lambda syntax, inspect them through `SHOW CREATE FUNCTION`, `EXISTS FUNCTION`, and `system.sql_functions`, and drop or replace them cleanly.
+
+  ```sql
+  CREATE FUNCTION double_array AS (arr) -> array_map(x -> x * 2, arr);
+  SELECT double_array([1, 2, 3]);
+  SELECT function_name, function_origin, create_statement
+  FROM system.sql_functions
+  WHERE function_origin = 'SQLUserDefined';
+  ```
+
+  - **SQL DDL & introspection:** Added `CREATE [OR REPLACE] FUNCTION [IF NOT EXISTS] name AS (params) -> expr`, `DROP FUNCTION [IF EXISTS] name`, `SHOW CREATE FUNCTION name`, and `EXISTS FUNCTION name`.
+  - **System catalog visibility:** Exposed user-defined SQL functions in `system.sql_functions` with `function_origin = 'SQLUserDefined'`, canonical `create_statement`, `is_aggregate_or_window = 0`, and `name_is_case_insensitive = 0`.
+  - **Durable storage & recovery:** Persisted global definitions atomically under `user_defined/<name>.sql` inside `system-head.cdb`, loading them before tables so column `DEFAULT`/`ALIAS`/`REALIZED` expressions resolve user-defined functions across restarts.
+  - **Scoped vectorized binding & validation:** Bound arguments once in the caller's scope via `UdfFrame` (preserving single-pass aggregate collection, constant folding, block execution, and capture-free nested lambdas), and enforced built-in collision, parameter scope, recursion cycle, and dependency checks.
+  - **Cluster DDL routing:** Broadcast `CREATE FUNCTION` and `DROP FUNCTION` across cluster nodes via `RoutePlan::DdlBroadcast`.
+</Update>
+
 <Update label="December 10, 2026" description="v0.1.9" tags={["Fixes", "Engine", "Storage", "SQL", "Playground"]}>
   ## Engine, storage, cluster, and SQL correctness hardening
 

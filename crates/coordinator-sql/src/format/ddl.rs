@@ -11,9 +11,9 @@
 use super::{Layout, Writer, back_quote, quote_identifier, type_text};
 use crate::ast_ddl::{
     ChangeCommand, CodecSpec, ColumnConstraint, ColumnConstraintKind, ColumnDef, ColumnPosition,
-    CreateTable, CreateTableBody, CreateView, DefaultValue, ForeignKey, IndexedColumn,
-    IndexedColumnTarget, ReferentialAction, StorageClause, StorageKey, TableConstraint,
-    TableConstraintKind, TtlAction, TtlRule,
+    CreateFunction, CreateTable, CreateTableBody, CreateView, DefaultValue, ForeignKey,
+    IndexedColumn, IndexedColumnTarget, ReferentialAction, StorageClause, StorageKey,
+    TableConstraint, TableConstraintKind, TtlAction, TtlRule,
 };
 use crate::ast_expr::Expr;
 use crate::ast_select::SortOrder;
@@ -55,6 +55,36 @@ pub struct TypedColumn {
  * );
  * ```
  */
+/**
+ * Format a `CREATE [OR REPLACE] FUNCTION` statement in canonical SQL syntax.
+ *
+ * Parameters are always written in parentheses (`() -> ...`, `(x) -> ...`, `(a, b) -> ...`)
+ * so persisted definitions, `SHOW CREATE FUNCTION`, and `system.sql_functions.create_statement`
+ * share one unambiguous representation.
+ */
+pub fn format_create_function(create: &CreateFunction, layout: Layout) -> String {
+    let mut w = Writer::new(layout);
+    w.push(if create.or_replace {
+        "CREATE OR REPLACE FUNCTION "
+    } else {
+        "CREATE FUNCTION "
+    });
+    if create.if_not_exists {
+        w.push("IF NOT EXISTS ");
+    }
+    w.push(&quote_identifier(&create.name));
+    w.push(" AS (");
+    for (i, param) in create.parameters.iter().enumerate() {
+        if i > 0 {
+            w.push(", ");
+        }
+        w.push(&quote_identifier(param));
+    }
+    w.push(") -> ");
+    w.expr(&create.body, false);
+    w.finish()
+}
+
 /** Format one persistent dictionary definition. */
 pub fn format_create_dictionary(create: &crate::CreateDictionary, layout: Layout) -> String {
     let mut w = Writer::new(layout);

@@ -1,4 +1,12 @@
 # Changelog
+## 0.1.10 (2026-12-10)
+
+### Features
+
+#### Global SQL user-defined scalar functions
+
+Added `CREATE [OR REPLACE] FUNCTION [IF NOT EXISTS] name AS (params) -> expr`, `DROP FUNCTION [IF EXISTS] name`, `SHOW CREATE FUNCTION`, `EXISTS FUNCTION`, durable `user_defined/*.sql` catalog persistence, `system.sql_functions` integration, scoped vectorized binding, and cluster DDL broadcast.
+
 ## 0.1.9 (2026-12-10)
 
 ### Fixes

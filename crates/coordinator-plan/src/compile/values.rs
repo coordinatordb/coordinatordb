@@ -118,6 +118,7 @@ fn bind_values_rows_scoped(
         nondeterministic: nondet_out,
         windowing: None,
         set_returning: None,
+        udf_frame: None,
     };
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {

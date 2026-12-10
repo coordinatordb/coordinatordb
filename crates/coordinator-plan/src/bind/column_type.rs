@@ -13,7 +13,8 @@
 use std::sync::Arc;
 
 use coordinator_catalog::{
-    CatalogSnapshot, ColumnExpression, ColumnTypeInference, TableDef, expr_references_column,
+    CatalogSnapshot, ColumnExpression, ColumnTypeInference, TableDef, UserFunctionDef,
+    expr_references_column,
 };
 use coordinator_functions::FunctionRegistry;
 use coordinator_sql::Expr;
@@ -156,5 +157,15 @@ impl ColumnTypeInference for ColumnTypeBinder {
 
     fn check_aggregate_states(&self, ty: &DataType) -> Result<()> {
         self.registry.check_state_type(ty)
+    }
+
+    fn with_user_functions(
+        &self,
+        functions: &[Arc<UserFunctionDef>],
+    ) -> Option<Arc<dyn ColumnTypeInference>> {
+        Some(Arc::new(ColumnTypeBinder {
+            registry: Arc::clone(&self.registry),
+            catalog: CatalogSnapshot::with_user_functions(functions),
+        }))
     }
 }

@@ -174,7 +174,17 @@ pub(crate) fn classify_statement(
                 })
             }
         }
+        Statement::CreateFunction(_) => Ok(RoutePlan::DdlBroadcast {
+            invalidate: CacheInvalidation::None,
+            created_table: None,
+        }),
         Statement::Drop(drop) => {
+            if drop.kind == DropKind::Function {
+                return Ok(RoutePlan::DdlBroadcast {
+                    invalidate: CacheInvalidation::None,
+                    created_table: None,
+                });
+            }
             if drop.temporary || is_local_object(&drop.name, current_db, &is_temp) {
                 return Ok(RoutePlan::LocalOnly);
             }

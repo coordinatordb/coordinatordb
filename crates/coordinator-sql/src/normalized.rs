@@ -105,7 +105,8 @@ pub fn query_kind(statement: &Statement) -> &'static str {
         | Statement::CreateTable(_)
         | Statement::CreateIndex(_)
         | Statement::CreateView(_)
-        | Statement::CreateDictionary(_) => "Create",
+        | Statement::CreateDictionary(_)
+        | Statement::CreateFunction(_) => "Create",
         Statement::DropDatabase(_) | Statement::Drop(_) => "Drop",
         Statement::RenameTable { .. } => "Rename",
         Statement::ChangeTable(_) => "Change",

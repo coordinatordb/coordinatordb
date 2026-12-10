@@ -1000,6 +1000,12 @@ fn bind_function(
     if let Some(bound) = try_special_form(scope, ctx, &lname, distinct, args, filter, over_some)? {
         return Ok(bound);
     }
+    let catalog = ctx.catalog;
+    if let Some(udf) = catalog.user_function(name)? {
+        return crate::bind::user_function::bind_user_function(
+            scope, ctx, udf, params, distinct, args, filter, over,
+        );
+    }
     if let Some(over) = over {
         // A window call (`f(...) OVER (...)`): the window binder maps the name to its
         // WindowFuncKind (aggregate, ranking, offset, or value function), resolves the

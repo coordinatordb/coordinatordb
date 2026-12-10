@@ -4,7 +4,8 @@
  */
 
 use crate::ast_ddl::{
-    ChangeTable, CreateDictionary, CreateIndex, CreateTable, CreateView, Drop, Setting,
+    ChangeTable, CreateDictionary, CreateFunction, CreateIndex, CreateTable, CreateView, Drop,
+    Setting,
 };
 use crate::ast_dml::{Delete, Insert, Update};
 use crate::ast_expr::Expr;
@@ -108,7 +109,9 @@ pub enum Statement {
     CreateView(Box<CreateView>),
     /** `CREATE DICTIONARY`. */
     CreateDictionary(CreateDictionary),
-    /** `DROP {TABLE|INDEX|VIEW|TRIGGER}`. */
+    /** `CREATE [OR REPLACE] FUNCTION`. */
+    CreateFunction(Box<CreateFunction>),
+    /** `DROP {TABLE|INDEX|VIEW|DICTIONARY|FUNCTION}`. */
     Drop(Drop),
     /** `CHANGE TABLE`. */
     ChangeTable(Box<ChangeTable>),
@@ -243,6 +246,8 @@ pub enum ObjectKind {
     Dictionary,
     /** `DATABASE`. */
     Database,
+    /** `FUNCTION`: a user-defined SQL function. */
+    Function,
 }
 
 /** What a `SYSTEM` statement does. */

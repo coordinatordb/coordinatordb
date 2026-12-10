@@ -119,6 +119,10 @@ impl SqlEngine {
                 self.refresh_snapshot();
                 Ok(None)
             }
+            Statement::CreateFunction(create) => {
+                self.create_function(create)?;
+                Ok(None)
+            }
             Statement::CreateIndex(create) => {
                 self.create_index(create)?;
                 Ok(None)
@@ -214,6 +218,11 @@ impl SqlEngine {
                 check(Privilege::Create, &create.name)?;
                 check(Privilege::Select, &create.source)?;
             }
+            Statement::CreateFunction(create) => self.statement_access().check_statement(
+                Privilege::Create,
+                &self.current_name,
+                &create.name,
+            )?,
             Statement::CreateIndex(create) => check(Privilege::Create, &create.table)?,
             Statement::CreateDatabase(create) => self.statement_access().check_statement(
                 Privilege::Create,
@@ -225,7 +234,15 @@ impl SqlEngine {
                     .check_statement(Privilege::Drop, &drop.name, &drop.name)?
             }
             Statement::Drop(drop) => {
-                check(Privilege::Drop, drop.table.as_ref().unwrap_or(&drop.name))?
+                if drop.kind == coordinator_sql::DropKind::Function {
+                    self.statement_access().check_statement(
+                        Privilege::Drop,
+                        &self.current_name,
+                        &drop.name.name,
+                    )?;
+                } else {
+                    check(Privilege::Drop, drop.table.as_ref().unwrap_or(&drop.name))?;
+                }
             }
             Statement::RenameTable { from, to } => {
                 check(Privilege::Change, from)?;

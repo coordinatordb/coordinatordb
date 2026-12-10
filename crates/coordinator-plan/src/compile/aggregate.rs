@@ -1139,6 +1139,7 @@ fn bind_grouped_output(
         // resolve group keys and aggregate results) and appends its result column.
         windowing: Some(&windowing),
         set_returning: None,
+        udf_frame: None,
     };
 
     let mut out = OutputColumns::default();

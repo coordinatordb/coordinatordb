@@ -1,5 +1,5 @@
 /*! Read-only catalog snapshots used by planning, execution, and system tables. */
-use crate::{DictionaryDef, IndexDef, TableDef, ViewDef};
+use crate::{DictionaryDef, IndexDef, TableDef, UserFunctionDef, ViewDef};
 use coordinator_types::{DatabaseId, DatabaseInfo, Result};
 use std::path::Path;
 
@@ -56,6 +56,14 @@ pub trait Catalog {
         Ok(Vec::new())
     }
     fn indexes_on_in(&self, _database: DatabaseId, _table: &str) -> Result<Vec<&IndexDef>> {
+        Ok(Vec::new())
+    }
+    /** Look up one global SQL user-defined function by exact case-sensitive name. */
+    fn user_function(&self, _name: &str) -> Result<Option<&UserFunctionDef>> {
+        Ok(None)
+    }
+    /** List all global SQL user-defined functions in name order. */
+    fn user_functions(&self) -> Result<Vec<&UserFunctionDef>> {
         Ok(Vec::new())
     }
 }
