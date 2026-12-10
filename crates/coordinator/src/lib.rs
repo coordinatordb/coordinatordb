@@ -27,11 +27,11 @@
 
 pub use coordinator_engine::{
     ClientHistoryConfig, ClientInfo, ConnectionSource, EngineConfig, INTERFACE_HTTP, INTERFACE_TCP,
-    MAX_CLIENT_HISTORY_ENTRIES, MIN_CLIENT_HISTORY_FLUSH_INTERVAL_MS, Privilege, QUERY_SETTINGS,
-    QueryCancellation, QueryId, QueryStream, ScheduledHandle, SelectAccess, ServerContext,
-    StatementPrefix, StreamBatch, StreamBlock, StreamMetadata, SystemConnection,
-    format_options_with_settings, is_query_setting, parse_query_setting, schedule_periodic,
-    thread_id,
+    MAX_CLIENT_HISTORY_ENTRIES, MIN_CLIENT_HISTORY_FLUSH_INTERVAL_MS, NodeSource, Privilege,
+    QUERY_SETTINGS, QueryCancellation, QueryId, QueryStream, ScheduledHandle, SelectAccess,
+    ServerContext, StatementPrefix, StreamBatch, StreamBlock, StreamMetadata, SystemConnection,
+    SystemNode, format_options_with_settings, is_query_setting, parse_query_setting,
+    schedule_periodic, thread_id,
 };
 pub use coordinator_fileformat::options::{
     ArrowCompression, FormatOptions, MessagePackUuidFormat, ParquetCompression, RegexpValueFormat,
@@ -59,8 +59,8 @@ impl Connection {
      * Open or create a database directory and load its database and table metadata.
      *
      * Metadata and table data are stored inside rolling 1 GiB `data-N.cdb`
-     * container files (`data-1.cdb`, `data-2.cdb`, ...). The process holds
-     * an exclusive OS lock on `data-1.cdb` while any connection uses the database.
+     * container files (`<db>-head.cdb` and `<db>-data-N.cdb`). The process holds
+     * an exclusive OS lock on `system-head.cdb` while any connection uses the database.
      *
      * # Errors
      *
@@ -447,5 +447,15 @@ impl Connection {
     ) -> Result<usize> {
         self.engine
             .append_client_history(user, commands, recorded_at)
+    }
+
+    /** Return the session's currently selected SQL database name. */
+    pub fn current_database(&self) -> &str {
+        self.engine.current_database()
+    }
+
+    /** Return whether a session-local temporary table or view named `name` exists. */
+    pub fn has_temporary_object(&self, name: &str) -> bool {
+        self.engine.has_temporary_object(name)
     }
 }

@@ -430,6 +430,12 @@ impl FileStore for FaultFiles {
         self.fault.tick()?;
         self.inner.sync_dir(path)
     }
+    fn assign_path_owner(&self, path: &str, db_prefix: &str) -> Result<()> {
+        self.inner.assign_path_owner(path, db_prefix)
+    }
+    fn path_owner(&self, path: &str) -> Option<String> {
+        self.inner.path_owner(path)
+    }
 }
 struct Directory(PathBuf);
 impl Directory {

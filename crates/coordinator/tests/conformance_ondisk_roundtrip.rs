@@ -213,7 +213,7 @@ fn ordered_projection_uses_addresses_for_ranges_and_bounded_sorts() {
     exec(&mut db, "SYSTEM STOP MERGES t");
     exec(
         &mut db,
-        "INSERT INTO t SELECT number, 65535 - int_div(number, 2) FROM numbers(16384)",
+        "INSERT INTO t SELECT number, 65535 - CAST(floor(number / 2) AS UInt64) FROM numbers(16384)",
     );
 
     let bounded = "SELECT id FROM t ORDER BY score DESC LIMIT 2 OFFSET 1";

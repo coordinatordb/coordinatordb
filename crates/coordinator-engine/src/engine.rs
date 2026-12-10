@@ -10,9 +10,7 @@ use coordinator_exec::{
     Executor, PlannedFills, PlannedTtls, Reservation, Runtime, StreamingExecutor, row_bytes,
 };
 use coordinator_fileformat::input::InputRecord;
-use coordinator_files::{
-    ContainerConfig, ContainerStore, DatabaseDir, DiskRegistry, FileStore, MemFiles, RecoveryFiles,
-};
+use coordinator_files::{DatabaseDir, DiskRegistry, FileStore, MemFiles, RecoveryFiles};
 use coordinator_plan::{AllowAll, Plan, QueryPlanner, SelectAccess, StatementAccess};
 use coordinator_sql::{StatementPrefix, parse};
 use coordinator_storage::{
@@ -133,13 +131,9 @@ impl SqlEngine {
             disk_paths.insert(disk.name.clone(), disk.path.clone());
             additional.insert(
                 disk.name.clone(),
-                Arc::new(ContainerStore::open(
+                Arc::new(DatabaseDir::open_with_segment_size(
                     &disk.path,
-                    ContainerConfig {
-                        max_segment_size: config.max_segment_size,
-                    },
-                    Arc::clone(directory.snapshots()),
-                    Arc::clone(directory.caches()),
+                    config.max_segment_size,
                 )?) as Arc<dyn FileStore>,
             );
         }
@@ -253,6 +247,8 @@ impl SqlEngine {
             rt.set_spill_root(root);
         }
         rt.set_connection_source(shared.connections.clone());
+        let nodes_source: Arc<dyn coordinator_system::NodeSource> = shared.nodes.clone();
+        rt.set_node_source(Some(nodes_source));
         Ok(Self {
             catalog: Arc::clone(&shared.catalog),
             snapshot,
@@ -1178,5 +1174,13 @@ impl Engine for SqlEngine {
             }
             None => Ok(0),
         }
+    }
+
+    fn current_database(&self) -> &str {
+        self.current_name()
+    }
+
+    fn has_temporary_object(&self, name: &str) -> bool {
+        self.temporary.contains_object(name)
     }
 }

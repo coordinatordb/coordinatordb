@@ -31,7 +31,7 @@ Definitions for the terms used across CoordinatorDB documentation, SQL syntax, a
   </Accordion>
 
   <Accordion title="Data directory">
-    The local filesystem directory (`<data_dir>` or `--path`) where CoordinatorDB stores its rolling segmented container files (`data-1.cdb`, `data-2.cdb`, and so on) and acquires an exclusive OS `flock` directly on `data-1.cdb` (there is no separate `LOCK` file). Logical `metadata/` and `store/` trees live inside those container files. The physical point-in-time recovery journal (`<recovery_journal>`) is opt-in and disabled by default, while temporary spill files and Playground scratch directories live in the OS temporary directory (`$TMPDIR/coordinatordb-tmp-<hash>/`).
+    The local filesystem directory (`<data_dir>` or `--path`) where CoordinatorDB stores per-database container files (`<db>-head.cdb` for metadata/WAL and rolling `<db>-data-N.cdb` segments for table data) and acquires an exclusive OS `flock` directly on `system-head.cdb` (there is no separate `LOCK` file). Logical `metadata/` and `store/` trees live inside those container files. The physical point-in-time recovery journal (`<recovery_journal>`) is opt-in and disabled by default, while temporary spill files and Playground scratch directories live in the OS temporary directory (`$TMPDIR/coordinatordb-tmp-<hash>/`).
   </Accordion>
 
   <Accordion title="Playground">
@@ -51,7 +51,7 @@ Definitions for the terms used across CoordinatorDB documentation, SQL syntax, a
 
 <AccordionGroup>
   <Accordion title="Data part">
-    A logical immutable, sorted directory of column files stored inside the `data-N.cdb` container store for a `MergeColumns` table (named `all_<min>_<max>_<level>[_<mutation>]`). Inserts create new parts, and background merges combine smaller parts into larger ones.
+    A logical immutable, sorted directory of column files stored inside the `<db>-data-N.cdb` container store for a `MergeColumns` table (named `all_<min>_<max>_<level>[_<mutation>]`). Inserts create new parts, and background merges combine smaller parts into larger ones.
   </Accordion>
 
   <Accordion title="Data skipping index">

@@ -290,6 +290,7 @@ fn recover_tail_with_budget(
         let len = file.len()?;
         let mut offset = base.journal;
         let mut valid = offset;
+        let mut last_seen_commit = base.commit;
         while offset < len {
             let mut frames = Vec::new();
             let mut encoded = 0u64;
@@ -308,6 +309,12 @@ fn recover_tail_with_budget(
                     break;
                 }
                 let commit = u64::from_le_bytes(prefix[8..16].try_into().expect("frame header"));
+                if commit <= last_seen_commit {
+                    return Err(Error::format(format!(
+                        "Memory journal commit {commit} does not follow the recovered sequence"
+                    )));
+                }
+                last_seen_commit = commit;
                 frames.push(JournalFrame {
                     offset,
                     len: frame_len,

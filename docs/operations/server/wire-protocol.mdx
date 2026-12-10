@@ -1,6 +1,6 @@
 ---
 title: "Native Wire Protocol"
-description: "Overview of CoordinatorDB native TCP protocol version 12, framing limits, authentication, history sync, and streaming inserts."
+description: "Overview of CoordinatorDB native TCP protocol version 13, framing limits, authentication, multi-node flags, history sync, and streaming inserts."
 language: en
 navigation:
   group: "Server Operations"
@@ -16,27 +16,27 @@ related:
 
 # Native Wire Protocol
 
-The native TCP listener (`127.0.0.1:24700` by default) uses a compact, length-prefixed binary protocol spoken by `coordinator-db client` and `coordinator-db --query`. The current build implements protocol version 12.
+The native TCP listener (`127.0.0.1:24700` by default) uses a compact, length-prefixed binary protocol spoken by `coordinator-db client`, `coordinator-db --query`, and inter-node `<cluster>` links. The current build implements protocol version 13.
 
 ## Connection lifecycle
 
-1. The client opens a TCP connection with <Tooltip headline="TCP_NODELAY" tip="A socket option that disables Nagle's algorithm so small request frames are transmitted immediately without buffering delay.">`TCP_NODELAY`</Tooltip> enabled. When `<tls><enabled>true</enabled></tls>` is configured on the server, both sides complete a full TLS handshake before sending any protocol bytes.
+1. The client opens a TCP connection with <Tooltip headline="TCP_NODELAY" tip="A socket option that disables Nagle's algorithm so small request frames are transmitted immediately without buffering delay.">`TCP_NODELAY`</Tooltip> enabled. When `<native><tls><enabled>true</enabled></tls></native>` is configured on the server, both sides complete a full TLS handshake before sending any protocol bytes.
 2. If the server has already reached `<max_clients>`, it sends a `STATUS_ERROR` frame carrying `TOO_MANY_CONNECTIONS` (`6004`) and closes the socket.
-3. The client's first frame must be `REQUEST_HELLO` (`2`) carrying protocol version `12`, client metadata, username, password, and target database.
+3. The client's first frame must be `REQUEST_HELLO` (`2`) carrying protocol version `13`, a 1-byte session `flags` mask (`0x00` for normal clients, `0x01` `HELLO_FLAG_LOCAL_ONLY` for inter-node calls), client metadata, username, password, and target database.
 4. After a successful `HELLO` response, the session enters request-response mode: the client sends one request and waits for its response before sending the next. The selected database, `SET` overrides, and temporary tables stay alive for the lifetime of the socket.
 
 ```mermaid
 sequenceDiagram
-    accTitle: Native wire protocol v12 session and streaming insert flow
-    accDescr: The client connects over TCP with optional TLS, passes the server max_clients admission check, completes the REQUEST_HELLO v12 handshake to negotiate max_message_size, then runs request-response queries, history sync, or multi-frame streaming inserts ending with REQUEST_INSERT_END.
+    accTitle: Native wire protocol v13 session and streaming insert flow
+    accDescr: The client connects over TCP with optional TLS, passes the server max_clients admission check, completes the REQUEST_HELLO v13 handshake to negotiate max_message_size, then runs request-response queries, node status probes, history sync, or multi-frame streaming inserts ending with REQUEST_INSERT_END.
     participant C as Native Client
     participant S as Server (:24700)
     Note over C,S: TCP connect (TCP_NODELAY) + optional TLS handshake
     alt Server reached max_clients
         S-->>C: STATUS_ERROR (6004 TOO_MANY_CONNECTIONS) & close
     else Slot available
-        C->>S: REQUEST_HELLO (2): v12, credentials, database
-        S-->>C: STATUS_OK: v12, max_message_size, server version, database
+        C->>S: REQUEST_HELLO (2): v13, flags, credentials, database
+        S-->>C: STATUS_OK: v13, max_message_size, server version, database
         rect rgba(152, 152, 159, 0.12)
             Note over C,S: Stateful session loop
             C->>S: REQUEST_QUERY (0) or REQUEST_QUERY_SETTINGS (3)
@@ -71,16 +71,16 @@ When a payload exceeds the negotiated ceiling:
 
 ## Binary payload reference
 
-Every request payload starts with a 1-byte kind identifier (`0`–`9`), and every response payload starts with a 1-byte status code: `0` (`STATUS_OK`) or `1` (`STATUS_ERROR`).
+Every request payload starts with a 1-byte kind identifier (`0`–`10`), and every response payload starts with a 1-byte status code: `0` (`STATUS_OK`) or `1` (`STATUS_ERROR`).
 
 <AccordionGroup>
-  <Accordion title="Request types (bytes `0`–`9`)" id="request-types">
+  <Accordion title="Request types (bytes `0`–`10`)" id="request-types">
 
 | Kind byte | Constant | Payload layout |
 |---:|---|---|
 | `0` | `REQUEST_QUERY` | Raw UTF-8 single SQL statement (multi-statements are rejected). |
 | `1` | `REQUEST_COMPLETE` | 4-byte big-endian UTF-8 byte cursor offset + statement text for server-side Tab completion. |
-| `2` | `REQUEST_HELLO` | 4-byte protocol version (`12`), `u16` BE length + `client_version` UTF-8, `u16` BE length + `client_name` UTF-8, three grouped `u16` BE lengths (`os_user_len`, `hostname_len`, `agent_len`), 8-byte `u64` BE `client_revision`, the UTF-8 bytes of `os_user`, `client_hostname`, and `client_agent`, `u16` BE length + `user` UTF-8, `u16` BE length + `password` UTF-8, and trailing UTF-8 `database` name. |
+| `2` | `REQUEST_HELLO` | 4-byte protocol version (`13`), 1-byte session `flags` (`0x01` = `HELLO_FLAG_LOCAL_ONLY` disables forwarding to `<cluster>` and authenticates against `<cluster><self><secret>` when configured), `u16` BE length + `client_version` UTF-8, `u16` BE length + `client_name` UTF-8, three grouped `u16` BE lengths (`os_user_len`, `hostname_len`, `agent_len`), 8-byte `u64` BE `client_revision`, the UTF-8 bytes of `os_user`, `client_hostname`, and `client_agent`, `u16` BE length + `user` UTF-8, `u16` BE length + `password` UTF-8, and trailing UTF-8 `database` name. |
 | `3` | `REQUEST_QUERY_SETTINGS` | `u16` BE setting count + typed request settings (`u16` BE name length with bit `0x8000` indicating a `u32` BE length-prefixed UTF-8 string value vs. a `u64` BE integer value) + trailing UTF-8 SQL statement. |
 | `4` | `REQUEST_INSERT` | Request settings + `u16` BE format name length + format name + `INSERT` SQL prefix. Starts a streaming formatted insert. |
 | `5` | `REQUEST_INSERT_DATA` | Raw bytes of one chunk of formatted input data belonging to the open streaming `INSERT`. |
@@ -88,6 +88,7 @@ Every request payload starts with a 1-byte kind identifier (`0`–`9`), and ever
 | `7` | `REQUEST_IMPORT` | Opaque UTF-8 upload token from Playground; creates a table in the current native session from the uploaded file. |
 | `8` | `REQUEST_HISTORY_LOAD` | 4-byte big-endian `u32` limit; fetches up to `limit` newest entries for the authenticated user from `system.client_history`. |
 | `9` | `REQUEST_HISTORY_APPEND` | 4-byte big-endian `u32` entry count followed by `count` entries, each a 4-byte big-endian byte length + UTF-8 command text. Appends entries to `system.client_history`; a count of `0` flushes pending entries written by the current session. |
+| `10` | `REQUEST_NODE_STATUS` | Empty body. Queries the node's disk capacity, identity, version, and read-only status for multi-node `<cluster>` health and placement probes. |
 
   </Accordion>
 
@@ -95,12 +96,13 @@ Every request payload starts with a 1-byte kind identifier (`0`–`9`), and ever
 
 | Request | Body layout after `0x00` |
 |---|---|
-| `REQUEST_HELLO` | 4-byte server protocol version (`12`), 4-byte `<max_message_size>`, `u16` BE length + UTF-8 server version, trailing UTF-8 selected database name. |
+| `REQUEST_HELLO` | 4-byte server protocol version (`13`), 4-byte `<max_message_size>`, `u16` BE length + UTF-8 server version, trailing UTF-8 selected database name. |
 | `REQUEST_QUERY` / `REQUEST_QUERY_SETTINGS` / `REQUEST_INSERT_END` | Unsigned <Tooltip headline="LEB128 (Little Endian Base 128)" tip="A compact variable-length integer encoding that uses 7 data bits per byte and the high bit as a continuation flag.">LEB128</Tooltip> column count; for each column, varint-prefixed UTF-8 column name and canonical data type name; then zero or more rows, each as a varint byte length followed by typed `RowBinary` values. Statements with no result set return `0x00 0x00` (zero columns, zero rows). |
 | `REQUEST_COMPLETE` | 4-byte big-endian start byte offset + UTF-8 completion candidates separated by `\n`. |
 | `REQUEST_IMPORT` | Raw UTF-8 name of the newly created table (including any collision-free numeric suffix). |
 | `REQUEST_HISTORY_LOAD` | 4-byte big-endian `u32` entry count followed by `count` entries, each a 4-byte big-endian byte length + UTF-8 command text, ordered oldest first. If all entries do not fit in `<max_message_size>`, the oldest entries are dropped so the newest suffix fits in one frame. |
 | `REQUEST_HISTORY_APPEND` | Empty body (the frame carries only the `0x00` status byte). |
+| `REQUEST_NODE_STATUS` | 1-byte payload version (`1`), 8-byte `u64` BE `free_bytes`, 8-byte `u64` BE `total_bytes`, 1-byte `flags` (`0x01` = read-only), `u16` BE length + UTF-8 `node_id`, `u16` BE length + UTF-8 `server_version`, and `u16` BE `extra_count` followed by `extra_count` pairs of (`u16` BE length + UTF-8 key, `u16` BE length + UTF-8 value) for forward-compatible metrics. |
 
   </Accordion>
 

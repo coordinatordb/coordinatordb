@@ -5,7 +5,7 @@
  * [`MAX_ENTRIES`] newest entries belonging to the authenticated user and loads them
  * into rustyline's in-memory history (oldest first). After each submitted input line,
  * [`ServerHistory::append`] sends newly recorded entries to the server, where they are
- * persisted inside `data-1.cdb` (and exposed through `SELECT * FROM system.client_history`).
+ * persisted inside `system-head.cdb` / `system-data-N.cdb` (and exposed through `SELECT * FROM system.client_history`).
  *
  * No local `cdb-client-history` file is created on disk. If loading or saving history
  * fails, the error line is printed once to stderr and the session continues with

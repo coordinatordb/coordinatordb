@@ -80,7 +80,7 @@ fn set_null_and_set_default_use_the_declared_child_values() {
              pid Nullable(UInt64) DEFAULT 7,
              FOREIGN KEY (pid) REFERENCES p(id) ON UPDATE SET NULL ON DELETE SET DEFAULT
          ) ENGINE = Memory;
-         INSERT INTO p VALUES (1);
+         INSERT INTO p VALUES (1), (7);
          INSERT INTO c VALUES (1);
          CHANGE TABLE p UPDATE id = 2 WHERE id = 1",
     );
@@ -131,8 +131,12 @@ fn constraints_and_group_commits_survive_reopening() {
     let error = db.query("INSERT INTO c VALUES (2)").unwrap_err();
     assert_eq!(error.error_code(), ErrorCode::ForeignKeyViolation);
     let create = rows(&mut db, "SHOW CREATE TABLE c").remove(0).remove(0);
-    assert!(format!("{create:?}").contains("FOREIGN KEY"));
-    run(&mut db, "CHANGE TABLE p UPDATE id = 3 WHERE id = 1");
+    let create_sql = std::str::from_utf8(create.as_bytes().unwrap()).unwrap();
+    assert!(create_sql.contains("FOREIGN KEY"), "{create_sql}");
+    let error = db
+        .execute("CHANGE TABLE p UPDATE id = 3 WHERE id = 1")
+        .unwrap_err();
+    assert_eq!(error.error_code(), ErrorCode::ForeignKeyViolation);
     let error = db.query("INSERT INTO c VALUES (3)").unwrap_err();
     assert_eq!(error.error_code(), ErrorCode::ForeignKeyViolation);
 }

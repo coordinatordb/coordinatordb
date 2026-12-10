@@ -602,3 +602,63 @@ fn a_table_learns_its_new_definition() {
         [vec![Value::Int64(1), Value::Null]]
     );
 }
+
+#[test]
+fn per_sql_database_head_and_data_files_lifecycle() {
+    let dir = TempDir::new();
+    {
+        let mut db = coordinator::Connection::open(&dir.0).unwrap();
+        assert!(dir.0.join("system-head.cdb").is_file());
+        assert!(dir.0.join("default-head.cdb").is_file());
+        assert!(!dir.0.join("default-data-1.cdb").exists());
+
+        db.execute("CREATE DATABASE test").unwrap();
+        assert!(dir.0.join("test-head.cdb").is_file());
+        assert!(
+            !dir.0.join("test-data-1.cdb").exists(),
+            "empty SQL database must not create test-data-1.cdb yet"
+        );
+
+        db.execute(
+            "CREATE TABLE test.items (id UInt64, name String) ENGINE = MergeColumns ORDER BY id",
+        )
+        .unwrap();
+        assert!(
+            !dir.0.join("test-data-1.cdb").exists(),
+            "DDL alone must stay in test-head.cdb"
+        );
+
+        db.execute("INSERT INTO test.items VALUES (1, 'one'), (2, 'two')")
+            .unwrap();
+        assert!(
+            dir.0.join("test-data-1.cdb").is_file(),
+            "table data must be stored in test-data-1.cdb"
+        );
+        assert!(
+            !dir.0.join("default-data-1.cdb").exists(),
+            "writing to test must not create default-data-1.cdb"
+        );
+    }
+
+    // Reopen fresh from disk, verify data survives, then DROP DATABASE test SYNC cleans files.
+    {
+        let mut db = coordinator::Connection::open(&dir.0).unwrap();
+        let got = db
+            .query("SELECT id, name FROM test.items ORDER BY id")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            got,
+            vec![
+                vec![Value::UInt64(1), Value::String(b"one".to_vec().into())],
+                vec![Value::UInt64(2), Value::String(b"two".to_vec().into())],
+            ]
+        );
+
+        db.execute("DROP DATABASE test SYNC").unwrap();
+        assert!(!dir.0.join("test-head.cdb").exists());
+        assert!(!dir.0.join("test-data-1.cdb").exists());
+        assert!(dir.0.join("system-head.cdb").is_file());
+        assert!(dir.0.join("default-head.cdb").is_file());
+    }
+}

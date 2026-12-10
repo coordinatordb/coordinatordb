@@ -53,15 +53,17 @@ Playground is enabled by default whenever HTTP is enabled. Configure it under `<
 <coordinator>
   <http>
     <enabled>true</enabled>
-    <playground_enabled>true</playground_enabled>
     <host>127.0.0.1</host>
     <port>24702</port>
-    <max_playground_file_size>1G</max_playground_file_size>
+    <playground>
+      <enabled>true</enabled>
+      <max_upload_size>1G</max_upload_size>
+    </playground>
   </http>
 </coordinator>
 ```
 
-Set `<playground_enabled>false</playground_enabled>` to disable all `/play` routes while keeping the HTTP SQL API at `/` active.
+Set `<http><playground><enabled>false</enabled></playground></http>` to disable all `/play` routes while keeping the HTTP SQL API at `/` active.
 
 When `users.xml` is configured, all `/play` HTTP routes require HTTP Basic authentication. Session creation (`POST /play/session`) issues a 256-bit token in an `HttpOnly; SameSite=Strict` cookie (`coordinatordb_playground`, scoped to `/play/session/{id}`) to authenticate the WebSocket upgrade at `/play/session/{id}/terminal`.
 

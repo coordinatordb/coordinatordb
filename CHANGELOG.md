@@ -1,4 +1,20 @@
 # Changelog
+## 0.1.8 (2026-12-10)
+
+### Features
+
+#### Scalable multi-node cluster architecture (`<nodes>`, replicas, per-node secrets, `system.nodes`)
+
+Added a modular `coordinator-cluster` crate and object-based `<nodes>` configuration in `config.xml` with no master node, supporting shards, per-shard `<replicas>`, personal per-server `<self><secret>` keys (constant-time SHA-256 verification on incoming `HELLO_FLAG_LOCAL_ONLY` inter-node sessions), configurable `<on_node_error>` (`skip` | `fail`), pluggable `INSERT` placement policies (`most_free` | `fill_local_first`) below `<max_disk_usage_percent>`, automatic `SELECT` read fallback to live replicas when a shard primary is unavailable, parallel DDL/`UPDATE`/`DELETE` broadcast, lazy schema catch-up, streaming formatted `INSERT` over native TCP and HTTP, an extensible versioned `REQUEST_NODE_STATUS` wire payload, and the live `system.nodes` system table.
+
+#### Split storage into per-database `<db>-head.cdb` and `<db>-data-N.cdb` files
+
+Separated each SQL database's metadata, superblocks, checkpoint, and WAL storage into an unbounded `<db>-head.cdb` file and its table data into lazily created rolling `<db>-data-N.cdb` segments (default 1 GiB each). Anchored the process OS lock and global catalog state on `system-head.cdb`, added automatic file cleanup when a dropped database empties, and updated backup/restore and recovery journal routing accordingly.
+
+#### Structured sectioned `config.xml` and fail-closed object-based `users.xml`
+
+Reorganized `config.xml` into clear top-level sections under `<coordinator>` (`<storage>`, `<native>`, `<http>`, `<security>`, `<limits>`, `<cache>`, `<background>`, `<metrics>`, `<client_history>`, `<cluster>`, and unchanged `<logger>`), moved shared `<users_file>` and `<audit_log>` into `<security>`, nested `<playground>` under `<http>` and `<tls>` under `<native>` and `<cluster><nodes><node>`, fixed `<storage><policies>` parsing with object-based `<disk>`, `<volume>`, and `<policy>` entries, and redesigned `users.xml` into object-based `<role><name>` and `<user><name>` entries with `<password_sha256>`, explicit `<admin>true</admin>`, fail-closed default access, `database.*` wildcards, and boolean `<system>`.
+
 ## 0.1.7 (2026-12-09)
 
 ### Features

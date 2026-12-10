@@ -78,18 +78,22 @@ curl -s -u alice:secret 'https://db.example.com/?query=SELECT+1'
 
 <AccordionGroup>
   <Accordion title="Exposing SQL only (without Playground)" id="exposing-sql-only-without-playground">
-    To expose only the SQL HTTP API and health check while turning Playground off completely, set `<playground_enabled>false</playground_enabled>` in `config.xml`:
+    To expose only the SQL HTTP API and health check while turning Playground off completely, set `<http><playground><enabled>false</enabled></playground></http>` in `config.xml`:
 
     ```xml
     <coordinator>
       <http>
-        <playground_enabled>false</playground_enabled>
-        <users_file>users.xml</users_file>
+        <playground>
+          <enabled>false</enabled>
+        </playground>
       </http>
+      <security>
+        <users_file>users.xml</users_file>
+      </security>
     </coordinator>
     ```
 
-    When `<playground_enabled>` is `false`, none of the `/play` routes are mounted.
+    When `<playground><enabled>` is `false`, none of the `/play` routes are mounted.
   </Accordion>
 
   <Accordion title="Notes on CORS, headers, and logging" id="notes-on-cors-headers-and-logging">

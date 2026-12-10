@@ -163,11 +163,44 @@ pub(crate) fn accept(
 
 /** Connect with public WebPKI roots or an explicitly trusted PEM certificate chain. */
 pub(crate) fn connect(stream: TcpStream, connection: &ConnectionString) -> CliResult<ClientStream> {
-    if !connection.tls {
+    connect_with_host(
+        stream,
+        &connection.address,
+        connection.host(),
+        connection.tls,
+        connection.tls_ca.as_deref(),
+    )
+}
+
+/**
+ * Optionally wrap `stream` in a client TLS session targeting `address` (`host:port` or
+ * `[ipv6]:port`).
+ *
+ * When `tls_enabled` is `false`, returns [`ClientStream::Plain`] without modifying the
+ * socket. When `tls_enabled` is `true`, trusts `tls_ca` if provided or WebPKI roots
+ * otherwise.
+ */
+pub(crate) fn connect_address(
+    stream: TcpStream,
+    address: &str,
+    tls_enabled: bool,
+    tls_ca: Option<&Path>,
+) -> CliResult<ClientStream> {
+    connect_with_host(stream, address, extract_host(address), tls_enabled, tls_ca)
+}
+
+fn connect_with_host(
+    stream: TcpStream,
+    address: &str,
+    host: &str,
+    tls_enabled: bool,
+    tls_ca: Option<&Path>,
+) -> CliResult<ClientStream> {
+    if !tls_enabled {
         return Ok(ClientStream::Plain(stream));
     }
     let mut roots = RootCertStore::empty();
-    if let Some(path) = &connection.tls_ca {
+    if let Some(path) = tls_ca {
         for certificate in certificates(path)? {
             roots.add(certificate).map_err(|error| {
                 Error::new(
@@ -182,7 +215,6 @@ pub(crate) fn connect(stream: TcpStream, connection: &ConnectionString) -> CliRe
     let config = ClientConfig::builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
-    let host = connection.host();
     let name = match host.parse::<std::net::IpAddr>() {
         Ok(address) => ServerName::IpAddress(address.into()),
         Err(_) => ServerName::try_from(host.to_owned()).map_err(|_| {
@@ -201,13 +233,23 @@ pub(crate) fn connect(stream: TcpStream, connection: &ConnectionString) -> CliRe
     let mut stream = StreamOwned::new(tls, stream);
     while stream.conn.is_handshaking() {
         stream.conn.complete_io(&mut stream.sock).map_err(|error| {
-            Error::from(error).with_context(format!(
-                "native TLS handshake with {} failed",
-                connection.address
-            ))
+            Error::from(error).with_context(format!("native TLS handshake with {address} failed"))
         })?;
     }
     Ok(ClientStream::Tls(std::cell::RefCell::new(stream)))
+}
+
+/** Extract the bare host or IP literal from `host:port` or `[ipv6]:port`. */
+fn extract_host(address: &str) -> &str {
+    if let Some(rest) = address.strip_prefix('[')
+        && let Some((host, _)) = rest.split_once(']')
+    {
+        return host;
+    }
+    if let Some((host, _)) = address.rsplit_once(':') {
+        return host;
+    }
+    address
 }
 
 /** Read every PEM certificate in `path`, rejecting an empty chain. */

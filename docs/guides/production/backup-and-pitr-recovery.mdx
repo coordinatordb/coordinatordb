@@ -19,14 +19,16 @@ related:
 
 Backups only protect production when you can recover to the exact second **before** an accidental `DROP TABLE` or bad batch `DELETE`. CoordinatorDB pairs consistent offline base backups (`coordinator-db backup`) with an optional physical **point-in-time recovery (PITR) journal** so you can replay committed transactions up to any UTC timestamp.
 
-## Step 1: Enable `<recovery_journal>` in `config.xml`
+## Step 1: Enable `<storage><recovery_journal>` in `config.xml`
 
 The PITR journal is disabled by default. Point `<recovery_journal>` at a durable directory—ideally on a separate physical disk or replicated volume from `<data_dir>`:
 
 ```xml
 <coordinator>
-  <data_dir>data</data_dir>
-  <recovery_journal>/mnt/backup-vol/recovery-journal</recovery_journal>
+  <storage>
+    <data_dir>data</data_dir>
+    <recovery_journal>/mnt/backup-vol/recovery-journal</recovery_journal>
+  </storage>
 </coordinator>
 ```
 
@@ -42,7 +44,7 @@ coordinator-db backup \
   --to /mnt/backup-vol/backups/base-2026-12-07
 ```
 
-Passing `--config config.xml` ensures every disk declared in `<storage_configuration>` is flushed and copied together into `disks/<disk_name>/` alongside the `CDBBACKUP2` `manifest`. On success, CoordinatorDB prints the exact base backup timestamp:
+Passing `--config config.xml` ensures every disk declared in `<storage><disks>` is flushed and copied together into `disks/<disk_name>/` alongside the `CDBBACKUP2` `manifest`. On success, CoordinatorDB prints the exact base backup timestamp:
 
 ::: sql-output CLI Output
 ```text

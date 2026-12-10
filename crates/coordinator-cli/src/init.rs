@@ -160,7 +160,7 @@ fn already_exists(path: &Path) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::HttpConfig;
+    use crate::config::SecurityConfig;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     fn temp_dir(label: &str) -> PathBuf {
@@ -247,12 +247,12 @@ mod tests {
         assert_ne!(replaced, SAMPLE_USERS_EXAMPLE);
         fs::write(&users_path, replaced).unwrap();
 
-        let http = HttpConfig {
+        let security = SecurityConfig {
             users_file: Some(users_path),
             users_file_explicit: true,
-            ..HttpConfig::default()
+            ..SecurityConfig::default()
         };
-        let users = crate::users::load(&http).unwrap();
+        let users = crate::users::load(&security).unwrap();
         assert!(!users.is_empty());
 
         let _ = fs::remove_dir_all(&dir);

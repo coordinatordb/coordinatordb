@@ -86,7 +86,7 @@ Optional `.gz` (gzip) or `.zst` (zstd) compression suffixes after the format ext
 
 Uploaded files are stored outside the database data directory in the OS temp directory at `<temp_dir>/coordinatordb-playground-files-<hash>/.playground/<user_id>/`. Storage is isolated per user so each account can list, download, import, and delete only its own files. Path traversal (`..`), backslashes, symlinks, and control characters are rejected.
 
-`<http><max_playground_file_size>` in `config.xml` controls the maximum upload size (default `1G`, or 1 GiB). Streaming enforces that cap on the fly and aborts oversized uploads with `REQUEST_TOO_LARGE`.
+`<http><playground><max_upload_size>` in `config.xml` controls the maximum upload size (default `1G`, or 1 GiB). Streaming enforces that cap on the fly and aborts oversized uploads with `REQUEST_TOO_LARGE`.
 
 If `import` fails (empty file, schema inference error, parse error, or missing privileges), the server deletes the newly uploaded file and leaves no partial table behind. Pending uploads that are never imported expire after `30 minutes`. Once `import` succeeds, the uploaded file and the created table are completely independent: deleting the file leaves the table intact, and dropping the table leaves the file intact.
 

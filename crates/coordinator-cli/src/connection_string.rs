@@ -12,6 +12,7 @@ pub const DEFAULT_PORT: u16 = 24700;
  * A validated connection string with decoded credentials and a socket-ready address.
  * Its `Debug` representation deliberately excludes the password.
  */
+#[derive(Clone, PartialEq, Eq)]
 pub struct ConnectionString {
     pub address: String,
     pub user: String,

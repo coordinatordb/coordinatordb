@@ -1,0 +1,1337 @@
+/*!
+ * Multi-node [`NodeCoordinator`]: background health monitoring, shard-aware `INSERT`
+ * placement, lazy schema sync, parallel `DDL`/`DML` broadcast, `SELECT` scatter/merge
+ * with automatic replica read fallback, and live [`NodeSource`] snapshots for
+ * `system.nodes`.
+ */
+
+use crate::merge::MergePlan;
+use crate::placement::{InsertCandidate, PlacementPolicy, build_policy};
+use crate::router::{
+    CacheInvalidation, RoutePlan, classify_statement, extract_streaming_insert_target,
+};
+use crate::topology::{ClusterConfig, NodeRole, OnNodeError, RemoteMember, RemoteShard, Topology};
+use crate::transport::{
+    LocalDiskProbe, LocalExecutor, NodeTransport, RemoteInsertStream, is_missing_object_error,
+    is_transport_error,
+};
+use coordinator_fileformat::options::FormatOptions;
+use coordinator_output::{FnBatchSource, Format, OwnedBatch, Style, render, schema};
+use coordinator_sql::{Layout, Select, Setting, format_create_table, format_select, parse};
+use coordinator_system::{NodeSource, SystemNode};
+use coordinator_types::{Error, ErrorCode, QueryResult};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+/** Minimum estimated byte deduction per INSERT so equal-free shards balance naturally. */
+const MIN_INSERT_BYTES_ESTIMATE: u64 = 4096;
+
+/** Log severity emitted by [`NodeCoordinator`] to the host server logger. */
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClusterLogLevel {
+    Debug,
+    Warning,
+}
+
+/** Optional host logger hook injected by the embedding server. */
+pub type ClusterLogHook = Arc<dyn Fn(ClusterLogLevel, &str) + Send + Sync>;
+
+/** Selected destination for a streaming formatted `INSERT` (`REQUEST_INSERT` / HTTP). */
+pub enum StreamingInsertTarget {
+    Local,
+    Remote {
+        member: Arc<RemoteMember>,
+        stream: Box<dyn RemoteInsertStream>,
+    },
+}
+
+/** Shared cluster coordinator owned by one `coordinator-db serve` process. */
+pub struct NodeCoordinator {
+    topology: Topology,
+    config: ClusterConfig,
+    placement: Box<dyn PlacementPolicy>,
+    transport: Arc<dyn NodeTransport>,
+    disk_probe: Arc<dyn LocalDiskProbe>,
+    log_hook: ClusterLogHook,
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    poller: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl NodeCoordinator {
+    /**
+     * Start a [`NodeCoordinator`] for `config`, sample local disk capacity, and launch
+     * the background health-and-capacity poller thread for all configured shards and
+     * replicas.
+     */
+    pub fn start(
+        config: ClusterConfig,
+        local_version: &str,
+        transport: Arc<dyn NodeTransport>,
+        disk_probe: Arc<dyn LocalDiskProbe>,
+        log_hook: ClusterLogHook,
+    ) -> Arc<Self> {
+        let topology = Topology::from_config(&config, local_version);
+        let placement = build_policy(config.placement);
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let coordinator = Arc::new(Self {
+            topology,
+            config,
+            placement,
+            transport,
+            disk_probe,
+            log_hook,
+            stop,
+            poller: Mutex::new(None),
+        });
+
+        coordinator.refresh_local_disk();
+
+        if !coordinator.topology.all_remote_members.is_empty() {
+            let weak = Arc::downgrade(&coordinator);
+            let interval = Duration::from_millis(coordinator.config.health_interval_ms);
+            let stop_signal = Arc::clone(&coordinator.stop);
+            if let Ok(handle) = thread::Builder::new()
+                .name("coordinator-nodes-health".to_owned())
+                .spawn(move || {
+                    loop {
+                        let Some(coord) = weak.upgrade() else {
+                            break;
+                        };
+                        coord.probe_all_nodes();
+                        drop(coord);
+
+                        let (lock, cvar) = &*stop_signal;
+                        let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                        if *guard {
+                            break;
+                        }
+                        let (guard, _) = cvar
+                            .wait_timeout(guard, interval)
+                            .unwrap_or_else(PoisonError::into_inner);
+                        if *guard {
+                            break;
+                        }
+                    }
+                })
+            {
+                *coordinator
+                    .poller
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(handle);
+            }
+        }
+
+        coordinator
+    }
+
+    /** Immutable view of the parsed [`ClusterConfig`]. */
+    pub fn config(&self) -> &ClusterConfig {
+        &self.config
+    }
+
+    /** Refresh cached local filesystem disk-space snapshot. */
+    pub fn refresh_local_disk(&self) {
+        if let Ok(Some(space)) = self.disk_probe.disk_space() {
+            self.topology.update_local_disk(space.free, space.total);
+        }
+    }
+
+    /** Subtract estimated written bytes from the local free-space snapshot. */
+    pub fn note_local_written_bytes(&self, bytes: u64) {
+        self.topology
+            .note_local_written_bytes(bytes.max(MIN_INSERT_BYTES_ESTIMATE));
+    }
+
+    /** Subtract estimated written bytes from a remote member's cached free-space snapshot. */
+    pub fn note_remote_written_bytes(&self, member: &RemoteMember, bytes: u64) {
+        member.note_written_bytes(bytes.max(MIN_INSERT_BYTES_ESTIMATE));
+    }
+
+    /** Mark a remote member offline after a streaming transport error. */
+    pub fn mark_remote_offline(&self, member: &RemoteMember, err: &Error) {
+        member.mark_offline(err.message().to_owned());
+        self.transport.on_node_offline(&member.endpoint.id);
+    }
+
+    /** Probe local disk space and every configured remote primary and replica in parallel. */
+    pub fn probe_all_nodes(&self) {
+        self.refresh_local_disk();
+        thread::scope(|scope| {
+            for member in &self.topology.all_remote_members {
+                let member = Arc::clone(member);
+                let transport = Arc::clone(&self.transport);
+                let log_hook = Arc::clone(&self.log_hook);
+                scope.spawn(move || match transport.probe_status(&member.endpoint) {
+                    Ok(info) => {
+                        member.mark_alive(
+                            info.free_bytes,
+                            info.total_bytes,
+                            info.readonly,
+                            info.server_version,
+                        );
+                    }
+                    Err(err) => {
+                        member.mark_offline(err.message().to_owned());
+                        transport.on_node_offline(&member.endpoint.id);
+                        (log_hook)(
+                            ClusterLogLevel::Debug,
+                            &format!(
+                                "Health probe for node '{}' ({}) failed: {err}",
+                                member.endpoint.id, member.endpoint.address
+                            ),
+                        );
+                    }
+                });
+            }
+        });
+    }
+
+    /**
+     * Select ordered candidate shards eligible to receive an `INSERT`.
+     *
+     * # Errors
+     *
+     * Returns [`ErrorCode::IoError`] if neither the local node nor any live remote shard
+     * primary is writable below its `max_disk_usage_percent`.
+     */
+    pub fn select_insert_targets(&self) -> Result<Vec<InsertCandidate>, Error> {
+        if !self.topology.local_health().probed {
+            self.refresh_local_disk();
+        }
+        if self
+            .topology
+            .remote_shards
+            .iter()
+            .any(|s| !s.primary.health().probed)
+        {
+            self.probe_all_nodes();
+        }
+
+        let mut ranked = self.placement.select_candidates(&self.topology);
+        if ranked.is_empty() {
+            self.probe_all_nodes();
+            ranked = self.placement.select_candidates(&self.topology);
+        }
+        if ranked.is_empty() {
+            return Err(Error::new(
+                ErrorCode::IoError,
+                format!(
+                    "no local or remote node has disk usage below max_disk_usage_percent ({}%)",
+                    self.config.max_disk_usage_percent
+                ),
+            ));
+        }
+        Ok(ranked)
+    }
+
+    /**
+     * Whether `sql` can bypass distributed coordination and stay on the local fast path
+     * (used by HTTP to keep native streaming output for local-only queries).
+     */
+    pub fn is_local_only_query(&self, local: &dyn LocalExecutor, sql: &str) -> bool {
+        if self.topology.remote_shards.is_empty() {
+            return true;
+        }
+        let Ok(ast) = parse(sql) else {
+            return true;
+        };
+        if ast.statements.is_empty() {
+            return true;
+        }
+        let current_db = local.current_database();
+        ast.statements.iter().all(|stmt| {
+            matches!(
+                classify_statement(stmt, current_db, |name| local.has_temporary_object(name)),
+                Ok(RoutePlan::LocalOnly)
+            )
+        })
+    }
+
+    /** Execute a SQL query string across the local node and all configured remote shards. */
+    pub fn execute_query(
+        &self,
+        local: &mut dyn LocalExecutor,
+        sql: &str,
+        settings: &[Setting],
+    ) -> Result<QueryResult, Error> {
+        if self.topology.remote_shards.is_empty() {
+            return local.query_local(sql, settings);
+        }
+        let ast = match parse(sql) {
+            Ok(ast) if !ast.statements.is_empty() => ast,
+            _ => return local.query_local(sql, settings),
+        };
+
+        let mut last_result = QueryResult {
+            columns: Vec::new(),
+            types: Vec::new(),
+            rows: Vec::new(),
+        };
+
+        for (stmt, stmt_sql) in ast.statements.iter().zip(ast.statement_sources.iter()) {
+            let current_db = local.current_database().to_owned();
+            let route =
+                classify_statement(stmt, &current_db, |name| local.has_temporary_object(name))?;
+            last_result = match route {
+                RoutePlan::LocalOnly => local.query_local(stmt_sql, settings)?,
+                RoutePlan::DdlBroadcast {
+                    invalidate,
+                    created_table,
+                } => self.run_ddl_broadcast(
+                    local,
+                    &current_db,
+                    stmt_sql,
+                    settings,
+                    invalidate,
+                    created_table,
+                )?,
+                RoutePlan::DmlBroadcast => {
+                    self.run_dml_broadcast(local, &current_db, stmt_sql, settings)?
+                }
+                RoutePlan::InsertValues {
+                    db: target_db,
+                    table,
+                } => self.run_insert_values(
+                    local,
+                    &current_db,
+                    &target_db,
+                    &table,
+                    stmt_sql,
+                    settings,
+                )?,
+                RoutePlan::InsertSelect {
+                    db: target_db,
+                    table,
+                    columns,
+                    source_select,
+                } => self.run_insert_select(
+                    local,
+                    &target_db,
+                    &table,
+                    columns.as_deref(),
+                    &source_select,
+                    settings,
+                )?,
+                RoutePlan::SelectScatter(plan) => {
+                    self.run_select_scatter(local, &current_db, &plan, settings)?
+                }
+            };
+        }
+
+        Ok(last_result)
+    }
+
+    /** Select and prepare the destination for a streaming formatted `INSERT`. */
+    pub fn begin_streaming_insert(
+        &self,
+        local: &mut dyn LocalExecutor,
+        prefix: &str,
+        format: &str,
+        settings: &[Setting],
+    ) -> Result<StreamingInsertTarget, Error> {
+        if self.topology.remote_shards.is_empty() {
+            return Ok(StreamingInsertTarget::Local);
+        }
+        let current_db = local.current_database().to_owned();
+        let Some((target_db, table)) =
+            extract_streaming_insert_target(prefix, format, &current_db, |name| {
+                local.has_temporary_object(name)
+            })
+        else {
+            return Ok(StreamingInsertTarget::Local);
+        };
+
+        let candidates = self.select_insert_targets()?;
+        let mut create_sql_cache: Option<String> = None;
+        let mut last_err: Option<Error> = None;
+
+        for candidate in candidates {
+            match candidate {
+                InsertCandidate::Local => return Ok(StreamingInsertTarget::Local),
+                InsertCandidate::Remote(member) => {
+                    if let Err(err) = self.ensure_schema_on_member(
+                        local,
+                        &member,
+                        &target_db,
+                        &table,
+                        &mut create_sql_cache,
+                    ) {
+                        if is_transport_error(&err) {
+                            self.mark_remote_offline(&member, &err);
+                            self.log(
+                                ClusterLogLevel::Warning,
+                                &format!(
+                                    "Streaming INSERT schema sync to node '{}' failed (failing over): {err}",
+                                    member.endpoint.id
+                                ),
+                            );
+                            last_err = Some(err);
+                            continue;
+                        }
+                        return Err(err);
+                    }
+
+                    match self.transport.begin_insert(
+                        &member.endpoint,
+                        &current_db,
+                        prefix,
+                        format,
+                        settings,
+                    ) {
+                        Ok(stream) => {
+                            return Ok(StreamingInsertTarget::Remote { member, stream });
+                        }
+                        Err(err) if is_transport_error(&err) => {
+                            self.mark_remote_offline(&member, &err);
+                            self.log(
+                                ClusterLogLevel::Warning,
+                                &format!(
+                                    "Streaming INSERT to node '{}' failed before data (failing over): {err}",
+                                    member.endpoint.id
+                                ),
+                            );
+                            last_err = Some(err);
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            Error::new(
+                ErrorCode::IoError,
+                "all candidate shards failed for streaming INSERT",
+            )
+        }))
+    }
+
+    fn run_ddl_broadcast(
+        &self,
+        local: &mut dyn LocalExecutor,
+        current_db: &str,
+        sql: &str,
+        settings: &[Setting],
+        invalidate: CacheInvalidation,
+        created_table: Option<(String, String)>,
+    ) -> Result<QueryResult, Error> {
+        let local_res = local.query_local(sql, settings)?;
+
+        match &invalidate {
+            CacheInvalidation::Database(d) => {
+                for member in &self.topology.all_remote_members {
+                    member.forget_database(d);
+                    self.transport.on_database_dropped(&member.endpoint.id, d);
+                }
+            }
+            CacheInvalidation::Table(d, t) => {
+                for member in &self.topology.all_remote_members {
+                    member.forget_table(d, t);
+                }
+            }
+            CacheInvalidation::None => {}
+        }
+
+        let mut fatal_err: Option<Error> = None;
+        thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(self.topology.remote_shards.len());
+            for shard in &self.topology.remote_shards {
+                let member = Arc::clone(&shard.primary);
+                if self.should_skip_known_offline(&member) {
+                    let err = offline_error(&member);
+                    self.log(
+                        ClusterLogLevel::Warning,
+                        &format!(
+                            "Skipping DDL on offline node '{}': {}",
+                            member.endpoint.id,
+                            err.message()
+                        ),
+                    );
+                    if self.config.on_node_error == OnNodeError::Fail && fatal_err.is_none() {
+                        fatal_err = Some(err);
+                    }
+                    continue;
+                }
+                let transport = Arc::clone(&self.transport);
+                let created_table = created_table.clone();
+                handles.push(scope.spawn(move || {
+                    let res = transport.query(&member.endpoint, current_db, sql, settings);
+                    (member, created_table, res)
+                }));
+            }
+
+            for handle in handles {
+                if let Ok((member, created_table, res)) = handle.join() {
+                    match res {
+                        Ok(_) => {
+                            if let Some((ref d, ref t)) = created_table {
+                                member.mark_known_table(d, t);
+                            }
+                        }
+                        Err(err) => {
+                            if is_transport_error(&err) {
+                                self.mark_remote_offline(&member, &err);
+                            }
+                            self.log(
+                                ClusterLogLevel::Warning,
+                                &format!(
+                                    "DDL on node '{}' failed (lazy sync will catch up): {err}",
+                                    member.endpoint.id
+                                ),
+                            );
+                            if self.config.on_node_error == OnNodeError::Fail && fatal_err.is_none()
+                            {
+                                fatal_err = Some(err);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        if let Some(err) = fatal_err {
+            return Err(err);
+        }
+        Ok(local_res)
+    }
+
+    fn run_dml_broadcast(
+        &self,
+        local: &mut dyn LocalExecutor,
+        current_db: &str,
+        sql: &str,
+        settings: &[Setting],
+    ) -> Result<QueryResult, Error> {
+        let mut local_res = None;
+        let mut fatal_err: Option<Error> = None;
+
+        thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(self.topology.remote_shards.len());
+            for shard in &self.topology.remote_shards {
+                let member = Arc::clone(&shard.primary);
+                if self.should_skip_known_offline(&member) {
+                    let err = offline_error(&member);
+                    self.log(
+                        ClusterLogLevel::Warning,
+                        &format!(
+                            "Skipping DML on offline node '{}': {}",
+                            member.endpoint.id,
+                            err.message()
+                        ),
+                    );
+                    if self.config.on_node_error == OnNodeError::Fail && fatal_err.is_none() {
+                        fatal_err = Some(err);
+                    }
+                    continue;
+                }
+                let transport = Arc::clone(&self.transport);
+                handles.push(scope.spawn(move || {
+                    let res = transport.query(&member.endpoint, current_db, sql, settings);
+                    (member, res)
+                }));
+            }
+
+            local_res = Some(local.query_local(sql, settings));
+
+            for handle in handles {
+                if let Ok((member, Err(err))) = handle.join() {
+                    if is_transport_error(&err) {
+                        self.mark_remote_offline(&member, &err);
+                    }
+                    let level = if is_missing_object_error(&err) {
+                        ClusterLogLevel::Debug
+                    } else {
+                        ClusterLogLevel::Warning
+                    };
+                    self.log(
+                        level,
+                        &format!("DML on node '{}' failed: {err}", member.endpoint.id),
+                    );
+                    if !is_missing_object_error(&err)
+                        && self.config.on_node_error == OnNodeError::Fail
+                        && fatal_err.is_none()
+                    {
+                        fatal_err = Some(err);
+                    }
+                }
+            }
+        });
+
+        let local_out = local_res.expect("local DML always runs")?;
+        if let Some(err) = fatal_err {
+            return Err(err);
+        }
+        Ok(local_out)
+    }
+
+    fn run_insert_values(
+        &self,
+        local: &mut dyn LocalExecutor,
+        current_db: &str,
+        target_db: &str,
+        table: &str,
+        sql: &str,
+        settings: &[Setting],
+    ) -> Result<QueryResult, Error> {
+        let candidates = self.select_insert_targets()?;
+        let mut create_sql_cache: Option<String> = None;
+        let mut last_err: Option<Error> = None;
+        let est_bytes = (sql.len() as u64).max(MIN_INSERT_BYTES_ESTIMATE);
+
+        for candidate in candidates {
+            match candidate {
+                InsertCandidate::Local => {
+                    let res = local.query_local(sql, settings)?;
+                    self.note_local_written_bytes(est_bytes);
+                    return Ok(res);
+                }
+                InsertCandidate::Remote(member) => {
+                    if let Err(err) = self.ensure_schema_on_member(
+                        local,
+                        &member,
+                        target_db,
+                        table,
+                        &mut create_sql_cache,
+                    ) {
+                        if is_transport_error(&err) {
+                            self.mark_remote_offline(&member, &err);
+                            self.log(
+                                ClusterLogLevel::Warning,
+                                &format!(
+                                    "INSERT schema sync to node '{}' failed (failing over): {err}",
+                                    member.endpoint.id
+                                ),
+                            );
+                            last_err = Some(err);
+                            continue;
+                        }
+                        return Err(err);
+                    }
+
+                    match self
+                        .transport
+                        .query(&member.endpoint, current_db, sql, settings)
+                    {
+                        Ok(res) => {
+                            self.note_remote_written_bytes(&member, est_bytes);
+                            return Ok(res);
+                        }
+                        Err(err) if is_transport_error(&err) => {
+                            self.mark_remote_offline(&member, &err);
+                            self.log(
+                                ClusterLogLevel::Warning,
+                                &format!(
+                                    "INSERT to node '{}' failed (failing over): {err}",
+                                    member.endpoint.id
+                                ),
+                            );
+                            last_err = Some(err);
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            Error::new(ErrorCode::IoError, "all candidate shards failed for INSERT")
+        }))
+    }
+
+    fn run_insert_select(
+        &self,
+        local: &mut dyn LocalExecutor,
+        target_db: &str,
+        table: &str,
+        columns: Option<&[String]>,
+        source_select: &Select,
+        settings: &[Setting],
+    ) -> Result<QueryResult, Error> {
+        let select_sql = format_select(source_select, Layout::OneLine);
+        let source_rows = self.execute_query(local, &select_sql, settings)?;
+        if source_rows.rows.is_empty() {
+            return Ok(QueryResult {
+                columns: Vec::new(),
+                types: Vec::new(),
+                rows: Vec::new(),
+            });
+        }
+
+        let mut tsv_bytes = Vec::new();
+        let batch_schema = schema(&source_rows.columns, &source_rows.types);
+        let mut batch = Some(OwnedBatch {
+            first_row: 0,
+            rows: source_rows.rows,
+        });
+        let mut source = FnBatchSource::new(batch_schema, || Ok(batch.take()));
+        render(
+            &mut source,
+            Format::TSV,
+            Style::Plain,
+            &FormatOptions::default(),
+            &mut tsv_bytes,
+        )?;
+
+        let mut prefix = format!(
+            "INSERT INTO {}.{}",
+            coordinator_sql::quote_identifier(target_db),
+            coordinator_sql::quote_identifier(table)
+        );
+        if let Some(cols) = columns {
+            prefix.push_str(" (");
+            for (i, col) in cols.iter().enumerate() {
+                if i > 0 {
+                    prefix.push_str(", ");
+                }
+                prefix.push_str(&coordinator_sql::quote_identifier(col));
+            }
+            prefix.push(')');
+        }
+
+        let est_bytes = (tsv_bytes.len() as u64).max(MIN_INSERT_BYTES_ESTIMATE);
+        match self.begin_streaming_insert(local, &prefix, "TSV", settings)? {
+            StreamingInsertTarget::Local => {
+                local.insert_local_tsv(&prefix, &tsv_bytes, settings)?;
+                self.note_local_written_bytes(est_bytes);
+            }
+            StreamingInsertTarget::Remote { member, mut stream } => {
+                let res = stream.send_chunk(&tsv_bytes).and_then(|()| stream.finish());
+                match res {
+                    Ok(()) => self.note_remote_written_bytes(&member, est_bytes),
+                    Err(err) => {
+                        if is_transport_error(&err) {
+                            self.mark_remote_offline(&member, &err);
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
+        Ok(QueryResult {
+            columns: Vec::new(),
+            types: Vec::new(),
+            rows: Vec::new(),
+        })
+    }
+
+    /**
+     * Scatter `plan.node_sql` to the local node and every remote shard in parallel.
+     *
+     * For each remote shard, tries the primary first; if the primary is offline or fails
+     * with a transport error, automatically falls back through the shard's configured
+     * `<replicas>` in order.
+     */
+    fn run_select_scatter(
+        &self,
+        local: &mut dyn LocalExecutor,
+        current_db: &str,
+        plan: &MergePlan,
+        settings: &[Setting],
+    ) -> Result<QueryResult, Error> {
+        let mut local_res = None;
+        let mut shard_results = Vec::with_capacity(self.topology.remote_shards.len());
+        let mut fatal_err: Option<Error> = None;
+
+        thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(self.topology.remote_shards.len());
+            for shard in &self.topology.remote_shards {
+                let node_sql = plan.node_sql.as_str();
+                handles.push(scope.spawn(move || {
+                    self.query_shard_with_replica_fallback(shard, current_db, node_sql, settings)
+                }));
+            }
+
+            local_res = Some(local.query_local(&plan.node_sql, settings));
+
+            for handle in handles {
+                match handle.join() {
+                    Ok(Ok(Some(partial))) => shard_results.push(partial),
+                    Ok(Ok(None)) => {}
+                    Ok(Err(err)) => {
+                        if self.config.on_node_error == OnNodeError::Fail && fatal_err.is_none() {
+                            fatal_err = Some(err);
+                        }
+                    }
+                    Err(_) => {
+                        self.log(
+                            ClusterLogLevel::Warning,
+                            "SELECT shard worker thread panicked (skipped)",
+                        );
+                    }
+                }
+            }
+        });
+
+        let local_out = local_res.expect("local SELECT always runs")?;
+        if let Some(err) = fatal_err {
+            return Err(err);
+        }
+        let mut all_partials = Vec::with_capacity(1 + shard_results.len());
+        all_partials.push(local_out);
+        all_partials.extend(shard_results);
+        plan.merge(all_partials)
+    }
+
+    /**
+     * Query one remote shard: try `shard.primary`, falling back through `shard.replicas`
+     * on offline/transport failure. Returns `Ok(None)` when the shard simply does not
+     * have the table yet (benign skip) or when skipped under `on_node_error = skip`.
+     */
+    fn query_shard_with_replica_fallback(
+        &self,
+        shard: &RemoteShard,
+        current_db: &str,
+        sql: &str,
+        settings: &[Setting],
+    ) -> Result<Option<QueryResult>, Error> {
+        let mut candidates = Vec::with_capacity(1 + shard.replicas.len());
+        candidates.push(&shard.primary);
+        for rep in &shard.replicas {
+            candidates.push(rep);
+        }
+
+        let mut last_err: Option<Error> = None;
+        for (idx, member) in candidates.iter().enumerate() {
+            if self.should_skip_known_offline(member) {
+                self.log(
+                    ClusterLogLevel::Debug,
+                    &format!(
+                        "Shard '{}': skipping known-offline {} '{}'",
+                        shard.id,
+                        member.role.as_str(),
+                        member.endpoint.id
+                    ),
+                );
+                last_err.get_or_insert_with(|| offline_error(member));
+                continue;
+            }
+
+            match self
+                .transport
+                .query(&member.endpoint, current_db, sql, settings)
+            {
+                Ok(res) => {
+                    if idx > 0 {
+                        self.log(
+                            ClusterLogLevel::Warning,
+                            &format!(
+                                "Shard '{}': primary '{}' unavailable; served SELECT from replica '{}'",
+                                shard.id, shard.primary.endpoint.id, member.endpoint.id
+                            ),
+                        );
+                    }
+                    return Ok(Some(res));
+                }
+                Err(err) if is_missing_object_error(&err) => {
+                    self.log(
+                        ClusterLogLevel::Debug,
+                        &format!(
+                            "Shard '{}': {} '{}' does not have table yet (skipped): {err}",
+                            shard.id,
+                            member.role.as_str(),
+                            member.endpoint.id
+                        ),
+                    );
+                    return Ok(None);
+                }
+                Err(err) => {
+                    if is_transport_error(&err) {
+                        self.mark_remote_offline(member, &err);
+                    }
+                    self.log(
+                        ClusterLogLevel::Warning,
+                        &format!(
+                            "Shard '{}': SELECT on {} '{}' failed: {err}",
+                            shard.id,
+                            member.role.as_str(),
+                            member.endpoint.id
+                        ),
+                    );
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        match self.config.on_node_error {
+            OnNodeError::Skip => Ok(None),
+            OnNodeError::Fail => Err(last_err.unwrap_or_else(|| {
+                Error::new(
+                    ErrorCode::IoError,
+                    format!("all members of shard '{}' are unavailable", shard.id),
+                )
+            })),
+        }
+    }
+
+    fn ensure_schema_on_member(
+        &self,
+        local: &mut dyn LocalExecutor,
+        member: &RemoteMember,
+        target_db: &str,
+        table: &str,
+        create_sql_cache: &mut Option<String>,
+    ) -> Result<(), Error> {
+        if member.has_known_table(target_db, table) {
+            return Ok(());
+        }
+        let create_sql = match create_sql_cache {
+            Some(cached) => cached.as_str(),
+            None => {
+                let fetched = fetch_local_create_table(local, target_db, table)?;
+                *create_sql_cache = Some(fetched);
+                create_sql_cache.as_deref().expect("just populated")
+            }
+        };
+        if !target_db.eq_ignore_ascii_case("default") {
+            let create_db_sql = format!(
+                "CREATE DATABASE IF NOT EXISTS {}",
+                coordinator_sql::quote_identifier(target_db)
+            );
+            self.transport
+                .query(&member.endpoint, "default", &create_db_sql, &[])?;
+        }
+        let create_table_if_not_exists =
+            make_create_table_if_not_exists(create_sql, target_db, table);
+        self.transport.query(
+            &member.endpoint,
+            target_db,
+            &create_table_if_not_exists,
+            &[],
+        )?;
+        member.mark_known_table(target_db, table);
+        Ok(())
+    }
+
+    fn should_skip_known_offline(&self, member: &RemoteMember) -> bool {
+        let h = member.health();
+        if !h.probed || h.alive {
+            return false;
+        }
+        let Some(last) = h.last_checked else {
+            return false;
+        };
+        last.elapsed() < Duration::from_millis(self.config.health_interval_ms)
+    }
+
+    fn log(&self, level: ClusterLogLevel, msg: &str) {
+        (self.log_hook)(level, msg);
+    }
+}
+
+impl NodeSource for NodeCoordinator {
+    fn snapshot(&self) -> Vec<SystemNode> {
+        let mut rows = Vec::with_capacity(1 + self.topology.all_remote_members.len());
+        let local_h = self.topology.local_health();
+        rows.push(SystemNode {
+            shard_id: self.topology.local_shard_id.clone(),
+            node_id: self.topology.self_config.id.clone(),
+            role: NodeRole::Local.as_str().to_owned(),
+            address: String::new(),
+            is_local: true,
+            is_alive: local_h.alive,
+            is_readonly: local_h.readonly,
+            weight: self.topology.self_config.weight,
+            max_disk_usage_percent: self.topology.self_config.max_disk_usage_percent,
+            free_bytes: local_h.free_bytes,
+            total_bytes: local_h.total_bytes,
+            used_percent: local_h.used_percent(),
+            server_version: local_h.server_version,
+            consecutive_failures: local_h.consecutive_failures,
+            last_checked_at: local_h.last_checked_unix,
+            last_error: local_h.last_error,
+        });
+
+        for member in &self.topology.all_remote_members {
+            let h = member.health();
+            rows.push(SystemNode {
+                shard_id: member.shard_id.clone(),
+                node_id: member.endpoint.id.clone(),
+                role: member.role.as_str().to_owned(),
+                address: member.endpoint.address.clone(),
+                is_local: false,
+                is_alive: h.alive,
+                is_readonly: h.readonly,
+                weight: member.endpoint.weight,
+                max_disk_usage_percent: member.endpoint.max_disk_usage_percent,
+                free_bytes: h.free_bytes,
+                total_bytes: h.total_bytes,
+                used_percent: h.used_percent(),
+                server_version: h.server_version,
+                consecutive_failures: h.consecutive_failures,
+                last_checked_at: h.last_checked_unix,
+                last_error: h.last_error,
+            });
+        }
+        rows
+    }
+}
+
+impl Drop for NodeCoordinator {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.stop;
+        *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        cvar.notify_all();
+        if let Some(handle) = self
+            .poller
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            && handle.thread().id() != thread::current().id()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn offline_error(member: &RemoteMember) -> Error {
+    let last_error = member.health().last_error;
+    if last_error.is_empty() {
+        Error::new(
+            ErrorCode::IoError,
+            format!("node '{}' is offline", member.endpoint.id),
+        )
+    } else {
+        Error::new(
+            ErrorCode::IoError,
+            format!("node '{}' is offline: {last_error}", member.endpoint.id),
+        )
+    }
+}
+
+fn fetch_local_create_table(
+    local: &mut dyn LocalExecutor,
+    target_db: &str,
+    table: &str,
+) -> Result<String, Error> {
+    let show_sql = format!(
+        "SHOW CREATE TABLE {}.{}",
+        coordinator_sql::quote_identifier(target_db),
+        coordinator_sql::quote_identifier(table)
+    );
+    let res = local.query_local(&show_sql, &[])?;
+    let bytes = res
+        .rows
+        .first()
+        .and_then(|r| r.first())
+        .and_then(|v| v.as_bytes())
+        .ok_or_else(|| {
+            Error::internal(format!(
+                "SHOW CREATE TABLE {target_db}.{table} returned no definition"
+            ))
+        })?;
+    Ok(String::from_utf8_lossy(bytes).into_owned())
+}
+
+/** Rewrite `SHOW CREATE TABLE` output into an idempotent `CREATE TABLE IF NOT EXISTS db.table ...` without UUID. */
+pub fn make_create_table_if_not_exists(raw_sql: &str, db: &str, table: &str) -> String {
+    if let Ok(ast) = parse(raw_sql)
+        && let [coordinator_sql::Statement::CreateTable(create)] = ast.statements.as_slice()
+    {
+        let mut cloned = (**create).clone();
+        cloned.if_not_exists = true;
+        cloned.uuid = None;
+        cloned.name = coordinator_sql::QualifiedName {
+            schema: Some(db.to_owned()),
+            name: table.to_owned(),
+        };
+        return format_create_table(&cloned, Layout::OneLine);
+    }
+    raw_sql.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::topology::{
+        NodeAuth, NodeEndpoint, NodeTls, PlacementKind, RemoteShardConfig, SelfNodeConfig,
+    };
+    use crate::transport::NodeStatusInfo;
+    use coordinator_files::DiskSpace;
+    use coordinator_types::{DataType, Value};
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    struct MockDisk(DiskSpace);
+    impl LocalDiskProbe for MockDisk {
+        fn disk_space(&self) -> Result<Option<DiskSpace>, Error> {
+            Ok(Some(self.0))
+        }
+    }
+
+    struct MockNodeBehavior {
+        status: Result<NodeStatusInfo, Error>,
+        query_rows: Result<Vec<Vec<Value>>, Error>,
+    }
+
+    struct MockTransport {
+        nodes: Mutex<HashMap<String, MockNodeBehavior>>,
+        calls: Mutex<Vec<(String, String)>>,
+    }
+
+    impl MockTransport {
+        fn new(entries: Vec<(&str, MockNodeBehavior)>) -> Arc<Self> {
+            let mut map = HashMap::new();
+            for (k, v) in entries {
+                map.insert(k.to_owned(), v);
+            }
+            Arc::new(Self {
+                nodes: Mutex::new(map),
+                calls: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl NodeTransport for MockTransport {
+        fn probe_status(&self, endpoint: &NodeEndpoint) -> Result<NodeStatusInfo, Error> {
+            let guard = self.nodes.lock().unwrap();
+            guard
+                .get(&endpoint.id)
+                .map(|b| b.status.clone())
+                .unwrap_or_else(|| Err(Error::new(ErrorCode::IoError, "offline")))
+        }
+
+        fn query(
+            &self,
+            endpoint: &NodeEndpoint,
+            _current_db: &str,
+            sql: &str,
+            _settings: &[Setting],
+        ) -> Result<QueryResult, Error> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((endpoint.id.clone(), sql.to_owned()));
+            let guard = self.nodes.lock().unwrap();
+            let behavior = guard
+                .get(&endpoint.id)
+                .ok_or_else(|| Error::new(ErrorCode::IoError, "offline"))?;
+            let rows = behavior.query_rows.clone()?;
+            Ok(QueryResult {
+                columns: vec!["id".into()],
+                types: vec![DataType::UInt64],
+                rows,
+            })
+        }
+
+        fn begin_insert(
+            &self,
+            _endpoint: &NodeEndpoint,
+            _current_db: &str,
+            _prefix: &str,
+            _format: &str,
+            _settings: &[Setting],
+        ) -> Result<Box<dyn RemoteInsertStream>, Error> {
+            Err(Error::new(ErrorCode::UnsupportedFeature, "mock"))
+        }
+    }
+
+    struct MockLocal {
+        rows: Vec<Vec<Value>>,
+    }
+
+    impl LocalExecutor for MockLocal {
+        fn current_database(&self) -> &str {
+            "default"
+        }
+        fn has_temporary_object(&self, _name: &str) -> bool {
+            false
+        }
+        fn query_local(&mut self, _sql: &str, _settings: &[Setting]) -> Result<QueryResult, Error> {
+            Ok(QueryResult {
+                columns: vec!["id".into()],
+                types: vec![DataType::UInt64],
+                rows: self.rows.clone(),
+            })
+        }
+        fn insert_local_tsv(
+            &mut self,
+            _prefix: &str,
+            _tsv_bytes: &[u8],
+            _settings: &[Setting],
+        ) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    fn endpoint(id: &str, max_pct: u8) -> NodeEndpoint {
+        NodeEndpoint {
+            id: id.to_owned(),
+            address: format!("10.0.0.1:{}", 24700 + id.len()),
+            auth: NodeAuth::Secret("k".to_owned()),
+            tls: NodeTls::default(),
+            weight: 1,
+            max_disk_usage_percent: max_pct,
+            timeout_ms: 1000,
+        }
+    }
+
+    fn noop_log() -> ClusterLogHook {
+        Arc::new(|_, _| {})
+    }
+
+    #[test]
+    fn select_falls_back_to_live_replica_when_shard_primary_is_offline() {
+        let cfg = ClusterConfig {
+            self_node: SelfNodeConfig {
+                id: "node-1".into(),
+                ..SelfNodeConfig::default()
+            },
+            placement: PlacementKind::MostFree,
+            on_node_error: OnNodeError::Fail,
+            health_interval_ms: 60_000,
+            remote_shards: vec![RemoteShardConfig {
+                id: "node-2".into(),
+                primary: endpoint("node-2", 80),
+                replicas: vec![endpoint("node-2-r1", 80)],
+            }],
+            ..ClusterConfig::default()
+        };
+        let transport = MockTransport::new(vec![
+            (
+                "node-2",
+                MockNodeBehavior {
+                    status: Err(Error::new(ErrorCode::IoError, "connection refused")),
+                    query_rows: Err(Error::new(ErrorCode::IoError, "connection refused")),
+                },
+            ),
+            (
+                "node-2-r1",
+                MockNodeBehavior {
+                    status: Ok(NodeStatusInfo {
+                        free_bytes: 500,
+                        total_bytes: 1000,
+                        readonly: false,
+                        node_id: "node-2-r1".into(),
+                        server_version: "0.1.7".into(),
+                    }),
+                    query_rows: Ok(vec![vec![Value::UInt64(20)]]),
+                },
+            ),
+        ]);
+        let coord = NodeCoordinator::start(
+            cfg,
+            "0.1.7",
+            transport,
+            Arc::new(MockDisk(DiskSpace {
+                free: 800,
+                total: 1000,
+            })),
+            noop_log(),
+        );
+        coord.probe_all_nodes();
+
+        let mut local = MockLocal {
+            rows: vec![vec![Value::UInt64(10)]],
+        };
+        // Even with OnNodeError::Fail, the replica saves the query!
+        let result = coord
+            .execute_query(&mut local, "SELECT id FROM items ORDER BY id", &[])
+            .unwrap();
+        assert_eq!(
+            result.rows,
+            vec![vec![Value::UInt64(10)], vec![Value::UInt64(20)]]
+        );
+
+        // Verify system.nodes snapshot exposes local + primary (down) + replica (up).
+        let snap = coord.snapshot();
+        assert_eq!(snap.len(), 3);
+        assert_eq!(snap[0].node_id, "node-1");
+        assert!(snap[0].is_alive);
+        assert_eq!(snap[1].node_id, "node-2");
+        assert!(!snap[1].is_alive);
+        assert_eq!(snap[2].node_id, "node-2-r1");
+        assert_eq!(snap[2].role, "replica");
+        assert!(snap[2].is_alive);
+    }
+
+    #[test]
+    fn on_node_error_fail_errors_when_entire_shard_is_down() {
+        let cfg = ClusterConfig {
+            self_node: SelfNodeConfig {
+                id: "node-1".into(),
+                ..SelfNodeConfig::default()
+            },
+            on_node_error: OnNodeError::Fail,
+            health_interval_ms: 60_000,
+            remote_shards: vec![RemoteShardConfig {
+                id: "node-2".into(),
+                primary: endpoint("node-2", 80),
+                replicas: Vec::new(),
+            }],
+            ..ClusterConfig::default()
+        };
+        let transport = MockTransport::new(vec![(
+            "node-2",
+            MockNodeBehavior {
+                status: Err(Error::new(ErrorCode::IoError, "down")),
+                query_rows: Err(Error::new(ErrorCode::IoError, "down")),
+            },
+        )]);
+        let coord = NodeCoordinator::start(
+            cfg,
+            "0.1.7",
+            transport,
+            Arc::new(MockDisk(DiskSpace {
+                free: 800,
+                total: 1000,
+            })),
+            noop_log(),
+        );
+        coord.probe_all_nodes();
+        let mut local = MockLocal {
+            rows: vec![vec![Value::UInt64(1)]],
+        };
+        let err = coord
+            .execute_query(&mut local, "SELECT id FROM items", &[])
+            .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::IoError);
+    }
+
+    #[test]
+    fn placement_respects_per_node_max_disk_usage_percent() {
+        let cfg = ClusterConfig {
+            self_node: SelfNodeConfig {
+                id: "node-1".into(),
+                max_disk_usage_percent: 50, // local at 60% used -> excluded
+                ..SelfNodeConfig::default()
+            },
+            placement: PlacementKind::MostFree,
+            health_interval_ms: 60_000,
+            remote_shards: vec![RemoteShardConfig {
+                id: "node-2".into(),
+                primary: endpoint("node-2", 90), // remote at 70% used < 90% -> eligible!
+                replicas: Vec::new(),
+            }],
+            ..ClusterConfig::default()
+        };
+        let transport = MockTransport::new(vec![(
+            "node-2",
+            MockNodeBehavior {
+                status: Ok(NodeStatusInfo {
+                    free_bytes: 300,
+                    total_bytes: 1000,
+                    readonly: false,
+                    node_id: "node-2".into(),
+                    server_version: "0.1.7".into(),
+                }),
+                query_rows: Ok(Vec::new()),
+            },
+        )]);
+        let coord = NodeCoordinator::start(
+            cfg,
+            "0.1.7",
+            transport,
+            Arc::new(MockDisk(DiskSpace {
+                free: 400,
+                total: 1000,
+            })),
+            noop_log(),
+        );
+        coord.probe_all_nodes();
+        let targets = coord.select_insert_targets().unwrap();
+        assert_eq!(targets.len(), 1);
+        assert!(matches!(&targets[0], InsertCandidate::Remote(m) if m.endpoint.id == "node-2"));
+    }
+}

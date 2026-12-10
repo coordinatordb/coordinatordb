@@ -11,6 +11,7 @@ use crate::errors::Errors;
 use crate::formats::Formats;
 use crate::functions::Functions;
 use crate::mutations::Mutations;
+use crate::nodes::Nodes;
 use crate::parts::Parts;
 use crate::processes::Processes;
 use crate::storage_policies::StoragePolicies;
@@ -22,13 +23,14 @@ use crate::tables::Tables;
 pub const DATABASE: &str = "system";
 
 /** Every system table, by name (bytes), the order `system.table_catalog` lists them in. */
-static TABLES: [&dyn SystemTable; 13] = [
+static TABLES: [&dyn SystemTable; 14] = [
     &Connections,
     &Columns,
     &Formats,
     &Parts,
     &Databases,
     &Errors,
+    &Nodes,
     &StoragePolicies,
     &Processes,
     &TableFunctions,

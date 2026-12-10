@@ -122,6 +122,7 @@ fn cases() -> Vec<Case> {
         case(StringTooLong, "SELECT printf('%1000000000d', 1)"),
         case(StringTooLong, "SELECT printf('%1000000000s', 'x')"),
         case(UnknownDictionary, "SELECT * FROM dictionary('missing')"),
+        case(UnknownDictionary, "SHOW CREATE DICTIONARY missing"),
         case(UnknownProjection, "CHANGE TABLE mc DROP PROJECTION absent"),
         case(UnknownProjection, "CHANGE TABLE mc REALIZE PROJECTION absent"),
         case(UnknownIndex, "DROP INDEX absent ON w"),
@@ -1119,16 +1120,22 @@ fn errors_doc() -> String {
 
 fn doc_rows(doc: &str) -> BTreeSet<(u16, String, String)> {
     const SECTIONS: &[(&str, &str)] = &[
-        ("\n## SQL errors (`1000`–`1999`)\n", "SQL"),
-        ("\n## Format errors (`2000`–`2999`)\n", "Format"),
-        ("\n## I/O errors (`3000`–`3999`)\n", "I/O"),
-        ("\n## Constraint errors (`4000`–`4999`)\n", "Constraint"),
+        ("<Accordion title=\"SQL errors (`1000`–`1999`)\"", "SQL"),
         (
-            "\n## Server, protocol, and auth errors (`5000`–`5999`)\n",
+            "<Accordion title=\"Format errors (`2000`–`2999`)\"",
+            "Format",
+        ),
+        ("<Accordion title=\"I/O errors (`3000`–`3999`)\"", "I/O"),
+        (
+            "<Accordion title=\"Constraint errors (`4000`–`4999`)\"",
+            "Constraint",
+        ),
+        (
+            "<Accordion title=\"Server, protocol, and auth errors (`5000`–`5999`)\"",
             "Server",
         ),
         (
-            "\n## Resource limit errors (`6000`–`6999`)\n",
+            "<Accordion title=\"Resource limit errors (`6000`–`6999`)\"",
             "Resource limit",
         ),
     ];
@@ -1138,7 +1145,7 @@ fn doc_rows(doc: &str) -> BTreeSet<(u16, String, String)> {
             .find(heading)
             .unwrap_or_else(|| panic!("docs/operations/error-codes.mdx has no {heading:?}"));
         let section = &doc[start + heading.len()..];
-        let section = &section[..section.find("\n## ").unwrap_or(section.len())];
+        let section = &section[..section.find("</Accordion>").unwrap_or(section.len())];
         for line in section.lines() {
             let cells: Vec<&str> = line.split('|').map(str::trim).collect();
             let Some(number) = cells

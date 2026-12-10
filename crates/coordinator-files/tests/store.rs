@@ -616,12 +616,12 @@ fn a_database_directory_is_created_and_reopened() {
     assert_eq!(db.dir(), path.canonicalize().unwrap());
     assert!(
         path.join(PRIMARY_DB_FILE).is_file(),
-        "the container stores data inside data-1.cdb"
+        "the container stores system catalog inside system-head.cdb"
     );
     db.create_dir("7").unwrap();
     assert!(
         !path.join("7").exists(),
-        "virtual directories live inside data-1.cdb, not loose on the filesystem"
+        "virtual directories live inside system-head.cdb, not loose on the filesystem"
     );
     drop(db);
     let again = DatabaseDir::open(&path).unwrap();
@@ -667,7 +667,7 @@ fn a_file_or_corrupt_primary_db_is_not_a_database() {
     assert!(dir.join(PRIMARY_DB_FILE).is_file());
     drop(db);
 
-    // A corrupt `data-1.cdb` is rejected with FORMAT_ERROR.
+    // A corrupt `system-head.cdb` is rejected with FORMAT_ERROR.
     let bad = tmp.0.join("corrupt");
     std::fs::create_dir(&bad).unwrap();
     std::fs::write(bad.join(PRIMARY_DB_FILE), b"not a valid coordinator db").unwrap();
@@ -793,4 +793,69 @@ fn a_directory_created_again_gets_a_lock_of_its_own() {
     drop(new);
     file.try_lock()
         .expect("released with the new database's last holder");
+}
+
+#[test]
+fn per_database_head_and_data_files_are_isolated_reopened_and_cleaned_up() {
+    let tmp = TempDir::new("dbdir-per-db");
+    let path = tmp.0.join("db");
+    {
+        let db = DatabaseDir::open(&path).unwrap();
+        assert!(path.join("system-head.cdb").is_file());
+        assert!(!path.join("system-data-1.cdb").exists());
+
+        // Create SQL database `test` metadata -> only `test-head.cdb` is created.
+        db.create_dir("metadata/test").unwrap();
+        let meta = db.create("metadata/test.sql").unwrap();
+        meta.write_all_at(
+            b"CREATE DATABASE _ UUID '00000000-0000-0000-0000-000000000010'",
+            0,
+        )
+        .unwrap();
+        meta.sync().unwrap();
+        drop(meta);
+        assert!(path.join("test-head.cdb").is_file());
+        assert!(!path.join("test-data-1.cdb").exists());
+
+        // Assign table directory to `test` and write table data -> `test-data-1.cdb` appears lazily.
+        let table_dir = "store/000/00000000-0000-0000-0000-000000000099";
+        db.assign_path_owner(table_dir, "test").unwrap();
+        db.create_dir(table_dir).unwrap();
+        let data = db.create(&format!("{table_dir}/col.bin")).unwrap();
+        data.write_all_at(b"table-bytes", 0).unwrap();
+        data.sync().unwrap();
+        drop(data);
+
+        assert!(path.join("test-data-1.cdb").is_file());
+        assert!(!path.join("system-data-1.cdb").exists());
+    }
+
+    // Reopen fresh from disk: routes and files for `test` are automatically rediscovered.
+    {
+        let db = DatabaseDir::open(&path).unwrap();
+        let table_dir = "store/000/00000000-0000-0000-0000-000000000099";
+        assert_eq!(db.path_owner(table_dir).as_deref(), Some("test"));
+        assert!(
+            db.list("metadata")
+                .unwrap()
+                .contains(&"test.sql".to_string())
+        );
+        let reader = db.open_read(&format!("{table_dir}/col.bin")).unwrap();
+        let mut buf = [0u8; 11];
+        reader.read_exact_at(&mut buf, 0).unwrap();
+        assert_eq!(&buf, b"table-bytes");
+        drop(reader);
+
+        // Removing all metadata and table directories of `test` unlinks `test-head.cdb` and `test-data-1.cdb`.
+        db.remove_dir("metadata/test").unwrap();
+        db.remove_file("metadata/test.sql").unwrap();
+        assert!(
+            path.join("test-head.cdb").is_file(),
+            "files remain while table data still lives in store/"
+        );
+        db.remove_dir(table_dir).unwrap();
+        assert!(!path.join("test-head.cdb").exists());
+        assert!(!path.join("test-data-1.cdb").exists());
+        assert!(path.join("system-head.cdb").is_file());
+    }
 }

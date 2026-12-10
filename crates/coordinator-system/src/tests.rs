@@ -176,6 +176,7 @@ struct CountingContext<'c> {
     connections: Vec<crate::SystemConnection>,
     disks: Vec<crate::SystemDisk>,
     errors: Vec<coordinator_types::SystemError>,
+    nodes: Vec<crate::SystemNode>,
     processes: Vec<crate::SystemProcess>,
 }
 
@@ -201,6 +202,24 @@ impl<'c> CountingContext<'c> {
                 last_error_trace: Vec::new().into(),
                 remote: false,
                 query_id: "query-1".into(),
+            }],
+            nodes: vec![crate::SystemNode {
+                shard_id: "node-1".into(),
+                node_id: "node-1".into(),
+                role: "local".into(),
+                address: String::new(),
+                is_local: true,
+                is_alive: true,
+                is_readonly: false,
+                weight: 1,
+                max_disk_usage_percent: 80,
+                free_bytes: 500_000,
+                total_bytes: 1_000_000,
+                used_percent: 50,
+                server_version: "0.1.7".into(),
+                consecutive_failures: 0,
+                last_checked_at: Some(1_700_000_000),
+                last_error: String::new(),
             }],
             processes: vec![crate::SystemProcess {
                 query_id: "query-1".into(),
@@ -237,6 +256,9 @@ impl<'c> SystemContext<'c> for CountingContext<'c> {
     }
     fn connections(&self) -> Vec<crate::SystemConnection> {
         self.connections.clone()
+    }
+    fn nodes(&self) -> Vec<crate::SystemNode> {
+        self.nodes.clone()
     }
     fn processes(&self) -> Vec<crate::SystemProcess> {
         self.processes.clone()
@@ -389,6 +411,7 @@ fn schemas_parse_and_aliases_resolve() {
             "data_parts",
             "database_catalog",
             "errors",
+            "nodes",
             "placement_policies",
             "running_queries",
             "source_functions",
@@ -399,7 +422,10 @@ fn schemas_parse_and_aliases_resolve() {
         ]
     );
     let widths: Vec<usize> = all().map(|t| t.table().columns().len()).collect();
-    assert_eq!(widths, [14, 25, 17, 70, 9, 11, 3, 48, 3, 16, 15, 44, 18]);
+    assert_eq!(
+        widths,
+        [14, 25, 17, 70, 9, 11, 16, 3, 48, 3, 16, 15, 44, 18]
+    );
     for t in all() {
         let table = t.table();
         let mut seen = std::collections::HashSet::new();
@@ -584,6 +610,7 @@ fn objects_come_by_database_then_name() {
         ("system", "data_parts"),
         ("system", "database_catalog"),
         ("system", "errors"),
+        ("system", "nodes"),
         ("system", "placement_policies"),
         ("system", "running_queries"),
         ("system", "source_functions"),
@@ -975,5 +1002,33 @@ fn errors_expose_their_snapshot_and_name_filter() {
             None
         )
         .is_empty()
+    );
+}
+
+#[test]
+fn nodes_expose_cluster_snapshot_columns() {
+    let catalog = wide_catalog(0);
+    let ctx = CountingContext::new(&catalog);
+    let full = scan(&ctx, "nodes", &SystemFilter::all(), None);
+    assert_eq!(
+        full,
+        [vec![
+            Value::string("node-1"),
+            Value::string("node-1"),
+            Value::string("local"),
+            Value::string(""),
+            Value::UInt64(1),
+            Value::UInt64(1),
+            Value::UInt64(0),
+            Value::UInt64(1),
+            Value::UInt64(80),
+            Value::UInt64(500_000),
+            Value::UInt64(1_000_000),
+            Value::UInt64(50),
+            Value::string("0.1.7"),
+            Value::UInt64(0),
+            Value::UInt64(1_700_000_000),
+            Value::string(""),
+        ]]
     );
 }

@@ -21,8 +21,8 @@ CoordinatorDB splits settings across server configuration, query and session set
 
 | Layer | Where it lives | Scope | Reload behavior |
 |---|---|---|---|
-| Server configuration | `config.xml` + `coordinator-db serve` flags (`--addr`, `--path`, `--config`) | Entire server process (listeners, TLS, segment sizing via `<max_segment_size>`, PITR via `<recovery_journal>`, `<client_history>`, caches, admission limits, background threads, logging, disks) | Read once at startup; restart server to apply changes. |
-| Users and roles | `users.xml` (next to `config.xml` or `<http><users_file>`) | Authentication and RBAC for native TCP and HTTP | Read once at startup; restart server to apply changes. |
+| Server configuration | `config.xml` + `coordinator-db serve` flags (`--addr`, `--path`, `--config`) | Entire server process (`<storage>`, `<native>`, `<http>`, `<security>`, `<limits>`, `<cache>`, `<background>`, `<metrics>`, `<client_history>`, `<cluster>`, `<logger>`) | Read once at startup; restart server to apply changes. |
+| Users and roles | `users.xml` (next to `config.xml` or `<security><users_file>`) | Authentication and RBAC for native TCP and HTTP | Read once at startup; restart server to apply changes. |
 | Query settings | `config.xml` defaults, CLI `--<setting> VALUE` flags, SQL `SET`, or statement `SETTINGS` | Single query or current native session | Immediate. |
 | Table settings | `CREATE TABLE ... SETTINGS` or `CHANGE TABLE ... MODIFY SETTING` | Stored persistently on one table | Immediate (except read-only settings like `index_step`). |
 
@@ -30,7 +30,7 @@ CoordinatorDB splits settings across server configuration, query and session set
 
 ### Server startup options
 
-1. Command-line flags on `coordinator-db serve` (`--addr`, `--path`) override `<host>`, `<port>`, and `<data_dir>` in `config.xml`.
+1. Command-line flags on `coordinator-db serve` (`--addr`, `--path`) override `<native><host>`, `<native><port>`, and `<storage><data_dir>` in `config.xml`.
 2. Without `--config`, `coordinator-db serve` checks the current working directory for `config.xml` first, then the directory containing the `coordinator-db` executable.
 3. Omitted XML elements keep their built-in defaults.
 
@@ -39,7 +39,7 @@ CoordinatorDB splits settings across server configuration, query and session set
 From lowest to highest priority:
 
 1. Built-in defaults (for example, `max_workers = 0`, `max_query_time = 0`).
-2. Server defaults in `config.xml` (`<max_query_time>`, `<max_sort_memory>`, `<max_group_by_memory>`).
+2. Server defaults in `config.xml` (`<limits><max_query_time_sec>`, `<limits><max_sort_memory>`, `<limits><max_group_by_memory>`).
 3. Session `SET` statements (`SET max_workers = 4, max_query_memory = 1073741824`), which apply for the rest of the native TCP connection.
 4. CLI request flags (`coordinator-db --max_workers 4 --query "SELECT ..."`), which apply only to that request without changing persistent session `SET` values.
 5. Statement-level `SETTINGS` clauses (supported on `SELECT`, `CHANGE TABLE`, `UPDATE`, and `DELETE`, such as `SELECT ... SETTINGS max_workers = 2`), which override session and request settings for that single statement and then restore the previous values.

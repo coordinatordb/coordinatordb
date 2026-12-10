@@ -1,0 +1,60 @@
+---
+title: "system.nodes"
+description: "Inspect configured cluster shards, replicas, live health status, and disk capacity from <cluster>."
+language: en
+navigation:
+  group: "System Tables"
+  order: 180
+  label: "system.nodes"
+related:
+  - ../../operations/configuration/server.mdx
+  - ../../operations/server/wire-protocol.mdx
+  - ./storage-targets.mdx
+  - ./index.mdx
+---
+
+# system.nodes
+
+`system.nodes` exposes one row for every member of the server's configured `<cluster>` topology: the local server (`role = 'local'`), each remote shard primary (`role = 'primary'`), and every configured replica (`role = 'replica'`). On standalone servers without remote `<node>` or `<replica>` entries, and on embedded `Connection` instances, `system.nodes` returns zero rows.
+
+## Examples
+
+Inspect live cluster topology, reachability, and disk usage:
+
+```sql
+SELECT shard_id, node_id, role, is_alive, used_percent, last_error
+FROM system.nodes
+ORDER BY shard_id, node_id;
+```
+
+::: sql-output
+| shard_id | node_id | role | is_alive | used_percent | last_error |
+| --- | --- | --- | ---: | ---: | --- |
+| node-1 | node-1 | local | 1 | 42 | |
+| node-2 | node-2 | primary | 1 | 38 | |
+| node-2 | node-2-r1 | replica | 1 | 39 | |
+| node-3 | node-3 | primary | 0 | 100 | node 'node-3' failed to connect: Connection refused |
+:::
+
+*Example output (runtime values vary per run).*
+
+## Columns
+
+| Column | Type | Description |
+| --- | --- | --- |
+| `shard_id` | `String` | Identifier of the shard this node belongs to. |
+| `node_id` | `String` | Configured or inferred identifier of the node. |
+| `role` | `LowCardinality(String)` | Role within its shard: `local`, `primary`, or `replica`. |
+| `address` | `String` | Configured `host:port` address for remote nodes; empty for the local node. |
+| `is_local` | `UInt8` | `1` for the current server, `0` for remote nodes. |
+| `is_alive` | `UInt8` | `1` when the latest health probe succeeded, `0` otherwise. |
+| `is_readonly` | `UInt8` | `1` when the node reported read-only mode in its latest status probe. |
+| `weight` | `UInt32` | Configured relative weight of the node. |
+| `max_disk_usage_percent` | `UInt8` | Disk usage percentage ceiling above which `INSERT` placement skips this node. |
+| `free_bytes` | `UInt64` | Latest observed available filesystem bytes on this node. |
+| `total_bytes` | `UInt64` | Latest observed total filesystem bytes on this node. |
+| `used_percent` | `UInt8` | Latest observed filesystem usage percentage (`0..=100`). |
+| `server_version` | `String` | CoordinatorDB version reported by the node. |
+| `consecutive_failures` | `UInt32` | Number of consecutive failed health probes or transport attempts. |
+| `last_checked_at` | `Nullable(DateTime)` | Unix timestamp of the latest health probe, or `NULL` before the first probe. |
+| `last_error` | `String` | Error text from the latest failed probe, or empty when healthy. |

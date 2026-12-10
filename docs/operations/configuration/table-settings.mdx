@@ -128,7 +128,7 @@ SHOW CREATE TABLE events;
 </ParamField>
 
 <ParamField name="storage_policy" type="string" default="'default'" post={["mutable"]}>
-  Storage policy name from `<storage_configuration>` selecting the volume for new parts.
+  Storage policy name from `<storage><policies>` selecting the volume for new parts.
 </ParamField>
 
 > Metadata publication (the virtual `metadata/<db>/<table>.sql` entries stored inside `data-N.cdb`) always syncs the container WAL and segments regardless of `sync_on_insert` and `sync_on_rename`.

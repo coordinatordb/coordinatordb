@@ -100,17 +100,19 @@ When no users file is active, the server accepts only the anonymous `default` ac
 
 ## Native TCP with TLS
 
-To require TLS on the native TCP listener, enable `<tls>` in `config.xml`:
+To require TLS on the native TCP listener, enable `<native><tls>` in `config.xml`:
 
 ```xml
 <coordinator>
-  <host>0.0.0.0</host>
-  <port>24700</port>
-  <tls>
-    <enabled>true</enabled>
-    <certificate>server-cert.pem</certificate>
-    <private_key>server-key.pem</private_key>
-  </tls>
+  <native>
+    <host>0.0.0.0</host>
+    <port>24700</port>
+    <tls>
+      <enabled>true</enabled>
+      <certificate>server-cert.pem</certificate>
+      <private_key>server-key.pem</private_key>
+    </tls>
+  </native>
 </coordinator>
 ```
 

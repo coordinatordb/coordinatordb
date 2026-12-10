@@ -39,12 +39,16 @@ Set server-wide budgets and cache sizes in `config.xml`:
 
 ```xml
 <coordinator>
-  <max_server_memory>24G</max_server_memory>
-  <part_cache_bytes>256M</part_cache_bytes>
-  <uncompressed_cache_bytes>1G</uncompressed_cache_bytes>
+  <limits>
+    <max_server_memory>24G</max_server_memory>
+    <max_sort_memory>1G</max_sort_memory>
+    <max_group_by_memory>1G</max_group_by_memory>
+  </limits>
 
-  <max_sort_memory>1G</max_sort_memory>
-  <max_group_by_memory>1G</max_group_by_memory>
+  <cache>
+    <part_cache_size>256M</part_cache_size>
+    <uncompressed_cache_size>1G</uncompressed_cache_size>
+  </cache>
 </coordinator>
 ```
 
@@ -78,18 +82,18 @@ SETTINGS max_query_memory = 2147483648;
 
 ## Tuning server caches
 
-### Part metadata and search index cache (`<part_cache_bytes>`)
+### Part metadata and search index cache (`<cache><part_cache_size>`)
 
-Each database keeps two independent in-memory <Tooltip headline="LRU (Least Recently Used)" tip="A cache eviction policy that discards the least recently accessed entries first when the cache reaches its byte budget.">LRU</Tooltip> cache partitions, each bounded by `<part_cache_bytes>` (default `64M`; `0` disables caching):
+Each database keeps two independent in-memory <Tooltip headline="LRU (Least Recently Used)" tip="A cache eviction policy that discards the least recently accessed entries first when the cache reaches its byte budget.">LRU</Tooltip> cache partitions, each bounded by `<cache><part_cache_size>` (default `64M`; `0` disables caching):
 
 - The metadata partition (32 LRU shards) caches part metadata, parsed primary-key marks, projections, and delete masks. Delete masks larger than 1/4 of capacity are read directly so a single huge mask cannot evict thousands of parts.
 - The search-index partition (4 larger LRU shards) caches loaded `vector_similarity` HNSW graphs (along with their exact rescore vectors) and `full_text` inverted index blocks so larger search blocks are not evicted by small metadata shard limits.
 
-Because each partition gets its own `<part_cache_bytes>` limit, a database's combined part cache can grow up to `2 * part_cache_bytes`, and both partitions count toward `<max_server_memory>`. Raise `<part_cache_bytes>` (for example, `256M` to several GiB) when you host many active data parts, large vector HNSW graphs, or large full-text indexes.
+Because each partition gets its own `<part_cache_size>` limit, a database's combined part cache can grow up to `2 * part_cache_size`, and both partitions count toward `<limits><max_server_memory>`. Raise `<part_cache_size>` (for example, `256M` to several GiB) when you host many active data parts, large vector HNSW graphs, or large full-text indexes.
 
-### Uncompressed column block cache (`<uncompressed_cache_bytes>`)
+### Uncompressed column block cache (`<cache><uncompressed_cache_size>`)
 
-`<uncompressed_cache_bytes>` (default `0`, disabled) enables a sharded LRU cache of decompressed column blocks per database. Cached bytes count toward `<max_server_memory>`.
+`<cache><uncompressed_cache_size>` (default `0`, disabled) enables a sharded LRU cache of decompressed column blocks per database. Cached bytes count toward `<limits><max_server_memory>`.
 
 Leave it at `0` for sequential full-table scans over datasets much larger than RAM, where the OS page cache already caches compressed blocks cleanly. Enable it (for example, `512M`–`4G`) for high-concurrency short point lookups or repeated small range queries hitting the same hot granules so CPU is not spent decompressing the same blocks repeatedly.
 

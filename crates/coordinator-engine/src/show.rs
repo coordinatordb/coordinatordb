@@ -116,6 +116,7 @@ impl SqlEngine {
                 | Object::Connection(_)
                 | Object::Disk(_)
                 | Object::Error(_)
+                | Object::Node(_)
                 | Object::Process(_)
                 | Object::Format(_)
                 | Object::Function(_) => {
@@ -192,7 +193,7 @@ impl SqlEngine {
                 uuid: None,
                 if_not_exists: false,
                 name: coordinator_sql::QualifiedName {
-                    schema: object.name.schema.clone(),
+                    schema: Some(db_name.to_owned()),
                     name: definition.name.clone(),
                 },
                 source: definition.source.clone(),

@@ -2,37 +2,51 @@
   <!-- Copy this file to users.xml beside config.xml. Replace the username and the
        placeholder with a lowercase SHA-256 hash of a strong random password.
        The file is read once at startup; restart the server after changing it. -->
+
   <!-- Optional named roles. A role grants only the privileges listed in it.
-       Each privilege contains qualified table names; *.* grants every table.
-       SELECT also accepts <dictionary>database.name</dictionary>. -->
+       Table privileges accept qualified targets: database.table, database.*, or *.*.
+       <select> also accepts <dictionary>database.name</dictionary> and <dictionary>database.*</dictionary>.
+       <system> accepts true or false. -->
   <roles>
-    <reader>
+    <role>
+      <name>reader</name>
       <select>
         <table>default.events</table>
+        <table>analytics.*</table>
+        <dictionary>default.people</dictionary>
       </select>
-    </reader>
-    <writer>
+    </role>
+    <role>
+      <name>writer</name>
       <select><table>*.*</table></select>
       <insert><table>default.events</table></insert>
       <update><table>default.events</table></update>
       <delete><table>default.events</table></delete>
-    </writer>
+    </role>
+    <role>
+      <name>operator</name>
+      <optimize><table>*.*</table></optimize>
+      <system>true</system>
+    </role>
   </roles>
+
+  <!-- Users are fail-closed by default: a user without <admin>true</admin> or
+       assigned <roles> has no object privileges (only public system.* catalog views). -->
   <users>
-    <default>
-      <password_sha256_hex>replace_with_64_lowercase_hex_characters</password_sha256_hex>
-      <!-- Optional SELECT allow-list. Omit <select> for full SELECT authority.
-      <select>
-        <table>default.events</table>
-        <table>analytics.public_view</table>
-        <dictionary>default.people</dictionary>
-      </select>
-      -->
-      <!-- Optional role assignments. When present, only roles and an explicit
-           legacy <select> list determine object access. Other privileges come
-           exclusively from roles. An empty <roles/> denies every object privilege.
-      <roles><role>reader</role><role>writer</role></roles>
-      -->
-    </default>
+    <user>
+      <name>default</name>
+      <password_sha256>replace_with_64_lowercase_hex_characters</password_sha256>
+      <admin>true</admin>
+    </user>
+    <!-- Example role-restricted user (cannot be combined with <admin>true</admin>):
+    <user>
+      <name>alice@corp.com</name>
+      <password_sha256>replace_with_64_lowercase_hex_characters</password_sha256>
+      <roles>
+        <role>reader</role>
+        <role>writer</role>
+      </roles>
+    </user>
+    -->
   </users>
 </coordinator>

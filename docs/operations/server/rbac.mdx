@@ -1,6 +1,6 @@
 ---
 title: "RBAC Roles and Privileges"
-description: "Grant fine-grained table, view, and dictionary privileges through named roles in users.xml."
+description: "Grant fine-grained table, view, dictionary, and system privileges through named roles and explicit admin flags in users.xml."
 language: en
 navigation:
   group: "Server Operations"
@@ -15,11 +15,11 @@ related:
 
 # RBAC Roles and Privileges
 
-CoordinatorDB enforces role-based access control (RBAC) across native TCP, HTTP, and Playground sessions using `<roles>` definitions inside `users.xml`.
+CoordinatorDB enforces role-based access control (RBAC) across native TCP, HTTP, and Playground sessions using `<roles>` and `<users>` definitions inside `users.xml`.
 
 ## Supported privilege tags
 
-A role under `<roles>` grants only the privileges listed inside it. Each privilege contains one or more `<table>database.name</table>` entries, or `<table>*.*</table>` for wildcard access. `<select>` also accepts `<dictionary>database.name</dictionary>`. Granting wildcard `<table>*.*</table>` or `<dictionary>*.*</dictionary>` covers both tables and dictionaries for that privilege.
+Each `<role>` under `<roles>` has a `<name>` and grants only the privileges listed inside it. Table privileges contain one or more `<table>database.name</table>`, `<table>database.*</table>` (all tables in `database`), or `<table>*.*</table>` (wildcard access) entries. `<select>` also accepts `<dictionary>database.name</dictionary>`, `<dictionary>database.*</dictionary>`, and `<dictionary>*.*</dictionary>`. Granting wildcard `<table>*.*</table>` or `<dictionary>*.*</dictionary>` covers both tables and dictionaries for `<select>`. `<system>` takes a boolean (`true` or `false`).
 
 | Privilege tag | Statements controlled |
 |---|---|
@@ -31,50 +31,63 @@ A role under `<roles>` grants only the privileges listed inside it. Each privile
 | `<drop>` | `DROP` DDL statements |
 | `<change>` | `CHANGE TABLE` (including `CHANGE TABLE ... UPDATE`, `CHANGE TABLE ... DELETE`, schema, index, projection, and <Tooltip headline="TTL (Time-To-Live)" tip="Lifecycle rules that expire rows, roll up data, recompress parts, or move parts between disks and volumes.">TTL</Tooltip> changes) and the source table of `RENAME TABLE` |
 | `<optimize>` | `OPTIMIZE TABLE` |
-| `<system>` | `SYSTEM` maintenance commands and `KILL MUTATION` |
+| `<system>` | `SYSTEM` maintenance commands, `KILL MUTATION`, external table functions (`file()`, `url()`, `filesystem()`), and full access to `system.client_history` and cross-user `system.client_connections` / `system.running_queries` rows (`true` or `false`) |
 
-A few statements check more than one privilege or check a wildcard scope:
+A few statements check more than one privilege:
 
 - `CHANGE TABLE ... UPDATE` and `CHANGE TABLE ... DELETE` check `<change>`, not `<update>` or `<delete>`.
 - `TRUNCATE TABLE` checks `<delete>`.
 - `RENAME TABLE` checks `<change>` on the source table and `<create>` on the target name.
 - `CREATE DICTIONARY` checks `<create>` on the dictionary and `<select>` on its source table or view.
-- `KILL MUTATION` checks `<system>` on `(current_db, "*")`, which requires `<table>*.*</table>` under `<system>`.
 
 ## Example role hierarchy
 
-Define read-only and write roles under `<roles>` in `users.xml` (use any of the nine privilege tags above as needed):
+Define read-only, write, and operator roles under `<roles>` in `users.xml`:
 
 ```xml
 <coordinator>
   <roles>
-    <reader>
+    <role>
+      <name>reader</name>
       <select>
         <table>default.events</table>
+        <table>analytics.*</table>
         <dictionary>default.people</dictionary>
       </select>
-    </reader>
-    <writer>
-      <select><table>default.events</table></select>
+    </role>
+    <role>
+      <name>writer</name>
+      <select><table>*.*</table></select>
       <insert><table>default.events</table></insert>
-    </writer>
+    </role>
+    <role>
+      <name>operator</name>
+      <optimize><table>*.*</table></optimize>
+      <system>true</system>
+    </role>
   </roles>
 
   <users>
-    <alice>
-      <password_sha256_hex>9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08</password_sha256_hex>
+    <user>
+      <name>admin</name>
+      <password_sha256>9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08</password_sha256>
+      <admin>true</admin>
+    </user>
+    <user>
+      <name>alice@corp.com</name>
+      <password_sha256>9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08</password_sha256>
       <roles>
         <role>reader</role>
       </roles>
-    </alice>
+    </user>
   </users>
 </coordinator>
 ```
 
 ## Access resolution rules
 
-When a user has a `<roles>` element, their object access is the union of all assigned roles, plus any per-user `<select>` allow-list if one is also present. Non-`SELECT` privileges come only from assigned roles, and an empty `<roles/>` element denies every object privilege.
-
-When a user has no `<roles>` element, they keep full non-`SELECT` authority. If `<select>` is also omitted, they keep full `SELECT` authority; adding `<select>` directly under the user restricts `SELECT` to the listed tables, views, and dictionaries.
-
-`SELECT` on `system.*` tables stays available to authenticated users so tooling and introspection continue to work. Any missing privilege is rejected with `ACCESS_DENIED` (`1106`, HTTP `403`), and `viewIfPermitted` falls back to its `ELSE` branch only on `ACCESS_DENIED`.
+- Users are **fail-closed by default**: a `<user>` with neither `<admin>true</admin>` nor assigned `<roles>` (or an empty `<roles/>`) has no object or system privileges.
+- A `<user>` with `<admin>true</admin>` has full access to every privilege and object. `<admin>true</admin>` cannot be combined with `<roles>`.
+- When a non-admin `<user>` has `<roles>`, their access is the union of all assigned roles.
+- `SELECT` on public `system.*` catalog tables stays available to authenticated users so tooling and introspection continue to work (`system.client_connections` and `system.running_queries` filter to the current user unless `<system>true</system>` or `<admin>true</admin>` is granted; `system.client_history` requires explicit `<select>` or `<system>true</system>` / `<admin>true</admin>`).
+- Any missing privilege is rejected with `ACCESS_DENIED` (`1106`, HTTP `403`), and `viewIfPermitted` falls back to its `ELSE` branch only on `ACCESS_DENIED`.

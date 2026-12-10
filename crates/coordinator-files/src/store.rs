@@ -519,6 +519,22 @@ pub trait FileStore: Send + Sync {
         let _ = dir;
         Ok(())
     }
+
+    /**
+     * Associate a table storage path (such as `store/<3hex>/<uuid>`) with its owning
+     * encoded SQL database prefix so multi-database stores route files into
+     * `<db>-head.cdb` and `<db>-data-N.cdb`.
+     */
+    fn assign_path_owner(&self, path: &str, db_prefix: &str) -> Result<()> {
+        let _ = (path, db_prefix);
+        Ok(())
+    }
+
+    /** Return the owning encoded SQL database prefix of `path`, when tracked by this store. */
+    fn path_owner(&self, path: &str) -> Option<String> {
+        let _ = path;
+        None
+    }
 }
 
 /**

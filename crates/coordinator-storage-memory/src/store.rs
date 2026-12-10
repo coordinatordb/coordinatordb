@@ -353,6 +353,15 @@ impl MemTable {
         if state.sequence >= commit {
             return Ok(());
         }
+        let expected = state
+            .sequence
+            .checked_add(1)
+            .ok_or_else(|| Error::format("Memory journal commit sequence overflows"))?;
+        if commit != expected {
+            return Err(Error::format(format!(
+                "Memory journal commit {commit} does not follow the recovered sequence"
+            )));
+        }
         let version = change.apply(&self.current())?;
         *self.locked() = Arc::new(version);
         state.sequence = commit;

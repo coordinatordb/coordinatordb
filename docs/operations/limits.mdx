@@ -63,18 +63,18 @@ Schema-less table functions (`file()`, `url()`, `format()`) and streaming `INSER
 | Maximum single delimited / text input record | `16 MiB` | Fixed |
 | MessagePack value nesting depth | `64` levels | Fixed |
 | Temporary input spool for non-seekable binary formats (e.g., Parquet/Arrow over URL) | `1 GiB` (`1,073,741,824` bytes) | `max_input_temp_file_bytes` (`0` disables limit) |
-| Playground single file upload | `1 GiB` | `<http><max_playground_file_size>` |
+| Playground single file upload | `1 GiB` | `<http><playground><max_upload_size>` |
 
 ## Network, protocol, and server admission limits
 
 | Limit | Default | Range / notes | Configurable via |
 |---|---|---|---|
-| Native wire protocol frame payload | `16 MiB` | `1 KiB` to `4,294,967,295 B` (`u32::MAX`) | `<max_message_size>` |
-| Maximum simultaneous client connections | `4,096` | Must be `>= 1` | `<max_clients>` |
-| Maximum concurrent running queries | `0` (unlimited) | `0` = unlimited | `<max_running_queries>` |
-| Process-wide tracked memory budget | `0` (unlimited) | `0` = unlimited | `<max_server_memory>` |
+| Native wire protocol frame payload | `16 MiB` | `1 KiB` to `4,294,967,295 B` (`u32::MAX`) | `<native><max_message_size>` |
+| Maximum simultaneous client connections | `4,096` | Must be `>= 1` | `<limits><max_clients>` |
+| Maximum concurrent running queries | `0` (unlimited) | `0` = unlimited | `<limits><max_running_queries>` |
+| Process-wide tracked memory budget | `0` (unlimited) | `0` = unlimited | `<limits><max_server_memory>` |
 | Per-query tracked memory budget | `0` (unlimited) | `0` = unlimited | `max_query_memory` |
-| Statement execution timeout | `0` (unlimited) | Seconds; `0` = unlimited | `<max_query_time>` / `max_query_time` |
+| Statement execution timeout | `0` (unlimited) | Seconds; `0` = unlimited | `<limits><max_query_time_sec>` / `max_query_time` |
 | Vector <Tooltip headline="ANN (Approximate Nearest Neighbor)" tip="Graph-based vector search that retrieves near-optimal matches quickly without scanning every vector row.">ANN</Tooltip> query `LIMIT` ceiling | `100` | Must be `>= 1` | `max_limit_for_vector_search_queries` |
 | HTTP streaming chunk size | `64 KiB` | Fixed (`2` chunks buffered per stream) | Fixed |
 | Playground idle session timeout | `30 minutes` | Replay buffer capped at `4 MiB` | Fixed |
@@ -86,7 +86,7 @@ Schema-less table functions (`file()`, `url()`, `format()`) and streaming `INSER
 
 | Limit | Default | Range | Configurable via |
 |---|---|---|---|
-| Container segment file size (`data-N.cdb`) | `1 GiB` | `>= 64 KiB` | `<max_segment_size>` |
+| Container table data segment size (`<db>-data-N.cdb`) | `1 GiB` | `>= 64 KiB` | `<storage><max_segment_size>` |
 | Superblock checkpoint extents | `190` | Fixed | Fixed |
 | `MergeColumns` active parts per table | `3,000` | `>= 1` (excess fails with `TOO_MANY_PARTS`) | `part_limit` |
 | `MergeColumns` rows per granule | `8,192` | `1` to `1,048,576` | `index_step` |

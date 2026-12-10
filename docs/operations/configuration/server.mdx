@@ -1,6 +1,6 @@
 ---
 title: "Server Configuration (config.xml)"
-description: "Reference for all XML elements under <coordinator>, <client_history>, <http>, <tls>, <logger>, and <storage_configuration>."
+description: "Reference for all XML sections under <coordinator>: <storage>, <native>, <http>, <security>, <limits>, <cache>, <background>, <metrics>, <client_history>, <cluster>, and <logger>."
 language: en
 navigation:
   group: "Configuration"
@@ -17,7 +17,7 @@ related:
 
 # Server Configuration (config.xml)
 
-`coordinator-db serve` reads one XML configuration file at startup (`--config PATH`, or `config.xml` in the current working directory, or `config.xml` next to the binary). When no `config.xml` is found, the server runs on built-in defaults and logs a startup hint. Run `coordinator-db init` (optionally with `--path DIRECTORY` or `--force`) to write the embedded starter `config.xml` and `users.xml.example` files. The root element must be `<coordinator>`.
+`coordinator-db serve` reads one XML configuration file at startup (`--config PATH`, or `config.xml` in the current working directory, or `config.xml` next to the binary). When no `config.xml` is found, the server runs on built-in defaults and logs a startup hint. Run `coordinator-db init` (optionally with `--path DIRECTORY` or `--force`) to write the embedded starter `config.xml` and `users.xml.example` files. The root element must be `<coordinator>` and contains only logical configuration sections.
 
 Every section and option is optional and keeps its built-in default when omitted.
 
@@ -30,19 +30,68 @@ Every section and option is optional and keeps its built-in default when omitted
   - Byte size fields accept plain bytes or case-insensitive binary suffixes (powers of 1024) with no space between number and unit: `B`, `K`/`KB`/`KiB`, `M`/`MB`/`MiB`, `G`/`GB`/`GiB`.
 </Accordion>
 
-## Top-level `<coordinator>` options
+## `<storage>` for data directories, segments, PITR, disks, volumes, and policies
+
+Configures where database files live, segment rollover sizing, optional point-in-time recovery journaling, and extra local disks, ordered volumes, and storage policies for `MergeColumns` tables and TTL moves. The `<data_dir>` disk, `default` volume, and `default` policy always exist implicitly. See [Disks, Volumes, and Storage Policies](../disks-and-policies.mdx).
 
 <ParamField name="<data_dir>" type="path" default="executable directory">
-  Root data directory holding `data-1.cdb`, `data-2.cdb`, and subsequent segments. Overridden by `--path`.
+  Root data directory holding per-database `<db>-head.cdb` metadata files and `<db>-data-N.cdb` table data segments (including `system-head.cdb`). Overridden by `--path`.
 </ParamField>
 
 <ParamField name="<max_segment_size>" type="size (>= 64K)" default="1G">
-  Maximum size of each `data-N.cdb` segment file before creating the next segment.
+  Maximum size of each `<db>-data-N.cdb` table data segment file before rolling over to the next segment. `<db>-head.cdb` metadata files are not capped by this limit.
 </ParamField>
 
 <ParamField name="<recovery_journal>" type="directory path" default="disabled">
   Optional directory for the physical PITR recovery journal. When set, committed groups are written under `<recovery_journal>/recovery/groups/`.
 </ParamField>
+
+<ParamField name="<default_policy>" type="string" default="default">
+  Policy used by tables whose `storage_policy` is `default`.
+</ParamField>
+
+<ParamField name="<disks>" type="element">
+  Repeatable `<disk>` entries (`<disk><name>...</name><path>...</path></disk>`, paths resolved relative to `config.xml`).
+</ParamField>
+
+<ParamField name="<volumes>" type="element">
+  Repeatable `<volume>` entries (`<volume><name>...</name><disk>...</disk></volume>`).
+</ParamField>
+
+<ParamField name="<policies>" type="element">
+  Repeatable `<policy>` entries (`<policy><name>...</name><volume>...</volume></policy>`).
+</ParamField>
+
+```xml
+<storage>
+  <data_dir>data</data_dir>
+  <max_segment_size>1G</max_segment_size>
+  <recovery_journal>recovery</recovery_journal>
+  <default_policy>default</default_policy>
+  <disks>
+    <disk>
+      <name>cold</name>
+      <path>data-cold</path>
+    </disk>
+  </disks>
+  <volumes>
+    <volume>
+      <name>cold_volume</name>
+      <disk>cold</disk>
+    </volume>
+  </volumes>
+  <policies>
+    <policy>
+      <name>cold_policy</name>
+      <volume>cold_volume</volume>
+    </policy>
+  </policies>
+</storage>
+```
+
+## `<native>` for native TCP and TLS
+
+Configures the native TCP listener, maximum frame size, and optional TLS encryption before `HELLO`. See [Native TCP TLS](../server/tls.mdx).
 
 <ParamField name="<host>" type="host / IP" default="127.0.0.1">
   Native TCP bind host or IP (IPv6 allowed, e.g., `::1`). Overridden by `--addr`.
@@ -52,47 +101,93 @@ Every section and option is optional and keeps its built-in default when omitted
   Native TCP port (`0` asks the OS for a free port). Overridden by `--addr`.
 </ParamField>
 
-<ParamField name="<audit_log>" type="file path" default="disabled">
-  Append-only JSON Lines security audit file (authentication and statement outcomes; no SQL text or passwords).
-</ParamField>
-
-<ParamField name="<background_threads>" type="integer (>= 1)" default={16}>
-  Threads in the process-wide maintenance pool (merges, mutations, TTL, Memory compaction).
-</ParamField>
-
-<ParamField name="<background_tasks_per_thread>" type="integer (>= 1)" default={2}>
-  Scheduled maintenance task slots per worker thread.
-</ParamField>
-
-<ParamField name="<part_cache_bytes>" type="size (>= 0)" default="64M">
-  Per-database LRU capacity for part metadata, primary indexes, delete masks, and search index blocks (`0` disables caching).
-</ParamField>
-
-<ParamField name="<uncompressed_cache_bytes>" type="size (>= 0)" default="0">
-  Per-database sharded LRU capacity for decompressed column blocks (`0` disables it). Also counts toward `<max_server_memory>`.
-</ParamField>
-
 <ParamField name="<max_message_size>" type="size (1K–4294967295B)" default="16M">
   Maximum native wire-protocol payload advertised during `HELLO`.
 </ParamField>
 
-<ParamField name="<max_server_memory>" type="size (>= 0)" default="0">
-  Process-wide tracked memory budget across queries, caches, and maintenance (`0` is unlimited). Covers explicitly tracked allocations, not total OS RSS.
+<ParamField name="<tls>" type="element">
+  Optional TLS block: `<enabled>` (`true`/`false`, default `false`), `<certificate>` (PEM chain), and `<private_key>` (matching PKCS#8, PKCS#1, or SEC1 PEM key). When `<enabled>` is `true`, both `<certificate>` and `<private_key>` are required.
 </ParamField>
 
-<ParamField name="<max_running_queries>" type="integer (>= 0)" default={0}>
-  Maximum concurrent native and HTTP query executions (`0` is unlimited).
+```xml
+<native>
+  <host>127.0.0.1</host>
+  <port>24700</port>
+  <max_message_size>16M</max_message_size>
+  <tls>
+    <enabled>true</enabled>
+    <certificate>server-cert.pem</certificate>
+    <private_key>server-key.pem</private_key>
+  </tls>
+</native>
+```
+
+## `<http>` for HTTP SQL and Playground
+
+Configures the independent loopback HTTP listener and nested `<playground>` routes.
+
+<ParamField name="<enabled>" type="boolean" default={true} id="http-enabled">
+  Enable or disable the HTTP listener. Native TCP stays active either way.
+</ParamField>
+
+<ParamField name="<host>" type="loopback host / IP" default="127.0.0.1" id="http-host">
+  HTTP bind host. Only loopback addresses (`127.0.0.1`, `::1`, `localhost`) are accepted.
+</ParamField>
+
+<ParamField name="<port>" type="integer (0–65535)" default={24702} id="http-port">
+  HTTP bind port (`0` asks the OS for a free port).
+</ParamField>
+
+<ParamField name="<playground>" type="element">
+  Browser Playground routes under `/play`: `<enabled>` (`true`/`false`, default `true`) and `<max_upload_size>` (positive size, default `1G`).
+</ParamField>
+
+```xml
+<http>
+  <enabled>true</enabled>
+  <host>127.0.0.1</host>
+  <port>24702</port>
+  <playground>
+    <enabled>true</enabled>
+    <max_upload_size>1G</max_upload_size>
+  </playground>
+</http>
+```
+
+## `<security>` for shared authentication and audit logging
+
+Configures user/RBAC credentials shared across native TCP, HTTP, and Playground, plus structured security audit logging.
+
+<ParamField name="<users_file>" type="file path" default="users.xml">
+  Shared user and role file for native TCP and HTTP (resolved beside `config.xml`). Loaded even if `<http><enabled>` is `false`. An explicit `<users_file>` must exist.
+</ParamField>
+
+<ParamField name="<audit_log>" type="file path" default="disabled">
+  Append-only JSON Lines security audit file (authentication and statement outcomes; no SQL text or passwords).
+</ParamField>
+
+```xml
+<security>
+  <users_file>users.xml</users_file>
+  <audit_log>logs/coordinator-audit.jsonl</audit_log>
+</security>
+```
+
+## `<limits>` for memory, admission, timeouts, and spill thresholds
+
+<ParamField name="<max_server_memory>" type="size (>= 0)" default="0">
+  Process-wide tracked memory budget across queries, caches, and maintenance (`0` is unlimited). Covers explicitly tracked allocations, not total OS RSS.
 </ParamField>
 
 <ParamField name="<max_clients>" type="integer (>= 1)" default={4096}>
   Maximum simultaneous native TCP sessions and concurrent HTTP SQL requests.
 </ParamField>
 
-<ParamField name="<collect_connection_metrics>" type="boolean" default={true}>
-  Record open sessions in `system.client_connections`. Setting `false` skips per-query registry synchronization and leaves that table empty.
+<ParamField name="<max_running_queries>" type="integer (>= 0)" default={0}>
+  Maximum concurrent native and HTTP query executions (`0` is unlimited).
 </ParamField>
 
-<ParamField name="<max_query_time>" type="seconds (>= 0)" default={0}>
+<ParamField name="<max_query_time_sec>" type="seconds (>= 0)" default={0}>
   Default per-statement timeout in seconds (`0` disables deadline).
 </ParamField>
 
@@ -103,6 +198,63 @@ Every section and option is optional and keeps its built-in default when omitted
 <ParamField name="<max_group_by_memory>" type="size (>= 0)" default="0">
   Default per-statement `GROUP BY` external spill threshold (`0` keeps aggregations in memory).
 </ParamField>
+
+```xml
+<limits>
+  <max_server_memory>0</max_server_memory>
+  <max_clients>4096</max_clients>
+  <max_running_queries>0</max_running_queries>
+  <max_query_time_sec>0</max_query_time_sec>
+  <max_sort_memory>0</max_sort_memory>
+  <max_group_by_memory>0</max_group_by_memory>
+</limits>
+```
+
+## `<cache>` for per-database metadata and block caches
+
+<ParamField name="<part_cache_size>" type="size (>= 0)" default="64M">
+  Per-database LRU capacity for part metadata, primary indexes, delete masks, and search index blocks (`0` disables caching).
+</ParamField>
+
+<ParamField name="<uncompressed_cache_size>" type="size (>= 0)" default="0">
+  Per-database sharded LRU capacity for decompressed column blocks (`0` disables it). Also counts toward `<limits><max_server_memory>`.
+</ParamField>
+
+```xml
+<cache>
+  <part_cache_size>64M</part_cache_size>
+  <uncompressed_cache_size>0</uncompressed_cache_size>
+</cache>
+```
+
+## `<background>` for background maintenance workers
+
+<ParamField name="<threads>" type="integer (>= 1)" default={16}>
+  Threads in the process-wide maintenance pool (merges, mutations, TTL, Memory compaction).
+</ParamField>
+
+<ParamField name="<tasks_per_thread>" type="integer (>= 1)" default={2}>
+  Scheduled maintenance task slots per worker thread.
+</ParamField>
+
+```xml
+<background>
+  <threads>16</threads>
+  <tasks_per_thread>2</tasks_per_thread>
+</background>
+```
+
+## `<metrics>` for live connection metrics
+
+<ParamField name="<collect_connections>" type="boolean" default={true}>
+  Record open sessions in `system.client_connections`. Setting `false` skips per-query registry synchronization and leaves that table empty.
+</ParamField>
+
+```xml
+<metrics>
+  <collect_connections>true</collect_connections>
+</metrics>
+```
 
 ## `<client_history>` for interactive command history
 
@@ -138,67 +290,67 @@ Controls persistent interactive client command history stored in the `system.cli
 </client_history>
 ```
 
-## `<tls>` for native TCP TLS
+## `<cluster>` for multi-node distributed storage and queries
 
-Encrypts every native TCP connection before `HELLO`. See [Native TCP TLS](../server/tls.mdx).
+Connects multiple equal `coordinator-db` servers with no master node. When `<cluster>` is omitted or configures only `<self>` without remote `<nodes><node>` entries, the server executes queries strictly locally (while still verifying its own `<self><secret>` for incoming inter-node connections). When one or more `<node>` entries are configured under `<nodes>`, user-table `INSERT`s are placed on the eligible live shard with the most free disk space below `<max_disk_usage_percent>`, DDL and `UPDATE`/`DELETE` mutations fan out in parallel across shards, and `SELECT` queries (including `full_text` / `bm25()`, `ORDER BY`, `LIMIT`/`OFFSET`, `DISTINCT`, and `count`/`sum`/`min`/`max`/`avg` with `GROUP BY`) scatter and merge across live shards with automatic read fallback to each shard's `<replicas>`. Live cluster topology, health, and disk capacity are exposed through [`system.nodes`](../../sql/system-tables/nodes.mdx). `system.*` and `TEMPORARY` tables always stay local.
 
-<ParamField name="<enabled>" type="boolean" default={false} id="tls-enabled">
-  Require TLS on all native TCP connections. When `true`, both `<certificate>` and `<private_key>` are required.
+Each server can define its own personal `<self><secret>` key in `config.xml`. Incoming inter-node connections (`HELLO_FLAG_LOCAL_ONLY`) are verified against `<self><secret>` in constant time without sharing a single global cluster password, while ordinary client sessions continue authenticating against `users.xml`. Remote `<node>` and `<replica>` entries authenticate using either `<secret>` (the target server's personal secret) or `<user>`/`<password>` (for `users.xml`), plus optional `<tls><enabled>...</enabled><ca>...</ca></tls>`.
+
+<ParamField name="<self>" type="element">
+  Identity and local settings for this server: `<id>` (default `local`), personal `<secret>` verified on incoming inter-node connections, `<weight>` (`>= 1`, default `1`), `<max_disk_usage_percent>` (`1`–`99`), and optional `<replicas>` containing `<replica>` entries.
 </ParamField>
 
-<ParamField name="<certificate>" type="PEM file path">
-  Server PEM certificate chain sent to clients.
+<ParamField name="<defaults>" type="element">
+  Cluster-wide defaults inherited by `<self>` and every `<node>`/`<replica>`: `<max_disk_usage_percent>` (`1`–`99`, default `80`), `<placement>` (`most_free` or `fill_local_first`, default `most_free`), `<on_node_error>` (`skip` or `fail`, default `skip`), `<timeout_ms>` (`>= 100`, default `3000`), and `<health_interval_ms>` (`>= 500`, default `5000`).
 </ParamField>
 
-<ParamField name="<private_key>" type="PEM file path">
-  Single PKCS#8, PKCS#1, or SEC1 PEM private key matching the leaf certificate.
+<ParamField name="<nodes>" type="element">
+  Container of repeatable `<node>` elements representing remote shard primaries. Each `<node>` supports `<id>`, required `<address>` (`host[:port]` or `[ipv6][:port]`, default port `24700`), `<secret>` OR `<user>`/`<password>`, optional `<tls><enabled>true|false</enabled><ca>path</ca></tls>` (resolved relative to `config.xml`), optional `<weight>`, `<max_disk_usage_percent>`, `<timeout_ms>`, and optional `<replicas><replica>...</replica></replicas>`.
 </ParamField>
 
-```xml
-<tls>
-  <enabled>true</enabled>
-  <certificate>server-cert.pem</certificate>
-  <private_key>server-key.pem</private_key>
-</tls>
-```
-
-## `<http>` for HTTP SQL and Playground
-
-Configures the loopback HTTP listener and the shared `users.xml` location.
-
-<ParamField name="<enabled>" type="boolean" default={true} id="http-enabled">
-  Enable or disable the HTTP listener. Native TCP stays active either way.
-</ParamField>
-
-<ParamField name="<playground_enabled>" type="boolean" default={true}>
-  Enable or disable `/play` Playground routes while keeping HTTP SQL at `/` and `/ping`.
-</ParamField>
-
-<ParamField name="<host>" type="loopback host / IP" default="127.0.0.1" id="http-host">
-  HTTP bind host. Only loopback addresses (`127.0.0.1`, `::1`, `localhost`) are accepted.
-</ParamField>
-
-<ParamField name="<port>" type="integer (0–65535)" default={24702} id="http-port">
-  HTTP bind port (`0` asks the OS for a free port).
-</ParamField>
-
-<ParamField name="<users_file>" type="file path" default="users.xml">
-  Shared user and role file for HTTP and native TCP (resolved beside `config.xml`). Loaded even if `<http><enabled>` is `false`. An explicit `<users_file>` must exist.
-</ParamField>
-
-<ParamField name="<max_playground_file_size>" type="size (>= 1)" default="1G">
-  Maximum size of a single streamed Playground file upload.
+<ParamField name="<replicas>" type="element">
+  Ordered list of `<replica>` elements belonging to `<self>` or a `<node>`. Each `<replica>` accepts the same fields as `<node>` (except nested `<replicas>`). When a shard's primary is unavailable during `SELECT`, reads automatically fall back to its live replicas in order.
 </ParamField>
 
 ```xml
-<http>
-  <enabled>true</enabled>
-  <playground_enabled>true</playground_enabled>
-  <host>127.0.0.1</host>
-  <port>24702</port>
-  <users_file>users.xml</users_file>
-  <max_playground_file_size>1G</max_playground_file_size>
-</http>
+<cluster>
+  <self>
+    <id>node-1</id>
+    <secret>node-1-personal-secret</secret>
+    <weight>1</weight>
+    <max_disk_usage_percent>80</max_disk_usage_percent>
+  </self>
+  <defaults>
+    <max_disk_usage_percent>80</max_disk_usage_percent>
+    <placement>most_free</placement>
+    <on_node_error>skip</on_node_error>
+    <timeout_ms>3000</timeout_ms>
+    <health_interval_ms>5000</health_interval_ms>
+  </defaults>
+  <nodes>
+    <node>
+      <id>node-2</id>
+      <address>10.0.0.2:24700</address>
+      <secret>node-2-personal-secret</secret>
+      <replicas>
+        <replica>
+          <id>node-2-r1</id>
+          <address>10.0.0.12:24700</address>
+          <secret>node-2-r1-personal-secret</secret>
+        </replica>
+      </replicas>
+    </node>
+    <node>
+      <id>node-3</id>
+      <address>10.0.0.3:24700</address>
+      <secret>node-3-personal-secret</secret>
+      <tls>
+        <enabled>true</enabled>
+        <ca>ca.pem</ca>
+      </tls>
+    </node>
+  </nodes>
+</cluster>
 ```
 
 ## `<logger>` for file logging and rotation
@@ -233,39 +385,4 @@ Controls diagnostic log files and size-based rotation. Console (stderr) always r
   <size>1000M</size>
   <count>10</count>
 </logger>
-```
-
-## `<storage_configuration>` for local disks, volumes, and policies
-
-Declares extra local disks, ordered volumes, and named storage policies for `MergeColumns` tables and TTL moves. The `<data_dir>` disk, `default` volume, and `default` policy always exist implicitly. See [Disks, Volumes, and Storage Policies](../disks-and-policies.mdx).
-
-<ParamField name="<disks>" type="element">
-  Named local disk root directories (`<disk_name><path>...</path></disk_name>`, relative to `config.xml`).
-</ParamField>
-
-<ParamField name="<volumes>" type="element">
-  Named ordered lists of disk names (`<volume_name><disk>...</disk></volume_name>`).
-</ParamField>
-
-<ParamField name="<policies>" type="element">
-  Named storage policies mapped to volumes (`<policy_name><volume>...</volume></policy_name>`).
-</ParamField>
-
-<ParamField name="<default_policy>" type="string" default="default">
-  Policy used by tables whose `storage_policy` is `default`.
-</ParamField>
-
-```xml
-<storage_configuration>
-  <disks>
-    <cold><path>data-cold</path></cold>
-  </disks>
-  <volumes>
-    <cold_volume><disk>cold</disk></cold_volume>
-  </volumes>
-  <policies>
-    <cold_policy><volume>cold_volume</volume></cold_policy>
-  </policies>
-  <default_policy>default</default_policy>
-</storage_configuration>
 ```

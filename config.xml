@@ -1,14 +1,111 @@
 <coordinator>
-  <!-- Optional database directory holding data-1.cdb, data-2.cdb, ...
-       Relative paths start in this file's directory. When omitted, database files
-       live directly beside the coordinator-db executable. -->
-  <!-- <data_dir>data</data_dir> -->
+  <!-- Storage paths, data segment sizing, optional PITR recovery journal,
+       and named local disks, volumes, and policies. Relative paths start in
+       this file's directory. When <data_dir> is omitted, database files live
+       directly beside the coordinator-db executable. -->
+  <storage>
+    <!-- <data_dir>data</data_dir> -->
+    <!-- Maximum size of each <db>-data-N.cdb segment file before creating the next one. -->
+    <!-- <max_segment_size>1G</max_segment_size> -->
+    <!-- Optional directory for the physical PITR recovery journal (disabled by default). -->
+    <!-- <recovery_journal>recovery</recovery_journal> -->
+    <!-- Optional named local disks, volumes, and storage policies.
+         The data_dir disk and default volume/policy always exist implicitly.
+    <default_policy>default</default_policy>
+    <disks>
+      <disk>
+        <name>cold</name>
+        <path>data-cold</path>
+      </disk>
+    </disks>
+    <volumes>
+      <volume>
+        <name>cold_volume</name>
+        <disk>cold</disk>
+      </volume>
+    </volumes>
+    <policies>
+      <policy>
+        <name>cold_policy</name>
+        <volume>cold_volume</volume>
+      </policy>
+    </policies>
+    -->
+  </storage>
 
-  <!-- Maximum size of each data-N.cdb segment file before creating the next one. -->
-  <!-- <max_segment_size>1G</max_segment_size> -->
+  <!-- Native TCP listener. The command-line address option overrides host and port;
+       port 0 asks the operating system for a free port. -->
+  <native>
+    <host>127.0.0.1</host>
+    <port>24700</port>
+    <!-- Largest native-protocol payload, advertised to the client during HELLO. -->
+    <max_message_size>16M</max_message_size>
+    <!-- Optional native TLS. When enabled, every native client uses tls=true.
+         PEM paths start in this file's directory. Playground trusts certificate automatically.
+    <tls>
+      <enabled>true</enabled>
+      <certificate>server-cert.pem</certificate>
+      <private_key>server-key.pem</private_key>
+    </tls>
+    -->
+  </native>
 
-  <!-- Optional directory for the physical PITR recovery journal (disabled by default). -->
-  <!-- <recovery_journal>recovery</recovery_journal> -->
+  <!-- Independent HTTP listener for SQL at / and Playground at /play. Only loopback
+       addresses are accepted; port 0 asks the operating system for a free port. -->
+  <http>
+    <enabled>true</enabled>
+    <host>127.0.0.1</host>
+    <port>24702</port>
+    <playground>
+      <!-- Set to false to disable Playground while keeping HTTP SQL at /. -->
+      <enabled>true</enabled>
+      <!-- Largest single streamed Playground upload. -->
+      <max_upload_size>1G</max_upload_size>
+    </playground>
+  </http>
+
+  <!-- Shared authentication (native TCP, HTTP, and Playground) and security audit log.
+       Users are read once at startup from users.xml beside this file by default.
+       Without configured users, loopback access is anonymous; configured users require
+       authentication everywhere except /ping. An explicit <users_file> must exist.
+       See users.xml.example. -->
+  <security>
+    <!-- <users_file>users.xml</users_file> -->
+    <!-- Optional structured JSON Lines audit of authentication and statement outcomes.
+         SQL text and credentials are not written to this file. -->
+    <!-- <audit_log>logs/coordinator-audit.jsonl</audit_log> -->
+  </security>
+
+  <!-- Process-wide tracked memory, admission limits, query timeout, and spill thresholds.
+       Zero is unlimited for memory, concurrent queries, timeout, and spill;
+       max_clients must be positive. -->
+  <limits>
+    <max_server_memory>0</max_server_memory>
+    <max_clients>4096</max_clients>
+    <max_running_queries>0</max_running_queries>
+    <max_query_time_sec>0</max_query_time_sec>
+    <max_sort_memory>0</max_sort_memory>
+    <max_group_by_memory>0</max_group_by_memory>
+  </limits>
+
+  <!-- Per-database LRU caches. Zero disables a cache; uncompressed block cache
+       also counts toward max_server_memory. -->
+  <cache>
+    <part_cache_size>64M</part_cache_size>
+    <uncompressed_cache_size>0</uncompressed_cache_size>
+  </cache>
+
+  <!-- Process-wide maintenance workers and scheduled-task budget per worker. -->
+  <background>
+    <threads>16</threads>
+    <tasks_per_thread>2</tasks_per_thread>
+  </background>
+
+  <!-- Live runtime metrics collection. Setting collect_connections to false avoids
+       per-query registry synchronization and leaves system.client_connections empty. -->
+  <metrics>
+    <collect_connections>true</collect_connections>
+  </metrics>
 
   <!-- Persistent interactive client command history stored as a MergeColumns table
        (`system.client_history`) with automatic TTL retention and periodic background flush.
@@ -21,91 +118,49 @@
   </client_history>
   -->
 
-  <!-- Optional named local disks, volumes and policies. Relative paths start in
-       this file's directory. The data_dir disk and default volume/policy are implicit.
-  <storage_configuration>
-    <disks>
-      <cold><path>data-cold</path></cold>
-    </disks>
-    <volumes>
-      <cold_volume><disk>cold</disk></cold_volume>
-    </volumes>
-    <policies>
-      <cold_policy><volume>cold_volume</volume></cold_policy>
-    </policies>
-    <default_policy>default</default_policy>
-  </storage_configuration>
+  <!-- Optional multi-node cluster configuration with shards, replicas, and per-server
+       secrets. When omitted (or when no remote <node> entries exist), this server handles
+       queries strictly locally. Every server can set its own <self><secret> so incoming
+       inter-node connections authenticate without sharing a cluster-wide password.
+  <cluster>
+    <self>
+      <id>node-1</id>
+      <secret>replace-with-node-1-secret</secret>
+      <weight>1</weight>
+      <max_disk_usage_percent>80</max_disk_usage_percent>
+    </self>
+    <defaults>
+      <max_disk_usage_percent>80</max_disk_usage_percent>
+      <placement>most_free</placement>
+      <on_node_error>skip</on_node_error>
+      <timeout_ms>3000</timeout_ms>
+      <health_interval_ms>5000</health_interval_ms>
+    </defaults>
+    <nodes>
+      <node>
+        <id>node-2</id>
+        <address>10.0.0.2:24700</address>
+        <secret>replace-with-node-2-secret</secret>
+        <tls>
+          <enabled>false</enabled>
+          <ca>certs/ca.pem</ca>
+        </tls>
+        <replicas>
+          <replica>
+            <id>node-2-r1</id>
+            <address>10.0.0.12:24700</address>
+            <secret>replace-with-node-2-r1-secret</secret>
+          </replica>
+        </replicas>
+      </node>
+      <node>
+        <id>node-3</id>
+        <address>10.0.0.3:24700</address>
+        <secret>replace-with-node-3-secret</secret>
+      </node>
+    </nodes>
+  </cluster>
   -->
-
-  <!-- Native-protocol listener. The command-line address option overrides both values;
-       port 0 asks the operating system for a free port. -->
-  <host>127.0.0.1</host>
-  <port>24700</port>
-
-  <!-- Optional native TLS. When enabled, every native client uses tls=true.
-       PEM paths start in this file's directory. Playground trusts certificate automatically.
-  <tls>
-    <enabled>true</enabled>
-    <certificate>server-cert.pem</certificate>
-    <private_key>server-key.pem</private_key>
-  </tls>
-  -->
-
-  <!-- Optional structured JSON Lines audit of authentication and statement outcomes.
-       SQL text and credentials are not written to this file. -->
-  <!-- <audit_log>logs/coordinator-audit.jsonl</audit_log> -->
-
-  <!-- Independent HTTP listener for SQL at / and Playground at /play. Only loopback
-       addresses are accepted; port 0 asks the operating system for a free port.
-       Users are read once at startup from users.xml beside this file by default.
-       Without configured users, loopback access is anonymous; configured users require
-       Basic authentication everywhere except /ping and the WebSocket, which uses its
-       user-bound session cookie. An explicit users_file must exist.
-       An optional per-user <select> allow-list limits reads of named tables, views,
-       and dictionaries; without it users retain full SELECT authority.
-       See users.xml.example. -->
-  <http>
-    <enabled>true</enabled>
-    <!-- Set to false to disable Playground while keeping HTTP SQL at /. -->
-    <playground_enabled>true</playground_enabled>
-    <host>127.0.0.1</host>
-    <port>24702</port>
-    <!-- <users_file>users.xml</users_file> -->
-    <!-- Largest single streamed Playground upload. -->
-    <max_playground_file_size>1G</max_playground_file_size>
-  </http>
-
-  <!-- Process-wide maintenance workers and scheduled-task budget per worker. -->
-  <background_threads>16</background_threads>
-  <background_tasks_per_thread>2</background_tasks_per_thread>
-
-  <!-- Bytes of part metadata, primary indexes, and delete masks retained per database;
-       0 disables retention. -->
-  <part_cache_bytes>64M</part_cache_bytes>
-
-  <!-- Bytes of decompressed column blocks retained per database, in a sharded LRU;
-       0 disables the block cache. Cached memory also counts toward max_server_memory. -->
-  <uncompressed_cache_bytes>0</uncompressed_cache_bytes>
-
-  <!-- Largest native-protocol payload, advertised to the client during HELLO. -->
-  <max_message_size>16M</max_message_size>
-
-  <!-- Process-wide tracked memory and admission limits. Zero is unlimited for
-       memory and concurrent queries; max_clients must be positive. -->
-  <max_server_memory>0</max_server_memory>
-  <max_running_queries>0</max_running_queries>
-  <max_clients>4096</max_clients>
-
-  <!-- Collect live native sessions for system.client_connections; false avoids per-query
-       registry synchronization and leaves the table empty. -->
-  <collect_connection_metrics>true</collect_connection_metrics>
-
-  <!-- Default statement deadline in seconds; 0 disables it. -->
-  <max_query_time>0</max_query_time>
-
-  <!-- Per-statement spill thresholds; 0 keeps sort/group-by in memory. -->
-  <max_sort_memory>0</max_sort_memory>
-  <max_group_by_memory>0</max_group_by_memory>
 
   <!-- File logging and rotation. Relative paths start in this file's directory. -->
   <logger>

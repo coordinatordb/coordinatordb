@@ -199,5 +199,5 @@ Exact vector scan documents.embedding_hnsw: candidates 2, rescored 2, rows after
 
 ## Memory and cache accounting
 
-- Loaded HNSW graph blocks and their exact rescore vectors live in the search-index partition of the per-database part cache (bounded independently by `<part_cache_bytes>`) and count toward `<max_server_memory>`.
+- Loaded HNSW graph blocks and their exact rescore vectors live in the search-index partition of the per-database part cache (bounded independently by `<cache><part_cache_size>`) and count toward `<limits><max_server_memory>`.
 - Per-query candidate heaps and materialization buffers obey `max_query_memory`.

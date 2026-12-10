@@ -49,8 +49,8 @@ pub use coordinator_plan::{Plan, Planner};
 pub use coordinator_plan::{Privilege, SelectAccess};
 pub use coordinator_sql::{Setting, StatementPrefix, parse};
 pub use coordinator_system::{
-    ClientInfo, ConnectionSource, INTERFACE_HTTP, INTERFACE_TCP, QueryCancellation, QueryId,
-    SystemConnection, thread_id,
+    ClientInfo, ConnectionSource, INTERFACE_HTTP, INTERFACE_TCP, NodeSource, QueryCancellation,
+    QueryId, SystemConnection, SystemNode, thread_id,
 };
 pub use stream::{QueryStream, StreamBatch, StreamBlock, StreamMetadata};
 
@@ -279,6 +279,16 @@ pub trait Engine {
         _recorded_at: u64,
     ) -> Result<usize> {
         Ok(0)
+    }
+
+    /** The session's currently selected SQL database name. */
+    fn current_database(&self) -> &str {
+        "default"
+    }
+
+    /** Whether a session-local temporary table or view named `name` exists. */
+    fn has_temporary_object(&self, _name: &str) -> bool {
+        false
     }
 }
 

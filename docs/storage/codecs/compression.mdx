@@ -104,4 +104,4 @@ Two `MergeColumns` table settings control compressed block sizes:
 
 Smaller blocks cut <Tooltip headline="Read amplification" tip="Reading more bytes from disk than the query actually needs because an entire compressed block must be fetched and decompressed to access a few rows.">read amplification</Tooltip> on point lookups; larger blocks give better compression ratios on sequential scans.
 
-You can also turn on the server-wide decompressed block cache with `<uncompressed_cache_bytes>` in `config.xml` to avoid re-decompressing hot blocks across repeated queries.
+You can also turn on the server-wide decompressed block cache with `<cache><uncompressed_cache_size>` in `config.xml` to avoid re-decompressing hot blocks across repeated queries.

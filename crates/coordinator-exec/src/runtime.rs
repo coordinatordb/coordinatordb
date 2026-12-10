@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use coordinator_columns::{Block, Column, ColumnBuffer};
 use coordinator_system::{
-    ClientInfo, ConnectionSource, ProcessList, QueryCancellation, QueryGuard, QueryId, QueryInfo,
-    QueryStatus, SystemProcess,
+    ClientInfo, ConnectionSource, NodeSource, ProcessList, QueryCancellation, QueryGuard, QueryId,
+    QueryInfo, QueryStatus, SystemProcess,
 };
 use coordinator_types::{DataType, Error, ErrorCode, Result, Row, Value, value_bytes};
 
@@ -488,6 +488,8 @@ pub struct Runtime {
     input_rows: Vec<Row>,
     /** The server connection registry exposed through `system.client_connections`, if any. */
     connections: Option<Arc<dyn ConnectionSource>>,
+    /** The server cluster topology source exposed through `system.nodes`, if any. */
+    nodes: Option<Arc<dyn NodeSource>>,
     /** The running-query registry exposed through `system.running_queries`. */
     processes: Arc<ProcessList>,
     /** The current statement's registration, kept across streaming batches when needed. */
@@ -537,6 +539,7 @@ impl Runtime {
             spill: None,
             input_rows: Vec::new(),
             connections: None,
+            nodes: None,
             processes: ProcessList::global(),
             process_guard: None,
             process: None,
@@ -563,6 +566,16 @@ impl Runtime {
     /** The server connection registry, borrowed for one system-table context. */
     pub(crate) fn connection_source(&self) -> Option<&dyn ConnectionSource> {
         self.connections.as_deref()
+    }
+
+    /** Expose `source` through `system.nodes`; `None` leaves the table empty. */
+    pub fn set_node_source(&mut self, source: Option<Arc<dyn NodeSource>>) {
+        self.nodes = source;
+    }
+
+    /** The server cluster node source, borrowed for one system-table context. */
+    pub(crate) fn node_source(&self) -> Option<&dyn NodeSource> {
+        self.nodes.as_deref()
     }
 
     /** Use an isolated process registry, or the process-wide default when `None`. */

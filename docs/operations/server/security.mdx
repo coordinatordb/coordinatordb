@@ -21,10 +21,10 @@ CoordinatorDB authenticates both native TCP and HTTP clients against one shared 
 
 ## How authentication works
 
-- By default, `coordinator-db serve` looks for `users.xml` next to `config.xml`, or at the path set in `<http><users_file>`.
+- By default, `coordinator-db serve` looks for `users.xml` next to `config.xml`, or at the path set in `<security><users_file>`.
 - The server reads `users.xml` once at startup, even when `<http><enabled>` is `false`. Restart the server to pick up edits.
 - If no `<users_file>` is set and the default `users.xml` does not exist, or if `users.xml` contains an empty `<users/>` block, CoordinatorDB starts in anonymous mode: only user `default` with an empty password is accepted, with full privileges.
-- If you set `<users_file>` explicitly in `config.xml`, that file must exist or startup fails with `IO_ERROR` (`3000`).
+- If you set `<security><users_file>` explicitly in `config.xml`, that file must exist or startup fails with `IO_ERROR` (`3000`).
 - Once `users.xml` defines at least one user, every native `HELLO` handshake and every HTTP route except `/ping`, `OPTIONS /`, and the cookie-authenticated Playground WebSocket requires valid credentials.
 - Unknown usernames are still hashed against a dummy digest to avoid timing leaks.
 
@@ -41,35 +41,45 @@ Place `users.xml` next to `config.xml` (you can copy `users.xml.example` as a st
 ```xml
 <coordinator>
   <roles>
-    <reader>
+    <role>
+      <name>reader</name>
       <select>
         <table>default.events</table>
+        <table>analytics.*</table>
       </select>
-    </reader>
+    </role>
   </roles>
 
   <users>
-    <alice>
-      <password_sha256_hex>9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08</password_sha256_hex>
+    <user>
+      <name>admin</name>
+      <password_sha256>9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08</password_sha256>
+      <admin>true</admin>
+    </user>
+    <user>
+      <name>alice@corp.com</name>
+      <password_sha256>9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08</password_sha256>
       <roles>
         <role>reader</role>
       </roles>
-    </alice>
+    </user>
   </users>
 </coordinator>
 ```
 
 ::: warning Strict XML validation
-The parser validates `users.xml` strictly and fails startup with `CONFIGURATION_ERROR` (`5002`) on DTD declarations, XML attributes, unknown tags, duplicate users, duplicate roles, duplicate privileges, unknown role references, unqualified table or dictionary names (missing `database.`), or password digests that are not 64 lowercase hex characters.
+The parser validates `users.xml` strictly and fails startup with `CONFIGURATION_ERROR` (`5002`) on DTD declarations, XML attributes, unknown tags, duplicate users, duplicate roles, duplicate privileges, unknown role references, combining `<admin>true</admin>` with `<roles>`, unqualified table or dictionary names (missing `database.`), or password digests that are not 64 lowercase hex characters.
 :::
 
 ## Security audit logging
 
-To write every authentication attempt and completed statement (without SQL text or passwords) in JSON Lines format, add `<audit_log>` to `config.xml`:
+To write every authentication attempt and completed statement (without SQL text or passwords) in JSON Lines format, add `<audit_log>` under `<security>` in `config.xml`:
 
 ```xml
 <coordinator>
-  <audit_log>logs/coordinator-audit.jsonl</audit_log>
+  <security>
+    <audit_log>logs/coordinator-audit.jsonl</audit_log>
+  </security>
 </coordinator>
 ```
 

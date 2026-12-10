@@ -1,6 +1,6 @@
 ---
 title: "Data Directory Layout"
-description: "Understand the segmented data-1.cdb, data-2.cdb container files and the virtual layout stored inside them."
+description: "Understand the per-database <db>-head.cdb metadata files, <db>-data-N.cdb table data segments, and the virtual layout stored inside them."
 language: en
 navigation:
   group: "Operations"
@@ -16,26 +16,34 @@ related:
 
 # Data Directory Layout
 
-A CoordinatorDB server stores all persistent databases, table metadata, and data parts inside segmented binary container files (`data-1.cdb`, `data-2.cdb`, and subsequent segments) in the database directory configured by `<data_dir>` in `config.xml` or `--path` on the command line.
+A CoordinatorDB server separates each SQL database on disk into two kinds of binary container files inside the directory configured by `<data_dir>` in `config.xml` or `--path` on the command line:
 
-If you omit both `--path` and `<data_dir>`, `coordinator-db serve` places `data-1.cdb`, `data-2.cdb`, and any overflow segments directly beside the `coordinator-db` executable.
+- `<db>-head.cdb` — unbounded metadata, A/B superblocks, checkpoint directory, and embedded WAL for database `<db>`.
+- `<db>-data-1.cdb`, `<db>-data-2.cdb`, … — lazily created rolling table data segments (capped by `<max_segment_size>`, default `1 GiB`).
+
+If you omit both `--path` and `<data_dir>`, `coordinator-db serve` places these container files directly beside the `coordinator-db` executable.
 
 ## On-disk container files
 
 ```text
 <database_dir>/
-├── data-1.cdb          # Primary segment (dual 4096-byte superblocks, data from byte 8192, OS flock target)
-├── data-2.cdb          # Overflow segment (4096-byte header, data from byte 4096)
-└── data-N.cdb          # Additional overflow segments as the database grows
+├── system-head.cdb       # System metadata, global catalog state, WAL, and exclusive OS flock target
+├── system-data-1.cdb     # Lazily created table data for system tables (e.g. system.client_history)
+├── default-head.cdb      # Metadata, superblocks, checkpoint, and WAL for the `default` database
+├── default-data-1.cdb    # Lazily created table data segments for `default` (rolling at max_segment_size)
+├── test-head.cdb         # Metadata, superblocks, checkpoint, and WAL for database `test`
+├── test-data-1.cdb       # Table data segment 1 for `test`
+└── test-data-2.cdb       # Overflow table data segment 2 for `test`
 ```
 
-- `data-1.cdb` stores two 4096-byte <Tooltip headline="Superblock" tip="A fixed-size root metadata header recording active container extents and WAL checkpoint positions; alternating A/B slots ensure atomic crash recovery.">superblock</Tooltip> slots (Slot A at byte `0` and Slot B at byte `4096`, each checksummed with <Tooltip headline="CRC32C" tip="Castagnoli 32-bit cyclic redundancy check used to verify metadata and data integrity on read.">CRC32C</Tooltip>), so embedded <Tooltip headline="WAL (Write-Ahead Log)" tip="Append-only crash-recovery log inside the container store that records mutations before committing a new superblock.">WAL</Tooltip> and data bytes start at offset `8192`. It is also the exclusive OS <Tooltip headline="flock" tip="An operating-system advisory file lock preventing two CoordinatorDB processes from opening the same data directory simultaneously.">`flock`</Tooltip> lock file that prevents two processes from opening the same database directory at once.
-- Overflow segments (`data-2.cdb`, `data-3.cdb`, and up) are created once the active segment reaches `<max_segment_size>` (default `1 GiB`, minimum `64 KiB`). Each overflow segment starts with a 4096-byte header, with data beginning at offset `4096`.
-- Each extra local disk configured under `<storage_configuration>` stores its own `data-1.cdb`, `data-2.cdb`, and overflow segment files.
+- Each `<db>-head.cdb` stores two 4096-byte <Tooltip headline="Superblock" tip="A fixed-size root metadata header recording active container extents and WAL checkpoint positions; alternating A/B slots ensure atomic crash recovery.">superblock</Tooltip> slots (Slot A at byte `0` and Slot B at byte `4096`, each checksummed with <Tooltip headline="CRC32C" tip="Castagnoli 32-bit cyclic redundancy check used to verify metadata and data integrity on read.">CRC32C</Tooltip>), so embedded <Tooltip headline="WAL (Write-Ahead Log)" tip="Append-only crash-recovery log inside the container store that records mutations before committing a new superblock.">WAL</Tooltip> and metadata bytes start at offset `8192`. `system-head.cdb` is also the exclusive OS <Tooltip headline="flock" tip="An operating-system advisory file lock preventing two CoordinatorDB processes from opening the same data directory simultaneously.">`flock`</Tooltip> lock file that prevents two processes from opening the same database directory at once.
+- Table data segments (`<db>-data-1.cdb`, `<db>-data-2.cdb`, and up) are created lazily on the first table write in `<db>` and roll over once a segment reaches `<max_segment_size>` (default `1 GiB`, minimum `64 KiB`). Each data segment starts with a 4096-byte header, with column and snapshot bytes beginning at offset `4096`.
+- When a SQL database is dropped and all active readers release its snapshots, CoordinatorDB automatically deletes `<db>-head.cdb` and all `<db>-data-N.cdb` files for that database.
+- Each extra local disk configured under `<storage><disks>` stores its own per-database `<db>-head.cdb` and `<db>-data-N.cdb` container files.
 - Temporary runtime directories are created lazily under the OS temporary directory using hashed per-instance prefixes: `coordinatordb-tmp-<hash>` for sort/group-by spills and binary input spools, `coordinatordb-playground-<hash>` for Playground workspaces, and `coordinatordb-playground-files-<hash>` for streamed Playground file uploads.
 - When `<recovery_journal>` is explicitly configured in `config.xml`, physical PITR journal groups are written under `<recovery_journal>/recovery/groups/`.
 
-## Virtual layout inside `data-N.cdb`
+## Virtual layout inside `<db>-head.cdb` and `<db>-data-N.cdb`
 
 Inside the segmented container, CoordinatorDB maintains a virtual directory tree:
 
@@ -63,7 +71,8 @@ memory_groups.bin
 
 | Path | Purpose | Safe to delete manually? |
 |---|---|---|
-| `data-1.cdb`, `data-2.cdb`, ... | On-disk segmented container files holding all database metadata, table settings, table data, and embedded WAL. `data-1.cdb` is also the exclusive process lock target. | No (managed by CoordinatorDB). |
+| `<db>-head.cdb` | Unbounded per-database container file holding A/B superblocks, checkpoint index, embedded WAL, and `metadata/<db>*`. `system-head.cdb` also stores global catalog state and is the exclusive OS `flock` target. | No (managed by CoordinatorDB). |
+| `<db>-data-1.cdb`, `<db>-data-2.cdb`, ... | Lazily created rolling table data segments (capped by `<max_segment_size>`) storing `store/` data parts and `Memory` snapshots for database `<db>`. | No (managed by CoordinatorDB). |
 | `metadata/` (virtual) | Canonical SQL definitions and table settings for databases (`<db>.sql`), tables and views (`<db>/<object>.sql`), and dictionaries (`<db>/dictionaries/<name>.sql`). Filenames derived from SQL identifiers are percent-encoded. | No. |
 | `metadata_dropped/` (virtual) | Records for dropped tables awaiting deferred removal after active readers release their snapshots. Resumed automatically on startup. | No. |
 | `store/<prefix>/<uuid>/` (virtual) | Table data directories, keyed by the table's immutable UUID (`<prefix>` is the first 3 characters of the UUID). Renaming a table changes only `metadata/`, never `store/`. | No. |

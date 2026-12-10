@@ -244,6 +244,33 @@ pub struct SystemStoragePolicy {
     pub disks: Vec<String>,
 }
 
+/** One configured cluster node and its latest health snapshot, as a row of `system.nodes`. */
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SystemNode {
+    pub shard_id: String,
+    pub node_id: String,
+    pub role: String,
+    pub address: String,
+    pub is_local: bool,
+    pub is_alive: bool,
+    pub is_readonly: bool,
+    pub weight: u32,
+    pub max_disk_usage_percent: u8,
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+    pub used_percent: u8,
+    pub server_version: String,
+    pub consecutive_failures: u32,
+    pub last_checked_at: Option<u64>,
+    pub last_error: String,
+}
+
+/** The server-owned cluster topology/health source read by `system.nodes`. */
+pub trait NodeSource: Send + Sync {
+    /** Clone one consistent snapshot of all configured cluster nodes and replicas. */
+    fn snapshot(&self) -> Vec<SystemNode>;
+}
+
 /** The server-owned registry that `system.client_connections` reads without a storage dependency. */
 pub trait ConnectionSource: Send + Sync {
     /** Clone one consistent snapshot of the currently open client connections. */
@@ -270,6 +297,11 @@ pub trait SystemContext<'c> {
 
     /** The open client connections of the server; none for an embedded connection. */
     fn connections(&self) -> Vec<SystemConnection>;
+
+    /** The configured cluster nodes and replicas; empty for standalone or embedded servers. */
+    fn nodes(&self) -> Vec<SystemNode> {
+        Vec::new()
+    }
 
     /** The queries running in this process at the moment the scan opens. */
     fn processes(&self) -> Vec<SystemProcess>;

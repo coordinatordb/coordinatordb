@@ -70,11 +70,11 @@ Column files are stored as compressed, CRC32C-checksummed blocks bounded by `min
 - Automatic <Tooltip headline="PREWHERE" tip="Reads selective filter columns first and skips reading the remaining columns for granules where no rows match.">`PREWHERE`</Tooltip> triggers when a conjunctive `WHERE` compares plain stored columns (not generated columns, not nested columns, and without computed defaults). The scan reads the filter columns first and skips reading the remaining columns for granules with zero matching rows.
 - Data skipping indexes (`minmax`, `set`, `bloom_filter`) skip granules that cannot match a filter, while `vector_similarity` (<Tooltip headline="HNSW" tip="Hierarchical Navigable Small World: a multi-layer proximity graph index for fast approximate nearest-neighbor vector search.">HNSW</Tooltip>) and `full_text` (<Tooltip headline="BM25" tip="Best Matching 25: a probabilistic text relevance ranking function based on term frequency, inverse document frequency, and document length.">BM25</Tooltip>) indexes run top-k search directly inside parts.
 - `PROJECTION` definitions keep alternate sort orders or pre-aggregated summaries inside each part. See [Projections](../projections.mdx).
-- Per-database caching holds part metadata, marks, primary indexes, and delete masks in `part_cache_bytes` (default `64 MiB`). You can optionally cache decompressed column blocks with `uncompressed_cache_bytes` (default `0`, disabled).
+- Per-database caching holds part metadata, marks, primary indexes, and delete masks in `<cache><part_cache_size>` (default `64 MiB`). You can optionally cache decompressed column blocks with `<cache><uncompressed_cache_size>` (default `0`, disabled).
 
 ### Background merges and `OPTIMIZE TABLE`
 
-Background worker threads (`background_threads` in `config.xml`) continuously merge smaller parts into larger sorted parts, apply pending mutations, enforce TTL rules, and delete replaced parts once active readers finish and `old_parts_retention` elapses.
+Background worker threads (`<background><threads>` in `config.xml`) continuously merge smaller parts into larger sorted parts, apply pending mutations, enforce TTL rules, and delete replaced parts once active readers finish and `old_parts_retention` elapses.
 
 You can also trigger merges manually with `OPTIMIZE TABLE`:
 

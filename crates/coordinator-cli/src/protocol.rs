@@ -103,14 +103,18 @@ pub const MIN_FRAME: usize = 1024;
 /**
  * The protocol version this build speaks. It changes whenever a frame layout or the
  * meaning of a kind or status byte changes; client and server must speak the same
- * version. Version 12 adds [`REQUEST_HISTORY_LOAD`] and [`REQUEST_HISTORY_APPEND`] so
- * interactive client history is stored in `system.client_history` inside the database.
+ * version. Version 13 adds a 1-byte `flags` bitmask to [`REQUEST_HELLO`] (supporting
+ * [`HELLO_FLAG_LOCAL_ONLY`] for loop-free multi-node routing) and [`REQUEST_NODE_STATUS`]
+ * for low-overhead disk-space probes.
  *
  * Keep the error response layout (see [`error_response`]) in every later version:
  * a server refuses a hello of another version with an error response, and the
  * client can print that refusal only if it can still read it.
  */
-pub const PROTOCOL_VERSION: u32 = 12;
+pub const PROTOCOL_VERSION: u32 = 13;
+
+/** HELLO session flag: execute all statements locally only (never forward to `<cluster>`). */
+pub const HELLO_FLAG_LOCAL_ONLY: u8 = 0x01;
 
 /** A byte count in the largest binary unit that keeps the number at least one. */
 pub(crate) fn binary_size(bytes: u64) -> String {
@@ -180,6 +184,8 @@ pub const REQUEST_IMPORT: u8 = 7;
 pub const REQUEST_HISTORY_LOAD: u8 = 8;
 /** Request kind: append commands to `system.client_history` for the authenticated user. */
 pub const REQUEST_HISTORY_APPEND: u8 = 9;
+/** Request kind: query this server's local filesystem free/total disk bytes (node health probe). */
+pub const REQUEST_NODE_STATUS: u8 = 10;
 
 /** Response status: the request succeeded; the rest is its result. */
 pub const STATUS_OK: u8 = 0;
@@ -228,13 +234,17 @@ pub enum Request<'a> {
     },
     /** Append interactive commands to `system.client_history` for this session's user. */
     HistoryAppend(Vec<&'a str>),
+    /** Query local filesystem free and total bytes for node placement. */
+    NodeStatus,
     /**
-     * Open the session: the client speaks protocol version `protocol`, `client_name`
+     * Open the session: the client speaks protocol version `protocol`, `flags` carries
+     * session capabilities (such as [`HELLO_FLAG_LOCAL_ONLY`]), `client_name`
      * identifies its application, `client_version` is its release (`0.1.0`), and
      * `database` selects its current database.
      */
     Hello {
         protocol: u32,
+        flags: u8,
         client_version: &'a str,
         client_name: &'a str,
         os_user: &'a str,
@@ -311,7 +321,6 @@ pub fn write_query(writer: &mut impl Write, sql: &str) -> io::Result<()> {
 }
 
 /** [`write_query`] with `max_message` as the payload ceiling. */
-#[cfg(test)]
 pub fn write_query_with_limit(
     writer: &mut impl Write,
     sql: &str,
@@ -449,9 +458,33 @@ fn append_settings(payload: &mut Vec<u8>, settings: &[coordinator_sql::Setting])
  * write_hello_with_metadata(&mut stream, "cli", "0.1.0", "default", "", "default", metadata)?;
  * ```
  */
-/** Write a hello with the client metadata exposed by `system.running_queries`. */
+/** Write a hello with default flags (`0`) and the client metadata exposed by `system.running_queries`. */
 pub fn write_hello_with_metadata(
     writer: &mut impl Write,
+    client_name: &str,
+    client_version: &str,
+    user: &str,
+    password: &str,
+    database: &str,
+    metadata: ClientMetadata<'_>,
+) -> io::Result<()> {
+    write_hello_with_flags(
+        writer,
+        0,
+        client_name,
+        client_version,
+        user,
+        password,
+        database,
+        metadata,
+    )
+}
+
+/** Write a hello with explicit session `flags` (e.g. [`HELLO_FLAG_LOCAL_ONLY`]). */
+#[allow(clippy::too_many_arguments)]
+pub fn write_hello_with_flags(
+    writer: &mut impl Write,
+    flags: u8,
     client_name: &str,
     client_version: &str,
     user: &str,
@@ -471,9 +504,10 @@ pub fn write_hello_with_metadata(
     let agent_len = length(metadata.client_agent, "Client agent")?;
     let user_len = length(user, "User")?;
     let password_len = length(password, "Password")?;
-    let mut body = Vec::with_capacity(64 + user.len() + password.len() + database.len());
+    let mut body = Vec::with_capacity(65 + user.len() + password.len() + database.len());
     body.push(REQUEST_HELLO);
     body.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
+    body.push(flags);
     body.extend_from_slice(&version_len);
     body.extend_from_slice(client_version.as_bytes());
     body.extend_from_slice(&name_len);
@@ -491,6 +525,16 @@ pub fn write_hello_with_metadata(
     body.extend_from_slice(password.as_bytes());
     body.extend_from_slice(database.as_bytes());
     write_parts(writer, &[&body], ErrorCode::RequestTooLarge, MAX_FRAME)
+}
+
+/** Send a [`REQUEST_NODE_STATUS`] probe frame. */
+pub fn write_node_status(writer: &mut impl Write) -> io::Result<()> {
+    write_parts(
+        writer,
+        &[&[REQUEST_NODE_STATUS]],
+        ErrorCode::RequestTooLarge,
+        MAX_FRAME,
+    )
 }
 
 /**
@@ -776,6 +820,8 @@ pub fn decode_request(payload: &[u8]) -> Result<Request<'_>, Error> {
             let entries = decode_history(body).ok_or_else(|| invalid("invalid history request"))?;
             Ok(Request::HistoryAppend(entries))
         }
+        REQUEST_NODE_STATUS if body.is_empty() => Ok(Request::NodeStatus),
+        REQUEST_NODE_STATUS => Err(invalid("invalid node status request")),
         REQUEST_HELLO => {
             let (protocol, body) = body
                 .split_first_chunk::<4>()
@@ -784,6 +830,7 @@ pub fn decode_request(payload: &[u8]) -> Result<Request<'_>, Error> {
             if protocol != PROTOCOL_VERSION {
                 return Ok(Request::Hello {
                     protocol,
+                    flags: 0,
                     client_version: "",
                     client_name: "",
                     os_user: "",
@@ -795,6 +842,9 @@ pub fn decode_request(payload: &[u8]) -> Result<Request<'_>, Error> {
                     database: "",
                 });
             }
+            let (&flags, body) = body
+                .split_first()
+                .ok_or_else(|| invalid("invalid hello request"))?;
             let (length, body) = body
                 .split_first_chunk::<2>()
                 .ok_or_else(|| invalid("invalid hello request"))?;
@@ -846,6 +896,7 @@ pub fn decode_request(payload: &[u8]) -> Result<Request<'_>, Error> {
                 .ok_or_else(|| invalid("invalid hello request"))?;
             Ok(Request::Hello {
                 protocol,
+                flags,
                 client_version,
                 client_name,
                 os_user: std::str::from_utf8(os_user)
@@ -904,6 +955,106 @@ fn decode_query_settings(mut body: &[u8]) -> Result<(Vec<coordinator_sql::Settin
         }
     }
     Ok((settings, body))
+}
+
+/** Current binary schema version of [`NodeStatusPayload`]. */
+pub const NODE_STATUS_VERSION: u8 = 1;
+/** Flag bit in [`NodeStatusPayload`]: this server is currently read-only. */
+pub const NODE_STATUS_FLAG_READONLY: u8 = 0x01;
+
+/** Extensible status payload returned in response to [`REQUEST_NODE_STATUS`]. */
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeStatusPayload {
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+    pub readonly: bool,
+    pub node_id: String,
+    pub server_version: String,
+    /** Forward-compatible extension key/value pairs (e.g. zone, cpu_load). */
+    pub extra: Vec<(String, String)>,
+}
+
+/** Build the extensible success response to [`REQUEST_NODE_STATUS`]. */
+pub fn node_status_response(status: &NodeStatusPayload) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(
+        32 + status.node_id.len() + status.server_version.len() + status.extra.len() * 16,
+    );
+    payload.push(STATUS_OK);
+    payload.push(NODE_STATUS_VERSION);
+    payload.extend_from_slice(&status.free_bytes.to_be_bytes());
+    payload.extend_from_slice(&status.total_bytes.to_be_bytes());
+    let flags = if status.readonly {
+        NODE_STATUS_FLAG_READONLY
+    } else {
+        0
+    };
+    payload.push(flags);
+    push_short_str(&mut payload, &status.node_id);
+    push_short_str(&mut payload, &status.server_version);
+    let extra_count = u16::try_from(status.extra.len()).unwrap_or(u16::MAX);
+    payload.extend_from_slice(&extra_count.to_be_bytes());
+    for (k, v) in status.extra.iter().take(usize::from(extra_count)) {
+        push_short_str(&mut payload, k);
+        push_short_str(&mut payload, v);
+    }
+    payload
+}
+
+/** Decode the body after [`STATUS_OK`] of a [`REQUEST_NODE_STATUS`] response. */
+pub fn decode_node_status(body: &[u8]) -> Option<NodeStatusPayload> {
+    if body.len() < 18 {
+        return None;
+    }
+    let version = body[0];
+    if version != NODE_STATUS_VERSION {
+        return None;
+    }
+    let free_bytes = u64::from_be_bytes(body[1..9].try_into().ok()?);
+    let total_bytes = u64::from_be_bytes(body[9..17].try_into().ok()?);
+    let flags = body[17];
+    let mut rest = &body[18..];
+    let node_id = read_short_str(&mut rest)?;
+    let server_version = read_short_str(&mut rest)?;
+    if rest.len() < 2 {
+        return None;
+    }
+    let extra_count = u16::from_be_bytes([rest[0], rest[1]]) as usize;
+    rest = &rest[2..];
+    let mut extra = Vec::with_capacity(extra_count.min(64));
+    for _ in 0..extra_count {
+        let k = read_short_str(&mut rest)?;
+        let v = read_short_str(&mut rest)?;
+        extra.push((k, v));
+    }
+    Some(NodeStatusPayload {
+        free_bytes,
+        total_bytes,
+        readonly: (flags & NODE_STATUS_FLAG_READONLY) != 0,
+        node_id,
+        server_version,
+        extra,
+    })
+}
+
+fn push_short_str(buf: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    let len = bytes.len().min(usize::from(u16::MAX));
+    buf.extend_from_slice(&(len as u16).to_be_bytes());
+    buf.extend_from_slice(&bytes[..len]);
+}
+
+fn read_short_str(rest: &mut &[u8]) -> Option<String> {
+    if rest.len() < 2 {
+        return None;
+    }
+    let len = u16::from_be_bytes([rest[0], rest[1]]) as usize;
+    *rest = &rest[2..];
+    if rest.len() < len {
+        return None;
+    }
+    let text = std::str::from_utf8(&rest[..len]).ok()?.to_owned();
+    *rest = &rest[len..];
+    Some(text)
 }
 
 /**
@@ -1579,12 +1730,13 @@ mod tests {
         });
         assert_eq!(
             payload,
-            b"\x02\x00\x00\x00\x0c\x00\x050.1.0\x00\x03cli\
+            b"\x02\x00\x00\x00\x0d\x00\x00\x050.1.0\x00\x03cli\
               \x00\x02\x00\x04\x00\x05\x00\x00\x00\x00\x00\x00\x00\x2a\
               oshostagent\x00\x05alice\x00\x06secretdefault"
         );
         let hello = Request::Hello {
             protocol: PROTOCOL_VERSION,
+            flags: 0,
             client_version: "0.1.0",
             client_name: "cli",
             os_user: "os",
@@ -1600,7 +1752,7 @@ mod tests {
         let response = hello_response("0.1.0", "data", MAX_FRAME as u32);
         assert_eq!(
             response,
-            b"\x00\x00\x00\x00\x0c\x01\x00\x00\x00\x00\x050.1.0data"
+            b"\x00\x00\x00\x00\x0d\x01\x00\x00\x00\x00\x050.1.0data"
         );
         let hello = ServerHello {
             protocol: PROTOCOL_VERSION,
@@ -1640,7 +1792,8 @@ mod tests {
     fn malformed_requests_are_protocol_errors() {
         for (payload, message) in [
             (&b""[..], "empty request"),
-            (b"\x0aSELECT 1", "unknown request kind"),
+            (b"\x7fSELECT 1", "unknown request kind"),
+            (b"\x0aextra", "invalid node status request"),
             (b"\x00\xFF", "SQL must be UTF-8"),
             (b"\x01\x00\x00", "invalid completion request"),
             // The cursor is past the end, then inside the two-byte `é`.
@@ -1650,10 +1803,14 @@ mod tests {
                 "invalid completion request",
             ),
             (b"\x02\x00\x00", "invalid hello request"),
-            (b"\x02\x00\x00\x00\x0c\xFF", "invalid hello request"),
-            (b"\x02\x00\x00\x00\x0c\x00\x010", "invalid hello request"),
+            (b"\x02\x00\x00\x00\x0d", "invalid hello request"),
+            (b"\x02\x00\x00\x00\x0d\x00\xFF", "invalid hello request"),
             (
-                b"\x02\x00\x00\x00\x0c\x00\x010\x00\x01\xFF",
+                b"\x02\x00\x00\x00\x0d\x00\x00\x010",
+                "invalid hello request",
+            ),
+            (
+                b"\x02\x00\x00\x00\x0d\x00\x00\x010\x00\x01\xFF",
                 "invalid hello request",
             ),
             (b"\x08\x00\x00", "invalid history request"),
@@ -1661,6 +1818,7 @@ mod tests {
                 b"\x09\x00\x00\x00\x01\x00\x00\x00\x05hi",
                 "invalid history request",
             ),
+            (b"\x0a\x00", "invalid node status request"),
         ] {
             let error = decode_request(payload).unwrap_err();
             assert_eq!(
@@ -1928,5 +2086,22 @@ mod tests {
         let text = "CoordinatorDB::Exception [code=5003 name=RESPONSE_TOO_LARGE]: \
                     the text of error 1001 (SYNTAX_ERROR) exceeds the 16 MiB response limit";
         assert_eq!(decode_error(&payload[1..]), Some((5003, text)));
+    }
+
+    #[test]
+    fn node_status_payload_round_trips() {
+        let status = NodeStatusPayload {
+            free_bytes: 123_456_789,
+            total_bytes: 999_000_000,
+            readonly: true,
+            node_id: "node-2".to_owned(),
+            server_version: "0.1.7".to_owned(),
+            extra: vec![("zone".to_owned(), "eu-west".to_owned())],
+        };
+        let encoded = node_status_response(&status);
+        assert_eq!(encoded[0], STATUS_OK);
+        let decoded = decode_node_status(&encoded[1..]).expect("decode node status");
+        assert_eq!(decoded, status);
+        assert_eq!(decode_node_status(&encoded[1..10]), None);
     }
 }

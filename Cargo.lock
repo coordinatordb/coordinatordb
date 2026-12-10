@@ -654,7 +654,7 @@ dependencies = [
 
 [[package]]
 name = "coordinator"
-version = "0.1.0"
+version = "0.1.7"
 dependencies = [
  "coordinator-arrow",
  "coordinator-blocks",
@@ -679,7 +679,7 @@ dependencies = [
 
 [[package]]
 name = "coordinator-arrow"
-version = "0.1.0"
+version = "0.1.7"
 dependencies = [
  "arrow",
  "bytes",
@@ -693,7 +693,7 @@ dependencies = [
 
 [[package]]
 name = "coordinator-benchmarks"
-version = "0.1.0"
+version = "0.1.7"
 dependencies = [
  "coordinator-sql",
  "coordinator-types",
@@ -706,7 +706,7 @@ dependencies = [
 
 [[package]]
 name = "coordinator-blocks"
-version = "0.1.0"
+version = "0.1.7"
 dependencies = [
  "bytemuck",
  "coordinator-types",
@@ -718,7 +718,7 @@ dependencies = [
 
 [[package]]
 name = "coordinator-catalog"
-version = "0.1.0"
+version = "0.1.7"
 dependencies = [
  "coordinator-files",
  "coordinator-snapshot",
@@ -728,13 +728,14 @@ dependencies = [
 
 [[package]]
 name = "coordinator-cli"
-version = "0.1.0"
+version = "0.1.7"
 dependencies = [
  "axum",
  "base64 0.22.1",
  "bytes",
  "coordinator",
  "coordinator-arrow",
+ "coordinator-cluster",
  "coordinator-columns",
  "coordinator-fileformat",
  "coordinator-files",
@@ -764,19 +765,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "coordinator-cluster"
+version = "0.1.7"
+dependencies = [
+ "coordinator-fileformat",
+ "coordinator-files",
+ "coordinator-output",
+ "coordinator-sql",
+ "coordinator-system",
+ "coordinator-types",
+]
+
+[[package]]
 name = "coordinator-collation"
-version = "0.1.0"
+version = "0.1.7"
 dependencies = [
  "coordinator-types",
 ]
 
 [[package]]
 name = "coordinator-collation-gen"
-version = "0.1.0"
+version = "0.1.7"
 
 [[package]]
 name = "coordinator-columns"
-version = "0.1.0"
+version = "0.1.7"
 dependencies = [
  "bytemuck",
  "coordinator-blocks",
@@ -787,7 +800,7 @@ dependencies = [
 
 [[package]]
 name = "coordinator-engine"
-version = "0.1.0"
+version = "0.1.7"
 dependencies = [
  "coordinator-catalog",
  "coordinator-columns",
@@ -806,7 +819,7 @@ dependencies = [
 
 [[package]]
 name = "coordinator-exec"
-version = "0.1.0"
+version = "0.1.7"
 dependencies = [
  "bumpalo",
  "coordinator-catalog",
@@ -828,7 +841,7 @@ dependencies = [
 
 [[package]]
 name = "coordinator-expr"
-version = "0.1.0"
+version = "0.1.7"
 dependencies = [
  "coordinator-columns",
  "coordinator-types",
@@ -838,7 +851,7 @@ dependencies = [
 
 [[package]]
 name = "coordinator-fileformat"
-version = "0.1.0"
+version = "0.1.7"
 dependencies = [
  "coordinator-memory",
  "coordinator-sql",
@@ -853,7 +866,7 @@ dependencies = [
 
 [[package]]
 name = "coordinator-files"
-version = "0.1.0"
+version = "0.1.7"
 dependencies = [
  "coordinator-snapshot",
  "coordinator-types",
@@ -863,7 +876,7 @@ dependencies = [
 
 [[package]]
 name = "coordinator-functions"
-version = "0.1.0"
+version = "0.1.7"
 dependencies = [
  "arrow",
  "base64 0.22.1",
@@ -896,14 +909,14 @@ dependencies = [
 
 [[package]]
 name = "coordinator-memory"
-version = "0.1.0"
+version = "0.1.7"
 dependencies = [
  "coordinator-types",
 ]
 
 [[package]]
 name = "coordinator-output"
-version = "0.1.0"
+version = "0.1.7"
 dependencies = [
  "coordinator-arrow",
  "coordinator-columns",
@@ -917,7 +930,7 @@ dependencies = [
 
 [[package]]
 name = "coordinator-plan"
-version = "0.1.0"
+version = "0.1.7"
 dependencies = [
  "coordinator-catalog",
  "coordinator-expr",
@@ -930,15 +943,15 @@ dependencies = [
 
 [[package]]
 name = "coordinator-playground"
-version = "0.1.0"
+version = "0.1.7"
 
 [[package]]
 name = "coordinator-snapshot"
-version = "0.1.0"
+version = "0.1.7"
 
 [[package]]
 name = "coordinator-sql"
-version = "0.1.0"
+version = "0.1.7"
 dependencies = [
  "coordinator-collation",
  "coordinator-types",
@@ -947,7 +960,7 @@ dependencies = [
 
 [[package]]
 name = "coordinator-storage"
-version = "0.1.0"
+version = "0.1.7"
 dependencies = [
  "coordinator-catalog",
  "coordinator-columns",
@@ -962,7 +975,7 @@ dependencies = [
 
 [[package]]
 name = "coordinator-storage-memory"
-version = "0.1.0"
+version = "0.1.7"
 dependencies = [
  "coordinator-blocks",
  "coordinator-catalog",
@@ -978,7 +991,7 @@ dependencies = [
 
 [[package]]
 name = "coordinator-storage-mergecolumns"
-version = "0.1.0"
+version = "0.1.7"
 dependencies = [
  "coordinator-blocks",
  "coordinator-catalog",
@@ -1000,7 +1013,7 @@ dependencies = [
 
 [[package]]
 name = "coordinator-system"
-version = "0.1.0"
+version = "0.1.7"
 dependencies = [
  "coordinator-catalog",
  "coordinator-fileformat",
@@ -1014,7 +1027,7 @@ dependencies = [
 
 [[package]]
 name = "coordinator-types"
-version = "0.1.0"
+version = "0.1.7"
 dependencies = [
  "backtrace",
  "uuid-simd",

@@ -126,6 +126,8 @@ fn measure(rows: u64) -> Peaks {
     let dir = Dir::new();
     let mut db = coordinator_engine::open(&dir.0).expect("open on disk");
     run(&mut db, "CREATE TABLE src(k Int64, s String)");
+    // Keep background merges of `src` out of the global heap peak measured for `m` and `g`.
+    run(&mut db, "SYSTEM STOP MERGES src");
     // Ten thousand rows a statement: the numbers 0..9999 as a product of 0..99 with itself
     // (a recursive CTE stops at a depth of 1000). The keys are the row numbers shuffled.
     assert_eq!(rows % 10_000, 0);
@@ -138,6 +140,8 @@ fn measure(rows: u64) -> Peaks {
             ),
         );
     }
+    // Bound source-scan worker count so peak reflects one INSERT block rather than `src` part count.
+    run(&mut db, "SET max_workers = 1");
     run(
         &mut db,
         &format!(

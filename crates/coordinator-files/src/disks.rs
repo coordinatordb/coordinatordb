@@ -517,7 +517,10 @@ impl FileStore for DiskRegistry {
     }
 
     fn place_on_disk(&self, disk: &str, dir: &str) -> Result<()> {
-        self.store(disk)?;
+        let target = self.store(disk)?;
+        if let Some(owner) = self.default.path_owner(dir) {
+            target.assign_path_owner(dir, &owner)?;
+        }
         self.locate(dir, disk);
         Ok(())
     }
@@ -533,10 +536,19 @@ impl FileStore for DiskRegistry {
             return Ok(());
         }
         let source = self.store(&source_name)?;
+        let owner = source
+            .path_owner(dir)
+            .or_else(|| self.default.path_owner(dir));
+        if let Some(owner) = &owner {
+            target.assign_path_owner(dir, owner)?;
+        }
         let id = NEXT_MOVE.fetch_add(1, Ordering::Relaxed);
         let tmp = format!("{dir}.move_{id}");
         if target.exists(&tmp)? {
             target.remove_dir(&tmp)?;
+        }
+        if let Some(owner) = &owner {
+            target.assign_path_owner(&tmp, owner)?;
         }
         self.locate(&tmp, disk);
         self.copy_dir(&**source, &**target, dir, &tmp)?;
@@ -561,6 +573,14 @@ impl FileStore for DiskRegistry {
         self.store(&source)?.remove_dir(dir)?;
         self.default.remove_file(&intent)?;
         Ok(())
+    }
+
+    fn assign_path_owner(&self, path: &str, db_prefix: &str) -> Result<()> {
+        self.default.assign_path_owner(path, db_prefix)
+    }
+
+    fn path_owner(&self, path: &str) -> Option<String> {
+        self.default.path_owner(path)
     }
 }
 

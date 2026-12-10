@@ -10,7 +10,7 @@ use coordinator_types::{
     DataType, DatabaseId, DatabaseInfo, Error, ErrorCategory, ErrorCode, Result, SystemError,
 };
 
-use crate::context::{SystemConnection, SystemContext, SystemDisk};
+use crate::context::{SystemConnection, SystemContext, SystemDisk, SystemNode};
 use crate::filter::SystemFilter;
 use crate::process_list::SystemProcess;
 use crate::registry::{self, SystemTableId};
@@ -96,6 +96,7 @@ pub enum Object<'c> {
     Database(Database<'c>),
     SystemTable(SystemTableId),
     Connection(SystemConnection),
+    Node(SystemNode),
     Disk(SystemDisk),
     Error(SystemError),
     Process(Box<SystemProcess>),
@@ -225,6 +226,7 @@ pub(crate) fn object_name<'a, 'c: 'a>(object: &'a Object<'c>) -> &'a str {
         Object::Database(database) => database.name(),
         Object::SystemTable(id) => id.table().name(),
         Object::Connection(_) => "client_connections",
+        Object::Node(node) => &node.node_id,
         Object::Disk(disk) => &disk.name,
         Object::Error(error) => error.code.name(),
         Object::Process(process) => &process.query_id,

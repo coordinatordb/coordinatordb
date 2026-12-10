@@ -27,10 +27,10 @@ coordinator-db serve [--addr HOST:PORT] [--path PATH] [--config PATH]
 | Flag | Default | Description |
 |---|---|---|
 | `--config PATH` | Auto-discovered `config.xml` | Explicit XML configuration file. Without `--config`, the server looks for `config.xml` in the current working directory first, then next to the `coordinator-db` executable. |
-| `--path PATH` | `<data_dir>` in XML, or the directory containing the `coordinator-db` executable | Root data directory. Created automatically if missing (its parent directory must exist). Overrides `<data_dir>` from `config.xml`. |
-| `--addr HOST:PORT` | `<host>` and `<port>` in XML (`127.0.0.1:24700`) | Native TCP listen address. Use `[::1]:24700` for IPv6 or port `0` to let the OS pick an ephemeral port. Overrides only native TCP; HTTP is configured separately under `<http>`. |
+| `--path PATH` | `<storage><data_dir>` in XML, or the directory containing the `coordinator-db` executable | Root data directory. Created automatically if missing (its parent directory must exist). Overrides `<storage><data_dir>` from `config.xml`. |
+| `--addr HOST:PORT` | `<native><host>` and `<native><port>` in XML (`127.0.0.1:24700`) | Native TCP listen address. Use `[::1]:24700` for IPv6 or port `0` to let the OS pick an ephemeral port. Overrides only native TCP; HTTP is configured separately under `<http>`. |
 
-> Relative paths inside `config.xml` (`<data_dir>`, `<recovery_journal>`, `<log>`, `<errorlog>`, `<audit_log>`, `<users_file>`, `<tls>` PEM files, and `<storage_configuration>` disk paths) resolve against the directory containing `config.xml`, not the shell's current working directory.
+> Relative paths inside `config.xml` (`<storage>`, `<native><tls>`, `<security>`, `<cluster>`, and `<logger>`) resolve against the directory containing `config.xml`, not the shell's current working directory.
 
 ## Recommended production `config.xml`
 
@@ -38,24 +38,35 @@ Put `config.xml` and `users.xml` in a dedicated directory such as `/etc/coordina
 
 ```xml
 <coordinator>
-  <data_dir>/var/lib/coordinatordb/data</data_dir>
-  <host>0.0.0.0</host>
-  <port>24700</port>
+  <storage>
+    <data_dir>/var/lib/coordinatordb/data</data_dir>
+  </storage>
 
-  <tls>
-    <enabled>true</enabled>
-    <certificate>/etc/coordinatordb/certs/server-cert.pem</certificate>
-    <private_key>/etc/coordinatordb/certs/server-key.pem</private_key>
-  </tls>
+  <native>
+    <host>0.0.0.0</host>
+    <port>24700</port>
+    <tls>
+      <enabled>true</enabled>
+      <certificate>/etc/coordinatordb/certs/server-cert.pem</certificate>
+      <private_key>/etc/coordinatordb/certs/server-key.pem</private_key>
+    </tls>
+  </native>
 
   <http>
-    <playground_enabled>false</playground_enabled>
-    <users_file>/etc/coordinatordb/users.xml</users_file>
+    <playground>
+      <enabled>false</enabled>
+    </playground>
   </http>
 
-  <max_server_memory>24G</max_server_memory>
-  <max_query_time>300</max_query_time>
-  <audit_log>/var/log/coordinatordb/audit.jsonl</audit_log>
+  <security>
+    <users_file>/etc/coordinatordb/users.xml</users_file>
+    <audit_log>/var/log/coordinatordb/audit.jsonl</audit_log>
+  </security>
+
+  <limits>
+    <max_server_memory>24G</max_server_memory>
+    <max_query_time_sec>300</max_query_time_sec>
+  </limits>
 </coordinator>
 ```
 
@@ -69,17 +80,17 @@ coordinator-db serve --config /etc/coordinatordb/config.xml
 
 ### Background maintenance pool
 
-- `<background_threads>` (default `16`) sets the process-wide worker count for `MergeColumns` merges, mutations, TTL processing, and `Memory` compactions.
-- `<background_tasks_per_thread>` (default `2`) sets how many tasks can be scheduled per worker (`16 * 2 = 32` total slots by default).
+- `<background><threads>` (default `16`) sets the process-wide worker count for `MergeColumns` merges, mutations, TTL processing, and `Memory` compactions.
+- `<background><tasks_per_thread>` (default `2`) sets how many tasks can be scheduled per worker (`16 * 2 = 32` total slots by default).
 - When fewer than `merge_min_free_slots` (default `8`) slots remain free, `MergeColumns` shrinks background merge sizes toward `max_merge_bytes_when_busy` (`1 MiB`) so small parts keep merging instead of waiting behind large merges.
 
 ### Admission and resource limits
 
-- `<max_clients>` (default `4096`, must be positive) caps simultaneous native TCP connections and concurrent HTTP SQL requests. Extra clients get `TOO_MANY_CONNECTIONS` (`6004`, HTTP `503`).
-- `<max_running_queries>` (default `0`, unlimited) caps concurrent running queries across native TCP and HTTP. Extra queries get `TOO_MANY_QUERIES` (`6003`, HTTP `503`).
-- `<max_server_memory>` (default `0`, unlimited) caps process-wide tracked memory (query buffers, part and index caches, and the uncompressed block cache). Leave headroom for the OS page cache and untracked allocations, typically setting this to 70% to 80% of host RAM.
-- `<max_query_time>` (default `0`, unlimited) sets the default per-statement timeout in seconds.
-- `<collect_connection_metrics>` (default `true`) populates `system.client_connections`. Turn it off (`false`) on very high-QPS workloads if you want to skip per-query connection registry synchronization.
+- `<limits><max_clients>` (default `4096`, must be positive) caps simultaneous native TCP connections and concurrent HTTP SQL requests. Extra clients get `TOO_MANY_CONNECTIONS` (`6004`, HTTP `503`).
+- `<limits><max_running_queries>` (default `0`, unlimited) caps concurrent running queries across native TCP and HTTP. Extra queries get `TOO_MANY_QUERIES` (`6003`, HTTP `503`).
+- `<limits><max_server_memory>` (default `0`, unlimited) caps process-wide tracked memory (query buffers, part and index caches, and the uncompressed block cache). Leave headroom for the OS page cache and untracked allocations, typically setting this to 70% to 80% of host RAM.
+- `<limits><max_query_time_sec>` (default `0`, unlimited) sets the default per-statement timeout in seconds.
+- `<metrics><collect_connections>` (default `true`) populates `system.client_connections`. Turn it off (`false`) on very high-QPS workloads if you want to skip per-query connection registry synchronization.
 
 ## Health checks and process supervision
 
@@ -110,7 +121,7 @@ curl -s http://127.0.0.1:24702/ping
     WantedBy=multi-user.target
     ```
 
-    > Raise `LimitNOFILE` (open file descriptors) on busy servers. CoordinatorDB keeps `data-N.cdb` container segments open across configured disks alongside active client sockets, Playground PTYs, and optional PITR recovery journal files.
+    > Raise `LimitNOFILE` (open file descriptors) on busy servers. CoordinatorDB keeps per-database `<db>-head.cdb` and `<db>-data-N.cdb` container files open across configured disks alongside active client sockets, remote `<cluster>` connections, Playground PTYs, and optional PITR recovery journal files.
   </Accordion>
 
   <Accordion title="Startup error exit codes" id="startup-error-exit-codes">

@@ -44,9 +44,10 @@ fn array_length_has_one_string_argument_and_native_case_rules() {
         "SELECT json_array_length(1)",
         ErrorCode::IllegalTypeOfArgument,
     );
+    eval_eq("JSON_ARRAY_LENGTH('[]')", int(0));
     assert_query_error(
         &mut db,
-        "SELECT JSON_ARRAY_LENGTH('[]')",
+        "SELECT JSON_EXTRACT_INT('{\"a\":1}', 'a')",
         ErrorCode::UnknownFunction,
     );
 }

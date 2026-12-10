@@ -120,7 +120,7 @@ fn parallel_generators_preserve_ranges_multiplicity_and_early_limits() {
     }
     let boundary = query(
         &mut db,
-        "SELECT number FROM numbers_mt(18446744073709551615, 5, 2) SETTINGS max_workers = 4, merge_min_rows_per_task = 1 ORDER BY number",
+        "SELECT number FROM numbers_mt(18446744073709551615, 5, 2) ORDER BY number SETTINGS max_workers = 4, merge_min_rows_per_task = 1",
     );
     assert_eq!(
         boundary.rows,

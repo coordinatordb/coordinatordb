@@ -1,0 +1,13 @@
+[package]
+name = "coordinator-cluster"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+coordinator-types = { path = "../coordinator-types" }
+coordinator-sql = { path = "../coordinator-sql" }
+coordinator-system = { path = "../coordinator-system" }
+coordinator-files = { path = "../coordinator-files" }
+coordinator-fileformat = { path = "../coordinator-fileformat" }
+coordinator-output = { path = "../coordinator-output" }

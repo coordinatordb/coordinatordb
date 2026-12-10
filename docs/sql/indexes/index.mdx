@@ -103,4 +103,4 @@ Granules with missing, stale, or unrealized index blocks are never skipped. Coor
 
 ## Memory accounting
 
-The `<part_cache_bytes>` server setting caps the per-database part metadata cache and the search-index cache independently, so cached part metadata and retained search-index segments (such as HNSW exact-rescoring vectors and inverted full-text blocks) can together use up to `2 * part_cache_bytes`. Both partitions count toward `max_server_memory`, while per-query candidate and materialization buffers are bounded by `max_query_memory`.
+The `<cache><part_cache_size>` server setting caps the per-database part metadata cache and the search-index cache independently, so cached part metadata and retained search-index segments (such as HNSW exact-rescoring vectors and inverted full-text blocks) can together use up to `2 * part_cache_size`. Both partitions count toward `max_server_memory`, while per-query candidate and materialization buffers are bounded by `max_query_memory`.

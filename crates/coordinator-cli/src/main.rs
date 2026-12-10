@@ -70,6 +70,7 @@ mod args;
 mod audit;
 mod backup;
 mod client;
+mod cluster_transport;
 mod complete;
 mod config;
 mod connection_string;

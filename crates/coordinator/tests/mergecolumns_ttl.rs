@@ -536,7 +536,8 @@ fn the_configured_default_policy_places_new_parts() {
         .to_path_buf();
     let cold_store = coordinator_files::DatabaseDir::open(&cold).unwrap();
     let meta_rel = relative.join("meta").to_string_lossy().replace('\\', "/");
-    assert!(cold.join("data-1.cdb").is_file());
+    assert!(cold.join("default-head.cdb").is_file());
+    assert!(cold.join("default-data-1.cdb").is_file());
     assert!(cold_store.exists(&meta_rel).unwrap());
     let root_store = coordinator_files::DatabaseDir::open(&root).unwrap();
     assert!(!root_store.exists(&meta_rel).unwrap());

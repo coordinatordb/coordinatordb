@@ -1,10 +1,12 @@
 /*!
- * [`ContainerStore`]: an SQLite-style segmented single-file (rolling at 1 GiB) [`FileStore`].
+ * [`ContainerStore`]: a two-tier per-database [`FileStore`].
  *
- * All database metadata and table files live inside `data-1.cdb`, rolling over to
- * `data-2.cdb`, `data-3.cdb`, ... once a segment reaches `max_segment_size`
- * (default 1 GiB). Hot immutable reads bypass directory locks and OS `open(2)` calls,
- * issuing a single direct `pread(2)` into the segment file.
+ * Each SQL database owns:
+ * - `<db>-head.cdb` (segment `0`): dual superblocks, checkpoint, embedded WAL, and metadata files (grows without a 1 GiB limit).
+ * - `<db>-data-1.cdb`, `<db>-data-2.cdb`, ... (segments `1..=N`): table data segments (`store/...`), lazily created on first write and rolling over at `max_segment_size` (default 1 GiB).
+ *
+ * Hot immutable reads bypass directory locks and OS `open(2)` calls, issuing a single
+ * direct `pread(2)` into the segment file.
  */
 
 pub mod allocator;
@@ -32,10 +34,10 @@ use crate::store::{self, DiskSpace, FileStore, StoreFile, check_path, short_read
 
 use self::allocator::ExtentAllocator;
 use self::format::{
-    DEFAULT_MAX_SEGMENT_SIZE, FileExtent, HEADER_SIZE, MIN_SEGMENT_SIZE, PRIMARY_DATA_OFFSET,
-    PRIMARY_DB_FILE, PhysExtent, SECONDARY_DATA_OFFSET, SegmentHeader, Superblock, WalOp,
-    decode_wal_record, encode_wal_record, parse_segment_file_name, segment_data_offset,
-    segment_file_name,
+    DATA_SEGMENT_OFFSET, DEFAULT_MAX_SEGMENT_SIZE, FileExtent, HEAD_DATA_OFFSET, HEAD_SEGMENT_ID,
+    HEADER_SIZE, MIN_SEGMENT_SIZE, PhysExtent, SYSTEM_DB_PREFIX, SegmentHeader, Superblock, WalOp,
+    decode_wal_record, encode_wal_record, head_file_name, is_data_path,
+    parse_data_segment_file_name, segment_data_offset, segment_file_name,
 };
 use self::tree::{FsTree, Inode, LiveExtent, io_error};
 
@@ -51,7 +53,7 @@ const MAX_WRITE_SLAB: u64 = 16 * 1024 * 1024;
 /** Configuration for a [`ContainerStore`]. */
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContainerConfig {
-    /** Maximum size in bytes of each `data-N.cdb` segment file before rolling over. */
+    /** Maximum size in bytes of each `<db>-data-N.cdb` segment file before rolling over. */
     pub max_segment_size: u64,
 }
 
@@ -94,35 +96,41 @@ struct FdShard {
 }
 
 /**
- * Pool of open `data-N.cdb` file descriptors.
+ * Pool of open `<db>-head.cdb` and `<db>-data-N.cdb` file descriptors.
  *
- * Segment 1 (`data-1.cdb`) stays permanently open. Up to `fd_limit` hot overflow
- * segments stay open in a sharded LRU so read paths never exhaust OS `RLIMIT_NOFILE`
- * even on multi-terabyte databases with tens of thousands of 1 GiB segments.
+ * Segment 0 (`<db>-head.cdb`) stays permanently open. Up to `fd_limit` hot data
+ * segments (`1..=N`) stay open in a sharded LRU so read paths never exhaust OS `RLIMIT_NOFILE`
+ * even on multi-terabyte databases with tens of thousands of 1 GiB data segments.
  */
 #[derive(Debug)]
 struct SegmentPool {
     dir: PathBuf,
+    prefix: String,
     db_uuid: [u8; 16],
-    primary: Arc<File>,
+    head: Arc<File>,
     fd_limit: usize,
     shards: [Mutex<FdShard>; FD_POOL_SHARDS],
     sync_states: RwLock<HashMap<u32, Arc<SegmentSyncState>>>,
 }
 
 impl SegmentPool {
-    fn new(dir: PathBuf, db_uuid: [u8; 16], primary: Arc<File>) -> Self {
+    fn new(dir: PathBuf, prefix: String, db_uuid: [u8; 16], head: Arc<File>) -> Self {
         let fd_limit = detect_fd_cache_limit();
         let mut sync_map = HashMap::new();
-        sync_map.insert(1, Arc::new(SegmentSyncState::default()));
+        sync_map.insert(HEAD_SEGMENT_ID, Arc::new(SegmentSyncState::default()));
         Self {
             dir,
+            prefix,
             db_uuid,
-            primary,
+            head,
             fd_limit,
             shards: std::array::from_fn(|_| Mutex::new(FdShard::default())),
             sync_states: RwLock::new(sync_map),
         }
+    }
+
+    fn segment_path(&self, segment_id: u32) -> PathBuf {
+        self.dir.join(segment_file_name(&self.prefix, segment_id))
     }
 
     fn sync_state(&self, segment_id: u32) -> Arc<SegmentSyncState> {
@@ -150,8 +158,8 @@ impl SegmentPool {
 
     /** Get an open `Arc<File>` for `segment_id`, opening and validating its header on cache miss. */
     fn get(&self, segment_id: u32) -> Result<Arc<File>> {
-        if segment_id == 1 {
-            return Ok(Arc::clone(&self.primary));
+        if segment_id == HEAD_SEGMENT_ID {
+            return Ok(Arc::clone(&self.head));
         }
         let shard_idx = (segment_id as usize) % FD_POOL_SHARDS;
         let per_shard_cap = (self.fd_limit / FD_POOL_SHARDS).max(4);
@@ -163,7 +171,7 @@ impl SegmentPool {
                 return Ok(Arc::clone(file));
             }
         }
-        let path = self.dir.join(segment_file_name(segment_id));
+        let path = self.segment_path(segment_id);
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -202,10 +210,10 @@ impl SegmentPool {
         Ok(file)
     }
 
-    /** Create and initialize a brand-new overflow segment file (`segment_id >= 2`). */
+    /** Create and initialize a brand-new `<db>-data-N.cdb` segment file (`segment_id >= 1`). */
     fn create_segment(&self, segment_id: u32) -> Result<Arc<File>> {
-        debug_assert!(segment_id >= 2);
-        let path = self.dir.join(segment_file_name(segment_id));
+        debug_assert!(segment_id >= 1);
+        let path = self.segment_path(segment_id);
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -243,9 +251,9 @@ impl SegmentPool {
         Ok(file)
     }
 
-    /** Remove an evicted/unlinked empty overflow segment from cache and unlink it from disk. */
+    /** Remove an evicted/unlinked empty data segment (`segment_id >= 1`) from cache and unlink it from disk. */
     fn remove_segment(&self, segment_id: u32) {
-        if segment_id <= 1 {
+        if segment_id == HEAD_SEGMENT_ID {
             return;
         }
         let shard_idx = (segment_id as usize) % FD_POOL_SHARDS;
@@ -263,7 +271,7 @@ impl SegmentPool {
                 .unwrap_or_else(PoisonError::into_inner);
             map.remove(&segment_id);
         }
-        let _ = fs::remove_file(self.dir.join(segment_file_name(segment_id)));
+        let _ = fs::remove_file(self.segment_path(segment_id));
     }
 
     /** `fsync` a single segment if it has writes newer than its last completed `fsync`. */
@@ -274,13 +282,8 @@ impl SegmentPool {
             return Ok(());
         }
         let file = self.get(segment_id)?;
-        file.sync_all().map_err(|e| {
-            fs_io_error(
-                "sync segment",
-                &self.dir.join(segment_file_name(segment_id)),
-                e,
-            )
-        })?;
+        file.sync_all()
+            .map_err(|e| fs_io_error("sync segment", &self.segment_path(segment_id), e))?;
         state.synced_gen.fetch_max(target, Ordering::Release);
         Ok(())
     }
@@ -538,9 +541,8 @@ impl ContainerInner {
         }
         for (seg_id, phys_off, bytes) in writes {
             let file = self.pool.get(seg_id)?;
-            file.write_all_at(&bytes, phys_off).map_err(|e| {
-                fs_io_error("write WAL", &self.dir.join(segment_file_name(seg_id)), e)
-            })?;
+            file.write_all_at(&bytes, phys_off)
+                .map_err(|e| fs_io_error("write WAL", &self.pool.segment_path(seg_id), e))?;
             self.pool.mark_dirty(seg_id);
         }
         if sync {
@@ -577,7 +579,7 @@ impl ContainerInner {
      * triggered by an explicit sync or WAL rollover:
      * 1. Write new checkpoint + zeroed WAL sentinel into freshly allocated extents.
      * 2. `fsync` all dirty data, checkpoint, and WAL segments before touching the superblock.
-     * 3. Write the alternating superblock slot (`generation + 1`) and `fsync` `data-1.cdb`.
+     * 3. Write the alternating superblock slot (`generation + 1`) and `fsync` `<db>-head.cdb`.
      * 4. Only after the new superblock is durable, reclaim `old_checkpoint`, `old_wal`, and
      *    the `deferred_frees` recorded prior to the checkpoint snapshot.
      *
@@ -603,7 +605,8 @@ impl ContainerInner {
         }
 
         // 1. Serialize snapshot, record the prefix of `deferred_frees` absent from this
-        //    snapshot, and allocate fresh extents for the checkpoint + new WAL.
+        //    snapshot, and allocate fresh contiguous extents inside `<db>-head.cdb`
+        //    for the checkpoint + new WAL.
         let (
             new_gen,
             snap_global_seq,
@@ -611,18 +614,19 @@ impl ContainerInner {
             checkpoint_bytes,
             checkpoint_extents,
             new_wal_ext,
-            new_segments,
             superblock,
         ) = {
             let mut state = self.state_write();
             let snap_global_seq = state.wal.global_seq;
             let deferred_cutoff = state.deferred_frees.len();
-            let image = state.tree.to_checkpoint(state.allocator.segment_count());
+            let image = state
+                .tree
+                .to_checkpoint(state.allocator.data_segment_count());
             let (bytes, crc) = image.encode();
-            let (chk_exts, mut created) = state.allocator.allocate_multi(bytes.len() as u64);
+            let chk_ext = state.allocator.allocate_head_contiguous(bytes.len() as u64);
+            let chk_exts = vec![chk_ext];
             let wal_size = state.wal.extent_size;
-            let (wal_ext, wal_created) = state.allocator.allocate_contiguous(wal_size);
-            created.extend(wal_created);
+            let wal_ext = state.allocator.allocate_head_contiguous(wal_size);
 
             let new_gen = state.generation + 1;
             let sb = Superblock {
@@ -630,7 +634,7 @@ impl ContainerInner {
                 generation: new_gen,
                 max_segment_size: state.allocator.max_segment_size(),
                 next_inode_id: state.tree.next_inode_id,
-                segment_count: state.allocator.segment_count(),
+                segment_count: state.allocator.data_segment_count(),
                 wal_head: wal_ext,
                 checkpoint_total_len: bytes.len() as u64,
                 checkpoint_crc32c: crc,
@@ -643,7 +647,6 @@ impl ContainerInner {
                 bytes,
                 chk_exts,
                 wal_ext,
-                created,
                 sb,
             )
         };
@@ -657,10 +660,7 @@ impl ContainerInner {
             allocated_extents,
         };
 
-        // 2. Materialize any newly allocated overflow segment files on disk.
-        self.materialize_segments(&new_segments)?;
-
-        // 3. Write checkpoint bytes across their allocated extents.
+        // 2. Write checkpoint bytes into `<db>-head.cdb`.
         let mut offset = 0usize;
         for ext in &checkpoint_extents {
             let len = ext.len as usize;
@@ -669,7 +669,7 @@ impl ContainerInner {
                 .map_err(|e| {
                     fs_io_error(
                         "write checkpoint",
-                        &self.dir.join(segment_file_name(ext.segment_id)),
+                        &self.pool.segment_path(ext.segment_id),
                         e,
                     )
                 })?;
@@ -677,35 +677,41 @@ impl ContainerInner {
             offset += len;
         }
 
-        // 4. Zero the first 8 bytes of the new WAL extent so it starts with a clean sentinel.
+        // 3. Zero the first 8 bytes of the new WAL extent so it starts with a clean sentinel.
         {
             let file = self.pool.get(new_wal_ext.segment_id)?;
             file.write_all_at(&[0u8; 8], new_wal_ext.phys_offset)
                 .map_err(|e| {
                     fs_io_error(
                         "initialize WAL",
-                        &self.dir.join(segment_file_name(new_wal_ext.segment_id)),
+                        &self.pool.segment_path(new_wal_ext.segment_id),
                         e,
                     )
                 })?;
             self.pool.mark_dirty(new_wal_ext.segment_id);
         }
 
-        // 5. Mandatory durability barrier: sync all dirty data, checkpoint, and WAL segments
+        // 4. Mandatory durability barrier: sync all dirty data, checkpoint, and WAL segments
         //    before publishing the new superblock slot.
         self.pool.sync_all_dirty()?;
 
-        // 6. Atomically write the alternating Superblock slot (even -> Slot A at 0, odd -> Slot B at 4096)
-        //    and sync `data-1.cdb` before reclaiming any previously referenced extents.
+        // 5. Atomically write the alternating Superblock slot (even -> Slot A at 0, odd -> Slot B at 4096)
+        //    and sync `<db>-head.cdb` before reclaiming any previously referenced extents.
         let sb_page = superblock.encode()?;
         let slot_offset = if new_gen % 2 == 0 { 0 } else { HEADER_SIZE };
         guard.superblock_written = true;
         self.pool
-            .primary
+            .head
             .write_all_at(&sb_page, slot_offset)
-            .map_err(|e| fs_io_error("write superblock", &self.dir.join(PRIMARY_DB_FILE), e))?;
-        self.pool.mark_dirty(1);
-        self.pool.sync_segment(1)?;
+            .map_err(|e| {
+                fs_io_error(
+                    "write superblock",
+                    &self.pool.segment_path(HEAD_SEGMENT_ID),
+                    e,
+                )
+            })?;
+        self.pool.mark_dirty(HEAD_SEGMENT_ID);
+        self.pool.sync_segment(HEAD_SEGMENT_ID)?;
 
         // 7. Commit new generation in memory, keep any concurrent ops newer than `snap_global_seq`,
         //    reclaim old checkpoint/WAL + pre-snapshot deferred frees, and safely shrink/prune
@@ -826,7 +832,8 @@ impl Drop for ContainerInner {
 }
 
 /**
- * A [`FileStore`] backed by rolling 1 GiB `data-N.cdb` container files in one directory.
+ * A [`FileStore`] backed by one `<prefix>-head.cdb` file (unbounded metadata, WAL, and
+ * checkpoint) and lazily created rolling `<prefix>-data-N.cdb` segments (table data, default 1 GiB).
  *
  * Clones share the exact same underlying container state, snapshot pins, and engine caches.
  */
@@ -839,12 +846,12 @@ pub struct ContainerStore {
 
 impl ContainerStore {
     /**
-     * Open or create a segmented container store in `dir` with default 1 GiB segment size.
+     * Open or create a container store in `dir` under the default `system` prefix.
      *
      * # Errors
      *
      * * `IO_ERROR` - directory or segment I/O failure.
-     * * `FORMAT_ERROR` - `data-1.cdb` or an overflow segment is corrupt or foreign.
+     * * `FORMAT_ERROR` - `<prefix>-head.cdb` or a data segment is corrupt or foreign.
      */
     pub fn open(
         dir: impl Into<PathBuf>,
@@ -852,41 +859,63 @@ impl ContainerStore {
         snapshots: Arc<SnapshotPins>,
         caches: Arc<StoreCaches>,
     ) -> Result<Self> {
-        config.validate()?;
-        let dir = dir.into();
-        fs::create_dir_all(&dir).map_err(|e| fs_io_error("create directory", &dir, e))?;
-        let primary_path = dir.join(PRIMARY_DB_FILE);
-        let primary = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&primary_path)
-            .map_err(|e| fs_io_error("open database file", &primary_path, e))?;
-        Self::open_with_primary(dir, primary, config, snapshots, caches)
+        Self::open_named(dir, SYSTEM_DB_PREFIX, config, snapshots, caches)
     }
 
     /**
-     * Open or initialize a container store using an already-opened (and locked) handle to
-     * `data-1.cdb`. Used by [`DirectoryLock`](crate::DirectoryLock) so the OS flock
-     * and the container share one canonical primary file.
+     * Open or create a container store in `dir` for encoded database prefix `prefix`,
+     * backed by `<prefix>-head.cdb` and lazy `<prefix>-data-N.cdb` data segments.
      *
      * # Errors
      *
-     * `FORMAT_ERROR` when an existing non-empty `data-1.cdb` is not a valid container;
-     * `IO_ERROR` on filesystem failures.
+     * * `IO_ERROR` - directory or segment I/O failure.
+     * * `FORMAT_ERROR` - `<prefix>-head.cdb` or a data segment is corrupt or foreign.
      */
-    pub(crate) fn open_with_primary(
-        dir: PathBuf,
-        primary: File,
+    pub fn open_named(
+        dir: impl Into<PathBuf>,
+        prefix: impl Into<String>,
         config: ContainerConfig,
         snapshots: Arc<SnapshotPins>,
         caches: Arc<StoreCaches>,
     ) -> Result<Self> {
         config.validate()?;
-        let file_len = primary
+        let dir = dir.into();
+        let prefix = prefix.into();
+        fs::create_dir_all(&dir).map_err(|e| fs_io_error("create directory", &dir, e))?;
+        let head_path = dir.join(head_file_name(&prefix));
+        let head = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&head_path)
+            .map_err(|e| fs_io_error("open head file", &head_path, e))?;
+        Self::open_with_primary(dir, prefix, head, config, snapshots, caches)
+    }
+
+    /**
+     * Open or initialize a container store using an already-opened handle to
+     * `<prefix>-head.cdb`. Used by [`DirectoryLock`](crate::DirectoryLock) so the OS flock
+     * and the `system` container share one canonical head file.
+     *
+     * # Errors
+     *
+     * `FORMAT_ERROR` when an existing non-empty `<prefix>-head.cdb` is not a valid container;
+     * `IO_ERROR` on filesystem failures.
+     */
+    pub(crate) fn open_with_primary(
+        dir: PathBuf,
+        prefix: String,
+        head: File,
+        config: ContainerConfig,
+        snapshots: Arc<SnapshotPins>,
+        caches: Arc<StoreCaches>,
+    ) -> Result<Self> {
+        config.validate()?;
+        let head_path = dir.join(head_file_name(&prefix));
+        let file_len = head
             .metadata()
-            .map_err(|e| fs_io_error("inspect database file", &dir.join(PRIMARY_DB_FILE), e))?
+            .map_err(|e| fs_io_error("inspect head file", &head_path, e))?
             .len();
 
         let wal_extent_size = (config.max_segment_size / 1024).clamp(16 * 1024, 1024 * 1024);
@@ -896,8 +925,8 @@ impl ContainerStore {
         if file_len == 0 {
             let db_uuid = new_uuid()?.to_le_bytes();
             let wal_head = PhysExtent {
-                segment_id: 1,
-                phys_offset: PRIMARY_DATA_OFFSET,
+                segment_id: HEAD_SEGMENT_ID,
+                phys_offset: HEAD_DATA_OFFSET,
                 len: wal_extent_size,
             };
             let sb = Superblock {
@@ -905,7 +934,7 @@ impl ContainerStore {
                 generation: 1,
                 max_segment_size: config.max_segment_size,
                 next_inode_id: 1,
-                segment_count: 1,
+                segment_count: 0,
                 wal_head,
                 checkpoint_total_len: 0,
                 checkpoint_crc32c: 0,
@@ -913,18 +942,15 @@ impl ContainerStore {
             };
             let page = sb.encode()?;
             // Write both slots A and B identically on initial creation + zero WAL sentinel.
-            primary
-                .write_all_at(&page, 0)
-                .and_then(|()| primary.write_all_at(&page, HEADER_SIZE))
-                .and_then(|()| primary.write_all_at(&[0u8; 8], wal_head.phys_offset))
-                .and_then(|()| primary.sync_all())
-                .map_err(|e| {
-                    fs_io_error("initialize database file", &dir.join(PRIMARY_DB_FILE), e)
-                })?;
+            head.write_all_at(&page, 0)
+                .and_then(|()| head.write_all_at(&page, HEADER_SIZE))
+                .and_then(|()| head.write_all_at(&[0u8; 8], wal_head.phys_offset))
+                .and_then(|()| head.sync_all())
+                .map_err(|e| fs_io_error("initialize head file", &head_path, e))?;
             let _ = sync_os_dir(&dir);
 
-            let allocator = ExtentAllocator::rebuild(config.max_segment_size, 1, [wal_head]);
-            let pool = SegmentPool::new(dir.clone(), db_uuid, Arc::new(primary));
+            let allocator = ExtentAllocator::rebuild(config.max_segment_size, 0, [wal_head]);
+            let pool = SegmentPool::new(dir.clone(), prefix, db_uuid, Arc::new(head));
             let state = ContainerState {
                 generation: 1,
                 tree: FsTree::new(false),
@@ -958,18 +984,17 @@ impl ContainerStore {
             });
         }
 
-        // Existing non-empty `data-1.cdb`: read both superblock slots and pick the newer valid one.
-        if file_len < PRIMARY_DATA_OFFSET {
+        // Existing non-empty `<prefix>-head.cdb`: read both superblock slots and pick the newer valid one.
+        if file_len < HEAD_DATA_OFFSET {
             return Err(Error::format(
                 "Not a valid CoordinatorDB database file (truncated header)",
             ));
         }
         let mut slot_a = [0u8; HEADER_SIZE as usize];
         let mut slot_b = [0u8; HEADER_SIZE as usize];
-        primary
-            .read_exact_at(&mut slot_a, 0)
-            .and_then(|()| primary.read_exact_at(&mut slot_b, HEADER_SIZE))
-            .map_err(|e| fs_io_error("read superblock", &dir.join(PRIMARY_DB_FILE), e))?;
+        head.read_exact_at(&mut slot_a, 0)
+            .and_then(|()| head.read_exact_at(&mut slot_b, HEADER_SIZE))
+            .map_err(|e| fs_io_error("read superblock", &head_path, e))?;
 
         let mut candidates = Vec::with_capacity(2);
         let slot_a_res = Superblock::decode(&slot_a);
@@ -995,13 +1020,14 @@ impl ContainerStore {
         let wal_extent_size = (effective_max_seg / 1024).clamp(16 * 1024, 1024 * 1024);
         let checkpoint_threshold =
             (effective_max_seg / 16).clamp(32 * 1024, DEFAULT_WAL_CHECKPOINT_BYTES);
-        let primary = Arc::new(primary);
+        let head = Arc::new(head);
 
         let mut primary_error = None;
         for sb in candidates {
             match Self::load_from_superblock(
                 dir.clone(),
-                Arc::clone(&primary),
+                prefix.clone(),
+                Arc::clone(&head),
                 sb,
                 effective_max_seg,
                 wal_extent_size,
@@ -1026,17 +1052,18 @@ impl ContainerStore {
 
     /**
      * Load a container state from one decoded superblock candidate, verifying its checkpoint
-     * payload, replaying its WAL chain, and validating referenced segments.
+     * payload, replaying its WAL chain, and validating referenced data segments.
      */
     fn load_from_superblock(
         dir: PathBuf,
-        primary: Arc<File>,
+        prefix: String,
+        head: Arc<File>,
         sb: Superblock,
         effective_max_seg: u64,
         wal_extent_size: u64,
         checkpoint_threshold: u64,
     ) -> Result<ContainerInner> {
-        let pool = SegmentPool::new(dir.clone(), sb.db_uuid, primary);
+        let pool = SegmentPool::new(dir.clone(), prefix.clone(), sb.db_uuid, head);
 
         // Load checkpoint image if present.
         let mut tree = if sb.checkpoint_total_len > 0 {
@@ -1090,11 +1117,7 @@ impl ContainerStore {
             let file_len = file
                 .metadata()
                 .map_err(|e| {
-                    fs_io_error(
-                        "inspect segment",
-                        &dir.join(segment_file_name(cur_ext.segment_id)),
-                        e,
-                    )
+                    fs_io_error("inspect segment", &pool.segment_path(cur_ext.segment_id), e)
                 })?
                 .len();
             let avail = file_len
@@ -1104,11 +1127,7 @@ impl ContainerStore {
             if avail > 0 {
                 file.read_exact_at(&mut buf, cur_ext.phys_offset)
                     .map_err(|e| {
-                        fs_io_error(
-                            "read WAL",
-                            &dir.join(segment_file_name(cur_ext.segment_id)),
-                            e,
-                        )
+                        fs_io_error("read WAL", &pool.segment_path(cur_ext.segment_id), e)
                     })?;
             }
             let mut pos = 0usize;
@@ -1122,8 +1141,12 @@ impl ContainerStore {
                     WalOp::CreateDir { path } => {
                         let _ = tree.create_dir(&path);
                     }
-                    WalOp::CreateFile { path, inode_id } => {
-                        let _ = tree.create_file(&path, Some(inode_id));
+                    WalOp::CreateFile {
+                        path,
+                        inode_id,
+                        is_data,
+                    } => {
+                        let _ = tree.create_file(&path, Some(inode_id), is_data);
                     }
                     WalOp::SetFileData {
                         inode_id,
@@ -1166,22 +1189,32 @@ impl ContainerStore {
         }
 
         // Rebuild exact self-healing free-space allocator from all live extents.
+        // Only count trailing data segments that either hold live extents or still exist on disk,
+        // because a previous checkpoint may have pruned & unlinked trailing empty data segments
+        // right before a crash.
         let mut live = tree.all_live_extents();
         live.extend(sb.checkpoint_extents.iter().copied());
         live.extend(wal_extents.iter().copied());
-        let max_seg_from_live = live
+        let mut max_data_seg = live
             .iter()
+            .filter(|e| e.segment_id >= 1)
             .map(|e| e.segment_id)
             .max()
-            .unwrap_or(1)
-            .max(sb.segment_count)
-            .max(1);
-        let allocator = ExtentAllocator::rebuild(effective_max_seg, max_seg_from_live, live);
+            .unwrap_or(0);
+        for seg_id in (max_data_seg + 1)..=sb.segment_count {
+            if pool.segment_path(seg_id).exists() {
+                max_data_seg = seg_id;
+            }
+        }
+        let allocator = ExtentAllocator::rebuild(effective_max_seg, max_data_seg, live);
 
-        // Validate that every existing overflow segment referenced by live data is readable.
-        for seg_id in 2..=allocator.segment_count() {
-            if dir.join(segment_file_name(seg_id)).exists() {
+        // Validate every data segment in `1..=data_segment_count`: live segments must exist and
+        // pass header validation; an interior empty segment missing on disk is recreated cleanly.
+        for seg_id in 1..=allocator.data_segment_count() {
+            if pool.segment_path(seg_id).exists() || !allocator.is_data_segment_empty(seg_id) {
                 let _ = pool.get(seg_id)?;
+            } else {
+                let _ = pool.create_segment(seg_id)?;
             }
         }
 
@@ -1215,25 +1248,14 @@ impl ContainerStore {
         })
     }
 
-    pub(crate) fn from_parts(
-        inner: Arc<ContainerInner>,
-        snapshots: Arc<SnapshotPins>,
-        caches: Arc<StoreCaches>,
-    ) -> Self {
-        Self {
-            inner,
-            snapshots,
-            caches,
-        }
-    }
-
-    pub(crate) fn inner_arc(&self) -> Arc<ContainerInner> {
-        Arc::clone(&self.inner)
-    }
-
-    /** The directory holding `data-1.cdb` and its overflow segments. */
+    /** The directory holding `<prefix>-head.cdb` and `<prefix>-data-N.cdb`. */
     pub fn dir(&self) -> &Path {
         &self.inner.dir
+    }
+
+    /** The encoded database prefix of this container (`system`, `default`, `test`, ...). */
+    pub fn prefix(&self) -> &str {
+        &self.inner.pool.prefix
     }
 
     /** Flush all pending metadata and compact into a clean superblock checkpoint. */
@@ -1241,26 +1263,96 @@ impl ContainerStore {
         self.inner.checkpoint_now()
     }
 
+    /** Flush pending async WAL records without forcing a full checkpoint. */
+    pub(crate) fn flush_on_close(&self) {
+        self.inner.flush_on_close();
+    }
+
     /** Return the internal inode id of `path` when it exists as a file, for inspection/tests. */
     pub fn inode_id(&self, path: &str) -> Option<u64> {
         self.inner.state_read().tree.lookup_file(path).map(|i| i.id)
     }
 
-    /** Return filenames of all active `data-N.cdb` segment files in numeric order (`data-1.cdb`, `data-2.cdb`, ...). */
+    /**
+     * Return whether this database container still holds any entries under `metadata/`
+     * or any table directories under `store/<3hex>/`.
+     */
+    pub(crate) fn is_empty_of_database_state(&self) -> bool {
+        let state = self.inner.state_read();
+        if let Ok(meta) = state.tree.list("metadata")
+            && !meta.is_empty()
+        {
+            return false;
+        }
+        if let Ok(prefixes) = state.tree.list("store") {
+            for p in prefixes {
+                let sub = format!("store/{p}");
+                if !state.tree.is_dir(&sub) {
+                    return false;
+                }
+                if let Ok(tables) = state.tree.list(&sub)
+                    && !tables.is_empty()
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /** Unlink `<prefix>-head.cdb` and every `<prefix>-data-N.cdb` for `prefix` in `dir`. */
+    pub(crate) fn unlink_database_files(dir: &Path, prefix: &str) -> Result<()> {
+        let mut to_remove = Vec::new();
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let Some(name) = entry.file_name().into_string().ok() else {
+                    continue;
+                };
+                if name == head_file_name(prefix)
+                    || parse_data_segment_file_name(&name).is_some_and(|(p, _)| p == prefix)
+                {
+                    to_remove.push(entry.path());
+                }
+            }
+        }
+        for path in to_remove {
+            let _ = fs::remove_file(&path);
+        }
+        let _ = sync_os_dir(dir);
+        Ok(())
+    }
+
+    /**
+     * Return filenames of this container's `<prefix>-head.cdb` and active
+     * `<prefix>-data-N.cdb` segments in order.
+     */
     pub fn segment_files(&self) -> Result<Vec<String>> {
-        let mut segments: Vec<(u32, String)> = Vec::new();
+        let prefix = self.prefix();
+        let head_name = head_file_name(prefix);
+        let mut has_head = false;
+        let mut data_segments: Vec<(u32, String)> = Vec::new();
         for entry in fs::read_dir(&self.inner.dir)
             .map_err(|e| fs_io_error("list segments", &self.inner.dir, e))?
         {
             let entry = entry.map_err(|e| fs_io_error("list segments", &self.inner.dir, e))?;
-            if let Ok(name) = entry.file_name().into_string()
-                && let Some(id) = parse_segment_file_name(&name)
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if name == head_name {
+                has_head = true;
+            } else if let Some((p, id)) = parse_data_segment_file_name(&name)
+                && p == prefix
             {
-                segments.push((id, name));
+                data_segments.push((id, name));
             }
         }
-        segments.sort_unstable_by_key(|(id, _)| *id);
-        Ok(segments.into_iter().map(|(_, name)| name).collect())
+        data_segments.sort_unstable_by_key(|(id, _)| *id);
+        let mut out = Vec::with_capacity(usize::from(has_head) + data_segments.len());
+        if has_head {
+            out.push(head_name);
+        }
+        out.extend(data_segments.into_iter().map(|(_, name)| name));
+        Ok(out)
     }
 }
 
@@ -1293,7 +1385,7 @@ impl FileStore for ContainerStore {
                 .lookup_file(path)
                 .ok_or_else(|| io_error("open", path, "No such file or directory"))?;
             inode.open_handles.fetch_add(1, Ordering::AcqRel);
-            (inode, state.allocator.segment_count())
+            (inode, state.allocator.data_segment_count())
         };
 
         // Hot path: immutable committed file (zero active writers) -> lock-free extent snapshot!
@@ -1369,14 +1461,16 @@ impl FileStore for ContainerStore {
 
     fn create(&self, path: &str) -> Result<Box<dyn StoreFile>> {
         check_path(path, false)?;
+        let is_data = is_data_path(path);
         let inode = {
             let mut state = self.inner.state_write();
-            let (inode, freed) = state.tree.create_file(path, None)?;
+            let (inode, freed) = state.tree.create_file(path, None, is_data)?;
             inode.open_handles.fetch_add(1, Ordering::AcqRel);
             inode.write_handles.fetch_add(1, Ordering::AcqRel);
             state.push_wal(WalOp::CreateFile {
                 path: path.to_owned(),
                 inode_id: inode.id,
+                is_data,
             });
             state.defer_free_extents(freed);
             inode
@@ -1888,6 +1982,7 @@ impl StoreFile for ContainerWriteFile {
                         current_len,
                         is_eof_append,
                         empty_file,
+                        self.inode.is_data,
                         self.inner.state_read().allocator.max_segment_size(),
                     );
 
@@ -1923,12 +2018,24 @@ impl StoreFile for ContainerWriteFile {
                         }
                     }
 
-                    // Allocate fresh extent(s) from the global allocator.
-                    let (phys_exts, new_segs) = {
+                    // Allocate fresh extent(s) from the appropriate tier (catalog vs data).
+                    // Materialize any newly opened `<db>-data-N.cdb` segment before releasing
+                    // `state_write()` so concurrent writers cannot allocate from a segment
+                    // before its file and header exist on disk.
+                    let phys_exts = {
                         let mut state = self.inner.state_write();
-                        state.allocator.allocate_multi(reserve)
+                        let (phys_exts, new_segs) =
+                            state.allocator.allocate_for(self.inode.is_data, reserve);
+                        if !new_segs.is_empty()
+                            && let Err(err) = self.inner.materialize_segments(&new_segs)
+                        {
+                            for ext in phys_exts {
+                                state.allocator.free(ext);
+                            }
+                            return Err(err);
+                        }
+                        phys_exts
                     };
-                    self.inner.materialize_segments(&new_segs)?;
 
                     // Write payload bytes directly to the unreferenced physical extents (lock-free!).
                     let mut written = 0usize;
@@ -2163,6 +2270,7 @@ fn choose_reserve_size(
     current_len: u64,
     is_eof_append: bool,
     empty_file: bool,
+    is_data: bool,
     max_segment_size: u64,
 ) -> u64 {
     if !is_eof_append {
@@ -2172,7 +2280,18 @@ fn choose_reserve_size(
     if empty_file && need <= 4096 {
         return need;
     }
-    let max_slab = MAX_WRITE_SLAB.min(max_segment_size.saturating_sub(SECONDARY_DATA_OFFSET) / 4);
+    if !is_data {
+        // Head files (`metadata/*.sql`, `memory_groups.bin`, etc.) stay compact inside `<db>-head.cdb`.
+        let target = if current_len < 64 * 1024 {
+            16 * 1024
+        } else if current_len < 1024 * 1024 {
+            128 * 1024
+        } else {
+            1024 * 1024
+        };
+        return need.max(target);
+    }
+    let max_slab = MAX_WRITE_SLAB.min(max_segment_size.saturating_sub(DATA_SEGMENT_OFFSET) / 4);
     let target = if current_len < 64 * 1024 {
         64 * 1024
     } else if current_len < 512 * 1024 {

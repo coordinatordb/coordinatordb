@@ -52,6 +52,10 @@
  * ```
  */
 
+use crate::cluster_transport::{
+    ConnectionLocalExecutor, NativeNodeTransport, ServerDiskProbe, cluster_log_hook,
+    hash_node_secret, verify_node_secret,
+};
 use crate::complete::complete;
 use crate::connections::{ConnectionGuard, Connections, client_info, unix_seconds};
 use crate::error_line::{KeepLines, OneLine};
@@ -60,16 +64,20 @@ use crate::init::{CONFIG_FILE, USERS_EXAMPLE_FILE};
 use crate::log::{Level, Logger, QueryId};
 use crate::playground::PlaygroundManager;
 use crate::protocol::{
-    ClientMetadata, PROTOCOL_VERSION, Request, STATUS_ERROR, STATUS_OK, binary_size,
-    completion_response_with_limit, decode_error, decode_request, error_response_with_limit,
-    hello_response, history_append_response, history_response_with_limit, read_frame,
-    read_frame_with_limit, result_response_with_limit, write_frame_with_limit,
+    ClientMetadata, HELLO_FLAG_LOCAL_ONLY, NodeStatusPayload, PROTOCOL_VERSION, Request,
+    STATUS_ERROR, STATUS_OK, binary_size, completion_response_with_limit, decode_error,
+    decode_request, error_response_with_limit, hello_response, history_append_response,
+    history_response_with_limit, node_status_response, read_frame, read_frame_with_limit,
+    result_response_with_limit, write_frame_with_limit,
 };
 use crate::summary::summary;
 use crate::{CliResult, PRODUCT, VERSION, config, log, system, users};
 use coordinator::{
-    ClientInfo, Connection, EngineConfig, Error, ErrorCode, ErrorQueryContext, QueryCancellation,
-    QueryResult, ServerContext,
+    ClientInfo, Connection, EngineConfig, Error, ErrorCode, ErrorQueryContext, NodeSource,
+    QueryCancellation, QueryResult, ServerContext,
+};
+use coordinator_cluster::{
+    ClusterConfig, NodeCoordinator, StreamingInsertTarget, is_transport_error,
 };
 use coordinator_fileformat::format::{InputFormat, InputKind};
 use coordinator_fileformat::input::{InputConfig, InputRecord, RecordDecoder};
@@ -236,34 +244,38 @@ pub fn serve(
     };
     let defaults = config::Config::default();
     let values = config.as_ref().unwrap_or(&defaults);
-    crate::audit::init(values.audit_log.as_deref())?;
-    let configured_addr = listen_address(&values.host, values.port);
+    crate::audit::init(values.security.audit_log.as_deref())?;
+    let configured_addr = listen_address(&values.native.host, values.native.port);
     let addr = addr.unwrap_or(&configured_addr);
     let engine = EngineConfig {
-        background_threads: values.background_threads,
-        background_tasks_per_thread: values.background_tasks_per_thread,
-        part_cache_bytes: values.part_cache_bytes,
-        uncompressed_cache_bytes: values.uncompressed_cache_bytes,
-        max_server_memory: values.max_server_memory,
-        max_query_time: values.max_query_time,
-        max_sort_memory: values.max_sort_memory,
-        max_group_by_memory: values.max_group_by_memory,
-        storage: values.storage.clone(),
-        max_segment_size: values.max_segment_size,
-        recovery_journal: values.recovery_journal.clone(),
+        background_threads: values.background.threads,
+        background_tasks_per_thread: values.background.tasks_per_thread,
+        part_cache_bytes: values.cache.part_cache_size,
+        uncompressed_cache_bytes: values.cache.uncompressed_cache_size,
+        max_server_memory: values.limits.max_server_memory,
+        max_query_time: values.limits.max_query_time_sec,
+        max_sort_memory: values.limits.max_sort_memory,
+        max_group_by_memory: values.limits.max_group_by_memory,
+        storage: values.storage.layout.clone(),
+        max_segment_size: values.storage.max_segment_size,
+        recovery_journal: values.storage.recovery_journal.clone(),
         client_history: values.client_history.clone(),
         block_private_url_networks: true,
     };
     if let Some(config) = &config {
         log::init(&config.logger)?;
     }
-    let database = database.or_else(|| config.as_ref().and_then(|config| config.data_dir.clone()));
-    let max_message_size = values.max_message_size as usize;
+    let database = database.or_else(|| {
+        config
+            .as_ref()
+            .and_then(|config| config.storage.data_dir.clone())
+    });
+    let max_message_size = values.native.max_message_size as usize;
     let admission = Admission {
-        connections: Counter::new(values.max_clients),
-        queries: Counter::new(values.max_running_queries),
+        connections: Counter::new(values.limits.max_clients),
+        queries: Counter::new(values.limits.max_running_queries),
     };
-    let connections = Connections::new(values.collect_connection_metrics);
+    let connections = Connections::new(values.metrics.collect_connections);
     if let Err(error) = listen(
         addr,
         database,
@@ -272,8 +284,10 @@ pub fn serve(
         admission,
         connections,
         &values.http,
-        &values.tls,
+        &values.security,
+        &values.native.tls,
         &values.logger,
+        &values.cluster,
         config.is_some(),
     ) {
         APPLICATION.fatal(format_args!("{}", OneLine(&error)));
@@ -335,8 +349,10 @@ fn listen(
     admission: Admission,
     connections: Arc<Connections>,
     http: &config::HttpConfig,
+    security: &config::SecurityConfig,
     tls: &config::TlsConfig,
     logger: &config::LoggerConfig,
+    nodes_config: &ClusterConfig,
     config_loaded: bool,
 ) -> CliResult<()> {
     APPLICATION.information(format_args!("Starting {SERVER_NAME} {VERSION}"));
@@ -364,7 +380,7 @@ fn listen(
         .as_ref()
         .map(TcpListener::local_addr)
         .transpose()?;
-    let users = Arc::new(users::load(http)?);
+    let users = Arc::new(users::load(security)?);
     let cannot_open =
         |error: Error| error.with_context(format!("cannot open {}", database.display()));
     // The path as given, made absolute but with its symbolic links kept, so the
@@ -388,6 +404,42 @@ fn listen(
     .map_err(cannot_open)?;
     _owner.ensure_system_logs().map_err(cannot_open)?;
     let context = Arc::new(_owner.server_context().map_err(cannot_open)?);
+    let self_node_id: Arc<str> = nodes_config.self_node.id.clone().into();
+    let self_secret_hash = nodes_config
+        .self_node
+        .secret
+        .as_deref()
+        .map(hash_node_secret);
+    let nodes = if nodes_config.has_cluster_nodes() {
+        let replica_count: usize = nodes_config.self_node.replicas.len()
+            + nodes_config
+                .remote_shards
+                .iter()
+                .map(|shard| shard.replicas.len())
+                .sum::<usize>();
+        APPLICATION.information(format_args!(
+            "Multi-node mode enabled: self_id={}, {} remote shard(s), {} replica(s), placement={:?}, on_node_error={:?}, max_disk_usage_percent={}%",
+            nodes_config.self_node.id,
+            nodes_config.remote_shards.len(),
+            replica_count,
+            nodes_config.placement,
+            nodes_config.on_node_error,
+            nodes_config.max_disk_usage_percent
+        ));
+        let coordinator = NodeCoordinator::start(
+            nodes_config.clone(),
+            VERSION,
+            Arc::new(NativeNodeTransport::new()),
+            Arc::new(ServerDiskProbe::new(Arc::clone(&context))),
+            cluster_log_hook(),
+        );
+        context.set_node_source(Some(
+            Arc::downgrade(&coordinator) as std::sync::Weak<dyn NodeSource>
+        ));
+        Some(coordinator)
+    } else {
+        None
+    };
     let database: Arc<Path> = std::fs::canonicalize(&absolute)
         .map_err(|error| cannot_open(error.into()))?
         .into();
@@ -396,7 +448,7 @@ fn listen(
         &database,
         !users.is_empty(),
         native_tls.as_ref().and_then(|_| tls.certificate.clone()),
-        http.max_playground_file_size,
+        http.playground.max_upload_size,
     )?;
     let _http_server = match http_listener {
         Some(listener) => Some(HttpServer::start(
@@ -405,8 +457,9 @@ fn listen(
             Arc::clone(&connections),
             admission.clone(),
             Arc::clone(&context),
+            nodes.clone(),
             Arc::clone(&playground),
-            http.playground_enabled,
+            http.playground.enabled,
         )?),
         None => None,
     };
@@ -418,7 +471,7 @@ fn listen(
         APPLICATION.information(format_args!(
             "Listening for HTTP protocol (http): {address}"
         ));
-        if http.playground_enabled {
+        if http.playground.enabled {
             APPLICATION.information(format_args!("Playground: http://{address}/play"));
         }
     }
@@ -448,6 +501,8 @@ fn listen(
         let users = Arc::clone(&users);
         let playground = Arc::clone(&playground);
         let native_tls = native_tls.clone();
+        let nodes = nodes.clone();
+        let self_node_id = Arc::clone(&self_node_id);
         let spawned = thread::Builder::new()
             .name(format!("client {peer}"))
             .spawn(move || {
@@ -458,6 +513,9 @@ fn listen(
                     &peer,
                     &database,
                     context,
+                    nodes,
+                    self_node_id,
+                    self_secret_hash,
                     max_message_size,
                     admission,
                     connection_permit,
@@ -523,7 +581,7 @@ fn default_config() -> CliResult<Option<PathBuf>> {
 
 /**
  * The default database directory: the directory of the running `coordinator-db`
- * executable, so `data-1.cdb` lives right beside the binary whatever the current
+ * executable, so `<db>-head.cdb` and `<db>-data-N.cdb` live right beside the binary whatever the current
  * directory is.
  *
  * # Errors
@@ -588,6 +646,9 @@ fn session(
     peer: &str,
     database: &Path,
     context: Arc<ServerContext>,
+    nodes: Option<Arc<NodeCoordinator>>,
+    self_node_id: Arc<str>,
+    self_secret_hash: Option<[u8; 32]>,
     max_message_size: usize,
     admission: Admission,
     connection_permit: Option<Permit>,
@@ -617,6 +678,9 @@ fn session(
         peer,
         database,
         context,
+        nodes,
+        self_node_id,
+        self_secret_hash,
         max_message_size,
         connections,
         users,
@@ -638,6 +702,10 @@ fn session(
 /** One accepted SQL session and its introspection metadata. */
 struct ClientSession {
     db: Connection,
+    context: Arc<ServerContext>,
+    nodes: Option<Arc<NodeCoordinator>>,
+    self_node_id: Arc<str>,
+    local_only: bool,
     connection: Option<ConnectionGuard>,
     process_client: ClientInfo,
     user: String,
@@ -746,11 +814,15 @@ impl Drop for DisconnectWatch {
  *
  * Socket errors and invalid frames, as they are.
  */
+#[allow(clippy::too_many_arguments)]
 fn greet(
     stream: &mut crate::tls::ServerStream,
     peer: &str,
     database: &Path,
     context: Arc<ServerContext>,
+    nodes: Option<Arc<NodeCoordinator>>,
+    self_node_id: Arc<str>,
+    self_secret_hash: Option<[u8; 32]>,
     max_message_size: usize,
     connections: Arc<Connections>,
     users: Arc<users::Users>,
@@ -766,6 +838,7 @@ fn greet(
     let refusal = match decode_request(&request) {
         Ok(Request::Hello {
             protocol: PROTOCOL_VERSION,
+            flags,
             client_version,
             client_name,
             os_user,
@@ -775,22 +848,42 @@ fn greet(
             user,
             password,
             database: current,
-            ..
         }) => {
-            let authentication = users.authenticate(user, password);
-            crate::audit::authentication(
-                "native",
-                user,
-                peer,
-                authentication.is_ok(),
-                authentication.as_ref().err().map(Error::error_code),
-            );
+            let local_only = (flags & HELLO_FLAG_LOCAL_ONLY) != 0;
+            let (authentication, authenticated_as_node) =
+                if local_only && let Some(expected_hash) = self_secret_hash {
+                    let result = if verify_node_secret(&expected_hash, password) {
+                        Ok(())
+                    } else {
+                        Err(Error::new(ErrorCode::AccessDenied, "Invalid node secret"))
+                    };
+                    crate::audit::authentication(
+                        "node",
+                        user,
+                        peer,
+                        result.is_ok(),
+                        result.as_ref().err().map(Error::error_code),
+                    );
+                    (result, true)
+                } else {
+                    let result = users.authenticate(user, password);
+                    crate::audit::authentication(
+                        "native",
+                        user,
+                        peer,
+                        result.is_ok(),
+                        result.as_ref().err().map(Error::error_code),
+                    );
+                    (result, false)
+                };
             match authentication {
                 Err(error) => error,
                 Ok(()) => match Connection::open_with_context(&context) {
                     Ok(mut db) => {
-                        let access: Arc<dyn coordinator::SelectAccess> = users.clone();
-                        db.set_select_access(access);
+                        if !authenticated_as_node {
+                            let access: Arc<dyn coordinator::SelectAccess> = users.clone();
+                            db.set_select_access(access);
+                        }
                         let current = if current.is_empty() {
                             "default"
                         } else {
@@ -841,6 +934,10 @@ fn greet(
                             .unwrap_or_default();
                         return Ok(Some(ClientSession {
                             db,
+                            context,
+                            nodes,
+                            self_node_id,
+                            local_only,
                             connection,
                             process_client,
                             user: user.to_owned(),
@@ -1013,6 +1110,21 @@ fn serve_requests(
                     }
                 }
             }
+            Ok(Request::NodeStatus) => match client.context.disk_space() {
+                Ok(space) => {
+                    let (free_bytes, total_bytes) =
+                        space.map_or((0, 0), |space| (space.free, space.total));
+                    node_status_response(&NodeStatusPayload {
+                        free_bytes,
+                        total_bytes,
+                        readonly: false,
+                        node_id: client.self_node_id.to_string(),
+                        server_version: VERSION.to_owned(),
+                        extra: Vec::new(),
+                    })
+                }
+                Err(error) => refuse(peer, &error, max_message_size),
+            },
             Ok(Request::Hello { .. }) => refuse(
                 peer,
                 &Error::new(ErrorCode::ProtocolError, "the session has already started"),
@@ -1123,6 +1235,8 @@ fn run_insert(
     let cancellation = QueryCancellation::default();
     let ClientSession {
         db,
+        nodes,
+        local_only,
         connection,
         process_client,
         error_query,
@@ -1136,7 +1250,111 @@ fn run_insert(
         .map(|connection| connection.start_query(id));
     db.begin_query(id, process_client.clone(), cancellation);
     let started = Instant::now();
+
+    if !*local_only && let Some(nodes) = nodes.as_ref() {
+        let mut local_exec = ConnectionLocalExecutor::new(db);
+        match nodes.begin_streaming_insert(&mut local_exec, prefix, format, settings) {
+            Ok(StreamingInsertTarget::Remote {
+                member,
+                stream: remote,
+            }) => {
+                let mut remote = Some(remote);
+                let mut failure: Option<Error> = None;
+                let mut total_bytes = 0u64;
+                loop {
+                    let Some(frame) = read_frame_with_limit(stream, max_message_size)? else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "client closed the connection during INSERT",
+                        ));
+                    };
+                    match decode_request(&frame) {
+                        Ok(Request::InsertData(data)) if failure.is_none() => {
+                            total_bytes = total_bytes.saturating_add(data.len() as u64);
+                            if let Some(remote_stream) = remote.as_mut()
+                                && let Err(error) = remote_stream.send_chunk(data)
+                            {
+                                if is_transport_error(&error) {
+                                    nodes.mark_remote_offline(&member, &error);
+                                }
+                                failure = Some(error);
+                            }
+                        }
+                        Ok(Request::InsertData(_)) => {}
+                        Ok(Request::InsertEnd) => {
+                            if failure.is_none()
+                                && let Some(remote_stream) = remote.take()
+                            {
+                                match remote_stream.finish() {
+                                    Ok(()) => {
+                                        nodes.note_remote_written_bytes(&member, total_bytes);
+                                    }
+                                    Err(error) => {
+                                        if is_transport_error(&error) {
+                                            nodes.mark_remote_offline(&member, &error);
+                                        }
+                                        failure = Some(error);
+                                    }
+                                }
+                            }
+                            let (success, error_code) = match &failure {
+                                Some(error) => (false, Some(error.error_code())),
+                                None => (true, None),
+                            };
+                            crate::audit::query(
+                                "native",
+                                user,
+                                peer,
+                                id,
+                                "Insert",
+                                success,
+                                error_code,
+                                started.elapsed(),
+                            );
+                            return Ok(match failure {
+                                Some(error) => reject(&error, max_message_size, |_| {}),
+                                None => result_response_with_limit(
+                                    &QueryResult {
+                                        columns: Vec::new(),
+                                        types: Vec::new(),
+                                        rows: Vec::new(),
+                                    },
+                                    max_message_size,
+                                )
+                                .unwrap_or_else(|error| reject(&error, max_message_size, |_| {})),
+                            });
+                        }
+                        Ok(_) => {
+                            failure.get_or_insert_with(|| {
+                                Error::new(ErrorCode::ProtocolError, "expected INSERT data or end")
+                            });
+                        }
+                        Err(error) => {
+                            failure.get_or_insert(error);
+                        }
+                    }
+                }
+            }
+            Ok(StreamingInsertTarget::Local) => {}
+            Err(error) => {
+                drain_insert(stream, max_message_size)?;
+                crate::audit::query(
+                    "native",
+                    user,
+                    peer,
+                    id,
+                    "Insert",
+                    false,
+                    Some(error.error_code()),
+                    started.elapsed(),
+                );
+                return Ok(reject(&error, max_message_size, |_| {}));
+            }
+        }
+    }
+
     let mut decoder = InsertDecoder::new(format);
+    let mut local_total_bytes = 0u64;
     let mut failure = match &decoder {
         Ok(decoder) if decoder.is_binary() => {
             match db.query_batch_bytes_with_settings(prefix, format, &[], settings, false) {
@@ -1165,6 +1383,7 @@ fn run_insert(
         };
         match decode_request(&frame) {
             Ok(Request::InsertData(data)) if failure.is_none() => {
+                local_total_bytes = local_total_bytes.saturating_add(data.len() as u64);
                 if decoder.as_ref().is_ok_and(InsertDecoder::is_binary) {
                     if let Err(error) =
                         db.query_batch_bytes_with_settings(prefix, format, data, settings, false)
@@ -1234,6 +1453,8 @@ fn run_insert(
                 }
                 if failure.is_some() {
                     db.abort_batch();
+                } else if !*local_only && let Some(nodes) = nodes.as_ref() {
+                    nodes.note_local_written_bytes(local_total_bytes);
                 }
                 let (success, error_code) = match &failure {
                     Some(error) => (false, Some(error.error_code())),
@@ -1381,6 +1602,8 @@ fn run_query(
     };
     let ClientSession {
         db,
+        nodes,
+        local_only,
         connection,
         process_client,
         error_query,
@@ -1408,7 +1631,14 @@ fn run_query(
         .and_then(|ast| ast.statements.first().map(coordinator_sql::query_kind))
         .unwrap_or("Unknown");
     let outcome = match parsed {
-        Ok(ast) if ast.statements.len() == 1 => db.query_with_settings(sql, settings),
+        Ok(ast) if ast.statements.len() == 1 => {
+            if !*local_only && let Some(nodes) = nodes.as_ref() {
+                let mut local_exec = ConnectionLocalExecutor::new(db);
+                nodes.execute_query(&mut local_exec, sql, settings)
+            } else {
+                db.query_with_settings(sql, settings)
+            }
+        }
         Ok(_) => Err(Error::new(
             ErrorCode::SyntaxError,
             "Multi-statements are not allowed",

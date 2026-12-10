@@ -1,58 +1,123 @@
 /*!
- * Binary wire formats for the segmented database container: primary dual superblocks,
- * overflow segment headers, compacted manifest checkpoints, and embedded WAL records.
+ * Binary wire formats for the two-tier per-database container:
+ * - `<db>-head.cdb` (segment 0): dual superblocks, checkpoint, embedded WAL, and metadata files (unbounded growth).
+ * - `<db>-data-N.cdb` (segments 1..=N): table data segments rolling over at `max_segment_size` (default 1 GiB).
  */
 
 use coordinator_types::{Error, ErrorCode, Result};
 
-/** Primary segment filename; also serves as the OS flock lock target. */
-pub const PRIMARY_DB_FILE: &str = "data-1.cdb";
+/** Built-in system database prefix; always present and never dropped. */
+pub const SYSTEM_DB_PREFIX: &str = "system";
 
-/** Default maximum byte size of each `data-N.cdb` segment file (1 GiB). */
+/** Primary lock and anchor file (`system-head.cdb`), held under exclusive OS flock. */
+pub const PRIMARY_DB_FILE: &str = "system-head.cdb";
+
+/** Logical segment id of the unbounded `<db>-head.cdb` file. */
+pub const HEAD_SEGMENT_ID: u32 = 0;
+
+/** Default maximum byte size of each `<db>-data-N.cdb` segment file (1 GiB). */
 pub const DEFAULT_MAX_SEGMENT_SIZE: u64 = 1 << 30;
 
-/** Minimum allowed segment size (64 KiB), used primarily by tests and tiny configs. */
+/** Minimum allowed data segment size (64 KiB), used primarily by tests and tiny configs. */
 pub const MIN_SEGMENT_SIZE: u64 = 64 * 1024;
 
-/** Fixed byte size of one superblock slot or overflow segment header. */
+/** Fixed byte size of one superblock slot or data segment header. */
 pub const HEADER_SIZE: u64 = 4096;
 
-/** First data byte of `data-1.cdb` (immediately after Slot A and Slot B). */
-pub const PRIMARY_DATA_OFFSET: u64 = HEADER_SIZE * 2;
+/** First data byte of `<db>-head.cdb` (immediately after Superblock Slot A and Slot B). */
+pub const HEAD_DATA_OFFSET: u64 = HEADER_SIZE * 2;
 
-/** First data byte of overflow segments `data-2.cdb` and higher. */
-pub const SECONDARY_DATA_OFFSET: u64 = HEADER_SIZE;
+/** First data byte of `<db>-data-N.cdb` data segments (`segment_id >= 1`). */
+pub const DATA_SEGMENT_OFFSET: u64 = HEADER_SIZE;
 
 const SUPERBLOCK_MAGIC: &[u8; 8] = b"CDBDAT01";
 const SEGMENT_MAGIC: &[u8; 8] = b"CDBSEG01";
 const CHECKPOINT_MAGIC: &[u8; 8] = b"CDBCHK01";
 const WAL_RECORD_MAGIC: u32 = 0x4344_574C; // "CDWL"
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 const MAX_CHECKPOINT_EXTENTS: usize = 190;
 const WAL_HEADER_SIZE: usize = 4 + 4 + 8 + 8; // magic + payload_len + generation + seq
 const WAL_TRAILER_SIZE: usize = 4; // crc32c
 
-/** Format the filename of 1-based segment `segment_id` (`data-1.cdb`, `data-2.cdb`, ...). */
-pub fn segment_file_name(segment_id: u32) -> String {
-    format!("data-{segment_id}.cdb")
+/** Encode an arbitrary SQL database name into a filename-safe prefix (no `-` or `.`). */
+pub fn encode_db_prefix(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric() || byte == b'_' {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
-/** Parse a `data-N.cdb` filename into its 1-based segment id, or `None` for other names. */
-pub fn parse_segment_file_name(name: &str) -> Option<u32> {
-    let digits = name.strip_prefix("data-")?.strip_suffix(".cdb")?;
-    if digits.is_empty() || digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+/** Whether `prefix` is a valid encoded database filename prefix. */
+pub fn is_valid_db_prefix(prefix: &str) -> bool {
+    !prefix.is_empty()
+        && prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'%')
+}
+
+/** Format the head filename of database `prefix` (`<prefix>-head.cdb`). */
+pub fn head_file_name(prefix: &str) -> String {
+    format!("{prefix}-head.cdb")
+}
+
+/** Format the 1-based data segment filename of database `prefix` (`<prefix>-data-N.cdb`). */
+pub fn data_segment_file_name(prefix: &str, segment_id: u32) -> String {
+    debug_assert!(segment_id >= 1);
+    format!("{prefix}-data-{segment_id}.cdb")
+}
+
+/** Format the filename of `segment_id` (`0` -> `<prefix>-head.cdb`, `>= 1` -> `<prefix>-data-N.cdb`). */
+pub fn segment_file_name(prefix: &str, segment_id: u32) -> String {
+    if segment_id == HEAD_SEGMENT_ID {
+        head_file_name(prefix)
+    } else {
+        data_segment_file_name(prefix, segment_id)
+    }
+}
+
+/** Parse `<prefix>-head.cdb` into its encoded database prefix, or `None` for other names. */
+pub fn parse_head_file_name(name: &str) -> Option<&str> {
+    let prefix = name.strip_suffix("-head.cdb")?;
+    is_valid_db_prefix(prefix).then_some(prefix)
+}
+
+/** Parse `<prefix>-data-N.cdb` into `(prefix, segment_id)`, or `None` for other names. */
+pub fn parse_data_segment_file_name(name: &str) -> Option<(&str, u32)> {
+    let stem = name.strip_suffix(".cdb")?;
+    let (prefix, digits) = stem.rsplit_once("-data-")?;
+    if !is_valid_db_prefix(prefix)
+        || digits.is_empty()
+        || digits.starts_with('0')
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
-    digits.parse::<u32>().ok().filter(|&id| id >= 1)
+    let id = digits.parse::<u32>().ok().filter(|&id| id >= 1)?;
+    Some((prefix, id))
 }
 
-/** First usable data byte inside `segment_id`. */
+/** Whether `name` is any CoordinatorDB container file (`<db>-head.cdb` or `<db>-data-N.cdb`). */
+pub fn is_container_file_name(name: &str) -> bool {
+    parse_head_file_name(name).is_some() || parse_data_segment_file_name(name).is_some()
+}
+
+/** First usable data byte inside `segment_id` (`0` = head, `>= 1` = data segment). */
 pub fn segment_data_offset(segment_id: u32) -> u64 {
-    if segment_id == 1 {
-        PRIMARY_DATA_OFFSET
+    if segment_id == HEAD_SEGMENT_ID {
+        HEAD_DATA_OFFSET
     } else {
-        SECONDARY_DATA_OFFSET
+        DATA_SEGMENT_OFFSET
     }
+}
+
+/** Whether virtual path `path` holds table data (stored in `<db>-data-N.cdb`) rather than head/metadata (`<db>-head.cdb`). */
+pub fn is_data_path(path: &str) -> bool {
+    path == "store" || path.starts_with("store/")
 }
 
 /** A contiguous physical byte range inside one segment file. */
@@ -72,7 +137,7 @@ pub struct FileExtent {
     pub len: u64,
 }
 
-/** Dual-slot superblock stored at byte 0 (Slot A) and byte 4096 (Slot B) of `data-1.cdb`. */
+/** Dual-slot superblock stored at byte 0 (Slot A) and byte 4096 (Slot B) of `<db>-head.cdb`. */
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Superblock {
     pub db_uuid: [u8; 16],
@@ -194,7 +259,7 @@ impl Superblock {
     }
 }
 
-/** 4096-byte header stored at offset 0 of overflow segments (`segment_id >= 2`). */
+/** 4096-byte header stored at offset 0 of every `<db>-data-N.cdb` segment (`segment_id >= 1`). */
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SegmentHeader {
     pub db_uuid: [u8; 16],
@@ -257,6 +322,8 @@ impl SegmentHeader {
 pub struct CheckpointInode {
     pub id: u64,
     pub len: u64,
+    /** Whether this inode's extents live in `<db>-data-N.cdb` (`true`) or `<db>-head.cdb` (`false`). */
+    pub is_data: bool,
     pub extents: Vec<FileExtent>,
 }
 
@@ -293,6 +360,7 @@ impl CheckpointImage {
         for inode in &self.inodes {
             put_u64(&mut out, inode.id);
             put_u64(&mut out, inode.len);
+            out.push(u8::from(inode.is_data));
             put_u32(&mut out, inode.extents.len() as u32);
             for ext in &inode.extents {
                 put_u64(&mut out, ext.logical_offset);
@@ -347,6 +415,7 @@ impl CheckpointImage {
         for _ in 0..inode_count {
             let id = cursor.read_u64()?;
             let len = cursor.read_u64()?;
+            let is_data = cursor.read_u8()? != 0;
             let ext_count = cursor.read_u32()? as usize;
             let mut extents = Vec::with_capacity(ext_count);
             for _ in 0..ext_count {
@@ -357,7 +426,12 @@ impl CheckpointImage {
                     len: cursor.read_u64()?,
                 });
             }
-            inodes.push(CheckpointInode { id, len, extents });
+            inodes.push(CheckpointInode {
+                id,
+                len,
+                is_data,
+                extents,
+            });
         }
         if !cursor.is_empty() {
             return Err(Error::format("trailing bytes in database checkpoint"));
@@ -382,6 +456,7 @@ pub enum WalOp {
     CreateFile {
         path: String,
         inode_id: u64,
+        is_data: bool,
     },
     SetFileData {
         inode_id: u64,
@@ -428,10 +503,15 @@ pub fn encode_wal_record(generation: u64, seq: u64, op: &WalOp, out: &mut Vec<u8
             payload.push(1);
             put_str(&mut payload, path);
         }
-        WalOp::CreateFile { path, inode_id } => {
+        WalOp::CreateFile {
+            path,
+            inode_id,
+            is_data,
+        } => {
             payload.push(2);
             put_str(&mut payload, path);
             put_u64(&mut payload, *inode_id);
+            payload.push(u8::from(*is_data));
         }
         WalOp::SetFileData {
             inode_id,
@@ -549,6 +629,7 @@ fn decode_wal_op(cursor: &mut Cursor<'_>) -> Result<WalOp> {
         2 => Ok(WalOp::CreateFile {
             path: cursor.read_str()?,
             inode_id: cursor.read_u64()?,
+            is_data: cursor.read_u8()? != 0,
         }),
         3 => {
             let inode_id = cursor.read_u64()?;

@@ -218,11 +218,12 @@ fn plan_mutations(
             version: mutation.version,
             body: mutation.body,
             tmp_dir: name.tmp_mutate(),
-            claim: PartsClaim {
+            claim: Some(PartsClaim {
                 merges: Arc::clone(&merges),
                 table_id: id,
                 parts,
-            },
+            }),
+            notify_settled: false,
         });
     }
     Ok(tasks)
@@ -567,8 +568,19 @@ pub struct MutateTask {
     /** The temporary directory the version is written in. */
     tmp_dir: String,
     /** The claim on the part and its new version. */
-    #[allow(dead_code, reason = "released when the task is dropped")]
-    claim: PartsClaim,
+    claim: Option<PartsClaim>,
+    /** Whether `publish_mutated_deferred` settled a mutation whose waiters must be notified. */
+    notify_settled: bool,
+}
+
+impl Drop for MutateTask {
+    fn drop(&mut self) {
+        self.claim.take();
+        if self.notify_settled {
+            self.notify_settled = false;
+            self.set.notify_mutations_changed();
+        }
+    }
 }
 
 impl MutateTask {
@@ -593,7 +605,7 @@ impl MaintenanceTask for MutateTask {
     fn run(&mut self, cancel: &Cancel) -> Result<Ran> {
         let name = self.part.name;
         self.set.mutation_started(name, self.version);
-        let outcome = run_mutation(
+        let outcome = run_mutation_inner(
             &self.files,
             &self.set,
             &self.shape,
@@ -604,12 +616,16 @@ impl MaintenanceTask for MutateTask {
             &self.body,
             &self.tmp_dir,
             Some(cancel),
+            false,
         );
         self.set.mutation_ended(name);
         match outcome {
-            Ok(MutationRun::Published) => self.tmp_dir.clear(),
-            Ok(MutationRun::Stale) => self.remove_tmp(),
-            Ok(MutationRun::Cancelled) => return Ok(Ran::Cancelled),
+            Ok((MutationRun::Published, settled)) => {
+                self.tmp_dir.clear();
+                self.notify_settled = settled;
+            }
+            Ok((MutationRun::Stale, _)) => self.remove_tmp(),
+            Ok((MutationRun::Cancelled, _)) => return Ok(Ran::Cancelled),
             Err(e) if e.error_code() == ErrorCode::ServerMemoryLimitExceeded => {
                 return Ok(Ran::Retry);
             }
@@ -626,17 +642,15 @@ impl MaintenanceTask for MutateTask {
         self.remove_tmp();
     }
 
-    /** The table's next steps, with this task's claim let go. */
-    fn next(self: Box<Self>, budget: MaintenanceBudget) -> Vec<Box<dyn MaintenanceTask>> {
-        let MutateTask {
-            files,
-            set,
-            observer,
-            claim,
-            ..
-        } = *self;
-        drop(claim);
-        plan(&files, &set, observer.as_ref(), budget).unwrap_or_default()
+    /** The table's next steps, with this task's claim let go before waking mutation waiters. */
+    fn next(mut self: Box<Self>, budget: MaintenanceBudget) -> Vec<Box<dyn MaintenanceTask>> {
+        self.claim.take();
+        let next = plan(&self.files, &self.set, self.observer.as_ref(), budget).unwrap_or_default();
+        if self.notify_settled {
+            self.notify_settled = false;
+            self.set.notify_mutations_changed();
+        }
+        next
     }
 }
 
@@ -671,20 +685,49 @@ pub fn run_mutation(
     tmp_dir: &str,
     cancel: Option<&Cancel>,
 ) -> Result<MutationRun> {
+    run_mutation_inner(
+        files, set, shape, pending, observer, part, version, body, tmp_dir, cancel, true,
+    )
+    .map(|(outcome, _)| outcome)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_mutation_inner(
+    files: &Arc<dyn FileStore>,
+    set: &Arc<PartSet>,
+    shape: &TableShape,
+    pending: &[PendingCommand],
+    observer: Option<&dyn Observer>,
+    part: &Arc<PartEntry>,
+    version: u64,
+    body: &MutationBody,
+    tmp_dir: &str,
+    cancel: Option<&Cancel>,
+    notify: bool,
+) -> Result<(MutationRun, bool)> {
     let writer = TableWriter::of(shape, observer);
     let source = PartSource::new(&**files, set.table_id());
     let Some(new) = mutate_part(
         &writer, &source, part, version, body, pending, tmp_dir, cancel,
     )?
     else {
-        return Ok(MutationRun::Cancelled);
+        return Ok((MutationRun::Cancelled, false));
     };
-    Ok(
-        match set.publish_mutated(&**files, writer.publish_to(), new, part, version)? {
+    let (outcome, settled) = if notify {
+        (
+            set.publish_mutated(&**files, writer.publish_to(), new, part, version)?,
+            false,
+        )
+    } else {
+        set.publish_mutated_deferred(&**files, writer.publish_to(), new, part, version)?
+    };
+    Ok((
+        match outcome {
             MergeOutcome::Published => MutationRun::Published,
             MergeOutcome::Stale => MutationRun::Stale,
         },
-    )
+        settled,
+    ))
 }
 
 /** A table's claim on one [`SelectionTask`], let go when dropped. */

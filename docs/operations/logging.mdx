@@ -15,7 +15,7 @@ related:
 
 # Logging and Audit Trail
 
-CoordinatorDB keeps two independent logging streams. Diagnostic server logs (`<logger>`) write human-readable operational and query events to stderr and, when configured, rotate into `<log>` and `<errorlog>` files. The security audit trail (`<audit_log>`) writes append-only JSON Lines records for authentication attempts and statement outcomes without ever recording SQL text or passwords.
+CoordinatorDB keeps two independent logging streams. Diagnostic server logs (`<logger>`) write human-readable operational and query events to stderr and, when configured, rotate into `<log>` and `<errorlog>` files. The security audit trail (`<security><audit_log>`) writes append-only JSON Lines records for authentication attempts and statement outcomes without ever recording SQL text or passwords.
 
 ## Diagnostic server logs
 
@@ -86,11 +86,13 @@ SELECT * FROM nope
 
 ## Structured security audit log
 
-Enable `<audit_log>` in `config.xml` to write one JSON object per line for every authentication attempt and every completed native or HTTP statement:
+Enable `<security><audit_log>` in `config.xml` to write one JSON object per line for every authentication attempt and every completed native or HTTP statement:
 
 ```xml
 <coordinator>
-  <audit_log>logs/coordinator-audit.jsonl</audit_log>
+  <security>
+    <audit_log>logs/coordinator-audit.jsonl</audit_log>
+  </security>
 </coordinator>
 ```
 

@@ -61,7 +61,7 @@ flowchart TD
     accTitle: Hierarchical memory budgets and external spilling flow
     accDescr: The process-wide max_server_memory budget tracks database caches, background maintenance, and every running query's max_query_memory budget. When ORDER BY or GROUP BY hits its spill threshold (capped at half of max_query_memory), it spills runs or hash partitions to the OS temporary directory ($TMPDIR/coordinatordb-tmp-<hash>/) instead of failing with QUERY_MEMORY_LIMIT_EXCEEDED.
     Server("Server budget<br/>max_server_memory<br/>(exceed -> error 6002)")
-    Server --> Caches("Database caches<br/>part_cache_bytes +<br/>uncompressed_cache_bytes")
+    Server --> Caches("Database caches<br/>part_cache_size +<br/>uncompressed_cache_size")
     Server --> Maint("Background maintenance<br/>merges, mutations, TTL")
     Server --> Query("Per-query budget<br/>max_query_memory<br/>(exceed -> error 6001)")
     Query --> SpillCheck{"ORDER BY / GROUP BY<br/>spill threshold > 0?"}

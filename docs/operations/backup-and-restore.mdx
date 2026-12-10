@@ -17,11 +17,13 @@ related:
 
 CoordinatorDB supports consistent offline base backups and physical point-in-time recovery (PITR) through `coordinator-db backup` and `coordinator-db restore`.
 
-The PITR recovery journal is disabled by default. To enable it, set `<recovery_journal>` in `config.xml`:
+The PITR recovery journal is disabled by default. To enable it, set `<storage><recovery_journal>` in `config.xml`:
 
 ```xml
 <coordinator>
-  <recovery_journal>recovery-journal</recovery_journal>
+  <storage>
+    <recovery_journal>recovery-journal</recovery_journal>
+  </storage>
 </coordinator>
 ```
 
@@ -29,13 +31,13 @@ When `<recovery_journal>` is set, every committed SQL statement and background m
 
 ## Taking a base backup
 
-Stop `coordinator-db serve` so no process holds the exclusive <Tooltip headline="flock" tip="An operating-system advisory file lock held directly on data-1.cdb so only one process can open the database directory at a time.">`flock`</Tooltip> on `data-1.cdb`, then run `coordinator-db backup`:
+Stop `coordinator-db serve` so no process holds the exclusive <Tooltip headline="flock" tip="An operating-system advisory file lock held directly on system-head.cdb so only one process can open the database directory at a time.">`flock`</Tooltip> on `system-head.cdb`, then run `coordinator-db backup`:
 
 ```console
 coordinator-db backup --path data --to backups/base-2026-12-01
 ```
 
-If your deployment uses `config.xml` (especially with multiple disks in `<storage_configuration>`), pass `--config`:
+If your deployment uses `config.xml` (especially with multiple disks in `<storage><disks>`), pass `--config`:
 
 ```console
 coordinator-db backup --config config.xml --to backups/base-2026-12-01
@@ -47,14 +49,14 @@ coordinator-db backup --config config.xml --to backups/base-2026-12-01
 |---|---|---|
 | `--to DIRECTORY` | Yes | New destination directory for the backup image. Must not already exist. |
 | `--path PATH` | No | Source data directory. Overrides `<data_dir>` from `--config`; defaults to the directory containing the `coordinator-db` executable when omitted. |
-| `--config PATH` | No | XML server configuration file used to resolve `<data_dir>` and multi-disk `<storage_configuration>`. |
+| `--config PATH` | No | XML server configuration file used to resolve `<storage><data_dir>` and multi-disk `<storage>` tiers. |
 
 ### What a backup contains
 
-Before copying anything, `coordinator-db backup` flushes and checkpoints every container (`default` and all configured extra disks) so each disk's `data-N.cdb` segments hold a consistent state. The resulting backup directory contains:
+Before copying anything, `coordinator-db backup` flushes and checkpoints every per-database container (`default` and all configured extra disks) so each disk's `<db>-head.cdb` and `<db>-data-N.cdb` files hold a consistent state. The resulting backup directory contains:
 
 - `manifest`: the format header (`CDBBACKUP2`), the base backup timestamp in Unix nanoseconds, and the list of backed-up disk names.
-- `disks/<disk_name>/`: copies of only the `data-N.cdb` segment files for each configured disk.
+- `disks/<disk_name>/`: copies of all `<db>-head.cdb` and `<db>-data-N.cdb` container files for each configured disk.
 
 On success, the command prints the exact backup timestamp:
 
@@ -104,8 +106,8 @@ coordinator-db restore \
 | Option | Required | Description |
 |---|---|---|
 | `--from DIRECTORY` | Yes | Existing backup directory containing `manifest` and `disks/`. |
-| `--path PATH` | No | Target data directory to restore into. Refuses to run if `data-1.cdb` already exists there. Defaults to `<data_dir>` from `--config`, or the directory containing the `coordinator-db` executable. |
-| `--config PATH` | No | XML configuration file providing `<storage_configuration>` for multi-disk restores. |
+| `--path PATH` | No | Target data directory to restore into. Refuses to run if `system-head.cdb` (or any database container file) already exists there. Defaults to `<data_dir>` from `--config`, or the directory containing the `coordinator-db` executable. |
+| `--config PATH` | No | XML configuration file providing `<storage>` disks, volumes, and policies for multi-disk restores. |
 | `--journal DIRECTORY` | No | Path to the recovery journal directory (`<recovery_journal>/recovery`, containing `groups/`). Defaults to `<backup>/recovery`. |
 | `--at TIME` | No | Target point in time as an <Tooltip headline="RFC 3339" tip="Standardized ISO-8601 internet timestamp format with timezone offset or trailing Z for UTC, such as 2026-12-01T12:30:00Z.">RFC 3339</Tooltip> timestamp (e.g., `2026-12-01T12:30:00Z`) or Unix nanoseconds. Defaults to now. Must not be earlier than the base backup timestamp. |
 
@@ -122,8 +124,8 @@ Restored at 1796128200000000000 with 42 committed groups: restored-pitr
 ```mermaid
 flowchart TD
     accTitle: Backup restore and point-in-time recovery replay pipeline
-    accDescr: Validate the CDBBACKUP2 manifest and target timestamp, ensure data-1.cdb does not exist in the target directory, copy data-N.cdb segments, scan the recovery journal for committed groups in the target window sorted by commit_order, replay them, checkpoint containers if any groups were applied, and finish with native startup recovery.
-    Backup[("Base backup<br/>manifest (CDBBACKUP2) + disks/*")] --> Validate("1. Validate manifest & --at >= base_ts<br/>Verify no data-1.cdb & copy data-N.cdb segments")
+    accDescr: Validate the CDBBACKUP2 manifest and target timestamp, ensure system-head.cdb does not exist in the target directory, copy <db>-head.cdb and <db>-data-N.cdb files, scan the recovery journal for committed groups in the target window sorted by commit_order, replay them, checkpoint containers if any groups were applied, and finish with native startup recovery.
+    Backup[("Base backup<br/>manifest (CDBBACKUP2) + disks/*")] --> Validate("1. Validate manifest & --at >= base_ts<br/>Verify no system-head.cdb & copy container files")
     Journal[("Recovery journal<br/>groups/* (ignore tmp_*)")] --> Filter("2. Select committed groups in<br/>(base_timestamp, at_timestamp]<br/>Sort by commit_order")
     Validate --> Replay("3. Replay physical file operations<br/>in commit_order sequence")
     Filter --> Replay
@@ -132,13 +134,13 @@ flowchart TD
     Startup --> Ready[("Restored data directory<br/>Ready for coordinator-db serve")]
 ```
 
-1. `coordinator-db restore` validates the `CDBBACKUP2` backup `manifest`, checks that `--at` is at or after the backup timestamp, verifies that `data-1.cdb` does not already exist in the target directory, and copies each disk's `data-N.cdb` segments into place.
+1. `coordinator-db restore` validates the `CDBBACKUP2` backup `manifest`, checks that `--at` is at or after the backup timestamp, verifies that `system-head.cdb` does not already exist in the target directory, and copies each disk's `<db>-head.cdb` and `<db>-data-N.cdb` files into place.
 2. It scans `<journal>/groups/` for committed group directories, skipping any incomplete `tmp_<id>` staging directories left by crashes.
 3. Groups whose commit timestamp falls in `(base_timestamp, at_timestamp]` are sorted by their exact `commit_order` sequence and replayed in order.
-4. When at least one committed group was replayed, `restore` flushes and checkpoints every container so the replayed state is compacted into `data-N.cdb` before closing the store.
+4. When at least one committed group was replayed, `restore` flushes and checkpoints every container so the replayed state is compacted into `<db>-head.cdb` and `<db>-data-N.cdb` before closing the store.
 5. Finally, CoordinatorDB opens the restored directory with full native startup recovery: uncommitted `MergeColumns` inserts are cleaned up via pending intent records, persistent `Memory` tables replay their base snapshots alongside `memory_groups.bin` and `memory.bin` tails, and any corrupted `MergeColumns` parts are quarantined into `detached/` up to `max_broken_parts` and `max_broken_parts_bytes`.
 
-> For multi-disk restores, CoordinatorDB places each restored additional disk under `<path>/disks/<disk_name>/`. Update `<storage_configuration>` in `config.xml` if you start the server directly from the restored directory.
+> For multi-disk restores, CoordinatorDB places each restored additional disk under `<path>/disks/<disk_name>/`. Update `<storage><disks>` in `config.xml` if you start the server directly from the restored directory.
 
 ## Durability and `fsync` behavior
 

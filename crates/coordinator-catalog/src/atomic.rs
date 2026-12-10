@@ -689,6 +689,15 @@ impl AtomicCatalog {
                         if uuid == 0 || state.contains_uuid(uuid) {
                             return Err(Error::format("Invalid or duplicate object UUID"));
                         }
+                        if def.storage.own_files {
+                            let data_path = table_data_path(uuid);
+                            if self.files.path_owner(&data_path).is_none() {
+                                self.files.assign_path_owner(
+                                    &data_path,
+                                    &encode_filename(&database.name),
+                                )?;
+                            }
+                        }
                         state.tables.insert(
                             (database.id, name.to_ascii_lowercase()),
                             Entry {
@@ -871,8 +880,10 @@ impl AtomicCatalog {
         }
         Ok(())
     }
-    fn create_table_directory(&self, uuid: u128) -> Result<()> {
+    fn create_table_directory(&self, database: &str, uuid: u128) -> Result<()> {
         let directory = table_data_path(uuid);
+        self.files
+            .assign_path_owner(&directory, &encode_filename(database))?;
         self.files.create_dir(&directory)?;
         // Creating a recursive path adds two entries: UUID in its prefix, prefix in store.
         self.files
@@ -983,7 +994,7 @@ impl AtomicCatalog {
         def.storage.database_name = Arc::from(database.as_str());
         crate::constraints::link_constraints(&snapshot, db, &mut def)?;
         if def.storage.own_files {
-            self.create_table_directory(uuid)?;
+            self.create_table_directory(&database, uuid)?;
         }
         let mut metadata = create.clone();
         record_index_expressions(&mut metadata, &def);
@@ -2120,6 +2131,12 @@ impl AtomicCatalog {
     }
 }
 impl TemporaryCatalog {
+    /** Return whether a session-local temporary table or view named `name` exists. */
+    pub fn contains_object(&self, name: &str) -> bool {
+        let key = name.to_ascii_lowercase();
+        self.tables.contains_key(&key) || self.views.contains_key(&key)
+    }
+
     pub fn plan_column_commands(
         &self,
         catalog: &AtomicCatalog,
@@ -2191,7 +2208,7 @@ impl TemporaryCatalog {
         // Temporary bindings are session-local even when their engine is durable on disk.
         def.storage.own_files = false;
         if def.storage.own_files {
-            catalog.create_table_directory(uuid)?;
+            catalog.create_table_directory("system", uuid)?;
         }
         if let Err(error) = catalog.binder.table_created(&catalog.files, &def) {
             catalog.discard_unpublished(&def);

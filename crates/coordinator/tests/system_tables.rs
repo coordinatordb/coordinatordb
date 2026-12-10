@@ -58,7 +58,7 @@ fn path_text(dir: &Path) -> String {
     if let Ok(canon) = std::fs::canonicalize(dir) {
         return format!("{}/", canon.to_string_lossy());
     }
-    // Virtual paths inside `data-1.cdb` do not exist as OS directories: canonicalize the
+    // Virtual paths inside `<db>-head.cdb` / `<db>-data-N.cdb` do not exist as OS directories: canonicalize the
     // existing database root ancestor and append the remaining virtual components.
     let mut tail = Vec::new();
     let mut cur = dir;
@@ -897,6 +897,7 @@ fn builtin_system_tables_refuse_writes() {
             "data_parts",
             "database_catalog",
             "errors",
+            "nodes",
             "placement_policies",
             "running_queries",
             "source_functions",

@@ -22,19 +22,23 @@ Out of the box, `coordinator-db serve` binds to <Tooltip headline="Loopback addr
 
 ## Step 1: Encrypt native TCP traffic in `config.xml`
 
-Enable `<tls>` so protocol version 12 wraps every connection in TLS before the `HELLO` handshake—preventing credentials and SQL from crossing the network in plaintext:
+Enable `<native><tls>` so every native connection completes a TLS handshake before `HELLO`—preventing credentials and SQL from crossing the network in plaintext:
 
 ```xml
 <coordinator>
-  <host>0.0.0.0</host>
-  <port>24700</port>
-  <users_config>users.xml</users_config>
+  <native>
+    <host>0.0.0.0</host>
+    <port>24700</port>
+    <tls>
+      <enabled>true</enabled>
+      <certificate>certs/server-cert.pem</certificate>
+      <private_key>certs/server-key.pem</private_key>
+    </tls>
+  </native>
 
-  <tls>
-    <enabled>true</enabled>
-    <certificate>certs/server-cert.pem</certificate>
-    <private_key>certs/server-key.pem</private_key>
-  </tls>
+  <security>
+    <users_file>users.xml</users_file>
+  </security>
 </coordinator>
 ```
 
@@ -42,7 +46,7 @@ The built-in HTTP/Playground listener intentionally binds only to loopback (`127
 
 ## Step 2: Define least-privilege roles in `users.xml`
 
-Create focused roles instead of sharing a single superuser account. Hash each password as `password_sha256_hex`:
+Create focused roles instead of sharing a single superuser account. Hash each password as `<password_sha256>`:
 
 ```bash
 printf '%s' 'replace-with-strong-secret' | sha256sum
@@ -53,21 +57,23 @@ Start with a minimal read-only role and user in `users.xml` (see [Role-Based Acc
 ```xml
 <coordinator>
   <roles>
-    <analyst_ro>
+    <role>
+      <name>analyst_ro</name>
       <select>
         <table>default.telemetry</table>
         <dictionary>default.country_lookup</dictionary>
       </select>
-    </analyst_ro>
+    </role>
   </roles>
 
   <users>
-    <bi_reader>
-      <password_sha256_hex>YOUR_READER_SHA256_HEX</password_sha256_hex>
+    <user>
+      <name>bi_reader</name>
+      <password_sha256>YOUR_READER_SHA256_HEX</password_sha256>
       <roles>
         <role>analyst_ro</role>
       </roles>
-    </bi_reader>
+    </user>
   </users>
 </coordinator>
 ```
@@ -76,8 +82,8 @@ Start with a minimal read-only role and user in `users.xml` (see [Role-Based Acc
 - `CHANGE TABLE ... UPDATE` and `CHANGE TABLE ... DELETE` require `<change>`, not `<update>` or `<delete>`.
 - `TRUNCATE TABLE` requires `<delete>`.
 - `RENAME TABLE` requires `<change>` on the source table and `<create>` on the target name.
-- `KILL MUTATION` requires wildcard `<table>*.*</table>` under `<system>`.
-- An empty `<roles/>` element denies every object privilege cleanly, whereas omitting `<roles>` altogether grants unrestricted non-`SELECT` privileges.
+- `KILL MUTATION` and `SYSTEM` commands require `<system>true</system>`.
+- Users are fail-closed by default: omitting both `<admin>true</admin>` and `<roles>` (or providing an empty `<roles/>`) denies every object privilege cleanly.
 :::
 
 ## Step 3: Verify connections and denied access

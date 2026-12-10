@@ -4,7 +4,10 @@ use std::sync::Arc;
 use coordinator_snapshot::SnapshotPins;
 use coordinator_types::ErrorCode;
 
-use super::format::{HEADER_SIZE, PRIMARY_DB_FILE, parse_segment_file_name, segment_file_name};
+use super::format::{
+    HEADER_SIZE, PRIMARY_DB_FILE, SYSTEM_DB_PREFIX, data_segment_file_name, head_file_name,
+    is_container_file_name, parse_data_segment_file_name, parse_head_file_name, segment_file_name,
+};
 use super::{ContainerConfig, ContainerStore};
 use crate::FileStore;
 
@@ -30,9 +33,10 @@ impl Drop for TempDir {
     }
 }
 
-fn open_store(dir: &PathBuf, max_segment_size: u64) -> ContainerStore {
-    ContainerStore::open(
+fn open_store(dir: &PathBuf, prefix: &str, max_segment_size: u64) -> ContainerStore {
+    ContainerStore::open_named(
         dir,
+        prefix,
         ContainerConfig { max_segment_size },
         SnapshotPins::new(),
         Arc::default(),
@@ -41,13 +45,22 @@ fn open_store(dir: &PathBuf, max_segment_size: u64) -> ContainerStore {
 }
 
 #[test]
-fn rolls_over_to_second_and_third_db_segments_and_reopens() {
+fn separates_catalog_and_rolling_data_segments_and_reopens() {
     let tmp = TempDir::new("rollover");
     let seg_limit = 64 * 1024;
-    let store = open_store(&tmp.0, seg_limit);
+    let store = open_store(&tmp.0, "test", seg_limit);
+    store.create_dir("metadata/test").unwrap();
+    let meta = store.create("metadata/test/t1.sql").unwrap();
+    meta.write_all_at(b"CREATE TABLE t1(x Int64)", 0).unwrap();
+    meta.sync().unwrap();
+    drop(meta);
+
+    // Metadata alone must NOT create any `test-data-1.cdb` file yet.
+    assert_eq!(store.segment_files().unwrap(), vec!["test-head.cdb"]);
+
     store.create_dir("store/t1").unwrap();
 
-    // Write 180 KiB across 3 files -> must roll over into data-2.cdb and data-3.cdb.
+    // Write 180 KiB across 3 table data files -> must create test-data-1.cdb, test-data-2.cdb, test-data-3.cdb.
     for i in 0..3u8 {
         let payload = vec![0x30 + i; 60 * 1024];
         let file = store.create(&format!("store/t1/col_{i}.bin")).unwrap();
@@ -58,23 +71,25 @@ fn rolls_over_to_second_and_third_db_segments_and_reopens() {
 
     let segments = store.segment_files().unwrap();
     assert!(
-        segments.len() >= 3,
-        "expected >= 3 segments, got {segments:?}"
+        segments.len() >= 4,
+        "expected catalog + >= 3 data segments, got {segments:?}"
     );
-    assert_eq!(segments[0], PRIMARY_DB_FILE);
-    assert_eq!(segments[1], segment_file_name(2));
-    assert_eq!(segments[2], segment_file_name(3));
-    for name in &segments {
+    assert_eq!(segments[0], head_file_name("test"));
+    assert_eq!(segments[1], data_segment_file_name("test", 1));
+    assert_eq!(segments[2], data_segment_file_name("test", 2));
+    assert_eq!(segments[3], data_segment_file_name("test", 3));
+    for name in &segments[1..] {
         let size = std::fs::metadata(tmp.0.join(name)).unwrap().len();
         assert!(
             size <= seg_limit,
-            "segment {name} exceeded limit: {size} > {seg_limit}"
+            "data segment {name} exceeded limit: {size} > {seg_limit}"
         );
     }
     drop(store);
 
     // Reopen fresh from disk and verify every byte via lock-free open_read.
-    let reopened = open_store(&tmp.0, seg_limit);
+    let reopened = open_store(&tmp.0, "test", seg_limit);
+    assert!(reopened.exists("metadata/test/t1.sql").unwrap());
     for i in 0..3u8 {
         let reader = reopened
             .open_read(&format!("store/t1/col_{i}.bin"))
@@ -87,23 +102,39 @@ fn rolls_over_to_second_and_third_db_segments_and_reopens() {
 }
 
 #[test]
-fn single_file_larger_than_segment_spans_multiple_segments() {
+fn catalog_file_grows_beyond_data_segment_limit_while_data_file_spans_segments() {
     let tmp = TempDir::new("oversized");
     let seg_limit = 64 * 1024;
-    let store = open_store(&tmp.0, seg_limit);
-    store.create_dir("big").unwrap();
+    let store = open_store(&tmp.0, "test", seg_limit);
+    store.create_dir("metadata/test").unwrap();
+    store.create_dir("store/big").unwrap();
 
+    // Head file larger than `seg_limit` stays inside `test-head.cdb` (no cap).
+    let cat_payload: Vec<u8> = (0..100 * 1024).map(|i| (i % 239) as u8).collect();
+    let cat_file = store.create("metadata/test/big_meta.sql").unwrap();
+    cat_file.write_all_at(&cat_payload, 0).unwrap();
+    cat_file.sync().unwrap();
+    drop(cat_file);
+    assert_eq!(store.segment_files().unwrap(), vec!["test-head.cdb"]);
+
+    // Data file larger than `seg_limit` spans multiple `test-data-N.cdb` segments.
     let total = 150 * 1024;
     let payload: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
-    let file = store.create("big/huge.bin").unwrap();
+    let file = store.create("store/big/huge.bin").unwrap();
     file.write_all_at(&payload, 0).unwrap();
     file.sync().unwrap();
     drop(file);
     store.flush_and_checkpoint().unwrap();
+    assert!(store.segment_files().unwrap().len() >= 4);
     drop(store);
 
-    let reopened = open_store(&tmp.0, seg_limit);
-    let reader = reopened.open_read("big/huge.bin").unwrap();
+    let reopened = open_store(&tmp.0, "test", seg_limit);
+    let cat_reader = reopened.open_read("metadata/test/big_meta.sql").unwrap();
+    let mut cat_got = vec![0u8; cat_payload.len()];
+    cat_reader.read_exact_at(&mut cat_got, 0).unwrap();
+    assert_eq!(cat_got, cat_payload);
+
+    let reader = reopened.open_read("store/big/huge.bin").unwrap();
     assert_eq!(reader.len().unwrap(), total as u64);
     let mut got = vec![0u8; total];
     reader.read_exact_at(&mut got, 0).unwrap();
@@ -114,12 +145,12 @@ fn single_file_larger_than_segment_spans_multiple_segments() {
 fn checkpoint_flip_and_space_reclamation() {
     let tmp = TempDir::new("reclaim");
     let seg_limit = 64 * 1024;
-    let store = open_store(&tmp.0, seg_limit);
-    store.create_dir("parts").unwrap();
+    let store = open_store(&tmp.0, "test", seg_limit);
+    store.create_dir("store/parts").unwrap();
 
-    // Repeatedly create, sync, checkpoint, and remove files; space must be reclaimed.
+    // Repeatedly create, sync, checkpoint, and remove files; space and empty data segments must be reclaimed.
     for round in 0..8u8 {
-        let name = format!("parts/p_{round}.bin");
+        let name = format!("store/parts/p_{round}.bin");
         let file = store.create(&name).unwrap();
         file.write_all_at(&vec![round; 40 * 1024], 0).unwrap();
         file.sync().unwrap();
@@ -128,10 +159,28 @@ fn checkpoint_flip_and_space_reclamation() {
         store.flush_and_checkpoint().unwrap();
     }
     let segments = store.segment_files().unwrap();
-    assert!(
-        segments.len() <= 2,
-        "expected freed extents and trailing empty segments to be reclaimed, got {segments:?}"
+    assert_eq!(
+        segments,
+        vec!["test-head.cdb"],
+        "expected all empty data segments to be reclaimed, got {segments:?}"
     );
+    drop(store);
+
+    // Reopen immediately after pruning `test-data-1.cdb` and verify writing fresh data
+    // cleanly re-creates `test-data-1.cdb` instead of failing with ENOENT.
+    let reopened = open_store(&tmp.0, "test", seg_limit);
+    let file = reopened.create("store/parts/after_prune.bin").unwrap();
+    file.write_all_at(&vec![0xAB; 32 * 1024], 0).unwrap();
+    file.sync().unwrap();
+    drop(file);
+    assert_eq!(
+        reopened.segment_files().unwrap(),
+        vec!["test-head.cdb", "test-data-1.cdb"]
+    );
+    let reader = reopened.open_read("store/parts/after_prune.bin").unwrap();
+    let mut buf = vec![0u8; 32 * 1024];
+    reader.read_exact_at(&mut buf, 0).unwrap();
+    assert!(buf.iter().all(|&b| b == 0xAB));
 }
 
 #[test]
@@ -139,7 +188,7 @@ fn corrupt_superblock_slot_falls_back_to_other_valid_slot() {
     let tmp = TempDir::new("superblock-fallback");
     let seg_limit = 64 * 1024;
     {
-        let store = open_store(&tmp.0, seg_limit);
+        let store = open_store(&tmp.0, SYSTEM_DB_PREFIX, seg_limit);
         store.create_dir("meta").unwrap();
         let file = store.create("meta/a.sql").unwrap();
         file.write_all_at(b"CREATE TABLE a(x Int64)", 0).unwrap();
@@ -164,7 +213,7 @@ fn corrupt_superblock_slot_falls_back_to_other_valid_slot() {
     primary.write_all_at(&[0xFF; 16], HEADER_SIZE).unwrap();
     drop(primary);
 
-    let reopened = open_store(&tmp.0, seg_limit);
+    let reopened = open_store(&tmp.0, SYSTEM_DB_PREFIX, seg_limit);
     assert!(reopened.exists("meta/a.sql").unwrap());
 }
 
@@ -183,18 +232,39 @@ fn rejects_corrupt_primary_db_file() {
 }
 
 #[test]
-fn formats_and_parses_cdb_segment_filenames() {
-    assert_eq!(PRIMARY_DB_FILE, "data-1.cdb");
-    assert_eq!(segment_file_name(1), "data-1.cdb");
-    assert_eq!(segment_file_name(42), "data-42.cdb");
+fn formats_and_parses_cdb_head_and_data_filenames() {
+    assert_eq!(PRIMARY_DB_FILE, "system-head.cdb");
+    assert_eq!(head_file_name("test"), "test-head.cdb");
+    assert_eq!(data_segment_file_name("test", 1), "test-data-1.cdb");
+    assert_eq!(data_segment_file_name("test", 42), "test-data-42.cdb");
+    assert_eq!(segment_file_name("test", 0), "test-head.cdb");
+    assert_eq!(segment_file_name("test", 7), "test-data-7.cdb");
 
-    assert_eq!(parse_segment_file_name("data-1.cdb"), Some(1));
-    assert_eq!(parse_segment_file_name("data-42.cdb"), Some(42));
-    assert_eq!(parse_segment_file_name("data-1"), None);
-    assert_eq!(parse_segment_file_name("data-0.cdb"), None);
-    assert_eq!(parse_segment_file_name("data-01.cdb"), None);
-    assert_eq!(parse_segment_file_name("data-1.cdb.tmp"), None);
-    assert_eq!(parse_segment_file_name("other.cdb"), None);
+    assert_eq!(parse_head_file_name("test-head.cdb"), Some("test"));
+    assert_eq!(parse_head_file_name("my%2Ddb-head.cdb"), Some("my%2Ddb"));
+    assert_eq!(parse_head_file_name("-head.cdb"), None);
+    assert_eq!(parse_head_file_name("bad-name-head.cdb"), None);
+    assert_eq!(parse_head_file_name("test-data-1.cdb"), None);
+
+    assert_eq!(
+        parse_data_segment_file_name("test-data-1.cdb"),
+        Some(("test", 1))
+    );
+    assert_eq!(
+        parse_data_segment_file_name("test-data-42.cdb"),
+        Some(("test", 42))
+    );
+    assert_eq!(parse_data_segment_file_name("test-data-1"), None);
+    assert_eq!(parse_data_segment_file_name("test-data-0.cdb"), None);
+    assert_eq!(parse_data_segment_file_name("test-data-01.cdb"), None);
+    assert_eq!(parse_data_segment_file_name("test-data-1.cdb.tmp"), None);
+    assert_eq!(parse_data_segment_file_name("data-1.cdb"), None);
+    assert_eq!(parse_data_segment_file_name("other.cdb"), None);
+
+    assert!(is_container_file_name("test-head.cdb"));
+    assert!(is_container_file_name("test-data-1.cdb"));
+    assert!(!is_container_file_name("data-1.cdb"));
+    assert!(!is_container_file_name("config.xml"));
 }
 
 #[test]
@@ -205,7 +275,7 @@ fn corrupt_newer_checkpoint_falls_back_to_previous_superblock_slot() {
     let tmp = TempDir::new("checkpoint-fallback");
     let seg_limit = 64 * 1024;
     {
-        let store = open_store(&tmp.0, seg_limit);
+        let store = open_store(&tmp.0, SYSTEM_DB_PREFIX, seg_limit);
         store.create_dir("meta").unwrap();
         let file = store.create("meta/a.sql").unwrap();
         file.write_all_at(b"CREATE TABLE a(x Int64)", 0).unwrap();
@@ -248,7 +318,10 @@ fn corrupt_newer_checkpoint_falls_back_to_previous_superblock_slot() {
     let seg_file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open(tmp.0.join(segment_file_name(ext.segment_id)))
+        .open(
+            tmp.0
+                .join(segment_file_name(SYSTEM_DB_PREFIX, ext.segment_id)),
+        )
         .unwrap();
     let mut first_byte = [0u8; 1];
     seg_file
@@ -259,7 +332,7 @@ fn corrupt_newer_checkpoint_falls_back_to_previous_superblock_slot() {
     drop(seg_file);
     drop(primary);
 
-    let reopened = open_store(&tmp.0, seg_limit);
+    let reopened = open_store(&tmp.0, SYSTEM_DB_PREFIX, seg_limit);
     assert!(reopened.exists("meta/a.sql").unwrap());
     assert!(!reopened.exists("meta/c.sql").unwrap());
 }

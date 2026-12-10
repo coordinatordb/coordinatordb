@@ -26,7 +26,7 @@ CoordinatorDB's HTTP listener exposes a SQL endpoint at `/`, a health check at `
 | `OPTIONS /` | No | CORS preflight for `/`. Returns `204 No Content` with CORS headers. |
 | `GET /` | Yes | Health check (`Ok.\n`) when `?query` is omitted, or read-only SQL execution when `?query=` is present. |
 | `POST /` | Yes | Full SQL execution (queries, writes, DDL) and streaming formatted `INSERT`. |
-| `GET /play`, `/play/app.js`, `/play/style.css` | Yes | Embedded Playground HTML, JavaScript, and CSS assets (when `<playground_enabled>` is `true`). |
+| `GET /play`, `/play/app.js`, `/play/style.css` | Yes | Embedded Playground HTML, JavaScript, and CSS assets (when `<http><playground><enabled>` is `true`). |
 | `POST /play/session` | Yes | Create or reattach (`X-CoordinatorDB-Session` header) a Playground PTY console. Returns `{"id":"..."}` and sets the `coordinatordb_playground` cookie. |
 | `DELETE /play/session/{id}` | Yes | Close an owned Playground console session (`200 OK` or `404 Not Found`). |
 | `GET /play/session/{id}/terminal` | Session cookie | WebSocket upgrade for raw PTY byte streams (binary frames) and terminal resize messages (`resize:<cols>:<rows>` text frames). |
@@ -138,7 +138,7 @@ CoordinatorDB::Exception [code=1002 name=UNKNOWN_TABLE]: Unknown table nope
 | `400 Bad Request` | Syntax errors, unknown tables/columns, invalid arguments, unknown/repeated URL parameters, unsupported features, request too large, and other query/input errors. |
 | `401 Unauthorized` | `AUTHENTICATION_REQUIRED`, `AUTHENTICATION_FAILED` (includes `WWW-Authenticate: Basic realm="CoordinatorDB"`), or missing/expired Playground session cookie. |
 | `403 Forbidden` | `READ_ONLY` (write or DDL over `GET`), `ACCESS_DENIED` (missing table or role privilege). |
-| `404 Not Found` | Unknown paths, `/play/*` routes when `<playground_enabled>false</playground_enabled>`, or `DELETE /play/session/{id}` for a session that does not exist or belongs to another user. |
+| `404 Not Found` | Unknown paths, `/play/*` routes when `<http><playground><enabled>false</enabled></playground></http>`, or `DELETE /play/session/{id}` for a session that does not exist or belongs to another user. |
 | `500 Internal Server Error` | `IO_ERROR`, `INTERNAL_ERROR`. |
 | `503 Service Unavailable` | `TOO_MANY_CONNECTIONS` (`max_clients`), `TOO_MANY_QUERIES` (`max_running_queries`). |
 | `504 Gateway Timeout` | `TIMEOUT_EXCEEDED` (`max_query_time`). |

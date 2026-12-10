@@ -156,6 +156,24 @@ query_id	query_id	String
 last_error_symbols	stack_symbols	Array(LowCardinality(String))
 last_error_lines	stack_locations	Array(LowCardinality(String))
 
+nodes	nodes
+shard_id	shard_id	String
+node_id	node_id	String
+role	role	LowCardinality(String)
+address	address	String
+is_local	is_local	UInt8
+is_alive	is_alive	UInt8
+is_readonly	is_readonly	UInt8
+weight	weight	UInt32
+max_disk_usage_percent	max_disk_usage_percent	UInt8
+free_bytes	free_bytes	UInt64
+total_bytes	total_bytes	UInt64
+used_percent	used_percent	UInt8
+server_version	server_version	String
+consecutive_failures	consecutive_failures	UInt32
+last_checked_at	last_checked_at	Nullable(DateTime)
+last_error	last_error	String
+
 storage_policies	placement_policies
 policy_name	placement_policy	String
 volume_name	placement_volume	String
@@ -207,9 +225,9 @@ Settings	query_settings	Map(LowCardinality(String), LowCardinality(String))
 current_database	database_name	String
 is_internal	is_internal_query	UInt8
 ProfileEvents.Names	counter_names	Array(String)	map_keys(profile_counters)
-ProfileEvents.Values	counter_values	Array(UInt64)	mapValues(profile_counters)
+ProfileEvents.Values	counter_values	Array(UInt64)	map_values(profile_counters)
 Settings.Names	setting_names	Array(String)	map_keys(query_settings)
-Settings.Values	setting_values	Array(String)	mapValues(query_settings)
+Settings.Values	setting_values	Array(String)	map_values(query_settings)
 
 table_functions	source_functions
 name	function_name	String

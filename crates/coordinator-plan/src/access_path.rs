@@ -975,12 +975,15 @@ pub fn safe_to_defer(e: &EvalExpr) -> bool {
         }
         EvalExpr::Func { .. } if prewhere_safe(e) => true,
         EvalExpr::Func { func, kernel, args } => {
-            // ASCII case conversion is total on its statically typed string inputs.
+            // ASCII case conversion and string concatenation are total on statically typed string inputs.
             func.deterministic()
                 && kernel.signature().is_some_and(|(name, types, _)| {
-                    (name.eq_ignore_ascii_case("lower") || name.eq_ignore_ascii_case("upper"))
+                    ((name.eq_ignore_ascii_case("lower") || name.eq_ignore_ascii_case("upper"))
                         && types.len() == 1
-                        && types[0].base().is_string_or_fixed_string()
+                        && types[0].base().is_string_or_fixed_string())
+                        || (name.eq_ignore_ascii_case("concat")
+                            && !types.is_empty()
+                            && types.iter().all(|t| t.base().is_string_or_fixed_string()))
                 })
                 && args.iter().all(safe_to_defer)
         }

@@ -304,6 +304,7 @@ impl SystemTable for Tables {
             Object::View { database, def } => view_row(ctx, *database, def, need)?,
             Object::Database(_)
             | Object::Connection(_)
+            | Object::Node(_)
             | Object::Disk(_)
             | Object::Error(_)
             | Object::Process(_)
@@ -568,6 +569,9 @@ pub fn create_query_of<'c>(
         )),
         Object::Connection(_) => Err(Error::internal(
             "connection metadata has no CREATE TABLE statement",
+        )),
+        Object::Node(_) => Err(Error::internal(
+            "node metadata has no CREATE TABLE statement",
         )),
         Object::Disk(_) => Err(Error::internal(
             "disk metadata has no CREATE TABLE statement",

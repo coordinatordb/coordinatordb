@@ -1,0 +1,1710 @@
+/*!
+ * Distributed `SELECT` query rewriting and cross-peer result merging.
+ *
+ * For supported single-table `SELECT` queries, [`MergePlan::plan`] rewrites the SQL sent
+ * to each node (pushing down filters, top-K `LIMIT + OFFSET`, hidden `ORDER BY` sort
+ * keys, and partial aggregate projections) and [`MergePlan::merge`] combines the partial
+ * [`QueryResult`]s returned by the local node and all live remote peers.
+ *
+ * Unsupported cross-node shapes (joins, window functions, `HAVING`, `FROM` subqueries,
+ * compound set operations over distributed tables, and locale-collated `ORDER BY`) fail
+ * explicitly with [`ErrorCode::UnsupportedFeature`] instead of returning silently
+ * incomplete answers.
+ */
+
+use coordinator_sql::{
+    Distinct, Expr, FunctionArgs, InRhs, JoinTree, Layout, Limit, Literal, NullsOrder, NumberValue,
+    OrderingTerm, ResultColumn, Select, SelectBody, SelectCore, SortOrder as SqlSortOrder,
+    TableOrSubquery, UnaryOp, format_expr, format_select,
+};
+use coordinator_types::{
+    AGGREGATE_SPELLINGS, Collation, DataType, Error, ErrorCode, QueryResult, Result, Row,
+    SortOrder, Value,
+};
+use std::collections::{HashMap, HashSet};
+
+/** Hidden column prefix appended for sort keys that do not appear in the SELECT list. */
+const HIDDEN_SORT_PREFIX: &str = "__cdb_sort_";
+/** Hidden column prefix appended for GROUP BY keys absent from the SELECT list. */
+const HIDDEN_GROUP_PREFIX: &str = "__cdb_grp_";
+/** Hidden column name appended to ungrouped aggregates so zero-row nodes are skipped. */
+const HIDDEN_COUNT_COL: &str = "__cdb_row_cnt";
+
+/** A rewritten node query paired with the instructions to merge partial peer results. */
+#[derive(Debug, Clone)]
+pub(crate) struct MergePlan {
+    /** Rewritten SQL to run on the local node and every live peer. */
+    pub node_sql: String,
+    strategy: MergeStrategy,
+}
+
+#[derive(Debug, Clone)]
+enum MergeStrategy {
+    Rows {
+        distinct: bool,
+        sort_keys: Vec<RowSortSpec>,
+        hidden_sort_count: usize,
+        offset: usize,
+        limit: Option<usize>,
+    },
+    Aggregate {
+        /** One descriptor per visible output column in the original SELECT list. */
+        outputs: Vec<AggOutputSpec>,
+        /** Indices in the node result row that form the GROUP BY key (empty when ungrouped). */
+        group_key_indices: Vec<usize>,
+        /** Index of the hidden `count()` column when ungrouped, to ignore empty nodes. */
+        ungrouped_count_index: Option<usize>,
+        /** Post-merge ORDER BY on the finalized output columns. */
+        sort_keys: Vec<AggSortSpec>,
+        distinct: bool,
+        offset: usize,
+        limit: Option<usize>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct RowSortSpec {
+    target: SortTarget,
+    order: SortOrder,
+}
+
+#[derive(Debug, Clone)]
+enum SortTarget {
+    VisibleIndex(usize),
+    ByName(String),
+    Hidden(usize),
+}
+
+#[derive(Debug, Clone)]
+struct AggSortSpec {
+    output_index: usize,
+    order: SortOrder,
+}
+
+#[derive(Debug, Clone)]
+struct AggOutputSpec {
+    name: String,
+    kind: AggOutputKind,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum AggOutputKind {
+    /** Group-key or constant expression passed through from partial column `node_idx`. */
+    GroupKey { node_idx: usize },
+    /** `count()` / `count(*)` / `count(expr)` merged by summing counts. */
+    Count { node_idx: usize },
+    /** `sum(expr)` merged by summing non-null partial sums. */
+    Sum { node_idx: usize },
+    /** `min(expr)` merged by taking the smallest non-null partial value. */
+    Min { node_idx: usize },
+    /** `max(expr)` merged by taking the largest non-null partial value. */
+    Max { node_idx: usize },
+    /** `avg(expr)` rewritten to `(sum(expr), count(expr))` on each node. */
+    Avg { sum_idx: usize, count_idx: usize },
+}
+
+impl MergePlan {
+    /**
+     * Build a distributed [`MergePlan`] for a `SELECT` statement that reads user table(s).
+     *
+     * # Errors
+     *
+     * Returns [`ErrorCode::UnsupportedFeature`] when the query uses a cross-node feature
+     * not supported in peer mode (joins, window functions, `HAVING`, `FROM` subqueries,
+     * compound queries, unsupported aggregates, or non-literal `LIMIT`/`OFFSET`).
+     */
+    pub(crate) fn plan(select: &Select) -> Result<Self> {
+        let mut current = select;
+        let top_settings = select.settings.clone();
+        let mut with_clause = select.with.clone();
+        loop {
+            match &current.body {
+                SelectBody::Paren(inner) => {
+                    if with_clause.is_none() {
+                        with_clause = inner.with.clone();
+                    }
+                    current = inner;
+                }
+                SelectBody::Compound { .. } => {
+                    return Err(unsupported(
+                        "compound SELECT (UNION/INTERSECT/EXCEPT) across distributed peers is not supported yet",
+                    ));
+                }
+                SelectBody::Select(core) => {
+                    return plan_core(core, with_clause, top_settings);
+                }
+            }
+        }
+    }
+
+    /**
+     * Merge the partial [`QueryResult`]s returned by the local node and all live peers.
+     *
+     * The local node's result should appear first in `partials` so column names and types
+     * are preserved even when remote peers are skipped.
+     */
+    pub(crate) fn merge(&self, partials: Vec<QueryResult>) -> Result<QueryResult> {
+        match &self.strategy {
+            MergeStrategy::Rows {
+                distinct,
+                sort_keys,
+                hidden_sort_count,
+                offset,
+                limit,
+            } => merge_rows(
+                partials,
+                *distinct,
+                sort_keys,
+                *hidden_sort_count,
+                *offset,
+                *limit,
+            ),
+            MergeStrategy::Aggregate {
+                outputs,
+                group_key_indices,
+                ungrouped_count_index,
+                sort_keys,
+                distinct,
+                offset,
+                limit,
+            } => merge_aggregates(
+                partials,
+                outputs,
+                group_key_indices,
+                *ungrouped_count_index,
+                sort_keys,
+                *distinct,
+                *offset,
+                *limit,
+            ),
+        }
+    }
+}
+
+fn plan_core(
+    core: &SelectCore,
+    with_clause: Option<coordinator_sql::With>,
+    settings: Vec<coordinator_sql::Setting>,
+) -> Result<MergePlan> {
+    let SelectCore::Query {
+        distinct,
+        columns,
+        from,
+        where_clause,
+        group_by,
+        having,
+        windows,
+        order_by,
+        limit,
+    } = core
+    else {
+        return Err(unsupported(
+            "VALUES query cannot be merged as a distributed SELECT",
+        ));
+    };
+
+    if let Some(from_clause) = from {
+        validate_from_clause(from_clause)?;
+    }
+
+    if !windows.is_empty()
+        || columns.iter().any(result_column_has_window)
+        || where_clause.as_ref().is_some_and(expr_has_window)
+        || group_by.iter().any(expr_has_window)
+        || having.as_ref().is_some_and(expr_has_window)
+        || order_by.iter().any(|o| expr_has_window(&o.expr))
+    {
+        return Err(unsupported(
+            "window functions across distributed peers are not supported yet",
+        ));
+    }
+
+    if columns.iter().any(result_column_has_subquery)
+        || where_clause.as_ref().is_some_and(expr_has_subquery)
+        || group_by.iter().any(expr_has_subquery)
+        || having.as_ref().is_some_and(expr_has_subquery)
+        || order_by.iter().any(|o| expr_has_subquery(&o.expr))
+    {
+        return Err(unsupported(
+            "subqueries across distributed peers are not supported yet",
+        ));
+    }
+
+    let (limit_val, offset_val) = parse_limit_offset(limit.as_deref())?;
+
+    let is_aggregate =
+        !group_by.is_empty() || having.is_some() || columns.iter().any(result_column_has_aggregate);
+
+    if is_aggregate {
+        plan_aggregate_query(
+            *distinct == Distinct::Distinct,
+            columns,
+            from,
+            where_clause,
+            group_by,
+            having,
+            order_by,
+            limit_val,
+            offset_val,
+            with_clause,
+            settings,
+        )
+    } else {
+        plan_row_query(
+            *distinct == Distinct::Distinct,
+            columns,
+            from,
+            where_clause,
+            order_by,
+            limit_val,
+            offset_val,
+            with_clause,
+            settings,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_row_query(
+    is_distinct: bool,
+    columns: &[ResultColumn],
+    from: &Option<coordinator_sql::FromClause>,
+    where_clause: &Option<Expr>,
+    order_by: &[OrderingTerm],
+    limit_val: Option<usize>,
+    offset_val: usize,
+    with_clause: Option<coordinator_sql::With>,
+    settings: Vec<coordinator_sql::Setting>,
+) -> Result<MergePlan> {
+    let mut node_columns = columns.to_vec();
+    let mut sort_keys = Vec::with_capacity(order_by.len());
+    let mut hidden_sort_count = 0usize;
+
+    let has_star = columns
+        .iter()
+        .any(|c| matches!(c, ResultColumn::Star | ResultColumn::TableStar(_)));
+
+    for term in order_by {
+        let sort_order = to_sort_order(term)?;
+        let target = resolve_row_sort_target(&term.expr, columns, has_star);
+        let target = match target {
+            Some(found) => found,
+            None => {
+                let hidden_idx = hidden_sort_count;
+                hidden_sort_count += 1;
+                node_columns.push(ResultColumn::Expr {
+                    expr: term.expr.clone(),
+                    alias: Some(format!("{HIDDEN_SORT_PREFIX}{hidden_idx}")),
+                });
+                SortTarget::Hidden(hidden_idx)
+            }
+        };
+        sort_keys.push(RowSortSpec {
+            target,
+            order: sort_order,
+        });
+    }
+
+    // Push top-K (`limit + offset`) down to each peer unless DISTINCT is active.
+    let node_limit = if is_distinct {
+        None
+    } else {
+        limit_val.map(|lim| {
+            let take = lim.saturating_add(offset_val);
+            Box::new(Limit {
+                limit: Some(Expr::Literal(Literal::number(take as u64))),
+                offset: None,
+            })
+        })
+    };
+
+    let node_select = Select {
+        with: with_clause,
+        body: SelectBody::Select(SelectCore::Query {
+            distinct: if is_distinct {
+                Distinct::Distinct
+            } else {
+                Distinct::All
+            },
+            columns: node_columns,
+            from: from.clone(),
+            where_clause: where_clause.clone(),
+            group_by: Vec::new(),
+            having: None,
+            windows: Vec::new(),
+            order_by: order_by.to_vec(),
+            limit: node_limit,
+        }),
+        settings,
+    };
+
+    Ok(MergePlan {
+        node_sql: format_select(&node_select, Layout::OneLine),
+        strategy: MergeStrategy::Rows {
+            distinct: is_distinct,
+            sort_keys,
+            hidden_sort_count,
+            offset: offset_val,
+            limit: limit_val,
+        },
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_aggregate_query(
+    is_distinct: bool,
+    columns: &[ResultColumn],
+    from: &Option<coordinator_sql::FromClause>,
+    where_clause: &Option<Expr>,
+    group_by: &[Expr],
+    having: &Option<Expr>,
+    order_by: &[OrderingTerm],
+    limit_val: Option<usize>,
+    offset_val: usize,
+    with_clause: Option<coordinator_sql::With>,
+    settings: Vec<coordinator_sql::Setting>,
+) -> Result<MergePlan> {
+    if having.is_some() {
+        return Err(unsupported(
+            "HAVING over distributed aggregates is not supported yet",
+        ));
+    }
+
+    let mut node_columns: Vec<ResultColumn> = Vec::new();
+    let mut outputs: Vec<AggOutputSpec> = Vec::with_capacity(columns.len());
+    // Track which node column index corresponds to each group-by expression.
+    let mut expr_to_node_idx: Vec<(Expr, usize)> = Vec::new();
+
+    for col in columns {
+        let ResultColumn::Expr { expr, alias } = col else {
+            return Err(unsupported(
+                "wildcard (*) in distributed aggregate SELECT is not supported",
+            ));
+        };
+        let out_name = alias.clone().unwrap_or_else(|| format_expr(expr));
+
+        if let Some(agg) = parse_supported_aggregate(expr)? {
+            match agg {
+                SupportedAgg::Count => {
+                    let node_idx = node_columns.len();
+                    node_columns.push(ResultColumn::Expr {
+                        expr: expr.clone(),
+                        alias: alias.clone(),
+                    });
+                    outputs.push(AggOutputSpec {
+                        name: out_name,
+                        kind: AggOutputKind::Count { node_idx },
+                    });
+                }
+                SupportedAgg::Sum => {
+                    let node_idx = node_columns.len();
+                    node_columns.push(ResultColumn::Expr {
+                        expr: expr.clone(),
+                        alias: alias.clone(),
+                    });
+                    outputs.push(AggOutputSpec {
+                        name: out_name,
+                        kind: AggOutputKind::Sum { node_idx },
+                    });
+                }
+                SupportedAgg::Min => {
+                    let node_idx = node_columns.len();
+                    node_columns.push(ResultColumn::Expr {
+                        expr: expr.clone(),
+                        alias: alias.clone(),
+                    });
+                    outputs.push(AggOutputSpec {
+                        name: out_name,
+                        kind: AggOutputKind::Min { node_idx },
+                    });
+                }
+                SupportedAgg::Max => {
+                    let node_idx = node_columns.len();
+                    node_columns.push(ResultColumn::Expr {
+                        expr: expr.clone(),
+                        alias: alias.clone(),
+                    });
+                    outputs.push(AggOutputSpec {
+                        name: out_name,
+                        kind: AggOutputKind::Max { node_idx },
+                    });
+                }
+                SupportedAgg::Avg(arg) => {
+                    let sum_idx = node_columns.len();
+                    node_columns.push(ResultColumn::Expr {
+                        expr: Expr::Function {
+                            name: "sum".to_owned(),
+                            params: Vec::new(),
+                            distinct: false,
+                            args: FunctionArgs::List(vec![arg.clone()]),
+                            filter: None,
+                            over: None,
+                        },
+                        alias: Some(format!("__cdb_avg_sum_{sum_idx}")),
+                    });
+                    let count_idx = node_columns.len();
+                    node_columns.push(ResultColumn::Expr {
+                        expr: Expr::Function {
+                            name: "count".to_owned(),
+                            params: Vec::new(),
+                            distinct: false,
+                            args: FunctionArgs::List(vec![arg]),
+                            filter: None,
+                            over: None,
+                        },
+                        alias: Some(format!("__cdb_avg_cnt_{count_idx}")),
+                    });
+                    outputs.push(AggOutputSpec {
+                        name: out_name,
+                        kind: AggOutputKind::Avg { sum_idx, count_idx },
+                    });
+                }
+            }
+        } else {
+            if expr_has_aggregate(expr) {
+                return Err(unsupported(
+                    "complex aggregate expressions across distributed peers are not supported yet",
+                ));
+            }
+            let node_idx = node_columns.len();
+            node_columns.push(ResultColumn::Expr {
+                expr: expr.clone(),
+                alias: alias.clone(),
+            });
+            expr_to_node_idx.push((expr.clone(), node_idx));
+            outputs.push(AggOutputSpec {
+                name: out_name,
+                kind: AggOutputKind::GroupKey { node_idx },
+            });
+        }
+    }
+
+    // Ensure every GROUP BY expression is projected by the node query so groups merge cleanly.
+    let mut group_key_indices = Vec::with_capacity(group_by.len());
+    for (g_pos, g_expr) in group_by.iter().enumerate() {
+        if let Some((_, existing_idx)) = expr_to_node_idx
+            .iter()
+            .find(|(e, _)| expr_matches_loosely(e, g_expr))
+        {
+            group_key_indices.push(*existing_idx);
+        } else {
+            let node_idx = node_columns.len();
+            node_columns.push(ResultColumn::Expr {
+                expr: g_expr.clone(),
+                alias: Some(format!("{HIDDEN_GROUP_PREFIX}{g_pos}")),
+            });
+            group_key_indices.push(node_idx);
+        }
+    }
+
+    // For ungrouped aggregates, append a hidden `count()` column so nodes with 0 matching
+    // rows do not pollute `min`/`max`/`sum`/`avg` with empty-table default values.
+    let ungrouped_count_index = if group_by.is_empty() {
+        let idx = node_columns.len();
+        node_columns.push(ResultColumn::Expr {
+            expr: Expr::Function {
+                name: "count".to_owned(),
+                params: Vec::new(),
+                distinct: false,
+                args: FunctionArgs::Empty,
+                filter: None,
+                over: None,
+            },
+            alias: Some(HIDDEN_COUNT_COL.to_owned()),
+        });
+        Some(idx)
+    } else {
+        None
+    };
+
+    // Resolve post-merge ORDER BY against the visible output columns.
+    let mut sort_keys = Vec::with_capacity(order_by.len());
+    for term in order_by {
+        let sort_order = to_sort_order(term)?;
+        let output_index = resolve_agg_sort_target(&term.expr, columns, &outputs).ok_or_else(
+            || {
+                unsupported(
+                    "ORDER BY in a distributed aggregate query must reference a selected column or alias",
+                )
+            },
+        )?;
+        sort_keys.push(AggSortSpec {
+            output_index,
+            order: sort_order,
+        });
+    }
+
+    let node_select = Select {
+        with: with_clause,
+        body: SelectBody::Select(SelectCore::Query {
+            distinct: Distinct::All,
+            columns: node_columns,
+            from: from.clone(),
+            where_clause: where_clause.clone(),
+            group_by: group_by.to_vec(),
+            having: None,
+            windows: Vec::new(),
+            order_by: Vec::new(),
+            limit: None,
+        }),
+        settings,
+    };
+
+    Ok(MergePlan {
+        node_sql: format_select(&node_select, Layout::OneLine),
+        strategy: MergeStrategy::Aggregate {
+            outputs,
+            group_key_indices,
+            ungrouped_count_index,
+            sort_keys,
+            distinct: is_distinct,
+            offset: offset_val,
+            limit: limit_val,
+        },
+    })
+}
+
+fn merge_rows(
+    partials: Vec<QueryResult>,
+    distinct: bool,
+    sort_keys: &[RowSortSpec],
+    hidden_sort_count: usize,
+    offset: usize,
+    limit: Option<usize>,
+) -> Result<QueryResult> {
+    let Some(first_meta) = partials.iter().find(|r| !r.columns.is_empty()) else {
+        return Ok(QueryResult {
+            columns: Vec::new(),
+            types: Vec::new(),
+            rows: Vec::new(),
+        });
+    };
+
+    let mut columns = first_meta.columns.clone();
+    let mut types = first_meta.types.clone();
+    let total_cols = columns.len();
+    if hidden_sort_count > total_cols {
+        return Err(Error::internal(
+            "peer result has fewer columns than expected hidden sort keys",
+        ));
+    }
+    let visible_cols = total_cols - hidden_sort_count;
+
+    // Resolve each SortTarget to a concrete column index in the node result.
+    let mut resolved_sort: Vec<(usize, SortOrder)> = Vec::with_capacity(sort_keys.len());
+    for spec in sort_keys {
+        let idx = match &spec.target {
+            SortTarget::VisibleIndex(i) => {
+                if *i >= visible_cols {
+                    return Err(Error::internal(
+                        "ORDER BY column index out of bounds in peer merge",
+                    ));
+                }
+                *i
+            }
+            SortTarget::ByName(name) => columns[..visible_cols]
+                .iter()
+                .position(|c| c.eq_ignore_ascii_case(name))
+                .ok_or_else(|| {
+                    Error::internal(format!(
+                        "ORDER BY alias '{name}' not found in peer result columns"
+                    ))
+                })?,
+            SortTarget::Hidden(h) => visible_cols + *h,
+        };
+        resolved_sort.push((idx, spec.order));
+    }
+
+    let total_rows: usize = partials.iter().map(|r| r.rows.len()).sum();
+    let mut rows: Vec<Row> = Vec::with_capacity(total_rows);
+    for partial in partials {
+        if partial.columns.is_empty() && partial.rows.is_empty() {
+            continue;
+        }
+        if partial.columns.len() != total_cols {
+            return Err(Error::new(
+                ErrorCode::ProtocolError,
+                format!(
+                    "peer returned {} columns, expected {total_cols}",
+                    partial.columns.len()
+                ),
+            ));
+        }
+        rows.extend(partial.rows);
+    }
+
+    if !resolved_sort.is_empty() {
+        rows.sort_by(|a, b| compare_rows(a, b, &types, &resolved_sort));
+    }
+
+    if hidden_sort_count > 0 {
+        columns.truncate(visible_cols);
+        types.truncate(visible_cols);
+        for row in &mut rows {
+            row.truncate(visible_cols);
+        }
+    }
+
+    if distinct {
+        let mut seen: HashSet<Row> = HashSet::with_capacity(rows.len());
+        rows.retain(|row| seen.insert(row.clone()));
+    }
+
+    let rows = apply_offset_limit(rows, offset, limit);
+    Ok(QueryResult {
+        columns,
+        types,
+        rows,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merge_aggregates(
+    partials: Vec<QueryResult>,
+    outputs: &[AggOutputSpec],
+    group_key_indices: &[usize],
+    ungrouped_count_index: Option<usize>,
+    sort_keys: &[AggSortSpec],
+    distinct: bool,
+    offset: usize,
+    limit: Option<usize>,
+) -> Result<QueryResult> {
+    let Some(first_meta) = partials.iter().find(|r| !r.columns.is_empty()) else {
+        return Ok(QueryResult {
+            columns: Vec::new(),
+            types: Vec::new(),
+            rows: Vec::new(),
+        });
+    };
+
+    let node_types = first_meta.types.clone();
+    let expected_node_cols = node_types.len();
+
+    let out_columns: Vec<String> = outputs.iter().map(|o| o.name.clone()).collect();
+    let out_types: Vec<DataType> = outputs
+        .iter()
+        .map(|o| match o.kind {
+            AggOutputKind::GroupKey { node_idx }
+            | AggOutputKind::Count { node_idx }
+            | AggOutputKind::Sum { node_idx }
+            | AggOutputKind::Min { node_idx }
+            | AggOutputKind::Max { node_idx } => node_types[node_idx].clone(),
+            AggOutputKind::Avg { sum_idx, .. } => {
+                if node_types[sum_idx].is_nullable() {
+                    DataType::Float64.make_nullable()
+                } else {
+                    DataType::Float64
+                }
+            }
+        })
+        .collect();
+
+    if let Some(cnt_idx) = ungrouped_count_index {
+        let row =
+            merge_ungrouped_rows(partials, expected_node_cols, outputs, &node_types, cnt_idx)?;
+        let rows = apply_offset_limit(vec![row], offset, limit);
+        return Ok(QueryResult {
+            columns: out_columns,
+            types: out_types,
+            rows,
+        });
+    }
+
+    // Grouped aggregation: merge partial groups by their group-key vector.
+    let mut groups: HashMap<Vec<Value>, Vec<AggState>> = HashMap::new();
+    let mut group_order: Vec<Vec<Value>> = Vec::new();
+
+    for partial in partials {
+        if partial.columns.is_empty() && partial.rows.is_empty() {
+            continue;
+        }
+        if partial.columns.len() != expected_node_cols {
+            return Err(Error::new(
+                ErrorCode::ProtocolError,
+                format!(
+                    "peer returned {} columns, expected {expected_node_cols}",
+                    partial.columns.len()
+                ),
+            ));
+        }
+        for row in partial.rows {
+            let key: Vec<Value> = group_key_indices.iter().map(|&i| row[i].clone()).collect();
+            let states = if let Some(existing) = groups.get_mut(&key) {
+                existing
+            } else {
+                group_order.push(key.clone());
+                let initial = init_agg_states(outputs, &node_types);
+                groups.entry(key).or_insert(initial)
+            };
+            accumulate_row(states, outputs, &node_types, &row);
+        }
+    }
+
+    let mut rows: Vec<Row> = Vec::with_capacity(group_order.len());
+    for key in group_order {
+        if let Some(states) = groups.remove(&key) {
+            rows.push(finalize_agg_states(states, outputs, &node_types));
+        }
+    }
+
+    if !sort_keys.is_empty() {
+        let resolved: Vec<(usize, SortOrder)> = sort_keys
+            .iter()
+            .map(|s| (s.output_index, s.order))
+            .collect();
+        rows.sort_by(|a, b| compare_rows(a, b, &out_types, &resolved));
+    }
+
+    if distinct {
+        let mut seen: HashSet<Row> = HashSet::with_capacity(rows.len());
+        rows.retain(|row| seen.insert(row.clone()));
+    }
+
+    let rows = apply_offset_limit(rows, offset, limit);
+    Ok(QueryResult {
+        columns: out_columns,
+        types: out_types,
+        rows,
+    })
+}
+
+fn merge_ungrouped_rows(
+    partials: Vec<QueryResult>,
+    expected_node_cols: usize,
+    outputs: &[AggOutputSpec],
+    node_types: &[DataType],
+    cnt_idx: usize,
+) -> Result<Row> {
+    let mut states = init_agg_states(outputs, node_types);
+    let mut any_non_empty = false;
+    let mut first_empty_row: Option<Row> = None;
+
+    for partial in partials {
+        if partial.columns.is_empty() && partial.rows.is_empty() {
+            continue;
+        }
+        if partial.columns.len() != expected_node_cols {
+            return Err(Error::new(
+                ErrorCode::ProtocolError,
+                format!(
+                    "peer returned {} columns, expected {expected_node_cols}",
+                    partial.columns.len()
+                ),
+            ));
+        }
+        for row in partial.rows {
+            let row_count = row[cnt_idx].as_u64().unwrap_or(0);
+            if row_count == 0 {
+                if first_empty_row.is_none() {
+                    first_empty_row = Some(row);
+                }
+                continue;
+            }
+            any_non_empty = true;
+            accumulate_row(&mut states, outputs, node_types, &row);
+        }
+    }
+
+    if !any_non_empty {
+        if let Some(empty_row) = first_empty_row {
+            let mut out = Vec::with_capacity(outputs.len());
+            for spec in outputs {
+                match spec.kind {
+                    AggOutputKind::GroupKey { node_idx }
+                    | AggOutputKind::Count { node_idx }
+                    | AggOutputKind::Sum { node_idx }
+                    | AggOutputKind::Min { node_idx }
+                    | AggOutputKind::Max { node_idx } => out.push(empty_row[node_idx].clone()),
+                    AggOutputKind::Avg { sum_idx, .. } => {
+                        if node_types[sum_idx].is_nullable() {
+                            out.push(Value::Null);
+                        } else {
+                            out.push(Value::Float64(f64::NAN));
+                        }
+                    }
+                }
+            }
+            return Ok(out);
+        }
+    }
+
+    Ok(finalize_agg_states(states, outputs, node_types))
+}
+
+#[derive(Debug, Clone)]
+enum AggState {
+    GroupKey(Option<Value>),
+    Count(u64),
+    Sum(Option<Value>),
+    Min(Option<Value>),
+    Max(Option<Value>),
+    Avg { sum: Option<f64>, count: u64 },
+}
+
+fn init_agg_states(outputs: &[AggOutputSpec], _node_types: &[DataType]) -> Vec<AggState> {
+    outputs
+        .iter()
+        .map(|o| match o.kind {
+            AggOutputKind::GroupKey { .. } => AggState::GroupKey(None),
+            AggOutputKind::Count { .. } => AggState::Count(0),
+            AggOutputKind::Sum { .. } => AggState::Sum(None),
+            AggOutputKind::Min { .. } => AggState::Min(None),
+            AggOutputKind::Max { .. } => AggState::Max(None),
+            AggOutputKind::Avg { .. } => AggState::Avg {
+                sum: None,
+                count: 0,
+            },
+        })
+        .collect()
+}
+
+fn accumulate_row(
+    states: &mut [AggState],
+    outputs: &[AggOutputSpec],
+    node_types: &[DataType],
+    row: &[Value],
+) {
+    for (state, spec) in states.iter_mut().zip(outputs.iter()) {
+        match (state, spec.kind) {
+            (AggState::GroupKey(slot), AggOutputKind::GroupKey { node_idx }) => {
+                if slot.is_none() {
+                    *slot = Some(row[node_idx].clone());
+                }
+            }
+            (AggState::Count(acc), AggOutputKind::Count { node_idx }) => {
+                *acc = acc.saturating_add(row[node_idx].as_u64().unwrap_or(0));
+            }
+            (AggState::Sum(acc), AggOutputKind::Sum { node_idx }) => {
+                let val = &row[node_idx];
+                if !val.is_null() {
+                    *acc = Some(match acc.take() {
+                        None => val.clone(),
+                        Some(prev) => add_numeric_values(&prev, val),
+                    });
+                }
+            }
+            (AggState::Min(acc), AggOutputKind::Min { node_idx }) => {
+                let val = &row[node_idx];
+                if !val.is_null() {
+                    let ty = &node_types[node_idx];
+                    *acc = Some(match acc.take() {
+                        None => val.clone(),
+                        Some(prev) => {
+                            if SortOrder::ASC.compare(ty, val, &prev).is_lt() {
+                                val.clone()
+                            } else {
+                                prev
+                            }
+                        }
+                    });
+                }
+            }
+            (AggState::Max(acc), AggOutputKind::Max { node_idx }) => {
+                let val = &row[node_idx];
+                if !val.is_null() {
+                    let ty = &node_types[node_idx];
+                    *acc = Some(match acc.take() {
+                        None => val.clone(),
+                        Some(prev) => {
+                            if SortOrder::ASC.compare(ty, val, &prev).is_gt() {
+                                val.clone()
+                            } else {
+                                prev
+                            }
+                        }
+                    });
+                }
+            }
+            (AggState::Avg { sum, count }, AggOutputKind::Avg { sum_idx, count_idx }) => {
+                let c = row[count_idx].as_u64().unwrap_or(0);
+                if c > 0 {
+                    if let Some(s) = value_as_f64(&row[sum_idx]) {
+                        *sum = Some(sum.unwrap_or(0.0) + s);
+                        *count = count.saturating_add(c);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn finalize_agg_states(
+    states: Vec<AggState>,
+    outputs: &[AggOutputSpec],
+    node_types: &[DataType],
+) -> Row {
+    states
+        .into_iter()
+        .zip(outputs.iter())
+        .map(|(state, spec)| match (state, spec.kind) {
+            (AggState::GroupKey(val), AggOutputKind::GroupKey { node_idx }) => {
+                val.unwrap_or_else(|| node_types[node_idx].default_value())
+            }
+            (AggState::Count(c), _) => Value::UInt64(c),
+            (AggState::Sum(val), AggOutputKind::Sum { node_idx }) => {
+                val.unwrap_or_else(|| default_or_null(&node_types[node_idx]))
+            }
+            (AggState::Min(val), AggOutputKind::Min { node_idx }) => {
+                val.unwrap_or_else(|| default_or_null(&node_types[node_idx]))
+            }
+            (AggState::Max(val), AggOutputKind::Max { node_idx }) => {
+                val.unwrap_or_else(|| default_or_null(&node_types[node_idx]))
+            }
+            (AggState::Avg { sum, count }, AggOutputKind::Avg { sum_idx, .. }) => {
+                if count == 0 {
+                    if node_types[sum_idx].is_nullable() {
+                        Value::Null
+                    } else {
+                        Value::Float64(f64::NAN)
+                    }
+                } else {
+                    Value::Float64(sum.unwrap_or(0.0) / (count as f64))
+                }
+            }
+            _ => Value::Null,
+        })
+        .collect()
+}
+
+fn default_or_null(ty: &DataType) -> Value {
+    if ty.is_nullable() {
+        Value::Null
+    } else {
+        ty.default_value()
+    }
+}
+
+fn add_numeric_values(a: &Value, b: &Value) -> Value {
+    match (a, b) {
+        (Value::UInt64(x), Value::UInt64(y)) => Value::UInt64(x.wrapping_add(*y)),
+        (Value::Int64(x), Value::Int64(y)) => Value::Int64(x.wrapping_add(*y)),
+        (Value::Float64(x), Value::Float64(y)) => Value::Float64(x + y),
+        (Value::UInt128(_), Value::UInt128(_)) => Value::from_u128(
+            a.as_u128()
+                .unwrap_or(0)
+                .wrapping_add(b.as_u128().unwrap_or(0)),
+        ),
+        (Value::Int128(_), Value::Int128(_)) => Value::from_i128(
+            a.as_i128()
+                .unwrap_or(0)
+                .wrapping_add(b.as_i128().unwrap_or(0)),
+        ),
+        _ => match (value_as_f64(a), value_as_f64(b)) {
+            (Some(x), Some(y)) => Value::Float64(x + y),
+            _ => a.clone(),
+        },
+    }
+}
+
+fn value_as_f64(v: &Value) -> Option<f64> {
+    match v {
+        Value::UInt64(x) => Some(*x as f64),
+        Value::Int64(x) => Some(*x as f64),
+        Value::Float64(x) => Some(*x),
+        Value::UInt128(_) => v.as_u128().map(|x| x as f64),
+        Value::Int128(_) => v.as_i128().map(|x| x as f64),
+        _ => None,
+    }
+}
+
+fn compare_rows(
+    a: &Row,
+    b: &Row,
+    types: &[DataType],
+    sort_keys: &[(usize, SortOrder)],
+) -> std::cmp::Ordering {
+    for &(col_idx, order) in sort_keys {
+        let ord = order.compare(&types[col_idx], &a[col_idx], &b[col_idx]);
+        if !ord.is_eq() {
+            return ord;
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+fn apply_offset_limit(mut rows: Vec<Row>, offset: usize, limit: Option<usize>) -> Vec<Row> {
+    if offset >= rows.len() {
+        return Vec::new();
+    }
+    if offset > 0 {
+        rows.drain(..offset);
+    }
+    if let Some(lim) = limit {
+        rows.truncate(lim);
+    }
+    rows
+}
+
+fn validate_from_clause(from: &JoinTree) -> Result<()> {
+    match from {
+        JoinTree::Join { .. } => Err(unsupported(
+            "JOIN across distributed peers is not supported yet",
+        )),
+        JoinTree::Table(TableOrSubquery::Join(_)) => Err(unsupported(
+            "JOIN across distributed peers is not supported yet",
+        )),
+        JoinTree::Table(TableOrSubquery::Subquery { .. }) => Err(unsupported(
+            "subqueries in FROM across distributed peers are not supported yet",
+        )),
+        JoinTree::Table(TableOrSubquery::Table { .. })
+        | JoinTree::Table(TableOrSubquery::TableFunction { .. }) => Ok(()),
+    }
+}
+
+fn parse_limit_offset(limit: Option<&Limit>) -> Result<(Option<usize>, usize)> {
+    let Some(lim) = limit else {
+        return Ok((None, 0));
+    };
+    let take = match &lim.limit {
+        Some(expr) => Some(eval_non_negative_usize(expr)?),
+        None => None,
+    };
+    let skip = match &lim.offset {
+        Some(expr) => eval_non_negative_usize(expr)?,
+        None => 0,
+    };
+    Ok((take, skip))
+}
+
+fn eval_non_negative_usize(expr: &Expr) -> Result<usize> {
+    match expr {
+        Expr::Literal(Literal::Number(num)) => match num.value {
+            NumberValue::UInt64(v) => Ok(v.min(usize::MAX as u64) as usize),
+            _ => Err(unsupported(
+                "LIMIT/OFFSET in a distributed query must be a non-negative integer literal",
+            )),
+        },
+        Expr::Unary {
+            op: UnaryOp::Positive,
+            expr,
+        } => eval_non_negative_usize(expr),
+        _ => Err(unsupported(
+            "LIMIT/OFFSET in a distributed query must be an integer literal",
+        )),
+    }
+}
+
+fn to_sort_order(term: &OrderingTerm) -> Result<SortOrder> {
+    if term.locale.is_some() {
+        return Err(unsupported(
+            "ORDER BY COLLATE across distributed peers is not supported yet",
+        ));
+    }
+    let descending = matches!(term.order, Some(SqlSortOrder::Desc));
+    let nulls_first = matches!(term.nulls, Some(NullsOrder::First));
+    Ok(SortOrder {
+        descending,
+        nulls_first,
+        collation: Collation::Binary,
+    })
+}
+
+fn resolve_row_sort_target(
+    sort_expr: &Expr,
+    columns: &[ResultColumn],
+    has_star: bool,
+) -> Option<SortTarget> {
+    // 1. Ordinal `ORDER BY 1` when no star precedes the column.
+    if !has_star
+        && let Expr::Literal(Literal::Number(num)) = sort_expr
+        && let NumberValue::UInt64(pos) = num.value
+        && pos >= 1
+        && (pos as usize) <= columns.len()
+    {
+        return Some(SortTarget::VisibleIndex((pos as usize) - 1));
+    }
+
+    // 2. Explicit alias match (works even when `*` is present in the SELECT list).
+    if let Expr::Column {
+        schema: None,
+        table: None,
+        name,
+    } = sort_expr
+    {
+        for (idx, col) in columns.iter().enumerate() {
+            if let ResultColumn::Expr {
+                alias: Some(alias), ..
+            } = col
+                && alias.eq_ignore_ascii_case(name)
+            {
+                return Some(if has_star {
+                    SortTarget::ByName(alias.clone())
+                } else {
+                    SortTarget::VisibleIndex(idx)
+                });
+            }
+        }
+    }
+
+    // 3. Direct expression or column match when there is no wildcard shifting indices.
+    if !has_star {
+        for (idx, col) in columns.iter().enumerate() {
+            if let ResultColumn::Expr { expr, .. } = col
+                && expr_matches_loosely(expr, sort_expr)
+            {
+                return Some(SortTarget::VisibleIndex(idx));
+            }
+        }
+    }
+
+    None
+}
+
+fn resolve_agg_sort_target(
+    sort_expr: &Expr,
+    columns: &[ResultColumn],
+    outputs: &[AggOutputSpec],
+) -> Option<usize> {
+    if let Expr::Literal(Literal::Number(num)) = sort_expr
+        && let NumberValue::UInt64(pos) = num.value
+        && pos >= 1
+        && (pos as usize) <= outputs.len()
+    {
+        return Some((pos as usize) - 1);
+    }
+
+    if let Expr::Column {
+        schema: None,
+        table: None,
+        name,
+    } = sort_expr
+    {
+        for (idx, out) in outputs.iter().enumerate() {
+            if out.name.eq_ignore_ascii_case(name) {
+                return Some(idx);
+            }
+        }
+    }
+
+    for (idx, col) in columns.iter().enumerate() {
+        if let ResultColumn::Expr { expr, .. } = col
+            && expr_matches_loosely(expr, sort_expr)
+        {
+            return Some(idx);
+        }
+    }
+
+    None
+}
+
+fn expr_matches_loosely(a: &Expr, b: &Expr) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (
+        Expr::Column {
+            name: na,
+            table: ta,
+            schema: sa,
+        },
+        Expr::Column {
+            name: nb,
+            table: tb,
+            schema: sb,
+        },
+    ) = (a, b)
+    {
+        let same_name = na.eq_ignore_ascii_case(nb);
+        let same_table = match (ta, tb) {
+            (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
+            _ => true,
+        };
+        let same_schema = match (sa, sb) {
+            (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
+            _ => true,
+        };
+        return same_name && same_table && same_schema;
+    }
+    false
+}
+
+enum SupportedAgg {
+    Count,
+    Sum,
+    Min,
+    Max,
+    Avg(Expr),
+}
+
+fn parse_supported_aggregate(expr: &Expr) -> Result<Option<SupportedAgg>> {
+    let Expr::Function {
+        name,
+        params,
+        distinct,
+        args,
+        filter,
+        over,
+    } = expr
+    else {
+        return Ok(None);
+    };
+    if !is_aggregate_function_name(name) {
+        return Ok(None);
+    }
+    if over.is_some() {
+        return Err(unsupported(
+            "window functions across distributed peers are not supported yet",
+        ));
+    }
+    if *distinct || filter.is_some() || !params.is_empty() {
+        return Err(unsupported(format!(
+            "aggregate '{name}' with DISTINCT, FILTER, or parameters is not supported across distributed peers yet"
+        )));
+    }
+    let lower = name.to_ascii_lowercase();
+    match lower.as_str() {
+        "count" => Ok(Some(SupportedAgg::Count)),
+        "sum" => match args {
+            FunctionArgs::List(list) if list.len() == 1 => Ok(Some(SupportedAgg::Sum)),
+            _ => Err(unsupported("sum() requires exactly one argument")),
+        },
+        "min" => match args {
+            FunctionArgs::List(list) if list.len() == 1 => Ok(Some(SupportedAgg::Min)),
+            _ => Err(unsupported("min() requires exactly one argument")),
+        },
+        "max" => match args {
+            FunctionArgs::List(list) if list.len() == 1 => Ok(Some(SupportedAgg::Max)),
+            _ => Err(unsupported("max() requires exactly one argument")),
+        },
+        "avg" => match args {
+            FunctionArgs::List(list) if list.len() == 1 => {
+                Ok(Some(SupportedAgg::Avg(list[0].clone())))
+            }
+            _ => Err(unsupported("avg() requires exactly one argument")),
+        },
+        _ => Err(unsupported(format!(
+            "aggregate function '{name}' across distributed peers is not supported yet"
+        ))),
+    }
+}
+
+fn is_aggregate_function_name(name: &str) -> bool {
+    const SUFFIXES: &[&str] = &[
+        "If",
+        "State",
+        "Merge",
+        "MergeState",
+        "Distinct",
+        "OrDefault",
+        "OrNull",
+        "ForEach",
+        "Array",
+        "SimpleState",
+    ];
+    let mut base = name;
+    loop {
+        if AGGREGATE_SPELLINGS
+            .iter()
+            .any(|(alias, _)| alias.eq_ignore_ascii_case(base))
+        {
+            return true;
+        }
+        let mut stripped = None;
+        for suffix in SUFFIXES {
+            if base.len() > suffix.len() && base.ends_with(suffix) {
+                stripped = Some(&base[..base.len() - suffix.len()]);
+                break;
+            }
+        }
+        match stripped {
+            Some(next) => base = next,
+            None => return false,
+        }
+    }
+}
+
+fn result_column_has_aggregate(col: &ResultColumn) -> bool {
+    match col {
+        ResultColumn::Expr { expr, .. } => expr_has_aggregate(expr),
+        ResultColumn::Star | ResultColumn::TableStar(_) => false,
+    }
+}
+
+fn expr_has_aggregate(expr: &Expr) -> bool {
+    match expr {
+        Expr::Function {
+            name,
+            args,
+            filter,
+            over,
+            ..
+        } => {
+            if over.is_none() && is_aggregate_function_name(name) {
+                return true;
+            }
+            let arg_has = match args {
+                FunctionArgs::List(v) => v.iter().any(expr_has_aggregate),
+                FunctionArgs::Star | FunctionArgs::Empty => false,
+            };
+            arg_has || filter.as_deref().is_some_and(expr_has_aggregate)
+        }
+        Expr::Unary { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::Element { expr, .. }
+        | Expr::Interval { expr, .. }
+        | Expr::IsNull(expr)
+        | Expr::NotNull(expr) => expr_has_aggregate(expr),
+        Expr::Lambda { body, .. } => expr_has_aggregate(body),
+        Expr::Binary { left, right, .. } => expr_has_aggregate(left) || expr_has_aggregate(right),
+        Expr::Subscript { expr, index } => expr_has_aggregate(expr) || expr_has_aggregate(index),
+        Expr::Like {
+            lhs, rhs, escape, ..
+        } => {
+            expr_has_aggregate(lhs)
+                || expr_has_aggregate(rhs)
+                || escape.as_deref().is_some_and(expr_has_aggregate)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => expr_has_aggregate(expr) || expr_has_aggregate(low) || expr_has_aggregate(high),
+        Expr::In { expr, rhs, .. } => {
+            expr_has_aggregate(expr)
+                || match rhs {
+                    InRhs::List(v) | InRhs::Table { args: v, .. } => {
+                        v.iter().any(expr_has_aggregate)
+                    }
+                    InRhs::Select(_) => false,
+                }
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_expr,
+        } => {
+            operand.as_deref().is_some_and(expr_has_aggregate)
+                || whens
+                    .iter()
+                    .any(|(w, t)| expr_has_aggregate(w) || expr_has_aggregate(t))
+                || else_expr.as_deref().is_some_and(expr_has_aggregate)
+        }
+        Expr::Parenthesized(v) | Expr::Array(v) => v.iter().any(expr_has_aggregate),
+        Expr::Literal(_) | Expr::Column { .. } | Expr::Exists { .. } | Expr::Subquery(_) => false,
+    }
+}
+
+fn result_column_has_window(col: &ResultColumn) -> bool {
+    match col {
+        ResultColumn::Expr { expr, .. } => expr_has_window(expr),
+        ResultColumn::Star | ResultColumn::TableStar(_) => false,
+    }
+}
+
+fn expr_has_window(expr: &Expr) -> bool {
+    match expr {
+        Expr::Function {
+            args, filter, over, ..
+        } => {
+            if over.is_some() {
+                return true;
+            }
+            let arg_has = match args {
+                FunctionArgs::List(v) => v.iter().any(expr_has_window),
+                FunctionArgs::Star | FunctionArgs::Empty => false,
+            };
+            arg_has || filter.as_deref().is_some_and(expr_has_window)
+        }
+        Expr::Unary { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::Element { expr, .. }
+        | Expr::Interval { expr, .. }
+        | Expr::IsNull(expr)
+        | Expr::NotNull(expr) => expr_has_window(expr),
+        Expr::Lambda { body, .. } => expr_has_window(body),
+        Expr::Binary { left, right, .. } => expr_has_window(left) || expr_has_window(right),
+        Expr::Subscript { expr, index } => expr_has_window(expr) || expr_has_window(index),
+        Expr::Like {
+            lhs, rhs, escape, ..
+        } => {
+            expr_has_window(lhs)
+                || expr_has_window(rhs)
+                || escape.as_deref().is_some_and(expr_has_window)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => expr_has_window(expr) || expr_has_window(low) || expr_has_window(high),
+        Expr::In { expr, rhs, .. } => {
+            expr_has_window(expr)
+                || match rhs {
+                    InRhs::List(v) | InRhs::Table { args: v, .. } => v.iter().any(expr_has_window),
+                    InRhs::Select(_) => false,
+                }
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_expr,
+        } => {
+            operand.as_deref().is_some_and(expr_has_window)
+                || whens
+                    .iter()
+                    .any(|(w, t)| expr_has_window(w) || expr_has_window(t))
+                || else_expr.as_deref().is_some_and(expr_has_window)
+        }
+        Expr::Parenthesized(v) | Expr::Array(v) => v.iter().any(expr_has_window),
+        Expr::Literal(_) | Expr::Column { .. } | Expr::Exists { .. } | Expr::Subquery(_) => false,
+    }
+}
+
+fn result_column_has_subquery(col: &ResultColumn) -> bool {
+    match col {
+        ResultColumn::Expr { expr, .. } => expr_has_subquery(expr),
+        ResultColumn::Star | ResultColumn::TableStar(_) => false,
+    }
+}
+
+fn expr_has_subquery(expr: &Expr) -> bool {
+    match expr {
+        Expr::Subquery(_) | Expr::Exists { .. } => true,
+        Expr::In { expr, rhs, .. } => {
+            expr_has_subquery(expr)
+                || match rhs {
+                    InRhs::Select(_) => true,
+                    InRhs::List(v) | InRhs::Table { args: v, .. } => {
+                        v.iter().any(expr_has_subquery)
+                    }
+                }
+        }
+        Expr::Function { args, filter, .. } => {
+            let arg_has = match args {
+                FunctionArgs::List(v) => v.iter().any(expr_has_subquery),
+                FunctionArgs::Star | FunctionArgs::Empty => false,
+            };
+            arg_has || filter.as_deref().is_some_and(expr_has_subquery)
+        }
+        Expr::Unary { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::Element { expr, .. }
+        | Expr::Interval { expr, .. }
+        | Expr::IsNull(expr)
+        | Expr::NotNull(expr) => expr_has_subquery(expr),
+        Expr::Lambda { body, .. } => expr_has_subquery(body),
+        Expr::Binary { left, right, .. } => expr_has_subquery(left) || expr_has_subquery(right),
+        Expr::Subscript { expr, index } => expr_has_subquery(expr) || expr_has_subquery(index),
+        Expr::Like {
+            lhs, rhs, escape, ..
+        } => {
+            expr_has_subquery(lhs)
+                || expr_has_subquery(rhs)
+                || escape.as_deref().is_some_and(expr_has_subquery)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => expr_has_subquery(expr) || expr_has_subquery(low) || expr_has_subquery(high),
+        Expr::Case {
+            operand,
+            whens,
+            else_expr,
+        } => {
+            operand.as_deref().is_some_and(expr_has_subquery)
+                || whens
+                    .iter()
+                    .any(|(w, t)| expr_has_subquery(w) || expr_has_subquery(t))
+                || else_expr.as_deref().is_some_and(expr_has_subquery)
+        }
+        Expr::Parenthesized(v) | Expr::Array(v) => v.iter().any(expr_has_subquery),
+        Expr::Literal(_) | Expr::Column { .. } => false,
+    }
+}
+
+fn unsupported(msg: impl Into<String>) -> Error {
+    Error::new(ErrorCode::UnsupportedFeature, msg.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use coordinator_sql::{Statement, parse};
+
+    fn plan_sql(sql: &str) -> Result<MergePlan> {
+        let ast = parse(sql)?;
+        let [Statement::Select(select)] = ast.statements.as_slice() else {
+            panic!("expected SELECT");
+        };
+        MergePlan::plan(select)
+    }
+
+    #[test]
+    fn row_query_pushes_limit_plus_offset_and_hidden_bm25_sort_column() {
+        let plan = plan_sql(
+            "SELECT id, title FROM docs WHERE full_text(body, 'rust') ORDER BY bm25(body, 'rust') DESC LIMIT 2 OFFSET 1",
+        )
+        .unwrap();
+        assert!(plan.node_sql.contains("__cdb_sort_0"), "{}", plan.node_sql);
+        assert!(plan.node_sql.contains("LIMIT 3"), "{}", plan.node_sql);
+
+        let p1 = QueryResult {
+            columns: vec!["id".into(), "title".into(), "__cdb_sort_0".into()],
+            types: vec![DataType::UInt64, DataType::String, DataType::Float64],
+            rows: vec![
+                vec![Value::UInt64(1), Value::string("a"), Value::Float64(4.5)],
+                vec![Value::UInt64(2), Value::string("b"), Value::Float64(1.2)],
+            ],
+        };
+        let p2 = QueryResult {
+            columns: vec!["id".into(), "title".into(), "__cdb_sort_0".into()],
+            types: vec![DataType::UInt64, DataType::String, DataType::Float64],
+            rows: vec![
+                vec![Value::UInt64(3), Value::string("c"), Value::Float64(9.0)],
+                vec![Value::UInt64(4), Value::string("d"), Value::Float64(3.0)],
+            ],
+        };
+        let merged = plan.merge(vec![p1, p2]).unwrap();
+        assert_eq!(merged.columns, vec!["id", "title"]);
+        assert_eq!(merged.rows.len(), 2);
+        // Sorted DESC by bm25: 3 (9.0), 1 (4.5), 4 (3.0), 2 (1.2). OFFSET 1 LIMIT 2 => [1, 4].
+        assert_eq!(merged.rows[0][0], Value::UInt64(1));
+        assert_eq!(merged.rows[1][0], Value::UInt64(4));
+    }
+
+    #[test]
+    fn aggregate_query_merges_count_sum_min_max_avg_and_skips_empty_nodes() {
+        let plan = plan_sql("SELECT count(), sum(v), min(v), max(v), avg(v) FROM metrics").unwrap();
+        assert!(plan.node_sql.contains(HIDDEN_COUNT_COL));
+
+        // Node 1 has 2 rows: v = 10, 20.
+        let n1 = QueryResult {
+            columns: vec![
+                "count()".into(),
+                "sum(v)".into(),
+                "min(v)".into(),
+                "max(v)".into(),
+                "__cdb_avg_sum_4".into(),
+                "__cdb_avg_cnt_5".into(),
+                HIDDEN_COUNT_COL.into(),
+            ],
+            types: vec![
+                DataType::UInt64,
+                DataType::Int64,
+                DataType::Int64,
+                DataType::Int64,
+                DataType::Int64,
+                DataType::UInt64,
+                DataType::UInt64,
+            ],
+            rows: vec![vec![
+                Value::UInt64(2),
+                Value::Int64(30),
+                Value::Int64(10),
+                Value::Int64(20),
+                Value::Int64(30),
+                Value::UInt64(2),
+                Value::UInt64(2),
+            ]],
+        };
+        // Node 2 has 0 rows (default values 0 must NOT pull min down to 0!).
+        let n2 = QueryResult {
+            columns: n1.columns.clone(),
+            types: n1.types.clone(),
+            rows: vec![vec![
+                Value::UInt64(0),
+                Value::Int64(0),
+                Value::Int64(0),
+                Value::Int64(0),
+                Value::Int64(0),
+                Value::UInt64(0),
+                Value::UInt64(0),
+            ]],
+        };
+        // Node 3 has 1 row: v = 30.
+        let n3 = QueryResult {
+            columns: n1.columns.clone(),
+            types: n1.types.clone(),
+            rows: vec![vec![
+                Value::UInt64(1),
+                Value::Int64(30),
+                Value::Int64(30),
+                Value::Int64(30),
+                Value::Int64(30),
+                Value::UInt64(1),
+                Value::UInt64(1),
+            ]],
+        };
+
+        let merged = plan.merge(vec![n1, n2, n3]).unwrap();
+        assert_eq!(merged.rows.len(), 1);
+        assert_eq!(merged.rows[0][0], Value::UInt64(3));
+        assert_eq!(merged.rows[0][1], Value::Int64(60));
+        assert_eq!(merged.rows[0][2], Value::Int64(10));
+        assert_eq!(merged.rows[0][3], Value::Int64(30));
+        assert_eq!(merged.rows[0][4], Value::Float64(20.0));
+    }
+
+    #[test]
+    fn group_by_merges_and_orders_across_nodes() {
+        let plan = plan_sql(
+            "SELECT k, count() AS c, avg(v) AS a FROM t GROUP BY k ORDER BY c DESC LIMIT 2",
+        )
+        .unwrap();
+        let n1 = QueryResult {
+            columns: vec![
+                "k".into(),
+                "c".into(),
+                "__cdb_avg_sum_2".into(),
+                "__cdb_avg_cnt_3".into(),
+            ],
+            types: vec![
+                DataType::String,
+                DataType::UInt64,
+                DataType::Int64,
+                DataType::UInt64,
+            ],
+            rows: vec![
+                vec![
+                    Value::string("x"),
+                    Value::UInt64(2),
+                    Value::Int64(10),
+                    Value::UInt64(2),
+                ],
+                vec![
+                    Value::string("y"),
+                    Value::UInt64(1),
+                    Value::Int64(100),
+                    Value::UInt64(1),
+                ],
+            ],
+        };
+        let n2 = QueryResult {
+            columns: n1.columns.clone(),
+            types: n1.types.clone(),
+            rows: vec![
+                vec![
+                    Value::string("x"),
+                    Value::UInt64(3),
+                    Value::Int64(40),
+                    Value::UInt64(3),
+                ],
+                vec![
+                    Value::string("z"),
+                    Value::UInt64(4),
+                    Value::Int64(20),
+                    Value::UInt64(4),
+                ],
+            ],
+        };
+        let merged = plan.merge(vec![n1, n2]).unwrap();
+        assert_eq!(merged.rows.len(), 2);
+        // x: count=5, avg=10.0; z: count=4, avg=5.0; y dropped by LIMIT 2.
+        assert_eq!(merged.rows[0][0], Value::string("x"));
+        assert_eq!(merged.rows[0][1], Value::UInt64(5));
+        assert_eq!(merged.rows[0][2], Value::Float64(10.0));
+        assert_eq!(merged.rows[1][0], Value::string("z"));
+        assert_eq!(merged.rows[1][1], Value::UInt64(4));
+        assert_eq!(merged.rows[1][2], Value::Float64(5.0));
+    }
+
+    #[test]
+    fn unsupported_shapes_return_unsupported_feature() {
+        for sql in [
+            "SELECT * FROM a JOIN b ON a.id = b.id",
+            "SELECT id, row_number() OVER (ORDER BY id) FROM a",
+            "SELECT k, count() FROM a GROUP BY k HAVING count() > 1",
+            "SELECT * FROM (SELECT id FROM a)",
+            "SELECT id FROM a UNION ALL SELECT id FROM b",
+            "SELECT uniq(id) FROM a",
+        ] {
+            let err = plan_sql(sql).expect_err(sql);
+            assert_eq!(err.error_code(), ErrorCode::UnsupportedFeature, "{sql}");
+        }
+    }
+}

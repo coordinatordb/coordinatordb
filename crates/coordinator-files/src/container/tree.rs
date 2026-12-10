@@ -57,6 +57,8 @@ pub struct InodeBody {
 #[derive(Debug)]
 pub struct Inode {
     pub id: u64,
+    /** Whether this file's payload lives in `<db>-data-N.cdb` (`true`) or `<db>-head.cdb` (`false`). */
+    pub is_data: bool,
     pub body: RwLock<InodeBody>,
     /** Active read + write handles keeping this inode's extents alive after unlink. */
     pub open_handles: AtomicU32,
@@ -65,7 +67,7 @@ pub struct Inode {
 }
 
 impl Inode {
-    pub fn new(id: u64, len: u64, extents: Vec<FileExtent>) -> Arc<Self> {
+    pub fn new(id: u64, len: u64, is_data: bool, extents: Vec<FileExtent>) -> Arc<Self> {
         let live = extents
             .into_iter()
             .map(|e| LiveExtent {
@@ -78,6 +80,7 @@ impl Inode {
             .collect();
         Arc::new(Self {
             id,
+            is_data,
             body: RwLock::new(InodeBody {
                 len,
                 extents: live,
@@ -137,7 +140,7 @@ impl FsTree {
             tree.inodes.insert(
                 id,
                 InodeSlot {
-                    inode: Inode::new(id, inode.len, inode.extents),
+                    inode: Inode::new(id, inode.len, inode.is_data, inode.extents),
                     refcount: 0,
                 },
             );
@@ -185,6 +188,7 @@ impl FsTree {
                 CheckpointInode {
                     id: slot.inode.id,
                     len: body.len,
+                    is_data: slot.inode.is_data,
                     extents: body
                         .extents
                         .iter()
@@ -311,6 +315,7 @@ impl FsTree {
         &mut self,
         path: &str,
         explicit_id: Option<u64>,
+        is_data: bool,
     ) -> Result<(Arc<Inode>, Vec<PhysExtent>)> {
         if !self.root_exists {
             return Err(io_error("create", path, "No such file or directory"));
@@ -337,7 +342,7 @@ impl FsTree {
                 id
             }
         };
-        let inode = Inode::new(id, 0, Vec::new());
+        let inode = Inode::new(id, 0, is_data, Vec::new());
         let replaced = self
             .dir_mut(parent)
             .expect("checked above")

@@ -42,7 +42,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const BINARY: &str = env!("CARGO_BIN_EXE_coordinator-db");
 
 /** The protocol version the executable speaks (`protocol::PROTOCOL_VERSION`). */
-const PROTOCOL_VERSION: u32 = 12;
+const PROTOCOL_VERSION: u32 = 13;
 
 /** The largest payload a frame may carry (`protocol::MAX_FRAME`). */
 const MAX_FRAME: usize = 16 * 1024 * 1024;
@@ -468,7 +468,7 @@ impl Server {
 
     fn with_playground() -> Self {
         Self::with_config(
-            "<coordinator><http><port>0</port><playground_enabled>true</playground_enabled></http></coordinator>",
+            "<coordinator><http><port>0</port><playground><enabled>true</enabled></playground></http></coordinator>",
         )
     }
 
@@ -1093,6 +1093,7 @@ fn hello_credentials(
         &[
             &[2],
             &protocol.to_be_bytes(),
+            &[0],
             &(version.len() as u16).to_be_bytes(),
             version,
             &(client.len() as u16).to_be_bytes(),
@@ -1359,11 +1360,17 @@ fn serve_defaults_to_data_db_and_config_xml() {
     let expected = std::fs::canonicalize(&executable_directory).unwrap();
     assert_eq!(std::fs::canonicalize(&spawned.database).unwrap(), expected);
     assert!(
-        expected.join("data-1.cdb").is_file(),
-        "data-1.cdb was not created next to the executable"
+        expected.join("system-head.cdb").is_file(),
+        "system-head.cdb was not created next to the executable"
     );
     assert!(
-        !working_directory.join("data-1.cdb").exists() && !working_directory.join("data").exists(),
+        expected.join("default-head.cdb").is_file(),
+        "default-head.cdb was not created next to the executable"
+    );
+    assert!(
+        !working_directory.join("system-head.cdb").exists()
+            && !working_directory.join("default-head.cdb").exists()
+            && !working_directory.join("data").exists(),
         "data was created in the working directory"
     );
 
@@ -1705,7 +1712,7 @@ fn system_connections_show_live_sessions_and_remove_closed_ones() {
 #[test]
 fn system_connections_are_empty_when_collection_is_disabled() {
     let server = Server::with_config(
-        "<coordinator><collect_connection_metrics>false</collect_connection_metrics></coordinator>",
+        "<coordinator><metrics><collect_connections>false</collect_connections></metrics></coordinator>",
     );
     let mut socket = server.socket();
     let (status, body) = query(&mut socket, "SELECT count() FROM system.client_connections");
@@ -1716,7 +1723,7 @@ fn system_connections_are_empty_when_collection_is_disabled() {
 #[test]
 fn system_connections_track_streaming_inserts_and_failed_queries() {
     let server = Server::with_config(
-        "<coordinator><collect_connection_metrics>true</collect_connection_metrics></coordinator>",
+        "<coordinator><metrics><collect_connections>true</collect_connections></metrics></coordinator>",
     );
     let mut observer = server.socket();
     assert_eq!(
@@ -3330,10 +3337,11 @@ fn config_selects_the_data_directory_and_listener_without_cli_overrides() {
     let config = directory.join("config.xml");
     std::fs::write(
         &config,
-        "<coordinator><data_dir>elsewhere</data_dir><host>127.0.0.1</host>\
-         <port>0</port><http><port>0</port></http><background_threads>1</background_threads>\
-         <background_tasks_per_thread>3</background_tasks_per_thread>\
-         <part_cache_bytes>0</part_cache_bytes><max_message_size>2K</max_message_size></coordinator>",
+        "<coordinator><storage><data_dir>elsewhere</data_dir></storage>\
+         <native><host>127.0.0.1</host><port>0</port><max_message_size>2K</max_message_size></native>\
+         <http><port>0</port></http>\
+         <background><threads>1</threads><tasks_per_thread>3</tasks_per_thread></background>\
+         <cache><part_cache_size>0</part_cache_size></cache></coordinator>",
     )
     .unwrap();
     let mut cleanup = Cleanup {
@@ -3351,7 +3359,8 @@ fn config_selects_the_data_directory_and_listener_without_cli_overrides() {
         std::fs::canonicalize(spawned.database).unwrap(),
         std::fs::canonicalize(directory.join("elsewhere")).unwrap()
     );
-    assert!(directory.join("elsewhere/data-1.cdb").is_file());
+    assert!(directory.join("elsewhere/system-head.cdb").is_file());
+    assert!(directory.join("elsewhere/default-head.cdb").is_file());
     assert!(!directory.join("data").exists());
 }
 
@@ -3361,8 +3370,9 @@ fn cli_address_and_data_directory_override_config() {
     let config = directory.join("config.xml");
     std::fs::write(
         &config,
-        "<coordinator><data_dir>xml-data</data_dir><host>invalid.invalid</host>\
-         <port>1</port><http><port>0</port></http></coordinator>",
+        "<coordinator><storage><data_dir>xml-data</data_dir></storage>\
+         <native><host>invalid.invalid</host><port>1</port></native>\
+         <http><port>0</port></http></coordinator>",
     )
     .unwrap();
     let database = directory.join("cli-data");
@@ -3382,7 +3392,8 @@ fn cli_address_and_data_directory_override_config() {
     cleanup.child = Some(spawned.child);
     let output = run_client(BINARY.as_ref(), &spawned.address, "SELECT 1\n");
     assert!(output.status.success(), "{output:?}");
-    assert!(database.join("data-1.cdb").is_file());
+    assert!(database.join("system-head.cdb").is_file());
+    assert!(database.join("default-head.cdb").is_file());
     assert!(!directory.join("xml-data").exists());
 }
 
@@ -3419,7 +3430,7 @@ fn http_listener_reports_actual_addresses_and_allows_anonymous_loopback_access()
 #[test]
 fn playground_can_be_disabled_without_affecting_http_sql() {
     let server = Server::with_config(
-        "<coordinator><http><port>0</port><playground_enabled>false</playground_enabled></http></coordinator>",
+        "<coordinator><http><port>0</port><playground><enabled>false</enabled></playground></http></coordinator>",
     );
     let sql = http_with_body(&server.http_address, "POST", "/", None, b"SELECT 1");
     assert_eq!((sql.status, sql.text()), (200, "1\n"));
@@ -3438,7 +3449,7 @@ fn playground_can_be_disabled_without_affecting_http_sql() {
 fn startup_reports_enabled_playground_and_log_paths() {
     let server = Server::with_config(
         "<coordinator><logger><log>coordinator.log</log><errorlog>coordinator.err.log</errorlog></logger>\
-         <http><port>0</port><playground_enabled>true</playground_enabled></http></coordinator>",
+         <http><port>0</port><playground><enabled>true</enabled></playground></http></coordinator>",
     );
     let output = server
         .startup
@@ -3792,7 +3803,8 @@ fn playground_websocket_executes_sql_and_replays_it_after_reconnect() {
 #[test]
 fn playground_console_uses_only_one_existing_client_slot() {
     let server = Server::with_config(
-        "<coordinator><max_clients>1</max_clients><http><port>0</port><playground_enabled>true</playground_enabled></http></coordinator>",
+        "<coordinator><limits><max_clients>1</max_clients></limits>\
+         <http><port>0</port><playground><enabled>true</enabled></playground></http></coordinator>",
     );
     let (id, cookie) = playground_session(&server, None);
     let mut terminal = BrowserTerminal::connect(&server, &id, &cookie);
@@ -3844,14 +3856,14 @@ fn http_routes_require_basic_credentials_when_users_exist() {
     let config = directory.join("config.xml");
     std::fs::write(
         &config,
-        "<coordinator><http><port>0</port><playground_enabled>true</playground_enabled></http></coordinator>",
+        "<coordinator><http><port>0</port><playground><enabled>true</enabled></playground></http></coordinator>",
     )
     .unwrap();
     std::fs::write(
         directory.join("users.xml"),
-        "<coordinator><users><alice><password_sha256_hex>\
+        "<coordinator><users><user><name>alice</name><password_sha256>\
          2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b\
-         </password_sha256_hex></alice></users></coordinator>",
+         </password_sha256><admin>true</admin></user></users></coordinator>",
     )
     .unwrap();
     let server = Server::start_in(directory, Some(config));
@@ -3957,14 +3969,14 @@ fn playground_files_are_private_in_http_and_sql() {
     let config = directory.join("config.xml");
     std::fs::write(
         &config,
-        "<coordinator><http><port>0</port><playground_enabled>true</playground_enabled></http></coordinator>",
+        "<coordinator><http><port>0</port><playground><enabled>true</enabled></playground></http></coordinator>",
     )
     .unwrap();
     std::fs::write(
         directory.join("users.xml"),
         "<coordinator><users>\
-         <alice><password_sha256_hex>2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b</password_sha256_hex></alice>\
-         <bob><password_sha256_hex>2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b</password_sha256_hex></bob>\
+         <user><name>alice</name><password_sha256>2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b</password_sha256><admin>true</admin></user>\
+         <user><name>bob</name><password_sha256>2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b</password_sha256><admin>true</admin></user>\
          </users></coordinator>",
     )
     .unwrap();
@@ -4046,12 +4058,12 @@ fn native_and_http_share_authenticated_identities_and_select_grants() {
     .unwrap();
     std::fs::write(
         server.directory.join("users.xml"),
-        "<coordinator><users><alice><password_sha256_hex>\
-         2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b\
-         </password_sha256_hex><select>\
+        "<coordinator><roles><role><name>reader</name><select>\
          <table>default.public</table><table>default.public_view</table>\
          <dictionary>default.public_dictionary</dictionary>\
-         </select></alice></users></coordinator>",
+         </select></role></roles><users><user><name>alice</name><password_sha256>\
+         2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b\
+         </password_sha256><roles><role>reader</role></roles></user></users></coordinator>",
     )
     .unwrap();
     server.config = Some(config);
@@ -4147,9 +4159,9 @@ fn ask_password_reads_a_hidden_tty_password_for_native_authentication() {
     .unwrap();
     std::fs::write(
         directory.join("users.xml"),
-        "<coordinator><users><alice><password_sha256_hex>\
+        "<coordinator><users><user><name>alice</name><password_sha256>\
          2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b\
-         </password_sha256_hex></alice></users></coordinator>",
+         </password_sha256><admin>true</admin></user></users></coordinator>",
     )
     .unwrap();
     let server = Server::start_in(directory, Some(config));
@@ -4228,7 +4240,7 @@ fn http_sql_routes_execute_one_statement_with_fresh_session_state() {
 #[test]
 fn http_reuses_one_worker_without_reusing_request_state() {
     let server = Server::with_config(
-        "<coordinator><max_running_queries>1</max_running_queries></coordinator>",
+        "<coordinator><limits><max_running_queries>1</max_running_queries></limits></coordinator>",
     );
     let post = |sql: &str| http_with_body(&server.http_address, "POST", "/", None, sql.as_bytes());
     assert_eq!(post("SELECT 1 AS first").text(), "1\n");
@@ -4476,7 +4488,7 @@ fn open_http_query(server: &Server, sql: &str) -> TcpStream {
 #[test]
 fn http_query_and_connection_report_the_same_request() {
     let server = Server::with_config(
-        "<coordinator><collect_connection_metrics>true</collect_connection_metrics></coordinator>",
+        "<coordinator><metrics><collect_connections>true</collect_connections></metrics></coordinator>",
     );
     let sql = "SELECT sum(number) FROM numbers(100000000)";
     let socket = open_http_query(&server, sql);
@@ -4523,7 +4535,7 @@ fn http_query_and_connection_report_the_same_request() {
 #[test]
 fn http_disconnect_cancels_work_and_releases_admission() {
     let server = Server::with_config(
-        "<coordinator><max_running_queries>1</max_running_queries></coordinator>",
+        "<coordinator><limits><max_running_queries>1</max_running_queries></limits></coordinator>",
     );
     let sql = "SELECT sum(number) FROM numbers(100000000)";
     let socket = open_http_query(&server, sql);
@@ -4567,8 +4579,9 @@ fn http_disconnect_cancels_work_and_releases_admission() {
 
 #[test]
 fn http_query_deadline_uses_the_shared_error_code() {
-    let server =
-        Server::with_config("<coordinator><max_query_time>1</max_query_time></coordinator>");
+    let server = Server::with_config(
+        "<coordinator><limits><max_query_time_sec>1</max_query_time_sec></limits></coordinator>",
+    );
     let response = http(
         &server.http_address,
         "GET",
@@ -4591,12 +4604,8 @@ fn http_rejects_non_loopback_and_missing_explicit_users_before_readiness() {
     };
     let config = directory.join("config.xml");
     let database = directory.join("data");
-    let run = |http: &str| {
-        std::fs::write(
-            &config,
-            format!("<coordinator><http>{http}</http></coordinator>"),
-        )
-        .unwrap();
+    let run = |body: &str| {
+        std::fs::write(&config, format!("<coordinator>{body}</coordinator>")).unwrap();
         failed_serve(&[
             "--addr",
             "127.0.0.1:0",
@@ -4606,14 +4615,15 @@ fn http_rejects_non_loopback_and_missing_explicit_users_before_readiness() {
             config.to_str().unwrap(),
         ])
     };
-    let (_, fatal, _) = run("<host>0.0.0.0</host><port>0</port>");
+    let (_, fatal, _) = run("<http><host>0.0.0.0</host><port>0</port></http>");
     assert_eq!(fatal.len(), 1);
     assert!(
         fatal[0].contains("HTTP must listen on a loopback address"),
         "{fatal:?}"
     );
     assert!(fatal[0].contains("CONFIGURATION_ERROR"), "{fatal:?}");
-    let (_, fatal, _) = run("<port>0</port><users_file>absent.xml</users_file>");
+    let (_, fatal, _) =
+        run("<http><port>0</port></http><security><users_file>absent.xml</users_file></security>");
     assert_eq!(fatal.len(), 1);
     assert!(fatal[0].contains("cannot read"), "{fatal:?}");
     assert!(fatal[0].contains("IO_ERROR"), "{fatal:?}");
@@ -4689,7 +4699,7 @@ fn an_http_listener_conflict_cleans_up_the_native_listener() {
 #[test]
 fn concurrent_query_limit_refuses_new_work_and_releases_its_permit() {
     let server = Server::with_config(
-        "<coordinator><max_running_queries>1</max_running_queries><max_query_time>1</max_query_time></coordinator>",
+        "<coordinator><limits><max_running_queries>1</max_running_queries><max_query_time_sec>1</max_query_time_sec></limits></coordinator>",
     );
     let mut setup = server.socket();
     query(&mut setup, "CREATE TABLE n(x UInt16)");
@@ -4724,7 +4734,9 @@ fn concurrent_query_limit_refuses_new_work_and_releases_its_permit() {
 
 #[test]
 fn connection_limit_refuses_a_second_session_until_the_first_closes() {
-    let server = Server::with_config("<coordinator><max_clients>1</max_clients></coordinator>");
+    let server = Server::with_config(
+        "<coordinator><limits><max_clients>1</max_clients></limits></coordinator>",
+    );
     let mut first = server.raw_socket();
     assert_eq!(hello(&mut first, PROTOCOL_VERSION).0, 0);
 
@@ -4746,8 +4758,9 @@ fn connection_limit_refuses_a_second_session_until_the_first_closes() {
 
 #[test]
 fn server_memory_limit_is_distinct_from_the_query_limit() {
-    let server =
-        Server::with_config("<coordinator><max_server_memory>1</max_server_memory></coordinator>");
+    let server = Server::with_config(
+        "<coordinator><limits><max_server_memory>1</max_server_memory></limits></coordinator>",
+    );
     let (code, text) = query_error(&mut server.socket(), "SELECT 'abc'");
     assert_eq!(code, 6002);
     assert!(
@@ -4760,8 +4773,9 @@ fn server_memory_limit_is_distinct_from_the_query_limit() {
 
 #[test]
 fn a_small_configured_frame_limit_applies_to_requests_and_responses() {
-    let server =
-        Server::with_config("<coordinator><max_message_size>1K</max_message_size></coordinator>");
+    let server = Server::with_config(
+        "<coordinator><native><max_message_size>1K</max_message_size></native></coordinator>",
+    );
     let sql = "SELECT printf('%2000s', 'x')";
     let (code, text) = query_error(&mut server.socket(), sql);
     assert_eq!(code, 5003);
@@ -4808,8 +4822,9 @@ fn a_small_configured_frame_limit_applies_to_requests_and_responses() {
 
 #[test]
 fn a_larger_configured_frame_limit_is_negotiated_by_the_client() {
-    let server =
-        Server::with_config("<coordinator><max_message_size>32M</max_message_size></coordinator>");
+    let server = Server::with_config(
+        "<coordinator><native><max_message_size>32M</max_message_size></native></coordinator>",
+    );
     let bytes = MAX_FRAME + 1024;
     let value = "x".repeat(bytes);
 
@@ -5083,11 +5098,11 @@ fn startup_failures_are_one_fatal_record_and_exit_with_code_1() {
         (Some(1), vec![line], vec![])
     );
 
-    // The database path is a directory containing a corrupt `data-1.cdb`.
+    // The database path is a directory containing a corrupt `system-head.cdb`.
     let corrupt_dir = directory.join("corrupt");
     std::fs::create_dir(&corrupt_dir).unwrap();
     std::fs::write(
-        corrupt_dir.join("data-1.cdb"),
+        corrupt_dir.join("system-head.cdb"),
         b"not a valid coordinator db",
     )
     .unwrap();
@@ -5513,7 +5528,7 @@ fn terminal_sessions_keep_their_history_in_system_client_history() {
     assert!(!home.join("cdb-client-history").exists());
     assert!(!server.directory.join("cdb-client-history").exists());
 
-    // Restart the server and verify history persisted inside `data-1.cdb` (`system.client_history`).
+    // Restart the server and verify history persisted inside `system-head.cdb` / `system-data-N.cdb` (`system.client_history`).
     server.stop();
     server.start();
 
@@ -5709,7 +5724,7 @@ fn hello_preserves_backslashes_and_backticks_in_the_selected_database() {
 #[test]
 fn system_processes_show_live_native_insert_metadata() {
     let server = Server::with_config(
-        "<coordinator><collect_connection_metrics>true</collect_connection_metrics></coordinator>",
+        "<coordinator><metrics><collect_connections>true</collect_connections></metrics></coordinator>",
     );
     let mut observer = server.socket();
     assert_eq!(

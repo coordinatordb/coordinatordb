@@ -11,7 +11,7 @@ use coordinator_types::Value;
 
 use super::{ENGINE_NAME, TestLog};
 
-/** A virtual file path inside a segmented `DatabaseDir` (`data-N.cdb`). */
+/** A virtual file path inside a segmented `DatabaseDir` (`<db>-head.cdb` / `<db>-data-N.cdb`). */
 struct StoredFile {
     database: PathBuf,
     rel: String,
@@ -87,7 +87,7 @@ impl TempDb {
 
     /**
      * The file of the column at `position` of the database's one `TestLog` table: its
-     * catalog UUID directory inside `data-N.cdb`.
+     * catalog UUID directory inside `<db>-head.cdb` / `<db>-data-N.cdb`.
      */
     fn column_file(&self, position: usize) -> StoredFile {
         let mut db = self.open();

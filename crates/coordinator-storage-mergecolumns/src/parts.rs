@@ -928,7 +928,9 @@ impl PartSet {
         merged: NewPart,
         inputs: &[Arc<PartEntry>],
     ) -> Result<MergeOutcome> {
-        self.publish_replacing(files, to, merged, inputs, Work::Merge, None)
+        let (outcome, _) =
+            self.publish_replacing(files, to, merged, inputs, Work::Merge, None, true)?;
+        Ok(outcome)
     }
 
     /**
@@ -948,22 +950,60 @@ impl PartSet {
         part: &Arc<PartEntry>,
         mutation: u64,
     ) -> Result<MergeOutcome> {
+        let (outcome, _) = self.publish_mutated_inner(files, to, version, part, mutation, true)?;
+        Ok(outcome)
+    }
+
+    /**
+     * Same as [`publish_mutated`](PartSet::publish_mutated), but defers notifying
+     * `wait_mutation` waiters so the background [`MutateTask`] can release its part claim
+     * and plan any follow-up merge before the mutating client submits the next mutation.
+     * Callers must invoke [`notify_mutations_changed`](PartSet::notify_mutations_changed)
+     * when the returned `bool` is `true`.
+     */
+    pub fn publish_mutated_deferred(
+        &self,
+        files: &dyn FileStore,
+        to: PublishTo<'_>,
+        version: NewPart,
+        part: &Arc<PartEntry>,
+        mutation: u64,
+    ) -> Result<(MergeOutcome, bool)> {
+        self.publish_mutated_inner(files, to, version, part, mutation, false)
+    }
+
+    /** Wake any callers waiting in [`wait_mutation`](PartSet::wait_mutation). */
+    pub fn notify_mutations_changed(&self) {
+        self.mutations_changed.notify_all();
+    }
+
+    fn publish_mutated_inner(
+        &self,
+        files: &dyn FileStore,
+        to: PublishTo<'_>,
+        version: NewPart,
+        part: &Arc<PartEntry>,
+        mutation: u64,
+        notify: bool,
+    ) -> Result<(MergeOutcome, bool)> {
         let name = part.name;
-        let outcome = self.publish_replacing(
+        let (outcome, settled) = self.publish_replacing(
             files,
             to,
             version,
             std::slice::from_ref(part),
             Work::Mutation,
             Some(mutation),
+            notify,
         )?;
         if outcome == MergeOutcome::Published {
             self.mutation_succeeded(name);
         }
-        Ok(outcome)
+        Ok((outcome, settled))
     }
 
     /** See [`publish_merge`](PartSet::publish_merge) and [`publish_mutated`](PartSet::publish_mutated). */
+    #[allow(clippy::too_many_arguments)]
     fn publish_replacing(
         &self,
         files: &dyn FileStore,
@@ -972,7 +1012,8 @@ impl PartSet {
         inputs: &[Arc<PartEntry>],
         work: Work,
         mutation: Option<u64>,
-    ) -> Result<MergeOutcome> {
+        notify: bool,
+    ) -> Result<(MergeOutcome, bool)> {
         let _commit = self.commit();
         {
             let inner = self.inner();
@@ -983,7 +1024,7 @@ impl PartSet {
             let mutation_there =
                 mutation.is_none_or(|number| inner.mutations.contains_key(&number));
             if !inputs_active || !mutation_there {
-                return Ok(MergeOutcome::Stale);
+                return Ok((MergeOutcome::Stale, false));
             }
         }
         let id = self.table_id;
@@ -1001,10 +1042,10 @@ impl PartSet {
             to.notify(Point::Synced);
         }
         let replaced: Vec<PartName> = inputs.iter().map(|p| p.name).collect();
-        self.swap(vec![new.entry], &replaced);
+        let settled = self.swap_with_notify(vec![new.entry], &replaced, notify);
         synced?;
         to.notify(Point::PartsPublished);
-        Ok(MergeOutcome::Published)
+        Ok((MergeOutcome::Published, settled))
     }
 
     /** Move one active part and publish its destination and metadata revision. */
@@ -1045,6 +1086,10 @@ impl PartSet {
      * those replaced become outdated from now on. Readers take either list whole.
      */
     fn swap(&self, added: Vec<PartEntry>, replaced: &[PartName]) {
+        self.swap_with_notify(added, replaced, true);
+    }
+
+    fn swap_with_notify(&self, added: Vec<PartEntry>, replaced: &[PartName], notify: bool) -> bool {
         let now = unix_seconds();
         let mut inner = self.inner();
         let mut active: Vec<Arc<PartEntry>> = Vec::with_capacity(inner.active.len() + added.len());
@@ -1063,9 +1108,11 @@ impl PartSet {
         active.sort_by_key(|p| p.name.min_block);
         inner.publish_parts(active);
         inner.outdated.extend(outdated);
-        if inner.settle_mutations(now, false) {
+        let settled = inner.settle_mutations(now, false);
+        if settled && notify {
             self.mutations_changed.notify_all();
         }
+        settled
     }
 
     /**

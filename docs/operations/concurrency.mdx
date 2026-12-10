@@ -1,6 +1,6 @@
 ---
 title: "Concurrency and Snapshots"
-description: "Understand snapshot isolation, concurrent readers and writers, per-table publication, catalog locking, and the exclusive data-1.cdb lock."
+description: "Understand snapshot isolation, concurrent readers and writers, per-table publication, catalog locking, and the exclusive system-head.cdb lock."
 language: en
 navigation:
   group: "Operations"
@@ -20,7 +20,7 @@ CoordinatorDB lets many clients read and write at the same time without a server
 
 ## Single-process directory lock
 
-Only one OS process may open a given data directory at a time. When CoordinatorDB opens a data directory, it acquires an exclusive OS <Tooltip headline="flock" tip="An operating-system advisory file lock acquired directly on data-1.cdb (there is no separate LOCK file).">`flock`</Tooltip> on `data-1.cdb` in the root of `data_dir`.
+Only one OS process may open a given data directory at a time. When CoordinatorDB opens a data directory, it acquires an exclusive OS <Tooltip headline="flock" tip="An operating-system advisory file lock acquired directly on system-head.cdb (there is no separate LOCK file).">`flock`</Tooltip> on `system-head.cdb` in the root of `data_dir`.
 
 Inside that process, all native TCP sessions, HTTP worker threads, and background maintenance tasks share the same catalog, container store, caches, and snapshot pins. If a second process (such as another `coordinator-db serve` or an offline `coordinator-db backup`) tries to open the same directory while it is locked, it fails right away with `DATABASE_IN_USE` (`3002`).
 
@@ -33,7 +33,7 @@ Each statement executes on its own snapshot and commits automatically when it su
 1. At statement start, CoordinatorDB pins a consistent snapshot of the catalog and opens table handles against that snapshot.
 2. Readers never block writers, and writers never block readers. Replaced `MergeColumns` data parts and `Memory` versions remain readable until every pinned reader finishes.
 3. Self-referential writes such as `INSERT INTO t SELECT ... FROM t` read from the snapshot taken before the write starts, so existing rows are appended once without scanning the newly inserted rows.
-4. When a merge, mutation, or `DROP TABLE` replaces or deletes data, CoordinatorDB keeps the old virtual files alive inside `data-N.cdb` while any reader still holds a snapshot pin. `DROP TABLE ... SYNC` waits for active readers to finish and removes the data before returning.
+4. When a merge, mutation, or `DROP TABLE` replaces or deletes data, CoordinatorDB keeps the old virtual files alive inside `<db>-data-N.cdb` while any reader still holds a snapshot pin. `DROP TABLE ... SYNC` waits for active readers to finish and removes the data before returning.
 
 ## Concurrent writes and per-table publication
 
@@ -56,7 +56,7 @@ Writes synchronize per table rather than across the entire server, so inserts in
 
 Schema changes (`CREATE`, `CHANGE TABLE`, `RENAME TABLE`, `DROP`) use catalog locks and metadata revisions instead of blocking data reads:
 
-- Virtual `metadata/` entries inside `data-N.cdb` are written to temporary virtual paths, synced, and published by atomic rename.
+- Virtual `metadata/` entries inside `<db>-head.cdb` are written to temporary virtual paths, synced, and published by atomic rename.
 - Table storage is addressed by immutable UUID rather than SQL name, so `RENAME TABLE` updates metadata without moving or locking table data directories.
 - Every `CHANGE TABLE` checks that the table's UUID and metadata revision still match what it prepared. If another <Tooltip headline="DDL (Data Definition Language)" tip="Schema-modifying SQL statements such as CREATE, CHANGE TABLE, RENAME TABLE, and DROP.">DDL</Tooltip> changed the table while an `INSERT` was writing to it, the `INSERT` fails with `CONCURRENT_DDL` (`1108`) and can be retried safely.
 - A background merge started under an older metadata revision is discarded instead of published if the table's schema or TTL rules changed while the merge ran.

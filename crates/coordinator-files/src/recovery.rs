@@ -31,6 +31,7 @@ enum Operation {
     SetLen(String, u64),
     MoveDir(String, String),
     FinishMove(String),
+    AssignOwner(String, String),
 }
 
 #[derive(Debug, Default)]
@@ -506,6 +507,17 @@ impl FileStore for RecoveryFiles {
         self.record(Operation::FinishMove(dir.to_string()));
         Ok(())
     }
+    fn assign_path_owner(&self, path: &str, db_prefix: &str) -> Result<()> {
+        self.inner.assign_path_owner(path, db_prefix)?;
+        self.record(Operation::AssignOwner(
+            path.to_string(),
+            db_prefix.to_string(),
+        ));
+        Ok(())
+    }
+    fn path_owner(&self, path: &str) -> Option<String> {
+        self.inner.path_owner(path)
+    }
 }
 
 /** Apply every committed group in `(after_ns, at_ns]` to a restored base image. */
@@ -609,6 +621,11 @@ fn apply_operation(files: &dyn FileStore, reader: &mut Reader<'_>) -> Result<()>
             files.move_dir_to_disk(&disk, &dir)?;
         }
         12 => files.finish_move(&reader.string()?)?,
+        13 => {
+            let path = reader.string()?;
+            let db_prefix = reader.string()?;
+            files.assign_path_owner(&path, &db_prefix)?;
+        }
         kind => {
             return Err(Error::new(
                 ErrorCode::FormatError,
@@ -643,6 +660,7 @@ fn write_operation(out: &mut Vec<u8>, operation: &Operation) {
         }
         Operation::MoveDir(disk, dir) => write_pair_operation(out, 11, disk, dir),
         Operation::FinishMove(dir) => write_path_operation(out, 12, dir),
+        Operation::AssignOwner(path, db_prefix) => write_pair_operation(out, 13, path, db_prefix),
     }
 }
 

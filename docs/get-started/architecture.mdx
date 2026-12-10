@@ -23,7 +23,7 @@ CoordinatorDB is a strongly typed columnar SQL database written in Rust and ship
 ```mermaid
 flowchart TD
     accTitle: CoordinatorDB single-binary architecture
-    accDescr: CLI, Playground, and HTTP clients connect to coordinator-db serve over native TCP or loopback HTTP. Queries pass through users.xml auth and RBAC, static SQL binding and planning, and multi-threaded columnar block execution backed by MergeColumns disk parts and Memory snapshots stored inside segmented data-1.cdb, data-2.cdb container files, with temporary scratch files in the OS temp directory and an optional recovery journal.
+    accDescr: CLI, Playground, and HTTP clients connect to coordinator-db serve over native TCP or loopback HTTP. Queries pass through users.xml auth and RBAC, static SQL binding and planning, and multi-threaded columnar block execution backed by MergeColumns disk parts and Memory snapshots stored inside per-database <db>-head.cdb and <db>-data-N.cdb container files, with temporary scratch files in the OS temp directory and an optional recovery journal.
     CLI["CLI Console and Batch<br/>Native TCP (:24700, optional TLS)"] --> Server["coordinator-db serve"]
     Play["Browser Playground (/play)<br/>HTTP + WebSocket PTY"] --> Server
     HTTP["HTTP API (/)<br/>Loopback HTTP/1.1 (:24702)"] --> Server
@@ -32,7 +32,7 @@ flowchart TD
     Planner --> Exec["Columnar Block Execution<br/>Parallel workers + Memory Tracker + Disk Spilling"]
     Exec --> MC["MergeColumns Engine<br/>Immutable sorted parts + codecs + TTL"]
     Exec --> Mem["Memory Engine<br/>In-RAM blocks + durable snapshots + UNIQUE/FK"]
-    MC --> Disk[("ContainerStore (data-1.cdb, data-2.cdb, ...)<br/>A/B superblocks + WAL + flock on data-1.cdb")]
+    MC --> Disk[("ContainerStore (<db>-head.cdb + <db>-data-N.cdb)<br/>A/B superblocks + WAL + flock on system-head.cdb")]
     Mem --> Disk
 ```
 
@@ -42,11 +42,11 @@ flowchart TD
 
 Query execution processes typed <Tooltip headline="Execution block" tip="A bounded batch of rows held in columnar memory buffers so operators share column arrays without row-by-row boxing.">column blocks</Tooltip> rather than row objects between operators. Work runs across parallel worker threads (`max_workers`), and large sorts or aggregations can spill to disk when they hit `max_sort_memory` or `max_group_by_memory`. Every column, operator, and function call is statically type-checked at bind time before execution starts, and columns reject `NULL` unless explicitly wrapped in `Nullable(T)`.
 
-Every `SELECT` pins an immutable <Tooltip headline="Snapshot" tip="A point-in-time view of the catalog and active table versions pinned when a statement begins so concurrent writes, merges, and drops cannot interfere with running reads.">snapshot</Tooltip> of active parts or memory blocks for its entire run. On disk, `DatabaseDir` stores both catalog metadata and table data inside segmented container files (`data-1.cdb`, `data-2.cdb`, and so on, rolling over at 1 GiB by default) managed by `ContainerStore`. `ContainerStore` coordinates crash safety through alternating A/B superblocks plus a <Tooltip headline="WAL (Write-Ahead Log)" tip="An append-only crash-recovery log that records container mutations before they become visible, ensuring atomic recovery after an unexpected shutdown.">write-ahead log (WAL)</Tooltip>, while the server holds an exclusive OS <Tooltip headline="flock" tip="An operating-system advisory file lock held directly on data-1.cdb so only one CoordinatorDB process can open a given data directory at a time.">`flock`</Tooltip> on `data-1.cdb` to prevent two processes from opening the same database directory at once. Inside those container segments, CoordinatorDB maintains a virtual directory tree with canonical SQL definitions under `metadata/` and UUID-addressed table data under `store/<uuid-prefix>/<uuid>/`.
+Every `SELECT` pins an immutable <Tooltip headline="Snapshot" tip="A point-in-time view of the catalog and active table versions pinned when a statement begins so concurrent writes, merges, and drops cannot interfere with running reads.">snapshot</Tooltip> of active parts or memory blocks for its entire run. On disk, `DatabaseDir` separates each SQL database into an unbounded `<db>-head.cdb` file (catalog metadata, A/B superblocks, checkpoint, and WAL) and lazily created rolling `<db>-data-N.cdb` table data segments (1 GiB by default) managed by `ContainerStore`. `ContainerStore` coordinates crash safety through alternating A/B superblocks plus a <Tooltip headline="WAL (Write-Ahead Log)" tip="An append-only crash-recovery log that records container mutations before they become visible, ensuring atomic recovery after an unexpected shutdown.">write-ahead log (WAL)</Tooltip>, while the server holds an exclusive OS <Tooltip headline="flock" tip="An operating-system advisory file lock held directly on system-head.cdb so only one CoordinatorDB process can open a given data directory at a time.">`flock`</Tooltip> on `system-head.cdb` to prevent two processes from opening the same database directory at once. Inside those container files, CoordinatorDB maintains a virtual directory tree with canonical SQL definitions under `metadata/` and UUID-addressed table data under `store/<uuid-prefix>/<uuid>/`.
 
 Temporary scratch files and Playground working directories live in the OS temp directory rather than inside the data directory. Physical point-in-time recovery logging (`<recovery_journal>`) is opt-in and disabled by default; when enabled, it writes a separate recovery journal stream for offline <Tooltip headline="PITR (Point-In-Time Recovery)" tip="Replays the opt-in physical recovery journal on top of an offline backup to recover the database to an exact past timestamp.">PITR</Tooltip> restore.
 
-Memory is accounted hierarchically against `max_query_memory` and `<max_server_memory>`. That tracking covers query buffers, hash tables, sort runs, part metadata caches (`<part_cache_bytes>`), and optional uncompressed block caches (`<uncompressed_cache_bytes>`).
+Memory is accounted hierarchically against `max_query_memory` and `<limits><max_server_memory>`. That tracking covers query buffers, hash tables, sort runs, part metadata caches (`<cache><part_cache_size>`), and optional uncompressed block caches (`<cache><uncompressed_cache_size>`).
 
 ## Choosing a table engine
 

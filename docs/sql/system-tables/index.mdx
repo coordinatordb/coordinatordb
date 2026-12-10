@@ -16,7 +16,7 @@ related:
 
 # System Tables Overview
 
-The `system` database provides 13 read-only virtual tables that report live catalog metadata, storage layout, running queries, client connections, built-in formats and functions, mutations, and error counters, plus the persistent `MergeColumns` log table [`system.client_history`](./client-history.mdx) (enabled by default). You query all of them with standard SQL `SELECT` statements.
+The `system` database provides 14 read-only virtual tables that report live catalog metadata, storage layout, cluster nodes, running queries, client connections, built-in formats and functions, mutations, and error counters, plus the persistent `MergeColumns` log table [`system.client_history`](./client-history.mdx) (enabled by default). You query all of them with standard SQL `SELECT` statements.
 
 ## All system tables
 
@@ -29,6 +29,7 @@ The `system` database provides 13 read-only virtual tables that report live cata
 | [`system.data_parts`](./data-parts.mdx) | `SystemParts` | `database_name`, `table_name` | Active and inactive `MergeColumns` parts, row/byte counts, marks, TTL bounds, and delete masks. |
 | [`system.database_catalog`](./database-catalog.mdx) | `SystemDatabases` | `object_name` (`database_name`) | Persistent databases, UUIDs, engines, and metadata paths. |
 | [`system.errors`](./errors.mdx) | `SystemErrors` | `error_name` | Process-local error code counters, last error messages, and optional stack traces. |
+| [`system.nodes`](./nodes.mdx) | `SystemNodes` | None | Configured cluster nodes, shards, replicas, live health status, and disk capacity. |
 | [`system.placement_policies`](./placement-policies.mdx) | `SystemStoragePolicies` | `placement_policy` | Configured storage placement policies, volumes, and ordered disk lists. |
 | [`system.running_queries`](./running-queries.mdx) | `SystemProcesses` | `query_id` | Live snapshot of currently executing queries, elapsed time, memory, progress, and settings. |
 | [`system.source_functions`](./source-functions.mdx) | `SystemTableFunctions` | `function_name` | Built-in table functions and read-only availability. |
@@ -86,7 +87,7 @@ LIMIT 5;
 
 > Both the `system` database name and every `system.*` table name are lowercase and case-sensitive. Querying `SYSTEM.table_catalog` or `system.TABLE_CATALOG` fails with `UNKNOWN_DATABASE` or `UNKNOWN_TABLE`.
 
-> The 13 virtual system tables are strictly read-only, so `INSERT`, `UPDATE`, `DELETE`, `DROP`, `TRUNCATE`, `RENAME`, and `CHANGE TABLE` against them are rejected. By contrast, `system.client_history` is a persistent `MergeColumns` log table and supports `TRUNCATE TABLE`, `DROP TABLE`, `CHANGE TABLE ... MODIFY TTL`, and `SYSTEM FLUSH LOGS`.
+> The 14 virtual system tables are strictly read-only, so `INSERT`, `UPDATE`, `DELETE`, `DROP`, `TRUNCATE`, `RENAME`, and `CHANGE TABLE` against them are rejected. By contrast, `system.client_history` is a persistent `MergeColumns` log table and supports `TRUNCATE TABLE`, `DROP TABLE`, `CHANGE TABLE ... MODIFY TTL`, and `SYSTEM FLUSH LOGS`.
 
 - Filter on key columns when querying catalog and storage tables such as `system.table_catalog`, `system.column_catalog`, `system.data_parts`, or `system.table_changes`. Including `WHERE database_name = '...' AND table_name = '...'` (or `object_name = '...'`) lets CoordinatorDB inspect only matching objects instead of scanning every table on disk.
 - Select only the columns you need. Expensive fields, such as part file sizes in `system.column_catalog` and `system.data_parts` or native symbol resolution in `system.errors`, are computed lazily only when referenced in the query.

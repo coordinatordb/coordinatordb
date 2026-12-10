@@ -31,7 +31,7 @@ Before decoding full rows, scans prune data in three layers: sparse primary-key 
 | Read fewer rows and granules | Match `ORDER BY` prefix to frequent filters; add `minmax`, `set`, or `bloom_filter` indexes; add `PROJECTION`s for alternate sort or rollups. | [Schema Design and Indexing Best Practices](./indexing.mdx) |
 | Shrink disk I/O and cache footprint | Use `LowCardinality(String)` for repeated labels, choose narrow numeric types, and apply column `CODEC(...)` transforms (`Delta`, `DoubleDelta`, `Gorilla`, `T64` + `LZ4`/`ZSTD`). | [Schema Design and Indexing Best Practices](./indexing.mdx) |
 | Prevent OOM on huge sorts or `GROUP BY` | Set `max_sort_memory` and `max_group_by_memory` so large sorts and aggregations spill incrementally to disk. | [External Disk Spilling](./external-spilling.mdx) |
-| Speed up repeated hot reads | Size `<part_cache_bytes>` for part metadata and search blocks; enable `<uncompressed_cache_bytes>` for hot point/range lookups. | [Memory Limits and Caching](./memory-and-spilling.mdx) |
+| Speed up repeated hot reads | Size `<cache><part_cache_size>` for part metadata and search blocks; enable `<cache><uncompressed_cache_size>` for hot point/range lookups. | [Memory Limits and Caching](./memory-and-spilling.mdx) |
 | Verify pruning and search paths | Inspect `EXPLAIN SELECT ...` for granule reduction, projection usage, and vector/BM25 candidate statistics. | [Reading EXPLAIN Output](./explain.mdx) |
 | Keep ingest fast and part count low | Batch inserts (tens of thousands to ~1M rows per `INSERT`, up to `max_insert_batch_rows = 1,048,449`) instead of one row per statement; use binary or streaming formats (`parquet`, `arrow_stream`, `binary_rows`). | [Insert Overview](../../data/insert.mdx) |
 

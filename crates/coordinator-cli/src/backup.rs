@@ -1,10 +1,9 @@
-/*! Consistent offline base backups and physical point-in-time restore over segmented `data-N.cdb` files. */
+/*! Consistent offline base backups and physical point-in-time restore over per-database `<db>-head.cdb` and `<db>-data-N.cdb` files. */
 
 use crate::{CliResult, config, server};
 use coordinator::{EngineConfig, Error, ErrorCode};
 use coordinator_files::{
-    ContainerConfig, ContainerStore, DEFAULT_MAX_SEGMENT_SIZE, DatabaseDir, DiskRegistry,
-    FileStore, PRIMARY_DB_FILE, StorageConfig, parse_segment_file_name,
+    DatabaseDir, DiskRegistry, FileStore, PRIMARY_DB_FILE, StorageConfig, is_container_file_name,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAGIC: &str = "CDBBACKUP2\n";
 
-/** Write a consistent base image by checkpointing and copying every `data-N.cdb` segment. */
+/** Write a consistent base image by checkpointing and copying every `<db>-head.cdb` and `<db>-data-N.cdb` file. */
 pub(crate) fn backup(
     database: &Path,
     destination: &Path,
@@ -159,7 +158,7 @@ pub(crate) fn restore(
 fn open_store(
     database: &Path,
     storage: &StorageConfig,
-) -> CliResult<(Arc<DatabaseDir>, Vec<ContainerStore>, Arc<dyn FileStore>)> {
+) -> CliResult<(Arc<DatabaseDir>, Vec<Arc<DatabaseDir>>, Arc<dyn FileStore>)> {
     storage.validate()?;
     let owner = Arc::new(DatabaseDir::open(database)?);
     let mut additional = std::collections::BTreeMap::new();
@@ -168,16 +167,9 @@ fn open_store(
     for disk in &storage.disks {
         std::fs::create_dir_all(&disk.path)?;
         disk_paths.insert(disk.name.clone(), disk.path.clone());
-        let container = ContainerStore::open(
-            &disk.path,
-            ContainerConfig {
-                max_segment_size: DEFAULT_MAX_SEGMENT_SIZE,
-            },
-            Arc::clone(owner.snapshots()),
-            Arc::clone(owner.caches()),
-        )?;
-        extra_containers.push(container.clone());
-        additional.insert(disk.name.clone(), Arc::new(container) as Arc<dyn FileStore>);
+        let dir = Arc::new(DatabaseDir::open(&disk.path)?);
+        extra_containers.push(Arc::clone(&dir));
+        additional.insert(disk.name.clone(), dir as Arc<dyn FileStore>);
     }
     let files = DiskRegistry::new(owner.clone() as Arc<dyn FileStore>, additional)?
         .with_disk_paths(database.to_path_buf(), disk_paths)
@@ -186,7 +178,7 @@ fn open_store(
     Ok((owner, extra_containers, Arc::new(files)))
 }
 
-/** Copy every `data-N.cdb` segment file from `source` to `destination`. */
+/** Copy every `<db>-head.cdb` and `<db>-data-N.cdb` file from `source` to `destination`. */
 fn copy_segments(source: &Path, destination: &Path) -> CliResult<()> {
     if !source.exists() {
         return Err(Error::new(
@@ -201,7 +193,7 @@ fn copy_segments(source: &Path, destination: &Path) -> CliResult<()> {
         let Some(name) = entry.file_name().into_string().ok() else {
             continue;
         };
-        if parse_segment_file_name(&name).is_none() {
+        if !is_container_file_name(&name) {
             continue;
         }
         let source_path = entry.path();
@@ -240,7 +232,7 @@ fn now_ns() -> u64 {
 /** Load an optional server configuration and select its storage policies. */
 pub(crate) fn storage(path: Option<&Path>) -> CliResult<StorageConfig> {
     match path {
-        Some(path) => Ok(config::load(path)?.storage),
+        Some(path) => Ok(config::load(path)?.storage.layout),
         None => Ok(StorageConfig::default()),
     }
 }
@@ -251,7 +243,7 @@ pub(crate) fn database(path: Option<PathBuf>, config: Option<&Path>) -> CliResul
         return Ok(path);
     }
     if let Some(config) = config
-        && let Some(dir) = config::load(config)?.data_dir
+        && let Some(dir) = config::load(config)?.storage.data_dir
     {
         return Ok(dir);
     }

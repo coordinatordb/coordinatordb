@@ -12,6 +12,7 @@
  */
 
 use crate::CliResult;
+use crate::cluster_transport::ConnectionLocalExecutor;
 use crate::connections::{
     ConnectionGuard, Connections, QueryGuard, http_client_info, unix_seconds,
 };
@@ -39,8 +40,10 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use coordinator::{
     ClientInfo, Connection, Error, ErrorCode, ErrorQueryContext, QueryCancellation, ServerContext,
 };
+use coordinator_cluster::{NodeCoordinator, StreamingInsertTarget, is_transport_error};
+use coordinator_fileformat::options::FormatOptions;
 use coordinator_output::{FnBatchSource, Format, OwnedBatch, Style, schema};
-use coordinator_sql::{StatementPrefix, parse, parse_statement_prefix};
+use coordinator_sql::{Statement, StatementPrefix, parse, parse_statement_prefix};
 use futures_util::{StreamExt, stream};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener};
@@ -233,6 +236,7 @@ struct HttpState {
     connections: Arc<Connections>,
     admission: Admission,
     workers: Arc<HttpWorkerPool>,
+    nodes: Option<Arc<NodeCoordinator>>,
     playground: Arc<PlaygroundManager>,
     local: SocketAddr,
 }
@@ -271,6 +275,7 @@ impl HttpServer {
         connections: Arc<Connections>,
         admission: Admission,
         context: Arc<ServerContext>,
+        nodes: Option<Arc<NodeCoordinator>>,
         playground_sessions: Arc<PlaygroundManager>,
         playground_enabled: bool,
     ) -> CliResult<Self> {
@@ -306,6 +311,7 @@ impl HttpServer {
                         connections,
                         admission,
                         workers,
+                        nodes,
                         playground: playground_sessions,
                         local,
                     });
@@ -1273,14 +1279,16 @@ fn run_worker(job: WorkerJob, db: &mut Connection) {
         return;
     }
     db.begin_query(id, client, cancellation.clone());
+    let nodes = state.nodes.as_deref();
     let outcome = match work {
         RequestWork::Query {
             sql: _,
             prefix,
             read_only,
-        } => execute_query(db, prefix, read_only, &output),
+        } => execute_query(db, nodes, prefix, read_only, &output),
         RequestWork::Insert { prefix, format } => execute_insert(
             db,
+            nodes,
             &prefix,
             &format,
             input.expect("formatted INSERT has an input channel"),
@@ -1303,10 +1311,59 @@ fn run_worker(job: WorkerJob, db: &mut Connection) {
 /** Stream one query through the shared output renderer. */
 fn execute_query(
     db: &mut Connection,
+    nodes: Option<&NodeCoordinator>,
     prefix: Option<StatementPrefix>,
     read_only: bool,
     output: &async_mpsc::Sender<OutputEvent>,
 ) -> coordinator::Result<WorkerSuccess> {
+    if let Some(nodes) = nodes
+        && let Some(StatementPrefix::Statement {
+            ref statement,
+            ref source,
+            ref output_format,
+            ..
+        }) = prefix
+    {
+        let read_allowed = matches!(
+            statement,
+            Statement::Select(_)
+                | Statement::ShowTables(_)
+                | Statement::ShowDatabases(_)
+                | Statement::ShowCreate(_)
+                | Statement::Describe(_)
+                | Statement::Exists(_)
+                | Statement::Explain(_)
+        );
+        let mut local_exec = ConnectionLocalExecutor::new(db);
+        if (!read_only || read_allowed) && !nodes.is_local_only_query(&local_exec, source) {
+            let result = nodes.execute_query(&mut local_exec, source, &[])?;
+            let format = output_format
+                .as_deref()
+                .map(Format::resolve)
+                .transpose()?
+                .unwrap_or(Format::TSV);
+            let columns = schema(&result.columns, &result.types);
+            let mut batch = Some(OwnedBatch {
+                first_row: 0,
+                rows: result.rows,
+            });
+            let mut batch_source = FnBatchSource::new(columns, || Ok(batch.take()));
+            let sink = ChannelSink::new(output.clone(), format.content_type());
+            let mut out = io::BufWriter::with_capacity(HTTP_CHUNK_BYTES, sink);
+            let rendered = coordinator_output::render(
+                &mut batch_source,
+                format,
+                Style::Plain,
+                &FormatOptions::default(),
+                &mut out,
+            )?;
+            return Ok(WorkerSuccess::finish(
+                rendered.rows,
+                format.content_type(),
+                out,
+            ));
+        }
+    }
     let mut query = db.query_stream_prefix(prefix, read_only)?;
     let metadata = query.metadata().clone();
     let format = metadata
@@ -1354,14 +1411,62 @@ fn execute_query(
 /** Consume formatted input and publish it through the existing batch API. */
 fn execute_insert(
     db: &mut Connection,
+    nodes: Option<&NodeCoordinator>,
     prefix: &str,
     format: &str,
     mut input: async_mpsc::Receiver<InputEvent>,
     cancellation: &QueryCancellation,
 ) -> coordinator::Result<WorkerSuccess> {
+    if let Some(nodes) = nodes {
+        let mut local_exec = ConnectionLocalExecutor::new(db);
+        match nodes.begin_streaming_insert(&mut local_exec, prefix, format, &[])? {
+            StreamingInsertTarget::Remote { member, mut stream } => {
+                let mut total_bytes = 0u64;
+                loop {
+                    if cancellation.is_cancelled() {
+                        return Err(cancelled_error());
+                    }
+                    match input.blocking_recv() {
+                        Some(InputEvent::Data(data)) => {
+                            total_bytes = total_bytes.saturating_add(data.len() as u64);
+                            if let Err(err) = stream.send_chunk(&data) {
+                                if is_transport_error(&err) {
+                                    nodes.mark_remote_offline(&member, &err);
+                                }
+                                return Err(err);
+                            }
+                        }
+                        Some(InputEvent::End) => {
+                            return match stream.finish() {
+                                Ok(()) => {
+                                    nodes.note_remote_written_bytes(&member, total_bytes);
+                                    Ok(WorkerSuccess {
+                                        rows: 0,
+                                        content_type: Format::TSV.content_type(),
+                                        tail: Bytes::new(),
+                                    })
+                                }
+                                Err(err) => {
+                                    if is_transport_error(&err) {
+                                        nodes.mark_remote_offline(&member, &err);
+                                    }
+                                    Err(err)
+                                }
+                            };
+                        }
+                        Some(InputEvent::Failed(error)) => return Err(error),
+                        None => return Err(cancelled_error()),
+                    }
+                }
+            }
+            StreamingInsertTarget::Local => {}
+        }
+    }
     let result = insert_inner(db, prefix, format, &mut input, cancellation);
     if result.is_err() {
         db.abort_batch();
+    } else if let Some(nodes) = nodes {
+        nodes.note_local_written_bytes(4096);
     }
     result?;
     Ok(WorkerSuccess {

@@ -38,21 +38,35 @@ Define a fast NVMe disk (`fast_nvme`) for fresh writes and a cold HDD (`cold_hdd
 
 ```xml
 <coordinator>
-  <data_dir>data</data_dir>
-
-  <storage_configuration>
+  <storage>
+    <data_dir>data</data_dir>
     <disks>
-      <fast_nvme><path>/mnt/nvme/coordinator</path></fast_nvme>
-      <cold_hdd><path>/mnt/hdd/coordinator</path></cold_hdd>
+      <disk>
+        <name>fast_nvme</name>
+        <path>/mnt/nvme/coordinator</path>
+      </disk>
+      <disk>
+        <name>cold_hdd</name>
+        <path>/mnt/hdd/coordinator</path>
+      </disk>
     </disks>
     <volumes>
-      <hot_volume><disk>fast_nvme</disk></hot_volume>
-      <cold_volume><disk>cold_hdd</disk></cold_volume>
+      <volume>
+        <name>hot_volume</name>
+        <disk>fast_nvme</disk>
+      </volume>
+      <volume>
+        <name>cold_volume</name>
+        <disk>cold_hdd</disk>
+      </volume>
     </volumes>
     <policies>
-      <hot_policy><volume>hot_volume</volume></hot_policy>
+      <policy>
+        <name>hot_policy</name>
+        <volume>hot_volume</volume>
+      </policy>
     </policies>
-  </storage_configuration>
+  </storage>
 </coordinator>
 ```
 
@@ -126,7 +140,7 @@ ORDER BY data_part_name;
 ```
 
 ::: warning Backing up multi-disk deployments
-When `<storage_configuration>` spans multiple disks, always pass `--config config.xml` to `coordinator-db backup` and `coordinator-db restore` so every disk's `data-N.cdb` container segments are checkpointed together.
+When `<storage>` spans multiple disks, always pass `--config config.xml` to `coordinator-db backup` and `coordinator-db restore` so every disk's `data-N.cdb` container segments are checkpointed together.
 :::
 
 ## Next steps

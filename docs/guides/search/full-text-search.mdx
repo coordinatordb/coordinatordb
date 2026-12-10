@@ -97,7 +97,7 @@ Before scoring individual parts, CoordinatorDB aggregates document counts, token
 
 The inverted index stores term postings, compact numeric term IDs, document lengths, and row IDs without duplicating the source document text. Independent worker threads score matching row IDs per block, apply residual `WHERE` filters, and pick the global top `N` rows before reading non-search columns (`title`, `body`, and so on) from disk.
 
-Loaded full-text index blocks stay in the search-index partition of the per-database part cache (bounded independently by `<part_cache_bytes>`) so large inverted indexes are not evicted by small part metadata entries. If a part has a pending deletion mask or a missing, stale, or corrupt full-text block, CoordinatorDB builds a temporary exact index over the affected range so results remain accurate.
+Loaded full-text index blocks stay in the search-index partition of the per-database part cache (bounded independently by `<cache><part_cache_size>`) so large inverted indexes are not evicted by small part metadata entries. If a part has a pending deletion mask or a missing, stale, or corrupt full-text block, CoordinatorDB builds a temporary exact index over the affected range so results remain accurate.
 
 ## Verifying execution with `EXPLAIN`
 

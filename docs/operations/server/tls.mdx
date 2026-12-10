@@ -15,22 +15,23 @@ related:
 
 # Native TCP TLS
 
-Enable `<tls>` in `config.xml` to encrypt all native TCP connections (protocol version 12) before the `HELLO` handshake so passwords and SQL never cross the wire in plaintext.
+Enable `<native><tls>` in `config.xml` to encrypt all native TCP connections before the `HELLO` handshake so passwords and SQL never cross the wire in plaintext.
 
 ## Server configuration
 
-Add a `<tls>` section inside `<coordinator>` in `config.xml`:
+Add a `<tls>` section inside `<native>` in `config.xml`:
 
 ```xml
 <coordinator>
-  <host>0.0.0.0</host>
-  <port>24700</port>
-
-  <tls>
-    <enabled>true</enabled>
-    <certificate>certs/server-cert.pem</certificate>
-    <private_key>certs/server-key.pem</private_key>
-  </tls>
+  <native>
+    <host>0.0.0.0</host>
+    <port>24700</port>
+    <tls>
+      <enabled>true</enabled>
+      <certificate>certs/server-cert.pem</certificate>
+      <private_key>certs/server-key.pem</private_key>
+    </tls>
+  </native>
 </coordinator>
 ```
 

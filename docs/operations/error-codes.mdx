@@ -134,7 +134,7 @@ This page lists all 117 permanent CoordinatorDB numeric error codes across categ
 | Code | Name | Meaning |
 |---:|---|---|
 | `3000` | `IO_ERROR` | Filesystem read/write, directory creation, socket communication, or TLS transport I/O failed. |
-| `3002` | `DATABASE_IN_USE` | Another process already holds the exclusive OS lock on `data-1.cdb` in the data directory. |
+| `3002` | `DATABASE_IN_USE` | Another process already holds the exclusive OS lock on `system-head.cdb` in the data directory. |
 
   </Accordion>
 
@@ -158,7 +158,7 @@ This page lists all 117 permanent CoordinatorDB numeric error codes across categ
 | `5002` | `CONFIGURATION_ERROR` | Invalid CLI arguments, connection string, `config.xml`, `users.xml`, or TLS certificate/key configuration. |
 | `5003` | `RESPONSE_TOO_LARGE` | A native query result set or error text exceeded the negotiated `<max_message_size>` frame limit. |
 | `5004` | `INTERNAL_ERROR` | An internal engine invariant failed (a bug, never a user mistake). |
-| `5006` | `REQUEST_TOO_LARGE` | A native request frame exceeded `<max_message_size>`, or a Playground upload exceeded `<max_playground_file_size>`. |
+| `5006` | `REQUEST_TOO_LARGE` | A native request frame exceeded `<native><max_message_size>`, or a Playground upload exceeded `<http><playground><max_upload_size>`. |
 | `5007` | `AUTHENTICATION_REQUIRED` | An HTTP request or native `HELLO` omitted required credentials when `users.xml` is active. |
 | `5008` | `AUTHENTICATION_FAILED` | HTTP Basic or native credentials were malformed, named an unknown user, or provided the wrong password. |
 

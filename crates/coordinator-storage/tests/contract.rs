@@ -316,10 +316,9 @@ fn a_table_joins_once_and_hears_the_statement() {
     session.abort_statement();
     assert!(log.take().is_empty());
     assert!(!session.has_participants());
-    assert_eq!(
-        session.take_maintenance(),
-        [10],
-        "what a failed statement published may want a merge"
+    assert!(
+        session.take_maintenance().is_empty(),
+        "already drained maintenance for the rolled-back statement"
     );
 }
 

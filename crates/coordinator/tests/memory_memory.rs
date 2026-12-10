@@ -107,9 +107,9 @@ fn a_table_holds_its_columns_compaction_frees_removed_rows_and_drop_frees_all() 
         run(&mut db, &format!("INSERT INTO m VALUES {values}"));
     }
     let full = LIVE.load(Ordering::Relaxed);
-    // `k` takes 8 bytes a row, `s` its bytes ('value ' and 1 to 4 digits) and an end of 8.
+    // `k` takes 8 bytes a row, `s` its bytes ('value ' and 1 to 4 digits) and a 4-byte `u32` end offset.
     let columns = ROWS * 8
-        + ROWS * 8
+        + ROWS * 4
         + (0..ROWS)
             .map(|n| 6 + (n % 10_000).to_string().len() as u64)
             .sum::<u64>();

@@ -58,15 +58,15 @@ SETTINGS max_query_time = 30;
 </ParamField>
 
 <ParamField name="max_query_time" type="integer seconds (>= 0)" default={0}>
-  Statement execution deadline in seconds (`0` disables timeout). Exceeding it raises `TIMEOUT_EXCEEDED` (`6005`). Server default comes from `<max_query_time>` in `config.xml`.
+  Statement execution deadline in seconds (`0` disables timeout). Exceeding it raises `TIMEOUT_EXCEEDED` (`6005`). Server default comes from `<limits><max_query_time_sec>` in `config.xml`.
 </ParamField>
 
 <ParamField name="max_sort_memory" type="integer bytes (>= 0)" default={0}>
-  Memory threshold at which `ORDER BY` spills sorted runs to the OS temporary directory (`coordinatordb-tmp-<hash>`). `0` keeps sorts in memory. Server default comes from `<max_sort_memory>`.
+  Memory threshold at which `ORDER BY` spills sorted runs to the OS temporary directory (`coordinatordb-tmp-<hash>`). `0` keeps sorts in memory. Server default comes from `<limits><max_sort_memory>`.
 </ParamField>
 
 <ParamField name="max_group_by_memory" type="integer bytes (>= 0)" default={0}>
-  Memory threshold at which `GROUP BY` spills hash partitions to the OS temporary directory (`coordinatordb-tmp-<hash>`). `0` keeps aggregations in memory. Server default comes from `<max_group_by_memory>`.
+  Memory threshold at which `GROUP BY` spills hash partitions to the OS temporary directory (`coordinatordb-tmp-<hash>`). `0` keeps aggregations in memory. Server default comes from `<limits><max_group_by_memory>`.
 </ParamField>
 
 <ParamField name="merge_min_rows_per_task" type="integer (>= 1)" default={16384}>

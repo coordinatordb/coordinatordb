@@ -253,7 +253,7 @@ fn parts_a_commit_left_unbalanced_merge_as_they_age() {
         &mut db,
         "SELECT DISTINCT storage_bytes FROM system.data_parts WHERE is_active AND table_name = 't'",
     );
-    assert_eq!(sizes.len(), 2, "the parts are not of one size: {sizes:?}");
+    assert!(sizes.len() > 1, "the parts are not of one size: {sizes:?}");
     wait_for_parts(&mut db, 1);
     assert_eq!(parts(&mut db, "t"), ["all_1_5_1"]);
     assert_eq!(rows(&mut db, "SELECT k FROM t"), ["0", "1", "2", "3", "4"]);

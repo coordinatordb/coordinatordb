@@ -52,22 +52,22 @@ Example startup output:
 |---|---|---|---|
 | Session state (`USE`, `SET`, temp tables) | Stateful per connection | Stateless (reset before every request) | Stateful per browser tab (backed by a real `coordinator-db client` PTY) |
 | Bind addresses | Any interface or loopback | Loopback only (`127.0.0.1`, `::1`, `localhost`) | Served on the HTTP listener |
-| Encryption | Built-in native TLS (`<tls>`) | Place behind an HTTPS reverse proxy | Place behind an HTTPS reverse proxy |
+| Encryption | Built-in native TLS (`<native><tls>`) | Place behind an HTTPS reverse proxy | Place behind an HTTPS reverse proxy |
 | Authentication | Native `HELLO` v12 credentials | HTTP Basic `Authorization` header | HTTP Basic + user-bound `HttpOnly` WebSocket cookie |
 | Streaming inserts | Bounded native `INSERT` frames | Chunked HTTP `POST` body | Streamed file upload + native `import` |
-| Can be disabled | Always active | `<http><enabled>false</enabled></http>` | `<http><playground_enabled>false</playground_enabled></http>` |
+| Can be disabled | Always active | `<http><enabled>false</enabled></http>` | `<http><playground><enabled>false</enabled></playground></http>` |
 
 ## How sessions and workers share state
 
 ```mermaid
 flowchart TD
     accTitle: Architecture of coordinator-db serve listeners and shared state
-    accDescr: Native TCP clients connect to port 24700 with optional TLS and dedicated stateful session threads. HTTP clients reach loopback port 24702 directly or through an HTTPS reverse proxy and run on a stateless worker pool. Browser Playground tabs connect over WebSocket to /play, which spawns a coordinator-db client PTY connected to the local native TCP listener. All listeners share one catalog, storage layer, cache pool, memory tracker, and background maintenance pool under an exclusive OS flock on data-1.cdb.
+    accDescr: Native TCP clients connect to port 24700 with optional TLS and dedicated stateful session threads. HTTP clients reach loopback port 24702 directly or through an HTTPS reverse proxy and run on a stateless worker pool. Browser Playground tabs connect over WebSocket to /play, which spawns a coordinator-db client PTY connected to the local native TCP listener. All listeners share one catalog, storage layer, cache pool, memory tracker, and background maintenance pool under an exclusive OS flock on system-head.cdb.
     TcpClient("CLI / Native client") -->|"TCP (+ optional TLS)<br/>:24700"| TcpListener("Native TCP listener<br/>1 stateful thread per client")
     Browser("Browser tab") -->|"WebSocket<br/>:24702/play"| Pty("Playground PTY<br/>coordinator-db client --tcp")
     Pty -->|"Local TCP"| TcpListener
     HttpClient("HTTP client /<br/>HTTPS reverse proxy") -->|"Loopback HTTP<br/>:24702/"| HttpPool("HTTP SQL worker pool<br/>Stateless, reset per request<br/>64 KiB streaming buffers")
-    subgraph Core["Single coordinator-db serve process (exclusive flock on data-1.cdb)"]
+    subgraph Core["Single coordinator-db serve process (exclusive flock on system-head.cdb)"]
         direction LR
         Catalog("Catalog &<br/>snapshot pins")
         Storage("MergeColumns &<br/>Memory storage")
@@ -78,7 +78,7 @@ flowchart TD
     HttpPool --> Core
 ```
 
-At startup, the server opens the data directory once, acquires an exclusive OS `flock` on `data-1.cdb`, runs crash recovery, and shares the catalog, storage layer, caches, and maintenance pool across every connection.
+At startup, the server opens the data directory once, acquires an exclusive OS `flock` on `system-head.cdb`, runs crash recovery, and shares the catalog, storage layer, caches, and maintenance pool across every connection.
 
 Each accepted native TCP client gets its own OS thread and keeps its selected database, `SET` overrides, and temporary tables until the socket closes.
 

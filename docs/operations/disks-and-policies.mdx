@@ -28,28 +28,45 @@ CoordinatorDB can spread `MergeColumns` <Tooltip headline="Data part" tip="A log
 
 > The `default` disk, `default` volume, and `default` policy always exist implicitly and do not need to be declared in `config.xml`. All configured disks share the same database caches and snapshot pins.
 
-## Configuring `<storage_configuration>`
+## Configuring `<storage>`
 
-Add a `<storage_configuration>` block inside `<coordinator>` in `config.xml`. Relative disk paths resolve against the directory containing `config.xml`.
+Add disks, volumes, and policies inside `<storage>` in `config.xml`. Relative disk paths resolve against the directory containing `config.xml`.
 
 ```xml
 <coordinator>
-  <data_dir>data</data_dir>
-
-  <storage_configuration>
+  <storage>
+    <data_dir>data</data_dir>
     <disks>
-      <fast_nvme><path>/mnt/nvme/coordinator</path></fast_nvme>
-      <cold_hdd><path>/mnt/hdd/coordinator</path></cold_hdd>
+      <disk>
+        <name>fast_nvme</name>
+        <path>/mnt/nvme/coordinator</path>
+      </disk>
+      <disk>
+        <name>cold_hdd</name>
+        <path>/mnt/hdd/coordinator</path>
+      </disk>
     </disks>
     <volumes>
-      <hot_volume><disk>fast_nvme</disk></hot_volume>
-      <cold_volume><disk>cold_hdd</disk></cold_volume>
+      <volume>
+        <name>hot_volume</name>
+        <disk>fast_nvme</disk>
+      </volume>
+      <volume>
+        <name>cold_volume</name>
+        <disk>cold_hdd</disk>
+      </volume>
     </volumes>
     <policies>
-      <hot_policy><volume>hot_volume</volume></hot_policy>
-      <cold_policy><volume>cold_volume</volume></cold_policy>
+      <policy>
+        <name>hot_policy</name>
+        <volume>hot_volume</volume>
+      </policy>
+      <policy>
+        <name>cold_policy</name>
+        <volume>cold_volume</volume>
+      </policy>
     </policies>
-  </storage_configuration>
+  </storage>
 </coordinator>
 ```
 
