@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use coordinator_types::{
     DataType, Error, ErrorCode, Result, Value, VectorIndexDef, VectorMetric, VectorQuantization,
-    bf16_from_f64, bf16_to_f32, vector_distance, vector_metric_uses_f32,
+    bf16_from_f64, bf16_to_f32, f16_from_f64, f16_to_f64, vector_distance, vector_metric_uses_f32,
 };
 use usearch::{Index, IndexOptions, MetricKind, ScalarKind};
 
@@ -16,6 +16,7 @@ pub(crate) enum VectorScalar {
     F64,
     F32,
     BF16,
+    F16,
 }
 
 impl VectorScalar {
@@ -30,6 +31,7 @@ impl VectorScalar {
             DataType::Float64 => Ok(Self::F64),
             DataType::Float32 => Ok(Self::F32),
             DataType::BFloat16 => Ok(Self::BF16),
+            DataType::Float16 => Ok(Self::F16),
             _ => Err(Error::new(
                 ErrorCode::IllegalTypeOfArgument,
                 "vector_similarity requires floating-point array elements",
@@ -42,6 +44,7 @@ impl VectorScalar {
             Self::F64 => DataType::Float64,
             Self::F32 => DataType::Float32,
             Self::BF16 => DataType::BFloat16,
+            Self::F16 => DataType::Float16,
         }
     }
 
@@ -50,6 +53,7 @@ impl VectorScalar {
             Self::F64 => 1,
             Self::F32 => 2,
             Self::BF16 => 3,
+            Self::F16 => 4,
         }
     }
 
@@ -58,6 +62,7 @@ impl VectorScalar {
             1 => Ok(Self::F64),
             2 => Ok(Self::F32),
             3 => Ok(Self::BF16),
+            4 => Ok(Self::F16),
             _ => Err(Error::format("invalid vector index scalar type")),
         }
     }
@@ -66,7 +71,7 @@ impl VectorScalar {
         match self {
             Self::F64 => 8,
             Self::F32 => 4,
-            Self::BF16 => 2,
+            Self::BF16 | Self::F16 => 2,
         }
     }
 
@@ -88,6 +93,11 @@ impl VectorScalar {
                     .try_into()
                     .expect("validated BFloat16 vector bytes"),
             )) as f64,
+            Self::F16 => f16_to_f64(u16::from_le_bytes(
+                bytes[offset..offset + 2]
+                    .try_into()
+                    .expect("validated Float16 vector bytes"),
+            )),
         }
     }
 }
@@ -149,6 +159,7 @@ impl VectorBuilder {
                 VectorScalar::F64 => exact.extend(value.to_le_bytes()),
                 VectorScalar::F32 => exact.extend((value as f32).to_le_bytes()),
                 VectorScalar::BF16 => exact.extend(bf16_from_f64(value).to_le_bytes()),
+                VectorScalar::F16 => exact.extend(f16_from_f64(value).to_le_bytes()),
             }
         }
         let capacity = self.index.capacity();
@@ -629,7 +640,7 @@ mod tests {
 
     #[test]
     fn exact_vectors_round_trip_every_source_scalar() {
-        for name in ["Float32", "Float64", "BFloat16"] {
+        for name in ["Float16", "Float32", "Float64", "BFloat16"] {
             let data_type = DataType::from_name(&format!("Array({name})")).unwrap();
             let mut builder = VectorBuilder::new(definition(), &data_type).unwrap();
             builder.push(40, &array(&[1.0, 2.0])).unwrap();

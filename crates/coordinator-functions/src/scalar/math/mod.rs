@@ -23,7 +23,7 @@ use std::f64::consts;
 
 use coordinator_types::{
     ArgType, ArithKernel, ArithmeticOp, CastMode, Caster, DataType, FunctionDefaults, I256, Result,
-    Value, round_to_bf16,
+    Value, round_to_bf16, round_to_f16,
 };
 
 use crate::builtin::{Body, Call, body, scalar_with, standard_scalar};
@@ -187,6 +187,14 @@ fn keeps_float(
         DataType::Float32 => (
             body(move |v| Ok(Value::Float64(in_f32(as_f64(&v[0]) as f32).into()))),
             DataType::Float32,
+        ),
+        DataType::Float16 => (
+            body(move |v| {
+                Ok(Value::Float64(round_to_f16(
+                    in_f32(as_f64(&v[0]) as f32).into(),
+                )))
+            }),
+            DataType::Float16,
         ),
         DataType::BFloat16 => (
             body(move |v| {

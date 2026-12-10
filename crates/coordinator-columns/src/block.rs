@@ -268,7 +268,7 @@ fn truth_of(
         | DataType::Enum8(_)
         | DataType::Enum16(_) => signed.map(|value| value != 0),
         DataType::Decimal { precision, .. } if *precision <= 18 => signed.map(|value| value != 0),
-        DataType::BFloat16 | DataType::Float32 | DataType::Float64 => {
+        DataType::Float16 | DataType::BFloat16 | DataType::Float32 | DataType::Float64 => {
             float.map(|value| value != 0.0)
         }
         _ => Some(true),

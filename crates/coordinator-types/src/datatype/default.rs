@@ -57,7 +57,9 @@ impl DataType {
             | DataType::Interval(_) => Value::Int64(0),
             // a `Date32` defaults to the first day it holds, not the epoch.
             DataType::Date32 => Value::Int64(DATE32_DEFAULT_DAY),
-            DataType::BFloat16 | DataType::Float32 | DataType::Float64 => Value::Float64(0.0),
+            DataType::Float16 | DataType::BFloat16 | DataType::Float32 | DataType::Float64 => {
+                Value::Float64(0.0)
+            }
             DataType::UInt128 | DataType::Uuid | DataType::IPv6 => Value::from_u128(0),
             DataType::Int128 => Value::from_i128(0),
             DataType::UInt256 => Value::UInt256(Box::new(U256::ZERO)),

@@ -135,7 +135,9 @@ fn scalar(ty: &DataType, node: &Node, exact: bool) -> Result<Value> {
         | DataType::Int64
         | DataType::Int128
         | DataType::Int256 => integer(ty, node, exact),
-        DataType::BFloat16 | DataType::Float32 | DataType::Float64 => float(ty, node),
+        DataType::Float16 | DataType::BFloat16 | DataType::Float32 | DataType::Float64 => {
+            float(ty, node)
+        }
         DataType::Decimal { precision, scale } => decimal(*precision, *scale, node),
         DataType::String => Ok(Value::String(string_or_text(node).into_boxed_slice())),
         DataType::FixedString(n) => {
@@ -394,6 +396,7 @@ fn float(ty: &DataType, node: &Node) -> Result<Value> {
         other => return Err(cannot_read(&ty.to_string(), other)),
     };
     Ok(Value::Float64(match FloatTy::of(ty) {
+        Some(FloatTy::F16) => crate::round_to_f16(x),
         Some(FloatTy::BF16) => crate::round_to_bf16(x),
         Some(FloatTy::F32) => x as f32 as f64,
         _ => x,

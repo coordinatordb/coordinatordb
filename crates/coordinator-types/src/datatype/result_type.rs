@@ -505,9 +505,13 @@ fn temporal_and_interval(op: ArithmeticOp, a: &DataType, b: &DataType) -> Result
     }
 }
 
-/** A number of 64 bits or fewer other than `BFloat16`: the integers, `Float32`, `Float64`, and `Bool`. */
+/** A number of 64 bits or fewer other than `BFloat16`: the integers, `Float16`, `Float32`, `Float64`, and `Bool`. */
 fn is_native_number(t: &DataType) -> bool {
-    is_native_integer(t) || matches!(t, DataType::Float32 | DataType::Float64 | DataType::Bool)
+    is_native_integer(t)
+        || matches!(
+            t,
+            DataType::Float16 | DataType::Float32 | DataType::Float64 | DataType::Bool
+        )
 }
 
 /**
@@ -890,6 +894,8 @@ pub(crate) fn unary(op: UnaryOp, arg: &DataType) -> Result<DataType> {
         (DataType::String | DataType::FixedString(_), UnaryOp::BitNot) => Some(t.clone()),
         (DataType::Interval(_), UnaryOp::Negate) => Some(t.clone()),
         (DataType::Decimal { .. }, UnaryOp::Negate | UnaryOp::Abs) => Some(t.clone()),
+        (DataType::Float16, UnaryOp::Negate | UnaryOp::Abs) => Some(DataType::Float16),
+        (DataType::Float16, UnaryOp::BitNot) => Some(DataType::Int16),
         // BFloat16 has no unary arithmetic.
         (DataType::BFloat16, _) => None,
         (t, op) => Num::of(t).and_then(|n| match op {
@@ -1214,5 +1220,28 @@ mod tests {
             "Variant(Int16, Int64)"
         );
         assert_eq!(unary(UnaryOp::Negate, "Dynamic"), "Dynamic");
+        assert_eq!(unary(UnaryOp::Negate, "Float16"), "Float16");
+        assert_eq!(unary(UnaryOp::Abs, "Float16"), "Float16");
+        assert_eq!(unary(UnaryOp::BitNot, "Float16"), "Int16");
+    }
+
+    #[test]
+    fn float16_binary_result_types() {
+        let bin = |op, a: &str, b: &str| {
+            binary_result_type(op, ArgType::column(&t(a)), ArgType::column(&t(b)))
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(bin(ArithmeticOp::Plus, "Float16", "Float16"), "Float32");
+        assert_eq!(bin(ArithmeticOp::Minus, "Float16", "Int8"), "Float32");
+        assert_eq!(bin(ArithmeticOp::Multiply, "Float16", "Float32"), "Float64");
+        assert_eq!(bin(ArithmeticOp::Divide, "Float16", "Float16"), "Float64");
+        assert_eq!(bin(ArithmeticOp::Modulo, "Float16", "Float16"), "Float64");
+        assert_eq!(bin(ArithmeticOp::IntDiv, "Float16", "Float16"), "Int16");
+        assert_eq!(
+            bin(ArithmeticOp::Plus, "Float16", "Decimal(18, 2)"),
+            "Float64"
+        );
+        assert_eq!(bin(ArithmeticOp::Plus, "Date", "Float16"), "Date");
     }
 }

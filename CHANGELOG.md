@@ -1,4 +1,12 @@
 # Changelog
+## 0.1.12 (2026-12-10)
+
+### Features
+
+#### Add native Float16 data type
+
+Added IEEE 754 binary16 `Float16` across the type system, columnar storage (`MergeColumns` and `Memory`), SQL expressions and aggregates, `to_float16*` conversion functions, `QBit(Float16, D)`, `vector_similarity` HNSW indexes over `Array(Float16)`, and Apache Arrow IPC, Parquet, NumPy (`<f2`/`>f2`), Protobuf, MessagePack, CSV, TSV, JSON Lines, and binary codecs.
+
 ## 0.1.11 (2026-12-10)
 
 ### Features

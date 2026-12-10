@@ -9,7 +9,7 @@ use coordinator_expr::{
 };
 use coordinator_types::{
     Collation, DataType, DecimalWidth, Error, I256, Result, U256, Value, bf16_to_f32,
-    decimal_to_f64, round_to_bf16,
+    decimal_to_f64, f16_to_f64, round_to_bf16, round_to_f16,
 };
 
 use super::bind_skipping_nulls;
@@ -57,7 +57,7 @@ fn sum_type(name: &str, t: &DataType) -> Result<(DataType, Adder)> {
         DataType::Int128 => (t.clone(), Adder::I128),
         DataType::UInt256 => (t.clone(), Adder::U256),
         DataType::Int256 => (t.clone(), Adder::I256),
-        DataType::BFloat16 | DataType::Float32 | DataType::Float64 => {
+        DataType::Float16 | DataType::BFloat16 | DataType::Float32 | DataType::Float64 => {
             (DataType::Float64, Adder::F64)
         }
         DataType::Decimal { precision, scale } if *precision <= 38 => (
@@ -673,6 +673,7 @@ enum OverflowKind {
     I128,
     U256,
     I256,
+    F16,
     F32,
     BF16,
     F64,
@@ -694,6 +695,7 @@ impl OverflowKind {
             DataType::Int128 => OverflowKind::I128,
             DataType::UInt256 => OverflowKind::U256,
             DataType::Int256 => OverflowKind::I256,
+            DataType::Float16 => OverflowKind::F16,
             DataType::BFloat16 => OverflowKind::BF16,
             DataType::Float32 => OverflowKind::F32,
             DataType::Float64 => OverflowKind::F64,
@@ -721,13 +723,18 @@ impl OverflowKind {
             OverflowKind::I128 => Running::I128(0),
             OverflowKind::U256 => Running::U256(U256::ZERO),
             OverflowKind::I256 => Running::I256(I256::ZERO),
-            OverflowKind::F32 | OverflowKind::BF16 | OverflowKind::F64 => Running::F64(0.0),
+            OverflowKind::F16 | OverflowKind::F32 | OverflowKind::BF16 | OverflowKind::F64 => {
+                Running::F64(0.0)
+            }
         }
     }
 
     /** Add one value, rounding floating-point accumulators at their native width. */
     fn add(self, sum: &mut Running, value: &Value) {
         match (self, sum) {
+            (OverflowKind::F16, Running::F64(sum)) => {
+                *sum = round_to_f16(*sum + value.as_f64().unwrap_or_default());
+            }
             (OverflowKind::F32, Running::F64(sum)) => {
                 *sum = (*sum as f32 + value.as_f64().unwrap_or_default() as f32) as f64;
             }
@@ -747,6 +754,7 @@ impl OverflowKind {
             (OverflowKind::I8, Running::I64(sum)) => Value::Int64((sum as i8).into()),
             (OverflowKind::I16, Running::I64(sum)) => Value::Int64((sum as i16).into()),
             (OverflowKind::I32, Running::I64(sum)) => Value::Int64((sum as i32).into()),
+            (OverflowKind::F16, Running::F64(sum)) => Value::Float64(round_to_f16(sum)),
             (OverflowKind::F32, Running::F64(sum)) => Value::Float64((sum as f32).into()),
             (OverflowKind::BF16, Running::F64(sum)) => Value::Float64(round_to_bf16(sum)),
             (_, sum) => sum.value(),
@@ -769,6 +777,9 @@ impl OverflowKind {
             }
             (OverflowKind::I32, Running::I64(sum)) => {
                 out.extend_from_slice(&(sum as i32).to_le_bytes());
+            }
+            (OverflowKind::F16, Running::F64(sum)) => {
+                out.extend_from_slice(&coordinator_types::f16_from_f64(sum).to_le_bytes());
             }
             (OverflowKind::F32, Running::F64(sum)) => {
                 out.extend_from_slice(&(sum as f32).to_le_bytes());
@@ -838,6 +849,7 @@ impl OverflowAcc {
             OverflowKind::I8 => Value::Int64((read_array::<1>(input)?[0] as i8).into()),
             OverflowKind::I16 => Value::Int64(i16::from_le_bytes(read_array(input)?).into()),
             OverflowKind::I32 => Value::Int64(i32::from_le_bytes(read_array(input)?).into()),
+            OverflowKind::F16 => Value::Float64(f16_to_f64(u16::from_le_bytes(read_array(input)?))),
             OverflowKind::F32 => Value::Float64(f32::from_le_bytes(read_array(input)?).into()),
             OverflowKind::BF16 => {
                 Value::Float64(bf16_to_f32(u16::from_le_bytes(read_array(input)?)).into())
@@ -869,7 +881,10 @@ impl AggregateAccumulator for OverflowAcc {
             if column.is_null(row) {
                 continue;
             }
-            if matches!(self.kind, OverflowKind::F32 | OverflowKind::BF16) {
+            if matches!(
+                self.kind,
+                OverflowKind::F16 | OverflowKind::F32 | OverflowKind::BF16
+            ) {
                 self.kind.add(
                     &mut self.sum,
                     &Value::Float64(column.as_f64(row).unwrap_or_default()),
@@ -937,7 +952,7 @@ impl AggregateFunction for Avg {
                 DataType::Int128 => (DataType::Float64, Adder::I128, Mean::Float { scale: 0 }),
                 DataType::UInt256 => (DataType::Float64, Adder::U256, Mean::Float { scale: 0 }),
                 DataType::Int256 => (DataType::Float64, Adder::I256, Mean::Float { scale: 0 }),
-                DataType::BFloat16 | DataType::Float32 | DataType::Float64 => {
+                DataType::Float16 | DataType::BFloat16 | DataType::Float32 | DataType::Float64 => {
                     (DataType::Float64, Adder::F64, Mean::Float { scale: 0 })
                 }
                 DataType::Decimal { precision, scale } => {
@@ -1804,6 +1819,7 @@ fn weighted_kind(name: &str, ty: &DataType) -> Option<OverflowKind> {
         | DataType::UInt128
         | DataType::Int256
         | DataType::UInt256
+        | DataType::Float16
         | DataType::Float32
         | DataType::Float64 => Some(OverflowKind::F64),
         DataType::Int8
@@ -1826,7 +1842,9 @@ fn state_numerator_kind(kind: OverflowKind) -> OverflowKind {
         OverflowKind::I8 | OverflowKind::I16 | OverflowKind::I32 | OverflowKind::I64 => {
             OverflowKind::I64
         }
-        OverflowKind::F32 | OverflowKind::BF16 | OverflowKind::F64 => OverflowKind::F64,
+        OverflowKind::F16 | OverflowKind::F32 | OverflowKind::BF16 | OverflowKind::F64 => {
+            OverflowKind::F64
+        }
         wide => wide,
     }
 }
@@ -2050,7 +2068,7 @@ fn weighted_f64(value: &Value) -> f64 {
 
 fn weighted_value(kind: OverflowKind, value: &Value) -> Value {
     match kind {
-        OverflowKind::F32 | OverflowKind::BF16 | OverflowKind::F64 => {
+        OverflowKind::F16 | OverflowKind::F32 | OverflowKind::BF16 | OverflowKind::F64 => {
             Value::Float64(weighted_f64(value))
         }
         _ if unsigned_kind(kind) => Value::UInt64(weighted_u64(value)),
@@ -2063,7 +2081,7 @@ impl AggregateAccumulator for AvgWeightedAcc {
         let value = weighted_value(self.numerator_kind, &args[0]);
         let weight = weighted_value(self.numerator_kind, &args[1]);
         match self.numerator_kind {
-            OverflowKind::F32 | OverflowKind::BF16 | OverflowKind::F64 => {
+            OverflowKind::F16 | OverflowKind::F32 | OverflowKind::BF16 | OverflowKind::F64 => {
                 let product = weighted_f64(&value) * weighted_f64(&weight);
                 self.numerator_kind
                     .add(&mut self.numerator, &Value::Float64(product));

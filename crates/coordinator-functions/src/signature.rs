@@ -32,9 +32,9 @@ pub(crate) fn is_native_integer(t: &DataType) -> bool {
     )
 }
 
-/** True for the native integers, `Float32`, and `Float64` (the engine's native numbers; not `BFloat16`). */
+/** True for the native integers, `Float16`, `Float32`, and `Float64` (the engine's native numbers; not `BFloat16`). */
 pub(crate) fn is_native_number(t: &DataType) -> bool {
-    is_native_integer(t) || matches!(t, DataType::Float32 | DataType::Float64)
+    is_native_integer(t) || matches!(t, DataType::Float16 | DataType::Float32 | DataType::Float64)
 }
 
 /** True for every integer and float, `Decimal`, and `Bool`. */

@@ -145,7 +145,7 @@ pub(crate) fn column_key(column: &Column, row: usize, collation: Collation) -> B
         .remove_low_cardinality_recursive()
         .remove_nullable()
     {
-        DataType::BFloat16 | DataType::Float32 | DataType::Float64 => {
+        DataType::Float16 | DataType::BFloat16 | DataType::Float32 | DataType::Float64 => {
             let value = column.as_f64(row).unwrap_or_default();
             BlockKey::Float(if value.is_nan() {
                 f64::NAN.to_bits()
@@ -196,7 +196,7 @@ pub(crate) fn column_join_key(
             .data_type()
             .remove_low_cardinality_recursive()
             .remove_nullable(),
-        DataType::BFloat16 | DataType::Float32 | DataType::Float64
+        DataType::Float16 | DataType::BFloat16 | DataType::Float32 | DataType::Float64
     ) {
         return Some(BlockKey::Float(column.as_f64(row)?.to_bits()));
     }

@@ -215,6 +215,14 @@ impl UniqAcc {
         }
         match ty {
             DataType::BFloat16 => None,
+            DataType::Float16 => {
+                let value = column.as_f64(row)?;
+                Some(if matches!(self.kind, UniqAgg::Uniq | UniqAgg::Hll12) {
+                    value.to_bits()
+                } else {
+                    int_hash64(coordinator_types::f16_from_f64(value) as u64)
+                })
+            }
             DataType::Float32 => {
                 let value = column.as_f64(row)?;
                 Some(if matches!(self.kind, UniqAgg::Uniq | UniqAgg::Hll12) {
@@ -613,6 +621,10 @@ impl UniqUpToAcc {
                         4,
                     ));
                 }
+                DataType::Float16 => {
+                    let bits = coordinator_types::f16_from_f64(value.as_f64().unwrap_or_default());
+                    return Ok((u64::from(bits), 2));
+                }
                 DataType::Float32 => {
                     let number = value.as_f64().unwrap_or_default() as f32;
                     return Ok((u64::from(number.to_bits()), 4));
@@ -664,7 +676,7 @@ impl UniqUpToAcc {
         }
         match self.types[0] {
             DataType::Bool | DataType::Int8 | DataType::UInt8 => 1,
-            DataType::Int16 | DataType::UInt16 | DataType::Date => 2,
+            DataType::Int16 | DataType::UInt16 | DataType::Float16 | DataType::Date => 2,
             DataType::Int32
             | DataType::UInt32
             | DataType::Float32

@@ -3,7 +3,8 @@
 use std::io::{Read, Write};
 
 use coordinator_types::{
-    DataType, DecimalWidth, Error, ErrorCode, I256, Result, Row, U256, Value, u128_from_limbs,
+    DataType, DecimalWidth, Error, ErrorCode, I256, Result, Row, U256, Value, round_to_f16,
+    u128_from_limbs,
 };
 use rmp::Marker;
 use rmp::decode::{
@@ -630,6 +631,11 @@ fn convert(ty: &DataType, pack: &Pack) -> Result<Value> {
             })
         }
         DataType::Decimal { precision, .. } => convert_decimal(ty, *precision, pack),
+        DataType::Float16 => match pack {
+            Pack::F32(value) => Ok(Value::Float64(round_to_f16(*value as f64))),
+            Pack::F64(value) => Ok(Value::Float64(round_to_f16(*value))),
+            _ => Err(conversion(ty, "non-Float16 value")),
+        },
         DataType::Float32 => match pack {
             Pack::F32(value) => Ok(Value::Float64(*value as f64)),
             _ => Err(conversion(ty, "non-Float32 value")),
@@ -1236,7 +1242,7 @@ fn write_value(
             }
             _ => Err(mismatch(ty, value)),
         },
-        DataType::Float32 => match value {
+        DataType::Float16 | DataType::Float32 => match value {
             Value::Float64(value) => {
                 encode::write_f32(out, *value as f32)?;
                 Ok(())

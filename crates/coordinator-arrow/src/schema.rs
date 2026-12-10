@@ -7,7 +7,7 @@ use arrow::array::{
     Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Date64Array, Decimal32Array,
     Decimal64Array, Decimal128Array, Decimal256Array, DurationMicrosecondArray,
     DurationMillisecondArray, DurationNanosecondArray, DurationSecondArray, FixedSizeBinaryArray,
-    Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
+    Float16Array, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
     IntervalDayTimeArray, IntervalYearMonthArray, LargeBinaryArray, LargeListArray,
     LargeStringArray, ListArray, MapArray, NullArray, StringArray, StructArray,
     Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray, Time64NanosecondArray,
@@ -23,6 +23,7 @@ use coordinator_types::{
     CastMode, Caster, DataType, DecimalWidth, Error, ErrorCode, I256, IntervalKind, MapDef, Result,
     Row, TupleDef, U256, Value, time::TimeZone,
 };
+use half::f16;
 
 const MAX_DEPTH: usize = 64;
 const UUID_EXTENSION: &str = "arrow.uuid";
@@ -106,6 +107,7 @@ fn to_arrow_type(ty: &DataType, depth: usize) -> Result<ArrowType> {
             ArrowType::FixedSizeBinary(16)
         }
         DataType::UInt256 | DataType::Int256 => ArrowType::FixedSizeBinary(32),
+        DataType::Float16 => ArrowType::Float16,
         DataType::Float32 => ArrowType::Float32,
         DataType::Float64 => ArrowType::Float64,
         DataType::Decimal { precision, scale } if *precision <= 38 => {
@@ -232,6 +234,7 @@ fn from_arrow_type(ty: &ArrowType, field: &FieldRef, depth: usize) -> Result<Dat
         ArrowType::UInt16 => DataType::UInt16,
         ArrowType::UInt32 => DataType::UInt32,
         ArrowType::UInt64 => DataType::UInt64,
+        ArrowType::Float16 => DataType::Float16,
         ArrowType::Float32 => DataType::Float32,
         ArrowType::Float64 => DataType::Float64,
         ArrowType::Decimal32(precision, scale)
@@ -344,8 +347,7 @@ fn from_arrow_type(ty: &ArrowType, field: &FieldRef, depth: usize) -> Result<Dat
             }))
         }
         ArrowType::Dictionary(_, values) => return from_arrow_type(values, field, depth + 1),
-        ArrowType::Float16
-        | ArrowType::BinaryView
+        ArrowType::BinaryView
         | ArrowType::Utf8View
         | ArrowType::ListView(_)
         | ArrowType::LargeListView(_)
@@ -556,6 +558,9 @@ fn decode_value(array: &ArrayRef, index: usize, ty: &DataType, depth: usize) -> 
         ArrowType::UInt16 => primitive!(UInt16Array, |value| Value::UInt64(value as u64)),
         ArrowType::UInt32 => primitive!(UInt32Array, |value| Value::UInt64(value as u64)),
         ArrowType::UInt64 => primitive!(UInt64Array, Value::UInt64),
+        ArrowType::Float16 => {
+            primitive!(Float16Array, |value: f16| Value::Float64(value.to_f64()))
+        }
         ArrowType::Float32 => primitive!(Float32Array, |value| Value::Float64(value as f64)),
         ArrowType::Float64 => primitive!(Float64Array, Value::Float64),
         ArrowType::Decimal32(_, _) => {
@@ -962,6 +967,11 @@ fn build_array(
         ArrowType::UInt16 => numeric!(UInt16Array, Value::UInt64, |value: &u64| *value as u16),
         ArrowType::UInt32 => numeric!(UInt32Array, Value::UInt64, |value: &u64| *value as u32),
         ArrowType::UInt64 => numeric!(UInt64Array, Value::UInt64, |value: &u64| *value),
+        ArrowType::Float16 => {
+            numeric!(Float16Array, Value::Float64, |value: &f64| f16::from_f64(
+                *value
+            ))
+        }
         ArrowType::Float32 => numeric!(Float32Array, Value::Float64, |value: &f64| *value as f32),
         ArrowType::Float64 => numeric!(Float64Array, Value::Float64, |value: &f64| *value),
         ArrowType::Decimal128(precision, scale) => {
@@ -1328,4 +1338,35 @@ fn scale_timestamp(value: i128, scale: i128, ty: &DataType) -> Result<Option<i64
             format!("Timestamp does not fit the Arrow representation of {ty}"),
         )
     })
+}
+
+#[cfg(test)]
+mod float16_tests {
+    use super::*;
+
+    #[test]
+    fn float16_round_trips_through_arrow_schema_and_batch() {
+        let columns = vec![
+            InputColumn::new("f", DataType::Float16),
+            InputColumn::new("nf", DataType::Float16.make_nullable()),
+        ];
+        let arrow_schema = to_arrow_schema(&columns).unwrap();
+        assert_eq!(arrow_schema.field(0).data_type(), &ArrowType::Float16);
+        assert!(!arrow_schema.field(0).is_nullable());
+        assert_eq!(arrow_schema.field(1).data_type(), &ArrowType::Float16);
+        assert!(arrow_schema.field(1).is_nullable());
+
+        let inferred = from_arrow_schema(&arrow_schema).unwrap();
+        assert_eq!(inferred, columns);
+
+        let rows = vec![
+            vec![Value::Float64(1.5), Value::Float64(-2.25)],
+            vec![Value::Float64(65504.0), Value::Null],
+            vec![Value::Float64(0.0), Value::Float64(f64::INFINITY)],
+        ];
+        let batch = to_record_batch(&columns, &rows).unwrap();
+        let binding = Binding::new(&arrow_schema, Some(columns.clone()), None).unwrap();
+        let decoded = binding.rows(&batch).unwrap();
+        assert_eq!(decoded, rows);
+    }
 }

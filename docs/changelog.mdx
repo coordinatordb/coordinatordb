@@ -20,6 +20,25 @@ related:
 
 Track new releases, query engine optimizations, SQL language additions, storage improvements, and bug fixes across CoordinatorDB.
 
+<Update label="December 10, 2026" description="v0.2.1" tags={["SQL", "Engine", "Storage", "Formats"]}>
+  ## Native IEEE 754 `Float16` data type
+
+  CoordinatorDB now supports native 16-bit IEEE 754 binary16 floating-point values (`Float16`) across storage, SQL expressions, vector search, and columnar file formats.
+
+  ```sql
+  CREATE TABLE embeddings (
+      id UInt64,
+      score Float16,
+      vec Array(Float16),
+      INDEX idx_vec vec TYPE vector_similarity('hnsw', 'cosine_distance', 4)
+  ) ORDER BY id;
+  ```
+
+  - **Type system & SQL functions:** Added `DataType::Float16` with IEEE 754 round-to-nearest-even semantics via the `half` crate, supertype/subtype and arithmetic rules, unary `-`/`abs`/`~`, `WHERE` truthiness, JSON typed paths (`JSON(score Float16)`), `to_float16`, `to_float16_or_zero`, `to_float16_or_null`, `to_float16_or_default`, math/rounding/hashing, and aggregate support (`sum`, `avg`, `sumWithOverflow`, `uniq*`, `quantile*`, `topK`).
+  - **Compact storage & vector search:** Stored `Float16` as dense 2-byte values in `ColumnBuffer` and `MergeColumns`/`Memory` tables, added `QBit(Float16, D)` bit-transposed vectors, and enabled `Array(Float16)` for `vector_similarity` HNSW indexes and exact distance functions.
+  - **File format interoperability:** Added native round-trip support for `Float16` in Apache Arrow IPC (`arrow_file`, `arrow_stream`), Parquet, NumPy (`<f2`/`>f2`), Protobuf, MessagePack, CSV, TSV, JSON Lines, and binary row/column codecs.
+</Update>
+
 <Update label="December 10, 2026" description="v0.2.0" tags={["SQL", "Engine", "Catalog", "Cluster"]}>
   ## Global SQL user-defined scalar functions
 

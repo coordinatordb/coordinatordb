@@ -511,6 +511,8 @@ fn numeric_supertype(types: &[DataType]) -> Option<DataType> {
     let mut signed = 0u32;
     let mut unsigned = 0u32;
     let mut mantissa = 0u32;
+    let mut has_f16 = false;
+    let mut has_bf16 = false;
     let mut all_numbers = true;
     for t in types {
         match t {
@@ -526,7 +528,14 @@ fn numeric_supertype(types: &[DataType]) -> Option<DataType> {
             T::Int64 => signed = signed.max(64),
             T::Int128 => signed = signed.max(128),
             T::Int256 => signed = signed.max(256),
-            T::BFloat16 => mantissa = mantissa.max(8),
+            T::Float16 => {
+                has_f16 = true;
+                mantissa = mantissa.max(11);
+            }
+            T::BFloat16 => {
+                has_bf16 = true;
+                mantissa = mantissa.max(8);
+            }
             T::Float32 => mantissa = mantissa.max(24),
             T::Float64 => mantissa = mantissa.max(53),
             _ => all_numbers = false,
@@ -546,10 +555,16 @@ fn numeric_supertype(types: &[DataType]) -> Option<DataType> {
         bits += 1;
     }
     if mantissa > 0 {
-        let needed = bits.max(mantissa);
+        let mut needed = bits.max(mantissa);
+        // BFloat16 has an 8-bit exponent that Float16 (5-bit exponent) cannot hold,
+        // and Float16 has an 11-bit significand that BFloat16 (8-bit) cannot hold.
+        if has_bf16 && (has_f16 || needed > 8) {
+            needed = needed.max(24);
+        }
         return match needed {
             0..=8 => Some(T::BFloat16),
-            9..=24 => Some(T::Float32),
+            9..=11 => Some(T::Float16),
+            12..=24 => Some(T::Float32),
             25..=53 => Some(T::Float64),
             _ => None,
         };
@@ -713,6 +728,7 @@ fn try_most_subtype(types: &[DataType]) -> Option<DataType> {
             T::Int64 => minimize(&mut signed, 64),
             T::Int128 => minimize(&mut signed, 128),
             T::Int256 => minimize(&mut signed, 256),
+            T::Float16 => minimize(&mut mantissa, 11),
             T::BFloat16 => minimize(&mut mantissa, 8),
             T::Float32 => minimize(&mut mantissa, 24),
             T::Float64 => minimize(&mut mantissa, 53),
@@ -726,7 +742,8 @@ fn try_most_subtype(types: &[DataType]) -> Option<DataType> {
         if signed == 0 && unsigned == 0 {
             return match mantissa {
                 0..=8 => Some(T::BFloat16),
-                9..=24 => Some(T::Float32),
+                9..=11 => Some(T::Float16),
+                12..=24 => Some(T::Float32),
                 25..=53 => Some(T::Float64),
                 _ => None,
             };
@@ -778,4 +795,58 @@ fn try_most_subtype(types: &[DataType]) -> Option<DataType> {
         return T::decimal(u64::from(precision), u64::from(scale)).ok();
     }
     None
+}
+
+#[cfg(test)]
+mod float16_tests {
+    use super::*;
+
+    fn t(name: &str) -> DataType {
+        DataType::from_name(name).unwrap()
+    }
+
+    #[test]
+    fn float16_supertypes_and_subtypes() {
+        let sup = |a, b| least_supertype(&[t(a), t(b)], SupertypeMode::Strict);
+        assert_eq!(sup("Float16", "Float16").unwrap(), t("Float16"));
+        assert_eq!(sup("Float16", "UInt8").unwrap(), t("Float16"));
+        assert_eq!(sup("Float16", "Int8").unwrap(), t("Float16"));
+        assert_eq!(sup("Float16", "Bool").unwrap(), t("Float16"));
+        assert_eq!(sup("Float16", "UInt16").unwrap(), t("Float32"));
+        assert_eq!(sup("Float16", "Int16").unwrap(), t("Float32"));
+        assert_eq!(sup("Float16", "BFloat16").unwrap(), t("Float32"));
+        assert_eq!(sup("Float16", "Float32").unwrap(), t("Float32"));
+        assert_eq!(sup("Float16", "Int32").unwrap(), t("Float64"));
+        assert_eq!(sup("Float16", "Float64").unwrap(), t("Float64"));
+        assert!(sup("Float16", "Int64").is_err());
+        assert_eq!(
+            least_supertype(
+                &[t("BFloat16"), t("Int8"), t("UInt8")],
+                SupertypeMode::Strict
+            )
+            .unwrap(),
+            t("Float32")
+        );
+        assert_eq!(
+            least_supertype(
+                &[t("Float16"), t("Int8"), t("UInt8")],
+                SupertypeMode::Strict
+            )
+            .unwrap(),
+            t("Float16")
+        );
+
+        assert_eq!(
+            most_subtype(&[t("Float16"), t("Float32")]).unwrap(),
+            t("Float16")
+        );
+        assert_eq!(
+            most_subtype(&[t("Float16"), t("Float64")]).unwrap(),
+            t("Float16")
+        );
+        assert_eq!(
+            most_subtype(&[t("Float16"), t("UInt8")]).unwrap(),
+            t("UInt8")
+        );
+    }
 }

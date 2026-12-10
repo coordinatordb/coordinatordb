@@ -512,7 +512,7 @@ fn subsecond_from_number(from: &DataType, bounds: Bounds, precision: u8) -> Opti
             _,
         ) => Kernel::map(move |v| Value::Int64(bounds.of_int(Int::of_value(&v)))),
         (_, Some(Num::Float(float))) => {
-            let single = float == FloatTy::F32;
+            let single = matches!(float, FloatTy::F16 | FloatTy::F32);
             Kernel::try_map(move |v| {
                 Ok(Value::Int64(bounds.of_float(
                     v.as_f64().unwrap_or_default(),

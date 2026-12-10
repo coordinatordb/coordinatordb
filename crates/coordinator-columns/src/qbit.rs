@@ -1,6 +1,6 @@
 /*!
  * `QBit(T, N)` columns in bit planes. A vector of `N` elements of `T`
- * (`Int8`, `BFloat16`, `Float32`, `Float64`, of `B` bits) is stored as bit planes: plane
+ * (`Int8`, `Float16`, `BFloat16`, `Float32`, `Float64`, of `B` bits) is stored as bit planes: plane
  * `j` holds bit `B - 1 - j` (the most significant first) of every element, one bit per
  * element, so a reader can read the high bits of every element alone. A vector stored in
  * strides of `S` elements (`S` = `N` when not strided) has `B` planes per stride, stride
@@ -15,7 +15,8 @@
  */
 
 use coordinator_types::{
-    DataType, Error, ErrorCode, QBitDef, Result, Value, bf16_from_f64, bf16_to_f32,
+    DataType, Error, ErrorCode, QBitDef, Result, Value, bf16_from_f64, bf16_to_f32, f16_from_f64,
+    f16_to_f64,
 };
 
 use crate::mismatch;
@@ -125,6 +126,7 @@ fn approximate_element(def: &QBitDef, word: u64, precision: u32) -> Value {
 fn element_word(element: &DataType, value: &Value) -> Option<u64> {
     Some(match (element, value) {
         (DataType::Int8, Value::Int64(v)) => u64::from(*v as i8 as u8),
+        (DataType::Float16, Value::Float64(v)) => u64::from(f16_from_f64(*v)),
         (DataType::BFloat16, Value::Float64(v)) => u64::from(bf16_from_f64(*v)),
         (DataType::Float32, Value::Float64(v)) => u64::from((*v as f32).to_bits()),
         (DataType::Float64, Value::Float64(v)) => v.to_bits(),
@@ -136,6 +138,7 @@ fn element_word(element: &DataType, value: &Value) -> Option<u64> {
 fn element_value(element: &DataType, word: u64) -> Value {
     match element {
         DataType::Int8 => Value::Int64(i64::from(word as u8 as i8)),
+        DataType::Float16 => Value::Float64(f16_to_f64(word as u16)),
         DataType::BFloat16 => Value::Float64(f64::from(bf16_to_f32(word as u16))),
         DataType::Float32 => Value::Float64(f64::from(f32::from_bits(word as u32))),
         _ => Value::Float64(f64::from_bits(word)),

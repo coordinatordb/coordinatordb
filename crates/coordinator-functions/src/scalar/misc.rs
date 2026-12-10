@@ -205,6 +205,9 @@ fn hex(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
 fn hex_bytes(t: &DataType, v: &Value) -> Vec<u8> {
     let le = |bytes: &[u8]| bytes.to_vec();
     match (t, v) {
+        (DataType::Float16, Value::Float64(x)) => {
+            le(&coordinator_types::f16_from_f64(*x).to_le_bytes())
+        }
         (DataType::BFloat16, Value::Float64(x)) => {
             le(&coordinator_types::bf16_from_f64(*x).to_le_bytes())
         }

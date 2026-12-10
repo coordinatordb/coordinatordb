@@ -47,7 +47,7 @@ pub fn vector_metric_uses_f32(
 ) -> Result<bool> {
     let common = least_supertype(&[left.clone(), right.clone()], SupertypeMode::Strict)?;
     Ok(match common {
-        DataType::Float32 => true,
+        DataType::Float16 | DataType::Float32 => true,
         DataType::BFloat16 => metric != VectorMetric::DotProduct,
         _ => false,
     })
@@ -186,6 +186,15 @@ mod tests {
         );
         assert_eq!(l2, 5.0);
         assert!(!vector_uses_f32(&DataType::Float32, &DataType::Float64).unwrap());
+        assert!(vector_uses_f32(&DataType::Float16, &DataType::Float16).unwrap());
+        assert!(
+            vector_metric_uses_f32(
+                VectorMetric::DotProduct,
+                &DataType::Float16,
+                &DataType::Float16
+            )
+            .unwrap()
+        );
         assert!(vector_uses_f32(&DataType::BFloat16, &DataType::Float32).unwrap());
         assert!(
             !vector_metric_uses_f32(

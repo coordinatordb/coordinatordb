@@ -164,6 +164,7 @@ const TYPES: &[(&str, Option<&str>, [&str; 3])] = &[
     ),
     ("Int128", Some("Nullable(Int128)"), ["-5", "5", "0"]),
     ("Int256", Some("Nullable(Int256)"), ["-7", "7", "0"]),
+    ("Float16", Some("Nullable(Float16)"), ["1.5", "-2.25", "0"]),
     ("BFloat16", Some("Nullable(BFloat16)"), ["1.5", "-2", "0"]),
     ("Float32", Some("Nullable(Float32)"), ["0.5", "-1.25", "3"]),
     (

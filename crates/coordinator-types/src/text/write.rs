@@ -7,7 +7,7 @@
  * | Type | Text |
  * |---|---|
  * | integers, `Interval*` | decimal digits |
- * | `Float32`, `BFloat16`, `Float64` | shortest round-trip digits (see `write_f64_text`) |
+ * | `Float16`, `Float32`, `BFloat16`, `Float64` | shortest round-trip digits (see `write_f64_text`) |
  * | `Decimal(P, S)` | the value with trailing fraction zeros removed: `1.5`, `2` |
  * | `Bool` | `true` or `false` |
  * | `String`, `FixedString(N)` | the bytes (all N of a `FixedString`, zero bytes included) |
@@ -129,7 +129,7 @@ pub fn write_text(ty: &DataType, value: &Value, style: TextStyle, out: &mut Vec<
         (DataType::Int256, Value::Int256(v)) => {
             let _ = write!(ByteWriter(out), "{v}");
         }
-        (DataType::BFloat16 | DataType::Float32, Value::Float64(v)) => {
+        (DataType::Float16 | DataType::BFloat16 | DataType::Float32, Value::Float64(v)) => {
             write_float(*v, style, out, |x, out| write_f32_text(x as f32, out));
         }
         (DataType::Float64, Value::Float64(v)) => write_float(*v, style, out, write_f64_text),

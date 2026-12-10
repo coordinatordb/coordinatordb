@@ -722,6 +722,7 @@ pub(crate) fn call(
                         | DataType::Int16
                         | DataType::Int32
                         | DataType::Int64
+                        | DataType::Float16
                         | DataType::Float32
                         | DataType::Float64
                 ) =>
@@ -747,7 +748,7 @@ pub(crate) fn call(
                         let value = args[0].as_i64(row).expect("signed integer column");
                         output.push_bytes(number.format(value).as_bytes())?;
                     }
-                    DataType::BFloat16 | DataType::Float32 => {
+                    DataType::Float16 | DataType::BFloat16 | DataType::Float32 => {
                         let value = args[0].as_f64(row).expect("floating-point column");
                         float_buf.clear();
                         coordinator_types::write_f32_text(value as f32, &mut float_buf);

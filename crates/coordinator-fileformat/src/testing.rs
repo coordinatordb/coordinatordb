@@ -5,6 +5,7 @@
 
 use coordinator_types::{
     DataType, DecimalWidth, GeoKind, I256, JsonObject, U256, Value, bf16_from_f64, bf16_to_f32,
+    f16_from_f64, f16_to_f64,
 };
 
 /** SplitMix64: small, fast, and good enough to spread test cases. */
@@ -53,6 +54,7 @@ const SCALARS: &[&str] = &[
     "Int64",
     "Int128",
     "Int256",
+    "Float16",
     "BFloat16",
     "Float32",
     "Float64",
@@ -243,6 +245,14 @@ pub(crate) fn random_value(rng: &mut Rng, ty: &DataType) -> Value {
         | DataType::Interval(_) => Value::Int64(random_signed(rng, 64)),
         DataType::Enum8(def) | DataType::Enum16(def) => {
             Value::Int64(i64::from(rng.pick(def.items()).1))
+        }
+        DataType::Float16 => {
+            let bits = if rng.one_in(3) {
+                f16_from_f64(random_f64(rng))
+            } else {
+                rng.next() as u16
+            };
+            Value::Float64(f16_to_f64(bits))
         }
         DataType::BFloat16 => {
             let bits = if rng.one_in(3) {

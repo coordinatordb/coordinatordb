@@ -33,7 +33,8 @@ use super::dispatch::{Dispatch, KernelSource};
 use super::temporal::TemporalKernel;
 use crate::datatype::{binary, is_number, is_temporal, is_tuple, operand, unary};
 use crate::num::{
-    FloatTy, I256, Int, IntTy, U256, bf16_from_f32, bf16_to_f32, decimal_to_f64, fits_width, pow10,
+    FloatTy, I256, Int, IntTy, U256, bf16_from_f32, bf16_to_f32, decimal_to_f64, f16_to_f32,
+    fits_width, pow10, round_to_f16,
 };
 use crate::{
     ArgType, ArithmeticOp, CastMode, Caster, DataType, DecimalWidth, Error, ErrorCode,
@@ -905,6 +906,7 @@ fn float(op: ArithmeticOp, ra: Reader, rb: Reader, single: bool, a: &Value, b: &
 /** The largest finite value of a float family. */
 fn float_max(t: FloatTy) -> f64 {
     match t {
+        FloatTy::F16 => f64::from(f16_to_f32(0x7bff)),
         FloatTy::BF16 => f64::from(bf16_to_f32(0x7f7f)),
         FloatTy::F32 => f64::from(f32::MAX),
         FloatTy::F64 => f64::MAX,
@@ -954,6 +956,7 @@ fn float_int_div(
     let q = match division {
         FloatTy::F64 => x / y,
         FloatTy::F32 => f64::from(ra.f32(a) / rb.f32(b)),
+        FloatTy::F16 => round_to_f16(round_to_f16(x) / round_to_f16(y)),
         FloatTy::BF16 => f64::from(bf16(bf16(ra.f32(a)) / bf16(rb.f32(b)))),
     };
     let (min, max) = int_range(result);
@@ -967,12 +970,13 @@ fn float_int_div(
 }
 
 fn wider_float(p: FloatTy, q: FloatTy) -> FloatTy {
-    let rank = |t: FloatTy| match t {
-        FloatTy::BF16 => 0,
-        FloatTy::F32 => 1,
-        FloatTy::F64 => 2,
-    };
-    if rank(p) >= rank(q) { p } else { q }
+    match (p, q) {
+        (FloatTy::F64, _) | (_, FloatTy::F64) => FloatTy::F64,
+        (FloatTy::F32, _) | (_, FloatTy::F32) => FloatTy::F32,
+        (FloatTy::F16, FloatTy::BF16) | (FloatTy::BF16, FloatTy::F16) => FloatTy::F32,
+        (FloatTy::F16, FloatTy::F16) => FloatTy::F16,
+        (FloatTy::BF16, FloatTy::BF16) => FloatTy::BF16,
+    }
 }
 
 /**
@@ -1606,10 +1610,10 @@ impl UnaryKernel {
             UnaryImp::FloatNot { result } => {
                 // `static_cast` of an out-of-range float saturates, as `as` does.
                 let x = v.as_f64().unwrap_or_default();
-                let n = if result.bits == 32 {
-                    i64::from(x as i32)
-                } else {
-                    x as i64
+                let n = match result.bits {
+                    16 => i64::from(x as i16),
+                    32 => i64::from(x as i32),
+                    _ => x as i64,
                 };
                 wrap64(!(n as u64), *result)
             }

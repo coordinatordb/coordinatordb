@@ -7,7 +7,7 @@
  * |---|---|
  * | integers, `Bool`, dates and times, `Decimal`, `Interval`, `IPv4` | numeric; the values of one `Decimal` type share its scale, so their unscaled values compare |
  * | `Enum8`, `Enum16` | by the element's number, not its name |
- * | `BFloat16`, `Float32`, `Float64` | numeric, `-0.0` equal to `0.0`; every NaN equal to every other NaN and placed by [`NullOrder`] |
+ * | `Float16`, `BFloat16`, `Float32`, `Float64` | numeric, `-0.0` equal to `0.0`; every NaN equal to every other NaN and placed by [`NullOrder`] |
  * | `UUID` | by its last 8 bytes, then its first 8: the engine compares a UUID's two 64-bit halves low half first |
  * | `IPv6` | by its 16 bytes |
  * | `String` | by its bytes under the collation, a prefix first |

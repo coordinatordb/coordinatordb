@@ -24,16 +24,17 @@ DESCRIPTION
 
        vector_similarity('hnsw', metric, dimensions[, quantization,
        connectivity, expansion_add]) builds disk-resident HNSW graphs for one
-       stored Array(Float32), Array(Float64), or Array(BFloat16) column. Its
-       granularity defaults to 100000000. Quantization is f64, f32, f16,
-       bf16 (the default), i8, or b1. The graph uses that compact scalar
-       representation; exact rescoring retains the column's original scalar
-       precision. Use ORDER BY the same metric ASC (dot_product DESC) LIMIT N
-       to select candidates. Each block stores full-precision vectors
-       addressable by row ID, so ANN candidates are rescored without reading
-       full vector granules. Deleted row IDs are skipped without disabling
-       the graph. Missing, stale, or corrupt blocks fall back to exact search.
-       The exact vector copy is included in the index cache memory accounting.
+       stored Array(Float16), Array(Float32), Array(Float64), or
+       Array(BFloat16) column. Its granularity defaults to 100000000.
+       Quantization is f64, f32, f16, bf16 (the default), i8, or b1. The graph
+       uses that compact scalar representation; exact rescoring retains the
+       column's original scalar precision. Use ORDER BY the same metric ASC
+       (dot_product DESC) LIMIT N to select candidates. Each block stores
+       full-precision vectors addressable by row ID, so ANN candidates are
+       rescored without reading full vector granules. Deleted row IDs are
+       skipped without disabling the graph. Missing, stale, or corrupt blocks
+       fall back to exact search. The exact vector copy is included in the
+       index cache memory accounting.
 
        New and merged parts receive the index without rescanning old parts.
        REALIZE INDEX builds it for existing parts as a durable background

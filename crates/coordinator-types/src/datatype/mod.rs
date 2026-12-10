@@ -139,6 +139,7 @@ pub enum DataType {
     Int64,
     Int128,
     Int256,
+    Float16,
     BFloat16,
     Float32,
     Float64,
@@ -623,7 +624,7 @@ impl Hash for AggregateParam {
 /** The parameters of a `QBit`: the element type, the vector length, and the stride. */
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct QBitDef {
-    /** `Int8`, `BFloat16`, `Float32`, or `Float64`. */
+    /** `Int8`, `Float16`, `BFloat16`, `Float32`, or `Float64`. */
     pub element: DataType,
     pub dimension: u32,
     /** Dimensions stored together; equal to `dimension` when the vector is not strided. */
@@ -633,13 +634,13 @@ pub struct QBitDef {
 impl QBitDef {
     /**
      * The number of bits of an element, which is the number of the vector's bit planes
-     * (`v.1` to `v.N`): 8 for `Int8`, 16 for `BFloat16`, 32 for `Float32`, 64 for
-     * `Float64`.
+     * (`v.1` to `v.N`): 8 for `Int8`, 16 for `Float16` and `BFloat16`, 32 for `Float32`,
+     * 64 for `Float64`.
      */
     pub fn element_bits(&self) -> u32 {
         match self.element {
             DataType::Int8 => 8,
-            DataType::BFloat16 => 16,
+            DataType::Float16 | DataType::BFloat16 => 16,
             DataType::Float32 => 32,
             _ => 64,
         }
@@ -675,6 +676,7 @@ impl QBitDef {
         for (i, element) in elements.iter().take(self.dimension as usize).enumerate() {
             let pattern = match (&self.element, element) {
                 (DataType::Int8, Value::Int64(x)) => u64::from(*x as i8 as u8),
+                (DataType::Float16, Value::Float64(x)) => u64::from(crate::num::f16_from_f64(*x)),
                 (DataType::BFloat16, Value::Float64(x)) => u64::from(crate::num::bf16_from_f64(*x)),
                 (DataType::Float32, Value::Float64(x)) => u64::from((*x as f32).to_bits()),
                 (_, Value::Float64(x)) => x.to_bits(),
@@ -929,19 +931,24 @@ impl DataType {
      *
      * # Errors
      *
-     * `INVALID_TYPE_DEFINITION` when the element is not `Int8`, `BFloat16`, `Float32`, or
-     * `Float64`, the dimension is zero, or the stride does not divide the dimension, is
-     * not a multiple of 8 while smaller than it, or makes more than 1024 groups.
+     * `INVALID_TYPE_DEFINITION` when the element is not `Int8`, `Float16`, `BFloat16`,
+     * `Float32`, or `Float64`, the dimension is zero, or the stride does not divide the
+     * dimension, is not a multiple of 8 while smaller than it, or makes more than 1024
+     * groups.
      */
     pub fn qbit(element: DataType, dimension: u32, stride: Option<u32>) -> Result<DataType> {
         if !matches!(
             element,
-            DataType::Int8 | DataType::BFloat16 | DataType::Float32 | DataType::Float64
+            DataType::Int8
+                | DataType::Float16
+                | DataType::BFloat16
+                | DataType::Float32
+                | DataType::Float64
         ) {
             return Err(Error::new(
                 ErrorCode::InvalidTypeDefinition,
                 format!(
-                    "QBit data type only supports Int8, BFloat16, Float32, or Float64 as element type. Got: {element}"
+                    "QBit data type only supports Int8, Float16, BFloat16, Float32, or Float64 as element type. Got: {element}"
                 ),
             ));
         }
@@ -1225,11 +1232,11 @@ impl DataType {
         )
     }
 
-    /** True for `BFloat16`, `Float32`, and `Float64`. */
+    /** True for `Float16`, `BFloat16`, `Float32`, and `Float64`. */
     pub fn is_float(&self) -> bool {
         matches!(
             self,
-            DataType::BFloat16 | DataType::Float32 | DataType::Float64
+            DataType::Float16 | DataType::BFloat16 | DataType::Float32 | DataType::Float64
         )
     }
 
@@ -1294,7 +1301,7 @@ impl DataType {
     pub fn number_size(&self) -> Option<u8> {
         Some(match self {
             DataType::UInt8 | DataType::Int8 | DataType::Bool => 1,
-            DataType::UInt16 | DataType::Int16 | DataType::BFloat16 => 2,
+            DataType::UInt16 | DataType::Int16 | DataType::Float16 | DataType::BFloat16 => 2,
             DataType::UInt32 | DataType::Int32 | DataType::Float32 => 4,
             DataType::UInt64 | DataType::Int64 | DataType::Float64 => 8,
             DataType::UInt128 | DataType::Int128 => 16,
@@ -1342,6 +1349,7 @@ impl DataType {
             DataType::Int64 => "Int64",
             DataType::Int128 => "Int128",
             DataType::Int256 => "Int256",
+            DataType::Float16 => "Float16",
             DataType::BFloat16 => "BFloat16",
             DataType::Float32 => "Float32",
             DataType::Float64 => "Float64",

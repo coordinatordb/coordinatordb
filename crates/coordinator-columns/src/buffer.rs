@@ -13,7 +13,7 @@
  * | Type | Held as |
  * |---|---|
  * | integers, floats, `Bool`, most `Decimal`, dates and times, `Enum`, `Interval` | native typed vectors (`Vec<u64>`, `Vec<i64>`, `Vec<f64>`, and the other physical widths) |
- * | `UUID`, `IPv6`, wide integers, `BFloat16`, `FixedString` | each row's fixed-width bytes, one after another |
+ * | `UUID`, `IPv6`, wide integers, `Float16`, `BFloat16`, `FixedString` | each row's fixed-width bytes, one after another |
  * | `String` | each row's bytes, with 32-bit ends promoted to 64-bit past 4 GiB |
  * | `Nullable(T)`, of a `T` above | a null map (a byte per row, 1 for NULL), and `T` as above with `T`'s default under each NULL |
  * | `LowCardinality(T)`, `LowCardinality(Nullable(T))`, of a `T` above | a typed dictionary plus `u8`/`u16`/`u32`/`u64` codes |
@@ -28,7 +28,7 @@ use coordinator_fileformat::leb128::{read_var_uint, write_var_uint};
 use coordinator_fileformat::value_codec::{fixed_size, read_value, write_value};
 use coordinator_types::{
     Collation, DataType, Error, NullOrder, Result, Value, bf16_to_f32, compare_bytes,
-    compare_values,
+    compare_values, f16_to_f64,
 };
 
 use crate::bytes::{pod_bytes, values_bytes};
@@ -433,6 +433,14 @@ impl<'a> ColumnView<'a> {
         match self {
             Self::Float32(values) => Some(values[row] as f64),
             Self::Float64(values) => Some(values[row]),
+            Self::Fixed {
+                ty: DataType::Float16,
+                bytes,
+                ..
+            } => {
+                let bits = u16::from_le_bytes(bytes[row * 2..row * 2 + 2].try_into().ok()?);
+                Some(f16_to_f64(bits))
+            }
             Self::Fixed {
                 ty: DataType::BFloat16,
                 bytes,
@@ -2892,6 +2900,7 @@ mod tests {
         "Int32",
         "Int64",
         "Bool",
+        "Float16",
         "Float32",
         "Float64",
         "BFloat16",

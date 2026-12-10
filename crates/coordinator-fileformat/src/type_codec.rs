@@ -89,6 +89,7 @@ mod index {
     pub const TIME64: u8 = 0x34;
     pub const QBIT: u8 = 0x36;
     pub const QBIT_WITH_STRIDE: u8 = 0x37;
+    pub const FLOAT16: u8 = 0x38;
 }
 
 /** Binary index bytes for aggregate function parameters. */
@@ -133,6 +134,7 @@ pub fn write_type(ty: &DataType, out: &mut Vec<u8>) {
         DataType::Int64 => out.push(index::INT64),
         DataType::Int128 => out.push(index::INT128),
         DataType::Int256 => out.push(index::INT256),
+        DataType::Float16 => out.push(index::FLOAT16),
         DataType::BFloat16 => out.push(index::BFLOAT16),
         DataType::Float32 => out.push(index::FLOAT32),
         DataType::Float64 => out.push(index::FLOAT64),
@@ -391,6 +393,7 @@ fn read_other(byte: u8, input: &mut &[u8], depth: usize, eof: ErrorCode) -> Resu
         index::INT64 => DataType::Int64,
         index::INT128 => DataType::Int128,
         index::INT256 => DataType::Int256,
+        index::FLOAT16 => DataType::Float16,
         index::BFLOAT16 => DataType::BFloat16,
         index::FLOAT32 => DataType::Float32,
         index::FLOAT64 => DataType::Float64,

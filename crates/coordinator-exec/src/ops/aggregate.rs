@@ -1615,7 +1615,7 @@ fn numeric_group_value(ty: &DataType, key: Option<u64>) -> Value {
         | DataType::Interval(_)
         | DataType::Enum8(_)
         | DataType::Enum16(_) => Value::Int64(key as i64),
-        DataType::BFloat16 | DataType::Float32 | DataType::Float64 => {
+        DataType::Float16 | DataType::BFloat16 | DataType::Float32 | DataType::Float64 => {
             Value::Float64(f64::from_bits(key))
         }
         _ => Value::UInt64(key),
@@ -3596,7 +3596,7 @@ impl DistinctSet {
                 | DataType::Interval(_)
                 | DataType::Enum8(_)
                 | DataType::Enum16(_) => DistinctValues::I64(DistinctHashSet::default()),
-                DataType::BFloat16 | DataType::Float32 | DataType::Float64 => {
+                DataType::Float16 | DataType::BFloat16 | DataType::Float32 | DataType::Float64 => {
                     DistinctValues::F64(DistinctHashSet::default())
                 }
                 DataType::String | DataType::FixedString(_) => {

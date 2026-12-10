@@ -23,7 +23,7 @@
  * | `Decimal(P, S)`, P <= 18 | `Int64` | the value times 10^S |
  * | `Enum8`, `Enum16` | `Int64` | the element's number |
  * | `Interval*` | `Int64` | the count of units |
- * | `BFloat16`, `Float32`, `Float64` | `Float64` | the value, widened exactly |
+ * | `Float16`, `BFloat16`, `Float32`, `Float64` | `Float64` | the value, widened exactly |
  * | `UInt128`, `UUID`, `IPv6` | `UInt128` | the value; a UUID or IPv6 address as its 16 bytes read big-endian |
  * | `Int128`, `Decimal(P, S)`, 19 <= P <= 38 | `Int128` | the value (times 10^S) |
  * | `UInt256` | `UInt256` | the value |

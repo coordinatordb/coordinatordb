@@ -28,7 +28,7 @@ QBit(element_type, dimension, stride)
 
 | Parameter | Allowed Values | Notes |
 | --- | --- | --- |
-| `element_type` | `Int8`, <Tooltip headline="BFloat16 (Brain Floating Point)" tip="A 16-bit floating-point format keeping Float32's 8-bit exponent range with 7 mantissa bits, widely used for ML embeddings.">`BFloat16`</Tooltip>, `Float32`, `Float64` | Determines the number of bit planes: `8`, `16`, `32`, or `64`. |
+| `element_type` | `Int8`, `Float16`, <Tooltip headline="BFloat16 (Brain Floating Point)" tip="A 16-bit floating-point format keeping Float32's 8-bit exponent range with 7 mantissa bits, widely used for ML embeddings.">`BFloat16`</Tooltip>, `Float32`, `Float64` | Determines the number of bit planes: `8`, `16`, `32`, or `64`. |
 | `dimension` | Positive integer (`1` to `2^32 - 1`) | Fixed vector length. |
 | `stride` | Optional positive divisor of `dimension` | Dimensions stored together per group. Defaults to `dimension` (unstrided). When `stride < dimension`, `stride` must be a multiple of `8` and `dimension / stride <= 1024`. |
 

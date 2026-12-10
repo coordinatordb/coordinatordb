@@ -86,7 +86,7 @@ CoordinatorDB maps SQL types directly to native Arrow types without opaque fallb
 
 | Category | CoordinatorDB to Arrow Mapping |
 |---|---|
-| Integers, floats, booleans | `Int8` through `Int64`, `UInt8` through `UInt64`, `Float32`, `Float64`, and `Bool` map to their matching Arrow types. `Int128`, `UInt128`, `IPv6`, and `UUID` map to `FixedSizeBinary(16)` (`UUID` adds `arrow.uuid` extension metadata). `Int256` and `UInt256` map to `FixedSizeBinary(32)`. `IPv4` maps to `UInt32`; `Enum8`/`Enum16` map to `Int8`/`Int16`. |
+| Integers, floats, booleans | `Int8` through `Int64`, `UInt8` through `UInt64`, `Float16`, `Float32`, `Float64`, and `Bool` map to their matching Arrow types. `Int128`, `UInt128`, `IPv6`, and `UUID` map to `FixedSizeBinary(16)` (`UUID` adds `arrow.uuid` extension metadata). `Int256` and `UInt256` map to `FixedSizeBinary(32)`. `IPv4` maps to `UInt32`; `Enum8`/`Enum16` map to `Int8`/`Int16`. |
 | Decimals | `Decimal(P, S)` maps to `Decimal128` (`P <= 38`) or `Decimal256` (`P > 38`). |
 | Strings and binary | `String` writes as Arrow `Binary` (preserving arbitrary bytes), and `FixedString(N)` writes as `FixedSizeBinary(N)`. |
 | Dates, times, intervals | `Date` and `Date32` map to `Date32`; `DateTime` and `DateTime64` map to Arrow `Timestamp`; `Time` maps to `Time32`; `Time64` (precisions `0`, `3`, `6`, `9` only) maps to `Time64`; `Interval` maps to Arrow `Interval` / `Duration`. |
@@ -96,7 +96,7 @@ On input, CoordinatorDB also accepts Arrow `Utf8`, `LargeUtf8`, `Binary`, and `L
 
 Unsupported CoordinatorDB types fail on Arrow conversion: `BFloat16`, `Variant`, `Dynamic`, `JSON`, `AggregateFunction`, and `QBit`.
 
-Unsupported Arrow input types also fail: `Float16`, `BinaryView`, `Utf8View`, `ListView`, `LargeListView`, `FixedSizeList`, `Union`, and `RunEndEncoded`.
+Unsupported Arrow input types also fail: `BinaryView`, `Utf8View`, `ListView`, `LargeListView`, `FixedSizeList`, `Union`, and `RunEndEncoded`.
 
 Duplicate column names are rejected on both Arrow input and output.
 

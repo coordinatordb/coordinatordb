@@ -41,7 +41,9 @@ fn state_type(ty: &DataType, version: Option<u32>) -> DataType {
         | DataType::UInt32
         | DataType::UInt64 => DataType::UInt64,
         DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => DataType::Int64,
-        DataType::BFloat16 | DataType::Float32 | DataType::Float64 => DataType::Float64,
+        DataType::Float16 | DataType::BFloat16 | DataType::Float32 | DataType::Float64 => {
+            DataType::Float64
+        }
         DataType::Decimal { precision, scale } if *precision <= 18 => DataType::Decimal {
             precision: 38,
             scale: *scale,
@@ -81,7 +83,7 @@ fn state_value(ty: &DataType, value: &Value, version: Option<u32>) -> Value {
         DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => {
             Value::Int64(value.as_i64().unwrap_or_default())
         }
-        DataType::BFloat16 | DataType::Float32 | DataType::Float64 => {
+        DataType::Float16 | DataType::BFloat16 | DataType::Float32 | DataType::Float64 => {
             Value::Float64(value.as_f64().unwrap_or_default())
         }
         DataType::Decimal { precision, .. } if *precision <= 18 => {

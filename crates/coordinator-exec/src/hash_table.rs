@@ -1979,6 +1979,7 @@ fn is_u64_key(ty: &DataType) -> bool {
             | DataType::Int16
             | DataType::Int32
             | DataType::Int64
+            | DataType::Float16
             | DataType::Float32
             | DataType::Float64
             | DataType::BFloat16
@@ -2011,7 +2012,7 @@ pub(crate) fn u64_key(column: &Column, row: usize) -> Result<u64> {
         | DataType::Enum16(_) => column.as_i64(row).ok_or_else(|| {
             Error::internal("a signed group key does not expose its integer value")
         })? as u64,
-        DataType::BFloat16 | DataType::Float32 | DataType::Float64 => {
+        DataType::Float16 | DataType::BFloat16 | DataType::Float32 | DataType::Float64 => {
             let value = column
                 .as_f64(row)
                 .ok_or_else(|| Error::internal("a floating group key does not expose its value"))?;

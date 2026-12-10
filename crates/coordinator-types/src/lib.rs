@@ -19,7 +19,7 @@
  * - `datatype` — [`DataType`]: parsing and printing type names, column checks, least
  *   supertypes, operator result types, and default values.
  * - `num` — the 256-bit integers [`U256`] and [`I256`], `Decimal` and float text,
- *   and `BFloat16`.
+ *   `Float16`, and `BFloat16`.
  * - [`time`] — calendar arithmetic, the [`time::TimeZone`] registry, and the text of the
  *   temporal types.
  * - `text` — the text of a [`Value`] of any type: [`write_text`] and [`read_text`].
@@ -127,10 +127,11 @@ pub use text::{
 
 pub use num::{
     DecimalPrefix, I256, ParseWideError, U256, bf16_from_f32, bf16_from_f64, bf16_to_f32,
-    decimal_from_float, decimal_from_integer, decimal_to_f64, decimal_whole_part, fits_width,
-    native_range, parse_decimal_text, parse_f32_text, parse_f64_text, pow10, read_decimal_prefix,
-    rescale_decimal, round_to_bf16, u128_from_limbs, u128_to_limbs, write_decimal_text,
-    write_f32_text, write_f64_text,
+    decimal_from_float, decimal_from_integer, decimal_to_f64, decimal_whole_part, f16_from_f32,
+    f16_from_f64, f16_to_f32, f16_to_f64, fits_width, native_range, parse_decimal_text,
+    parse_f32_text, parse_f64_text, pow10, read_decimal_prefix, rescale_decimal, round_to_bf16,
+    round_to_f16, u128_from_limbs, u128_to_limbs, write_decimal_text, write_f32_text,
+    write_f64_text,
 };
 
 pub use text::{

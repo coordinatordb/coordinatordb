@@ -2703,7 +2703,9 @@ impl BlockHashJoin<'_> {
                 .iter()
                 .map(|ty| match ty.base() {
                     DataType::String | DataType::FixedString(_) => Some(JoinField::Bytes),
-                    DataType::Float32 | DataType::Float64 => Some(JoinField::Float),
+                    DataType::Float16 | DataType::Float32 | DataType::Float64 => {
+                        Some(JoinField::Float)
+                    }
                     DataType::Bool
                     | DataType::UInt8
                     | DataType::UInt16

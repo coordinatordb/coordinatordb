@@ -699,6 +699,7 @@ impl ColumnReader<'_> {
                     DataType::Bool
                         | DataType::Enum8(_)
                         | DataType::Enum16(_)
+                        | DataType::Float16
                         | DataType::BFloat16
                         | DataType::Float32
                         | DataType::Float64

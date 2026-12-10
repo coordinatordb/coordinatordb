@@ -287,6 +287,7 @@ impl std::fmt::Display for Int {
 /** A float family. */
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FloatTy {
+    F16,
     BF16,
     F32,
     F64,
@@ -295,6 +296,7 @@ pub(crate) enum FloatTy {
 impl FloatTy {
     pub(crate) fn of(t: &DataType) -> Option<FloatTy> {
         match t {
+            DataType::Float16 => Some(FloatTy::F16),
             DataType::BFloat16 => Some(FloatTy::BF16),
             DataType::Float32 => Some(FloatTy::F32),
             DataType::Float64 => Some(FloatTy::F64),

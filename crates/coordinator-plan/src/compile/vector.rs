@@ -111,7 +111,7 @@ pub(crate) fn optimize(ctx: &PlanCtx, node: &mut PlanNode, projections: &[EvalEx
             Some(DataType::Array(element))
                 if matches!(
                     element.as_ref(),
-                    DataType::Float32 | DataType::Float64 | DataType::BFloat16
+                    DataType::Float16 | DataType::Float32 | DataType::Float64 | DataType::BFloat16
                         | DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64
                         | DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64
                 )

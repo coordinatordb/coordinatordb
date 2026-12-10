@@ -6,7 +6,7 @@
  * | Types | Encoding |
  * |---|---|
  * | integers, `Bool`, `Date`, `Date32`, `DateTime`, `DateTime64`, `Time`, `Time64`, `Enum`, `Interval`, `IPv4`, `Decimal` | the native integer, little-endian: `Date` is a `u16`, `DateTime` and `IPv4` a `u32`, `Time` an `i32`, `Decimal(P, S)` the width of P |
- * | `BFloat16`, `Float32`, `Float64` | the IEEE bits, little-endian |
+ * | `Float16`, `BFloat16`, `Float32`, `Float64` | the IEEE bits, little-endian |
  * | `UUID` | the high 64 bits, then the low 64 bits, each little-endian |
  * | `IPv6` | the 16 bytes of the address, in network order |
  * | `String` | a `VarUInt` length and the bytes |
@@ -28,7 +28,7 @@
 
 use coordinator_types::{
     DataType, DecimalWidth, Error, ErrorCode, GeoKind, I256, JsonDef, JsonObject, Result, U256,
-    Value, bf16_from_f64, bf16_to_f32, u128_from_limbs, u128_to_limbs,
+    Value, bf16_from_f64, bf16_to_f32, f16_from_f64, f16_to_f64, u128_from_limbs, u128_to_limbs,
 };
 
 use crate::leb128::write_var_uint;
@@ -69,6 +69,7 @@ pub fn fixed_size(ty: &DataType) -> Option<usize> {
         | DataType::Int16
         | DataType::Date
         | DataType::Enum16(_)
+        | DataType::Float16
         | DataType::BFloat16 => 2,
         DataType::UInt32
         | DataType::Int32
@@ -153,6 +154,9 @@ pub fn write_value(ty: &DataType, value: &Value, out: &mut Vec<u8>) -> Result<()
             | DataType::Interval(_),
             Value::Int64(v),
         ) => out.extend_from_slice(&v.to_le_bytes()),
+        (DataType::Float16, Value::Float64(v)) => {
+            out.extend_from_slice(&f16_from_f64(*v).to_le_bytes())
+        }
         (DataType::BFloat16, Value::Float64(v)) => {
             out.extend_from_slice(&bf16_from_f64(*v).to_le_bytes())
         }
@@ -492,6 +496,9 @@ fn read_scalar(ty: &DataType, input: &mut &[u8], eof: ErrorCode) -> Result<Value
         | DataType::DateTime64(..)
         | DataType::Time64(_)
         | DataType::Interval(_) => Value::Int64(i64::from_le_bytes(read_array(input, eof)?)),
+        DataType::Float16 => {
+            Value::Float64(f16_to_f64(u16::from_le_bytes(read_array(input, eof)?)))
+        }
         DataType::BFloat16 => Value::Float64(f64::from(bf16_to_f32(u16::from_le_bytes(
             read_array(input, eof)?,
         )))),

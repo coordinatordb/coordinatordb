@@ -85,6 +85,11 @@ fn rounder(mode: Mode, ty: &DataType) -> Rounder {
         DataType::Float32 => {
             Box::new(move |v, n| Value::Float64(round_f32(mode, as_f64(v) as f32, n) as f64))
         }
+        DataType::Float16 => Box::new(move |v, n| {
+            Value::Float64(coordinator_types::round_to_f16(
+                round_f32(mode, as_f64(v) as f32, n) as f64,
+            ))
+        }),
         DataType::BFloat16 => Box::new(move |v, n| Value::Float64(round_bf16(mode, as_f64(v), n))),
         DataType::Decimal { precision, scale } => {
             let scale = *scale;

@@ -354,7 +354,7 @@ fn top_hash(ty: &DataType, value: &Value) -> usize {
     }
     let bytes = if matches!(
         ty,
-        DataType::BFloat16 | DataType::Float32 | DataType::Float64
+        DataType::Float16 | DataType::BFloat16 | DataType::Float32 | DataType::Float64
     ) && value.as_f64() == Some(0.0)
     {
         vec![0; 8]

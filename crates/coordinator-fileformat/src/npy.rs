@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 
 use coordinator_memory::{MemoryTracker, Reservation};
-use coordinator_types::{DataType, Error, ErrorCode, Result, Row, Value};
+use coordinator_types::{DataType, Error, ErrorCode, Result, Row, Value, f16_from_f64, f16_to_f64};
 
 use crate::input::{InputColumn, InputConfig, InputSchema};
 use crate::options::FormatOptions;
@@ -66,7 +66,7 @@ impl DType {
             _ => return Err(unsupported_dtype(text)),
         };
         if (kind == ScalarKind::Bool && width != 1)
-            || (kind == ScalarKind::Float && !matches!(width, 4 | 8))
+            || (kind == ScalarKind::Float && !matches!(width, 2 | 4 | 8))
             || (kind == ScalarKind::Bool && order != ByteOrder::None)
         {
             return Err(unsupported_dtype(text));
@@ -90,6 +90,7 @@ impl DType {
             (ScalarKind::UInt, 2) => DataType::UInt16,
             (ScalarKind::UInt, 4) => DataType::UInt32,
             (ScalarKind::UInt, 8) => DataType::UInt64,
+            (ScalarKind::Float, 2) => DataType::Float16,
             (ScalarKind::Float, 4) => DataType::Float32,
             (ScalarKind::Float, 8) => DataType::Float64,
             (ScalarKind::Bool, 1) => DataType::Bool,
@@ -107,6 +108,7 @@ impl DType {
             DataType::UInt16 => (ScalarKind::UInt, 2),
             DataType::UInt32 => (ScalarKind::UInt, 4),
             DataType::UInt64 => (ScalarKind::UInt, 8),
+            DataType::Float16 => (ScalarKind::Float, 2),
             DataType::Float32 => (ScalarKind::Float, 4),
             DataType::Float64 => (ScalarKind::Float, 8),
             DataType::Bool => (ScalarKind::Bool, 1),
@@ -183,10 +185,10 @@ impl DType {
             },
             ScalarKind::Float => {
                 let bits = unsigned();
-                if self.width == 4 {
-                    Ok(Value::Float64(f32::from_bits(bits as u32) as f64))
-                } else {
-                    Ok(Value::Float64(f64::from_bits(bits)))
+                match self.width {
+                    2 => Ok(Value::Float64(f16_to_f64(bits as u16))),
+                    4 => Ok(Value::Float64(f32::from_bits(bits as u32) as f64)),
+                    _ => Ok(Value::Float64(f64::from_bits(bits))),
                 }
             }
         }
@@ -220,6 +222,9 @@ impl DType {
                     8 => bytes.copy_from_slice(&value.to_le_bytes()),
                     _ => unreachable!(),
                 }
+            }
+            (ScalarKind::Float, Value::Float64(value)) if self.width == 2 => {
+                bytes[..2].copy_from_slice(&f16_from_f64(*value).to_le_bytes());
             }
             (ScalarKind::Float, Value::Float64(value)) if self.width == 4 => {
                 bytes[..4].copy_from_slice(&(*value as f32).to_le_bytes());
@@ -1697,6 +1702,7 @@ mod tests {
             (DataType::UInt16, Value::UInt64(2), "<u2"),
             (DataType::UInt32, Value::UInt64(3), "<u4"),
             (DataType::UInt64, Value::UInt64(4), "<u8"),
+            (DataType::Float16, Value::Float64(1.5), "<f2"),
             (DataType::Float32, Value::Float64(1.5), "<f4"),
             (DataType::Float64, Value::Float64(2.5), "<f8"),
             (DataType::Bool, Value::UInt64(1), "|b1"),

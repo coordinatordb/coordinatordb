@@ -10,4 +10,5 @@ path = "src/lib.rs"
 # Native stack capture behind system.errors; symbolization stays on its read path.
 [dependencies]
 backtrace = "0.3"
+half = { version = "2.7", default-features = false }
 uuid-simd = { version = "0.8", default-features = false, features = ["detect"] }

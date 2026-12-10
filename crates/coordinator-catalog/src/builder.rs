@@ -369,7 +369,8 @@ fn build_index(
             coordinator_types::DataType::Array(element)
                 if matches!(
                     element.as_ref(),
-                    coordinator_types::DataType::Float32
+                    coordinator_types::DataType::Float16
+                        | coordinator_types::DataType::Float32
                         | coordinator_types::DataType::Float64
                         | coordinator_types::DataType::BFloat16
                 )
@@ -377,7 +378,7 @@ fn build_index(
         if !valid_column || !valid_type {
             return Err(Error::new(
                 ErrorCode::InvalidDefinition,
-                "vector_similarity requires one stored Array(Float32), Array(Float64), or Array(BFloat16) column of a MergeColumns table",
+                "vector_similarity requires one stored Array(Float16), Array(Float32), Array(Float64), or Array(BFloat16) column of a MergeColumns table",
             ));
         }
     }

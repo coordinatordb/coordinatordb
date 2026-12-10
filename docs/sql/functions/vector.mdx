@@ -104,12 +104,12 @@ The `*_transposed` functions run on `QBit(ElementType, Dimension)` columns:
 
 | Parameter | Requirement |
 |---|---|
-| `precision` | Constant unsigned integer specifying how many leading bit planes to read, from `1` up to the element bit width (`16` for `BFloat16`, `32` for `Float32`, `64` for `Float64`). Fewer bit planes read less data from disk at the cost of distance accuracy. |
+| `precision` | Constant unsigned integer specifying how many leading bit planes to read, from `1` up to the element bit width (`16` for `Float16` and `BFloat16`, `32` for `Float32`, `64` for `Float64`). Fewer bit planes read less data from disk at the cost of distance accuracy. |
 | `used_dims` *(optional)* | Constant unsigned integer specifying a leading prefix of dimensions to evaluate (for Matryoshka-style embeddings). Must be a positive multiple of the column's `QBit` stride and at most the full `QBit` dimension. Defaults to the full dimension. |
 | `ref` | Numeric `Array` with at least `used_dims` elements. |
 
 ## Return types and vector lengths
 
-- For `l2_distance` and `cosine_distance` on `Array` inputs, the return type is `Float32` when both element types widen to `Float32` or `BFloat16`, and `Float64` otherwise.
+- For `l2_distance` and `cosine_distance` on `Array` inputs, the return type is `Float32` when both element types widen to `Float16`, `Float32`, or `BFloat16`, and `Float64` otherwise.
 - For `dot_product` on integer `Array` or `Tuple` inputs, exact integer arithmetic is kept; floating-point inputs return `Float32` or `Float64`.
 - Vectors of different lengths fail with `SIZES_OF_ARRAYS_DONT_MATCH`.

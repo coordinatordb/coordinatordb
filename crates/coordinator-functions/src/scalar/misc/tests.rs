@@ -29,6 +29,7 @@ fn hex_writes_bytes_as_reference_does() {
     );
     assert_eq!(hex_of("Float64", Value::Float64(1.0)), "000000000000F03F");
     assert_eq!(hex_of("Float32", Value::Float64(1.0)), "0000803F");
+    assert_eq!(hex_of("Float16", Value::Float64(1.0)), "003C");
     assert_eq!(hex_of("BFloat16", Value::Float64(1.0)), "803F");
     assert_eq!(hex_of("Decimal(9, 2)", Value::Int64(150)), "96000000");
     assert_eq!(

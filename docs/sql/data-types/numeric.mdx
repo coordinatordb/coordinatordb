@@ -1,6 +1,6 @@
 ---
 title: "Numeric Types"
-description: "Signed and unsigned integers (8 to 256 bits), Float32, Float64, BFloat16, and fixed-point Decimal(P, S) types."
+description: "Signed and unsigned integers (8 to 256 bits), Float16, BFloat16, Float32, Float64, and fixed-point Decimal(P, S) types."
 language: en
 navigation:
   group: "SQL Data Types"
@@ -15,7 +15,7 @@ related:
 
 # Numeric Types
 
-CoordinatorDB supports fixed-width signed and unsigned integers from 8 to 256 bits, three floating-point types (`BFloat16`, `Float32`, `Float64`), and fixed-point `Decimal(P, S)` numbers with up to 76 decimal digits of precision.
+CoordinatorDB supports fixed-width signed and unsigned integers from 8 to 256 bits, four floating-point types (`Float16`, `BFloat16`, `Float32`, `Float64`), and fixed-point `Decimal(P, S)` numbers with up to 76 decimal digits of precision.
 
 ## Integer types
 
@@ -64,13 +64,14 @@ SELECT
 
 | Canonical Type | Width | Precision | Aliases (case-insensitive) |
 | --- | --- | --- | --- |
+| `Float16` | 2 bytes | IEEE 754 binary16 half precision (1 sign bit, 5 exponent bits, 10 fraction bits; finite range up to ±65,504) | None |
 | `BFloat16` | 2 bytes | 1 sign bit, 8 exponent bits, 7 fraction bits (truncated upper half of `Float32`) | None |
 | `Float32` | 4 bytes | IEEE 754 single precision (~7 decimal digits) | `FLOAT`, `REAL`, `SINGLE` |
 | `Float64` | 8 bytes | IEEE 754 double precision (~15 to 17 decimal digits) | `DOUBLE`, `DOUBLE PRECISION` |
 
 `FLOAT` and `DOUBLE` accept optional display arguments such as `FLOAT(24)` or `DOUBLE(10, 2)`, which are parsed and ignored.
 
-`BFloat16` is compact for ML embeddings and `QBit` vectors, while `Float32` and `Float64` handle general scientific and analytical calculations. `BFloat16` cannot be used directly as a `WHERE` filter condition (`Float32` and `Float64` can).
+`Float16` and `BFloat16` are compact 2-byte formats for ML embeddings, `QBit` vectors, and high-volume sensor metrics; `Float16` offers higher mantissa precision and native Arrow/Parquet/NumPy interoperability, while `BFloat16` preserves `Float32`'s exponent range. `Float32` and `Float64` handle general scientific and analytical calculations. `BFloat16` cannot be used directly as a `WHERE` filter condition (`Float16`, `Float32`, and `Float64` can).
 
 ## Fixed-point `Decimal` types
 

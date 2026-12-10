@@ -1013,7 +1013,9 @@ fn set_scalar_type(
         DataType::Int64 | DataType::Interval(_) => field.set_type(Type::TYPE_INT64),
         DataType::UInt8 | DataType::UInt16 | DataType::UInt32 => field.set_type(Type::TYPE_UINT32),
         DataType::UInt64 => field.set_type(Type::TYPE_UINT64),
-        DataType::Float32 | DataType::BFloat16 => field.set_type(Type::TYPE_FLOAT),
+        DataType::Float32 | DataType::Float16 | DataType::BFloat16 => {
+            field.set_type(Type::TYPE_FLOAT)
+        }
         DataType::Float64 => field.set_type(Type::TYPE_DOUBLE),
         DataType::Bool => field.set_type(Type::TYPE_BOOL),
         DataType::String | DataType::FixedString(_) => field.set_type(Type::TYPE_BYTES),
@@ -2419,6 +2421,7 @@ mod tests {
             DataType::UInt256,
             Value::UInt256(Box::new(U256::from_u64(256))),
         );
+        add("f16", DataType::Float16, Value::Float64(0.5));
         add("f32", DataType::Float32, Value::Float64(1.5));
         add("bf", DataType::BFloat16, Value::Float64(0.5));
         add("f64", DataType::Float64, Value::Float64(2.5));

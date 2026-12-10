@@ -12876,6 +12876,150 @@ SELECT to_fixed_string('foo', 8) AS s;
     higher_order: Some(false),
 };
 
+pub static DOC_TOFLOAT16_7B4E21A0: FunctionDocumentation = FunctionDocumentation {
+    description: r#"
+Converts an input value to a value of type [Float16](/reference/data-types/float) (IEEE 754 binary16 half-precision floating point).
+Throws an exception in case of an error.
+
+See also:
+- [`to_float16_or_zero`](#to_float16_or_zero).
+- [`to_float16_or_null`](#to_float16_or_null).
+- [`to_float16_or_default`](#to_float16_or_default).
+"#,
+    syntax: r#"to_float16(expr)"#,
+    arguments: r#"- `expr` — Expression returning a number or a string representation of a number. [`Expression`](/reference/data-types/special-data-types/expression)"#,
+    parameters: r#""#,
+    returned_value: r#"Returns a 16-bit IEEE 754 floating point value. [`Float16`](/reference/data-types/float)"#,
+    examples: r#"**Usage example**
+
+```sql title=Query
+SELECT
+    to_float16(1.5),
+    to_float16('65504'),
+    to_float16('NaN')
+FORMAT one_field_per_line
+```
+
+```response title=Response
+Row 1:
+──────
+to_float16(1.5):     1.5
+to_float16('65504'): 65504
+to_float16('NaN'):   nan
+```
+"#,
+    introduced_in: r#"0.1.12"#,
+    categories: r#"Type Conversion"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_TOFLOAT16ORDEFAULT_4C9D38E1: FunctionDocumentation = FunctionDocumentation {
+    description: r#"
+Like [`to_float16`](#to_float16), this function converts an input value to a value of type [Float16](/reference/data-types/float) but returns the default value in case of an error.
+If no `default` value is passed then `0` is returned in case of an error.
+"#,
+    syntax: r#"to_float16_or_default(expr[, default])"#,
+    arguments: r#"- `expr` — Expression returning a number or a string representation of a number. [`String`](/reference/data-types/string) or [`(U)Int*`](/reference/data-types/int-uint) or [`Float*`](/reference/data-types/float)
+- `default` — Optional. The default value to return if parsing is unsuccessful. [`Float16`](/reference/data-types/float)"#,
+    parameters: r#""#,
+    returned_value: r#"Returns a value of type Float16 if successful, otherwise returns the default value if passed or 0 if not. [`Float16`](/reference/data-types/float)"#,
+    examples: r#"**Successful conversion**
+
+```sql title=Query
+SELECT to_float16_or_default('8', CAST('0', 'Float16'))
+```
+
+```response title=Response
+8
+```
+
+**Failed conversion**
+
+```sql title=Query
+SELECT to_float16_or_default('abc', CAST('0', 'Float16'))
+```
+
+```response title=Response
+0
+```
+"#,
+    introduced_in: r#"0.1.12"#,
+    categories: r#"Type Conversion"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_TOFLOAT16ORNULL_8A1F52C3: FunctionDocumentation = FunctionDocumentation {
+    description: r#"
+Like [`to_float16`](#to_float16) but returns `NULL` instead of throwing an exception on conversion errors.
+
+See also:
+- [`to_float16`](#to_float16).
+- [`to_float16_or_zero`](#to_float16_or_zero).
+- [`to_float16_or_default`](#to_float16_or_default).
+"#,
+    syntax: r#"to_float16_or_null(x)"#,
+    arguments: r#"- `x` — Expression returning a number or a string representation of a number. [`Expression`](/reference/data-types/special-data-types/expression)"#,
+    parameters: r#""#,
+    returned_value: r#"Returns a 16-bit IEEE 754 floating point value if successful, otherwise `NULL`. [`Float16`](/reference/data-types/float) or [`NULL`](/reference/syntax#null)"#,
+    examples: r#"**Usage example**
+
+```sql title=Query
+SELECT
+    to_float16_or_null('1.5'),
+    to_float16_or_null('abc')
+FORMAT one_field_per_line
+```
+
+```response title=Response
+Row 1:
+──────
+to_float16_or_null('1.5'): 1.5
+to_float16_or_null('abc'): \N
+```
+"#,
+    introduced_in: r#"0.1.12"#,
+    categories: r#"Type Conversion"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
+pub static DOC_TOFLOAT16ORZERO_2F6B94D7: FunctionDocumentation = FunctionDocumentation {
+    description: r#"
+Like [`to_float16`](#to_float16) but returns `0` instead of throwing an exception on conversion errors.
+
+See also:
+- [`to_float16`](#to_float16).
+- [`to_float16_or_null`](#to_float16_or_null).
+- [`to_float16_or_default`](#to_float16_or_default).
+"#,
+    syntax: r#"to_float16_or_zero(x)"#,
+    arguments: r#"- `x` — Expression returning a number or a string representation of a number. [`Expression`](/reference/data-types/special-data-types/expression)"#,
+    parameters: r#""#,
+    returned_value: r#"Returns a 16-bit IEEE 754 floating point value if successful, otherwise `0`. [`Float16`](/reference/data-types/float)"#,
+    examples: r#"**Usage example**
+
+```sql title=Query
+SELECT
+    to_float16_or_zero('1.5'),
+    to_float16_or_zero('abc')
+FORMAT one_field_per_line
+```
+
+```response title=Response
+Row 1:
+──────
+to_float16_or_zero('1.5'): 1.5
+to_float16_or_zero('abc'): 0
+```
+"#,
+    introduced_in: r#"0.1.12"#,
+    categories: r#"Type Conversion"#,
+    deterministic: Some(true),
+    higher_order: Some(false),
+};
+
 pub static DOC_TOFLOAT32_01C50B94: FunctionDocumentation = FunctionDocumentation {
     description: r#"
 Converts an input value to a value of type [Float32](/reference/data-types/float).
@@ -18137,7 +18281,7 @@ pub static DOC_L2DISTANCE_VECTOR: FunctionDocumentation = FunctionDocumentation 
     arguments: r#"- `vector1` — First vector. `Array(T)` or `Tuple(T)`.
 - `vector2` — Second vector with the same number of elements. `Array(T)` or `Tuple(T)`."#,
     parameters: r#""#,
-    returned_value: r#"The Euclidean distance. `Float32` when the common array element type is `Float32` or `BFloat16`, otherwise `Float64`."#,
+    returned_value: r#"The Euclidean distance. `Float32` when the common array element type is `Float16`, `Float32`, or `BFloat16`, otherwise `Float64`."#,
     examples: r#"```sql
 SELECT l2_distance([1, 2], [4, 6])
 ```"#,
@@ -18153,7 +18297,7 @@ pub static DOC_COSINEDISTANCE_VECTOR: FunctionDocumentation = FunctionDocumentat
     arguments: r#"- `vector1` — First vector. `Array(T)` or `Tuple(T)`.
 - `vector2` — Second vector with the same number of elements. `Array(T)` or `Tuple(T)`."#,
     parameters: r#""#,
-    returned_value: r#"The cosine distance. `Float32` when the common array element type is `Float32` or `BFloat16`, otherwise `Float64`."#,
+    returned_value: r#"The cosine distance. `Float32` when the common array element type is `Float16`, `Float32`, or `BFloat16`, otherwise `Float64`."#,
     examples: r#"```sql
 SELECT cosine_distance([1, 0], [0, 1])
 ```"#,

@@ -17,7 +17,7 @@ use super::{Kernel, Kind, Planner, failure, inexact, no_conversion, trim_padding
 pub(super) use crate::num::{FloatTy, Int, IntTy, Num};
 use crate::num::{
     I256, bf16_from_f32, bf16_to_f32, decimal_from_float, decimal_from_integer, decimal_to_f64,
-    decimal_whole_part, rescale_decimal, round_to_bf16,
+    decimal_whole_part, rescale_decimal, round_to_bf16, round_to_f16,
 };
 use crate::text::{read_text_checked, read_text_or_null};
 use crate::{DataType, DecimalWidth, Error, ErrorCode, IntervalKind, Result, Value, read_text};
@@ -27,9 +27,9 @@ fn is_number_or_bool(t: &DataType) -> bool {
     t.is_number() || *t == DataType::Bool
 }
 
-/** True for the engine's native numbers: the integers of at most 64 bits, `Bool`, `Float32`, and `Float64`. */
+/** True for the engine's native numbers: the integers of at most 64 bits, `Bool`, `Float16`, `Float32`, and `Float64`. */
 fn is_native_number(t: &DataType) -> bool {
-    is_native_integer(t) || matches!(t, DataType::Float32 | DataType::Float64)
+    is_native_integer(t) || matches!(t, DataType::Float16 | DataType::Float32 | DataType::Float64)
 }
 
 /** True for the integers of at most 64 bits and `Bool`. */
@@ -42,6 +42,7 @@ fn int_to_float(v: Int, from: IntTy, to: FloatTy) -> f64 {
     match to {
         FloatTy::F64 => v.to_f64(),
         FloatTy::F32 => int_to_f32(v, from) as f64,
+        FloatTy::F16 => round_to_f16(v.to_f64()),
         FloatTy::BF16 => bf16_to_f32(bf16_from_f32(int_to_f32(v, from))) as f64,
     }
 }
@@ -59,11 +60,12 @@ fn int_to_f32(v: Int, from: IntTy) -> f32 {
     }
 }
 
-/** `x` as a value of `to`: `Float32` rounds to nearest, `BFloat16` then drops the low 16 bits. */
+/** `x` as a value of `to`: `Float32` and `Float16` round to nearest even, `BFloat16` drops the low 16 bits. */
 fn float_to_float(x: f64, to: FloatTy) -> f64 {
     match to {
         FloatTy::F64 => x,
         FloatTy::F32 => x as f32 as f64,
+        FloatTy::F16 => round_to_f16(x),
         FloatTy::BF16 => round_to_bf16(x),
     }
 }
@@ -487,7 +489,8 @@ pub(super) fn decimal(
     let convertible = is_native_integer(from)
         || matches!(
             from,
-            DataType::Float32
+            DataType::Float16
+                | DataType::Float32
                 | DataType::Float64
                 | DataType::Decimal { .. }
                 | DataType::Date
@@ -528,7 +531,7 @@ pub(super) fn decimal(
             ))
         }),
         Some(Num::Float(float)) => {
-            let single = float == FloatTy::F32;
+            let single = matches!(float, FloatTy::F16 | FloatTy::F32);
             Kernel::new(move |v| {
                 convert(decimal_from_float(
                     v.as_f64().unwrap_or_default(),

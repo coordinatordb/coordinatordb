@@ -447,7 +447,7 @@ pub fn check_filter_type(ty: &DataType, clause: &str) -> Result<()> {
 
 /**
  * True for the types a logical function takes as a truth value: the integers up to 64
- * bits, `Float32`, `Float64`, and `Bool`. The wide
+ * bits, `Float16`, `Float32`, `Float64`, and `Bool`. The wide
  * integers and `BFloat16` are not.
  */
 fn is_native_number(t: &DataType) -> bool {
@@ -462,6 +462,7 @@ fn is_native_number(t: &DataType) -> bool {
             | DataType::Int16
             | DataType::Int32
             | DataType::Int64
+            | DataType::Float16
             | DataType::Float32
             | DataType::Float64
     )

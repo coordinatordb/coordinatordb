@@ -96,7 +96,7 @@ CHANGE TABLE [database.]table_name
 
 | Parameter | Allowed values | Default | Description |
 |---|---|---|---|
-| `column_name` | Stored `Array(Float32)`, `Array(Float64)`, or `Array(BFloat16)` | Required | Must be a single stored column of a `MergeColumns` table (not `ALIAS` or an expression). |
+| `column_name` | Stored `Array(Float16)`, `Array(Float32)`, `Array(Float64)`, or `Array(BFloat16)` | Required | Must be a single stored column of a `MergeColumns` table (not `ALIAS` or an expression). |
 | `method` | `'hnsw'` (case-insensitive) | Required | Graph algorithm. |
 | `metric` | `'l2_distance'`, `'cosine_distance'`, `'dot_product'` | Required | Distance or similarity metric. Must match the query's `ORDER BY` function. |
 | `dimensions` | Positive integer (`> 0`) | Required | Fixed vector dimensionality. Query vectors must match this dimension. |

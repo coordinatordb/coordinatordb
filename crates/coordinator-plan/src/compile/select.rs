@@ -1763,6 +1763,7 @@ fn plan_row_bound(
             | DataType::Int32
             | DataType::Int64
             | DataType::Bool
+            | DataType::Float16
             | DataType::Float32
             | DataType::Float64
     );

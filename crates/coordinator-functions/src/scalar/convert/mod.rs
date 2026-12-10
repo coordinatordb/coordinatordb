@@ -104,6 +104,7 @@ pub(crate) fn register(reg: &mut FunctionRegistry) {
     for (name, t) in integers {
         add(reg, name, Target::Plain(t), ALL);
     }
+    add(reg, "float16", Target::Plain(DataType::Float16), ALL);
     add(reg, "float32", Target::Plain(DataType::Float32), ALL);
     add(reg, "float64", Target::Plain(DataType::Float64), ALL);
     add(reg, "bfloat16", Target::Plain(DataType::BFloat16), PARSING);

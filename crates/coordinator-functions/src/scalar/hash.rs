@@ -128,6 +128,10 @@ pub(crate) fn city_integer_hash(ty: &DataType, value: &Value) -> u64 {
 
 fn integer_hash(ty: &DataType, value: &Value, salt: u64) -> u64 {
     match ty {
+        DataType::Float16 => {
+            let bits = coordinator_types::f16_from_f64(value.as_f64().unwrap_or_default()) as u64;
+            int_hash64(bits ^ salt)
+        }
         DataType::BFloat16 => {
             let bits = coordinator_types::bf16_from_f64(value.as_f64().unwrap_or_default()) as u64;
             int_hash64(bits ^ salt)
@@ -205,6 +209,9 @@ pub(crate) fn native_bytes(ty: &DataType, value: &Value) -> Result<Vec<u8>> {
     }
     let mut out = Vec::new();
     match ty {
+        DataType::Float16 => out.extend_from_slice(
+            &coordinator_types::f16_from_f64(value.as_f64().unwrap_or_default()).to_le_bytes(),
+        ),
         DataType::BFloat16 => out.extend_from_slice(
             &coordinator_types::bf16_from_f64(value.as_f64().unwrap_or_default()).to_le_bytes(),
         ),

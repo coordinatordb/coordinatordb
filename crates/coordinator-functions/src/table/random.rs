@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use coordinator_types::{
     CastMode, Caster, DataType, DecimalWidth, Error, ErrorCode, I256, Result, Row, U256, Value,
-    bf16_to_f32,
+    bf16_to_f32, f16_to_f64,
 };
 use rand_pcg::Pcg64;
 use rand_pcg::rand_core::Rng;
@@ -174,6 +174,7 @@ fn ensure_supported(ty: &DataType) -> Result<()> {
         | DataType::Int64
         | DataType::Int128
         | DataType::Int256
+        | DataType::Float16
         | DataType::BFloat16
         | DataType::Float32
         | DataType::Float64
@@ -372,6 +373,11 @@ fn random_column(
         DataType::Int256 => {
             for _ in 0..rows {
                 values.push(Value::Int256(Box::new(I256(random_u256(rng).0))));
+            }
+        }
+        DataType::Float16 => {
+            for value in packed_unsigned(rows, 2, rng) {
+                values.push(Value::Float64(f16_to_f64(value as u16)));
             }
         }
         DataType::BFloat16 => {

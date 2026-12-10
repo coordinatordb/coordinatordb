@@ -1476,7 +1476,7 @@ impl ArgExtremumAcc {
                     _ => None,
                 }
             }
-            DataType::BFloat16 | DataType::Float32 | DataType::Float64 => {
+            DataType::Float16 | DataType::BFloat16 | DataType::Float32 | DataType::Float64 => {
                 match (column.as_f64(row), column.as_f64(current)) {
                     (Some(value), Some(current)) => value.partial_cmp(&current),
                     _ => None,

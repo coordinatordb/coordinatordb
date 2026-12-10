@@ -202,7 +202,7 @@ fn every_wrong_clause_fails_with_its_code() {
     assert_eq!(err.error_code(), ErrorCode::UnknownSetting);
 }
 
-const SCALARS: [(&str, &str, &str); 34] = [
+const SCALARS: [(&str, &str, &str); 35] = [
     ("UInt8", "255", "0"),
     ("UInt16", "65535", "1"),
     ("UInt32", "4294967295", "2"),
@@ -219,6 +219,7 @@ const SCALARS: [(&str, &str, &str); 34] = [
     ("Int64", "-9223372036854775808", "9"),
     ("Int128", "-170141183460469231731687303715884105728", "10"),
     ("Int256", "-1", "11"),
+    ("Float16", "1.5", "-2.25"),
     ("Float32", "1.5", "-2.25"),
     ("Float64", "0.1", "1e300"),
     ("BFloat16", "1.5", "-2"),

@@ -943,6 +943,7 @@ pub fn safe_to_defer(e: &EvalExpr) -> bool {
                             | DataType::Int16
                             | DataType::Int32
                             | DataType::Int64
+                            | DataType::Float16
                             | DataType::Float32
                             | DataType::Float64
                     )

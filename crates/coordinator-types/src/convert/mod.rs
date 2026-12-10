@@ -742,6 +742,7 @@ impl Planner {
             | DataType::Int64
             | DataType::Int128
             | DataType::Int256
+            | DataType::Float16
             | DataType::BFloat16
             | DataType::Float32
             | DataType::Float64

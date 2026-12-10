@@ -66,7 +66,7 @@ use std::fmt::Display;
 
 use crate::num::{
     I256, U256, bf16_from_f32, bf16_to_f32, parse_decimal_text, parse_f32_text, parse_f64_text,
-    read_decimal_prefix,
+    read_decimal_prefix, round_to_f16,
 };
 use crate::text::json::read_json;
 use crate::text::{cannot_parse, parse_error, quote};
@@ -308,6 +308,9 @@ fn read_whole(ty: &DataType, text: &[u8], mode: Mode) -> Result<Value> {
         | DataType::Int128
         | DataType::Int256 => whole_integer(ty, ty, text, mode),
         DataType::Interval(_) => whole_integer(&DataType::Int64, ty, text, mode),
+        DataType::Float16 => parse_f64_text(text)
+            .map(|x| Value::Float64(round_to_f16(x)))
+            .ok_or_else(|| float_error(text, "Float16")),
         DataType::BFloat16 => parse_f32_text(text)
             .map(|x| Value::Float64(bf16_to_f32(bf16_from_f32(x)) as f64))
             .ok_or_else(|| float_error(text, "BFloat16")),
@@ -528,7 +531,9 @@ fn read_value(ty: &DataType, r: &mut Reader<'_>, mode: Mode) -> Result<Value> {
         | DataType::Int128
         | DataType::Int256 => quoted_integer(ty, r, mode),
         DataType::Interval(_) => quoted_integer(&DataType::Int64, r, mode),
-        DataType::BFloat16 | DataType::Float32 | DataType::Float64 => quoted_float(ty, r),
+        DataType::Float16 | DataType::BFloat16 | DataType::Float32 | DataType::Float64 => {
+            quoted_float(ty, r)
+        }
         DataType::Decimal { precision, scale } => {
             let read = read_decimal_prefix(r.rest(), *precision, *scale, false)?;
             r.pos += read.len;
@@ -840,13 +845,14 @@ fn quoted_int64(r: &mut Reader<'_>, mode: Mode) -> Result<i64> {
     }
 }
 
-/** Read a bare float of `ty` (`BFloat16`, `Float32`, or `Float64`) inside a composite. */
+/** Read a bare float of `ty` (`Float16`, `BFloat16`, `Float32`, or `Float64`) inside a composite. */
 fn quoted_float(ty: &DataType, r: &mut Reader<'_>) -> Result<Value> {
     let len = float_len(r.rest());
     let token = &r.rest()[..len];
     let value = match ty {
         DataType::Float64 => parse_f64_text(token),
         DataType::Float32 => parse_f32_text(token).map(|x| x as f64),
+        DataType::Float16 => parse_f64_text(token).map(round_to_f16),
         _ => parse_f32_text(token).map(|x| bf16_to_f32(bf16_from_f32(x)) as f64),
     };
     let value = value
@@ -1426,9 +1432,9 @@ fn text_priority(ty: &DataType, depth: u32, wrappers: u32) -> (u32, u32, u32) {
     }
 }
 
-const ARRAY_PRIORITY: u32 = 33;
-const TUPLE_PRIORITY: u32 = 32;
-const MAP_PRIORITY: u32 = 31;
+const ARRAY_PRIORITY: u32 = 34;
+const TUPLE_PRIORITY: u32 = 33;
+const MAP_PRIORITY: u32 = 32;
 
 /**
  * The priority of a family in the engine's text-deserialization list: composites
@@ -1441,30 +1447,31 @@ fn family_priority(ty: &DataType) -> u32 {
         DataType::Array(_) => ARRAY_PRIORITY,
         DataType::Tuple(_) => TUPLE_PRIORITY,
         DataType::Map(_) => MAP_PRIORITY,
-        DataType::AggregateFunction(_) => 30,
-        DataType::Enum8(_) => 29,
-        DataType::Enum16(_) => 28,
-        DataType::Uuid => 27,
-        DataType::IPv4 => 26,
-        DataType::IPv6 => 25,
-        DataType::Int8 => 24,
-        DataType::UInt8 => 23,
-        DataType::Int16 => 22,
-        DataType::UInt16 => 21,
-        DataType::Int32 => 20,
-        DataType::UInt32 => 19,
-        DataType::Int64 => 18,
-        DataType::UInt64 => 17,
-        DataType::Int128 => 16,
-        DataType::UInt128 => 15,
-        DataType::Int256 => 14,
-        DataType::UInt256 => 13,
+        DataType::AggregateFunction(_) => 31,
+        DataType::Enum8(_) => 30,
+        DataType::Enum16(_) => 29,
+        DataType::Uuid => 28,
+        DataType::IPv4 => 27,
+        DataType::IPv6 => 26,
+        DataType::Int8 => 25,
+        DataType::UInt8 => 24,
+        DataType::Int16 => 23,
+        DataType::UInt16 => 22,
+        DataType::Int32 => 21,
+        DataType::UInt32 => 20,
+        DataType::Int64 => 19,
+        DataType::UInt64 => 18,
+        DataType::Int128 => 17,
+        DataType::UInt128 => 16,
+        DataType::Int256 => 15,
+        DataType::UInt256 => 14,
         DataType::Decimal { precision, .. } => match DecimalWidth::of_precision(*precision) {
-            DecimalWidth::W32 => 12,
-            DecimalWidth::W64 => 11,
-            DecimalWidth::W128 => 10,
-            DecimalWidth::W256 => 9,
+            DecimalWidth::W32 => 13,
+            DecimalWidth::W64 => 12,
+            DecimalWidth::W128 => 11,
+            DecimalWidth::W256 => 10,
         },
+        DataType::Float16 => 9,
         DataType::Float32 => 8,
         DataType::Float64 => 7,
         DataType::Date => 6,

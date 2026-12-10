@@ -319,7 +319,9 @@ impl ExactSamples {
             | DataType::Int64
             | DataType::Date32
             | DataType::DateTime64(..) => Self::Int64(Vec::new()),
-            DataType::BFloat16 | DataType::Float32 | DataType::Float64 => Self::Float64(Vec::new()),
+            DataType::Float16 | DataType::BFloat16 | DataType::Float32 | DataType::Float64 => {
+                Self::Float64(Vec::new())
+            }
             DataType::UInt128 => Self::UInt128(Vec::new()),
             DataType::Int128 => Self::Int128(Vec::new()),
             DataType::UInt256 => Self::UInt256(Vec::new()),
@@ -761,7 +763,11 @@ impl Deterministic {
     fn layout(ty: &DataType) -> (usize, usize) {
         let size = match ty {
             DataType::Bool | DataType::Int8 | DataType::UInt8 => 1,
-            DataType::Int16 | DataType::UInt16 | DataType::BFloat16 | DataType::Date => 2,
+            DataType::Int16
+            | DataType::UInt16
+            | DataType::Float16
+            | DataType::BFloat16
+            | DataType::Date => 2,
             DataType::Int32
             | DataType::UInt32
             | DataType::Float32
@@ -1270,7 +1276,7 @@ impl QuantileAcc {
     fn exact_empty(&self) -> Value {
         if matches!(
             self.ty,
-            DataType::BFloat16 | DataType::Float32 | DataType::Float64
+            DataType::Float16 | DataType::BFloat16 | DataType::Float32 | DataType::Float64
         ) {
             Value::Float64(f64::NAN)
         } else {
@@ -1414,7 +1420,7 @@ impl QuantileAcc {
         if self.weighted_exact.is_empty() {
             return if matches!(
                 self.ty,
-                DataType::BFloat16 | DataType::Float32 | DataType::Float64
+                DataType::Float16 | DataType::BFloat16 | DataType::Float32 | DataType::Float64
             ) {
                 Value::Float64(f64::NAN)
             } else {

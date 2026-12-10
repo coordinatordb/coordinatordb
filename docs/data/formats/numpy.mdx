@@ -70,7 +70,7 @@ cat readings.npy | coordinator-db --query "INSERT INTO readings FORMAT numpy"
 | `Bool` | `\|b1` |
 | `Int8`, `Int16`, `Int32`, `Int64` | `\|i1`, `<i2`, `<i4`, `<i8` |
 | `UInt8`, `UInt16`, `UInt32`, `UInt64` | `\|u1`, `<u2`, `<u4`, `<u8` |
-| `Float32`, `Float64` | `<f4`, `<f8` |
+| `Float16`, `Float32`, `Float64` | `<f2`, `<f4`, `<f8` |
 
 On input, CoordinatorDB decodes little-endian (`<`), big-endian (`>`), native (`=`), and single-byte (`|`) byte-order prefixes. Multi-dimensional shapes such as `(N, 2, 3)` map to nested arrays (`Array(Array(T))`), with the leading dimension `N` as the row count.
 

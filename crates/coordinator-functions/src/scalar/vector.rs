@@ -64,11 +64,17 @@ fn build(call: &Call, args: &[DataType], metric: Metric) -> Result<(Body, DataTy
                 && !matches!(
                     (left.as_ref(), right.as_ref()),
                     (
-                        DataType::Float32 | DataType::Float64 | DataType::BFloat16,
-                        _
+                        DataType::Float16
+                            | DataType::Float32
+                            | DataType::Float64
+                            | DataType::BFloat16,
+                        _,
                     ) | (
                         _,
-                        DataType::Float32 | DataType::Float64 | DataType::BFloat16
+                        DataType::Float16
+                            | DataType::Float32
+                            | DataType::Float64
+                            | DataType::BFloat16,
                     )
                 )
             {
@@ -78,7 +84,10 @@ fn build(call: &Call, args: &[DataType], metric: Metric) -> Result<(Body, DataTy
                 &[(**left).clone(), (**right).clone()],
                 SupertypeMode::Strict,
             )?;
-            let result = if matches!(common, DataType::Float32 | DataType::BFloat16) {
+            let result = if matches!(
+                common,
+                DataType::Float16 | DataType::Float32 | DataType::BFloat16
+            ) {
                 DataType::Float32
             } else {
                 DataType::Float64

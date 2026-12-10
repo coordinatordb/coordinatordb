@@ -2599,7 +2599,9 @@ fn number_kind(ty: &DataType) -> Option<NumberKind> {
         DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => {
             Some(NumberKind::Signed)
         }
-        DataType::BFloat16 | DataType::Float32 | DataType::Float64 => Some(NumberKind::Float),
+        DataType::Float16 | DataType::BFloat16 | DataType::Float32 | DataType::Float64 => {
+            Some(NumberKind::Float)
+        }
         _ => None,
     }
 }
@@ -3372,7 +3374,7 @@ fn arithmetic(
 fn integer_bits(ty: &DataType) -> u32 {
     match ty.remove_low_cardinality_recursive().remove_nullable() {
         DataType::Bool | DataType::UInt8 | DataType::Int8 => 8,
-        DataType::UInt16 | DataType::Int16 | DataType::BFloat16 => 16,
+        DataType::UInt16 | DataType::Int16 | DataType::Float16 | DataType::BFloat16 => 16,
         DataType::UInt32 | DataType::Int32 | DataType::Float32 => 32,
         _ => 64,
     }
@@ -3848,7 +3850,7 @@ fn compare_const(
     let plain_num_literal = plain_int_literal
         || matches!(
             literal_type,
-            DataType::BFloat16 | DataType::Float32 | DataType::Float64
+            DataType::Float16 | DataType::BFloat16 | DataType::Float32 | DataType::Float64
         );
     let view = buffer.view();
     let column_type = column.data_type().remove_nullable();

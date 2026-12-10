@@ -787,6 +787,7 @@ enum Family {
     Nothing,
     Bool,
     Int(DataTypeIntegral),
+    Float16,
     Float(u8),
     String,
     FixedString,
@@ -870,6 +871,7 @@ const SENSITIVE_FAMILIES: &[(&str, Family)] = &[
     ("Int64", I64),
     ("Int128", int(10)),
     ("Int256", int(11)),
+    ("Float16", Family::Float16),
     ("BFloat16", Family::Float(16)),
     ("Float32", Family::Float(32)),
     ("Float64", Family::Float(64)),
@@ -1129,6 +1131,14 @@ fn build(ast: &TypeAst, depth: usize) -> Result<DataType> {
                 )));
             }
             Ok(t)
+        }
+        Family::Float16 => {
+            if args.len() > 2 {
+                return Err(invalid(format!(
+                    "{name} data type family must not have more than two arguments - total number of digits and number of digits following the decimal point"
+                )));
+            }
+            Ok(DataType::Float16)
         }
         Family::Float(bits) => {
             if args.len() > 2 {
@@ -1409,10 +1419,14 @@ fn build(ast: &TypeAst, depth: usize) -> Result<DataType> {
             let element = type_arg(&args[0], name, depth)?;
             if !matches!(
                 element,
-                DataType::Int8 | DataType::BFloat16 | DataType::Float32 | DataType::Float64
+                DataType::Int8
+                    | DataType::Float16
+                    | DataType::BFloat16
+                    | DataType::Float32
+                    | DataType::Float64
             ) {
                 return Err(invalid(format!(
-                    "QBit data type only supports Int8, BFloat16, Float32, or Float64 as element type. Got: {element}"
+                    "QBit data type only supports Int8, Float16, BFloat16, Float32, or Float64 as element type. Got: {element}"
                 )));
             }
             let dimension = match lit_u64(&args[1]) {
