@@ -60,6 +60,7 @@ pub struct MemTable {
     schema_generation: AtomicU64,
     schemas: Mutex<Vec<Arc<BlockSchema>>>,
     constraints: Mutex<Option<(u128, Arc<crate::constraints::ConstraintManager>)>>,
+    replication: Mutex<Option<(u128, Arc<coordinator_replication::ReplicationHookSlot>)>>,
 }
 
 /** The DML lock of a table, released on drop. */
@@ -83,6 +84,18 @@ impl MemTable {
     /** Advance the schema generation after a catalog schema or TTL change commits. */
     pub fn note_schema_change(&self) {
         self.schema_generation.fetch_add(1, Ordering::Release);
+    }
+
+    /** Attach the replication hook slot for this table's UUID. */
+    pub(crate) fn set_replication(
+        &self,
+        table_id: u128,
+        slot: Arc<coordinator_replication::ReplicationHookSlot>,
+    ) {
+        *self
+            .replication
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((table_id, slot));
     }
 
     /** Attach the shared constraint manager to a constrained table. */
@@ -277,6 +290,13 @@ impl MemTable {
             .sequence
             .checked_add(1)
             .ok_or_else(|| Error::internal("Memory commit sequence exhausted"))?;
+        let repl_target = self
+            .replication
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .filter(|(_, slot)| slot.sink().is_some());
+        let mut repl_frame: Option<Vec<u8>> = None;
         if let Some(persistence) = &mut state.persistence {
             let frame = format::encode_frame(sequence, &prepared.change)?;
             if let Some(observer) = observer {
@@ -291,6 +311,11 @@ impl MemTable {
             if let Some(observer) = observer {
                 observer.reached(name, Point::Synced);
             }
+            if repl_target.is_some() {
+                repl_frame = Some(frame);
+            }
+        } else if repl_target.is_some() {
+            repl_frame = Some(format::encode_frame(sequence, &prepared.change)?);
         }
         if let Some(observer) = observer {
             observer.reached(name, Point::BeforePublish);
@@ -299,6 +324,9 @@ impl MemTable {
         self.change(name, |current| *current = Arc::clone(&version))?;
         state.sequence = sequence;
         self.publish_constraint_snapshot(&version);
+        if let (Some((table_id, slot)), Some(frame)) = (repl_target, repl_frame) {
+            let _ = slot.emit_memory_frame(table_id, sequence, frame);
+        }
         if let Some(observer) = observer {
             observer.published(name, version.rows, version.bytes);
             observer.reached(name, Point::Published);
@@ -347,6 +375,29 @@ impl MemTable {
             }
         }
         Ok(())
+    }
+
+    /** Apply one replicated delta frame idempotently and persist to `memory.bin` if durable. */
+    pub(crate) fn apply_replicated_frame(&self, sequence: u64, frame_bytes: &[u8]) -> Result<bool> {
+        let _gate = self.write_gate();
+        let mut state = self.lock_commit();
+        if state.sequence >= sequence {
+            return Ok(false);
+        }
+        let format::Frame::Complete(change) = format::decode_frame(frame_bytes, sequence)? else {
+            return Err(Error::format("replicated Memory frame is incomplete"));
+        };
+        let next = change.apply(&self.current())?;
+        if let Some(persistence) = &mut state.persistence {
+            persistence.check()?;
+            persistence.append(frame_bytes, "replicated", &None, || {})?;
+            persistence.last_commit = sequence;
+        }
+        let version = Arc::new(next);
+        *self.locked() = Arc::clone(&version);
+        state.sequence = sequence;
+        self.publish_constraint_snapshot(&version);
+        Ok(true)
     }
 
     /** Apply an ordinary frame in strict sequence order relative to recovered snapshots and groups. */

@@ -86,6 +86,7 @@ mod log;
 mod playground;
 mod protocol;
 mod render;
+mod replication;
 mod script;
 mod server;
 mod summary;

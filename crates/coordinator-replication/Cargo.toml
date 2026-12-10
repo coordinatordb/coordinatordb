@@ -1,0 +1,17 @@
+[package]
+name = "coordinator-replication"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+coordinator-types = { path = "../coordinator-types" }
+coordinator-files = { path = "../coordinator-files" }
+crc32c = "0.6.8"
+sha2 = "0.10.9"
+
+[dev-dependencies]
+tempfile = "=3.27.0"

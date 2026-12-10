@@ -10,8 +10,9 @@
 use super::{DEFAULT_PORT, File, name, parse_bool};
 use crate::CliResult;
 use coordinator_cluster::{
-    ClusterConfig, NodeAuth, NodeEndpoint, NodeTls, OnNodeError, PlacementKind, RemoteShardConfig,
-    SelfNodeConfig,
+    AckLevel, ClusterConfig, NodeAuth, NodeEndpoint, NodeRoleKind, NodeTls, OnNodeError,
+    OnSyncTimeout, PlacementKind, ReadPreference, RemoteShardConfig, ReplicationConfig,
+    ReplicationMode, SelfNodeConfig,
 };
 use roxmltree::Node;
 use std::collections::BTreeSet;
@@ -22,6 +23,7 @@ struct ClusterDefaults {
     on_node_error: OnNodeError,
     timeout_ms: u64,
     health_interval_ms: u64,
+    replication: ReplicationConfig,
 }
 
 impl Default for ClusterDefaults {
@@ -33,6 +35,7 @@ impl Default for ClusterDefaults {
             on_node_error: base.on_node_error,
             timeout_ms: base.timeout_ms,
             health_interval_ms: base.health_interval_ms,
+            replication: base.replication,
         }
     }
 }
@@ -108,6 +111,7 @@ impl<'a, 'input> File<'a, 'input> {
             on_node_error: defaults.on_node_error,
             timeout_ms: defaults.timeout_ms,
             health_interval_ms: defaults.health_interval_ms,
+            replication: defaults.replication,
             remote_shards,
         })
     }
@@ -120,6 +124,10 @@ impl<'a, 'input> File<'a, 'input> {
             let key = option.tag_name().name();
             if !seen.insert(key) {
                 return Err(self.invalid(option, format_args!("<{key}> is repeated")));
+            }
+            if key == "replication" {
+                defaults.replication = self.parse_replication_config(option)?;
+                continue;
             }
             let value = self.value(option)?;
             match key {
@@ -218,6 +226,28 @@ impl<'a, 'input> File<'a, 'input> {
                     }
                     config.secret = Some(value.to_owned());
                 }
+                "role" => {
+                    let value = self.value(option)?;
+                    config.role = match value {
+                        "primary" => NodeRoleKind::Primary,
+                        "replica" => NodeRoleKind::Replica,
+                        _ => {
+                            return Err(self.invalid(
+                                option,
+                                format_args!("<role> must be primary or replica, not \"{value}\""),
+                            ));
+                        }
+                    };
+                }
+                "replica_of" => {
+                    let value = self.value(option)?;
+                    if value.is_empty() {
+                        return Err(
+                            self.invalid(option, format_args!("<replica_of> must not be empty"))
+                        );
+                    }
+                    config.replica_of = Some(value.to_owned());
+                }
                 "weight" => {
                     let value = self.value(option)?;
                     config.weight = parse_weight(self, option, value)?;
@@ -241,7 +271,169 @@ impl<'a, 'input> File<'a, 'input> {
         if let Some(rep_el) = replicas_el {
             config.replicas = self.parse_replicas(rep_el, defaults, seen_ids)?;
         }
+        if config.role == NodeRoleKind::Replica && !config.replicas.is_empty() {
+            return Err(self.invalid(
+                el,
+                format_args!("<self> with <role>replica</role> cannot declare nested <replicas>"),
+            ));
+        }
         Ok(config)
+    }
+
+    fn parse_replication_config(&self, el: Node<'a, 'input>) -> CliResult<ReplicationConfig> {
+        self.no_attributes(el)?;
+        let mut cfg = ReplicationConfig::default();
+        let mut seen = BTreeSet::new();
+        for option in self.elements(el)? {
+            let key = option.tag_name().name();
+            if !seen.insert(key) {
+                return Err(self.invalid(option, format_args!("<{key}> is repeated")));
+            }
+            let value = self.value(option)?;
+            match key {
+                "mode" => {
+                    cfg.mode = match value {
+                        "async" => ReplicationMode::Async,
+                        "semi_sync" => ReplicationMode::SemiSync,
+                        _ => {
+                            return Err(self.invalid(
+                                option,
+                                format_args!("<mode> must be async or semi_sync, not \"{value}\""),
+                            ));
+                        }
+                    };
+                }
+                "min_sync_replicas" => {
+                    cfg.min_sync_replicas = value.parse::<usize>().map_err(|_| {
+                        self.invalid(
+                            option,
+                            format_args!("<min_sync_replicas> must be a non-negative integer, not \"{value}\""),
+                        )
+                    })?;
+                }
+                "ack_level" => {
+                    cfg.ack_level = match value {
+                        "received" => AckLevel::Received,
+                        "durable" => AckLevel::Durable,
+                        _ => {
+                            return Err(self.invalid(
+                                option,
+                                format_args!(
+                                    "<ack_level> must be received or durable, not \"{value}\""
+                                ),
+                            ));
+                        }
+                    };
+                }
+                "sync_timeout_ms" => {
+                    cfg.sync_timeout_ms = value
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|&ms| ms >= 50)
+                        .ok_or_else(|| {
+                            self.invalid(
+                                option,
+                                format_args!(
+                                    "<sync_timeout_ms> must be at least 50, not \"{value}\""
+                                ),
+                            )
+                        })?;
+                }
+                "on_sync_timeout" => {
+                    cfg.on_sync_timeout = match value {
+                        "fail" => OnSyncTimeout::Fail,
+                        "degrade_to_async" => OnSyncTimeout::DegradeToAsync,
+                        _ => {
+                            return Err(self.invalid(
+                                option,
+                                format_args!("<on_sync_timeout> must be fail or degrade_to_async, not \"{value}\""),
+                            ));
+                        }
+                    };
+                }
+                "read_preference" => {
+                    cfg.read_preference = match value {
+                        "primary_first" => ReadPreference::PrimaryFirst,
+                        "prefer_replica" => ReadPreference::PreferReplica,
+                        "round_robin" => ReadPreference::RoundRobin,
+                        _ => {
+                            return Err(self.invalid(
+                                option,
+                                format_args!("<read_preference> must be primary_first, prefer_replica, or round_robin, not \"{value}\""),
+                            ));
+                        }
+                    };
+                }
+                "max_replication_lag_ms" => {
+                    cfg.max_replication_lag_ms = value.parse::<u64>().map_err(|_| {
+                        self.invalid(
+                            option,
+                            format_args!("<max_replication_lag_ms> must be a non-negative integer, not \"{value}\""),
+                        )
+                    })?;
+                }
+                "allow_stale_fallback" => {
+                    cfg.allow_stale_fallback = parse_bool(self, option, value)?;
+                }
+                "max_log_bytes" => {
+                    cfg.max_log_bytes = value.parse::<u64>().map_err(|_| {
+                        self.invalid(
+                            option,
+                            format_args!(
+                                "<max_log_bytes> must be a non-negative integer, not \"{value}\""
+                            ),
+                        )
+                    })?;
+                }
+                "log_retention_sec" => {
+                    cfg.log_retention_sec = value.parse::<u64>().map_err(|_| {
+                        self.invalid(
+                            option,
+                            format_args!("<log_retention_sec> must be a non-negative integer, not \"{value}\""),
+                        )
+                    })?;
+                }
+                "pin_max_bytes" => {
+                    cfg.pin_max_bytes = value.parse::<u64>().map_err(|_| {
+                        self.invalid(
+                            option,
+                            format_args!(
+                                "<pin_max_bytes> must be a non-negative integer, not \"{value}\""
+                            ),
+                        )
+                    })?;
+                }
+                "max_bootstrap_bytes_per_sec" => {
+                    cfg.max_bootstrap_bytes_per_sec = value.parse::<u64>().map_err(|_| {
+                        self.invalid(
+                            option,
+                            format_args!("<max_bootstrap_bytes_per_sec> must be a non-negative integer, not \"{value}\""),
+                        )
+                    })?;
+                }
+                "max_inflight_entries" => {
+                    cfg.max_inflight_entries = value
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|&v| v >= 1)
+                        .ok_or_else(|| {
+                            self.invalid(
+                                option,
+                                format_args!(
+                                    "<max_inflight_entries> must be at least 1, not \"{value}\""
+                                ),
+                            )
+                        })?;
+                }
+                _ => {
+                    return Err(self.invalid(
+                        option,
+                        format_args!("unknown setting <{key}> in <replication>"),
+                    ));
+                }
+            }
+        }
+        Ok(cfg)
     }
 
     fn parse_remote_shard(
@@ -632,6 +824,97 @@ mod tests {
                 password: Some("pw21".into()),
             }
         );
+    }
+
+    #[test]
+    fn replication_config_and_replica_role_parse_and_validate() {
+        use coordinator_replication::{
+            AckLevel, NodeRoleKind, OnSyncTimeout, ReadPreference, ReplicationMode,
+        };
+        let primary_cfg = parse_text(
+            "<coordinator>
+               <cluster>
+                 <self>
+                   <id>node-1</id>
+                   <secret>sec-1</secret>
+                   <role>primary</role>
+                   <replicas>
+                     <replica>
+                       <id>node-1-r1</id>
+                       <address>10.0.0.11:24700</address>
+                       <secret>sec-1-r1</secret>
+                     </replica>
+                   </replicas>
+                 </self>
+                 <defaults>
+                   <replication>
+                     <mode>semi_sync</mode>
+                     <min_sync_replicas>2</min_sync_replicas>
+                     <ack_level>received</ack_level>
+                     <sync_timeout_ms>1500</sync_timeout_ms>
+                     <on_sync_timeout>degrade_to_async</on_sync_timeout>
+                     <read_preference>prefer_replica</read_preference>
+                     <max_replication_lag_ms>1200</max_replication_lag_ms>
+                     <allow_stale_fallback>false</allow_stale_fallback>
+                     <max_log_bytes>1048576</max_log_bytes>
+                     <log_retention_sec>3600</log_retention_sec>
+                     <pin_max_bytes>65536</pin_max_bytes>
+                     <max_bootstrap_bytes_per_sec>50000000</max_bootstrap_bytes_per_sec>
+                     <max_inflight_entries>8</max_inflight_entries>
+                   </replication>
+                 </defaults>
+               </cluster>
+             </coordinator>",
+        )
+        .unwrap();
+        assert_eq!(primary_cfg.cluster.self_node.role, NodeRoleKind::Primary);
+        assert!(primary_cfg.cluster.has_replication());
+        let r = &primary_cfg.cluster.replication;
+        assert_eq!(r.mode, ReplicationMode::SemiSync);
+        assert_eq!(r.min_sync_replicas, 2);
+        assert_eq!(r.ack_level, AckLevel::Received);
+        assert_eq!(r.sync_timeout_ms, 1500);
+        assert_eq!(r.on_sync_timeout, OnSyncTimeout::DegradeToAsync);
+        assert_eq!(r.read_preference, ReadPreference::PreferReplica);
+        assert_eq!(r.max_replication_lag_ms, 1200);
+        assert!(!r.allow_stale_fallback);
+        assert_eq!(r.max_log_bytes, 1_048_576);
+        assert_eq!(r.log_retention_sec, 3600);
+        assert_eq!(r.pin_max_bytes, 65_536);
+        assert_eq!(r.max_bootstrap_bytes_per_sec, 50_000_000);
+        assert_eq!(r.max_inflight_entries, 8);
+
+        let replica_cfg = parse_text(
+            "<coordinator>
+               <cluster>
+                 <self>
+                   <id>node-1-r1</id>
+                   <secret>sec-1-r1</secret>
+                   <role>replica</role>
+                   <replica_of>node-1</replica_of>
+                 </self>
+               </cluster>
+             </coordinator>",
+        )
+        .unwrap();
+        assert_eq!(replica_cfg.cluster.self_node.role, NodeRoleKind::Replica);
+        assert_eq!(
+            replica_cfg.cluster.self_node.replica_of.as_deref(),
+            Some("node-1")
+        );
+        assert!(replica_cfg.cluster.has_replication());
+        assert!(!replica_cfg.cluster.has_cluster_nodes());
+
+        for bad in [
+            "<coordinator><cluster><self><role>standby</role></self></cluster></coordinator>",
+            "<coordinator><cluster><self><role>replica</role><replicas><replica><address>10.0.0.2:24700</address></replica></replicas></self></cluster></coordinator>",
+            "<coordinator><cluster><defaults><replication><mode>sync</mode></replication></defaults></cluster></coordinator>",
+            "<coordinator><cluster><defaults><replication><sync_timeout_ms>10</sync_timeout_ms></replication></defaults></cluster></coordinator>",
+            "<coordinator><cluster><defaults><replication><read_preference>random</read_preference></replication></defaults></cluster></coordinator>",
+        ] {
+            let err = parse_text(bad).unwrap_err();
+            assert_eq!(err.error_code(), ErrorCode::ConfigurationError, "{bad}");
+        }
     }
 
     #[test]

@@ -95,6 +95,26 @@ const COLUMNS: &[SystemColumn] = &[
         "String",
         "Error text from the latest failed probe or empty when healthy.",
     ),
+    SystemColumn::new(
+        "epoch",
+        "UInt64",
+        "Latest observed shard fencing epoch reported by the node.",
+    ),
+    SystemColumn::new(
+        "applied_lsn",
+        "UInt64",
+        "Latest replication LSN committed or applied on this node.",
+    ),
+    SystemColumn::new(
+        "lag_ms",
+        "UInt64",
+        "Estimated replication lag in milliseconds reported by the node.",
+    ),
+    SystemColumn::new(
+        "replication_state",
+        "LowCardinality(String)",
+        "Reported replication lifecycle state (standalone, primary, streaming, bootstrapping, fenced, etc.).",
+    ),
 ];
 
 /** `system.nodes`. */
@@ -155,7 +175,11 @@ impl SystemTable for Nodes {
             .put(|| string(&node.server_version))
             .put(|| uint(u64::from(node.consecutive_failures)))
             .put(|| nullable(node.last_checked_at))
-            .put(|| string(&node.last_error));
+            .put(|| string(&node.last_error))
+            .put(|| uint(node.epoch))
+            .put(|| uint(node.applied_lsn))
+            .put(|| uint(node.lag_ms))
+            .put(|| string(&node.replication_state));
         out.push(row.finish());
         Ok(())
     }

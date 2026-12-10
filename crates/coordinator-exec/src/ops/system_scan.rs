@@ -22,9 +22,10 @@ use coordinator_expr::eval;
 use coordinator_plan::SystemTableScan;
 use coordinator_storage::{StorageView, TtlPartInfo, TtlRangeInfo};
 use coordinator_system::{
-    ConnectionSource, NodeSource, PartSizes, ProcessList, Setting, SystemConnection, SystemContext,
-    SystemDisk, SystemFilter, SystemMutation, SystemNode, SystemPart, SystemProcess, SystemScan,
-    SystemStoragePolicy, SystemTtlPartInfo, SystemTtlRangeInfo, Totals,
+    ConnectionSource, NodeSource, PartSizes, ProcessList, ReplicationSource, Setting,
+    SystemConnection, SystemContext, SystemDisk, SystemFilter, SystemMutation, SystemNode,
+    SystemPart, SystemProcess, SystemReplicationStatus, SystemScan, SystemStoragePolicy,
+    SystemTtlPartInfo, SystemTtlRangeInfo, Totals,
 };
 use coordinator_types::{DataType, DatabaseId, Result, Row, SystemError, Value};
 
@@ -79,6 +80,7 @@ impl RowCursor for SystemScanCursor<'_> {
         let ctx = StorageSystem::new(self.env.catalog, self.env.storage)
             .with_connection_source(rt.connection_source())
             .with_node_source(rt.node_source())
+            .with_replication_source(rt.replication_source())
             .with_zero_error_values(rt.query_settings().system_events_show_zero_values)
             .with_process_list(rt.process_list())
             .with_user_scope(rt.system_user_scope())
@@ -132,6 +134,7 @@ impl SystemScanCursor<'_> {
         let ctx = StorageSystem::new(self.env.catalog, self.env.storage)
             .with_connection_source(rt.connection_source())
             .with_node_source(rt.node_source())
+            .with_replication_source(rt.replication_source())
             .with_zero_error_values(rt.query_settings().system_events_show_zero_values)
             .with_process_list(rt.process_list())
             .with_user_scope(rt.system_user_scope())
@@ -155,6 +158,8 @@ pub struct StorageSystem<'e, 'c> {
     connections: Option<&'c dyn ConnectionSource>,
     /** The server cluster node registry, absent for standalone or embedded connections. */
     nodes: Option<&'c dyn NodeSource>,
+    /** The server replication status registry, absent for standalone or embedded connections. */
+    replication: Option<&'c dyn ReplicationSource>,
     /** The running-query registry. */
     processes: Option<&'c ProcessList>,
     /** Whether `system.errors` includes untouched counters. */
@@ -173,6 +178,7 @@ impl<'e> StorageSystem<'e, 'static> {
             storage,
             connections: None,
             nodes: None,
+            replication: None,
             processes: None,
             show_zero_errors: false,
             resources: std::sync::Arc::new(
@@ -197,6 +203,7 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             storage: self.storage,
             connections: source,
             nodes: self.nodes,
+            replication: self.replication,
             processes: self.processes,
             show_zero_errors: self.show_zero_errors,
             resources: self.resources,
@@ -214,6 +221,28 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             storage: self.storage,
             connections: self.connections,
             nodes: source,
+            replication: self.replication,
+            processes: self.processes,
+            show_zero_errors: self.show_zero_errors,
+            resources: self.resources,
+            user_scope: self.user_scope,
+        }
+    }
+
+    /** Include the server replication status source in reads of `system.replication_status`. */
+    pub fn with_replication_source<'s>(
+        self,
+        source: Option<&'s dyn ReplicationSource>,
+    ) -> StorageSystem<'e, 's>
+    where
+        'c: 's,
+    {
+        StorageSystem {
+            catalog: self.catalog,
+            storage: self.storage,
+            connections: self.connections,
+            nodes: self.nodes,
+            replication: source,
             processes: self.processes,
             show_zero_errors: self.show_zero_errors,
             resources: self.resources,
@@ -267,6 +296,12 @@ impl<'e, 'c> SystemContext<'e> for StorageSystem<'e, 'c> {
 
     fn nodes(&self) -> Vec<SystemNode> {
         self.nodes
+            .as_ref()
+            .map_or_else(Vec::new, |source| source.snapshot())
+    }
+
+    fn replication_status(&self) -> Vec<SystemReplicationStatus> {
+        self.replication
             .as_ref()
             .map_or_else(Vec::new, |source| source.snapshot())
     }

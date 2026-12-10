@@ -26,12 +26,13 @@
  */
 
 pub use coordinator_engine::{
-    ClientHistoryConfig, ClientInfo, ConnectionSource, EngineConfig, INTERFACE_HTTP, INTERFACE_TCP,
-    MAX_CLIENT_HISTORY_ENTRIES, MIN_CLIENT_HISTORY_FLUSH_INTERVAL_MS, NodeSource, Privilege,
-    QUERY_SETTINGS, QueryCancellation, QueryId, QueryStream, ScheduledHandle, SelectAccess,
+    BootstrapCatalogExport, BootstrapTableInfo, ClientHistoryConfig, ClientInfo, ConnectionSource,
+    EngineConfig, INTERFACE_HTTP, INTERFACE_TCP, MAX_CLIENT_HISTORY_ENTRIES,
+    MIN_CLIENT_HISTORY_FLUSH_INTERVAL_MS, NodeSource, Privilege, QUERY_SETTINGS, QueryCancellation,
+    QueryId, QueryStream, ReplicationAdmin, ReplicationSource, ScheduledHandle, SelectAccess,
     ServerContext, StatementPrefix, StreamBatch, StreamBlock, StreamMetadata, SystemConnection,
-    SystemNode, format_options_with_settings, is_query_setting, parse_query_setting,
-    schedule_periodic, thread_id,
+    SystemNode, SystemReplicationStatus, format_options_with_settings, is_query_setting,
+    parse_query_setting, schedule_periodic, thread_id,
 };
 pub use coordinator_fileformat::options::{
     ArrowCompression, FormatOptions, MessagePackUuidFormat, ParquetCompression, RegexpValueFormat,

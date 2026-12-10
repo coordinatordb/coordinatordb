@@ -305,6 +305,7 @@ impl SystemTable for Tables {
             Object::Database(_)
             | Object::Connection(_)
             | Object::Node(_)
+            | Object::Replication(_)
             | Object::Disk(_)
             | Object::Error(_)
             | Object::Process(_)
@@ -573,6 +574,9 @@ pub fn create_query_of<'c>(
         )),
         Object::Node(_) => Err(Error::internal(
             "node metadata has no CREATE TABLE statement",
+        )),
+        Object::Replication(_) => Err(Error::internal(
+            "replication metadata has no CREATE TABLE statement",
         )),
         Object::Disk(_) => Err(Error::internal(
             "disk metadata has no CREATE TABLE statement",

@@ -290,18 +290,35 @@ Controls persistent interactive client command history stored in the `system.cli
 </client_history>
 ```
 
-## `<cluster>` for multi-node distributed storage and queries
+## `<cluster>` for multi-node distributed storage, queries, and replication
 
-Connects multiple equal `coordinator-db` servers with no master node. When `<cluster>` is omitted or configures only `<self>` without remote `<nodes><node>` entries, the server executes queries strictly locally (while still verifying its own `<self><secret>` for incoming inter-node connections). When one or more `<node>` entries are configured under `<nodes>`, user-table `INSERT`s are placed on the eligible live shard with the most free disk space below `<max_disk_usage_percent>`, DDL and `UPDATE`/`DELETE` mutations fan out in parallel across shards, and `SELECT` queries (including `full_text` / `bm25()`, `ORDER BY`, `LIMIT`/`OFFSET`, `DISTINCT`, and `count`/`sum`/`min`/`max`/`avg` with `GROUP BY`) scatter and merge across live shards with automatic read fallback to each shard's `<replicas>`. Live cluster topology, health, and disk capacity are exposed through [`system.nodes`](../../sql/system-tables/nodes.mdx). `system.*` and `TEMPORARY` tables always stay local.
+Connects multiple equal `coordinator-db` servers with no master node and no external coordinator (such as ZooKeeper). When `<cluster>` is omitted or configures only `<self>` as `primary` without remote `<nodes><node>` or `<self><replicas>` entries, the server executes queries strictly locally (while still verifying its own `<self><secret>` for incoming inter-node connections).
 
-Each server can define its own personal `<self><secret>` key in `config.xml`. Incoming inter-node connections (`HELLO_FLAG_LOCAL_ONLY`) are verified against `<self><secret>` in constant time without sharing a single global cluster password, while ordinary client sessions continue authenticating against `users.xml`. Remote `<node>` and `<replica>` entries authenticate using either `<secret>` (the target server's personal secret) or `<user>`/`<password>` (for `users.xml`), plus optional `<tls><enabled>...</enabled><ca>...</ca></tls>`.
+When one or more `<node>` entries are configured under `<nodes>`, user-table `INSERT`s are placed on the eligible live shard with the most free disk space below `<max_disk_usage_percent>`, DDL and `UPDATE`/`DELETE` mutations fan out in parallel across shard primaries, and `SELECT` queries (including `full_text` / `bm25()`, `ORDER BY`, `LIMIT`/`OFFSET`, `DISTINCT`, and `count`/`sum`/`min`/`max`/`avg` with `GROUP BY`) scatter and merge across live shards with lag-aware replica routing and automatic read fallback to each shard's `<replicas>`.
+
+When a primary server declares `<self><replicas>` and replica servers run with `<self><role>replica</role>`, CoordinatorDB runs **per-shard primary-owned replication**: every committed user DDL (preserving table UUIDs), `MergeColumns` part (`INSERT`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`), and persistent `Memory` delta frame (including `UNIQUE`/`FOREIGN KEY` constraint groups) is appended to `<data_dir>/replication/` with a monotonic `(epoch, lsn)` and streamed over native TCP/TLS (`HELLO_FLAG_REPLICATION`) to each replica. Fresh or fallen-behind replicas automatically catch up via **Online Snapshot Bootstrap** (without pausing writes on the primary) and **Merge Coalescing**. Live cluster health and replication progress are exposed through [`system.nodes`](../../sql/system-tables/nodes.mdx) and [`system.replication_status`](../../sql/system-tables/replication-status.mdx). `system.*` and `TEMPORARY` tables always stay local.
+
+Each server can define its own personal `<self><secret>` key in `config.xml`. Incoming inter-node (`HELLO_FLAG_LOCAL_ONLY`) and replication (`HELLO_FLAG_REPLICATION`) connections are verified against `<self><secret>` in constant time without sharing a single global cluster password, while ordinary client sessions continue authenticating against `users.xml`. Remote `<node>` and `<replica>` entries authenticate using either `<secret>` (the target server's personal secret) or `<user>`/`<password>` (for `users.xml`), plus optional `<tls><enabled>...</enabled><ca>...</ca></tls>`.
 
 <ParamField name="<self>" type="element">
-  Identity and local settings for this server: `<id>` (default `local`), personal `<secret>` verified on incoming inter-node connections, `<weight>` (`>= 1`, default `1`), `<max_disk_usage_percent>` (`1`–`99`), and optional `<replicas>` containing `<replica>` entries.
+  Identity and local settings for this server: `<id>` (default `local`), personal `<secret>` verified on incoming inter-node and replication connections, `<role>` (`primary` or `replica`, default `primary`), `<replica_of>` (expected primary shard `<id>` when `<role>replica</role>`), `<weight>` (`>= 1`, default `1`), `<max_disk_usage_percent>` (`1`–`99`), and optional `<replicas>` containing `<replica>` entries (allowed only on `primary` nodes).
 </ParamField>
 
 <ParamField name="<defaults>" type="element">
-  Cluster-wide defaults inherited by `<self>` and every `<node>`/`<replica>`: `<max_disk_usage_percent>` (`1`–`99`, default `80`), `<placement>` (`most_free` or `fill_local_first`, default `most_free`), `<on_node_error>` (`skip` or `fail`, default `skip`), `<timeout_ms>` (`>= 100`, default `3000`), and `<health_interval_ms>` (`>= 500`, default `5000`).
+  Cluster-wide defaults inherited by `<self>` and every `<node>`/`<replica>`: `<max_disk_usage_percent>` (`1`–`99`, default `80`), `<placement>` (`most_free` or `fill_local_first`, default `most_free`), `<on_node_error>` (`skip` or `fail`, default `skip`), `<timeout_ms>` (`>= 100`, default `3000`), `<health_interval_ms>` (`>= 500`, default `5000`), and optional `<replication>`.
+</ParamField>
+
+<ParamField name="<replication>" type="element">
+  Optional replication settings inside `<defaults>`:
+  - `<mode>`: `async` (default) or `semi_sync` (wait for replica ACKs before returning `OK` to the client).
+  - `<min_sync_replicas>`: number of replica ACKs required in `semi_sync` mode (default `1`).
+  - `<ack_level>`: `durable` (default, ACK after publishing & syncing on replica) or `received`.
+  - `<sync_timeout_ms>`: timeout waiting for `semi_sync` ACKs (`>= 50`, default `2000`).
+  - `<on_sync_timeout>`: `fail` (default, returns `TIMEOUT_EXCEEDED`) or `degrade_to_async`.
+  - `<read_preference>`: `primary_first` (default), `prefer_replica`, or `round_robin`.
+  - `<max_replication_lag_ms>`: maximum lag in ms for non-fallback replica reads (`0` disables, default `5000`).
+  - `<allow_stale_fallback>`: `true` (default) or `false` — whether to read a lagging replica if the primary is unreachable.
+  - `<max_log_bytes>` (default `2 GiB`), `<log_retention_sec>` (default `86400`), `<pin_max_bytes>` (default `512 MiB`), `<max_bootstrap_bytes_per_sec>` (default `100 MiB/s`, `0` = unlimited), and `<max_inflight_entries>` (`>= 1`, default `16`).
 </ParamField>
 
 <ParamField name="<nodes>" type="element">
@@ -309,16 +326,25 @@ Each server can define its own personal `<self><secret>` key in `config.xml`. In
 </ParamField>
 
 <ParamField name="<replicas>" type="element">
-  Ordered list of `<replica>` elements belonging to `<self>` or a `<node>`. Each `<replica>` accepts the same fields as `<node>` (except nested `<replicas>`). When a shard's primary is unavailable during `SELECT`, reads automatically fall back to its live replicas in order.
+  Ordered list of `<replica>` elements belonging to `<self>` (active replication targets pushed by this primary) or a `<node>` (fallback and read-balanced replicas for that remote shard). Each `<replica>` accepts the same fields as `<node>` (except nested `<replicas>`).
 </ParamField>
 
 ```xml
+<!-- Primary server (node-1) with its own replica (node-1-r1) and a remote shard (node-2 + node-2-r1) -->
 <cluster>
   <self>
     <id>node-1</id>
     <secret>node-1-personal-secret</secret>
+    <role>primary</role>
     <weight>1</weight>
     <max_disk_usage_percent>80</max_disk_usage_percent>
+    <replicas>
+      <replica>
+        <id>node-1-r1</id>
+        <address>10.0.0.11:24700</address>
+        <secret>node-1-r1-personal-secret</secret>
+      </replica>
+    </replicas>
   </self>
   <defaults>
     <max_disk_usage_percent>80</max_disk_usage_percent>
@@ -326,6 +352,12 @@ Each server can define its own personal `<self><secret>` key in `config.xml`. In
     <on_node_error>skip</on_node_error>
     <timeout_ms>3000</timeout_ms>
     <health_interval_ms>5000</health_interval_ms>
+    <replication>
+      <mode>async</mode>
+      <read_preference>primary_first</read_preference>
+      <max_replication_lag_ms>5000</max_replication_lag_ms>
+      <allow_stale_fallback>true</allow_stale_fallback>
+    </replication>
   </defaults>
   <nodes>
     <node>
@@ -340,18 +372,24 @@ Each server can define its own personal `<self><secret>` key in `config.xml`. In
         </replica>
       </replicas>
     </node>
-    <node>
-      <id>node-3</id>
-      <address>10.0.0.3:24700</address>
-      <secret>node-3-personal-secret</secret>
-      <tls>
-        <enabled>true</enabled>
-        <ca>ca.pem</ca>
-      </tls>
-    </node>
   </nodes>
 </cluster>
 ```
+
+Minimal configuration on a read-only replica server (`node-1-r1`):
+
+```xml
+<cluster>
+  <self>
+    <id>node-1-r1</id>
+    <secret>node-1-r1-personal-secret</secret>
+    <role>replica</role>
+    <replica_of>node-1</replica_of>
+  </self>
+</cluster>
+```
+
+See [Replication and High Availability](../../guides/production/replication.mdx) for operational procedures (`SYSTEM SYNC REPLICA`, `SYSTEM PAUSE/RESUME REPLICATION`, `SYSTEM PROMOTE REPLICA`, and epoch fencing).
 
 ## `<logger>` for file logging and rotation
 

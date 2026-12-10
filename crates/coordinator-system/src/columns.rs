@@ -216,6 +216,7 @@ impl SystemTable for Columns {
             Object::Database(_)
             | Object::Connection(_)
             | Object::Node(_)
+            | Object::Replication(_)
             | Object::Disk(_)
             | Object::Error(_)
             | Object::Process(_)

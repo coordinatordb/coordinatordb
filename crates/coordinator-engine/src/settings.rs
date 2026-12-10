@@ -277,6 +277,11 @@ impl SqlEngine {
         run: impl FnOnce(&mut SqlEngine) -> Result<T>,
     ) -> Result<T> {
         let context = self.begin_statement_settings(stmt, source, request)?;
+        if self.bypass_replication_guards
+            && let Some(io) = coordinator_files::QueryIo::current()
+        {
+            io.set_suppress_replication(true);
+        }
         let mut ran = run(self);
         let deferred = self.rt.query_completion_deferred();
         if let Some(status) = self.rt.query_status() {
@@ -298,7 +303,28 @@ impl SqlEngine {
                 status.set_recovery_group(0);
             }
         }
+        let wait_lsn = if ran.is_ok()
+            && !deferred
+            && !coordinator_files::QueryIo::current().is_some_and(|io| io.suppress_replication())
+        {
+            let mut lsn = coordinator_files::QueryIo::current().map_or(0, |io| io.replicated_lsn());
+            if lsn == 0
+                && statement_may_write_async(stmt)
+                && let Some(sink) =
+                    coordinator_replication::ReplicationHookSlot::of(self.session.files()).sink()
+            {
+                lsn = sink.head_lsn().1;
+            }
+            lsn
+        } else {
+            0
+        };
         context.finish(&mut self.rt, &mut self.statement_input);
+        if wait_lsn > 0
+            && let Some(admin) = self.replication_admin.as_ref().and_then(|a| a.upgrade())
+        {
+            admin.wait_semi_sync(wait_lsn)?;
+        }
         ran
     }
 
@@ -440,6 +466,26 @@ impl SqlEngine {
         changed_format!(max_input_temp_file_bytes);
         out
     }
+}
+
+fn statement_may_write_async(stmt: &Statement) -> bool {
+    matches!(
+        stmt,
+        Statement::Insert(_)
+            | Statement::Update(_)
+            | Statement::Delete(_)
+            | Statement::Truncate { .. }
+            | Statement::ChangeTable(_)
+            | Statement::CreateDatabase(_)
+            | Statement::DropDatabase(_)
+            | Statement::CreateTable(_)
+            | Statement::CreateView(_)
+            | Statement::CreateDictionary(_)
+            | Statement::CreateFunction(_)
+            | Statement::CreateIndex(_)
+            | Statement::Drop(_)
+            | Statement::RenameTable { .. }
+    )
 }
 
 /** Runtime state owned by one active statement, including a streamed statement. */

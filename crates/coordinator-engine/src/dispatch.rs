@@ -12,11 +12,18 @@ impl SqlEngine {
         if let Some(outcome) = crate::system_db::system_ddl(statement, &self.snapshot) {
             return outcome.map(|()| None);
         }
+        self.check_replication_writable(statement)?;
         self.authorize_statement(statement)?;
         match statement {
             Statement::CreateDatabase(create) => {
                 self.catalog.create_database(create)?;
                 self.refresh_snapshot();
+                let sql = format!(
+                    "CREATE DATABASE IF NOT EXISTS {}",
+                    coordinator_sql::quote_identifier(&create.name)
+                );
+                coordinator_replication::ReplicationHookSlot::of(self.session.files())
+                    .emit_ddl(&create.name, &sql)?;
                 Ok(None)
             }
             Statement::DropDatabase(drop) => {
@@ -61,6 +68,13 @@ impl SqlEngine {
                 self.session.unpin_snapshot();
                 self.catalog.drop_database(db, drop.sync)?;
                 self.refresh_snapshot();
+                let sync_clause = if drop.sync { " SYNC" } else { "" };
+                let sql = format!(
+                    "DROP DATABASE IF EXISTS {}{sync_clause}",
+                    coordinator_sql::quote_identifier(&drop.name)
+                );
+                coordinator_replication::ReplicationHookSlot::of(self.session.files())
+                    .emit_ddl(&drop.name, &sql)?;
                 Ok(None)
             }
             Statement::UseDatabase(name) => {
@@ -91,7 +105,26 @@ impl SqlEngine {
                         }
                     },
                 )?;
+                let from_db_name = self
+                    .snapshot
+                    .database(from_db)
+                    .map(|d| d.name.clone())
+                    .unwrap_or_else(|| self.current_name.to_string());
+                let to_db_name = self
+                    .snapshot
+                    .database(to_db)
+                    .map(|d| d.name.clone())
+                    .unwrap_or_else(|| self.current_name.to_string());
                 self.refresh_snapshot();
+                let sql = format!(
+                    "RENAME TABLE {}.{} TO {}.{}",
+                    coordinator_sql::quote_identifier(&from_db_name),
+                    coordinator_sql::quote_identifier(&from.name),
+                    coordinator_sql::quote_identifier(&to_db_name),
+                    coordinator_sql::quote_identifier(&to.name),
+                );
+                coordinator_replication::ReplicationHookSlot::of(self.session.files())
+                    .emit_ddl(&from_db_name, &sql)?;
                 Ok(None)
             }
             Statement::CreateTable(create) => match &create.body {
@@ -115,8 +148,25 @@ impl SqlEngine {
             }
             Statement::CreateDictionary(create) => {
                 let db = self.explicit_target(&create.name)?;
+                let db_name = self
+                    .snapshot
+                    .database(db)
+                    .map(|d| d.name.clone())
+                    .unwrap_or_else(|| self.current_name.to_string());
                 self.catalog.create_dictionary(db, create)?;
                 self.refresh_snapshot();
+                if let Some(dict) = self.snapshot.dictionary_in(db, &create.name.name)? {
+                    let mut canonical = create.clone();
+                    canonical.if_not_exists = true;
+                    canonical.uuid = Some(dict.uuid);
+                    canonical.name.schema = Some(db_name.clone());
+                    let sql = coordinator_sql::format_create_dictionary(
+                        &canonical,
+                        coordinator_sql::Layout::OneLine,
+                    );
+                    coordinator_replication::ReplicationHookSlot::of(self.session.files())
+                        .emit_ddl(&db_name, &sql)?;
+                }
                 Ok(None)
             }
             Statement::CreateFunction(create) => {
@@ -142,8 +192,31 @@ impl SqlEngine {
             }
             Statement::ChangeTable(alter) => {
                 let db = self.alter_target_db(&alter.name)?;
+                let db_name = self
+                    .snapshot
+                    .database(db)
+                    .map(|d| d.name.clone())
+                    .unwrap_or_else(|| self.current_name.to_string());
                 self.refuse_view_alter(db, alter)?;
                 self.exec_change(db, alter)?;
+                let schema_cmds: Vec<_> = alter
+                    .commands
+                    .iter()
+                    .filter(|c| !c.changes_rows())
+                    .cloned()
+                    .collect();
+                if !schema_cmds.is_empty() && db != coordinator_types::DatabaseId::TEMPORARY {
+                    let mut canonical = (**alter).clone();
+                    canonical.name.schema = Some(db_name.clone());
+                    canonical.commands = schema_cmds;
+                    if let Some(sql) = coordinator_sql::format_statement(
+                        &Statement::ChangeTable(Box::new(canonical)),
+                        coordinator_sql::Layout::OneLine,
+                    ) {
+                        coordinator_replication::ReplicationHookSlot::of(self.session.files())
+                            .emit_ddl(&db_name, &sql)?;
+                    }
+                }
                 Ok(None)
             }
             Statement::Truncate { table, if_exists } => {
@@ -197,6 +270,69 @@ impl SqlEngine {
             )),
         }
     }
+    /** Reject user writes when this server is a read-only replica or a fenced primary. */
+    pub(crate) fn check_replication_writable(&self, statement: &Statement) -> Result<()> {
+        if self.bypass_replication_guards {
+            return Ok(());
+        }
+        if !coordinator_replication::ReplicationHookSlot::of(self.session.files())
+            .reject_user_writes()
+        {
+            return Ok(());
+        }
+        let is_temp_or_system = |name: &coordinator_sql::QualifiedName| -> bool {
+            if name.schema.is_none() && self.temporary.contains_object(&name.name) {
+                return true;
+            }
+            let db = target_database(&self.current_name, name);
+            db.eq_ignore_ascii_case("system")
+                || db.eq_ignore_ascii_case("_temporary_and_external_tables")
+        };
+        let allowed = match statement {
+            Statement::Select(_)
+            | Statement::Explain(_)
+            | Statement::ShowTables(_)
+            | Statement::ShowDatabases(_)
+            | Statement::ShowCreate(_)
+            | Statement::Describe(_)
+            | Statement::Exists(_)
+            | Statement::UseDatabase(_)
+            | Statement::Set(_)
+            | Statement::System { .. }
+            | Statement::Begin
+            | Statement::Commit
+            | Statement::Rollback => true,
+            Statement::CreateTable(ct) => ct.temp || is_temp_or_system(&ct.name),
+            Statement::CreateView(cv) => cv.temp || is_temp_or_system(&cv.name),
+            Statement::Drop(drop) => {
+                drop.temporary
+                    || (drop.kind != coordinator_sql::DropKind::Function
+                        && is_temp_or_system(drop.table.as_ref().unwrap_or(&drop.name)))
+            }
+            Statement::Insert(ins) => is_temp_or_system(&ins.table),
+            Statement::Update(u) => is_temp_or_system(&u.table),
+            Statement::Delete(d) => is_temp_or_system(&d.table),
+            Statement::Truncate { table, .. } | Statement::Optimize { table, .. } => {
+                is_temp_or_system(table)
+            }
+            Statement::ChangeTable(at) => is_temp_or_system(&at.name),
+            Statement::CreateIndex(ci) => is_temp_or_system(&ci.table),
+            Statement::CreateDictionary(cd) => is_temp_or_system(&cd.name),
+            Statement::RenameTable { from, to } => is_temp_or_system(from) && is_temp_or_system(to),
+            Statement::CreateDatabase(_)
+            | Statement::DropDatabase(_)
+            | Statement::CreateFunction(_)
+            | Statement::KillMutation { .. } => false,
+        };
+        if !allowed {
+            return Err(Error::new(
+                ErrorCode::ReadOnly,
+                "Server is a read-only replica or fenced primary and cannot accept writes",
+            ));
+        }
+        Ok(())
+    }
+
     /** Check the write or administrative right before any catalog or storage change begins. */
     pub(crate) fn authorize_statement(&self, statement: &Statement) -> Result<()> {
         use coordinator_plan::Privilege;

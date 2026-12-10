@@ -14,6 +14,7 @@ coordinator-sql = { path = "../coordinator-sql" }
 coordinator-storage = { path = "../coordinator-storage" }
 # The database's process-wide state (`FileStore::caches`), where the tables' rows live.
 coordinator-files = { path = "../coordinator-files" }
+coordinator-replication = { path = "../coordinator-replication" }
 # The statements that began before a drop, which keep the table's rows.
 coordinator-snapshot = { path = "../coordinator-snapshot" }
 # The column buffers a block holds, in each column's own encoding, and their byte count.

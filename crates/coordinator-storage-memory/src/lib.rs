@@ -7,6 +7,7 @@ mod mutate;
 mod observer;
 mod persistence;
 mod recover;
+pub mod replication;
 mod scan;
 mod settings;
 mod snapshot;
@@ -138,6 +139,10 @@ impl StorageEngine for MemoryEngine {
         let store = ctx.files().caches().get::<MemoryStore>();
         store.created(table.storage.table_id, persistence);
         let shared = store.table(table.storage.table_id);
+        shared.set_replication(
+            table.storage.table_id,
+            coordinator_replication::ReplicationHookSlot::of(ctx.files()),
+        );
         constraints::register(ctx.files(), table, &shared);
         Ok(())
     }
@@ -153,6 +158,10 @@ impl StorageEngine for MemoryEngine {
                 .caches()
                 .get::<MemoryStore>()
                 .table(table.storage.table_id);
+            shared.set_replication(
+                table.storage.table_id,
+                coordinator_replication::ReplicationHookSlot::of(ctx.files()),
+            );
             constraints::register(ctx.files(), table, &shared);
         }
         if ctx.files().durable() {

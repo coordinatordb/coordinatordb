@@ -9,13 +9,17 @@ use coordinator_sql::Setting;
 use coordinator_types::{Error, ErrorCode, QueryResult};
 
 /** Status metrics returned by a remote node's `REQUEST_NODE_STATUS` probe. */
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NodeStatusInfo {
     pub free_bytes: u64,
     pub total_bytes: u64,
     pub readonly: bool,
     pub node_id: String,
     pub server_version: String,
+    pub epoch: u64,
+    pub applied_lsn: u64,
+    pub lag_ms: u64,
+    pub replication_state: String,
 }
 
 /** An open streaming formatted `INSERT` session targeting one remote node. */

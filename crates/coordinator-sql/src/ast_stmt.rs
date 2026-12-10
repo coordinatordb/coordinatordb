@@ -259,6 +259,14 @@ pub enum SystemAction {
     StartMerges,
     /** `FLUSH LOGS` (flush buffered system log tables to disk). */
     FlushLogs,
+    /** `SYNC REPLICA` (wait until replicas catch up to the current primary LSN). */
+    SyncReplica,
+    /** `PAUSE REPLICATION` (temporarily pause outgoing primary->replica streaming). */
+    PauseReplication,
+    /** `RESUME REPLICATION` (resume outgoing primary->replica streaming). */
+    ResumeReplication,
+    /** `PROMOTE REPLICA` (promote a read-only replica to writable primary with epoch + 1). */
+    PromoteReplica,
 }
 
 /**

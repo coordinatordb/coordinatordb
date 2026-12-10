@@ -28,12 +28,28 @@ impl SqlEngine {
         self.planner
             .computed_columns_in(&self.snapshot, &proposed)?;
         self.planner.ttl_in(&self.snapshot, &proposed)?;
-        if db == DatabaseId::TEMPORARY {
-            self.temporary.create_table(&self.catalog, &create)?
+        let created = if db == DatabaseId::TEMPORARY {
+            self.temporary.create_table(&self.catalog, &create)?;
+            None
         } else {
-            self.catalog.create_table(db, &create)?
+            Some(self.catalog.create_table(db, &create)?)
         };
         self.refresh_snapshot();
+        if let Some(def) = created {
+            let db_name = self
+                .snapshot
+                .database(db)
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| self.current_name.to_string());
+            let mut canonical = create;
+            canonical.if_not_exists = true;
+            canonical.uuid = Some(def.storage.table_id);
+            canonical.name.schema = Some(db_name.clone());
+            let sql =
+                coordinator_sql::format_create_table(&canonical, coordinator_sql::Layout::OneLine);
+            coordinator_replication::ReplicationHookSlot::of(self.session.files())
+                .emit_ddl(&db_name, &sql)?;
+        }
         Ok(())
     }
     /**
@@ -53,8 +69,16 @@ impl SqlEngine {
             .validate_user_function(create, &self.snapshot)?;
         self.catalog.create_user_function(create)?;
         self.refresh_snapshot();
+        let mut canonical = create.clone();
+        canonical.or_replace = true;
+        canonical.if_not_exists = false;
+        let sql =
+            coordinator_sql::format_create_function(&canonical, coordinator_sql::Layout::OneLine);
+        coordinator_replication::ReplicationHookSlot::of(self.session.files())
+            .emit_ddl("default", &sql)?;
         Ok(())
     }
+
     pub(crate) fn create_view(&mut self, create: &CreateView) -> Result<()> {
         let db = self.create_target_db(create.temp, &create.name)?;
         if db == DatabaseId::TEMPORARY {
@@ -128,6 +152,19 @@ impl SqlEngine {
         )?;
         self.catalog.create_view(db, &formatted, &home_database)?;
         self.refresh_snapshot();
+        if let Some(created_view) = self.snapshot.view_in(db, &create.name.name)? {
+            let mut canonical = formatted;
+            canonical.if_not_exists = true;
+            canonical.uuid = Some(created_view.uuid);
+            canonical.name.schema = Some(database.clone());
+            let sql = coordinator_sql::format_create_view(
+                &canonical,
+                None,
+                coordinator_sql::Layout::OneLine,
+            );
+            coordinator_replication::ReplicationHookSlot::of(self.session.files())
+                .emit_ddl(&database, &sql)?;
+        }
         Ok(())
     }
     pub(crate) fn create_index(&mut self, create: &CreateIndex) -> Result<()> {
@@ -183,23 +220,38 @@ impl SqlEngine {
         } else {
             coordinator_sql::Expr::Parenthesized(expressions)
         };
-        self.exec_change(
-            db,
-            &coordinator_sql::ChangeTable {
-                name: target,
-                commands: vec![coordinator_sql::ChangeCommand::AddIndex {
-                    if_not_exists: create.if_not_exists,
-                    index: coordinator_sql::IndexDeclaration {
-                        name: create.name.name.clone(),
-                        expr,
-                        kind: kind.clone(),
-                        granularity: create.granularity,
-                        id: None,
-                    },
-                }],
-                settings: Vec::new(),
-            },
-        )
+        let alter = coordinator_sql::ChangeTable {
+            name: target,
+            commands: vec![coordinator_sql::ChangeCommand::AddIndex {
+                if_not_exists: create.if_not_exists,
+                index: coordinator_sql::IndexDeclaration {
+                    name: create.name.name.clone(),
+                    expr,
+                    kind: kind.clone(),
+                    granularity: create.granularity,
+                    id: None,
+                },
+            }],
+            settings: Vec::new(),
+        };
+        self.exec_change(db, &alter)?;
+        if db != DatabaseId::TEMPORARY {
+            let db_name = self
+                .snapshot
+                .database(db)
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| self.current_name.to_string());
+            let mut canonical = alter;
+            canonical.name.schema = Some(db_name.clone());
+            if let Some(sql) = coordinator_sql::format_statement(
+                &coordinator_sql::Statement::ChangeTable(Box::new(canonical)),
+                coordinator_sql::Layout::OneLine,
+            ) {
+                coordinator_replication::ReplicationHookSlot::of(self.session.files())
+                    .emit_ddl(&db_name, &sql)?;
+            }
+        }
+        Ok(())
     }
     pub(crate) fn exec_drop(&mut self, drop: &Drop) -> Result<()> {
         if drop.if_exists
@@ -229,13 +281,32 @@ impl SqlEngine {
             self.catalog
                 .drop_user_function(&drop.name.name, drop.if_exists)?;
             self.refresh_snapshot();
+            let sql = format!(
+                "DROP FUNCTION IF EXISTS {}",
+                coordinator_sql::quote_identifier(&drop.name.name)
+            );
+            coordinator_replication::ReplicationHookSlot::of(self.session.files())
+                .emit_ddl("default", &sql)?;
             return Ok(());
         }
         if drop.kind == DropKind::Dictionary {
             let db = self.alter_target_db(&drop.name)?;
+            let db_name = self
+                .snapshot
+                .database(db)
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| self.current_name.to_string());
             self.catalog
                 .drop_dictionary(db, &drop.name.name, drop.if_exists, drop.sync)?;
             self.refresh_snapshot();
+            let sync_clause = if drop.sync { " SYNC" } else { "" };
+            let sql = format!(
+                "DROP DICTIONARY IF EXISTS {}.{}{sync_clause}",
+                coordinator_sql::quote_identifier(&db_name),
+                coordinator_sql::quote_identifier(&drop.name.name),
+            );
+            coordinator_replication::ReplicationHookSlot::of(self.session.files())
+                .emit_ddl(&db_name, &sql)?;
             return Ok(());
         }
         if drop.kind == DropKind::Index {
@@ -277,7 +348,24 @@ impl SqlEngine {
                 .query_settings()
                 .wait_for_alter
                 .max(u64::from(drop.sync));
-            return self.alter_columns(db, &alter, &alter.commands, wait);
+            let db_name = self
+                .snapshot
+                .database(db)
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| self.current_name.to_string());
+            self.alter_columns(db, &alter, &alter.commands, wait)?;
+            if db != DatabaseId::TEMPORARY {
+                let mut canonical = alter;
+                canonical.name.schema = Some(db_name.clone());
+                if let Some(sql) = coordinator_sql::format_statement(
+                    &coordinator_sql::Statement::ChangeTable(Box::new(canonical)),
+                    coordinator_sql::Layout::OneLine,
+                ) {
+                    coordinator_replication::ReplicationHookSlot::of(self.session.files())
+                        .emit_ddl(&db_name, &sql)?;
+                }
+            }
+            return Ok(());
         }
         let db = if drop.temporary {
             if drop.name.schema.is_some() || drop.kind != DropKind::Table {
@@ -325,8 +413,26 @@ impl SqlEngine {
                 ])?;
             }
         } else {
+            let db_name = self
+                .snapshot
+                .database(db)
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| self.current_name.to_string());
             self.catalog
                 .drop_table(db, &drop.name.name, drop.if_exists, drop.sync)?;
+            let kind_kw = if drop.kind == DropKind::View {
+                "VIEW"
+            } else {
+                "TABLE"
+            };
+            let sync_clause = if drop.sync { " SYNC" } else { "" };
+            let sql = format!(
+                "DROP {kind_kw} IF EXISTS {}.{}{sync_clause}",
+                coordinator_sql::quote_identifier(&db_name),
+                coordinator_sql::quote_identifier(&drop.name.name),
+            );
+            coordinator_replication::ReplicationHookSlot::of(self.session.files())
+                .emit_ddl(&db_name, &sql)?;
         }
         self.refresh_snapshot();
         Ok(())

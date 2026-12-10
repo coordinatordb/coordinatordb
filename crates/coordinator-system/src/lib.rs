@@ -16,6 +16,7 @@ mod parts;
 mod process_list;
 mod processes;
 mod registry;
+mod replication_status;
 mod scan;
 mod storage_policies;
 mod table;
@@ -30,9 +31,9 @@ mod tests;
 
 pub use column::{SystemAliasKind, SystemColumn, column_position};
 pub use context::{
-    ConnectionSource, NodeSource, OnReadCounts, PartSizes, SystemConnection, SystemContext,
-    SystemDisk, SystemMutation, SystemNode, SystemPart, SystemStoragePolicy, SystemTtlPartInfo,
-    SystemTtlRangeInfo, Totals,
+    ConnectionSource, NodeSource, OnReadCounts, PartSizes, ReplicationSource, SystemConnection,
+    SystemContext, SystemDisk, SystemMutation, SystemNode, SystemPart, SystemReplicationStatus,
+    SystemStoragePolicy, SystemTtlPartInfo, SystemTtlRangeInfo, Totals,
 };
 /** A storage clause setting, as [`SystemContext::recorded_settings`] returns them. */
 pub use coordinator_sql::Setting;

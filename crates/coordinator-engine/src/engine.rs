@@ -46,6 +46,10 @@ pub struct SqlEngine {
     pub(crate) system_logs: Option<Arc<SystemLogService>>,
     /** Whether `url()` rejects private/loopback networks (SSRF protection). */
     pub(crate) block_private_url_networks: bool,
+    /** Late-bound server replication administration controller (absent on embedded connections). */
+    pub(crate) replication_admin: Option<Arc<crate::context::SharedReplicationAdmin>>,
+    /** Internal server session (`apply_replicated_ddl` / system logs): bypasses replica read-only guard and log emission. */
+    pub(crate) bypass_replication_guards: bool,
 }
 
 struct InputBatch {
@@ -224,6 +228,8 @@ impl SqlEngine {
             statement_input: None,
             system_logs: Some(system_logs),
             block_private_url_networks: config.block_private_url_networks,
+            replication_admin: None,
+            bypass_replication_guards: false,
         };
         engine.install_compilers();
         if root.is_none() {
@@ -249,6 +255,9 @@ impl SqlEngine {
         rt.set_connection_source(shared.connections.clone());
         let nodes_source: Arc<dyn coordinator_system::NodeSource> = shared.nodes.clone();
         rt.set_node_source(Some(nodes_source));
+        let repl_source: Arc<dyn coordinator_system::ReplicationSource> =
+            shared.replication.clone();
+        rt.set_replication_source(Some(repl_source));
         Ok(Self {
             catalog: Arc::clone(&shared.catalog),
             snapshot,
@@ -272,6 +281,8 @@ impl SqlEngine {
                 .as_ref()
                 .map(SystemLogService::clone_owner),
             block_private_url_networks: shared.block_private_url_networks,
+            replication_admin: Some(Arc::clone(&shared.replication_admin)),
+            bypass_replication_guards: false,
         })
     }
 
@@ -315,6 +326,8 @@ impl SqlEngine {
             statement_input: None,
             system_logs: None,
             block_private_url_networks: true,
+            replication_admin: None,
+            bypass_replication_guards: true,
         };
         engine.install_compilers();
         Ok(engine)
@@ -506,6 +519,7 @@ impl SqlEngine {
         }
         let statement = &ast.statements[0];
         let source = &ast.statement_sources[0];
+        self.check_replication_writable(statement)?;
         let session_settings = self.rt.query_settings().clone();
         let request_settings = crate::settings::with_settings(session_settings.clone(), settings)?;
         self.session.pin_snapshot();
@@ -746,6 +760,7 @@ impl SqlEngine {
                 ));
             }
         }
+        self.check_replication_writable(statement)?;
         let session_settings = self.rt.query_settings().clone();
         let request_settings = crate::settings::with_settings(session_settings.clone(), settings)?;
         self.session.pin_snapshot();
@@ -892,6 +907,17 @@ impl SqlEngine {
         self.input_batch = None;
         let result = self.session.finish_statement();
         self.rt.finish_batch_query();
+        if result.is_ok()
+            && !coordinator_files::QueryIo::current().is_some_and(|io| io.suppress_replication())
+            && let Some(admin) = self.replication_admin.as_ref().and_then(|a| a.upgrade())
+            && let Some(sink) =
+                coordinator_replication::ReplicationHookSlot::of(self.session.files()).sink()
+        {
+            let (_, head_lsn) = sink.head_lsn();
+            if head_lsn > 0 {
+                admin.wait_semi_sync(head_lsn)?;
+            }
+        }
         self.session.abort_statement();
         self.settle_maintenance();
         self.session.end_statement();

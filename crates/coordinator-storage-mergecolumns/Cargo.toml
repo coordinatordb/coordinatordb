@@ -16,6 +16,7 @@ coordinator-catalog = { path = "../coordinator-catalog" }
 coordinator-sql = { path = "../coordinator-sql" }
 coordinator-storage = { path = "../coordinator-storage" }
 coordinator-files = { path = "../coordinator-files" }
+coordinator-replication = { path = "../coordinator-replication" }
 # The checksummed, LZ4-compressed blocks every file of a part is made of.
 coordinator-blocks = { path = "../coordinator-blocks" }
 # The column encoding (the engine `Native`) and its streams, the bytes of a granule.

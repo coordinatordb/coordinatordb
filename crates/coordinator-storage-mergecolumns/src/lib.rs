@@ -12,6 +12,7 @@ mod observer;
 mod part;
 mod parts;
 mod patch;
+pub mod replication;
 mod scan;
 mod selector;
 mod settings;

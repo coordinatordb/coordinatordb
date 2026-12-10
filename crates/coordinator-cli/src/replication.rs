@@ -1,0 +1,1875 @@
+/*!
+ * Primary->replica streaming service, Online Snapshot Bootstrap, Merge Coalescing,
+ * `ReplicationApplier` protocol handler, `semi_sync` coordination, and promotion/fencing.
+ */
+
+use crate::VERSION;
+use crate::cluster_transport::{NODE_AUTH_USER, connect_endpoint_stream};
+use crate::log::{Level, Logger};
+use crate::protocol::{
+    ClientMetadata, HELLO_FLAG_LOCAL_ONLY, HELLO_FLAG_REPLICATION, MAX_FRAME, PROTOCOL_VERSION,
+    ReplHandshakeReply, Request, STATUS_ERROR, STATUS_OK, decode_error, decode_hello,
+    decode_repl_ack, decode_repl_handshake_response, read_frame_with_limit, repl_ack_response,
+    repl_handshake_response, write_hello_with_flags, write_repl_bootstrap_begin,
+    write_repl_bootstrap_end, write_repl_bootstrap_file, write_repl_chunk, write_repl_commit,
+    write_repl_entry, write_repl_handshake,
+};
+use crate::tls::ClientStream;
+use coordinator::{
+    BootstrapCatalogExport, BootstrapTableInfo, Error, ErrorCode, ReplicationAdmin,
+    ReplicationSource, ServerContext, SystemReplicationStatus,
+};
+use coordinator_cluster::{
+    AckLevel, ClusterConfig, NodeAuth, NodeEndpoint, NodeRoleKind, OnSyncTimeout,
+    ReplicationConfig, ReplicationMode,
+};
+use coordinator_replication::{
+    AckTracker, LogRecord, PartRef, ReplicaStateStore, ReplicationEntry, ReplicationHookSlot,
+    ReplicationLog, ReplicationSink, ReplicationState,
+};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const REPL_LOG: Logger = Logger::new("Replication");
+/** Target payload chunk size when streaming part/bootstrap files over TCP/TLS frames. */
+const STREAM_CHUNK_BYTES: usize = 512 * 1024;
+const BOOTSTRAP_KIND_MERGECOLUMNS: u8 = 0;
+const BOOTSTRAP_KIND_MEMORY: u8 = 1;
+
+#[derive(Debug, Default, Clone)]
+struct ReplicaReceiverMetrics {
+    peer_id: String,
+    state: ReplicationState,
+    primary_head_lsn: u64,
+    bytes_received: u64,
+    last_ack_at: Option<u64>,
+    last_error: String,
+}
+
+/** Shared server-wide replication manager for both primary and replica roles. */
+pub(crate) struct ReplicationService {
+    shard_id: String,
+    node_id: String,
+    role: RwLock<NodeRoleKind>,
+    config: ReplicationConfig,
+    data_dir: PathBuf,
+    context: Arc<ServerContext>,
+    primary_log: RwLock<Option<Arc<ReplicationLog>>>,
+    replica_state: RwLock<Option<Arc<ReplicaStateStore>>>,
+    acks: Arc<AckTracker>,
+    paused: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    receiver_metrics: Mutex<ReplicaReceiverMetrics>,
+    senders: Mutex<Vec<JoinHandle<()>>>,
+}
+
+struct PrimaryLogSink {
+    log: Arc<ReplicationLog>,
+    context: Arc<ServerContext>,
+    sync_log: bool,
+}
+
+impl ReplicationSink for PrimaryLogSink {
+    fn append_entry(&self, entry: ReplicationEntry) -> Result<(u64, u64), Error> {
+        self.log.append(entry, self.sync_log)
+    }
+
+    fn head_lsn(&self) -> (u64, u64) {
+        let (epoch, head, _) = self.log.head();
+        (epoch, head)
+    }
+
+    fn resolve_table_database(&self, table_id: u128) -> Option<String> {
+        self.context.resolve_table_database(table_id)
+    }
+}
+
+impl ReplicationService {
+    /**
+     * Start the per-shard replication service according to `cluster_config`.
+     *
+     * On a `primary` with `<self><replicas>`, opens the persistent [`ReplicationLog`], installs
+     * the storage/DDL hook, and spawns one background sender thread per replica.
+     * On a `replica`, opens [`ReplicaStateStore`] and puts the server into read-only replica mode.
+     */
+    pub(crate) fn start(
+        cluster_config: &ClusterConfig,
+        data_dir: &Path,
+        context: Arc<ServerContext>,
+    ) -> Result<Arc<Self>, Error> {
+        let role = cluster_config.self_node.role;
+        let node_id = cluster_config.self_node.id.clone();
+        let shard_id = match role {
+            NodeRoleKind::Primary => node_id.clone(),
+            NodeRoleKind::Replica => cluster_config
+                .self_node
+                .replica_of
+                .clone()
+                .unwrap_or_else(|| node_id.clone()),
+        };
+        let replica_ids: Vec<String> = cluster_config
+            .self_node
+            .replicas
+            .iter()
+            .map(|r| r.id.clone())
+            .collect();
+        let acks = Arc::new(AckTracker::new(&replica_ids));
+        let hook_slot = ReplicationHookSlot::of(context.files().as_ref());
+
+        let (primary_log, replica_state, initial_recv_state) = match role {
+            NodeRoleKind::Primary => {
+                let log = Arc::new(ReplicationLog::open(data_dir, &shard_id, 1)?);
+                if log.is_fenced() {
+                    hook_slot.set_fenced_readonly(true);
+                }
+                let sink = Arc::new(PrimaryLogSink {
+                    log: Arc::clone(&log),
+                    context: Arc::clone(&context),
+                    sync_log: cluster_config.replication.mode == ReplicationMode::SemiSync,
+                });
+                hook_slot.set_replica_readonly(false);
+                hook_slot.set_sink(Some(sink));
+                (Some(log), None, ReplicationState::Primary)
+            }
+            NodeRoleKind::Replica => {
+                let store = Arc::new(ReplicaStateStore::open(data_dir, &shard_id)?);
+                let snap = store.snapshot();
+                if snap.promoted {
+                    // Server restarted after an earlier SYSTEM PROMOTE REPLICA.
+                    let log = Arc::new(ReplicationLog::open(data_dir, &shard_id, snap.epoch)?);
+                    let sink = Arc::new(PrimaryLogSink {
+                        log: Arc::clone(&log),
+                        context: Arc::clone(&context),
+                        sync_log: cluster_config.replication.mode == ReplicationMode::SemiSync,
+                    });
+                    hook_slot.set_replica_readonly(false);
+                    hook_slot.set_sink(Some(sink));
+                    (Some(log), Some(store), ReplicationState::Primary)
+                } else {
+                    hook_slot.set_replica_readonly(true);
+                    hook_slot.set_sink(None);
+                    (None, Some(store), ReplicationState::Connecting)
+                }
+            }
+        };
+
+        let effective_role = if primary_log.is_some() {
+            NodeRoleKind::Primary
+        } else {
+            NodeRoleKind::Replica
+        };
+
+        let service = Arc::new(Self {
+            shard_id: shard_id.clone(),
+            node_id,
+            role: RwLock::new(effective_role),
+            config: cluster_config.replication.clone(),
+            data_dir: data_dir.to_path_buf(),
+            context: Arc::clone(&context),
+            primary_log: RwLock::new(primary_log),
+            replica_state: RwLock::new(replica_state),
+            acks,
+            paused: Arc::new(AtomicBool::new(false)),
+            stop: Arc::new(AtomicBool::new(false)),
+            receiver_metrics: Mutex::new(ReplicaReceiverMetrics {
+                peer_id: shard_id,
+                state: initial_recv_state,
+                ..ReplicaReceiverMetrics::default()
+            }),
+            senders: Mutex::new(Vec::new()),
+        });
+
+        context.set_replication_source(Some(
+            Arc::downgrade(&service) as std::sync::Weak<dyn ReplicationSource>
+        ));
+        context.set_replication_admin(Some(
+            Arc::downgrade(&service) as std::sync::Weak<dyn ReplicationAdmin>
+        ));
+
+        if effective_role == NodeRoleKind::Primary && !cluster_config.self_node.replicas.is_empty()
+        {
+            let mut handles = service
+                .senders
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for endpoint in &cluster_config.self_node.replicas {
+                let svc = Arc::clone(&service);
+                let ep = endpoint.clone();
+                if let Ok(handle) = thread::Builder::new()
+                    .name(format!("repl-sender-{}", ep.id))
+                    .spawn(move || svc.run_sender_loop(ep))
+                {
+                    handles.push(handle);
+                }
+            }
+        }
+
+        Ok(service)
+    }
+
+    /** Current local metrics `(readonly, epoch, applied_lsn, lag_ms, state)` for `REQUEST_NODE_STATUS`. */
+    pub(crate) fn local_status_metrics(&self) -> (bool, u64, u64, u64, String) {
+        let role = *self.role.read().unwrap_or_else(PoisonError::into_inner);
+        match role {
+            NodeRoleKind::Primary => {
+                if let Some(log) = self
+                    .primary_log
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone()
+                {
+                    let (epoch, head, _) = log.head();
+                    let fenced = log.is_fenced();
+                    let state = if fenced {
+                        ReplicationState::Fenced
+                    } else if self.paused.load(Ordering::Acquire) {
+                        ReplicationState::Paused
+                    } else {
+                        ReplicationState::Primary
+                    };
+                    (fenced, epoch, head, 0, state.as_str().to_owned())
+                } else {
+                    (
+                        false,
+                        0,
+                        0,
+                        0,
+                        ReplicationState::Standalone.as_str().to_owned(),
+                    )
+                }
+            }
+            NodeRoleKind::Replica => {
+                let progress = self
+                    .replica_state
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .as_ref()
+                    .map(|s| s.snapshot());
+                let metrics = self
+                    .receiver_metrics
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                let (epoch, applied, lag_ms) = if let Some(p) = progress {
+                    let lag =
+                        if metrics.primary_head_lsn > p.applied_lsn && p.last_applied_unix_ms > 0 {
+                            unix_now_ms().saturating_sub(p.last_applied_unix_ms)
+                        } else {
+                            0
+                        };
+                    (p.epoch, p.applied_lsn, lag)
+                } else {
+                    (0, 0, 0)
+                };
+                (
+                    true,
+                    epoch,
+                    applied,
+                    lag_ms,
+                    metrics.state.as_str().to_owned(),
+                )
+            }
+        }
+    }
+
+    /** Fence this primary if a same-shard peer reports a higher `peer_epoch`. */
+    pub(crate) fn fence_if_stale(&self, peer_epoch: u64) {
+        if let Some(log) = self
+            .primary_log
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
+            match log.fence_if_stale(peer_epoch) {
+                Ok(true) => {
+                    ReplicationHookSlot::of(self.context.files().as_ref())
+                        .set_fenced_readonly(true);
+                    REPL_LOG.write(
+                        Level::Warning,
+                        None,
+                        format_args!(
+                            "Primary for shard '{}' fenced by higher peer epoch {peer_epoch}; rejecting further writes",
+                            self.shard_id
+                        ),
+                    );
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    REPL_LOG.error(format_args!("Failed to persist fenced state: {err}"));
+                }
+            }
+        }
+    }
+
+    /** Handle one replication request on a `HELLO_FLAG_REPLICATION` session. */
+    pub(crate) fn handle_request(
+        &self,
+        session: &mut ReplicationSessionState,
+        req: Request<'_>,
+    ) -> Result<Vec<u8>, Error> {
+        let Some(store) = self
+            .replica_state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
+            return Err(Error::new(
+                ErrorCode::ReadOnly,
+                format!(
+                    "node '{}' is not configured as a replica and refuses incoming replication",
+                    self.node_id
+                ),
+            ));
+        };
+
+        match req {
+            Request::ReplHandshake {
+                shard_id,
+                primary_id,
+                epoch,
+                head_lsn,
+                min_lsn,
+            } => {
+                let progress = store.accept_handshake(shard_id, epoch)?;
+                let needs_bootstrap = (progress.applied_lsn == 0 && head_lsn > 0)
+                    || (progress.applied_lsn > 0
+                        && min_lsn > 1
+                        && progress.applied_lsn.saturating_add(1) < min_lsn)
+                    || (progress.applied_lsn > head_lsn);
+                {
+                    let mut m = self
+                        .receiver_metrics
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    m.peer_id = primary_id.to_owned();
+                    m.primary_head_lsn = head_lsn;
+                    m.state = if needs_bootstrap {
+                        ReplicationState::Bootstrapping
+                    } else {
+                        ReplicationState::Streaming
+                    };
+                    m.last_error.clear();
+                }
+                Ok(repl_handshake_response(&ReplHandshakeReply {
+                    replica_id: self.node_id.clone(),
+                    epoch: progress.epoch,
+                    applied_lsn: progress.applied_lsn,
+                    needs_bootstrap,
+                }))
+            }
+
+            Request::ReplEntry {
+                epoch,
+                lsn,
+                ack_durable,
+                has_files,
+                entry_bytes,
+            } => {
+                let current = store.snapshot();
+                if epoch < current.epoch {
+                    return Err(Error::new(
+                        ErrorCode::ReadOnly,
+                        format!("fenced stale epoch {epoch} < {}", current.epoch),
+                    ));
+                }
+                if !has_files {
+                    if lsn > current.applied_lsn {
+                        let entry = ReplicationEntry::decode(entry_bytes)?;
+                        self.apply_inline_entry(&entry)?;
+                        store.record_applied(epoch, lsn, ack_durable)?;
+                    }
+                    self.note_receiver_applied(lsn, entry_bytes.len() as u64);
+                    return Ok(repl_ack_response(epoch, lsn));
+                }
+                let entry = ReplicationEntry::decode(entry_bytes)?;
+                session.clear_in_flight_entry(&self.context);
+                session.in_flight_entry = Some(InFlightEntry {
+                    epoch,
+                    lsn,
+                    entry,
+                    staged_dirs: BTreeMap::new(),
+                    hasher: Sha256::new(),
+                    bytes: entry_bytes.len() as u64,
+                });
+                Ok(vec![STATUS_OK])
+            }
+
+            Request::ReplChunk {
+                table_id,
+                part_name,
+                rel_path,
+                offset,
+                total_len: _,
+                data,
+            } => {
+                let Some(in_flight) = session.in_flight_entry.as_mut() else {
+                    return Err(Error::new(
+                        ErrorCode::ProtocolError,
+                        "received REQUEST_REPL_CHUNK without an active REQUEST_REPL_ENTRY",
+                    ));
+                };
+                in_flight.hasher.update(data);
+                in_flight.bytes = in_flight.bytes.saturating_add(data.len() as u64);
+                let (_, full_stage_dir) = match in_flight.staged_dirs.get(part_name) {
+                    Some(pair) => pair.clone(),
+                    None => {
+                        let pair = self
+                            .context
+                            .mergecolumns_stage_part_dir(table_id, part_name)?;
+                        in_flight
+                            .staged_dirs
+                            .insert(part_name.to_owned(), pair.clone());
+                        pair
+                    }
+                };
+                write_staged_file_chunk(
+                    self.context.files().as_ref(),
+                    &full_stage_dir,
+                    rel_path,
+                    offset,
+                    data,
+                )?;
+                Ok(vec![STATUS_OK])
+            }
+
+            Request::ReplCommit {
+                epoch,
+                lsn,
+                ack_durable,
+                sha256,
+            } => {
+                let Some(in_flight) = session.in_flight_entry.take() else {
+                    return Err(Error::new(
+                        ErrorCode::ProtocolError,
+                        "received REQUEST_REPL_COMMIT without an active REQUEST_REPL_ENTRY",
+                    ));
+                };
+                if in_flight.epoch != epoch || in_flight.lsn != lsn {
+                    cleanup_staged_dirs(self.context.files().as_ref(), &in_flight.staged_dirs);
+                    return Err(Error::new(
+                        ErrorCode::ProtocolError,
+                        "REQUEST_REPL_COMMIT epoch/lsn mismatch",
+                    ));
+                }
+                let actual: [u8; 32] = in_flight.hasher.finalize().into();
+                if actual != sha256 {
+                    cleanup_staged_dirs(self.context.files().as_ref(), &in_flight.staged_dirs);
+                    return Err(Error::new(
+                        ErrorCode::ChecksumDoesntMatch,
+                        format!("replicated entry LSN {lsn} SHA-256 mismatch"),
+                    ));
+                }
+
+                let current = store.snapshot();
+                if lsn > current.applied_lsn {
+                    if let ReplicationEntry::MergeColumnsParts {
+                        table_id, parts, ..
+                    } = &in_flight.entry
+                    {
+                        for part in parts {
+                            if let Some((tmp_name, _)) = in_flight.staged_dirs.get(&part.name) {
+                                self.context.apply_replicated_part(
+                                    *table_id,
+                                    tmp_name,
+                                    &part.name,
+                                    ack_durable,
+                                )?;
+                            }
+                        }
+                    }
+                    store.record_applied(epoch, lsn, ack_durable)?;
+                } else {
+                    cleanup_staged_dirs(self.context.files().as_ref(), &in_flight.staged_dirs);
+                }
+                self.note_receiver_applied(lsn, in_flight.bytes);
+                Ok(repl_ack_response(epoch, lsn))
+            }
+
+            Request::ReplBootstrapBegin {
+                shard_id,
+                epoch,
+                snapshot_lsn,
+                catalog_blob,
+            } => {
+                store.accept_handshake(shard_id, epoch)?;
+                session.clear_all(&self.context);
+                {
+                    let mut m = self
+                        .receiver_metrics
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    m.state = ReplicationState::Bootstrapping;
+                    m.primary_head_lsn = snapshot_lsn;
+                    m.last_error.clear();
+                }
+                let catalog = decode_bootstrap_catalog(catalog_blob)?;
+                self.context.clear_user_databases_for_bootstrap()?;
+                for db in &catalog.databases {
+                    if !db.eq_ignore_ascii_case("default") {
+                        self.context.apply_replicated_ddl(
+                            "default",
+                            &format!(
+                                "CREATE DATABASE IF NOT EXISTS {}",
+                                coordinator_sql::quote_identifier(db)
+                            ),
+                        )?;
+                    }
+                }
+                for func_sql in &catalog.functions {
+                    self.context.apply_replicated_ddl("default", func_sql)?;
+                }
+                for table in &catalog.tables {
+                    self.context
+                        .apply_replicated_ddl(&table.db, &table.create_sql)?;
+                }
+                for (db, view_sql) in &catalog.views {
+                    self.context.apply_replicated_ddl(db, view_sql)?;
+                }
+                for (db, dict_sql) in &catalog.dictionaries {
+                    self.context.apply_replicated_ddl(db, dict_sql)?;
+                }
+
+                session.in_flight_bootstrap = Some(InFlightBootstrap {
+                    shard_id: shard_id.to_owned(),
+                    epoch,
+                    snapshot_lsn,
+                    staged_parts: BTreeMap::new(),
+                    memory_buffers: BTreeMap::new(),
+                    hasher: Sha256::new(),
+                    bytes: catalog_blob.len() as u64,
+                });
+                Ok(vec![STATUS_OK])
+            }
+
+            Request::ReplBootstrapFile {
+                kind,
+                table_id,
+                part_name,
+                rel_path,
+                offset,
+                total_len,
+                finish_part,
+                data,
+            } => {
+                let Some(bs) = session.in_flight_bootstrap.as_mut() else {
+                    return Err(Error::new(
+                        ErrorCode::ProtocolError,
+                        "received REQUEST_REPL_BOOTSTRAP_FILE without BOOTSTRAP_BEGIN",
+                    ));
+                };
+                bs.hasher.update(data);
+                bs.bytes = bs.bytes.saturating_add(data.len() as u64);
+
+                match kind {
+                    BOOTSTRAP_KIND_MERGECOLUMNS => {
+                        let key = (table_id, part_name.to_owned());
+                        let (tmp_name, full_stage_dir) = match bs.staged_parts.get(&key) {
+                            Some(pair) => pair.clone(),
+                            None => {
+                                let pair = self
+                                    .context
+                                    .mergecolumns_stage_part_dir(table_id, part_name)?;
+                                bs.staged_parts.insert(key.clone(), pair.clone());
+                                pair
+                            }
+                        };
+                        if !rel_path.is_empty() {
+                            write_staged_file_chunk(
+                                self.context.files().as_ref(),
+                                &full_stage_dir,
+                                rel_path,
+                                offset,
+                                data,
+                            )?;
+                        }
+                        if finish_part {
+                            bs.staged_parts.remove(&key);
+                            self.context
+                                .apply_replicated_part(table_id, &tmp_name, part_name, false)?;
+                        }
+                    }
+                    BOOTSTRAP_KIND_MEMORY => {
+                        let buf = bs
+                            .memory_buffers
+                            .entry(table_id)
+                            .or_insert_with(|| Vec::with_capacity(total_len as usize));
+                        let end = (offset as usize).saturating_add(data.len());
+                        if buf.len() < end {
+                            buf.resize(end, 0);
+                        }
+                        buf[offset as usize..end].copy_from_slice(data);
+                        if finish_part {
+                            let bytes = bs.memory_buffers.remove(&table_id).unwrap_or_default();
+                            self.context.import_memory_snapshot(table_id, &bytes)?;
+                        }
+                    }
+                    other => {
+                        return Err(Error::new(
+                            ErrorCode::ProtocolError,
+                            format!("unknown bootstrap file kind {other}"),
+                        ));
+                    }
+                }
+                Ok(vec![STATUS_OK])
+            }
+
+            Request::ReplBootstrapEnd {
+                epoch,
+                snapshot_lsn,
+                sha256,
+            } => {
+                let Some(bs) = session.in_flight_bootstrap.take() else {
+                    return Err(Error::new(
+                        ErrorCode::ProtocolError,
+                        "received REQUEST_REPL_BOOTSTRAP_END without BOOTSTRAP_BEGIN",
+                    ));
+                };
+                if bs.epoch != epoch || bs.snapshot_lsn != snapshot_lsn {
+                    return Err(Error::new(
+                        ErrorCode::ProtocolError,
+                        "REQUEST_REPL_BOOTSTRAP_END epoch/lsn mismatch",
+                    ));
+                }
+                let actual: [u8; 32] = bs.hasher.finalize().into();
+                if actual != sha256 {
+                    return Err(Error::new(
+                        ErrorCode::ChecksumDoesntMatch,
+                        "bootstrap snapshot SHA-256 mismatch",
+                    ));
+                }
+                store.reset_for_bootstrap(&bs.shard_id, epoch, snapshot_lsn)?;
+                self.note_receiver_applied(snapshot_lsn, bs.bytes);
+                Ok(repl_ack_response(epoch, snapshot_lsn))
+            }
+
+            _ => Err(Error::new(
+                ErrorCode::ProtocolError,
+                "unexpected request kind on replication session",
+            )),
+        }
+    }
+
+    fn apply_inline_entry(&self, entry: &ReplicationEntry) -> Result<(), Error> {
+        match entry {
+            ReplicationEntry::Ddl { db, sql } => self.context.apply_replicated_ddl(db, sql),
+            ReplicationEntry::MergeColumnsParts { parts, .. } => {
+                if parts.is_empty() {
+                    Ok(())
+                } else {
+                    Err(Error::new(
+                        ErrorCode::ProtocolError,
+                        "non-empty MergeColumnsParts sent without file chunks",
+                    ))
+                }
+            }
+            ReplicationEntry::MergeColumnsTruncate { table_id, .. } => {
+                self.context.apply_replicated_truncate(*table_id)
+            }
+            ReplicationEntry::MemoryFrame {
+                table_id,
+                sequence,
+                frame_bytes,
+                ..
+            } => self
+                .context
+                .apply_replicated_memory_frame(*table_id, *sequence, frame_bytes)
+                .map(|_| ()),
+            ReplicationEntry::MemoryGroup { frames, .. } => self
+                .context
+                .apply_replicated_memory_group(frames)
+                .map(|_| ()),
+        }
+    }
+
+    fn note_receiver_applied(&self, lsn: u64, bytes: u64) {
+        let mut m = self
+            .receiver_metrics
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        m.state = ReplicationState::Streaming;
+        m.primary_head_lsn = m.primary_head_lsn.max(lsn);
+        m.bytes_received = m.bytes_received.saturating_add(bytes);
+        m.last_ack_at = Some(unix_now_secs());
+        m.last_error.clear();
+    }
+
+    /** Primary background loop streaming entries & snapshots to one replica endpoint. */
+    fn run_sender_loop(&self, endpoint: NodeEndpoint) {
+        let mut backoff_ms = 100u64;
+        while !self.stop.load(Ordering::Acquire) {
+            if self.paused.load(Ordering::Acquire) {
+                self.acks
+                    .set_state(&endpoint.id, ReplicationState::Paused, "");
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            let Some(log) = self
+                .primary_log
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+            else {
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            };
+            if log.is_fenced() {
+                self.acks
+                    .set_state(&endpoint.id, ReplicationState::Fenced, "primary is fenced");
+                thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+
+            self.acks
+                .set_state(&endpoint.id, ReplicationState::Connecting, "");
+            match self.stream_to_replica(&endpoint, &log) {
+                Ok(()) => {
+                    backoff_ms = 100;
+                }
+                Err(err) => {
+                    if err.error_code() == ErrorCode::ReadOnly
+                        && (err.message().contains("fenced stale primary")
+                            || err.message().contains("fenced stale epoch")
+                            || err.message().contains("promoted to primary"))
+                    {
+                        let (cur_epoch, _, _) = log.head();
+                        self.fence_if_stale(cur_epoch.saturating_add(1));
+                        self.acks
+                            .set_state(&endpoint.id, ReplicationState::Fenced, err.message());
+                        thread::sleep(Duration::from_millis(500));
+                        continue;
+                    }
+                    self.acks
+                        .set_state(&endpoint.id, ReplicationState::Error, err.message());
+                    REPL_LOG.write(
+                        Level::Debug,
+                        None,
+                        format_args!(
+                            "Replication stream to '{}' ({}) interrupted: {err}",
+                            endpoint.id, endpoint.address
+                        ),
+                    );
+                    let slept = backoff_ms.min(2_000);
+                    backoff_ms = (backoff_ms * 2).min(2_000);
+                    let deadline = Instant::now() + Duration::from_millis(slept);
+                    while !self.stop.load(Ordering::Acquire) && Instant::now() < deadline {
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                }
+            }
+        }
+    }
+
+    fn stream_to_replica(
+        &self,
+        endpoint: &NodeEndpoint,
+        log: &ReplicationLog,
+    ) -> Result<(), Error> {
+        let mut conn = ReplClientConn::connect(endpoint)?;
+        let (epoch, head_lsn, min_lsn) = log.head();
+        let reply = conn.handshake(&self.shard_id, &self.node_id, epoch, head_lsn, min_lsn)?;
+        if reply.epoch > epoch {
+            self.fence_if_stale(reply.epoch);
+            return Err(Error::new(
+                ErrorCode::ReadOnly,
+                format!(
+                    "replica '{}' reported higher epoch {} > local epoch {epoch} (fenced)",
+                    endpoint.id, reply.epoch
+                ),
+            ));
+        }
+
+        // Also bootstrap if replica has applied_lsn=0 and primary already had tables before log started.
+        let has_preexisting_tables = reply.applied_lsn == 0
+            && head_lsn == 0
+            && !self.context.export_bootstrap_catalog()?.tables.is_empty();
+        let mut cursor_lsn = if reply.needs_bootstrap || has_preexisting_tables {
+            self.acks
+                .set_state(&endpoint.id, ReplicationState::Bootstrapping, "");
+            let snap_lsn = self.run_online_bootstrap(&mut conn, endpoint, log)?;
+            self.acks.record_ack(&endpoint.id, epoch, snap_lsn, None);
+            snap_lsn
+        } else {
+            self.acks
+                .record_ack(&endpoint.id, epoch, reply.applied_lsn, None);
+            reply.applied_lsn
+        };
+
+        let ack_durable = self.config.ack_level == AckLevel::Durable;
+        let mut last_gc = Instant::now();
+
+        while !self.stop.load(Ordering::Acquire)
+            && !self.paused.load(Ordering::Acquire)
+            && !log.is_fenced()
+        {
+            if last_gc.elapsed() >= Duration::from_secs(5) {
+                let _ = log.gc(
+                    self.acks.min_streaming_acked_lsn(),
+                    self.config.max_log_bytes,
+                    self.config.log_retention_sec,
+                );
+                last_gc = Instant::now();
+            }
+
+            let next = log.wait_for_next(cursor_lsn, Duration::from_millis(100), || {
+                self.stop.load(Ordering::Acquire) || self.paused.load(Ordering::Acquire)
+            })?;
+            let Some(rec) = next else {
+                // Check if log was GC'd past cursor_lsn while paused or delayed.
+                let (_, cur_head, cur_min) = log.head();
+                if cur_head > cursor_lsn && cur_min > cursor_lsn.saturating_add(1) {
+                    return Err(Error::new(
+                        ErrorCode::IoError,
+                        "replication log advanced past cursor; restarting for bootstrap",
+                    ));
+                }
+                continue;
+            };
+
+            let (ack_epoch, ack_lsn, bytes_sent) =
+                self.send_record(&mut conn, &rec, ack_durable)?;
+            self.acks
+                .note_sent(&endpoint.id, rec.epoch, rec.lsn, bytes_sent);
+            self.acks
+                .record_ack(&endpoint.id, ack_epoch, ack_lsn, Some(rec.timestamp_ms));
+            cursor_lsn = rec.lsn;
+        }
+        Ok(())
+    }
+
+    fn send_record(
+        &self,
+        conn: &mut ReplClientConn,
+        rec: &LogRecord,
+        ack_durable: bool,
+    ) -> Result<(u64, u64, u64), Error> {
+        match &rec.entry {
+            ReplicationEntry::MergeColumnsParts {
+                db,
+                table_id,
+                parts,
+                replace_range,
+            } => {
+                // Pin snapshots so active parts stay readable during file streaming.
+                let _pin = self.context.files().snapshots().pin();
+                let mut resolved_parts: Vec<PartRef> = Vec::new();
+                let mut resolved_files: Vec<(String, Vec<(String, u64)>)> = Vec::new();
+                let mut seen_names: HashSet<String> = HashSet::new();
+
+                for part in parts {
+                    if let Ok(files) = self.context.mergecolumns_part_files(*table_id, &part.name) {
+                        if seen_names.insert(part.name.clone()) {
+                            resolved_parts.push(part.clone());
+                            resolved_files.push((part.name.clone(), files));
+                        }
+                    } else if let Some(covering) = self.context.mergecolumns_find_covering_part(
+                        *table_id,
+                        part.min_block,
+                        part.max_block,
+                    )? {
+                        // Merge Coalescing: original part was already merged; send covering part!
+                        if seen_names.insert(covering.name.clone())
+                            && let Ok(files) = self
+                                .context
+                                .mergecolumns_part_files(*table_id, &covering.name)
+                        {
+                            resolved_parts.push(covering.clone());
+                            resolved_files.push((covering.name, files));
+                        }
+                    }
+                }
+
+                let effective_entry = ReplicationEntry::MergeColumnsParts {
+                    db: db.clone(),
+                    table_id: *table_id,
+                    parts: resolved_parts,
+                    replace_range: *replace_range,
+                };
+                let encoded = effective_entry.encode();
+                if resolved_files.is_empty() {
+                    let (e, l) =
+                        conn.send_inline_entry(rec.epoch, rec.lsn, ack_durable, &encoded)?;
+                    return Ok((e, l, encoded.len() as u64));
+                }
+
+                conn.begin_entry_with_files(rec.epoch, rec.lsn, ack_durable, &encoded)?;
+                let mut hasher = Sha256::new();
+                let mut total_bytes = encoded.len() as u64;
+                let max_chunk = (conn.max_message_size / 2).clamp(4096, STREAM_CHUNK_BYTES);
+                let mut buf = vec![0u8; max_chunk];
+
+                for (part_name, files) in &resolved_files {
+                    for (rel_path, total_len) in files {
+                        let full = self
+                            .context
+                            .mergecolumns_part_file_path(*table_id, part_name, rel_path);
+                        let file = self.context.files().open_read(&full)?;
+                        if *total_len == 0 {
+                            conn.send_chunk(*table_id, part_name, rel_path, 0, 0, &[])?;
+                            continue;
+                        }
+                        let mut offset = 0u64;
+                        while offset < *total_len {
+                            let to_read = ((*total_len - offset) as usize).min(buf.len());
+                            file.read_exact_at(&mut buf[..to_read], offset)?;
+                            let slice = &buf[..to_read];
+                            hasher.update(slice);
+                            conn.send_chunk(
+                                *table_id, part_name, rel_path, offset, *total_len, slice,
+                            )?;
+                            offset += to_read as u64;
+                            total_bytes += to_read as u64;
+                        }
+                    }
+                }
+                let digest: [u8; 32] = hasher.finalize().into();
+                let (e, l) = conn.commit_entry(rec.epoch, rec.lsn, ack_durable, &digest)?;
+                Ok((e, l, total_bytes))
+            }
+            _ => {
+                let encoded = rec.entry.encode();
+                let (e, l) = conn.send_inline_entry(rec.epoch, rec.lsn, ack_durable, &encoded)?;
+                Ok((e, l, encoded.len() as u64))
+            }
+        }
+    }
+
+    /** Stream a consistent live snapshot (catalog + MergeColumns parts + Memory images) to a replica. */
+    fn run_online_bootstrap(
+        &self,
+        conn: &mut ReplClientConn,
+        endpoint: &NodeEndpoint,
+        log: &ReplicationLog,
+    ) -> Result<u64, Error> {
+        let _pin = self.context.files().snapshots().pin();
+        let (snap_epoch, snap_lsn, _) = log.head();
+        let catalog = self.context.export_bootstrap_catalog()?;
+        let catalog_blob = encode_bootstrap_catalog(&catalog);
+
+        conn.bootstrap_begin(&self.shard_id, snap_epoch, snap_lsn, &catalog_blob)?;
+        let mut hasher = Sha256::new();
+        let mut throttler = BandwidthThrottler::new(self.config.max_bootstrap_bytes_per_sec);
+        let max_chunk = (conn.max_message_size / 2).clamp(4096, STREAM_CHUNK_BYTES);
+        let mut buf = vec![0u8; max_chunk];
+        let mut total_bytes = catalog_blob.len() as u64;
+
+        for table in &catalog.tables {
+            if table.engine_name == "MergeColumns" {
+                let parts = self.context.mergecolumns_active_parts(table.table_id)?;
+                for part in parts {
+                    let Ok(files) = self
+                        .context
+                        .mergecolumns_part_files(table.table_id, &part.name)
+                    else {
+                        continue;
+                    };
+                    if files.is_empty() {
+                        continue;
+                    }
+                    let last_file_idx = files.len() - 1;
+                    for (file_idx, (rel_path, total_len)) in files.iter().enumerate() {
+                        let is_last_file = file_idx == last_file_idx;
+                        let full = self.context.mergecolumns_part_file_path(
+                            table.table_id,
+                            &part.name,
+                            rel_path,
+                        );
+                        let file = self.context.files().open_read(&full)?;
+                        if *total_len == 0 {
+                            conn.bootstrap_file(
+                                BOOTSTRAP_KIND_MERGECOLUMNS,
+                                table.table_id,
+                                &part.name,
+                                rel_path,
+                                0,
+                                0,
+                                is_last_file,
+                                &[],
+                            )?;
+                            continue;
+                        }
+                        let mut offset = 0u64;
+                        while offset < *total_len {
+                            let to_read = ((*total_len - offset) as usize).min(buf.len());
+                            file.read_exact_at(&mut buf[..to_read], offset)?;
+                            let slice = &buf[..to_read];
+                            let is_last_chunk = offset + to_read as u64 >= *total_len;
+                            hasher.update(slice);
+                            conn.bootstrap_file(
+                                BOOTSTRAP_KIND_MERGECOLUMNS,
+                                table.table_id,
+                                &part.name,
+                                rel_path,
+                                offset,
+                                *total_len,
+                                is_last_file && is_last_chunk,
+                                slice,
+                            )?;
+                            offset += to_read as u64;
+                            total_bytes += to_read as u64;
+                            throttler.account(to_read as u64);
+                        }
+                    }
+                }
+            } else if table.engine_name == "Memory" {
+                let snap_bytes = self.context.export_memory_snapshot(table.table_id)?;
+                let total_len = snap_bytes.len() as u64;
+                let mut offset = 0usize;
+                while offset < snap_bytes.len() {
+                    let end = (offset + max_chunk).min(snap_bytes.len());
+                    let slice = &snap_bytes[offset..end];
+                    let is_last = end >= snap_bytes.len();
+                    hasher.update(slice);
+                    conn.bootstrap_file(
+                        BOOTSTRAP_KIND_MEMORY,
+                        table.table_id,
+                        "",
+                        "memory.bin",
+                        offset as u64,
+                        total_len,
+                        is_last,
+                        slice,
+                    )?;
+                    total_bytes += slice.len() as u64;
+                    throttler.account(slice.len() as u64);
+                    offset = end;
+                }
+            }
+        }
+
+        let digest: [u8; 32] = hasher.finalize().into();
+        let (_ack_epoch, applied_lsn) = conn.bootstrap_end(snap_epoch, snap_lsn, &digest)?;
+        self.acks
+            .note_sent(&endpoint.id, snap_epoch, applied_lsn, total_bytes);
+        REPL_LOG.information(format_args!(
+            "Completed online bootstrap for replica '{}' at epoch={snap_epoch} lsn={applied_lsn} ({total_bytes} bytes)",
+            endpoint.id
+        ));
+        Ok(applied_lsn)
+    }
+}
+
+impl Drop for ReplicationService {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(log) = self
+            .primary_log
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            log.notify_all();
+        }
+        let handles =
+            std::mem::take(&mut *self.senders.lock().unwrap_or_else(PoisonError::into_inner));
+        for handle in handles {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl ReplicationSource for ReplicationService {
+    fn snapshot(&self) -> Vec<SystemReplicationStatus> {
+        let role = *self.role.read().unwrap_or_else(PoisonError::into_inner);
+        match role {
+            NodeRoleKind::Primary => {
+                let head_lsn = self
+                    .primary_log
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .as_ref()
+                    .map_or(0, |l| l.head().1);
+                self.acks
+                    .snapshot_rows(&self.shard_id, head_lsn)
+                    .into_iter()
+                    .map(|r| SystemReplicationStatus {
+                        shard_id: r.shard_id,
+                        peer_id: r.peer_id,
+                        role: r.role,
+                        state: r.state.as_str().to_owned(),
+                        epoch: r.epoch,
+                        head_lsn: r.head_lsn,
+                        sent_lsn: r.sent_lsn,
+                        acked_lsn: r.acked_lsn,
+                        applied_lsn: r.applied_lsn,
+                        lag_lsn: r.lag_lsn,
+                        lag_ms: r.lag_ms,
+                        bytes_sent: r.bytes_sent,
+                        last_ack_at: r.last_ack_at,
+                        last_error: r.last_error,
+                    })
+                    .collect()
+            }
+            NodeRoleKind::Replica => {
+                let p = self
+                    .replica_state
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .as_ref()
+                    .map(|s| s.snapshot());
+                let m = self
+                    .receiver_metrics
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                let (epoch, applied, lag_ms) = match p {
+                    Some(p) => {
+                        let lag =
+                            if m.primary_head_lsn > p.applied_lsn && p.last_applied_unix_ms > 0 {
+                                unix_now_ms().saturating_sub(p.last_applied_unix_ms)
+                            } else {
+                                0
+                            };
+                        (p.epoch, p.applied_lsn, lag)
+                    }
+                    None => (0, 0, 0),
+                };
+                vec![SystemReplicationStatus {
+                    shard_id: self.shard_id.clone(),
+                    peer_id: m.peer_id,
+                    role: "replica".to_owned(),
+                    state: m.state.as_str().to_owned(),
+                    epoch,
+                    head_lsn: m.primary_head_lsn,
+                    sent_lsn: applied,
+                    acked_lsn: applied,
+                    applied_lsn: applied,
+                    lag_lsn: m.primary_head_lsn.saturating_sub(applied),
+                    lag_ms,
+                    bytes_sent: m.bytes_received,
+                    last_ack_at: m.last_ack_at,
+                    last_error: m.last_error,
+                }]
+            }
+        }
+    }
+}
+
+impl ReplicationAdmin for ReplicationService {
+    fn sync_replica(&self) -> Result<(), Error> {
+        let Some(log) = self
+            .primary_log
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
+            return Ok(());
+        };
+        if self.acks.peer_count() == 0 {
+            return Ok(());
+        }
+        let (epoch, head_lsn, _) = log.head();
+        let timeout = Duration::from_millis(self.config.sync_timeout_ms.max(5_000));
+        self.acks.wait_all_caught_up(epoch, head_lsn, timeout)
+    }
+
+    fn pause_replication(&self) -> Result<(), Error> {
+        self.paused.store(true, Ordering::Release);
+        if let Some(log) = self
+            .primary_log
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            log.notify_all();
+        }
+        Ok(())
+    }
+
+    fn resume_replication(&self) -> Result<(), Error> {
+        self.paused.store(false, Ordering::Release);
+        if let Some(log) = self
+            .primary_log
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            log.notify_all();
+        }
+        Ok(())
+    }
+
+    fn promote_replica(&self) -> Result<(), Error> {
+        let current_role = *self.role.read().unwrap_or_else(PoisonError::into_inner);
+        if current_role == NodeRoleKind::Primary {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "server is already a primary",
+            ));
+        }
+        let Some(store) = self
+            .replica_state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
+            return Err(Error::new(
+                ErrorCode::UnsupportedFeature,
+                "replica state is not initialized",
+            ));
+        };
+        let (new_epoch, base_lsn) = store.promote()?;
+        let log = Arc::new(ReplicationLog::open(
+            &self.data_dir,
+            &self.shard_id,
+            new_epoch,
+        )?);
+        let (cur_epoch, _) = log.head_pair();
+        if cur_epoch < new_epoch {
+            log.promote_to(new_epoch, base_lsn)?;
+        }
+        let sink = Arc::new(PrimaryLogSink {
+            log: Arc::clone(&log),
+            context: Arc::clone(&self.context),
+            sync_log: self.config.mode == ReplicationMode::SemiSync,
+        });
+        let hook_slot = ReplicationHookSlot::of(self.context.files().as_ref());
+        hook_slot.set_sink(Some(sink));
+        hook_slot.set_replica_readonly(false);
+        hook_slot.set_fenced_readonly(false);
+
+        *self
+            .primary_log
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(log);
+        *self.role.write().unwrap_or_else(PoisonError::into_inner) = NodeRoleKind::Primary;
+
+        REPL_LOG.information(format_args!(
+            "Promoted replica '{}' to primary for shard '{}' at epoch={new_epoch} (base_lsn={base_lsn})",
+            self.node_id, self.shard_id
+        ));
+        Ok(())
+    }
+
+    fn wait_semi_sync(&self, target_lsn: u64) -> Result<(), Error> {
+        if self.config.mode != ReplicationMode::SemiSync
+            || self.config.min_sync_replicas == 0
+            || self.acks.peer_count() == 0
+            || target_lsn == 0
+        {
+            return Ok(());
+        }
+        let Some(log) = self
+            .primary_log
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
+            return Ok(());
+        };
+        let (epoch, _, _) = log.head();
+        let timeout = Duration::from_millis(self.config.sync_timeout_ms);
+        match self
+            .acks
+            .wait_for_quorum(epoch, target_lsn, self.config.min_sync_replicas, timeout)
+        {
+            Ok(()) => Ok(()),
+            Err(err) => match self.config.on_sync_timeout {
+                OnSyncTimeout::Fail => Err(err),
+                OnSyncTimeout::DegradeToAsync => {
+                    REPL_LOG.write(
+                        Level::Warning,
+                        None,
+                        format_args!(
+                            "semi_sync wait for LSN {target_lsn} timed out; degrading to async: {err}"
+                        ),
+                    );
+                    Ok(())
+                }
+            },
+        }
+    }
+}
+
+trait LogHeadPair {
+    fn head_pair(&self) -> (u64, u64);
+}
+impl LogHeadPair for ReplicationLog {
+    fn head_pair(&self) -> (u64, u64) {
+        let (e, h, _) = self.head();
+        (e, h)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-connection staging state on the Replica server
+// ---------------------------------------------------------------------------
+
+struct InFlightEntry {
+    epoch: u64,
+    lsn: u64,
+    entry: ReplicationEntry,
+    staged_dirs: BTreeMap<String, (String, String)>,
+    hasher: Sha256,
+    bytes: u64,
+}
+
+struct InFlightBootstrap {
+    shard_id: String,
+    epoch: u64,
+    snapshot_lsn: u64,
+    staged_parts: BTreeMap<(u128, String), (String, String)>,
+    memory_buffers: BTreeMap<u128, Vec<u8>>,
+    hasher: Sha256,
+    bytes: u64,
+}
+
+/** Per-TCP-connection staging state held by `server.rs` for `HELLO_FLAG_REPLICATION` sessions. */
+#[derive(Default)]
+pub(crate) struct ReplicationSessionState {
+    in_flight_entry: Option<InFlightEntry>,
+    in_flight_bootstrap: Option<InFlightBootstrap>,
+}
+
+impl ReplicationSessionState {
+    pub(crate) fn clear_all(&mut self, context: &ServerContext) {
+        self.clear_in_flight_entry(context);
+        if let Some(bs) = self.in_flight_bootstrap.take() {
+            let files = context.files();
+            for (_, (_, full_dir)) in bs.staged_parts {
+                let _ = files.remove_dir(&full_dir);
+            }
+        }
+    }
+
+    fn clear_in_flight_entry(&mut self, context: &ServerContext) {
+        if let Some(entry) = self.in_flight_entry.take() {
+            cleanup_staged_dirs(context.files().as_ref(), &entry.staged_dirs);
+        }
+    }
+}
+
+fn cleanup_staged_dirs(
+    files: &dyn coordinator_files::FileStore,
+    dirs: &BTreeMap<String, (String, String)>,
+) {
+    for (_, full_dir) in dirs.values() {
+        let _ = files.remove_dir(full_dir);
+    }
+}
+
+fn write_staged_file_chunk(
+    files: &dyn coordinator_files::FileStore,
+    full_stage_dir: &str,
+    rel_path: &str,
+    offset: u64,
+    data: &[u8],
+) -> Result<(), Error> {
+    if rel_path.contains("..") || rel_path.starts_with('/') {
+        return Err(Error::new(
+            ErrorCode::ProtocolError,
+            format!("invalid replicated relative path '{rel_path}'"),
+        ));
+    }
+    let full_path = format!("{full_stage_dir}/{rel_path}");
+    if let Some((parent, _)) = rel_path.rsplit_once('/') {
+        let parent_dir = format!("{full_stage_dir}/{parent}");
+        files.create_dir(&parent_dir)?;
+    }
+    let file = if offset == 0 {
+        files.create(&full_path)?
+    } else if files.exists(&full_path)? {
+        files.open(&full_path)?
+    } else {
+        files.create(&full_path)?
+    };
+    if !data.is_empty() {
+        file.write_all_at(data, offset)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Native TCP/TLS replication client connection (used by ReplicationSender)
+// ---------------------------------------------------------------------------
+
+struct ReplClientConn {
+    stream: ClientStream,
+    max_message_size: usize,
+    label: String,
+}
+
+impl ReplClientConn {
+    fn connect(endpoint: &NodeEndpoint) -> Result<Self, Error> {
+        let label = format!("{} ({})", endpoint.id, endpoint.address);
+        let mut stream = connect_endpoint_stream(endpoint)?;
+
+        let (user, password): (&str, &str) = match &endpoint.auth {
+            NodeAuth::Secret(secret) => (NODE_AUTH_USER, secret.as_str()),
+            NodeAuth::UserPassword { user, password } => {
+                (user.as_str(), password.as_deref().unwrap_or(""))
+            }
+            NodeAuth::Anonymous => ("default", ""),
+        };
+        let metadata = ClientMetadata {
+            os_user: "",
+            client_hostname: "",
+            client_agent: "coordinator-replication",
+            client_revision: u64::from(PROTOCOL_VERSION),
+        };
+        write_hello_with_flags(
+            &mut stream,
+            HELLO_FLAG_LOCAL_ONLY | HELLO_FLAG_REPLICATION,
+            "coordinator-replication",
+            VERSION,
+            user,
+            password,
+            "default",
+            metadata,
+        )
+        .map_err(|e| {
+            Error::new(
+                ErrorCode::IoError,
+                format!("replica {label} HELLO write: {e}"),
+            )
+        })?;
+
+        let frame = read_frame_with_limit(&mut stream, MAX_FRAME)
+            .map_err(|e| {
+                Error::new(
+                    ErrorCode::IoError,
+                    format!("replica {label} HELLO read: {e}"),
+                )
+            })?
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::IoError,
+                    format!("replica {label} closed connection during HELLO"),
+                )
+            })?;
+        let body = unpack_ok(&frame, &label)?;
+        let hello = decode_hello(body).ok_or_else(|| {
+            Error::new(
+                ErrorCode::ProtocolError,
+                format!("replica {label} sent invalid HELLO response"),
+            )
+        })?;
+        if hello.protocol != PROTOCOL_VERSION {
+            return Err(Error::new(
+                ErrorCode::ProtocolError,
+                format!(
+                    "replica {label} speaks protocol {} (expected {PROTOCOL_VERSION})",
+                    hello.protocol
+                ),
+            ));
+        }
+
+        Ok(Self {
+            stream,
+            max_message_size: hello.max_message_size as usize,
+            label,
+        })
+    }
+
+    fn read_ok_body(&mut self, op: &str) -> Result<Vec<u8>, Error> {
+        let frame = read_frame_with_limit(&mut self.stream, self.max_message_size)
+            .map_err(|e| {
+                Error::new(
+                    ErrorCode::IoError,
+                    format!("replica {} {op}: {e}", self.label),
+                )
+            })?
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::IoError,
+                    format!("replica {} closed connection during {op}", self.label),
+                )
+            })?;
+        Ok(unpack_ok(&frame, &self.label)?.to_vec())
+    }
+
+    fn handshake(
+        &mut self,
+        shard_id: &str,
+        primary_id: &str,
+        epoch: u64,
+        head_lsn: u64,
+        min_lsn: u64,
+    ) -> Result<ReplHandshakeReply, Error> {
+        write_repl_handshake(
+            &mut self.stream,
+            shard_id,
+            primary_id,
+            epoch,
+            head_lsn,
+            min_lsn,
+            self.max_message_size,
+        )
+        .map_err(|e| Error::new(ErrorCode::IoError, format!("send repl handshake: {e}")))?;
+        let body = self.read_ok_body("handshake")?;
+        decode_repl_handshake_response(&body).ok_or_else(|| {
+            Error::new(
+                ErrorCode::ProtocolError,
+                format!("replica {} sent invalid handshake response", self.label),
+            )
+        })
+    }
+
+    fn send_inline_entry(
+        &mut self,
+        epoch: u64,
+        lsn: u64,
+        ack_durable: bool,
+        entry_bytes: &[u8],
+    ) -> Result<(u64, u64), Error> {
+        write_repl_entry(
+            &mut self.stream,
+            epoch,
+            lsn,
+            ack_durable,
+            false,
+            entry_bytes,
+            self.max_message_size,
+        )
+        .map_err(|e| Error::new(ErrorCode::IoError, format!("send repl entry: {e}")))?;
+        let body = self.read_ok_body("entry")?;
+        decode_repl_ack(&body).ok_or_else(|| {
+            Error::new(
+                ErrorCode::ProtocolError,
+                format!("replica {} sent invalid entry ACK", self.label),
+            )
+        })
+    }
+
+    fn begin_entry_with_files(
+        &mut self,
+        epoch: u64,
+        lsn: u64,
+        ack_durable: bool,
+        entry_bytes: &[u8],
+    ) -> Result<(), Error> {
+        write_repl_entry(
+            &mut self.stream,
+            epoch,
+            lsn,
+            ack_durable,
+            true,
+            entry_bytes,
+            self.max_message_size,
+        )
+        .map_err(|e| Error::new(ErrorCode::IoError, format!("send repl entry header: {e}")))?;
+        let _ = self.read_ok_body("entry header")?;
+        Ok(())
+    }
+
+    fn send_chunk(
+        &mut self,
+        table_id: u128,
+        part_name: &str,
+        rel_path: &str,
+        offset: u64,
+        total_len: u64,
+        data: &[u8],
+    ) -> Result<(), Error> {
+        write_repl_chunk(
+            &mut self.stream,
+            table_id,
+            part_name,
+            rel_path,
+            offset,
+            total_len,
+            data,
+            self.max_message_size,
+        )
+        .map_err(|e| Error::new(ErrorCode::IoError, format!("send repl chunk: {e}")))?;
+        let _ = self.read_ok_body("chunk")?;
+        Ok(())
+    }
+
+    fn commit_entry(
+        &mut self,
+        epoch: u64,
+        lsn: u64,
+        ack_durable: bool,
+        sha256: &[u8; 32],
+    ) -> Result<(u64, u64), Error> {
+        write_repl_commit(
+            &mut self.stream,
+            epoch,
+            lsn,
+            ack_durable,
+            sha256,
+            self.max_message_size,
+        )
+        .map_err(|e| Error::new(ErrorCode::IoError, format!("send repl commit: {e}")))?;
+        let body = self.read_ok_body("commit")?;
+        decode_repl_ack(&body).ok_or_else(|| {
+            Error::new(
+                ErrorCode::ProtocolError,
+                format!("replica {} sent invalid commit ACK", self.label),
+            )
+        })
+    }
+
+    fn bootstrap_begin(
+        &mut self,
+        shard_id: &str,
+        epoch: u64,
+        snapshot_lsn: u64,
+        catalog_blob: &[u8],
+    ) -> Result<(), Error> {
+        write_repl_bootstrap_begin(
+            &mut self.stream,
+            shard_id,
+            epoch,
+            snapshot_lsn,
+            catalog_blob,
+            self.max_message_size,
+        )
+        .map_err(|e| Error::new(ErrorCode::IoError, format!("send bootstrap begin: {e}")))?;
+        let _ = self.read_ok_body("bootstrap begin")?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bootstrap_file(
+        &mut self,
+        kind: u8,
+        table_id: u128,
+        part_name: &str,
+        rel_path: &str,
+        offset: u64,
+        total_len: u64,
+        finish_part: bool,
+        data: &[u8],
+    ) -> Result<(), Error> {
+        write_repl_bootstrap_file(
+            &mut self.stream,
+            kind,
+            table_id,
+            part_name,
+            rel_path,
+            offset,
+            total_len,
+            finish_part,
+            data,
+            self.max_message_size,
+        )
+        .map_err(|e| Error::new(ErrorCode::IoError, format!("send bootstrap file: {e}")))?;
+        let _ = self.read_ok_body("bootstrap file")?;
+        Ok(())
+    }
+
+    fn bootstrap_end(
+        &mut self,
+        epoch: u64,
+        snapshot_lsn: u64,
+        sha256: &[u8; 32],
+    ) -> Result<(u64, u64), Error> {
+        write_repl_bootstrap_end(
+            &mut self.stream,
+            epoch,
+            snapshot_lsn,
+            sha256,
+            self.max_message_size,
+        )
+        .map_err(|e| Error::new(ErrorCode::IoError, format!("send bootstrap end: {e}")))?;
+        let body = self.read_ok_body("bootstrap end")?;
+        decode_repl_ack(&body).ok_or_else(|| {
+            Error::new(
+                ErrorCode::ProtocolError,
+                format!("replica {} sent invalid bootstrap end ACK", self.label),
+            )
+        })
+    }
+}
+
+fn unpack_ok<'a>(frame: &'a [u8], label: &str) -> Result<&'a [u8], Error> {
+    let Some((&status, body)) = frame.split_first() else {
+        return Err(Error::new(
+            ErrorCode::ProtocolError,
+            format!("replica {label} sent an empty frame"),
+        ));
+    };
+    match status {
+        STATUS_OK => Ok(body),
+        STATUS_ERROR => {
+            if let Some((code, msg)) = decode_error(body) {
+                let err_code = ErrorCode::from_number(code).unwrap_or(ErrorCode::UnknownError);
+                Err(Error::new(err_code, msg.to_owned()))
+            } else {
+                Err(Error::new(
+                    ErrorCode::ProtocolError,
+                    format!("replica {label} sent malformed error frame"),
+                ))
+            }
+        }
+        other => Err(Error::new(
+            ErrorCode::ProtocolError,
+            format!("replica {label} sent unknown status {other}"),
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bootstrap catalog binary codec & bandwidth throttler
+// ---------------------------------------------------------------------------
+
+fn encode_bootstrap_catalog(export: &BootstrapCatalogExport) -> Vec<u8> {
+    let mut out = Vec::new();
+    put_str_list(&mut out, &export.databases);
+    put_str_list(&mut out, &export.functions);
+    out.extend_from_slice(&(export.tables.len() as u32).to_be_bytes());
+    for t in &export.tables {
+        put_len_str(&mut out, &t.db);
+        put_len_str(&mut out, &t.name);
+        out.extend_from_slice(&t.table_id.to_be_bytes());
+        put_len_str(&mut out, &t.engine_name);
+        put_len_str(&mut out, &t.create_sql);
+    }
+    put_pair_list(&mut out, &export.views);
+    put_pair_list(&mut out, &export.dictionaries);
+    out
+}
+
+fn decode_bootstrap_catalog(mut input: &[u8]) -> Result<BootstrapCatalogExport, Error> {
+    let databases = take_str_list(&mut input)?;
+    let functions = take_str_list(&mut input)?;
+    let table_count = take_u32(&mut input)? as usize;
+    let mut tables = Vec::with_capacity(table_count.min(4096));
+    for _ in 0..table_count {
+        let db = take_len_str(&mut input)?;
+        let name = take_len_str(&mut input)?;
+        let table_id = take_u128(&mut input)?;
+        let engine_name = take_len_str(&mut input)?;
+        let create_sql = take_len_str(&mut input)?;
+        tables.push(BootstrapTableInfo {
+            db,
+            name,
+            table_id,
+            engine_name,
+            create_sql,
+        });
+    }
+    let views = take_pair_list(&mut input)?;
+    let dictionaries = take_pair_list(&mut input)?;
+    if !input.is_empty() {
+        return Err(Error::new(
+            ErrorCode::FormatError,
+            "trailing bytes in bootstrap catalog payload",
+        ));
+    }
+    Ok(BootstrapCatalogExport {
+        databases,
+        functions,
+        tables,
+        views,
+        dictionaries,
+    })
+}
+
+fn put_len_str(out: &mut Vec<u8>, s: &str) {
+    out.extend_from_slice(&(s.len() as u32).to_be_bytes());
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn put_str_list(out: &mut Vec<u8>, items: &[String]) {
+    out.extend_from_slice(&(items.len() as u32).to_be_bytes());
+    for s in items {
+        put_len_str(out, s);
+    }
+}
+
+fn put_pair_list(out: &mut Vec<u8>, items: &[(String, String)]) {
+    out.extend_from_slice(&(items.len() as u32).to_be_bytes());
+    for (a, b) in items {
+        put_len_str(out, a);
+        put_len_str(out, b);
+    }
+}
+
+fn take_exact<'a>(input: &mut &'a [u8], len: usize) -> Result<&'a [u8], Error> {
+    if input.len() < len {
+        return Err(Error::new(
+            ErrorCode::FormatError,
+            "truncated bootstrap catalog payload",
+        ));
+    }
+    let (h, t) = input.split_at(len);
+    *input = t;
+    Ok(h)
+}
+
+fn take_u32(input: &mut &[u8]) -> Result<u32, Error> {
+    Ok(u32::from_be_bytes(
+        take_exact(input, 4)?.try_into().unwrap(),
+    ))
+}
+
+fn take_u128(input: &mut &[u8]) -> Result<u128, Error> {
+    Ok(u128::from_be_bytes(
+        take_exact(input, 16)?.try_into().unwrap(),
+    ))
+}
+
+fn take_len_str(input: &mut &[u8]) -> Result<String, Error> {
+    let len = take_u32(input)? as usize;
+    let bytes = take_exact(input, len)?;
+    String::from_utf8(bytes.to_vec())
+        .map_err(|_| Error::new(ErrorCode::FormatError, "bootstrap string is not UTF-8"))
+}
+
+fn take_str_list(input: &mut &[u8]) -> Result<Vec<String>, Error> {
+    let n = take_u32(input)? as usize;
+    let mut out = Vec::with_capacity(n.min(4096));
+    for _ in 0..n {
+        out.push(take_len_str(input)?);
+    }
+    Ok(out)
+}
+
+fn take_pair_list(input: &mut &[u8]) -> Result<Vec<(String, String)>, Error> {
+    let n = take_u32(input)? as usize;
+    let mut out = Vec::with_capacity(n.min(4096));
+    for _ in 0..n {
+        let a = take_len_str(input)?;
+        let b = take_len_str(input)?;
+        out.push((a, b));
+    }
+    Ok(out)
+}
+
+struct BandwidthThrottler {
+    limit_bps: u64,
+    started: Instant,
+    bytes: u64,
+}
+
+impl BandwidthThrottler {
+    fn new(limit_bps: u64) -> Self {
+        Self {
+            limit_bps,
+            started: Instant::now(),
+            bytes: 0,
+        }
+    }
+
+    fn account(&mut self, n: u64) {
+        if self.limit_bps == 0 || n == 0 {
+            return;
+        }
+        self.bytes = self.bytes.saturating_add(n);
+        let expected_ms = (u128::from(self.bytes) * 1000) / u128::from(self.limit_bps);
+        let elapsed_ms = self.started.elapsed().as_millis();
+        if expected_ms > elapsed_ms {
+            let sleep_ms = (expected_ms - elapsed_ms).min(250) as u64;
+            thread::sleep(Duration::from_millis(sleep_ms));
+        }
+    }
+}
+
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}

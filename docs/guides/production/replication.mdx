@@ -1,0 +1,142 @@
+---
+title: "Per-Shard Replication and High Availability"
+description: "Configure primary-to-replica data replication, async vs semi-sync durability, online snapshot bootstrap, lag-aware replica reads, and safe failover promotion."
+language: en
+navigation:
+  group: "Production Guides"
+  order: 66
+  label: "Replication & HA"
+related:
+  - ../../operations/configuration/server.mdx
+  - ../../sql/system-tables/replication-status.mdx
+  - ../../sql/system-tables/nodes.mdx
+  - ../../sql/statements/system.mdx
+  - ./backup-and-pitr-recovery.mdx
+---
+
+# Per-Shard Replication and High Availability
+
+CoordinatorDB provides built-in, zero-coordinator per-shard data replication inside the single `coordinator-db` binary—no ZooKeeper or external metadata service required.
+
+Each shard's **primary** owns a persistent, CRC32C-checksummed replication log (`<data_dir>/replication/`) that assigns a strictly monotonic `(epoch, lsn)` to every committed user change:
+
+- **Canonical DDL** (`CREATE`/`ALTER`/`RENAME`/`DROP` for databases, tables, views, dictionaries, and SQL functions) with deterministic table UUIDs.
+- **`MergeColumns` parts** — already-sorted, compressed columnar parts (including projections, full-text indexes, HNSW vector indexes, `UPDATE`/`DELETE` mutations, and `TRUNCATE`), eliminating non-determinism (`now()`, `rand()`, `generateUUIDv4()`) and avoiding duplicate indexing CPU on replicas.
+- **Persistent `Memory` deltas** — exact committed frames (including multi-table `UNIQUE` / `FOREIGN KEY` constraint groups).
+- `system.*` and `TEMPORARY` tables remain strictly local.
+
+## Step 1: Configure a Primary and Replica
+
+### Minimal 1 Primary + 1 Replica (no sharding)
+
+On **`node-1` (primary)**:
+
+```xml
+<cluster>
+  <self>
+    <id>node-1</id>
+    <secret>node-1-secret</secret>
+    <role>primary</role>
+    <replicas>
+      <replica>
+        <id>node-1-r1</id>
+        <address>10.0.0.11:24700</address>
+        <secret>node-1-r1-secret</secret>
+      </replica>
+    </replicas>
+  </self>
+  <defaults>
+    <replication>
+      <mode>async</mode>
+    </replication>
+  </defaults>
+</cluster>
+```
+
+On **`node-1-r1` (read-only replica)**:
+
+```xml
+<cluster>
+  <self>
+    <id>node-1-r1</id>
+    <secret>node-1-r1-secret</secret>
+    <role>replica</role>
+    <replica_of>node-1</replica_of>
+  </self>
+</cluster>
+```
+
+The replica automatically rejects direct client writes (`READ_ONLY`), pauses local background merges/TTL so its part boundaries stay aligned with the primary, and accepts authenticated `HELLO_FLAG_REPLICATION` streams from `node-1`.
+
+## Step 2: Enable `semi_sync` (RPO = 0) and Read Scaling
+
+To guarantee zero data loss on a single-node crash and offload `SELECT` traffic to fresh replicas:
+
+```xml
+<defaults>
+  <replication>
+    <mode>semi_sync</mode>
+    <min_sync_replicas>1</min_sync_replicas>
+    <ack_level>durable</ack_level>
+    <sync_timeout_ms>2000</sync_timeout_ms>
+    <on_sync_timeout>fail</on_sync_timeout>
+    <read_preference>prefer_replica</read_preference>
+    <max_replication_lag_ms>1000</max_replication_lag_ms>
+    <allow_stale_fallback>true</allow_stale_fallback>
+  </replication>
+</defaults>
+```
+
+- **`async`** returns `OK` immediately after the local commit and streams in the background.
+- **`semi_sync`** waits until at least `<min_sync_replicas>` acknowledge the committed LSN (`durable` = published and synced on the replica) before returning `OK`. If `<sync_timeout_ms>` elapses, `<on_sync_timeout>` either returns `TIMEOUT_EXCEEDED` (`fail`) or logs a warning and continues asynchronously (`degrade_to_async`).
+
+## Step 3: Monitor Replication
+
+Inspect live streaming progress on either primary or replica:
+
+```sql
+SELECT shard_id, peer_id, role, state, epoch, head_lsn, acked_lsn, lag_lsn, lag_ms, last_error
+FROM system.replication_status;
+```
+
+Inspect cluster-wide node health, read-only flags, epochs, and lag:
+
+```sql
+SELECT shard_id, node_id, role, is_alive, is_readonly, epoch, applied_lsn, lag_ms, replication_state
+FROM system.nodes
+ORDER BY shard_id, node_id;
+```
+
+## Online Snapshot Bootstrap and Merge Coalescing
+
+- **Brand-new or far-behind replica**: when a replica connects with `applied_lsn = 0` or behind the primary's oldest retained log segment (`min_lsn`), the primary pins its active snapshots (without blocking concurrent writes), streams the user catalog DDL, active `MergeColumns` parts, and `Memory` snapshots (throttled by `<max_bootstrap_bytes_per_sec>`), verifies the `SHA-256` digest, and seamlessly resumes LSN tailing.
+- **Merge Coalescing**: if a replica was temporarily offline while the primary merged older parts into a larger covering part, the primary automatically sends the covering part and the replica atomically replaces its covered local parts.
+
+## Operational Controls and Safe Failover
+
+Wait until all configured replicas have caught up before maintenance or snapshots:
+
+```sql
+SYSTEM SYNC REPLICA;
+```
+
+Pause and resume outgoing streams on a primary:
+
+```sql
+SYSTEM PAUSE REPLICATION;
+SYSTEM RESUME REPLICATION;
+```
+
+### Controlled Failover and Epoch Fencing
+
+If a shard primary is permanently lost:
+
+1. Connect to the healthiest replica (highest `applied_lsn`) and promote it:
+
+   ```sql
+   SYSTEM PROMOTE REPLICA;
+   ```
+
+2. The replica atomically increments the shard `epoch` (`epoch + 1`), clears read-only mode, resumes background merges/TTL, and opens its own replication log for new writes.
+3. Update `<nodes>` on peer servers to point the shard primary at the promoted node.
+4. **Split-brain protection (fencing)**: if the old primary later comes back online with a lower `epoch`, the first handshake or health probe revealing a higher peer `epoch` automatically transitions the stale primary into `fenced` (read-only) mode so it cannot accept conflicting writes.

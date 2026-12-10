@@ -391,20 +391,26 @@ struct NativeNodeConn {
     current_db: String,
 }
 
+/** Open a TCP (and optional TLS) client stream to `endpoint` with its configured timeout. */
+pub(crate) fn connect_endpoint_stream(endpoint: &NodeEndpoint) -> Result<ClientStream, Error> {
+    let timeout = Duration::from_millis(endpoint.timeout_ms);
+    let label = format!("{} ({})", endpoint.id, endpoint.address);
+    let socket = connect_with_timeout(&endpoint.address, timeout, &label)?;
+    let _ = socket.set_nodelay(true);
+    let _ = socket.set_read_timeout(Some(timeout));
+    let _ = socket.set_write_timeout(Some(timeout));
+    tls::connect_address(
+        socket,
+        &endpoint.address,
+        endpoint.tls.enabled,
+        endpoint.tls.ca_path.as_deref(),
+    )
+}
+
 impl NativeNodeConn {
     fn connect(endpoint: &NodeEndpoint) -> Result<Self, Error> {
-        let timeout = Duration::from_millis(endpoint.timeout_ms);
         let label = format!("{} ({})", endpoint.id, endpoint.address);
-        let socket = connect_with_timeout(&endpoint.address, timeout, &label)?;
-        let _ = socket.set_nodelay(true);
-        let _ = socket.set_read_timeout(Some(timeout));
-        let _ = socket.set_write_timeout(Some(timeout));
-        let mut stream = tls::connect_address(
-            socket,
-            &endpoint.address,
-            endpoint.tls.enabled,
-            endpoint.tls.ca_path.as_deref(),
-        )?;
+        let mut stream = connect_endpoint_stream(endpoint)?;
 
         let (user, password): (&str, &str) = match &endpoint.auth {
             NodeAuth::Secret(secret) => (NODE_AUTH_USER, secret.as_str()),
@@ -482,12 +488,41 @@ impl NativeNodeConn {
                 format!("node {label} sent an invalid node status response"),
             )
         })?;
+        let mut epoch = 0u64;
+        let mut applied_lsn = 0u64;
+        let mut lag_ms = 0u64;
+        let mut replication_state = String::new();
+        for (k, v) in &payload.extra {
+            match k.as_str() {
+                "shard_epoch" => {
+                    if let Ok(parsed) = v.parse::<u64>() {
+                        epoch = parsed;
+                    }
+                }
+                "applied_lsn" => {
+                    if let Ok(parsed) = v.parse::<u64>() {
+                        applied_lsn = parsed;
+                    }
+                }
+                "lag_ms" => {
+                    if let Ok(parsed) = v.parse::<u64>() {
+                        lag_ms = parsed;
+                    }
+                }
+                "replication_state" => replication_state = v.clone(),
+                _ => {}
+            }
+        }
         Ok(NodeStatusInfo {
             free_bytes: payload.free_bytes,
             total_bytes: payload.total_bytes,
             readonly: payload.readonly,
             node_id: payload.node_id,
             server_version: payload.server_version,
+            epoch,
+            applied_lsn,
+            lag_ms,
+            replication_state,
         })
     }
 

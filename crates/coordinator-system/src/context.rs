@@ -263,6 +263,35 @@ pub struct SystemNode {
     pub consecutive_failures: u32,
     pub last_checked_at: Option<u64>,
     pub last_error: String,
+    pub epoch: u64,
+    pub applied_lsn: u64,
+    pub lag_ms: u64,
+    pub replication_state: String,
+}
+
+/** One live replication stream row exposed by `system.replication_status`. */
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SystemReplicationStatus {
+    pub shard_id: String,
+    pub peer_id: String,
+    pub role: String,
+    pub state: String,
+    pub epoch: u64,
+    pub head_lsn: u64,
+    pub sent_lsn: u64,
+    pub acked_lsn: u64,
+    pub applied_lsn: u64,
+    pub lag_lsn: u64,
+    pub lag_ms: u64,
+    pub bytes_sent: u64,
+    pub last_ack_at: Option<u64>,
+    pub last_error: String,
+}
+
+/** The server-owned replication status source read by `system.replication_status`. */
+pub trait ReplicationSource: Send + Sync {
+    /** Clone one consistent snapshot of all live replication streams. */
+    fn snapshot(&self) -> Vec<SystemReplicationStatus>;
 }
 
 /** The server-owned cluster topology/health source read by `system.nodes`. */
@@ -300,6 +329,11 @@ pub trait SystemContext<'c> {
 
     /** The configured cluster nodes and replicas; empty for standalone or embedded servers. */
     fn nodes(&self) -> Vec<SystemNode> {
+        Vec::new()
+    }
+
+    /** Live replication streams; empty for standalone or embedded servers. */
+    fn replication_status(&self) -> Vec<SystemReplicationStatus> {
         Vec::new()
     }
 

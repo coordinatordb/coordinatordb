@@ -28,3 +28,4 @@ coordinator-storage = { path = "../coordinator-storage" }
 coordinator-storage-mergecolumns = { path = "../coordinator-storage-mergecolumns" }
 coordinator-storage-memory = { path = "../coordinator-storage-memory" }
 coordinator-files = { path = "../coordinator-files" }
+coordinator-replication = { path = "../coordinator-replication" }

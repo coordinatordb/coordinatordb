@@ -22,6 +22,8 @@ pub struct QueryIo {
     recovery_group: AtomicU64,
     recovery_dirty: std::sync::atomic::AtomicBool,
     recovery_avoid_sync: std::sync::atomic::AtomicBool,
+    replicated_lsn: AtomicU64,
+    suppress_replication: std::sync::atomic::AtomicBool,
 }
 
 thread_local! {
@@ -87,6 +89,26 @@ impl QueryIo {
     pub fn add_spill_write(&self, bytes: usize) {
         self.spill_written_bytes
             .fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    /** Record the highest shard replication LSN produced by this statement. */
+    pub fn note_replicated_lsn(&self, lsn: u64) {
+        self.replicated_lsn.fetch_max(lsn, Ordering::AcqRel);
+    }
+
+    /** Highest shard replication LSN produced by this statement (`0` if none). */
+    pub fn replicated_lsn(&self) -> u64 {
+        self.replicated_lsn.load(Ordering::Acquire)
+    }
+
+    /** Suppress emitting new replication log entries while applying incoming replica work. */
+    pub fn set_suppress_replication(&self, suppress: bool) {
+        self.suppress_replication.store(suppress, Ordering::Release);
+    }
+
+    /** Whether storage/DDL commits inside this statement should skip the replication log. */
+    pub fn suppress_replication(&self) -> bool {
+        self.suppress_replication.load(Ordering::Acquire)
     }
 }
 

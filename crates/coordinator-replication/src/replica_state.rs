@@ -1,0 +1,232 @@
+/*!
+ * Persistent replica progress & epoch fencing store (`<data_dir>/replication/replica.meta`).
+ */
+
+use crate::log::unix_now_ms;
+use coordinator_types::{Error, ErrorCode, Result};
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+
+const REPLICA_META_MAGIC: &[u8; 8] = b"CDBRPS01";
+
+/** Persisted replica progress snapshot. */
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplicaProgress {
+    pub shard_id: String,
+    pub epoch: u64,
+    pub applied_lsn: u64,
+    pub last_applied_unix_ms: u64,
+    pub promoted: bool,
+}
+
+/** Thread-safe persistent progress tracker owned by a replica (or promoted primary). */
+pub struct ReplicaStateStore {
+    root: PathBuf,
+    inner: Mutex<ReplicaProgress>,
+}
+
+impl ReplicaStateStore {
+    /** Open or initialize `<data_dir>/replication/replica.meta`. */
+    pub fn open(data_dir: &Path, expected_shard_id: &str) -> Result<Self> {
+        let root = data_dir.join("replication");
+        fs::create_dir_all(&root)?;
+        let path = root.join("replica.meta");
+        let progress = if path.exists() {
+            read_replica_meta(&path)?
+        } else {
+            let initial = ReplicaProgress {
+                shard_id: expected_shard_id.to_owned(),
+                epoch: 0,
+                applied_lsn: 0,
+                last_applied_unix_ms: 0,
+                promoted: false,
+            };
+            write_replica_meta(&root, &initial)?;
+            initial
+        };
+        Ok(Self {
+            root,
+            inner: Mutex::new(progress),
+        })
+    }
+
+    /** Current progress snapshot. */
+    pub fn snapshot(&self) -> ReplicaProgress {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /**
+     * Validate an incoming primary handshake `(shard_id, epoch)`.
+     *
+     * Rejects stale primaries (`incoming_epoch < current.epoch`) and mismatched `shard_id`.
+     * Advances persisted `epoch` when a newly promoted primary connects with a higher epoch.
+     */
+    pub fn accept_handshake(&self, shard_id: &str, incoming_epoch: u64) -> Result<ReplicaProgress> {
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if g.promoted {
+            return Err(Error::new(
+                ErrorCode::ReadOnly,
+                format!(
+                    "node was promoted to primary for shard '{}' (epoch {}); refusing incoming replication",
+                    g.shard_id, g.epoch
+                ),
+            ));
+        }
+        if !g.shard_id.is_empty() && g.shard_id != shard_id {
+            return Err(Error::new(
+                ErrorCode::ProtocolError,
+                format!(
+                    "replica belongs to shard '{}', cannot accept stream from shard '{shard_id}'",
+                    g.shard_id
+                ),
+            ));
+        }
+        if incoming_epoch == 0 {
+            return Err(Error::new(
+                ErrorCode::ProtocolError,
+                "invalid replication epoch 0",
+            ));
+        }
+        if incoming_epoch < g.epoch {
+            return Err(Error::new(
+                ErrorCode::ReadOnly,
+                format!(
+                    "fenced stale primary for shard '{shard_id}': incoming epoch {incoming_epoch} < replica epoch {}",
+                    g.epoch
+                ),
+            ));
+        }
+        let mut dirty = false;
+        if g.shard_id.is_empty() {
+            g.shard_id = shard_id.to_owned();
+            dirty = true;
+        }
+        if incoming_epoch > g.epoch {
+            g.epoch = incoming_epoch;
+            dirty = true;
+        }
+        if dirty {
+            write_replica_meta(&self.root, &g)?;
+        }
+        Ok(g.clone())
+    }
+
+    /** Persist `applied_lsn` after applying an entry or completing online bootstrap. */
+    pub fn record_applied(&self, epoch: u64, lsn: u64, sync: bool) -> Result<ReplicaProgress> {
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if epoch < g.epoch {
+            return Err(Error::new(
+                ErrorCode::ReadOnly,
+                format!("stale replication epoch {epoch} < {}", g.epoch),
+            ));
+        }
+        g.epoch = epoch;
+        g.applied_lsn = g.applied_lsn.max(lsn);
+        g.last_applied_unix_ms = unix_now_ms();
+        write_replica_meta_sync(&self.root, &g, sync)?;
+        Ok(g.clone())
+    }
+
+    /**
+     * Promote this replica to primary: bumps `epoch = epoch.max(1) + 1`, marks `promoted = true`,
+     * and returns `(new_epoch, applied_lsn)`.
+     */
+    pub fn promote(&self) -> Result<(u64, u64)> {
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let new_epoch = g.epoch.max(1).saturating_add(1);
+        g.epoch = new_epoch;
+        g.promoted = true;
+        write_replica_meta(&self.root, &g)?;
+        Ok((new_epoch, g.applied_lsn))
+    }
+
+    /** Reset state to follow a primary after a bootstrap or rewind. */
+    pub fn reset_for_bootstrap(&self, shard_id: &str, epoch: u64, snapshot_lsn: u64) -> Result<()> {
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if epoch < g.epoch {
+            return Err(Error::new(
+                ErrorCode::ReadOnly,
+                format!("cannot bootstrap from stale epoch {epoch} < {}", g.epoch),
+            ));
+        }
+        g.shard_id = shard_id.to_owned();
+        g.epoch = epoch;
+        g.applied_lsn = snapshot_lsn;
+        g.last_applied_unix_ms = unix_now_ms();
+        g.promoted = false;
+        write_replica_meta(&self.root, &g)?;
+        Ok(())
+    }
+}
+
+fn read_replica_meta(path: &Path) -> Result<ReplicaProgress> {
+    let bytes = fs::read(path)?;
+    if bytes.len() < 8 + 4 + 25 + 4 || &bytes[..8] != REPLICA_META_MAGIC {
+        return Err(Error::new(
+            ErrorCode::FormatError,
+            "corrupt replication replica.meta",
+        ));
+    }
+    let body_end = bytes.len() - 4;
+    let stored = u32::from_be_bytes(bytes[body_end..].try_into().unwrap());
+    if crc32c::crc32c(&bytes[..body_end]) != stored {
+        return Err(Error::new(
+            ErrorCode::ChecksumDoesntMatch,
+            "replication replica.meta CRC32C mismatch",
+        ));
+    }
+    let id_len = u32::from_be_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    let pos = 12 + id_len;
+    if pos + 25 != body_end {
+        return Err(Error::new(
+            ErrorCode::FormatError,
+            "invalid replication replica.meta length",
+        ));
+    }
+    let shard_id = String::from_utf8(bytes[12..pos].to_vec())
+        .map_err(|_| Error::new(ErrorCode::FormatError, "invalid shard_id in replica.meta"))?;
+    let epoch = u64::from_be_bytes(bytes[pos..pos + 8].try_into().unwrap());
+    let applied_lsn = u64::from_be_bytes(bytes[pos + 8..pos + 16].try_into().unwrap());
+    let last_applied_unix_ms = u64::from_be_bytes(bytes[pos + 16..pos + 24].try_into().unwrap());
+    let promoted = bytes[pos + 24] != 0;
+    Ok(ReplicaProgress {
+        shard_id,
+        epoch,
+        applied_lsn,
+        last_applied_unix_ms,
+        promoted,
+    })
+}
+
+fn write_replica_meta(root: &Path, progress: &ReplicaProgress) -> Result<()> {
+    write_replica_meta_sync(root, progress, true)
+}
+
+fn write_replica_meta_sync(root: &Path, progress: &ReplicaProgress, sync: bool) -> Result<()> {
+    let mut buf = Vec::with_capacity(8 + 4 + progress.shard_id.len() + 25 + 4);
+    buf.extend_from_slice(REPLICA_META_MAGIC);
+    buf.extend_from_slice(&(progress.shard_id.len() as u32).to_be_bytes());
+    buf.extend_from_slice(progress.shard_id.as_bytes());
+    buf.extend_from_slice(&progress.epoch.to_be_bytes());
+    buf.extend_from_slice(&progress.applied_lsn.to_be_bytes());
+    buf.extend_from_slice(&progress.last_applied_unix_ms.to_be_bytes());
+    buf.push(u8::from(progress.promoted));
+    let crc = crc32c::crc32c(&buf);
+    buf.extend_from_slice(&crc.to_be_bytes());
+
+    let tmp = root.join("replica.meta.tmp");
+    let final_path = root.join("replica.meta");
+    let mut file = File::create(&tmp)?;
+    file.write_all(&buf)?;
+    if sync {
+        file.sync_all()?;
+    }
+    drop(file);
+    fs::rename(&tmp, &final_path)?;
+    Ok(())
+}

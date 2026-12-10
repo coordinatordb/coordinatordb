@@ -111,10 +111,12 @@ pub const MIN_FRAME: usize = 1024;
  * a server refuses a hello of another version with an error response, and the
  * client can print that refusal only if it can still read it.
  */
-pub const PROTOCOL_VERSION: u32 = 13;
+pub const PROTOCOL_VERSION: u32 = 14;
 
 /** HELLO session flag: execute all statements locally only (never forward to `<cluster>`). */
 pub const HELLO_FLAG_LOCAL_ONLY: u8 = 0x01;
+/** HELLO session flag: open a per-shard primary->replica replication stream. */
+pub const HELLO_FLAG_REPLICATION: u8 = 0x02;
 
 /** A byte count in the largest binary unit that keeps the number at least one. */
 pub(crate) fn binary_size(bytes: u64) -> String {
@@ -186,6 +188,20 @@ pub const REQUEST_HISTORY_LOAD: u8 = 8;
 pub const REQUEST_HISTORY_APPEND: u8 = 9;
 /** Request kind: query this server's local filesystem free/total disk bytes (node health probe). */
 pub const REQUEST_NODE_STATUS: u8 = 10;
+/** Request kind: replication stream handshake between primary and replica. */
+pub const REQUEST_REPL_HANDSHAKE: u8 = 11;
+/** Request kind: send one replication log entry header/payload (inline or followed by chunks). */
+pub const REQUEST_REPL_ENTRY: u8 = 12;
+/** Request kind: stream one file chunk for an in-flight replicated `MergeColumns` part. */
+pub const REQUEST_REPL_CHUNK: u8 = 13;
+/** Request kind: commit a multi-chunk replicated entry after streaming its files. */
+pub const REQUEST_REPL_COMMIT: u8 = 14;
+/** Request kind: begin an online snapshot bootstrap with serialized user catalog DDL. */
+pub const REQUEST_REPL_BOOTSTRAP_BEGIN: u8 = 15;
+/** Request kind: stream one file chunk during online snapshot bootstrap. */
+pub const REQUEST_REPL_BOOTSTRAP_FILE: u8 = 16;
+/** Request kind: finalize online snapshot bootstrap and persist `applied_lsn`. */
+pub const REQUEST_REPL_BOOTSTRAP_END: u8 = 17;
 
 /** Response status: the request succeeded; the rest is its result. */
 pub const STATUS_OK: u8 = 0;
@@ -236,6 +252,62 @@ pub enum Request<'a> {
     HistoryAppend(Vec<&'a str>),
     /** Query local filesystem free and total bytes for node placement. */
     NodeStatus,
+    /** Primary->replica replication handshake. */
+    ReplHandshake {
+        shard_id: &'a str,
+        primary_id: &'a str,
+        epoch: u64,
+        head_lsn: u64,
+        min_lsn: u64,
+    },
+    /** Start (or inline-apply) one replication log entry. */
+    ReplEntry {
+        epoch: u64,
+        lsn: u64,
+        ack_durable: bool,
+        has_files: bool,
+        entry_bytes: &'a [u8],
+    },
+    /** Stream one chunk of a replicated `MergeColumns` part file. */
+    ReplChunk {
+        table_id: u128,
+        part_name: &'a str,
+        rel_path: &'a str,
+        offset: u64,
+        total_len: u64,
+        data: &'a [u8],
+    },
+    /** Finalize a multi-chunk replicated entry and verify its SHA-256 digest. */
+    ReplCommit {
+        epoch: u64,
+        lsn: u64,
+        ack_durable: bool,
+        sha256: [u8; 32],
+    },
+    /** Begin online snapshot bootstrap with serialized user catalog DDL. */
+    ReplBootstrapBegin {
+        shard_id: &'a str,
+        epoch: u64,
+        snapshot_lsn: u64,
+        catalog_blob: &'a [u8],
+    },
+    /** Stream one chunk of a bootstrap file (`kind`: 0 = MergeColumns part file, 1 = Memory snapshot). */
+    ReplBootstrapFile {
+        kind: u8,
+        table_id: u128,
+        part_name: &'a str,
+        rel_path: &'a str,
+        offset: u64,
+        total_len: u64,
+        finish_part: bool,
+        data: &'a [u8],
+    },
+    /** Finalize online snapshot bootstrap and persist `snapshot_lsn`. */
+    ReplBootstrapEnd {
+        epoch: u64,
+        snapshot_lsn: u64,
+        sha256: [u8; 32],
+    },
     /**
      * Open the session: the client speaks protocol version `protocol`, `flags` carries
      * session capabilities (such as [`HELLO_FLAG_LOCAL_ONLY`]), `client_name`
@@ -537,6 +609,246 @@ pub fn write_node_status(writer: &mut impl Write) -> io::Result<()> {
     )
 }
 
+/** Replica handshake reply decoded from a [`REQUEST_REPL_HANDSHAKE`] response. */
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplHandshakeReply {
+    pub replica_id: String,
+    pub epoch: u64,
+    pub applied_lsn: u64,
+    pub needs_bootstrap: bool,
+}
+
+/** Send a [`REQUEST_REPL_HANDSHAKE`] frame. */
+pub fn write_repl_handshake(
+    writer: &mut impl Write,
+    shard_id: &str,
+    primary_id: &str,
+    epoch: u64,
+    head_lsn: u64,
+    min_lsn: u64,
+    max_message: usize,
+) -> io::Result<()> {
+    let mut body = Vec::with_capacity(32 + shard_id.len() + primary_id.len());
+    body.push(REQUEST_REPL_HANDSHAKE);
+    push_short_str(&mut body, shard_id);
+    push_short_str(&mut body, primary_id);
+    body.extend_from_slice(&epoch.to_be_bytes());
+    body.extend_from_slice(&head_lsn.to_be_bytes());
+    body.extend_from_slice(&min_lsn.to_be_bytes());
+    write_parts(writer, &[&body], ErrorCode::RequestTooLarge, max_message)
+}
+
+/** Encode a [`STATUS_OK`] response to [`REQUEST_REPL_HANDSHAKE`]. */
+pub fn repl_handshake_response(reply: &ReplHandshakeReply) -> Vec<u8> {
+    let mut out = Vec::with_capacity(24 + reply.replica_id.len());
+    out.push(STATUS_OK);
+    push_short_str(&mut out, &reply.replica_id);
+    out.extend_from_slice(&reply.epoch.to_be_bytes());
+    out.extend_from_slice(&reply.applied_lsn.to_be_bytes());
+    out.push(u8::from(reply.needs_bootstrap));
+    out
+}
+
+/** Decode the body after [`STATUS_OK`] of a [`REQUEST_REPL_HANDSHAKE`] response. */
+pub fn decode_repl_handshake_response(mut body: &[u8]) -> Option<ReplHandshakeReply> {
+    let replica_id = read_short_str(&mut body)?;
+    let epoch = take_be_u64(&mut body)?;
+    let applied_lsn = take_be_u64(&mut body)?;
+    let needs_bootstrap = take_byte(&mut body)? != 0;
+    if !body.is_empty() {
+        return None;
+    }
+    Some(ReplHandshakeReply {
+        replica_id,
+        epoch,
+        applied_lsn,
+        needs_bootstrap,
+    })
+}
+
+/** Send a [`REQUEST_REPL_ENTRY`] frame. */
+pub fn write_repl_entry(
+    writer: &mut impl Write,
+    epoch: u64,
+    lsn: u64,
+    ack_durable: bool,
+    has_files: bool,
+    entry_bytes: &[u8],
+    max_message: usize,
+) -> io::Result<()> {
+    let mut hdr = Vec::with_capacity(18);
+    hdr.push(REQUEST_REPL_ENTRY);
+    hdr.extend_from_slice(&epoch.to_be_bytes());
+    hdr.extend_from_slice(&lsn.to_be_bytes());
+    let flags = u8::from(ack_durable) | (u8::from(has_files) << 1);
+    hdr.push(flags);
+    write_parts(
+        writer,
+        &[&hdr, entry_bytes],
+        ErrorCode::RequestTooLarge,
+        max_message,
+    )
+}
+
+/** Send a [`REQUEST_REPL_CHUNK`] frame. */
+#[allow(clippy::too_many_arguments)]
+pub fn write_repl_chunk(
+    writer: &mut impl Write,
+    table_id: u128,
+    part_name: &str,
+    rel_path: &str,
+    offset: u64,
+    total_len: u64,
+    data: &[u8],
+    max_message: usize,
+) -> io::Result<()> {
+    let mut hdr = Vec::with_capacity(40 + part_name.len() + rel_path.len());
+    hdr.push(REQUEST_REPL_CHUNK);
+    hdr.extend_from_slice(&table_id.to_be_bytes());
+    push_short_str(&mut hdr, part_name);
+    push_short_str(&mut hdr, rel_path);
+    hdr.extend_from_slice(&offset.to_be_bytes());
+    hdr.extend_from_slice(&total_len.to_be_bytes());
+    write_parts(
+        writer,
+        &[&hdr, data],
+        ErrorCode::RequestTooLarge,
+        max_message,
+    )
+}
+
+/** Send a [`REQUEST_REPL_COMMIT`] frame. */
+pub fn write_repl_commit(
+    writer: &mut impl Write,
+    epoch: u64,
+    lsn: u64,
+    ack_durable: bool,
+    sha256: &[u8; 32],
+    max_message: usize,
+) -> io::Result<()> {
+    let mut body = Vec::with_capacity(50);
+    body.push(REQUEST_REPL_COMMIT);
+    body.extend_from_slice(&epoch.to_be_bytes());
+    body.extend_from_slice(&lsn.to_be_bytes());
+    body.push(u8::from(ack_durable));
+    body.extend_from_slice(sha256);
+    write_parts(writer, &[&body], ErrorCode::RequestTooLarge, max_message)
+}
+
+/** Encode a [`STATUS_OK`] replication ACK `(epoch, acked_lsn)`. */
+pub fn repl_ack_response(epoch: u64, acked_lsn: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(17);
+    out.push(STATUS_OK);
+    out.extend_from_slice(&epoch.to_be_bytes());
+    out.extend_from_slice(&acked_lsn.to_be_bytes());
+    out
+}
+
+/** Decode `(epoch, acked_lsn)` from the body after [`STATUS_OK`] of a replication ACK. */
+pub fn decode_repl_ack(mut body: &[u8]) -> Option<(u64, u64)> {
+    let epoch = take_be_u64(&mut body)?;
+    let acked_lsn = take_be_u64(&mut body)?;
+    if !body.is_empty() {
+        return None;
+    }
+    Some((epoch, acked_lsn))
+}
+
+/** Send a [`REQUEST_REPL_BOOTSTRAP_BEGIN`] frame. */
+pub fn write_repl_bootstrap_begin(
+    writer: &mut impl Write,
+    shard_id: &str,
+    epoch: u64,
+    snapshot_lsn: u64,
+    catalog_blob: &[u8],
+    max_message: usize,
+) -> io::Result<()> {
+    let mut hdr = Vec::with_capacity(20 + shard_id.len());
+    hdr.push(REQUEST_REPL_BOOTSTRAP_BEGIN);
+    push_short_str(&mut hdr, shard_id);
+    hdr.extend_from_slice(&epoch.to_be_bytes());
+    hdr.extend_from_slice(&snapshot_lsn.to_be_bytes());
+    write_parts(
+        writer,
+        &[&hdr, catalog_blob],
+        ErrorCode::RequestTooLarge,
+        max_message,
+    )
+}
+
+/** Send a [`REQUEST_REPL_BOOTSTRAP_FILE`] frame. */
+#[allow(clippy::too_many_arguments)]
+pub fn write_repl_bootstrap_file(
+    writer: &mut impl Write,
+    kind: u8,
+    table_id: u128,
+    part_name: &str,
+    rel_path: &str,
+    offset: u64,
+    total_len: u64,
+    finish_part: bool,
+    data: &[u8],
+    max_message: usize,
+) -> io::Result<()> {
+    let mut hdr = Vec::with_capacity(42 + part_name.len() + rel_path.len());
+    hdr.push(REQUEST_REPL_BOOTSTRAP_FILE);
+    hdr.push(kind);
+    hdr.extend_from_slice(&table_id.to_be_bytes());
+    push_short_str(&mut hdr, part_name);
+    push_short_str(&mut hdr, rel_path);
+    hdr.extend_from_slice(&offset.to_be_bytes());
+    hdr.extend_from_slice(&total_len.to_be_bytes());
+    hdr.push(u8::from(finish_part));
+    write_parts(
+        writer,
+        &[&hdr, data],
+        ErrorCode::RequestTooLarge,
+        max_message,
+    )
+}
+
+/** Send a [`REQUEST_REPL_BOOTSTRAP_END`] frame. */
+pub fn write_repl_bootstrap_end(
+    writer: &mut impl Write,
+    epoch: u64,
+    snapshot_lsn: u64,
+    sha256: &[u8; 32],
+    max_message: usize,
+) -> io::Result<()> {
+    let mut body = Vec::with_capacity(49);
+    body.push(REQUEST_REPL_BOOTSTRAP_END);
+    body.extend_from_slice(&epoch.to_be_bytes());
+    body.extend_from_slice(&snapshot_lsn.to_be_bytes());
+    body.extend_from_slice(sha256);
+    write_parts(writer, &[&body], ErrorCode::RequestTooLarge, max_message)
+}
+
+fn take_byte(input: &mut &[u8]) -> Option<u8> {
+    let (&b, rest) = input.split_first()?;
+    *input = rest;
+    Some(b)
+}
+
+fn take_be_u64(input: &mut &[u8]) -> Option<u64> {
+    let (bytes, rest) = input.split_first_chunk::<8>()?;
+    *input = rest;
+    Some(u64::from_be_bytes(*bytes))
+}
+
+fn take_be_u128(input: &mut &[u8]) -> Option<u128> {
+    let (bytes, rest) = input.split_first_chunk::<16>()?;
+    *input = rest;
+    Some(u128::from_be_bytes(*bytes))
+}
+
+fn take_str_ref<'a>(input: &mut &'a [u8]) -> Option<&'a str> {
+    let (len_bytes, rest) = input.split_first_chunk::<2>()?;
+    let len = usize::from(u16::from_be_bytes(*len_bytes));
+    let (str_bytes, tail) = rest.split_at_checked(len)?;
+    *input = tail;
+    std::str::from_utf8(str_bytes).ok()
+}
+
 /**
  * Send a [`REQUEST_COMPLETE`] frame for the word that ends at byte offset `cursor`
  * of `text`.
@@ -822,6 +1134,122 @@ pub fn decode_request(payload: &[u8]) -> Result<Request<'_>, Error> {
         }
         REQUEST_NODE_STATUS if body.is_empty() => Ok(Request::NodeStatus),
         REQUEST_NODE_STATUS => Err(invalid("invalid node status request")),
+        REQUEST_REPL_HANDSHAKE => {
+            let mut r = body;
+            let shard_id = take_str_ref(&mut r).ok_or_else(|| invalid("invalid repl handshake"))?;
+            let primary_id =
+                take_str_ref(&mut r).ok_or_else(|| invalid("invalid repl handshake"))?;
+            let epoch = take_be_u64(&mut r).ok_or_else(|| invalid("invalid repl handshake"))?;
+            let head_lsn = take_be_u64(&mut r).ok_or_else(|| invalid("invalid repl handshake"))?;
+            let min_lsn = take_be_u64(&mut r).ok_or_else(|| invalid("invalid repl handshake"))?;
+            if !r.is_empty() {
+                return Err(invalid("invalid repl handshake"));
+            }
+            Ok(Request::ReplHandshake {
+                shard_id,
+                primary_id,
+                epoch,
+                head_lsn,
+                min_lsn,
+            })
+        }
+        REQUEST_REPL_ENTRY => {
+            let mut r = body;
+            let epoch = take_be_u64(&mut r).ok_or_else(|| invalid("invalid repl entry"))?;
+            let lsn = take_be_u64(&mut r).ok_or_else(|| invalid("invalid repl entry"))?;
+            let flags = take_byte(&mut r).ok_or_else(|| invalid("invalid repl entry"))?;
+            Ok(Request::ReplEntry {
+                epoch,
+                lsn,
+                ack_durable: (flags & 0x01) != 0,
+                has_files: (flags & 0x02) != 0,
+                entry_bytes: r,
+            })
+        }
+        REQUEST_REPL_CHUNK => {
+            let mut r = body;
+            let table_id = take_be_u128(&mut r).ok_or_else(|| invalid("invalid repl chunk"))?;
+            let part_name = take_str_ref(&mut r).ok_or_else(|| invalid("invalid repl chunk"))?;
+            let rel_path = take_str_ref(&mut r).ok_or_else(|| invalid("invalid repl chunk"))?;
+            let offset = take_be_u64(&mut r).ok_or_else(|| invalid("invalid repl chunk"))?;
+            let total_len = take_be_u64(&mut r).ok_or_else(|| invalid("invalid repl chunk"))?;
+            Ok(Request::ReplChunk {
+                table_id,
+                part_name,
+                rel_path,
+                offset,
+                total_len,
+                data: r,
+            })
+        }
+        REQUEST_REPL_COMMIT => {
+            let mut r = body;
+            let epoch = take_be_u64(&mut r).ok_or_else(|| invalid("invalid repl commit"))?;
+            let lsn = take_be_u64(&mut r).ok_or_else(|| invalid("invalid repl commit"))?;
+            let ack_durable = take_byte(&mut r).ok_or_else(|| invalid("invalid repl commit"))? != 0;
+            let sha256: [u8; 32] = r.try_into().map_err(|_| invalid("invalid repl commit"))?;
+            Ok(Request::ReplCommit {
+                epoch,
+                lsn,
+                ack_durable,
+                sha256,
+            })
+        }
+        REQUEST_REPL_BOOTSTRAP_BEGIN => {
+            let mut r = body;
+            let shard_id =
+                take_str_ref(&mut r).ok_or_else(|| invalid("invalid repl bootstrap begin"))?;
+            let epoch =
+                take_be_u64(&mut r).ok_or_else(|| invalid("invalid repl bootstrap begin"))?;
+            let snapshot_lsn =
+                take_be_u64(&mut r).ok_or_else(|| invalid("invalid repl bootstrap begin"))?;
+            Ok(Request::ReplBootstrapBegin {
+                shard_id,
+                epoch,
+                snapshot_lsn,
+                catalog_blob: r,
+            })
+        }
+        REQUEST_REPL_BOOTSTRAP_FILE => {
+            let mut r = body;
+            let kind = take_byte(&mut r).ok_or_else(|| invalid("invalid repl bootstrap file"))?;
+            let table_id =
+                take_be_u128(&mut r).ok_or_else(|| invalid("invalid repl bootstrap file"))?;
+            let part_name =
+                take_str_ref(&mut r).ok_or_else(|| invalid("invalid repl bootstrap file"))?;
+            let rel_path =
+                take_str_ref(&mut r).ok_or_else(|| invalid("invalid repl bootstrap file"))?;
+            let offset =
+                take_be_u64(&mut r).ok_or_else(|| invalid("invalid repl bootstrap file"))?;
+            let total_len =
+                take_be_u64(&mut r).ok_or_else(|| invalid("invalid repl bootstrap file"))?;
+            let finish_part =
+                take_byte(&mut r).ok_or_else(|| invalid("invalid repl bootstrap file"))? != 0;
+            Ok(Request::ReplBootstrapFile {
+                kind,
+                table_id,
+                part_name,
+                rel_path,
+                offset,
+                total_len,
+                finish_part,
+                data: r,
+            })
+        }
+        REQUEST_REPL_BOOTSTRAP_END => {
+            let mut r = body;
+            let epoch = take_be_u64(&mut r).ok_or_else(|| invalid("invalid repl bootstrap end"))?;
+            let snapshot_lsn =
+                take_be_u64(&mut r).ok_or_else(|| invalid("invalid repl bootstrap end"))?;
+            let sha256: [u8; 32] = r
+                .try_into()
+                .map_err(|_| invalid("invalid repl bootstrap end"))?;
+            Ok(Request::ReplBootstrapEnd {
+                epoch,
+                snapshot_lsn,
+                sha256,
+            })
+        }
         REQUEST_HELLO => {
             let (protocol, body) = body
                 .split_first_chunk::<4>()
@@ -1729,7 +2157,7 @@ mod tests {
         });
         assert_eq!(
             payload,
-            b"\x02\x00\x00\x00\x0d\x00\x00\x050.1.0\x00\x03cli\
+            b"\x02\x00\x00\x00\x0e\x00\x00\x050.1.0\x00\x03cli\
               \x00\x02\x00\x04\x00\x05\x00\x00\x00\x00\x00\x00\x00\x2a\
               oshostagent\x00\x05alice\x00\x06secretdefault"
         );
@@ -1751,7 +2179,7 @@ mod tests {
         let response = hello_response("0.1.0", "data", MAX_FRAME as u32);
         assert_eq!(
             response,
-            b"\x00\x00\x00\x00\x0d\x01\x00\x00\x00\x00\x050.1.0data"
+            b"\x00\x00\x00\x00\x0e\x01\x00\x00\x00\x00\x050.1.0data"
         );
         let hello = ServerHello {
             protocol: PROTOCOL_VERSION,
@@ -1802,14 +2230,14 @@ mod tests {
                 "invalid completion request",
             ),
             (b"\x02\x00\x00", "invalid hello request"),
-            (b"\x02\x00\x00\x00\x0d", "invalid hello request"),
-            (b"\x02\x00\x00\x00\x0d\x00\xFF", "invalid hello request"),
+            (b"\x02\x00\x00\x00\x0e", "invalid hello request"),
+            (b"\x02\x00\x00\x00\x0e\x00\xFF", "invalid hello request"),
             (
-                b"\x02\x00\x00\x00\x0d\x00\x00\x010",
+                b"\x02\x00\x00\x00\x0e\x00\x00\x010",
                 "invalid hello request",
             ),
             (
-                b"\x02\x00\x00\x00\x0d\x00\x00\x010\x00\x01\xFF",
+                b"\x02\x00\x00\x00\x0e\x00\x00\x010\x00\x01\xFF",
                 "invalid hello request",
             ),
             (b"\x08\x00\x00", "invalid history request"),
@@ -2112,5 +2540,123 @@ mod tests {
         let encoded = node_status_response(&truncated);
         let decoded = decode_node_status(&encoded[1..]).expect("valid UTF-8 truncation");
         assert!(decoded.node_id.len() <= usize::from(u16::MAX));
+    }
+
+    #[test]
+    fn replication_frames_round_trip() {
+        let hs_frame = sent(|w| write_repl_handshake(w, "node-2", "node-2", 3, 100, 10, MAX_FRAME));
+        assert_eq!(
+            decode_request(&hs_frame).unwrap(),
+            Request::ReplHandshake {
+                shard_id: "node-2",
+                primary_id: "node-2",
+                epoch: 3,
+                head_lsn: 100,
+                min_lsn: 10,
+            }
+        );
+        let hs_reply = ReplHandshakeReply {
+            replica_id: "node-2-r1".to_owned(),
+            epoch: 3,
+            applied_lsn: 42,
+            needs_bootstrap: true,
+        };
+        let hs_resp = repl_handshake_response(&hs_reply);
+        assert_eq!(hs_resp[0], STATUS_OK);
+        assert_eq!(
+            decode_repl_handshake_response(&hs_resp[1..]),
+            Some(hs_reply)
+        );
+
+        let entry_frame =
+            sent(|w| write_repl_entry(w, 3, 43, true, true, b"payload-bytes", MAX_FRAME));
+        assert_eq!(
+            decode_request(&entry_frame).unwrap(),
+            Request::ReplEntry {
+                epoch: 3,
+                lsn: 43,
+                ack_durable: true,
+                has_files: true,
+                entry_bytes: b"payload-bytes",
+            }
+        );
+
+        let chunk_frame = sent(|w| {
+            write_repl_chunk(w, 777, "all_1_1_0", "id.bin", 128, 256, b"chunk", MAX_FRAME)
+        });
+        assert_eq!(
+            decode_request(&chunk_frame).unwrap(),
+            Request::ReplChunk {
+                table_id: 777,
+                part_name: "all_1_1_0",
+                rel_path: "id.bin",
+                offset: 128,
+                total_len: 256,
+                data: b"chunk",
+            }
+        );
+
+        let digest = [0xAB; 32];
+        let commit_frame = sent(|w| write_repl_commit(w, 3, 43, true, &digest, MAX_FRAME));
+        assert_eq!(
+            decode_request(&commit_frame).unwrap(),
+            Request::ReplCommit {
+                epoch: 3,
+                lsn: 43,
+                ack_durable: true,
+                sha256: digest,
+            }
+        );
+        let ack = repl_ack_response(3, 43);
+        assert_eq!(ack[0], STATUS_OK);
+        assert_eq!(decode_repl_ack(&ack[1..]), Some((3, 43)));
+
+        let bs_begin =
+            sent(|w| write_repl_bootstrap_begin(w, "node-2", 3, 100, b"catalog", MAX_FRAME));
+        assert_eq!(
+            decode_request(&bs_begin).unwrap(),
+            Request::ReplBootstrapBegin {
+                shard_id: "node-2",
+                epoch: 3,
+                snapshot_lsn: 100,
+                catalog_blob: b"catalog",
+            }
+        );
+        let bs_file = sent(|w| {
+            write_repl_bootstrap_file(
+                w,
+                0,
+                777,
+                "all_1_5_1",
+                "meta",
+                0,
+                5,
+                true,
+                b"hello",
+                MAX_FRAME,
+            )
+        });
+        assert_eq!(
+            decode_request(&bs_file).unwrap(),
+            Request::ReplBootstrapFile {
+                kind: 0,
+                table_id: 777,
+                part_name: "all_1_5_1",
+                rel_path: "meta",
+                offset: 0,
+                total_len: 5,
+                finish_part: true,
+                data: b"hello",
+            }
+        );
+        let bs_end = sent(|w| write_repl_bootstrap_end(w, 3, 100, &digest, MAX_FRAME));
+        assert_eq!(
+            decode_request(&bs_end).unwrap(),
+            Request::ReplBootstrapEnd {
+                epoch: 3,
+                snapshot_lsn: 100,
+                sha256: digest,
+            }
+        );
     }
 }

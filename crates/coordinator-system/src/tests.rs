@@ -220,6 +220,10 @@ impl<'c> CountingContext<'c> {
                 consecutive_failures: 0,
                 last_checked_at: Some(1_700_000_000),
                 last_error: String::new(),
+                epoch: 1,
+                applied_lsn: 42,
+                lag_ms: 0,
+                replication_state: "primary".into(),
             }],
             processes: vec![crate::SystemProcess {
                 query_id: "query-1".into(),
@@ -413,6 +417,7 @@ fn schemas_parse_and_aliases_resolve() {
             "errors",
             "nodes",
             "placement_policies",
+            "replication_status",
             "running_queries",
             "source_functions",
             "sql_functions",
@@ -424,7 +429,7 @@ fn schemas_parse_and_aliases_resolve() {
     let widths: Vec<usize> = all().map(|t| t.table().columns().len()).collect();
     assert_eq!(
         widths,
-        [14, 25, 17, 70, 9, 11, 16, 3, 48, 3, 16, 15, 44, 18]
+        [14, 25, 17, 70, 9, 11, 20, 3, 14, 48, 3, 16, 15, 44, 18]
     );
     for t in all() {
         let table = t.table();
@@ -612,6 +617,7 @@ fn objects_come_by_database_then_name() {
         ("system", "errors"),
         ("system", "nodes"),
         ("system", "placement_policies"),
+        ("system", "replication_status"),
         ("system", "running_queries"),
         ("system", "source_functions"),
         ("system", "sql_functions"),
@@ -1029,6 +1035,10 @@ fn nodes_expose_cluster_snapshot_columns() {
             Value::UInt64(0),
             Value::UInt64(1_700_000_000),
             Value::string(""),
+            Value::UInt64(1),
+            Value::UInt64(42),
+            Value::UInt64(0),
+            Value::string("primary"),
         ]]
     );
 }

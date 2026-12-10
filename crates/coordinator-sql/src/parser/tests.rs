@@ -1356,6 +1356,34 @@ fn system_stop_and_start_merges() {
             })
         }
     );
+    assert_eq!(
+        one("SYSTEM SYNC REPLICA"),
+        Statement::System {
+            action: SystemAction::SyncReplica,
+            table: None
+        }
+    );
+    assert_eq!(
+        one("SYSTEM PAUSE REPLICATION"),
+        Statement::System {
+            action: SystemAction::PauseReplication,
+            table: None
+        }
+    );
+    assert_eq!(
+        one("SYSTEM RESUME REPLICATION"),
+        Statement::System {
+            action: SystemAction::ResumeReplication,
+            table: None
+        }
+    );
+    assert_eq!(
+        one("SYSTEM PROMOTE REPLICA"),
+        Statement::System {
+            action: SystemAction::PromoteReplica,
+            table: None
+        }
+    );
     assert_eq!(parse_code("SYSTEM"), ErrorCode::IncompleteInput);
     assert_eq!(parse_code("SYSTEM STOP"), ErrorCode::IncompleteInput);
     assert_eq!(parse_code("SYSTEM FLUSH"), ErrorCode::IncompleteInput);

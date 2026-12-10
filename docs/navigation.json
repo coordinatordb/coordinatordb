@@ -172,7 +172,8 @@
                 "guides/production/data-lifecycle-ttl-and-tiers",
                 "guides/production/mutations-and-online-schema-changes",
                 "guides/production/securing-deployments-rbac-tls",
-                "guides/production/backup-and-pitr-recovery"
+                "guides/production/backup-and-pitr-recovery",
+                "guides/production/replication"
               ]
             },
             "guides/troubleshooting",
@@ -346,6 +347,8 @@
                 "sql/system-tables/storage-targets",
                 "sql/system-tables/placement-policies",
                 "sql/system-tables/errors",
+                "sql/system-tables/nodes",
+                "sql/system-tables/replication-status",
                 "sql/system-tables/client-history"
               ]
             }

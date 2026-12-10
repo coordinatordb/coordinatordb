@@ -63,6 +63,43 @@ impl SqlEngine {
         action: SystemAction,
         table: Option<&QualifiedName>,
     ) -> Result<()> {
+        match action {
+            SystemAction::SyncReplica => {
+                return self
+                    .replication_admin
+                    .as_ref()
+                    .and_then(|a| a.upgrade())
+                    .map_or(Ok(()), |admin| admin.sync_replica());
+            }
+            SystemAction::PauseReplication => {
+                return self
+                    .replication_admin
+                    .as_ref()
+                    .and_then(|a| a.upgrade())
+                    .map_or(Ok(()), |admin| admin.pause_replication());
+            }
+            SystemAction::ResumeReplication => {
+                return self
+                    .replication_admin
+                    .as_ref()
+                    .and_then(|a| a.upgrade())
+                    .map_or(Ok(()), |admin| admin.resume_replication());
+            }
+            SystemAction::PromoteReplica => {
+                return self
+                    .replication_admin
+                    .as_ref()
+                    .and_then(|a| a.upgrade())
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::UnsupportedFeature,
+                            "SYSTEM PROMOTE REPLICA requires replication to be configured",
+                        )
+                    })?
+                    .promote_replica();
+            }
+            _ => {}
+        }
         if action == SystemAction::FlushLogs {
             if let Some(table) = table {
                 let db = self.alter_target_db(table)?;
@@ -101,7 +138,11 @@ impl SqlEngine {
                 maintenance.start(table_id);
                 self.plan_tables(table_id);
             }
-            SystemAction::FlushLogs => unreachable!("handled above"),
+            SystemAction::FlushLogs
+            | SystemAction::SyncReplica
+            | SystemAction::PauseReplication
+            | SystemAction::ResumeReplication
+            | SystemAction::PromoteReplica => unreachable!("handled above"),
         }
 
         Ok(())

@@ -148,22 +148,24 @@ pub fn plan(
     if set.shape().is_none() || set.is_gone() {
         return Ok(tasks);
     }
+    let replica_paused =
+        coordinator_replication::ReplicationHookSlot::of(&**files).pause_background_maintenance();
     let altering = set.is_altering();
-    if budget.free() > 0 && !altering {
+    if !replica_paused && budget.free() > 0 && !altering {
         tasks.extend(
             plan_mutations(files, set, observer, budget.free())?
                 .into_iter()
                 .map(|task| Box::new(task) as Box<dyn MaintenanceTask>),
         );
     }
-    let merge = if budget.free() > tasks.len() && !altering {
+    let merge = if !replica_paused && budget.free() > tasks.len() && !altering {
         plan_merge(files, set, observer, budget)?
     } else {
         None
     };
     match merge {
         Some(merge) => tasks.push(Box::new(merge)),
-        None if set.claim_selection() => tasks.push(Box::new(SelectionTask {
+        None if !replica_paused && set.claim_selection() => tasks.push(Box::new(SelectionTask {
             files: Arc::clone(files),
             claim: SelectionClaim(Arc::clone(set)),
             observer: observer.cloned(),

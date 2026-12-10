@@ -9,5 +9,6 @@ coordinator-types = { path = "../coordinator-types" }
 coordinator-sql = { path = "../coordinator-sql" }
 coordinator-system = { path = "../coordinator-system" }
 coordinator-files = { path = "../coordinator-files" }
+coordinator-replication = { path = "../coordinator-replication" }
 coordinator-fileformat = { path = "../coordinator-fileformat" }
 coordinator-output = { path = "../coordinator-output" }

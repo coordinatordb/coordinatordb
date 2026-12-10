@@ -18,6 +18,10 @@ pub use coordinator::{
     ClusterLogHook, ClusterLogLevel, NodeCoordinator, StreamingInsertTarget,
     make_create_table_if_not_exists,
 };
+pub use coordinator_replication::{
+    AckLevel, NodeRoleKind, OnSyncTimeout, ReadPreference, ReplicationConfig, ReplicationMode,
+    ReplicationState,
+};
 pub use placement::{FillLocalFirstPolicy, InsertCandidate, MostFreePolicy, PlacementPolicy};
 pub use topology::{
     ClusterConfig, NodeAuth, NodeEndpoint, NodeHealth, NodeRole, NodeTls, OnNodeError,

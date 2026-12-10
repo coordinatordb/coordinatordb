@@ -873,8 +873,14 @@ impl PartSet {
             if synced.is_ok() {
                 to.notify(Point::Synced);
             }
+            let part_refs: Vec<_> = entries
+                .iter()
+                .map(|entry| crate::replication::part_ref(entry.name))
+                .collect();
             self.swap(entries, &[]);
             synced?;
+            let _ = coordinator_replication::ReplicationHookSlot::of(files)
+                .emit_mergecolumns_parts(self.table_id, part_refs, None);
             to.notify(Point::PartsPublished);
             return Ok(());
         }
@@ -899,6 +905,10 @@ impl PartSet {
             to.notify(Point::PartRenamed(Work::Insert));
         })?;
         let after_commit = committed.sync_error().is_none();
+        let part_refs: Vec<_> = entries
+            .iter()
+            .map(|entry| crate::replication::part_ref(entry.name))
+            .collect();
         self.swap(entries, &[]);
         let sync_error = committed.finish(files);
         if after_commit {
@@ -907,6 +917,11 @@ impl PartSet {
         if let Some(error) = sync_error {
             return Err(error);
         }
+        let _ = coordinator_replication::ReplicationHookSlot::of(files).emit_mergecolumns_parts(
+            self.table_id,
+            part_refs,
+            None,
+        );
         to.notify(Point::PartsPublished);
         Ok(())
     }
@@ -1042,6 +1057,12 @@ impl PartSet {
             to.notify(Point::Synced);
         }
         let replaced: Vec<PartName> = inputs.iter().map(|p| p.name).collect();
+        let new_ref = crate::replication::part_ref(new.entry.name);
+        let replace_range = replaced
+            .iter()
+            .map(|p| p.min_block)
+            .min()
+            .zip(replaced.iter().map(|p| p.max_block).max());
         let settled = self.swap_with_notify(vec![new.entry], &replaced, notify);
         if let Err(error) = synced {
             // The mutation is already settled in memory; wake waiters now because the
@@ -1051,6 +1072,11 @@ impl PartSet {
             }
             return Err(error);
         }
+        let _ = coordinator_replication::ReplicationHookSlot::of(files).emit_mergecolumns_parts(
+            self.table_id,
+            vec![new_ref],
+            replace_range,
+        );
         to.notify(Point::PartsPublished);
         Ok((MergeOutcome::Published, settled))
     }
@@ -1086,6 +1112,128 @@ impl PartSet {
         inner.publish_parts(active);
         drop(inner);
         files.finish_move(&dir)
+    }
+
+    /** Ensure `PartSet` has loaded from disk (cleaning any pre-existing stale `tmp_*` dirs). */
+    pub(crate) fn ensure_loaded_for_replication(&self, files: &dyn FileStore) -> Result<()> {
+        let mut inner = self.inner();
+        self.ensure_loaded(files, &mut inner)
+    }
+
+    /**
+     * Validate and atomically publish a replicated part staged under `tmp_dir_name`.
+     *
+     * Idempotent: if an equal or strictly covering active part already exists, cleans up
+     * `tmp_dir_name` and returns `Ok(false)`. Any existing active parts strictly covered by
+     * `name` (`[min_block..=max_block]`) are atomically replaced and marked outdated.
+     */
+    pub(crate) fn publish_replicated_part(
+        &self,
+        files: &dyn FileStore,
+        tmp_dir_name: &str,
+        name: PartName,
+        sync: bool,
+    ) -> Result<bool> {
+        let _commit = self.commit();
+        let tmp_full = part_dir(self.table_id, tmp_dir_name);
+        let final_full = part_dir(self.table_id, &name.to_string());
+
+        let (already_covered, replaced) = {
+            let mut inner = self.inner();
+            self.ensure_loaded(files, &mut inner)?;
+            if inner.gone {
+                let _ = files.remove_dir(&tmp_full);
+                return Err(Error::new(
+                    ErrorCode::UnknownTable,
+                    format!("table {} was dropped on replica", self.table_id),
+                ));
+            }
+            let covered = inner.active.iter().any(|existing| {
+                existing.name.min_block <= name.min_block
+                    && existing.name.max_block >= name.max_block
+                    && (existing.name.level > name.level
+                        || (existing.name.min_block == name.min_block
+                            && existing.name.max_block == name.max_block
+                            && existing.name.mutation >= name.mutation))
+            });
+            if covered {
+                (true, Vec::new())
+            } else {
+                let replaced: Vec<PartName> = inner
+                    .active
+                    .iter()
+                    .filter(|existing| {
+                        existing.name.min_block >= name.min_block
+                            && existing.name.max_block <= name.max_block
+                    })
+                    .map(|existing| existing.name)
+                    .collect();
+                (false, replaced)
+            }
+        };
+
+        if already_covered {
+            let _ = files.remove_dir(&tmp_full);
+            return Ok(false);
+        }
+
+        // Adapt `meta.ttl.disk` when primary and replica have different `<storage><disks>` layouts.
+        let disk_names = files.disk_names();
+        if let Ok((mut meta, _)) = PartMeta::read_sized(files, &tmp_full)
+            && !meta.ttl.disk.is_empty()
+            && !disk_names.iter().any(|d| d == &meta.ttl.disk)
+        {
+            meta.ttl.disk = "default".to_owned();
+            let tmp_meta = format!("{tmp_full}/tmp_repl_meta_{}", next_tmp());
+            files.create_dir(&tmp_meta)?;
+            meta.write(files, &tmp_meta, sync)?;
+            files.rename(
+                &format!("{tmp_meta}/{META_FILE}"),
+                &format!("{tmp_full}/{META_FILE}"),
+            )?;
+            let _ = files.remove_dir(&tmp_meta);
+        }
+
+        // Validate every file and recorded byte length before publishing.
+        let entry = match read_part(files, &tmp_full, name) {
+            Ok(entry) => entry,
+            Err(err) => {
+                let _ = files.remove_dir(&tmp_full);
+                return Err(err);
+            }
+        };
+
+        if files.exists(&final_full)? {
+            let _ = files.remove_dir(&final_full);
+        }
+        files.rename_dir(&tmp_full, &final_full)?;
+        if sync {
+            files.sync_dir(&table_dir(self.table_id))?;
+        }
+
+        {
+            let mut inner = self.inner();
+            inner.next_block = inner
+                .next_block
+                .max(name.max_block.saturating_add(1))
+                .max(name.mutation.saturating_add(1));
+        }
+        self.swap(vec![entry], &replaced);
+        Ok(true)
+    }
+
+    /** Remove all active parts of this table on a replica (used for replicated TRUNCATE). */
+    pub(crate) fn truncate_replicated(&self, files: &dyn FileStore) -> Result<()> {
+        let _commit = self.commit();
+        let replaced: Vec<PartName> = {
+            let mut inner = self.inner();
+            self.ensure_loaded(files, &mut inner)?;
+            inner.active.iter().map(|p| p.name).collect()
+        };
+        if !replaced.is_empty() {
+            self.swap(Vec::new(), &replaced);
+        }
+        Ok(())
     }
 
     /**

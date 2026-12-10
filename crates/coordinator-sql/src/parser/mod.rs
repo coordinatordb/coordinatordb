@@ -950,8 +950,34 @@ impl<'a> Parser<'a> {
                 return self.error("expected LOGS");
             }
             SystemAction::FlushLogs
+        } else if self.at_ident_eq("sync") {
+            self.bump();
+            if !self.at_ident_eq("replica") {
+                return self.error("expected REPLICA");
+            }
+            SystemAction::SyncReplica
+        } else if self.at_ident_eq("pause") {
+            self.bump();
+            if !self.at_ident_eq("replication") {
+                return self.error("expected REPLICATION");
+            }
+            SystemAction::PauseReplication
+        } else if self.at_ident_eq("resume") {
+            self.bump();
+            if !self.at_ident_eq("replication") {
+                return self.error("expected REPLICATION");
+            }
+            SystemAction::ResumeReplication
+        } else if self.at_ident_eq("promote") {
+            self.bump();
+            if !self.at_ident_eq("replica") {
+                return self.error("expected REPLICA");
+            }
+            SystemAction::PromoteReplica
         } else {
-            return self.error("expected STOP, START, or FLUSH after SYSTEM");
+            return self.error(
+                "expected STOP, START, FLUSH, SYNC, PAUSE, RESUME, or PROMOTE after SYSTEM",
+            );
         };
         self.bump();
         let table = if self.at_ident() {

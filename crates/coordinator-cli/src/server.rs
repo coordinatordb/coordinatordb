@@ -64,12 +64,13 @@ use crate::init::{CONFIG_FILE, USERS_EXAMPLE_FILE};
 use crate::log::{Level, Logger, QueryId};
 use crate::playground::PlaygroundManager;
 use crate::protocol::{
-    ClientMetadata, HELLO_FLAG_LOCAL_ONLY, NodeStatusPayload, PROTOCOL_VERSION, Request,
-    STATUS_ERROR, STATUS_OK, binary_size, completion_response_with_limit, decode_error,
-    decode_request, error_response_with_limit, hello_response, history_append_response,
-    history_response_with_limit, node_status_response, read_frame, read_frame_with_limit,
-    result_response_with_limit, write_frame_with_limit,
+    ClientMetadata, HELLO_FLAG_LOCAL_ONLY, HELLO_FLAG_REPLICATION, NodeStatusPayload,
+    PROTOCOL_VERSION, Request, STATUS_ERROR, STATUS_OK, binary_size,
+    completion_response_with_limit, decode_error, decode_request, error_response_with_limit,
+    hello_response, history_append_response, history_response_with_limit, node_status_response,
+    read_frame, read_frame_with_limit, result_response_with_limit, write_frame_with_limit,
 };
+use crate::replication::{ReplicationService, ReplicationSessionState};
 use crate::summary::summary;
 use crate::{CliResult, PRODUCT, VERSION, config, log, system, users};
 use coordinator::{
@@ -410,6 +411,21 @@ fn listen(
         .secret
         .as_deref()
         .map(hash_node_secret);
+    let replication = if nodes_config.has_replication() {
+        let svc = ReplicationService::start(&nodes_config, &absolute, Arc::clone(&context))
+            .map_err(cannot_open)?;
+        APPLICATION.information(format_args!(
+            "Replication enabled: self_id={}, role={}, mode={}, replicas={}, read_preference={}",
+            nodes_config.self_node.id,
+            nodes_config.self_node.role.as_str(),
+            nodes_config.replication.mode.as_str(),
+            nodes_config.self_node.replicas.len(),
+            nodes_config.replication.read_preference.as_str()
+        ));
+        Some(svc)
+    } else {
+        None
+    };
     let nodes = if nodes_config.has_cluster_nodes() {
         let replica_count: usize = nodes_config.self_node.replicas.len()
             + nodes_config
@@ -433,6 +449,16 @@ fn listen(
             Arc::new(ServerDiskProbe::new(Arc::clone(&context))),
             cluster_log_hook(),
         );
+        if let Some(repl) = &replication {
+            let r_probe = Arc::clone(repl);
+            coordinator.set_local_replication_probe(Some(Arc::new(move || {
+                r_probe.local_status_metrics()
+            })));
+            let r_fence = Arc::clone(repl);
+            coordinator.set_epoch_fence_hook(Some(Arc::new(move |peer_epoch| {
+                r_fence.fence_if_stale(peer_epoch);
+            })));
+        }
         context.set_node_source(Some(
             Arc::downgrade(&coordinator) as std::sync::Weak<dyn NodeSource>
         ));
@@ -502,6 +528,7 @@ fn listen(
         let playground = Arc::clone(&playground);
         let native_tls = native_tls.clone();
         let nodes = nodes.clone();
+        let replication = replication.clone();
         let self_node_id = Arc::clone(&self_node_id);
         let spawned = thread::Builder::new()
             .name(format!("client {peer}"))
@@ -514,6 +541,7 @@ fn listen(
                     &database,
                     context,
                     nodes,
+                    replication,
                     self_node_id,
                     self_secret_hash,
                     max_message_size,
@@ -641,12 +669,14 @@ fn executable_directory(option: &str) -> CliResult<PathBuf> {
  * A clean disconnect is `Ok(())`, also before the hello, and so is a refused hello
  * (see [`greet`]), which is already logged.
  */
+#[allow(clippy::too_many_arguments)]
 fn session(
     stream: TcpStream,
     peer: &str,
     database: &Path,
     context: Arc<ServerContext>,
     nodes: Option<Arc<NodeCoordinator>>,
+    replication: Option<Arc<ReplicationService>>,
     self_node_id: Arc<str>,
     self_secret_hash: Option<[u8; 32]>,
     max_message_size: usize,
@@ -679,6 +709,7 @@ fn session(
         database,
         context,
         nodes,
+        replication,
         self_node_id,
         self_secret_hash,
         max_message_size,
@@ -692,6 +723,7 @@ fn session(
         return Ok(());
     };
     let served = serve_requests(&mut stream, peer, &mut client, max_message_size, admission);
+    client.repl_session.clear_all(&client.context);
     if client.wrote_history {
         let _ = client.db.flush_system_logs();
     }
@@ -704,8 +736,11 @@ struct ClientSession {
     db: Connection,
     context: Arc<ServerContext>,
     nodes: Option<Arc<NodeCoordinator>>,
+    replication: Option<Arc<ReplicationService>>,
     self_node_id: Arc<str>,
     local_only: bool,
+    is_replication: bool,
+    repl_session: ReplicationSessionState,
     connection: Option<ConnectionGuard>,
     process_client: ClientInfo,
     user: String,
@@ -821,6 +856,7 @@ fn greet(
     database: &Path,
     context: Arc<ServerContext>,
     nodes: Option<Arc<NodeCoordinator>>,
+    replication: Option<Arc<ReplicationService>>,
     self_node_id: Arc<str>,
     self_secret_hash: Option<[u8; 32]>,
     max_message_size: usize,
@@ -850,32 +886,34 @@ fn greet(
             database: current,
         }) => {
             let local_only = (flags & HELLO_FLAG_LOCAL_ONLY) != 0;
-            let (authentication, authenticated_as_node) =
-                if local_only && let Some(expected_hash) = self_secret_hash {
-                    let result = if verify_node_secret(&expected_hash, password) {
-                        Ok(())
-                    } else {
-                        Err(Error::new(ErrorCode::AccessDenied, "Invalid node secret"))
-                    };
-                    crate::audit::authentication(
-                        "node",
-                        user,
-                        peer,
-                        result.is_ok(),
-                        result.as_ref().err().map(Error::error_code),
-                    );
-                    (result, true)
+            let is_replication = (flags & HELLO_FLAG_REPLICATION) != 0;
+            let (authentication, authenticated_as_node) = if (local_only || is_replication)
+                && let Some(expected_hash) = self_secret_hash
+            {
+                let result = if verify_node_secret(&expected_hash, password) {
+                    Ok(())
                 } else {
-                    let result = users.authenticate(user, password);
-                    crate::audit::authentication(
-                        "native",
-                        user,
-                        peer,
-                        result.is_ok(),
-                        result.as_ref().err().map(Error::error_code),
-                    );
-                    (result, false)
+                    Err(Error::new(ErrorCode::AccessDenied, "Invalid node secret"))
                 };
+                crate::audit::authentication(
+                    "node",
+                    user,
+                    peer,
+                    result.is_ok(),
+                    result.as_ref().err().map(Error::error_code),
+                );
+                (result, true)
+            } else {
+                let result = users.authenticate(user, password);
+                crate::audit::authentication(
+                    "native",
+                    user,
+                    peer,
+                    result.is_ok(),
+                    result.as_ref().err().map(Error::error_code),
+                );
+                (result, false)
+            };
             match authentication {
                 Err(error) => error,
                 Ok(()) => match Connection::open_with_context(&context) {
@@ -936,8 +974,11 @@ fn greet(
                             db,
                             context,
                             nodes,
+                            replication,
                             self_node_id,
-                            local_only,
+                            local_only: local_only || is_replication,
+                            is_replication,
+                            repl_session: ReplicationSessionState::default(),
                             connection,
                             process_client,
                             user: user.to_owned(),
@@ -1114,17 +1155,65 @@ fn serve_requests(
                 Ok(space) => {
                     let (free_bytes, total_bytes) =
                         space.map_or((0, 0), |space| (space.free, space.total));
+                    let (readonly, extra) = if let Some(repl) = &client.replication {
+                        let (ro, epoch, applied_lsn, lag_ms, state) = repl.local_status_metrics();
+                        (
+                            ro,
+                            vec![
+                                ("shard_epoch".to_owned(), epoch.to_string()),
+                                ("applied_lsn".to_owned(), applied_lsn.to_string()),
+                                ("lag_ms".to_owned(), lag_ms.to_string()),
+                                ("replication_state".to_owned(), state),
+                            ],
+                        )
+                    } else {
+                        (client.context.is_readonly(), Vec::new())
+                    };
                     node_status_response(&NodeStatusPayload {
                         free_bytes,
                         total_bytes,
-                        readonly: false,
+                        readonly,
                         node_id: client.self_node_id.to_string(),
                         server_version: VERSION.to_owned(),
-                        extra: Vec::new(),
+                        extra,
                     })
                 }
                 Err(error) => refuse(peer, &error, max_message_size),
             },
+            Ok(
+                req @ (Request::ReplHandshake { .. }
+                | Request::ReplEntry { .. }
+                | Request::ReplChunk { .. }
+                | Request::ReplCommit { .. }
+                | Request::ReplBootstrapBegin { .. }
+                | Request::ReplBootstrapFile { .. }
+                | Request::ReplBootstrapEnd { .. }),
+            ) => {
+                if !client.is_replication {
+                    refuse(
+                        peer,
+                        &Error::new(
+                            ErrorCode::AccessDenied,
+                            "replication commands require HELLO_FLAG_REPLICATION",
+                        ),
+                        max_message_size,
+                    )
+                } else if let Some(repl) = &client.replication {
+                    match repl.handle_request(&mut client.repl_session, req) {
+                        Ok(resp) => resp,
+                        Err(error) => refuse(peer, &error, max_message_size),
+                    }
+                } else {
+                    refuse(
+                        peer,
+                        &Error::new(
+                            ErrorCode::ReadOnly,
+                            "replication is not configured on this server",
+                        ),
+                        max_message_size,
+                    )
+                }
+            }
             Ok(Request::Hello { .. }) => refuse(
                 peer,
                 &Error::new(ErrorCode::ProtocolError, "the session has already started"),

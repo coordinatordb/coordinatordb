@@ -42,7 +42,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const BINARY: &str = env!("CARGO_BIN_EXE_coordinator-db");
 
 /** The protocol version the executable speaks (`protocol::PROTOCOL_VERSION`). */
-const PROTOCOL_VERSION: u32 = 13;
+const PROTOCOL_VERSION: u32 = 14;
 
 /** The largest payload a frame may carry (`protocol::MAX_FRAME`). */
 const MAX_FRAME: usize = 16 * 1024 * 1024;

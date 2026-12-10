@@ -17,10 +17,12 @@ use crate::transport::{
 };
 use coordinator_fileformat::options::FormatOptions;
 use coordinator_output::{FnBatchSource, Format, OwnedBatch, Style, render, schema};
+use coordinator_replication::ReadPreference;
 use coordinator_sql::{Layout, Select, Setting, format_create_table, format_select, parse};
 use coordinator_system::{NodeSource, SystemNode};
 use coordinator_types::{Error, ErrorCode, QueryResult};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -46,6 +48,12 @@ pub enum StreamingInsertTarget {
     },
 }
 
+/** Optional callback returning local replication metrics `(readonly, epoch, applied_lsn, lag_ms, state)`. */
+pub type LocalReplicationProbe = Arc<dyn Fn() -> (bool, u64, u64, u64, String) + Send + Sync>;
+
+/** Optional callback invoked when a same-shard peer advertises a higher epoch (fencing). */
+pub type EpochFenceHook = Arc<dyn Fn(u64) + Send + Sync>;
+
 /** Shared cluster coordinator owned by one `coordinator-db serve` process. */
 pub struct NodeCoordinator {
     topology: Topology,
@@ -54,6 +62,9 @@ pub struct NodeCoordinator {
     transport: Arc<dyn NodeTransport>,
     disk_probe: Arc<dyn LocalDiskProbe>,
     log_hook: ClusterLogHook,
+    local_repl_probe: RwLock<Option<LocalReplicationProbe>>,
+    epoch_fence_hook: RwLock<Option<EpochFenceHook>>,
+    read_rr: AtomicUsize,
     stop: Arc<(Mutex<bool>, Condvar)>,
     poller: Mutex<Option<JoinHandle<()>>>,
 }
@@ -81,6 +92,9 @@ impl NodeCoordinator {
             transport,
             disk_probe,
             log_hook,
+            local_repl_probe: RwLock::new(None),
+            epoch_fence_hook: RwLock::new(None),
+            read_rr: AtomicUsize::new(0),
             stop,
             poller: Mutex::new(None),
         });
@@ -125,6 +139,22 @@ impl NodeCoordinator {
         coordinator
     }
 
+    /** Register a live local replication probe for `system.nodes` snapshots. */
+    pub fn set_local_replication_probe(&self, probe: Option<LocalReplicationProbe>) {
+        *self
+            .local_repl_probe
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = probe;
+    }
+
+    /** Register a callback invoked when a peer in the local shard reports a higher epoch. */
+    pub fn set_epoch_fence_hook(&self, hook: Option<EpochFenceHook>) {
+        *self
+            .epoch_fence_hook
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = hook;
+    }
+
     /** Immutable view of the parsed [`ClusterConfig`]. */
     pub fn config(&self) -> &ClusterConfig {
         &self.config
@@ -157,18 +187,46 @@ impl NodeCoordinator {
     /** Probe local disk space and every configured remote primary and replica in parallel. */
     pub fn probe_all_nodes(&self) {
         self.refresh_local_disk();
+        if let Some(probe) = self
+            .local_repl_probe
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
+            let (readonly, epoch, applied_lsn, lag_ms, state) = probe();
+            self.topology
+                .update_local_replication(readonly, epoch, applied_lsn, lag_ms, state);
+        }
+        let local_shard_id = self.topology.local_shard_id.clone();
+        let fence_hook = self
+            .epoch_fence_hook
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         thread::scope(|scope| {
             for member in &self.topology.all_remote_members {
                 let member = Arc::clone(member);
                 let transport = Arc::clone(&self.transport);
                 let log_hook = Arc::clone(&self.log_hook);
+                let local_shard_id = local_shard_id.clone();
+                let fence_hook = fence_hook.clone();
                 scope.spawn(move || match transport.probe_status(&member.endpoint) {
                     Ok(info) => {
-                        member.mark_alive(
+                        if member.shard_id == local_shard_id
+                            && info.epoch > 0
+                            && let Some(hook) = fence_hook
+                        {
+                            hook(info.epoch);
+                        }
+                        member.mark_alive_with_replication(
                             info.free_bytes,
                             info.total_bytes,
                             info.readonly,
                             info.server_version,
+                            info.epoch,
+                            info.applied_lsn,
+                            info.lag_ms,
+                            info.replication_state,
                         );
                     }
                     Err(err) => {
@@ -793,10 +851,74 @@ impl NodeCoordinator {
         sql: &str,
         settings: &[Setting],
     ) -> Result<Option<QueryResult>, Error> {
-        let mut candidates = Vec::with_capacity(1 + shard.replicas.len());
-        candidates.push(&shard.primary);
-        for rep in &shard.replicas {
-            candidates.push(rep);
+        let max_lag = self.config.replication.max_replication_lag_ms;
+        let replica_fresh = |rep: &Arc<RemoteMember>| -> bool {
+            let h = rep.health();
+            if h.probed && !h.alive {
+                return false;
+            }
+            if max_lag > 0 && h.probed && h.lag_ms > max_lag {
+                return false;
+            }
+            if h.replication_state == "bootstrapping" || h.replication_state == "fenced" {
+                return false;
+            }
+            true
+        };
+
+        let mut candidates: Vec<&Arc<RemoteMember>> = Vec::with_capacity(1 + shard.replicas.len());
+        match self.config.replication.read_preference {
+            ReadPreference::PrimaryFirst => {
+                candidates.push(&shard.primary);
+                for rep in &shard.replicas {
+                    if replica_fresh(rep) {
+                        candidates.push(rep);
+                    }
+                }
+                if self.config.replication.allow_stale_fallback {
+                    for rep in &shard.replicas {
+                        if !candidates.iter().any(|c| Arc::ptr_eq(c, rep)) {
+                            candidates.push(rep);
+                        }
+                    }
+                }
+            }
+            ReadPreference::PreferReplica => {
+                for rep in &shard.replicas {
+                    if replica_fresh(rep) {
+                        candidates.push(rep);
+                    }
+                }
+                candidates.push(&shard.primary);
+                if self.config.replication.allow_stale_fallback {
+                    for rep in &shard.replicas {
+                        if !candidates.iter().any(|c| Arc::ptr_eq(c, rep)) {
+                            candidates.push(rep);
+                        }
+                    }
+                }
+            }
+            ReadPreference::RoundRobin => {
+                let mut pool: Vec<&Arc<RemoteMember>> =
+                    Vec::with_capacity(1 + shard.replicas.len());
+                pool.push(&shard.primary);
+                for rep in &shard.replicas {
+                    if replica_fresh(rep) {
+                        pool.push(rep);
+                    }
+                }
+                let start = self.read_rr.fetch_add(1, Ordering::Relaxed) % pool.len();
+                for offset in 0..pool.len() {
+                    candidates.push(pool[(start + offset) % pool.len()]);
+                }
+                if self.config.replication.allow_stale_fallback {
+                    for rep in &shard.replicas {
+                        if !candidates.iter().any(|c| Arc::ptr_eq(c, rep)) {
+                            candidates.push(rep);
+                        }
+                    }
+                }
+            }
         }
 
         let mut last_err: Option<Error> = None;
@@ -948,6 +1070,10 @@ impl NodeSource for NodeCoordinator {
             consecutive_failures: local_h.consecutive_failures,
             last_checked_at: local_h.last_checked_unix,
             last_error: local_h.last_error,
+            epoch: local_h.epoch,
+            applied_lsn: local_h.applied_lsn,
+            lag_ms: local_h.lag_ms,
+            replication_state: local_h.replication_state,
         });
 
         for member in &self.topology.all_remote_members {
@@ -969,6 +1095,10 @@ impl NodeSource for NodeCoordinator {
                 consecutive_failures: h.consecutive_failures,
                 last_checked_at: h.last_checked_unix,
                 last_error: h.last_error,
+                epoch: h.epoch,
+                applied_lsn: h.applied_lsn,
+                lag_ms: h.lag_ms,
+                replication_state: h.replication_state,
             });
         }
         rows
@@ -1212,6 +1342,7 @@ mod tests {
                         readonly: false,
                         node_id: "node-2-r1".into(),
                         server_version: "0.1.7".into(),
+                        ..NodeStatusInfo::default()
                     }),
                     query_rows: Ok(vec![vec![Value::UInt64(20)]]),
                 },
@@ -1322,6 +1453,7 @@ mod tests {
                     readonly: false,
                     node_id: "node-2".into(),
                     server_version: "0.1.7".into(),
+                    ..NodeStatusInfo::default()
                 }),
                 query_rows: Ok(Vec::new()),
             },
@@ -1399,6 +1531,7 @@ mod tests {
                     readonly: false,
                     node_id: "node-2".into(),
                     server_version: "0.1.8".into(),
+                    ..NodeStatusInfo::default()
                 }),
                 query_rows: Ok(Vec::new()),
             },

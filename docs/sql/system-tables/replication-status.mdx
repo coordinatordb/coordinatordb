@@ -1,0 +1,60 @@
+---
+title: "system.replication_status"
+description: "Inspect live per-shard primary-to-replica streaming progress, LSNs, epochs, lag, and errors."
+language: en
+navigation:
+  group: "System Tables"
+  order: 181
+  label: "system.replication_status"
+related:
+  - ./nodes.mdx
+  - ../../operations/configuration/server.mdx
+  - ../../guides/production/replication.mdx
+  - ../statements/system.mdx
+  - ./index.mdx
+---
+
+# system.replication_status
+
+`system.replication_status` reports live per-shard replication state for the local server:
+
+- On a **primary** with `<self><replicas>` configured, returns one row per configured replica stream showing its `epoch`, `head_lsn`, `sent_lsn`, `acked_lsn`, lag, and transfer byte counter.
+- On a **replica** (`<self><role>replica</role>`), returns one row showing the local receiver state, shard `epoch`, `applied_lsn`, lag relative to the primary's last advertised `head_lsn`, and bytes received.
+- On standalone servers without replication and on embedded `Connection` instances, returns zero rows.
+
+## Examples
+
+Inspect live replica progress on a primary:
+
+```sql
+SELECT shard_id, peer_id, role, state, epoch, head_lsn, acked_lsn, lag_lsn, lag_ms, last_error
+FROM system.replication_status
+ORDER BY peer_id;
+```
+
+::: sql-output
+| shard_id | peer_id | role | state | epoch | head_lsn | acked_lsn | lag_lsn | lag_ms | last_error |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| node-2 | node-2-r1 | primary | streaming | 1 | 128 | 128 | 0 | 0 | |
+:::
+
+*Example output (runtime values vary per run).*
+
+## Columns
+
+| Column | Type | Description |
+| --- | --- | --- |
+| `shard_id` | `String` | Identifier of the shard. |
+| `peer_id` | `String` | Replica ID (on a primary) or primary ID (on a replica). |
+| `role` | `LowCardinality(String)` | Local replication role: `primary` or `replica`. |
+| `state` | `LowCardinality(String)` | Current stream state: `standalone`, `primary`, `connecting`, `bootstrapping`, `streaming`, `paused`, `fenced`, or `error`. |
+| `epoch` | `UInt64` | Current shard fencing epoch. |
+| `head_lsn` | `UInt64` | Latest LSN on the shard primary. |
+| `sent_lsn` | `UInt64` | Latest LSN sent to this peer. |
+| `acked_lsn` | `UInt64` | Latest LSN acknowledged by this peer. |
+| `applied_lsn` | `UInt64` | Latest LSN durably applied on the replica. |
+| `lag_lsn` | `UInt64` | Number of LSN entries behind `head_lsn`. |
+| `lag_ms` | `UInt64` | Estimated replication lag in milliseconds. |
+| `bytes_sent` | `UInt64` | Total replication payload bytes transferred in this session. |
+| `last_ack_at` | `Nullable(DateTime)` | Unix timestamp of the latest replication ACK, or `NULL`. |
+| `last_error` | `String` | Latest replication transport or apply error, or empty when healthy. |

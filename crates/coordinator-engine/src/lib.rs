@@ -24,7 +24,7 @@ mod stream;
 mod system_db;
 mod system_logs;
 
-pub use context::ServerContext;
+pub use context::{BootstrapCatalogExport, BootstrapTableInfo, ReplicationAdmin, ServerContext};
 pub use coordinator_storage::EngineRegistry;
 pub use registry::{builtin_registry, builtin_registry_with_config};
 pub use scheduler::{ScheduledHandle, schedule_periodic};
@@ -50,7 +50,7 @@ pub use coordinator_plan::{Privilege, SelectAccess};
 pub use coordinator_sql::{Setting, Statement, StatementPrefix, parse};
 pub use coordinator_system::{
     ClientInfo, ConnectionSource, INTERFACE_HTTP, INTERFACE_TCP, NodeSource, QueryCancellation,
-    QueryId, SystemConnection, SystemNode, thread_id,
+    QueryId, ReplicationSource, SystemConnection, SystemNode, SystemReplicationStatus, thread_id,
 };
 pub use stream::{QueryStream, StreamBatch, StreamBlock, StreamMetadata};
 

@@ -960,3 +960,519 @@ fn select_falls_back_to_replica_and_on_node_error_fail_works() {
         "expected SELECT to fail when shard node-3 has no live primary or replica"
     );
 }
+
+fn replica_node_block(id: &str, secret: &str, replica_of: &str) -> String {
+    format!(
+        "<cluster>\n\
+           <self>\n\
+             <id>{id}</id>\n\
+             <secret>{secret}</secret>\n\
+             <role>replica</role>\n\
+             <replica_of>{replica_of}</replica_of>\n\
+           </self>\n\
+         </cluster>"
+    )
+}
+
+fn primary_with_replicas_block(
+    id: &str,
+    secret: &str,
+    replicas: &[(&str, SocketAddr, &str)],
+    replication_xml: &str,
+) -> String {
+    let mut xml = format!(
+        "<cluster>\n\
+           <self>\n\
+             <id>{id}</id>\n\
+             <secret>{secret}</secret>\n\
+             <role>primary</role>\n\
+             <replicas>\n"
+    );
+    for (rep_id, rep_addr, rep_secret) in replicas {
+        xml.push_str(&format!(
+            "      <replica>\n\
+               <id>{rep_id}</id>\n\
+               <address>{rep_addr}</address>\n\
+               <secret>{rep_secret}</secret>\n\
+             </replica>\n"
+        ));
+    }
+    xml.push_str("    </replicas>\n  </self>\n");
+    xml.push_str(&format!(
+        "  <defaults>\n\
+             <timeout_ms>2000</timeout_ms>\n\
+             <health_interval_ms>500</health_interval_ms>\n\
+             <replication>\n\
+               {replication_xml}\n\
+             </replication>\n\
+           </defaults>\n\
+         </cluster>"
+    ));
+    xml
+}
+
+fn wait_until_synced(primary: &NodeProcess) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let out = primary.query("SYSTEM SYNC REPLICA");
+        if out.status.success() {
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            let mut status = primary.query_ok("SELECT * FROM system.replication_status");
+            if status.contains("\tbootstrapping\t") {
+                thread::sleep(Duration::from_millis(250));
+                status = primary.query_ok("SELECT * FROM system.replication_status");
+            }
+            panic!(
+                "SYSTEM SYNC REPLICA did not succeed in time: {}\nreplication_status:\n{status}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn primary_replicates_mergecolumns_ddl_inserts_updates_deletes_and_fallback_select() {
+    let node2_r1 = NodeProcess::start(
+        temp_directory("e2e_repl_n2r1"),
+        0,
+        false,
+        &replica_node_block("node-2-r1", "e2e-sec-2-r1", "node-2"),
+    );
+    let mut node2 = NodeProcess::start(
+        temp_directory("e2e_repl_n2"),
+        0,
+        true,
+        &primary_with_replicas_block(
+            "node-2",
+            "e2e-sec-2",
+            &[("node-2-r1", node2_r1.tcp_addr, "e2e-sec-2-r1")],
+            "<mode>async</mode>",
+        ),
+    );
+    let node1 = NodeProcess::start(
+        temp_directory("e2e_repl_n1"),
+        0,
+        false,
+        &cluster_nodes_block(
+            "node-1",
+            Some("e2e-sec-1"),
+            "fill_local_first",
+            "fail",
+            99,
+            &[RemoteSpec {
+                id: "node-2",
+                addr: node2.tcp_addr,
+                secret: Some("e2e-sec-2"),
+                replicas: &[("node-2-r1", node2_r1.tcp_addr, Some("e2e-sec-2-r1"))],
+            }],
+        ),
+    );
+
+    thread::sleep(Duration::from_millis(500));
+
+    // Replica must reject direct user DDL and INSERT with READ_ONLY.
+    let ro_ddl =
+        node2_r1.query("CREATE TABLE should_fail (id UInt64) ENGINE = MergeColumns ORDER BY id");
+    assert!(!ro_ddl.status.success());
+    assert!(
+        String::from_utf8_lossy(&ro_ddl.stderr).contains("READ_ONLY"),
+        "expected READ_ONLY on replica DDL, got: {}",
+        String::from_utf8_lossy(&ro_ddl.stderr)
+    );
+
+    // Create table via node1 (broadcasts to node-2, which replicates automatically to node-2-r1!).
+    node1.query_ok(
+        "CREATE TABLE events (id UInt64, title String, score Int64) ENGINE = MergeColumns ORDER BY id",
+    );
+    node1.query_ok("INSERT INTO events VALUES (1, 'from-node-1', 100)");
+    // Write directly to node-2 (MergeColumns INSERT + streaming HTTP JSONEachRow + UPDATE + DELETE + ALTER).
+    node2.query_ok("INSERT INTO events VALUES (2, 'from-node-2', 200), (3, 'to-delete', 300)");
+    let (status, body) = http_request(
+        node2.http_addr.unwrap(),
+        "POST",
+        "/?query=INSERT%20INTO%20events%20FORMAT%20TSV",
+        b"4\tstreamed\t400\n",
+    );
+    assert_eq!(status, 200, "streaming HTTP insert failed: {body}");
+    node2.query_ok("UPDATE events SET score = 250 WHERE id = 2");
+    node2.query_ok("DELETE FROM events WHERE id = 3");
+    node2.query_ok("CREATE VIEW events_v AS SELECT id, score FROM events WHERE score >= 200");
+
+    // Wait for replica to catch up — ZERO manual seeding on node-2-r1!
+    wait_until_synced(&node2);
+
+    // Verify system.replication_status on both primary and replica.
+    let primary_status = node2
+        .query_ok("SELECT shard_id, peer_id, role, state, lag_lsn FROM system.replication_status");
+    assert_eq!(primary_status, "node-2\tnode-2-r1\tprimary\tstreaming\t0");
+
+    let replica_status =
+        node2_r1.query_ok("SELECT shard_id, role, state, epoch FROM system.replication_status");
+    assert_eq!(replica_status, "node-2\treplica\tstreaming\t1");
+
+    // Verify replica has exact replicated rows & view directly.
+    let rep_rows = node2_r1.query_ok("SELECT id, title, score FROM events ORDER BY id");
+    assert_eq!(rep_rows, "2\tfrom-node-2\t250\n4\tstreamed\t400");
+    let rep_view = node2_r1.query_ok("SELECT id, score FROM events_v ORDER BY id");
+    assert_eq!(rep_view, "2\t250\n4\t400");
+
+    // Now kill primary node-2: node-1 SELECT with on_node_error=fail must automatically
+    // serve node-2's shard from node-2-r1 with 100% accurate merged results!
+    node2.stop();
+    let merged = node1.query_ok("SELECT sum(score), count() FROM events");
+    assert_eq!(merged, "750\t3");
+}
+
+#[test]
+fn primary_replicates_memory_engine_with_unique_and_foreign_key_cascades() {
+    let replica = NodeProcess::start(
+        temp_directory("mem_repl_r1"),
+        0,
+        false,
+        &replica_node_block("m-r1", "mem-sec-r1", "m-primary"),
+    );
+    let primary = NodeProcess::start(
+        temp_directory("mem_repl_p"),
+        0,
+        false,
+        &primary_with_replicas_block(
+            "m-primary",
+            "mem-sec-p",
+            &[("m-r1", replica.tcp_addr, "mem-sec-r1")],
+            "<mode>async</mode>",
+        ),
+    );
+
+    thread::sleep(Duration::from_millis(400));
+
+    primary.query_ok("CREATE TABLE parents (id UInt64 UNIQUE, name String) ENGINE = Memory");
+    primary.query_ok(
+        "CREATE TABLE children (cid UInt64, pid UInt64, FOREIGN KEY (pid) REFERENCES parents(id) ON DELETE CASCADE) ENGINE = Memory",
+    );
+    primary.query_ok("INSERT INTO parents VALUES (1, 'alpha'), (2, 'beta')");
+    primary.query_ok("INSERT INTO children VALUES (10, 1), (11, 1), (20, 2)");
+    primary.query_ok("UPDATE parents SET name = 'alpha-v2' WHERE id = 1");
+    primary.query_ok("DELETE FROM parents WHERE id = 2");
+
+    wait_until_synced(&primary);
+
+    assert_eq!(
+        replica.query_ok("SELECT id, name FROM parents ORDER BY id"),
+        "1\talpha-v2"
+    );
+    assert_eq!(
+        replica.query_ok("SELECT cid, pid FROM children ORDER BY cid"),
+        "10\t1\n11\t1"
+    );
+}
+
+#[test]
+fn fresh_replica_bootstraps_preexisting_data_online_without_stopping_primary() {
+    // Pick a free port for the future replica BEFORE starting it!
+    let reserved = TcpListener::bind("127.0.0.1:0").unwrap();
+    let replica_port = reserved.local_addr().unwrap().port();
+    let replica_addr = reserved.local_addr().unwrap();
+    drop(reserved);
+
+    // Start primary FIRST and populate both MergeColumns and Memory tables while replica is offline.
+    let primary = NodeProcess::start(
+        temp_directory("bs_primary"),
+        0,
+        false,
+        &primary_with_replicas_block(
+            "bs-p",
+            "bs-sec-p",
+            &[("bs-r1", replica_addr, "bs-sec-r1")],
+            "<mode>async</mode><max_bootstrap_bytes_per_sec>0</max_bootstrap_bytes_per_sec>",
+        ),
+    );
+
+    primary.query_ok("CREATE DATABASE analytics");
+    primary.query_ok(
+        "CREATE TABLE analytics.metrics (id UInt64, rnd UInt64) ENGINE = MergeColumns ORDER BY id",
+    );
+    primary
+        .query_ok("INSERT INTO analytics.metrics SELECT number, random_uint64() FROM numbers(50)");
+    primary.query_ok("CREATE TABLE analytics.kv (k String, v Int64) ENGINE = Memory");
+    primary.query_ok("INSERT INTO analytics.kv VALUES ('a', 1), ('b', 2)");
+
+    let expected_metrics = primary.query_ok("SELECT id, rnd FROM analytics.metrics ORDER BY id");
+
+    // Now start a brand-new empty replica on the reserved port.
+    let replica = NodeProcess::start(
+        temp_directory("bs_replica"),
+        replica_port,
+        false,
+        &replica_node_block("bs-r1", "bs-sec-r1", "bs-p"),
+    );
+
+    // Also insert additional rows AFTER replica boots to test seamless bootstrap -> tailing transition.
+    primary.query_ok("INSERT INTO analytics.kv VALUES ('c', 3)");
+    wait_until_synced(&primary);
+
+    // Exact deterministic match including `random_uint64()` values from MergeColumns + Memory snapshot + tailing!
+    assert_eq!(
+        replica.query_ok("SELECT id, rnd FROM analytics.metrics ORDER BY id"),
+        expected_metrics
+    );
+    assert_eq!(
+        replica.query_ok("SELECT k, v FROM analytics.kv ORDER BY k"),
+        "a\t1\nb\t2\nc\t3"
+    );
+}
+
+#[test]
+fn semi_sync_mode_guarantees_rpo_zero_and_enforces_sync_timeout() {
+    let mut replica = NodeProcess::start(
+        temp_directory("ss_r1"),
+        0,
+        false,
+        &replica_node_block("ss-r1", "ss-sec-r1", "ss-p"),
+    );
+    let primary = NodeProcess::start(
+        temp_directory("ss_p"),
+        0,
+        false,
+        &primary_with_replicas_block(
+            "ss-p",
+            "ss-sec-p",
+            &[("ss-r1", replica.tcp_addr, "ss-sec-r1")],
+            "<mode>semi_sync</mode><min_sync_replicas>1</min_sync_replicas><ack_level>durable</ack_level><sync_timeout_ms>600</sync_timeout_ms><on_sync_timeout>fail</on_sync_timeout>",
+        ),
+    );
+
+    thread::sleep(Duration::from_millis(500));
+
+    // In semi_sync mode, every statement waits for replica ACK before returning OK!
+    primary.query_ok(
+        "CREATE TABLE ledger (id UInt64, amount Int64) ENGINE = MergeColumns ORDER BY id",
+    );
+    primary.query_ok("INSERT INTO ledger VALUES (1, 500), (2, 750)");
+
+    // Query replica IMMEDIATELY without any sleep or SYSTEM SYNC REPLICA -> must already be visible!
+    assert_eq!(replica.query_ok("SELECT sum(amount) FROM ledger"), "1250");
+
+    // Stop the only replica: next INSERT must fail with TIMEOUT_EXCEEDED!
+    replica.stop();
+    let failed = primary.query("INSERT INTO ledger VALUES (3, 999)");
+    assert!(!failed.status.success(), "expected semi_sync timeout error");
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("TIMEOUT_EXCEEDED"),
+        "expected TIMEOUT_EXCEEDED, got: {}",
+        String::from_utf8_lossy(&failed.stderr)
+    );
+}
+
+#[test]
+fn controlled_promotion_and_epoch_fencing_prevent_split_brain() {
+    let replica = NodeProcess::start(
+        temp_directory("prom_r1"),
+        0,
+        false,
+        &replica_node_block("prom-r1", "prom-sec-r1", "prom-p"),
+    );
+    let primary_dir = temp_directory("prom_p");
+    let primary_xml = primary_with_replicas_block(
+        "prom-p",
+        "prom-sec-p",
+        &[("prom-r1", replica.tcp_addr, "prom-sec-r1")],
+        "<mode>async</mode>",
+    );
+    let mut primary = NodeProcess::start(primary_dir.clone(), 0, false, &primary_xml);
+
+    thread::sleep(Duration::from_millis(400));
+
+    primary
+        .query_ok("CREATE TABLE items (id UInt64, name String) ENGINE = MergeColumns ORDER BY id");
+    primary.query_ok("INSERT INTO items VALUES (1, 'before-failover')");
+    wait_until_synced(&primary);
+
+    // Simulate primary loss and promote replica to primary (epoch bumps 1 -> 2).
+    primary.stop();
+    replica.query_ok("SYSTEM PROMOTE REPLICA");
+
+    // Promoted replica now accepts writes!
+    replica.query_ok("INSERT INTO items VALUES (2, 'after-promotion')");
+    assert_eq!(
+        replica.query_ok("SELECT id, name FROM items ORDER BY id"),
+        "1\tbefore-failover\n2\tafter-promotion"
+    );
+
+    // Restart old primary on its original data dir (still at stale epoch=1):
+    // When it connects to promoted replica (epoch=2), it must automatically fence itself!
+    let stale_primary = NodeProcess::start(primary_dir, 0, false, &primary_xml);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut fenced = false;
+    while std::time::Instant::now() < deadline {
+        let out = stale_primary.query("INSERT INTO items VALUES (999, 'split-brain')");
+        if !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("READ_ONLY") {
+            fenced = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        fenced,
+        "stale primary was not fenced after contacting promoted replica with higher epoch"
+    );
+}
+
+#[test]
+fn pause_resume_replication_and_merge_coalescing_catch_up() {
+    let replica = NodeProcess::start(
+        temp_directory("coal_r1"),
+        0,
+        false,
+        &replica_node_block("coal-r1", "coal-sec-r1", "coal-p"),
+    );
+    let primary = NodeProcess::start(
+        temp_directory("coal_p"),
+        0,
+        false,
+        &primary_with_replicas_block(
+            "coal-p",
+            "coal-sec-p",
+            &[("coal-r1", replica.tcp_addr, "coal-sec-r1")],
+            "<mode>async</mode>",
+        ),
+    );
+
+    thread::sleep(Duration::from_millis(400));
+
+    primary.query_ok("CREATE TABLE logs (id UInt64, v Int64) ENGINE = MergeColumns ORDER BY id");
+    primary.query_ok("INSERT INTO logs VALUES (1, 10)");
+    wait_until_synced(&primary);
+
+    // Pause replication, write several parts, and force a merge on primary!
+    primary.query_ok("SYSTEM PAUSE REPLICATION");
+    primary.query_ok("INSERT INTO logs VALUES (2, 20)");
+    primary.query_ok("INSERT INTO logs VALUES (3, 30)");
+    primary.query_ok("INSERT INTO logs VALUES (4, 40)");
+    primary.query_ok("OPTIMIZE TABLE logs FINAL");
+
+    // Resume replication and sync: replica catches up cleanly and matches primary 100%!
+    primary.query_ok("SYSTEM RESUME REPLICATION");
+    wait_until_synced(&primary);
+
+    assert_eq!(
+        replica.query_ok("SELECT count(), sum(v) FROM logs"),
+        "4\t100"
+    );
+}
+
+#[test]
+fn prefer_replica_reads_readonly_guard_and_restart_resume() {
+    let r_dir = temp_directory("pr_r1");
+    let p_dir = temp_directory("pr_p2");
+    let c_dir = temp_directory("pr_c1");
+
+    let r_xml = replica_node_block("pr-r1", "pr-sec-r1", "pr-p2");
+    let mut replica = NodeProcess::start(r_dir.clone(), 0, false, &r_xml);
+    let r_port = replica.tcp_addr.port();
+
+    let p_xml = primary_with_replicas_block(
+        "pr-p2",
+        "pr-sec-p2",
+        &[("pr-r1", replica.tcp_addr, "pr-sec-r1")],
+        "<mode>async</mode>",
+    );
+    let mut primary = NodeProcess::start(p_dir.clone(), 0, false, &p_xml);
+    let p_port = primary.tcp_addr.port();
+
+    let c_xml = format!(
+        "<cluster>\n\
+           <self><id>pr-c1</id><secret>pr-sec-c1</secret></self>\n\
+           <nodes>\n\
+             <node>\n\
+               <id>pr-p2</id>\n\
+               <address>{}</address>\n\
+               <secret>pr-sec-p2</secret>\n\
+               <replicas>\n\
+                 <replica>\n\
+                   <id>pr-r1</id>\n\
+                   <address>{}</address>\n\
+                   <secret>pr-sec-r1</secret>\n\
+                 </replica>\n\
+               </replicas>\n\
+             </node>\n\
+           </nodes>\n\
+           <defaults>\n\
+             <timeout_ms>2000</timeout_ms>\n\
+             <health_interval_ms>500</health_interval_ms>\n\
+             <max_disk_usage_percent>99</max_disk_usage_percent>\n\
+             <on_node_error>fail</on_node_error>\n\
+             <replication>\n\
+               <read_preference>prefer_replica</read_preference>\n\
+               <max_replication_lag_ms>5000</max_replication_lag_ms>\n\
+               <allow_stale_fallback>true</allow_stale_fallback>\n\
+             </replication>\n\
+           </defaults>\n\
+         </cluster>",
+        primary.tcp_addr, replica.tcp_addr
+    );
+    let coord = NodeProcess::start(c_dir, 0, false, &c_xml);
+
+    thread::sleep(Duration::from_millis(500));
+
+    // Replica must reject direct DML and DDL writes with READ_ONLY.
+    for bad_sql in [
+        "CREATE TABLE forbidden (x UInt64) ENGINE = MergeColumns ORDER BY x",
+        "CREATE DATABASE forbidden_db",
+    ] {
+        let out = replica.query(bad_sql);
+        assert!(!out.status.success(), "replica accepted write: {bad_sql}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("READ_ONLY"),
+            "expected READ_ONLY for {bad_sql}, got: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Populate both coordinator (shard 1) and primary (shard 2).
+    coord.query_ok("CREATE TABLE t (id UInt64, v Int64) ENGINE = MergeColumns ORDER BY id");
+    coord.query_ok("INSERT INTO t VALUES (1, 10)");
+    primary.query_ok("INSERT INTO t VALUES (2, 20), (3, 30)");
+    wait_until_synced(&primary);
+
+    // Wait for coordinator health probe to observe replica epoch/applied_lsn/streaming state.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_replica_metrics = false;
+    while Instant::now() < deadline {
+        let rows = coord.query_ok(
+            "SELECT node_id, role, epoch, applied_lsn, replication_state FROM system.nodes WHERE node_id = 'pr-r1'",
+        );
+        if rows.contains("pr-r1\treplica\t1\t") && rows.contains("\tstreaming") {
+            saw_replica_metrics = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        saw_replica_metrics,
+        "system.nodes did not report replica metrics: {}",
+        coord.query_ok(
+            "SELECT node_id, role, epoch, applied_lsn, lag_ms, replication_state FROM system.nodes"
+        )
+    );
+
+    // Distributed SELECT with read_preference=prefer_replica returns exact merged totals.
+    assert_eq!(coord.query_ok("SELECT count(), sum(v) FROM t"), "3\t60");
+
+    // Verify restart durability: stop BOTH primary and replica, restart on same data dirs & ports,
+    // write new data, and confirm seamless cursor resume without bootstrap!
+    primary.stop();
+    replica.stop();
+
+    let replica2 = NodeProcess::start(r_dir, r_port, false, &r_xml);
+    let primary2 = NodeProcess::start(p_dir, p_port, false, &p_xml);
+    thread::sleep(Duration::from_millis(400));
+
+    primary2.query_ok("INSERT INTO t VALUES (4, 40)");
+    wait_until_synced(&primary2);
+    assert_eq!(replica2.query_ok("SELECT count(), sum(v) FROM t"), "3\t90");
+    let r2_status = replica2.query_ok("SELECT role, state, epoch FROM system.replication_status");
+    assert_eq!(r2_status, "replica\tstreaming\t1");
+}

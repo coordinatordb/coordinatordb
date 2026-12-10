@@ -580,10 +580,26 @@ impl ConstraintManager {
             .iter()
             .map(|entry| (entry.table_id, Arc::clone(&entry.version)))
             .collect();
-        MemTable::commit_group(entries, |records| self.append(files, records))?;
+        let repl_slot = coordinator_replication::ReplicationHookSlot::of(files);
+        let capture_repl = repl_slot.sink().is_some();
+        let mut repl_frames: Vec<(u128, u64, Vec<u8>)> = Vec::new();
+        MemTable::commit_group(entries, |records| {
+            self.append(files, records)?;
+            if capture_repl {
+                for (table_id, commit, change) in records {
+                    let encoded = crate::format::encode_frame(*commit, change)?;
+                    repl_frames.push((*table_id, *commit, encoded));
+                }
+            }
+            Ok(())
+        })?;
         self.publish_versions(published);
         let mut cache = self.indexes.lock().unwrap_or_else(PoisonError::into_inner);
         cache.extend(final_indexes);
+        drop(cache);
+        if !repl_frames.is_empty() {
+            let _ = repl_slot.emit_memory_group(repl_frames);
+        }
         Ok(())
     }
 

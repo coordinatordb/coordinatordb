@@ -173,11 +173,31 @@ server_version	server_version	String
 consecutive_failures	consecutive_failures	UInt32
 last_checked_at	last_checked_at	Nullable(DateTime)
 last_error	last_error	String
+epoch	epoch	UInt64
+applied_lsn	applied_lsn	UInt64
+lag_ms	lag_ms	UInt64
+replication_state	replication_state	LowCardinality(String)
 
 storage_policies	placement_policies
 policy_name	placement_policy	String
 volume_name	placement_volume	String
 disks	disk_names	Array(String)
+
+replication_status	replication_status
+shard_id	shard_id	String
+peer_id	peer_id	String
+role	role	LowCardinality(String)
+state	state	LowCardinality(String)
+epoch	epoch	UInt64
+head_lsn	head_lsn	UInt64
+sent_lsn	sent_lsn	UInt64
+acked_lsn	acked_lsn	UInt64
+applied_lsn	applied_lsn	UInt64
+lag_lsn	lag_lsn	UInt64
+lag_ms	lag_ms	UInt64
+bytes_sent	bytes_sent	UInt64
+last_ack_at	last_ack_at	Nullable(DateTime)
+last_error	last_error	String
 
 processes	running_queries
 is_initial_query	is_root_query	UInt8

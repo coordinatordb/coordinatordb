@@ -7,6 +7,7 @@ navigation:
   order: 180
   label: "system.nodes"
 related:
+  - ./replication-status.mdx
   - ../../operations/configuration/server.mdx
   - ../../operations/server/wire-protocol.mdx
   - ./storage-targets.mdx
@@ -58,3 +59,7 @@ ORDER BY shard_id, node_id;
 | `consecutive_failures` | `UInt32` | Number of consecutive failed health probes or transport attempts. |
 | `last_checked_at` | `Nullable(DateTime)` | Unix timestamp of the latest health probe, or `NULL` before the first probe. |
 | `last_error` | `String` | Error text from the latest failed probe, or empty when healthy. |
+| `epoch` | `UInt64` | Latest observed shard fencing epoch reported by the node. |
+| `applied_lsn` | `UInt64` | Latest replication LSN committed or applied on this node. |
+| `lag_ms` | `UInt64` | Estimated replication lag in milliseconds reported by the node. |
+| `replication_state` | `LowCardinality(String)` | Reported replication lifecycle state (`standalone`, `primary`, `connecting`, `bootstrapping`, `streaming`, `paused`, `fenced`, `error`). |

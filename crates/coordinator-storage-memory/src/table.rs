@@ -116,6 +116,10 @@ impl MemoryTable {
             .caches()
             .get::<MemoryStore>()
             .table(table.storage.table_id);
+        shared.set_replication(
+            table.storage.table_id,
+            coordinator_replication::ReplicationHookSlot::of(state.files()),
+        );
         crate::constraints::register(state.files(), table, &shared);
         let constraints = crate::constraints::manager(state.files());
         let related = constraints.related(table.storage.table_id);

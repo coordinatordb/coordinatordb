@@ -1,4 +1,12 @@
 # Changelog
+## 0.1.11 (2026-12-10)
+
+### Features
+
+#### Per-shard primary-owned hybrid-log data replication
+
+Added full per-shard primary->replica data replication for both `MergeColumns` (immutable part streaming with Merge Coalescing) and `Memory` (atomic delta frames and constraint-group commits), canonical UUID-preserving DDL replication, `async` and `semi_sync` (RPO=0) modes, Online Snapshot Bootstrap with bandwidth throttling, lag-aware `read_preference`, controlled `SYSTEM PROMOTE REPLICA` with epoch fencing against split-brain, `SYSTEM SYNC REPLICA` / `PAUSE` / `RESUME REPLICATION`, `system.replication_status`, extended `system.nodes` metrics, wire protocol v14, XML configuration, E2E multi-node tests, and production documentation.
+
 ## 0.1.10 (2026-12-10)
 
 ### Features

@@ -899,6 +899,7 @@ fn builtin_system_tables_refuse_writes() {
             "errors",
             "nodes",
             "placement_policies",
+            "replication_status",
             "running_queries",
             "source_functions",
             "sql_functions",

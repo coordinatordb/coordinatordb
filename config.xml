@@ -118,16 +118,31 @@
   </client_history>
   -->
 
-  <!-- Optional multi-node cluster configuration with shards, replicas, and per-server
-       secrets. When omitted (or when no remote <node> entries exist), this server handles
-       queries strictly locally. Every server can set its own <self><secret> so incoming
-       inter-node connections authenticate without sharing a cluster-wide password.
+  <!-- Optional multi-node cluster & per-shard replication configuration with shards,
+       replicas, and per-server secrets. When omitted (or when no remote <node>/<replica>
+       entries exist and <role> is primary), this server handles queries strictly locally.
+       Every server can set its own <self><secret> so incoming inter-node and replication
+       connections authenticate without sharing a cluster-wide password.
+       On a dedicated replica node, set <role>replica</role> and <replica_of>node-1</replica_of>.
+       <replication> options:
+         mode: async | semi_sync
+         ack_level: received | durable
+         on_sync_timeout: fail | degrade_to_async
+         read_preference: primary_first | prefer_replica | round_robin
   <cluster>
     <self>
       <id>node-1</id>
       <secret>replace-with-node-1-secret</secret>
+      <role>primary</role>
       <weight>1</weight>
       <max_disk_usage_percent>80</max_disk_usage_percent>
+      <replicas>
+        <replica>
+          <id>node-1-r1</id>
+          <address>10.0.0.11:24700</address>
+          <secret>replace-with-node-1-r1-secret</secret>
+        </replica>
+      </replicas>
     </self>
     <defaults>
       <max_disk_usage_percent>80</max_disk_usage_percent>
@@ -135,6 +150,21 @@
       <on_node_error>skip</on_node_error>
       <timeout_ms>3000</timeout_ms>
       <health_interval_ms>5000</health_interval_ms>
+      <replication>
+        <mode>async</mode>
+        <min_sync_replicas>1</min_sync_replicas>
+        <ack_level>durable</ack_level>
+        <sync_timeout_ms>2000</sync_timeout_ms>
+        <on_sync_timeout>fail</on_sync_timeout>
+        <read_preference>primary_first</read_preference>
+        <max_replication_lag_ms>5000</max_replication_lag_ms>
+        <allow_stale_fallback>true</allow_stale_fallback>
+        <max_log_bytes>2147483648</max_log_bytes>
+        <log_retention_sec>86400</log_retention_sec>
+        <pin_max_bytes>536870912</pin_max_bytes>
+        <max_bootstrap_bytes_per_sec>104857600</max_bootstrap_bytes_per_sec>
+        <max_inflight_entries>16</max_inflight_entries>
+      </replication>
     </defaults>
     <nodes>
       <node>

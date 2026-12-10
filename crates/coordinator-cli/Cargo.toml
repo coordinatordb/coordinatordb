@@ -15,6 +15,7 @@ path = "src/main.rs"
 mimalloc = "0.1.52"
 coordinator = { path = "../coordinator" }
 coordinator-cluster = { path = "../coordinator-cluster" }
+coordinator-replication = { path = "../coordinator-replication" }
 # The engine's own tokenizer, parser, and keyword table: the client finds
 # statement boundaries with them, and the server analyzes the text it completes.
 coordinator-sql = { path = "../coordinator-sql" }

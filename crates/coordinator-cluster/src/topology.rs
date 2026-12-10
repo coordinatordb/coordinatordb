@@ -8,6 +8,7 @@
  * a remote shard primary (plus its own optional `<replicas>`).
  */
 
+use coordinator_replication::{NodeRoleKind, ReplicationConfig};
 use std::collections::HashSet;
 use std::fmt;
 use std::path::PathBuf;
@@ -95,6 +96,10 @@ pub struct SelfNodeConfig {
     pub id: String,
     /** Personal secret key verified for incoming `HELLO_FLAG_LOCAL_ONLY` node connections. */
     pub secret: Option<String>,
+    /** Operational role within the local shard (`primary` or `replica`). */
+    pub role: NodeRoleKind,
+    /** Expected shard ID of the primary when `role == NodeRoleKind::Replica`. */
+    pub replica_of: Option<String>,
     pub weight: u32,
     pub max_disk_usage_percent: u8,
     pub replicas: Vec<NodeEndpoint>,
@@ -105,6 +110,8 @@ impl Default for SelfNodeConfig {
         Self {
             id: "local".to_owned(),
             secret: None,
+            role: NodeRoleKind::Primary,
+            replica_of: None,
             weight: 1,
             max_disk_usage_percent: 80,
             replicas: Vec::new(),
@@ -117,6 +124,8 @@ impl fmt::Debug for SelfNodeConfig {
         f.debug_struct("SelfNodeConfig")
             .field("id", &self.id)
             .field("secret_set", &self.secret.is_some())
+            .field("role", &self.role)
+            .field("replica_of", &self.replica_of)
             .field("weight", &self.weight)
             .field("max_disk_usage_percent", &self.max_disk_usage_percent)
             .field("replicas", &self.replicas)
@@ -141,6 +150,7 @@ pub struct ClusterConfig {
     pub on_node_error: OnNodeError,
     pub timeout_ms: u64,
     pub health_interval_ms: u64,
+    pub replication: ReplicationConfig,
     pub remote_shards: Vec<RemoteShardConfig>,
 }
 
@@ -153,6 +163,7 @@ impl Default for ClusterConfig {
             on_node_error: OnNodeError::Skip,
             timeout_ms: 3_000,
             health_interval_ms: 5_000,
+            replication: ReplicationConfig::default(),
             remote_shards: Vec::new(),
         }
     }
@@ -162,6 +173,11 @@ impl ClusterConfig {
     /** Whether this server should activate distributed multi-node execution. */
     pub fn has_cluster_nodes(&self) -> bool {
         !self.remote_shards.is_empty() || !self.self_node.replicas.is_empty()
+    }
+
+    /** Whether this server should activate per-shard replication (as primary or replica). */
+    pub fn has_replication(&self) -> bool {
+        self.self_node.role == NodeRoleKind::Replica || !self.self_node.replicas.is_empty()
     }
 }
 
@@ -178,6 +194,10 @@ pub struct NodeHealth {
     pub last_checked_unix: Option<u64>,
     pub consecutive_failures: u32,
     pub last_error: String,
+    pub epoch: u64,
+    pub applied_lsn: u64,
+    pub lag_ms: u64,
+    pub replication_state: String,
 }
 
 impl Default for NodeHealth {
@@ -193,6 +213,10 @@ impl Default for NodeHealth {
             last_checked_unix: None,
             consecutive_failures: 0,
             last_error: String::new(),
+            epoch: 0,
+            applied_lsn: 0,
+            lag_ms: 0,
+            replication_state: String::new(),
         }
     }
 }
@@ -256,12 +280,17 @@ impl RemoteMember {
             .clone()
     }
 
-    pub fn mark_alive(
+    #[allow(clippy::too_many_arguments)]
+    pub fn mark_alive_with_replication(
         &self,
         free_bytes: u64,
         total_bytes: u64,
         readonly: bool,
         server_version: String,
+        epoch: u64,
+        applied_lsn: u64,
+        lag_ms: u64,
+        replication_state: String,
     ) {
         let mut h = self.health.write().unwrap_or_else(PoisonError::into_inner);
         h.alive = true;
@@ -276,6 +305,29 @@ impl RemoteMember {
         h.last_checked_unix = Some(unix_now());
         h.consecutive_failures = 0;
         h.last_error.clear();
+        h.epoch = epoch;
+        h.applied_lsn = applied_lsn;
+        h.lag_ms = lag_ms;
+        h.replication_state = replication_state;
+    }
+
+    pub fn mark_alive(
+        &self,
+        free_bytes: u64,
+        total_bytes: u64,
+        readonly: bool,
+        server_version: String,
+    ) {
+        self.mark_alive_with_replication(
+            free_bytes,
+            total_bytes,
+            readonly,
+            server_version,
+            0,
+            0,
+            0,
+            String::new(),
+        );
     }
 
     pub fn mark_offline(&self, reason: impl Into<String>) {
@@ -423,6 +475,25 @@ impl Topology {
         h.last_checked_unix = Some(unix_now());
         h.consecutive_failures = 0;
         h.last_error.clear();
+    }
+
+    pub fn update_local_replication(
+        &self,
+        readonly: bool,
+        epoch: u64,
+        applied_lsn: u64,
+        lag_ms: u64,
+        replication_state: String,
+    ) {
+        let mut h = self
+            .local_health
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        h.readonly = readonly;
+        h.epoch = epoch;
+        h.applied_lsn = applied_lsn;
+        h.lag_ms = lag_ms;
+        h.replication_state = replication_state;
     }
 
     pub fn note_local_written_bytes(&self, bytes: u64) {

@@ -490,6 +490,8 @@ pub struct Runtime {
     connections: Option<Arc<dyn ConnectionSource>>,
     /** The server cluster topology source exposed through `system.nodes`, if any. */
     nodes: Option<Arc<dyn NodeSource>>,
+    /** The server replication status source exposed through `system.replication_status`, if any. */
+    replication: Option<Arc<dyn coordinator_system::ReplicationSource>>,
     /** The running-query registry exposed through `system.running_queries`. */
     processes: Arc<ProcessList>,
     /** The current statement's registration, kept across streaming batches when needed. */
@@ -540,6 +542,7 @@ impl Runtime {
             input_rows: Vec::new(),
             connections: None,
             nodes: None,
+            replication: None,
             processes: ProcessList::global(),
             process_guard: None,
             process: None,
@@ -576,6 +579,19 @@ impl Runtime {
     /** The server cluster node source, borrowed for one system-table context. */
     pub(crate) fn node_source(&self) -> Option<&dyn NodeSource> {
         self.nodes.as_deref()
+    }
+
+    /** Expose `source` through `system.replication_status`; `None` leaves the table empty. */
+    pub fn set_replication_source(
+        &mut self,
+        source: Option<Arc<dyn coordinator_system::ReplicationSource>>,
+    ) {
+        self.replication = source;
+    }
+
+    /** The server replication status source, borrowed for one system-table context. */
+    pub(crate) fn replication_source(&self) -> Option<&dyn coordinator_system::ReplicationSource> {
+        self.replication.as_deref()
     }
 
     /** Use an isolated process registry, or the process-wide default when `None`. */
