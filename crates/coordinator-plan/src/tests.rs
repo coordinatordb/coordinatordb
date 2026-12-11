@@ -1417,9 +1417,15 @@ fn union_compiles_to_a_setop_node() {
 
 #[test]
 fn conditional_sum_uses_a_filtered_argument_only_for_zero_else() {
-    let cat = cat_t();
-    let plan = plan_sql("SELECT sum(CASE WHEN a > 0 THEN a ELSE 0 END) FROM t", &cat)
-        .expect("conditional sum plans");
+    let non_null_cat = TestCatalog::single(
+        coordinator_types::DatabaseId::DEFAULT,
+        vec![tdef("t", vec![col("a", "Int64")])],
+    );
+    let plan = plan_sql(
+        "SELECT sum(CASE WHEN a > 0 THEN a ELSE 0 END) FROM t",
+        &non_null_cat,
+    )
+    .expect("conditional sum plans");
     let PlanNode::Project { input, .. } = &plan.root else {
         panic!("expected projection, got {:?}", plan.root)
     };
@@ -1429,7 +1435,7 @@ fn conditional_sum_uses_a_filtered_argument_only_for_zero_else() {
     let call = &aggregate.aggregates[0];
     assert!(matches!(&call.args[0], EvalExpr::Column(0)));
     assert!(call.filter.is_some());
-    let direct = plan_sql("SELECT sum(a) FILTER (WHERE a > 0) FROM t", &cat)
+    let direct = plan_sql("SELECT sum(a) FILTER (WHERE a > 0) FROM t", &non_null_cat)
         .expect("direct filtered sum plans");
     let PlanNode::Project {
         input: direct_input,
@@ -1446,9 +1452,31 @@ fn conditional_sum_uses_a_filtered_argument_only_for_zero_else() {
         direct_aggregate.aggregates[0].bound.return_type
     );
 
-    let plan = plan_sql("SELECT sum(CASE WHEN a > 0 THEN a ELSE 1 END) FROM t", &cat)
-        .expect("nonzero ELSE keeps its case");
+    let plan = plan_sql(
+        "SELECT sum(CASE WHEN a > 0 THEN a ELSE 1 END) FROM t",
+        &non_null_cat,
+    )
+    .expect("nonzero ELSE keeps its case");
     let PlanNode::Project { input, .. } = &plan.root else {
+        panic!("expected projection")
+    };
+    let PlanNode::Aggregate(aggregate) = input.as_ref() else {
+        panic!("expected aggregate")
+    };
+    assert!(matches!(
+        aggregate.aggregates[0].args[0],
+        EvalExpr::Case { .. }
+    ));
+    assert!(aggregate.aggregates[0].filter.is_none());
+
+    // A Nullable THEN branch keeps its CASE so an all-false group yields 0 instead of NULL.
+    let nullable_cat = cat_t();
+    let nullable_plan = plan_sql(
+        "SELECT sum(CASE WHEN a > 0 THEN a ELSE 0 END) FROM t",
+        &nullable_cat,
+    )
+    .expect("nullable conditional sum plans");
+    let PlanNode::Project { input, .. } = &nullable_plan.root else {
         panic!("expected projection")
     };
     let PlanNode::Aggregate(aggregate) = input.as_ref() else {

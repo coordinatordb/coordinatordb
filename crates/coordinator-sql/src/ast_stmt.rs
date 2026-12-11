@@ -11,6 +11,15 @@ use crate::ast_dml::{Delete, Insert, Update};
 use crate::ast_expr::Expr;
 use crate::ast_select::Select;
 
+/** Access mode of a SQL transaction (`READ WRITE` or `READ ONLY`). */
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransactionMode {
+    /** Reads and writes are permitted (default). */
+    ReadWrite,
+    /** Only read statements are permitted; writes fail with `READ_ONLY`. */
+    ReadOnly,
+}
+
 /** How `KILL MUTATION` runs. */
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KillMode {
@@ -126,14 +135,28 @@ pub enum Statement {
         mode: KillMode,
     },
     /**
-     * `BEGIN TRANSACTION` / `START TRANSACTION`. Parsed so the statement gets the engine's
-     * error: every statement autocommits, and there are no transactions to start.
+     * `BEGIN [TRANSACTION] [READ WRITE | READ ONLY]` or
+     * `START TRANSACTION [READ WRITE | READ ONLY]`.
      */
-    Begin,
-    /** `COMMIT`. Parsed for the engine's error: no transaction is ever open. */
+    Begin {
+        /** Optional access mode requested at transaction start (`None` defaults to `ReadWrite`). */
+        mode: Option<TransactionMode>,
+    },
+    /** `COMMIT [TRANSACTION]`: atomically publish all changes of the active transaction. */
     Commit,
-    /** `ROLLBACK`. Parsed for the engine's error: no transaction is ever open. */
+    /** `ROLLBACK [TRANSACTION]`: discard all changes of the active transaction. */
     Rollback,
+    /** `SAVEPOINT name`: capture a rollback point inside the active transaction. */
+    Savepoint(String),
+    /** `ROLLBACK [TRANSACTION] TO [SAVEPOINT] name`: undo changes made after `name`. */
+    RollbackToSavepoint(String),
+    /** `RELEASE [SAVEPOINT] name`: discard savepoint `name` and any nested savepoints. */
+    ReleaseSavepoint(String),
+    /** `SET TRANSACTION READ WRITE | READ ONLY`: change the active transaction's access mode. */
+    SetTransaction {
+        /** Requested access mode for the active transaction. */
+        mode: TransactionMode,
+    },
     /**
      * `OPTIMIZE TABLE [schema.]name [FINAL]`: run the table engine's maintenance on the
      * table now (merge its parts, for an engine that keeps them). `final_` is whether

@@ -5,20 +5,25 @@
  * `system.nodes`.
  */
 
+use crate::distributed_table::{ClusterTableProvider, ShardStreamOpener};
 use crate::merge::MergePlan;
 use crate::placement::{InsertCandidate, PlacementPolicy, build_policy};
 use crate::router::{
-    CacheInvalidation, RoutePlan, classify_statement, extract_streaming_insert_target,
+    CacheInvalidation, RoutePlan, UnionAllBranch, classify_statement,
+    extract_streaming_insert_target,
 };
 use crate::topology::{ClusterConfig, NodeRole, OnNodeError, RemoteMember, RemoteShard, Topology};
 use crate::transport::{
-    LocalDiskProbe, LocalExecutor, NodeTransport, RemoteInsertStream, is_missing_object_error,
-    is_transport_error,
+    LocalDiskProbe, LocalExecutor, NodeTransport, RemoteInsertStream, RemoteResultStream,
+    is_missing_object_error, is_transport_error,
 };
 use coordinator_fileformat::options::FormatOptions;
 use coordinator_output::{FnBatchSource, Format, OwnedBatch, Style, render, schema};
 use coordinator_replication::ReadPreference;
-use coordinator_sql::{Layout, Select, Setting, format_create_table, format_select, parse};
+use coordinator_sql::{
+    CreateTable, Layout, Select, Setting, format_create_table, format_select, parse,
+};
+use coordinator_storage::DistributedTableProvider;
 use coordinator_system::{NodeSource, SystemNode};
 use coordinator_types::{Error, ErrorCode, QueryResult};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -56,7 +61,7 @@ pub type EpochFenceHook = Arc<dyn Fn(u64) + Send + Sync>;
 
 /** Shared cluster coordinator owned by one `coordinator-db serve` process. */
 pub struct NodeCoordinator {
-    topology: Topology,
+    topology: Arc<Topology>,
     config: ClusterConfig,
     placement: Box<dyn PlacementPolicy>,
     transport: Arc<dyn NodeTransport>,
@@ -64,9 +69,54 @@ pub struct NodeCoordinator {
     log_hook: ClusterLogHook,
     local_repl_probe: RwLock<Option<LocalReplicationProbe>>,
     epoch_fence_hook: RwLock<Option<EpochFenceHook>>,
-    read_rr: AtomicUsize,
+    read_rr: Arc<AtomicUsize>,
     stop: Arc<(Mutex<bool>, Condvar)>,
     poller: Mutex<Option<JoinHandle<()>>>,
+}
+
+/** Lightweight `Send + Sync` handle used by [`ClusterTableProvider`] to open shard streams. */
+struct CoordinatorShardOpener {
+    topology: Arc<Topology>,
+    config: ClusterConfig,
+    transport: Arc<dyn NodeTransport>,
+    log_hook: ClusterLogHook,
+    read_rr: Arc<AtomicUsize>,
+}
+
+impl ShardStreamOpener for CoordinatorShardOpener {
+    fn shard_count(&self) -> usize {
+        self.topology.remote_shards.len()
+    }
+
+    fn open_shard_stream(
+        &self,
+        shard_index: usize,
+        current_db: &str,
+        sql: &str,
+        settings: &[Setting],
+    ) -> Result<Option<Box<dyn RemoteResultStream>>, Error> {
+        let Some(shard) = self.topology.remote_shards.get(shard_index) else {
+            return Ok(None);
+        };
+        open_shard_stream_with_replica_fallback(
+            &self.config,
+            &*self.transport,
+            &self.log_hook,
+            &self.read_rr,
+            shard,
+            current_db,
+            sql,
+            settings,
+        )
+    }
+
+    fn on_node_error(&self) -> OnNodeError {
+        self.config.on_node_error
+    }
+
+    fn warn(&self, message: &str) {
+        (self.log_hook)(ClusterLogLevel::Warning, message);
+    }
 }
 
 impl NodeCoordinator {
@@ -82,7 +132,7 @@ impl NodeCoordinator {
         disk_probe: Arc<dyn LocalDiskProbe>,
         log_hook: ClusterLogHook,
     ) -> Arc<Self> {
-        let topology = Topology::from_config(&config, local_version);
+        let topology = Arc::new(Topology::from_config(&config, local_version));
         let placement = build_policy(config.placement);
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let coordinator = Arc::new(Self {
@@ -94,7 +144,7 @@ impl NodeCoordinator {
             log_hook,
             local_repl_probe: RwLock::new(None),
             epoch_fence_hook: RwLock::new(None),
-            read_rr: AtomicUsize::new(0),
+            read_rr: Arc::new(AtomicUsize::new(0)),
             stop,
             poller: Mutex::new(None),
         });
@@ -284,6 +334,56 @@ impl NodeCoordinator {
     }
 
     /**
+     * Build a statement-scoped [`DistributedTableProvider`] bound to this cluster's shard
+     * topology, replica fallback rules, and streaming transport.
+     */
+    pub fn distributed_table_provider(
+        &self,
+        current_db: &str,
+        settings: &[Setting],
+    ) -> Arc<dyn DistributedTableProvider> {
+        let opener = Arc::new(CoordinatorShardOpener {
+            topology: Arc::clone(&self.topology),
+            config: self.config.clone(),
+            transport: Arc::clone(&self.transport),
+            log_hook: Arc::clone(&self.log_hook),
+            read_rr: Arc::clone(&self.read_rr),
+        });
+        Arc::new(ClusterTableProvider::new(
+            opener,
+            current_db.to_owned(),
+            settings.to_vec(),
+        ))
+    }
+
+    /**
+     * Whether `sql` is a single Level-2 distributed `SELECT` (`JOIN`, CTE, subquery,
+     * window, compound `SELECT`, `VIEW`, or non-algebraic aggregate) that HTTP can execute
+     * as a native streaming `QueryStream` with [`Self::distributed_table_provider`].
+     */
+    pub fn is_distributed_stream_query(&self, local: &dyn LocalExecutor, sql: &str) -> bool {
+        if self.topology.remote_shards.is_empty() {
+            return false;
+        }
+        let Ok(ast) = parse(sql) else {
+            return false;
+        };
+        if ast.statements.len() != 1 {
+            return false;
+        }
+        let current_db = local.current_database();
+        matches!(
+            classify_statement(
+                &ast.statements[0],
+                current_db,
+                |name| local.has_temporary_object(name),
+                |db, name| local.is_view(db, name),
+            ),
+            Ok(RoutePlan::SelectDistributed)
+        )
+    }
+
+    /**
      * Whether `sql` can bypass distributed coordination and stay on the local fast path
      * (used by HTTP to keep native streaming output for local-only queries).
      */
@@ -299,10 +399,16 @@ impl NodeCoordinator {
         }
         let current_db = local.current_database();
         ast.statements.iter().all(|stmt| {
-            matches!(
-                classify_statement(stmt, current_db, |name| local.has_temporary_object(name)),
-                Ok(RoutePlan::LocalOnly)
-            )
+            !matches!(stmt, coordinator_sql::Statement::Begin { .. })
+                && matches!(
+                    classify_statement(
+                        stmt,
+                        current_db,
+                        |name| local.has_temporary_object(name),
+                        |db, name| local.is_view(db, name),
+                    ),
+                    Ok(RoutePlan::LocalOnly)
+                )
         })
     }
 
@@ -328,9 +434,19 @@ impl NodeCoordinator {
         };
 
         for (stmt, stmt_sql) in ast.statements.iter().zip(ast.statement_sources.iter()) {
+            if matches!(stmt, coordinator_sql::Statement::Begin { .. }) {
+                return Err(Error::new(
+                    ErrorCode::UnsupportedFeature,
+                    "Transactions are not supported across distributed cluster shards.",
+                ));
+            }
             let current_db = local.current_database().to_owned();
-            let route =
-                classify_statement(stmt, &current_db, |name| local.has_temporary_object(name))?;
+            let route = classify_statement(
+                stmt,
+                &current_db,
+                |name| local.has_temporary_object(name),
+                |db, name| local.is_view(db, name),
+            )?;
             if !matches!(route, RoutePlan::LocalOnly) {
                 // Enforce session RBAC before forwarding any write/DML/DDL to remote shards
                 // that authenticate with the privileged inter-node secret.
@@ -376,8 +492,28 @@ impl NodeCoordinator {
                     &source_select,
                     settings,
                 )?,
+                RoutePlan::CreateTableAsSelect {
+                    db: target_db,
+                    table,
+                    create_table,
+                    source_select,
+                } => self.run_ctas_distributed(
+                    local,
+                    &current_db,
+                    &target_db,
+                    &table,
+                    &create_table,
+                    &source_select,
+                    settings,
+                )?,
                 RoutePlan::SelectScatter(plan) => {
                     self.run_select_scatter(local, &current_db, &plan, settings)?
+                }
+                RoutePlan::SelectUnionAll(branches) => {
+                    self.run_select_union_all(local, &current_db, stmt_sql, &branches, settings)?
+                }
+                RoutePlan::SelectDistributed => {
+                    self.run_select_distributed(local, &current_db, stmt_sql, settings)?
                 }
             };
         }
@@ -715,12 +851,120 @@ impl NodeCoordinator {
     ) -> Result<QueryResult, Error> {
         let select_sql = format_select(source_select, Layout::OneLine);
         let source_rows = self.execute_query(local, &select_sql, settings)?;
+        self.write_rows_via_placement(local, target_db, table, columns, source_rows, settings)?;
+
+        Ok(QueryResult {
+            columns: Vec::new(),
+            types: Vec::new(),
+            rows: Vec::new(),
+        })
+    }
+
+    /**
+     * Execute `CREATE TABLE [IF NOT EXISTS] target AS SELECT ...` over distributed tables:
+     * evaluate `source_select`, broadcast the inferred `CREATE TABLE` DDL to all peers, and
+     * place the resulting rows on a single eligible shard.
+     */
+    #[allow(clippy::too_many_arguments)]
+    fn run_ctas_distributed(
+        &self,
+        local: &mut dyn LocalExecutor,
+        current_db: &str,
+        target_db: &str,
+        table: &str,
+        create_table: &CreateTable,
+        source_select: &Select,
+        settings: &[Setting],
+    ) -> Result<QueryResult, Error> {
+        let q_db = coordinator_sql::quote_identifier(target_db);
+        let q_tbl = coordinator_sql::quote_identifier(table);
+        if create_table.if_not_exists {
+            let exists_sql = format!("EXISTS TABLE {q_db}.{q_tbl}");
+            let res = local.query_local(&exists_sql, settings)?;
+            if res
+                .rows
+                .first()
+                .and_then(|r| r.first())
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+                != 0
+            {
+                return Ok(QueryResult {
+                    columns: Vec::new(),
+                    types: Vec::new(),
+                    rows: Vec::new(),
+                });
+            }
+        }
+
+        let select_sql = format_select(source_select, Layout::OneLine);
+        let source_rows = self.execute_query(local, &select_sql, settings)?;
+        if source_rows.columns.is_empty() || source_rows.columns.len() != source_rows.types.len() {
+            return Err(Error::new(
+                ErrorCode::SyntaxError,
+                "CREATE TABLE ... AS SELECT requires a query with at least one column",
+            ));
+        }
+
+        let mut col_defs = Vec::with_capacity(source_rows.columns.len());
+        for (name, ty) in source_rows.columns.iter().zip(source_rows.types.iter()) {
+            col_defs.push(format!(
+                "{} {}",
+                coordinator_sql::quote_identifier(name),
+                ty
+            ));
+        }
+        let if_not_exists = if create_table.if_not_exists {
+            "IF NOT EXISTS "
+        } else {
+            ""
+        };
+        let storage_clause = create_table
+            .storage
+            .as_ref()
+            .map(|s| s.source.trim())
+            .filter(|s| !s.is_empty());
+        let create_sql = match storage_clause {
+            Some(clause) => format!(
+                "CREATE TABLE {if_not_exists}{q_db}.{q_tbl} ({}) {clause}",
+                col_defs.join(", ")
+            ),
+            None => format!(
+                "CREATE TABLE {if_not_exists}{q_db}.{q_tbl} ({})",
+                col_defs.join(", ")
+            ),
+        };
+
+        self.run_ddl_broadcast(
+            local,
+            current_db,
+            &create_sql,
+            settings,
+            CacheInvalidation::None,
+            Some((target_db.to_owned(), table.to_owned())),
+        )?;
+
+        self.write_rows_via_placement(local, target_db, table, None, source_rows, settings)?;
+
+        Ok(QueryResult {
+            columns: Vec::new(),
+            types: Vec::new(),
+            rows: Vec::new(),
+        })
+    }
+
+    /** Encode `source_rows` as TSV and write them to one placement-selected shard. */
+    fn write_rows_via_placement(
+        &self,
+        local: &mut dyn LocalExecutor,
+        target_db: &str,
+        table: &str,
+        columns: Option<&[String]>,
+        source_rows: QueryResult,
+        settings: &[Setting],
+    ) -> Result<(), Error> {
         if source_rows.rows.is_empty() {
-            return Ok(QueryResult {
-                columns: Vec::new(),
-                types: Vec::new(),
-                rows: Vec::new(),
-            });
+            return Ok(());
         }
 
         let mut tsv_bytes = Vec::new();
@@ -773,12 +1017,61 @@ impl NodeCoordinator {
                 }
             }
         }
+        Ok(())
+    }
 
-        Ok(QueryResult {
-            columns: Vec::new(),
-            types: Vec::new(),
-            rows: Vec::new(),
-        })
+    /** Execute a Level-2 distributed `SELECT` via the coordinator's vectorized engine. */
+    fn run_select_distributed(
+        &self,
+        local: &mut dyn LocalExecutor,
+        current_db: &str,
+        sql: &str,
+        settings: &[Setting],
+    ) -> Result<QueryResult, Error> {
+        let provider = self.distributed_table_provider(current_db, settings);
+        local.query_distributed(sql, settings, provider)
+    }
+
+    /**
+     * Execute a Level-1 `UNION ALL` fast path across arms. If arm output types differ (so
+     * SQL supertype coercion is needed), falls back cleanly to Level-2 `SelectDistributed`.
+     */
+    fn run_select_union_all(
+        &self,
+        local: &mut dyn LocalExecutor,
+        current_db: &str,
+        full_sql: &str,
+        branches: &[UnionAllBranch],
+        settings: &[Setting],
+    ) -> Result<QueryResult, Error> {
+        let mut results = Vec::with_capacity(branches.len());
+        for branch in branches {
+            let res = match branch {
+                UnionAllBranch::Local(arm_sql) => local.query_local(arm_sql, settings)?,
+                UnionAllBranch::Scatter(plan) => {
+                    self.run_select_scatter(local, current_db, plan, settings)?
+                }
+            };
+            results.push(res);
+        }
+        let Some(first) = results.first() else {
+            return Ok(QueryResult {
+                columns: Vec::new(),
+                types: Vec::new(),
+                rows: Vec::new(),
+            });
+        };
+        let expected_types = &first.types;
+        if results.iter().skip(1).any(|r| &r.types != expected_types) {
+            // Heterogeneous arm types require SQL supertype casting handled by Level 2.
+            return self.run_select_distributed(local, current_db, full_sql, settings);
+        }
+        let mut iter = results.into_iter();
+        let mut combined = iter.next().expect("non-empty branches");
+        for arm in iter {
+            combined.rows.extend(arm.rows);
+        }
+        Ok(combined)
     }
 
     /**
@@ -1046,6 +1339,168 @@ impl NodeCoordinator {
 
     fn log(&self, level: ClusterLogLevel, msg: &str) {
         (self.log_hook)(level, msg);
+    }
+}
+
+/**
+ * Open a streaming query on one remote shard, trying candidates according to
+ * `config.replication.read_preference` and automatically falling back on offline or
+ * transport errors.
+ */
+#[allow(clippy::too_many_arguments)]
+fn open_shard_stream_with_replica_fallback(
+    config: &ClusterConfig,
+    transport: &dyn NodeTransport,
+    log_hook: &ClusterLogHook,
+    read_rr: &AtomicUsize,
+    shard: &RemoteShard,
+    current_db: &str,
+    sql: &str,
+    settings: &[Setting],
+) -> Result<Option<Box<dyn RemoteResultStream>>, Error> {
+    let max_lag = config.replication.max_replication_lag_ms;
+    let replica_fresh = |rep: &Arc<RemoteMember>| -> bool {
+        let h = rep.health();
+        if h.probed && !h.alive {
+            return false;
+        }
+        if max_lag > 0 && h.probed && h.lag_ms > max_lag {
+            return false;
+        }
+        if h.replication_state == "bootstrapping" || h.replication_state == "fenced" {
+            return false;
+        }
+        true
+    };
+
+    let mut candidates: Vec<&Arc<RemoteMember>> = Vec::with_capacity(1 + shard.replicas.len());
+    match config.replication.read_preference {
+        ReadPreference::PrimaryFirst => {
+            candidates.push(&shard.primary);
+            for rep in &shard.replicas {
+                if replica_fresh(rep) {
+                    candidates.push(rep);
+                }
+            }
+            if config.replication.allow_stale_fallback {
+                for rep in &shard.replicas {
+                    if !candidates.iter().any(|c| Arc::ptr_eq(c, rep)) {
+                        candidates.push(rep);
+                    }
+                }
+            }
+        }
+        ReadPreference::PreferReplica => {
+            for rep in &shard.replicas {
+                if replica_fresh(rep) {
+                    candidates.push(rep);
+                }
+            }
+            candidates.push(&shard.primary);
+            if config.replication.allow_stale_fallback {
+                for rep in &shard.replicas {
+                    if !candidates.iter().any(|c| Arc::ptr_eq(c, rep)) {
+                        candidates.push(rep);
+                    }
+                }
+            }
+        }
+        ReadPreference::RoundRobin => {
+            let mut pool: Vec<&Arc<RemoteMember>> = Vec::with_capacity(1 + shard.replicas.len());
+            pool.push(&shard.primary);
+            for rep in &shard.replicas {
+                if replica_fresh(rep) {
+                    pool.push(rep);
+                }
+            }
+            let start = read_rr.fetch_add(1, Ordering::Relaxed) % pool.len();
+            for offset in 0..pool.len() {
+                candidates.push(pool[(start + offset) % pool.len()]);
+            }
+            if config.replication.allow_stale_fallback {
+                for rep in &shard.replicas {
+                    if !candidates.iter().any(|c| Arc::ptr_eq(c, rep)) {
+                        candidates.push(rep);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut last_err: Option<Error> = None;
+    for (idx, member) in candidates.iter().enumerate() {
+        let h = member.health();
+        let skip_known_offline = h.probed
+            && !h.alive
+            && h.last_checked.is_some_and(|last| {
+                last.elapsed() < Duration::from_millis(config.health_interval_ms)
+            });
+        if skip_known_offline {
+            (log_hook)(
+                ClusterLogLevel::Debug,
+                &format!(
+                    "Shard '{}': skipping known-offline {} '{}' for distributed scan",
+                    shard.id,
+                    member.role.as_str(),
+                    member.endpoint.id
+                ),
+            );
+            last_err.get_or_insert_with(|| offline_error(member));
+            continue;
+        }
+
+        match transport.query_stream(&member.endpoint, current_db, sql, settings) {
+            Ok(stream) => {
+                if idx > 0 {
+                    (log_hook)(
+                        ClusterLogLevel::Warning,
+                        &format!(
+                            "Shard '{}': primary '{}' unavailable; served distributed scan from replica '{}'",
+                            shard.id, shard.primary.endpoint.id, member.endpoint.id
+                        ),
+                    );
+                }
+                return Ok(Some(stream));
+            }
+            Err(err) if is_missing_object_error(&err) => {
+                (log_hook)(
+                    ClusterLogLevel::Debug,
+                    &format!(
+                        "Shard '{}': {} '{}' does not have table yet (skipped): {err}",
+                        shard.id,
+                        member.role.as_str(),
+                        member.endpoint.id
+                    ),
+                );
+                return Ok(None);
+            }
+            Err(err) => {
+                if is_transport_error(&err) {
+                    member.mark_offline(err.message().to_owned());
+                    transport.on_node_offline(&member.endpoint.id);
+                }
+                (log_hook)(
+                    ClusterLogLevel::Warning,
+                    &format!(
+                        "Shard '{}': distributed scan on {} '{}' failed: {err}",
+                        shard.id,
+                        member.role.as_str(),
+                        member.endpoint.id
+                    ),
+                );
+                last_err = Some(err);
+            }
+        }
+    }
+
+    match config.on_node_error {
+        OnNodeError::Skip => Ok(None),
+        OnNodeError::Fail => Err(last_err.unwrap_or_else(|| {
+            Error::new(
+                ErrorCode::IoError,
+                format!("all members of shard '{}' are unavailable", shard.id),
+            )
+        })),
     }
 }
 

@@ -17,7 +17,7 @@ use crate::protocol::{
 use crate::tls::ClientStream;
 use coordinator::{
     BootstrapCatalogExport, BootstrapTableInfo, Error, ErrorCode, ReplicationAdmin,
-    ReplicationSource, ServerContext, SystemReplicationStatus,
+    ReplicationBootstrapMode, ReplicationSource, ServerContext, SystemReplicationStatus,
 };
 use coordinator_cluster::{
     AckLevel, ClusterConfig, NodeAuth, NodeEndpoint, NodeRoleKind, OnSyncTimeout,
@@ -415,15 +415,14 @@ impl ReplicationService {
                 };
                 in_flight.hasher.update(data);
                 in_flight.bytes = in_flight.bytes.saturating_add(data.len() as u64);
-                let (_, full_stage_dir) = match in_flight.staged_dirs.get(part_name) {
+                let key = (table_id, part_name.to_owned());
+                let (_, full_stage_dir) = match in_flight.staged_dirs.get(&key) {
                     Some(pair) => pair.clone(),
                     None => {
                         let pair = self
                             .context
                             .mergecolumns_stage_part_dir(table_id, part_name)?;
-                        in_flight
-                            .staged_dirs
-                            .insert(part_name.to_owned(), pair.clone());
+                        in_flight.staged_dirs.insert(key, pair.clone());
                         pair
                     }
                 };
@@ -472,7 +471,9 @@ impl ReplicationService {
                     } = &in_flight.entry
                     {
                         for part in parts {
-                            if let Some((tmp_name, _)) = in_flight.staged_dirs.get(&part.name) {
+                            if let Some((tmp_name, _)) =
+                                in_flight.staged_dirs.get(&(*table_id, part.name.clone()))
+                            {
                                 self.context.apply_replicated_part(
                                     *table_id,
                                     tmp_name,
@@ -906,7 +907,7 @@ impl ReplicationService {
                     for (rel_path, total_len) in files {
                         let full = self
                             .context
-                            .mergecolumns_part_file_path(*table_id, part_name, rel_path);
+                            .mergecolumns_part_file_path(*table_id, part_name, rel_path)?;
                         let file = self.context.files().open_read(&full)?;
                         if *total_len == 0 {
                             conn.send_chunk(*table_id, part_name, rel_path, 0, 0, &[])?;
@@ -958,86 +959,90 @@ impl ReplicationService {
         let mut total_bytes = catalog_blob.len() as u64;
 
         for table in &catalog.tables {
-            if table.engine_name == "MergeColumns" {
-                let parts = self.context.mergecolumns_active_parts(table.table_id)?;
-                for part in parts {
-                    let Ok(files) = self
-                        .context
-                        .mergecolumns_part_files(table.table_id, &part.name)
-                    else {
-                        continue;
-                    };
-                    if files.is_empty() {
-                        continue;
-                    }
-                    let last_file_idx = files.len() - 1;
-                    for (file_idx, (rel_path, total_len)) in files.iter().enumerate() {
-                        let is_last_file = file_idx == last_file_idx;
-                        let full = self.context.mergecolumns_part_file_path(
-                            table.table_id,
-                            &part.name,
-                            rel_path,
-                        );
-                        let file = self.context.files().open_read(&full)?;
-                        if *total_len == 0 {
-                            conn.bootstrap_file(
-                                BOOTSTRAP_KIND_MERGECOLUMNS,
-                                table.table_id,
-                                &part.name,
-                                rel_path,
-                                0,
-                                0,
-                                is_last_file,
-                                &[],
-                            )?;
+            match self.context.bootstrap_mode_for_engine(&table.engine_name) {
+                ReplicationBootstrapMode::PartFiles => {
+                    let parts = self.context.mergecolumns_active_parts(table.table_id)?;
+                    for part in parts {
+                        let Ok(files) = self
+                            .context
+                            .mergecolumns_part_files(table.table_id, &part.name)
+                        else {
+                            continue;
+                        };
+                        if files.is_empty() {
                             continue;
                         }
-                        let mut offset = 0u64;
-                        while offset < *total_len {
-                            let to_read = ((*total_len - offset) as usize).min(buf.len());
-                            file.read_exact_at(&mut buf[..to_read], offset)?;
-                            let slice = &buf[..to_read];
-                            let is_last_chunk = offset + to_read as u64 >= *total_len;
-                            hasher.update(slice);
-                            conn.bootstrap_file(
-                                BOOTSTRAP_KIND_MERGECOLUMNS,
+                        let last_file_idx = files.len() - 1;
+                        for (file_idx, (rel_path, total_len)) in files.iter().enumerate() {
+                            let is_last_file = file_idx == last_file_idx;
+                            let full = self.context.mergecolumns_part_file_path(
                                 table.table_id,
                                 &part.name,
                                 rel_path,
-                                offset,
-                                *total_len,
-                                is_last_file && is_last_chunk,
-                                slice,
                             )?;
-                            offset += to_read as u64;
-                            total_bytes += to_read as u64;
-                            throttler.account(to_read as u64);
+                            let file = self.context.files().open_read(&full)?;
+                            if *total_len == 0 {
+                                conn.bootstrap_file(
+                                    BOOTSTRAP_KIND_MERGECOLUMNS,
+                                    table.table_id,
+                                    &part.name,
+                                    rel_path,
+                                    0,
+                                    0,
+                                    is_last_file,
+                                    &[],
+                                )?;
+                                continue;
+                            }
+                            let mut offset = 0u64;
+                            while offset < *total_len {
+                                let to_read = ((*total_len - offset) as usize).min(buf.len());
+                                file.read_exact_at(&mut buf[..to_read], offset)?;
+                                let slice = &buf[..to_read];
+                                let is_last_chunk = offset + to_read as u64 >= *total_len;
+                                hasher.update(slice);
+                                conn.bootstrap_file(
+                                    BOOTSTRAP_KIND_MERGECOLUMNS,
+                                    table.table_id,
+                                    &part.name,
+                                    rel_path,
+                                    offset,
+                                    *total_len,
+                                    is_last_file && is_last_chunk,
+                                    slice,
+                                )?;
+                                offset += to_read as u64;
+                                total_bytes += to_read as u64;
+                                throttler.account(to_read as u64);
+                            }
                         }
                     }
                 }
-            } else if table.engine_name == "Memory" {
-                let snap_bytes = self.context.export_memory_snapshot(table.table_id)?;
-                let total_len = snap_bytes.len() as u64;
-                let mut offset = 0usize;
-                while offset < snap_bytes.len() {
-                    let end = (offset + max_chunk).min(snap_bytes.len());
-                    let slice = &snap_bytes[offset..end];
-                    let is_last = end >= snap_bytes.len();
-                    hasher.update(slice);
-                    conn.bootstrap_file(
-                        BOOTSTRAP_KIND_MEMORY,
-                        table.table_id,
-                        "",
-                        "memory.bin",
-                        offset as u64,
-                        total_len,
-                        is_last,
-                        slice,
-                    )?;
-                    total_bytes += slice.len() as u64;
-                    throttler.account(slice.len() as u64);
-                    offset = end;
+                ReplicationBootstrapMode::Snapshot => {
+                    let snap_bytes = self.context.export_memory_snapshot(table.table_id)?;
+                    let total_len = snap_bytes.len() as u64;
+                    let mut offset = 0usize;
+                    while offset < snap_bytes.len() {
+                        let end = (offset + max_chunk).min(snap_bytes.len());
+                        let slice = &snap_bytes[offset..end];
+                        let is_last = end >= snap_bytes.len();
+                        hasher.update(slice);
+                        conn.bootstrap_file(
+                            BOOTSTRAP_KIND_MEMORY,
+                            table.table_id,
+                            "",
+                            "memory.bin",
+                            offset as u64,
+                            total_len,
+                            is_last,
+                            slice,
+                        )?;
+                        total_bytes += slice.len() as u64;
+                        throttler.account(slice.len() as u64);
+                        offset = end;
+                    }
                 }
+                ReplicationBootstrapMode::None => {}
             }
         }
 
@@ -1303,7 +1308,7 @@ struct InFlightEntry {
     epoch: u64,
     lsn: u64,
     entry: ReplicationEntry,
-    staged_dirs: BTreeMap<String, (String, String)>,
+    staged_dirs: BTreeMap<(u128, String), (String, String)>,
     hasher: Sha256,
     bytes: u64,
 }
@@ -1345,7 +1350,7 @@ impl ReplicationSessionState {
 
 fn cleanup_staged_dirs(
     files: &dyn coordinator_files::FileStore,
-    dirs: &BTreeMap<String, (String, String)>,
+    dirs: &BTreeMap<(u128, String), (String, String)>,
 ) {
     for (_, full_dir) in dirs.values() {
         let _ = files.remove_dir(full_dir);

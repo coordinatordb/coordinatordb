@@ -22,6 +22,7 @@ mod storage_policies;
 mod table;
 mod table_functions;
 mod tables;
+mod transactions;
 mod type_facts;
 mod values;
 mod write;
@@ -33,7 +34,8 @@ pub use column::{SystemAliasKind, SystemColumn, column_position};
 pub use context::{
     ConnectionSource, NodeSource, OnReadCounts, PartSizes, ReplicationSource, SystemConnection,
     SystemContext, SystemDisk, SystemMutation, SystemNode, SystemPart, SystemReplicationStatus,
-    SystemStoragePolicy, SystemTtlPartInfo, SystemTtlRangeInfo, Totals,
+    SystemStoragePolicy, SystemTransaction, SystemTtlPartInfo, SystemTtlRangeInfo, Totals,
+    TransactionSource,
 };
 /** A storage clause setting, as [`SystemContext::recorded_settings`] returns them. */
 pub use coordinator_sql::Setting;

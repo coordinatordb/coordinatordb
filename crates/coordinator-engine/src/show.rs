@@ -118,6 +118,7 @@ impl SqlEngine {
                 | Object::Error(_)
                 | Object::Node(_)
                 | Object::Replication(_)
+                | Object::Transaction(_)
                 | Object::Process(_)
                 | Object::Format(_)
                 | Object::Function(_)

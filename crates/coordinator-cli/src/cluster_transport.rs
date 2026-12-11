@@ -6,17 +6,22 @@
 use crate::VERSION;
 use crate::log::{Level, Logger};
 use crate::protocol::{
-    ClientMetadata, HELLO_FLAG_LOCAL_ONLY, PROTOCOL_VERSION, STATUS_ERROR, STATUS_OK, decode_error,
-    decode_hello, decode_node_status, decode_result, read_frame_with_limit, write_hello_with_flags,
-    write_insert_data, write_insert_end, write_insert_with_limit, write_node_status,
-    write_query_settings_with_limit, write_query_with_limit,
+    ClientMetadata, HELLO_FLAG_LOCAL_ONLY, PROTOCOL_VERSION, STATUS_ERROR, STATUS_OK,
+    STATUS_STREAM_BATCH, STATUS_STREAM_END, STATUS_STREAM_HEADER, decode_error, decode_hello,
+    decode_node_status, decode_result, decode_stream_batch, decode_stream_header,
+    read_frame_with_limit, write_hello_with_flags, write_insert_data, write_insert_end,
+    write_insert_with_limit, write_node_status, write_query_settings_with_limit,
+    write_query_stream_settings_with_limit, write_query_stream_with_limit, write_query_with_limit,
 };
 use crate::server::{InsertDecoder, append_insert_rows, flush_insert_rows};
 use crate::tls::{self, ClientStream};
-use coordinator::{Connection, Error, ErrorCode, QueryResult, ServerContext};
+use coordinator::{
+    Connection, DataType, DistributedTableProvider, Error, ErrorCode, QueryResult, Row,
+    ServerContext,
+};
 use coordinator_cluster::{
     ClusterLogHook, ClusterLogLevel, LocalDiskProbe, LocalExecutor, NodeAuth, NodeEndpoint,
-    NodeStatusInfo, NodeTransport, RemoteInsertStream, is_transport_error,
+    NodeStatusInfo, NodeTransport, RemoteInsertStream, RemoteResultStream, is_transport_error,
 };
 use coordinator_files::DiskSpace;
 use coordinator_sql::{Setting, quote_identifier};
@@ -94,12 +99,30 @@ impl LocalExecutor for ConnectionLocalExecutor<'_> {
         self.db.has_temporary_object(name)
     }
 
+    fn is_view(&self, db: &str, name: &str) -> bool {
+        self.db.is_view(db, name)
+    }
+
+    fn in_transaction(&self) -> bool {
+        self.db.in_transaction()
+    }
+
     fn authorize_statement(&self, statement: &coordinator_sql::Statement) -> Result<(), Error> {
         self.db.authorize_statement(statement)
     }
 
     fn query_local(&mut self, sql: &str, settings: &[Setting]) -> Result<QueryResult, Error> {
         self.db.query_with_settings(sql, settings)
+    }
+
+    fn query_distributed(
+        &mut self,
+        sql: &str,
+        settings: &[Setting],
+        provider: Arc<dyn DistributedTableProvider>,
+    ) -> Result<QueryResult, Error> {
+        self.db
+            .query_with_distributed_provider(sql, settings, provider)
     }
 
     fn insert_local_tsv(
@@ -285,6 +308,42 @@ impl NodeTransport for NativeNodeTransport {
         }
     }
 
+    fn query_stream(
+        &self,
+        endpoint: &NodeEndpoint,
+        current_db: &str,
+        sql: &str,
+        settings: &[Setting],
+    ) -> Result<Box<dyn RemoteResultStream>, Error> {
+        let (pool, mut conn, from_pool) = self.acquire(endpoint)?;
+        let opened = conn
+            .ensure_database(current_db, endpoint)
+            .and_then(|()| conn.begin_query_stream(sql, settings, endpoint));
+        let (conn, columns, types) = match opened {
+            Ok((columns, types)) => (conn, columns, types),
+            Err(err) if from_pool && is_transport_error(&err) => {
+                let mut fresh = NativeNodeConn::connect(endpoint)?;
+                fresh.ensure_database(current_db, endpoint)?;
+                let (columns, types) = fresh.begin_query_stream(sql, settings, endpoint)?;
+                (fresh, columns, types)
+            }
+            Err(err) => {
+                if !is_transport_error(&err) {
+                    pool.checkin(conn);
+                }
+                return Err(err);
+            }
+        };
+        Ok(Box::new(NativeResultStream {
+            pool,
+            conn: Some(conn),
+            label: format!("{} ({})", endpoint.id, endpoint.address),
+            columns,
+            types,
+            done: false,
+        }))
+    }
+
     fn begin_insert(
         &self,
         endpoint: &NodeEndpoint,
@@ -340,6 +399,90 @@ impl NodeTransport for NativeNodeTransport {
             .cloned()
         {
             pool.clear_database(db);
+        }
+    }
+}
+
+/** Active streaming query cursor pulling `STATUS_STREAM_BATCH` frames over a pooled connection. */
+struct NativeResultStream {
+    pool: Arc<NodePool>,
+    conn: Option<NativeNodeConn>,
+    label: String,
+    columns: Vec<String>,
+    types: Vec<DataType>,
+    done: bool,
+}
+
+impl RemoteResultStream for NativeResultStream {
+    fn columns(&self) -> &[String] {
+        &self.columns
+    }
+
+    fn types(&self) -> &[DataType] {
+        &self.types
+    }
+
+    fn next_batch(&mut self) -> Result<Option<Vec<Row>>, Error> {
+        if self.done {
+            return Ok(None);
+        }
+        let Some(conn) = self.conn.as_mut() else {
+            self.done = true;
+            return Ok(None);
+        };
+        let frame = read_frame_with_limit(&mut conn.stream, conn.max_message_size)
+            .map_err(|e| map_io_error(e, &self.label, "read stream query batch"))?
+            .ok_or_else(|| {
+                self.done = true;
+                self.conn = None;
+                Error::new(
+                    ErrorCode::IoError,
+                    format!("node {} closed the connection mid-stream", self.label),
+                )
+            })?;
+        let Some((&status, body)) = frame.split_first() else {
+            self.done = true;
+            self.conn = None;
+            return Err(Error::new(
+                ErrorCode::ProtocolError,
+                format!("node {} sent an empty stream frame", self.label),
+            ));
+        };
+        match status {
+            STATUS_STREAM_BATCH => {
+                let rows = decode_stream_batch(body, &self.types).ok_or_else(|| {
+                    self.done = true;
+                    self.conn = None;
+                    Error::new(
+                        ErrorCode::ProtocolError,
+                        format!("node {} sent an invalid stream batch", self.label),
+                    )
+                })?;
+                Ok(Some(rows))
+            }
+            STATUS_STREAM_END => {
+                self.done = true;
+                if let Some(conn) = self.conn.take() {
+                    self.pool.checkin(conn);
+                }
+                Ok(None)
+            }
+            STATUS_ERROR => {
+                self.done = true;
+                // A clean SQL error terminated the stream; the socket is synchronized for reuse.
+                if let Some(conn) = self.conn.take() {
+                    self.pool.checkin(conn);
+                }
+                Err(decode_status_error(body, &self.label))
+            }
+            other => {
+                self.done = true;
+                self.conn = None;
+                Err(Error::new(
+                    ErrorCode::ProtocolError,
+                    format!("node {} sent unexpected stream status {other}", self.label),
+                ))
+            }
         }
     }
 }
@@ -580,6 +723,54 @@ impl NativeNodeConn {
         })
     }
 
+    fn begin_query_stream(
+        &mut self,
+        sql: &str,
+        settings: &[Setting],
+        endpoint: &NodeEndpoint,
+    ) -> Result<(Vec<String>, Vec<DataType>), Error> {
+        let label = format!("{} ({})", endpoint.id, endpoint.address);
+        if settings.is_empty() {
+            write_query_stream_with_limit(&mut self.stream, sql, self.max_message_size)
+        } else {
+            write_query_stream_settings_with_limit(
+                &mut self.stream,
+                sql,
+                settings,
+                self.max_message_size,
+            )
+        }
+        .map_err(|e| map_io_error(e, &label, "send stream query"))?;
+
+        let frame = read_frame_with_limit(&mut self.stream, self.max_message_size)
+            .map_err(|e| map_io_error(e, &label, "read stream header"))?
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::IoError,
+                    format!("node {label} closed the connection during stream header"),
+                )
+            })?;
+        let Some((&status, body)) = frame.split_first() else {
+            return Err(Error::new(
+                ErrorCode::ProtocolError,
+                format!("node {label} sent an empty stream header"),
+            ));
+        };
+        match status {
+            STATUS_STREAM_HEADER => decode_stream_header(body).ok_or_else(|| {
+                Error::new(
+                    ErrorCode::ProtocolError,
+                    format!("node {label} sent an invalid stream header"),
+                )
+            }),
+            STATUS_ERROR => Err(decode_status_error(body, &label)),
+            other => Err(Error::new(
+                ErrorCode::ProtocolError,
+                format!("node {label} sent unexpected stream header status {other}"),
+            )),
+        }
+    }
+
     fn begin_insert(
         &mut self,
         prefix: &str,
@@ -668,22 +859,24 @@ fn unpack_status<'a>(frame: &'a [u8], label: &str) -> Result<&'a [u8], Error> {
     };
     match status {
         STATUS_OK => Ok(body),
-        STATUS_ERROR => {
-            if let Some((code_num, text)) = decode_error(body) {
-                let code = ErrorCode::from_number(code_num).unwrap_or(ErrorCode::InternalError);
-                let message = strip_exception_prefix(text).to_owned();
-                Err(Error::new(code, message))
-            } else {
-                Err(Error::new(
-                    ErrorCode::ProtocolError,
-                    format!("node {label} sent a malformed error response"),
-                ))
-            }
-        }
+        STATUS_ERROR => Err(decode_status_error(body, label)),
         other => Err(Error::new(
             ErrorCode::ProtocolError,
             format!("node {label} sent unknown response status {other}"),
         )),
+    }
+}
+
+fn decode_status_error(body: &[u8], label: &str) -> Error {
+    if let Some((code_num, text)) = decode_error(body) {
+        let code = ErrorCode::from_number(code_num).unwrap_or(ErrorCode::InternalError);
+        let message = strip_exception_prefix(text).to_owned();
+        Error::new(code, message)
+    } else {
+        Error::new(
+            ErrorCode::ProtocolError,
+            format!("node {label} sent a malformed error response"),
+        )
     }
 }
 

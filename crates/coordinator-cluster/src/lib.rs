@@ -8,8 +8,10 @@
  */
 
 pub mod coordinator;
+pub(crate) mod distributed_table;
 pub mod merge;
 pub mod placement;
+pub(crate) mod pushdown;
 pub mod router;
 pub mod topology;
 pub mod transport;
@@ -28,6 +30,6 @@ pub use topology::{
     PlacementKind, RemoteMember, RemoteShard, RemoteShardConfig, SelfNodeConfig, Topology,
 };
 pub use transport::{
-    LocalDiskProbe, LocalExecutor, NodeStatusInfo, NodeTransport, RemoteInsertStream,
-    is_missing_object_error, is_transport_error,
+    CollectedResultStream, LocalDiskProbe, LocalExecutor, NodeStatusInfo, NodeTransport,
+    RemoteInsertStream, RemoteResultStream, is_missing_object_error, is_transport_error,
 };

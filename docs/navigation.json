@@ -223,6 +223,7 @@
                 "sql/statements/exists",
                 "sql/statements/use",
                 "sql/statements/set",
+                "sql/statements/transactions",
                 "sql/statements/system"
               ]
             },
@@ -349,6 +350,7 @@
                 "sql/system-tables/errors",
                 "sql/system-tables/nodes",
                 "sql/system-tables/replication-status",
+                "sql/system-tables/transactions",
                 "sql/system-tables/client-history"
               ]
             }

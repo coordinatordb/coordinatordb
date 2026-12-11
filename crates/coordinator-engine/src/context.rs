@@ -8,7 +8,7 @@ use coordinator_files::{FileStore, QueryIo};
 use coordinator_plan::QueryPlanner;
 use coordinator_replication::{PartRef, ReplicationHookSlot};
 use coordinator_sql::{Layout, format_create_table, quote_identifier};
-use coordinator_storage::EngineRegistry;
+use coordinator_storage::{EngineRegistry, ReplicationBootstrapMode};
 use coordinator_system::{
     ConnectionSource, NodeSource, ReplicationSource, SystemNode, SystemReplicationStatus,
 };
@@ -408,20 +408,28 @@ impl ServerContext {
         Ok(())
     }
 
-    /** Stage a new temporary directory for an incoming replicated `MergeColumns` part. */
+    /** Return the replication bootstrap mode for the named storage engine. */
+    pub fn bootstrap_mode_for_engine(&self, engine_name: &str) -> ReplicationBootstrapMode {
+        self.shared
+            .registry
+            .engine(engine_name)
+            .map(|engine| engine.replication_bootstrap_mode())
+            .unwrap_or(ReplicationBootstrapMode::None)
+    }
+
+    /** Stage a new temporary directory for an incoming replicated part. */
     pub fn mergecolumns_stage_part_dir(
         &self,
         table_id: u128,
         part_name: &str,
     ) -> Result<(String, String)> {
-        coordinator_storage_mergecolumns::replication::stage_replicated_part_dir(
-            self.shared.files.as_ref(),
-            table_id,
-            part_name,
-        )
+        self.shared
+            .registry
+            .engine_with_bootstrap_mode(ReplicationBootstrapMode::PartFiles)?
+            .stage_replicated_part_dir(self.shared.files.as_ref(), table_id, part_name)
     }
 
-    /** Atomically validate and publish a staged replicated `MergeColumns` part. */
+    /** Atomically validate and publish a staged replicated part. */
     pub fn apply_replicated_part(
         &self,
         table_id: u128,
@@ -432,27 +440,30 @@ impl ServerContext {
         let io = Arc::new(QueryIo::default());
         io.set_suppress_replication(true);
         let _scope = io.enter();
-        coordinator_storage_mergecolumns::replication::publish_replicated_part(
-            self.shared.files.as_ref(),
-            table_id,
-            tmp_dir,
-            part_name,
-            sync,
-        )
+        self.shared
+            .registry
+            .engine_with_bootstrap_mode(ReplicationBootstrapMode::PartFiles)?
+            .publish_replicated_part(
+                self.shared.files.as_ref(),
+                table_id,
+                tmp_dir,
+                part_name,
+                sync,
+            )
     }
 
-    /** Apply a replicated `MergeColumns` truncation. */
+    /** Apply a replicated truncation for a part-based table. */
     pub fn apply_replicated_truncate(&self, table_id: u128) -> Result<()> {
         let io = Arc::new(QueryIo::default());
         io.set_suppress_replication(true);
         let _scope = io.enter();
-        coordinator_storage_mergecolumns::replication::truncate_replicated_table(
-            self.shared.files.as_ref(),
-            table_id,
-        )
+        self.shared
+            .registry
+            .engine_with_bootstrap_mode(ReplicationBootstrapMode::PartFiles)?
+            .truncate_replicated_table(self.shared.files.as_ref(), table_id)
     }
 
-    /** Apply a single replicated `Memory` delta frame. */
+    /** Apply a single replicated delta frame. */
     pub fn apply_replicated_memory_frame(
         &self,
         table_id: u128,
@@ -462,95 +473,103 @@ impl ServerContext {
         let io = Arc::new(QueryIo::default());
         io.set_suppress_replication(true);
         let _scope = io.enter();
-        coordinator_storage_memory::replication::apply_replicated_frame(
-            self.shared.files.as_ref(),
-            table_id,
-            sequence,
-            frame_bytes,
-        )
+        self.shared
+            .registry
+            .engine_with_bootstrap_mode(ReplicationBootstrapMode::Snapshot)?
+            .apply_replicated_frame(self.shared.files.as_ref(), table_id, sequence, frame_bytes)
     }
 
-    /** Apply an atomic multi-table replicated `Memory` constraint-group commit. */
+    /** Apply an atomic multi-table replicated frame-group commit. */
     pub fn apply_replicated_memory_group(&self, frames: &[(u128, u64, Vec<u8>)]) -> Result<bool> {
         let io = Arc::new(QueryIo::default());
         io.set_suppress_replication(true);
         let _scope = io.enter();
-        coordinator_storage_memory::replication::apply_replicated_group(
-            self.shared.files.as_ref(),
-            frames,
-        )
+        self.shared
+            .registry
+            .engine_with_bootstrap_mode(ReplicationBootstrapMode::Snapshot)?
+            .apply_replicated_group(self.shared.files.as_ref(), frames)
     }
 
-    /** Export a self-contained `memory.bin` snapshot for Online Bootstrap. */
+    /** Export a self-contained snapshot blob for Online Bootstrap. */
     pub fn export_memory_snapshot(&self, table_id: u128) -> Result<Vec<u8>> {
-        coordinator_storage_memory::replication::export_table_snapshot(
-            self.shared.files.as_ref(),
-            table_id,
-        )
+        self.shared
+            .registry
+            .engine_with_bootstrap_mode(ReplicationBootstrapMode::Snapshot)?
+            .export_replicated_snapshot(self.shared.files.as_ref(), table_id)
     }
 
-    /** Load a bootstrapped `memory.bin` snapshot onto this replica. */
+    /** Load a bootstrapped snapshot blob onto this replica. */
     pub fn import_memory_snapshot(&self, table_id: u128, snapshot_bytes: &[u8]) -> Result<()> {
         let Some(def) = self.table_def_by_uuid(table_id) else {
             return Err(Error::new(
                 ErrorCode::UnknownTable,
-                format!("table UUID {table_id} not found during Memory bootstrap import"),
+                format!("table UUID {table_id} not found during snapshot bootstrap import"),
             ));
         };
         let io = Arc::new(QueryIo::default());
         io.set_suppress_replication(true);
         let _scope = io.enter();
-        coordinator_storage_memory::replication::import_table_snapshot(
-            self.shared.files.as_ref(),
-            &def,
-            snapshot_bytes,
-        )
+        self.shared
+            .registry
+            .engine_with_bootstrap_mode(ReplicationBootstrapMode::Snapshot)?
+            .import_replicated_snapshot(self.shared.files.as_ref(), &def, snapshot_bytes)
     }
 
-    /** List `(relative_path, byte_len)` for all files inside a `MergeColumns` part. */
+    /** List `(relative_path, byte_len)` for all files inside a replicated part. */
     pub fn mergecolumns_part_files(
         &self,
         table_id: u128,
         part_name: &str,
     ) -> Result<Vec<(String, u64)>> {
-        coordinator_storage_mergecolumns::replication::list_part_files(
-            self.shared.files.as_ref(),
-            table_id,
-            part_name,
-        )
+        self.shared
+            .registry
+            .engine_with_bootstrap_mode(ReplicationBootstrapMode::PartFiles)?
+            .replicated_part_files(self.shared.files.as_ref(), table_id, part_name)
     }
 
-    /** Full virtual path for one file inside a `MergeColumns` part. */
+    /** Full virtual path for one file inside a replicated part. */
     pub fn mergecolumns_part_file_path(
         &self,
         table_id: u128,
         part_name: &str,
         rel_path: &str,
-    ) -> String {
-        coordinator_storage_mergecolumns::replication::part_file_path(table_id, part_name, rel_path)
+    ) -> Result<String> {
+        self.shared
+            .registry
+            .engine_with_bootstrap_mode(ReplicationBootstrapMode::PartFiles)?
+            .replicated_part_file_path(table_id, part_name, rel_path)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::UnsupportedFeature,
+                    "registered part-replication engine returned no part file path",
+                )
+            })
     }
 
-    /** Find the active `MergeColumns` part covering `[min_block, max_block]` (Merge Coalescing). */
+    /** Find the active part covering `[min_block, max_block]` (Merge Coalescing). */
     pub fn mergecolumns_find_covering_part(
         &self,
         table_id: u128,
         min_block: u64,
         max_block: u64,
     ) -> Result<Option<PartRef>> {
-        coordinator_storage_mergecolumns::replication::find_covering_part(
-            self.shared.files.as_ref(),
-            table_id,
-            min_block,
-            max_block,
-        )
+        self.shared
+            .registry
+            .engine_with_bootstrap_mode(ReplicationBootstrapMode::PartFiles)?
+            .find_replicated_covering_part(
+                self.shared.files.as_ref(),
+                table_id,
+                min_block,
+                max_block,
+            )
     }
 
-    /** Snapshot all currently active `MergeColumns` parts of `table_id`. */
+    /** Snapshot all currently active parts of `table_id`. */
     pub fn mergecolumns_active_parts(&self, table_id: u128) -> Result<Vec<PartRef>> {
-        coordinator_storage_mergecolumns::replication::active_parts_snapshot(
-            self.shared.files.as_ref(),
-            table_id,
-        )
+        self.shared
+            .registry
+            .engine_with_bootstrap_mode(ReplicationBootstrapMode::PartFiles)?
+            .replicated_active_parts(self.shared.files.as_ref(), table_id)
     }
 }
 

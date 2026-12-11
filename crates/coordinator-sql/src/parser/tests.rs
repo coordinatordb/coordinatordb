@@ -2179,11 +2179,73 @@ fn drop_statements() {
 
 #[test]
 fn transaction_control() {
-    assert!(matches!(one("BEGIN TRANSACTION"), Statement::Begin));
-    assert!(matches!(one("begin transaction"), Statement::Begin));
-    assert!(matches!(one("START TRANSACTION"), Statement::Begin));
+    assert!(matches!(one("BEGIN"), Statement::Begin { mode: None }));
+    assert!(matches!(
+        one("BEGIN TRANSACTION"),
+        Statement::Begin { mode: None }
+    ));
+    assert!(matches!(
+        one("begin transaction"),
+        Statement::Begin { mode: None }
+    ));
+    assert!(matches!(
+        one("BEGIN READ ONLY"),
+        Statement::Begin {
+            mode: Some(crate::TransactionMode::ReadOnly)
+        }
+    ));
+    assert!(matches!(
+        one("BEGIN TRANSACTION READ WRITE"),
+        Statement::Begin {
+            mode: Some(crate::TransactionMode::ReadWrite)
+        }
+    ));
+    assert!(matches!(
+        one("START TRANSACTION"),
+        Statement::Begin { mode: None }
+    ));
+    assert!(matches!(
+        one("START TRANSACTION READ ONLY"),
+        Statement::Begin {
+            mode: Some(crate::TransactionMode::ReadOnly)
+        }
+    ));
     assert!(matches!(one("COMMIT"), Statement::Commit));
+    assert!(matches!(one("COMMIT TRANSACTION"), Statement::Commit));
     assert!(matches!(one("ROLLBACK"), Statement::Rollback));
+    assert!(matches!(one("ROLLBACK TRANSACTION"), Statement::Rollback));
+    assert!(matches!(
+        one("SAVEPOINT sp1"),
+        Statement::Savepoint(ref name) if name == "sp1"
+    ));
+    assert!(matches!(
+        one("ROLLBACK TO sp1"),
+        Statement::RollbackToSavepoint(ref name) if name == "sp1"
+    ));
+    assert!(matches!(
+        one("ROLLBACK TRANSACTION TO SAVEPOINT sp1"),
+        Statement::RollbackToSavepoint(ref name) if name == "sp1"
+    ));
+    assert!(matches!(
+        one("RELEASE sp1"),
+        Statement::ReleaseSavepoint(ref name) if name == "sp1"
+    ));
+    assert!(matches!(
+        one("RELEASE SAVEPOINT sp1"),
+        Statement::ReleaseSavepoint(ref name) if name == "sp1"
+    ));
+    assert!(matches!(
+        one("SET TRANSACTION READ ONLY"),
+        Statement::SetTransaction {
+            mode: crate::TransactionMode::ReadOnly
+        }
+    ));
+    assert!(matches!(
+        one("SET TRANSACTION READ WRITE"),
+        Statement::SetTransaction {
+            mode: crate::TransactionMode::ReadWrite
+        }
+    ));
 }
 
 #[test]

@@ -3,12 +3,13 @@
  * Readers pin an `Arc<Version>` and never wait for journal encoding or disk synchronization.
  */
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
 
 use coordinator_snapshot::SnapshotPins;
+use coordinator_storage::{OwnedLock, OwnedLockGuard};
 use coordinator_types::{DataType, Error, ErrorCode, Result};
 
 use crate::block::{Block, BlockSchema};
@@ -37,9 +38,20 @@ pub struct Prepared<T> {
     pub value: T,
 }
 
+/** One table's committed snapshot entry inside [`MemoryStore`]'s unified MVCC map. */
+#[derive(Clone)]
+pub struct CommittedEntry {
+    pub version: Arc<Version>,
+    /** Monotonic counter bumped only on logical DML/TTL/DDL changes (NOT compaction). */
+    pub logical_seq: u64,
+    /** Physical commit sequence matching `CommitState::sequence`. */
+    pub physical_seq: u64,
+}
+
 #[derive(Default)]
 pub(crate) struct CommitState {
     pub(crate) sequence: u64,
+    pub(crate) logical_seq: u64,
     pub(crate) persistence: Option<Persistence>,
 }
 
@@ -50,17 +62,36 @@ pub struct SnapshotPlan {
 }
 
 /** One table's current version and its independent DML and commit serialization. */
-#[derive(Default)]
 pub struct MemTable {
     current: Mutex<Arc<Version>>,
     dml: Mutex<bool>,
     dml_free: Condvar,
+    tx_commit: Arc<OwnedLock>,
     commit: Mutex<CommitState>,
     gone: AtomicBool,
     schema_generation: AtomicU64,
     schemas: Mutex<Vec<Arc<BlockSchema>>>,
+    store: Mutex<Option<(u128, Arc<MemoryStore>)>>,
     constraints: Mutex<Option<(u128, Arc<crate::constraints::ConstraintManager>)>>,
     replication: Mutex<Option<(u128, Arc<coordinator_replication::ReplicationHookSlot>)>>,
+}
+
+impl Default for MemTable {
+    fn default() -> Self {
+        Self {
+            current: Mutex::default(),
+            dml: Mutex::default(),
+            dml_free: Condvar::default(),
+            tx_commit: OwnedLock::new(),
+            commit: Mutex::default(),
+            gone: AtomicBool::default(),
+            schema_generation: AtomicU64::default(),
+            schemas: Mutex::default(),
+            store: Mutex::default(),
+            constraints: Mutex::default(),
+            replication: Mutex::default(),
+        }
+    }
 }
 
 /** The DML lock of a table, released on drop. */
@@ -84,6 +115,74 @@ impl MemTable {
     /** Advance the schema generation after a catalog schema or TTL change commits. */
     pub fn note_schema_change(&self) {
         self.schema_generation.fetch_add(1, Ordering::Release);
+    }
+
+    /** Attach the owning [`MemoryStore`] so every commit updates the unified MVCC snapshot. */
+    pub(crate) fn set_store(&self, table_id: u128, store: Arc<MemoryStore>) {
+        *self.store.lock().unwrap_or_else(PoisonError::into_inner) = Some((table_id, store));
+    }
+
+    /** Acquire the owned commit lock held across two-phase transaction commits. */
+    pub(crate) fn lock_tx_commit(&self) -> OwnedLockGuard {
+        self.tx_commit.lock()
+    }
+
+    /** Whether this table has been retired via `DROP TABLE`. */
+    pub(crate) fn is_gone(&self) -> bool {
+        self.gone.load(Ordering::Relaxed)
+    }
+
+    /** Return a snapshot of this table's current version, logical sequence, and physical sequence. */
+    pub(crate) fn committed_entry(&self) -> CommittedEntry {
+        let state = self.lock_commit();
+        CommittedEntry {
+            version: self.current(),
+            logical_seq: state.logical_seq,
+            physical_seq: state.sequence,
+        }
+    }
+
+    /** Attach a newly created persistence file to a tx-created table before publishing. */
+    pub(crate) fn attach_persistence(&self, persistence: Option<Persistence>) {
+        let mut state = self.lock_commit();
+        state.persistence = persistence;
+    }
+
+    /** Replace the live version and sequences during Phase 3 RAM publication (caller holds `lock_tx_commit`). */
+    pub(crate) fn publish_tx_version(
+        &self,
+        version: Arc<Version>,
+        sequence: u64,
+        logical_seq: u64,
+    ) {
+        *self.locked() = Arc::clone(&version);
+        let mut state = self.lock_commit();
+        state.sequence = sequence;
+        state.logical_seq = logical_seq;
+        if let Some(persistence) = &mut state.persistence {
+            persistence.last_commit = sequence;
+        }
+        drop(state);
+        self.publish_store_snapshot(&version, logical_seq, sequence);
+        self.publish_constraint_snapshot(&version);
+    }
+
+    fn publish_store_snapshot(&self, version: &Arc<Version>, logical_seq: u64, physical_seq: u64) {
+        let target = self
+            .store
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some((uuid, store)) = target {
+            store.publish_snapshot([(
+                uuid,
+                CommittedEntry {
+                    version: Arc::clone(version),
+                    logical_seq,
+                    physical_seq,
+                },
+            )]);
+        }
     }
 
     /** Attach the replication hook slot for this table's UUID. */
@@ -266,8 +365,8 @@ impl MemTable {
     }
 
     /**
-     * Build and publish one physical delta. Persistent tables append and synchronize its frame
-     * before RAM publication. Encoding and disk I/O never hold the reader-version lock.
+     * Build and publish one logical physical delta. Persistent tables append and synchronize
+     * its frame before RAM publication. Encoding and disk I/O never hold the reader-version lock.
      */
     pub fn commit<T>(
         &self,
@@ -275,7 +374,31 @@ impl MemTable {
         observer: &Option<Arc<dyn Observer>>,
         prepare: impl FnOnce(&Version) -> Result<Prepared<T>>,
     ) -> Result<(T, Arc<Version>)> {
+        self.commit_inner(name, observer, true, prepare)
+    }
+
+    /**
+     * Build and publish a physical-only rewrite (such as sparse-block compaction) that
+     * preserves logical rows and therefore does not advance `logical_seq`.
+     */
+    pub fn commit_physical<T>(
+        &self,
+        name: &str,
+        observer: &Option<Arc<dyn Observer>>,
+        prepare: impl FnOnce(&Version) -> Result<Prepared<T>>,
+    ) -> Result<(T, Arc<Version>)> {
+        self.commit_inner(name, observer, false, prepare)
+    }
+
+    fn commit_inner<T>(
+        &self,
+        name: &str,
+        observer: &Option<Arc<dyn Observer>>,
+        logical: bool,
+        prepare: impl FnOnce(&Version) -> Result<Prepared<T>>,
+    ) -> Result<(T, Arc<Version>)> {
         let _gate = self.write_gate();
+        let _tx_lock = self.lock_tx_commit();
         let mut state = self.commit.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(persistence) = &state.persistence {
             persistence.check()?;
@@ -290,6 +413,11 @@ impl MemTable {
             .sequence
             .checked_add(1)
             .ok_or_else(|| Error::internal("Memory commit sequence exhausted"))?;
+        let next_logical = if logical {
+            state.logical_seq + 1
+        } else {
+            state.logical_seq
+        };
         let repl_target = self
             .replication
             .lock()
@@ -323,6 +451,8 @@ impl MemTable {
         let version = Arc::new(prepared.version);
         self.change(name, |current| *current = Arc::clone(&version))?;
         state.sequence = sequence;
+        state.logical_seq = next_logical;
+        self.publish_store_snapshot(&version, next_logical, sequence);
         self.publish_constraint_snapshot(&version);
         if let (Some((table_id, slot)), Some(frame)) = (repl_target, repl_frame) {
             let _ = slot.emit_memory_frame(table_id, sequence, frame);
@@ -340,8 +470,10 @@ impl MemTable {
         append: impl FnOnce(&[(u128, u64, VersionChange)]) -> Result<()>,
     ) -> Result<()> {
         entries.sort_by_key(|entry| entry.table_id);
+        let mut tx_locks = Vec::with_capacity(entries.len());
         let mut states = Vec::with_capacity(entries.len());
         for entry in &entries {
+            tx_locks.push(entry.table.lock_tx_commit());
             states.push(entry.table.lock_commit());
         }
         let mut records = Vec::with_capacity(entries.len());
@@ -366,20 +498,46 @@ impl MemTable {
             records.push((entry.table_id, commit, entry.change.clone()));
         }
         append(&records)?;
+        let mut store_updates = Vec::with_capacity(entries.len());
+        let mut store_ref: Option<Arc<MemoryStore>> = None;
         for ((entry, state), (_, commit, _)) in entries.iter().zip(&mut states).zip(&records) {
             *entry.table.locked() = Arc::clone(&entry.version);
             state.sequence = *commit;
+            state.logical_seq += 1;
+            if store_ref.is_none() {
+                store_ref = entry
+                    .table
+                    .store
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .as_ref()
+                    .map(|(_, s)| Arc::clone(s));
+            }
+            store_updates.push((
+                entry.table_id,
+                CommittedEntry {
+                    version: Arc::clone(&entry.version),
+                    logical_seq: state.logical_seq,
+                    physical_seq: *commit,
+                },
+            ));
             if let Some(observer) = &entry.observer {
                 observer.published(&entry.name, entry.version.rows, entry.version.bytes);
                 observer.reached(&entry.name, Point::Published);
             }
         }
+        if let Some(store) = store_ref {
+            store.publish_snapshot(store_updates);
+        }
+        drop(states);
+        drop(tx_locks);
         Ok(())
     }
 
     /** Apply one replicated delta frame idempotently and persist to `memory.bin` if durable. */
     pub(crate) fn apply_replicated_frame(&self, sequence: u64, frame_bytes: &[u8]) -> Result<bool> {
         let _gate = self.write_gate();
+        let _tx_lock = self.lock_tx_commit();
         let mut state = self.lock_commit();
         if state.sequence >= sequence {
             return Ok(false);
@@ -396,6 +554,9 @@ impl MemTable {
         let version = Arc::new(next);
         *self.locked() = Arc::clone(&version);
         state.sequence = sequence;
+        state.logical_seq += 1;
+        let logical_seq = state.logical_seq;
+        self.publish_store_snapshot(&version, logical_seq, sequence);
         self.publish_constraint_snapshot(&version);
         Ok(true)
     }
@@ -415,6 +576,7 @@ impl MemTable {
         let version = change.apply(&self.current())?;
         *self.locked() = Arc::new(version);
         state.sequence = commit;
+        state.logical_seq = commit;
         Ok(())
     }
 
@@ -449,6 +611,7 @@ impl MemTable {
         let version = change.apply(&self.current())?;
         *self.locked() = Arc::new(version);
         state.sequence = commit;
+        state.logical_seq = commit;
         Ok(())
     }
 
@@ -472,6 +635,7 @@ impl MemTable {
         *table.locked() = Arc::new(version);
         *table.commit.lock().unwrap_or_else(PoisonError::into_inner) = CommitState {
             sequence,
+            logical_seq: sequence,
             persistence: Some(persistence),
         };
         table
@@ -482,6 +646,7 @@ impl MemTable {
         *self.locked() = Arc::new(Version::default());
         *self.commit.lock().unwrap_or_else(PoisonError::into_inner) = CommitState {
             sequence: 0,
+            logical_seq: 0,
             persistence,
         };
         self.schemas
@@ -496,6 +661,8 @@ impl MemTable {
 #[derive(Default)]
 pub struct MemoryStore {
     tables: Mutex<HashMap<u128, Arc<MemTable>>>,
+    /** Atomically replaced on every single-table or multi-table commit for MVCC Snapshot Isolation. */
+    snapshot: RwLock<Arc<BTreeMap<u128, CommittedEntry>>>,
 }
 
 impl MemoryStore {
@@ -503,8 +670,41 @@ impl MemoryStore {
         self.tables.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub fn table(&self, table_id: u128) -> Arc<MemTable> {
-        Arc::clone(self.tables().entry(table_id).or_default())
+    /** Return an immutable MVCC snapshot of every committed Memory table in this database. */
+    pub fn snapshot(&self) -> Arc<BTreeMap<u128, CommittedEntry>> {
+        Arc::clone(&self.snapshot.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /** Atomically publish committed entries into the shared MVCC snapshot map. */
+    pub fn publish_snapshot(&self, updates: impl IntoIterator<Item = (u128, CommittedEntry)>) {
+        let mut guard = self
+            .snapshot
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut next = (**guard).clone();
+        for (uuid, entry) in updates {
+            next.insert(uuid, entry);
+        }
+        *guard = Arc::new(next);
+    }
+
+    /** Remove a retired table UUID from the shared MVCC snapshot map. */
+    pub fn remove_from_snapshot(&self, table_id: u128) {
+        let mut guard = self
+            .snapshot
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.contains_key(&table_id) {
+            let mut next = (**guard).clone();
+            next.remove(&table_id);
+            *guard = Arc::new(next);
+        }
+    }
+
+    pub fn table(self: &Arc<Self>, table_id: u128) -> Arc<MemTable> {
+        let table = Arc::clone(self.tables().entry(table_id).or_default());
+        table.set_store(table_id, Arc::clone(self));
+        table
     }
 
     /** Find an installed table without creating state for an obsolete group record. */
@@ -513,8 +713,25 @@ impl MemoryStore {
     }
 
     /** Install a fully recovered table before any statement can open it. */
-    pub fn install(&self, table_id: u128, table: MemTable) {
-        self.tables().insert(table_id, Arc::new(table));
+    pub fn install(self: &Arc<Self>, table_id: u128, table: MemTable) {
+        let shared = Arc::new(table);
+        shared.set_store(table_id, Arc::clone(self));
+        let entry = shared.committed_entry();
+        self.tables().insert(table_id, shared);
+        self.publish_snapshot([(table_id, entry)]);
+    }
+
+    /** Install a pre-built `Arc<MemTable>` created inside a committed transaction. */
+    pub fn install_arc(self: &Arc<Self>, table_id: u128, shared: Arc<MemTable>) {
+        shared.set_store(table_id, Arc::clone(self));
+        let entry = shared.committed_entry();
+        self.tables().insert(table_id, shared);
+        self.publish_snapshot([(table_id, entry)]);
+    }
+
+    /** Refresh `table_id`'s entry in the shared MVCC snapshot after startup recovery. */
+    pub fn sync_snapshot(&self, table_id: u128, table: &MemTable) {
+        self.publish_snapshot([(table_id, table.committed_entry())]);
     }
 
     /** Retire rows after earlier readers, preserving their pinned versions until then. */
@@ -527,6 +744,7 @@ impl MemoryStore {
             let _current = table.locked();
             table.gone.store(true, Ordering::Relaxed);
         }
+        self.remove_from_snapshot(table_id);
         let store = Arc::clone(self);
         pins.retire_after_readers(move || {
             let mut tables = store.tables();
@@ -542,7 +760,7 @@ impl MemoryStore {
     }
 
     /** Start a new catalog identity empty, with its optional persistence file already created. */
-    pub fn created(&self, table_id: u128, persistence: Option<Persistence>) {
+    pub fn created(self: &Arc<Self>, table_id: u128, persistence: Option<Persistence>) {
         let mut tables = self.tables();
         if tables
             .get(&table_id)
@@ -552,8 +770,10 @@ impl MemoryStore {
         }
         let table = Arc::clone(tables.entry(table_id).or_default());
         drop(tables);
+        table.set_store(table_id, Arc::clone(self));
         let _gate = table.write_gate();
         table.created(persistence);
+        self.publish_snapshot([(table_id, table.committed_entry())]);
     }
 }
 
@@ -563,7 +783,7 @@ mod tests {
 
     #[test]
     fn a_reader_keeps_the_version_it_took() {
-        let store = MemoryStore::default();
+        let store = Arc::new(MemoryStore::default());
         let table = store.table(7);
         let before = table.current();
         let (rows, after) = table

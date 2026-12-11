@@ -1519,8 +1519,8 @@ fn should_swap_join(j: &Join, env: Env<'_>) -> Result<bool> {
     ) {
         return Ok(false);
     }
-    if let (Some((left_rows, left_bytes)), Some((right_rows, right_bytes))) =
-        (join_cost(&j.left, env)?, join_cost(&j.right, env)?)
+    if let Some((left_rows, left_bytes)) = join_cost(&j.left, env)?
+        && let Some((right_rows, right_bytes)) = join_cost(&j.right, env)?
     {
         // Each retained row also contributes an address and a chain link.
         let cost = |rows: u64, bytes: u64| {
@@ -1551,10 +1551,10 @@ fn should_swap_join(j: &Join, env: Env<'_>) -> Result<bool> {
         }
         return Ok(cost(left_rows, left_bytes) < cost(right_rows, right_bytes));
     }
-    let (Some(left), Some(right)) = (
-        estimated_join_rows(&j.left, env)?,
-        estimated_join_rows(&j.right, env)?,
-    ) else {
+    let Some(left) = estimated_join_rows(&j.left, env)? else {
+        return Ok(false);
+    };
+    let Some(right) = estimated_join_rows(&j.right, env)? else {
         return Ok(false);
     };
     Ok(left < right)
@@ -5022,7 +5022,7 @@ impl RowCursor for HashJoinCursor<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use coordinator_catalog::{CatalogSnapshot, ColumnDef, StorageBinding, TableDef};
+    use coordinator_catalog::CatalogSnapshot;
     use coordinator_plan::Plan;
     use coordinator_storage::StorageSet;
     use coordinator_types::DatabaseId;
@@ -5089,27 +5089,18 @@ mod tests {
 
     #[test]
     fn outer_and_anti_block_join_decline_schemaless_children() {
-        let table = TableDef {
-            name: "t".to_string(),
-            columns: vec![ColumnDef::new("id", DataType::Int64)],
-            checks: Vec::new(),
-            constraints: Default::default(),
-            storage: StorageBinding::default(),
-        };
-        let catalog = CatalogSnapshot::single(DatabaseId::DEFAULT, vec![table]);
+        let catalog = CatalogSnapshot::single(DatabaseId::DEFAULT, vec![]);
         let session = coordinator_storage::StorageSession::new(
             Arc::new(coordinator_storage::EngineRegistry::new()),
             Arc::new(coordinator_files::MemFiles::new()),
         );
         let plan = test_plan();
         let env = Env::new(&catalog, StorageSet { session: &session }.view(), &plan);
-        let scan = PlanNode::SeqScan(coordinator_plan::SeqScan {
-            table: "t".to_string(),
-            db: DatabaseId::DEFAULT,
-            column_count: 1,
-            columns: None,
-            source: None,
-        });
+        let with_schema = PlanNode::Project {
+            input: Box::new(PlanNode::SingleRow),
+            exprs: vec![EvalExpr::Literal(Value::Int64(1))],
+            types: vec![DataType::Int64],
+        };
         let schemaless = PlanNode::RecursiveScan { column_count: 1 };
 
         for join_type in [
@@ -5118,26 +5109,31 @@ mod tests {
             JoinType::Full,
             JoinType::Anti,
         ] {
-            let join = Join {
-                join_type: join_type.clone(),
-                left: Box::new(schemaless.clone()),
-                right: Box::new(scan.clone()),
-                on: None,
-                strategy: JoinStrategy::Hash {
-                    left_keys: vec![EvalExpr::Column(0)],
-                    right_keys: vec![EvalExpr::Column(0)],
-                    key_types: vec![DataType::Int64],
-                    key_collations: vec![Collation::Binary],
-                },
-                left_width: 1,
-                right_width: 1,
-                left_fill: vec![Value::Null],
-                right_fill: vec![Value::Null],
-            };
-            assert!(
-                block_join(&join, env).expect("build ok").is_none(),
-                "{join_type:?} must fall back when a child has no upfront schema"
-            );
+            for (left, right) in [
+                (schemaless.clone(), with_schema.clone()),
+                (with_schema.clone(), schemaless.clone()),
+            ] {
+                let join = Join {
+                    join_type: join_type.clone(),
+                    left: Box::new(left),
+                    right: Box::new(right),
+                    on: None,
+                    strategy: JoinStrategy::Hash {
+                        left_keys: vec![EvalExpr::Column(0)],
+                        right_keys: vec![EvalExpr::Column(0)],
+                        key_types: vec![DataType::Int64],
+                        key_collations: vec![Collation::Binary],
+                    },
+                    left_width: 1,
+                    right_width: 1,
+                    left_fill: vec![Value::Null],
+                    right_fill: vec![Value::Null],
+                };
+                assert!(
+                    block_join(&join, env).expect("build ok").is_none(),
+                    "{join_type:?} must fall back when a child has no upfront schema"
+                );
+            }
         }
     }
 

@@ -590,13 +590,11 @@ pub(super) fn variant(planner: &Planner, from: &DataType, to: &DataType) -> Resu
                 && (discriminator.is_none() || to_def.members.len() > 1)
             {
                 let (to, null) = (to.clone(), planner.kind.or_null());
-                let fixed = matches!(from.base(), DataType::FixedString(_));
                 return Ok(Kernel::new(move |v| {
                     let Value::String(bytes) = &v else {
                         return Ok(Some(Value::Null));
                     };
-                    let text = if fixed { trim_padding(bytes) } else { bytes };
-                    match read_text(&to, text) {
+                    match read_text(&to, bytes) {
                         Ok(value) => Ok(Some(value)),
                         // A text no member reads is the Variant's default, NULL, as
                         // The engine's non-throwing reader inserts it.

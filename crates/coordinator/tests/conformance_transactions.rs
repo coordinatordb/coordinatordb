@@ -47,16 +47,20 @@ impl Drop for TempDir {
 }
 
 #[test]
-fn begin_transaction_and_start_transaction_are_not_supported() {
+fn begin_transaction_and_start_transaction_open_and_rollback_cleanly() {
     let mut db = seeded_t();
     for sql in [
+        "BEGIN",
         "BEGIN TRANSACTION",
         "START TRANSACTION",
         "begin transaction",
         "start  transaction",
     ] {
-        let err = assert_exec_error(&mut db, sql, ErrorCode::UnsupportedFeature);
-        assert_eq!(err.message(), "Transactions are not supported.", "{sql}");
+        exec(&mut db, sql);
+        assert!(db.in_transaction(), "{sql}");
+        assert_exec_error(&mut db, "BEGIN", ErrorCode::InvalidTransactionState);
+        exec(&mut db, "ROLLBACK");
+        assert!(!db.in_transaction(), "{sql}");
     }
 }
 
@@ -74,8 +78,8 @@ fn a_refused_statement_stops_its_batch() {
     let mut db = seeded_t();
     assert_exec_error(
         &mut db,
-        "BEGIN TRANSACTION; INSERT INTO t VALUES (3)",
-        ErrorCode::UnsupportedFeature,
+        "COMMIT; INSERT INTO t VALUES (3)",
+        ErrorCode::InvalidTransactionState,
     );
     assert_seed(&mut db);
 }

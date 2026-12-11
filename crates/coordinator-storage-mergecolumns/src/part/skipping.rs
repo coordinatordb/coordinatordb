@@ -270,7 +270,7 @@ pub(crate) fn load_vector(
     else {
         return Ok(None);
     };
-    if meta.invalid.binary_search(&ordinal).is_ok() {
+    if meta.invalid.binary_search(&ordinal).is_ok() || reader.is_index_block_invalid(def, ordinal) {
         return Ok(None);
     }
     let loaded = if let Some((cache, key)) = reader.cache_entry() {
@@ -316,7 +316,7 @@ pub(crate) fn load_text(
     else {
         return Ok(None);
     };
-    if meta.invalid.binary_search(&ordinal).is_ok() {
+    if meta.invalid.binary_search(&ordinal).is_ok() || reader.is_index_block_invalid(def, ordinal) {
         return Ok(None);
     }
     let loaded = if let Some((cache, key)) = reader.cache_entry() {
@@ -441,7 +441,9 @@ fn visit_index<T>(
         let block = granule / step;
         if previous != Some(block) {
             previous = Some(block);
-            summary = if meta.invalid.binary_search(&block).is_ok() {
+            summary = if meta.invalid.binary_search(&block).is_ok()
+                || reader.is_index_block_invalid(def, block)
+            {
                 None
             } else {
                 if window_start == u64::MAX

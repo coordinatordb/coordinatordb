@@ -486,15 +486,25 @@ fn temporal_casts_stay_within_target_bounds_and_variant_trims_fixed_string() {
         date32_caster.cast(Value::Int64(i64::MAX)).unwrap(),
         Value::Int64(crate::time::DATE32_MAX_DAY)
     );
-    // FixedString padding is trimmed before parsing into a Variant.
+    // FixedString casts into Variant preserve raw NUL padding when read as text.
+    assert_eq!(
+        cast(
+            "FixedString(4)",
+            "Variant(Int64, String)",
+            CastMode::Cast,
+            s("12\0\0"),
+        )
+        .unwrap(),
+        Value::Variant(Box::new((1, s("12\0\0"))))
+    );
     assert_eq!(
         cast(
             "FixedString(4)",
             "Variant(Int64, Float64)",
             CastMode::Cast,
-            s("12\0\0"),
+            s("1234"),
         )
         .unwrap(),
-        Value::Variant(Box::new((1, Value::Int64(12))))
+        Value::Variant(Box::new((1, Value::Int64(1234))))
     );
 }

@@ -27,12 +27,13 @@
 
 pub use coordinator_engine::{
     BootstrapCatalogExport, BootstrapTableInfo, ClientHistoryConfig, ClientInfo, ConnectionSource,
-    EngineConfig, INTERFACE_HTTP, INTERFACE_TCP, MAX_CLIENT_HISTORY_ENTRIES,
-    MIN_CLIENT_HISTORY_FLUSH_INTERVAL_MS, NodeSource, Privilege, QUERY_SETTINGS, QueryCancellation,
-    QueryId, QueryStream, ReplicationAdmin, ReplicationSource, ScheduledHandle, SelectAccess,
-    ServerContext, StatementPrefix, StreamBatch, StreamBlock, StreamMetadata, SystemConnection,
-    SystemNode, SystemReplicationStatus, format_options_with_settings, is_query_setting,
-    parse_query_setting, schedule_periodic, thread_id,
+    DistributedTableProvider, EngineConfig, INTERFACE_HTTP, INTERFACE_TCP,
+    MAX_CLIENT_HISTORY_ENTRIES, MIN_CLIENT_HISTORY_FLUSH_INTERVAL_MS, NodeSource, Privilege,
+    QUERY_SETTINGS, QueryCancellation, QueryId, QueryStream, ReplicationAdmin,
+    ReplicationBootstrapMode, ReplicationSource, ScheduledHandle, SelectAccess, ServerContext,
+    StatementPrefix, StreamBatch, StreamBlock, StreamMetadata, SystemConnection, SystemNode,
+    SystemReplicationStatus, format_options_with_settings, is_query_setting, parse_query_setting,
+    schedule_periodic, thread_id,
 };
 pub use coordinator_fileformat::options::{
     ArrowCompression, FormatOptions, MessagePackUuidFormat, ParquetCompression, RegexpValueFormat,
@@ -268,6 +269,31 @@ impl Connection {
     }
 
     /**
+     * Run SQL with a statement-scoped [`DistributedTableProvider`] so user base-table scans
+     * transparently stream from local and remote cluster shards.
+     */
+    pub fn query_with_distributed_provider(
+        &mut self,
+        sql: &str,
+        settings: &[coordinator_engine::Setting],
+        provider: std::sync::Arc<dyn DistributedTableProvider>,
+    ) -> Result<QueryResult> {
+        self.engine
+            .query_with_distributed_provider(sql, settings, provider)
+    }
+
+    /** Execute a validated statement prefix as a pull stream with a distributed table provider. */
+    pub fn query_stream_prefix_with_distributed_provider(
+        &mut self,
+        prefix: Option<StatementPrefix>,
+        read_only: bool,
+        provider: std::sync::Arc<dyn DistributedTableProvider>,
+    ) -> Result<Box<dyn QueryStream + '_>> {
+        self.engine
+            .query_stream_prefix_with_distributed_provider(prefix, read_only, provider)
+    }
+
+    /**
      * Execute one statement with default request settings and pull owned result batches.
      *
      * # Errors
@@ -470,5 +496,20 @@ impl Connection {
     /** Return whether a session-local temporary table or view named `name` exists. */
     pub fn has_temporary_object(&self, name: &str) -> bool {
         self.engine.has_temporary_object(name)
+    }
+
+    /** Return whether `db.name` resolves to a persistent `VIEW` in the current catalog snapshot. */
+    pub fn is_view(&self, db: &str, name: &str) -> bool {
+        self.engine.is_view(db, name)
+    }
+
+    /** Return whether this connection currently has an open explicit transaction (`Active` or `Aborted`). */
+    pub fn in_transaction(&self) -> bool {
+        self.engine.in_transaction()
+    }
+
+    /** Return whether this connection's current transaction is in the `Aborted` state. */
+    pub fn is_tx_aborted(&self) -> bool {
+        self.engine.is_tx_aborted()
     }
 }

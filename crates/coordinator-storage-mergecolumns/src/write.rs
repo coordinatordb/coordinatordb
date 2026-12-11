@@ -211,6 +211,22 @@ impl TableWrite {
         set.publish_insert(files, w.publish_to(), std::mem::take(&mut self.staged))
     }
 
+    /**
+     * Stage the rest of the buffer and return all unpublished parts for a transaction overlay
+     * without publishing them to `PartSet` yet.
+     */
+    pub fn finish_staged(
+        &mut self,
+        w: &TableWriter<'_>,
+        files: &dyn FileStore,
+    ) -> Result<Vec<NewPart>> {
+        if let Err(error) = self.write_block(w, files) {
+            self.abort(w, files);
+            return Err(error);
+        }
+        Ok(std::mem::take(&mut self.staged))
+    }
+
     /** The statement failed: drop its buffer and every part that was never published. */
     pub fn abort(&mut self, w: &TableWriter<'_>, files: &dyn FileStore) {
         self.buffered = 0;

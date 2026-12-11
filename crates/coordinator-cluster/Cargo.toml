@@ -12,3 +12,8 @@ coordinator-files = { path = "../coordinator-files" }
 coordinator-replication = { path = "../coordinator-replication" }
 coordinator-fileformat = { path = "../coordinator-fileformat" }
 coordinator-output = { path = "../coordinator-output" }
+coordinator-storage = { path = "../coordinator-storage" }
+coordinator-catalog = { path = "../coordinator-catalog" }
+coordinator-columns = { path = "../coordinator-columns" }
+coordinator-expr = { path = "../coordinator-expr" }
+coordinator-memory = { path = "../coordinator-memory" }

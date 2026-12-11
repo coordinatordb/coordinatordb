@@ -50,6 +50,8 @@ pub struct SqlEngine {
     pub(crate) replication_admin: Option<Arc<crate::context::SharedReplicationAdmin>>,
     /** Internal server session (`apply_replicated_ddl` / system logs): bypasses replica read-only guard and log emission. */
     pub(crate) bypass_replication_guards: bool,
+    /** Explicit multi-statement transaction state machine (`Idle` / `Active` / `Aborted`). */
+    pub(crate) tx: crate::tx::SessionTxState,
 }
 
 struct InputBatch {
@@ -205,6 +207,7 @@ impl SqlEngine {
             ..coordinator_exec::QuerySettings::default()
         };
         let mut rt = Runtime::with_config(crate::memory::server_memory(), request_defaults.clone());
+        rt.set_transaction_source(Some(crate::tx::TxRegistrySource::of(&*files)));
         if let Some(root) = &root {
             rt.set_spill_root(&coordinator_types::database_temp_dir(root, "tmp"));
         }
@@ -230,6 +233,7 @@ impl SqlEngine {
             block_private_url_networks: config.block_private_url_networks,
             replication_admin: None,
             bypass_replication_guards: false,
+            tx: crate::tx::SessionTxState::Idle,
         };
         engine.install_compilers();
         if root.is_none() {
@@ -258,6 +262,7 @@ impl SqlEngine {
         let repl_source: Arc<dyn coordinator_system::ReplicationSource> =
             shared.replication.clone();
         rt.set_replication_source(Some(repl_source));
+        rt.set_transaction_source(Some(crate::tx::TxRegistrySource::of(&*shared.files)));
         Ok(Self {
             catalog: Arc::clone(&shared.catalog),
             snapshot,
@@ -283,6 +288,7 @@ impl SqlEngine {
             block_private_url_networks: shared.block_private_url_networks,
             replication_admin: Some(Arc::clone(&shared.replication_admin)),
             bypass_replication_guards: false,
+            tx: crate::tx::SessionTxState::Idle,
         })
     }
 
@@ -303,9 +309,10 @@ impl SqlEngine {
             .unwrap_or(DatabaseId::DEFAULT);
         let current_name: Arc<str> = Arc::from("default");
         let snapshot = snapshot.in_database(current, Arc::clone(&current_name));
-        let session = StorageSession::new(Arc::clone(&registry), files);
+        let session = StorageSession::new(Arc::clone(&registry), Arc::clone(&files));
         let request_defaults = coordinator_exec::QuerySettings::default();
-        let rt = Runtime::with_config(crate::memory::server_memory(), request_defaults.clone());
+        let mut rt = Runtime::with_config(crate::memory::server_memory(), request_defaults.clone());
+        rt.set_transaction_source(Some(crate::tx::TxRegistrySource::of(&*files)));
         let engine = Self {
             catalog,
             snapshot,
@@ -328,6 +335,7 @@ impl SqlEngine {
             block_private_url_networks: true,
             replication_admin: None,
             bypass_replication_guards: true,
+            tx: crate::tx::SessionTxState::Idle,
         };
         engine.install_compilers();
         Ok(engine)
@@ -362,7 +370,16 @@ impl SqlEngine {
     }
 
     pub(crate) fn refresh_snapshot(&mut self) {
-        let snapshot = self.catalog.snapshot(self.current, &self.temporary);
+        let snapshot = if let Some(overlay) = self.tx.overlay() {
+            overlay.snapshot(
+                &self.catalog,
+                self.current,
+                Some(Arc::clone(&self.current_name)),
+                &self.temporary,
+            )
+        } else {
+            self.catalog.snapshot(self.current, &self.temporary)
+        };
         if let Some(database) = snapshot.resolve_database(&self.current_name) {
             self.current = database;
         }
@@ -495,11 +512,20 @@ impl SqlEngine {
             self.overridden_settings
                 .extend(changes.iter().map(|setting| setting.name.clone()));
         }
+        if ran.is_err() {
+            self.tx.mark_aborted(self.session.files());
+        }
         self.session.abort_statement();
-        self.settle_maintenance();
+        if !self.tx.is_active() {
+            self.settle_maintenance();
+        }
         self.session.end_statement();
         self.session.unpin_snapshot();
-        let cleanup = self.catalog.collect_dropped();
+        let cleanup = if self.tx.is_active() {
+            Ok(false)
+        } else {
+            self.catalog.collect_dropped()
+        };
         let result = ran?;
         cleanup?;
         Ok(result)
@@ -519,6 +545,7 @@ impl SqlEngine {
         }
         let statement = &ast.statements[0];
         let source = &ast.statement_sources[0];
+        self.tx_check_allowed(statement)?;
         self.check_replication_writable(statement)?;
         let session_settings = self.rt.query_settings().clone();
         let request_settings = crate::settings::with_settings(session_settings.clone(), settings)?;
@@ -532,6 +559,9 @@ impl SqlEngine {
         let ran = self.run_with_statement_settings(statement, source, settings, |engine| {
             engine.run_statement_with_finish(statement, source, finish)
         });
+        if ran.is_err() {
+            self.tx.mark_aborted(self.session.files());
+        }
         if ran.is_err() || finish {
             self.rt.finish_batch_query();
         }
@@ -540,11 +570,17 @@ impl SqlEngine {
         }
         if ran.is_err() || finish {
             self.session.abort_statement();
-            self.settle_maintenance();
+            if !self.tx.is_active() {
+                self.settle_maintenance();
+            }
             self.session.end_statement();
         }
         self.session.unpin_snapshot();
-        let cleanup = self.catalog.collect_dropped();
+        let cleanup = if self.tx.is_active() {
+            Ok(false)
+        } else {
+            self.catalog.collect_dropped()
+        };
         let result = ran?;
         cleanup?;
         Ok(result.unwrap_or_else(|| QueryResult {
@@ -760,6 +796,7 @@ impl SqlEngine {
                 ));
             }
         }
+        self.tx_check_allowed(statement)?;
         self.check_replication_writable(statement)?;
         let session_settings = self.rt.query_settings().clone();
         let request_settings = crate::settings::with_settings(session_settings.clone(), settings)?;
@@ -861,6 +898,18 @@ impl SqlEngine {
             }
             if batch.plan.mutates && finish {
                 engine.session.finish_statement()?;
+                if engine.tx.is_active() {
+                    if let coordinator_sql::Statement::Insert(ins) = statement
+                        && let Ok(db) = engine.alter_target_db(&ins.table)
+                        && let Ok(Some(def)) = engine
+                            .snapshot
+                            .table_in(db, &ins.table.name)
+                            .map(|o| o.cloned())
+                    {
+                        engine.note_tx_dml(db, &def);
+                    }
+                    engine.sync_tx_registry();
+                }
             }
             Ok(Some(QueryResult {
                 columns: batch.plan.result_columns.clone(),
@@ -874,14 +923,23 @@ impl SqlEngine {
         if ran.is_ok() && !finish {
             self.input_batch = batch;
         }
+        if ran.is_err() {
+            self.tx.mark_aborted(self.session.files());
+        }
         if ran.is_err() || finish {
             self.rt.finish_batch_query();
             self.session.abort_statement();
-            self.settle_maintenance();
+            if !self.tx.is_active() {
+                self.settle_maintenance();
+            }
             self.session.end_statement();
         }
         self.session.unpin_snapshot();
-        let cleanup = self.catalog.collect_dropped();
+        let cleanup = if self.tx.is_active() {
+            Ok(false)
+        } else {
+            self.catalog.collect_dropped()
+        };
         let result = ran?;
         cleanup?;
         Ok(result.unwrap_or_else(|| QueryResult {
@@ -908,6 +966,7 @@ impl SqlEngine {
         let result = self.session.finish_statement();
         self.rt.finish_batch_query();
         if result.is_ok()
+            && !self.tx.is_active()
             && !coordinator_files::QueryIo::current().is_some_and(|io| io.suppress_replication())
             && let Some(admin) = self.replication_admin.as_ref().and_then(|a| a.upgrade())
             && let Some(sink) =
@@ -918,8 +977,15 @@ impl SqlEngine {
                 admin.wait_semi_sync(head_lsn)?;
             }
         }
+        if result.is_err() {
+            self.tx.mark_aborted(self.session.files());
+        } else if self.tx.is_active() {
+            self.sync_tx_registry();
+        }
         self.session.abort_statement();
-        self.settle_maintenance();
+        if !self.tx.is_active() {
+            self.settle_maintenance();
+        }
         self.session.end_statement();
         self.session.unpin_snapshot();
         result
@@ -996,6 +1062,7 @@ impl SqlEngine {
         database: Option<&str>,
         access: Arc<dyn SelectAccess>,
     ) -> Result<()> {
+        self.rollback_active_tx();
         self.session.abort_statement();
         self.session.end_statement();
         self.session.unpin_snapshot();
@@ -1019,6 +1086,7 @@ impl SqlEngine {
 
 impl Drop for SqlEngine {
     fn drop(&mut self) {
+        self.rollback_active_tx();
         if let Some(logs) = self.system_logs.take() {
             logs.release_owner(&self.catalog, self.session.shared_files(), &self.registry);
         }
@@ -1090,6 +1158,47 @@ impl Engine for SqlEngine {
                 rows: Vec::new(),
             })
         })
+    }
+
+    fn query_with_distributed_provider(
+        &mut self,
+        sql: &str,
+        settings: &[coordinator_sql::Setting],
+        provider: Arc<dyn coordinator_storage::DistributedTableProvider>,
+    ) -> Result<QueryResult> {
+        struct ProviderGuard<'a>(&'a mut SqlEngine);
+        impl Drop for ProviderGuard<'_> {
+            fn drop(&mut self) {
+                self.0.session.set_distributed_provider(None);
+            }
+        }
+        self.session.set_distributed_provider(Some(provider));
+        let guard = ProviderGuard(self);
+        guard
+            .0
+            .run_program_with_settings(sql, settings)
+            .map(|result| {
+                result.unwrap_or_else(|| QueryResult {
+                    columns: Vec::new(),
+                    types: Vec::new(),
+                    rows: Vec::new(),
+                })
+            })
+    }
+
+    fn query_stream_prefix_with_distributed_provider<'a>(
+        &'a mut self,
+        prefix: Option<StatementPrefix>,
+        read_only: bool,
+        provider: Arc<dyn coordinator_storage::DistributedTableProvider>,
+    ) -> Result<Box<dyn crate::QueryStream + 'a>> {
+        SqlEngine::query_stream_prefix_with_distributed_provider(
+            self,
+            prefix,
+            &[],
+            read_only,
+            provider,
+        )
     }
 
     fn query_stream_with_settings<'a>(
@@ -1212,5 +1321,21 @@ impl Engine for SqlEngine {
 
     fn has_temporary_object(&self, name: &str) -> bool {
         self.temporary.contains_object(name)
+    }
+
+    fn is_view(&self, db: &str, name: &str) -> bool {
+        let snapshot = self.catalog.snapshot(self.current, &self.temporary);
+        let Ok(Some(db_id)) = snapshot.db_of_schema(db) else {
+            return false;
+        };
+        matches!(snapshot.view_in(db_id, name), Ok(Some(_)))
+    }
+
+    fn in_transaction(&self) -> bool {
+        SqlEngine::in_transaction(self)
+    }
+
+    fn is_tx_aborted(&self) -> bool {
+        SqlEngine::is_tx_aborted(self)
     }
 }

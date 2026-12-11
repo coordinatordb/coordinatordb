@@ -167,6 +167,28 @@ impl EngineRegistry {
     }
 
     /**
+     * Find the registered engine implementing the requested replication bootstrap mode.
+     *
+     * # Errors
+     *
+     * `UNSUPPORTED_FEATURE` when no registered engine supports `mode`.
+     */
+    pub fn engine_with_bootstrap_mode(
+        &self,
+        mode: crate::ReplicationBootstrapMode,
+    ) -> Result<&Arc<dyn StorageEngine>> {
+        self.engines
+            .iter()
+            .find(|engine| engine.replication_bootstrap_mode() == mode)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::UnsupportedFeature,
+                    format!("no registered storage engine supports replication mode {mode:?}"),
+                )
+            })
+    }
+
+    /**
      * The binding a table of `engine` records: its name and what it can do, with no
      * table id and no storage clause.
      */

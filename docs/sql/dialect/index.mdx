@@ -27,7 +27,7 @@ CoordinatorDB implements a strongly typed, columnar SQL dialect built for analyt
 | Static typing and nullability | Columns are non-nullable unless declared with `Nullable(T)` or `NULL`. Expressions are statically typed at bind time; incompatible types raise errors during planning. |
 | Temporary tables | Requires the full keyword `TEMPORARY` (`CREATE TEMPORARY TABLE`, `DROP TEMPORARY TABLE`, `SHOW TEMPORARY TABLES`). Temporary tables default to the `Memory` engine and are session-local. Temporary views are not supported. |
 | Compound `ORDER BY` / `LIMIT` | `ORDER BY` and `LIMIT` attach to the individual `SELECT` arm they follow. To sort or limit the combined result of a set operation, wrap it in a subquery: `SELECT * FROM (a UNION ALL b) ORDER BY x`. |
-| No multi-statement transactions | Every statement autocommits. `BEGIN TRANSACTION` and `START TRANSACTION` return `UNSUPPORTED_FEATURE`; `COMMIT` and `ROLLBACK` return `INVALID_TRANSACTION_STATE`. |
+| Multi-statement transactions | Autocommit by default; explicit `BEGIN` / `START TRANSACTION`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `ROLLBACK TO`, `RELEASE`, and `SET TRANSACTION` run under MVCC Snapshot Isolation with transactional DDL and First-Committer-Wins (`TRANSACTION_CONFLICT`). |
 | No physical-to-logical sort guarantee | A `MergeColumns` table's `ORDER BY` sorting key does not guarantee `SELECT` output order. Write an explicit `ORDER BY` whenever output order matters. |
 | Collation placement | `COLLATE 'locale'` works only on `ORDER BY` terms, not on column definitions or index keys. |
 | Query parameters | SQL bind parameter placeholders (`?`, `:name`, `@name`) are not supported by the SQL lexer. |

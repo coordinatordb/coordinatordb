@@ -9,6 +9,7 @@ mod lock;
 mod mem;
 mod recovery;
 mod store;
+mod tx_log;
 
 pub use caches::StoreCaches;
 pub use config::{DiskConfig, StorageConfig, VolumeConfig};
@@ -25,3 +26,6 @@ pub use lock::{DirectoryLock, LOCK_FILE_NAME};
 pub use mem::MemFiles;
 pub use recovery::{RecoveryFiles, RecoveryJournal, restore_groups};
 pub use store::{DiskSpace, FileStore, QueryIo, QueryIoScope, StoragePolicyInfo, StoreFile};
+pub use tx_log::{
+    RamPublishGuard, SnapshotLsnGuard, TX_COMMIT_LOG_PATH, TxCommitLog, checksum_crc32c,
+};

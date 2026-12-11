@@ -51,7 +51,7 @@ Only two URL query parameters are accepted on `/`:
 
 Unknown or repeated query parameters return `400 Bad Request` (`INVALID_ARGUMENT`).
 
-Every HTTP SQL request executes a single statement. Submitting multiple semicolon-separated statements returns `400 Bad Request` (`SYNTAX_ERROR`: `Multi-statements are not allowed`).
+By default, each HTTP SQL request executes a single statement; submitting unrelated semicolon-separated statements returns `400 Bad Request` (`SYNTAX_ERROR`: `Multi-statements are not allowed`). Self-contained transactions starting with `BEGIN` or `START TRANSACTION` (`BEGIN; ...; COMMIT;`) are supported inside a single `POST` request; an uncommitted HTTP transaction or bare `BEGIN` is rolled back automatically and returns `400 Bad Request` (`INVALID_TRANSACTION_STATE`).
 
 ### `GET` read-only enforcement
 
@@ -139,6 +139,7 @@ CoordinatorDB::Exception [code=1002 name=UNKNOWN_TABLE]: Unknown table nope
 | `401 Unauthorized` | `AUTHENTICATION_REQUIRED`, `AUTHENTICATION_FAILED` (includes `WWW-Authenticate: Basic realm="CoordinatorDB"`), or missing/expired Playground session cookie. |
 | `403 Forbidden` | `READ_ONLY` (write or DDL over `GET`), `ACCESS_DENIED` (missing table or role privilege). |
 | `404 Not Found` | Unknown paths, `/play/*` routes when `<http><playground><enabled>false</enabled></playground></http>`, or `DELETE /play/session/{id}` for a session that does not exist or belongs to another user. |
+| `409 Conflict` | `TRANSACTION_CONFLICT` (`1110`): a transaction failed at `COMMIT` due to a concurrent conflicting commit. |
 | `500 Internal Server Error` | `IO_ERROR`, `INTERNAL_ERROR`. |
 | `503 Service Unavailable` | `TOO_MANY_CONNECTIONS` (`max_clients`), `TOO_MANY_QUERIES` (`max_running_queries`). |
 | `504 Gateway Timeout` | `TIMEOUT_EXCEEDED` (`max_query_time`). |

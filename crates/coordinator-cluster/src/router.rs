@@ -9,11 +9,11 @@
 
 use crate::merge::MergePlan;
 use coordinator_sql::{
-    CreateTableBody, DropKind, Expr, FunctionArgs, InRhs, InsertSource, JoinTree, QualifiedName,
-    ResultColumn, Select, SelectBody, SelectCore, Statement, TableFunctionArg, TableOrSubquery,
-    parse,
+    CompoundOp, CreateTable, CreateTableBody, DropKind, Expr, FunctionArgs, InRhs, InsertSource,
+    JoinTree, Layout, QualifiedName, ResultColumn, Select, SelectBody, SelectCore, Statement,
+    TableFunctionArg, TableOrSubquery, format_select, parse,
 };
-use coordinator_types::{Error, ErrorCode, Result};
+use coordinator_types::Result;
 
 /** What cache entries on remote peers should be invalidated after a DDL statement. */
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +21,15 @@ pub(crate) enum CacheInvalidation {
     None,
     Database(String),
     Table(String, String),
+}
+
+/** One arm of a Level-1 fast-path `UNION ALL` query. */
+#[derive(Debug, Clone)]
+pub(crate) enum UnionAllBranch {
+    /** Arm touches only local/system/temporary tables or literals. */
+    Local(String),
+    /** Arm is a single-table scatter-merge query. */
+    Scatter(MergePlan),
 }
 
 /** How one SQL statement should execute when `<cluster>` is configured. */
@@ -48,8 +57,27 @@ pub(crate) enum RoutePlan {
         columns: Option<Vec<String>>,
         source_select: Box<Select>,
     },
-    /** Scatter a rewritten `SELECT` to local + all peers and merge the partial results. */
+    /**
+     * `CREATE TABLE target AS SELECT ...` over distributed tables: evaluate `source_select`,
+     * broadcast the inferred `CREATE TABLE` DDL to all peers, and insert rows via placement.
+     */
+    CreateTableAsSelect {
+        db: String,
+        table: String,
+        create_table: Box<CreateTable>,
+        source_select: Box<Select>,
+    },
+    /** Level-1 fast path: scatter a rewritten `SELECT` to local + all peers and merge partials. */
     SelectScatter(MergePlan),
+    /** Level-1 fast path: run each `UNION ALL` arm with pushdown and concatenate matching schemas. */
+    SelectUnionAll(Vec<UnionAllBranch>),
+    /**
+     * Level-2 full distributed SQL path: run the statement on the local vectorized engine
+     * with `DistributedTableProvider` streaming base-table scans from local + remote shards.
+     * Supports `JOIN`, CTEs (`WITH` / `WITH RECURSIVE`), subqueries, `HAVING`, window
+     * functions, compound `SELECT` (`UNION`/`INTERSECT`/`EXCEPT`), `VIEW`s, and all aggregates.
+     */
+    SelectDistributed,
 }
 
 /** Whether `db` is a strictly local system database that is never distributed. */
@@ -79,22 +107,26 @@ fn is_local_object(
 /**
  * Classify a parsed [`Statement`] for peer execution.
  *
- * # Errors
- *
- * Returns [`ErrorCode::UnsupportedFeature`] when a distributed `SELECT` or
- * `CREATE TABLE ... AS SELECT` uses a cross-node feature not supported in peer mode.
+ * `is_temp` identifies session-local temporary tables/views; `is_view` identifies
+ * persistent `VIEW` objects in `(db, name)` so views over sharded tables always route
+ * through Level-2 distributed execution rather than single-table scatter-merge.
  */
 pub(crate) fn classify_statement(
     stmt: &Statement,
     current_db: &str,
     is_temp: impl Fn(&str) -> bool,
+    is_view: impl Fn(&str, &str) -> bool,
 ) -> Result<RoutePlan> {
     match stmt {
         Statement::UseDatabase(_)
         | Statement::Set(_)
-        | Statement::Begin
+        | Statement::Begin { .. }
         | Statement::Commit
         | Statement::Rollback
+        | Statement::Savepoint(_)
+        | Statement::RollbackToSavepoint(_)
+        | Statement::ReleaseSavepoint(_)
+        | Statement::SetTransaction { .. }
         | Statement::Explain(_)
         | Statement::ShowTables(_)
         | Statement::ShowDatabases(_)
@@ -130,10 +162,13 @@ pub(crate) fn classify_statement(
             }
             if let CreateTableBody::AsSelect(select) = &ct.body {
                 if select_references_user_table(select, current_db, &is_temp) {
-                    return Err(Error::new(
-                        ErrorCode::UnsupportedFeature,
-                        "CREATE TABLE ... AS SELECT over distributed peer tables is not supported yet",
-                    ));
+                    let (db, table) = resolve_table(&ct.name, current_db);
+                    return Ok(RoutePlan::CreateTableAsSelect {
+                        db,
+                        table,
+                        create_table: ct.clone(),
+                        source_select: select.clone(),
+                    });
                 }
                 // Local-only source (e.g. `numbers()`): execute once locally to avoid duplicating rows.
                 return Ok(RoutePlan::LocalOnly);
@@ -270,8 +305,18 @@ pub(crate) fn classify_statement(
             if !select_references_user_table(select, current_db, &is_temp) {
                 return Ok(RoutePlan::LocalOnly);
             }
-            let plan = MergePlan::plan(select)?;
-            Ok(RoutePlan::SelectScatter(plan))
+            // Views can contain joins, aggregates, or subqueries over sharded tables: expand
+            // them through Level-2 distributed execution so semantics always match single-node.
+            if select_references_view(select, current_db, &is_temp, &is_view) {
+                return Ok(RoutePlan::SelectDistributed);
+            }
+            if let Some(branches) = try_plan_union_all(select, current_db, &is_temp)? {
+                return Ok(RoutePlan::SelectUnionAll(branches));
+            }
+            match MergePlan::try_plan(select)? {
+                Some(plan) => Ok(RoutePlan::SelectScatter(plan)),
+                None => Ok(RoutePlan::SelectDistributed),
+            }
         }
     }
 }
@@ -567,15 +612,193 @@ fn expr_references_user_table(
     }
 }
 
+/**
+ * When `select` is a flat `UNION ALL` tree (with no outer `WITH`) where every arm can be
+ * executed via Level-1 fast path (either local-only or single-table scatter-merge), return
+ * the ordered arms; otherwise return `None` so the query runs via Level-2 `SelectDistributed`.
+ */
+fn try_plan_union_all(
+    select: &Select,
+    current_db: &str,
+    is_temp: &impl Fn(&str) -> bool,
+) -> Result<Option<Vec<UnionAllBranch>>> {
+    if select.with.is_some() {
+        return Ok(None);
+    }
+    let SelectBody::Compound { .. } = &select.body else {
+        return Ok(None);
+    };
+    let mut arms = Vec::new();
+    if !collect_union_all_arms(&select.body, &mut arms) {
+        return Ok(None);
+    }
+    let mut branches = Vec::with_capacity(arms.len());
+    for core in arms {
+        let arm_select = Select {
+            with: None,
+            body: SelectBody::Select(core.clone()),
+            settings: select.settings.clone(),
+        };
+        if !select_references_user_table(&arm_select, current_db, is_temp) {
+            branches.push(UnionAllBranch::Local(format_select(
+                &arm_select,
+                Layout::OneLine,
+            )));
+        } else if let Some(plan) = MergePlan::try_plan(&arm_select)? {
+            branches.push(UnionAllBranch::Scatter(plan));
+        } else {
+            return Ok(None);
+        }
+    }
+    Ok(Some(branches))
+}
+
+fn collect_union_all_arms<'a>(body: &'a SelectBody, out: &mut Vec<&'a SelectCore>) -> bool {
+    match body {
+        SelectBody::Select(core) => {
+            out.push(core);
+            true
+        }
+        SelectBody::Compound {
+            op: CompoundOp::UnionAll,
+            left,
+            right,
+        } => collect_union_all_arms(left, out) && collect_union_all_arms(right, out),
+        SelectBody::Compound { .. } | SelectBody::Paren(_) => false,
+    }
+}
+
+/** Whether `select` directly references any persistent `VIEW` in `is_view`. */
+fn select_references_view(
+    select: &Select,
+    current_db: &str,
+    is_temp: &impl Fn(&str) -> bool,
+    is_view: &impl Fn(&str, &str) -> bool,
+) -> bool {
+    let mut cte_names: Vec<String> = Vec::new();
+    if let Some(with) = &select.with {
+        for cte in &with.ctes {
+            if with.recursive {
+                cte_names.push(cte.name.to_ascii_lowercase());
+            }
+            if select_references_view_with_ctes(
+                &cte.select,
+                current_db,
+                is_temp,
+                is_view,
+                &cte_names,
+            ) {
+                return true;
+            }
+            if !with.recursive {
+                cte_names.push(cte.name.to_ascii_lowercase());
+            }
+        }
+    }
+    body_references_view(&select.body, current_db, is_temp, is_view, &cte_names)
+}
+
+fn select_references_view_with_ctes(
+    select: &Select,
+    current_db: &str,
+    is_temp: &impl Fn(&str) -> bool,
+    is_view: &impl Fn(&str, &str) -> bool,
+    outer_ctes: &[String],
+) -> bool {
+    let mut ctes = outer_ctes.to_vec();
+    if let Some(with) = &select.with {
+        for cte in &with.ctes {
+            if with.recursive {
+                ctes.push(cte.name.to_ascii_lowercase());
+            }
+            if select_references_view_with_ctes(&cte.select, current_db, is_temp, is_view, &ctes) {
+                return true;
+            }
+            if !with.recursive {
+                ctes.push(cte.name.to_ascii_lowercase());
+            }
+        }
+    }
+    body_references_view(&select.body, current_db, is_temp, is_view, &ctes)
+}
+
+fn body_references_view(
+    body: &SelectBody,
+    current_db: &str,
+    is_temp: &impl Fn(&str) -> bool,
+    is_view: &impl Fn(&str, &str) -> bool,
+    ctes: &[String],
+) -> bool {
+    match body {
+        SelectBody::Select(SelectCore::Query {
+            from: Some(tree), ..
+        }) => join_tree_references_view(tree, current_db, is_temp, is_view, ctes),
+        SelectBody::Select(_) => false,
+        SelectBody::Paren(inner) => {
+            select_references_view_with_ctes(inner, current_db, is_temp, is_view, ctes)
+        }
+        SelectBody::Compound { left, right, .. } => {
+            body_references_view(left, current_db, is_temp, is_view, ctes)
+                || body_references_view(right, current_db, is_temp, is_view, ctes)
+        }
+    }
+}
+
+fn join_tree_references_view(
+    tree: &JoinTree,
+    current_db: &str,
+    is_temp: &impl Fn(&str) -> bool,
+    is_view: &impl Fn(&str, &str) -> bool,
+    ctes: &[String],
+) -> bool {
+    match tree {
+        JoinTree::Table(src) => source_references_view(src, current_db, is_temp, is_view, ctes),
+        JoinTree::Join { left, right, .. } => {
+            join_tree_references_view(left, current_db, is_temp, is_view, ctes)
+                || source_references_view(right, current_db, is_temp, is_view, ctes)
+        }
+    }
+}
+
+fn source_references_view(
+    src: &TableOrSubquery,
+    current_db: &str,
+    is_temp: &impl Fn(&str) -> bool,
+    is_view: &impl Fn(&str, &str) -> bool,
+    ctes: &[String],
+) -> bool {
+    match src {
+        TableOrSubquery::Table { name, .. } => {
+            if name.schema.is_none()
+                && (ctes.iter().any(|c| c.eq_ignore_ascii_case(&name.name)) || is_temp(&name.name))
+            {
+                return false;
+            }
+            let (db, table) = resolve_table(name, current_db);
+            !is_system_database(&db) && is_view(&db, &table)
+        }
+        TableOrSubquery::Subquery { select, .. } => {
+            select_references_view_with_ctes(select, current_db, is_temp, is_view, ctes)
+        }
+        TableOrSubquery::Join(tree) => {
+            join_tree_references_view(tree, current_db, is_temp, is_view, ctes)
+        }
+        TableOrSubquery::TableFunction { .. } => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn classify(sql: &str, db: &str, temp: &str) -> Result<RoutePlan> {
         let ast = parse(sql)?;
-        classify_statement(&ast.statements[0], db, |name| {
-            name.eq_ignore_ascii_case(temp)
-        })
+        classify_statement(
+            &ast.statements[0],
+            db,
+            |name| name.eq_ignore_ascii_case(temp),
+            |_, _| false,
+        )
     }
 
     #[test]
@@ -631,6 +854,69 @@ mod tests {
         assert!(matches!(
             classify("SELECT id FROM docs ORDER BY id LIMIT 5", "analytics", "").unwrap(),
             RoutePlan::SelectScatter(_)
+        ));
+        // Complex distributed queries route to Level-2 SelectDistributed instead of failing.
+        for sql in [
+            "SELECT a.id, b.id FROM docs a JOIN meta b ON a.id = b.id",
+            "WITH c AS (SELECT id FROM docs) SELECT * FROM c",
+            "WITH RECURSIVE r AS (SELECT id, parent_id FROM docs WHERE parent_id = 0 UNION ALL SELECT d.id, d.parent_id FROM docs d JOIN r ON d.parent_id = r.id) SELECT * FROM r",
+            "SELECT id, row_number() OVER (ORDER BY id) FROM docs",
+            "SELECT * FROM (SELECT id FROM docs) s",
+            "SELECT id FROM docs WHERE id IN (SELECT id FROM meta)",
+            "SELECT id FROM docs INTERSECT SELECT id FROM meta",
+            "SELECT id FROM docs EXCEPT SELECT id FROM meta",
+            "SELECT id FROM docs UNION DISTINCT SELECT id FROM meta",
+            "SELECT uniq_exact(id) FROM docs",
+        ] {
+            assert!(
+                matches!(
+                    classify(sql, "analytics", "").unwrap(),
+                    RoutePlan::SelectDistributed
+                ),
+                "expected SelectDistributed for {sql}"
+            );
+        }
+        // Simple UNION ALL over single-table arms uses fast-path SelectUnionAll.
+        assert!(matches!(
+            classify(
+                "SELECT id FROM docs UNION ALL SELECT id FROM meta",
+                "analytics",
+                ""
+            )
+            .unwrap(),
+            RoutePlan::SelectUnionAll(ref arms) if arms.len() == 2
+        ));
+        // Simple algebraic HAVING stays on Level-1 SelectScatter.
+        assert!(matches!(
+            classify(
+                "SELECT k, count() FROM docs GROUP BY k HAVING count() > 1",
+                "analytics",
+                ""
+            )
+            .unwrap(),
+            RoutePlan::SelectScatter(_)
+        ));
+        // CTAS over distributed tables routes to CreateTableAsSelect.
+        assert!(matches!(
+            classify(
+                "CREATE TABLE summary AS SELECT id FROM docs",
+                "analytics",
+                ""
+            )
+            .unwrap(),
+            RoutePlan::CreateTableAsSelect { .. }
+        ));
+        // Views always expand through Level-2 SelectDistributed.
+        let view_ast = parse("SELECT * FROM v_summary").unwrap();
+        assert!(matches!(
+            classify_statement(
+                &view_ast.statements[0],
+                "analytics",
+                |_| false,
+                |db, name| db == "analytics" && name == "v_summary"
+            )
+            .unwrap(),
+            RoutePlan::SelectDistributed
         ));
     }
 

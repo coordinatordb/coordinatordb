@@ -11,11 +11,12 @@ pub use skipping::{
     IndexFilter, LiteralKeyRange, SkipCompiler, SkipCompilerSlot, SkipPredicate, SkipProgram,
 };
 mod table;
+mod tx;
 
 pub use ctx::{ReadCtx, WriteCtx};
 pub use engine::{
-    EngineState, IndexKind, StorageEngine, invalid_setting_value, no_arguments, readonly_setting,
-    setting_constraint, unknown_setting,
+    EngineState, IndexKind, ReplicationBootstrapMode, StorageEngine, invalid_setting_value,
+    no_arguments, readonly_setting, setting_constraint, unknown_setting,
 };
 pub use maintenance::{Cancel, MaintenanceBudget, MaintenanceTask, Ran};
 pub use mutation::{
@@ -28,10 +29,12 @@ pub use registry::EngineRegistry;
 pub use session::StorageSession;
 pub use set::{StorageSet, StorageTarget, StorageView};
 pub use table::{
-    AddressedRows, ColumnSizes, Extremum, IndexPruning, JoinKeyStats, KeyPrefix, KeyRange,
-    OnReadCounts, OwnedTextScan, OwnedVectorScan, PartInfo, PartSizes, ProjectionBatch,
-    ProjectionGroups, ProjectionRange, QBitScan, RankTraversal, RankVisitor, RankedScan,
-    RowAddress, ScanCursor, ScanMorsels, ScanRequest, StatsRequest, StorageTable, TableStats,
-    TextScan, TtlPartInfo, TtlRangeInfo, VectorAddress, VectorCandidate, VectorCandidateCursor,
-    VectorMaterialization, VectorScan, VectorScanMorsels, supports_join_key_stats,
+    AddressedRows, ColumnSizes, DistributedTableProvider, Extremum, IndexPruning, JoinKeyStats,
+    KeyPrefix, KeyRange, OnReadCounts, OwnedTextScan, OwnedVectorScan, PartInfo, PartSizes,
+    ProjectionBatch, ProjectionGroups, ProjectionRange, QBitScan, RankTraversal, RankVisitor,
+    RankedScan, RowAddress, ScanCursor, ScanMorsels, ScanRequest, StatsRequest, StorageTable,
+    TableStats, TextScan, TtlPartInfo, TtlRangeInfo, VectorAddress, VectorCandidate,
+    VectorCandidateCursor, VectorMaterialization, VectorScan, VectorScanMorsels,
+    supports_join_key_stats,
 };
+pub use tx::{ActiveTxRecord, OwnedLock, OwnedLockGuard, PreparedEngineTx, TxRegistry};

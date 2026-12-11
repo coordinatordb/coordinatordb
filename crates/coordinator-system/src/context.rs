@@ -288,6 +288,37 @@ pub struct SystemReplicationStatus {
     pub last_error: String,
 }
 
+/** One active explicit transaction exposed by `system.transactions`. */
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SystemTransaction {
+    /** Unique monotonic transaction identifier. */
+    pub tx_id: u64,
+    /** Authenticated user owning the transaction. */
+    pub user: String,
+    /** Current database of the session running the transaction. */
+    pub database: String,
+    /** Transaction state: `active`, `aborted`, or `committing`. */
+    pub state: String,
+    /** Access mode: `READ WRITE` or `READ ONLY`. */
+    pub mode: String,
+    /** Unix timestamp in seconds when the transaction started. */
+    pub started_at: u64,
+    /** Elapsed wall-clock seconds since the transaction started. */
+    pub elapsed_seconds: f64,
+    /** MVCC snapshot sequence number pinned by the transaction. */
+    pub snapshot_lsn: u64,
+    /** Number of active savepoints in the transaction. */
+    pub savepoints: u64,
+    /** Number of distinct tables modified by the transaction so far. */
+    pub tables_modified: u64,
+}
+
+/** The engine-owned registry read by `system.transactions` without a storage dependency. */
+pub trait TransactionSource: Send + Sync {
+    /** Clone one consistent snapshot of all currently open explicit transactions. */
+    fn snapshot(&self) -> Vec<SystemTransaction>;
+}
+
 /** The server-owned replication status source read by `system.replication_status`. */
 pub trait ReplicationSource: Send + Sync {
     /** Clone one consistent snapshot of all live replication streams. */
@@ -334,6 +365,11 @@ pub trait SystemContext<'c> {
 
     /** Live replication streams; empty for standalone or embedded servers. */
     fn replication_status(&self) -> Vec<SystemReplicationStatus> {
+        Vec::new()
+    }
+
+    /** Active explicit transactions on this database instance. */
+    fn transactions(&self) -> Vec<SystemTransaction> {
         Vec::new()
     }
 

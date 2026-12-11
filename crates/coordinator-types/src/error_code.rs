@@ -168,8 +168,9 @@ error_codes! {
     /** The statement uses a feature the engine does not implement. */
     UnsupportedFeature = 1013, "UNSUPPORTED_FEATURE";
     /**
-     * The operation does not fit the state of the transaction: `COMMIT` or `ROLLBACK` with no
-     * transaction open, since every statement commits on its own.
+     * The operation does not fit the state of the transaction: e.g. `COMMIT` or `ROLLBACK`
+     * with no active transaction, nested `BEGIN`, a query in an aborted transaction, or a
+     * statement that cannot run inside a transaction.
      */
     InvalidTransactionState = 1014, "INVALID_TRANSACTION_STATE";
     /** A statement modifies a protected system object or explicitly writes a REALIZED column. */
@@ -433,6 +434,10 @@ error_codes! {
     ConcurrentDdl = 1108, "CONCURRENT_DDL";
     /** A table change names a projection that does not exist. */
     UnknownProjection = 1109, "UNKNOWN_PROJECTION";
+    /** A transaction conflicted with a concurrent committed write or catalog change. */
+    TransactionConflict = 1110, "TRANSACTION_CONFLICT";
+    /** `ROLLBACK TO` or `RELEASE` named a savepoint that does not exist in the current transaction. */
+    UnknownSavepoint = 1111, "UNKNOWN_SAVEPOINT";
 
     // 2000–2999: the database file or a table's data file is corrupt.
 
@@ -699,6 +704,8 @@ mod tests {
         (6007, "QUERY_WAS_CANCELLED"),
         (1108, "CONCURRENT_DDL"),
         (1109, "UNKNOWN_PROJECTION"),
+        (1110, "TRANSACTION_CONFLICT"),
+        (1111, "UNKNOWN_SAVEPOINT"),
     ];
 
     #[test]

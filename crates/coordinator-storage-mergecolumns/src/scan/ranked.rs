@@ -167,32 +167,37 @@ impl RankedParts {
         if req.projection_ranges.is_empty() && !ordered {
             return Ok(());
         }
-        let source = PartSource::new(&*self.snapshot.files, self.snapshot.table_id);
+        let source = PartSource::with_overlay(
+            &*self.snapshot.files,
+            self.snapshot.table_id,
+            self.snapshot.overlay.clone(),
+        );
         for part in self.snapshot.parts.iter() {
-            let selection = if may_hold(&shape.key, &self.ranges, part) {
-                let reader = source.open(part.name, &shape.def, &shape.key)?;
-                if ordered {
-                    crate::part::projection::ranked_addresses(
-                        &reader,
-                        &shape.def,
-                        &self.keys,
-                        keys[0].desc,
-                        0..reader.meta().granules,
-                        retain,
-                    )
+            let selection =
+                if !source.has_tx_changes(part.name) && may_hold(&shape.key, &self.ranges, part) {
+                    let reader = source.open(part.name, &shape.def, &shape.key)?;
+                    if ordered {
+                        crate::part::projection::ranked_addresses(
+                            &reader,
+                            &shape.def,
+                            &self.keys,
+                            keys[0].desc,
+                            0..reader.meta().granules,
+                            retain,
+                        )
+                    } else {
+                        let primary = primary_ranges(&shape.key, &self.ranges, &reader, part)?;
+                        crate::part::projection::addresses(
+                            &reader,
+                            &shape.def,
+                            columns,
+                            req.projection_ranges,
+                            &primary,
+                        )
+                    }
                 } else {
-                    let primary = primary_ranges(&shape.key, &self.ranges, &reader, part)?;
-                    crate::part::projection::addresses(
-                        &reader,
-                        &shape.def,
-                        columns,
-                        req.projection_ranges,
-                        &primary,
-                    )
-                }
-            } else {
-                None
-            };
+                    None
+                };
             self.projection_rows
                 .push(selection.map(|(id, rows)| ProjectedPart {
                     id,
@@ -214,7 +219,11 @@ impl RankedParts {
         let snapshot = &self.snapshot;
         let p = &snapshot.parts[part];
         let mut cursor = PartsCursor::new(
-            PartSource::new(&*snapshot.files, snapshot.table_id),
+            PartSource::with_overlay(
+                &*snapshot.files,
+                snapshot.table_id,
+                snapshot.overlay.clone(),
+            ),
             snapshot.schema.clone(),
             snapshot.observer.as_deref(),
             self.read.clone(),

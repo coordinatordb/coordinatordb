@@ -25,7 +25,7 @@ use coordinator_system::{
     ConnectionSource, NodeSource, PartSizes, ProcessList, ReplicationSource, Setting,
     SystemConnection, SystemContext, SystemDisk, SystemFilter, SystemMutation, SystemNode,
     SystemPart, SystemProcess, SystemReplicationStatus, SystemScan, SystemStoragePolicy,
-    SystemTtlPartInfo, SystemTtlRangeInfo, Totals,
+    SystemTransaction, SystemTtlPartInfo, SystemTtlRangeInfo, Totals, TransactionSource,
 };
 use coordinator_types::{DataType, DatabaseId, Result, Row, SystemError, Value};
 
@@ -81,6 +81,7 @@ impl RowCursor for SystemScanCursor<'_> {
             .with_connection_source(rt.connection_source())
             .with_node_source(rt.node_source())
             .with_replication_source(rt.replication_source())
+            .with_transaction_source(rt.transaction_source())
             .with_zero_error_values(rt.query_settings().system_events_show_zero_values)
             .with_process_list(rt.process_list())
             .with_user_scope(rt.system_user_scope())
@@ -135,6 +136,7 @@ impl SystemScanCursor<'_> {
             .with_connection_source(rt.connection_source())
             .with_node_source(rt.node_source())
             .with_replication_source(rt.replication_source())
+            .with_transaction_source(rt.transaction_source())
             .with_zero_error_values(rt.query_settings().system_events_show_zero_values)
             .with_process_list(rt.process_list())
             .with_user_scope(rt.system_user_scope())
@@ -160,6 +162,8 @@ pub struct StorageSystem<'e, 'c> {
     nodes: Option<&'c dyn NodeSource>,
     /** The server replication status registry, absent for standalone or embedded connections. */
     replication: Option<&'c dyn ReplicationSource>,
+    /** Active explicit transactions registry, absent if unset. */
+    transactions: Option<&'c dyn TransactionSource>,
     /** The running-query registry. */
     processes: Option<&'c ProcessList>,
     /** Whether `system.errors` includes untouched counters. */
@@ -179,6 +183,7 @@ impl<'e> StorageSystem<'e, 'static> {
             connections: None,
             nodes: None,
             replication: None,
+            transactions: None,
             processes: None,
             show_zero_errors: false,
             resources: std::sync::Arc::new(
@@ -204,6 +209,7 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             connections: source,
             nodes: self.nodes,
             replication: self.replication,
+            transactions: self.transactions,
             processes: self.processes,
             show_zero_errors: self.show_zero_errors,
             resources: self.resources,
@@ -222,6 +228,7 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             connections: self.connections,
             nodes: source,
             replication: self.replication,
+            transactions: self.transactions,
             processes: self.processes,
             show_zero_errors: self.show_zero_errors,
             resources: self.resources,
@@ -243,6 +250,29 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             connections: self.connections,
             nodes: self.nodes,
             replication: source,
+            transactions: self.transactions,
+            processes: self.processes,
+            show_zero_errors: self.show_zero_errors,
+            resources: self.resources,
+            user_scope: self.user_scope,
+        }
+    }
+
+    /** Include the active-transaction source in reads of `system.transactions`. */
+    pub fn with_transaction_source<'s>(
+        self,
+        source: Option<&'s dyn TransactionSource>,
+    ) -> StorageSystem<'e, 's>
+    where
+        'c: 's,
+    {
+        StorageSystem {
+            catalog: self.catalog,
+            storage: self.storage,
+            connections: self.connections,
+            nodes: self.nodes,
+            replication: self.replication,
+            transactions: source,
             processes: self.processes,
             show_zero_errors: self.show_zero_errors,
             resources: self.resources,
@@ -304,6 +334,17 @@ impl<'e, 'c> SystemContext<'e> for StorageSystem<'e, 'c> {
         self.replication
             .as_ref()
             .map_or_else(Vec::new, |source| source.snapshot())
+    }
+
+    fn transactions(&self) -> Vec<SystemTransaction> {
+        let mut list = self
+            .transactions
+            .as_ref()
+            .map_or_else(Vec::new, |source| source.snapshot());
+        if let Some(user) = self.user_scope {
+            list.retain(|tx| tx.user == user);
+        }
+        list
     }
 
     fn processes(&self) -> Vec<SystemProcess> {

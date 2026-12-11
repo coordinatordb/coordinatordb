@@ -64,6 +64,51 @@ impl Patch {
     pub fn is_empty(&self) -> bool {
         self.columns.is_empty()
     }
+
+    /**
+     * Merge `delta` on top of `self`: for any `(column, row)` present in both, `delta` wins.
+     * Both input columns must have rows sorted ascending by physical row ID.
+     */
+    pub fn merge_overlay(&self, delta: &Patch) -> Patch {
+        if self.is_empty() {
+            return delta.clone();
+        }
+        if delta.is_empty() {
+            return self.clone();
+        }
+        let mut out = self.clone();
+        for dcol in &delta.columns {
+            let target = out.column_mut(&dcol.name, &dcol.ty);
+            if target.rows.is_empty() {
+                target.rows = dcol.rows.clone();
+                continue;
+            }
+            let mut merged = Vec::with_capacity(target.rows.len() + dcol.rows.len());
+            let (mut i, mut j) = (0usize, 0usize);
+            while i < target.rows.len() && j < dcol.rows.len() {
+                match target.rows[i].0.cmp(&dcol.rows[j].0) {
+                    std::cmp::Ordering::Less => {
+                        merged.push(target.rows[i].clone());
+                        i += 1;
+                    }
+                    std::cmp::Ordering::Greater => {
+                        merged.push(dcol.rows[j].clone());
+                        j += 1;
+                    }
+                    std::cmp::Ordering::Equal => {
+                        merged.push(dcol.rows[j].clone());
+                        i += 1;
+                        j += 1;
+                    }
+                }
+            }
+            merged.extend_from_slice(&target.rows[i..]);
+            merged.extend_from_slice(&dcol.rows[j..]);
+            target.rows = merged;
+        }
+        out.normalize();
+        out
+    }
 }
 
 /**

@@ -16,10 +16,10 @@ related:
 
 # Error Codes
 
-This page lists all 117 permanent CoordinatorDB numeric error codes across categories `1000`–`6999`. For the exception line format, HTTP status mapping, and live counters in `system.errors`, see [Error Handling and Diagnostics](./error-handling.mdx).
+This page lists all 119 permanent CoordinatorDB numeric error codes across categories `1000`–`6999`. For the exception line format, HTTP status mapping, and live counters in `system.errors`, see [Error Handling and Diagnostics](./error-handling.mdx).
 
 <AccordionGroup>
-  <Accordion title="SQL errors (`1000`–`1999`)" description="92 codes — query syntax, types, DDL, indexes, settings, and engine errors" id="sql-errors-10001999">
+  <Accordion title="SQL errors (`1000`–`1999`)" description="94 codes — query syntax, types, DDL, indexes, transactions, settings, and engine errors" id="sql-errors-10001999">
 
 | Code | Name | Meaning |
 |---:|---|---|
@@ -35,7 +35,7 @@ This page lists all 117 permanent CoordinatorDB numeric error codes across categ
 | `1011` | `AMBIGUOUS_COLUMN` | An unqualified column name matches more than one source in scope. |
 | `1012` | `INVALID_ARGUMENT` | A value supplied to a function, clause, or command is not valid in that position. |
 | `1013` | `UNSUPPORTED_FEATURE` | The statement uses a SQL or storage feature that CoordinatorDB does not implement. |
-| `1014` | `INVALID_TRANSACTION_STATE` | `COMMIT` or `ROLLBACK` was issued with no open transaction (statements commit automatically). |
+| `1014` | `INVALID_TRANSACTION_STATE` | Invalid transaction lifecycle operation: `COMMIT`/`ROLLBACK`/`SAVEPOINT` outside a transaction, nested `BEGIN`, command issued while a transaction is aborted, maintenance command disallowed inside a transaction, or open transaction left uncommitted in stateless HTTP. |
 | `1017` | `READ_ONLY` | A statement attempts to modify a protected system object, write on a read-only GET request, or write directly to a `REALIZED` column. |
 | `1018` | `TYPE_MISMATCH` | A value has the wrong data type for the context where it is used. |
 | `1021` | `STRING_TOO_LONG` | A string or binary result exceeds the maximum allowed length. |
@@ -115,6 +115,8 @@ This page lists all 117 permanent CoordinatorDB numeric error codes across categ
 | `1107` | `UNKNOWN_DICTIONARY` | A `dictionary()` table function or DDL statement named a dictionary that does not exist. |
 | `1108` | `CONCURRENT_DDL` | A table's definition changed while an `INSERT` was writing to it; retry the `INSERT`. |
 | `1109` | `UNKNOWN_PROJECTION` | A `CHANGE TABLE` command named a projection that does not exist on the table. |
+| `1110` | `TRANSACTION_CONFLICT` | A transaction failed at `COMMIT` due to a concurrent conflicting commit (First-Committer-Wins row conflict, foreign-key write skew, or concurrent DDL on a touched table). |
+| `1111` | `UNKNOWN_SAVEPOINT` | `ROLLBACK TO [SAVEPOINT]` or `RELEASE [SAVEPOINT]` referenced a savepoint name that does not exist in the current transaction. |
 
   </Accordion>
 

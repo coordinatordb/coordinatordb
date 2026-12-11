@@ -123,21 +123,23 @@ impl SqlEngine {
                     | Statement::Explain(_)
             )
         {
+            self.session.set_distributed_provider(None);
             return Err(Error::new(
                 ErrorCode::ReadOnly,
                 "Only read-only statements are allowed in this execution mode",
             ));
         }
         if formatted_insert.is_some() {
+            self.session.set_distributed_provider(None);
             return Err(Error::new(
                 ErrorCode::UnsupportedFeature,
                 "Formatted INSERT requires the incremental input API",
             ));
         }
         if !matches!(statement, Statement::Select(_)) {
-            let result = self
-                .run_parsed_statement_with_settings(&statement, &source, settings)?
-                .unwrap_or_else(empty_result);
+            let res = self.run_parsed_statement_with_settings(&statement, &source, settings);
+            self.session.set_distributed_provider(None);
+            let result = res?.unwrap_or_else(empty_result);
             return Ok(Box::new(CollectedStream {
                 metadata: StreamMetadata {
                     columns: result.columns,
@@ -160,6 +162,7 @@ impl SqlEngine {
         settings: &[Setting],
     ) -> Result<Box<dyn QueryStream + 'a>> {
         let session_settings = self.rt.query_settings().clone();
+        self.tx_check_allowed(statement)?;
         let request: Vec<_> = settings
             .iter()
             .filter(|setting| !self.overridden_settings.contains(&setting.name))
@@ -177,6 +180,7 @@ impl SqlEngine {
         let context = match self.begin_statement_settings(statement, source, &request) {
             Ok(context) => context,
             Err(error) => {
+                self.tx.mark_aborted(self.session.files());
                 self.finish_select_start(session_settings, !request.is_empty());
                 return Err(error);
             }
@@ -195,6 +199,7 @@ impl SqlEngine {
         ) {
             Ok(plan) => plan,
             Err(error) => {
+                self.tx.mark_aborted(self.session.files());
                 context.finish(&mut self.rt, &mut self.statement_input);
                 self.finish_select_start(session_settings, !request.is_empty());
                 return Err(error);
@@ -215,6 +220,7 @@ impl SqlEngine {
             rt,
             statement_input,
             catalog,
+            tx,
             ..
         } = self;
         let cursor = executor.execute_blocks(
@@ -225,6 +231,7 @@ impl SqlEngine {
         let cursor = match cursor {
             Ok(cursor) => cursor,
             Err(error) => {
+                tx.mark_aborted(session.files());
                 context.finish(rt, statement_input);
                 if !request.is_empty() {
                     rt.set_query_settings(session_settings);
@@ -240,6 +247,7 @@ impl SqlEngine {
             session,
             statement_input,
             catalog,
+            tx,
             context: Some(context),
             session_settings,
             restore_request: !request.is_empty(),
@@ -251,6 +259,21 @@ impl SqlEngine {
         }))
     }
 
+    pub(crate) fn query_stream_prefix_with_distributed_provider(
+        &mut self,
+        prefix: Option<StatementPrefix>,
+        settings: &[Setting],
+        read_only: bool,
+        provider: Arc<dyn coordinator_storage::DistributedTableProvider>,
+    ) -> Result<Box<dyn QueryStream + '_>> {
+        if !matches!(prefix, Some(StatementPrefix::Statement { .. })) {
+            return Err(one_statement_error());
+        }
+        self.session.set_distributed_provider(Some(provider));
+        // Every error exit inside `query_stream_prefix` / `select_stream` clears the provider.
+        self.query_stream_prefix(prefix, settings, read_only)
+    }
+
     fn finish_select_start(
         &mut self,
         session_settings: coordinator_exec::QuerySettings,
@@ -259,6 +282,7 @@ impl SqlEngine {
         if restore {
             self.rt.set_query_settings(session_settings);
         }
+        self.session.clear_distributed_provider();
         self.session.abort_statement();
         self.session.end_statement();
         self.session.unpin_snapshot();
@@ -321,6 +345,7 @@ struct SelectStream<'a> {
     session: &'a StorageSession,
     statement_input: &'a mut Option<Arc<coordinator_functions::TableFunctionBindResources>>,
     catalog: &'a AtomicCatalog,
+    tx: &'a mut crate::tx::SessionTxState,
     context: Option<StatementSettings>,
     session_settings: coordinator_exec::QuerySettings,
     restore_request: bool,
@@ -344,15 +369,21 @@ impl SelectStream<'_> {
         if self.restore_request {
             self.rt.set_query_settings(self.session_settings.clone());
         }
+        self.session.clear_distributed_provider();
         self.session.abort_statement();
         self.session.unpin_snapshot();
         // Open table handles are reclaimed by the next statement's initial `end_statement`.
         // The cursor's storage borrow makes the shared session immutable at this boundary.
         self.state = state;
-        self.catalog.collect_dropped().map(|_| ())
+        if self.tx.is_active() {
+            Ok(())
+        } else {
+            self.catalog.collect_dropped().map(|_| ())
+        }
     }
 
     fn fail(&mut self, error: Error) -> Error {
+        self.tx.mark_aborted(self.session.files());
         let _ = self.cleanup(StreamState::Failed);
         error
     }

@@ -263,40 +263,29 @@ fn a_create_that_fails_partway_leaves_the_table_absent() {
 }
 
 #[test]
-fn transaction_statements_are_refused() {
+fn transaction_statements_enforce_state_and_commit_or_rollback() {
     let mut db = mem();
     db.execute("CREATE TABLE t(a Int64 NULL)").unwrap();
 
-    for (sql, code, message) in [
-        (
-            "BEGIN TRANSACTION",
-            ErrorCode::UnsupportedFeature,
-            "Transactions are not supported.",
-        ),
-        (
-            "START TRANSACTION",
-            ErrorCode::UnsupportedFeature,
-            "Transactions are not supported.",
-        ),
-        (
-            "COMMIT",
-            ErrorCode::InvalidTransactionState,
-            "There is no current transaction.",
-        ),
-        (
-            "ROLLBACK",
-            ErrorCode::InvalidTransactionState,
-            "There is no current transaction.",
-        ),
-    ] {
+    for sql in ["COMMIT", "ROLLBACK"] {
         let error = db.execute(sql).unwrap_err();
-        assert_eq!(error.error_code(), code, "{sql}: {}", error.message());
-        assert_eq!(error.message(), message, "{sql}");
+        assert_eq!(
+            error.error_code(),
+            ErrorCode::InvalidTransactionState,
+            "{sql}: {}",
+            error.message()
+        );
+        assert_eq!(error.message(), "There is no current transaction.", "{sql}");
     }
 
+    db.execute("BEGIN TRANSACTION").unwrap();
+    db.execute("INSERT INTO t VALUES (1)").unwrap();
+    db.execute("ROLLBACK").unwrap();
     assert_eq!(db.query("SELECT a FROM t").unwrap().rows.len(), 0);
 
-    db.execute("INSERT INTO t VALUES (1)").unwrap();
+    db.execute("START TRANSACTION").unwrap();
+    db.execute("INSERT INTO t VALUES (2)").unwrap();
+    db.execute("COMMIT").unwrap();
     assert_eq!(db.query("SELECT a FROM t").unwrap().rows.len(), 1);
 }
 

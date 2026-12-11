@@ -9,6 +9,7 @@ mod def;
 mod drop_checks;
 mod show_create;
 mod storage;
+mod tx;
 
 pub use alter_columns::ColumnChange;
 pub use alter_rewrite::flatten_nested_columns;
@@ -29,6 +30,10 @@ pub use show_create::{TableHome, TableText, column_default, view_as_select, view
 pub use storage::{
     BindPurpose, Capabilities, Capability, SortingKey, StorageBinder, StorageBinding,
     required_capabilities,
+};
+pub use tx::{
+    CatalogSavepoint, CatalogTxOverlay, PreparedCatalogTx, StagedAlterTable, StagedCreatedTable,
+    StagedDropKind, StagedDropObject, StagedReplicationDdl,
 };
 
 #[cfg(test)]

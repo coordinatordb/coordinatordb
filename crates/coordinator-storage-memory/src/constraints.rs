@@ -12,15 +12,17 @@ use crate::store::{GroupWrite, MemTable, MemoryStore};
 use crate::version::{Version, VersionChange};
 use coordinator_catalog::TableDef;
 use coordinator_fileformat::leb128::{read_var_uint, write_var_uint};
-use coordinator_files::{FileStore, StoreFile};
+use coordinator_files::{FileStore, StoreFile, TxCommitLog, checksum_crc32c};
 use coordinator_sql::ReferentialAction;
 use coordinator_types::{Error, ErrorCode, Result, Value};
 
 const GROUP_FILE: &str = "memory_groups.bin";
 const GROUP_MAGIC: &[u8; 8] = b"CMEMGRP\0";
-const GROUP_VERSION: u32 = 1;
+const GROUP_VERSION: u32 = 2;
 const GROUP_BASE: u64 = 16;
-const GROUP_FRAME_HEADER: usize = 16;
+const GROUP_FRAME_HEADER: usize = 25; // len(8) + seq(8) + kind(1) + tx_id(8)
+const GROUP_KIND_COMMITTED: u8 = 0;
+const GROUP_KIND_PREPARED_TX: u8 = 1;
 
 #[derive(Default)]
 struct GateState {
@@ -92,7 +94,7 @@ pub(crate) struct PendingWrite {
 }
 
 #[derive(Clone)]
-struct RowId {
+pub(crate) struct RowId {
     block: u64,
     row: u64,
 }
@@ -123,14 +125,14 @@ impl Ord for RowId {
 type Key = Vec<Value>;
 
 #[derive(Default)]
-struct TableIndex {
-    unique: Vec<HashMap<Key, RowId>>,
-    unique_rows: Vec<HashMap<RowId, Key>>,
-    foreign: Vec<HashMap<Key, Vec<RowId>>>,
+pub(crate) struct TableIndex {
+    pub(crate) unique: Vec<HashMap<Key, RowId>>,
+    pub(crate) unique_rows: Vec<HashMap<RowId, Key>>,
+    pub(crate) foreign: Vec<HashMap<Key, Vec<RowId>>>,
 }
 
 impl TableIndex {
-    fn build(def: &TableDef, version: &Version) -> Result<Arc<Self>> {
+    pub(crate) fn build(def: &TableDef, version: &Version) -> Result<Arc<Self>> {
         let mut index = TableIndex {
             unique: vec![HashMap::new(); def.constraints.uniques.len()],
             unique_rows: vec![HashMap::new(); def.constraints.uniques.len()],
@@ -269,7 +271,10 @@ fn apply_actions(
 }
 
 /** Rebuild a valid physical delta after inserts and cascading row changes. */
-fn rebuild_change(base: &Version, version: &Version) -> Result<(Version, VersionChange)> {
+pub(crate) fn rebuild_change(
+    base: &Version,
+    version: &Version,
+) -> Result<(Version, VersionChange)> {
     let mut normalized = Version {
         next_block: base.next_block,
         ..Version::default()
@@ -621,7 +626,56 @@ impl ConstraintManager {
         self.append(files, records)
     }
 
+    pub(crate) fn defs_snapshot(&self) -> BTreeMap<u128, TableDef> {
+        self.defs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn cached_index(&self, uuid: u128) -> Option<Arc<TableIndex>> {
+        self.indexes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&uuid)
+            .cloned()
+    }
+
+    pub(crate) fn install_indexes(&self, indexes: BTreeMap<u128, Arc<TableIndex>>) {
+        self.indexes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(indexes);
+    }
+
+    pub(crate) fn append_committed_group(
+        &self,
+        files: &dyn FileStore,
+        records: &[(u128, u64, VersionChange)],
+    ) -> Result<()> {
+        self.append_with_kind(files, GROUP_KIND_COMMITTED, 0, records)
+    }
+
+    pub(crate) fn append_prepared_tx(
+        &self,
+        files: &dyn FileStore,
+        tx_id: u64,
+        records: &[(u128, u64, VersionChange)],
+    ) -> Result<()> {
+        self.append_with_kind(files, GROUP_KIND_PREPARED_TX, tx_id, records)
+    }
+
     fn append(&self, files: &dyn FileStore, records: &[(u128, u64, VersionChange)]) -> Result<()> {
+        self.append_with_kind(files, GROUP_KIND_COMMITTED, 0, records)
+    }
+
+    fn append_with_kind(
+        &self,
+        files: &dyn FileStore,
+        kind: u8,
+        tx_id: u64,
+        records: &[(u128, u64, VersionChange)],
+    ) -> Result<()> {
         if !files.durable() {
             return Ok(());
         }
@@ -634,7 +688,7 @@ impl ConstraintManager {
             .sequence
             .checked_add(1)
             .ok_or_else(|| Error::internal("Memory constraint group sequence exhausted"))?;
-        let frame = encode_group(sequence, records)?;
+        let frame = encode_group(sequence, kind, tx_id, records)?;
         journal
             .persistence
             .append(&frame, "constraint group", &None, || ())?;
@@ -644,7 +698,7 @@ impl ConstraintManager {
 }
 
 /** Apply parent-key changes through the acyclic relation graph until it reaches a fixed point. */
-fn apply_referential_actions(
+pub(crate) fn apply_referential_actions(
     defs: &BTreeMap<u128, TableDef>,
     old_indexes: &BTreeMap<u128, Arc<TableIndex>>,
     new_indexes: &mut BTreeMap<u128, Arc<TableIndex>>,
@@ -768,7 +822,7 @@ fn same_parent_key(parent: &TableDef, columns: &[usize], names: &[String]) -> bo
             .all(|(&position, name)| parent.columns[position].name.eq_ignore_ascii_case(name))
 }
 
-fn validate_foreign_keys(
+pub(crate) fn validate_foreign_keys(
     defs: &BTreeMap<u128, TableDef>,
     indexes: &BTreeMap<u128, Arc<TableIndex>>,
 ) -> Result<()> {
@@ -801,10 +855,17 @@ fn validate_foreign_keys(
     Ok(())
 }
 
-fn encode_group(sequence: u64, records: &[(u128, u64, VersionChange)]) -> Result<Vec<u8>> {
+fn encode_group(
+    sequence: u64,
+    kind: u8,
+    tx_id: u64,
+    records: &[(u128, u64, VersionChange)],
+) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     out.extend_from_slice(&0u64.to_le_bytes());
     out.extend_from_slice(&sequence.to_le_bytes());
+    out.push(kind);
+    out.extend_from_slice(&tx_id.to_le_bytes());
     write_var_uint(records.len() as u64, &mut out);
     for (uuid, commit, change) in records {
         out.extend_from_slice(&uuid.to_le_bytes());
@@ -812,23 +873,36 @@ fn encode_group(sequence: u64, records: &[(u128, u64, VersionChange)]) -> Result
         out.extend_from_slice(&(frame.len() as u64).to_le_bytes());
         out.extend_from_slice(&frame);
     }
-    let len = out.len() as u64;
+    let len = (out.len() + 4) as u64;
     out[..8].copy_from_slice(&len.to_le_bytes());
+    let crc = checksum_crc32c(&out);
+    out.extend_from_slice(&crc.to_le_bytes());
     Ok(out)
 }
 
+#[allow(clippy::type_complexity)]
 fn decode_group(
-    mut bytes: &[u8],
+    bytes: &[u8],
     expected_sequence: u64,
-) -> Result<Vec<(u128, u64, VersionChange)>> {
-    if bytes.len() < GROUP_FRAME_HEADER {
+) -> Result<(u8, u64, Vec<(u128, u64, VersionChange)>)> {
+    if bytes.len() < GROUP_FRAME_HEADER + 4 {
         return Err(Error::format("Memory constraint group header is truncated"));
+    }
+    let body_len = bytes.len() - 4;
+    let stored_crc = u32::from_le_bytes(bytes[body_len..].try_into().expect("crc"));
+    if checksum_crc32c(&bytes[..body_len]) != stored_crc {
+        return Err(Error::new(
+            ErrorCode::ChecksumDoesntMatch,
+            "Memory constraint group checksum mismatch",
+        ));
     }
     let sequence = u64::from_le_bytes(bytes[8..16].try_into().expect("header checked"));
     if sequence != expected_sequence {
         return Err(Error::format("Memory constraint group sequence is invalid"));
     }
-    bytes = &bytes[GROUP_FRAME_HEADER..];
+    let kind = bytes[16];
+    let tx_id = u64::from_le_bytes(bytes[17..25].try_into().expect("tx_id checked"));
+    let mut bytes = &bytes[GROUP_FRAME_HEADER..body_len];
     let count = read_var_uint(&mut bytes)?;
     if count > bytes.len() as u64 {
         return Err(Error::format("Memory constraint group count is invalid"));
@@ -869,7 +943,7 @@ fn decode_group(
     if !bytes.is_empty() {
         return Err(Error::format("bytes follow a Memory constraint group"));
     }
-    Ok(records)
+    Ok((kind, tx_id, records))
 }
 
 fn read_at(file: &dyn StoreFile, offset: u64, bytes: &mut [u8]) -> Result<()> {
@@ -911,17 +985,18 @@ pub(crate) fn recover(
     {
         return Err(Error::format("invalid Memory constraint group header"));
     }
+    let committed_txs = TxCommitLog::of(files).recover(files)?;
     let len = file.len()?;
     let mut offset = GROUP_BASE;
     let mut sequence = 0u64;
     while offset < len {
-        if len - offset < GROUP_FRAME_HEADER as u64 {
+        if len - offset < (GROUP_FRAME_HEADER + 4) as u64 {
             break;
         }
         let mut prefix = [0u8; GROUP_FRAME_HEADER];
         read_at(&*file, offset, &mut prefix)?;
         let frame_len = u64::from_le_bytes(prefix[..8].try_into().expect("length"));
-        if frame_len < GROUP_FRAME_HEADER as u64 || frame_len > len - offset {
+        if frame_len < (GROUP_FRAME_HEADER + 4) as u64 || frame_len > len - offset {
             break;
         }
         let size =
@@ -931,13 +1006,24 @@ pub(crate) fn recover(
         let next_sequence = sequence
             .checked_add(1)
             .ok_or_else(|| Error::format("Memory constraint group sequence overflows"))?;
-        for (uuid, commit, change) in decode_group(&bytes, next_sequence)? {
-            if let Some(table) = store.existing(uuid) {
-                if table.commit_sequence() < commit {
-                    before_group(uuid, commit)?;
+        let Ok((kind, tx_id, records)) = decode_group(&bytes, next_sequence) else {
+            break;
+        };
+        let apply = match kind {
+            GROUP_KIND_COMMITTED => true,
+            GROUP_KIND_PREPARED_TX => committed_txs.contains(&tx_id),
+            _ => return Err(Error::format("Unknown Memory constraint group kind")),
+        };
+        if apply {
+            for (uuid, commit, change) in records {
+                if let Some(table) = store.existing(uuid) {
+                    if table.commit_sequence() < commit {
+                        before_group(uuid, commit)?;
+                    }
+                    table.recover_group_change(commit, &change)?;
+                    store.sync_snapshot(uuid, &table);
+                    manager.publish_versions([(uuid, table.current())]);
                 }
-                table.recover_group_change(commit, &change)?;
-                manager.publish_versions([(uuid, table.current())]);
             }
         }
         sequence = next_sequence;
@@ -1062,14 +1148,18 @@ mod tests {
     #[test]
     fn decode_group_rejects_short_record_frame_without_panicking() {
         let mut bytes = Vec::new();
-        bytes.extend_from_slice(&0u64.to_le_bytes());
-        bytes.extend_from_slice(&1u64.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes()); // total_len placeholder
+        bytes.extend_from_slice(&1u64.to_le_bytes()); // sequence = 1
+        bytes.push(GROUP_KIND_COMMITTED);
+        bytes.extend_from_slice(&0u64.to_le_bytes()); // tx_id = 0
         write_var_uint(1, &mut bytes);
         bytes.extend_from_slice(&42u128.to_le_bytes());
         bytes.extend_from_slice(&4u64.to_le_bytes());
         bytes.extend_from_slice(&[1, 2, 3, 4]);
-        let len = bytes.len() as u64;
+        let len = (bytes.len() + 4) as u64;
         bytes[..8].copy_from_slice(&len.to_le_bytes());
+        let crc = checksum_crc32c(&bytes);
+        bytes.extend_from_slice(&crc.to_le_bytes());
 
         let err = decode_group(&bytes, 1).unwrap_err();
         assert_eq!(err.error_code(), ErrorCode::FormatError);

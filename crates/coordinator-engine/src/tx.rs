@@ -1,0 +1,764 @@
+/*!
+ * Explicit per-session transaction state machine (`Idle` / `Active` / `Aborted`),
+ * savepoint orchestration, and the 3-phase crash-safe `COMMIT` coordinator across
+ * `AtomicCatalog`, `Memory`, and `MergeColumns`.
+ */
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use coordinator_catalog::{
+    Catalog, CatalogSavepoint, CatalogTxOverlay, TableDef, TemporaryCatalog,
+};
+use coordinator_exec::QuerySettings;
+use coordinator_files::{FileStore, SnapshotLsnGuard, TxCommitLog};
+use coordinator_sql::{ChangeCommand, Statement, TransactionMode};
+use coordinator_storage::{ActiveTxRecord, DataProgram, TxRegistry};
+use coordinator_system::{SystemTransaction, TransactionSource};
+use coordinator_types::{DatabaseId, Error, ErrorCode, Result};
+
+use crate::engine::SqlEngine;
+
+/** Adapter exposing a database's shared [`TxRegistry`] through `system.transactions`. */
+pub(crate) struct TxRegistrySource {
+    registry: Arc<TxRegistry>,
+}
+
+impl TxRegistrySource {
+    pub(crate) fn of(files: &dyn FileStore) -> Arc<dyn TransactionSource> {
+        Arc::new(Self {
+            registry: TxRegistry::of(files),
+        })
+    }
+}
+
+impl TransactionSource for TxRegistrySource {
+    fn snapshot(&self) -> Vec<SystemTransaction> {
+        let now_ns = unix_now_ns();
+        self.registry
+            .snapshot()
+            .into_iter()
+            .map(|r| SystemTransaction {
+                tx_id: r.tx_id,
+                user: r.user,
+                database: r.database,
+                state: r.state.to_owned(),
+                mode: r.mode.to_owned(),
+                started_at: r.started_at_ns / 1_000_000_000,
+                elapsed_seconds: now_ns.saturating_sub(r.started_at_ns) as f64 / 1_000_000_000.0,
+                snapshot_lsn: r.snapshot_lsn,
+                savepoints: r.savepoints,
+                tables_modified: r.tables_modified,
+            })
+            .collect()
+    }
+}
+
+fn unix_now_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+fn mode_label(mode: TransactionMode) -> &'static str {
+    match mode {
+        TransactionMode::ReadWrite => "READ WRITE",
+        TransactionMode::ReadOnly => "READ ONLY",
+    }
+}
+
+/** Session-level savepoint capturing catalog overlay, temporary tables, database, and settings. */
+#[derive(Clone)]
+pub(crate) struct EngineSavepoint {
+    pub name: String,
+    pub catalog: CatalogSavepoint,
+    pub temporary: TemporaryCatalog,
+    pub current: DatabaseId,
+    pub current_name: Arc<str>,
+    pub query_settings: QuerySettings,
+    pub overridden_settings: HashSet<String>,
+}
+
+/** Live state held by a session while inside an explicit transaction block. */
+pub(crate) struct ActiveTx {
+    pub tx_id: u64,
+    pub mode: TransactionMode,
+    pub snapshot_guard: SnapshotLsnGuard,
+    pub catalog_overlay: CatalogTxOverlay,
+    pub savepoints: Vec<EngineSavepoint>,
+    pub base_temporary: TemporaryCatalog,
+    pub base_current: DatabaseId,
+    pub base_current_name: Arc<str>,
+    pub base_query_settings: QuerySettings,
+    pub base_overridden_settings: HashSet<String>,
+}
+
+/** Explicit transaction state machine owned by [`SqlEngine`]. */
+#[derive(Default)]
+pub(crate) enum SessionTxState {
+    /** Autocommit mode: no explicit transaction is open. */
+    #[default]
+    Idle,
+    /** Explicit transaction is open and accepting statements. */
+    Active(Box<ActiveTx>),
+    /** A statement failed inside the transaction; only `ROLLBACK` / `ROLLBACK TO` allowed. */
+    Aborted(Box<ActiveTx>),
+}
+
+impl SessionTxState {
+    /** Whether the session is inside an explicit transaction (either `Active` or `Aborted`). */
+    pub(crate) fn is_active(&self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+
+    /** Whether the transaction is in the `Aborted` state. */
+    pub(crate) fn is_aborted(&self) -> bool {
+        matches!(self, Self::Aborted(_))
+    }
+
+    /** Borrow the active transaction's catalog overlay, if any. */
+    pub(crate) fn overlay(&self) -> Option<&CatalogTxOverlay> {
+        match self {
+            Self::Idle => None,
+            Self::Active(tx) | Self::Aborted(tx) => Some(&tx.catalog_overlay),
+        }
+    }
+
+    /** Mutably borrow the active transaction's catalog overlay, if any. */
+    pub(crate) fn overlay_mut(&mut self) -> Option<&mut CatalogTxOverlay> {
+        match self {
+            Self::Idle => None,
+            Self::Active(tx) | Self::Aborted(tx) => Some(&mut tx.catalog_overlay),
+        }
+    }
+
+    /**
+     * Transition `Active` -> `Aborted` after a statement execution error and reflect the
+     * change in [`TxRegistry`].
+     */
+    pub(crate) fn mark_aborted(&mut self, files: &dyn FileStore) {
+        if let Self::Active(_) = self {
+            let Self::Active(tx) = std::mem::replace(self, Self::Idle) else {
+                unreachable!()
+            };
+            let tx_id = tx.tx_id;
+            *self = Self::Aborted(tx);
+            TxRegistry::of(files).update(tx_id, |r| {
+                r.state = "aborted";
+            });
+        }
+    }
+}
+
+/** Whether `statement` mutates persistent or temporary database state or schema. */
+fn statement_writes_state(statement: &Statement) -> bool {
+    matches!(
+        statement,
+        Statement::Insert(_)
+            | Statement::Update(_)
+            | Statement::Delete(_)
+            | Statement::Truncate { .. }
+            | Statement::ChangeTable(_)
+            | Statement::CreateDatabase(_)
+            | Statement::DropDatabase(_)
+            | Statement::CreateTable(_)
+            | Statement::CreateView(_)
+            | Statement::CreateDictionary(_)
+            | Statement::CreateFunction(_)
+            | Statement::CreateIndex(_)
+            | Statement::Drop(_)
+            | Statement::RenameTable { .. }
+    )
+}
+
+/** Whether `statement` is a maintenance command forbidden inside an explicit transaction. */
+fn is_forbidden_in_tx(statement: &Statement) -> bool {
+    match statement {
+        Statement::Optimize { .. } | Statement::System { .. } | Statement::KillMutation { .. } => {
+            true
+        }
+        Statement::ChangeTable(alter) => alter.commands.iter().any(|cmd| {
+            matches!(
+                cmd,
+                ChangeCommand::RealizeIndex { .. }
+                    | ChangeCommand::ClearIndex { .. }
+                    | ChangeCommand::RealizeProjection { .. }
+                    | ChangeCommand::RealizeTtl
+            )
+        }),
+        _ => false,
+    }
+}
+
+impl SqlEngine {
+    /** Whether this session currently has an open explicit transaction. */
+    pub(crate) fn in_transaction(&self) -> bool {
+        self.tx.is_active()
+    }
+
+    /** Whether this session's current transaction is in the `Aborted` state. */
+    pub(crate) fn is_tx_aborted(&self) -> bool {
+        self.tx.is_aborted()
+    }
+
+    /**
+     * Enforce transaction state-machine guards (`Aborted`, `READ ONLY`, forbidden
+     * maintenance statements) before executing `statement`.
+     */
+    pub(crate) fn tx_check_allowed(&self, statement: &Statement) -> Result<()> {
+        match &self.tx {
+            SessionTxState::Idle => Ok(()),
+            SessionTxState::Aborted(_) => {
+                if matches!(
+                    statement,
+                    Statement::Rollback | Statement::RollbackToSavepoint(_)
+                ) {
+                    Ok(())
+                } else {
+                    Err(Error::new(
+                        ErrorCode::InvalidTransactionState,
+                        "Current transaction is aborted, commands ignored until end of transaction block.",
+                    ))
+                }
+            }
+            SessionTxState::Active(tx) => {
+                if matches!(statement, Statement::Begin { .. }) {
+                    return Err(Error::new(
+                        ErrorCode::InvalidTransactionState,
+                        "A transaction is already active.",
+                    ));
+                }
+                if is_forbidden_in_tx(statement) {
+                    return Err(Error::new(
+                        ErrorCode::InvalidTransactionState,
+                        "This maintenance command cannot run inside a transaction.",
+                    ));
+                }
+                if tx.mode == TransactionMode::ReadOnly && statement_writes_state(statement) {
+                    return Err(Error::new(
+                        ErrorCode::ReadOnly,
+                        "Cannot execute write or DDL statement in a read-only transaction.",
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /**
+     * Start a new explicit MVCC transaction (`BEGIN [TRANSACTION] [READ WRITE | READ ONLY]`).
+     *
+     * # Errors
+     *
+     * `INVALID_TRANSACTION_STATE` if a transaction is already active on this session.
+     */
+    pub(crate) fn exec_begin(&mut self, mode: Option<TransactionMode>) -> Result<()> {
+        if self.tx.is_active() {
+            return Err(Error::new(
+                ErrorCode::InvalidTransactionState,
+                "A transaction is already active.",
+            ));
+        }
+        let mode = mode.unwrap_or(TransactionMode::ReadWrite);
+        let files = self.session.files();
+        let tx_log = TxCommitLog::of(files);
+        let tx_id = tx_log.allocate_tx_id();
+        let snapshot_guard = tx_log.pin_snapshot();
+        let snapshot_lsn = snapshot_guard.lsn();
+        let catalog_overlay = self.catalog.begin_tx_overlay();
+        self.session.begin_tx(tx_id, snapshot_lsn);
+        TxRegistry::of(files).register(ActiveTxRecord {
+            tx_id,
+            user: self.rt.user().to_owned(),
+            database: self.current_name.to_string(),
+            state: "active",
+            mode: mode_label(mode),
+            started_at_ns: unix_now_ns(),
+            snapshot_lsn,
+            savepoints: 0,
+            tables_modified: 0,
+        });
+        self.tx = SessionTxState::Active(Box::new(ActiveTx {
+            tx_id,
+            mode,
+            snapshot_guard,
+            catalog_overlay,
+            savepoints: Vec::new(),
+            base_temporary: self.temporary.clone(),
+            base_current: self.current,
+            base_current_name: Arc::clone(&self.current_name),
+            base_query_settings: self.rt.query_settings().clone(),
+            base_overridden_settings: self.overridden_settings.clone(),
+        }));
+        self.refresh_snapshot();
+        Ok(())
+    }
+
+    /**
+     * Update the access mode of the current transaction (`SET TRANSACTION READ WRITE | READ ONLY`).
+     *
+     * # Errors
+     *
+     * `INVALID_TRANSACTION_STATE` when outside a transaction, when aborted, or when switching
+     * to `READ ONLY` after writes have already been staged.
+     */
+    pub(crate) fn exec_set_transaction(&mut self, mode: TransactionMode) -> Result<()> {
+        let SessionTxState::Active(tx) = &mut self.tx else {
+            return Err(Error::new(
+                ErrorCode::InvalidTransactionState,
+                "SET TRANSACTION can only be used in transaction blocks.",
+            ));
+        };
+        if mode == TransactionMode::ReadOnly
+            && (tx.catalog_overlay.is_dirty() || self.session.tx_dirty_engine_count() > 0)
+        {
+            return Err(Error::new(
+                ErrorCode::InvalidTransactionState,
+                "Cannot change transaction access mode after writes have occurred.",
+            ));
+        }
+        tx.mode = mode;
+        self.sync_tx_registry();
+        Ok(())
+    }
+
+    /**
+     * Create a named savepoint inside the active transaction (`SAVEPOINT name`).
+     *
+     * # Errors
+     *
+     * `INVALID_TRANSACTION_STATE` when outside a transaction or when aborted.
+     */
+    pub(crate) fn exec_savepoint(&mut self, name: &str) -> Result<()> {
+        let SessionTxState::Active(tx) = &mut self.tx else {
+            return Err(Error::new(
+                ErrorCode::InvalidTransactionState,
+                "SAVEPOINT can only be used in transaction blocks.",
+            ));
+        };
+        let sp = EngineSavepoint {
+            name: name.to_owned(),
+            catalog: tx.catalog_overlay.savepoint(),
+            temporary: self.temporary.clone(),
+            current: self.current,
+            current_name: Arc::clone(&self.current_name),
+            query_settings: self.rt.query_settings().clone(),
+            overridden_settings: self.overridden_settings.clone(),
+        };
+        tx.savepoints.push(sp);
+        self.session.tx_savepoint(name);
+        self.sync_tx_registry();
+        Ok(())
+    }
+
+    /**
+     * Rewind the active (or aborted) transaction to savepoint `name`, keeping `name` active
+     * and recovering from `Aborted` back to `Active`.
+     *
+     * # Errors
+     *
+     * * `INVALID_TRANSACTION_STATE` when no transaction is active.
+     * * `UNKNOWN_SAVEPOINT` when no savepoint named `name` exists.
+     */
+    pub(crate) fn exec_rollback_to_savepoint(&mut self, name: &str) -> Result<()> {
+        let mut tx = match std::mem::replace(&mut self.tx, SessionTxState::Idle) {
+            SessionTxState::Idle => {
+                return Err(Error::new(
+                    ErrorCode::InvalidTransactionState,
+                    "ROLLBACK TO SAVEPOINT can only be used in transaction blocks.",
+                ));
+            }
+            SessionTxState::Active(tx) | SessionTxState::Aborted(tx) => tx,
+        };
+        let Some(pos) = tx
+            .savepoints
+            .iter()
+            .rposition(|sp| sp.name.eq_ignore_ascii_case(name))
+        else {
+            self.tx = SessionTxState::Aborted(tx);
+            self.sync_tx_registry();
+            return Err(Error::new(
+                ErrorCode::UnknownSavepoint,
+                format!("Savepoint {name} does not exist."),
+            ));
+        };
+        tx.savepoints.truncate(pos + 1);
+        let sp = tx.savepoints[pos].clone();
+
+        let _abandoned = self
+            .catalog
+            .rollback_tx_overlay_to(&mut tx.catalog_overlay, &sp.catalog);
+        self.retire_temp_tables_not_in(&sp.temporary);
+        self.temporary = sp.temporary;
+        self.current = sp.current;
+        self.current_name = sp.current_name;
+        self.rt.set_query_settings(sp.query_settings);
+        self.overridden_settings = sp.overridden_settings;
+        self.session.tx_rollback_to(name);
+
+        let tx_id = tx.tx_id;
+        self.tx = SessionTxState::Active(tx);
+        TxRegistry::of(self.session.files()).update(tx_id, |r| {
+            r.state = "active";
+        });
+        self.sync_tx_registry();
+        self.refresh_snapshot();
+        Ok(())
+    }
+
+    /**
+     * Destroy savepoint `name` and any nested savepoints without rolling back their changes.
+     *
+     * # Errors
+     *
+     * * `INVALID_TRANSACTION_STATE` when outside a transaction or aborted.
+     * * `UNKNOWN_SAVEPOINT` when `name` does not exist.
+     */
+    pub(crate) fn exec_release_savepoint(&mut self, name: &str) -> Result<()> {
+        let SessionTxState::Active(tx) = &mut self.tx else {
+            return Err(Error::new(
+                ErrorCode::InvalidTransactionState,
+                "RELEASE SAVEPOINT can only be used in transaction blocks.",
+            ));
+        };
+        let Some(pos) = tx
+            .savepoints
+            .iter()
+            .rposition(|sp| sp.name.eq_ignore_ascii_case(name))
+        else {
+            return Err(Error::new(
+                ErrorCode::UnknownSavepoint,
+                format!("Savepoint {name} does not exist."),
+            ));
+        };
+        tx.savepoints.truncate(pos);
+        self.session.tx_release_savepoint(name);
+        self.sync_tx_registry();
+        Ok(())
+    }
+
+    /**
+     * Roll back the current transaction (`ROLLBACK [TRANSACTION]`).
+     *
+     * # Errors
+     *
+     * `INVALID_TRANSACTION_STATE` when there is no current transaction.
+     */
+    pub(crate) fn exec_rollback(&mut self) -> Result<()> {
+        if !self.tx.is_active() {
+            return Err(Error::new(
+                ErrorCode::InvalidTransactionState,
+                "There is no current transaction.",
+            ));
+        }
+        self.rollback_active_tx();
+        Ok(())
+    }
+
+    /**
+     * Unconditionally abort and clean up an active or aborted transaction, restoring the
+     * session to `Idle`. Safe to call when already `Idle` (no-op).
+     */
+    pub(crate) fn rollback_active_tx(&mut self) {
+        let tx = match std::mem::replace(&mut self.tx, SessionTxState::Idle) {
+            SessionTxState::Idle => return,
+            SessionTxState::Active(tx) | SessionTxState::Aborted(tx) => tx,
+        };
+        self.abort_taken_tx(tx);
+    }
+
+    fn abort_taken_tx(&mut self, mut tx: Box<ActiveTx>) {
+        self.session.abort_tx();
+        let _ = self.catalog.abort_tx_overlay(&mut tx.catalog_overlay);
+        self.retire_temp_tables_not_in(&tx.base_temporary);
+        self.temporary = tx.base_temporary;
+        self.current = tx.base_current;
+        self.current_name = tx.base_current_name;
+        self.rt.set_query_settings(tx.base_query_settings);
+        self.overridden_settings = tx.base_overridden_settings;
+        TxRegistry::of(self.session.files()).unregister(tx.tx_id);
+        drop(tx.snapshot_guard);
+        self.refresh_snapshot();
+    }
+
+    /**
+     * Commit the current transaction atomically across `AtomicCatalog`, `Memory`, and
+     * `MergeColumns` using the 3-phase protocol anchored on `TxCommitLog`.
+     *
+     * On conflict or prepare failure, the transaction is rolled back completely and the
+     * session returns to `Idle`.
+     *
+     * # Errors
+     *
+     * * `INVALID_TRANSACTION_STATE` when `Idle` or `Aborted`.
+     * * `TRANSACTION_CONFLICT` on First-Committer-Wins, FK write-skew, or concurrent DDL.
+     * * `IO_ERROR` or storage errors during prepare or commit-log flush.
+     */
+    pub(crate) fn exec_commit(&mut self) -> Result<()> {
+        let mut tx = match std::mem::replace(&mut self.tx, SessionTxState::Idle) {
+            SessionTxState::Idle => {
+                return Err(Error::new(
+                    ErrorCode::InvalidTransactionState,
+                    "There is no current transaction.",
+                ));
+            }
+            SessionTxState::Aborted(tx) => {
+                self.tx = SessionTxState::Aborted(tx);
+                return Err(Error::new(
+                    ErrorCode::InvalidTransactionState,
+                    "Current transaction is aborted, commands ignored until end of transaction block.",
+                ));
+            }
+            SessionTxState::Active(tx) => tx,
+        };
+
+        let tx_id = tx.tx_id;
+        let catalog_dirty = tx.catalog_overlay.is_dirty();
+        let dirty_engines = self.session.tx_dirty_engine_count();
+
+        // Fast path: read-only / no-op transaction needs zero locks or I/O.
+        if !catalog_dirty && dirty_engines == 0 {
+            self.session.abort_tx();
+            let _ = self.catalog.abort_tx_overlay(&mut tx.catalog_overlay);
+            TxRegistry::of(self.session.files()).unregister(tx_id);
+            drop(tx.snapshot_guard);
+            self.refresh_snapshot();
+            return Ok(());
+        }
+
+        let files = Arc::clone(self.session.shared_files());
+        let tx_log = TxCommitLog::of(&*files);
+        TxRegistry::of(&*files).update(tx_id, |r| {
+            r.state = "committing";
+        });
+
+        let modified_tables = self.session.tx_modified_tables();
+        let multi_engine = usize::from(catalog_dirty) + dirty_engines > 1;
+        let sync = true;
+
+        // Phase 1: Acquire locks in strict global order (Catalog L0 -> Memory L10 -> MergeColumns L20).
+        let ddl_guard = catalog_dirty.then(|| self.catalog.lock_ddl());
+
+        let prepared_catalog = if catalog_dirty {
+            match self
+                .catalog
+                .prepare_tx_catalog(tx_id, &tx.catalog_overlay, sync)
+            {
+                Ok(prep) => Some(prep),
+                Err(err) => {
+                    drop(ddl_guard);
+                    self.abort_taken_tx(tx);
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut prepared_engines = match self.session.prepare_tx_engines(tx_id, multi_engine, sync)
+        {
+            Ok(preps) => preps,
+            Err(err) => {
+                if let Some(prep_cat) = prepared_catalog {
+                    self.catalog.abort_prepared_catalog(prep_cat);
+                }
+                drop(ddl_guard);
+                self.abort_taken_tx(tx);
+                return Err(err);
+            }
+        };
+
+        // Phase 2: Single atomic crash-safe commit point in `tx_commit.log`.
+        if let Err(err) = tx_log.record_committed(&*files, tx_id, sync) {
+            for prep in prepared_engines {
+                prep.abort(&*files);
+            }
+            if let Some(prep_cat) = prepared_catalog {
+                self.catalog.abort_prepared_catalog(prep_cat);
+            }
+            drop(ddl_guard);
+            self.abort_taken_tx(tx);
+            return Err(err);
+        }
+
+        // Phase 3: Infallible RAM publication under `ram_publish` lock so all engines and
+        // catalog become visible simultaneously at `commit_lsn`.
+        let mut sync_wait_uuids = Vec::new();
+        let mut catalog_pub_err = None;
+        {
+            let ram_guard = tx_log.begin_ram_publish();
+            let commit_lsn = ram_guard.commit_lsn();
+            for prep in &mut prepared_engines {
+                prep.publish_ram(commit_lsn);
+            }
+            if let Some(prep_cat) = prepared_catalog {
+                sync_wait_uuids = prep_cat.sync_wait_uuids().to_vec();
+                if let Err(err) = self.catalog.publish_tx_catalog(prep_cat) {
+                    catalog_pub_err = Some(err);
+                }
+            }
+            ram_guard.publish();
+        }
+        drop(ddl_guard);
+
+        // End transaction session pins before releasing engine commit locks & waiting for SYNC drops.
+        self.session.end_tx();
+        for prep in prepared_engines {
+            let _ = prep.finish_commit(&*files);
+        }
+
+        // Queue background maintenance for modified tables.
+        for uuid in modified_tables {
+            self.session.queue_maintenance(uuid);
+        }
+
+        // Emit deferred DDL replication events now that the transaction is durably committed.
+        let mut repl_err = None;
+        let repl_slot = coordinator_replication::ReplicationHookSlot::of(&*files);
+        for ddl in tx.catalog_overlay.replication_ddls() {
+            if let Err(err) = repl_slot.emit_ddl(&ddl.db, &ddl.sql)
+                && repl_err.is_none()
+            {
+                repl_err = Some(err);
+            }
+        }
+
+        TxRegistry::of(&*files).unregister(tx_id);
+        drop(tx.snapshot_guard);
+
+        if !sync_wait_uuids.is_empty() {
+            let _ = self.catalog.wait_tx_dropped(&sync_wait_uuids);
+        }
+
+        self.refresh_snapshot();
+        self.settle_maintenance();
+
+        if let Some(err) = catalog_pub_err {
+            return Err(err);
+        }
+        if let Some(err) = repl_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /** Push updated transaction counters/metadata into the shared [`TxRegistry`]. */
+    pub(crate) fn sync_tx_registry(&self) {
+        let (tx_id, state, mode, savepoints, cat_tables) = match &self.tx {
+            SessionTxState::Idle => return,
+            SessionTxState::Active(tx) => (
+                tx.tx_id,
+                "active",
+                mode_label(tx.mode),
+                tx.savepoints.len() as u64,
+                tx.catalog_overlay.created_tables().len()
+                    + tx.catalog_overlay.altered_tables().len()
+                    + tx.catalog_overlay.dropped_objects().len(),
+            ),
+            SessionTxState::Aborted(tx) => (
+                tx.tx_id,
+                "aborted",
+                mode_label(tx.mode),
+                tx.savepoints.len() as u64,
+                tx.catalog_overlay.created_tables().len()
+                    + tx.catalog_overlay.altered_tables().len()
+                    + tx.catalog_overlay.dropped_objects().len(),
+            ),
+        };
+        let mut tables = self.session.tx_modified_tables();
+        if let Some(overlay) = self.tx.overlay() {
+            for t in overlay.created_tables() {
+                tables.insert(t.def.storage.table_id);
+            }
+            for t in overlay.altered_tables() {
+                tables.insert(t.uuid);
+            }
+            for t in overlay.dropped_objects() {
+                tables.insert(t.uuid);
+            }
+        }
+        let tables_modified = tables.len().max(cat_tables) as u64;
+        let database = self.current_name.to_string();
+        TxRegistry::of(self.session.files()).update(tx_id, |r| {
+            r.state = state;
+            r.mode = mode;
+            r.database = database;
+            r.savepoints = savepoints;
+            r.tables_modified = tables_modified;
+        });
+    }
+
+    /**
+     * Emit a DDL replication event immediately in autocommit mode, or stage it in the
+     * active transaction's overlay so it is emitted atomically upon `COMMIT`.
+     */
+    pub(crate) fn emit_or_stage_ddl(&mut self, db_name: &str, sql: &str) -> Result<()> {
+        if let Some(overlay) = self.tx.overlay_mut() {
+            overlay.push_replication_ddl(db_name, sql);
+            Ok(())
+        } else {
+            coordinator_replication::ReplicationHookSlot::of(self.session.files())
+                .emit_ddl(db_name, sql)
+        }
+    }
+
+    /** Record a persistent table touched by DML inside the active transaction for conflict checking. */
+    pub(crate) fn note_tx_dml(&mut self, db: DatabaseId, def: &TableDef) {
+        if db != DatabaseId::TEMPORARY
+            && let Some(overlay) = self.tx.overlay_mut()
+        {
+            overlay.note_table_dml(def.storage.table_id, def.storage.metadata_revision);
+        }
+    }
+
+    /**
+     * Synchronously stage an `UPDATE` or `DELETE` program into the active transaction's
+     * storage overlay and update the transaction registry.
+     */
+    pub(crate) fn stage_tx_data_mutation(
+        &mut self,
+        db: DatabaseId,
+        def: &TableDef,
+        program: &DataProgram,
+    ) -> Result<()> {
+        self.note_tx_dml(db, def);
+        let table = self.session.reopen(&self.snapshot, db, def)?;
+        table.stage_data_mutation(self.session.read(), program)?;
+        self.sync_tx_registry();
+        Ok(())
+    }
+
+    /**
+     * Retire any session-temporary tables that exist in `self.temporary` right now but were
+     * not present in `target` (used by `ROLLBACK` and `ROLLBACK TO SAVEPOINT`).
+     */
+    fn retire_temp_tables_not_in(&self, target: &TemporaryCatalog) {
+        let target_ids: HashSet<u128> = self
+            .catalog
+            .snapshot(DatabaseId::TEMPORARY, target)
+            .tables_in(DatabaseId::TEMPORARY)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|t| t.storage.table_id)
+            .collect();
+        if let Ok(current_tables) = self
+            .catalog
+            .snapshot(DatabaseId::TEMPORARY, &self.temporary)
+            .tables_in(DatabaseId::TEMPORARY)
+        {
+            for table in current_tables {
+                if !target_ids.contains(&table.storage.table_id) {
+                    if let Ok(engine) = self.registry.engine_of(&table.storage) {
+                        engine.table_gone(self.session.files(), table.storage.table_id);
+                    }
+                    self.catalog.retire_temporary(table.storage.table_id);
+                    let _ = self.session.files().remove_after_readers(vec![
+                        coordinator_types::table_data_path(table.storage.table_id),
+                    ]);
+                }
+            }
+        }
+    }
+}

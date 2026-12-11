@@ -368,7 +368,7 @@ fn plan_merge(
     let mut runs = Vec::new();
     let mut start = 0;
     for (i, part) in parts.iter().enumerate() {
-        if taken.is_some_and(|taken| taken.contains(&part.name)) {
+        if taken.is_some_and(|taken| taken.contains(&part.name)) || set.is_merge_pinned(part.name) {
             runs.push(start..i);
             start = i + 1;
         } else if i > start && versions[i] != versions[i - 1] {
@@ -379,7 +379,7 @@ fn plan_merge(
     runs.push(start..parts.len());
     let mut lifecycle = None;
     for (index, part) in parts.iter().enumerate() {
-        if taken.is_some_and(|taken| taken.contains(&part.name)) {
+        if taken.is_some_and(|taken| taken.contains(&part.name)) || set.is_merge_pinned(part.name) {
             continue;
         }
         let rewrite = ttl_due(&**files, &shape, part)?;

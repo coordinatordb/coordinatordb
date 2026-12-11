@@ -38,6 +38,7 @@ use crate::mask::{GranuleSkips, removed_in};
 use crate::observer::Observer;
 use crate::part::reader::{PartReader, ReadAhead, ReadWindow, SharedFiles};
 use crate::parts::{PartEntry, TableShape};
+use crate::tx::TxOverlay;
 
 /** The rows a block scan accumulates from consecutive granules of one part before emitting. */
 const SCAN_BLOCK_ROWS: usize = 1 << 17;
@@ -695,6 +696,10 @@ impl<'a> PartsCursor<'a> {
         let shape = &self.schema.shape;
         let mut chosen = Vec::new();
         for (part, selection) in self.parts.by_ref() {
+            if self.source.has_tx_changes(part.name) {
+                chosen.push((part, selection));
+                continue;
+            }
             let reader = self.source.open(part.name, &shape.def, &shape.key)?;
             let primary = primary_ranges(&shape.key, &self.ranges, &reader, &part)?;
             let rows = crate::part::projection::addresses(
@@ -751,12 +756,15 @@ impl<'a> PartsCursor<'a> {
         }
         .with_read_ahead(mode);
         let predicate = self.prewhere.as_deref();
-        let predicate =
+        let predicate = if reader.has_tx_patch() {
+            predicate
+        } else {
             match predicate.and_then(|expr| part_predicate(expr, &self.schema, reader.meta())) {
                 Some(false) => return Ok(true),
                 Some(true) => None,
                 None => predicate,
-            };
+            }
+        };
         let mask = self.source.mask(&part)?;
         let (chosen, selected) = match selection {
             PartSelection::Granules(range) => (range.map(|range| vec![range]), None),
@@ -771,7 +779,7 @@ impl<'a> PartsCursor<'a> {
         let pruning = Pruning {
             table: &shape.def,
             key: &shape.key,
-            projections: self.schema.pending.is_empty(),
+            projections: self.schema.pending.is_empty() && !self.source.has_tx_changes(part.name),
             reader: &reader,
             mask: mask.as_deref(),
         };
@@ -1613,7 +1621,8 @@ impl ScanCursor for PartsCursor<'_> {
             let pruning = Pruning {
                 table: &self.schema.shape.def,
                 key: &self.schema.shape.key,
-                projections: self.schema.pending.is_empty(),
+                projections: self.schema.pending.is_empty()
+                    && !self.source.has_tx_changes(scan.part_name),
                 reader: &scan.reader,
                 mask: scan.mask.as_deref(),
             };
@@ -1658,7 +1667,8 @@ impl ScanCursor for PartsCursor<'_> {
             let pruning = Pruning {
                 table: &shape.def,
                 key: &shape.key,
-                projections: self.schema.pending.is_empty(),
+                projections: self.schema.pending.is_empty()
+                    && !self.source.has_tx_changes(part.name),
                 reader: &reader,
                 mask: mask.as_deref(),
             };
@@ -2337,6 +2347,7 @@ pub struct VectorMorsels {
 pub struct AddressSnapshot {
     pub(super) files: Arc<dyn FileStore>,
     pub(super) table_id: u128,
+    pub(super) overlay: Option<Arc<TxOverlay>>,
     pub(super) schema: Arc<ReadSchema>,
     pub(super) observer: Option<Arc<dyn Observer>>,
     pub(super) indexes: Arc<[IndexFilter]>,
@@ -2363,6 +2374,7 @@ impl VectorMorsels {
     pub fn new(
         files: Arc<dyn FileStore>,
         table_id: u128,
+        overlay: Option<Arc<TxOverlay>>,
         schema: Arc<ReadSchema>,
         observer: Option<Arc<dyn Observer>>,
         read: Vec<usize>,
@@ -2394,7 +2406,7 @@ impl VectorMorsels {
             .filter(|part| may_hold(&schema.shape.key, ranges, part))
             .cloned()
             .collect();
-        let source = PartSource::new(&*files, table_id);
+        let source = PartSource::with_overlay(&*files, table_id, overlay.clone());
         let mut tasks = Vec::new();
         for (part_index, part) in parts.iter().enumerate() {
             if probe.exact {
@@ -2431,6 +2443,7 @@ impl VectorMorsels {
             snapshot: AddressSnapshot {
                 files,
                 table_id,
+                overlay,
                 schema,
                 observer,
                 indexes: Arc::from(indexes),
@@ -2473,7 +2486,7 @@ impl VectorMorsels {
     ) -> Result<VectorSearch> {
         let part = &self.parts[part_index];
         let granules = self.block_range(part_index, ordinal);
-        let source = PartSource::new(&*self.files, self.table_id);
+        let source = PartSource::with_overlay(&*self.files, self.table_id, self.overlay.clone());
         let reader = source.open(part.name, &self.schema.shape.def, &self.schema.shape.key)?;
         let removed = source.mask(part)?;
         let Some(graph) = crate::part::skipping::load_vector(
@@ -2626,7 +2639,7 @@ impl ScanMorsels for VectorMorsels {
             )),
         }
         Ok(Box::new(PartsCursor {
-            source: PartSource::new(&*self.files, self.table_id),
+            source: PartSource::with_overlay(&*self.files, self.table_id, self.overlay.clone()),
             shared_files: None,
             probe_read_ahead: false,
             block_schema: table_block_schema(&self.schema),
@@ -2931,7 +2944,11 @@ impl<'a> AddressedCursor<'a> {
             (
                 part,
                 PartsCursor {
-                    source: PartSource::new(&*self.morsels.files, self.morsels.table_id),
+                    source: PartSource::with_overlay(
+                        &*self.morsels.files,
+                        self.morsels.table_id,
+                        self.morsels.overlay.clone(),
+                    ),
                     shared_files: None,
                     probe_read_ahead: false,
                     block_schema: table_block_schema(&self.morsels.schema),
@@ -3035,6 +3052,7 @@ impl VectorCandidateCursor for ExactCandidates<'_> {
 pub struct PartMorsels {
     files: Arc<dyn FileStore>,
     table_id: u128,
+    overlay: Option<Arc<TxOverlay>>,
     schema: Arc<ReadSchema>,
     observer: Option<Arc<dyn Observer>>,
     /** The positions of the stored columns read. */
@@ -3123,6 +3141,7 @@ impl PartMorsels {
     pub fn new(
         files: Arc<dyn FileStore>,
         table_id: u128,
+        overlay: Option<Arc<TxOverlay>>,
         schema: Arc<ReadSchema>,
         observer: Option<Arc<dyn Observer>>,
         read: Vec<usize>,
@@ -3139,7 +3158,7 @@ impl PartMorsels {
         if parts.clone().map(|part| part.rows).sum::<u64>() <= target {
             return Ok(None);
         }
-        let source = PartSource::new(&*files, table_id);
+        let source = PartSource::with_overlay(&*files, table_id, overlay.clone());
         let mut layout = MorselLayout::default();
         let probe_projections = !projections.is_empty() && schema.pending.is_empty();
         let mut spans = Vec::new();
@@ -3169,7 +3188,7 @@ impl PartMorsels {
             } else {
                 None
             };
-            let rows = if probe_projections {
+            let rows = if probe_projections && !source.has_tx_changes(part.name) {
                 let reader = source.open(part.name, table, key)?;
                 let primary = primary_ranges(key, ranges, &reader, part)?;
                 crate::part::projection::addresses(&reader, table, &read, projections, &primary)
@@ -3261,6 +3280,7 @@ impl PartMorsels {
         Ok(Some(Self {
             files,
             table_id,
+            overlay,
             schema,
             observer: observer.clone(),
             read,
@@ -3310,7 +3330,7 @@ impl ScanMorsels for PartMorsels {
             observer.morsel_opened(&self.schema.shape.def.name, morsel);
         }
         Ok(Box::new(PartsCursor {
-            source: PartSource::new(&*self.files, self.table_id),
+            source: PartSource::with_overlay(&*self.files, self.table_id, self.overlay.clone()),
             probe_read_ahead: false,
             shared_files: Some(Arc::new(TaskLease {
                 shared: self.shared_files.clone(),

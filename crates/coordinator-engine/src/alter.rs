@@ -244,6 +244,9 @@ impl SqlEngine {
         }
         let def = self.table_now(db, &at.name)?;
         let program = self.compile_commands(db, &def, commands)?;
+        if self.tx.is_active() {
+            return self.stage_tx_data_mutation(db, &def, &program);
+        }
         let texts = commands.iter().map(format_change_command).collect();
         let sync = self.rt.query_settings().wait_for_mutations;
         self.submit_mutation(
@@ -370,12 +373,114 @@ impl SqlEngine {
         commands: &[ChangeCommand],
         sync: u64,
     ) -> Result<()> {
+        if self.tx.is_active() && db != DatabaseId::TEMPORARY {
+            return self.alter_columns_tx(db, at, commands);
+        }
         loop {
             self.refresh_snapshot();
             if self.alter_columns_attempt(db, at, commands, sync)? {
                 return Ok(());
             }
         }
+    }
+
+    /** Stage a column/index/projection/TTL/setting `CHANGE TABLE` privately inside a transaction. */
+    fn alter_columns_tx(
+        &mut self,
+        db: DatabaseId,
+        at: &ChangeTable,
+        commands: &[ChangeCommand],
+    ) -> Result<()> {
+        self.refresh_snapshot();
+        let before = self.table_now(db, &at.name)?;
+        if commands.iter().any(|command| {
+            matches!(
+                command,
+                ChangeCommand::AddIndex { .. } | ChangeCommand::DropIndex { .. }
+            )
+        }) {
+            before.require(Capability::DataSkippingIndex)?;
+        }
+        if commands.iter().any(|command| {
+            matches!(
+                command,
+                ChangeCommand::AddProjection { .. } | ChangeCommand::DropProjection { .. }
+            )
+        }) {
+            before.require(Capability::Projection)?;
+        }
+        let has_projection = |name: &str| {
+            before
+                .projections()
+                .iter()
+                .any(|p| p.name.eq_ignore_ascii_case(name))
+        };
+        let exists = |name: &str| {
+            before
+                .skipping_indexes()
+                .iter()
+                .any(|i| i.name.eq_ignore_ascii_case(name))
+        };
+        if commands.iter().all(|command| match command {
+            ChangeCommand::AddProjection {
+                projection,
+                if_not_exists,
+            } => *if_not_exists && has_projection(&projection.name),
+            ChangeCommand::DropProjection { name, if_exists } => {
+                *if_exists && !has_projection(name)
+            }
+            ChangeCommand::AddIndex {
+                index,
+                if_not_exists,
+            } => *if_not_exists && exists(&index.name),
+            ChangeCommand::DropIndex { name, if_exists } => *if_exists && !exists(name),
+            _ => false,
+        }) {
+            return Ok(());
+        }
+        let plan = self.catalog.plan_column_commands_in_snapshot(
+            &self.snapshot,
+            db,
+            &at.name.name,
+            commands,
+        )?;
+        self.planner.computed_columns(&plan.def)?;
+        self.planner.ttl(&plan.def)?;
+        for change in &plan.changes {
+            if let ColumnChange::Modify { name, ty } = change
+                && let Some(old) = before.columns.iter().find(|c| c.name == *name)
+            {
+                Caster::new(&old.data_type, ty, CastMode::Cast)?;
+            }
+        }
+        let is_tx_created = self
+            .tx
+            .overlay()
+            .is_some_and(|o| o.is_tx_created_table(before.storage.table_id));
+        if !is_tx_created && !plan.changes.is_empty() {
+            let table = self.session.reopen(&self.snapshot, db, &before)?;
+            let pending = table.pending_mutations(self.session.read())?;
+            for change in &plan.changes {
+                let (verb, column) = match change {
+                    ColumnChange::Drop(name) => ("drop", name),
+                    ColumnChange::Rename { from, .. } => ("rename", from),
+                    ColumnChange::Modify { .. }
+                    | ColumnChange::DropIndex(_)
+                    | ColumnChange::BuildIndex(_) => continue,
+                };
+                if let Some(mutation) = pending.iter().find(|m| m.touches.contains(column)) {
+                    return Err(affected_by_mutation(verb, column, &mutation.mutation_id));
+                }
+            }
+        }
+        let overlay = self.tx.overlay_mut().expect("active tx has overlay");
+        let staged_plan = self
+            .catalog
+            .stage_alter_columns(overlay, db, &at.name.name, commands)?;
+        self.session.tx_altered_table(&before, &staged_plan)?;
+        self.refresh_snapshot();
+        self.sync_tx_registry();
+        Ok(())
     }
     fn alter_columns_attempt(
         &mut self,
@@ -558,6 +663,13 @@ impl SqlEngine {
             }
             Err(error) => return Err(error),
         };
+        if self.tx.is_active() {
+            self.note_tx_dml(db, &def);
+            let table = self.session.reopen(&self.snapshot, db, &def)?;
+            table.stage_truncate(self.session.read())?;
+            self.sync_tx_registry();
+            return Ok(());
+        }
         let table = self.session.writable(&self.snapshot, db, &def)?;
         crate::background::cancel_table_maintenance(&self.session, def.storage.table_id);
         table.truncate(self.session.read())?;
@@ -600,6 +712,9 @@ impl SqlEngine {
         };
         let commands = std::slice::from_ref(&command);
         let program = self.compile_commands(db, &def, commands)?;
+        if self.tx.is_active() {
+            return self.stage_tx_data_mutation(db, &def, &program);
+        }
         self.submit_mutation(
             db,
             &def,
@@ -666,6 +781,9 @@ impl SqlEngine {
         let command = ChangeCommand::lightweight_delete(selection.clone());
         let commands = std::slice::from_ref(&command);
         let program = self.compile_commands(db, &def, commands)?;
+        if self.tx.is_active() {
+            return self.stage_tx_data_mutation(db, &def, &program);
+        }
         let mutation = NewMutation {
             commands: vec![format_change_command(&command)],
             body: MutationBody::Data(Arc::new(program)),

@@ -66,9 +66,11 @@ use crate::playground::PlaygroundManager;
 use crate::protocol::{
     ClientMetadata, HELLO_FLAG_LOCAL_ONLY, HELLO_FLAG_REPLICATION, NodeStatusPayload,
     PROTOCOL_VERSION, Request, STATUS_ERROR, STATUS_OK, binary_size,
-    completion_response_with_limit, decode_error, decode_request, error_response_with_limit,
-    hello_response, history_append_response, history_response_with_limit, node_status_response,
-    read_frame, read_frame_with_limit, result_response_with_limit, write_frame_with_limit,
+    completion_response_with_limit, decode_error, decode_request, emit_stream_batch_frames,
+    error_response_with_limit, hello_response, history_append_response,
+    history_response_with_limit, node_status_response, read_frame, read_frame_with_limit,
+    result_response_with_limit, stream_end_response, stream_header_response,
+    write_frame_with_limit,
 };
 use crate::replication::{ReplicationService, ReplicationSessionState};
 use crate::summary::summary;
@@ -1061,6 +1063,46 @@ fn serve_requests(
                     max_message_size,
                 ),
             },
+            Ok(Request::QueryStream(sql)) => match admission.queries.acquire() {
+                Some(permit) => {
+                    run_query_stream(stream, peer, client, sql, &[], max_message_size, &permit)?
+                }
+                None => refuse(
+                    peer,
+                    &Error::new(
+                        ErrorCode::TooManyQueries,
+                        format!(
+                            "Too many simultaneous queries. Maximum: {}",
+                            admission.queries.limit
+                        ),
+                    ),
+                    max_message_size,
+                ),
+            },
+            Ok(Request::QueryStreamWithSettings { sql, settings }) => {
+                match admission.queries.acquire() {
+                    Some(permit) => run_query_stream(
+                        stream,
+                        peer,
+                        client,
+                        sql,
+                        &settings,
+                        max_message_size,
+                        &permit,
+                    )?,
+                    None => refuse(
+                        peer,
+                        &Error::new(
+                            ErrorCode::TooManyQueries,
+                            format!(
+                                "Too many simultaneous queries. Maximum: {}",
+                                admission.queries.limit
+                            ),
+                        ),
+                        max_message_size,
+                    ),
+                }
+            }
             Ok(Request::Insert {
                 prefix,
                 format,
@@ -1111,7 +1153,14 @@ fn serve_requests(
                 max_message_size,
             ),
             Ok(Request::Complete { text, cursor }) => {
-                let completion = complete(&mut client.db, text, cursor);
+                let completion = if client.db.is_tx_aborted() {
+                    crate::complete::Completion {
+                        start: cursor,
+                        candidates: Vec::new(),
+                    }
+                } else {
+                    complete(&mut client.db, text, cursor)
+                };
                 completion_response_with_limit(
                     completion.start,
                     &completion.candidates,
@@ -1767,6 +1816,138 @@ fn run_query(
                 ),
             );
         }),
+    }
+}
+
+/**
+ * Execute one streaming SQL query (`REQUEST_QUERY_STREAM` / `REQUEST_QUERY_STREAM_SETTINGS`)
+ * and emit `STATUS_STREAM_HEADER` followed by bounded `STATUS_STREAM_BATCH` frames.
+ *
+ * Returns the closing frame (`STATUS_STREAM_END` on success or `STATUS_ERROR` on SQL failure)
+ * for the caller's main loop to write before finalizing query accounting.
+ */
+fn run_query_stream(
+    stream: &mut crate::tls::ServerStream,
+    peer: &str,
+    client: &mut ClientSession,
+    sql: &str,
+    settings: &[coordinator_sql::Setting],
+    max_message_size: usize,
+    _permit: &Permit,
+) -> io::Result<Vec<u8>> {
+    let ClientSession {
+        db,
+        user,
+        process_client,
+        connection,
+        error_query,
+        local_only,
+        nodes,
+        ..
+    } = client;
+    let id = QueryId::random();
+    let cancellation = QueryCancellation::default();
+    *error_query = Some(ErrorQueryContext::enter(id.to_string()));
+    let _activity = connection
+        .as_ref()
+        .map(|connection| connection.start_query(id));
+    db.begin_query(id, process_client.clone(), cancellation);
+    let logged = sql.trim_end();
+    EXECUTE_QUERY.write(
+        Level::Debug,
+        Some(&id),
+        format_args!("(stream from {peer})\n{}", KeepLines(logged)),
+    );
+    let started = Instant::now();
+    let parsed = coordinator_sql::parse(sql);
+    let statement = parsed
+        .as_ref()
+        .ok()
+        .and_then(|ast| ast.statements.first().map(coordinator_sql::query_kind))
+        .unwrap_or("Unknown");
+
+    let mut total_rows = 0usize;
+    let outcome: Result<(), Error> = (|| {
+        match parsed {
+            Ok(ast) if ast.statements.len() == 1 => {}
+            Ok(_) => {
+                return Err(Error::new(
+                    ErrorCode::SyntaxError,
+                    "Multi-statements are not allowed",
+                ));
+            }
+            Err(error) => return Err(error),
+        }
+
+        if !*local_only && let Some(nodes) = nodes.as_ref() {
+            let mut local_exec = ConnectionLocalExecutor::new(db);
+            let result = nodes.execute_query(&mut local_exec, sql, settings)?;
+            let header = stream_header_response(&result.columns, &result.types, max_message_size)?;
+            write_frame_with_limit(stream, &header, max_message_size)
+                .map_err(|e| Error::new(ErrorCode::IoError, e.to_string()))?;
+            total_rows = result.rows.len();
+            emit_stream_batch_frames(&result.types, &result.rows, max_message_size, |frame| {
+                write_frame_with_limit(stream, frame, max_message_size)
+                    .map_err(|e| Error::new(ErrorCode::IoError, e.to_string()))
+            })?;
+            return Ok(());
+        }
+
+        let mut query = db.query_stream_with_settings(sql, settings)?;
+        let meta = query.metadata().clone();
+        let header = stream_header_response(&meta.columns, &meta.types, max_message_size)?;
+        write_frame_with_limit(stream, &header, max_message_size)
+            .map_err(|e| Error::new(ErrorCode::IoError, e.to_string()))?;
+        while let Some(batch) = query.next_batch()? {
+            total_rows = total_rows.saturating_add(batch.rows.len());
+            emit_stream_batch_frames(&meta.types, &batch.rows, max_message_size, |frame| {
+                write_frame_with_limit(stream, frame, max_message_size)
+                    .map_err(|e| Error::new(ErrorCode::IoError, e.to_string()))
+            })?;
+        }
+        Ok(())
+    })();
+
+    let elapsed = started.elapsed();
+    let (success, error_code) = match &outcome {
+        Ok(()) => (true, None),
+        Err(error) => (false, Some(error.error_code())),
+    };
+    crate::audit::query(
+        "native", user, peer, id, statement, success, error_code, elapsed,
+    );
+    match outcome {
+        Ok(()) => {
+            EXECUTE_QUERY.write(
+                Level::Debug,
+                Some(&id),
+                format_args!(
+                    "Stream query finished: {} (from {peer})",
+                    summary(total_rows, elapsed)
+                ),
+            );
+            Ok(stream_end_response())
+        }
+        Err(error) => {
+            if error.error_code() == ErrorCode::IoError {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    error.message().to_owned(),
+                ));
+            }
+            Ok(reject(&error, max_message_size, |line| {
+                EXECUTE_QUERY.write(
+                    Level::Error,
+                    Some(&id),
+                    format_args!(
+                        "{} (from {peer}) (in stream query: {}) (elapsed: {:.3} sec)",
+                        OneLine(line),
+                        OneLine(logged),
+                        elapsed.as_secs_f64()
+                    ),
+                );
+            }))
+        }
     }
 }
 

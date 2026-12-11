@@ -119,9 +119,13 @@ pub fn query_kind(statement: &Statement) -> &'static str {
         Statement::Exists(_) => "Exists",
         Statement::Explain(_) => "Explain",
         Statement::KillMutation { .. } => "KillQuery",
-        Statement::Begin => "Begin",
+        Statement::Begin { .. } => "Begin",
         Statement::Commit => "Commit",
         Statement::Rollback => "Rollback",
+        Statement::Savepoint(_) => "Savepoint",
+        Statement::RollbackToSavepoint(_) => "RollbackToSavepoint",
+        Statement::ReleaseSavepoint(_) => "ReleaseSavepoint",
+        Statement::SetTransaction { .. } => "SetTransaction",
     }
 }
 
@@ -197,9 +201,15 @@ mod tests {
             ("EXISTS TABLE t", "Exists"),
             ("EXPLAIN SELECT 1", "Explain"),
             ("KILL MUTATION WHERE mutation_id = 'x'", "KillQuery"),
+            ("BEGIN", "Begin"),
             ("BEGIN TRANSACTION", "Begin"),
+            ("BEGIN READ ONLY", "Begin"),
             ("COMMIT", "Commit"),
             ("ROLLBACK", "Rollback"),
+            ("SAVEPOINT sp1", "Savepoint"),
+            ("ROLLBACK TO SAVEPOINT sp1", "RollbackToSavepoint"),
+            ("RELEASE SAVEPOINT sp1", "ReleaseSavepoint"),
+            ("SET TRANSACTION READ ONLY", "SetTransaction"),
         ] {
             let ast = crate::parse(sql).unwrap();
             assert_eq!(query_kind(&ast.statements[0]), kind, "{sql}");

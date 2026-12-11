@@ -103,15 +103,15 @@ pub const MIN_FRAME: usize = 1024;
 /**
  * The protocol version this build speaks. It changes whenever a frame layout or the
  * meaning of a kind or status byte changes; client and server must speak the same
- * version. Version 13 adds a 1-byte `flags` bitmask to [`REQUEST_HELLO`] (supporting
- * [`HELLO_FLAG_LOCAL_ONLY`] for loop-free multi-node routing) and [`REQUEST_NODE_STATUS`]
- * for low-overhead disk-space probes.
+ * version. Version 15 adds framed streaming query responses ([`REQUEST_QUERY_STREAM`] /
+ * [`REQUEST_QUERY_STREAM_SETTINGS`] with [`STATUS_STREAM_HEADER`], [`STATUS_STREAM_BATCH`],
+ * and [`STATUS_STREAM_END`]) for unbounded inter-node distributed scans.
  *
  * Keep the error response layout (see [`error_response`]) in every later version:
  * a server refuses a hello of another version with an error response, and the
  * client can print that refusal only if it can still read it.
  */
-pub const PROTOCOL_VERSION: u32 = 14;
+pub const PROTOCOL_VERSION: u32 = 15;
 
 /** HELLO session flag: execute all statements locally only (never forward to `<cluster>`). */
 pub const HELLO_FLAG_LOCAL_ONLY: u8 = 0x01;
@@ -202,12 +202,25 @@ pub const REQUEST_REPL_BOOTSTRAP_BEGIN: u8 = 15;
 pub const REQUEST_REPL_BOOTSTRAP_FILE: u8 = 16;
 /** Request kind: finalize online snapshot bootstrap and persist `applied_lsn`. */
 pub const REQUEST_REPL_BOOTSTRAP_END: u8 = 17;
+/** Request kind: run SQL and stream typed result batches as multiple frames. */
+pub const REQUEST_QUERY_STREAM: u8 = 18;
+/** Request kind: run SQL with request-level settings and stream typed result batches. */
+pub const REQUEST_QUERY_STREAM_SETTINGS: u8 = 19;
 
 /** Response status: the request succeeded; the rest is its result. */
 pub const STATUS_OK: u8 = 0;
 
 /** Response status: the request failed; the rest is the error code and text. */
 pub const STATUS_ERROR: u8 = 1;
+
+/** Response status: column names and types header starting a streaming query response. */
+pub const STATUS_STREAM_HEADER: u8 = 2;
+
+/** Response status: one bounded batch of RowBinary rows in a streaming query response. */
+pub const STATUS_STREAM_BATCH: u8 = 3;
+
+/** Response status: clean end-of-stream marker ending a streaming query response. */
+pub const STATUS_STREAM_END: u8 = 4;
 
 /** Client metadata carried by HELLO and exposed by `system.running_queries`. */
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -224,6 +237,13 @@ pub enum Request<'a> {
     /** Run `sql` and return its result set. */
     Query(&'a str),
     QueryWithSettings {
+        sql: &'a str,
+        settings: Vec<coordinator_sql::Setting>,
+    },
+    /** Run `sql` and stream result batches back as framed chunks. */
+    QueryStream(&'a str),
+    /** Run `sql` with settings and stream result batches back as framed chunks. */
+    QueryStreamWithSettings {
         sql: &'a str,
         settings: Vec<coordinator_sql::Setting>,
     },
@@ -415,6 +435,34 @@ pub fn write_query_settings_with_limit(
 ) -> io::Result<()> {
     let mut payload = Vec::with_capacity(sql.len() + settings.len() * 24 + 3);
     payload.push(REQUEST_QUERY_SETTINGS);
+    append_settings(&mut payload, settings)?;
+    payload.extend_from_slice(sql.as_bytes());
+    write_parts(writer, &[&payload], ErrorCode::RequestTooLarge, max_message)
+}
+
+/** Send one statement requesting framed streaming result batches. */
+pub fn write_query_stream_with_limit(
+    writer: &mut impl Write,
+    sql: &str,
+    max_message: usize,
+) -> io::Result<()> {
+    write_parts(
+        writer,
+        &[&[REQUEST_QUERY_STREAM], sql.as_bytes()],
+        ErrorCode::RequestTooLarge,
+        max_message,
+    )
+}
+
+/** Send one statement and typed request-level settings requesting framed streaming batches. */
+pub fn write_query_stream_settings_with_limit(
+    writer: &mut impl Write,
+    sql: &str,
+    settings: &[coordinator_sql::Setting],
+    max_message: usize,
+) -> io::Result<()> {
+    let mut payload = Vec::with_capacity(sql.len() + settings.len() * 24 + 3);
+    payload.push(REQUEST_QUERY_STREAM_SETTINGS);
     append_settings(&mut payload, settings)?;
     payload.extend_from_slice(sql.as_bytes());
     write_parts(writer, &[&payload], ErrorCode::RequestTooLarge, max_message)
@@ -1087,6 +1135,14 @@ pub fn decode_request(payload: &[u8]) -> Result<Request<'_>, Error> {
         REQUEST_QUERY_SETTINGS => {
             let (settings, body) = decode_query_settings(body)?;
             Ok(Request::QueryWithSettings {
+                sql: text(body)?,
+                settings,
+            })
+        }
+        REQUEST_QUERY_STREAM => Ok(Request::QueryStream(text(body)?)),
+        REQUEST_QUERY_STREAM_SETTINGS => {
+            let (settings, body) = decode_query_settings(body)?;
+            Ok(Request::QueryStreamWithSettings {
                 sql: text(body)?,
                 settings,
             })
@@ -1970,6 +2026,127 @@ pub fn decode_result(body: &[u8]) -> Option<ResultSet<'_>> {
     })
 }
 
+/** Target per-frame payload size when chunking streaming result batches (4 MiB). */
+const STREAM_BATCH_TARGET_BYTES: usize = 4 * 1024 * 1024;
+
+/** Build the opening [`STATUS_STREAM_HEADER`] frame advertising column names and types. */
+pub fn stream_header_response(
+    columns: &[String],
+    types: &[DataType],
+    max_message: usize,
+) -> Result<Vec<u8>, Error> {
+    if types.len() != columns.len() {
+        return Err(Error::internal(format!(
+            "a stream header of {} columns has {} types",
+            columns.len(),
+            types.len()
+        )));
+    }
+    let names: Vec<String> = types.iter().map(DataType::to_string).collect();
+    let mut payload = Vec::with_capacity(64);
+    payload.push(STATUS_STREAM_HEADER);
+    write_varint(columns.len() as u64, &mut payload);
+    for (name, ty) in columns.iter().zip(&names) {
+        write_varint(name.len() as u64, &mut payload);
+        payload.extend_from_slice(name.as_bytes());
+        write_varint(ty.len() as u64, &mut payload);
+        payload.extend_from_slice(ty.as_bytes());
+    }
+    if payload.len() > max_message {
+        return Err(Error::new(
+            ErrorCode::ResponseTooLarge,
+            result_too_large(max_message),
+        ));
+    }
+    Ok(payload)
+}
+
+/**
+ * Encode `rows` into one or more [`STATUS_STREAM_BATCH`] frames, each strictly bounded by
+ * `max_message`, and pass each frame to `emit`.
+ */
+pub fn emit_stream_batch_frames<F>(
+    types: &[DataType],
+    rows: &[Vec<Value>],
+    max_message: usize,
+    mut emit: F,
+) -> Result<(), Error>
+where
+    F: FnMut(&[u8]) -> Result<(), Error>,
+{
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let chunk_limit = max_message.min(STREAM_BATCH_TARGET_BYTES).max(1024);
+    let layout = RowBinaryLayout::new(types);
+    let mut payload = Vec::with_capacity(chunk_limit.min(64 * 1024));
+    payload.push(STATUS_STREAM_BATCH);
+    let mut encoded = Vec::new();
+    let mut len_prefix = Vec::new();
+
+    for row in rows {
+        encoded.clear();
+        layout.encode(row, &mut encoded)?;
+        len_prefix.clear();
+        write_varint(encoded.len() as u64, &mut len_prefix);
+        let row_bytes = len_prefix.len() + encoded.len();
+        if 1 + row_bytes > max_message {
+            return Err(Error::new(
+                ErrorCode::ResponseTooLarge,
+                result_too_large(max_message),
+            ));
+        }
+        if payload.len() > 1 && payload.len() + row_bytes > chunk_limit {
+            emit(&payload)?;
+            payload.clear();
+            payload.push(STATUS_STREAM_BATCH);
+        }
+        payload.extend_from_slice(&len_prefix);
+        payload.extend_from_slice(&encoded);
+    }
+
+    if payload.len() > 1 {
+        emit(&payload)?;
+    }
+    Ok(())
+}
+
+/** Build the closing [`STATUS_STREAM_END`] frame marking clean EOF of a streaming query. */
+pub fn stream_end_response() -> Vec<u8> {
+    vec![STATUS_STREAM_END]
+}
+
+/** Decode the body of a [`STATUS_STREAM_HEADER`] frame (everything after the status byte). */
+pub fn decode_stream_header(body: &[u8]) -> Option<(Vec<String>, Vec<DataType>)> {
+    let (count, mut rest) = split_varint(body)?;
+    let mut columns = Vec::with_capacity(count.min(rest.len()));
+    let mut types = Vec::with_capacity(count.min(rest.len()));
+    for _ in 0..count {
+        let (name, tail) = split_text(rest)?;
+        let (ty, tail) = split_text(tail)?;
+        columns.push(name.to_owned());
+        types.push(DataType::from_name(ty).ok()?);
+        rest = tail;
+    }
+    if !rest.is_empty() {
+        return None;
+    }
+    Some((columns, types))
+}
+
+/** Decode the body of a [`STATUS_STREAM_BATCH`] frame using the stream's column `types`. */
+pub fn decode_stream_batch(body: &[u8], types: &[DataType]) -> Option<Vec<Vec<Value>>> {
+    let layout = RowBinaryLayout::new(types);
+    let mut rest = body;
+    let mut rows = Vec::new();
+    while !rest.is_empty() {
+        let (encoded, tail) = split_record(rest)?;
+        rows.push(decode_row(&layout, encoded)?);
+        rest = tail;
+    }
+    Some(rows)
+}
+
 /**
  * The values of the encoded row `encoded`, one per column of `layout`, or `None` when
  * it does not decode or stores another number of columns.
@@ -2157,7 +2334,7 @@ mod tests {
         });
         assert_eq!(
             payload,
-            b"\x02\x00\x00\x00\x0e\x00\x00\x050.1.0\x00\x03cli\
+            b"\x02\x00\x00\x00\x0f\x00\x00\x050.1.0\x00\x03cli\
               \x00\x02\x00\x04\x00\x05\x00\x00\x00\x00\x00\x00\x00\x2a\
               oshostagent\x00\x05alice\x00\x06secretdefault"
         );
@@ -2179,7 +2356,7 @@ mod tests {
         let response = hello_response("0.1.0", "data", MAX_FRAME as u32);
         assert_eq!(
             response,
-            b"\x00\x00\x00\x00\x0e\x01\x00\x00\x00\x00\x050.1.0data"
+            b"\x00\x00\x00\x00\x0f\x01\x00\x00\x00\x00\x050.1.0data"
         );
         let hello = ServerHello {
             protocol: PROTOCOL_VERSION,
@@ -2230,14 +2407,14 @@ mod tests {
                 "invalid completion request",
             ),
             (b"\x02\x00\x00", "invalid hello request"),
-            (b"\x02\x00\x00\x00\x0e", "invalid hello request"),
-            (b"\x02\x00\x00\x00\x0e\x00\xFF", "invalid hello request"),
+            (b"\x02\x00\x00\x00\x0f", "invalid hello request"),
+            (b"\x02\x00\x00\x00\x0f\x00\xFF", "invalid hello request"),
             (
-                b"\x02\x00\x00\x00\x0e\x00\x00\x010",
+                b"\x02\x00\x00\x00\x0f\x00\x00\x010",
                 "invalid hello request",
             ),
             (
-                b"\x02\x00\x00\x00\x0e\x00\x00\x010\x00\x01\xFF",
+                b"\x02\x00\x00\x00\x0f\x00\x00\x010\x00\x01\xFF",
                 "invalid hello request",
             ),
             (b"\x08\x00\x00", "invalid history request"),
@@ -2658,5 +2835,62 @@ mod tests {
                 sha256: digest,
             }
         );
+    }
+
+    #[test]
+    fn query_stream_request_header_batch_chunking_and_end_roundtrip() {
+        let req = sent(|w| write_query_stream_with_limit(w, "SELECT id, s FROM t", MAX_FRAME));
+        assert_eq!(
+            decode_request(&req).unwrap(),
+            Request::QueryStream("SELECT id, s FROM t")
+        );
+
+        let settings = vec![coordinator_sql::Setting {
+            name: "max_threads".to_owned(),
+            value: coordinator_sql::Literal::number(2u64),
+        }];
+        let req_s = sent(|w| {
+            write_query_stream_settings_with_limit(w, "SELECT id FROM t", &settings, MAX_FRAME)
+        });
+        assert_eq!(
+            decode_request(&req_s).unwrap(),
+            Request::QueryStreamWithSettings {
+                sql: "SELECT id FROM t",
+                settings,
+            }
+        );
+
+        let cols = vec!["id".to_owned(), "payload".to_owned()];
+        let types = vec![DataType::UInt64, DataType::String];
+        let hdr = stream_header_response(&cols, &types, MAX_FRAME).unwrap();
+        assert_eq!(hdr[0], STATUS_STREAM_HEADER);
+        assert_eq!(decode_stream_header(&hdr[1..]), Some((cols, types.clone())));
+
+        // Force multiple STATUS_STREAM_BATCH frames with a tight frame ceiling (2048 bytes).
+        let rows: Vec<Vec<Value>> = (0..50u64)
+            .map(|i| vec![Value::UInt64(i), Value::string("x".repeat(120))])
+            .collect();
+        let mut frames = Vec::new();
+        emit_stream_batch_frames(&types, &rows, 2048, |frame| {
+            assert_eq!(frame[0], STATUS_STREAM_BATCH);
+            assert!(frame.len() <= 2048, "chunk exceeded limit: {}", frame.len());
+            frames.push(frame.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            frames.len() >= 3,
+            "expected multiple frames, got {}",
+            frames.len()
+        );
+
+        let mut decoded = Vec::new();
+        for f in &frames {
+            decoded.extend(decode_stream_batch(&f[1..], &types).unwrap());
+        }
+        assert_eq!(decoded, rows);
+
+        let end = stream_end_response();
+        assert_eq!(end, vec![STATUS_STREAM_END]);
     }
 }

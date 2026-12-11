@@ -114,7 +114,9 @@ fn cases() -> Vec<Case> {
         case(AccessDenied, "SELECT * FROM secret"),
         case(AccessDenied, "SELECT count() FROM secret"),
         case(UniqueViolation, "INSERT INTO uk VALUES (1, 'again')"),
+        case(UniqueViolation, "INSERT INTO uk VALUES (2, 'a'), (2, 'b')"),
         case(ForeignKeyViolation, "INSERT INTO fk VALUES (999)"),
+        case(ForeignKeyViolation, "INSERT INTO fk VALUES (1000)"),
 
         case(TypeMismatch, "SELECT 1 = 'x'"),
         case(TypeMismatch, "SELECT array_expand_rows(NULL)"),
@@ -246,8 +248,22 @@ fn cases() -> Vec<Case> {
 
         case(InvalidTransactionState, "COMMIT"),
         case(InvalidTransactionState, "ROLLBACK"),
-        case(UnsupportedFeature, "BEGIN TRANSACTION"),
-        case(UnsupportedFeature, "START TRANSACTION"),
+        case(InvalidTransactionState, "SAVEPOINT sp"),
+        Case {
+            code: InvalidTransactionState,
+            sql: "BEGIN; BEGIN".into(),
+            cleanup: "ROLLBACK",
+        },
+        Case {
+            code: UnknownSavepoint,
+            sql: "BEGIN; ROLLBACK TO SAVEPOINT missing_sp".into(),
+            cleanup: "ROLLBACK",
+        },
+        Case {
+            code: UnknownSavepoint,
+            sql: "BEGIN; RELEASE SAVEPOINT missing_sp".into(),
+            cleanup: "ROLLBACK",
+        },
         case(UnsupportedFeature, "INSERT INTO v VALUES (9, 'z')"),
         case(UnsupportedFeature, "CHANGE TABLE v DELETE WHERE 1"),
 
@@ -859,6 +875,10 @@ const NOT_REACHABLE_FROM_SQL: &[(ErrorCode, &str)] = &[
     (
         ErrorCode::ConcurrentDdl,
         "`an_insert_started_before_column_rename_refuses_stale_publication` in `mergecolumns_transactions`: concurrent DDL during a streaming INSERT",
+    ),
+    (
+        ErrorCode::TransactionConflict,
+        "`mergecolumns_same_row_conflict_and_disjoint_rebase` and `memory_conflict_and_fk_write_skew` in `transactions`: concurrent multi-connection commit conflicts",
     ),
     (
         ErrorCode::DatabaseInUse,

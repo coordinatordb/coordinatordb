@@ -1,0 +1,45 @@
+---
+title: "system.transactions"
+description: "Inspect currently open explicit SQL transactions, snapshot LSNs, savepoints, and modified table counts."
+language: en
+navigation:
+  group: "System Tables"
+  order: 179
+  label: "system.transactions"
+related:
+  - ../statements/transactions.mdx
+  - ./running-queries.mdx
+  - ./client-connections.mdx
+  - ./index.mdx
+---
+
+# system.transactions
+
+`system.transactions` returns one row per currently active explicit transaction (`BEGIN` / `START TRANSACTION`) on the database instance.
+
+> Users without the `SYSTEM` privilege see only transactions owned by their own authenticated user.
+
+## Examples
+
+List all open transactions ordered by start time:
+
+```sql
+SELECT tx_id, user, database, state, mode, snapshot_lsn, savepoints, tables_modified
+FROM system.transactions
+ORDER BY tx_id;
+```
+
+## Columns
+
+| Column | Type | Description |
+| --- | --- | --- |
+| `tx_id` | `UInt64` | Unique monotonic identifier of the active transaction. |
+| `user` | `String` | Authenticated user owning the transaction. |
+| `database` | `String` | Current database of the session running the transaction. |
+| `state` | `LowCardinality(String)` | Current state of the transaction: `active`, `aborted`, or `committing`. |
+| `mode` | `LowCardinality(String)` | Access mode of the transaction: `READ WRITE` or `READ ONLY`. |
+| `started_at` | `DateTime` | Unix timestamp in seconds when the transaction started. |
+| `elapsed_seconds` | `Float64` | Elapsed wall-clock time in seconds since the transaction started. |
+| `snapshot_lsn` | `UInt64` | MVCC snapshot sequence number pinned by the transaction. |
+| `savepoints` | `UInt64` | Number of active savepoints in the transaction. |
+| `tables_modified` | `UInt64` | Number of distinct tables modified by the transaction so far. |

@@ -33,6 +33,7 @@ impl TextMorsels {
     pub fn new(
         files: Arc<dyn FileStore>,
         table_id: u128,
+        overlay: Option<Arc<TxOverlay>>,
         schema: Arc<ReadSchema>,
         observer: Option<Arc<dyn Observer>>,
         read: Vec<usize>,
@@ -62,7 +63,7 @@ impl TextMorsels {
             .filter(|part| may_hold(&schema.shape.key, ranges, part))
             .cloned()
             .collect();
-        let source = PartSource::new(&*files, table_id);
+        let source = PartSource::with_overlay(&*files, table_id, overlay.clone());
         let mut tasks = Vec::new();
         let mut terms = None;
         let mut stats = CorpusStats::default();
@@ -129,6 +130,7 @@ impl TextMorsels {
             snapshot: AddressSnapshot {
                 files,
                 table_id,
+                overlay,
                 schema,
                 observer,
                 indexes: Arc::from(indexes),
@@ -222,7 +224,7 @@ impl TextMorsels {
      */
     fn search_block(&self, part: usize, ordinal: u64) -> Result<Option<Vec<(u64, f64)>>> {
         let entry = &self.parts[part];
-        let source = PartSource::new(&*self.files, self.table_id);
+        let source = PartSource::with_overlay(&*self.files, self.table_id, self.overlay.clone());
         let reader = source.open(entry.name, &self.schema.shape.def, &self.schema.shape.key)?;
         let Some(block) = crate::part::skipping::load_text(
             &reader,
@@ -304,7 +306,7 @@ impl ScanMorsels for TextMorsels {
             }
         }
         Ok(Box::new(PartsCursor {
-            source: PartSource::new(&*self.files, self.table_id),
+            source: PartSource::with_overlay(&*self.files, self.table_id, self.overlay.clone()),
             shared_files: None,
             probe_read_ahead: false,
             block_schema: table_block_schema(&self.schema),

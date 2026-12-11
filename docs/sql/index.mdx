@@ -60,7 +60,7 @@ ORDER BY revenue DESC;
 | Table engines | Persistent tables default to `MergeColumns` (sorted columnar parts on disk). Temporary tables default to `Memory` (in-RAM blocks). |
 | Table modification | Uses `CHANGE TABLE` for schema changes, settings, TTL rules, index and projection maintenance, and row mutations. |
 | Execution model | Columnar block execution with multi-threaded parallel scans controlled by `max_workers` and `merge_min_rows_per_task`. |
-| Consistency | Statement-level autocommit. Each `SELECT` pins an immutable snapshot for the life of the query; multi-statement transactions are not supported. |
+| Consistency | Statement-level autocommit by default, plus full multi-statement ACID transactions (`BEGIN` / `COMMIT` / `ROLLBACK` / `SAVEPOINT`) with MVCC Snapshot Isolation and transactional DDL across `MergeColumns`, `Memory`, and `AtomicCatalog`. |
 | Row ordering | Physical `ORDER BY` sorting keys speed up granule pruning and compression, while `SELECT` result order is guaranteed only when the query includes an explicit `ORDER BY` clause. |
 
 ## Statement structure

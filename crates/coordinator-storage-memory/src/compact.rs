@@ -105,7 +105,7 @@ pub fn publish(
     rewritten: Vec<Block>,
     observer: &Option<Arc<dyn Observer>>,
 ) -> Result<u64> {
-    let (applied, _) = table.commit(name, observer, |base| {
+    let (applied, _) = table.commit_physical(name, observer, |base| {
         let mut version = base.clone();
         let mut change = VersionChange::new(base);
         let mut applied = 0;

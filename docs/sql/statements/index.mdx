@@ -15,7 +15,7 @@ related:
 
 # SQL Statements Overview
 
-CoordinatorDB groups SQL statements into four categories: querying data, modifying data, defining schemas (DDL), and managing sessions or maintenance tasks. Every statement autocommits and runs against active access-control privileges before touching catalog or storage state.
+CoordinatorDB groups SQL statements into four categories: querying data, modifying data, defining schemas (DDL), and managing transactions, sessions, or maintenance tasks. Outside an explicit `BEGIN` block, every statement autocommits and runs against active access-control privileges before touching catalog or storage state.
 
 ## Querying data
 
@@ -53,6 +53,7 @@ CoordinatorDB groups SQL statements into four categories: querying data, modifyi
 |---|---|
 | [`USE`](./use.mdx) | Set the active default database for the current session |
 | [`SET`](./set.mdx) | Configure execution, memory, mutation, vector search, and format settings for the current session |
+| [`BEGIN` / `COMMIT` / `ROLLBACK` / `SAVEPOINT`](./transactions.mdx) | Control multi-statement ACID transactions, MVCC snapshots, savepoints, and access modes |
 | [`SHOW`](./show.mdx) | List databases (`SHOW DATABASES`), list tables (`SHOW TABLES`), or inspect DDL (`SHOW CREATE`) |
 | [`DESCRIBE`](./describe.mdx) | Inspect column names, data types, defaults, codecs, and TTL expressions (`DESCRIBE` / `DESC`) |
 | [`EXISTS`](./exists.mdx) | Check whether a table, view, dictionary, user-defined function, or database exists (`1` or `0`) |
@@ -60,4 +61,4 @@ CoordinatorDB groups SQL statements into four categories: querying data, modifyi
 | [`SYSTEM`](./system.mdx) | Pause or resume background merges (`SYSTEM STOP MERGES` / `SYSTEM START MERGES`) and flush buffered system logs (`SYSTEM FLUSH LOGS`) |
 | [`KILL MUTATION`](./kill-mutation.mdx) | Cancel pending or failed mutations selected from `system.table_changes` |
 
-> Multi-statement transaction commands (`BEGIN TRANSACTION`, `START TRANSACTION`, `COMMIT`, `ROLLBACK`) are parsed solely to return explicit errors because CoordinatorDB runs in per-statement autocommit mode. See [Statement Autocommit Model](../dialect/transactions.mdx).
+> Multi-statement ACID transactions (`BEGIN`, `START TRANSACTION`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `ROLLBACK TO`, `RELEASE`, `SET TRANSACTION`) are supported across `MergeColumns`, `Memory`, and catalog DDL. See [Transactions](./transactions.mdx) and [Transactions & Concurrency Model](../dialect/transactions.mdx).

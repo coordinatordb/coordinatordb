@@ -14,6 +14,7 @@ mod snapshot;
 mod store;
 mod table;
 mod ttl;
+mod tx;
 mod version;
 mod write;
 
@@ -21,10 +22,12 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use coordinator_catalog::{Capabilities, Capability, IndexDef, TableDef};
+use coordinator_catalog::{Capabilities, Capability, ColumnCommandsPlan, IndexDef, TableDef};
 use coordinator_files::FileStore;
 use coordinator_sql::StorageClause;
-use coordinator_storage::{EngineState, ReadCtx, StorageEngine, StorageTable, WriteCtx};
+use coordinator_storage::{
+    EngineState, PreparedEngineTx, ReadCtx, StorageEngine, StorageTable, WriteCtx,
+};
 use coordinator_types::{Error, Result};
 
 pub use observer::{Observer, Point, RecoveredBlock};
@@ -182,11 +185,9 @@ impl StorageEngine for MemoryEngine {
                 if let Some(tail) = tails.remove(&table.storage.table_id) {
                     tail.finish(&self.observer)?;
                 }
-                let shared = ctx
-                    .files()
-                    .caches()
-                    .get::<MemoryStore>()
-                    .table(table.storage.table_id);
+                let store = ctx.files().caches().get::<MemoryStore>();
+                let shared = store.table(table.storage.table_id);
+                store.sync_snapshot(table.storage.table_id, &shared);
                 constraints::sync_version(ctx.files(), table.storage.table_id, &shared);
             }
         }
@@ -225,6 +226,104 @@ impl StorageEngine for MemoryEngine {
             indexes,
             self.observer.clone(),
         )?))
+    }
+
+    fn tx_lock_order(&self) -> u8 {
+        10
+    }
+
+    fn begin_tx(&self, state: &EngineState, tx_id: u64, _snapshot_lsn: u64) {
+        state.get::<tx::MemoryTxState>().begin(state.files(), tx_id);
+    }
+
+    fn tx_created_table(&self, state: &EngineState, table: &TableDef) -> Result<()> {
+        state.get::<tx::MemoryTxState>().tx_created_table(table)
+    }
+
+    fn tx_dropped_table(&self, state: &EngineState, table_id: u128) {
+        state.get::<tx::MemoryTxState>().tx_dropped_table(table_id);
+    }
+
+    fn tx_altered_table(
+        &self,
+        state: &EngineState,
+        before: &TableDef,
+        plan: &ColumnCommandsPlan,
+    ) -> Result<()> {
+        state
+            .get::<tx::MemoryTxState>()
+            .tx_altered_table(state.files(), before, plan)
+    }
+
+    fn tx_savepoint(&self, state: &EngineState, name: &str) {
+        state.get::<tx::MemoryTxState>().savepoint(name);
+    }
+
+    fn tx_rollback_to(&self, state: &EngineState, name: &str) {
+        state.get::<tx::MemoryTxState>().rollback_to(name);
+    }
+
+    fn tx_release_savepoint(&self, state: &EngineState, name: &str) {
+        state.get::<tx::MemoryTxState>().release_savepoint(name);
+    }
+
+    fn tx_has_changes(&self, state: &EngineState) -> bool {
+        state.get::<tx::MemoryTxState>().has_changes()
+    }
+
+    fn tx_modified_tables(&self, state: &EngineState) -> Vec<u128> {
+        state.get::<tx::MemoryTxState>().modified_tables()
+    }
+
+    fn prepare_tx(
+        &self,
+        state: &EngineState,
+        tx_id: u64,
+        multi_engine: bool,
+        _sync: bool,
+    ) -> Result<Option<Box<dyn PreparedEngineTx>>> {
+        state
+            .get::<tx::MemoryTxState>()
+            .prepare_tx(state.files(), tx_id, multi_engine)
+    }
+
+    fn abort_tx(&self, state: &EngineState) {
+        state.get::<tx::MemoryTxState>().abort();
+    }
+
+    fn replication_bootstrap_mode(&self) -> coordinator_storage::ReplicationBootstrapMode {
+        coordinator_storage::ReplicationBootstrapMode::Snapshot
+    }
+
+    fn apply_replicated_frame(
+        &self,
+        files: &dyn FileStore,
+        table_id: u128,
+        sequence: u64,
+        frame_bytes: &[u8],
+    ) -> Result<bool> {
+        replication::apply_replicated_frame(files, table_id, sequence, frame_bytes)
+    }
+
+    fn apply_replicated_group(
+        &self,
+        files: &dyn FileStore,
+        frames: &[(u128, u64, Vec<u8>)],
+    ) -> Result<bool> {
+        replication::apply_replicated_group(files, frames)
+    }
+
+    fn export_replicated_snapshot(&self, files: &dyn FileStore, table_id: u128) -> Result<Vec<u8>> {
+        replication::export_table_snapshot(files, table_id)
+    }
+
+    fn import_replicated_snapshot(
+        &self,
+        files: &dyn FileStore,
+        table: &TableDef,
+        snapshot_bytes: &[u8],
+    ) -> Result<()> {
+        replication::import_table_snapshot(files, table, snapshot_bytes)
     }
 }
 

@@ -306,6 +306,7 @@ impl SystemTable for Tables {
             | Object::Connection(_)
             | Object::Node(_)
             | Object::Replication(_)
+            | Object::Transaction(_)
             | Object::Disk(_)
             | Object::Error(_)
             | Object::Process(_)
@@ -586,6 +587,9 @@ pub fn create_query_of<'c>(
         )),
         Object::Process(_) => Err(Error::internal(
             "process metadata has no CREATE TABLE statement",
+        )),
+        Object::Transaction(_) => Err(Error::internal(
+            "transaction metadata has no CREATE TABLE statement",
         )),
         Object::Function(_) => Err(Error::internal(
             "function metadata has no CREATE TABLE statement",

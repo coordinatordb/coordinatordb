@@ -31,10 +31,17 @@ impl SqlEngine {
         let created = if db == DatabaseId::TEMPORARY {
             self.temporary.create_table(&self.catalog, &create)?;
             None
+        } else if let Some(overlay) = self.tx.overlay_mut() {
+            let (def, created_new) = self.catalog.stage_create_table(overlay, db, &create)?;
+            if created_new {
+                self.session.tx_created_table(&def)?;
+            }
+            Some(def)
         } else {
             Some(self.catalog.create_table(db, &create)?)
         };
         self.refresh_snapshot();
+        self.sync_tx_registry();
         if let Some(def) = created {
             let db_name = self
                 .snapshot
@@ -47,8 +54,7 @@ impl SqlEngine {
             canonical.name.schema = Some(db_name.clone());
             let sql =
                 coordinator_sql::format_create_table(&canonical, coordinator_sql::Layout::OneLine);
-            coordinator_replication::ReplicationHookSlot::of(self.session.files())
-                .emit_ddl(&db_name, &sql)?;
+            self.emit_or_stage_ddl(&db_name, &sql)?;
         }
         Ok(())
     }
@@ -67,15 +73,18 @@ impl SqlEngine {
         }
         self.planner
             .validate_user_function(create, &self.snapshot)?;
-        self.catalog.create_user_function(create)?;
+        if let Some(overlay) = self.tx.overlay_mut() {
+            self.catalog.stage_create_user_function(overlay, create)?;
+        } else {
+            self.catalog.create_user_function(create)?;
+        }
         self.refresh_snapshot();
         let mut canonical = create.clone();
         canonical.or_replace = true;
         canonical.if_not_exists = false;
         let sql =
             coordinator_sql::format_create_function(&canonical, coordinator_sql::Layout::OneLine);
-        coordinator_replication::ReplicationHookSlot::of(self.session.files())
-            .emit_ddl("default", &sql)?;
+        self.emit_or_stage_ddl("default", &sql)?;
         Ok(())
     }
 
@@ -150,7 +159,12 @@ impl SqlEngine {
             self.statement_input_resources(),
             self.statement_access(),
         )?;
-        self.catalog.create_view(db, &formatted, &home_database)?;
+        if let Some(overlay) = self.tx.overlay_mut() {
+            self.catalog
+                .stage_create_view(overlay, db, &formatted, &home_database)?;
+        } else {
+            self.catalog.create_view(db, &formatted, &home_database)?;
+        }
         self.refresh_snapshot();
         if let Some(created_view) = self.snapshot.view_in(db, &create.name.name)? {
             let mut canonical = formatted;
@@ -162,8 +176,7 @@ impl SqlEngine {
                 None,
                 coordinator_sql::Layout::OneLine,
             );
-            coordinator_replication::ReplicationHookSlot::of(self.session.files())
-                .emit_ddl(&database, &sql)?;
+            self.emit_or_stage_ddl(&database, &sql)?;
         }
         Ok(())
     }
@@ -247,8 +260,7 @@ impl SqlEngine {
                 &coordinator_sql::Statement::ChangeTable(Box::new(canonical)),
                 coordinator_sql::Layout::OneLine,
             ) {
-                coordinator_replication::ReplicationHookSlot::of(self.session.files())
-                    .emit_ddl(&db_name, &sql)?;
+                self.emit_or_stage_ddl(&db_name, &sql)?;
             }
         }
         Ok(())
@@ -278,15 +290,19 @@ impl SqlEngine {
                     ),
                 ));
             }
-            self.catalog
-                .drop_user_function(&drop.name.name, drop.if_exists)?;
+            if let Some(overlay) = self.tx.overlay_mut() {
+                self.catalog
+                    .stage_drop_user_function(overlay, &drop.name.name, drop.if_exists)?;
+            } else {
+                self.catalog
+                    .drop_user_function(&drop.name.name, drop.if_exists)?;
+            }
             self.refresh_snapshot();
             let sql = format!(
                 "DROP FUNCTION IF EXISTS {}",
                 coordinator_sql::quote_identifier(&drop.name.name)
             );
-            coordinator_replication::ReplicationHookSlot::of(self.session.files())
-                .emit_ddl("default", &sql)?;
+            self.emit_or_stage_ddl("default", &sql)?;
             return Ok(());
         }
         if drop.kind == DropKind::Dictionary {
@@ -296,8 +312,18 @@ impl SqlEngine {
                 .database(db)
                 .map(|d| d.name.clone())
                 .unwrap_or_else(|| self.current_name.to_string());
-            self.catalog
-                .drop_dictionary(db, &drop.name.name, drop.if_exists, drop.sync)?;
+            if let Some(overlay) = self.tx.overlay_mut() {
+                self.catalog.stage_drop_dictionary(
+                    overlay,
+                    db,
+                    &drop.name.name,
+                    drop.if_exists,
+                    drop.sync,
+                )?;
+            } else {
+                self.catalog
+                    .drop_dictionary(db, &drop.name.name, drop.if_exists, drop.sync)?;
+            }
             self.refresh_snapshot();
             let sync_clause = if drop.sync { " SYNC" } else { "" };
             let sql = format!(
@@ -305,8 +331,7 @@ impl SqlEngine {
                 coordinator_sql::quote_identifier(&db_name),
                 coordinator_sql::quote_identifier(&drop.name.name),
             );
-            coordinator_replication::ReplicationHookSlot::of(self.session.files())
-                .emit_ddl(&db_name, &sql)?;
+            self.emit_or_stage_ddl(&db_name, &sql)?;
             return Ok(());
         }
         if drop.kind == DropKind::Index {
@@ -391,26 +416,52 @@ impl SqlEngine {
         if let Some(def) = self.snapshot.table_in(db, &drop.name.name)? {
             coordinator_catalog::check_parent_available(&self.snapshot, def.storage.table_id)?;
             coordinator_catalog::check_source_available(&self.snapshot, def.storage.table_id)?;
-            cancel_table_maintenance(&self.session, def.storage.table_id);
-        }
-        // Readers already hold their own handles. The dropping statement must not pin itself.
-        self.session.unpin_snapshot();
-        if db == DatabaseId::TEMPORARY {
-            if let Some(def) = self.snapshot.table_in(db, &drop.name.name)? {
-                coordinator_catalog::check_parent_available(&self.snapshot, def.storage.table_id)?;
-                coordinator_catalog::check_source_available(&self.snapshot, def.storage.table_id)?;
-                self.registry
-                    .engine_of(&def.storage)?
-                    .drop_table(&mut self.session.write(), def)?;
+            if !self.tx.is_active() {
+                cancel_table_maintenance(&self.session, def.storage.table_id);
             }
-            if let Some(def) = self.temporary.drop_table(&drop.name.name, drop.if_exists)? {
-                self.registry
-                    .engine_of(&def.storage)?
-                    .table_gone(self.session.files(), def.storage.table_id);
-                self.catalog.retire_temporary(def.storage.table_id);
-                self.session.files().remove_after_readers(vec![
-                    coordinator_types::table_data_path(def.storage.table_id),
-                ])?;
+        }
+        if !self.tx.is_active() {
+            // Readers already hold their own handles. The dropping statement must not pin itself.
+            self.session.unpin_snapshot();
+        }
+        if db == DatabaseId::TEMPORARY {
+            if self.tx.is_active() {
+                if let Some(def) = self.snapshot.table_in(db, &drop.name.name)?.cloned() {
+                    coordinator_catalog::check_parent_available(
+                        &self.snapshot,
+                        def.storage.table_id,
+                    )?;
+                    coordinator_catalog::check_source_available(
+                        &self.snapshot,
+                        def.storage.table_id,
+                    )?;
+                    self.session
+                        .tx_dropped_table(def.storage.table_id, &def.storage.engine);
+                }
+                let _ = self.temporary.drop_table(&drop.name.name, drop.if_exists)?;
+            } else {
+                if let Some(def) = self.snapshot.table_in(db, &drop.name.name)? {
+                    coordinator_catalog::check_parent_available(
+                        &self.snapshot,
+                        def.storage.table_id,
+                    )?;
+                    coordinator_catalog::check_source_available(
+                        &self.snapshot,
+                        def.storage.table_id,
+                    )?;
+                    self.registry
+                        .engine_of(&def.storage)?
+                        .drop_table(&mut self.session.write(), def)?;
+                }
+                if let Some(def) = self.temporary.drop_table(&drop.name.name, drop.if_exists)? {
+                    self.registry
+                        .engine_of(&def.storage)?
+                        .table_gone(self.session.files(), def.storage.table_id);
+                    self.catalog.retire_temporary(def.storage.table_id);
+                    self.session.files().remove_after_readers(vec![
+                        coordinator_types::table_data_path(def.storage.table_id),
+                    ])?;
+                }
             }
         } else {
             let db_name = self
@@ -418,8 +469,20 @@ impl SqlEngine {
                 .database(db)
                 .map(|d| d.name.clone())
                 .unwrap_or_else(|| self.current_name.to_string());
-            self.catalog
-                .drop_table(db, &drop.name.name, drop.if_exists, drop.sync)?;
+            if let Some(overlay) = self.tx.overlay_mut() {
+                if let Some((uuid, engine_name)) = self.catalog.stage_drop_table(
+                    overlay,
+                    db,
+                    &drop.name.name,
+                    drop.if_exists,
+                    drop.sync,
+                )? {
+                    self.session.tx_dropped_table(uuid, &engine_name);
+                }
+            } else {
+                self.catalog
+                    .drop_table(db, &drop.name.name, drop.if_exists, drop.sync)?;
+            }
             let kind_kw = if drop.kind == DropKind::View {
                 "VIEW"
             } else {
@@ -431,10 +494,10 @@ impl SqlEngine {
                 coordinator_sql::quote_identifier(&db_name),
                 coordinator_sql::quote_identifier(&drop.name.name),
             );
-            coordinator_replication::ReplicationHookSlot::of(self.session.files())
-                .emit_ddl(&db_name, &sql)?;
+            self.emit_or_stage_ddl(&db_name, &sql)?;
         }
         self.refresh_snapshot();
+        self.sync_tx_registry();
         Ok(())
     }
 }

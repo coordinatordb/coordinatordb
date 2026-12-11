@@ -485,6 +485,7 @@ fn statement_may_write_async(stmt: &Statement) -> bool {
             | Statement::CreateIndex(_)
             | Statement::Drop(_)
             | Statement::RenameTable { .. }
+            | Statement::Commit
     )
 }
 

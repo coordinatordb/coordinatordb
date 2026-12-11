@@ -747,9 +747,15 @@ impl<'a> Parser<'a> {
         if self.at_ident_eq("kill") {
             return self.parse_kill();
         }
-        // `START` is not a keyword either: it starts a statement only here.
+        // `START`, `SAVEPOINT`, and `RELEASE` are not reserved keywords: they start statements only here.
         if self.at_ident_eq("start") {
             return self.parse_start_transaction();
+        }
+        if self.at_ident_eq("savepoint") {
+            return self.parse_savepoint();
+        }
+        if self.at_ident_eq("release") {
+            return self.parse_release_savepoint();
         }
         if self.at_ident_eq("use") {
             self.bump();
@@ -786,17 +792,16 @@ impl<'a> Parser<'a> {
             Keyword::Drop => self.parse_drop(),
             Keyword::Change => self.parse_change_table(),
             Keyword::Begin => self.parse_begin(),
-            Keyword::Commit => {
-                self.bump();
-                Ok(Statement::Commit)
-            }
-            Keyword::Rollback => {
-                self.bump();
-                Ok(Statement::Rollback)
-            }
+            Keyword::Commit => self.parse_commit(),
+            Keyword::Rollback => self.parse_rollback(),
             Keyword::Set => {
                 self.bump();
-                Ok(Statement::Set(self.parse_setting_list()?))
+                if self.eat_kw(Keyword::Transaction) {
+                    let mode = self.parse_transaction_mode()?;
+                    Ok(Statement::SetTransaction { mode })
+                } else {
+                    Ok(Statement::Set(self.parse_setting_list()?))
+                }
             }
             Keyword::Vacuum | Keyword::Analyze | Keyword::Reindex => {
                 self.error("expected a statement")
@@ -991,45 +996,100 @@ impl<'a> Parser<'a> {
     // --- transactions ---------------------------------------------------------
 
     /**
-     * Parse the native `BEGIN TRANSACTION` statement.
+     * Parse `BEGIN [TRANSACTION] [READ WRITE | READ ONLY]`.
      *
      * # Errors
      *
-     * `SYNTAX_ERROR` when `TRANSACTION` does not follow `BEGIN`.
+     * `SYNTAX_ERROR` when a trailing mode clause is malformed.
      */
     fn parse_begin(&mut self) -> Result<Statement> {
         self.expect_kw(Keyword::Begin)?;
-        self.expect_transaction("BEGIN")
+        let _ = self.eat_kw(Keyword::Transaction);
+        let mode = self.parse_optional_transaction_mode()?;
+        Ok(Statement::Begin { mode })
     }
 
     /**
-     * `START TRANSACTION`, the other spelling of `BEGIN TRANSACTION`.
+     * Parse `START TRANSACTION [READ WRITE | READ ONLY]`.
      *
      * # Errors
      *
-     * `SYNTAX_ERROR` when `TRANSACTION` does not follow `START`.
+     * `SYNTAX_ERROR` when `TRANSACTION` does not follow `START` or a mode clause is malformed.
      */
     fn parse_start_transaction(&mut self) -> Result<Statement> {
         self.bump();
-        self.expect_transaction("START")
+        if !self.eat_kw(Keyword::Transaction) {
+            return self.fail_at(
+                self.pos,
+                ErrorCode::SyntaxError,
+                "expected TRANSACTION after START",
+            );
+        }
+        let mode = self.parse_optional_transaction_mode()?;
+        Ok(Statement::Begin { mode })
     }
 
-    /**
-     * The `TRANSACTION` after `word`, ending [`Statement::Begin`].
-     *
-     * # Errors
-     *
-     * `SYNTAX_ERROR` when `TRANSACTION` is absent, including at the end of input.
-     */
-    fn expect_transaction(&mut self, word: &str) -> Result<Statement> {
-        if self.eat_kw(Keyword::Transaction) {
-            return Ok(Statement::Begin);
+    /** Parse `COMMIT [TRANSACTION]`. */
+    fn parse_commit(&mut self) -> Result<Statement> {
+        self.expect_kw(Keyword::Commit)?;
+        let _ = self.eat_kw(Keyword::Transaction);
+        Ok(Statement::Commit)
+    }
+
+    /** Parse `ROLLBACK [TRANSACTION] [TO [SAVEPOINT] name]`. */
+    fn parse_rollback(&mut self) -> Result<Statement> {
+        self.expect_kw(Keyword::Rollback)?;
+        let _ = self.eat_kw(Keyword::Transaction);
+        if self.eat_kw(Keyword::To) {
+            if self.at_ident_eq("savepoint") {
+                self.bump();
+            }
+            let name = self.parse_ident()?;
+            return Ok(Statement::RollbackToSavepoint(name));
         }
-        self.fail_at(
-            self.pos,
-            ErrorCode::SyntaxError,
-            &format!("expected TRANSACTION after {word}"),
-        )
+        Ok(Statement::Rollback)
+    }
+
+    /** Parse `SAVEPOINT name`. */
+    fn parse_savepoint(&mut self) -> Result<Statement> {
+        self.bump();
+        let name = self.parse_ident()?;
+        Ok(Statement::Savepoint(name))
+    }
+
+    /** Parse `RELEASE [SAVEPOINT] name`. */
+    fn parse_release_savepoint(&mut self) -> Result<Statement> {
+        self.bump();
+        if self.at_ident_eq("savepoint") {
+            self.bump();
+        }
+        let name = self.parse_ident()?;
+        Ok(Statement::ReleaseSavepoint(name))
+    }
+
+    /** Parse an optional `READ WRITE | READ ONLY` access mode. */
+    fn parse_optional_transaction_mode(&mut self) -> Result<Option<crate::TransactionMode>> {
+        if self.at_ident_eq("read") {
+            return self.parse_transaction_mode().map(Some);
+        }
+        Ok(None)
+    }
+
+    /** Parse a required `READ WRITE | READ ONLY` access mode. */
+    fn parse_transaction_mode(&mut self) -> Result<crate::TransactionMode> {
+        if !self.at_ident_eq("read") {
+            return self.error("expected READ WRITE or READ ONLY");
+        }
+        self.bump();
+        if self.at_ident_eq("write") {
+            self.bump();
+            Ok(crate::TransactionMode::ReadWrite)
+        } else if self.at_ident_eq("only") {
+            self.bump();
+            Ok(crate::TransactionMode::ReadOnly)
+        } else {
+            self.error("expected WRITE or ONLY after READ")
+        }
     }
 
     // --- utility statements ---------------------------------------------------

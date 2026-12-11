@@ -424,12 +424,13 @@ fn schemas_parse_and_aliases_resolve() {
             "storage_targets",
             "table_catalog",
             "table_changes",
+            "transactions",
         ]
     );
     let widths: Vec<usize> = all().map(|t| t.table().columns().len()).collect();
     assert_eq!(
         widths,
-        [14, 25, 17, 70, 9, 11, 20, 3, 14, 48, 3, 16, 15, 44, 18]
+        [14, 25, 17, 70, 9, 11, 20, 3, 14, 48, 3, 16, 15, 44, 18, 10]
     );
     for t in all() {
         let table = t.table();
@@ -624,6 +625,7 @@ fn objects_come_by_database_then_name() {
         ("system", "storage_targets"),
         ("system", "table_catalog"),
         ("system", "table_changes"),
+        ("system", "transactions"),
     ];
     assert_eq!(
         listed,

@@ -492,6 +492,8 @@ pub struct Runtime {
     nodes: Option<Arc<dyn NodeSource>>,
     /** The server replication status source exposed through `system.replication_status`, if any. */
     replication: Option<Arc<dyn coordinator_system::ReplicationSource>>,
+    /** The active-transaction source exposed through `system.transactions`, if any. */
+    transactions: Option<Arc<dyn coordinator_system::TransactionSource>>,
     /** The running-query registry exposed through `system.running_queries`. */
     processes: Arc<ProcessList>,
     /** The current statement's registration, kept across streaming batches when needed. */
@@ -543,6 +545,7 @@ impl Runtime {
             connections: None,
             nodes: None,
             replication: None,
+            transactions: None,
             processes: ProcessList::global(),
             process_guard: None,
             process: None,
@@ -592,6 +595,19 @@ impl Runtime {
     /** The server replication status source, borrowed for one system-table context. */
     pub(crate) fn replication_source(&self) -> Option<&dyn coordinator_system::ReplicationSource> {
         self.replication.as_deref()
+    }
+
+    /** Expose `source` through `system.transactions`; `None` leaves the table empty. */
+    pub fn set_transaction_source(
+        &mut self,
+        source: Option<Arc<dyn coordinator_system::TransactionSource>>,
+    ) {
+        self.transactions = source;
+    }
+
+    /** The active-transaction source, borrowed for one system-table context. */
+    pub(crate) fn transaction_source(&self) -> Option<&dyn coordinator_system::TransactionSource> {
+        self.transactions.as_deref()
     }
 
     /** Use an isolated process registry, or the process-wide default when `None`. */

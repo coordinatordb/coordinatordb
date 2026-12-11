@@ -725,6 +725,29 @@ pub trait StorageTable {
         let _ = ctx;
     }
 
+    /**
+     * Stage one statement's buffered `INSERT` writes into the active transaction without
+     * making them visible to other sessions.
+     */
+    fn stage_statement(&self, ctx: &mut WriteCtx<'_>) -> Result<()> {
+        self.prepare_statement(ctx)?;
+        self.finish_statement(ctx)
+    }
+
+    /**
+     * Synchronously apply an `UPDATE` or `DELETE` program into the active transaction's
+     * private overlay so subsequent reads in the same transaction observe the changes.
+     */
+    fn stage_data_mutation(&self, ctx: ReadCtx<'_>, program: &crate::DataProgram) -> Result<u64> {
+        let _ = (ctx, program);
+        Err(self.refusal(Capability::Mutations))
+    }
+
+    /** Stage `TRUNCATE TABLE` privately inside the active transaction without publishing yet. */
+    fn stage_truncate(&self, ctx: ReadCtx<'_>) -> Result<()> {
+        self.truncate(ctx)
+    }
+
     fn add_mutation(
         &self,
         ctx: ReadCtx<'_>,
@@ -791,4 +814,28 @@ pub trait StorageTable {
         let def = self.def();
         def.storage.refusal(cap, &def.name)
     }
+}
+
+/**
+ * Optional statement-scoped read hook attached to a [`StorageSession`](crate::StorageSession)
+ * while executing a distributed read query.
+ *
+ * Wraps local base-table [`StorageTable`] handles so `SeqScan` and `SortingKeyScan`
+ * transparently stream rows from both the local shard and remote cluster shards while
+ * leaving `system.*` and `TEMPORARY` tables strictly local.
+ */
+pub trait DistributedTableProvider: Send + Sync {
+    /**
+     * Wrap a base table opened for reading in `database_name`.
+     *
+     * # Errors
+     *
+     * Returns an error if the distributed table wrapper cannot be initialized.
+     */
+    fn wrap_table(
+        &self,
+        database_name: &str,
+        def: &TableDef,
+        local: std::rc::Rc<dyn StorageTable>,
+    ) -> Result<std::rc::Rc<dyn StorageTable>>;
 }

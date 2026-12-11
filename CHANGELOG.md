@@ -1,4 +1,33 @@
 # Changelog
+## 0.1.13 (2026-12-11)
+
+### Features
+
+#### Full distributed SQL execution across cluster shards (JOIN, CTE, subqueries, HAVING, windows, set ops, VIEW, CTAS)
+
+Added full distributed SQL query execution across CoordinatorDB cluster shards with two-tier pushdown and streaming inter-node protocol v15:
+
+- **Level-1 fast-path extensions:** Added two-stage `HAVING` pushdown over algebraic aggregates (`count`, `sum`, `min`, `max`, `avg`) and fast-path `UNION ALL`, and fixed snake_case/combinator aggregate name detection in `MergePlan`.
+- **Level-2 universal distributed engine (`DistributedTableProvider`):** Added a neutral `DistributedTableProvider` seam in `coordinator-storage` and `DistributedTable` / SQL pushdown (`columns`, primary-key `key_ranges`, `prewhere` + local `residual_prewhere` fallback) in `coordinator-cluster`, enabling full distributed `JOIN`, `WITH` / `WITH RECURSIVE`, correlated/uncorrelated subqueries, window functions, `UNION`/`INTERSECT`/`EXCEPT`, `VIEW` expansion, mixed `TEMPORARY`/`system.*` joins, and `CREATE TABLE ... AS SELECT` (CTAS) on the single vectorized `BlockCursor` engine.
+- **Native protocol v15 streaming (`REQUEST_QUERY_STREAM`):** Added multi-frame `STATUS_STREAM_HEADER` / `STATUS_STREAM_BATCH` / `STATUS_STREAM_END` streaming responses so cross-shard scans stream beyond the 16 MiB single-frame limit with automatic replica fallback and native HTTP streaming.
+
+#### Multi-statement ACID transactions with MVCC Snapshot Isolation
+
+Added full multi-statement ACID transactions across `MergeColumns`, `Memory`, and `AtomicCatalog`:
+
+- **SQL syntax & savepoints:** `BEGIN [TRANSACTION] [READ WRITE | READ ONLY]`, `START TRANSACTION [READ WRITE | READ ONLY]`, `COMMIT [TRANSACTION]`, `ROLLBACK [TRANSACTION]`, `SAVEPOINT name`, `ROLLBACK [TRANSACTION] TO [SAVEPOINT] name`, `RELEASE [SAVEPOINT] name`, and `SET TRANSACTION READ WRITE | READ ONLY`.
+- **MVCC Snapshot Isolation & First-Committer-Wins:** Non-blocking snapshots, immediate read-your-own-writes across `MergeColumns` and `Memory`, automatic rebase of disjoint row updates and `Memory` compactions, FK write-skew detection, and `TRANSACTION_CONFLICT` (`1110`) / `UNKNOWN_SAVEPOINT` (`1111`) error codes.
+- **Transactional DDL & crash-safe commit log:** Copy-on-write catalog overlay (`CatalogTxOverlay`) committed atomically with storage engines through a single CRC32C-verified `tx_commit.log` in `system-head.cdb`.
+- **Observability & transport integration:** Added `system.transactions`, single-request HTTP transaction support (`BEGIN; ...; COMMIT;`), and automatic rollback on disconnect or drop.
+
+### Fixes
+
+#### Fix `FixedString` to `Variant` cast, storage replication seam boundaries, and join/planner tests
+
+- **`FixedString` to `Variant` casting:** Preserve raw NUL padding when parsing `FixedString` text into `Variant`, matching all 25,548 golden conversion cases.
+- **Storage engine seam isolation:** Move replication and bootstrap hooks behind `StorageEngine` (`ReplicationBootstrapMode` and `EngineRegistry::engine_with_bootstrap_mode`) so `coordinator-engine` and `coordinator-cli` never reference concrete storage engine crates or hardcoded engine names outside `coordinator-engine/src/registry.rs`.
+- **Join cost short-circuiting & planner/executor tests:** Short-circuit `should_swap_join` when the left child has no cost estimate, update the schemaless outer/anti join test to use a real schemed block input, and cover both non-nullable (filtered `sum`) and nullable (`CASE` preserved) branches in the conditional `sum` planner test.
+
 ## 0.1.12 (2026-12-10)
 
 ### Features

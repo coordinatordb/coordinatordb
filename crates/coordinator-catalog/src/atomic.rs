@@ -51,27 +51,27 @@ fn decode_filename(name: &str) -> Result<String> {
     }
     String::from_utf8(out).map_err(|_| Error::format("Invalid metadata filename"))
 }
-fn db_path(name: &str) -> String {
+pub(crate) fn db_path(name: &str) -> String {
     format!("metadata/{}.sql", encode_filename(name))
 }
-fn db_dir(name: &str) -> String {
+pub(crate) fn db_dir(name: &str) -> String {
     format!("metadata/{}", encode_filename(name))
 }
-fn object_path(database: &str, name: &str) -> String {
+pub(crate) fn object_path(database: &str, name: &str) -> String {
     format!("{}/{}.sql", db_dir(database), encode_filename(name))
 }
-fn dictionary_path(database: &str, name: &str) -> String {
+pub(crate) fn dictionary_path(database: &str, name: &str) -> String {
     format!(
         "{}/dictionaries/{}.sql",
         db_dir(database),
         encode_filename(name)
     )
 }
-fn function_path(name: &str) -> String {
+pub(crate) fn function_path(name: &str) -> String {
     format!("user_defined/{}.sql", encode_filename(name))
 }
 /** Build a canonical `UserFunctionDef` without `OR REPLACE` or `IF NOT EXISTS` modifiers. */
-fn user_function_def(create: &CreateFunction) -> UserFunctionDef {
+pub(crate) fn user_function_def(create: &CreateFunction) -> UserFunctionDef {
     let canonical = CreateFunction {
         or_replace: false,
         if_not_exists: false,
@@ -87,14 +87,14 @@ fn user_function_def(create: &CreateFunction) -> UserFunctionDef {
     }
 }
 /** Seconds a dropped on-disk table or database waits before its files are removed. */
-const DROP_DELAY: u64 = 480;
+pub(crate) const DROP_DELAY: u64 = 480;
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |time| time.as_secs())
 }
-fn read_text(files: &dyn FileStore, path: &str) -> Result<String> {
+pub(crate) fn read_text(files: &dyn FileStore, path: &str) -> Result<String> {
     let file = files.open(path)?;
     let len =
         usize::try_from(file.len()?).map_err(|_| Error::format("Metadata file is too large"))?;
@@ -112,7 +112,7 @@ fn revision(sql: &str) -> Result<u128> {
         .ok_or_else(|| Error::format("Metadata has no revision"))
 }
 /** Atomically publish one durable file. An error value means its rename already committed. */
-fn write_atomic(files: &dyn FileStore, path: &str, text: &str) -> Result<Option<Error>> {
+pub(crate) fn write_atomic(files: &dyn FileStore, path: &str, text: &str) -> Result<Option<Error>> {
     let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
     files.create_dir(parent)?;
     let temporary = format!("{path}.tmp");
@@ -124,11 +124,11 @@ fn write_atomic(files: &dyn FileStore, path: &str, text: &str) -> Result<Option<
     Ok(files.sync_dir(parent).err())
 }
 #[derive(Clone)]
-struct Entry {
-    table: Arc<TableDef>,
-    sql: Arc<str>,
+pub(crate) struct Entry {
+    pub(crate) table: Arc<TableDef>,
+    pub(crate) sql: Arc<str>,
 }
-trait ObjectIdentity {
+pub(crate) trait ObjectIdentity {
     fn uuid(&self) -> u128;
 }
 impl ObjectIdentity for Entry {
@@ -150,9 +150,9 @@ type ObjectNames<V> = BTreeMap<(DatabaseId, String), V>;
 
 /** A DDL copies only the object map of its database; other databases keep their Arc. */
 #[derive(Clone)]
-struct ObjectMap<V: Clone> {
-    names: BTreeMap<DatabaseId, Arc<ObjectNames<V>>>,
-    identities: BTreeMap<DatabaseId, Arc<BTreeMap<u128, String>>>,
+pub(crate) struct ObjectMap<V: Clone> {
+    pub(crate) names: BTreeMap<DatabaseId, Arc<ObjectNames<V>>>,
+    pub(crate) identities: BTreeMap<DatabaseId, Arc<BTreeMap<u128, String>>>,
 }
 impl<V: Clone> Default for ObjectMap<V> {
     fn default() -> Self {
@@ -163,10 +163,10 @@ impl<V: Clone> Default for ObjectMap<V> {
     }
 }
 impl<V: Clone + ObjectIdentity> ObjectMap<V> {
-    fn get(&self, key: &(DatabaseId, String)) -> Option<&V> {
+    pub(crate) fn get(&self, key: &(DatabaseId, String)) -> Option<&V> {
         self.names.get(&key.0)?.get(key)
     }
-    fn by_uuid(&self, uuid: u128) -> Option<(DatabaseId, &V)> {
+    pub(crate) fn by_uuid(&self, uuid: u128) -> Option<(DatabaseId, &V)> {
         self.identities.iter().find_map(|(db, identities)| {
             identities
                 .get(&uuid)
@@ -174,10 +174,10 @@ impl<V: Clone + ObjectIdentity> ObjectMap<V> {
                 .map(|value| (*db, value))
         })
     }
-    fn contains_key(&self, key: &(DatabaseId, String)) -> bool {
+    pub(crate) fn contains_key(&self, key: &(DatabaseId, String)) -> bool {
         self.get(key).is_some()
     }
-    fn insert(&mut self, key: (DatabaseId, String), value: V) -> Option<V> {
+    pub(crate) fn insert(&mut self, key: (DatabaseId, String), value: V) -> Option<V> {
         let old =
             Arc::make_mut(self.names.entry(key.0).or_default()).insert(key.clone(), value.clone());
         let identities = Arc::make_mut(self.identities.entry(key.0).or_default());
@@ -187,32 +187,34 @@ impl<V: Clone + ObjectIdentity> ObjectMap<V> {
         identities.insert(value.uuid(), key.1);
         old
     }
-    fn remove(&mut self, key: &(DatabaseId, String)) -> Option<V> {
+    pub(crate) fn remove(&mut self, key: &(DatabaseId, String)) -> Option<V> {
         let value = Arc::make_mut(self.names.get_mut(&key.0)?).remove(key)?;
         Arc::make_mut(self.identities.get_mut(&key.0)?).remove(&value.uuid());
         Some(value)
     }
-    fn iter(&self) -> impl Iterator<Item = (&(DatabaseId, String), &V)> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&(DatabaseId, String), &V)> {
         self.names.values().flat_map(|objects| objects.iter())
     }
-    fn values(&self) -> impl Iterator<Item = &V> {
+    pub(crate) fn values(&self) -> impl Iterator<Item = &V> {
         self.names.values().flat_map(|objects| objects.values())
     }
 }
 #[derive(Clone, Default)]
-struct State {
-    databases: Vec<DatabaseInfo>,
-    database_names: HashMap<String, usize>,
-    database_ids: HashMap<DatabaseId, usize>,
-    tables: ObjectMap<Entry>,
-    views: ObjectMap<Arc<ViewDef>>,
-    dictionaries: ObjectMap<Arc<DictionaryDef>>,
+pub(crate) struct State {
+    /** Monotonic version bumped on every committed persistent catalog change. */
+    pub(crate) version: u64,
+    pub(crate) databases: Vec<DatabaseInfo>,
+    pub(crate) database_names: HashMap<String, usize>,
+    pub(crate) database_ids: HashMap<DatabaseId, usize>,
+    pub(crate) tables: ObjectMap<Entry>,
+    pub(crate) views: ObjectMap<Arc<ViewDef>>,
+    pub(crate) dictionaries: ObjectMap<Arc<DictionaryDef>>,
     /** Global SQL user-defined functions keyed by exact case-sensitive name. */
-    user_functions: Arc<BTreeMap<String, Arc<UserFunctionDef>>>,
+    pub(crate) user_functions: Arc<BTreeMap<String, Arc<UserFunctionDef>>>,
 }
 impl State {
     /** Rebuild lookup positions only when database DDL changes the sorted list. */
-    fn index_databases(&mut self) {
+    pub(crate) fn index_databases(&mut self) {
         self.database_names.clear();
         self.database_ids.clear();
         for (position, database) in self.databases.iter().enumerate() {
@@ -220,7 +222,7 @@ impl State {
             self.database_ids.insert(database.id, position);
         }
     }
-    fn contains_uuid(&self, uuid: u128) -> bool {
+    pub(crate) fn contains_uuid(&self, uuid: u128) -> bool {
         self.databases.iter().any(|database| database.uuid == uuid)
             || self.tables.by_uuid(uuid).is_some()
             || self.views.by_uuid(uuid).is_some()
@@ -234,24 +236,26 @@ struct Dropped {
     ready: Arc<AtomicBool>,
 }
 #[derive(Default)]
-struct Shared {
-    state: RwLock<Arc<State>>,
+pub(crate) struct Shared {
+    pub(crate) state: RwLock<Arc<State>>,
     /** One metadata redo record serializes DDL globally. Reads and inserts never take this lock. */
-    ddl: Mutex<()>,
+    pub(crate) ddl: Mutex<()>,
     loaded: Mutex<bool>,
     dropped: Mutex<Vec<Dropped>>,
     cleanup_started: AtomicBool,
     database_drop_pending: AtomicBool,
     metadata_rename_pending: AtomicBool,
     temporary_uuids: Mutex<BTreeSet<u128>>,
+    /** Object UUIDs reserved by in-flight uncommitted transactions. */
+    pub(crate) staged_uuids: Mutex<BTreeSet<u128>>,
 }
 /** One server's shared metadata; reads clone an Arc and never take the DDL lock. */
 pub struct AtomicCatalog {
-    files: Arc<dyn FileStore>,
-    root: Option<Arc<PathBuf>>,
-    binder: Arc<dyn StorageBinder>,
+    pub(crate) files: Arc<dyn FileStore>,
+    pub(crate) root: Option<Arc<PathBuf>>,
+    pub(crate) binder: Arc<dyn StorageBinder>,
     inference: Arc<dyn ColumnTypeInference>,
-    shared: Arc<Shared>,
+    pub(crate) shared: Arc<Shared>,
 }
 /** A connection's temporary definitions. */
 #[derive(Clone, Default)]
@@ -262,11 +266,11 @@ pub struct TemporaryCatalog {
 /** A constant-time snapshot, including the current database and session-local objects. */
 #[derive(Clone)]
 pub struct CatalogSnapshot {
-    state: Arc<State>,
-    temporary: TemporaryCatalog,
-    current: DatabaseId,
-    current_name: Option<Arc<str>>,
-    root: Option<Arc<PathBuf>>,
+    pub(crate) state: Arc<State>,
+    pub(crate) temporary: TemporaryCatalog,
+    pub(crate) current: DatabaseId,
+    pub(crate) current_name: Option<Arc<str>>,
+    pub(crate) root: Option<Arc<PathBuf>>,
 }
 impl CatalogSnapshot {
     pub fn single(database: DatabaseId, tables: Vec<TableDef>) -> Self {
@@ -633,10 +637,10 @@ impl AtomicCatalog {
             root: self.root.clone(),
         }
     }
-    fn plain_snapshot(&self) -> CatalogSnapshot {
+    pub(crate) fn plain_snapshot(&self) -> CatalogSnapshot {
         self.snapshot(DatabaseId::DEFAULT, &TemporaryCatalog::default())
     }
-    fn info(&self, id: DatabaseId, name: &str) -> DatabaseInfo {
+    pub(crate) fn info(&self, id: DatabaseId, name: &str) -> DatabaseInfo {
         let absolute = |relative: String| {
             self.root.as_ref().map_or_else(String::new, |root| {
                 root.join(relative).to_string_lossy().into_owned()
@@ -658,6 +662,7 @@ impl AtomicCatalog {
         self.files.create_dir("user_defined")?;
         // Each top-level directory entry must survive before metadata can refer into it.
         self.files.sync_dir("")?;
+        self.recover_tx_catalog()?;
         self.finish_metadata_rename()?;
         self.finish_database_drops()?;
         let mut state = State::default();
@@ -902,7 +907,7 @@ impl AtomicCatalog {
             .with_user_functions(&list)
             .unwrap_or_else(|| Arc::clone(&self.inference))
     }
-    fn build_table_with_functions(
+    pub(crate) fn build_table_with_functions(
         &self,
         create: &CreateTable,
         uuid: u128,
@@ -931,7 +936,7 @@ impl AtomicCatalog {
         );
         self.build_table_with_functions(create, uuid, &functions)
     }
-    fn prepare(&self) -> Result<()> {
+    pub(crate) fn prepare(&self) -> Result<()> {
         if self.shared.metadata_rename_pending.load(Ordering::Acquire) {
             self.finish_metadata_rename()?;
         }
@@ -945,20 +950,26 @@ impl AtomicCatalog {
         self.binder
             .prepare_catalog_change(&*self.files, &self.plain_snapshot())
     }
-    fn database_name(snapshot: &CatalogSnapshot, db: DatabaseId) -> Result<String> {
+    pub(crate) fn database_name(snapshot: &CatalogSnapshot, db: DatabaseId) -> Result<String> {
         snapshot
             .database(db)
             .map(|database| database.name.clone())
             .ok_or_else(|| Error::new(ErrorCode::UnknownDatabase, "Unknown database"))
     }
-    /** Reject every identity still owned by a live object, delayed drop, or data directory. */
-    fn validate_new_uuid(&self, snapshot: &CatalogSnapshot, uuid: u128) -> Result<()> {
+    /** Reject every identity still owned by a live object, delayed drop, staged tx, or data directory. */
+    pub(crate) fn validate_new_uuid(&self, snapshot: &CatalogSnapshot, uuid: u128) -> Result<()> {
         if uuid <= DatabaseId::SYSTEM.0
             || snapshot.state.contains_uuid(uuid)
             || self.files.exists(&table_data_path(uuid))?
             || self
                 .shared
                 .temporary_uuids
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&uuid)
+            || self
+                .shared
+                .staged_uuids
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .contains(&uuid)
@@ -977,7 +988,7 @@ impl AtomicCatalog {
         }
         Ok(())
     }
-    fn create_table_directory(&self, database: &str, uuid: u128) -> Result<()> {
+    pub(crate) fn create_table_directory(&self, database: &str, uuid: u128) -> Result<()> {
         let directory = table_data_path(uuid);
         self.files
             .assign_path_owner(&directory, &encode_filename(database))?;
@@ -1055,6 +1066,7 @@ impl AtomicCatalog {
         state.databases.push(self.info(id, &create.name));
         state.databases.sort_by(|a, b| a.name.cmp(&b.name));
         state.index_databases();
+        state.version += 1;
         sync_error.map_or(Ok(id), Err)
     }
     pub fn create_table(&self, db: DatabaseId, create: &CreateTable) -> Result<TableDef> {
@@ -1147,21 +1159,22 @@ impl AtomicCatalog {
                 return Err(error);
             }
         };
-        Arc::make_mut(
-            &mut self
+        {
+            let mut state = self
                 .shared
                 .state
                 .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
-        .tables
-        .insert(
-            (db, def.name.to_ascii_lowercase()),
-            Entry {
-                table: Arc::new(def.clone()),
-                sql: Arc::from(sql),
-            },
-        );
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let state = Arc::make_mut(&mut state);
+            state.tables.insert(
+                (db, def.name.to_ascii_lowercase()),
+                Entry {
+                    table: Arc::new(def.clone()),
+                    sql: Arc::from(sql),
+                },
+            );
+            state.version += 1;
+        }
         sync_error.map_or(Ok(def), Err)
     }
     fn discard_unpublished(&self, table: &TableDef) {
@@ -1226,25 +1239,26 @@ impl AtomicCatalog {
         let mut original = create.clone();
         original.name.schema = Some(home_database.to_string());
         original.uuid = Some(uuid);
-        Arc::make_mut(
-            &mut self
+        {
+            let mut state = self
                 .shared
                 .state
                 .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
-        .views
-        .insert(
-            (db, create.name.name.to_ascii_lowercase()),
-            Arc::new(ViewDef {
-                uuid,
-                name: create.name.name.clone(),
-                sql: format_create_view(&original, None, Layout::OneLine),
-            }),
-        );
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let state = Arc::make_mut(&mut state);
+            state.views.insert(
+                (db, create.name.name.to_ascii_lowercase()),
+                Arc::new(ViewDef {
+                    uuid,
+                    name: create.name.name.clone(),
+                    sql: format_create_view(&original, None, Layout::OneLine),
+                }),
+            );
+            state.version += 1;
+        }
         sync_error.map_or(Ok(()), Err)
     }
-    fn plan_columns(
+    pub(crate) fn plan_columns(
         &self,
         snapshot: &CatalogSnapshot,
         db: DatabaseId,
@@ -1485,21 +1499,22 @@ impl AtomicCatalog {
             }
         };
         let def = plan.def;
-        Arc::make_mut(
-            &mut self
+        {
+            let mut state = self
                 .shared
                 .state
                 .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
-        .tables
-        .insert(
-            key,
-            Entry {
-                table: Arc::new(def.clone()),
-                sql: Arc::from(plan.sql),
-            },
-        );
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let state = Arc::make_mut(&mut state);
+            state.tables.insert(
+                key,
+                Entry {
+                    table: Arc::new(def.clone()),
+                    sql: Arc::from(plan.sql),
+                },
+            );
+            state.version += 1;
+        }
         self.prepare()?;
         sync_error.map_or(Ok(def), Err)
     }
@@ -1691,6 +1706,7 @@ impl AtomicCatalog {
                 };
                 state.dictionaries.insert(key, Arc::new(definition));
             }
+            state.version += 1;
             return sync_error.map_or(Ok(()), Err);
         }
         let view =
@@ -1724,6 +1740,7 @@ impl AtomicCatalog {
         let state = Arc::make_mut(&mut state);
         state.views.remove(&source);
         state.views.insert(target, view);
+        state.version += 1;
         sync_error.map_or(Ok(()), Err)
     }
 
@@ -1734,7 +1751,7 @@ impl AtomicCatalog {
      * reference rather than stopping at an unrelated missing source. The caller
      * holds the DDL lock throughout validation and metadata publication.
      */
-    fn validate_view_rename(
+    pub(crate) fn validate_view_rename(
         snapshot: &CatalogSnapshot,
         view: &ViewDef,
         source: &(DatabaseId, String),
@@ -1798,17 +1815,17 @@ impl AtomicCatalog {
         }
         let def = user_function_def(create);
         let sync_error = write_atomic(&*self.files, &function_path(&def.name), &def.sql)?;
-        Arc::make_mut(
-            &mut Arc::make_mut(
-                &mut self
-                    .shared
-                    .state
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            )
-            .user_functions,
-        )
-        .insert(def.name.clone(), Arc::new(def.clone()));
+        {
+            let mut state = self
+                .shared
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let state = Arc::make_mut(&mut state);
+            Arc::make_mut(&mut state.user_functions)
+                .insert(def.name.clone(), Arc::new(def.clone()));
+            state.version += 1;
+        }
         sync_error.map_or(Ok(def), Err)
     }
 
@@ -1840,17 +1857,16 @@ impl AtomicCatalog {
         }
         self.files.remove_file(&function_path(name))?;
         let sync_error = self.files.sync_dir("user_defined").err();
-        Arc::make_mut(
-            &mut Arc::make_mut(
-                &mut self
-                    .shared
-                    .state
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            )
-            .user_functions,
-        )
-        .remove(name);
+        {
+            let mut state = self
+                .shared
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let state = Arc::make_mut(&mut state);
+            Arc::make_mut(&mut state.user_functions).remove(name);
+            state.version += 1;
+        }
         sync_error.map_or(Ok(()), Err)
     }
 
@@ -1890,18 +1906,19 @@ impl AtomicCatalog {
             &dictionary_path(&database, &definition.name),
             &sql,
         )?;
-        Arc::make_mut(
-            &mut self
+        {
+            let mut state = self
                 .shared
                 .state
                 .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
-        .dictionaries
-        .insert(
-            (db, definition.name.to_ascii_lowercase()),
-            Arc::new(definition.clone()),
-        );
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let state = Arc::make_mut(&mut state);
+            state.dictionaries.insert(
+                (db, definition.name.to_ascii_lowercase()),
+                Arc::new(definition.clone()),
+            );
+            state.version += 1;
+        }
         sync_error.map_or(Ok(definition), Err)
     }
 
@@ -1942,15 +1959,16 @@ impl AtomicCatalog {
         let marker = format!("metadata_dropped/{}.{due}.sql", uuid_text(uuid));
         let sync_error =
             self.rename_metadata(&dictionary_path(&database, &definition.name), &marker)?;
-        Arc::make_mut(
-            &mut self
+        {
+            let mut state = self
                 .shared
                 .state
                 .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
-        .dictionaries
-        .remove(&key);
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let state = Arc::make_mut(&mut state);
+            state.dictionaries.remove(&key);
+            state.version += 1;
+        }
         self.retire(uuid, marker, due);
         drop(guard);
         if sync && sync_error.is_none() {
@@ -2010,6 +2028,7 @@ impl AtomicCatalog {
             let state = Arc::make_mut(&mut state);
             state.tables.remove(&key);
             state.views.remove(&key);
+            state.version += 1;
         }
         let engine = table.map_or_else(String::new, |entry| entry.table.storage.engine.clone());
         self.binder.table_gone(&*self.files, uuid, &engine);
@@ -2020,7 +2039,7 @@ impl AtomicCatalog {
         }
         sync_error.map_or(Ok(()), Err)
     }
-    fn retire(&self, uuid: u128, marker: String, due: u64) {
+    pub(crate) fn retire(&self, uuid: u128, marker: String, due: u64) {
         let ready = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&ready);
         self.files
@@ -2040,7 +2059,7 @@ impl AtomicCatalog {
             });
         }
     }
-    fn wait_dropped(&self, uuids: &[u128]) -> Result<()> {
+    pub(crate) fn wait_dropped(&self, uuids: &[u128]) -> Result<()> {
         loop {
             self.collect_dropped()?;
             if !self
@@ -2314,6 +2333,7 @@ impl AtomicCatalog {
             state.views.identities.remove(&db);
             state.dictionaries.names.remove(&db);
             state.dictionaries.identities.remove(&db);
+            state.version += 1;
         }
         for table in tables {
             self.binder
@@ -2500,7 +2520,7 @@ impl ColumnTypes<'_> {
 }
 
 /** Canonical index references survive moving or renaming the owning table. */
-fn record_index_expressions(create: &mut CreateTable, def: &TableDef) {
+pub(crate) fn record_index_expressions(create: &mut CreateTable, def: &TableDef) {
     if let coordinator_sql::CreateTableBody::Columns { constraints, .. } = &mut create.body {
         let declarations = constraints.iter_mut().filter_map(|c| match &mut c.kind {
             coordinator_sql::TableConstraintKind::Index(index) => Some(index),
@@ -2535,7 +2555,7 @@ fn validate_part_generations(create: &CreateTable) -> Result<()> {
 }
 
 /** User DDL always creates a fresh generation, even when replaying exported metadata. */
-fn initialize_part_generations(create: &mut CreateTable) -> Result<()> {
+pub(crate) fn initialize_part_generations(create: &mut CreateTable) -> Result<()> {
     if let coordinator_sql::CreateTableBody::Columns { constraints, .. } = &mut create.body {
         for constraint in constraints {
             match &mut constraint.kind {

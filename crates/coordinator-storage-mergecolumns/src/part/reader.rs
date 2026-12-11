@@ -19,6 +19,7 @@ use super::{MARK_SIZE, MARKS_PER_BLOCK, Mark, PATCH_FILE, PRIMARY_FILE, marks_fi
 use crate::cache::{IndexPage, PartCache, PartKey};
 use crate::key::Key;
 use crate::patch::{Patch, PatchColumn, read_patch};
+use crate::tx::PartOverlay;
 
 /** File handles and boundary blocks shared by the parallel readers of one query. */
 pub struct SharedFiles {
@@ -131,6 +132,8 @@ pub struct PartReader<'f> {
     cached: Option<(Arc<PartCache>, PartKey)>,
     /** The sparse values, loaded once when a patched column is first opened. */
     patches: OnceLock<Result<Arc<Patch>>>,
+    /** Transaction-local sparse patch and index invalidation overlay (`None` outside a tx). */
+    tx_overlay: Option<Arc<PartOverlay>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -163,15 +166,21 @@ impl<'f> PartReader<'f> {
 
     /** Read an unpublished mutation output while its final metadata is still being assembled. */
     pub(crate) fn staged(files: &'f dyn FileStore, dir: &str, meta: PartMeta) -> Self {
+        Self::staged_arc(files, Arc::from(dir), Arc::new(meta))
+    }
+
+    /** Read an unpublished or transaction-staged part with a shared metadata Arc. */
+    pub(crate) fn staged_arc(files: &'f dyn FileStore, dir: Arc<str>, meta: Arc<PartMeta>) -> Self {
         Self {
             files,
             shared_files: None,
             task_range: None,
             read_ahead: ReadAhead::Sequential,
-            dir: Arc::from(dir),
-            meta: Arc::new(meta),
+            dir,
+            meta,
             cached: None,
             patches: OnceLock::new(),
+            tx_overlay: None,
         }
     }
 
@@ -192,7 +201,46 @@ impl<'f> PartReader<'f> {
             meta,
             cached: Some((cache, part)),
             patches: OnceLock::new(),
+            tx_overlay: None,
         }
+    }
+
+    /** Attach a transaction-local sparse patch / index invalidation overlay onto this reader. */
+    pub(crate) fn with_tx_overlay(mut self, overlay: Arc<PartOverlay>) -> Self {
+        self.tx_overlay = Some(overlay);
+        self
+    }
+
+    /** Whether this part carries an uncommitted transaction sparse patch. */
+    pub(crate) fn has_tx_patch(&self) -> bool {
+        self.tx_overlay
+            .as_ref()
+            .is_some_and(|ov| ov.tx_patch.is_some())
+    }
+
+    /** Whether an uncommitted transaction patch invalidated index block `ordinal` of `def`. */
+    pub(crate) fn is_index_block_invalid(
+        &self,
+        def: &coordinator_catalog::SkippingIndex,
+        ordinal: u64,
+    ) -> bool {
+        let Some(ov) = &self.tx_overlay else {
+            return false;
+        };
+        if ov.tx_patch.is_none() || ov.patched_columns.is_empty() {
+            return false;
+        }
+        let touches_col = def
+            .dependencies
+            .iter()
+            .any(|col| ov.patched_columns.contains(col));
+        if !touches_col {
+            return false;
+        }
+        let step = def.granularity as u64;
+        let start = ordinal.saturating_mul(step);
+        let end = start.saturating_add(step);
+        (start..end).any(|g| ov.patched_granules.contains(g))
     }
 
     /** Limit speculative reads following seeks in a range or row-address scan. */
@@ -255,15 +303,22 @@ impl<'f> PartReader<'f> {
     pub fn patch(&self) -> Result<Arc<Patch>> {
         self.patches
             .get_or_init(|| {
-                if self.meta.patch_bytes == 0 {
-                    return Ok(Arc::new(Patch::default()));
+                let base = if self.meta.patch_bytes == 0 {
+                    None
+                } else {
+                    Some(read_patch(
+                        self.files,
+                        &format!("{}/{PATCH_FILE}", self.dir),
+                        self.meta.rows,
+                    )?)
+                };
+                let tx_patch = self.tx_overlay.as_ref().and_then(|ov| ov.tx_patch.as_ref());
+                match (base, tx_patch) {
+                    (None, None) => Ok(Arc::new(Patch::default())),
+                    (Some(b), None) => Ok(Arc::new(b)),
+                    (None, Some(t)) => Ok(Arc::clone(t)),
+                    (Some(b), Some(t)) => Ok(Arc::new(b.merge_overlay(t))),
                 }
-                read_patch(
-                    self.files,
-                    &format!("{}/{PATCH_FILE}", self.dir),
-                    self.meta.rows,
-                )
-                .map(Arc::new)
             })
             .clone()
     }
@@ -580,7 +635,7 @@ impl<'f> PartReader<'f> {
                 progression: compact.then(Vec::new),
             });
         }
-        let patch = if self.meta.patch_bytes == 0 {
+        let patch = if self.meta.patch_bytes == 0 && !self.has_tx_patch() {
             None
         } else {
             self.patch()?.column(&column.name)

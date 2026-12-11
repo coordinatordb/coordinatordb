@@ -24,6 +24,7 @@ use crate::observer::Observer;
 use crate::scan::{BlockMorsels, BlocksCursor};
 use crate::settings::Settings;
 use crate::store::{MemTable, MemoryStore, Prepared};
+use crate::tx::MemoryTxState;
 use crate::version::{Version, VersionChange};
 use crate::write::StatementWrite;
 
@@ -63,6 +64,7 @@ pub struct MemoryTable {
     settings: Cell<Settings>,
     table: Arc<MemTable>,
     constraints: Arc<crate::constraints::ConstraintManager>,
+    tx: Rc<MemoryTxState>,
     session_snapshot: Rc<ConstraintSessionSnapshot>,
     related: bool,
     /** The statement's snapshot, from its first read on. */
@@ -111,16 +113,27 @@ impl MemoryTable {
             .iter()
             .map(|&c| table.columns[c].data_type.clone())
             .collect();
-        let shared = state
-            .files()
-            .caches()
-            .get::<MemoryStore>()
-            .table(table.storage.table_id);
-        shared.set_replication(
-            table.storage.table_id,
-            coordinator_replication::ReplicationHookSlot::of(state.files()),
-        );
-        crate::constraints::register(state.files(), table, &shared);
+        let tx = state.get::<MemoryTxState>();
+        let settings = tx
+            .effective_settings(table.storage.table_id)
+            .unwrap_or(settings);
+        let shared = if let Some(private) = tx.created_table(table.storage.table_id) {
+            private
+        } else {
+            let s = state
+                .files()
+                .caches()
+                .get::<MemoryStore>()
+                .table(table.storage.table_id);
+            s.set_replication(
+                table.storage.table_id,
+                coordinator_replication::ReplicationHookSlot::of(state.files()),
+            );
+            if !tx.is_active() {
+                crate::constraints::register(state.files(), table, &s);
+            }
+            s
+        };
         let constraints = crate::constraints::manager(state.files());
         let related = constraints.related(table.storage.table_id);
         let session_snapshot = state.get::<ConstraintSessionSnapshot>();
@@ -135,6 +148,7 @@ impl MemoryTable {
             settings: Cell::new(settings),
             table: shared,
             constraints,
+            tx,
             session_snapshot,
             related,
             snapshot: RefCell::new(None),
@@ -165,10 +179,14 @@ impl MemoryTable {
             .collect()
     }
 
-    /** The version the statement reads: the table's current one, taken at its first read. */
+    /** The version the statement reads: the tx overlay when in a tx, else the table's current one. */
     fn version(&self) -> Arc<Version> {
         if let Some(version) = &*self.snapshot.borrow() {
             return Arc::clone(version);
+        }
+        if let Some(version) = self.tx.version_of(self.id(), &self.table) {
+            *self.snapshot.borrow_mut() = Some(Arc::clone(&version));
+            return version;
         }
         let version = if self.related {
             let mut group = self.session_snapshot.versions.borrow_mut();
@@ -598,6 +616,68 @@ impl StorageTable for MemoryTable {
         self.write_gate.borrow_mut().take();
         *self.snapshot.borrow_mut() = None;
         self.session_snapshot.clear();
+    }
+
+    /** Stage buffered `INSERT` rows into the active transaction without publishing globally. */
+    fn stage_statement(&self, ctx: &mut WriteCtx<'_>) -> Result<()> {
+        let taken = self.write.borrow_mut().take();
+        let Some(write) = taken.filter(|w| !w.is_empty()) else {
+            return Ok(());
+        };
+        let cur = self
+            .tx
+            .version_of(self.id(), &self.table)
+            .unwrap_or_else(|| self.table.current());
+        let settings = self
+            .tx
+            .effective_settings(self.id())
+            .unwrap_or_else(|| self.settings.get());
+        let schema = self.table.schema(&self.names, &self.types);
+        let prepared = write.apply(&cur, schema, &settings);
+        self.tx
+            .stage_write(ctx.files(), &self.def, &self.table, prepared.version)?;
+        *self.snapshot.borrow_mut() = None;
+        Ok(())
+    }
+
+    /** Synchronously stage `UPDATE` or `DELETE` into the active transaction overlay. */
+    fn stage_data_mutation(
+        &self,
+        ctx: ReadCtx<'_>,
+        program: &coordinator_storage::DataProgram,
+    ) -> Result<u64> {
+        let cur = self
+            .tx
+            .version_of(self.id(), &self.table)
+            .unwrap_or_else(|| self.table.current());
+        let mutated = crate::mutate::run(&self.table, &cur, program)?;
+        if mutated.is_empty() {
+            return Ok(0);
+        }
+        let mut next = (*cur).clone();
+        for block in mutated {
+            next.apply_mutated(block);
+        }
+        self.tx
+            .stage_write(ctx.files(), &self.def, &self.table, next)?;
+        *self.snapshot.borrow_mut() = None;
+        Ok(0)
+    }
+
+    /** Stage `TRUNCATE TABLE` into the active transaction overlay without publishing globally. */
+    fn stage_truncate(&self, ctx: ReadCtx<'_>) -> Result<()> {
+        let cur = self
+            .tx
+            .version_of(self.id(), &self.table)
+            .unwrap_or_else(|| self.table.current());
+        let next = Version {
+            next_block: cur.next_block,
+            ..Version::default()
+        };
+        self.tx
+            .stage_write(ctx.files(), &self.def, &self.table, next)?;
+        *self.snapshot.borrow_mut() = None;
+        Ok(())
     }
 
     /** Publish an empty version and journal the removal of every block for persistent tables. */

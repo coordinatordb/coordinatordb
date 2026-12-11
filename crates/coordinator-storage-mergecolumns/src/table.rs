@@ -4,6 +4,7 @@
  */
 
 use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use coordinator_catalog::{IndexDef, TableDef};
@@ -33,6 +34,7 @@ use crate::parts::{
 use crate::scan::{OwnedRange, PartMorsels, PartsCursor, ReadSchema, VectorMorsels};
 use crate::selector::{Candidate, Selector};
 use crate::settings::Settings;
+use crate::tx::{MergeColumnsTxState, TxOverlay};
 use crate::write::{TableWrite, TableWriter, notify};
 
 /** A table's columns as a mutation records them: what a statement planned over them sees. */
@@ -68,6 +70,7 @@ pub struct MergeColumnsTable {
     listed: RefCell<Option<(crate::parts::PartList, Vec<OutdatedPart>)>>,
     /** What the statement has written, from its first write on. */
     write: RefCell<Option<TableWrite>>,
+    tx: Rc<MergeColumnsTxState>,
     observer: Option<Arc<dyn Observer>>,
 }
 
@@ -76,6 +79,7 @@ pub struct MergeColumnsTable {
 struct Snapshot {
     parts: Arc<PartVersion>,
     schema: Arc<ReadSchema>,
+    overlay: Option<Arc<TxOverlay>>,
 }
 
 /** Reads projection states one part and one page at a time. A missing page falls back
@@ -99,7 +103,11 @@ impl<'a> GroupScan<'a> {
         let part = &self.snapshot.parts[self.part - 1];
         let shape = &self.snapshot.schema.shape;
         let mut cursor = PartsCursor::new(
-            PartSource::new(self.source.files(), shape.def.storage.table_id),
+            PartSource::with_overlay(
+                self.source.files(),
+                shape.def.storage.table_id,
+                self.snapshot.overlay.clone(),
+            ),
             self.snapshot.schema.clone(),
             self.observer,
             self.columns.clone(),
@@ -143,6 +151,10 @@ impl coordinator_storage::ProjectionGroups for GroupScan<'_> {
             if selected == 0 {
                 continue;
             }
+            if self.source.has_tx_changes(part.name) {
+                self.read_base(None);
+                continue;
+            }
             let shape = &self.snapshot.schema.shape;
             let reader = self.source.open(part.name, &shape.def, &shape.key)?;
             self.pages = crate::part::projection::groups(
@@ -175,12 +187,15 @@ impl MergeColumnsTable {
 
         let shape = Arc::new(TableShape::of(table)?);
         let settings = shape.settings.clone();
+        let tx = state.get::<MergeColumnsTxState>();
         let set = state
             .files()
             .caches()
             .get::<PartSets>()
             .get(table.storage.table_id);
-        set.set_shape_if_none(|| Arc::clone(&shape));
+        if !tx.is_active() {
+            set.set_shape_if_none(|| Arc::clone(&shape));
+        }
         Ok(MergeColumnsTable {
             shape,
             settings: RefCell::new(settings),
@@ -188,6 +203,7 @@ impl MergeColumnsTable {
             snapshot: RefCell::new(None),
             listed: RefCell::new(None),
             write: RefCell::new(None),
+            tx,
             observer,
         })
     }
@@ -242,17 +258,34 @@ impl MergeColumnsTable {
         if let Some(snapshot) = &*self.snapshot.borrow() {
             return Ok(snapshot.clone());
         }
-        let view = self.set.view(files)?;
-        let pending = self.pending_for(&view);
-        let snapshot = Snapshot {
-            parts: view.parts,
-            schema: Arc::new(ReadSchema {
-                block_schema: Default::default(),
-                null_maps: Arc::default(),
-                lengths: Arc::default(),
-                shape: Arc::clone(&self.shape),
-                pending,
-            }),
+        let snapshot = if let Some((parts, pending, overlay)) =
+            self.tx.read_view(files, &self.shape, &self.set)?
+        {
+            Snapshot {
+                parts,
+                schema: Arc::new(ReadSchema {
+                    block_schema: Default::default(),
+                    null_maps: Arc::default(),
+                    lengths: Arc::default(),
+                    shape: Arc::clone(&self.shape),
+                    pending,
+                }),
+                overlay,
+            }
+        } else {
+            let view = self.set.view(files)?;
+            let pending = self.pending_for(&view);
+            Snapshot {
+                parts: view.parts,
+                schema: Arc::new(ReadSchema {
+                    block_schema: Default::default(),
+                    null_maps: Arc::default(),
+                    lengths: Arc::default(),
+                    shape: Arc::clone(&self.shape),
+                    pending,
+                }),
+                overlay: None,
+            }
         };
         *self.snapshot.borrow_mut() = Some(snapshot.clone());
         Ok(snapshot)
@@ -517,7 +550,7 @@ impl StorageTable for MergeColumnsTable {
         if !snapshot.schema.pending.is_empty() {
             return Ok(None);
         }
-        let source = PartSource::new(ctx.files(), self.id());
+        let source = PartSource::with_overlay(ctx.files(), self.id(), snapshot.overlay.clone());
         let shape = &snapshot.schema.shape;
         let ranges: Vec<_> = key_ranges
             .iter()
@@ -544,14 +577,18 @@ impl StorageTable for MergeColumnsTable {
             selected_granules.push(selected);
             let live = (part.rows - part.deleted).saturating_mul(selected) / meta.granules.max(1);
             base_rows = base_rows.saturating_add(live);
-            let rows = crate::part::projection::group_candidate(
-                &meta,
-                &snapshot.schema.shape.def,
-                candidates,
-                columns,
-                selected,
-            )
-            .map_or(live, |(_, record)| record.projection_rows);
+            let rows = if source.has_tx_changes(part.name) {
+                live
+            } else {
+                crate::part::projection::group_candidate(
+                    &meta,
+                    &snapshot.schema.shape.def,
+                    candidates,
+                    columns,
+                    selected,
+                )
+                .map_or(live, |(_, record)| record.projection_rows)
+            };
             planned_rows = planned_rows.saturating_add(rows);
         }
         // Keep the normal parallel aggregate when too many base rows would flow into
@@ -583,7 +620,7 @@ impl StorageTable for MergeColumnsTable {
     ) -> Result<Vec<(Option<u128>, u64)>> {
         let snapshot = self.snapshot(ctx.files())?;
         let shape = &snapshot.schema.shape;
-        let source = PartSource::new(ctx.files(), self.id());
+        let source = PartSource::with_overlay(ctx.files(), self.id(), snapshot.overlay.clone());
         let read = self.read_columns(req);
         let ranges: Vec<_> = req
             .key_ranges
@@ -603,7 +640,10 @@ impl StorageTable for MergeColumnsTable {
         for part in snapshot.parts.iter().filter(|part| {
             part.rows > part.deleted && crate::scan::may_hold(&shape.key, &ranges, part)
         }) {
-            let selected = if snapshot.schema.pending.is_empty() && (grouped || ordered) {
+            let selected = if snapshot.schema.pending.is_empty()
+                && !source.has_tx_changes(part.name)
+                && (grouped || ordered)
+            {
                 let reader = source.open(part.name, &shape.def, &shape.key)?;
                 let primary = crate::scan::primary_ranges(&shape.key, &ranges, &reader, part)?;
                 if grouped {
@@ -651,7 +691,9 @@ impl StorageTable for MergeColumnsTable {
         let _ = indexes;
         let shape = Arc::new(TableShape::of(table)?);
         self.settings.replace(shape.settings.clone());
-        self.set.set_shape(shape);
+        if !self.tx.is_active() {
+            self.set.set_shape(shape);
+        }
         Ok(())
     }
 
@@ -674,7 +716,7 @@ impl StorageTable for MergeColumnsTable {
             .iter()
             .map(|r| OwnedRange::of(r, self.shape.key.primary_len))
             .collect();
-        let source = PartSource::new(ctx.files(), self.id());
+        let source = PartSource::with_overlay(ctx.files(), self.id(), snapshot.overlay.clone());
         let observer = self.observer.as_deref();
         let parts = snapshot
             .parts
@@ -753,7 +795,7 @@ impl StorageTable for MergeColumnsTable {
         if req.indexes.is_empty() {
             return Ok(Vec::new());
         }
-        let source = PartSource::new(files, self.id());
+        let source = PartSource::with_overlay(files, self.id(), snapshot.overlay.clone());
         let key = &snapshot.schema.shape.key;
         let def = &snapshot.schema.shape.def;
         let ranges = req
@@ -772,7 +814,8 @@ impl StorageTable for MergeColumnsTable {
             let pruning = crate::scan::Pruning {
                 table: def,
                 key,
-                projections: snapshot.schema.pending.is_empty(),
+                projections: snapshot.schema.pending.is_empty()
+                    && !source.has_tx_changes(part.name),
                 reader: &reader,
                 mask: mask.as_deref(),
             };
@@ -826,6 +869,7 @@ impl StorageTable for MergeColumnsTable {
         let source = crate::scan::AddressSnapshot {
             files: ctx.shared_files().clone(),
             table_id: self.id(),
+            overlay: snapshot.overlay,
             schema: snapshot.schema,
             observer: self.observer.clone(),
             indexes: req.indexes.into(),
@@ -880,6 +924,7 @@ impl StorageTable for MergeColumnsTable {
             let morsels = VectorMorsels::new(
                 Arc::clone(ctx.shared_files()),
                 self.id(),
+                snapshot.overlay,
                 snapshot.schema,
                 self.observer.clone(),
                 read,
@@ -896,6 +941,7 @@ impl StorageTable for MergeColumnsTable {
         let morsels = PartMorsels::new(
             files,
             self.id(),
+            snapshot.overlay,
             snapshot.schema,
             self.observer.clone(),
             read,
@@ -932,6 +978,7 @@ impl StorageTable for MergeColumnsTable {
             let morsels = crate::scan::TextMorsels::new(
                 Arc::clone(ctx.shared_files()),
                 self.id(),
+                snapshot.overlay,
                 snapshot.schema,
                 self.observer.clone(),
                 read,
@@ -953,6 +1000,7 @@ impl StorageTable for MergeColumnsTable {
         let morsels = VectorMorsels::new(
             Arc::clone(ctx.shared_files()),
             self.id(),
+            snapshot.overlay,
             snapshot.schema,
             self.observer.clone(),
             read,
@@ -1170,10 +1218,10 @@ impl StorageTable for MergeColumnsTable {
             return Ok(None);
         }
         let shape = &snapshot.schema.shape;
-        let source = PartSource::new(ctx.files(), self.id());
+        let source = PartSource::with_overlay(ctx.files(), self.id(), snapshot.overlay.clone());
         let mut best = vec![None; columns.len()];
         for part in snapshot.parts.iter().filter(|p| !p.is_empty()) {
-            if part.deleted != 0 {
+            if part.deleted != 0 || source.has_tx_patch(part.name) {
                 return Ok(None);
             }
             let meta = source.meta(part.name)?;
@@ -1275,6 +1323,7 @@ impl StorageTable for MergeColumnsTable {
                 .iter()
                 .all(|column| columns.contains(column))
             || !snapshot.schema.pending.is_empty()
+            || snapshot.overlay.is_some()
         {
             return Ok(None);
         }
@@ -1318,7 +1367,7 @@ impl StorageTable for MergeColumnsTable {
             .iter()
             .map(|r| OwnedRange::of(r, shape.key.primary_len))
             .collect();
-        let source = PartSource::new(files, self.id());
+        let source = PartSource::with_overlay(files, self.id(), snapshot.overlay.clone());
         let mut rows = 0u64;
         let mut bytes = 0u64;
         let candidates = snapshot
@@ -1396,7 +1445,7 @@ impl StorageTable for MergeColumnsTable {
             .iter()
             .map(|r| OwnedRange::of(r, shape.key.primary_len))
             .collect();
-        let source = PartSource::new(ctx.files(), self.id());
+        let source = PartSource::with_overlay(ctx.files(), self.id(), snapshot.overlay.clone());
         let mut spans = Vec::new();
         let mut total_granules = 0u64;
         for part in snapshot
@@ -1470,7 +1519,7 @@ impl StorageTable for MergeColumnsTable {
                 .max(1);
             sampled_granules += want;
             let mut cursor = PartsCursor::new(
-                PartSource::new(ctx.files(), self.id()),
+                PartSource::with_overlay(ctx.files(), self.id(), snapshot.overlay.clone()),
                 snapshot.schema.clone(),
                 None,
                 columns.clone(),
@@ -1634,6 +1683,46 @@ impl StorageTable for MergeColumnsTable {
             write.abort(&self.writer(), ctx.files());
         }
         *self.snapshot.borrow_mut() = None;
+    }
+
+    /**
+     * Stage one statement's buffered `INSERT` writes into the active transaction without
+     * publishing them to concurrent sessions.
+     */
+    fn stage_statement(&self, ctx: &mut WriteCtx<'_>) -> Result<()> {
+        let taken = self.write.borrow_mut().take();
+        let result = match taken {
+            Some(mut write) => {
+                let new_parts = write.finish_staged(&self.writer(), ctx.files())?;
+                self.tx
+                    .stage_insert_parts(ctx.files(), &self.shape, &self.set, new_parts)
+            }
+            None => Ok(()),
+        };
+        *self.snapshot.borrow_mut() = None;
+        result
+    }
+
+    /** Synchronously stage `UPDATE` or `DELETE` into the active transaction's overlay. */
+    fn stage_data_mutation(
+        &self,
+        ctx: ReadCtx<'_>,
+        program: &coordinator_storage::DataProgram,
+    ) -> Result<u64> {
+        let w = self.writer();
+        let affected =
+            self.tx
+                .stage_data_mutation(ctx.files(), &w, &self.shape, &self.set, program)?;
+        *self.snapshot.borrow_mut() = None;
+        Ok(affected)
+    }
+
+    /** Stage `TRUNCATE TABLE` privately inside the active transaction without publishing yet. */
+    fn stage_truncate(&self, ctx: ReadCtx<'_>) -> Result<()> {
+        self.tx
+            .stage_truncate(ctx.files(), &self.shape, &self.set)?;
+        *self.snapshot.borrow_mut() = None;
+        Ok(())
     }
 
     /**

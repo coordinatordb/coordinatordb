@@ -23,9 +23,10 @@ mod show;
 mod stream;
 mod system_db;
 mod system_logs;
+mod tx;
 
 pub use context::{BootstrapCatalogExport, BootstrapTableInfo, ReplicationAdmin, ServerContext};
-pub use coordinator_storage::EngineRegistry;
+pub use coordinator_storage::{DistributedTableProvider, EngineRegistry, ReplicationBootstrapMode};
 pub use registry::{builtin_registry, builtin_registry_with_config};
 pub use scheduler::{ScheduledHandle, schedule_periodic};
 pub use settings::{
@@ -180,6 +181,32 @@ pub trait Engine {
         settings: &[coordinator_sql::Setting],
     ) -> Result<QueryResult>;
 
+    /**
+     * Execute `sql` with a statement-scoped [`DistributedTableProvider`] attached to the
+     * session storage layer so user base-table scans read across cluster shards while
+     * `system.*` and `TEMPORARY` tables remain strictly local.
+     */
+    fn query_with_distributed_provider(
+        &mut self,
+        sql: &str,
+        settings: &[coordinator_sql::Setting],
+        provider: Arc<dyn DistributedTableProvider>,
+    ) -> Result<QueryResult> {
+        let _ = provider;
+        self.query_with_settings(sql, settings)
+    }
+
+    /** Execute a validated statement prefix as a pull stream with a distributed table provider. */
+    fn query_stream_prefix_with_distributed_provider<'a>(
+        &'a mut self,
+        prefix: Option<StatementPrefix>,
+        read_only: bool,
+        provider: Arc<dyn DistributedTableProvider>,
+    ) -> Result<Box<dyn QueryStream + 'a>> {
+        let _ = provider;
+        self.query_stream_prefix(prefix, read_only)
+    }
+
     /** Execute one statement and pull owned result batches until clean EOF. */
     fn query_stream_with_settings<'a>(
         &'a mut self,
@@ -293,6 +320,21 @@ pub trait Engine {
 
     /** Whether a session-local temporary table or view named `name` exists. */
     fn has_temporary_object(&self, _name: &str) -> bool {
+        false
+    }
+
+    /** Whether `db.name` resolves to a persistent `VIEW` in the current catalog snapshot. */
+    fn is_view(&self, _db: &str, _name: &str) -> bool {
+        false
+    }
+
+    /** Whether this session currently has an open explicit transaction (`Active` or `Aborted`). */
+    fn in_transaction(&self) -> bool {
+        false
+    }
+
+    /** Whether this session's current transaction is in the `Aborted` state. */
+    fn is_tx_aborted(&self) -> bool {
         false
     }
 }

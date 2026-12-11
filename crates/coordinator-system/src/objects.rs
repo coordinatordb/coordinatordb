@@ -12,6 +12,7 @@ use coordinator_types::{
 
 use crate::context::{
     SystemConnection, SystemContext, SystemDisk, SystemNode, SystemReplicationStatus,
+    SystemTransaction,
 };
 use crate::filter::SystemFilter;
 use crate::process_list::SystemProcess;
@@ -100,6 +101,7 @@ pub enum Object<'c> {
     Connection(SystemConnection),
     Node(SystemNode),
     Replication(SystemReplicationStatus),
+    Transaction(SystemTransaction),
     Disk(SystemDisk),
     Error(SystemError),
     Process(Box<SystemProcess>),
@@ -232,6 +234,7 @@ pub(crate) fn object_name<'a, 'c: 'a>(object: &'a Object<'c>) -> &'a str {
         Object::Connection(_) => "client_connections",
         Object::Node(node) => &node.node_id,
         Object::Replication(rep) => &rep.peer_id,
+        Object::Transaction(_) => "transactions",
         Object::Disk(disk) => &disk.name,
         Object::Error(error) => error.code.name(),
         Object::Process(process) => &process.query_id,

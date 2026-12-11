@@ -42,7 +42,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const BINARY: &str = env!("CARGO_BIN_EXE_coordinator-db");
 
 /** The protocol version the executable speaks (`protocol::PROTOCOL_VERSION`). */
-const PROTOCOL_VERSION: u32 = 14;
+const PROTOCOL_VERSION: u32 = 15;
 
 /** The largest payload a frame may carry (`protocol::MAX_FRAME`). */
 const MAX_FRAME: usize = 16 * 1024 * 1024;
@@ -1789,23 +1789,13 @@ fn system_connections_track_streaming_inserts_and_failed_queries() {
  * nothing is open afterwards, so the next statement commits for every client.
  */
 #[test]
-fn transaction_statements_are_refused_with_their_line() {
+fn transaction_statements_work_and_invalid_states_report_their_line() {
     let server = Server::new();
     let mut socket = server.socket();
     let mut other = server.socket();
     assert_eq!(query(&mut socket, "CREATE TABLE t(x Int64 NULL)").0, 0);
 
     for (sql, code, expected) in [
-        (
-            "BEGIN TRANSACTION",
-            1013,
-            "CoordinatorDB::Exception [code=1013 name=UNSUPPORTED_FEATURE]: Transactions are not supported.",
-        ),
-        (
-            "START TRANSACTION",
-            1013,
-            "CoordinatorDB::Exception [code=1013 name=UNSUPPORTED_FEATURE]: Transactions are not supported.",
-        ),
         (
             "COMMIT",
             1014,
@@ -1824,8 +1814,35 @@ fn transaction_statements_are_refused_with_their_line() {
         );
     }
 
+    // Uncommitted writes stay invisible to sibling TCP sessions and roll back cleanly.
+    assert_eq!(query(&mut socket, "BEGIN TRANSACTION").0, 0);
+    assert_eq!(query(&mut socket, "INSERT INTO t VALUES (99)").0, 0);
+    assert_eq!(count_rows(&mut socket), 1, "RYOW inside TCP transaction");
+    assert_eq!(
+        count_rows(&mut other),
+        0,
+        "uncommitted row leaked to sibling"
+    );
+    assert_eq!(query(&mut socket, "ROLLBACK").0, 0);
+    assert_eq!(count_rows(&mut other), 0, "rolled-back row remained");
+
+    // Committed writes become visible atomically to sibling TCP sessions.
+    assert_eq!(query(&mut socket, "START TRANSACTION").0, 0);
     assert_eq!(query(&mut socket, "INSERT INTO t VALUES (1)").0, 0);
+    assert_eq!(query(&mut socket, "COMMIT").0, 0);
     assert_eq!(count_rows(&mut other), 1, "committed row not visible");
+
+    // Dropping a TCP connection mid-transaction rolls back automatically.
+    {
+        let mut transient = server.socket();
+        assert_eq!(query(&mut transient, "BEGIN").0, 0);
+        assert_eq!(query(&mut transient, "INSERT INTO t VALUES (777)").0, 0);
+    }
+    assert_eq!(
+        count_rows(&mut other),
+        1,
+        "dropped TCP tx must auto-rollback"
+    );
 }
 
 /**

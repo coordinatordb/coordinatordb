@@ -996,6 +996,7 @@ pub struct PartSource<'f> {
     files: &'f dyn FileStore,
     cache: Arc<PartCache>,
     table_id: u128,
+    overlay: Option<Arc<crate::tx::TxOverlay>>,
 }
 
 impl<'f> PartSource<'f> {
@@ -1005,7 +1006,38 @@ impl<'f> PartSource<'f> {
             files,
             cache: files.caches().get::<PartCache>(),
             table_id,
+            overlay: None,
         }
+    }
+
+    /** Attach a transaction-local read overlay (staged parts, masks, and patches). */
+    pub(crate) fn with_overlay(
+        files: &'f dyn FileStore,
+        table_id: u128,
+        overlay: Option<Arc<crate::tx::TxOverlay>>,
+    ) -> PartSource<'f> {
+        PartSource {
+            files,
+            cache: files.caches().get::<PartCache>(),
+            table_id,
+            overlay,
+        }
+    }
+
+    /** Whether `name` carries any uncommitted transaction delete mask or sparse patch. */
+    pub(crate) fn has_tx_changes(&self, name: PartName) -> bool {
+        self.overlay
+            .as_ref()
+            .and_then(|ov| ov.parts.get(&name))
+            .is_some_and(|p| p.tx_mask.is_some() || p.tx_patch.is_some())
+    }
+
+    /** Whether `name` carries an uncommitted transaction sparse patch. */
+    pub(crate) fn has_tx_patch(&self, name: PartName) -> bool {
+        self.overlay
+            .as_ref()
+            .and_then(|ov| ov.parts.get(&name))
+            .is_some_and(|p| p.tx_patch.is_some())
     }
 
     /** The files the parts are in: the database's. */
@@ -1026,6 +1058,11 @@ impl<'f> PartSource<'f> {
      * Those of [`PartMeta::read`].
      */
     pub fn meta(&self, name: PartName) -> Result<Arc<PartMeta>> {
+        if let Some(ov) = self.overlay.as_ref().and_then(|o| o.parts.get(&name))
+            && let Some(meta) = &ov.staged_meta
+        {
+            return Ok(Arc::clone(meta));
+        }
         let dir = part_dir(self.table_id, &name.to_string());
         self.cache
             .meta((self.table_id, name), || PartMeta::read(self.files, &dir))
@@ -1039,6 +1076,29 @@ impl<'f> PartSource<'f> {
      * The errors of reading the metadata or checking it against the table.
      */
     pub fn open(&self, name: PartName, table: &TableDef, key: &Key) -> Result<PartReader<'f>> {
+        if let Some(ov) = self.overlay.as_ref().and_then(|o| o.parts.get(&name)) {
+            if let (Some(tmp_dir), Some(meta)) = (&ov.tmp_dir, &ov.staged_meta) {
+                let dir: Arc<str> = Arc::from(part_dir(self.table_id, tmp_dir));
+                meta.check(table, key, &dir)?;
+                let mut reader = PartReader::staged_arc(self.files, dir, Arc::clone(meta));
+                if ov.tx_patch.is_some() {
+                    reader = reader.with_tx_overlay(Arc::clone(ov));
+                }
+                return Ok(reader);
+            }
+            let (dir, meta) = self.checked(name, table, key)?;
+            let mut reader = PartReader::from_checked(
+                self.files,
+                dir,
+                meta,
+                self.cache.clone(),
+                (self.table_id, name),
+            );
+            if ov.tx_patch.is_some() {
+                reader = reader.with_tx_overlay(Arc::clone(ov));
+            }
+            return Ok(reader);
+        }
         let (dir, meta) = self.checked(name, table, key)?;
         Ok(PartReader::from_checked(
             self.files,
@@ -1058,6 +1118,32 @@ impl<'f> PartSource<'f> {
         shared: &SharedFiles,
         span: usize,
     ) -> Result<PartReader<'f>> {
+        if let Some(ov) = self.overlay.as_ref().and_then(|o| o.parts.get(&name)) {
+            if let (Some(tmp_dir), Some(meta)) = (&ov.tmp_dir, &ov.staged_meta) {
+                let dir: Arc<str> = Arc::from(part_dir(self.table_id, tmp_dir));
+                meta.check(table, key, &dir)?;
+                let mut reader = PartReader::staged_arc(self.files, dir, Arc::clone(meta));
+                if ov.tx_patch.is_some() {
+                    reader = reader.with_tx_overlay(Arc::clone(ov));
+                }
+                return Ok(reader);
+            }
+            let (dir, meta) = shared.spans[span]
+                .header
+                .get_or_init(|| self.checked(name, table, key))
+                .clone()?;
+            let mut reader = PartReader::from_checked(
+                self.files,
+                dir,
+                meta,
+                self.cache.clone(),
+                (self.table_id, name),
+            );
+            if ov.tx_patch.is_some() {
+                reader = reader.with_tx_overlay(Arc::clone(ov));
+            }
+            return Ok(reader);
+        }
         let (dir, meta) = shared.spans[span]
             .header
             .get_or_init(|| self.checked(name, table, key))
@@ -1094,6 +1180,31 @@ impl<'f> PartSource<'f> {
      * entry says.
      */
     pub fn mask(&self, part: &PartEntry) -> Result<Option<Arc<RoaringTreemap>>> {
+        if let Some(ov) = self.overlay.as_ref().and_then(|o| o.parts.get(&part.name)) {
+            if ov.tmp_dir.is_some() {
+                return Ok(ov.tx_mask.clone());
+            }
+            if let Some(tx_mask) = &ov.tx_mask {
+                if ov.base_deleted == 0 {
+                    return Ok(Some(Arc::clone(tx_mask)));
+                }
+                if let Some(merged) = ov.merged_mask.get() {
+                    return Ok(Some(Arc::clone(merged)));
+                }
+                let path = format!(
+                    "{}/{MASK_FILE}",
+                    part_dir(self.table_id, &part.name.to_string())
+                );
+                let base = self.cache.mask((self.table_id, part.name), || {
+                    read_mask(self.files, &path, part.rows, ov.base_deleted)
+                })?;
+                let mut combined = &*base | &**tx_mask;
+                combined.optimize();
+                let arc = Arc::new(combined);
+                let _ = ov.merged_mask.set(Arc::clone(&arc));
+                return Ok(Some(arc));
+            }
+        }
         if part.deleted == 0 {
             return Ok(None);
         }

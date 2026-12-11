@@ -26,9 +26,9 @@ Inside that process, all native TCP sessions, HTTP worker threads, and backgroun
 
 > Always stop `coordinator-db serve` before running offline `coordinator-db backup` or `coordinator-db restore` against the same data directory.
 
-## Statement snapshots and isolation
+## Statement snapshots and MVCC transactions
 
-Each statement executes on its own snapshot and commits automatically when it succeeds. CoordinatorDB does not support multi-statement transactions (`COMMIT` or `ROLLBACK` returns `INVALID_TRANSACTION_STATE`, `1014`).
+Outside an explicit transaction, each statement executes on its own snapshot and commits automatically. Explicit multi-statement ACID transactions (`BEGIN` / `START TRANSACTION`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `ROLLBACK TO`, `RELEASE`, `SET TRANSACTION`) use **MVCC Snapshot Isolation** across `MergeColumns`, `Memory`, and catalog DDL (`AtomicCatalog`), with immediate read-your-own-writes and First-Committer-Wins conflict detection (`TRANSACTION_CONFLICT`, `1110`). See [Transactions](../sql/statements/transactions.mdx).
 
 1. At statement start, CoordinatorDB pins a consistent snapshot of the catalog and opens table handles against that snapshot.
 2. Readers never block writers, and writers never block readers. Replaced `MergeColumns` data parts and `Memory` versions remain readable until every pinned reader finishes.

@@ -2,7 +2,7 @@
 title: "Changelog"
 description: "Release notes, engine improvements, SQL additions, and bug fixes for CoordinatorDB."
 language: en
-updatedAt: "2026-12-10T00:00:00Z"
+updatedAt: "2026-12-11T00:00:00Z"
 rss: true
 updatesPerPage: 4
 filterTagMatch: any
@@ -19,6 +19,53 @@ related:
 # Changelog
 
 Track new releases, query engine optimizations, SQL language additions, storage improvements, and bug fixes across CoordinatorDB.
+
+<Update label="December 11, 2026" description="v0.3.1" tags={["Cluster", "SQL", "Engine", "Protocol"]}>
+  ## Full distributed SQL execution across cluster shards
+
+  CoordinatorDB clusters now execute the full SQL query surface across shards — including distributed `JOIN`, `WITH` / `WITH RECURSIVE` CTEs, correlated and uncorrelated subqueries, `HAVING`, window functions, compound `SELECT` (`UNION`, `INTERSECT`, `EXCEPT`), `VIEW`s over sharded tables, and `CREATE TABLE ... AS SELECT` (CTAS) — backed by a two-tier pushdown architecture and framed inter-node streaming.
+
+  ```sql
+  WITH totals AS (
+      SELECT user_id, sum(amount) AS total
+      FROM shop.orders
+      GROUP BY user_id
+      HAVING count() >= 2
+  )
+  SELECT u.region, u.name, t.total,
+         row_number() OVER (PARTITION BY u.region ORDER BY t.total DESC) AS rn
+  FROM shop.users u
+  INNER JOIN totals t ON u.id = t.user_id
+  ORDER BY u.region, rn;
+  ```
+
+  - **Two-tier distributed execution:** Preserved and extended the Level-1 scatter-merge fast path with two-stage `HAVING` pushdown over algebraic aggregates (`count`, `sum`, `min`, `max`, `avg`) and fast-path `UNION ALL`, while routing all remaining distributed queries (`JOIN`, CTEs, `WITH RECURSIVE`, subqueries, window functions, `UNION DISTINCT`/`INTERSECT`/`EXCEPT`, `VIEW`s, and non-algebraic aggregates) through a statement-scoped `DistributedTableProvider` seam on `StorageSession` into the single vectorized `BlockCursor` engine.
+  - **SQL pushdown & parallel shard scans:** Compiled `ScanRequest` column projections, primary-key `key_ranges` (including dynamic semi-join probes from `BlockHashJoin`), and safe `prewhere` conjuncts into minimal remote `SELECT ... WHERE ...` queries, evaluating any untranslatable residual `prewhere` locally via `eval_block_prewhere` and exposing remote shards as parallel `ScanMorsels` with bounded per-statement memoization for small repeated correlated scans.
+  - **Streaming native protocol v15:** Added `REQUEST_QUERY_STREAM` / `REQUEST_QUERY_STREAM_SETTINGS` with `STATUS_STREAM_HEADER`, chunked `STATUS_STREAM_BATCH`, and `STATUS_STREAM_END` frames so cross-shard reads stream unbounded results past the 16 MiB single-frame ceiling with automatic replica fallback, `on_node_error` enforcement, and native HTTP streaming for Level-2 queries.
+  - **Distributed `VIEW`s, `CTAS`, and snake_case aggregates:** Routed `VIEW` queries over sharded tables through full distributed expansion, enabled `CREATE TABLE ... AS SELECT` across cluster shards, and normalized snake_case/combinator aggregate detection in `MergePlan`.
+</Update>
+
+<Update label="December 11, 2026" description="v0.3.0" tags={["SQL", "Engine", "Storage", "Catalog"]}>
+  ## Multi-statement ACID transactions with MVCC Snapshot Isolation
+
+  CoordinatorDB now supports full multi-statement ACID transactions with MVCC Snapshot Isolation, savepoints, and transactional DDL across `MergeColumns`, `Memory`, and `AtomicCatalog`.
+
+  ```sql
+  BEGIN;
+  CREATE TABLE ledger (id Int64, amount Int64) ENGINE = MergeColumns ORDER BY id;
+  INSERT INTO ledger VALUES (1, 100), (2, -100);
+  SAVEPOINT before_adjustment;
+  UPDATE ledger SET amount = amount + 50 WHERE id = 1;
+  ROLLBACK TO SAVEPOINT before_adjustment;
+  COMMIT;
+  ```
+
+  - **SQL transaction & savepoint syntax:** Added `BEGIN [TRANSACTION] [READ WRITE | READ ONLY]`, `START TRANSACTION [READ WRITE | READ ONLY]`, `COMMIT [TRANSACTION]`, `ROLLBACK [TRANSACTION]`, `SAVEPOINT name`, `ROLLBACK [TRANSACTION] TO [SAVEPOINT] name`, `RELEASE [SAVEPOINT] name`, and `SET TRANSACTION READ WRITE | READ ONLY`.
+  - **MVCC Snapshot Isolation & RYOW:** Each transaction pins an MVCC `snapshot_lsn` across all engines and the catalog, reads its own uncommitted writes (`INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, and DDL) immediately without blocking readers, and detects conflicts at `COMMIT` via First-Committer-Wins (`TRANSACTION_CONFLICT = 1110`, HTTP `409 Conflict`), automatically rebasing disjoint row updates in `MergeColumns` and compactions in `Memory`.
+  - **Transactional DDL & crash-safe 3-phase commit:** Staged `CREATE`, `DROP`, `RENAME`, `CHANGE TABLE`, `CTAS`, `VIEW`, `INDEX`, `DICTIONARY`, `FUNCTION`, and `DATABASE` changes inside a copy-on-write catalog overlay committed atomically alongside storage changes via a single CRC32C-verified `tx_commit.log` in `system-head.cdb`.
+  - **Observability & transport boundaries:** Added the `system.transactions` virtual table, registered `TRANSACTION_CONFLICT` (`1110`) and `UNKNOWN_SAVEPOINT` (`1111`), enabled single-request transactions over HTTP (`BEGIN; ...; COMMIT;`), and enforced automatic rollback on session disconnect or drop.
+  - **Fixes & seam isolation:** Preserved raw NUL padding when casting `FixedString` to `Variant`, moved engine replication/bootstrap hooks behind `StorageEngine` (`ReplicationBootstrapMode`) to eliminate direct engine-crate/name coupling outside `coordinator-engine/src/registry.rs`, short-circuited `should_swap_join` cost checks, and aligned schemaless join and conditional `sum` tests with nullable semantics.
+</Update>
 
 <Update label="December 10, 2026" description="v0.2.1" tags={["SQL", "Engine", "Storage", "Formats"]}>
   ## Native IEEE 754 `Float16` data type

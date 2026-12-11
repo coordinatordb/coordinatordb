@@ -60,13 +60,15 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use coordinator_catalog::TableDef;
-use coordinator_files::FileStore;
+use coordinator_files::{FileStore, TxCommitLog};
 #[cfg(test)]
 use coordinator_storage::DataProgram;
 use coordinator_storage::{
-    ColumnCommand, MutationBody, MutationInfo, NewMutation, PendingMutation,
+    ColumnCommand, MutationBody, MutationInfo, NewMutation, OwnedLock, OwnedLockGuard,
+    PendingMutation,
 };
 use coordinator_types::{DataType, Error, ErrorCode, Result, Value};
+use roaring::RoaringTreemap;
 
 use crate::cache::PartCache;
 use crate::columns::{Fills, PendingCommand, data_version};
@@ -246,7 +248,7 @@ impl std::ops::Deref for PartVersion {
 }
 
 impl PartVersion {
-    fn new(entries: Vec<Arc<PartEntry>>) -> Self {
+    pub(crate) fn new(entries: Vec<Arc<PartEntry>>) -> Self {
         Self {
             rows: entries.iter().map(|part| part.rows).sum(),
             entries: Arc::new(entries),
@@ -438,6 +440,34 @@ struct Retry {
     at: u64,
 }
 
+/** Historical MVCC snapshot retained for open transactions reading at `snapshot_lsn`. */
+#[derive(Clone)]
+struct VersionedView {
+    parts: Arc<PartVersion>,
+    pending: Arc<Vec<PendingCommand>>,
+}
+
+/** Row-level lineage event for First-Committer-Wins conflict detection on base parts. */
+#[derive(Clone)]
+pub(crate) enum LineageEvent {
+    /** Lightweight delete/update preserving physical row numbers within `(min, max, level)`. */
+    Lightweight {
+        mutation: u64,
+        modified_rows: RoaringTreemap,
+    },
+    /** Full physical rewrite invalidating row numbering within `(min, max, level)`. */
+    FullRewrite { mutation: u64 },
+}
+
+/** Borrowed live table state inspected under `PartSet::commit()` during transactional commit. */
+pub(crate) struct TxInspect<'a> {
+    pub gone: bool,
+    pub active: &'a Arc<PartVersion>,
+    pub shape: Option<&'a TableShape>,
+    pub mutations: &'a BTreeMap<u64, MutationEntry>,
+    pub lineage_log: &'a HashMap<(u64, u64, u32), Vec<LineageEvent>>,
+}
+
 /** What the inner lock of a [`PartSet`] holds. */
 struct Inner {
     /** Whether the table's directory was read. */
@@ -462,6 +492,12 @@ struct Inner {
     mutating: HashMap<PartName, u64>,
     /** The parts that failed a mutation, until one succeeds on them. */
     retries: HashMap<PartName, Retry>,
+    /** MVCC history indexed by `TxCommitLog` LSN, pruned below the oldest active snapshot. */
+    history: BTreeMap<u64, VersionedView>,
+    /** Per-part-lineage mutation history for row-level First-Committer-Wins conflict detection. */
+    lineage_log: HashMap<(u64, u64, u32), Vec<LineageEvent>>,
+    /** Base parts pinned against background merges by active UPDATE/DELETE transactions. */
+    merge_pins: HashMap<PartName, u32>,
 }
 
 impl Inner {
@@ -471,6 +507,30 @@ impl Inner {
             self.retired_views.push(Arc::downgrade(&self.active));
         }
         self.active = Arc::new(PartVersion::new(entries));
+    }
+
+    fn record_history(&mut self, lsn: u64, oldest_active: Option<u64>) {
+        if oldest_active.is_some() || !self.history.is_empty() {
+            self.history.insert(
+                lsn,
+                VersionedView {
+                    parts: Arc::clone(&self.active),
+                    pending: Arc::clone(&self.pending),
+                },
+            );
+            self.prune_history(oldest_active);
+        }
+    }
+
+    fn prune_history(&mut self, oldest_active: Option<u64>) {
+        let Some(oldest) = oldest_active else {
+            self.history.clear();
+            self.lineage_log.clear();
+            return;
+        };
+        if let Some(&floor) = self.history.range(..=oldest).next_back().map(|(k, _)| k) {
+            self.history.retain(|&k, _| k >= floor);
+        }
     }
 
     /** The commands [`pending`](Inner::pending) holds, from the queue. */
@@ -550,7 +610,7 @@ pub struct PartSet {
     table_id: u128,
     inner: Mutex<Inner>,
     /** See the [module documentation](self#the-locks). */
-    commit: Mutex<()>,
+    commit: Arc<OwnedLock>,
     /** Wakes a statement that waits for a mutation. */
     mutations_changed: Condvar,
 }
@@ -615,8 +675,11 @@ impl PartSet {
                 pending: Arc::new(Vec::new()),
                 mutating: HashMap::new(),
                 retries: HashMap::new(),
+                history: BTreeMap::new(),
+                lineage_log: HashMap::new(),
+                merge_pins: HashMap::new(),
             }),
-            commit: Mutex::new(()),
+            commit: OwnedLock::new(),
             mutations_changed: Condvar::new(),
         }
     }
@@ -631,9 +694,149 @@ impl PartSet {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /** The commit lock. It guards no data, so a poisoned lock is taken over. */
-    fn commit(&self) -> MutexGuard<'_, ()> {
-        self.commit.lock().unwrap_or_else(PoisonError::into_inner)
+    /** The commit lock. Returns an owned guard usable across two-phase transaction commits. */
+    pub(crate) fn commit(&self) -> OwnedLockGuard {
+        self.commit.lock()
+    }
+
+    /** Pin a base part against background merges while a transaction stages UPDATE/DELETE on it. */
+    pub(crate) fn pin_merge(&self, name: PartName) {
+        let mut inner = self.inner();
+        *inner.merge_pins.entry(name).or_insert(0) += 1;
+    }
+
+    /** Release a previously acquired merge pin on `name`. */
+    pub(crate) fn unpin_merge(&self, name: PartName) {
+        let mut inner = self.inner();
+        if let Some(count) = inner.merge_pins.get_mut(&name) {
+            if *count <= 1 {
+                inner.merge_pins.remove(&name);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    /** Whether any open transaction holds a merge pin on `name`. */
+    pub(crate) fn is_merge_pinned(&self, name: PartName) -> bool {
+        self.inner().merge_pins.contains_key(&name)
+    }
+
+    /**
+     * Read the table's view as of `snapshot_lsn`, preserving Snapshot Isolation across
+     * multiple statements and multiple tables in one transaction.
+     */
+    pub(crate) fn view_at(&self, files: &dyn FileStore, snapshot_lsn: u64) -> Result<TableView> {
+        let mut inner = self.inner();
+        self.ensure_loaded(files, &mut inner)?;
+        if let Some(view) = inner
+            .history
+            .range(..=snapshot_lsn)
+            .next_back()
+            .map(|(_, v)| v)
+        {
+            return Ok(TableView {
+                parts: Arc::clone(&view.parts),
+                pending: Arc::clone(&view.pending),
+                shape: inner.shape.clone(),
+            });
+        }
+        // Snapshot taken before any history entry existed: record current active at snapshot_lsn
+        // so later commits do not overwrite what this transaction observed.
+        let view = VersionedView {
+            parts: Arc::clone(&inner.active),
+            pending: Arc::clone(&inner.pending),
+        };
+        inner.history.insert(snapshot_lsn, view);
+        Ok(TableView {
+            parts: Arc::clone(&inner.active),
+            pending: Arc::clone(&inner.pending),
+            shape: inner.shape.clone(),
+        })
+    }
+
+    /**
+     * Inspect active parts, metadata revision, pending undone mutations, and lineage history
+     * while the caller holds [`PartSet::commit`].
+     */
+    pub(crate) fn inspect_for_tx_commit<R>(
+        &self,
+        files: &dyn FileStore,
+        f: impl FnOnce(&TxInspect<'_>) -> Result<R>,
+    ) -> Result<R> {
+        let mut inner = self.inner();
+        self.ensure_loaded(files, &mut inner)?;
+        let inspect = TxInspect {
+            gone: inner.gone,
+            active: &inner.active,
+            shape: inner.shape.as_deref(),
+            mutations: &inner.mutations,
+            lineage_log: &inner.lineage_log,
+        };
+        f(&inspect)
+    }
+
+    /** Reserve `count` consecutive block/mutation numbers (caller holds `commit()`). */
+    pub(crate) fn reserve_blocks(&self, count: u64) -> u64 {
+        let mut inner = self.inner();
+        let first = inner.next_block;
+        inner.next_block += count;
+        first
+    }
+
+    /**
+     * Phase 3 infallible RAM publication for one table of a committed transaction.
+     * Caller holds [`PartSet::commit`] and [`RamPublishGuard`].
+     */
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn swap_at_lsn(
+        &self,
+        commit_lsn: u64,
+        oldest_active: Option<u64>,
+        added: Vec<PartEntry>,
+        replaced: &[PartName],
+        lineage: Vec<((u64, u64, u32), LineageEvent)>,
+        new_shape: Option<Arc<TableShape>>,
+        release_pins: &[PartName],
+    ) {
+        let now = unix_seconds();
+        let mut inner = self.inner();
+        let mut active: Vec<Arc<PartEntry>> = Vec::with_capacity(inner.active.len() + added.len());
+        let mut outdated = Vec::with_capacity(replaced.len());
+        for part in inner.active.iter() {
+            if replaced.contains(&part.name) {
+                outdated.push(OutdatedPart {
+                    entry: Arc::clone(part),
+                    at: now,
+                });
+            } else {
+                active.push(Arc::clone(part));
+            }
+        }
+        active.extend(added.into_iter().map(Arc::new));
+        active.sort_by_key(|p| p.name.min_block);
+        inner.publish_parts(active);
+        inner.outdated.extend(outdated);
+        if let Some(shape) = new_shape {
+            inner.shape = Some(shape);
+        }
+        for (key, event) in lineage {
+            inner.lineage_log.entry(key).or_default().push(event);
+        }
+        for pin in release_pins {
+            if let Some(count) = inner.merge_pins.get_mut(pin) {
+                if *count <= 1 {
+                    inner.merge_pins.remove(pin);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+        inner.record_history(commit_lsn, oldest_active);
+        let settled = inner.settle_mutations(now, false);
+        if settled {
+            self.mutations_changed.notify_all();
+        }
     }
 
     /**
@@ -877,7 +1080,7 @@ impl PartSet {
                 .iter()
                 .map(|entry| crate::replication::part_ref(entry.name))
                 .collect();
-            self.swap(entries, &[]);
+            self.swap_with_notify_and_history(files, entries, &[], true, false);
             synced?;
             let _ = coordinator_replication::ReplicationHookSlot::of(files)
                 .emit_mergecolumns_parts(self.table_id, part_refs, None);
@@ -909,7 +1112,7 @@ impl PartSet {
             .iter()
             .map(|entry| crate::replication::part_ref(entry.name))
             .collect();
-        self.swap(entries, &[]);
+        self.swap_with_notify_and_history(files, entries, &[], true, false);
         let sync_error = committed.finish(files);
         if after_commit {
             to.notify(Point::Synced);
@@ -1036,9 +1239,13 @@ impl PartSet {
             let inputs_active = inputs
                 .iter()
                 .all(|input| inner.active.iter().any(|p| Arc::ptr_eq(p, input)));
+            let merge_pinned = work == Work::Merge
+                && inputs
+                    .iter()
+                    .any(|input| inner.merge_pins.contains_key(&input.name));
             let mutation_there =
                 mutation.is_none_or(|number| inner.mutations.contains_key(&number));
-            if !inputs_active || !mutation_there {
+            if !inputs_active || merge_pinned || !mutation_there {
                 return Ok((MergeOutcome::Stale, false));
             }
         }
@@ -1063,7 +1270,13 @@ impl PartSet {
             .map(|p| p.min_block)
             .min()
             .zip(replaced.iter().map(|p| p.max_block).max());
-        let settled = self.swap_with_notify(vec![new.entry], &replaced, notify);
+        let settled = self.swap_with_notify_and_history(
+            files,
+            vec![new.entry],
+            &replaced,
+            notify,
+            work == Work::Mutation,
+        );
         if let Err(error) = synced {
             // The mutation is already settled in memory; wake waiters now because the
             // caller will not receive `Ok((_, true))` to perform a deferred notify.
@@ -1245,8 +1458,44 @@ impl PartSet {
     }
 
     fn swap_with_notify(&self, added: Vec<PartEntry>, replaced: &[PartName], notify: bool) -> bool {
+        self.swap_inner(None, added, replaced, notify, false)
+    }
+
+    fn swap_with_notify_and_history(
+        &self,
+        files: &dyn FileStore,
+        added: Vec<PartEntry>,
+        replaced: &[PartName],
+        notify: bool,
+        is_mutation: bool,
+    ) -> bool {
+        self.swap_inner(Some(files), added, replaced, notify, is_mutation)
+    }
+
+    fn swap_inner(
+        &self,
+        files: Option<&dyn FileStore>,
+        added: Vec<PartEntry>,
+        replaced: &[PartName],
+        notify: bool,
+        is_mutation: bool,
+    ) -> bool {
         let now = unix_seconds();
+        let tx_log = files.map(TxCommitLog::of);
+        let oldest_active = tx_log.as_ref().and_then(|l| l.oldest_active_snapshot_lsn());
         let mut inner = self.inner();
+        if is_mutation && oldest_active.is_some() {
+            for entry in &added {
+                let key = (entry.name.min_block, entry.name.max_block, entry.name.level);
+                inner
+                    .lineage_log
+                    .entry(key)
+                    .or_default()
+                    .push(LineageEvent::FullRewrite {
+                        mutation: entry.name.mutation,
+                    });
+            }
+        }
         let mut active: Vec<Arc<PartEntry>> = Vec::with_capacity(inner.active.len() + added.len());
         let mut outdated = Vec::with_capacity(replaced.len());
         for part in inner.active.iter() {
@@ -1263,6 +1512,16 @@ impl PartSet {
         active.sort_by_key(|p| p.name.min_block);
         inner.publish_parts(active);
         inner.outdated.extend(outdated);
+        if let Some(log) = &tx_log {
+            if oldest_active.is_some() {
+                let guard = log.begin_ram_publish();
+                let lsn = guard.commit_lsn();
+                inner.record_history(lsn, oldest_active);
+                guard.publish();
+            } else {
+                inner.prune_history(None);
+            }
+        }
         let settled = inner.settle_mutations(now, false);
         if settled && notify {
             self.mutations_changed.notify_all();

@@ -6,7 +6,9 @@
 use crate::topology::NodeEndpoint;
 use coordinator_files::DiskSpace;
 use coordinator_sql::Setting;
-use coordinator_types::{Error, ErrorCode, QueryResult};
+use coordinator_storage::DistributedTableProvider;
+use coordinator_types::{DataType, Error, ErrorCode, QueryResult, Row};
+use std::sync::Arc;
 
 /** Status metrics returned by a remote node's `REQUEST_NODE_STATUS` probe. */
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -32,6 +34,59 @@ pub trait RemoteInsertStream: Send {
 }
 
 /**
+ * A pull-based streaming result cursor returned by [`NodeTransport::query_stream`].
+ *
+ * Streams bounded batches of rows from a remote shard so distributed `JOIN`, CTE,
+ * subquery, window, and compound queries are never limited by single-frame message caps.
+ */
+pub trait RemoteResultStream: Send {
+    /** Column names advertised by the remote shard. */
+    fn columns(&self) -> &[String];
+
+    /** Static column types advertised by the remote shard. */
+    fn types(&self) -> &[DataType];
+
+    /** Pull the next bounded batch of rows (`Ok(None)` at clean EOF). */
+    fn next_batch(&mut self) -> Result<Option<Vec<Row>>, Error>;
+}
+
+/** In-memory adapter turning a collected [`QueryResult`] into a [`RemoteResultStream`]. */
+pub struct CollectedResultStream {
+    columns: Vec<String>,
+    types: Vec<DataType>,
+    rows: Option<Vec<Row>>,
+}
+
+impl CollectedResultStream {
+    pub fn new(result: QueryResult) -> Self {
+        let rows = if result.rows.is_empty() {
+            None
+        } else {
+            Some(result.rows)
+        };
+        Self {
+            columns: result.columns,
+            types: result.types,
+            rows,
+        }
+    }
+}
+
+impl RemoteResultStream for CollectedResultStream {
+    fn columns(&self) -> &[String] {
+        &self.columns
+    }
+
+    fn types(&self) -> &[DataType] {
+        &self.types
+    }
+
+    fn next_batch(&mut self) -> Result<Option<Vec<Row>>, Error> {
+        Ok(self.rows.take())
+    }
+}
+
+/**
  * Network transport used by [`NodeCoordinator`](crate::NodeCoordinator) to communicate
  * with remote nodes and replicas.
  *
@@ -50,6 +105,24 @@ pub trait NodeTransport: Send + Sync {
         sql: &str,
         settings: &[Setting],
     ) -> Result<QueryResult, Error>;
+
+    /**
+     * Execute a read-only SQL query on `endpoint` with `HELLO_FLAG_LOCAL_ONLY` and stream
+     * its rows in bounded batches.
+     *
+     * Defaults to wrapping [`Self::query`] for test doubles; network transports override
+     * this with framed streaming (`REQUEST_QUERY_STREAM`).
+     */
+    fn query_stream(
+        &self,
+        endpoint: &NodeEndpoint,
+        current_db: &str,
+        sql: &str,
+        settings: &[Setting],
+    ) -> Result<Box<dyn RemoteResultStream>, Error> {
+        let res = self.query(endpoint, current_db, sql, settings)?;
+        Ok(Box::new(CollectedResultStream::new(res)))
+    }
 
     /** Begin a streaming formatted `INSERT` on `endpoint`. */
     fn begin_insert(
@@ -79,6 +152,16 @@ pub trait LocalExecutor {
     /** Whether `name` is a session-local `TEMPORARY` table or view. */
     fn has_temporary_object(&self, name: &str) -> bool;
 
+    /** Whether `db.name` resolves to a persistent `VIEW` in the local catalog snapshot. */
+    fn is_view(&self, _db: &str, _name: &str) -> bool {
+        false
+    }
+
+    /** Whether this session currently has an active explicit transaction. */
+    fn in_transaction(&self) -> bool {
+        false
+    }
+
     /**
      * Verify that the current session user is authorized to execute `statement` before any
      * remote shard receives forwarded traffic.
@@ -93,6 +176,20 @@ pub trait LocalExecutor {
 
     /** Execute `sql` strictly on the local node. */
     fn query_local(&mut self, sql: &str, settings: &[Setting]) -> Result<QueryResult, Error>;
+
+    /**
+     * Execute `sql` using the local vectorized engine with `provider` wrapping user base
+     * tables so scans transparently read local + remote shards.
+     */
+    fn query_distributed(
+        &mut self,
+        sql: &str,
+        settings: &[Setting],
+        provider: Arc<dyn DistributedTableProvider>,
+    ) -> Result<QueryResult, Error> {
+        let _ = provider;
+        self.query_local(sql, settings)
+    }
 
     /** Ingest a `TSV`-encoded batch locally for `INSERT ... SELECT`. */
     fn insert_local_tsv(

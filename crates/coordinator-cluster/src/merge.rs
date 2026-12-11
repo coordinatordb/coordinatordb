@@ -13,9 +13,9 @@
  */
 
 use coordinator_sql::{
-    Distinct, Expr, FunctionArgs, InRhs, JoinTree, Layout, Limit, Literal, NullsOrder, NumberValue,
-    OrderingTerm, ResultColumn, Select, SelectBody, SelectCore, SortOrder as SqlSortOrder,
-    TableOrSubquery, UnaryOp, format_expr, format_select,
+    BinaryOp, Distinct, Expr, FunctionArgs, InRhs, JoinTree, Layout, Limit, Literal, NullsOrder,
+    NumberValue, OrderingTerm, ResultColumn, Select, SelectBody, SelectCore,
+    SortOrder as SqlSortOrder, TableOrSubquery, UnaryOp, format_expr, format_select,
 };
 use coordinator_types::{
     AGGREGATE_SPELLINGS, Collation, DataType, Error, ErrorCode, I256, QueryResult, Result, Row,
@@ -27,6 +27,8 @@ use std::collections::{HashMap, HashSet};
 const HIDDEN_SORT_PREFIX: &str = "__cdb_sort_";
 /** Hidden column prefix appended for GROUP BY keys absent from the SELECT list. */
 const HIDDEN_GROUP_PREFIX: &str = "__cdb_grp_";
+/** Hidden column prefix appended for algebraic aggregates referenced only in `HAVING`. */
+const HIDDEN_HAVING_PREFIX: &str = "__cdb_hav_";
 /** Hidden column name appended to ungrouped aggregates so zero-row nodes are skipped. */
 const HIDDEN_COUNT_COL: &str = "__cdb_row_cnt";
 
@@ -48,17 +50,54 @@ enum MergeStrategy {
         limit: Option<usize>,
     },
     Aggregate {
-        /** One descriptor per visible output column in the original SELECT list. */
+        /**
+         * Output descriptors: `0..visible_outputs` are the visible SELECT columns;
+         * `visible_outputs..` are hidden algebraic aggregates/group keys needed only to
+         * evaluate `having` after partial groups are merged across shards.
+         */
         outputs: Vec<AggOutputSpec>,
+        /** Number of leading entries in `outputs` emitted in the final query result. */
+        visible_outputs: usize,
         /** Indices in the node result row that form the GROUP BY key (empty when ungrouped). */
         group_key_indices: Vec<usize>,
         /** Index of the hidden `count()` column when ungrouped, to ignore empty nodes. */
         ungrouped_count_index: Option<usize>,
-        /** Post-merge ORDER BY on the finalized output columns. */
+        /** Optional compiled `HAVING` filter evaluated after partial groups are merged. */
+        having: Option<HavingExpr>,
+        /** Post-merge ORDER BY on the finalized visible output columns. */
         sort_keys: Vec<AggSortSpec>,
         distinct: bool,
         offset: usize,
         limit: Option<usize>,
+    },
+}
+
+/** Post-merge `HAVING` expression evaluated over finalized group columns. */
+#[derive(Debug, Clone)]
+enum HavingExpr {
+    /** Index into finalized `outputs` (visible or hidden). */
+    Output(usize),
+    /** Constant scalar value (`NULL`, `Bool`, `Int64`, `UInt64`, `Float64`, `String`). */
+    Literal(Value),
+    UnaryNeg(Box<HavingExpr>),
+    Not(Box<HavingExpr>),
+    IsNull(Box<HavingExpr>),
+    NotNull(Box<HavingExpr>),
+    Binary {
+        op: BinaryOp,
+        left: Box<HavingExpr>,
+        right: Box<HavingExpr>,
+    },
+    Between {
+        negated: bool,
+        subject: Box<HavingExpr>,
+        low: Box<HavingExpr>,
+        high: Box<HavingExpr>,
+    },
+    InList {
+        negated: bool,
+        subject: Box<HavingExpr>,
+        items: Vec<HavingExpr>,
     },
 }
 
@@ -104,6 +143,22 @@ enum AggOutputKind {
 }
 
 impl MergePlan {
+    /**
+     * Attempt to build a Level-1 fast-path [`MergePlan`].
+     *
+     * Returns `Ok(None)` when `select` uses a SQL shape that requires Level-2 distributed
+     * execution (`JOIN`, CTE, subqueries, window functions, compound queries, complex
+     * aggregates/expressions, or locale-collated sorting), while propagating genuine
+     * planning errors.
+     */
+    pub(crate) fn try_plan(select: &Select) -> Result<Option<Self>> {
+        match Self::plan(select) {
+            Ok(plan) => Ok(Some(plan)),
+            Err(err) if err.error_code() == ErrorCode::UnsupportedFeature => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
     /**
      * Build a distributed [`MergePlan`] for a `SELECT` statement that reads user table(s).
      *
@@ -161,8 +216,10 @@ impl MergePlan {
             ),
             MergeStrategy::Aggregate {
                 outputs,
+                visible_outputs,
                 group_key_indices,
                 ungrouped_count_index,
+                having,
                 sort_keys,
                 distinct,
                 offset,
@@ -170,8 +227,10 @@ impl MergePlan {
             } => merge_aggregates(
                 partials,
                 outputs,
+                *visible_outputs,
                 group_key_indices,
                 *ungrouped_count_index,
+                having.as_ref(),
                 sort_keys,
                 *distinct,
                 *offset,
@@ -370,16 +429,12 @@ fn plan_aggregate_query(
     with_clause: Option<coordinator_sql::With>,
     settings: Vec<coordinator_sql::Setting>,
 ) -> Result<MergePlan> {
-    if having.is_some() {
-        return Err(unsupported(
-            "HAVING over distributed aggregates is not supported yet",
-        ));
-    }
-
     let mut node_columns: Vec<ResultColumn> = Vec::new();
     let mut outputs: Vec<AggOutputSpec> = Vec::with_capacity(columns.len());
     // Track which node column index corresponds to each group-by expression.
     let mut expr_to_node_idx: Vec<(Expr, usize)> = Vec::new();
+    // Track visible and hidden output expressions so HAVING can reuse already-projected columns.
+    let mut expr_to_output_idx: Vec<(Expr, usize)> = Vec::new();
 
     for col in columns {
         let ResultColumn::Expr { expr, alias } = col else {
@@ -390,82 +445,16 @@ fn plan_aggregate_query(
         let out_name = alias.clone().unwrap_or_else(|| format_expr(expr));
 
         if let Some(agg) = parse_supported_aggregate(expr)? {
-            match agg {
-                SupportedAgg::Count => {
-                    let node_idx = node_columns.len();
-                    node_columns.push(ResultColumn::Expr {
-                        expr: expr.clone(),
-                        alias: alias.clone(),
-                    });
-                    outputs.push(AggOutputSpec {
-                        name: out_name,
-                        kind: AggOutputKind::Count { node_idx },
-                    });
-                }
-                SupportedAgg::Sum => {
-                    let node_idx = node_columns.len();
-                    node_columns.push(ResultColumn::Expr {
-                        expr: expr.clone(),
-                        alias: alias.clone(),
-                    });
-                    outputs.push(AggOutputSpec {
-                        name: out_name,
-                        kind: AggOutputKind::Sum { node_idx },
-                    });
-                }
-                SupportedAgg::Min => {
-                    let node_idx = node_columns.len();
-                    node_columns.push(ResultColumn::Expr {
-                        expr: expr.clone(),
-                        alias: alias.clone(),
-                    });
-                    outputs.push(AggOutputSpec {
-                        name: out_name,
-                        kind: AggOutputKind::Min { node_idx },
-                    });
-                }
-                SupportedAgg::Max => {
-                    let node_idx = node_columns.len();
-                    node_columns.push(ResultColumn::Expr {
-                        expr: expr.clone(),
-                        alias: alias.clone(),
-                    });
-                    outputs.push(AggOutputSpec {
-                        name: out_name,
-                        kind: AggOutputKind::Max { node_idx },
-                    });
-                }
-                SupportedAgg::Avg(arg) => {
-                    let sum_idx = node_columns.len();
-                    node_columns.push(ResultColumn::Expr {
-                        expr: Expr::Function {
-                            name: "sum".to_owned(),
-                            params: Vec::new(),
-                            distinct: false,
-                            args: FunctionArgs::List(vec![arg.clone()]),
-                            filter: None,
-                            over: None,
-                        },
-                        alias: Some(format!("__cdb_avg_sum_{sum_idx}")),
-                    });
-                    let count_idx = node_columns.len();
-                    node_columns.push(ResultColumn::Expr {
-                        expr: Expr::Function {
-                            name: "count".to_owned(),
-                            params: Vec::new(),
-                            distinct: false,
-                            args: FunctionArgs::List(vec![arg]),
-                            filter: None,
-                            over: None,
-                        },
-                        alias: Some(format!("__cdb_avg_cnt_{count_idx}")),
-                    });
-                    outputs.push(AggOutputSpec {
-                        name: out_name,
-                        kind: AggOutputKind::Avg { sum_idx, count_idx },
-                    });
-                }
-            }
+            let out_idx = outputs.len();
+            push_agg_output(
+                &mut node_columns,
+                &mut outputs,
+                expr,
+                alias.clone(),
+                out_name,
+                agg,
+            );
+            expr_to_output_idx.push((expr.clone(), out_idx));
         } else {
             if expr_has_aggregate(expr) {
                 return Err(unsupported(
@@ -473,17 +462,20 @@ fn plan_aggregate_query(
                 ));
             }
             let node_idx = node_columns.len();
+            let out_idx = outputs.len();
             node_columns.push(ResultColumn::Expr {
                 expr: expr.clone(),
                 alias: alias.clone(),
             });
             expr_to_node_idx.push((expr.clone(), node_idx));
+            expr_to_output_idx.push((expr.clone(), out_idx));
             outputs.push(AggOutputSpec {
                 name: out_name,
                 kind: AggOutputKind::GroupKey { node_idx },
             });
         }
     }
+    let visible_outputs = outputs.len();
 
     // Ensure every GROUP BY expression is projected by the node query so groups merge cleanly.
     // Ordinals (1-based positions) and SELECT aliases are resolved against the original SELECT
@@ -493,7 +485,7 @@ fn plan_aggregate_query(
     let mut node_group_by = Vec::with_capacity(group_by.len());
     for (g_pos, g_expr) in group_by.iter().enumerate() {
         if let Some((resolved_node_idx, resolved_expr)) =
-            resolve_group_by_target(g_expr, columns, &outputs)
+            resolve_group_by_target(g_expr, columns, &outputs[..visible_outputs])
         {
             group_key_indices.push(resolved_node_idx);
             node_group_by.push(resolved_expr);
@@ -505,14 +497,31 @@ fn plan_aggregate_query(
             node_group_by.push(g_expr.clone());
         } else {
             let node_idx = node_columns.len();
+            let hidden_alias = format!("{HIDDEN_GROUP_PREFIX}{g_pos}");
             node_columns.push(ResultColumn::Expr {
                 expr: g_expr.clone(),
-                alias: Some(format!("{HIDDEN_GROUP_PREFIX}{g_pos}")),
+                alias: Some(hidden_alias.clone()),
             });
+            expr_to_node_idx.push((g_expr.clone(), node_idx));
             group_key_indices.push(node_idx);
             node_group_by.push(g_expr.clone());
         }
     }
+
+    // Compile `HAVING` into a post-merge predicate, appending hidden partial aggregates or
+    // hidden group-key outputs to Stage 1 as needed.
+    let compiled_having = match having {
+        Some(expr) => Some(compile_having_expr(
+            expr,
+            columns,
+            visible_outputs,
+            &mut node_columns,
+            &mut outputs,
+            &expr_to_node_idx,
+            &mut expr_to_output_idx,
+        )?),
+        None => None,
+    };
 
     // For ungrouped aggregates, append a hidden `count()` column so nodes with 0 matching
     // rows do not pollute `min`/`max`/`sum`/`avg` with empty-table default values.
@@ -538,13 +547,12 @@ fn plan_aggregate_query(
     let mut sort_keys = Vec::with_capacity(order_by.len());
     for term in order_by {
         let sort_order = to_sort_order(term)?;
-        let output_index = resolve_agg_sort_target(&term.expr, columns, &outputs).ok_or_else(
-            || {
+        let output_index = resolve_agg_sort_target(&term.expr, columns, &outputs[..visible_outputs])
+            .ok_or_else(|| {
                 unsupported(
                     "ORDER BY in a distributed aggregate query must reference a selected column or alias",
                 )
-            },
-        )?;
+            })?;
         sort_keys.push(AggSortSpec {
             output_index,
             order: sort_order,
@@ -571,8 +579,10 @@ fn plan_aggregate_query(
         node_sql: format_select(&node_select, Layout::OneLine),
         strategy: MergeStrategy::Aggregate {
             outputs,
+            visible_outputs,
             group_key_indices,
             ungrouped_count_index,
+            having: compiled_having,
             sort_keys,
             distinct: is_distinct,
             offset: offset_val,
@@ -679,8 +689,10 @@ fn merge_rows(
 fn merge_aggregates(
     partials: Vec<QueryResult>,
     outputs: &[AggOutputSpec],
+    visible_outputs: usize,
     group_key_indices: &[usize],
     ungrouped_count_index: Option<usize>,
+    having: Option<&HavingExpr>,
     sort_keys: &[AggSortSpec],
     distinct: bool,
     offset: usize,
@@ -697,8 +709,7 @@ fn merge_aggregates(
     let node_types = first_meta.types.clone();
     let expected_node_cols = node_types.len();
 
-    let out_columns: Vec<String> = outputs.iter().map(|o| o.name.clone()).collect();
-    let out_types: Vec<DataType> = outputs
+    let all_types: Vec<DataType> = outputs
         .iter()
         .map(|o| match o.kind {
             AggOutputKind::GroupKey { node_idx }
@@ -715,11 +726,22 @@ fn merge_aggregates(
             }
         })
         .collect();
+    let out_columns: Vec<String> = outputs[..visible_outputs]
+        .iter()
+        .map(|o| o.name.clone())
+        .collect();
+    let out_types: Vec<DataType> = all_types[..visible_outputs].to_vec();
 
     if let Some(cnt_idx) = ungrouped_count_index {
-        let row =
+        let mut row =
             merge_ungrouped_rows(partials, expected_node_cols, outputs, &node_types, cnt_idx)?;
-        let rows = apply_offset_limit(vec![row], offset, limit);
+        let mut rows = if having.is_none_or(|h| eval_having_bool(h, &row, &all_types)) {
+            row.truncate(visible_outputs);
+            vec![row]
+        } else {
+            Vec::new()
+        };
+        rows = apply_offset_limit(rows, offset, limit);
         return Ok(QueryResult {
             columns: out_columns,
             types: out_types,
@@ -760,7 +782,11 @@ fn merge_aggregates(
     let mut rows: Vec<Row> = Vec::with_capacity(group_order.len());
     for key in group_order {
         if let Some(states) = groups.remove(&key) {
-            rows.push(finalize_agg_states(states, outputs, &node_types));
+            let mut finalized = finalize_agg_states(states, outputs, &node_types);
+            if having.is_none_or(|h| eval_having_bool(h, &finalized, &all_types)) {
+                finalized.truncate(visible_outputs);
+                rows.push(finalized);
+            }
         }
     }
 
@@ -1358,24 +1384,35 @@ fn parse_supported_aggregate(expr: &Expr) -> Result<Option<SupportedAgg>> {
 }
 
 fn is_aggregate_function_name(name: &str) -> bool {
+    // Normalize away underscores and ASCII case so both `camelCase` (`uniqExact`, `sumIf`)
+    // and `snake_case` (`uniq_exact`, `sum_if`, `group_array`, `arg_min`) match reliably.
     const SUFFIXES: &[&str] = &[
-        "If",
-        "State",
-        "Merge",
-        "MergeState",
-        "Distinct",
-        "OrDefault",
-        "OrNull",
-        "ForEach",
-        "Array",
-        "SimpleState",
+        "mergestate",
+        "simplestate",
+        "ordefault",
+        "ornull",
+        "foreach",
+        "distinct",
+        "state",
+        "merge",
+        "array",
+        "if",
     ];
-    let mut base = name;
+    let normalized: String = name
+        .chars()
+        .filter(|&c| c != '_')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let mut base = normalized.as_str();
     loop {
-        if AGGREGATE_SPELLINGS
-            .iter()
-            .any(|(alias, _)| alias.eq_ignore_ascii_case(base))
-        {
+        if AGGREGATE_SPELLINGS.iter().any(|(alias, _)| {
+            let a = alias
+                .chars()
+                .filter(|&c| c != '_')
+                .map(|c| c.to_ascii_lowercase());
+            let mut b = base.chars();
+            a.eq(b.by_ref())
+        }) {
             return true;
         }
         let mut stripped = None;
@@ -1585,6 +1622,560 @@ fn expr_has_subquery(expr: &Expr) -> bool {
     }
 }
 
+fn push_agg_output(
+    node_columns: &mut Vec<ResultColumn>,
+    outputs: &mut Vec<AggOutputSpec>,
+    expr: &Expr,
+    alias: Option<String>,
+    out_name: String,
+    agg: SupportedAgg,
+) {
+    match agg {
+        SupportedAgg::Count => {
+            let node_idx = node_columns.len();
+            node_columns.push(ResultColumn::Expr {
+                expr: expr.clone(),
+                alias,
+            });
+            outputs.push(AggOutputSpec {
+                name: out_name,
+                kind: AggOutputKind::Count { node_idx },
+            });
+        }
+        SupportedAgg::Sum => {
+            let node_idx = node_columns.len();
+            node_columns.push(ResultColumn::Expr {
+                expr: expr.clone(),
+                alias,
+            });
+            outputs.push(AggOutputSpec {
+                name: out_name,
+                kind: AggOutputKind::Sum { node_idx },
+            });
+        }
+        SupportedAgg::Min => {
+            let node_idx = node_columns.len();
+            node_columns.push(ResultColumn::Expr {
+                expr: expr.clone(),
+                alias,
+            });
+            outputs.push(AggOutputSpec {
+                name: out_name,
+                kind: AggOutputKind::Min { node_idx },
+            });
+        }
+        SupportedAgg::Max => {
+            let node_idx = node_columns.len();
+            node_columns.push(ResultColumn::Expr {
+                expr: expr.clone(),
+                alias,
+            });
+            outputs.push(AggOutputSpec {
+                name: out_name,
+                kind: AggOutputKind::Max { node_idx },
+            });
+        }
+        SupportedAgg::Avg(arg) => {
+            let sum_idx = node_columns.len();
+            node_columns.push(ResultColumn::Expr {
+                expr: Expr::Function {
+                    name: "sum".to_owned(),
+                    params: Vec::new(),
+                    distinct: false,
+                    args: FunctionArgs::List(vec![arg.clone()]),
+                    filter: None,
+                    over: None,
+                },
+                alias: Some(format!("__cdb_avg_sum_{sum_idx}")),
+            });
+            let count_idx = node_columns.len();
+            node_columns.push(ResultColumn::Expr {
+                expr: Expr::Function {
+                    name: "count".to_owned(),
+                    params: Vec::new(),
+                    distinct: false,
+                    args: FunctionArgs::List(vec![arg]),
+                    filter: None,
+                    over: None,
+                },
+                alias: Some(format!("__cdb_avg_cnt_{count_idx}")),
+            });
+            outputs.push(AggOutputSpec {
+                name: out_name,
+                kind: AggOutputKind::Avg { sum_idx, count_idx },
+            });
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_having_expr(
+    expr: &Expr,
+    columns: &[ResultColumn],
+    visible_outputs: usize,
+    node_columns: &mut Vec<ResultColumn>,
+    outputs: &mut Vec<AggOutputSpec>,
+    expr_to_node_idx: &[(Expr, usize)],
+    expr_to_output_idx: &mut Vec<(Expr, usize)>,
+) -> Result<HavingExpr> {
+    match expr {
+        Expr::Parenthesized(items) if items.len() == 1 => compile_having_expr(
+            &items[0],
+            columns,
+            visible_outputs,
+            node_columns,
+            outputs,
+            expr_to_node_idx,
+            expr_to_output_idx,
+        ),
+        Expr::Literal(lit) => Ok(HavingExpr::Literal(having_literal_value(lit)?)),
+        Expr::IsNull(inner) => Ok(HavingExpr::IsNull(Box::new(compile_having_expr(
+            inner,
+            columns,
+            visible_outputs,
+            node_columns,
+            outputs,
+            expr_to_node_idx,
+            expr_to_output_idx,
+        )?))),
+        Expr::NotNull(inner) => Ok(HavingExpr::NotNull(Box::new(compile_having_expr(
+            inner,
+            columns,
+            visible_outputs,
+            node_columns,
+            outputs,
+            expr_to_node_idx,
+            expr_to_output_idx,
+        )?))),
+        Expr::Unary { op, expr: inner } => {
+            let compiled = compile_having_expr(
+                inner,
+                columns,
+                visible_outputs,
+                node_columns,
+                outputs,
+                expr_to_node_idx,
+                expr_to_output_idx,
+            )?;
+            match op {
+                UnaryOp::Positive => Ok(compiled),
+                UnaryOp::Negative => Ok(HavingExpr::UnaryNeg(Box::new(compiled))),
+                UnaryOp::Not => Ok(HavingExpr::Not(Box::new(compiled))),
+            }
+        }
+        Expr::Binary { op, left, right } => {
+            if !matches!(
+                op,
+                BinaryOp::Add
+                    | BinaryOp::Sub
+                    | BinaryOp::Mul
+                    | BinaryOp::Div
+                    | BinaryOp::Lt
+                    | BinaryOp::Le
+                    | BinaryOp::Gt
+                    | BinaryOp::Ge
+                    | BinaryOp::Eq
+                    | BinaryOp::Ne
+                    | BinaryOp::And
+                    | BinaryOp::Or
+            ) {
+                return Err(unsupported(
+                    "unsupported binary operator in HAVING fast path",
+                ));
+            }
+            let l = compile_having_expr(
+                left,
+                columns,
+                visible_outputs,
+                node_columns,
+                outputs,
+                expr_to_node_idx,
+                expr_to_output_idx,
+            )?;
+            let r = compile_having_expr(
+                right,
+                columns,
+                visible_outputs,
+                node_columns,
+                outputs,
+                expr_to_node_idx,
+                expr_to_output_idx,
+            )?;
+            Ok(HavingExpr::Binary {
+                op: *op,
+                left: Box::new(l),
+                right: Box::new(r),
+            })
+        }
+        Expr::Between {
+            negated,
+            expr: subject,
+            low,
+            high,
+        } => Ok(HavingExpr::Between {
+            negated: *negated,
+            subject: Box::new(compile_having_expr(
+                subject,
+                columns,
+                visible_outputs,
+                node_columns,
+                outputs,
+                expr_to_node_idx,
+                expr_to_output_idx,
+            )?),
+            low: Box::new(compile_having_expr(
+                low,
+                columns,
+                visible_outputs,
+                node_columns,
+                outputs,
+                expr_to_node_idx,
+                expr_to_output_idx,
+            )?),
+            high: Box::new(compile_having_expr(
+                high,
+                columns,
+                visible_outputs,
+                node_columns,
+                outputs,
+                expr_to_node_idx,
+                expr_to_output_idx,
+            )?),
+        }),
+        Expr::In {
+            negated,
+            expr: subject,
+            rhs: InRhs::List(items),
+        } => {
+            let subj = compile_having_expr(
+                subject,
+                columns,
+                visible_outputs,
+                node_columns,
+                outputs,
+                expr_to_node_idx,
+                expr_to_output_idx,
+            )?;
+            let mut compiled_items = Vec::with_capacity(items.len());
+            for item in items {
+                compiled_items.push(compile_having_expr(
+                    item,
+                    columns,
+                    visible_outputs,
+                    node_columns,
+                    outputs,
+                    expr_to_node_idx,
+                    expr_to_output_idx,
+                )?);
+            }
+            Ok(HavingExpr::InList {
+                negated: *negated,
+                subject: Box::new(subj),
+                items: compiled_items,
+            })
+        }
+        other => {
+            // 1. Direct match against an existing visible or hidden output expression.
+            if let Some((_, out_idx)) = expr_to_output_idx
+                .iter()
+                .find(|(e, _)| expr_matches_loosely(e, other))
+            {
+                return Ok(HavingExpr::Output(*out_idx));
+            }
+            // 2. SELECT alias match (unqualified identifier).
+            if let Expr::Column {
+                schema: None,
+                table: None,
+                name,
+            } = other
+            {
+                for (idx, col) in columns.iter().take(visible_outputs).enumerate() {
+                    if let ResultColumn::Expr {
+                        alias: Some(alias), ..
+                    } = col
+                        && alias.eq_ignore_ascii_case(name)
+                    {
+                        return Ok(HavingExpr::Output(idx));
+                    }
+                }
+            }
+            // 3. Algebraic aggregate referenced only in HAVING -> append hidden output to Stage 1.
+            if let Some(agg) = parse_supported_aggregate(other)? {
+                let out_idx = outputs.len();
+                let hidden_name = format!("{HIDDEN_HAVING_PREFIX}{out_idx}");
+                push_agg_output(
+                    node_columns,
+                    outputs,
+                    other,
+                    Some(hidden_name.clone()),
+                    hidden_name,
+                    agg,
+                );
+                expr_to_output_idx.push((other.clone(), out_idx));
+                return Ok(HavingExpr::Output(out_idx));
+            }
+            // 4. Hidden GROUP BY key not in SELECT list -> expose as hidden GroupKey output.
+            if let Some((_, node_idx)) = expr_to_node_idx
+                .iter()
+                .find(|(e, _)| expr_matches_loosely(e, other))
+            {
+                let out_idx = outputs.len();
+                let hidden_name = format!("{HIDDEN_HAVING_PREFIX}{out_idx}");
+                outputs.push(AggOutputSpec {
+                    name: hidden_name,
+                    kind: AggOutputKind::GroupKey {
+                        node_idx: *node_idx,
+                    },
+                });
+                expr_to_output_idx.push((other.clone(), out_idx));
+                return Ok(HavingExpr::Output(out_idx));
+            }
+            Err(unsupported(
+                "complex expression in HAVING requires full distributed execution",
+            ))
+        }
+    }
+}
+
+fn having_literal_value(lit: &Literal) -> Result<Value> {
+    match lit {
+        Literal::Null => Ok(Value::Null),
+        Literal::True => Ok(Value::UInt64(1)),
+        Literal::False => Ok(Value::UInt64(0)),
+        Literal::Text(s) => Ok(Value::string(s.as_str())),
+        Literal::Number(num) => match num.value {
+            NumberValue::UInt64(v) => Ok(Value::UInt64(v)),
+            NumberValue::Int64(v) => Ok(Value::Int64(v)),
+            NumberValue::Float64(v) => Ok(Value::Float64(v)),
+        },
+        _ => Err(unsupported("unsupported literal in HAVING fast path")),
+    }
+}
+
+fn eval_having_bool(expr: &HavingExpr, row: &[Value], types: &[DataType]) -> bool {
+    match eval_having_tri(expr, row, types) {
+        Some(true) => true,
+        _ => false,
+    }
+}
+
+fn eval_having_tri(expr: &HavingExpr, row: &[Value], types: &[DataType]) -> Option<bool> {
+    match expr {
+        HavingExpr::Not(inner) => eval_having_tri(inner, row, types).map(|b| !b),
+        HavingExpr::IsNull(inner) => {
+            let (v, _) = eval_having_val(inner, row, types);
+            Some(v.is_null())
+        }
+        HavingExpr::NotNull(inner) => {
+            let (v, _) = eval_having_val(inner, row, types);
+            Some(!v.is_null())
+        }
+        HavingExpr::Binary {
+            op: BinaryOp::And,
+            left,
+            right,
+        } => match (
+            eval_having_tri(left, row, types),
+            eval_having_tri(right, row, types),
+        ) {
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            (Some(true), Some(true)) => Some(true),
+            _ => None,
+        },
+        HavingExpr::Binary {
+            op: BinaryOp::Or,
+            left,
+            right,
+        } => match (
+            eval_having_tri(left, row, types),
+            eval_having_tri(right, row, types),
+        ) {
+            (Some(true), _) | (_, Some(true)) => Some(true),
+            (Some(false), Some(false)) => Some(false),
+            _ => None,
+        },
+        HavingExpr::Binary { op, left, right }
+            if matches!(
+                op,
+                BinaryOp::Eq
+                    | BinaryOp::Ne
+                    | BinaryOp::Lt
+                    | BinaryOp::Le
+                    | BinaryOp::Gt
+                    | BinaryOp::Ge
+            ) =>
+        {
+            let (lv, lt) = eval_having_val(left, row, types);
+            let (rv, rt) = eval_having_val(right, row, types);
+            compare_having_values(*op, &lv, lt.as_ref(), &rv, rt.as_ref())
+        }
+        HavingExpr::Between {
+            negated,
+            subject,
+            low,
+            high,
+        } => {
+            let (sv, st) = eval_having_val(subject, row, types);
+            let (lv, lt) = eval_having_val(low, row, types);
+            let (hv, ht) = eval_having_val(high, row, types);
+            let ge = compare_having_values(BinaryOp::Ge, &sv, st.as_ref(), &lv, lt.as_ref());
+            let le = compare_having_values(BinaryOp::Le, &sv, st.as_ref(), &hv, ht.as_ref());
+            let inside = match (ge, le) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            };
+            if *negated { inside.map(|b| !b) } else { inside }
+        }
+        HavingExpr::InList {
+            negated,
+            subject,
+            items,
+        } => {
+            let (sv, st) = eval_having_val(subject, row, types);
+            if sv.is_null() {
+                return None;
+            }
+            let mut matched = false;
+            for item in items {
+                let (iv, it) = eval_having_val(item, row, types);
+                if compare_having_values(BinaryOp::Eq, &sv, st.as_ref(), &iv, it.as_ref())
+                    == Some(true)
+                {
+                    matched = true;
+                    break;
+                }
+            }
+            Some(if *negated { !matched } else { matched })
+        }
+        other => {
+            let (v, ty) = eval_having_val(other, row, types);
+            if v.is_null() {
+                None
+            } else if let Some(f) = value_as_f64(&v, ty.as_ref()) {
+                Some(f != 0.0 && !f.is_nan())
+            } else {
+                Some(false)
+            }
+        }
+    }
+}
+
+fn eval_having_val(
+    expr: &HavingExpr,
+    row: &[Value],
+    types: &[DataType],
+) -> (Value, Option<DataType>) {
+    match expr {
+        HavingExpr::Output(idx) => (row[*idx].clone(), Some(types[*idx].clone())),
+        HavingExpr::Literal(v) => (v.clone(), None),
+        HavingExpr::UnaryNeg(inner) => {
+            let (v, ty) = eval_having_val(inner, row, types);
+            if v.is_null() {
+                return (Value::Null, None);
+            }
+            match value_as_f64(&v, ty.as_ref()) {
+                Some(f) => (Value::Float64(-f), Some(DataType::Float64)),
+                None => (Value::Null, None),
+            }
+        }
+        HavingExpr::Binary { op, left, right }
+            if matches!(
+                op,
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div
+            ) =>
+        {
+            let (lv, lt) = eval_having_val(left, row, types);
+            let (rv, rt) = eval_having_val(right, row, types);
+            if lv.is_null() || rv.is_null() {
+                return (Value::Null, None);
+            }
+            let (Some(a), Some(b)) = (
+                value_as_f64(&lv, lt.as_ref()),
+                value_as_f64(&rv, rt.as_ref()),
+            ) else {
+                return (Value::Null, None);
+            };
+            let out = match op {
+                BinaryOp::Add => a + b,
+                BinaryOp::Sub => a - b,
+                BinaryOp::Mul => a * b,
+                BinaryOp::Div => a / b,
+                _ => unreachable!(),
+            };
+            (Value::Float64(out), Some(DataType::Float64))
+        }
+        other => match eval_having_tri(other, row, types) {
+            Some(b) => (Value::UInt64(u64::from(b)), Some(DataType::Bool)),
+            None => (Value::Null, None),
+        },
+    }
+}
+
+fn compare_having_values(
+    op: BinaryOp,
+    lv: &Value,
+    lt: Option<&DataType>,
+    rv: &Value,
+    rt: Option<&DataType>,
+) -> Option<bool> {
+    if lv.is_null() || rv.is_null() {
+        return None;
+    }
+    // Exact integer comparison when both sides are integers without float precision loss.
+    let ord = match (lv, rv) {
+        (Value::UInt64(a), Value::UInt64(b))
+            if lt.is_none_or(|t| !matches!(t.remove_nullable(), DataType::Decimal { .. }))
+                && rt.is_none_or(|t| !matches!(t.remove_nullable(), DataType::Decimal { .. })) =>
+        {
+            Some(a.cmp(b))
+        }
+        (Value::Int64(a), Value::Int64(b))
+            if lt.is_none_or(|t| !matches!(t.remove_nullable(), DataType::Decimal { .. }))
+                && rt.is_none_or(|t| !matches!(t.remove_nullable(), DataType::Decimal { .. })) =>
+        {
+            Some(a.cmp(b))
+        }
+        (Value::Int64(a), Value::UInt64(b))
+            if lt.is_none_or(|t| !matches!(t.remove_nullable(), DataType::Decimal { .. })) =>
+        {
+            if *a < 0 {
+                Some(std::cmp::Ordering::Less)
+            } else {
+                Some((*a as u64).cmp(b))
+            }
+        }
+        (Value::UInt64(a), Value::Int64(b))
+            if rt.is_none_or(|t| !matches!(t.remove_nullable(), DataType::Decimal { .. })) =>
+        {
+            if *b < 0 {
+                Some(std::cmp::Ordering::Greater)
+            } else {
+                Some(a.cmp(&(*b as u64)))
+            }
+        }
+        (Value::String(a), Value::String(b)) => Some(a.as_ref().cmp(b.as_ref())),
+        _ => match (value_as_f64(lv, lt), value_as_f64(rv, rt)) {
+            (Some(a), Some(b)) => {
+                if a.is_nan() || b.is_nan() {
+                    return Some(matches!(op, BinaryOp::Ne));
+                }
+                a.partial_cmp(&b)
+            }
+            _ => lt.map(|t| SortOrder::ASC.compare(t, lv, rv)),
+        },
+    }?;
+    Some(match op {
+        BinaryOp::Eq => ord.is_eq(),
+        BinaryOp::Ne => !ord.is_eq(),
+        BinaryOp::Lt => ord.is_lt(),
+        BinaryOp::Le => ord.is_le(),
+        BinaryOp::Gt => ord.is_gt(),
+        BinaryOp::Ge => ord.is_ge(),
+        _ => return None,
+    })
+}
+
 fn unsupported(msg: impl Into<String>) -> Error {
     Error::new(ErrorCode::UnsupportedFeature, msg.into())
 }
@@ -1776,7 +2367,7 @@ mod tests {
         for sql in [
             "SELECT * FROM a JOIN b ON a.id = b.id",
             "SELECT id, row_number() OVER (ORDER BY id) FROM a",
-            "SELECT k, count() FROM a GROUP BY k HAVING count() > 1",
+            "SELECT k, uniq_exact(v) FROM a GROUP BY k HAVING uniq_exact(v) > 1",
             "SELECT * FROM (SELECT id FROM a)",
             "SELECT id FROM a UNION ALL SELECT id FROM b",
             "SELECT uniq(id) FROM a",
@@ -1784,7 +2375,54 @@ mod tests {
         ] {
             let err = plan_sql(sql).expect_err(sql);
             assert_eq!(err.error_code(), ErrorCode::UnsupportedFeature, "{sql}");
+            assert!(
+                MergePlan::try_plan(match &parse(sql).unwrap().statements[0] {
+                    Statement::Select(s) => s,
+                    _ => unreachable!(),
+                })
+                .unwrap()
+                .is_none()
+            );
         }
+    }
+
+    #[test]
+    fn aggregate_having_pushes_partial_groups_and_filters_after_merge() {
+        let plan = plan_sql(
+            "SELECT k, sum(v) AS total FROM t GROUP BY k HAVING sum(v) > 25 AND count() >= 2 ORDER BY total DESC",
+        )
+        .unwrap();
+        assert!(!plan.node_sql.contains("HAVING"), "{}", plan.node_sql);
+        assert!(
+            plan.node_sql.contains(HIDDEN_HAVING_PREFIX),
+            "{}",
+            plan.node_sql
+        );
+
+        let n1 = QueryResult {
+            columns: vec!["k".into(), "total".into(), "__cdb_hav_2".into()],
+            types: vec![DataType::String, DataType::Int64, DataType::UInt64],
+            rows: vec![
+                vec![Value::string("a"), Value::Int64(15), Value::UInt64(1)],
+                vec![Value::string("b"), Value::Int64(30), Value::UInt64(1)],
+                vec![Value::string("c"), Value::Int64(10), Value::UInt64(2)],
+            ],
+        };
+        let n2 = QueryResult {
+            columns: n1.columns.clone(),
+            types: n1.types.clone(),
+            rows: vec![
+                vec![Value::string("a"), Value::Int64(20), Value::UInt64(2)],
+                vec![Value::string("c"), Value::Int64(5), Value::UInt64(1)],
+            ],
+        };
+        let merged = plan.merge(vec![n1, n2]).unwrap();
+        // a: total=35, count=3 -> kept; b: total=30, count=1 -> dropped; c: total=15, count=3 -> dropped.
+        assert_eq!(merged.columns, vec!["k", "total"]);
+        assert_eq!(
+            merged.rows,
+            vec![vec![Value::string("a"), Value::Int64(35)]]
+        );
     }
 
     #[test]

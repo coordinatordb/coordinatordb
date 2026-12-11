@@ -40,7 +40,9 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use coordinator::{
     ClientInfo, Connection, Error, ErrorCode, ErrorQueryContext, QueryCancellation, ServerContext,
 };
-use coordinator_cluster::{NodeCoordinator, StreamingInsertTarget, is_transport_error};
+use coordinator_cluster::{
+    LocalExecutor, NodeCoordinator, StreamingInsertTarget, is_transport_error,
+};
 use coordinator_fileformat::options::FormatOptions;
 use coordinator_output::{FnBatchSource, Format, OwnedBatch, Style, schema};
 use coordinator_sql::{Statement, StatementPrefix, parse, parse_statement_prefix};
@@ -839,6 +841,9 @@ enum RequestWork {
         prefix: Option<StatementPrefix>,
         read_only: bool,
     },
+    Transaction {
+        sql: String,
+    },
     Insert {
         prefix: String,
         format: String,
@@ -970,7 +975,7 @@ async fn root(
         }
     } else if let Some(sql) = parameters.query {
         match parse_request_sql(sql, false) {
-            Ok((work @ RequestWork::Query { .. }, inline)) => {
+            Ok((work @ (RequestWork::Query { .. } | RequestWork::Transaction { .. }), inline)) => {
                 if let Err(error) = ensure_empty_body(body).await {
                     return request_error(&peer, error);
                 }
@@ -1095,6 +1100,7 @@ fn parse_request_sql(sql: String, read_only: bool) -> coordinator::Result<(Reque
         ));
     };
     let StatementPrefix::Statement {
+        statement,
         consumed,
         formatted_insert,
         ..
@@ -1109,10 +1115,20 @@ fn parse_request_sql(sql: String, read_only: bool) -> coordinator::Result<(Reque
             Vec::new(),
         ));
     };
-    if !parse(&sql[*consumed..])?.statements.is_empty() {
+    let has_trailing = !parse(&sql[*consumed..])?.statements.is_empty();
+    if has_trailing {
+        if !read_only && matches!(statement, Statement::Begin { .. }) {
+            return Ok((RequestWork::Transaction { sql }, Vec::new()));
+        }
         return Err(Error::new(
             ErrorCode::SyntaxError,
             "Multi-statements are not allowed",
+        ));
+    }
+    if !read_only && matches!(statement, Statement::Begin { .. }) {
+        return Err(Error::new(
+            ErrorCode::InvalidTransactionState,
+            "Stateless HTTP does not support open transactions across requests; send BEGIN; ...; COMMIT; in a single POST request.",
         ));
     }
     if !read_only && let Some(insert) = formatted_insert {
@@ -1256,7 +1272,9 @@ fn run_worker(job: WorkerJob, db: &mut Connection) {
     let user = client.user.clone();
     let _query_context = ErrorQueryContext::enter(id.to_string());
     let logged = match &work {
-        RequestWork::Query { sql, .. } => sql.trim_end().to_owned(),
+        RequestWork::Query { sql, .. } | RequestWork::Transaction { sql } => {
+            sql.trim_end().to_owned()
+        }
         RequestWork::Insert { prefix, format } => format!("{prefix} FORMAT {format}"),
     };
     let statement = match &work {
@@ -1268,6 +1286,7 @@ fn run_worker(job: WorkerJob, db: &mut Connection) {
             .ok()
             .and_then(|ast| ast.statements.first().map(coordinator_sql::query_kind))
             .unwrap_or("Unknown"),
+        RequestWork::Transaction { .. } => "Begin",
         RequestWork::Insert { .. } => "Insert",
     };
     EXECUTE_QUERY.write(
@@ -1298,6 +1317,7 @@ fn run_worker(job: WorkerJob, db: &mut Connection) {
             prefix,
             read_only,
         } => execute_query(db, nodes, prefix, read_only, &output),
+        RequestWork::Transaction { sql } => execute_transaction(db, nodes, &sql, &output),
         RequestWork::Insert { prefix, format } => execute_insert(
             db,
             nodes,
@@ -1328,7 +1348,7 @@ fn execute_query(
     read_only: bool,
     output: &async_mpsc::Sender<OutputEvent>,
 ) -> coordinator::Result<WorkerSuccess> {
-    if let Some(nodes) = nodes
+    let mut query = if let Some(nodes) = nodes
         && let Some(StatementPrefix::Statement {
             ref statement,
             ref source,
@@ -1348,35 +1368,46 @@ fn execute_query(
         );
         let mut local_exec = ConnectionLocalExecutor::new(db);
         if (!read_only || read_allowed) && !nodes.is_local_only_query(&local_exec, source) {
-            let result = nodes.execute_query(&mut local_exec, source, &[])?;
-            let format = output_format
-                .as_deref()
-                .map(Format::resolve)
-                .transpose()?
-                .unwrap_or(Format::TSV);
-            let columns = schema(&result.columns, &result.types);
-            let mut batch = Some(OwnedBatch {
-                first_row: 0,
-                rows: result.rows,
-            });
-            let mut batch_source = FnBatchSource::new(columns, || Ok(batch.take()));
-            let sink = ChannelSink::new(output.clone(), format.content_type());
-            let mut out = io::BufWriter::with_capacity(HTTP_CHUNK_BYTES, sink);
-            let rendered = coordinator_output::render(
-                &mut batch_source,
-                format,
-                Style::Plain,
-                &FormatOptions::default(),
-                &mut out,
-            )?;
-            return Ok(WorkerSuccess::finish(
-                rendered.rows,
-                format.content_type(),
-                out,
-            ));
+            if nodes.is_distributed_stream_query(&local_exec, source) {
+                let current_db = local_exec.current_database().to_owned();
+                let provider = nodes.distributed_table_provider(&current_db, &[]);
+                drop(local_exec);
+                db.query_stream_prefix_with_distributed_provider(prefix, read_only, provider)?
+            } else {
+                let result = nodes.execute_query(&mut local_exec, source, &[])?;
+                let format = output_format
+                    .as_deref()
+                    .map(Format::resolve)
+                    .transpose()?
+                    .unwrap_or(Format::TSV);
+                let columns = schema(&result.columns, &result.types);
+                let mut batch = Some(OwnedBatch {
+                    first_row: 0,
+                    rows: result.rows,
+                });
+                let mut batch_source = FnBatchSource::new(columns, || Ok(batch.take()));
+                let sink = ChannelSink::new(output.clone(), format.content_type());
+                let mut out = io::BufWriter::with_capacity(HTTP_CHUNK_BYTES, sink);
+                let rendered = coordinator_output::render(
+                    &mut batch_source,
+                    format,
+                    Style::Plain,
+                    &FormatOptions::default(),
+                    &mut out,
+                )?;
+                return Ok(WorkerSuccess::finish(
+                    rendered.rows,
+                    format.content_type(),
+                    out,
+                ));
+            }
+        } else {
+            drop(local_exec);
+            db.query_stream_prefix(prefix, read_only)?
         }
-    }
-    let mut query = db.query_stream_prefix(prefix, read_only)?;
+    } else {
+        db.query_stream_prefix(prefix, read_only)?
+    };
     let metadata = query.metadata().clone();
     let format = metadata
         .output_format
@@ -1411,6 +1442,58 @@ fn execute_query(
         format,
         Style::Plain,
         &metadata.format_options,
+        &mut out,
+    )?;
+    Ok(WorkerSuccess::finish(
+        rendered.rows,
+        format.content_type(),
+        out,
+    ))
+}
+
+/** Execute a self-contained multi-statement transaction (`BEGIN; ...; COMMIT;`) in one HTTP POST. */
+fn execute_transaction(
+    db: &mut Connection,
+    nodes: Option<&NodeCoordinator>,
+    sql: &str,
+    output: &async_mpsc::Sender<OutputEvent>,
+) -> coordinator::Result<WorkerSuccess> {
+    if let Some(nodes) = nodes {
+        let mut local_exec = ConnectionLocalExecutor::new(db);
+        if !nodes.is_local_only_query(&local_exec, sql) {
+            let _ = nodes.execute_query(&mut local_exec, sql, &[])?;
+        }
+    }
+    let result = match db.query(sql) {
+        Ok(result) => result,
+        Err(err) => {
+            if db.in_transaction() {
+                let _ = db.execute("ROLLBACK");
+            }
+            return Err(err);
+        }
+    };
+    if db.in_transaction() {
+        let _ = db.execute("ROLLBACK");
+        return Err(Error::new(
+            ErrorCode::InvalidTransactionState,
+            "Stateless HTTP transaction was not committed; rolled back automatically.",
+        ));
+    }
+    let format = Format::TSV;
+    let columns = schema(&result.columns, &result.types);
+    let mut batch = Some(OwnedBatch {
+        first_row: 0,
+        rows: result.rows,
+    });
+    let mut batch_source = FnBatchSource::new(columns, || Ok(batch.take()));
+    let sink = ChannelSink::new(output.clone(), format.content_type());
+    let mut out = io::BufWriter::with_capacity(HTTP_CHUNK_BYTES, sink);
+    let rendered = coordinator_output::render(
+        &mut batch_source,
+        format,
+        Style::Plain,
+        &FormatOptions::default(),
         &mut out,
     )?;
     Ok(WorkerSuccess::finish(
@@ -1920,6 +2003,7 @@ fn authenticate_user(
 fn error_status(error: &Error) -> StatusCode {
     match error.error_code() {
         ErrorCode::ReadOnly | ErrorCode::AccessDenied => StatusCode::FORBIDDEN,
+        ErrorCode::TransactionConflict => StatusCode::CONFLICT,
         ErrorCode::TooManyConnections | ErrorCode::TooManyQueries => {
             StatusCode::SERVICE_UNAVAILABLE
         }

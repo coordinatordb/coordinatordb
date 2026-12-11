@@ -906,6 +906,7 @@ fn builtin_system_tables_refuse_writes() {
             "storage_targets",
             "table_catalog",
             "table_changes",
+            "transactions",
         ]
     );
 }

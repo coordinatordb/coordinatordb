@@ -22,6 +22,8 @@ mod table;
 mod testfiles;
 mod text_index;
 mod ttl;
+mod tx;
+mod tx_intent;
 mod vector_index;
 mod write;
 
@@ -277,6 +279,7 @@ impl StorageEngine for MergeColumnsEngine {
      */
     fn recover(&self, ctx: ReadCtx<'_>, tables: &[&TableDef]) -> Result<()> {
         self.part_cache(ctx.files());
+        tx_intent::recover(ctx.files())?;
         let sets = ctx.files().caches().get::<PartSets>();
         for table in tables {
             let loaded = Settings::of(table).and_then(|settings| {
@@ -305,6 +308,143 @@ impl StorageEngine for MergeColumnsEngine {
             .get::<PartSets>()
             .retire(table_id, files.snapshots());
         self.part_cache(files).evict_table(table_id);
+    }
+
+    fn tx_lock_order(&self) -> u8 {
+        20
+    }
+
+    fn begin_tx(&self, state: &EngineState, tx_id: u64, snapshot_lsn: u64) {
+        state
+            .get::<tx::MergeColumnsTxState>()
+            .begin(tx_id, snapshot_lsn);
+    }
+
+    fn tx_created_table(&self, state: &EngineState, table: &TableDef) -> Result<()> {
+        state
+            .get::<tx::MergeColumnsTxState>()
+            .tx_created_table(state.files(), table)
+    }
+
+    fn tx_dropped_table(&self, state: &EngineState, table_id: u128) {
+        state
+            .get::<tx::MergeColumnsTxState>()
+            .tx_dropped_table(state.files(), table_id);
+    }
+
+    fn tx_altered_table(
+        &self,
+        state: &EngineState,
+        before: &TableDef,
+        plan: &coordinator_catalog::ColumnCommandsPlan,
+    ) -> Result<()> {
+        state
+            .get::<tx::MergeColumnsTxState>()
+            .tx_altered_table(state.files(), before, plan)
+    }
+
+    fn tx_savepoint(&self, state: &EngineState, name: &str) {
+        state.get::<tx::MergeColumnsTxState>().savepoint(name);
+    }
+
+    fn tx_rollback_to(&self, state: &EngineState, name: &str) {
+        state
+            .get::<tx::MergeColumnsTxState>()
+            .rollback_to(state.files(), name);
+    }
+
+    fn tx_release_savepoint(&self, state: &EngineState, name: &str) {
+        state
+            .get::<tx::MergeColumnsTxState>()
+            .release_savepoint(name);
+    }
+
+    fn tx_has_changes(&self, state: &EngineState) -> bool {
+        state.get::<tx::MergeColumnsTxState>().has_changes()
+    }
+
+    fn tx_modified_tables(&self, state: &EngineState) -> Vec<u128> {
+        state.get::<tx::MergeColumnsTxState>().modified_tables()
+    }
+
+    fn prepare_tx(
+        &self,
+        state: &EngineState,
+        tx_id: u64,
+        multi_engine: bool,
+        sync: bool,
+    ) -> Result<Option<Box<dyn coordinator_storage::PreparedEngineTx>>> {
+        state
+            .get::<tx::MergeColumnsTxState>()
+            .prepare_tx(state.files(), tx_id, multi_engine, sync)
+    }
+
+    fn abort_tx(&self, state: &EngineState) {
+        state.get::<tx::MergeColumnsTxState>().abort(state.files());
+    }
+
+    fn replication_bootstrap_mode(&self) -> coordinator_storage::ReplicationBootstrapMode {
+        coordinator_storage::ReplicationBootstrapMode::PartFiles
+    }
+
+    fn stage_replicated_part_dir(
+        &self,
+        files: &dyn FileStore,
+        table_id: u128,
+        part_name: &str,
+    ) -> Result<(String, String)> {
+        replication::stage_replicated_part_dir(files, table_id, part_name)
+    }
+
+    fn publish_replicated_part(
+        &self,
+        files: &dyn FileStore,
+        table_id: u128,
+        tmp_dir: &str,
+        part_name: &str,
+        sync: bool,
+    ) -> Result<bool> {
+        replication::publish_replicated_part(files, table_id, tmp_dir, part_name, sync)
+    }
+
+    fn truncate_replicated_table(&self, files: &dyn FileStore, table_id: u128) -> Result<()> {
+        replication::truncate_replicated_table(files, table_id)
+    }
+
+    fn replicated_part_files(
+        &self,
+        files: &dyn FileStore,
+        table_id: u128,
+        part_name: &str,
+    ) -> Result<Vec<(String, u64)>> {
+        replication::list_part_files(files, table_id, part_name)
+    }
+
+    fn replicated_part_file_path(
+        &self,
+        table_id: u128,
+        part_name: &str,
+        rel_path: &str,
+    ) -> Option<String> {
+        Some(replication::part_file_path(table_id, part_name, rel_path))
+    }
+
+    fn find_replicated_covering_part(
+        &self,
+        files: &dyn FileStore,
+        table_id: u128,
+        min_block: u64,
+        max_block: u64,
+    ) -> Result<Option<coordinator_replication::PartRef>> {
+        replication::find_covering_part(files, table_id, min_block, max_block)
+    }
+
+    fn replicated_active_parts(
+        &self,
+        files: &dyn FileStore,
+        table_id: u128,
+    ) -> Result<Vec<coordinator_replication::PartRef>> {
+        replication::active_parts_snapshot(files, table_id)
     }
 }
 

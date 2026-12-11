@@ -9,13 +9,26 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use coordinator_catalog::{Capabilities, Capability, IndexDef, TableDef};
+use coordinator_catalog::{Capabilities, Capability, ColumnCommandsPlan, IndexDef, TableDef};
 use coordinator_files::FileStore;
+use coordinator_replication::PartRef;
 use coordinator_sql::{CreateIndex, Setting, StorageClause};
 use coordinator_types::{DataType, Error, ErrorCode, Result};
 
 use crate::ctx::{ReadCtx, WriteCtx};
 use crate::table::StorageTable;
+use crate::tx::PreparedEngineTx;
+
+/** How a storage engine streams existing table data during Online Snapshot Bootstrap. */
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplicationBootstrapMode {
+    /** Engine does not stream table data during bootstrap. */
+    None,
+    /** Engine streams immutable part directories file by file. */
+    PartFiles,
+    /** Engine streams a self-contained snapshot blob per table. */
+    Snapshot,
+}
 
 pub trait StorageEngine: Send + Sync + 'static {
     /**
@@ -199,6 +212,230 @@ pub trait StorageEngine: Send + Sync + 'static {
         table: &TableDef,
         indexes: &[&IndexDef],
     ) -> Result<Rc<dyn StorageTable>>;
+
+    /**
+     * Global lock-acquisition priority during multi-engine transactional `COMMIT`
+     * (lower runs first; e.g. `Memory` = 10, `MergeColumns` = 20).
+     */
+    fn tx_lock_order(&self) -> u8 {
+        50
+    }
+
+    /** Begin an explicit transaction on `state` at `snapshot_lsn`. */
+    fn begin_tx(&self, _state: &EngineState, _tx_id: u64, _snapshot_lsn: u64) {}
+
+    /** Register a newly created table privately inside the active transaction on `state`. */
+    fn tx_created_table(&self, _state: &EngineState, _table: &TableDef) -> Result<()> {
+        Ok(())
+    }
+
+    /** Record a `DROP TABLE` privately inside the active transaction on `state`. */
+    fn tx_dropped_table(&self, _state: &EngineState, _table_id: u128) {}
+
+    /** Record a `CHANGE TABLE` schema/setting change privately inside the active transaction. */
+    fn tx_altered_table(
+        &self,
+        _state: &EngineState,
+        _before: &TableDef,
+        _plan: &ColumnCommandsPlan,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /** Capture a savepoint named `name` for this engine's transaction overlay. */
+    fn tx_savepoint(&self, _state: &EngineState, _name: &str) {}
+
+    /** Roll back this engine's transaction overlay to savepoint `name`. */
+    fn tx_rollback_to(&self, _state: &EngineState, _name: &str) {}
+
+    /** Release savepoint `name` (and any nested savepoints) on this engine's overlay. */
+    fn tx_release_savepoint(&self, _state: &EngineState, _name: &str) {}
+
+    /** Whether this engine has uncommitted DML or DDL changes in the active transaction. */
+    fn tx_has_changes(&self, _state: &EngineState) -> bool {
+        false
+    }
+
+    /** Distinct table UUIDs modified by this engine in the active transaction. */
+    fn tx_modified_tables(&self, _state: &EngineState) -> Vec<u128> {
+        Vec::new()
+    }
+
+    /**
+     * Phase 1 of transactional `COMMIT`: acquire commit locks, check conflicts, write
+     * durable prepared artifacts, and return a [`PreparedEngineTx`] handle for Phase 3.
+     */
+    fn prepare_tx(
+        &self,
+        _state: &EngineState,
+        _tx_id: u64,
+        _multi_engine: bool,
+        _sync: bool,
+    ) -> Result<Option<Box<dyn PreparedEngineTx>>> {
+        Ok(None)
+    }
+
+    /** Discard all uncommitted transaction state held by this engine on `state`. */
+    fn abort_tx(&self, _state: &EngineState) {}
+
+    /** How this engine streams table contents during Online Snapshot Bootstrap. */
+    fn replication_bootstrap_mode(&self) -> ReplicationBootstrapMode {
+        ReplicationBootstrapMode::None
+    }
+
+    /** Stage a new temporary directory for an incoming replicated part. */
+    fn stage_replicated_part_dir(
+        &self,
+        _files: &dyn FileStore,
+        _table_id: u128,
+        _part_name: &str,
+    ) -> Result<(String, String)> {
+        Err(Error::new(
+            ErrorCode::UnsupportedFeature,
+            format!(
+                "table engine {} does not support part replication",
+                self.name()
+            ),
+        ))
+    }
+
+    /** Atomically validate and publish a staged replicated part. */
+    fn publish_replicated_part(
+        &self,
+        _files: &dyn FileStore,
+        _table_id: u128,
+        _tmp_dir: &str,
+        _part_name: &str,
+        _sync: bool,
+    ) -> Result<bool> {
+        Err(Error::new(
+            ErrorCode::UnsupportedFeature,
+            format!(
+                "table engine {} does not support part replication",
+                self.name()
+            ),
+        ))
+    }
+
+    /** Apply a replicated truncation for a part-based table. */
+    fn truncate_replicated_table(&self, _files: &dyn FileStore, _table_id: u128) -> Result<()> {
+        Err(Error::new(
+            ErrorCode::UnsupportedFeature,
+            format!(
+                "table engine {} does not support part replication",
+                self.name()
+            ),
+        ))
+    }
+
+    /** List `(relative_path, byte_len)` for all files inside a replicated part. */
+    fn replicated_part_files(
+        &self,
+        _files: &dyn FileStore,
+        _table_id: u128,
+        _part_name: &str,
+    ) -> Result<Vec<(String, u64)>> {
+        Err(Error::new(
+            ErrorCode::UnsupportedFeature,
+            format!(
+                "table engine {} does not support part replication",
+                self.name()
+            ),
+        ))
+    }
+
+    /** Full virtual path for one file inside a replicated part. */
+    fn replicated_part_file_path(
+        &self,
+        _table_id: u128,
+        _part_name: &str,
+        _rel_path: &str,
+    ) -> Option<String> {
+        None
+    }
+
+    /** Find the active part covering `[min_block, max_block]` for merge coalescing. */
+    fn find_replicated_covering_part(
+        &self,
+        _files: &dyn FileStore,
+        _table_id: u128,
+        _min_block: u64,
+        _max_block: u64,
+    ) -> Result<Option<PartRef>> {
+        Ok(None)
+    }
+
+    /** Snapshot all currently active parts of `table_id` for bootstrap streaming. */
+    fn replicated_active_parts(
+        &self,
+        _files: &dyn FileStore,
+        _table_id: u128,
+    ) -> Result<Vec<PartRef>> {
+        Ok(Vec::new())
+    }
+
+    /** Apply a single replicated delta frame. */
+    fn apply_replicated_frame(
+        &self,
+        _files: &dyn FileStore,
+        _table_id: u128,
+        _sequence: u64,
+        _frame_bytes: &[u8],
+    ) -> Result<bool> {
+        Err(Error::new(
+            ErrorCode::UnsupportedFeature,
+            format!(
+                "table engine {} does not support frame replication",
+                self.name()
+            ),
+        ))
+    }
+
+    /** Apply an atomic multi-table replicated frame group. */
+    fn apply_replicated_group(
+        &self,
+        _files: &dyn FileStore,
+        _frames: &[(u128, u64, Vec<u8>)],
+    ) -> Result<bool> {
+        Err(Error::new(
+            ErrorCode::UnsupportedFeature,
+            format!(
+                "table engine {} does not support frame replication",
+                self.name()
+            ),
+        ))
+    }
+
+    /** Export a self-contained snapshot blob for Online Bootstrap. */
+    fn export_replicated_snapshot(
+        &self,
+        _files: &dyn FileStore,
+        _table_id: u128,
+    ) -> Result<Vec<u8>> {
+        Err(Error::new(
+            ErrorCode::UnsupportedFeature,
+            format!(
+                "table engine {} does not support snapshot bootstrap",
+                self.name()
+            ),
+        ))
+    }
+
+    /** Load a bootstrapped snapshot blob onto this replica. */
+    fn import_replicated_snapshot(
+        &self,
+        _files: &dyn FileStore,
+        _table: &TableDef,
+        _snapshot_bytes: &[u8],
+    ) -> Result<()> {
+        Err(Error::new(
+            ErrorCode::UnsupportedFeature,
+            format!(
+                "table engine {} does not support snapshot bootstrap",
+                self.name()
+            ),
+        ))
+    }
 }
 
 /**

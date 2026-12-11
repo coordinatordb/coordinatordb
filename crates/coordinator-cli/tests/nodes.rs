@@ -377,13 +377,11 @@ fn three_node_cluster_distributes_inserts_and_merges_aggregates() {
     );
     assert_eq!(grouped, "a\t4\t190\t47.5\nb\t3\t150\t50");
 
-    // Unsupported cross-node JOIN must fail explicitly with UNSUPPORTED_FEATURE.
-    let join_out = node1.query(
-        "SELECT a.id FROM analytics.metrics AS a JOIN analytics.metrics AS b ON a.id = b.id",
+    // Cross-node self-JOIN now executes across all 3 shards via Level-2 distributed scans.
+    let join_rows = node1.query_ok(
+        "SELECT a.id FROM analytics.metrics AS a JOIN analytics.metrics AS b ON a.id = b.id ORDER BY a.id",
     );
-    assert!(!join_out.status.success());
-    let stderr = String::from_utf8_lossy(&join_out.stderr);
-    assert!(stderr.contains("UNSUPPORTED_FEATURE"), "{stderr}");
+    assert_eq!(join_rows, "1\n2\n3\n4\n5\n6\n7\n8\n9");
 }
 
 #[test]
@@ -1475,4 +1473,418 @@ fn prefer_replica_reads_readonly_guard_and_restart_resume() {
     assert_eq!(replica2.query_ok("SELECT count(), sum(v) FROM t"), "3\t90");
     let r2_status = replica2.query_ok("SELECT role, state, epoch FROM system.replication_status");
     assert_eq!(r2_status, "replica\tstreaming\t1");
+}
+
+#[test]
+fn distributed_joins_ctes_subqueries_having_windows_setops_views_and_ctas() {
+    // 3-shard cluster: node1 (coordinator + shard 1) + node2 (shard 2) + node3 (shard 3).
+    // Data is inserted directly onto individual shards so every table is genuinely split
+    // across all three nodes.
+    let node2 = NodeProcess::start(
+        temp_directory("dist_full_n2"),
+        0,
+        false,
+        &self_only_nodes_block("dist-n2", "dist-sec-2"),
+    );
+    let node3 = NodeProcess::start(
+        temp_directory("dist_full_n3"),
+        0,
+        false,
+        &self_only_nodes_block("dist-n3", "dist-sec-3"),
+    );
+    let node1 = NodeProcess::start(
+        temp_directory("dist_full_n1"),
+        0,
+        true,
+        &cluster_nodes_block(
+            "dist-n1",
+            Some("dist-sec-1"),
+            "most_free",
+            "fail",
+            99,
+            &[
+                RemoteSpec {
+                    id: "dist-n2",
+                    addr: node2.tcp_addr,
+                    secret: Some("dist-sec-2"),
+                    replicas: &[],
+                },
+                RemoteSpec {
+                    id: "dist-n3",
+                    addr: node3.tcp_addr,
+                    secret: Some("dist-sec-3"),
+                    replicas: &[],
+                },
+            ],
+        ),
+    );
+
+    node1.query_ok("CREATE DATABASE shop");
+    node1.query_ok(
+        "CREATE TABLE shop.users (id UInt64, name String, region String) ENGINE = MergeColumns ORDER BY id",
+    );
+    node1.query_ok(
+        "CREATE TABLE shop.orders (order_id UInt64, user_id UInt64, amount Int64, tag String) ENGINE = MergeColumns ORDER BY (user_id, order_id)",
+    );
+    node1.query_ok(
+        "CREATE TABLE shop.categories (id UInt64, parent_id UInt64, label String) ENGINE = MergeColumns ORDER BY id",
+    );
+
+    // Split users across shards: id=1,2 on node1; id=3,4 on node2; id=5 on node3.
+    // Note: id=5 has no orders (tests LEFT/RIGHT/FULL JOIN); order_id=106 references user_id=99 (orphan).
+    node1.query_ok("INSERT INTO shop.users VALUES (1, 'Alice', 'US'), (2, 'Bob', 'EU')");
+    node2.query_ok("INSERT INTO shop.users VALUES (3, 'Carol', 'US'), (4, 'Dave', 'EU')");
+    node3.query_ok("INSERT INTO shop.users VALUES (5, 'Eve', 'APAC')");
+
+    // Split orders across shards so every user's orders span different nodes!
+    node1.query_ok("INSERT INTO shop.orders VALUES (101, 1, 100, 'book'), (102, 2, 50, 'pen')");
+    node2.query_ok("INSERT INTO shop.orders VALUES (103, 1, 200, 'book'), (104, 3, 300, 'laptop')");
+    node3.query_ok("INSERT INTO shop.orders VALUES (105, 4, 80, 'pen'), (106, 99, 999, 'orphan')");
+
+    // Split hierarchy across shards for WITH RECURSIVE: 1 -> 2 -> 3 -> 4.
+    node1.query_ok("INSERT INTO shop.categories VALUES (1, 0, 'root'), (4, 3, 'leaf')");
+    node2.query_ok("INSERT INTO shop.categories VALUES (2, 1, 'electronics')");
+    node3.query_ok("INSERT INTO shop.categories VALUES (3, 2, 'phones')");
+
+    // 1. INNER JOIN + WHERE pushdown + GROUP BY + HAVING + ORDER BY across 3 shards.
+    assert_eq!(
+        node1.query_ok(
+            "SELECT u.name, sum(o.amount) AS total \
+             FROM shop.users u \
+             INNER JOIN shop.orders o ON u.id = o.user_id \
+             WHERE u.region = 'US' \
+             GROUP BY u.name \
+             HAVING sum(o.amount) >= 300 \
+             ORDER BY u.name",
+        ),
+        "Alice\t300\nCarol\t300"
+    );
+
+    // 2. LEFT JOIN, RIGHT JOIN, FULL OUTER JOIN.
+    assert_eq!(
+        node1.query_ok(
+            "SELECT u.name, coalesce(sum(o.amount), 0) AS total \
+             FROM shop.users u \
+             LEFT JOIN shop.orders o ON u.id = o.user_id \
+             GROUP BY u.name \
+             ORDER BY u.name",
+        ),
+        "Alice\t300\nBob\t50\nCarol\t300\nDave\t80\nEve\t0"
+    );
+    assert_eq!(
+        node1.query_ok(
+            "SELECT o.order_id, coalesce(u.name, 'NONE') \
+             FROM shop.users u \
+             RIGHT JOIN shop.orders o ON u.id = o.user_id \
+             WHERE o.order_id = 106",
+        ),
+        "106\tNONE"
+    );
+    assert_eq!(
+        node1.query_ok(
+            "SELECT count() FROM shop.users u FULL OUTER JOIN shop.orders o ON u.id = o.user_id",
+        ),
+        "7"
+    );
+
+    // 3. Level-1 fast-path algebraic HAVING (hidden count() in HAVING + ORDER BY + LIMIT).
+    assert_eq!(
+        node1.query_ok(
+            "SELECT user_id, sum(amount) AS s \
+             FROM shop.orders \
+             GROUP BY user_id \
+             HAVING count() >= 2 AND sum(amount) > 250 \
+             ORDER BY s DESC",
+        ),
+        "1\t300"
+    );
+
+    // 4. Level-2 non-algebraic aggregates + HAVING (uniqExact, count(DISTINCT), FILTER).
+    assert_eq!(
+        node1.query_ok(
+            "SELECT tag, uniqExact(user_id) AS ucnt \
+             FROM shop.orders \
+             GROUP BY tag \
+             HAVING uniqExact(user_id) >= 2 \
+             ORDER BY tag",
+        ),
+        "pen\t2"
+    );
+    assert_eq!(
+        node1.query_ok(
+            "SELECT count(DISTINCT user_id), sum(amount) FILTER (WHERE amount >= 100) FROM shop.orders",
+        ),
+        "5\t1599"
+    );
+
+    // 5. CTE (multi-referenced) and WITH RECURSIVE across 3 shards.
+    // Totals: (1,300), (2,50), (3,300), (4,80), (99,999) -> avg = 345.8 -> only 99 passes.
+    assert_eq!(
+        node1.query_ok(
+            "WITH totals AS ( \
+                 SELECT user_id, sum(amount) AS s FROM shop.orders GROUP BY user_id \
+             ) \
+             SELECT t.user_id, t.s \
+             FROM totals t \
+             WHERE t.s >= (SELECT avg(s) FROM totals) \
+             ORDER BY t.user_id",
+        ),
+        "99\t999"
+    );
+    assert_eq!(
+        node1.query_ok(
+            "WITH RECURSIVE tree AS ( \
+                 SELECT id, label, 0 AS depth FROM shop.categories WHERE parent_id = 0 \
+                 UNION ALL \
+                 SELECT c.id, c.label, t.depth + 1 \
+                 FROM shop.categories c \
+                 INNER JOIN tree t ON c.parent_id = t.id \
+             ) \
+             SELECT id, label, depth FROM tree ORDER BY depth",
+        ),
+        "1\troot\t0\n2\telectronics\t1\n3\tphones\t2\n4\tleaf\t3"
+    );
+
+    // 6. Subqueries: FROM derived, IN (SELECT), EXISTS, and correlated scalar subquery.
+    assert_eq!(
+        node1.query_ok(
+            "SELECT name FROM shop.users \
+             WHERE id IN (SELECT user_id FROM shop.orders WHERE amount >= 200) \
+             ORDER BY name",
+        ),
+        "Alice\nCarol"
+    );
+    assert_eq!(
+        node1.query_ok(
+            "SELECT u.name, \
+                    (SELECT coalesce(sum(o.amount), 0) FROM shop.orders o WHERE o.user_id = u.id) AS spent \
+             FROM shop.users u \
+             ORDER BY u.id",
+        ),
+        "Alice\t300\nBob\t50\nCarol\t300\nDave\t80\nEve\t0"
+    );
+    assert_eq!(
+        node1.query_ok(
+            "SELECT u.name FROM shop.users u \
+             WHERE NOT EXISTS (SELECT 1 FROM shop.orders o WHERE o.user_id = u.id)",
+        ),
+        "Eve"
+    );
+
+    // 7. Window functions across all shards (row_number, running sum, named WINDOW).
+    assert_eq!(
+        node1.query_ok(
+            "SELECT u.region, u.name, sum(o.amount) AS total, \
+                    row_number() OVER w AS rn \
+             FROM shop.users u \
+             INNER JOIN shop.orders o ON u.id = o.user_id \
+             GROUP BY u.region, u.name \
+             WINDOW w AS (PARTITION BY u.region ORDER BY sum(o.amount) DESC, u.name ASC) \
+             ORDER BY u.region, rn",
+        ),
+        "EU\tDave\t80\t1\nEU\tBob\t50\t2\nUS\tAlice\t300\t1\nUS\tCarol\t300\t2"
+    );
+
+    // 8. Compound SELECT: UNION ALL, UNION DISTINCT, INTERSECT, EXCEPT.
+    assert_eq!(
+        node1.query_ok(
+            "SELECT * FROM ( \
+                 SELECT user_id FROM shop.orders WHERE amount >= 200 \
+                 UNION DISTINCT \
+                 SELECT id FROM shop.users WHERE region = 'APAC' \
+             ) ORDER BY 1",
+        ),
+        "1\n3\n5\n99"
+    );
+    assert_eq!(
+        node1.query_ok(
+            "SELECT * FROM ( \
+                 SELECT id FROM shop.users \
+                 INTERSECT DISTINCT \
+                 SELECT user_id FROM shop.orders \
+             ) ORDER BY 1",
+        ),
+        "1\n2\n3\n4"
+    );
+    assert_eq!(
+        node1.query_ok(
+            "SELECT * FROM ( \
+                 SELECT id FROM shop.users \
+                 EXCEPT DISTINCT \
+                 SELECT user_id FROM shop.orders \
+             ) ORDER BY 1",
+        ),
+        "5"
+    );
+    assert_eq!(
+        node1.query_ok(
+            "SELECT count() FROM ( \
+                 SELECT id FROM shop.users WHERE region = 'US' \
+                 UNION ALL \
+                 SELECT id FROM shop.users WHERE region = 'EU' \
+             ) s",
+        ),
+        "4"
+    );
+
+    // 9. Persistent VIEW over sharded tables (must aggregate globally, not per-shard!).
+    node1.query_ok(
+        "CREATE VIEW shop.user_spend AS \
+         SELECT u.id, u.name, sum(o.amount) AS total \
+         FROM shop.users u \
+         INNER JOIN shop.orders o ON u.id = o.user_id \
+         GROUP BY u.id, u.name",
+    );
+    assert_eq!(
+        node1.query_ok("SELECT id, name, total FROM shop.user_spend ORDER BY id"),
+        "1\tAlice\t300\n2\tBob\t50\n3\tCarol\t300\n4\tDave\t80"
+    );
+
+    // 10. CREATE TABLE ... AS SELECT (CTAS) over distributed JOIN + IF NOT EXISTS idempotency.
+    node1.query_ok(
+        "CREATE TABLE shop.user_summary ENGINE = MergeColumns ORDER BY id AS \
+         SELECT u.id AS id, u.name AS name, sum(o.amount) AS total \
+         FROM shop.users u \
+         INNER JOIN shop.orders o ON u.id = o.user_id \
+         GROUP BY u.id, u.name",
+    );
+    assert_eq!(
+        node1.query_ok("SELECT id, name, total FROM shop.user_summary ORDER BY id"),
+        "1\tAlice\t300\n2\tBob\t50\n3\tCarol\t300\n4\tDave\t80"
+    );
+    // IF NOT EXISTS on existing table must be a no-op (no duplicate rows).
+    node1.query_ok(
+        "CREATE TABLE IF NOT EXISTS shop.user_summary ENGINE = MergeColumns ORDER BY id AS \
+         SELECT id, name, total FROM shop.user_summary",
+    );
+    assert_eq!(node1.query_ok("SELECT count() FROM shop.user_summary"), "4");
+
+    // 11. Mixed local TEMPORARY + system.* JOIN with distributed sharded table.
+    assert_eq!(
+        node1.query_ok(
+            "CREATE TEMPORARY TABLE tmp_pick (id UInt64); \
+             INSERT INTO tmp_pick VALUES (1), (3), (5); \
+             SELECT u.name FROM shop.users u INNER JOIN tmp_pick p ON u.id = p.id ORDER BY u.name",
+        ),
+        "Alice\nCarol\nEve"
+    );
+    assert_eq!(
+        node1.query_ok(
+            "SELECT count() FROM shop.users u CROSS JOIN system.database_catalog d WHERE d.database_name = 'shop'",
+        ),
+        "5"
+    );
+
+    // 12. HTTP streaming execution for Level-2 distributed JOIN.
+    let http_addr = node1.http_addr.expect("http enabled");
+    let (status, body) = http_request(
+        http_addr,
+        "POST",
+        "/",
+        b"SELECT u.name, sum(o.amount) AS total \
+          FROM shop.users u \
+          INNER JOIN shop.orders o ON u.id = o.user_id \
+          GROUP BY u.name \
+          ORDER BY u.name",
+    );
+    assert_eq!(status, 200, "HTTP distributed JOIN failed: {body}");
+    assert_eq!(body.trim(), "Alice\t300\nBob\t50\nCarol\t300\nDave\t80");
+}
+
+#[test]
+fn distributed_streaming_exceeds_single_frame_limit_and_handles_replica_fallback() {
+    // Verify REQUEST_QUERY_STREAM transfers >16 MiB across shards without ResponseTooLarge,
+    // and verify automatic replica fallback during a distributed JOIN when a shard primary stops.
+    let rep_dir = temp_directory("dist_stream_rep");
+    let mut primary = NodeProcess::start(
+        temp_directory("dist_stream_p2"),
+        0,
+        false,
+        &self_only_nodes_block("ds-p2", "ds-sec-p2"),
+    );
+    let replica = NodeProcess::start(
+        rep_dir,
+        0,
+        false,
+        &self_only_nodes_block("ds-r2", "ds-sec-r2"),
+    );
+
+    let coord_xml = format!(
+        "<cluster>\n\
+           <self><id>ds-c1</id><secret>ds-sec-c1</secret></self>\n\
+           <nodes>\n\
+             <node>\n\
+               <id>ds-p2</id>\n\
+               <address>{}</address>\n\
+               <secret>ds-sec-p2</secret>\n\
+               <replicas>\n\
+                 <replica>\n\
+                   <id>ds-r2</id>\n\
+                   <address>{}</address>\n\
+                   <secret>ds-sec-r2</secret>\n\
+                 </replica>\n\
+               </replicas>\n\
+             </node>\n\
+           </nodes>\n\
+           <defaults>\n\
+             <timeout_ms>10000</timeout_ms>\n\
+             <health_interval_ms>500</health_interval_ms>\n\
+             <max_disk_usage_percent>99</max_disk_usage_percent>\n\
+             <on_node_error>fail</on_node_error>\n\
+           </defaults>\n\
+         </cluster>",
+        primary.tcp_addr, replica.tcp_addr
+    );
+    let coord = NodeProcess::start(temp_directory("dist_stream_c1"), 0, false, &coord_xml);
+
+    coord.query_ok(
+        "CREATE TABLE big_payload (id UInt64, pad String) ENGINE = MergeColumns ORDER BY id",
+    );
+    coord.query_ok("CREATE TABLE lookup (id UInt64, tag String) ENGINE = MergeColumns ORDER BY id");
+    // Also create tables on standalone replica so fallback test can serve rows when primary dies.
+    replica.query_ok(
+        "CREATE TABLE big_payload (id UInt64, pad String) ENGINE = MergeColumns ORDER BY id",
+    );
+    replica
+        .query_ok("CREATE TABLE lookup (id UInt64, tag String) ENGINE = MergeColumns ORDER BY id");
+
+    // Put 20,000 rows x 1 KiB (~20 MiB > 16 MiB MAX_FRAME!) on primary shard 2.
+    primary
+        .query_ok("INSERT INTO big_payload SELECT number, repeat('a', 1024) FROM numbers(20000)");
+    coord.query_ok("INSERT INTO lookup VALUES (0, 'first'), (19999, 'last')");
+    primary.query_ok("INSERT INTO lookup VALUES (10000, 'mid')");
+
+    // Stream all ~20 MiB across shards into a distributed JOIN + length check.
+    assert_eq!(
+        coord.query_ok(
+            "SELECT count(), sum(length(b.pad)) \
+             FROM big_payload b \
+             INNER JOIN lookup l ON b.id = l.id",
+        ),
+        "3\t3072"
+    );
+    // Also force full unfiltered 20 MiB stream across shards via window function!
+    assert_eq!(
+        coord.query_ok(
+            "SELECT count(), max(rn) FROM ( \
+                 SELECT id, pad, row_number() OVER (ORDER BY id) AS rn FROM big_payload \
+             ) s WHERE length(pad) = 1024",
+        ),
+        "20000\t20000"
+    );
+
+    // Now seed replica with shard 2 rows, stop primary, and verify JOIN falls back to replica!
+    replica.query_ok("INSERT INTO big_payload VALUES (42, 'from_replica')");
+    replica.query_ok("INSERT INTO lookup VALUES (42, 'rep_tag')");
+    primary.stop();
+
+    assert_eq!(
+        coord.query_ok(
+            "SELECT b.id, b.pad, l.tag \
+             FROM big_payload b \
+             INNER JOIN lookup l ON b.id = l.id \
+             ORDER BY b.id",
+        ),
+        "42\tfrom_replica\trep_tag"
+    );
 }

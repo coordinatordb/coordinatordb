@@ -4,6 +4,7 @@ use coordinator_storage::StorageSession;
 use coordinator_types::Result;
 use std::sync::Arc;
 pub(crate) fn recover(catalog: &dyn Catalog, session: &StorageSession) -> Result<()> {
+    coordinator_files::TxCommitLog::of(session.files()).recover(session.files())?;
     let tables = catalog.tables()?;
     for engine in session.registry().engines() {
         let own = tables

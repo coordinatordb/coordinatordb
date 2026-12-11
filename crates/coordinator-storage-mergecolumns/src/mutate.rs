@@ -1493,6 +1493,323 @@ fn link_part_files(
     Ok(mask)
 }
 
+/** Delta produced by evaluating a transactional `UPDATE` or `DELETE` over one part. */
+pub(crate) struct TxPartMutation {
+    /** Physical rows deleted (or moved out via re-insert on non-patchable updates). */
+    pub deleted_rows: RoaringTreemap,
+    /** Sparse patch values for in-place patchable updates. */
+    pub patch: Patch,
+    /** Logical column indices modified in `patch`. */
+    pub touched_columns: Vec<usize>,
+    /** Physical granule numbers touched by `patch`. */
+    pub touched_granules: RoaringTreemap,
+    /** Full updated rows that could not be patched in-place (re-inserted into a staged part). */
+    pub reinserted_rows: Vec<Row>,
+    /** Number of rows modified or deleted in this part. */
+    pub affected_rows: u64,
+}
+
+/**
+ * Synchronously evaluate `program` (`UPDATE` or `DELETE`) over `part` through `source`
+ * (which already includes the transaction's overlay masks and patches).
+ *
+ * Writes nothing to disk; returns the delta to merge into the transaction's private overlay.
+ */
+pub(crate) fn eval_tx_data_program(
+    w: &TableWriter<'_>,
+    source: &PartSource<'_>,
+    part: &PartEntry,
+    program: &DataProgram,
+    pending: &[PendingCommand],
+) -> Result<TxPartMutation> {
+    let mut out = TxPartMutation {
+        deleted_rows: RoaringTreemap::new(),
+        patch: Patch::default(),
+        touched_columns: Vec::new(),
+        touched_granules: RoaringTreemap::new(),
+        reinserted_rows: Vec::new(),
+        affected_rows: 0,
+    };
+    if part.is_empty() {
+        return Ok(out);
+    }
+    let ranges = key_ranges(program, w.key);
+    if let Some(ranges) = &ranges
+        && (ranges.is_empty() || !may_hold(w.key, ranges, part))
+    {
+        return Ok(out);
+    }
+    let reader = source.open(part.name, w.table, w.key)?;
+    let meta = source.meta(part.name)?;
+    let old_mask = source.mask(part)?;
+    let selected = granules_of(
+        w.table,
+        w.key,
+        None,
+        ranges.as_deref().unwrap_or_default(),
+        &reader,
+        part,
+        old_mask.as_deref(),
+    )?;
+    if selected.is_empty() {
+        return Ok(out);
+    }
+
+    // Collect every logical column assigned by any UPDATE command.
+    let mut assigned_cols: Vec<usize> = Vec::new();
+    for command in &program.commands {
+        if let DataCommand::Update {
+            assignments,
+            derived,
+            ..
+        } = command
+        {
+            assigned_cols.extend(assignments.iter().chain(derived).map(|(p, _)| *p));
+        }
+    }
+    assigned_cols.retain(|&p| !program.def.columns[p].is_virtual_generated());
+    assigned_cols.sort_unstable();
+    assigned_cols.dedup();
+
+    // Check whether all updated columns can be stored as an in-place sparse patch on this part.
+    let can_patch_in_place = !assigned_cols.is_empty()
+        && assigned_cols.iter().all(|&pos| {
+            let col = &program.def.columns[pos];
+            // Never patch sorting-key columns in-place (breaks part sort order).
+            !w.key.columns.contains(&pos)
+                && locate(
+                    &meta,
+                    &col.name,
+                    pending,
+                    data_version(part.name),
+                    u64::MAX,
+                    pos,
+                )
+                .is_some_and(|at| {
+                    let stored = &meta.columns[at];
+                    !stored.expired && stored.ty == col.data_type
+                })
+        });
+
+    let needed_cols: Vec<usize> = if can_patch_in_place || assigned_cols.is_empty() {
+        program.touched()
+    } else {
+        // Non-patchable update needs all stored columns to re-insert updated rows cleanly.
+        (0..program.def.columns.len())
+            .filter(|&c| program.def.stores_column(c))
+            .collect()
+    };
+
+    let fills = Fills::default();
+    let view = ColumnView {
+        def: &program.def,
+        fills: &fills,
+        pending,
+        upto: u64::MAX,
+    };
+    let columns = PartColumns::open(source.files(), &reader, &view, part.name, &needed_cols)?;
+    let values = vec![Vec::new(); columns.stored.len()];
+    let mut rows = RowReader {
+        columns,
+        values,
+        width: program.def.columns.len(),
+        observer: w.observer,
+        table: &w.table.name,
+    };
+    let nested = program.def.nested_groups();
+    let mut skips = GranuleSkips::default();
+    let mut assigned = Vec::new();
+
+    for granule in selected {
+        let count = reader.granule_rows(granule);
+        let first = meta.layout().first(granule);
+        skips.load(old_mask.as_deref(), first, count);
+        let mut at = skips.next_kept(0);
+        if at >= count {
+            continue;
+        }
+        rows.load(granule)?;
+        while at < count {
+            let mut row = rows.take(at)?;
+            let phys = first + at as u64;
+            match run_commands(
+                &program.commands,
+                &program.def,
+                &nested,
+                &mut row,
+                &mut assigned,
+            )? {
+                Fate::Kept => {}
+                Fate::Marked | Fate::Removed => {
+                    out.affected_rows += 1;
+                    out.deleted_rows.insert(phys);
+                }
+                Fate::Changed => {
+                    out.affected_rows += 1;
+                    if can_patch_in_place {
+                        for &pos in &assigned_cols {
+                            let col = &program.def.columns[pos];
+                            if col.is_virtual_generated() {
+                                continue;
+                            }
+                            let stored_idx = locate(
+                                &meta,
+                                &col.name,
+                                pending,
+                                data_version(part.name),
+                                u64::MAX,
+                                pos,
+                            )
+                            .expect("checked patchable above");
+                            let stored_name = &meta.columns[stored_idx].name;
+                            out.patch
+                                .column_mut(stored_name, &col.data_type)
+                                .rows
+                                .push((phys, row[pos].clone()));
+                        }
+                        out.touched_granules.insert(granule);
+                    } else {
+                        out.deleted_rows.insert(phys);
+                        out.reinserted_rows.push(row);
+                    }
+                }
+            }
+            at = skips.next_kept(at + 1);
+        }
+    }
+
+    if !out.patch.is_empty() {
+        out.patch.normalize();
+        out.touched_columns = assigned_cols;
+    }
+    Ok(out)
+}
+
+/**
+ * Materialize a successor part directory `tmp_dir` from `old_dir` (a base or staged part),
+ * hard-linking all unchanged column/primary files and writing merged `mask`, merged `patch`,
+ * updated `meta` (invalidating affected indexes), and synced files.
+ */
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn materialize_tx_part(
+    files: &dyn FileStore,
+    table: &coordinator_catalog::TableDef,
+    table_id: u128,
+    old_dir: &str,
+    tmp_dir: &str,
+    final_name: PartName,
+    tx_mask: Option<&RoaringTreemap>,
+    tx_patch: Option<&Patch>,
+    touched_columns: &[usize],
+    touched_granules: &RoaringTreemap,
+    sync: bool,
+) -> Result<PartEntry> {
+    let dir = part_dir(table_id, tmp_dir);
+    files.place_on_disk(&files.disk_of(old_dir)?, &dir)?;
+    files.create_dir(&dir)?;
+    let meta = PartMeta::read(files, old_dir)?;
+
+    for column in &meta.columns {
+        link_column(files, old_dir, &dir, column, &column.name)?;
+    }
+    files.hard_link(
+        &format!("{old_dir}/{PRIMARY_FILE}"),
+        &format!("{dir}/{PRIMARY_FILE}"),
+    )?;
+
+    // Merge delete mask if needed.
+    let new_mask_len;
+    let new_deleted;
+    if let Some(delta_mask) = tx_mask.filter(|m| !m.is_empty()) {
+        let mut combined = if meta.deleted > 0 {
+            let base = crate::mask::read_mask(
+                files,
+                &format!("{old_dir}/{MASK_FILE}"),
+                meta.rows,
+                meta.deleted,
+            )?;
+            &base | delta_mask
+        } else {
+            delta_mask.clone()
+        };
+        combined.optimize();
+        new_deleted = combined.len();
+        new_mask_len = write_mask(files, &format!("{dir}/{MASK_FILE}"), &combined, sync)?;
+    } else if meta.deleted > 0 {
+        new_deleted = meta.deleted;
+        new_mask_len = mask_len(files, old_dir, meta.deleted)?;
+        if new_mask_len > 0 {
+            files.hard_link(
+                &format!("{old_dir}/{MASK_FILE}"),
+                &format!("{dir}/{MASK_FILE}"),
+            )?;
+        }
+    } else {
+        new_deleted = 0;
+        new_mask_len = 0;
+    }
+
+    // Merge sparse patch if needed.
+    let new_patch_bytes = if let Some(delta_patch) = tx_patch.filter(|p| !p.is_empty()) {
+        let merged = if meta.patch_bytes > 0 {
+            let base =
+                crate::patch::read_patch(files, &format!("{old_dir}/{PATCH_FILE}"), meta.rows)?;
+            base.merge_overlay(delta_patch)
+        } else {
+            delta_patch.clone()
+        };
+        store_patch(files, &dir, &merged, sync)?
+    } else {
+        link_patch(files, old_dir, &dir, meta.patch_bytes)?;
+        meta.patch_bytes
+    };
+
+    let mut next_meta = PartMeta {
+        deleted: new_deleted,
+        patch_bytes: new_patch_bytes,
+        ..meta
+    };
+    if tx_patch.is_some_and(|p| !p.is_empty()) {
+        let granules_vec: Vec<u64> = touched_granules.iter().collect();
+        invalidate_indexes(&mut next_meta, table, touched_columns, &granules_vec);
+    }
+    if tx_mask.is_some_and(|m| !m.is_empty()) || tx_patch.is_some_and(|p| !p.is_empty()) {
+        // Drop pre-aggregated/ordered projections on parts modified by lightweight masks/patches.
+        next_meta.indexes.retain(|idx| idx.projection_rows == 0);
+    }
+    skipping::link(files, old_dir, &dir, &next_meta.indexes)?;
+    let (written_meta, meta_len) = write_meta(files, &dir, next_meta, new_mask_len, sync)?;
+    if sync {
+        files.sync_dir(&dir)?;
+    }
+    Ok(PartEntry::of_meta(final_name, written_meta, meta_len))
+}
+
+/** Create an empty covering part for transactional `TRUNCATE` over existing active parts. */
+pub(crate) fn write_empty_covering_part(
+    files: &dyn FileStore,
+    shape: &crate::parts::TableShape,
+    tmp_dir: &str,
+    name: PartName,
+    sync: bool,
+) -> Result<PartEntry> {
+    let dir = part_dir(shape.def.storage.table_id, tmp_dir);
+    let disk = files.disk_for_policy(&shape.settings.storage_policy)?;
+    let writer = crate::part::writer::PartWriter::create(
+        files,
+        &dir,
+        &shape.def,
+        &shape.key,
+        &shape.settings,
+        &disk,
+    )?;
+    let finished = writer.finish()?;
+    if sync {
+        finished.sync()?;
+    }
+    Ok(finished.part.entry(name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
