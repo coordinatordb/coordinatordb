@@ -4,21 +4,23 @@
  */
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use coordinator_catalog::{IndexDef, TableDef};
+use coordinator_columns::ColumnBuffer;
 use coordinator_storage::{
     Cancel, EngineState, MaintenanceBudget, MaintenanceTask, MutationBody, NewMutation, ReadCtx,
-    ScanCursor, ScanMorsels, ScanRequest, StatsRequest, StorageTable, TableStats, TtlCompilerSlot,
-    WriteCtx,
+    RowLocator, RowUpdate, ScanCursor, ScanMorsels, ScanRequest, StatsRequest, StorageTable,
+    TableStats, TtlCompilerSlot, WriteCtx,
 };
-use coordinator_types::{DataType, Error, Result, Row, Value};
+use coordinator_types::{CastMode, Caster, DataType, Error, ErrorCode, Result, Row, Value};
+use roaring::RoaringTreemap;
 
 use crate::bad_definition;
-use crate::block::BlockRef;
-use crate::columns::ReadColumn;
+use crate::block::{Block, BlockRef};
+use crate::columns::{ColumnSource, ReadColumn};
 use crate::compact::{self, CompactTask, Compacting};
 use crate::observer::Observer;
 use crate::scan::{BlockMorsels, BlocksCursor};
@@ -35,10 +37,12 @@ use crate::write::StatementWrite;
  * `Arc<BTreeMap<u128, Arc<Version>>>` without holding any reader lock across the statement.
  * Cleared automatically when the statement finishes, rolls back, or drops its last table handle.
  */
+type VersionSnapshotMap = Arc<BTreeMap<u128, Arc<Version>>>;
+
 #[derive(Default)]
 struct ConstraintSessionSnapshot {
     open_handles: Cell<usize>,
-    versions: RefCell<Option<Arc<BTreeMap<u128, Arc<Version>>>>>,
+    versions: RefCell<Option<VersionSnapshotMap>>,
 }
 
 impl ConstraintSessionSnapshot {
@@ -71,6 +75,12 @@ pub struct MemoryTable {
     snapshot: RefCell<Option<Arc<Version>>>,
     /** What the statement has written, from its first write on. */
     write: RefCell<Option<StatementWrite>>,
+    /** Row-addressed deletes staged by the running statement. */
+    row_deletes: RefCell<Vec<RowLocator>>,
+    /** Row-addressed updates staged by the running statement. */
+    row_updates: RefCell<Vec<RowUpdate>>,
+    /** Cached per-statement unique index built lazily when probing unconstrained/snapshot versions. */
+    probe_index: RefCell<Option<Arc<crate::constraints::TableIndex>>>,
     mutation: RefCell<Option<Arc<coordinator_storage::DataProgram>>>,
     truncate: Cell<bool>,
     write_gate: RefCell<Option<crate::constraints::GateGuard>>,
@@ -153,6 +163,9 @@ impl MemoryTable {
             related,
             snapshot: RefCell::new(None),
             write: RefCell::new(None),
+            row_deletes: RefCell::new(Vec::new()),
+            row_updates: RefCell::new(Vec::new()),
+            probe_index: RefCell::new(None),
             mutation: RefCell::new(None),
             truncate: Cell::new(false),
             write_gate: RefCell::new(None),
@@ -236,6 +249,214 @@ impl MemoryTable {
             .get_or_insert_with(|| StatementWrite::new(&self.types))
             .append(&self.stored, row)
     }
+
+    /** Whether the running statement staged any row-addressed deletes, updates, or appends. */
+    fn has_staged_row_changes(&self) -> bool {
+        !self.row_deletes.borrow().is_empty()
+            || !self.row_updates.borrow().is_empty()
+            || self.write.borrow().as_ref().is_some_and(|w| !w.is_empty())
+    }
+
+    /**
+     * Apply staged row-addressed deletes, in-place row updates, and buffered `INSERT` appends
+     * atomically onto `base`, producing one [`Prepared`] version and physical [`VersionChange`].
+     *
+     * # Errors
+     *
+     * * `TRANSACTION_CONFLICT` - a targeted block was concurrently compacted or mutated since
+     *   the statement captured its snapshot.
+     * * `INTERNAL_ERROR` - invalid row width or out-of-range row offset.
+     */
+    fn apply_row_changes(
+        &self,
+        base: &Version,
+        snap: Option<&Version>,
+        deletes: &[RowLocator],
+        updates: &[RowUpdate],
+        write: Option<StatementWrite>,
+        settings: &Settings,
+    ) -> Result<Prepared<()>> {
+        let mut version = base.clone();
+        let mut change = VersionChange::new(base);
+
+        // Group deletes and updates by block ID in ascending order for deterministic commits.
+        let mut per_block_deletes: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        for loc in deletes {
+            per_block_deletes
+                .entry(loc.container)
+                .or_default()
+                .push(loc.row);
+        }
+        let mut per_block_updates: BTreeMap<u64, Vec<&RowUpdate>> = BTreeMap::new();
+        for upd in updates {
+            self.check_width(&upd.new_row)?;
+            per_block_updates
+                .entry(upd.locator.container)
+                .or_default()
+                .push(upd);
+        }
+        let touched_blocks: std::collections::BTreeSet<u64> = per_block_deletes
+            .keys()
+            .chain(per_block_updates.keys())
+            .copied()
+            .collect();
+
+        for block_id in touched_blocks {
+            let Some(old) = version.blocks.get(block_id).cloned() else {
+                return Err(Error::new(
+                    ErrorCode::TransactionConflict,
+                    format!(
+                        "Concurrent modification on table {} invalidated row locator",
+                        self.def.name
+                    ),
+                ));
+            };
+            if let Some(snap_ver) = snap
+                && let Some(snap_block) = snap_ver.blocks.get(block_id)
+                && (!Arc::ptr_eq(&snap_block.block, &old.block)
+                    || match (&snap_block.removed, &old.removed) {
+                        (None, None) => false,
+                        (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
+                        _ => true,
+                    })
+            {
+                return Err(Error::new(
+                    ErrorCode::TransactionConflict,
+                    format!(
+                        "Concurrent write on table {} conflicted with row update/delete",
+                        self.def.name
+                    ),
+                ));
+            }
+
+            let mut removed: RoaringTreemap = old.removed.as_deref().cloned().unwrap_or_default();
+            let mut deleted_any = false;
+            if let Some(rows) = per_block_deletes.get(&block_id) {
+                for &r in rows {
+                    if r >= old.block.rows {
+                        return Err(Error::internal(format!(
+                            "row locator {block_id}:{r} out of bounds for block of {} rows",
+                            old.block.rows
+                        )));
+                    }
+                    deleted_any |= removed.insert(r);
+                }
+            }
+
+            let mut new_block_opt: Option<Block> = None;
+            if let Some(block_updates) = per_block_updates.get(&block_id) {
+                // Collect live updates (skip rows that were also deleted in the same statement).
+                let mut cell_updates: HashMap<usize, BTreeMap<u64, Value>> = HashMap::new();
+                for upd in block_updates {
+                    let r = upd.locator.row;
+                    if r >= old.block.rows {
+                        return Err(Error::internal(format!(
+                            "row locator {block_id}:{r} out of bounds for block of {} rows",
+                            old.block.rows
+                        )));
+                    }
+                    if removed.contains(r) {
+                        continue;
+                    }
+                    for &pos in &upd.updated_columns {
+                        if !self.def.stores_column(pos) {
+                            continue;
+                        }
+                        cell_updates
+                            .entry(pos)
+                            .or_default()
+                            .insert(r, upd.new_row[pos].clone());
+                    }
+                }
+                if !cell_updates.is_empty() {
+                    let mut names = old.block.schema.names.clone();
+                    let mut types = old.block.schema.types.clone();
+                    let mut columns = old.block.columns.clone();
+                    let mut schema_changed = false;
+
+                    for (pos, row_vals) in cell_updates {
+                        let col_def = &self.def.columns[pos];
+                        let target_ty = &col_def.data_type;
+                        let mut buf = ColumnBuffer::new(target_ty);
+                        buf.reserve(old.block.rows as usize);
+
+                        if let Some(phys) = old.block.schema.index_of(&col_def.name) {
+                            let cast = if types[phys] == *target_ty {
+                                None
+                            } else {
+                                schema_changed = true;
+                                Some(Caster::new(&types[phys], target_ty, CastMode::Cast)?)
+                            };
+                            let src_col = &old.block.columns[phys];
+                            for r in 0..old.block.rows {
+                                if let Some(val) = row_vals.get(&r) {
+                                    buf.push(val.clone())?;
+                                } else if let Some(cast) = &cast {
+                                    buf.push(cast.cast(src_col.value(r as usize)?)?)?;
+                                } else {
+                                    buf.push_from(src_col, r as usize)?;
+                                }
+                            }
+                            buf.shrink_to_fit();
+                            columns[phys] = Arc::new(buf);
+                            types[phys] = target_ty.clone();
+                        } else {
+                            // Column was added by `CHANGE TABLE ADD COLUMN` after this block was written.
+                            let source =
+                                ColumnSource::of(&old.block.schema, &col_def.name, target_ty)?;
+                            for r in 0..old.block.rows {
+                                if let Some(val) = row_vals.get(&r) {
+                                    buf.push(val.clone())?;
+                                } else {
+                                    buf.push(source.value(&old.block.columns, r as usize)?)?;
+                                }
+                            }
+                            buf.shrink_to_fit();
+                            names.push(col_def.name.clone());
+                            types.push(target_ty.clone());
+                            columns.push(Arc::new(buf));
+                            schema_changed = true;
+                        }
+                    }
+
+                    let schema = if schema_changed {
+                        self.table.schema(&names, &types)
+                    } else {
+                        Arc::clone(&old.block.schema)
+                    };
+                    new_block_opt = Some(Block::of_shared(old.id(), schema, columns));
+                }
+            }
+
+            if deleted_any || new_block_opt.is_some() {
+                version.apply_mutated(crate::mutate::Mutated {
+                    old,
+                    block: new_block_opt,
+                    removed,
+                });
+                if let Some(new_ref) = version.blocks.get(block_id) {
+                    change.replacements.push(new_ref.clone());
+                } else {
+                    change.removals.push(block_id);
+                }
+            }
+        }
+
+        if let Some(write) = write.filter(|w| !w.is_empty()) {
+            let schema = self.table.schema(&self.names, &self.types);
+            let appended = write.apply(&version, schema, settings);
+            version = appended.version;
+            change.next_block = version.next_block;
+            change.adds.extend(appended.change.adds);
+            change.removals.extend(appended.change.removals);
+        }
+
+        Ok(Prepared {
+            version,
+            change,
+            value: (),
+        })
+    }
 }
 
 impl StorageTable for MemoryTable {
@@ -254,6 +475,7 @@ impl StorageTable for MemoryTable {
             self.version(),
             self.read_columns(req),
             self.def.columns.len(),
+            req.include_row_locator,
         )))
     }
 
@@ -272,6 +494,9 @@ impl StorageTable for MemoryTable {
         morsel_rows: u64,
     ) -> Result<Option<Arc<dyn ScanMorsels>>> {
         let _ = ctx;
+        if req.include_row_locator {
+            return Ok(None);
+        }
 
         let read = self.read_columns(req);
         Ok(Some(Arc::new(BlockMorsels::new(
@@ -551,15 +776,20 @@ impl StorageTable for MemoryTable {
                 version,
                 value: (),
             })
-        } else if let Some(write) = self
-            .write
-            .borrow_mut()
-            .take()
-            .filter(|write| !write.is_empty())
-        {
+        } else if self.has_staged_row_changes() {
+            let deletes: Vec<RowLocator> = self.row_deletes.borrow_mut().drain(..).collect();
+            let updates: Vec<RowUpdate> = self.row_updates.borrow_mut().drain(..).collect();
+            let write = self.write.borrow_mut().take();
+            let snap = self.snapshot.borrow().clone();
             let settings = self.settings.get();
-            let schema = self.table.schema(&self.names, &self.types);
-            Some(write.apply(&base, schema, &settings))
+            Some(self.apply_row_changes(
+                &base,
+                snap.as_deref(),
+                &deletes,
+                &updates,
+                write,
+                &settings,
+            )?)
         } else {
             None
         };
@@ -582,6 +812,9 @@ impl StorageTable for MemoryTable {
         if self.related {
             let result = self.constraints.commit(ctx.files());
             self.write.borrow_mut().take();
+            self.row_deletes.borrow_mut().clear();
+            self.row_updates.borrow_mut().clear();
+            self.probe_index.borrow_mut().take();
             self.mutation.borrow_mut().take();
             self.truncate.set(false);
             self.write_gate.borrow_mut().take();
@@ -590,9 +823,28 @@ impl StorageTable for MemoryTable {
             return result;
         }
         let _ = ctx;
+        let deletes: Vec<RowLocator> = self.row_deletes.borrow_mut().drain(..).collect();
+        let updates: Vec<RowUpdate> = self.row_updates.borrow_mut().drain(..).collect();
         let taken = self.write.borrow_mut().take();
+        let snap = self.snapshot.borrow().clone();
         let mut result = Ok(());
-        if let Some(write) = taken.filter(|write| !write.is_empty()) {
+        if !deletes.is_empty() || !updates.is_empty() {
+            let _dml = self.table.lock_dml();
+            let settings = self.settings.get();
+            result = self
+                .table
+                .commit(&self.def.name, &self.observer, |base| {
+                    self.apply_row_changes(
+                        base,
+                        snap.as_deref(),
+                        &deletes,
+                        &updates,
+                        taken,
+                        &settings,
+                    )
+                })
+                .map(|((), _)| ());
+        } else if let Some(write) = taken.filter(|write| !write.is_empty()) {
             let settings = self.settings.get();
             let schema = self.table.schema(&self.names, &self.types);
             result = self
@@ -602,6 +854,7 @@ impl StorageTable for MemoryTable {
                 })
                 .map(|((), _)| ());
         }
+        self.probe_index.borrow_mut().take();
         *self.snapshot.borrow_mut() = None;
         result
     }
@@ -611,6 +864,9 @@ impl StorageTable for MemoryTable {
         let _ = ctx;
         self.constraints.discard(self.id());
         self.write.borrow_mut().take();
+        self.row_deletes.borrow_mut().clear();
+        self.row_updates.borrow_mut().clear();
+        self.probe_index.borrow_mut().take();
         self.mutation.borrow_mut().take();
         self.truncate.set(false);
         self.write_gate.borrow_mut().take();
@@ -618,12 +874,18 @@ impl StorageTable for MemoryTable {
         self.session_snapshot.clear();
     }
 
-    /** Stage buffered `INSERT` rows into the active transaction without publishing globally. */
+    /** Stage buffered `INSERT` / row-addressed DML into the active transaction without publishing globally. */
     fn stage_statement(&self, ctx: &mut WriteCtx<'_>) -> Result<()> {
+        let deletes: Vec<RowLocator> = self.row_deletes.borrow_mut().drain(..).collect();
+        let updates: Vec<RowUpdate> = self.row_updates.borrow_mut().drain(..).collect();
         let taken = self.write.borrow_mut().take();
-        let Some(write) = taken.filter(|w| !w.is_empty()) else {
+        self.probe_index.borrow_mut().take();
+        if deletes.is_empty()
+            && updates.is_empty()
+            && taken.as_ref().is_none_or(StatementWrite::is_empty)
+        {
             return Ok(());
-        };
+        }
         let cur = self
             .tx
             .version_of(self.id(), &self.table)
@@ -632,12 +894,69 @@ impl StorageTable for MemoryTable {
             .tx
             .effective_settings(self.id())
             .unwrap_or_else(|| self.settings.get());
-        let schema = self.table.schema(&self.names, &self.types);
-        let prepared = write.apply(&cur, schema, &settings);
+        let prepared = self.apply_row_changes(&cur, None, &deletes, &updates, taken, &settings)?;
         self.tx
             .stage_write(ctx.files(), &self.def, &self.table, prepared.version)?;
         *self.snapshot.borrow_mut() = None;
         Ok(())
+    }
+
+    /** Stage row-addressed deletions for the running statement. */
+    fn stage_row_deletes(&self, ctx: ReadCtx<'_>, locators: &[RowLocator]) -> Result<()> {
+        let _ = ctx;
+        self.row_deletes.borrow_mut().extend_from_slice(locators);
+        Ok(())
+    }
+
+    /** Stage row-addressed in-place updates for the running statement. */
+    fn stage_row_updates(&self, ctx: ReadCtx<'_>, updates: &[RowUpdate]) -> Result<()> {
+        let _ = ctx;
+        for upd in updates {
+            self.check_width(&upd.new_row)?;
+        }
+        self.row_updates.borrow_mut().extend_from_slice(updates);
+        Ok(())
+    }
+
+    /** Probe this table's pinned snapshot for an existing live row matching a `UNIQUE` key. */
+    fn probe_unique_key(
+        &self,
+        ctx: ReadCtx<'_>,
+        columns: &[usize],
+        key: &[Value],
+    ) -> Result<Option<(RowLocator, Row)>> {
+        let _ = ctx;
+        if self.def.constraints.uniques.is_empty() {
+            return Ok(None);
+        }
+        let version = self.version();
+        let found = if self.tx.is_active() {
+            self.tx.probe_unique(&self.def, &version, columns, key)?
+        } else {
+            let mut slot = self.probe_index.borrow_mut();
+            let idx = match slot.as_ref() {
+                Some(idx) => Arc::clone(idx),
+                None => {
+                    let built = if let Some(cached) = self.constraints.cached_index(self.id())
+                        && Arc::ptr_eq(&version, &self.table.current())
+                    {
+                        cached
+                    } else {
+                        crate::constraints::TableIndex::build(&self.def, &version)?
+                    };
+                    *slot = Some(Arc::clone(&built));
+                    built
+                }
+            };
+            idx.probe_unique(&self.def, columns, key)
+        };
+        let Some(row_id) = found else {
+            return Ok(None);
+        };
+        let Some(row) = crate::constraints::read_row_by_id(&self.def, &version, &row_id)? else {
+            return Ok(None);
+        };
+        Ok(Some((RowLocator::new(row_id.block, row_id.row), row)))
     }
 
     /** Synchronously stage `UPDATE` or `DELETE` into the active transaction overlay. */

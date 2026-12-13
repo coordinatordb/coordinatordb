@@ -209,4 +209,35 @@ impl ReplicationHookSlot {
         }
         Ok(())
     }
+
+    /** Emit a durable sequence state advance (`nextval` cache chunk, `setval`, or `RESTART`). */
+    pub fn emit_sequence_advance(
+        &self,
+        db: &str,
+        sequence_id: u128,
+        last_value: i128,
+        is_called: bool,
+    ) -> Result<()> {
+        if QueryIo::current().is_some_and(|io| io.suppress_replication()) {
+            return Ok(());
+        }
+        if db.eq_ignore_ascii_case("system")
+            || db.eq_ignore_ascii_case("_temporary_and_external_tables")
+        {
+            return Ok(());
+        }
+        let Some(sink) = self.sink() else {
+            return Ok(());
+        };
+        let (_epoch, lsn) = sink.append_entry(ReplicationEntry::SequenceAdvance {
+            db: db.to_owned(),
+            sequence_id,
+            last_value,
+            is_called,
+        })?;
+        if let Some(io) = QueryIo::current() {
+            io.note_replicated_lsn(lsn);
+        }
+        Ok(())
+    }
 }

@@ -66,7 +66,7 @@ pub fn decode(transform: Transform, input: &[u8]) -> Result<Vec<u8>> {
 }
 
 fn check_elements(transform: Transform, input: &[u8]) -> Result<()> {
-    if transform.width == 0 || input.len() % transform.width as usize != 0 {
+    if transform.width == 0 || !input.len().is_multiple_of(transform.width as usize) {
         return Err(corrupt("transform input does not contain whole elements"));
     }
     Ok(())
@@ -183,7 +183,7 @@ fn t64(input: &[u8], width: usize) -> Result<Vec<u8>> {
     let stored = if count == 0 {
         0
     } else {
-        (((128 - largest.leading_zeros() as usize) + 7) / 8).max(1)
+        (128 - largest.leading_zeros() as usize).div_ceil(8).max(1)
     };
     let mut out = Vec::with_capacity(2 + width + stored * count);
     out.push(width as u8);
@@ -203,16 +203,12 @@ fn undo_t64(input: &[u8], width: usize) -> Result<Vec<u8>> {
     let payload = &input[2 + width..];
     if stored > width
         || (stored == 0 && !payload.is_empty())
-        || (stored != 0 && (payload.is_empty() || payload.len() % stored != 0))
+        || (stored != 0 && (payload.is_empty() || !payload.len().is_multiple_of(stored)))
     {
         return Err(corrupt("invalid T64 payload length"));
     }
     let base = read_uint(&input[2..2 + width]);
-    let count = if stored == 0 {
-        0
-    } else {
-        payload.len() / stored
-    };
+    let count = payload.len().checked_div(stored).unwrap_or(0);
     let output_len = count
         .checked_mul(width)
         .ok_or_else(|| corrupt("a T64 output length overflows"))?;
@@ -239,7 +235,7 @@ fn gorilla(input: &[u8], width: usize) -> Result<Vec<u8>> {
         let bytes = if row == 0 {
             width
         } else {
-            ((128 - xor.leading_zeros() as usize) + 7) / 8
+            (128 - xor.leading_zeros() as usize).div_ceil(8)
         };
         out.push(bytes as u8);
         out.extend_from_slice(&xor.to_le_bytes()[..bytes]);

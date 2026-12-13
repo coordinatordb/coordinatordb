@@ -8,11 +8,27 @@ use coordinator_types::{DataType, IntervalKind, Value};
 use crate::ast_select::{OrderingTerm, Select};
 use crate::ast_stmt::QualifiedName;
 
+/** A query bind parameter placeholder inside an expression. */
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueryParam {
+    /** 1-based positional placeholder: `$1`, `$2`, or `?` (numbered `1..N` in source order). */
+    Positional(u32),
+    /** Named placeholder (`:name`, `@name`), optionally typed (`{name:Type}`). */
+    Named {
+        name: String,
+        type_name: Option<String>,
+    },
+}
+
 /** A scalar SQL expression. */
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     /** A constant: number, string, blob, NULL, boolean, or a `CURRENT_*` value. */
     Literal(Literal),
+    /** A bind parameter placeholder (`?`, `$1`, `:name`, `@name`, `{name:Type}`). */
+    Param(QueryParam),
+    /** The SQL `DEFAULT` placeholder in `INSERT ... VALUES (DEFAULT, ...)`. */
+    Default,
     /**
      * A column reference, optionally qualified by table and schema (`None` when the
      * qualifier is absent). a double-quoted name (`"foo"`) is an
@@ -49,6 +65,12 @@ pub enum Expr {
         distinct: bool,
         /** The arguments. */
         args: FunctionArgs,
+        /** `ORDER BY` terms inside the argument list or `WITHIN GROUP (ORDER BY ...)`. */
+        order_by: Vec<OrderingTerm>,
+        /** `true` when `order_by` was written via `WITHIN GROUP (ORDER BY ...)`. */
+        within_group: bool,
+        /** Optional `IGNORE NULLS` or `RESPECT NULLS` modifier on window navigation calls. */
+        null_treatment: Option<NullTreatment>,
         /** The `FILTER (WHERE expr)` condition, if any. */
         filter: Option<Box<Expr>>,
         /** The `OVER` clause; `Some` makes the call a window function. */
@@ -182,7 +204,12 @@ impl Expr {
     fn has_expr_children(&self) -> bool {
         !matches!(
             self,
-            Expr::Literal(_) | Expr::Column { .. } | Expr::Exists { .. } | Expr::Subquery(_)
+            Expr::Literal(_)
+                | Expr::Param(_)
+                | Expr::Default
+                | Expr::Column { .. }
+                | Expr::Exists { .. }
+                | Expr::Subquery(_)
         )
     }
 }
@@ -218,16 +245,41 @@ fn take_expr_children(e: &mut Expr, out: &mut Vec<Expr>) {
     match e {
         // Leaves and cross-type children: `Exists`/`Subquery` hold only a
         // `Box<Select>`, which drops via `Select` (nesting-bounded), not here.
-        Expr::Literal(_) | Expr::Column { .. } | Expr::Exists { .. } | Expr::Subquery(_) => {}
+        Expr::Literal(_)
+        | Expr::Param(_)
+        | Expr::Default
+        | Expr::Column { .. }
+        | Expr::Exists { .. }
+        | Expr::Subquery(_) => {}
         Expr::Unary { expr, .. } => take(expr, out),
         Expr::Lambda { body, .. } => take(body, out),
         Expr::Binary { left, right, .. } => {
             take(left, out);
             take(right, out);
         }
-        Expr::Function { args, filter, .. } => {
+        Expr::Function {
+            args,
+            order_by,
+            filter,
+            ..
+        } => {
             if let FunctionArgs::List(v) = args {
                 take_vec(v, out);
+            }
+            for term in std::mem::take(order_by) {
+                if term.expr.has_expr_children() {
+                    out.push(term.expr);
+                }
+                if let Some(fill) = term.with_fill {
+                    for expr in [fill.from, fill.to, fill.step, fill.staleness]
+                        .into_iter()
+                        .flatten()
+                    {
+                        if expr.has_expr_children() {
+                            out.push(expr);
+                        }
+                    }
+                }
             }
             take_opt(filter, out);
         }
@@ -546,6 +598,8 @@ pub enum UnaryOp {
     Positive,
     /** `NOT expr` */
     Not,
+    /** `~expr`, bitwise NOT */
+    BitNot,
 }
 
 /** A binary operator. */
@@ -563,6 +617,16 @@ pub enum BinaryOp {
     Add,
     /** `-` */
     Sub,
+    /** `<<` */
+    Shl,
+    /** `>>` */
+    Shr,
+    /** `&` */
+    BitAnd,
+    /** `^` */
+    BitXor,
+    /** `|` */
+    BitOr,
     /** `<` */
     Lt,
     /** `<=` */
@@ -650,6 +714,15 @@ pub struct WindowSpec {
     pub frame: Option<WindowFrame>,
 }
 
+/** How a window navigation function handles NULL values. */
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NullTreatment {
+    /** `IGNORE NULLS`: skip NULL values when navigating or selecting from the frame. */
+    IgnoreNulls,
+    /** `RESPECT NULLS`: include NULL values normally. */
+    RespectNulls,
+}
+
 /** A window frame specification. */
 #[derive(Debug, Clone, PartialEq)]
 pub struct WindowFrame {
@@ -659,6 +732,21 @@ pub struct WindowFrame {
     pub start: FrameBound,
     /** `None` for the implicit `AND CURRENT ROW` short form. */
     pub end: Option<FrameBound>,
+    /** Optional `EXCLUDE {CURRENT ROW | GROUP | TIES | NO OTHERS}` clause. */
+    pub exclude: Option<FrameExclude>,
+}
+
+/** Which rows to exclude from an otherwise-bounded window frame. */
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameExclude {
+    /** `EXCLUDE CURRENT ROW`: omit the current row from the frame. */
+    CurrentRow,
+    /** `EXCLUDE GROUP`: omit the current row and all its `ORDER BY` peers. */
+    Group,
+    /** `EXCLUDE TIES`: omit the current row's `ORDER BY` peers while keeping the current row. */
+    Ties,
+    /** `EXCLUDE NO OTHERS`: omit nothing (the SQL default). */
+    NoOthers,
 }
 
 /** The unit a window frame counts in. */

@@ -108,6 +108,14 @@ pub enum ReplicationEntry {
         db: String,
         frames: Vec<(u128, u64, Vec<u8>)>,
     },
+
+    /** Durable sequence advance (`nextval` cache block, `setval`, or `CHANGE SEQUENCE ... RESTART`). */
+    SequenceAdvance {
+        db: String,
+        sequence_id: u128,
+        last_value: i128,
+        is_called: bool,
+    },
 }
 
 const TAG_DDL: u8 = 1;
@@ -115,6 +123,7 @@ const TAG_MERGECOLUMNS_PARTS: u8 = 2;
 const TAG_MERGECOLUMNS_TRUNCATE: u8 = 3;
 const TAG_MEMORY_FRAME: u8 = 4;
 const TAG_MEMORY_GROUP: u8 = 5;
+const TAG_SEQUENCE_ADVANCE: u8 = 6;
 
 impl ReplicationEntry {
     /** Encode `self` into a self-contained binary payload. */
@@ -178,6 +187,18 @@ impl ReplicationEntry {
                     out.extend_from_slice(&sequence.to_be_bytes());
                     put_bytes(&mut out, frame_bytes);
                 }
+            }
+            Self::SequenceAdvance {
+                db,
+                sequence_id,
+                last_value,
+                is_called,
+            } => {
+                out.push(TAG_SEQUENCE_ADVANCE);
+                put_str(&mut out, db);
+                out.extend_from_slice(&sequence_id.to_be_bytes());
+                out.extend_from_slice(&last_value.to_be_bytes());
+                out.push(u8::from(*is_called));
             }
         }
         out
@@ -255,6 +276,18 @@ impl ReplicationEntry {
                 }
                 Self::MemoryGroup { db, frames }
             }
+            TAG_SEQUENCE_ADVANCE => {
+                let db = take_str(&mut input)?;
+                let sequence_id = take_u128(&mut input)?;
+                let last_value = take_i128(&mut input)?;
+                let is_called = take_u8(&mut input)? != 0;
+                Self::SequenceAdvance {
+                    db,
+                    sequence_id,
+                    last_value,
+                    is_called,
+                }
+            }
             other => {
                 return Err(Error::new(
                     ErrorCode::FormatError,
@@ -310,6 +343,11 @@ fn take_u64(input: &mut &[u8]) -> Result<u64> {
 fn take_u128(input: &mut &[u8]) -> Result<u128> {
     let bytes = take_exact(input, 16)?;
     Ok(u128::from_be_bytes(bytes.try_into().unwrap()))
+}
+
+fn take_i128(input: &mut &[u8]) -> Result<i128> {
+    let bytes = take_exact(input, 16)?;
+    Ok(i128::from_be_bytes(bytes.try_into().unwrap()))
 }
 
 fn take_bytes(input: &mut &[u8]) -> Result<Vec<u8>> {

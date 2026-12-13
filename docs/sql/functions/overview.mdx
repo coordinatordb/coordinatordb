@@ -1,0 +1,115 @@
+---
+title: "Functions Overview"
+description: "How to call built-in functions, create your own SQL functions, and list all available functions."
+language: en
+navigation:
+  label: "Functions"
+---
+
+# Functions
+
+CoordinatorDB includes hundreds of built-in functions for text, numbers, dates, arrays, JSON, aggregates, window calculations, and reading data. You can also write your own SQL functions.
+
+## Calling Functions
+
+Call a function by its name followed by its arguments in parentheses.
+
+Scalar functions return one value per row:
+
+```sql
+SELECT upper('hello'), round(3.14159, 2), year(to_date('2026-05-01'));
+```
+
+::: sql-output
+| upper('hello') | round(3.14159,2) | year(to_date('2026-05-01')) |
+| --- | ---: | ---: |
+| HELLO | 3.14 | 2026 |
+:::
+
+Aggregate functions combine many rows into one value:
+
+```sql
+SELECT count(*), avg(price) FROM books;
+```
+
+Table functions return rows and go in the `FROM` clause:
+
+```sql
+SELECT * FROM numbers(5);
+```
+
+## Case Sensitivity and NULL
+
+- Common SQL functions (`count`, `sum`, `avg`, `upper`, `lower`, `coalesce`, `row_number`) work in any case. Many specialized functions (`array_map`, `to_int64`, `numbers`) are case-sensitive.
+- Most scalar functions return `NULL` when given a `NULL` input.
+- Most aggregate functions skip `NULL` values. `count()` and `count(*)` count every row, including `NULL`s.
+
+## Aggregate Combinators
+
+You can add suffixes such as `-If` or `-Distinct` to aggregate functions to filter or deduplicate inputs in place:
+
+```sql
+SELECT sumIf(number, number % 2 = 0) AS even_sum FROM numbers(10);
+```
+
+::: sql-output
+| even_sum |
+| ---: |
+| 20 |
+:::
+
+See [Aggregate Functions](./aggregates.mdx) for details.
+
+## User-Defined Functions
+
+Define your own reusable scalar functions with `CREATE FUNCTION`:
+
+```sql
+CREATE FUNCTION double_it AS (x) -> x * 2;
+SELECT double_it(21);
+```
+
+::: sql-output
+| double_it(21) |
+| ---: |
+| 42 |
+:::
+
+## Listing Built-in Functions
+
+Query `system.sql_functions` to search every built-in and user-defined function:
+
+```sql
+SELECT function_name, summary
+FROM system.sql_functions
+WHERE function_name LIKE 'bit_%'
+ORDER BY function_name
+LIMIT 4;
+```
+
+::: sql-output
+| function_name | summary |
+| --- | --- |
+| bit_and | Performs bitwise AND operation between two values. |
+| bit_count | Calculates the number of bits set to one in the binary representation of a number. |
+| bit_not | Performs the bitwise NOT operation. |
+| bit_or | Performs bitwise OR operation between two values. |
+:::
+
+To list table functions used in `FROM`, query `system.source_functions`. See [System Tables](../meta/overview.mdx).
+
+## Pages in This Section
+
+- [Aggregate Functions](./aggregates.mdx)
+- [Array Functions](./array.mdx)
+- [Bit Functions](./bit.mdx)
+- [Date and Time Functions](./date-and-time.mdx)
+- [Geospatial Functions](./geospatial.mdx)
+- [Lambda Functions](./lambda.mdx)
+- [Map Functions](./map.mdx)
+- [Numeric Functions](./numeric.mdx)
+- [Regular Expression Functions](./regular-expressions.mdx)
+- [String Functions](./string.mdx)
+- [Tuple Functions](./tuple.mdx)
+- [Utility Functions](./utility.mdx)
+- [Window Functions](./window-functions.mdx)

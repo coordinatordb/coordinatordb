@@ -158,6 +158,7 @@ impl<'a> SortCursor<'a> {
         let threshold = rt.query_settings().max_sort_memory;
         let retain = self
             .limit
+            .filter(|bound| !bound.with_ties)
             .and_then(|bound| usize::try_from(bound.retain).ok());
         let manager = if threshold > 0 {
             Some(rt.spill_manager()?)
@@ -1161,6 +1162,7 @@ mod tests {
             subqueries: Vec::new(),
             mutates: false,
             generated: Vec::new(),
+            triggers: Vec::new(),
         };
         let session = coordinator_storage::StorageSession::new(
             std::sync::Arc::new(coordinator_storage::EngineRegistry::new()),
@@ -1172,7 +1174,10 @@ mod tests {
             &plan,
         );
         let keys = [key(false)];
-        let sl = SortLimit { retain: 3 };
+        let sl = SortLimit {
+            retain: 3,
+            with_ties: false,
+        };
         let source = DescSource { next: 4999 };
 
         let types = [DataType::Int64];
@@ -1206,6 +1211,7 @@ mod tests {
             subqueries: Vec::new(),
             mutates: false,
             generated: Vec::new(),
+            triggers: Vec::new(),
         };
         let session = coordinator_storage::StorageSession::new(
             std::sync::Arc::new(coordinator_storage::EngineRegistry::new()),
@@ -1217,7 +1223,10 @@ mod tests {
             &plan,
         );
         let keys = [key(false)];
-        let sl = SortLimit { retain: 5 };
+        let sl = SortLimit {
+            retain: 5,
+            with_ties: false,
+        };
         let source = DescSource { next: 99 };
 
         let types = [DataType::Int64];

@@ -9,8 +9,11 @@ path = "src/lib.rs"
 
 [dependencies]
 coordinator-types = { path = "../coordinator-types" }
+coordinator-collation = { path = "../coordinator-collation" }
 coordinator-files = { path = "../coordinator-files" }
+coordinator-replication = { path = "../coordinator-replication" }
 coordinator-sql = { path = "../coordinator-sql" }
+crc32c = "0.6.8"
 
 [dev-dependencies]
 coordinator-snapshot = { path = "../coordinator-snapshot" }

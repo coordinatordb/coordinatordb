@@ -9,20 +9,24 @@ mod filter;
 mod formats;
 mod functions;
 mod mutations;
+mod mv_refreshes;
 mod nodes;
 mod objects;
 mod os;
 mod parts;
+mod procedures;
 mod process_list;
 mod processes;
 mod registry;
 mod replication_status;
 mod scan;
+mod sequences;
 mod storage_policies;
 mod table;
 mod table_functions;
 mod tables;
 mod transactions;
+mod triggers;
 mod type_facts;
 mod values;
 mod write;
@@ -32,9 +36,10 @@ mod tests;
 
 pub use column::{SystemAliasKind, SystemColumn, column_position};
 pub use context::{
-    ConnectionSource, NodeSource, OnReadCounts, PartSizes, ReplicationSource, SystemConnection,
-    SystemContext, SystemDisk, SystemMutation, SystemNode, SystemPart, SystemReplicationStatus,
-    SystemStoragePolicy, SystemTransaction, SystemTtlPartInfo, SystemTtlRangeInfo, Totals,
+    ConnectionSource, MvRefreshSource, NodeSource, OnReadCounts, PartSizes, ReplicationSource,
+    SystemConnection, SystemContext, SystemDisk, SystemMutation, SystemMvRefresh, SystemNode,
+    SystemPart, SystemProcedure, SystemReplicationStatus, SystemSequence, SystemStoragePolicy,
+    SystemTransaction, SystemTrigger, SystemTtlPartInfo, SystemTtlRangeInfo, Totals,
     TransactionSource,
 };
 /** A storage clause setting, as [`SystemContext::recorded_settings`] returns them. */

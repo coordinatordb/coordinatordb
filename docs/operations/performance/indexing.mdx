@@ -1,0 +1,76 @@
+---
+title: "Indexing Performance"
+description: "Speed up secondary filters with minmax, set, and bloom_filter skipping indexes and table projections."
+language: en
+navigation:
+  label: "Indexing"
+---
+
+# Indexing Performance
+
+When a query filters on the front of a table's `ORDER BY` key, the primary key skips non-matching granules automatically. When queries filter on **other** columns, add a data skipping index or a projection.
+
+## Choosing the Right Skipping Index
+
+| Index Type | Best For | Example |
+| --- | --- | --- |
+| `minmax` | Range filters (`<`, `>`, `BETWEEN`) on clustered numbers or timestamps. | `TYPE minmax GRANULARITY 4` |
+| `set(N)` | `=` and `IN` on low-cardinality columns (`status`, `country`). | `TYPE set(32) GRANULARITY 4` |
+| `bloom_filter([p])` | `=` and `IN` on high-cardinality columns (`trace_id`, `email`, `lower(msg)`). | `TYPE bloom_filter(0.01) GRANULARITY 4` |
+| `full_text('simple')` | Keyword search and `bm25()` ranking on `String`. | `TYPE full_text('simple')` |
+| `vector_similarity('hnsw', ...)` | Approximate nearest-neighbor search on float arrays. | `TYPE vector_similarity('hnsw', 'cosine_distance', 3)` |
+
+Create and backfill an index on existing rows:
+
+```sql
+CREATE TABLE events (
+    id UInt64,
+    trace_id String,
+    status String
+) ORDER BY id;
+
+INSERT INTO events VALUES
+    (1, 'tr-101', 'ok'),
+    (2, 'tr-102', 'err');
+
+CREATE INDEX idx_trace ON events (trace_id) TYPE bloom_filter(0.01) GRANULARITY 4;
+CHANGE TABLE events REALIZE INDEX idx_trace SETTINGS wait_for_mutations = 1;
+```
+
+- Lower `GRANULARITY` (e.g., `1`–`4`) prunes more tightly at a slightly larger index size.
+- Always run `REALIZE INDEX` after adding an index to a table that already has rows — otherwise older parts are not indexed yet.
+
+## Verify Pruning with `EXPLAIN`
+
+Run `EXPLAIN` to confirm how many granules each index skips:
+
+```sql
+EXPLAIN SELECT id FROM events WHERE trace_id = 'tr-102';
+```
+
+Look for the `Index ...: granules <before> -> <after>` line. If `<before>` and `<after>` are equal on a large table:
+
+1. Check that you ran `REALIZE INDEX` on existing parts.
+2. Check that your `WHERE` expression matches the indexed expression exactly.
+3. For `minmax`, randomly scattered values across every block cannot be pruned — switch to `bloom_filter` for equality lookups.
+
+## Projections for Alternate Sort Orders or Pre-Aggregations
+
+When queries frequently filter, sort, or aggregate in a completely different order than the table's `ORDER BY`, add a `PROJECTION`. CoordinatorDB stores the extra layout inside each part and chooses it automatically:
+
+```sql
+CREATE TABLE orders (
+    id UInt64,
+    customer_id UInt64,
+    region String,
+    amount UInt64,
+    PROJECTION by_customer (SELECT * ORDER BY customer_id, id),
+    PROJECTION region_totals (SELECT region, count(*), sum(amount) GROUP BY region)
+) ORDER BY id;
+```
+
+## See Also
+
+- [Indexes](../../sql/indexes.mdx)
+- [CREATE INDEX](../../sql/statements/create-index.mdx)
+- [My Workload Is Slow](./my-workload-is-slow.mdx)

@@ -120,12 +120,12 @@ fn shape(node: &Node) -> Shape {
  * becomes a number, so `[1, 1.5, true]` is all `Float64`.
  */
 fn join(mut shapes: Vec<Shape>) -> Option<Shape> {
-    let had_null = shapes.iter().any(|s| *s == Shape::Nothing);
+    let had_null = shapes.contains(&Shape::Nothing);
     shapes.retain(|s| *s != Shape::Nothing);
     if shapes.is_empty() {
         return Some(Shape::Nothing);
     }
-    if shapes.iter().any(|s| *s == Shape::Dynamic) {
+    if shapes.contains(&Shape::Dynamic) {
         return Some(Shape::Dynamic);
     }
     if shapes.iter().all(|s| matches!(s, Shape::Array(_))) {

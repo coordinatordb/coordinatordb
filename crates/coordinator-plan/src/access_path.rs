@@ -47,6 +47,7 @@ pub fn plan_table_access(
             table: td.name.clone(),
             db,
             column_count: td.columns.len(),
+            include_row_locator: false,
         }),
         residual: bound_where,
     })
@@ -207,6 +208,7 @@ pub(crate) fn sorting_key_access(
         vector: None,
         qbit: None,
         source,
+        include_row_locator: false,
     });
     TableAccess { node, residual }
 }

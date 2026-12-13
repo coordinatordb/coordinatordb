@@ -840,6 +840,55 @@ impl PartSet {
     }
 
     /**
+     * Atomically publish autocommit row-addressed DML (part replacements + newly appended parts),
+     * recording MVCC history and per-part lightweight lineage for concurrent transactions.
+     * Caller holds [`PartSet::commit`].
+     */
+    pub(crate) fn swap_autocommit_dml(
+        &self,
+        files: &dyn FileStore,
+        added: Vec<PartEntry>,
+        replaced: &[PartName],
+        lineage: Vec<((u64, u64, u32), LineageEvent)>,
+    ) {
+        let now = unix_seconds();
+        let tx_log = TxCommitLog::of(files);
+        let oldest_active = tx_log.oldest_active_snapshot_lsn();
+        let mut inner = self.inner();
+        let mut active: Vec<Arc<PartEntry>> = Vec::with_capacity(inner.active.len() + added.len());
+        let mut outdated = Vec::with_capacity(replaced.len());
+        for part in inner.active.iter() {
+            if replaced.contains(&part.name) {
+                outdated.push(OutdatedPart {
+                    entry: Arc::clone(part),
+                    at: now,
+                });
+            } else {
+                active.push(Arc::clone(part));
+            }
+        }
+        active.extend(added.into_iter().map(Arc::new));
+        active.sort_by_key(|p| p.name.min_block);
+        inner.publish_parts(active);
+        inner.outdated.extend(outdated);
+        if oldest_active.is_some() {
+            for (key, event) in lineage {
+                inner.lineage_log.entry(key).or_default().push(event);
+            }
+            let guard = tx_log.begin_ram_publish();
+            let lsn = guard.commit_lsn();
+            inner.record_history(lsn, oldest_active);
+            guard.publish();
+        } else {
+            inner.prune_history(None);
+        }
+        let settled = inner.settle_mutations(now, false);
+        if settled {
+            self.mutations_changed.notify_all();
+        }
+    }
+
+    /**
      * Record what the table is, when no handle has yet: an `ALTER` that a statement planned
      * before does not undo, since only an `ALTER` changes it from then on
      * ([`set_shape`](PartSet::set_shape)).

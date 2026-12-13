@@ -262,6 +262,16 @@ fn check_drop(
                 ));
             }
         }
+        if storage
+            .sample_by
+            .as_ref()
+            .is_some_and(|expr| expr_references_column(expr, name))
+        {
+            return Err(Error::new(
+                ErrorCode::DependentObjectsExist,
+                format!("Cannot drop column `{name}`, because SAMPLE BY depends on it."),
+            ));
+        }
     }
     Ok(())
 }
@@ -291,6 +301,10 @@ fn merged_column(old: &ColumnDef, new: &ColumnDef) -> ColumnDef {
         .constraints
         .iter()
         .any(|c| matches!(c.kind, ColumnConstraintKind::Ttl(_)));
+    let new_collate = new
+        .constraints
+        .iter()
+        .any(|c| matches!(c.kind, ColumnConstraintKind::Collate(_)));
     let mut constraints: Vec<_> = old
         .constraints
         .iter()
@@ -298,6 +312,7 @@ fn merged_column(old: &ColumnDef, new: &ColumnDef) -> ColumnDef {
             !(new_computes && computes(&c.kind))
                 && !(new_nullability && nullability(&c.kind))
                 && !(new_ttl && matches!(c.kind, ColumnConstraintKind::Ttl(_)))
+                && !(new_collate && matches!(c.kind, ColumnConstraintKind::Collate(_)))
         })
         .cloned()
         .collect();
@@ -820,7 +835,9 @@ pub(crate) fn apply_commands(
             | ChangeCommand::ClearIndex { .. }
             | ChangeCommand::RealizeProjection { .. }
             | ChangeCommand::RealizeIndex { .. }
-            | ChangeCommand::RealizeTtl => {
+            | ChangeCommand::RealizeTtl
+            | ChangeCommand::EnableTrigger { .. }
+            | ChangeCommand::DisableTrigger { .. } => {
                 return Err(Error::internal(
                     "a batch of column commands holds another command",
                 ));
@@ -908,7 +925,9 @@ fn rename_table_column(
                 | ColumnConstraintKind::Null
                 | ColumnConstraintKind::Unique
                 | ColumnConstraintKind::Default(coordinator_sql::DefaultValue::Literal(_))
-                | ColumnConstraintKind::Codec(_) => {}
+                | ColumnConstraintKind::Codec(_)
+                | ColumnConstraintKind::Identity(_)
+                | ColumnConstraintKind::Collate(_) => {}
             }
         }
     }
@@ -972,6 +991,9 @@ fn rename_table_column(
             for expr in &mut key.elements {
                 rename_expr(expr);
             }
+        }
+        if let Some(sample_by) = &mut storage.sample_by {
+            rename_expr(sample_by);
         }
         for rule in &mut storage.ttl {
             rename_expr(&mut rule.expr);

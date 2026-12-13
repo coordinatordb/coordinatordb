@@ -1,26 +1,20 @@
 ---
-title: "Lambda and Higher-Order Functions"
-description: "Use lambda expressions with higher-order array and map functions such as array_map, array_filter, array_fold, and map_apply."
+title: "Lambda Functions"
+description: "Transform, filter, search, sort, and fold arrays and maps inline using arrow lambda expressions."
 language: en
 navigation:
-  group: "SQL Functions"
-  order: 152
-  label: "Lambda & Higher-Order"
-related:
-  - ./array.mdx
-  - ./map.mdx
-  - ../data-types/array.mdx
-  - ../data-types/map.mdx
+  label: "Lambda"
 ---
 
-# Lambda and Higher-Order Functions
+# Lambda Functions
 
-Higher-order functions take inline arrow lambdas (`x -> expr` or `(x, y) -> expr`) to transform, filter, search, sort, or fold arrays and maps without unfolding rows. CoordinatorDB infers parameter types from the input array or map types at bind time.
+Higher-order functions accept inline arrow lambdas (`x -> expr` or `(x, y) -> expr`) to transform, filter, search, sort, or fold [`Array`](../data-types/array.mdx) and [`Map`](../data-types/map.mdx) values without expanding them into rows.
 
-## Quick examples
+## Examples
+
+Transform and filter arrays:
 
 ```sql
--- Transform and filter arrays
 SELECT
     array_map(x -> x * x, [1, 2, 3, 4]) AS squares,
     array_filter(x -> x % 2 = 0, [1, 2, 3, 4]) AS evens;
@@ -32,9 +26,10 @@ SELECT
 | `[1,4,9,16]` | `[2,4]` |
 :::
 
+Combine two equal-length arrays with a multi-parameter lambda:
+
 ```sql
--- Multi-array lambda (corresponding elements from equal-length arrays)
-SELECT array_map((x, y) -> concat(x, '=', to_string(y)), ['a', 'b'], [1, 2]) AS pairs;
+SELECT array_map((k, v) -> concat(k, '=', to_string(v)), ['a', 'b'], [1, 2]) AS pairs;
 ```
 
 ::: sql-output
@@ -43,8 +38,9 @@ SELECT array_map((x, y) -> concat(x, '=', to_string(y)), ['a', 'b'], [1, 2]) AS 
 | `['a=1','b=2']` |
 :::
 
+Reduce an array to one value with `array_fold` (the lambda must return the same type as the initial accumulator):
+
 ```sql
--- Fold an array into a running accumulator (type must match initial accumulator)
 SELECT array_fold((acc, x) -> acc + to_int64(x), [10, 20, 30], to_int64(0)) AS total;
 ```
 
@@ -54,8 +50,9 @@ SELECT array_fold((acc, x) -> acc + to_int64(x), [10, 20, 30], to_int64(0)) AS t
 | 60 |
 :::
 
+Transform and filter map entries:
+
 ```sql
--- Transform and filter Map entries using (key, value) lambdas
 SELECT
     map_apply((k, v) -> (upper(k), v * 10), map('a', 1, 'b', 2)) AS scaled,
     map_filter((k, v) -> v > 1, map('a', 1, 'b', 2)) AS filtered;
@@ -67,53 +64,7 @@ SELECT
 | `{'A':10,'B':20}` | `{'b':2}` |
 :::
 
-## Lambda syntax and binding rules
-
-| Rule | Details |
-|---|---|
-| Single parameter | `x -> expression` |
-| Multiple parameters | `(x, y) -> expression` or `(acc, x, y) -> expression` |
-| Parameter names | Plain, unique identifiers only; duplicate parameter names fail at parse time. |
-| Outer column captures | Lambda bodies can reference columns from the enclosing query row (for example, `array_filter(x -> x > threshold, scores)`). |
-| Multi-array arguments | Array higher-order functions accept one or more arrays of the same length. The lambda receives one parameter per array in argument order; mismatched array lengths fail with `SIZES_OF_ARRAYS_DONT_MATCH`. |
-| Constant folding | Deterministic lambdas with no outer column captures over constant inputs are folded during query planning. |
-| Accumulator type in `array_fold` | The lambda's return type must match the initial accumulator's type (`acc`). Cast either the initial value or the lambda expression if arithmetic widens the type (for example, `to_int64(0)`). |
-
-## Higher-order array functions
-
-All higher-order functions are case-sensitive.
-
-| Function | Syntax | Lambda Signature | Description |
-|---|---|---|---|
-| `array_map` | `array_map(func, arr1[, arr2, ...])` | `(x1[, x2, ...]) -> val` | Builds a new array by applying `func` to each element position. |
-| `array_filter` | `array_filter(func, arr1[, arr2, ...])` | `(x1[, x2, ...]) -> cond` | Keeps elements of `arr1` where `func` evaluates to true. |
-| `array_fold` | `array_fold(func, arr1[, arr2, ...], init)` | `(acc, x1[, x2, ...]) -> acc` | Left-folds elements into `acc` starting from `init`. |
-| `array_count` | `array_count(func, arr1[, arr2, ...])` | `(x1[, x2, ...]) -> cond` | Counts positions where `func` evaluates to true. |
-| `array_any` | `array_any(func, arr1[, arr2, ...])` | `(x1[, x2, ...]) -> cond` | Returns `1` if `func` is true for any position, otherwise `0`. |
-| `array_all` | `array_all(func, arr1[, arr2, ...])` | `(x1[, x2, ...]) -> cond` | Returns `1` if `func` is true for all positions, otherwise `0`. |
-| `array_first` | `array_first(func, arr1[, arr2, ...])` | `(x1[, x2, ...]) -> cond` | First element of `arr1` matching `func`, or element type default. |
-| `array_first_or_null` | `array_first_or_null(func, arr1[, arr2, ...])` | `(x1[, x2, ...]) -> cond` | First element of `arr1` matching `func`, or `NULL`. |
-| `array_first_index` | `array_first_index(func, arr1[, arr2, ...])` | `(x1[, x2, ...]) -> cond` | 1-based index of first match, or `0`. |
-| `array_last` | `array_last(func, arr1[, arr2, ...])` | `(x1[, x2, ...]) -> cond` | Last element of `arr1` matching `func`, or element type default. |
-| `array_last_or_null` | `array_last_or_null(func, arr1[, arr2, ...])` | `(x1[, x2, ...]) -> cond` | Last element of `arr1` matching `func`, or `NULL`. |
-| `array_last_index` | `array_last_index(func, arr1[, arr2, ...])` | `(x1[, x2, ...]) -> cond` | 1-based index of last match, or `0`. |
-| `array_sort` | `array_sort([func,] arr1[, arr2, ...])` | `(x1[, x2, ...]) -> key` | Sorts `arr1` ascending by key returned by `func` (lambda optional for single array). |
-| `array_sort_descending` | `array_sort_descending([func,] arr1[, arr2, ...])` | `(x1[, x2, ...]) -> key` | Sorts `arr1` descending by key returned by `func` (lambda optional for single array). |
-| `array_cumulative_sum` | `array_cumulative_sum([func,] arr1[, arr2, ...])` | `(x1[, x2, ...]) -> num` | Running sums of values produced by `func` (lambda optional for single array). |
-| `array_min` | `array_min([func,] arr1[, arr2, ...])` | `(x1[, x2, ...]) -> val` | Minimum value produced by `func` (lambda optional for single array). |
-| `array_max` | `array_max([func,] arr1[, arr2, ...])` | `(x1[, x2, ...]) -> val` | Maximum value produced by `func` (lambda optional for single array). |
-| `array_sum` | `array_sum([func,] arr1[, arr2, ...])` | `(x1[, x2, ...]) -> num` | Sum of values produced by `func` (lambda optional for single array). |
-| `array_avg` | `array_avg([func,] arr1[, arr2, ...])` | `(x1[, x2, ...]) -> num` | Average of values produced by `func` (lambda optional for single array). |
-| `array_product` | `array_product([func,] arr1[, arr2, ...])` | `(x1[, x2, ...]) -> num` | Product of values produced by `func` (lambda optional for single array). |
-
-## Higher-order map functions
-
-| Function | Syntax | Lambda Signature | Description |
-|---|---|---|---|
-| `map_apply` | `map_apply(func, m)` | `(k, v) -> (new_k, new_v)` | Transforms every key-value pair in `m`. The lambda must return a 2-element tuple. |
-| `map_filter` | `map_filter(func, m)` | `(k, v) -> cond` | Keeps entries in `m` for which `func(k, v)` evaluates to true. |
-
-## Capturing outer columns
+Capture an outer column inside a lambda:
 
 ```sql
 SELECT id, array_filter(x -> x >= min_score, scores) AS passing
@@ -130,3 +81,42 @@ FROM VALUES(
 | 1 | `[72,90]` |
 | 2 | `[88,91]` |
 :::
+
+## Syntax
+
+```sql
+-- Single parameter
+x -> expression
+
+-- Multiple parameters
+(x, y) -> expression
+```
+
+## Higher-Order Array Functions
+
+All functions below are case-sensitive and accept one or more equal-length arrays.
+
+| Function | Lambda Shape | Description |
+| --- | --- | --- |
+| `array_map(fn, arr, ...)` | `(x, ...) -> val` | Applies `fn` to every element. |
+| `array_filter(fn, arr, ...)` | `(x, ...) -> cond` | Keeps elements of the first array where `fn` is true. |
+| `array_fold(fn, arr, ..., init)` | `(acc, x, ...) -> acc` | Left-folds elements into `acc` starting at `init`. |
+| `array_count(fn, arr, ...)` | `(x, ...) -> cond` | Counts positions where `fn` is true. |
+| `array_any(fn, arr, ...)`, `array_all(fn, arr, ...)` | `(x, ...) -> cond` | Returns `1` if `fn` is true for any / every position. |
+| `array_first(fn, arr, ...)`, `array_last(fn, arr, ...)` | `(x, ...) -> cond` | First / last matching element (or type default). |
+| `array_first_or_null`, `array_last_or_null` | `(x, ...) -> cond` | First / last matching element, or `NULL`. |
+| `array_first_index`, `array_last_index` | `(x, ...) -> cond` | 1-based index of first / last match, or `0`. |
+| `array_sort([fn,] arr, ...)`, `array_sort_descending` | `(x, ...) -> key` | Sorts the first array by the key returned by `fn`. |
+| `array_min`, `array_max`, `array_sum`, `array_avg`, `array_product`, `array_cumulative_sum` | `(x, ...) -> num` | Computes the metric over values returned by `fn`. |
+
+## Higher-Order Map Functions
+
+| Function | Lambda Shape | Description |
+| --- | --- | --- |
+| `map_apply(fn, m)` | `(k, v) -> (k2, v2)` | Transforms every entry (must return a 2-tuple). |
+| `map_filter(fn, m)` | `(k, v) -> cond` | Keeps entries where `fn(k, v)` is true. |
+
+## See Also
+
+- [Array Functions](./array.mdx)
+- [Map Functions](./map.mdx)

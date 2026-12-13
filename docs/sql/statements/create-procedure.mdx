@@ -1,0 +1,149 @@
+---
+title: "CREATE PROCEDURE, CALL, and DO"
+description: "Define and execute procedural SQL stored procedures and anonymous DO blocks with control flow, variables, and MVCC exception savepoints."
+language: en
+navigation:
+  label: "CREATE PROCEDURE"
+---
+
+# CREATE PROCEDURE, CALL, and DO
+
+CoordinatorDB supports native procedural SQL via persistent **stored procedures** (`CREATE [OR REPLACE] PROCEDURE`, invoked with `CALL`) and **anonymous procedural blocks** (`DO $$ ... $$`). Procedures execute directly inside the SQL engine with zero external runtimes, binding procedural variables through typed `QueryParams` and using MVCC transactions and `SAVEPOINT`s for atomic `BEGIN ... EXCEPTION` error handling.
+
+## Examples
+
+### Stored procedure with `IN`, `OUT`, and `INOUT` parameters
+
+```sql
+CREATE TABLE accounts (
+    id Int64 UNIQUE,
+    balance Int64
+) ENGINE = Memory;
+
+INSERT INTO accounts VALUES (1, 500), (2, 200);
+
+CREATE OR REPLACE PROCEDURE transfer(
+    IN from_id Int64,
+    IN to_id Int64,
+    IN amount Int64,
+    OUT new_from_balance Int64
+) AS BEGIN
+    DECLARE current_bal Int64 = 0;
+
+    IF amount <= 0 THEN
+        RAISE EXCEPTION 'Transfer amount must be positive, got %', amount;
+    END IF;
+
+    SELECT balance INTO STRICT current_bal
+    FROM accounts
+    WHERE id = from_id;
+
+    IF current_bal < amount THEN
+        RAISE EXCEPTION 'Insufficient balance: % < %', current_bal, amount;
+    END IF;
+
+    UPDATE accounts SET balance = balance - amount WHERE id = from_id;
+    UPDATE accounts SET balance = balance + amount WHERE id = to_id;
+    SET new_from_balance = current_bal - amount;
+END;
+
+CALL transfer(1, 2, 150);
+```
+
+### Anonymous `DO` block with loops and `FOR rec IN (SELECT ...)`
+
+```sql
+DO $$
+DECLARE
+    total Int64 := 0;
+BEGIN
+    FOR i IN 1..10 LOOP
+        CONTINUE WHEN i % 2 = 0;
+        SET total = total + i;
+    END LOOP;
+
+    FOR rec IN (SELECT id, balance FROM accounts ORDER BY id) LOOP
+        INSERT INTO audit_log VALUES (rec.id, rec.balance + total);
+    END LOOP;
+END $$;
+```
+
+### Error handling with `BEGIN ... EXCEPTION` (MVCC savepoints)
+
+```sql
+CREATE PROCEDURE safe_insert(IN k Int64, IN label String, OUT status String) AS BEGIN
+    BEGIN
+        INSERT INTO items VALUES (k, label);
+        SET status = 'inserted';
+    EXCEPTION
+        WHEN UNIQUE_VIOLATION THEN
+            INSERT INTO err_log VALUES (SQLSTATE, SQLCODE, SQLERRM);
+            SET status = 'duplicate';
+    END;
+END;
+```
+
+## Syntax
+
+```sql
+CREATE [OR REPLACE] PROCEDURE [IF NOT EXISTS] [database.]procedure_name (
+    [[IN | OUT | INOUT] param_name DataType [= default_expr], ...]
+)
+AS {
+    [DECLARE var_name DataType [= expr | := expr | DEFAULT expr]; ...]
+    BEGIN
+        statement;
+        [...]
+    [EXCEPTION
+        WHEN condition [OR condition ...] THEN
+            statement;
+            [...]
+        [...]]
+    END
+  | $$ [DECLARE ...] BEGIN ... [EXCEPTION ...] END $$
+};
+
+CALL [database.]procedure_name([arg_expr, ...]);
+
+DO {
+    $$ [DECLARE ...] BEGIN ... [EXCEPTION ...] END $$
+  | [DECLARE ...] BEGIN ... [EXCEPTION ...] END
+};
+```
+
+### Procedural Statements
+
+| Statement | Description |
+| --- | --- |
+| `DECLARE name Type [= expr \| := expr \| DEFAULT expr]` | Declare a lexically scoped local variable (inside a leading `DECLARE` section or inline inside `BEGIN ... END`). |
+| `SET name = expr` / `name := expr` | Assign a typed value to a variable or parameter in scope. |
+| `SELECT ... INTO [STRICT] v1, v2, ...` | Assign columns of a query result into variables (`STRICT` raises `NO_DATA_FOUND` / `TOO_MANY_ROWS` unless exactly one row matches). |
+| `IF cond THEN ... [ELSIF cond THEN ...] [ELSE ...] END IF` | Conditional branching. |
+| `[<<label>>] WHILE cond LOOP ... END LOOP [label]` | Condition-controlled loop (`WHILE cond DO ... END WHILE` is also accepted). |
+| `[<<label>>] LOOP ... END LOOP [label]` | Unconditional loop terminated by `EXIT` or `RETURN`. |
+| `[<<label>>] FOR i IN [REVERSE] start..end [BY step] LOOP ... END LOOP [label]` | Inclusive integer range loop (`step` must be positive). |
+| `[<<label>>] FOR rec IN (SELECT ...) LOOP ... END LOOP [label]` | Iterate over query rows, accessing fields via `rec.<column>`. |
+| `EXIT [label] [WHEN cond]` / `CONTINUE [label] [WHEN cond]` | Break out of or advance an enclosing loop (optionally labeled). |
+| `RETURN` | Exit the current procedure or `DO` block immediately. |
+| `RAISE EXCEPTION expr [, arg1, ...]` | Abort with `PROCEDURE_EXCEPTION` (`1123`), substituting `%` placeholders when extra arguments are supplied. |
+| `BEGIN ... EXCEPTION WHEN ... THEN ... END` | Sub-block guarded by an MVCC `SAVEPOINT`; on match, rolls back writes inside the block and exposes `SQLSTATE`, `SQLERRM`, and `SQLCODE`. |
+| `CALL [db.]proc(...)` | Invoke another procedure; bare variable arguments for `OUT`/`INOUT` parameters receive updated values on return. |
+| Embedded SQL | Any SQL statement (`INSERT`, `UPDATE`, `DELETE`, `MERGE`, `SELECT`, `TRUNCATE`, DDL, `SAVEPOINT`) using typed `QueryParams` bindings for procedural variables. |
+
+## Managing and Inspecting Procedures
+
+```sql
+SHOW CREATE PROCEDURE transfer;
+EXISTS PROCEDURE transfer;
+SELECT database_name, procedure_name, parameters, parameter_count
+FROM system.procedures;
+DROP PROCEDURE [IF EXISTS] transfer;
+```
+
+## Notes
+
+- **Transaction atomicity**: outside an explicit `BEGIN`, a top-level `CALL` or `DO` runs inside an implicit MVCC transaction and commits or rolls back atomically. Inside an explicit `BEGIN`, it participates in the active transaction, and `BEGIN ... EXCEPTION` blocks use MVCC `SAVEPOINT` / `ROLLBACK TO SAVEPOINT`.
+- **Exception matching**: `WHEN` clauses match `OTHERS`, any `ErrorCode` symbolic name (such as `UNIQUE_VIOLATION`, `CHECK_VIOLATION`, `FOREIGN_KEY_VIOLATION`, `ILLEGAL_DIVISION`, `PROCEDURE_EXCEPTION`, `PROCEDURE_RECURSION_LIMIT`), numeric error codes, and aliases `DIVISION_BY_ZERO`, `NO_DATA_FOUND`, `TOO_MANY_ROWS`, and `RAISE_EXCEPTION`. `QUERY_WAS_CANCELLED` and `TIMEOUT_EXCEEDED` cannot be caught.
+- **Recursion and timeouts**: nested `CALL` depth is capped at `MAX_CALL_DEPTH = 32` (`PROCEDURE_RECURSION_LIMIT`, code `1122`). Every statement and loop iteration checks `max_query_time` deadlines and query cancellation.
+- **RBAC (`<execute>`)**: `CALL` and `DO` require `Privilege::Execute` (configured via `<execute><procedure>db.name</procedure></execute>` or `<execute>true</execute>` in `users.xml`). Embedded SQL inside the body executes with the invoker's privileges.
+- **Persistence and replication**: procedures are persisted in `metadata/<db>/procedures/<name>.sql`, support transactional DDL (`BEGIN`/`ROLLBACK`/`SAVEPOINT`), replicate via DDL log and `BootstrapCatalogExport`, and are removed automatically on `DROP DATABASE`.

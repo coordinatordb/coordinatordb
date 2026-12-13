@@ -33,23 +33,34 @@
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
-use coordinator_expr::{EvalExpr, SortKey};
-use coordinator_sql::{Distinct, Expr, Limit, OrderingTerm, Select, SelectBody, SelectCore};
-use coordinator_types::{CastMode, Caster, Collation, DataType, Error, ErrorCode, Result};
+use coordinator_expr::{EvalExpr, SortKey, same_expression};
+use coordinator_sql::{
+    Distinct, Expr, InterpolateClause, InterpolateValue, Limit, LimitBy as SqlLimitBy,
+    OrderingTerm, Select, SelectBody, SelectCore,
+};
+use coordinator_types::{
+    ArithKernel, ArithmeticOp, CastMode, Caster, Collation, DataType, Error, ErrorCode,
+    IntervalKind, Result, Value,
+};
 
 use crate::bind::operators::set_caster;
+use crate::bind::scope::{ColumnUse, SynthCol};
 use crate::bind::{
     Scope, Source, Windowing, bind_condition, bind_typed, builds_tuple, ordinal_literal,
     term_sort_key,
 };
+use crate::colname::output_column_name;
 use crate::compile::aggregate::{
-    Compiled, OrderResolved, compile_result, match_output_column, output_columns,
+    Compiled, OrderResolved, compile_result, match_output_column, match_output_expr, output_columns,
 };
-use crate::compile::from::{build_from, reorder_comma_join, resolve_from};
+use crate::compile::from::{build_from, reorder_comma_join};
 use crate::compile::values::compile_values;
 use crate::compile::window::wrap_window_if_any;
 use crate::limit::{RowBound, RowCount, check_row_counts};
-use crate::plan::{CtePlan, InSetKey, PlanNode, SortLimit, SubPlan};
+use crate::plan::{
+    CtePlan, DistinctOn, Fill, FillInterpolate, FillKey, FillSpec, InSetKey, LimitBy, PlanNode,
+    SortLimit, SubPlan,
+};
 use crate::plan_ctx::PlanCtx;
 
 /**
@@ -536,7 +547,7 @@ fn reads_working_table(ctx: &PlanCtx, start: usize, node: &PlanNode) -> bool {
  * The match is exhaustive (no catch-all) so a new `PlanNode` variant with a child plan
  * must be classified here.
  */
-fn plan_reads_working_table(node: &PlanNode, ctes: &[CtePlan]) -> bool {
+pub(crate) fn plan_reads_working_table(node: &PlanNode, ctes: &[CtePlan]) -> bool {
     match node {
         PlanNode::RecursiveScan { .. } => true,
         PlanNode::CteScan { id, .. } => match ctes.get(*id) {
@@ -553,10 +564,21 @@ fn plan_reads_working_table(node: &PlanNode, ctes: &[CtePlan]) -> bool {
         | PlanNode::Distinct { input, .. }
         | PlanNode::Loop { input, .. }
         | PlanNode::Parallel { input } => plan_reads_working_table(input, ctes),
+        PlanNode::DistinctOn(d) => plan_reads_working_table(&d.input, ctes),
+        PlanNode::LimitBy(lb) => plan_reads_working_table(&lb.input, ctes),
+        PlanNode::Fill(fill) => plan_reads_working_table(&fill.input, ctes),
+        PlanNode::Unpivot(u) => plan_reads_working_table(&u.input, ctes),
         PlanNode::Aggregate(a) => plan_reads_working_table(&a.input, ctes),
         PlanNode::Window(w) => plan_reads_working_table(&w.input, ctes),
         PlanNode::Join(j) => {
             plan_reads_working_table(&j.left, ctes) || plan_reads_working_table(&j.right, ctes)
+        }
+        PlanNode::LateralJoin(lj) => {
+            plan_reads_working_table(&lj.left, ctes)
+                || match &lj.right {
+                    crate::LateralRight::Subquery(sub) => plan_reads_working_table(sub, ctes),
+                    crate::LateralRight::TableFunction { .. } => false,
+                }
         }
         PlanNode::SetOp(s) => {
             plan_reads_working_table(&s.left, ctes) || plan_reads_working_table(&s.right, ctes)
@@ -570,7 +592,11 @@ fn plan_reads_working_table(node: &PlanNode, ctes: &[CtePlan]) -> bool {
         | PlanNode::SystemTableScan(_)
         | PlanNode::TableFunctionScan(_)
         | PlanNode::Input { .. }
-        | PlanNode::Insert(_) => false,
+        | PlanNode::InsertedBatch { .. }
+        | PlanNode::Insert(_)
+        | PlanNode::Update(_)
+        | PlanNode::Delete(_)
+        | PlanNode::Merge(_) => false,
     }
 }
 
@@ -597,7 +623,7 @@ fn plan_reads_working_table(node: &PlanNode, ctes: &[CtePlan]) -> bool {
  * declares deterministic rows. The source property is fail-closed; argument expressions
  * are bound and folded before the source is constructed.
  */
-fn plan_reaches_materialized_body(node: &PlanNode) -> bool {
+pub(crate) fn plan_reaches_materialized_body(node: &PlanNode) -> bool {
     match node {
         PlanNode::CteScan { .. } | PlanNode::RecursiveScan { .. } => true,
         PlanNode::Filter { input, .. }
@@ -608,10 +634,21 @@ fn plan_reaches_materialized_body(node: &PlanNode) -> bool {
         | PlanNode::Distinct { input, .. }
         | PlanNode::Loop { input, .. }
         | PlanNode::Parallel { input } => plan_reaches_materialized_body(input),
+        PlanNode::DistinctOn(d) => plan_reaches_materialized_body(&d.input),
+        PlanNode::LimitBy(lb) => plan_reaches_materialized_body(&lb.input),
+        PlanNode::Fill(fill) => plan_reaches_materialized_body(&fill.input),
+        PlanNode::Unpivot(u) => plan_reaches_materialized_body(&u.input),
         PlanNode::Aggregate(a) => plan_reaches_materialized_body(&a.input),
         PlanNode::Window(w) => plan_reaches_materialized_body(&w.input),
         PlanNode::Join(j) => {
             plan_reaches_materialized_body(&j.left) || plan_reaches_materialized_body(&j.right)
+        }
+        PlanNode::LateralJoin(lj) => {
+            plan_reaches_materialized_body(&lj.left)
+                || match &lj.right {
+                    crate::LateralRight::Subquery(sub) => plan_reaches_materialized_body(sub),
+                    crate::LateralRight::TableFunction { .. } => false,
+                }
         }
         PlanNode::SetOp(s) => {
             plan_reaches_materialized_body(&s.left) || plan_reaches_materialized_body(&s.right)
@@ -628,7 +665,11 @@ fn plan_reaches_materialized_body(node: &PlanNode) -> bool {
         | PlanNode::Explain { .. }
         | PlanNode::SystemTableScan(_)
         | PlanNode::Input { .. }
-        | PlanNode::Insert(_) => false,
+        | PlanNode::InsertedBatch { .. }
+        | PlanNode::Insert(_)
+        | PlanNode::Update(_)
+        | PlanNode::Delete(_)
+        | PlanNode::Merge(_) => false,
     }
 }
 
@@ -651,7 +692,7 @@ fn plan_reaches_materialized_body(node: &PlanNode) -> bool {
  *
  * Same as [`compile_select`].
  */
-fn compile_select_scoped(
+pub(crate) fn compile_select_scoped(
     ctx: &mut PlanCtx,
     sel: &Select,
     parent: Option<&Scope>,
@@ -863,11 +904,16 @@ fn compile_core(
             distinct,
             columns,
             from,
+            array_joins,
             where_clause,
             group_by,
+            group_by_modifiers,
             having,
             windows,
+            qualify,
             order_by,
+            interpolate,
+            limit_by,
             limit,
         } => {
             // Phase 1: resolve the FROM into the visible sources (with their register
@@ -883,7 +929,7 @@ fn compile_core(
             // `reorder_comma_join`. The reordered tree, when present, drives the entire
             // resolve/bind/build below so registers and bindings stay consistent.
             let reordered_from = match (from, where_clause) {
-                (Some(tree), Some(w)) => {
+                (Some(tree), Some(w)) if array_joins.is_empty() => {
                     reorder_comma_join(catalog, tree, w, base_offset).map(Some)
                 }
                 _ => None,
@@ -891,7 +937,13 @@ fn compile_core(
             let from = reordered_from.as_ref().unwrap_or(from);
             // Resolving with `ctx` compiles each derived leaf (a `FROM (SELECT …)` or a view)
             // on the spot, so its columns carry their types before anything binds over them.
-            let (sources, coalesced) = resolve_from(catalog, from, base_offset, Some(&mut *ctx))?;
+            let (mut sources, coalesced) = super::from::resolve_from_scoped(
+                catalog,
+                from,
+                base_offset,
+                Some(&mut *ctx),
+                parent,
+            )?;
             // Derived tables and views bind in a separate scope. Record their presence
             // before inlining removes the boundary from the expression subquery's plan.
             if let Some(nondet) = nondet_out
@@ -902,16 +954,147 @@ fn compile_core(
                 nondet.set(true);
             }
 
+            // Retain base-table column-use trackers before unaliased ARRAY JOIN shadowing
+            // converts a `Source::BaseTable` into a `Source::Derived` sharing the same `Rc`.
+            let shadowed_base_tables: Vec<(
+                &coordinator_catalog::TableDef,
+                std::rc::Rc<ColumnUse>,
+            )> = if array_joins.is_empty() {
+                Vec::new()
+            } else {
+                sources
+                    .iter()
+                    .filter_map(|s| match s {
+                        Source::BaseTable { table, used, .. } => {
+                            Some((*table, std::rc::Rc::clone(used)))
+                        }
+                        Source::Derived { .. } => None,
+                    })
+                    .collect()
+            };
+
+            let (mut node, next_reg) = if !array_joins.is_empty() {
+                let from_scope = Scope {
+                    sources: sources.as_slice(),
+                    coalesced: coalesced.as_slice(),
+                    parent,
+                    grouping: None,
+                    saw_correlated: correlated_out,
+                    correlated_cols: correlated_cols_out,
+                    nondeterministic: nondet_out,
+                    windowing: None,
+                    set_returning: None,
+                    udf_frame: None,
+                };
+                let (mut from_node, _) = build_from(ctx, &from_scope, from, base_offset, None)?;
+                let mut cur_width = sources
+                    .iter()
+                    .map(|source| source.base() + source.width())
+                    .max()
+                    .unwrap_or(base_offset);
+
+                for aj in array_joins {
+                    let mut exprs = Vec::with_capacity(aj.items.len());
+                    let mut array_types = Vec::with_capacity(aj.items.len());
+                    let mut pending_shadows: Vec<(usize, usize, DataType, Collation)> = Vec::new();
+                    let mut extra_cols: Vec<SynthCol> = Vec::new();
+
+                    {
+                        let aj_scope = Scope {
+                            sources: sources.as_slice(),
+                            coalesced: coalesced.as_slice(),
+                            parent,
+                            grouping: None,
+                            saw_correlated: correlated_out,
+                            correlated_cols: correlated_cols_out,
+                            nondeterministic: nondet_out,
+                            windowing: None,
+                            set_returning: None,
+                            udf_frame: None,
+                        };
+                        for item in &aj.items {
+                            let bound = bind_typed(&aj_scope, ctx, &item.expr)?;
+                            let DataType::Array(elem_ty) = bound.ty.base() else {
+                                return Err(Error::new(
+                                    ErrorCode::IllegalTypeOfArgument,
+                                    format!(
+                                        "ARRAY JOIN requires an Array expression, got {}",
+                                        bound.ty
+                                    ),
+                                ));
+                            };
+                            let elem_ty = elem_ty.as_ref().clone();
+                            let new_reg = cur_width + exprs.len();
+                            let col_collation = match &item.expr {
+                                Expr::Column { table, name, .. } => aj_scope
+                                    .try_resolve_column(table.as_deref(), name)?
+                                    .map(|rc| rc.collation)
+                                    .unwrap_or(Collation::Binary),
+                                _ => Collation::Binary,
+                            };
+
+                            if let Some(alias) = &item.alias {
+                                extra_cols.push(SynthCol {
+                                    name: alias.clone(),
+                                    collation: col_collation,
+                                    data_type: elem_ty,
+                                    hidden: false,
+                                    register: Some(new_reg),
+                                });
+                            } else if let Expr::Column { table, name, .. } = &item.expr
+                                && let Some(rc) =
+                                    aj_scope.try_resolve_column(table.as_deref(), name)?
+                            {
+                                pending_shadows.push((rc.reg, new_reg, elem_ty, rc.collation));
+                            } else {
+                                let name = output_column_name(&aj_scope, &item.expr);
+                                extra_cols.push(SynthCol {
+                                    name,
+                                    collation: col_collation,
+                                    data_type: elem_ty,
+                                    hidden: false,
+                                    register: Some(new_reg),
+                                });
+                            }
+                            exprs.push(bound.expr);
+                            array_types.push(bound.ty);
+                        }
+                    }
+
+                    for (orig_reg, new_reg, elem_ty, coll) in pending_shadows {
+                        for src in &mut sources {
+                            if src.shadow_register(orig_reg, new_reg, elem_ty.clone(), coll)? {
+                                break;
+                            }
+                        }
+                    }
+                    if !extra_cols.is_empty() {
+                        sources.push(Source::derived(String::new(), extra_cols, cur_width));
+                    }
+                    cur_width += exprs.len();
+                    from_node = PlanNode::Expand {
+                        input: Box::new(from_node),
+                        exprs,
+                        array_types,
+                        left: aj.left,
+                    };
+                }
+                (Some(from_node), cur_width)
+            } else {
+                let width = sources
+                    .iter()
+                    .map(|source| source.base() + source.width())
+                    .max()
+                    .unwrap_or(base_offset);
+                (None, width)
+            };
+
             // Correlated sources follow the outer-row prefix. The join executor adds
             // that prefix once, producing [outer ++ left ++ right]. Parenthesized
             // sub-joins at a nonzero base are rejected by `build_from` because their
             // local register space does not include this prefix.
 
-            let window_input_width = sources
-                .iter()
-                .map(|source| source.base() + source.width())
-                .max()
-                .unwrap_or(base_offset);
+            let window_input_width = next_reg;
             let mut scope = Scope {
                 sources: sources.as_slice(),
                 coalesced: coalesced.as_slice(),
@@ -941,12 +1124,16 @@ fn compile_core(
             };
 
             // WHERE predicate the leaf/join could not consume, applied here as a Filter.
-            let (mut node, residual) = build_from(ctx, &scope, from, base_offset, bound_where)?;
+            let (mut node, residual) = match node.take() {
+                Some(aj_node) => (aj_node, bound_where),
+                None => build_from(ctx, &scope, from, base_offset, bound_where)?,
+            };
             for (expr, array_type) in windowing.expansions.borrow().clone() {
                 node = PlanNode::Expand {
                     input: Box::new(node),
-                    expr,
-                    array_type,
+                    exprs: vec![expr],
+                    array_types: vec![array_type],
+                    left: false,
                 };
             }
             let where_expansion_count = windowing.expansions.borrow().len();
@@ -990,22 +1177,55 @@ fn compile_core(
                 udf_frame: None,
             };
 
-            let compiled = compile_result(ctx, &wscope, columns, group_by, having, order_by, node)?;
-            // Compound duplicate comparisons use binary equality for every output.
+            let distinct_on_exprs: &[Expr] = match distinct {
+                Distinct::On(exprs) => exprs.as_slice(),
+                _ => &[],
+            };
+            let limit_by_exprs: &[Expr] = limit_by.as_deref().map_or(&[], |lb| lb.by.as_slice());
+            let compiled = compile_result(
+                ctx,
+                &wscope,
+                columns,
+                group_by,
+                *group_by_modifiers,
+                having,
+                qualify,
+                distinct_on_exprs,
+                limit_by_exprs,
+                order_by,
+                node,
+            )?;
+            // Propagate column collations of outputs so UNION / INTERSECT / EXCEPT inherit them.
             if let Some(out) = col_collations_out {
-                *out.borrow_mut() = compiled.result_asts.iter().map(|_ast| None).collect();
+                let mut cols = Vec::with_capacity(compiled.result_asts.len());
+                for ast in &compiled.result_asts {
+                    let c = match ast {
+                        Some(expr) => {
+                            let c = crate::bind::scope::expr_collation(&wscope, expr)?;
+                            (!c.is_binary()).then_some(c)
+                        }
+                        None => None,
+                    };
+                    cols.push(c);
+                }
+                *out.borrow_mut() = cols;
             }
             let mut rel = assemble_output(
                 ctx,
                 &wscope,
-                *distinct,
+                distinct,
                 order_by,
+                interpolate.as_ref(),
+                limit_by.as_deref(),
                 limit.as_deref(),
                 compiled,
                 base_offset,
             )?;
 
             finalize_scan_columns(&mut rel.node, &sources);
+            if !shadowed_base_tables.is_empty() {
+                finalize_shadowed_scans(&mut rel.node, &shadowed_base_tables);
+            }
             if base_offset == 0
                 && sources.len() >= 3
                 && let Some(storage) = ctx.storage
@@ -1077,8 +1297,10 @@ pub(crate) fn finalize_scan_columns(node: &mut PlanNode, sources: &[Source]) {
             input,
             limit,
             offset,
+            tie_keys,
         } => {
             if offset.is_none()
+                && tie_keys.is_empty()
                 && let Some(RowBound::Known(RowCount::Head(rows))) = limit
             {
                 set_generated_block_size(input, *rows);
@@ -1126,6 +1348,10 @@ pub(crate) fn finalize_scan_columns(node: &mut PlanNode, sources: &[Source]) {
         | PlanNode::Distinct { input, .. }
         | PlanNode::Loop { input, .. }
         | PlanNode::Parallel { input } => finalize_scan_columns(input, sources),
+        PlanNode::DistinctOn(d) => finalize_scan_columns(&mut d.input, sources),
+        PlanNode::LimitBy(lb) => finalize_scan_columns(&mut lb.input, sources),
+        PlanNode::Fill(fill) => finalize_scan_columns(&mut fill.input, sources),
+        PlanNode::Unpivot(u) => finalize_scan_columns(&mut u.input, sources),
         PlanNode::Aggregate(a) => {
             finalize_scan_columns(&mut a.input, sources);
             if let [
@@ -1173,6 +1399,8 @@ pub(crate) fn finalize_scan_columns(node: &mut PlanNode, sources: &[Source]) {
                 && scan.vector.is_none()
                 && scan.text.is_none()
                 && scan.qbit.is_none()
+                && a.grouping_sets.is_empty()
+                && a.aggregates.iter().all(|call| call.order_by.is_empty())
                 && a.aggregates.iter().any(|call| {
                     !call.distinct
                         && ((call.func.is_row_count()
@@ -1259,12 +1487,68 @@ pub(crate) fn finalize_scan_columns(node: &mut PlanNode, sources: &[Source]) {
             finalize_scan_columns(&mut j.left, sources);
             finalize_scan_columns(&mut j.right, sources);
         }
+        PlanNode::LateralJoin(lj) => {
+            finalize_scan_columns(&mut lj.left, sources);
+        }
         PlanNode::SetOp(s) => {
             finalize_scan_columns(&mut s.left, sources);
             finalize_scan_columns(&mut s.right, sources);
         }
         // Other leaves read no base table through a sorting key; DML and DDL nodes are
         // finalized by their own compile.
+        _ => {}
+    }
+}
+
+/**
+ * Populate `scan.columns` for base-table scans whose [`Source::BaseTable`] was
+ * shadowed into a [`Source::Derived`] by an unaliased `ARRAY JOIN`, sharing the
+ * same [`ColumnUse`] tracker.
+ */
+fn finalize_shadowed_scans(
+    node: &mut PlanNode,
+    tables: &[(&coordinator_catalog::TableDef, std::rc::Rc<ColumnUse>)],
+) {
+    match node {
+        PlanNode::SeqScan(scan) => {
+            if let Some(id) = scan.source
+                && let Some((table, used)) = tables.iter().find(|(_, u)| u.id() == id)
+            {
+                scan.columns = used.columns(table);
+            }
+        }
+        PlanNode::SortingKeyScan(scan) => {
+            if let Some(id) = scan.source
+                && let Some((table, used)) = tables.iter().find(|(_, u)| u.id() == id)
+            {
+                scan.columns = used.columns(table);
+            }
+        }
+        PlanNode::Filter { input, .. }
+        | PlanNode::Expand { input, .. }
+        | PlanNode::Project { input, .. }
+        | PlanNode::Sort { input, .. }
+        | PlanNode::Limit { input, .. }
+        | PlanNode::Distinct { input, .. }
+        | PlanNode::Loop { input, .. }
+        | PlanNode::Parallel { input } => finalize_shadowed_scans(input, tables),
+        PlanNode::DistinctOn(d) => finalize_shadowed_scans(&mut d.input, tables),
+        PlanNode::LimitBy(lb) => finalize_shadowed_scans(&mut lb.input, tables),
+        PlanNode::Fill(fill) => finalize_shadowed_scans(&mut fill.input, tables),
+        PlanNode::Unpivot(u) => finalize_shadowed_scans(&mut u.input, tables),
+        PlanNode::Aggregate(a) => finalize_shadowed_scans(&mut a.input, tables),
+        PlanNode::Window(w) => finalize_shadowed_scans(&mut w.input, tables),
+        PlanNode::Join(j) => {
+            finalize_shadowed_scans(&mut j.left, tables);
+            finalize_shadowed_scans(&mut j.right, tables);
+        }
+        PlanNode::LateralJoin(lj) => {
+            finalize_shadowed_scans(&mut lj.left, tables);
+        }
+        PlanNode::SetOp(s) => {
+            finalize_shadowed_scans(&mut s.left, tables);
+            finalize_shadowed_scans(&mut s.right, tables);
+        }
         _ => {}
     }
 }
@@ -1284,11 +1568,14 @@ pub(crate) fn finalize_scan_columns(node: &mut PlanNode, sources: &[Source]) {
  * * `UNKNOWN_COLUMN` - an ORDER BY ordinal is out of range.
  * * Binder errors on ORDER BY terms and the LIMIT/OFFSET expressions propagate unchanged.
  */
+#[allow(clippy::too_many_arguments)]
 fn assemble_output(
     ctx: &mut PlanCtx,
     scope: &Scope,
-    distinct: Distinct,
+    distinct: &Distinct,
     order_by: &[OrderingTerm],
+    interpolate: Option<&InterpolateClause>,
+    limit_by: Option<&SqlLimitBy>,
     limit: Option<&Limit>,
     compiled: Compiled,
     base_offset: usize,
@@ -1301,10 +1588,18 @@ fn assemble_output(
         result_asts,
         is_agg,
         order_pre,
+        mut qualify,
+        distinct_on_pre,
+        limit_by_pre,
         mut window_results,
     } = compiled;
     let num_out = projections.len();
     let is_distinct = matches!(distinct, Distinct::Distinct);
+    let distinct_on_exprs: &[Expr] = match distinct {
+        Distinct::On(exprs) => exprs.as_slice(),
+        _ => &[],
+    };
+    let is_distinct_on = !distinct_on_exprs.is_empty();
 
     let mut keys: Vec<SortKey> = Vec::with_capacity(order_by.len());
     let mut sort_input_types = types.clone();
@@ -1346,10 +1641,13 @@ fn assemble_output(
         if out_idx.is_none() {
             sort_input_types.push(ty.clone());
         }
-        let collation = Collation::Binary;
         let source = match out_idx {
             Some(idx) => result_asts[idx].as_ref(),
             None => Some(&term.expr),
+        };
+        let collation = match source {
+            Some(expr) => crate::bind::scope::expr_collation(scope, expr)?,
+            None => Collation::Binary,
         };
         let built_tuple = match (&expr, source) {
             (EvalExpr::Column(col), Some(source)) => builds_tuple(source, &projections[*col]),
@@ -1367,9 +1665,136 @@ fn assemble_output(
         ));
     }
 
+    // Resolve `DISTINCT ON (expr, ...)` expressions against the projected row (reusing
+    // existing projections or appending hidden columns) and enforce the PostgreSQL
+    // initial-ORDER-BY prefix rule.
+    let mut distinct_on_keys: Vec<EvalExpr> = Vec::new();
+    let mut distinct_on_types: Vec<DataType> = Vec::new();
+    let mut distinct_on_collations: Vec<Collation> = Vec::new();
+    let mut distinct_on_sorted = false;
+    if is_distinct_on {
+        let mut raw_keys: Vec<(EvalExpr, DataType, Collation)> =
+            Vec::with_capacity(distinct_on_exprs.len());
+        for (i, expr) in distinct_on_exprs.iter().enumerate() {
+            let (col_expr, ty) = resolve_clause_key_expr(
+                ctx,
+                scope,
+                expr,
+                distinct_on_pre.as_deref().map(|v| &v[i]),
+                &result_asts,
+                &names,
+                &mut types,
+                &mut projections,
+                &mut sort_input_types,
+                &mut has_hidden,
+            )?;
+            let col_coll = crate::bind::scope::expr_collation(scope, expr)?;
+            if !raw_keys
+                .iter()
+                .any(|(existing, _, _)| same_expression(existing, &col_expr))
+            {
+                raw_keys.push((col_expr, ty, col_coll));
+            }
+        }
+        if !keys.is_empty() {
+            let prefix_len = keys.len().min(raw_keys.len());
+            let mut matched = vec![false; raw_keys.len()];
+            for sort_key in &keys[..prefix_len] {
+                let Some(pos) = raw_keys
+                    .iter()
+                    .enumerate()
+                    .find(|(idx, (d_expr, _, _))| {
+                        !matched[*idx] && same_expression(d_expr, &sort_key.expr)
+                    })
+                    .map(|(idx, _)| idx)
+                else {
+                    return Err(Error::new(
+                        ErrorCode::InvalidArgument,
+                        "SELECT DISTINCT ON expressions must match initial ORDER BY expressions",
+                    ));
+                };
+                matched[pos] = true;
+            }
+            // If `ORDER BY` specifies only a proper prefix of `DISTINCT ON`, append the
+            // remaining `DISTINCT ON` expressions to the sort order so equal key tuples
+            // arrive contiguously.
+            for (idx, (d_expr, d_ty, d_coll)) in raw_keys.iter().enumerate() {
+                if !matched[idx] {
+                    keys.push(SortKey {
+                        expr: d_expr.clone(),
+                        ty: d_ty.clone(),
+                        desc: false,
+                        nulls_first: None,
+                        collation: *d_coll,
+                    });
+                }
+            }
+            distinct_on_sorted = true;
+        }
+        for (d_expr, d_ty, d_coll) in raw_keys {
+            let collation = keys
+                .iter()
+                .find(|sk| same_expression(&sk.expr, &d_expr))
+                .map_or(d_coll, |sk| sk.collation);
+            distinct_on_keys.push(d_expr);
+            distinct_on_types.push(d_ty);
+            distinct_on_collations.push(collation);
+        }
+    }
+
+    // Resolve `LIMIT n [OFFSET m] BY expr, ...` key expressions (reusing existing
+    // projections or appending hidden columns).
+    let mut limit_by_keys: Vec<EvalExpr> = Vec::new();
+    let mut limit_by_types: Vec<DataType> = Vec::new();
+    let mut limit_by_collations: Vec<Collation> = Vec::new();
+    let mut limit_by_sorted = false;
+    if let Some(lb) = limit_by {
+        let mut lb_raw_collations: Vec<Collation> = Vec::with_capacity(lb.by.len());
+        for (i, expr) in lb.by.iter().enumerate() {
+            let (col_expr, ty) = resolve_clause_key_expr(
+                ctx,
+                scope,
+                expr,
+                limit_by_pre.as_deref().map(|v| &v[i]),
+                &result_asts,
+                &names,
+                &mut types,
+                &mut projections,
+                &mut sort_input_types,
+                &mut has_hidden,
+            )?;
+            let col_coll = crate::bind::scope::expr_collation(scope, expr)?;
+            if !limit_by_keys
+                .iter()
+                .any(|existing| same_expression(existing, &col_expr))
+            {
+                limit_by_keys.push(col_expr);
+                limit_by_types.push(ty);
+                lb_raw_collations.push(col_coll);
+            }
+        }
+        if !keys.is_empty() && keys.len() >= limit_by_keys.len() {
+            limit_by_sorted = limit_by_keys.iter().all(|k| {
+                keys[..limit_by_keys.len()]
+                    .iter()
+                    .any(|sk| same_expression(k, &sk.expr))
+            });
+        }
+        for (k, raw_coll) in limit_by_keys.iter().zip(lb_raw_collations) {
+            let collation = if limit_by_sorted {
+                keys.iter()
+                    .find(|sk| same_expression(&sk.expr, k))
+                    .map_or(raw_coll, |sk| sk.collation)
+            } else {
+                raw_coll
+            };
+            limit_by_collations.push(collation);
+        }
+    }
+
     // WHERE expansions precede filtering and windows; projection expansions follow them.
     // Relocate both provisional result families into that final row layout only after
-    // ORDER BY has discovered every window call and expansion.
+    // ORDER BY / DISTINCT ON / LIMIT BY have discovered every window call and expansion.
     if !is_agg {
         window_results = scope
             .windowing
@@ -1388,10 +1813,11 @@ fn assemble_output(
                 .map(|index| w.input_width + index)
                 .collect::<Vec<_>>()
         });
-        // Both projections and post-window `Expand` expressions (e.g., nested set-returning
-        // calls) run after `Window` appends its columns, so relocate both together.
+        // Both projections, QUALIFY, and post-window `Expand` expressions run after `Window`
+        // appends its columns, so relocate all of them together.
         for expr in projections
             .iter_mut()
+            .chain(qualify.iter_mut())
             .chain(projection_expansions.iter_mut().map(|(expr, _)| expr))
         {
             coordinator_expr::shift_columns(expr, &expansion_columns, window_count);
@@ -1403,6 +1829,7 @@ fn assemble_output(
             (input_width + expansion_count).wrapping_sub(crate::bind::Windowing::RESULT_BASE);
         for expr in projections
             .iter_mut()
+            .chain(qualify.iter_mut())
             .chain(projection_expansions.iter_mut().map(|(expr, _)| expr))
         {
             coordinator_expr::shift_columns(expr, &columns, amount);
@@ -1413,8 +1840,15 @@ fn assemble_output(
     for (expr, array_type) in projection_expansions {
         input = PlanNode::Expand {
             input: Box::new(input),
-            expr,
-            array_type,
+            exprs: vec![expr],
+            array_types: vec![array_type],
+            left: false,
+        };
+    }
+    if let Some(qualify_pred) = qualify {
+        input = PlanNode::Filter {
+            input: Box::new(input),
+            predicate: qualify_pred,
         };
     }
     let mut node = PlanNode::Project {
@@ -1423,9 +1857,16 @@ fn assemble_output(
         types: types.clone(),
     };
     if is_distinct {
-        // DISTINCT compares typed output tuples with binary string equality. Hidden
+        // DISTINCT inherits each output expression's column collation. Hidden
         // ORDER BY keys were rejected above, so the projection contains only outputs.
-        let column_collations = vec![Collation::Binary; names.len()];
+        let mut column_collations = Vec::with_capacity(names.len());
+        for ast in result_asts.iter().take(names.len()) {
+            let c = match ast {
+                Some(expr) => crate::bind::scope::expr_collation(scope, expr)?,
+                None => Collation::Binary,
+            };
+            column_collations.push(c);
+        }
         let column_types = types[..names.len()].to_vec();
         node = PlanNode::Distinct {
             input: Box::new(node),
@@ -1433,10 +1874,10 @@ fn assemble_output(
             column_collations,
         };
     }
-    // Plan the LIMIT/OFFSET once (if present), after the ORDER BY terms above and before
-    // the Sort/Limit nodes, keeping source order (ORDER BY, then LIMIT). They bind over
-    // this core's FROM scope, without the windowing or grouping context, so a column or
-    // an aggregate there is found and refused as not constant.
+    // Plan the LIMIT BY and LIMIT/OFFSET once (if present), after the ORDER BY terms above
+    // and before the Sort/Limit nodes, keeping source order. They bind over this core's FROM
+    // scope, without the windowing or grouping context, so a column or an aggregate there is
+    // found and refused as not constant.
     let limit_scope = Scope {
         sources: scope.sources,
         coalesced: scope.coalesced,
@@ -1449,24 +1890,83 @@ fn assemble_output(
         set_returning: None,
         udf_frame: None,
     };
-    let bound_limit = match limit {
-        Some(limit) => Some(plan_limit(ctx, &limit_scope, limit)?),
+    let bound_limit_by = match limit_by {
+        Some(lb) => {
+            let lb_lim = plan_row_bound(ctx, &limit_scope, &lb.limit, "LIMIT")?;
+            let lb_off = match &lb.offset {
+                Some(off) => Some(plan_row_bound(ctx, &limit_scope, off, "OFFSET")?),
+                None => None,
+            };
+            validate_non_negative_head_bound(&lb_lim, "LIMIT BY")?;
+            if let Some(off) = &lb_off {
+                validate_non_negative_head_bound(off, "LIMIT BY OFFSET")?;
+            }
+            Some((lb_lim, lb_off))
+        }
         None => None,
     };
+    let with_ties = limit.is_some_and(|l| l.with_ties);
+    if with_ties && keys.is_empty() {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            "WITH TIES requires an ORDER BY clause",
+        ));
+    }
+    let bound_limit = match limit {
+        Some(limit) => {
+            let (lim, off) = plan_limit(ctx, &limit_scope, limit)?;
+            if limit.with_ties {
+                if let Some(l) = &lim {
+                    validate_non_negative_head_bound(l, "WITH TIES")?;
+                }
+                if let Some(o) = &off {
+                    validate_non_negative_head_bound(o, "WITH TIES OFFSET")?;
+                }
+            }
+            Some((lim, off))
+        }
+        None => None,
+    };
+    let has_with_fill = order_by.iter().any(|t| t.with_fill.is_some());
+    if !has_with_fill && interpolate.is_some() {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            "INTERPOLATE requires ORDER BY ... WITH FILL",
+        ));
+    }
+    let fill_plan = if has_with_fill {
+        Some(compile_fill(
+            ctx,
+            &limit_scope,
+            order_by,
+            &keys,
+            interpolate,
+            &names,
+            &types,
+            num_out,
+        )?)
+    } else {
+        None
+    };
+
     let mut final_projection = None;
     if !keys.is_empty() {
-        // Give the sort the retention bound when the clauses take known first rows: it
-        // then keeps only the first `offset + limit` rows (a bounded top-k) instead of the
-        // whole input, byte-identically to the full-sort-then-Limit below. The Limit
-        // node still does the real skip/take. Any intervening hidden-column drop
-        // Project (below) is row-preserving 1:1, so the sort remains the one this
-        // Limit directly bounds.
-        let limit = bound_limit
-            .as_ref()
-            .and_then(|(limit, offset)| sort_limit_from(limit.as_ref(), offset.as_ref()));
-        if limit.is_some()
+        // Give the sort the retention bound when no row-filtering or row-generating
+        // operator (`WITH FILL`, `DISTINCT ON`, `LIMIT BY`) sits between Sort and Limit.
+        let sort_limit = if !has_with_fill && !is_distinct_on && limit_by.is_none() {
+            bound_limit.as_ref().and_then(|(limit, offset)| {
+                sort_limit_from(limit.as_ref(), offset.as_ref(), with_ties)
+            })
+        } else {
+            None
+        };
+        if sort_limit.is_some()
+            && !with_ties
+            && !has_with_fill
             && is_agg
             && !is_distinct
+            && !is_distinct_on
+            && limit_by.is_none()
             && !has_hidden
             && let PlanNode::Project { exprs, input, .. } = &mut node
         {
@@ -1476,15 +1976,15 @@ fn assemble_output(
                 && !key.desc
                 && let EvalExpr::Column(index) = key.expr
                 && matches!(exprs.get(index), Some(EvalExpr::Column(0)))
+                && aggregate.grouping_sets.is_empty()
                 && aggregate.group_types == [DataType::UInt64]
                 && aggregate.having.is_none()
                 && exprs.iter().all(|expr| matches!(expr, EvalExpr::Column(_)))
-                && aggregate
-                    .aggregates
-                    .iter()
-                    .all(|call| !call.distinct && call.bound.kernel.can_skip_group())
+                && aggregate.aggregates.iter().all(|call| {
+                    !call.distinct && call.order_by.is_empty() && call.bound.kernel.can_skip_group()
+                })
             {
-                aggregate.key_limit = limit
+                aggregate.key_limit = sort_limit
                     .as_ref()
                     .and_then(|bound| usize::try_from(bound.retain).ok())
                     .filter(|&n| n != 0);
@@ -1492,26 +1992,77 @@ fn assemble_output(
         }
         node = PlanNode::Sort {
             input: Box::new(node),
-            input_types: sort_input_types,
+            input_types: sort_input_types.clone(),
             keys: keys.clone(),
-            limit,
+            limit: sort_limit,
         };
     }
-    if has_hidden {
-        // Drop the hidden ORDER BY columns, leaving only the SELECT outputs.
+    if let Some((fill_keys, interpolations)) = fill_plan {
+        node = PlanNode::Fill(Fill {
+            input: Box::new(node),
+            input_types: sort_input_types.clone(),
+            keys: fill_keys,
+            interpolations,
+        });
+    }
+    if is_distinct_on {
+        node = PlanNode::DistinctOn(DistinctOn {
+            input: Box::new(node),
+            input_types: sort_input_types.clone(),
+            keys: distinct_on_keys,
+            key_types: distinct_on_types,
+            key_collations: distinct_on_collations,
+            sorted: distinct_on_sorted,
+        });
+    }
+    if let Some((lb_lim, lb_off)) = bound_limit_by {
+        node = PlanNode::LimitBy(LimitBy {
+            input: Box::new(node),
+            input_types: sort_input_types,
+            limit: lb_lim,
+            offset: lb_off,
+            keys: limit_by_keys,
+            key_types: limit_by_types,
+            key_collations: limit_by_collations,
+            sorted: limit_by_sorted,
+        });
+    }
+    let tie_keys = if with_ties { keys } else { Vec::new() };
+    if with_ties && has_hidden {
+        // Evaluate `WITH TIES` before dropping hidden `ORDER BY` columns so `tie_keys`
+        // address the exact same registers as the preceding `Sort`.
+        if let Some((limit, offset)) = bound_limit {
+            node = PlanNode::Limit {
+                input: Box::new(node),
+                limit,
+                offset,
+                tie_keys,
+            };
+        }
         let keep = (0..num_out).map(EvalExpr::Column).collect();
         node = PlanNode::Project {
             input: Box::new(node),
             exprs: keep,
             types: types[..num_out].to_vec(),
         };
-    }
-    if let Some((limit, offset)) = bound_limit {
-        node = PlanNode::Limit {
-            input: Box::new(node),
-            limit,
-            offset,
-        };
+    } else {
+        if has_hidden {
+            // Drop hidden ORDER BY / DISTINCT ON / LIMIT BY columns, leaving only outputs.
+            let keep = (0..num_out).map(EvalExpr::Column).collect();
+            node = PlanNode::Project {
+                input: Box::new(node),
+                exprs: keep,
+                types: types[..num_out].to_vec(),
+            };
+        }
+        if let Some((limit, offset)) = bound_limit {
+            node = PlanNode::Limit {
+                input: Box::new(node),
+                limit,
+                offset,
+                tie_keys,
+            };
+        }
     }
     if let Some(exprs) = final_projection {
         node = PlanNode::Project {
@@ -1525,6 +2076,315 @@ fn assemble_output(
     }
     types.truncate(num_out);
     Ok(Relation { node, names, types })
+}
+
+/** Reject negative or fractional row bounds for clauses that only accept non-negative integers. */
+fn validate_non_negative_head_bound(bound: &RowBound, clause: &str) -> Result<()> {
+    if matches!(
+        bound,
+        RowBound::Known(RowCount::Tail(_) | RowCount::Fraction(_))
+    ) {
+        return Err(Error::new(
+            ErrorCode::UnsupportedFeature,
+            format!("{clause} is only supported with non-negative integer counts"),
+        ));
+    }
+    Ok(())
+}
+
+/**
+ * Compile `ORDER BY ... WITH FILL [FROM ...] [TO ...] [STEP ...] [STALENESS ...]`
+ * and optional `INTERPOLATE [ ( col [AS expr | AS LOCF], ... ) ]` into the
+ * [`FillKey`] and [`FillInterpolate`] vectors carried by [`PlanNode::Fill`].
+ *
+ * # Errors
+ *
+ * * `ILLEGAL_TYPE_OF_ARGUMENT` — a `WITH FILL` column is not numeric or temporal, or a
+ *   `STEP`/`STALENESS` type cannot be added to the fill column's type.
+ * * `INVALID_ARGUMENT` — non-constant `FROM`/`TO`/`STEP`/`STALENESS`, duplicate
+ *   `INTERPOLATE` target, or attempting to interpolate a `WITH FILL` key column.
+ * * `UNKNOWN_COLUMN` — an `INTERPOLATE` target does not match any output column.
+ */
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn compile_fill(
+    ctx: &mut PlanCtx,
+    limit_scope: &Scope,
+    order_by: &[OrderingTerm],
+    sort_keys: &[SortKey],
+    interpolate: Option<&InterpolateClause>,
+    names: &[String],
+    types: &[DataType],
+    num_out: usize,
+) -> Result<(Vec<FillKey>, Vec<(usize, FillInterpolate)>)> {
+    let mut fill_keys = Vec::with_capacity(order_by.len());
+    let mut all_key_regs = std::collections::HashSet::with_capacity(order_by.len());
+    let mut fill_key_regs = std::collections::HashSet::new();
+
+    for (term, sk) in order_by.iter().zip(sort_keys) {
+        let EvalExpr::Column(reg) = sk.expr else {
+            return Err(Error::internal(
+                "ORDER BY key must resolve to a column register",
+            ));
+        };
+        all_key_regs.insert(reg);
+        let fill = match &term.with_fill {
+            None => None,
+            Some(wf) => {
+                fill_key_regs.insert(reg);
+                let base = sk
+                    .ty
+                    .storage_type()
+                    .remove_low_cardinality_recursive()
+                    .remove_nullable()
+                    .clone();
+                if !(base.is_integer() || base.is_float() || base.is_date_or_date_time()) {
+                    return Err(Error::new(
+                        ErrorCode::IllegalTypeOfArgument,
+                        format!("WITH FILL is not supported for column of type {}", sk.ty),
+                    ));
+                }
+                let bind_bound = |ctx: &mut PlanCtx, e: &Expr, label: &str| -> Result<EvalExpr> {
+                    let b = bind_typed(limit_scope, ctx, e)?;
+                    if !limit_expr_is_constant(ctx, &b.expr) {
+                        return Err(Error::new(
+                            ErrorCode::InvalidArgument,
+                            format!("WITH FILL {label} expression must be constant"),
+                        ));
+                    }
+                    let src_ty = b.ty.storage_type().remove_low_cardinality_recursive();
+                    if src_ty.remove_nullable() == &base && !src_ty.is_nullable() {
+                        Ok(b.expr)
+                    } else {
+                        let caster = Caster::new(&src_ty, &base, CastMode::Cast)?;
+                        Ok(EvalExpr::Cast {
+                            operand: Box::new(b.expr),
+                            caster: Arc::new(caster),
+                        })
+                    }
+                };
+                let from = wf
+                    .from
+                    .as_ref()
+                    .map(|e| bind_bound(ctx, e, "FROM"))
+                    .transpose()?;
+                let to = wf
+                    .to
+                    .as_ref()
+                    .map(|e| bind_bound(ctx, e, "TO"))
+                    .transpose()?;
+
+                let bind_delta =
+                    |ctx: &mut PlanCtx, e: &Expr, label: &str| -> Result<(EvalExpr, DataType)> {
+                        let b = bind_typed(limit_scope, ctx, e)?;
+                        if !limit_expr_is_constant(ctx, &b.expr) {
+                            return Err(Error::new(
+                                ErrorCode::InvalidArgument,
+                                format!("WITH FILL {label} expression must be constant"),
+                            ));
+                        }
+                        let delta_ty =
+                            b.ty.storage_type()
+                                .remove_low_cardinality_recursive()
+                                .remove_nullable()
+                                .clone();
+                        let valid_delta = if base.is_date_or_date_time() {
+                            matches!(delta_ty, DataType::Interval(_))
+                                || delta_ty.is_integer()
+                                || delta_ty.is_float()
+                        } else {
+                            delta_ty.is_integer() || delta_ty.is_float()
+                        };
+                        if !valid_delta {
+                            return Err(Error::new(
+                                ErrorCode::IllegalTypeOfArgument,
+                                format!(
+                                    "WITH FILL {label} of type {} is incompatible with key type {}",
+                                    b.ty, sk.ty
+                                ),
+                            ));
+                        }
+                        // Verify at bind time that `base + delta_ty` is supported.
+                        ArithKernel::new(ArithmeticOp::Plus, &base, &delta_ty)?;
+                        Ok((b.expr, delta_ty))
+                    };
+
+                let (step, step_type) = match &wf.step {
+                    Some(e) => bind_delta(ctx, e, "STEP")?,
+                    None => default_fill_step(&base, sk.desc),
+                };
+                let (staleness, staleness_type) = match &wf.staleness {
+                    Some(e) => {
+                        let (expr, ty) = bind_delta(ctx, e, "STALENESS")?;
+                        (Some(expr), Some(ty))
+                    }
+                    None => (None, None),
+                };
+                Some(FillSpec {
+                    from,
+                    to,
+                    step,
+                    step_type,
+                    staleness,
+                    staleness_type,
+                })
+            }
+        };
+        fill_keys.push(FillKey {
+            column: reg,
+            ty: sk.ty.clone(),
+            collation: sk.collation,
+            desc: sk.desc,
+            fill,
+        });
+    }
+
+    let mut interpolations = Vec::new();
+    if let Some(interp) = interpolate {
+        match interp {
+            InterpolateClause::All => {
+                for reg in 0..num_out {
+                    if !all_key_regs.contains(&reg) {
+                        interpolations.push((reg, FillInterpolate::PrevRow));
+                    }
+                }
+            }
+            InterpolateClause::Columns(items) => {
+                let synth_cols: Vec<SynthCol> = (0..num_out)
+                    .map(|idx| SynthCol {
+                        name: names[idx].clone(),
+                        collation: Collation::Binary,
+                        data_type: types[idx].clone(),
+                        hidden: false,
+                        register: Some(idx),
+                    })
+                    .collect();
+                let interp_sources = [Source::derived(String::new(), synth_cols, 0)];
+                let interp_scope = Scope {
+                    sources: &interp_sources,
+                    coalesced: &[],
+                    parent: None,
+                    grouping: None,
+                    saw_correlated: None,
+                    correlated_cols: None,
+                    nondeterministic: None,
+                    windowing: None,
+                    set_returning: None,
+                    udf_frame: None,
+                };
+                let mut seen_targets = std::collections::HashSet::with_capacity(items.len());
+                for item in items {
+                    let Some(reg) = names[..num_out]
+                        .iter()
+                        .position(|n| n.eq_ignore_ascii_case(&item.column))
+                    else {
+                        return Err(Error::new(
+                            ErrorCode::UnknownColumn,
+                            format!("unknown column '{}' in INTERPOLATE clause", item.column),
+                        ));
+                    };
+                    if fill_key_regs.contains(&reg) {
+                        return Err(Error::new(
+                            ErrorCode::InvalidArgument,
+                            format!(
+                                "cannot INTERPOLATE column '{}' because it has WITH FILL",
+                                item.column
+                            ),
+                        ));
+                    }
+                    if !seen_targets.insert(reg) {
+                        return Err(Error::new(
+                            ErrorCode::InvalidArgument,
+                            format!("duplicate column '{}' in INTERPOLATE clause", item.column),
+                        ));
+                    }
+                    let rule = match &item.value {
+                        None => FillInterpolate::PrevRow,
+                        Some(InterpolateValue::Locf) => FillInterpolate::Locf,
+                        Some(InterpolateValue::Expr(expr)) => {
+                            let bound = bind_typed(&interp_scope, ctx, expr)?;
+                            let target_ty = &types[reg];
+                            let final_expr = if &bound.ty == target_ty {
+                                bound.expr
+                            } else {
+                                let caster = Caster::new(&bound.ty, target_ty, CastMode::Cast)?;
+                                EvalExpr::Cast {
+                                    operand: Box::new(bound.expr),
+                                    caster: Arc::new(caster),
+                                }
+                            };
+                            FillInterpolate::Expr(final_expr)
+                        }
+                    };
+                    interpolations.push((reg, rule));
+                }
+            }
+        }
+    }
+
+    Ok((fill_keys, interpolations))
+}
+
+/** Default `WITH FILL` step for `base` in sort direction `desc` (`+1`/`-1` or `1 DAY`/`1 SECOND`). */
+fn default_fill_step(base: &DataType, desc: bool) -> (EvalExpr, DataType) {
+    let dir = if desc { -1i64 } else { 1i64 };
+    match base {
+        DataType::Date | DataType::Date32 => (
+            EvalExpr::Literal(Value::Int64(dir)),
+            DataType::Interval(IntervalKind::Day),
+        ),
+        DataType::DateTime(_) | DataType::DateTime64(_, _) => (
+            EvalExpr::Literal(Value::Int64(dir)),
+            DataType::Interval(IntervalKind::Second),
+        ),
+        ty if ty.is_float() => (
+            EvalExpr::Literal(Value::Float64(dir as f64)),
+            DataType::Float64,
+        ),
+        _ => (EvalExpr::Literal(Value::Int64(dir)), DataType::Int64),
+    }
+}
+
+/**
+ * Resolve one `DISTINCT ON` or `LIMIT BY` key expression to a register of the projected
+ * row, reusing an existing output/hidden projection when possible or appending a hidden one.
+ */
+#[allow(clippy::too_many_arguments)]
+fn resolve_clause_key_expr(
+    ctx: &mut PlanCtx,
+    scope: &Scope,
+    expr: &Expr,
+    pre_resolved: Option<&OrderResolved>,
+    result_asts: &[Option<Expr>],
+    names: &[String],
+    types: &mut Vec<DataType>,
+    projections: &mut Vec<EvalExpr>,
+    sort_input_types: &mut Vec<DataType>,
+    has_hidden: &mut bool,
+) -> Result<(EvalExpr, DataType)> {
+    let bound = match pre_resolved {
+        Some(OrderResolved::Output(idx)) => {
+            return Ok((EvalExpr::Column(*idx), types[*idx].clone()));
+        }
+        Some(OrderResolved::Hidden(bound)) => bound.clone(),
+        None => {
+            if let Some(idx) = match_output_expr(expr, result_asts, names) {
+                return Ok((EvalExpr::Column(idx), types[idx].clone()));
+            }
+            bind_typed(scope, ctx, expr)?
+        }
+    };
+    if let Some(existing) = projections
+        .iter()
+        .position(|p| same_expression(p, &bound.expr))
+    {
+        return Ok((EvalExpr::Column(existing), types[existing].clone()));
+    }
+    let idx = projections.len();
+    projections.push(bound.expr);
+    types.push(bound.ty.clone());
+    sort_input_types.push(bound.ty.clone());
+    *has_hidden = true;
+    Ok((EvalExpr::Column(idx), bound.ty))
 }
 
 /** Sorting elements of an already materialized numeric array is total and preserves
@@ -1561,6 +2421,7 @@ fn defer_array_order(exprs: &mut [EvalExpr], keys: &[SortKey]) -> Option<Vec<Eva
     projection
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_order_term(
     ctx: &mut PlanCtx,
     scope: &Scope,
@@ -1600,12 +2461,12 @@ fn apply_values_tail(
     order_by: &[OrderingTerm],
     limit: Option<&Limit>,
 ) -> Result<PlanNode> {
+    let mut sort_keys = Vec::with_capacity(order_by.len());
     if !order_by.is_empty() {
-        let mut keys = Vec::with_capacity(order_by.len());
         for term in order_by {
             let idx = resolve_values_order_term(term, names)?;
             // String keys sort bytewise unless this ORDER BY term names a locale.
-            keys.push(term_sort_key(
+            sort_keys.push(term_sort_key(
                 term,
                 EvalExpr::Column(idx),
                 types[idx].clone(),
@@ -1618,12 +2479,23 @@ fn apply_values_tail(
         node = PlanNode::Sort {
             input: Box::new(node),
             input_types: types.to_vec(),
-            keys,
+            keys: sort_keys.clone(),
             limit: None,
         };
     }
     if let Some(limit) = limit {
-        node = build_limit(ctx, node, limit)?;
+        if limit.with_ties && sort_keys.is_empty() {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "WITH TIES requires an ORDER BY clause",
+            ));
+        }
+        let tie_keys = if limit.with_ties {
+            sort_keys
+        } else {
+            Vec::new()
+        };
+        node = build_limit(ctx, node, limit, tie_keys)?;
     }
     Ok(node)
 }
@@ -1652,10 +2524,9 @@ fn resolve_values_order_term(term: &OrderingTerm, names: &[String]) -> Result<us
         name,
         ..
     } = &term.expr
+        && let Some(idx) = names.iter().position(|n| n.eq_ignore_ascii_case(name))
     {
-        if let Some(idx) = names.iter().position(|n| n.eq_ignore_ascii_case(name)) {
-            return Ok(idx);
-        }
+        return Ok(idx);
     }
     Err(Error::new(
         ErrorCode::UnknownColumn,
@@ -1671,12 +2542,26 @@ fn resolve_values_order_term(term: &OrderingTerm, names: &[String]) -> Result<us
  *
  * Same as [`plan_limit`].
  */
-pub(crate) fn build_limit(ctx: &mut PlanCtx, node: PlanNode, limit: &Limit) -> Result<PlanNode> {
-    let (limit, offset) = plan_limit(ctx, &Scope::empty(), limit)?;
+pub(crate) fn build_limit(
+    ctx: &mut PlanCtx,
+    node: PlanNode,
+    limit: &Limit,
+    tie_keys: Vec<SortKey>,
+) -> Result<PlanNode> {
+    let (lim, offset) = plan_limit(ctx, &Scope::empty(), limit)?;
+    if limit.with_ties {
+        if let Some(l) = &lim {
+            validate_non_negative_head_bound(l, "WITH TIES")?;
+        }
+        if let Some(o) = &offset {
+            validate_non_negative_head_bound(o, "WITH TIES OFFSET")?;
+        }
+    }
     Ok(PlanNode::Limit {
         input: Box::new(node),
-        limit,
+        limit: lim,
         offset,
+        tie_keys,
     })
 }
 
@@ -1784,6 +2669,7 @@ fn plan_row_bound(
 pub(crate) fn sort_limit_from(
     limit: Option<&RowBound>,
     offset: Option<&RowBound>,
+    with_ties: bool,
 ) -> Option<SortLimit> {
     let Some(RowBound::Known(RowCount::Head(n))) = limit else {
         return None;
@@ -1795,6 +2681,7 @@ pub(crate) fn sort_limit_from(
     };
     Some(SortLimit {
         retain: n.saturating_add(m),
+        with_ties,
     })
 }
 
@@ -1852,16 +2739,16 @@ pub(crate) fn limit_expr_is_constant(ctx: &PlanCtx, e: &EvalExpr) -> bool {
             else_expr,
             ..
         } => {
-            operand.as_deref().map_or(true, constant)
+            operand.as_deref().is_none_or(constant)
                 && whens.iter().all(|w| constant(&w.when) && constant(&w.then))
-                && else_expr.as_deref().map_or(true, constant)
+                && else_expr.as_deref().is_none_or(constant)
         }
         E::Like {
             subject,
             pattern,
             escape,
             ..
-        } => constant(subject) && constant(pattern) && escape.as_deref().map_or(true, constant),
+        } => constant(subject) && constant(pattern) && escape.as_deref().is_none_or(constant),
         E::InSubquery { subject, id, .. } => constant(subject) && uncorrelated(id),
         E::InSubqueryRow { subjects, id, .. } => subjects.iter().all(constant) && uncorrelated(id),
         E::Exists { id, .. } | E::ScalarSubquery(id) => uncorrelated(id),
@@ -2852,12 +3739,12 @@ mod tests {
         // provisional window register into the post-window slot (column 2 for `t(id, b)`).
         let p = plan("SELECT array_expand_rows([row_number() OVER ()]) FROM t");
         assert_eq!(reg(&project_exprs(&p.root)[0]), 3);
-        let PlanNode::Expand { expr, input, .. } = project_input(&p.root) else {
+        let PlanNode::Expand { exprs, input, .. } = project_input(&p.root) else {
             panic!("expected Expand under Project, got {:?}", p.root);
         };
         assert!(matches!(input.as_ref(), PlanNode::Window(_)));
-        let EvalExpr::Array(items) = expr else {
-            panic!("expected Array expansion input, got {expr:?}");
+        let EvalExpr::Array(items) = &exprs[0] else {
+            panic!("expected Array expansion input, got {:?}", exprs[0]);
         };
         assert_eq!(reg(&items[0]), 2, "window result relocated to col 2");
 
@@ -2870,7 +3757,7 @@ mod tests {
         assert_eq!(reg(&proj[0]), 2, "row_number at col 2");
         assert_eq!(reg(&proj[1]), 4, "outer expansion at col 4");
         let PlanNode::Expand {
-            expr: outer_expr,
+            exprs: outer_exprs,
             input: inner_node,
             ..
         } = project_input(&p.root)
@@ -2878,7 +3765,7 @@ mod tests {
             panic!("expected outer Expand under Project, got {:?}", p.root);
         };
         assert_eq!(
-            reg(outer_expr),
+            reg(&outer_exprs[0]),
             3,
             "outer Expand reads inner Expand at col 3 (shifted past window col 2)"
         );

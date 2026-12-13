@@ -95,8 +95,8 @@ pub(crate) struct PendingWrite {
 
 #[derive(Clone)]
 pub(crate) struct RowId {
-    block: u64,
-    row: u64,
+    pub(crate) block: u64,
+    pub(crate) row: u64,
 }
 
 impl PartialEq for RowId {
@@ -179,6 +179,70 @@ impl TableIndex {
         }
         Ok(Arc::new(index))
     }
+
+    /**
+     * Probe this index for a live row matching `key` on the `UNIQUE` constraint whose column set
+     * equals `columns` (in any order). Returns `Ok(None)` if any key cell is `NULL` or no
+     * matching constraint/row exists.
+     */
+    pub(crate) fn probe_unique(
+        &self,
+        def: &TableDef,
+        columns: &[usize],
+        key: &[Value],
+    ) -> Option<RowId> {
+        if columns.len() != key.len() || key.iter().any(Value::is_null) {
+            return None;
+        }
+        for (pos, unique) in def.constraints.uniques.iter().enumerate() {
+            if unique.columns.len() != columns.len() {
+                continue;
+            }
+            let mut ordered = Vec::with_capacity(columns.len());
+            let mut all_found = true;
+            for &ucol in &unique.columns {
+                if let Some(idx) = columns.iter().position(|&c| c == ucol) {
+                    ordered.push(key[idx].clone());
+                } else {
+                    all_found = false;
+                    break;
+                }
+            }
+            if !all_found {
+                continue;
+            }
+            return self.unique.get(pos).and_then(|m| m.get(&ordered)).cloned();
+        }
+        None
+    }
+}
+
+/**
+ * Read one complete logical row addressed by `id` from `version` using `def`'s schema.
+ *
+ * Returns `Ok(None)` if the block is missing or the row is already marked deleted.
+ */
+pub(crate) fn read_row_by_id(
+    def: &TableDef,
+    version: &Version,
+    id: &RowId,
+) -> Result<Option<Vec<Value>>> {
+    let Some(block) = version.blocks.get(id.block) else {
+        return Ok(None);
+    };
+    if id.row >= block.block.rows || block.is_removed(id.row) {
+        return Ok(None);
+    }
+    let mut row = vec![Value::Null; def.columns.len()];
+    for (pos, col) in def.columns.iter().enumerate() {
+        if !def.stores_column(pos) {
+            continue;
+        }
+        let source =
+            crate::columns::ColumnSource::of(&block.block.schema, &col.name, &col.data_type)?;
+        row[pos] = source.value(&block.block.columns, id.row as usize)?;
+    }
+    Ok(Some(row))
 }
 
 fn row_key(def: &TableDef, block: &BlockRef, row: u64, columns: &[usize]) -> Result<Option<Key>> {

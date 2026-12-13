@@ -1,9 +1,10 @@
 use coordinator_catalog::TableDef;
 use coordinator_expr::EvalExpr;
 use coordinator_functions::FunctionRegistry;
-use coordinator_sql::{Expr, InsertSource};
+use coordinator_sql::{Expr, IdentityKind, InsertOverriding, InsertSource};
 use coordinator_types::{
-    CastMode, DataType, Error, ErrorCode, Result, TextStyle, Value, read_text, write_text,
+    CastMode, DataType, DatabaseId, Error, ErrorCode, Result, TextStyle, Value, read_text,
+    write_text,
 };
 
 use crate::bind::operators::{cast_with, check_states};
@@ -16,8 +17,8 @@ use crate::compile::generated::{
 };
 use crate::compile::select::compile_select_with_parent;
 use crate::compile::values::bind_values_rows;
-use crate::plan::{Insert, PlanNode, RowFill};
-use crate::plan_ctx::PlanCtx;
+use crate::plan::{Insert, MaterializedViewPlan, PlanNode, RowFill};
+use crate::plan_ctx::{InsertedBatchOverride, MAX_MV_DEPTH, PlanCtx};
 
 /**
  * Plan an INSERT, converting each source cell to its destination type.
@@ -68,6 +69,18 @@ pub fn compile_insert_with_parent(
             format!("Cannot insert into view {}", stmt.table.name),
         ));
     }
+    if catalog
+        .materialized_view_in(db, &stmt.table.name)?
+        .is_some()
+    {
+        return Err(Error::new(
+            ErrorCode::UnsupportedFeature,
+            format!(
+                "Cannot insert directly into materialized view {}",
+                stmt.table.name
+            ),
+        ));
+    }
     let td = catalog.table_in(db, &stmt.table.name)?.ok_or_else(|| {
         Error::new(
             ErrorCode::UnknownTable,
@@ -88,13 +101,35 @@ pub fn compile_insert_with_parent(
         .map(|with| register_with(ctx, with))
         .transpose()?;
     let mut nested_fills = Vec::new();
-    let defaults = bind_defaults(ctx, td)?;
+    let defaults = bind_defaults(ctx, db, td)?;
     let mut missing_nulls = matches!(
         &stmt.source,
         InsertSource::SelectWithFormat(_, format) if format.eq_ignore_ascii_case("protobuf")
     );
     let mut missing = vec![false; n];
+    let mut override_user_cols = vec![false; n];
     let (source, source_width, columns) = match &stmt.source {
+        InsertSource::DefaultValues => {
+            if stmt.columns.is_some() {
+                return Err(Error::new(
+                    ErrorCode::SyntaxError,
+                    "DEFAULT VALUES cannot be used with a column list",
+                ));
+            }
+            let mut cols = Vec::new();
+            let mut node = PlanNode::Values {
+                rows: vec![Vec::new()],
+            };
+            nested_fills = compile_nested_fills(td, &cols);
+            let (idxs, exprs) = default_injections(td, &defaults, &cols);
+            let mut width = 0usize;
+            if !idxs.is_empty() {
+                append_values_row_defaults(&mut node, &exprs)?;
+                width += idxs.len();
+                cols.extend(idxs);
+            }
+            (node, width, Some(cols))
+        }
         InsertSource::Values(rows) => {
             let mut columns = resolve_target_columns(&stmt.columns, td, &table)?;
             let mut width = values_width(rows)?;
@@ -106,21 +141,66 @@ pub fn compile_insert_with_parent(
             if columns.is_none() && has_generated {
                 columns = Some(positional_insertable_columns(td));
             }
-            // Each cell is converted to ITS target column's type (not to a common type of
-            // the VALUES column first), as a value written to that column.
-            let (bound, _) = bind_values_rows(ctx, rows, parent)?;
+            check_identity_values_override(
+                td,
+                columns.as_deref(),
+                width,
+                rows,
+                stmt.overriding,
+                &mut override_user_cols,
+            )?;
             let targets = write_targets(td, &defaults, columns.as_deref(), width, &[]);
             let registry = ctx.registry;
-            let rows = bound
-                .into_iter()
-                .map(|row| {
-                    row.into_iter()
-                        .zip(&targets)
-                        .map(|(cell, t)| write_values_cell(registry, cell, t))
-                        .collect()
-                })
-                .collect::<Result<Vec<Vec<EvalExpr>>>>()?;
-            let mut node = PlanNode::Values { rows };
+            let has_default_cell = rows
+                .iter()
+                .any(|row| row.iter().any(|cell| matches!(cell, Expr::Default)));
+            let eval_rows = if !has_default_cell {
+                let (bound, _) = bind_values_rows(ctx, rows, parent)?;
+                bound
+                    .into_iter()
+                    .map(|row| {
+                        row.into_iter()
+                            .zip(&targets)
+                            .map(|(cell, t)| write_values_cell(registry, cell, t))
+                            .collect()
+                    })
+                    .collect::<Result<Vec<Vec<EvalExpr>>>>()?
+            } else {
+                let mut eval_rows = Vec::with_capacity(rows.len());
+                if !rows.is_empty() {
+                    for k in 0..width {
+                        let target_col = columns.as_ref().map_or(k, |c| c[k]);
+                        if matches!(&defaults[target_col], Some(BoundDefault::Row(_)))
+                            && td.columns[target_col].identity.is_none()
+                            && rows.iter().all(|r| matches!(r[k], Expr::Default))
+                        {
+                            override_user_cols[target_col] = true;
+                        }
+                    }
+                }
+                for row in rows {
+                    let mut eval_row = Vec::with_capacity(width);
+                    for (k, cell_expr) in row.iter().enumerate() {
+                        let target_col = columns.as_ref().map_or(k, |c| c[k]);
+                        if matches!(cell_expr, Expr::Default) {
+                            eval_row.push(bind_values_default_cell(
+                                td,
+                                &defaults,
+                                target_col,
+                                override_user_cols[target_col],
+                            ));
+                        } else {
+                            let one = [vec![cell_expr.clone()]];
+                            let (mut single, _) = bind_values_rows(ctx, &one, parent)?;
+                            let bound = single.remove(0).remove(0);
+                            eval_row.push(write_values_cell(registry, bound, &targets[k])?);
+                        }
+                    }
+                    eval_rows.push(eval_row);
+                }
+                eval_rows
+            };
+            let mut node = PlanNode::Values { rows: eval_rows };
             // A positional insert (`columns == None`) supplies every column, so nothing
             // is omitted; only an explicit list can leave a column to its default.
             if let Some(cols) = columns.as_mut() {
@@ -158,6 +238,13 @@ pub fn compile_insert_with_parent(
             if columns.is_none() && has_generated {
                 columns = Some(positional_insertable_columns(td));
             }
+            check_identity_select_override(
+                td,
+                columns.as_deref(),
+                width,
+                stmt.overriding,
+                &mut override_user_cols,
+            )?;
             // The source is a SELECT tree: a Project over it converts each output column
             // to its target column's type, then appends the defaults of the omitted
             // columns (see the VALUES arm). With nothing to convert or append, the SELECT
@@ -222,7 +309,100 @@ pub fn compile_insert_with_parent(
 
     let checks = compile_checks(ctx, td)?;
     let nested = compile_nested_sizes(td, None);
-    let fills = row_fills(ctx, td, &defaults, columns.as_deref(), &checks, &missing)?;
+    let (returning, result_columns, result_types) = if let Some(ret_cols) = &stmt.returning {
+        let target_src = [crate::bind::Source::base_table(table.clone(), td, db, 0)];
+        let ret_scope = Scope::new(&target_src);
+        let (plan, names, types) =
+            crate::compile::dml::compile_returning(ctx, &ret_scope, ret_cols)?;
+        (Some(plan), names, types)
+    } else {
+        (None, Vec::new(), Vec::new())
+    };
+    let ret_exprs = returning.as_ref().map_or(&[][..], |r| r.exprs.as_slice());
+    let mut on_conflict = crate::compile::dml::compile_conflict(
+        ctx,
+        db,
+        td,
+        &defaults,
+        &checks,
+        &stmt.on_conflict,
+        stmt.replace,
+        ret_exprs,
+    )?;
+    let (capture_batch_id, mv_plans) = compile_incremental_mvs(ctx, td)?;
+    let triggers = crate::compile::trigger::compile_table_triggers(
+        ctx,
+        td,
+        crate::compile::trigger::TriggerEventKind::Insert,
+    )?;
+    let mut conflict_update_triggers = crate::plan::TriggerHooks::default();
+    let mut conflict_delete_triggers = crate::plan::TriggerHooks::default();
+    if let Some(conflict) = &mut on_conflict {
+        match &mut conflict.action {
+            crate::plan::ConflictActionPlan::DoUpdate {
+                updated_columns,
+                derived,
+                assignments,
+                ..
+            } => {
+                let col_names: Vec<&str> = updated_columns
+                    .iter()
+                    .map(|&i| td.columns[i].name.as_str())
+                    .collect();
+                conflict_update_triggers = crate::compile::trigger::compile_table_triggers(
+                    ctx,
+                    td,
+                    crate::compile::trigger::TriggerEventKind::Update(&col_names),
+                )?;
+                let extra_cols = crate::compile::trigger::collect_set_new_columns(
+                    &ctx.triggers,
+                    &conflict_update_triggers.before_row,
+                );
+                if !conflict_update_triggers.is_empty() {
+                    let (new_derived, new_updated) =
+                        crate::compile::dml::compile_update_derived_with_extra(
+                            ctx,
+                            td,
+                            assignments,
+                            &extra_cols,
+                            &checks,
+                            ret_exprs,
+                            true,
+                        )?;
+                    *derived = new_derived;
+                    *updated_columns = new_updated;
+                }
+            }
+            crate::plan::ConflictActionPlan::Replace => {
+                conflict_delete_triggers = crate::compile::trigger::compile_table_triggers(
+                    ctx,
+                    td,
+                    crate::compile::trigger::TriggerEventKind::Delete,
+                )?;
+            }
+            crate::plan::ConflictActionPlan::DoNothing => {}
+        }
+    }
+    // When incremental MVs or triggers read from this table, ensure ALIAS columns are also
+    // materialized in the logical row so MV queries and NEW.* expressions see valid values.
+    let mv_or_trigger_alias_refs: Vec<EvalExpr> =
+        if capture_batch_id.is_some() || !triggers.is_empty() {
+            (0..n).map(EvalExpr::Column).collect()
+        } else {
+            Vec::new()
+        };
+    let mut fill_extra_exprs = ret_exprs.to_vec();
+    fill_extra_exprs.extend(mv_or_trigger_alias_refs);
+    let fills = row_fills(
+        ctx,
+        td,
+        &defaults,
+        columns.as_deref(),
+        &checks,
+        &missing,
+        &override_user_cols,
+        &fill_extra_exprs,
+    )?;
     Ok((
         PlanNode::Insert(Insert {
             table,
@@ -236,14 +416,220 @@ pub fn compile_insert_with_parent(
             nested,
             nested_fills,
             fills,
+            on_conflict,
+            returning,
+            capture_batch_id,
+            mv_plans,
+            triggers,
+            conflict_update_triggers,
+            conflict_delete_triggers,
         }),
-        Vec::new(),
-        Vec::new(),
+        result_columns,
+        result_types,
     ))
 }
 
+/**
+ * Compile delta-insert plans for every incremental materialized view triggered by writes
+ * to `source_table`, recursively chaining downstream incremental MVs with cycle detection
+ * and depth limit [`MAX_MV_DEPTH`].
+ *
+ * # Errors
+ *
+ * `MATERIALIZED_VIEW_CYCLE` (`1120`) on direct/transitive cycle or nesting past `MAX_MV_DEPTH`.
+ */
+pub(crate) fn compile_incremental_mvs(
+    ctx: &mut PlanCtx,
+    source_table: &TableDef,
+) -> Result<(Option<usize>, Vec<MaterializedViewPlan>)> {
+    let source_uuid = source_table.storage.table_id;
+    let mvs: Vec<coordinator_catalog::MaterializedViewDef> = ctx
+        .catalog
+        .incremental_mvs_for_source(source_uuid)
+        .into_iter()
+        .cloned()
+        .collect();
+    if mvs.is_empty() {
+        return Ok((None, Vec::new()));
+    }
+    if ctx.mv_stack.contains(&source_uuid) {
+        return Err(Error::new(
+            ErrorCode::MaterializedViewCycle,
+            format!(
+                "Materialized view trigger cycle detected involving table {}",
+                source_table.name
+            ),
+        ));
+    }
+    if ctx.mv_stack.len() >= MAX_MV_DEPTH {
+        return Err(Error::new(
+            ErrorCode::MaterializedViewCycle,
+            format!("Materialized view trigger chain exceeded maximum depth of {MAX_MV_DEPTH}"),
+        ));
+    }
+    let batch_id = ctx.alloc_mv_batch_id();
+    let source_types: Vec<DataType> = source_table
+        .columns
+        .iter()
+        .map(|c| c.data_type.clone())
+        .collect();
+    ctx.mv_stack.push(source_uuid);
+    let mut compiled = Vec::with_capacity(mvs.len());
+    let result: Result<()> = (|| {
+        for mv in &mvs {
+            if mv.target_table_uuid == source_uuid || ctx.mv_stack.contains(&mv.target_table_uuid) {
+                return Err(Error::new(
+                    ErrorCode::MaterializedViewCycle,
+                    format!(
+                        "Materialized view {} forms a circular trigger dependency",
+                        mv.name
+                    ),
+                ));
+            }
+            let mv_ast = coordinator_catalog::parse_mv(mv)?;
+            let target_db_name = ctx.catalog.database_name(mv.target_db).map(str::to_string);
+            let synthetic = coordinator_sql::Insert {
+                with: None,
+                replace: false,
+                table: coordinator_sql::QualifiedName {
+                    schema: target_db_name,
+                    name: mv.target_table.clone(),
+                },
+                columns: None,
+                overriding: None,
+                source: InsertSource::Select(mv_ast.select),
+                on_conflict: None,
+                returning: None,
+            };
+            let saved_view_db = std::mem::replace(&mut ctx.view_database, mv_ast.name.schema);
+            let saved_access =
+                std::mem::replace(&mut ctx.access, crate::StatementAccess::allow_all());
+            let saved_override = ctx.inserted_batch_override.replace(InsertedBatchOverride {
+                table_uuid: source_uuid,
+                batch_id,
+                types: source_types.clone(),
+                consumed: false,
+            });
+            let _cte_isolation = crate::compile::cte::IsolatedCteScope::enter();
+            let mv_compile = compile_insert_with_parent(ctx, &synthetic, None);
+            ctx.inserted_batch_override = saved_override;
+            ctx.access = saved_access;
+            ctx.view_database = saved_view_db;
+            let (node, _, _) = mv_compile?;
+            let PlanNode::Insert(mv_insert) = node else {
+                return Err(Error::internal(
+                    "Incremental materialized view did not compile to an INSERT plan",
+                ));
+            };
+            compiled.push(MaterializedViewPlan {
+                mv_name: mv.name.clone(),
+                input_batch_id: batch_id,
+                insert: Box::new(mv_insert),
+            });
+        }
+        Ok(())
+    })();
+    ctx.mv_stack.pop();
+    result?;
+    Ok((Some(batch_id), compiled))
+}
+
+/**
+ * Validate at `CREATE MATERIALIZED VIEW` time that adding an incremental edge
+ * `new_source_uuid -> new_target_uuid` does not introduce a cycle or exceed [`MAX_MV_DEPTH`].
+ *
+ * # Errors
+ *
+ * `MATERIALIZED_VIEW_CYCLE` (`1120`) when a direct/transitive cycle or excessive chain depth exists.
+ */
+pub fn validate_materialized_view_cycle(
+    catalog: &dyn coordinator_catalog::Catalog,
+    new_source_uuid: Option<u128>,
+    new_target_uuid: u128,
+    mv_name: &str,
+) -> Result<()> {
+    let Some(source_uuid) = new_source_uuid else {
+        return Ok(());
+    };
+    if source_uuid == new_target_uuid {
+        return Err(Error::new(
+            ErrorCode::MaterializedViewCycle,
+            format!("Materialized view {mv_name} cannot write back into its own source table"),
+        ));
+    }
+    fn max_upstream_depth(
+        catalog: &dyn coordinator_catalog::Catalog,
+        target: u128,
+        visited: &mut Vec<u128>,
+    ) -> usize {
+        let Ok(all_mvs) = catalog.materialized_views() else {
+            return 0;
+        };
+        let mut best = 0usize;
+        for mv in all_mvs {
+            if mv.target_table_uuid == target
+                && let Some(src) = mv.incremental_source_uuid()
+                && !visited.contains(&src)
+            {
+                visited.push(src);
+                let d = 1 + max_upstream_depth(catalog, src, visited);
+                visited.pop();
+                best = best.max(d);
+                if best >= MAX_MV_DEPTH {
+                    return best;
+                }
+            }
+        }
+        best
+    }
+    fn dfs(
+        catalog: &dyn coordinator_catalog::Catalog,
+        current: u128,
+        forbidden_source: u128,
+        mv_name: &str,
+        depth: usize,
+        path: &mut Vec<u128>,
+    ) -> Result<()> {
+        if depth > MAX_MV_DEPTH {
+            return Err(Error::new(
+                ErrorCode::MaterializedViewCycle,
+                format!(
+                    "Materialized view {mv_name} trigger chain exceeds maximum depth of {MAX_MV_DEPTH}"
+                ),
+            ));
+        }
+        for downstream in catalog.incremental_mvs_for_source(current) {
+            let next = downstream.target_table_uuid;
+            if next == forbidden_source || path.contains(&next) {
+                return Err(Error::new(
+                    ErrorCode::MaterializedViewCycle,
+                    format!(
+                        "Materialized view {mv_name} creates a circular trigger dependency via {}",
+                        downstream.name
+                    ),
+                ));
+            }
+            path.push(next);
+            dfs(catalog, next, forbidden_source, mv_name, depth + 1, path)?;
+            path.pop();
+        }
+        Ok(())
+    }
+    let mut up_visited = vec![new_target_uuid, source_uuid];
+    let upstream = max_upstream_depth(catalog, source_uuid, &mut up_visited);
+    let mut path = vec![source_uuid, new_target_uuid];
+    dfs(
+        catalog,
+        new_target_uuid,
+        source_uuid,
+        mv_name,
+        upstream + 1,
+        &mut path,
+    )
+}
+
 /** Resolve INSERT column names in source order and reject duplicates or computed targets. */
-fn resolve_target_columns(
+pub(crate) fn resolve_target_columns(
     stmt_columns: &Option<Vec<String>>,
     td: &TableDef,
     table: &str,
@@ -307,7 +693,12 @@ fn source_missing_nulls(node: &PlanNode) -> bool {
         | PlanNode::Limit { input, .. }
         | PlanNode::Distinct { input, .. }
         | PlanNode::Parallel { input } => source_missing_nulls(input),
+        PlanNode::DistinctOn(d) => source_missing_nulls(&d.input),
+        PlanNode::LimitBy(lb) => source_missing_nulls(&lb.input),
+        PlanNode::Fill(fill) => source_missing_nulls(&fill.input),
+        PlanNode::Unpivot(u) => source_missing_nulls(&u.input),
         PlanNode::Insert(insert) => source_missing_nulls(&insert.source),
+        PlanNode::Update(_) | PlanNode::Delete(_) | PlanNode::Merge(_) => false,
         _ => false,
     }
 }
@@ -326,6 +717,9 @@ fn source_column(node: &PlanNode, column: usize) -> bool {
         | PlanNode::Limit { input, .. }
         | PlanNode::Distinct { input, .. }
         | PlanNode::Parallel { input } => source_column(input, column),
+        PlanNode::DistinctOn(d) => source_column(&d.input, column),
+        PlanNode::LimitBy(lb) => source_column(&lb.input, column),
+        PlanNode::Fill(fill) => source_column(&fill.input, column),
         _ => false,
     }
 }
@@ -335,7 +729,7 @@ fn source_column(node: &PlanNode, column: usize) -> bool {
  * and REALIZED columns. Called only when generated columns require an explicit
  * source-to-target mapping, avoiding an allocation for the common identity mapping.
  */
-fn positional_insertable_columns(td: &TableDef) -> Vec<usize> {
+pub(crate) fn positional_insertable_columns(td: &TableDef) -> Vec<usize> {
     td.columns
         .iter()
         .enumerate()
@@ -344,11 +738,23 @@ fn positional_insertable_columns(td: &TableDef) -> Vec<usize> {
         .collect()
 }
 
-fn bind_defaults(ctx: &mut PlanCtx, td: &TableDef) -> Result<Vec<Option<BoundDefault>>> {
+pub(crate) fn bind_defaults(
+    ctx: &mut PlanCtx,
+    db: DatabaseId,
+    td: &TableDef,
+) -> Result<Vec<Option<BoundDefault>>> {
     (0..td.columns.len())
         .map(|i| {
             let col = &td.columns[i];
-            if col.default.is_none() || col.generated.is_some() {
+            if col.generated.is_some() {
+                return Ok(None);
+            }
+            if let Some(identity) = &col.identity {
+                return Ok(Some(BoundDefault::Row(bind_identity_nextval(
+                    ctx, db, col, identity,
+                )?)));
+            }
+            if col.default.is_none() {
                 return Ok(None);
             }
             bind_column_default(ctx, td, i)
@@ -356,7 +762,156 @@ fn bind_defaults(ctx: &mut PlanCtx, td: &TableDef) -> Result<Vec<Option<BoundDef
         .collect()
 }
 
-fn default_injections(
+/** Build the bound `nextval('<seq>')` expression cast to `col.data_type` for an identity column. */
+fn bind_identity_nextval(
+    ctx: &PlanCtx,
+    db: DatabaseId,
+    col: &coordinator_catalog::ColumnDef,
+    identity: &coordinator_catalog::IdentityColumn,
+) -> Result<EvalExpr> {
+    let seq_db = if identity.sequence_uuid != 0 {
+        ctx.catalog
+            .database_of_sequence(identity.sequence_uuid)
+            .unwrap_or(db)
+    } else {
+        db
+    };
+    let seq_ref = if seq_db == DatabaseId::TEMPORARY {
+        coordinator_sql::quote_identifier(&identity.sequence_name)
+    } else if let Some(db_name) = ctx.catalog.database_name(seq_db) {
+        format!(
+            "{}.{}",
+            coordinator_sql::quote_identifier(db_name),
+            coordinator_sql::quote_identifier(&identity.sequence_name)
+        )
+    } else {
+        coordinator_sql::quote_identifier(&identity.sequence_name)
+    };
+    let name_arg = Bound::known(Value::string(&seq_ref), DataType::String);
+    let scope = Scope::new(&[]);
+    let bound = crate::bind::expr::call_function(
+        &scope,
+        ctx,
+        "nextval",
+        vec![name_arg],
+        coordinator_types::Collation::Binary,
+    )?;
+    convert_in(
+        ctx.registry,
+        bound,
+        &col.data_type,
+        CastMode::InsertNullAsDefault,
+    )
+}
+
+/**
+ * Enforce `GENERATED ALWAYS AS IDENTITY` vs `OVERRIDING {SYSTEM | USER} VALUE` for `INSERT ... VALUES`.
+ *
+ * # Errors
+ *
+ * `GENERATED_ALWAYS_COLUMN` when a non-`DEFAULT` value targets a `GENERATED ALWAYS AS IDENTITY`
+ * column without `OVERRIDING SYSTEM VALUE` or `OVERRIDING USER VALUE`.
+ */
+fn check_identity_values_override(
+    td: &TableDef,
+    columns: Option<&[usize]>,
+    width: usize,
+    rows: &[Vec<Expr>],
+    overriding: Option<InsertOverriding>,
+    override_user_cols: &mut [bool],
+) -> Result<()> {
+    for k in 0..width {
+        let target = columns.map_or(k, |c| c[k]);
+        let Some(identity) = &td.columns[target].identity else {
+            continue;
+        };
+        if overriding == Some(InsertOverriding::UserValue) {
+            override_user_cols[target] = true;
+            continue;
+        }
+        if identity.kind == IdentityKind::Always
+            && overriding != Some(InsertOverriding::SystemValue)
+        {
+            let has_explicit = rows.iter().any(|row| !matches!(row[k], Expr::Default));
+            if has_explicit {
+                return Err(Error::new(
+                    ErrorCode::GeneratedAlwaysColumn,
+                    format!(
+                        "cannot insert a non-DEFAULT value into GENERATED ALWAYS AS IDENTITY column \"{}\"; specify OVERRIDING SYSTEM VALUE to override",
+                        td.columns[target].name
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/**
+ * Enforce `GENERATED ALWAYS AS IDENTITY` vs `OVERRIDING {SYSTEM | USER} VALUE` for `INSERT ... SELECT`.
+ *
+ * # Errors
+ *
+ * `GENERATED_ALWAYS_COLUMN` when a `GENERATED ALWAYS AS IDENTITY` column is targeted by `SELECT`
+ * without `OVERRIDING SYSTEM VALUE` or `OVERRIDING USER VALUE`.
+ */
+fn check_identity_select_override(
+    td: &TableDef,
+    columns: Option<&[usize]>,
+    width: usize,
+    overriding: Option<InsertOverriding>,
+    override_user_cols: &mut [bool],
+) -> Result<()> {
+    for k in 0..width {
+        let target = columns.map_or(k, |c| c[k]);
+        let Some(identity) = &td.columns[target].identity else {
+            continue;
+        };
+        if overriding == Some(InsertOverriding::UserValue) {
+            override_user_cols[target] = true;
+            continue;
+        }
+        if identity.kind == IdentityKind::Always
+            && overriding != Some(InsertOverriding::SystemValue)
+        {
+            return Err(Error::new(
+                ErrorCode::GeneratedAlwaysColumn,
+                format!(
+                    "cannot insert a non-DEFAULT value into GENERATED ALWAYS AS IDENTITY column \"{}\"; specify OVERRIDING SYSTEM VALUE to override",
+                    td.columns[target].name
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/** Bind a bare `DEFAULT` cell inside `INSERT ... VALUES` for `target_col`. */
+pub(crate) fn bind_values_default_cell(
+    td: &TableDef,
+    defaults: &[Option<BoundDefault>],
+    target_col: usize,
+    overridden_by_row_fill: bool,
+) -> EvalExpr {
+    if overridden_by_row_fill {
+        return EvalExpr::Literal(Value::Null);
+    }
+    match &defaults[target_col] {
+        Some(BoundDefault::Value(expr)) => expr.clone(),
+        Some(BoundDefault::Row(expr)) => {
+            if td.columns[target_col].identity.is_some() {
+                // Identity `nextval` reads no other columns: evaluate directly per row.
+                expr.clone()
+            } else {
+                // Row-dependent default: leave NULL so `RowFill` computes it after mapping all columns.
+                EvalExpr::Literal(Value::Null)
+            }
+        }
+        None => EvalExpr::Literal(td.columns[target_col].data_type.default_value()),
+    }
+}
+
+pub(crate) fn default_injections(
     td: &TableDef,
     defaults: &[Option<BoundDefault>],
     supplied: &[usize],
@@ -409,17 +964,23 @@ fn supplied_columns(td: &TableDef, supplied: &[usize]) -> Vec<bool> {
  *   definition, so only a `td` built otherwise reaches this.
  * * The errors of [`bind_generated_programs`].
  */
-fn row_fills(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn row_fills(
     ctx: &mut PlanCtx,
     td: &TableDef,
     defaults: &[Option<BoundDefault>],
     columns: Option<&[usize]>,
     checks: &[crate::plan::CheckConstraint],
     missing: &[bool],
+    override_user_cols: &[bool],
+    extra_exprs: &[EvalExpr],
 ) -> Result<Vec<RowFill>> {
     let mut check_columns = Vec::new();
     for check in checks {
         collect_column_refs(&check.expr, &mut check_columns);
+    }
+    for expr in extra_exprs {
+        collect_column_refs(expr, &mut check_columns);
     }
     let mut fills: Vec<RowFill> = bind_generated_programs(ctx, td)?
         .into_iter()
@@ -435,6 +996,15 @@ fn row_fills(
         let Some(BoundDefault::Row(expr)) = default else {
             continue;
         };
+        if override_user_cols.get(i).copied().unwrap_or(false) {
+            fills.push(RowFill {
+                col_index: i,
+                expr: expr.clone(),
+                if_null: false,
+                on_demand: false,
+            });
+            continue;
+        }
         let supplied = is_supplied.as_ref().is_none_or(|s| s[i]);
         if supplied
             && !missing.get(i).copied().unwrap_or(false)

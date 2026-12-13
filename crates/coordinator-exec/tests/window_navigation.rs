@@ -67,7 +67,12 @@ fn default_frame() -> WindowFrame {
 }
 /** An explicit frame from its units, bounds, and `EXCLUDE` mode. */
 fn frame(units: FrameUnits, start: FrameBound, end: FrameBound) -> WindowFrame {
-    WindowFrame { units, start, end }
+    WindowFrame {
+        units,
+        start,
+        end,
+        exclude: coordinator_plan::FrameExclude::NoOthers,
+    }
 }
 /** The `UNBOUNDED PRECEDING` frame bound. */
 fn unbounded_preceding() -> FrameBound {
@@ -94,6 +99,7 @@ fn lag(expr: EvalExpr, offset: EvalExpr, default: EvalExpr) -> WindowFuncKind {
         offset,
         default,
         in_frame: false,
+        ignore_nulls: false,
     }
 }
 /** `lead(expr, offset, default)`. */
@@ -103,6 +109,7 @@ fn lead(expr: EvalExpr, offset: EvalExpr, default: EvalExpr) -> WindowFuncKind {
         offset,
         default,
         in_frame: false,
+        ignore_nulls: false,
     }
 }
 /** `lagInFrame(expr, offset, default)`. */
@@ -112,6 +119,7 @@ fn lag_in_frame(expr: EvalExpr, offset: EvalExpr, default: EvalExpr) -> WindowFu
         offset,
         default,
         in_frame: true,
+        ignore_nulls: false,
     }
 }
 /** `leadInFrame(expr, offset, default)`. */
@@ -121,6 +129,7 @@ fn lead_in_frame(expr: EvalExpr, offset: EvalExpr, default: EvalExpr) -> WindowF
         offset,
         default,
         in_frame: true,
+        ignore_nulls: false,
     }
 }
 /** `first_value(expr)` over a `Nullable` `expr`, whose default for an empty frame is NULL. */
@@ -139,7 +148,7 @@ fn first_value(expr: EvalExpr, ty: DataType) -> WindowFuncKind {
         args: vec![expr],
         arg_types: vec![ty],
         filter: None,
-
+        order_by: Vec::new(),
         arg_collations: vec![Collation::Binary],
     })
 }
@@ -159,7 +168,7 @@ fn last_value(expr: EvalExpr, ty: DataType) -> WindowFuncKind {
         args: vec![expr],
         arg_types: vec![ty],
         filter: None,
-
+        order_by: Vec::new(),
         arg_collations: vec![Collation::Binary],
     })
 }
@@ -169,6 +178,7 @@ fn nth_value(expr: EvalExpr, n: EvalExpr) -> WindowFuncKind {
         expr,
         n,
         default: Value::Null,
+        ignore_nulls: false,
     }
 }
 
@@ -207,6 +217,7 @@ fn window_plan(input: PlanNode, functions: Vec<WindowFunc>) -> Plan {
         subqueries: Vec::new(),
         mutates: false,
         generated: Vec::new(),
+        triggers: Vec::new(),
     }
 }
 
@@ -649,6 +660,7 @@ fn value_fns_past_the_frame_yield_the_planned_default() {
         expr: col(0),
         n: lit(vint(10)),
         default: vint(0),
+        ignore_nulls: false,
     };
     let mut first = first_value(col(0), DataType::Int64);
     if let WindowFuncKind::Aggregate(call) = &mut first {
@@ -702,16 +714,25 @@ fn value_fns_respect_explicit_sliding_frame() {
 // ===========================================================================
 
 #[test]
-fn negative_offset_is_unsupported() {
-    for (kind, name) in [
-        (lag(col(0), lit(vint(-1)), lit(Value::Null)), "lag"),
-        (lead(col(0), lit(vint(-2)), lit(Value::Null)), "lead"),
-    ] {
-        let input = values_node(&[vec![vint(1)], vec![vint(2)]]);
-        let f = wfunc(kind, vec![], vec![asc(0)], default_frame());
-        let msg = run_err(&window_plan(input, vec![f]), ErrorCode::UnsupportedFeature);
-        assert_eq!(msg, format!("a negative {name}() offset is not supported"));
-    }
+fn negative_offset_flips_navigation_direction() {
+    let input = values_node(&[vec![vint(10)], vec![vint(20)], vec![vint(30)]]);
+    let f_lag_neg = wfunc(
+        lag(col(0), lit(vint(-1)), lit(Value::Null)),
+        vec![],
+        vec![asc(0)],
+        default_frame(),
+    );
+    let f_lead_neg = wfunc(
+        lead(col(0), lit(vint(-2)), lit(Value::Null)),
+        vec![],
+        vec![asc(0)],
+        default_frame(),
+    );
+    let rows = run(&window_plan(input, vec![f_lag_neg, f_lead_neg]));
+    // lag(v, -1) looks forward 1 row -> 20, 30, NULL
+    assert_eq!(col_cells(&rows, 1), vec![n(20), n(30), Cell::Null]);
+    // lead(v, -2) looks backward 2 rows -> NULL, NULL, 10
+    assert_eq!(col_cells(&rows, 2), vec![Cell::Null, Cell::Null, n(10)]);
 }
 
 #[test]

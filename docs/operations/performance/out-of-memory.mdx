@@ -1,0 +1,86 @@
+---
+title: "Out-of-Memory Issues"
+description: "Avoid OOM errors by configuring max_server_memory, max_query_memory, caches, and disk spilling for ORDER BY and GROUP BY."
+language: en
+navigation:
+  label: "Out-of-Memory Issues"
+---
+
+# Out-of-Memory Issues
+
+CoordinatorDB tracks query buffers, hash tables, sort runs, and caches under two nested limits so large workloads stay predictable instead of crashing the host:
+
+- **`<limits><max_server_memory>`** (`config.xml`): process-wide ceiling across all queries, caches, and background merges. Hitting it raises `SERVER_MEMORY_LIMIT_EXCEEDED` (`6002`).
+- **`max_query_memory`** (`SET` or `SETTINGS`): per-query ceiling. Hitting it raises `QUERY_MEMORY_LIMIT_EXCEEDED` (`6001`).
+
+## 1. Set a Server Memory Limit with Headroom
+
+Set `<max_server_memory>` to **70%–80% of physical RAM** so the OS page cache and untracked <Tooltip headline="RSS (Resident Set Size)" tip="Total physical RAM mapped into the OS process, including code, allocator overhead, and memory outside the engine's explicit query tracker.">RSS</Tooltip> overhead still have room:
+
+```xml
+<coordinator>
+  <limits>
+    <max_server_memory>24G</max_server_memory>
+    <max_sort_memory>1G</max_sort_memory>
+    <max_group_by_memory>1G</max_group_by_memory>
+  </limits>
+
+  <cache>
+    <part_cache_size>256M</part_cache_size>
+    <uncompressed_cache_size>0</uncompressed_cache_size>
+  </cache>
+</coordinator>
+```
+
+## 2. Enable External Disk Spilling for `ORDER BY` and `GROUP BY`
+
+By default, `max_sort_memory` and `max_group_by_memory` are `0` (in-memory only). Setting them to a positive byte limit lets large sorts and aggregations spill temporary runs and hash partitions to `$TMPDIR/coordinatordb-tmp-<hash>/` instead of failing with `QUERY_MEMORY_LIMIT_EXCEEDED`:
+
+```sql
+CREATE TABLE events (id UInt64, user_id UInt64) ORDER BY id;
+INSERT INTO events VALUES (1, 101), (2, 102), (3, 101);
+
+SELECT user_id, count() AS cnt
+FROM events
+GROUP BY user_id
+ORDER BY cnt DESC, user_id ASC
+SETTINGS max_query_memory = 2147483648,
+         max_group_by_memory = 536870912,
+         max_sort_memory = 536870912;
+```
+
+::: sql-output
+| user_id | cnt |
+| ---: | ---: |
+| 101 | 2 |
+| 102 | 1 |
+:::
+
+- When both a spill threshold and `max_query_memory` are set, the operator caps its in-RAM buffer at `min(threshold, max_query_memory / 2)`.
+- Spill files are deleted automatically when the query finishes, fails, or is cancelled.
+- Point `TMPDIR` to a fast SSD with enough free space for temporary runs.
+
+## 3. Tune Caches and Concurrency
+
+- **`<cache><part_cache_size>`** (default `64M`): each database has two LRU partitions (metadata + search indexes), so combined usage can reach `2 * part_cache_size`.
+- **`<cache><uncompressed_cache_size>`** (default `0`, off): leave at `0` for large sequential scans; enable only for high-QPS point lookups.
+- **`<limits><max_running_queries>`**: cap concurrent heavy queries so they do not compete for the same RAM pool at once.
+- **`ORDER BY ... LIMIT N`**: use a small `LIMIT` whenever you only need top-N rows — CoordinatorDB keeps only `N` rows in a bounded heap instead of sorting the whole table.
+
+## 4. Monitor Live Query Memory
+
+```sql
+SELECT
+    query_id,
+    memory_bytes,
+    peak_memory_bytes,
+    reclaimable_memory_bytes
+FROM system.running_queries
+ORDER BY memory_bytes DESC;
+```
+
+## See Also
+
+- [Configuration](../configuration/overview.mdx)
+- [System Limits](../limits.mdx)
+- [Troubleshooting](../../troubleshooting.mdx)

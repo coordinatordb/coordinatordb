@@ -1,48 +1,34 @@
 ---
 title: "Variant Type"
-description: "Store discriminated union values across up to 255 member types with Variant(T1, T2, ...)."
+description: "Store values of different types in the same column with Variant(T1, T2, ...)."
 language: en
 navigation:
-  group: "SQL Data Types"
-  order: 120
   label: "Variant"
-related:
-  - ./dynamic.mdx
-  - ./json.mdx
-  - ../expressions/subcolumns.mdx
-  - ./typecasting.mdx
 ---
 
 # Variant Type
 
-`Variant(T1, T2, ...)` is a discriminated union that stores one of up to 255 fixed member types per row, or `NULL`. Use it when a column or expression legitimately holds a small, known set of distinct types, such as a `String`, an `Int64`, or an `Array(UInt8)`.
-
-## Syntax
-
-```sql
-Variant(T1, T2, ...)
-```
-
-- `Variant` is case-sensitive and requires between 1 and 255 distinct member types.
-- Members are deduplicated and stored in sorted canonical type-name order, so `Variant(UInt8, String)` and `Variant(String, UInt8)` define the same type (`Variant(String, UInt8)`).
-- Any `Nothing` member is dropped during construction.
-- The default value is `NULL` (stored with discriminator `255`).
+A `Variant(T1, T2, ...)` column stores one value from a fixed list of up to 255 allowed types in each row, or `NULL`. Use it when one column can legitimately hold different types, such as a `String` or an `Int64`.
 
 ## Examples
 
-### Creating and querying a `Variant` column
+### Storing Different Types in One Column
 
 ```sql
 CREATE TABLE events (
     id UInt64,
     value Variant(String, Int64)
-) ORDER BY id;
+);
 
 INSERT INTO events VALUES
     (1, 'ok'),
     (2, 42),
     (3, NULL);
 ```
+
+### Checking and Extracting Values
+
+Use `variant_type(col)` to see which type a row currently holds, and dot notation (`col.Int64`, `col.String`) or `variant_element(col, 'TypeName')` to extract a specific type:
 
 ```sql
 SELECT
@@ -62,18 +48,13 @@ ORDER BY id;
 | 3 | None | NULL | NULL |
 :::
 
-### Reading member subcolumns and `variant_element`
+If a member type name contains parentheses or spaces, wrap it in backticks (for example, `` col.`Array(UInt8)` ``).
 
-Access any member type directly as a subcolumn with dot notation (backtick-quote member names containing parentheses or spaces, such as `` col.`Array(UInt8)` ``), or call `variant_element(col, 'TypeName')`:
+## Rules
 
-- For a member type allowed inside `Nullable` (such as `Int64` or `String`), the subcolumn has type `Nullable(T)` and returns `NULL` on rows holding another member.
-- For a member type not allowed inside `Nullable` (such as `Array(UInt8)` or `Tuple(...)`), the subcolumn has type `T` and returns `T`'s default value (`[]`, default tuple, and so on) on rows holding another member.
-- Subcolumns can be chained: `` col.`Array(UInt8)`.size0 `` returns `UInt64`, and `value.String.size` returns `Nullable(UInt64)`.
-
-## Restrictions and validation rules
-
-Because `Variant` already holds `NULL` natively, `Nullable(Variant(...))` is forbidden (`INVALID_TYPE_DEFINITION`). Likewise, `Nullable(T)`, `LowCardinality(Nullable(T))`, nested `Variant` (including `Geometry`), and `Dynamic` cannot appear as members of a `Variant`.
-
-In `CREATE TABLE` and `CAST`, two members of a `Variant` cannot share a lossless common supertype. For example, `Variant(Int32, Int64)` raises `INVALID_TYPE_DEFINITION` because a numeric value would be ambiguous between the two widths. `Bool` is an exception and can coexist with numeric types, so `Variant(Bool, Int64)` is valid.
-
-`Variant` cannot be used in `PRIMARY KEY`, `UNIQUE`, or index keys (`ILLEGAL_TYPE_OF_ARGUMENT`). Expressions such as `CASE`, `if`, `[1, 'a']`, and `SELECT 1 UNION ALL SELECT 'a'` produce a `Variant` automatically when their branches have no single lossless scalar supertype.
+- `Variant` is case-sensitive and stores its default value as `NULL`.
+- Because `Variant` already holds `NULL`, you cannot write `Nullable(Variant(...))` or put `Nullable(T)` inside a `Variant`.
+- Member order does not matter: `Variant(Int64, String)` and `Variant(String, Int64)` are the same type.
+- Two members cannot share a lossless common supertype (for example, `Variant(Int32, Int64)` is not allowed; `Variant(Bool, Int64)` is allowed).
+- `Variant` columns cannot be used in `PRIMARY KEY`, `UNIQUE`, or index keys.
+- Expressions such as `[1, 'a']` or `CASE` branches with mixed types automatically produce a `Variant`. See [Typecasting](./typecasting.mdx).

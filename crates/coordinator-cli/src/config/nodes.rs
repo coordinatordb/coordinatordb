@@ -83,8 +83,10 @@ impl<'a, 'input> File<'a, 'input> {
         let self_node = match self_el {
             Some(el) => self.parse_self_node(el, &defaults, &mut seen_ids)?,
             None => {
-                let mut s = SelfNodeConfig::default();
-                s.max_disk_usage_percent = defaults.max_disk_usage_percent;
+                let s = SelfNodeConfig {
+                    max_disk_usage_percent: defaults.max_disk_usage_percent,
+                    ..SelfNodeConfig::default()
+                };
                 seen_ids.insert(s.id.clone());
                 s
             }

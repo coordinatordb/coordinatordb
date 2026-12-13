@@ -13,7 +13,8 @@ use coordinator_storage::{
     TtlCompilerSlot,
 };
 use coordinator_types::{
-    CastMode, Caster, DataType, DatabaseId, Error, ErrorCode, QueryResult, Result, Value,
+    CastMode, Caster, DataType, DatabaseId, Error, ErrorCode, QueryParams, QueryResult, Result,
+    Value,
 };
 
 use crate::engine::SqlEngine;
@@ -79,18 +80,19 @@ impl SqlEngine {
      */
     pub(crate) fn refuse_view_alter(&self, db: DatabaseId, at: &ChangeTable) -> Result<()> {
         let catalog = &self.snapshot;
-        if catalog.table_in(db, &at.name.name)?.is_some()
-            || catalog.view_in(db, &at.name.name)?.is_none()
-        {
+        let is_view = catalog.view_in(db, &at.name.name)?.is_some();
+        let is_mv = catalog.materialized_view_in(db, &at.name.name)?.is_some();
+        if catalog.table_in(db, &at.name.name)?.is_some() || (!is_view && !is_mv) {
             return Ok(());
         }
+        let engine = if is_mv { "MaterializedView" } else { "View" };
         let message = match at.commands.first() {
             None => return Ok(()),
             Some(command) if command.changes_rows() => {
-                "Table engine View doesn't support mutations.".to_string()
+                format!("Table engine {engine} doesn't support mutations.")
             }
             Some(command) => format!(
-                "Alter of type '{}' is not supported by storage View.",
+                "Alter of type '{}' is not supported by storage {engine}.",
                 command.kind()
             ),
         };
@@ -108,6 +110,15 @@ impl SqlEngine {
      * [`alter_columns`](SqlEngine::alter_columns) say.
      */
     pub(crate) fn exec_change(&mut self, db: DatabaseId, at: &ChangeTable) -> Result<()> {
+        self.exec_change_with_params(db, at, &QueryParams::empty())
+    }
+
+    pub(crate) fn exec_change_with_params(
+        &mut self,
+        db: DatabaseId,
+        at: &ChangeTable,
+        params: &QueryParams,
+    ) -> Result<()> {
         let initial = self.table_now(db, &at.name)?;
         let mut first = true;
         let index_maintenance = |command: &ChangeCommand| {
@@ -118,15 +129,48 @@ impl SqlEngine {
                     | ChangeCommand::RealizeProjection { .. }
             )
         };
+        let trigger_toggle = |command: &ChangeCommand| {
+            matches!(
+                command,
+                ChangeCommand::EnableTrigger { .. } | ChangeCommand::DisableTrigger { .. }
+            )
+        };
         for batch in at.commands.chunk_by(|a, b| {
-            !index_maintenance(a) && !index_maintenance(b) && a.changes_rows() == b.changes_rows()
+            !index_maintenance(a)
+                && !index_maintenance(b)
+                && !trigger_toggle(a)
+                && !trigger_toggle(b)
+                && a.changes_rows() == b.changes_rows()
         }) {
             // The batch before let its snapshot go when it waited.
             if !first {
                 self.begin_statement_read()?;
             }
-            if batch[0].changes_rows() {
-                self.alter_rows(db, at, &initial, !first, batch)?;
+            if trigger_toggle(&batch[0]) {
+                let (name, enabled) = match &batch[0] {
+                    ChangeCommand::EnableTrigger { name } => (name.as_deref(), true),
+                    ChangeCommand::DisableTrigger { name } => (name.as_deref(), false),
+                    _ => unreachable!(),
+                };
+                if db == DatabaseId::TEMPORARY {
+                    self.temporary
+                        .set_triggers_enabled(&at.name.name, name, enabled)?;
+                } else if let Some(overlay) = self.tx.overlay_mut() {
+                    self.catalog.stage_set_triggers_enabled(
+                        overlay,
+                        db,
+                        &at.name.name,
+                        name,
+                        enabled,
+                    )?;
+                } else {
+                    self.catalog
+                        .set_triggers_enabled(db, &at.name.name, name, enabled)?;
+                }
+                self.refresh_snapshot();
+                self.sync_tx_registry();
+            } else if batch[0].changes_rows() {
+                self.alter_rows(db, at, &initial, !first, batch, params)?;
             } else {
                 self.alter_columns(db, at, batch, self.rt.query_settings().wait_for_alter)?;
             }
@@ -153,6 +197,7 @@ impl SqlEngine {
         initial: &TableDef,
         later: bool,
         commands: &[ChangeCommand],
+        params: &QueryParams,
     ) -> Result<()> {
         if let [
             command @ (ChangeCommand::RealizeIndex { name, if_exists }
@@ -234,16 +279,17 @@ impl SqlEngine {
         }
         if later {
             let catalog = self.snapshot.clone();
-            self.planner.mutation_with_access(
+            self.planner.mutation_with_access_and_params(
                 &catalog,
                 db,
                 initial,
                 commands,
                 self.statement_access(),
+                params,
             )?;
         }
         let def = self.table_now(db, &at.name)?;
-        let program = self.compile_commands(db, &def, commands)?;
+        let program = self.compile_commands(db, &def, commands, params)?;
         if self.tx.is_active() {
             return self.stage_tx_data_mutation(db, &def, &program);
         }
@@ -273,14 +319,16 @@ impl SqlEngine {
         db: DatabaseId,
         def: &TableDef,
         commands: &[ChangeCommand],
+        params: &QueryParams,
     ) -> Result<DataProgram> {
         let catalog = self.snapshot.clone();
-        let plan = self.planner.mutation_with_access(
+        let plan = self.planner.mutation_with_access_and_params(
             &catalog,
             db,
             def,
             commands,
             self.statement_access(),
+            params,
         )?;
         let storage = StorageSet {
             session: &self.session,
@@ -687,7 +735,11 @@ impl SqlEngine {
      * `SYNTAX_ERROR` for `WITH`, `UPDATE_DELETE_NOT_SUPPORTED_BY_ENGINE` for an engine without
      * lightweight updates, and the errors of compiling and submitting the mutation.
      */
-    pub(crate) fn exec_lightweight_update(&mut self, update: &Update) -> Result<()> {
+    pub(crate) fn exec_lightweight_update_with_params(
+        &mut self,
+        update: &Update,
+        params: &QueryParams,
+    ) -> Result<()> {
         if update.with.is_some() {
             return Err(Error::new(
                 ErrorCode::SyntaxError,
@@ -705,13 +757,16 @@ impl SqlEngine {
                 .storage
                 .refusal(Capability::LightweightUpdate, &def.name));
         }
+        let Some(selection) = &update.selection else {
+            return Err(Error::new(ErrorCode::SyntaxError, "UPDATE requires WHERE"));
+        };
         let command = ChangeCommand::Update {
             assignments: update.assignments.clone(),
-            selection: update.selection.clone(),
+            selection: selection.clone(),
             lightweight: true,
         };
         let commands = std::slice::from_ref(&command);
-        let program = self.compile_commands(db, &def, commands)?;
+        let program = self.compile_commands(db, &def, commands, params)?;
         if self.tx.is_active() {
             return self.stage_tx_data_mutation(db, &def, &program);
         }
@@ -739,7 +794,11 @@ impl SqlEngine {
      *   [`Capability::LightweightDelete`].
      * * As [`alter_rows`](SqlEngine::alter_rows).
      */
-    pub(crate) fn exec_lightweight_delete(&mut self, delete: &Delete) -> Result<()> {
+    pub(crate) fn exec_lightweight_delete_with_params(
+        &mut self,
+        delete: &Delete,
+        params: &QueryParams,
+    ) -> Result<()> {
         let db = self.alter_target_db(&delete.table)?;
         let form = |what: &str| {
             Error::new(
@@ -780,7 +839,7 @@ impl SqlEngine {
         }
         let command = ChangeCommand::lightweight_delete(selection.clone());
         let commands = std::slice::from_ref(&command);
-        let program = self.compile_commands(db, &def, commands)?;
+        let program = self.compile_commands(db, &def, commands, params)?;
         if self.tx.is_active() {
             return self.stage_tx_data_mutation(db, &def, &program);
         }
@@ -958,7 +1017,7 @@ impl SqlEngine {
         self.snapshot = self.catalog.snapshot(original, &self.temporary);
         self.rt.set_current_database(current_database);
         let compiled = self
-            .compile_commands(db, def, &alter.commands)
+            .compile_commands(db, def, &alter.commands, &QueryParams::empty())
             .map(|program| MutationBody::Data(Arc::new(program)));
         self.snapshot = snapshot;
         self.rt.set_current_database(&current);

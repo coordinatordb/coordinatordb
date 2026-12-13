@@ -9,8 +9,8 @@ use std::sync::Arc;
 use coordinator_columns::{
     Block as ColumnBlock, BlockSchema as ColumnBlockSchema, Column, RowSelection,
 };
-use coordinator_storage::{ScanCursor, ScanMorsels};
-use coordinator_types::{Error, Result, Row, Value};
+use coordinator_storage::{RowLocator, ScanCursor, ScanMorsels};
+use coordinator_types::{DataType, Error, Result, Row, Value};
 
 use crate::columns::{BlockLayout, ReadColumn};
 use crate::version::Version;
@@ -45,6 +45,8 @@ pub struct BlocksCursor {
     layout: Option<BlockLayout>,
     /** The number of the table's columns, the width of a row. */
     width: usize,
+    /** Whether to append a hidden `UInt128` [`RowLocator`] column at index `width`. */
+    include_row_locator: bool,
 }
 
 impl BlocksCursor {
@@ -52,8 +54,13 @@ impl BlocksCursor {
      * A scan of `version` returning rows of `width` columns, of which those of `read` are
      * read and the others are NULL.
      */
-    pub fn new(version: Arc<Version>, read: Arc<[ReadColumn]>, width: usize) -> BlocksCursor {
-        BlocksCursor::between(version, read, width, (0, 0, 0), END)
+    pub fn new(
+        version: Arc<Version>,
+        read: Arc<[ReadColumn]>,
+        width: usize,
+        include_row_locator: bool,
+    ) -> BlocksCursor {
+        BlocksCursor::between(version, read, width, (0, 0, 0), END, include_row_locator)
     }
 
     /** A scan of the rows of `version` from place `start` up to `end`, as [`BlocksCursor::new`] reads them. */
@@ -63,6 +70,7 @@ impl BlocksCursor {
         width: usize,
         start: Place,
         end: Place,
+        include_row_locator: bool,
     ) -> BlocksCursor {
         let (chunk, index, row) = start;
         BlocksCursor {
@@ -74,6 +82,7 @@ impl BlocksCursor {
             read,
             layout: None,
             width,
+            include_row_locator,
         }
     }
 
@@ -123,9 +132,13 @@ impl ScanCursor for BlocksCursor {
                 self.layout = Some(BlockLayout::of(&block.block.schema, &self.read)?);
             }
             let layout = self.layout.as_ref().expect("set above");
-            let mut out = vec![Value::Null; self.width];
+            let total_width = self.width + usize::from(self.include_row_locator);
+            let mut out = vec![Value::Null; total_width];
             for (column, source) in self.read.iter().zip(&layout.sources) {
                 out[column.position] = source.value(&block.block.columns, row as usize)?;
+            }
+            if self.include_row_locator {
+                out[self.width] = Value::from_u128(RowLocator::new(block.id(), row).to_u128());
             }
             return Ok(Some(out));
         }
@@ -174,7 +187,8 @@ impl ScanCursor for BlocksCursor {
                 RowSelection::range(start as u32..stop as u32)
             };
             let rows = selection.len(block.block.rows as usize);
-            let mut columns = (0..self.width).map(|_| None).collect::<Vec<_>>();
+            let total_width = self.width + usize::from(self.include_row_locator);
+            let mut columns = (0..total_width).map(|_| None).collect::<Vec<_>>();
             for (requested, source) in self.read.iter().zip(&layout.sources) {
                 columns[requested.position] = Some(match source {
                     crate::columns::ColumnSource::Stored { index, cast: None } => {
@@ -197,6 +211,18 @@ impl ScanCursor for BlocksCursor {
                         Column::constant(requested.ty.clone(), value.clone(), rows)
                     }
                 });
+            }
+            if self.include_row_locator {
+                let block_id = block.id();
+                let mut loc_buf = coordinator_columns::ColumnBuffer::new(&DataType::UInt128);
+                loc_buf.reserve(rows);
+                for row in 0..rows {
+                    let source_row = selection.source_row(row) as u64;
+                    loc_buf.push(Value::from_u128(
+                        RowLocator::new(block_id, source_row).to_u128(),
+                    ))?;
+                }
+                columns[self.width] = Some(Column::new(Arc::new(loc_buf)));
             }
             return Ok(Some(ColumnBlock::new(Arc::clone(schema), columns, rows)?));
         }
@@ -316,6 +342,7 @@ impl ScanMorsels for BlockMorsels {
             self.width,
             start,
             end,
+            false,
         )))
     }
 }

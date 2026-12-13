@@ -234,8 +234,8 @@ impl Settings {
                 _ => return Err(Refusal::Unknown(setting)),
             }
         }
-        if s.min_compression_block_size > s.max_compression_block_size {
-            if let Some(setting) = clause
+        if s.min_compression_block_size > s.max_compression_block_size
+            && let Some(setting) = clause
                 .map_or(&[][..], |c| &c.settings[..])
                 .iter()
                 .rev()
@@ -245,15 +245,14 @@ impl Settings {
                         "min_compression_block_size" | "max_compression_block_size"
                     )
                 })
-            {
-                return Err(Refusal::Invalid(
-                    setting,
-                    format!(
-                        "min_compression_block_size ({}) must not exceed max_compression_block_size ({})",
-                        s.min_compression_block_size, s.max_compression_block_size
-                    ),
-                ));
-            }
+        {
+            return Err(Refusal::Invalid(
+                setting,
+                format!(
+                    "min_compression_block_size ({}) must not exceed max_compression_block_size ({})",
+                    s.min_compression_block_size, s.max_compression_block_size
+                ),
+            ));
         }
         Ok(s)
     }

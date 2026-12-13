@@ -108,6 +108,7 @@ fn statement_format_options(base: &FormatOptions, sql: &str) -> CliResult<(Forma
         coordinator_sql::Statement::ChangeTable(alter) => &alter.settings,
         coordinator_sql::Statement::Update(update) => &update.settings,
         coordinator_sql::Statement::Delete(delete) => &delete.settings,
+        coordinator_sql::Statement::Merge(merge) => &merge.settings,
         coordinator_sql::Statement::Set(settings) => settings,
         _ => &[],
     };
@@ -404,7 +405,7 @@ impl<'a> RenderDestination<'a> {
     fn stdout() -> Self {
         #[cfg(unix)]
         if let Ok(mut file) = std::fs::OpenOptions::new().write(true).open("/dev/stdout")
-            && file.seek(std::io::SeekFrom::Current(0)).is_ok()
+            && file.stream_position().is_ok()
         {
             return Self::Seekable(Box::new(file));
         }
@@ -930,6 +931,7 @@ fn highlight_sql(line: &str) -> Cow<'_, str> {
             }
             TokenKind::Str(_) | TokenKind::Blob(_) => Some("\x1b[38;5;58m"),
             TokenKind::Number(_) => Some("\x1b[90m"),
+            TokenKind::Param(_) => Some("\x1b[36m"),
             _ => None,
         };
         if let Some(style) = style {

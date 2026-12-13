@@ -84,7 +84,12 @@ impl Description<'_> {
             PlanNode::Project { input, .. } | PlanNode::Expand { input, .. } => {
                 self.node(input, predicate)
             }
-            PlanNode::Limit { input, .. } => {
+            PlanNode::Limit {
+                input, tie_keys, ..
+            } => {
+                if !tie_keys.is_empty() {
+                    self.text.push_str("Limit (with ties)\n");
+                }
                 let mut leaf = input.as_ref();
                 while let PlanNode::Project { input, .. } | PlanNode::Sort { input, .. } = leaf {
                     leaf = input;
@@ -125,6 +130,10 @@ impl Description<'_> {
                 self.unary("Sort", input, predicate);
             }
             PlanNode::Distinct { input, .. } => self.unary("Distinct", input, predicate),
+            PlanNode::DistinctOn(d) => self.unary("DistinctOn", &d.input, predicate),
+            PlanNode::LimitBy(lb) => self.unary("LimitBy", &lb.input, predicate),
+            PlanNode::Fill(fill) => self.unary("Fill", &fill.input, predicate),
+            PlanNode::Unpivot(u) => self.unary("Unpivot", &u.input, predicate),
             PlanNode::Loop { input, .. } => self.unary("Loop", input, predicate),
             PlanNode::Aggregate(agg) => {
                 if agg.aggregates.iter().any(|call| {
@@ -138,12 +147,37 @@ impl Description<'_> {
                 }) {
                     self.text.push_str("Fusion: reciprocal rank\n");
                 }
-                self.unary("Aggregate", &agg.input, predicate)
+                if !agg.grouping_sets.is_empty() {
+                    if agg.totals_set_id.is_some() {
+                        writeln!(
+                            self.text,
+                            "Aggregate (grouping sets: {}, with totals)",
+                            agg.grouping_sets.len()
+                        )
+                        .unwrap();
+                    } else {
+                        writeln!(
+                            self.text,
+                            "Aggregate (grouping sets: {})",
+                            agg.grouping_sets.len()
+                        )
+                        .unwrap();
+                    }
+                    self.node(&agg.input, predicate);
+                } else {
+                    self.unary("Aggregate", &agg.input, predicate);
+                }
             }
             PlanNode::Window(window) => self.unary("Window", &window.input, predicate),
             PlanNode::Join(join) => {
                 self.unary("Join", &join.left, predicate);
                 self.node(&join.right, predicate);
+            }
+            PlanNode::LateralJoin(lj) => {
+                self.unary("LateralJoin", &lj.left, predicate);
+                if let crate::LateralRight::Subquery(sub) = &lj.right {
+                    self.node(sub, predicate);
+                }
             }
             PlanNode::SetOp(op) => {
                 self.unary("Set operation", &op.left, predicate);
@@ -162,9 +196,13 @@ impl Description<'_> {
                 self.text.push_str("Read CTE\n")
             }
             PlanNode::Input { .. } => self.text.push_str("Read input\n"),
+            PlanNode::InsertedBatch { .. } => self.text.push_str("Read inserted batch\n"),
             PlanNode::Values { .. } => self.text.push_str("Values\n"),
             PlanNode::Explain { .. } => self.text.push_str("Explain\n"),
-            PlanNode::Insert(_) => unreachable!("EXPLAIN compiles a SELECT"),
+            PlanNode::Insert(_)
+            | PlanNode::Update(_)
+            | PlanNode::Delete(_)
+            | PlanNode::Merge(_) => unreachable!("EXPLAIN compiles a SELECT"),
         }
     }
 

@@ -1,123 +1,217 @@
 ---
 title: "SELECT Clause"
-description: "Project expressions, aliases, wildcards, and DISTINCT rows in a SELECT list."
+description: "Choose which columns, expressions, and unique rows a query returns."
 language: en
 navigation:
-  group: "SQL Query Syntax"
-  order: 91
-  label: "SELECT Clause"
-related:
-  - ../expressions/star.mdx
-  - ./from.mdx
-  - ./orderby.mdx
-  - ../dialect/keywords-and-identifiers.mdx
+  label: "SELECT"
 ---
 
 # SELECT Clause
 
-The `SELECT` clause defines the output columns of a query. Each entry in the select list is an expression with an optional alias, a `*` wildcard, or a table-qualified `table.*` wildcard.
+The `SELECT` clause chooses which columns a query returns. Even though it comes first in the query, it runs after `FROM`, `WHERE`, and `GROUP BY`.
+
+You can select plain columns, calculations, aggregate functions, and window functions.
+
+## Examples
+
+The examples below use the `books` table from [SQL Introduction](../introduction.mdx).
+
+Select all columns from a table:
+
+```sql
+SELECT * FROM books;
+```
+
+Calculate a value and give it a name with `AS`:
+
+```sql
+SELECT title, price * 0.9 AS sale_price FROM books;
+```
+
+Select each author only once:
+
+```sql
+SELECT DISTINCT author FROM books;
+```
+
+Count the rows in a table:
+
+```sql
+SELECT count(*) FROM books;
+```
+
+Select all columns except `price`:
+
+```sql
+SELECT * EXCLUDE (price) FROM books;
+```
+
+Select all columns, but turn `title` into uppercase:
+
+```sql
+SELECT * REPLACE (upper(title) AS title) FROM books;
+```
+
+Use double quotes for column names with spaces or special characters:
+
+```sql
+SELECT "Book Title" FROM spaced;
+```
+
+Run a calculation without a table:
+
+```sql
+SELECT 1 + 2 AS total;
+```
 
 ## Syntax
 
 ```sql
-SELECT [DISTINCT | ALL] select_item [, ...]
+SELECT [DISTINCT | DISTINCT ON (expr, ...) | ALL] item, ...
 ```
 
-Each `select_item` has one of three forms:
+Each `item` can be:
 
-- `expr [[AS] alias]`
-- `*`
-- `table.*`
+- `expression [[AS] alias]`
+- `* [EXCLUDE (col, ...)] [REPLACE (expr AS col, ...)]`
+- `table.* [EXCLUDE (col, ...)] [REPLACE (expr AS col, ...)]`
 
-## Sample data
+## SELECT List
 
-The examples below reuse these `users` and `orders` tables:
+The `SELECT` list is a comma-separated list of expressions. Every column in the output has a name. Use `AS` to set the name yourself, or let CoordinatorDB generate one from the expression.
+
+Column names are case-insensitive. See [Keywords and Identifiers](../dialect/keywords-and-identifiers.mdx) for details.
+
+### Star Expressions
+
+`*` selects every column from the tables in `FROM`. To select all columns from just one table in a join, write `table.*`:
 
 ```sql
-CREATE TABLE users (id UInt64, name String, country String) ORDER BY id;
-CREATE TABLE orders (id UInt64, user_id UInt64, amount Int64) ORDER BY id;
-
-INSERT INTO users VALUES (1, 'Alice', 'US'), (2, 'Bob', 'US'), (3, 'Carol', 'DE');
-INSERT INTO orders VALUES (101, 1, 100), (102, 2, 250), (103, 3, 50);
+SELECT b.* FROM books AS b;
 ```
 
-## Examples
-
-### Projecting expressions and aliases
-
-Queries do not require a `FROM` clause when evaluating scalar expressions:
+You can combine `*` with `EXCLUDE` to drop columns and `REPLACE` to change them in place:
 
 ```sql
-SELECT 1 + 2 AS total, 'ok' status;
+SELECT * EXCLUDE (price) REPLACE (upper(title) AS title)
+FROM books
+ORDER BY title;
 ```
 
 ::: sql-output
-| total | status |
-| ---: | --- |
-| 3 | ok |
+| title | author | year |
+| --- | --- | ---: |
+| DUNE | Frank Herbert | 1965 |
+| EMMA | Jane Austen | 1815 |
+| THE HOBBIT | J. R. R. Tolkien | 1937 |
+| THE SILMARILLION | J. R. R. Tolkien | 1977 |
 :::
 
-Project columns and computed expressions from a table:
+See [Star Expression](../expressions/star.mdx) for more details.
+
+### DISTINCT
+
+`SELECT DISTINCT` removes duplicate rows from the result:
 
 ```sql
-SELECT id, amount * 2 AS doubled
-FROM orders
-ORDER BY id;
+SELECT DISTINCT author
+FROM books
+ORDER BY author;
 ```
 
 ::: sql-output
-| id | doubled |
-| ---: | ---: |
-| 101 | 200 |
-| 102 | 500 |
-| 103 | 100 |
-:::
-
-### Selecting all columns with wildcards
-
-Use `*` to project every stored non-generated column from every source in `FROM`, or `table.*` to project only the columns of one table or alias:
-
-```sql
-SELECT u.*, o.amount
-FROM users AS u
-INNER JOIN orders AS o ON u.id = o.user_id
-ORDER BY u.id;
-```
-
-::: sql-output
-| id | name | country | amount |
-| ---: | --- | --- | ---: |
-| 1 | Alice | US | 100 |
-| 2 | Bob | US | 250 |
-| 3 | Carol | DE | 50 |
-:::
-
-> In a `USING` or `NATURAL` join, `*` emits each shared join column once as its coalesced value (`coalesce(left_col, right_col)`), matching unqualified column lookup.
-
-> Both `REALIZED` and `ALIAS` generated columns (including hidden alias columns on `system.*` tables) are omitted by `SELECT *` and must be named explicitly when you want them in the result.
-
-### Removing duplicates with `DISTINCT`
-
-`SELECT ALL` (the default) keeps duplicate rows. `SELECT DISTINCT` removes duplicate output rows across all projected columns:
-
-```sql
-SELECT DISTINCT country
-FROM users
-ORDER BY country;
-```
-
-::: sql-output
-| country |
+| author |
 | --- |
-| DE |
-| US |
+| Frank Herbert |
+| J. R. R. Tolkien |
+| Jane Austen |
 :::
 
-> When `SELECT DISTINCT` is combined with `ORDER BY`, every `ORDER BY` expression must appear in the `SELECT` output list. Ordering by a non-projected expression raises `UNSUPPORTED_FEATURE`.
+`SELECT ALL` is the default and keeps duplicate rows. Checking for duplicates takes extra work, so use `DISTINCT` only when you need it.
 
-## Aliases and naming rules
+### DISTINCT ON
 
-- `AS` is optional for plain identifiers (`SELECT id user_id`), except where a context-sensitive clause keyword follows (such as `OFFSET`, `ORDER BY`, `SETTINGS`, `FORMAT`, `WINDOW`, or a join keyword).
-- With `AS`, the alias can also be a single-quoted string literal (`SELECT count() AS 'total rows'`) or a non-reserved keyword.
-- If an expression has no explicit alias, CoordinatorDB derives a deterministic output column name from the expression text or referenced column name.
-- `SELECT`-list aliases can be referenced in `GROUP BY`, `HAVING`, `ORDER BY`, and window expressions. When an alias shares a name with a real column from `FROM`, the input column wins in `GROUP BY`, `HAVING`, and window clauses.
+`SELECT DISTINCT ON (...)` keeps only one row for each unique value of the listed columns. Pair it with `ORDER BY` to choose which row to keep — for example, the newest book by each author:
+
+```sql
+SELECT DISTINCT ON (author) author, title, year
+FROM books
+ORDER BY author, year DESC;
+```
+
+::: sql-output
+| author | title | year |
+| --- | --- | ---: |
+| Frank Herbert | Dune | 1965 |
+| J. R. R. Tolkien | The Silmarillion | 1977 |
+| Jane Austen | Emma | 1815 |
+:::
+
+When you use `ORDER BY` with `DISTINCT ON`, `ORDER BY` must start with the same expressions listed in `DISTINCT ON`. Without `ORDER BY`, any matching row may be returned.
+
+### Aggregates
+
+Aggregate functions combine many rows into one value:
+
+```sql
+SELECT count(*) FROM books;
+```
+
+Add `GROUP BY` to get one value per group:
+
+```sql
+SELECT author, count(*) AS books
+FROM books
+GROUP BY author
+ORDER BY author;
+```
+
+::: sql-output
+| author | books |
+| --- | ---: |
+| Frank Herbert | 1 |
+| J. R. R. Tolkien | 2 |
+| Jane Austen | 1 |
+:::
+
+When a query uses an aggregate function, every other expression in `SELECT` must also be in `GROUP BY` or inside an aggregate function.
+
+### Window Functions
+
+Window functions calculate a value for each row using other rows around it, without collapsing the table into groups. They use an `OVER` clause.
+
+Number the books by publication year:
+
+```sql
+SELECT title, row_number() OVER (ORDER BY year) AS rank
+FROM books
+ORDER BY year;
+```
+
+::: sql-output
+| title | rank |
+| --- | ---: |
+| Emma | 1 |
+| The Hobbit | 2 |
+| Dune | 3 |
+| The Silmarillion | 4 |
+:::
+
+Calculate a running total of prices by year:
+
+```sql
+SELECT title, round(sum(price) OVER (ORDER BY year), 2) AS running_total
+FROM books
+ORDER BY year;
+```
+
+::: sql-output
+| title | running_total |
+| --- | ---: |
+| Emma | 7.25 |
+| The Hobbit | 17.24 |
+| Dune | 29.74 |
+| The Silmarillion | 44.73 |
+:::
+
+See [Window Functions](../functions/window-functions.mdx) for more details.

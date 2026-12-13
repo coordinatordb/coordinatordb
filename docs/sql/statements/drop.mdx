@@ -1,73 +1,50 @@
 ---
 title: "DROP Statement"
-description: "Remove tables, views, indexes, dictionaries, user-defined functions, and databases with optional IF EXISTS and SYNC deletion."
+description: "Remove tables, views, indexes, sequences, functions, and databases with DROP."
 language: en
 navigation:
-  group: "SQL Statements"
-  order: 79
   label: "DROP"
-related:
-  - ./create-table.mdx
-  - ./create-database.mdx
-  - ./create-dictionary.mdx
-  - ./create-function.mdx
-  - ./truncate.mdx
 ---
 
 # DROP Statement
 
-The `DROP` statement removes a table, view, index, dictionary, user-defined SQL function, or database from the catalog.
+The `DROP` statement removes an object from the database catalog. Add `IF EXISTS` to avoid an error when the object does not exist.
 
 ## Examples
 
-Drop a table if it exists:
-
 ```sql
 DROP TABLE IF EXISTS archive;
-```
-
-Drop a session-local temporary table:
-
-```sql
 DROP TEMPORARY TABLE IF EXISTS scratch;
-```
-
-Drop a view, dictionary, or index:
-
-```sql
-CREATE TABLE IF NOT EXISTS events (
-    id UInt64,
-    kind String
-) ORDER BY id;
-
 DROP VIEW IF EXISTS active_users;
-DROP DICTIONARY IF EXISTS people;
-DROP FUNCTION IF EXISTS double_array;
-DROP INDEX IF EXISTS events_kind_idx ON events SYNC;
-```
-
-Drop a database and wait for physical cleanup:
-
-```sql
-DROP DATABASE IF EXISTS analytics SYNC;
+DROP TEMPORARY VIEW IF EXISTS session_summary;
+DROP MATERIALIZED VIEW IF EXISTS mv_high_value;
+DROP INDEX IF EXISTS idx_status ON orders;
+DROP SEQUENCE IF EXISTS order_seq;
+DROP TEMPORARY FUNCTION IF EXISTS session_helper;
+DROP FUNCTION IF EXISTS price_with_tax;
+DROP TRIGGER IF EXISTS normalize_item ON items;
+DROP PROCEDURE IF EXISTS transfer;
+DROP DATABASE IF EXISTS analytics;
 ```
 
 ## Syntax
 
 ```sql
-DROP [TEMPORARY] TABLE [IF EXISTS] [database.]name [SYNC]
-DROP VIEW [IF EXISTS] [database.]name [SYNC]
-DROP INDEX [IF EXISTS] [database.]index_name ON [database.]table_name [SYNC]
-DROP DICTIONARY [IF EXISTS] [database.]name [SYNC]
-DROP FUNCTION [IF EXISTS] name
-DROP DATABASE [IF EXISTS] name [SYNC]
+DROP [TEMPORARY] TABLE [IF EXISTS] [database.]name [SYNC];
+DROP [TEMPORARY] VIEW [IF EXISTS] [database.]name [SYNC];
+DROP MATERIALIZED VIEW [IF EXISTS] [database.]name [SYNC];
+DROP INDEX [IF EXISTS] [database.]index_name ON [database.]table_name [SYNC];
+DROP [TEMPORARY] SEQUENCE [IF EXISTS] [database.]name [SYNC];
+DROP DICTIONARY [IF EXISTS] [database.]name [SYNC];
+DROP [TEMPORARY] FUNCTION [IF EXISTS] name;
+DROP TRIGGER [IF EXISTS] trigger_name ON [database.]table_name [SYNC];
+DROP PROCEDURE [IF EXISTS] [database.]procedure_name [SYNC];
+DROP DATABASE [IF EXISTS] name [SYNC];
 ```
 
-## Deletion lifecycle and `SYNC`
+## Notes
 
-- Catalog metadata is removed immediately, so new queries can no longer resolve the dropped object.
-- Physical data files for dropped tables and databases stay on disk for the retention window (`480` seconds by default) and until active snapshot readers finish.
-- Adding `SYNC` waits until all active readers release their snapshots and deletes the underlying data right away.
-- `DROP INDEX ... SYNC` waits until stored index summaries are removed.
-
-> `DROP TEMPORARY TABLE` takes only an unqualified table name and removes only a session-local temporary table. `DROP FUNCTION` takes only an unqualified user-defined function name (dropping a function still called by another user-defined function fails with `DEPENDENT_OBJECTS_EXIST`). Dropping the built-in `system` database fails with `READ_ONLY`. Dropping a `Memory` table referenced by a dictionary, or dropping a parent table or database still referenced by a child `FOREIGN KEY` constraint, fails with `DEPENDENT_OBJECTS_EXIST` until the dependent objects are dropped first.
+- Dropping an object removes it from the catalog right away so new queries can no longer see it.
+- Physical files for dropped tables and databases are cleaned up after a short retention period (and once running queries finish). Add `SYNC` to wait and delete the files immediately.
+- Dropping a materialized view with an owned inner table removes that inner table automatically; dropping a `TO target` materialized view preserves the target table and its data.
+- You cannot drop the built-in `system` database, or a table still referenced by a `FOREIGN KEY`, dictionary, or materialized view `TO` target.

@@ -1,0 +1,65 @@
+---
+title: "Schema Design for Performance"
+description: "Pick MergeColumns sorting keys, compact column types, LowCardinality, and granule sizes for fast queries."
+language: en
+navigation:
+  label: "Schema"
+---
+
+# Schema Design
+
+Good schema design is the biggest performance lever in CoordinatorDB.
+
+## 1. Design the `ORDER BY` Sorting Key Around Your Queries
+
+`MergeColumns` sorts rows inside each part by `ORDER BY` and keeps one primary-index entry per granule (`index_step = 8192` rows):
+
+```sql
+CREATE TABLE events (
+    tenant_id UInt32,
+    event_type LowCardinality(String),
+    ts DateTime,
+    latency_ms Float32
+)
+ENGINE = MergeColumns
+ORDER BY (tenant_id, event_type, ts);
+```
+
+- **Put equality filters first, from low to high cardinality** (for example, `tenant_id`, then `event_type`).
+- **Put range columns (like `ts`) last** so equality filters narrow the key range first.
+- **Stored columns only**: `ORDER BY` cannot contain expressions or `ALIAS` columns. To sort by a computed value like `to_date(ts)`, store it in a `REALIZED` column and put that column in `ORDER BY`.
+- **Keep `PRIMARY KEY` as a shorter prefix** of `ORDER BY` when you want a smaller in-memory primary index while keeping trailing columns sorted for compression.
+
+## 2. Use Compact Data Types
+
+Smaller columns mean less disk I/O, better CPU cache usage, and faster scans:
+
+- Use `UInt16` / `UInt32` instead of `UInt64` when values fit.
+- Use `Date` instead of `DateTime` when time-of-day is not needed.
+- Avoid wrapping columns in `Nullable(T)` unless `NULL` is actually needed — non-nullable columns skip storing and checking a separate null-mask byte per row.
+- Use `LowCardinality(String)` for columns with fewer than ~10,000 unique strings (such as `country`, `status`, `event_type`).
+- Use `Enum8` / `Enum16` for small fixed sets of states.
+
+## 3. Tune `max_granule_bytes` for Wide Rows
+
+Default `index_step = 8192` rows works well for numeric and short-string tables. If a table stores large text bodies, `JSON` documents, or large float arrays, cap uncompressed granule size with `max_granule_bytes`:
+
+```sql
+CREATE TABLE documents (
+    id UInt64,
+    body String
+)
+ENGINE = MergeColumns
+ORDER BY id
+SETTINGS index_step = 8192, max_granule_bytes = 10485760;
+```
+
+## 4. Choose `MergeColumns` vs `Memory`
+
+- Use **`MergeColumns`** (the default) for persistent analytical tables — compressed, sorted, indexed, and scales beyond RAM.
+- Use **`Memory`** for small hot tables that need `UNIQUE` or `FOREIGN KEY` constraints, or session-local `TEMPORARY` tables.
+
+## See Also
+
+- [CREATE TABLE](../../sql/statements/create-table.mdx)
+- [Indexing Performance](./indexing.mdx)

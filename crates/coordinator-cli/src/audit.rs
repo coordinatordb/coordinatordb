@@ -38,6 +38,7 @@ pub(crate) fn init(path: Option<&Path>) -> CliResult<()> {
 }
 
 /** Record an outcome without retaining query text or credentials. */
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn query(
     interface: &str,
     user: &str,

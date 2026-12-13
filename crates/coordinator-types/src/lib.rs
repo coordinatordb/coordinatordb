@@ -64,6 +64,7 @@ mod error_stats;
 mod num;
 mod ops;
 mod order;
+mod params;
 mod regex;
 mod search;
 mod subcolumn;
@@ -88,7 +89,10 @@ pub use error::{ConstraintKind, Error, Result};
 pub use error_code::{ErrorCategory, ErrorCode};
 pub use error_stats::{ErrorQueryContext, SystemError, error_snapshot, resolve_error_trace};
 
-pub use collation::{Collation, compare_bytes, compare_text};
+pub use collation::{
+    Collation, TextCollator, collation_name, compare_bytes, compare_text, compare_with_sort_key,
+    intern_collator, sort_key_bytes, write_sort_key,
+};
 
 pub use datatype::{
     AGGREGATE_SPELLINGS, AggregateParam, AggregateSignature, ArgType, ArithmeticOp, ComparisonOp,
@@ -114,6 +118,7 @@ pub use ops::{
 };
 
 pub use order::{NullOrder, SortOrder, compare_values};
+pub use params::{ParamValue, QueryParams, coerce_param_value, infer_value_type};
 
 pub use regex::{Regex, RegexScratch};
 

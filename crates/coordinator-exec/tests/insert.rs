@@ -25,6 +25,13 @@ fn insert(rows: Vec<Vec<Value>>, width: usize, columns: Option<Vec<usize>>) -> P
             nested: vec![],
             nested_fills: vec![],
             fills: vec![],
+            on_conflict: None,
+            returning: None,
+            capture_batch_id: None,
+            mv_plans: vec![],
+            triggers: coordinator_plan::TriggerHooks::default(),
+            conflict_update_triggers: coordinator_plan::TriggerHooks::default(),
+            conflict_delete_triggers: coordinator_plan::TriggerHooks::default(),
         }),
         result_columns: vec![],
         result_types: vec![],
@@ -32,6 +39,7 @@ fn insert(rows: Vec<Vec<Value>>, width: usize, columns: Option<Vec<usize>>) -> P
         subqueries: vec![],
         mutates: true,
         generated: vec![],
+        triggers: vec![],
     }
 }
 
@@ -169,6 +177,7 @@ fn self_insert_reads_the_initial_snapshot_once() {
         db: DatabaseId::DEFAULT,
         table: "t".into(),
         column_count: 1,
+        include_row_locator: false,
     });
     support::execute(&mut session, &catalog, &plan, &mut Runtime::new()).unwrap();
     assert_eq!(

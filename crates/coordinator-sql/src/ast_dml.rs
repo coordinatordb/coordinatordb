@@ -1,19 +1,59 @@
-/*! INSERT and lightweight row changes. */
-use crate::{Expr, QualifiedName, Select, Setting, With};
+/*! INSERT, REPLACE, UPDATE, DELETE, and MERGE statement AST. */
+use crate::{Expr, JoinTree, QualifiedName, ResultColumn, Select, Setting, TableOrSubquery, With};
 
-/** Append rows from VALUES or a SELECT result. */
+/** Override policy for identity columns in `INSERT`. */
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsertOverriding {
+    /** `OVERRIDING SYSTEM VALUE`: permit explicit values for `GENERATED ALWAYS AS IDENTITY`. */
+    SystemValue,
+    /** `OVERRIDING USER VALUE`: ignore supplied values for identity columns and generate from their sequence. */
+    UserValue,
+}
+
+/** Conflict handling clause: `ON CONFLICT [(col, ...)] DO { NOTHING | UPDATE SET ... [WHERE ...] }`. */
+#[derive(Debug, Clone, PartialEq)]
+pub struct OnConflict {
+    /** Optional explicit conflict target columns (`ON CONFLICT (a, b)`). Empty when omitted. */
+    pub columns: Vec<String>,
+    /** Action taken when an incoming row conflicts with an existing or earlier-batch row. */
+    pub action: ConflictAction,
+}
+
+/** Action performed for a conflicting row in `INSERT ... ON CONFLICT`. */
+#[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
+pub enum ConflictAction {
+    /** `DO NOTHING`: discard the conflicting row. */
+    DoNothing,
+    /** `DO UPDATE SET col = expr, ... [WHERE cond]`: update the existing conflicting row. */
+    DoUpdate {
+        assignments: Vec<(String, Expr)>,
+        where_clause: Option<Expr>,
+    },
+}
+
+/** Append or upsert rows from `VALUES`, `DEFAULT VALUES`, a `SELECT`, or streaming `FORMAT`. */
 #[derive(Debug, Clone, PartialEq)]
 pub struct Insert {
     pub with: Option<With>,
     pub table: QualifiedName,
     pub columns: Option<Vec<String>>,
+    pub overriding: Option<InsertOverriding>,
     pub source: InsertSource,
+    /** Optional `ON CONFLICT` clause (mutually exclusive with `replace`). */
+    pub on_conflict: Option<OnConflict>,
+    /** `true` for `REPLACE [INTO] ...`: delete conflicting rows and insert replacements. */
+    pub replace: bool,
+    /** Optional `RETURNING` projection emitted for each inserted or updated row. */
+    pub returning: Option<Vec<ResultColumn>>,
 }
 
 /** Source rows, preserving their expression types. */
 #[derive(Debug, Clone, PartialEq)]
 pub enum InsertSource {
     Values(Vec<Vec<Expr>>),
+    /** `DEFAULT VALUES`: insert one row filled entirely from column defaults and identity generators. */
+    DefaultValues,
     Select(Box<Select>),
     /** A SELECT whose trailing FORMAT supplies rows to its `input(...)` source. */
     SelectWithFormat(Box<Select>, String),
@@ -21,22 +61,79 @@ pub enum InsertSource {
     Format(String),
 }
 
-/** Change selected rows through sparse patches, leaving the original column files in place. */
+/** Update rows in a target table, optionally joined with `FROM` sources and returning rows. */
 #[derive(Debug, Clone, PartialEq)]
 pub struct Update {
     pub with: Option<With>,
     pub table: QualifiedName,
+    pub alias: Option<String>,
     pub assignments: Vec<(String, Expr)>,
-    pub selection: Expr,
+    pub from: Option<JoinTree>,
+    pub selection: Option<Expr>,
+    pub returning: Option<Vec<ResultColumn>>,
     pub settings: Vec<Setting>,
 }
 
-/** Remove selected rows through the table's lightweight mutation support. */
+/** Delete rows from a target table, optionally joined with `USING` sources and returning rows. */
 #[derive(Debug, Clone, PartialEq)]
 pub struct Delete {
     pub with: Option<With>,
     pub table: QualifiedName,
     pub alias: Option<String>,
+    pub using: Option<JoinTree>,
     pub where_clause: Option<Expr>,
+    pub returning: Option<Vec<ResultColumn>>,
     pub settings: Vec<Setting>,
+}
+
+/**
+ * `MERGE INTO target [[AS] alias] USING source ON cond WHEN ... [RETURNING ...] [SETTINGS ...]`.
+ */
+#[derive(Debug, Clone, PartialEq)]
+pub struct Merge {
+    pub with: Option<With>,
+    pub target: QualifiedName,
+    pub target_alias: Option<String>,
+    pub source: TableOrSubquery,
+    pub on: Expr,
+    pub clauses: Vec<MergeClause>,
+    pub returning: Option<Vec<ResultColumn>>,
+    pub settings: Vec<Setting>,
+}
+
+/** Which match state activates one `WHEN` branch of a `MERGE` statement. */
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeMatchKind {
+    /** `WHEN MATCHED` */
+    Matched,
+    /** `WHEN NOT MATCHED [BY TARGET]` */
+    NotMatchedByTarget,
+    /** `WHEN NOT MATCHED BY SOURCE` */
+    NotMatchedBySource,
+}
+
+/** One `WHEN ... [AND cond] THEN action` branch of a `MERGE` statement. */
+#[derive(Debug, Clone, PartialEq)]
+pub struct MergeClause {
+    pub match_kind: MergeMatchKind,
+    pub condition: Option<Expr>,
+    pub action: MergeAction,
+}
+
+/** Action executed by a matching [`MergeClause`]. */
+#[derive(Debug, Clone, PartialEq)]
+pub enum MergeAction {
+    /** `UPDATE SET col = expr, ...` */
+    Update(Vec<(String, Expr)>),
+    /** `DELETE` */
+    Delete,
+    /** `INSERT [(cols)] [OVERRIDING {SYSTEM|USER} VALUE] { VALUES (expr, ...) | DEFAULT VALUES }` */
+    Insert {
+        columns: Option<Vec<String>>,
+        overriding: Option<InsertOverriding>,
+        /** `None` represents `DEFAULT VALUES`. */
+        values: Option<Vec<Expr>>,
+    },
+    /** `DO NOTHING` */
+    DoNothing,
 }

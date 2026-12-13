@@ -168,10 +168,10 @@ impl AggregateAccumulator for GcAcc {
     }
 
     fn step(&mut self, args: &[Value], _ctx: &mut dyn FnContext) -> Result<()> {
-        if let Some(v) = args.first() {
-            if !v.is_null() {
-                self.parts.push(value_text(v));
-            }
+        if let Some(v) = args.first()
+            && !v.is_null()
+        {
+            self.parts.push(value_text(v));
         }
         if let Some(Value::String(s)) = args.get(1) {
             self.sep = String::from_utf8_lossy(s).into_owned();
@@ -252,7 +252,7 @@ fn call(
         args,
         arg_types,
         filter: None,
-
+        order_by: Vec::new(),
         arg_collations: Vec::new(),
     }
 }
@@ -323,7 +323,12 @@ fn default_frame() -> WindowFrame {
 }
 /** An explicit frame from its units, bounds, and `EXCLUDE` mode. */
 fn frame(units: FrameUnits, start: FrameBound, end: FrameBound) -> WindowFrame {
-    WindowFrame { units, start, end }
+    WindowFrame {
+        units,
+        start,
+        end,
+        exclude: coordinator_plan::FrameExclude::NoOthers,
+    }
 }
 /** The `UNBOUNDED PRECEDING` frame bound. */
 fn unbounded_preceding() -> FrameBound {
@@ -388,6 +393,7 @@ fn window_plan(input: PlanNode, functions: Vec<WindowFunc>) -> Plan {
         subqueries: Vec::new(),
         mutates: false,
         generated: Vec::new(),
+        triggers: Vec::new(),
     }
 }
 

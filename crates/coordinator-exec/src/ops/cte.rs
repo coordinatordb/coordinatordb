@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -7,6 +8,7 @@ use coordinator_types::{Error, ErrorCode, Result, Row, Value};
 
 use super::with_outer;
 use crate::env::Env;
+use crate::keys::{CellKey, row_key};
 use crate::memory::{Reservation, row_bytes};
 use crate::runner::build_cursor;
 use crate::runtime::{MaterializedBlocks, Runtime};
@@ -129,10 +131,21 @@ impl<'e> CteScanCursor<'e> {
                 Ok(CteOutput::Buffered(rows.into_iter()))
             }
             CtePlan::Recursive {
-                name, seed, step, ..
+                name,
+                seed,
+                step,
+                distinct,
+                ..
             } => {
-                let generator =
-                    RecursiveGen::new(name, seed, step, self.env, self.column_count, rt)?;
+                let generator = RecursiveGen::new(
+                    name,
+                    seed,
+                    step,
+                    *distinct,
+                    self.env,
+                    self.column_count,
+                    rt,
+                )?;
                 Ok(CteOutput::Recursive(Box::new(generator)))
             }
         }
@@ -239,6 +252,10 @@ struct RecursiveGen<'e> {
      * their size, as `buffer` and `working` each hold them. Replaced by the next round's.
      */
     held: Reservation,
+    /** Deduplication set for `UNION DISTINCT`, persisted across all rounds. */
+    seen: Option<HashSet<Vec<CellKey>>>,
+    /** Memory held by `seen` across rounds. */
+    seen_held: Reservation,
 }
 
 impl<'e> RecursiveGen<'e> {
@@ -254,6 +271,7 @@ impl<'e> RecursiveGen<'e> {
         name: &'e str,
         seed: &'e PlanNode,
         step: &'e PlanNode,
+        distinct: bool,
         env: Env<'e>,
         column_count: usize,
         rt: &mut Runtime,
@@ -261,7 +279,23 @@ impl<'e> RecursiveGen<'e> {
         // The seed is a base-0, non-correlated plan (a CTE has no LATERAL); drain it
 
         let mut held = Reservation::new(rt.memory());
-        let seed_rows = drain_all(seed, env, NO_OUTER, rt, &mut held)?;
+        let mut seed_rows = drain_all(seed, env, NO_OUTER, rt, &mut held)?;
+        let mut seen = distinct.then(HashSet::new);
+        let mut seen_held = Reservation::new(rt.memory());
+        if let Some(seen) = &mut seen {
+            let mut unique = Vec::with_capacity(seed_rows.len());
+            for row in seed_rows {
+                rt.check_deadline()?;
+                let key = row_key(&row, &[]);
+                if !seen.contains(&key) {
+                    let bytes = row_bytes(&key) + size_of::<Vec<CellKey>>() as u64;
+                    seen_held.grow(bytes)?;
+                    seen.insert(key);
+                    unique.push(row);
+                }
+            }
+            seed_rows = unique;
+        }
         held.grow(held.bytes())?;
         let readers = (env.plan.subqueries.iter().enumerate())
             .filter_map(|(id, sub)| sub.reads_working_table.then_some(id))
@@ -276,6 +310,8 @@ impl<'e> RecursiveGen<'e> {
             working: seed_rows,
             rounds: 0,
             held,
+            seen,
+            seen_held,
         })
     }
 
@@ -353,7 +389,21 @@ impl<'e> RecursiveGen<'e> {
         let step_result = drain_all(self.step, step_env, NO_OUTER, rt, &mut held);
         rt.pop_recursive_frame();
         rt.forget_subqueries(&self.readers);
-        let rows = step_result?;
+        let mut rows = step_result?;
+        if let Some(seen) = &mut self.seen {
+            let mut fresh = Vec::new();
+            for row in rows {
+                rt.check_deadline()?;
+                let key = row_key(&row, &[]);
+                if !seen.contains(&key) {
+                    let bytes = row_bytes(&key) + size_of::<Vec<CellKey>>() as u64;
+                    self.seen_held.grow(bytes)?;
+                    seen.insert(key);
+                    fresh.push(row);
+                }
+            }
+            rows = fresh;
+        }
         if rows.is_empty() {
             return Ok(false);
         }
@@ -414,7 +464,11 @@ pub(crate) fn block_cte_scan<'e>(
             })))
         }
         CtePlan::Recursive {
-            name, seed, step, ..
+            name,
+            seed,
+            step,
+            distinct,
+            ..
         } => {
             let Some(seed) = super::block::build(seed, env, NO_OUTER)? else {
                 return Ok(None);
@@ -425,6 +479,8 @@ pub(crate) fn block_cte_scan<'e>(
             let readers = (env.plan.subqueries.iter().enumerate())
                 .filter_map(|(id, sub)| sub.reads_working_table.then_some(id))
                 .collect();
+            let seen = distinct
+                .then(|| super::parallel::DistinctKeys::with_collations(schema.types(), &[]));
             Ok(Some(Box::new(BlockRecursiveCteScan {
                 name,
                 step,
@@ -436,6 +492,8 @@ pub(crate) fn block_cte_scan<'e>(
                 output: None,
                 rounds: 0,
                 held: None,
+                seen,
+                seen_held: None,
                 initialized: false,
                 done: false,
             })))
@@ -454,6 +512,8 @@ struct BlockRecursiveCteScan<'e> {
     output: Option<Block>,
     rounds: u32,
     held: Option<Reservation>,
+    seen: Option<super::parallel::DistinctKeys>,
+    seen_held: Option<Reservation>,
     initialized: bool,
     done: bool,
 }
@@ -516,7 +576,13 @@ impl BlockRecursiveCteScan<'_> {
         })();
         rt.pop_recursive_frame();
         rt.forget_subqueries(&self.readers);
-        let (rows, held) = result?;
+        let (mut rows, held) = result?;
+        if let Some(seen) = &mut self.seen {
+            let seen_held = self
+                .seen_held
+                .get_or_insert_with(|| Reservation::new(rt.memory()));
+            rows = seen.insert_block(rows, &[], seen_held)?;
+        }
         self.held = Some(held);
         if rows.rows() == 0 {
             return Ok(false);
@@ -540,7 +606,13 @@ impl BlockCursor for BlockRecursiveCteScan<'_> {
         if !self.initialized {
             self.initialized = true;
             let seed = self.seed.take().expect("recursive seed present");
-            let (rows, held) = self.drain(seed, rt)?;
+            let (mut rows, held) = self.drain(seed, rt)?;
+            if let Some(seen) = &mut self.seen {
+                let seen_held = self
+                    .seen_held
+                    .get_or_insert_with(|| Reservation::new(rt.memory()));
+                rows = seen.insert_block(rows, &[], seen_held)?;
+            }
             self.held = Some(held);
             self.working = Some(rows.clone());
             self.output = Some(rows);
@@ -612,6 +684,7 @@ fn reusable_body(body: &PlanNode, env: Env<'_>) -> Result<bool> {
                         || kernel.supports_float64_window_mean())
                         && call.args.iter().all(safe_to_defer)
                         && call.filter.as_ref().is_none_or(safe_to_defer)
+                        && call.order_by.iter().all(|sk| safe_to_defer(&sk.expr))
                 }) =>
         {
             return reusable_body(&a.input, env);
@@ -724,10 +797,12 @@ mod tests {
                     column_count: 1,
                     seed: seed.clone(),
                     step,
+                    distinct: false,
                 }],
                 subqueries: vec![],
                 mutates: false,
                 generated: vec![],
+                triggers: vec![],
             };
             let env = Env::new(
                 &catalog,

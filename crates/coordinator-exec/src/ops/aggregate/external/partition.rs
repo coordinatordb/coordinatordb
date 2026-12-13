@@ -240,9 +240,10 @@ impl Partitions {
         manager: &SpillManager,
         budget: u64,
     ) -> Result<()> {
-        let mut hash = foldhash::fast::FixedState::default().build_hasher();
-        row_key(key, &a.group_collations).hash(&mut hash);
-        let mut frame = hash.finish().to_le_bytes().to_vec();
+        let mut frame = foldhash::fast::FixedState::default()
+            .hash_one(row_key(key, &a.group_collations))
+            .to_le_bytes()
+            .to_vec();
         frame.push(1);
         write_u128(first, &mut frame);
         frame.extend_from_slice(&payload[1..]);
@@ -421,6 +422,8 @@ pub(super) fn reduce(
         group_by: a.group_by.clone(),
         group_types: a.group_types.clone(),
         group_collations: a.group_collations.clone(),
+        grouping_sets: Vec::new(),
+        totals_set_id: None,
         aggregates: a.aggregates.clone(),
         having: None,
     });
@@ -536,6 +539,7 @@ impl Reducer<'_, '_, '_> {
                                 seq,
                                 key_vals,
                                 args,
+                                order_keys: Vec::new(),
                             },
                         )?,
                         Updates::State(data) => {

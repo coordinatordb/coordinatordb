@@ -20,8 +20,9 @@ use coordinator_columns::{
 use coordinator_files::FileStore;
 use coordinator_memory::{MemoryTracker, Reservation};
 use coordinator_storage::{
-    IndexFilter, KeyRange, OwnedVectorScan, QBitScan, ScanCursor, ScanMorsels, VectorAddress,
-    VectorCandidate, VectorCandidateCursor, VectorMaterialization, VectorScan, VectorScanMorsels,
+    IndexFilter, KeyRange, OwnedVectorScan, QBitScan, RowLocator, ScanCursor, ScanMorsels,
+    VectorAddress, VectorCandidate, VectorCandidateCursor, VectorMaterialization, VectorScan,
+    VectorScanMorsels,
 };
 use coordinator_types::{DataType, Result, Row, Value, VectorIndexDef, VectorMetric};
 use roaring::RoaringTreemap;
@@ -253,6 +254,8 @@ struct PartScan<'a> {
     dense_granules: u8,
     computed_inputs: Vec<(usize, usize)>,
     part_name: crate::part::PartName,
+    /** Snapshot index of this part (used when `include_row_locator` is set). */
+    part_index: u64,
     /** The selected granules, in order. */
     granules: GranuleBatches,
     /** The values of the current granule or accumulated block, one buffer per column of `columns.stored`. */
@@ -376,6 +379,8 @@ fn predicate_bounds(
         return None;
     };
     if matches!(op, ComparisonOp::Equals | ComparisonOp::NotEquals)
+        && call.source().collation
+            == coordinator_types::CompareCollation::from(coordinator_types::Collation::Binary)
         && call.arg_types() == [DataType::String, DataType::String]
         && let (EvalExpr::Column(position), EvalExpr::Literal(literal))
         | (EvalExpr::Literal(literal), EvalExpr::Column(position)) =
@@ -626,6 +631,10 @@ pub struct PartsCursor<'a> {
     current: Option<PartScan<'a>>,
     emitted_row: Option<u64>,
     sorted: Option<Vec<usize>>,
+    /** Whether to append a hidden `UInt128` [`RowLocator`] column at index `def.columns.len()`. */
+    include_row_locator: bool,
+    /** Mapping from `PartName` to its index in the pinned snapshot (populated only when `include_row_locator`). */
+    part_indices: HashMap<crate::part::PartName, u64>,
 }
 
 impl<'a> PartsCursor<'a> {
@@ -636,6 +645,7 @@ impl<'a> PartsCursor<'a> {
      * The parts wholly outside the ranges are left out here, from their least and greatest
      * keys, without opening their files, and so are the parts with no row left.
      */
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         source: PartSource<'a>,
         schema: Arc<ReadSchema>,
@@ -668,7 +678,19 @@ impl<'a> PartsCursor<'a> {
             current: None,
             emitted_row: None,
             sorted,
+            include_row_locator: false,
+            part_indices: HashMap::new(),
         }
+    }
+
+    /** Append a hidden `UInt128` [`RowLocator`] column indexed against `snapshot_parts`. */
+    pub(crate) fn enable_row_locator(&mut self, snapshot_parts: &[Arc<PartEntry>]) {
+        self.include_row_locator = true;
+        self.part_indices = snapshot_parts
+            .iter()
+            .enumerate()
+            .map(|(idx, part)| (part.name, idx as u64))
+            .collect();
     }
 
     /** Restrict a single-part cursor to one granule. */
@@ -839,6 +861,7 @@ impl<'a> PartsCursor<'a> {
             .collect();
         stages[0].opened = Some(0..columns.stored.len());
         let computed_inputs = computed_inputs(&columns);
+        let part_index = self.part_indices.get(&part.name).copied().unwrap_or(0);
         self.current = Some(PartScan {
             null_maps: self.schema.null_maps.clone(),
             lengths: self.schema.lengths.clone(),
@@ -853,6 +876,7 @@ impl<'a> PartsCursor<'a> {
             stages,
             computed_inputs,
             part_name: part.name,
+            part_index,
             granules,
             values,
             first: 0,
@@ -895,6 +919,7 @@ fn computed_inputs(columns: &PartColumns<'_>) -> Vec<(usize, usize)> {
  * accumulated. A buffer the last emitted block still shares is replaced by a fresh one
  * instead of being cloned row by row: resetting it would discard the rows anyway.
  */
+#[allow(clippy::too_many_arguments)]
 fn read_granule_columns(
     scan: &mut PartScan<'_>,
     granule: u64,
@@ -977,6 +1002,7 @@ struct RankSelection<'a> {
     visitor: &'a dyn coordinator_storage::RankVisitor,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_granule(
     source: &PartSource<'_>,
     schema: &Arc<ReadSchema>,
@@ -1308,8 +1334,10 @@ fn scan_block(
     schema: &Arc<ColumnBlockSchema>,
     selection: RowSelection,
     rows: usize,
+    include_row_locator: bool,
 ) -> Result<ColumnBlock> {
-    let mut columns = (0..def.columns.len()).map(|_| None).collect::<Vec<_>>();
+    let total_width = def.columns.len() + usize::from(include_row_locator);
+    let mut columns = (0..total_width).map(|_| None).collect::<Vec<_>>();
     let logical = scan.rows.saturating_sub(rows);
     for (i, (buffer, stored)) in scan.values.iter().zip(&scan.columns.stored).enumerate() {
         let selection = if scan.compact.get(i) == Some(&true) {
@@ -1330,6 +1358,17 @@ fn scan_block(
             rows,
         ));
     }
+    if include_row_locator {
+        let mut loc_buf = ColumnBuffer::new(&DataType::UInt128);
+        loc_buf.reserve(rows);
+        for selected_row in 0..rows {
+            let phys = scan.first + selection.source_row(selected_row) as u64;
+            loc_buf.push(Value::from_u128(
+                RowLocator::new(scan.part_index, phys).to_u128(),
+            ))?;
+        }
+        columns[def.columns.len()] = Some(Column::new(Arc::new(loc_buf)));
+    }
     if scan.columns.computed.is_empty() {
         return ColumnBlock::new(Arc::clone(schema), columns, rows);
     }
@@ -1339,7 +1378,7 @@ fn scan_block(
         .iter()
         .map(|(position, _)| ColumnBuffer::new(&def.columns[*position].data_type))
         .collect::<Vec<_>>();
-    let mut scratch = vec![Value::Null; columns.len()];
+    let mut scratch = vec![Value::Null; def.columns.len()];
     for (position, value) in &scan.columns.constants {
         scratch[*position] = value.clone();
     }
@@ -1502,7 +1541,14 @@ impl PartsCursor<'_> {
                 Some(indices) => RowSelection::indices(indices),
                 None => RowSelection::All,
             };
-            let mut block = scan_block(scan, &self.schema.shape.def, schema, selection, selected)?;
+            let mut block = scan_block(
+                scan,
+                &self.schema.shape.def,
+                schema,
+                selection,
+                selected,
+                false,
+            )?;
             if dense {
                 for predicate in scan
                     .stages
@@ -1548,7 +1594,8 @@ impl ScanCursor for PartsCursor<'_> {
         }
         let scan = self.current.as_mut().expect("a visible granule is ready");
         let physical = scan.visible.source_row(scan.row);
-        let mut row = vec![Value::Null; self.schema.shape.def.columns.len()];
+        let width = self.schema.shape.def.columns.len();
+        let mut row = vec![Value::Null; width + usize::from(self.include_row_locator)];
         for (i, (values, column)) in scan.values.iter().zip(&scan.columns.stored).enumerate() {
             let index = if scan.compact.get(i) == Some(&true) {
                 scan.row
@@ -1557,18 +1604,26 @@ impl ScanCursor for PartsCursor<'_> {
             };
             row[column.position] = values.value(index)?;
         }
-        scan.columns.fill_row(&mut row)?;
-        self.emitted_row = Some(scan.first + physical as u64);
+        scan.columns.fill_row(&mut row[..width])?;
+        let phys_row = scan.first + physical as u64;
+        if self.include_row_locator {
+            row[width] = Value::from_u128(RowLocator::new(scan.part_index, phys_row).to_u128());
+        }
+        self.emitted_row = Some(phys_row);
         scan.row += 1;
         Ok(Some(row))
     }
 
     /** Return the next selected rows as shared columns without assembling intermediate rows. */
     fn next_block(&mut self, schema: &Arc<ColumnBlockSchema>) -> Result<Option<ColumnBlock>> {
-        if self.prewhere.is_none() && self.current.as_ref().is_none_or(|s| s.row >= s.rows) {
+        if !self.include_row_locator
+            && self.prewhere.is_none()
+            && self.current.as_ref().is_none_or(|s| s.row >= s.rows)
+        {
             return self.next_scan_block(schema);
         }
-        if self.observer.is_none()
+        if !self.include_row_locator
+            && self.observer.is_none()
             && self.schema.pending.is_empty()
             && self.current.as_ref().is_some_and(|scan| {
                 scan.row >= scan.rows
@@ -1598,7 +1653,15 @@ impl ScanCursor for PartsCursor<'_> {
             scan.visible.slice(scan.row..scan.rows, scan.rows)
         };
         scan.row = scan.rows;
-        scan_block(scan, &self.schema.shape.def, schema, selection, rows).map(Some)
+        scan_block(
+            scan,
+            &self.schema.shape.def,
+            schema,
+            selection,
+            rows,
+            self.include_row_locator,
+        )
+        .map(Some)
     }
 
     /**
@@ -2093,6 +2156,7 @@ impl Ord for ScoredRow {
 }
 
 /** Compute top-k from selected QBit planes, retaining only candidate granules afterward. */
+#[allow(clippy::too_many_arguments)]
 pub fn nearest_qbit<'a>(
     source: PartSource<'a>,
     schema: Arc<ReadSchema>,
@@ -2182,6 +2246,8 @@ pub fn nearest_qbit<'a>(
         current: None,
         emitted_row: None,
         sorted: None,
+        include_row_locator: false,
+        part_indices: HashMap::new(),
     }))
 }
 
@@ -2234,6 +2300,7 @@ fn qbit_distance(value: &Value, reference: &[f64], metric: VectorMetric) -> Resu
 }
 
 /** Select candidate granules through HNSW, falling back to exact reads block by block. */
+#[allow(clippy::too_many_arguments)]
 pub fn nearest<'a>(
     source: PartSource<'a>,
     schema: Arc<ReadSchema>,
@@ -2324,6 +2391,8 @@ pub fn nearest<'a>(
         current: None,
         emitted_row: None,
         sorted: None,
+        include_row_locator: false,
+        part_indices: HashMap::new(),
     }))
 }
 
@@ -2653,6 +2722,8 @@ impl ScanMorsels for VectorMorsels {
             current: None,
             emitted_row: None,
             sorted: None,
+            include_row_locator: false,
+            part_indices: HashMap::new(),
         }))
     }
 }
@@ -2924,6 +2995,7 @@ impl<'a> AddressedCursor<'a> {
                     &cursor.block_schema,
                     visible.clone(),
                     scan.rows,
+                    false,
                 )?;
                 scan.row = scan.rows;
                 return Ok(Some((*part, scan.first, visible, block)));
@@ -2962,6 +3034,8 @@ impl<'a> AddressedCursor<'a> {
                     current: None,
                     emitted_row: None,
                     sorted: None,
+                    include_row_locator: false,
+                    part_indices: HashMap::new(),
                 },
             )
         });
@@ -2975,6 +3049,7 @@ impl VectorMaterialization for AddressedCursor<'_> {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum AnnCandidates<'a> {
     Addresses {
         candidates: std::vec::IntoIter<(u64, f64)>,
@@ -3347,6 +3422,8 @@ impl ScanMorsels for PartMorsels {
             current: None,
             emitted_row: None,
             sorted: None,
+            include_row_locator: false,
+            part_indices: HashMap::new(),
         }))
     }
 }

@@ -42,7 +42,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const BINARY: &str = env!("CARGO_BIN_EXE_coordinator-db");
 
 /** The protocol version the executable speaks (`protocol::PROTOCOL_VERSION`). */
-const PROTOCOL_VERSION: u32 = 15;
+const PROTOCOL_VERSION: u32 = 16;
 
 /** The largest payload a frame may carry (`protocol::MAX_FRAME`). */
 const MAX_FRAME: usize = 16 * 1024 * 1024;
@@ -6623,7 +6623,7 @@ fn serve_without_config_logs_init_hint_and_omits_it_once_config_exists() {
         // before binding fails.
         let output = Command::new(&binary)
             .arg("serve")
-            .args(&args)
+            .args(args)
             .current_dir(&working_directory)
             .output()
             .unwrap();
@@ -6672,4 +6672,129 @@ fn serve_without_config_logs_init_hint_and_omits_it_once_config_exists() {
             .is_file(),
         "generated config.xml log file was not created"
     );
+}
+
+#[test]
+fn http_query_parameters_and_tcp_v16_prepared_statements() {
+    let server = Server::new();
+    let post = |path: &str, sql: &str| {
+        http_with_body(&server.http_address, "POST", path, None, sql.as_bytes())
+    };
+    let created = post(
+        "/",
+        "CREATE TABLE items (id Int64, name String) ENGINE = Memory",
+    );
+    assert_eq!((created.status, created.text()), (200, ""));
+
+    // HTTP POST with `param_*` binds typed and untyped named parameters safely.
+    let inserted = post(
+        "/?param_id=10&param_name=alpha",
+        "INSERT INTO items VALUES ({id:Int64}, :name)",
+    );
+    assert_eq!((inserted.status, inserted.text()), (200, ""));
+
+    // HTTP GET with `param_*` binds typed parameters and returns TSV rows.
+    let selected = http(
+        &server.http_address,
+        "GET",
+        "/?query=SELECT%20id,name%20FROM%20items%20WHERE%20id=%7Bid:Int64%7D&param_id=10",
+        None,
+    );
+    assert_eq!(selected.status, 200);
+    assert_eq!(selected.text(), "10\talpha\n");
+
+    // Stateless HTTP rejects PREPARE / EXECUTE / DEALLOCATE with UNSUPPORTED_FEATURE (1013).
+    for sql in ["PREPARE q AS SELECT 1", "EXECUTE q", "DEALLOCATE q"] {
+        let resp = post("/", sql);
+        assert_eq!(resp.status, 400, "{sql}: {}", resp.text());
+        assert!(
+            resp.text().contains("code=1013 name=UNSUPPORTED_FEATURE"),
+            "{sql}: {}",
+            resp.text()
+        );
+    }
+
+    // Native TCP v16: REQUEST_PREPARE (21), REQUEST_EXECUTE (22), REQUEST_DEALLOCATE (23),
+    // and REQUEST_QUERY_PARAMS (20).
+    let mut socket = server.socket();
+
+    // REQUEST_PREPARE: [21] [name_len:u16] [name] [type_count:u16] [type_len:u16][type] [sql]
+    let mut prep_body = Vec::new();
+    let name = b"by_id";
+    prep_body.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    prep_body.extend_from_slice(name);
+    prep_body.extend_from_slice(&1u16.to_be_bytes());
+    let ty = b"Int64";
+    prep_body.extend_from_slice(&(ty.len() as u16).to_be_bytes());
+    prep_body.extend_from_slice(ty);
+    prep_body.extend_from_slice(b"SELECT name FROM items WHERE id = $1");
+    let (status, body) = request(&mut socket, &[&[21], &prep_body]);
+    assert_eq!(
+        status,
+        0,
+        "prepare failed: {}",
+        String::from_utf8_lossy(&body)
+    );
+
+    // REQUEST_EXECUTE: [22] [name_len:u16][name] [pos_count:u32][tag=1][ty_len:u16][ty][val_len:u32][i64_le] [named_count:u32=0]
+    let mut exec_body = Vec::new();
+    exec_body.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    exec_body.extend_from_slice(name);
+    exec_body.extend_from_slice(&1u32.to_be_bytes());
+    exec_body.push(1); // typed RowBinary value
+    exec_body.extend_from_slice(&(ty.len() as u16).to_be_bytes());
+    exec_body.extend_from_slice(ty);
+    exec_body.extend_from_slice(&8u32.to_be_bytes());
+    exec_body.extend_from_slice(&10i64.to_le_bytes());
+    exec_body.extend_from_slice(&0u32.to_be_bytes());
+    let (status, body) = request(&mut socket, &[&[22], &exec_body]);
+    assert_eq!(
+        status,
+        0,
+        "execute failed: {}",
+        String::from_utf8_lossy(&body)
+    );
+    assert!(
+        body.windows(b"alpha".len()).any(|w| w == b"alpha"),
+        "expected 'alpha' in RowBinary response: {body:?}"
+    );
+
+    // REQUEST_DEALLOCATE: [23] [flag=0] [name]
+    let mut dealloc_body = vec![0u8];
+    dealloc_body.extend_from_slice(name);
+    let (status, body) = request(&mut socket, &[&[23], &dealloc_body]);
+    assert_eq!(
+        status,
+        0,
+        "deallocate failed: {}",
+        String::from_utf8_lossy(&body)
+    );
+
+    // Executing after DEALLOCATE fails with UNKNOWN_PREPARED_STATEMENT (1115).
+    let (status, body) = request(&mut socket, &[&[22], &exec_body]);
+    assert_eq!(status, 1);
+    let code = u16::from_be_bytes([body[0], body[1]]);
+    assert_eq!(code, 1115);
+
+    // REQUEST_QUERY_PARAMS: [20] [settings_count:u16=0] [pos_count=1][10i64] [named_count=0] [sql_len:u32][sql]
+    let mut qp_body = Vec::new();
+    qp_body.extend_from_slice(&0u16.to_be_bytes()); // 0 settings
+    qp_body.extend_from_slice(&1u32.to_be_bytes()); // 1 positional
+    qp_body.push(1);
+    qp_body.extend_from_slice(&(ty.len() as u16).to_be_bytes());
+    qp_body.extend_from_slice(ty);
+    qp_body.extend_from_slice(&8u32.to_be_bytes());
+    qp_body.extend_from_slice(&10i64.to_le_bytes());
+    qp_body.extend_from_slice(&0u32.to_be_bytes()); // 0 named
+    let sql = b"SELECT name FROM items WHERE id = ?";
+    qp_body.extend_from_slice(&(sql.len() as u32).to_be_bytes());
+    qp_body.extend_from_slice(sql);
+    let (status, body) = request(&mut socket, &[&[20], &qp_body]);
+    assert_eq!(
+        status,
+        0,
+        "query_params failed: {}",
+        String::from_utf8_lossy(&body)
+    );
+    assert!(body.windows(b"alpha".len()).any(|w| w == b"alpha"));
 }

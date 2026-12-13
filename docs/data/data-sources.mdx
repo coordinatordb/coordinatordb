@@ -1,0 +1,135 @@
+---
+title: "Data Sources"
+description: "Read local files with file(), remote endpoints with url(), streaming INSERT payloads with input(), and multiple tables with merge()."
+language: en
+navigation:
+  label: "Data Sources"
+---
+
+# Data Sources
+
+Table functions let you read data straight in the `FROM` clause without creating a table first.
+
+## Local Files with `file()`
+
+`file()` reads local files inside the server's `user_files` directory (relative paths only; `..` and absolute paths are rejected for security):
+
+```sql
+file(path [, format] [, structure] [, compression])
+```
+
+- `path`: relative path, glob pattern, or `Array(String)` of paths.
+- `format`: optional format name (guessed from the extension when omitted).
+- `structure`: optional SQL schema (`'id UInt64, name String'`); inferred automatically when omitted.
+- `compression`: `'auto'` (default), `'none'`, `'gzip'`, or `'zstd'`.
+
+```sql
+SELECT id, name
+FROM file('users.csv', 'csv_with_column_names')
+ORDER BY id;
+```
+
+Use `filesystem([path])` to list files and sizes inside `user_files` without reading their contents:
+
+```sql
+SELECT name, type, size
+FROM filesystem()
+WHERE type = 'regular'
+ORDER BY name;
+```
+
+## Remote Endpoints with `url()`
+
+`url()` streams read-only datasets over `http://` and `https://` with automatic `.gz` / `.zst` decompression:
+
+```sql
+url(URL [, format] [, structure])
+```
+
+```sql
+SELECT id, amount
+FROM url(
+    'https://example.com/orders.jsonl.gz',
+    'json_lines',
+    'id UInt64, amount Float64'
+)
+LIMIT 10;
+```
+
+- Pass an explicit `structure` to avoid the extra preview HTTP `GET` request used for schema inference.
+- `url()` does not support `parquet`, `arrow_file`, or `arrow_stream` — download those into `user_files` for `file()` or pipe them into `INSERT INTO ... FORMAT parquet`.
+
+## Transforming Streams with `input()`
+
+Use `input('col1 Type1, ...')` inside `INSERT INTO ... SELECT` to filter, cast, or reshape incoming formatted data on the fly without staging it in a temporary table:
+
+```sql
+CREATE TABLE orders (id UInt64, customer String, amount Int64) ORDER BY id;
+
+INSERT INTO orders (id, customer, amount)
+SELECT id, upper(raw_name), amount * 100
+FROM input('id UInt64, raw_name String, amount Int64')
+WHERE amount > 0
+FORMAT csv
+1,ada,10
+2,grace,-5
+3,linus,25
+```
+
+```sql
+SELECT id, customer, amount FROM orders ORDER BY id;
+```
+
+::: sql-output
+| id | customer | amount |
+| ---: | --- | ---: |
+| 1 | ADA | 1000 |
+| 3 | LINUS | 2500 |
+:::
+
+`input()` streams batches in one pass, so blocking operations (`ORDER BY`, `GROUP BY`, `JOIN`, `DISTINCT`, `LIMIT`, window functions) are not allowed on `input()`.
+
+## Querying Matching Tables with `merge()`
+
+`merge([database,] 'tables_regexp')` queries every table whose name matches a regular expression as one unified table and adds a `_table` column showing the source table name:
+
+```sql
+CREATE TABLE events_jan (id UInt64, amount Int64) ORDER BY id;
+CREATE TABLE events_feb (id UInt64, amount Int64) ORDER BY id;
+
+INSERT INTO events_jan VALUES (1, 100), (2, 150);
+INSERT INTO events_feb VALUES (3, 200);
+
+SELECT _table, count(*) AS rows, sum(amount) AS total
+FROM merge('^events_.*')
+GROUP BY _table
+ORDER BY _table;
+```
+
+::: sql-output
+| _table | rows | total |
+| --- | ---: | ---: |
+| events_feb | 1 | 200 |
+| events_jan | 2 | 250 |
+:::
+
+## Inline Strings with `format()`
+
+`format(format_name, [structure,] data)` parses a constant formatted string directly in SQL:
+
+```sql
+SELECT *
+FROM format('tsv_with_column_names', 'id\tname\n1\tAda\n2\tGrace\n');
+```
+
+::: sql-output
+| id | name |
+| ---: | --- |
+| 1 | Ada |
+| 2 | Grace |
+:::
+
+## See Also
+
+- [Multiple Files](./multiple-files.mdx)
+- [INSERT Statements](./insert.mdx)

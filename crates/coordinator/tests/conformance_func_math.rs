@@ -568,7 +568,7 @@ fn hyperbolic_at_one() {
     assert_scalar_approx(&mut db, "SELECT sinh(1)", 1.1752011936438014, 1e-9);
     assert_scalar_approx(&mut db, "SELECT cosh(1)", 1.5430806348152437, 1e-9);
     assert_scalar_approx(&mut db, "SELECT tanh(1)", 0.7615941559557649, 1e-9);
-    assert_scalar_approx(&mut db, "SELECT asinh(1)", 0.8813735870195430, 1e-9);
+    assert_scalar_approx(&mut db, "SELECT asinh(1)", 0.881_373_587_019_543, 1e-9);
 }
 
 /** Inverse hyperbolic: acosh(1)=0, acosh(2), atanh(0.5). */

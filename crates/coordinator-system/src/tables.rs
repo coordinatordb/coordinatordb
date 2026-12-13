@@ -1,4 +1,7 @@
-use coordinator_catalog::{TableDef, TableText, ViewDef, view_as_select, view_create_query};
+use coordinator_catalog::{
+    MaterializedViewDef, TableDef, TableText, ViewDef, mv_as_select, mv_create_query,
+    view_as_select, view_create_query,
+};
 use coordinator_sql::{Layout, Literal, TypedColumn, quote_identifier};
 use coordinator_types::{DatabaseId, Error, Result, Row, Value};
 
@@ -221,6 +224,7 @@ const TEXT: &[usize] = &[
     column_position(COLUMNS, "engine_clause"),
     column_position(COLUMNS, "sort_expression"),
     column_position(COLUMNS, "primary_key_expression"),
+    column_position(COLUMNS, "sample_expression"),
 ];
 
 /** The columns read from the engine's totals. */
@@ -248,6 +252,8 @@ const SKIPPING_INDICES: usize = column_position(COLUMNS, "skipping_index_types")
 
 /** The engine name of a view. */
 const VIEW_ENGINE: &str = "View";
+/** The engine name of a materialized view. */
+const MATERIALIZED_VIEW_ENGINE: &str = "MaterializedView";
 
 /** `system.table_catalog`. */
 pub(crate) struct Tables;
@@ -302,11 +308,18 @@ impl SystemTable for Tables {
             Object::SystemTable(id) => system_table_row(*id, need),
             Object::Table { database, def } => table_row(ctx, *database, def, need)?,
             Object::View { database, def } => view_row(ctx, *database, def, need)?,
+            Object::MaterializedView { database, def } => {
+                materialized_view_row(ctx, *database, def, need)?
+            }
             Object::Database(_)
             | Object::Connection(_)
             | Object::Node(_)
             | Object::Replication(_)
+            | Object::Sequence(_)
+            | Object::Trigger(_)
+            | Object::Procedure(_)
             | Object::Transaction(_)
+            | Object::MvRefresh(_)
             | Object::Disk(_)
             | Object::Error(_)
             | Object::Process(_)
@@ -384,6 +397,11 @@ fn table_row(
     let own_files = def.storage.own_files && !temporary;
     let text_of =
         |write: &dyn Fn(&TableText) -> String| text.as_ref().map_or_else(String::new, write);
+    let (dep_dbs, dep_tables) = if !temporary {
+        dependent_mvs_for_table(ctx, database.name(), def)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let mut row = Cells::new(need);
     row.put(|| string(database.name()))
         .put(|| string(&def.name))
@@ -401,8 +419,8 @@ fn table_row(
         .put(|| string(&database.table_metadata_path(&def.name)))
         .put(|| uint(0))
         .put(|| int(0))
-        .put(empty_array)
-        .put(empty_array)
+        .put(|| strings(dep_dbs.iter().map(String::as_str)))
+        .put(|| strings(dep_tables.iter().map(String::as_str)))
         .put(|| string(&text_of(&|t| t.create_query(Layout::OneLine))))
         .put(|| match temporary {
             true => string(&def.storage.engine),
@@ -425,7 +443,13 @@ fn table_row(
                 text_of(&|t| t.primary_key())
             })
         })
-        .put(|| string(""))
+        .put(|| {
+            string(&if temporary {
+                String::new()
+            } else {
+                text_of(&|t| t.sample_key())
+            })
+        })
         .put(|| string(""))
         .put(|| strings(skipping.iter().copied()))
         .put(|| {
@@ -522,6 +546,154 @@ fn view_row<'c>(
     Ok(row.finish())
 }
 
+/** Collect `(dependent_databases, dependent_tables)` of MVs that depend on `table`. */
+fn dependent_mvs_for_table(
+    ctx: &dyn SystemContext<'_>,
+    table_db: &str,
+    table: &TableDef,
+) -> (Vec<String>, Vec<String>) {
+    let mut deps: Vec<(String, String)> = Vec::new();
+    let Ok(mvs) = ctx.catalog().materialized_views() else {
+        return (Vec::new(), Vec::new());
+    };
+    for mv in mvs {
+        let triggered = mv.incremental_source_uuid() == Some(table.storage.table_id);
+        let referenced = mv
+            .dependencies
+            .iter()
+            .any(|(d, t)| d.eq_ignore_ascii_case(table_db) && t.eq_ignore_ascii_case(&table.name));
+        if triggered || referenced {
+            let mv_db = ctx
+                .catalog()
+                .database_name(mv.db)
+                .unwrap_or("default")
+                .to_string();
+            deps.push((mv_db, mv.name.clone()));
+        }
+    }
+    deps.sort();
+    deps.dedup();
+    let dbs = deps.iter().map(|(d, _)| d.clone()).collect();
+    let tables = deps.iter().map(|(_, t)| t.clone()).collect();
+    (dbs, tables)
+}
+
+/**
+ * The row of materialized view `def` of `database`: engine `MaterializedView`,
+ * `destination_database`, `destination_table`, `definer_name`, downstream `dependent_*`,
+ * and live row/byte totals when backed by an owned inner table.
+ */
+fn materialized_view_row<'c>(
+    ctx: &dyn SystemContext<'c>,
+    database: Database<'c>,
+    def: &'c MaterializedViewDef,
+    need: &Need,
+) -> Result<Row> {
+    let dest_db = ctx
+        .catalog()
+        .database_name(def.target_db)
+        .unwrap_or(database.name())
+        .to_string();
+    let dest_table = def.target_table.clone();
+    let mut dep_dbs: Vec<String> = Vec::new();
+    let mut dep_tables: Vec<String> = Vec::new();
+    if let Ok(mvs) = ctx.catalog().materialized_views() {
+        let mut deps: Vec<(String, String)> = mvs
+            .into_iter()
+            .filter(|other| {
+                other.uuid != def.uuid
+                    && (other.incremental_source_uuid() == Some(def.target_table_uuid)
+                        || other.dependencies.iter().any(|(d, t)| {
+                            d.eq_ignore_ascii_case(database.name())
+                                && t.eq_ignore_ascii_case(&def.name)
+                        }))
+            })
+            .map(|other| {
+                (
+                    ctx.catalog()
+                        .database_name(other.db)
+                        .unwrap_or("default")
+                        .to_string(),
+                    other.name.clone(),
+                )
+            })
+            .collect();
+        deps.sort();
+        deps.dedup();
+        for (d, t) in deps {
+            dep_dbs.push(d);
+            dep_tables.push(t);
+        }
+    }
+    let inner_table = if def.owns_inner_table {
+        ctx.catalog().table_by_uuid(def.target_table_uuid)
+    } else {
+        None
+    };
+    let totals = if let Some(inner) = inner_table
+        && need.any(TOTALS)
+    {
+        ctx.totals(def.target_db, inner)?
+    } else {
+        Totals::default()
+    };
+    let mut row = Cells::new(need);
+    row.put(|| string(database.name()))
+        .put(|| string(&def.name))
+        .put(|| Value::from_u128(def.uuid))
+        .put(|| string(MATERIALIZED_VIEW_ENGINE))
+        .put(|| flag(false))
+        .put(empty_array)
+        .put(|| string(&database.table_metadata_path(&def.name)))
+        .put(|| uint(0))
+        .put(|| int(0))
+        .put(|| strings(dep_dbs.iter().map(String::as_str)))
+        .put(|| strings(dep_tables.iter().map(String::as_str)))
+        .try_put(|| {
+            Ok(string(&create_query_of(
+                ctx,
+                &Object::MaterializedView { database, def },
+                Layout::OneLine,
+            )?))
+        })?
+        .put(|| string(MATERIALIZED_VIEW_ENGINE))
+        .try_put(|| {
+            Ok(string(&mv_as_select(def, &|table| {
+                table_home(ctx.catalog(), table)
+            })?))
+        })?;
+    if inner_table.is_some() {
+        // view_parameters..storage_policy (empty), then totals from owned inner table.
+        row.put(empty_array);
+        for _ in 0..5 {
+            row.put(|| string(""));
+        }
+        row.put(empty_array).put(|| string(""));
+        row.put(|| nullable(totals.rows))
+            .put(|| nullable(totals.bytes))
+            .put(|| Value::Null)
+            .put(|| Value::Null)
+            .put(|| Value::Null)
+            .put(|| Value::Null);
+        for _ in 0..4 {
+            row.put(|| uint(0));
+        }
+        row.put(|| Value::Null).put(|| Value::Null);
+    } else {
+        no_storage(&mut row);
+    }
+    row.put(|| string(""))
+        .put(|| flag(def.owns_inner_table))
+        .put(empty_array)
+        .put(empty_array)
+        .put(empty_array)
+        .put(empty_array)
+        .put(|| string(&dest_db))
+        .put(|| string(&dest_table))
+        .put(|| string(&def.definer));
+    Ok(row.finish())
+}
+
 /**
  * The `CREATE` statement of `object`: `SHOW CREATE` prints it
  * multi-line, `system.table_catalog.create_statement` on one line.
@@ -566,6 +738,29 @@ pub fn create_query_of<'c>(
                 layout,
             )
         }
+        Object::MaterializedView { database, def } => {
+            let home = |table: &str| table_home(ctx.catalog(), table);
+            let typed: Option<Vec<TypedColumn>> = if def.owns_inner_table {
+                ctx.catalog()
+                    .table_by_uuid(def.target_table_uuid)
+                    .map(|target| {
+                        target
+                            .columns
+                            .iter()
+                            .map(|c| TypedColumn {
+                                name: c.name.clone(),
+                                type_name: c.data_type.to_string(),
+                            })
+                            .collect()
+                    })
+            } else {
+                None
+            };
+            mv_create_query(Some(database.name()), def, typed.as_deref(), &home, layout)
+        }
+        Object::MvRefresh(_) => Err(Error::internal(
+            "materialized view refresh metadata has no CREATE TABLE statement",
+        )),
         Object::SystemTable(id) => Ok(create_query(id.table(), layout)),
         Object::Format(_) => Err(Error::internal(
             "format metadata has no CREATE TABLE statement",
@@ -591,6 +786,9 @@ pub fn create_query_of<'c>(
         Object::Transaction(_) => Err(Error::internal(
             "transaction metadata has no CREATE TABLE statement",
         )),
+        Object::Sequence(seq) => Ok(seq.create_statement.clone()),
+        Object::Trigger(trig) => Ok(trig.create_statement.clone()),
+        Object::Procedure(proc_row) => Ok(proc_row.create_statement.clone()),
         Object::Function(_) => Err(Error::internal(
             "function metadata has no CREATE TABLE statement",
         )),

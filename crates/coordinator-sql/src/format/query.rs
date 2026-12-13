@@ -3,12 +3,14 @@
  * and the `FROM` join tree (see the module documentation of `format`).
  */
 
-use super::{Writer, quote_identifier};
+use super::{Writer, quote_identifier, quote_string};
 use crate::ast_ddl::Setting;
 use crate::ast_expr::Expr;
 use crate::ast_select::{
-    CompoundOp, Distinct, JoinConstraint, JoinKind, JoinOperator, JoinTree, Limit, ResultColumn,
-    Select, SelectBody, SelectCore, TableFunctionArg, TableOrSubquery,
+    CompoundOp, Distinct, GroupingElement, InterpolateClause, InterpolateValue, JoinConstraint,
+    JoinKind, JoinOperator, JoinTree, Limit, LimitBy, PivotSpec, ResultColumn, SampleClause,
+    SampleSize, Select, SelectBody, SelectCore, StarModifiers, TableFunctionArg, TableOrSubquery,
+    UnpivotSpec,
 };
 use crate::ast_stmt::{Cte, With};
 
@@ -123,7 +125,7 @@ impl Writer {
      * Write `WITH [RECURSIVE]` and the common table expressions. In the multi-line layout
      * each one starts a line one level deeper, and its query is a block below its name.
      */
-    fn with_clause(&mut self, with: &With) {
+    pub(super) fn with_clause(&mut self, with: &With) {
         self.push(if with.recursive {
             "WITH RECURSIVE"
         } else {
@@ -210,23 +212,48 @@ impl Writer {
                 distinct,
                 columns,
                 from,
+                array_joins,
                 where_clause,
                 group_by,
+                group_by_modifiers,
                 having,
                 windows,
+                qualify,
                 order_by,
+                interpolate,
+                limit_by,
                 limit,
             } => {
-                self.push(if *distinct == Distinct::Distinct {
-                    "SELECT DISTINCT"
-                } else {
-                    "SELECT"
-                });
+                match distinct {
+                    Distinct::All => self.push("SELECT"),
+                    Distinct::Distinct => self.push("SELECT DISTINCT"),
+                    Distinct::On(exprs) => {
+                        self.push("SELECT DISTINCT ON (");
+                        let refs: Vec<&Expr> = exprs.iter().collect();
+                        self.args(&refs);
+                        self.push(")");
+                    }
+                }
                 self.list(columns, |w, column| w.result_column(column));
                 if let Some(from) = from {
                     self.clause_break();
                     self.push("FROM");
                     self.join_tree(from);
+                }
+                for aj in array_joins {
+                    self.clause_break();
+                    if aj.left {
+                        self.push("LEFT ARRAY JOIN");
+                    } else {
+                        self.push("ARRAY JOIN");
+                    }
+                    self.list(&aj.items, |w, item| {
+                        w.expr(&item.expr, false);
+                        if let Some(alias) = &item.alias {
+                            w.push(" AS ");
+                            w.push(&quote_identifier(alias));
+                        }
+                    });
                 }
                 if let Some(cond) = where_clause {
                     self.clause_break();
@@ -236,7 +263,18 @@ impl Writer {
                 if !group_by.is_empty() {
                     self.clause_break();
                     self.push("GROUP BY");
-                    self.list(group_by, |w, e: &Expr| w.expr(e, false));
+                    self.list(group_by, |w, elem: &GroupingElement| {
+                        w.grouping_element(elem)
+                    });
+                    if group_by_modifiers.with_rollup {
+                        self.push(" WITH ROLLUP");
+                    }
+                    if group_by_modifiers.with_cube {
+                        self.push(" WITH CUBE");
+                    }
+                    if group_by_modifiers.with_totals {
+                        self.push(" WITH TOTALS");
+                    }
                 }
                 if let Some(cond) = having {
                     self.clause_break();
@@ -252,7 +290,17 @@ impl Writer {
                         w.window_spec(spec);
                     });
                 }
-                self.order_and_limit(order_by, limit.as_deref());
+                if let Some(cond) = qualify {
+                    self.clause_break();
+                    self.push("QUALIFY ");
+                    self.expr(cond, false);
+                }
+                self.order_and_limit(
+                    order_by,
+                    interpolate.as_ref(),
+                    limit_by.as_deref(),
+                    limit.as_deref(),
+                );
             }
             SelectCore::Values {
                 rows,
@@ -269,15 +317,67 @@ impl Writer {
                     self.args(&refs);
                     self.push(")");
                 }
-                self.order_and_limit(order_by, limit.as_deref());
+                self.order_and_limit(order_by, None, None, limit.as_deref());
             }
         }
     }
 
-    /** Write `ORDER BY` and `LIMIT` of a core: `LIMIT n`, `LIMIT m, n`, or `OFFSET m`. */
+    /** Write one `GROUP BY` element (`expr`, `()`, `(a, b)`, `ROLLUP(...)`, `CUBE(...)`, `GROUPING SETS (...)`). */
+    fn grouping_element(&mut self, elem: &GroupingElement) {
+        match elem {
+            GroupingElement::Expr(expr) => self.expr(expr, false),
+            GroupingElement::Set(exprs) => {
+                self.push("(");
+                let refs: Vec<&Expr> = exprs.iter().collect();
+                self.args(&refs);
+                self.push(")");
+            }
+            GroupingElement::Rollup(items) => {
+                self.push("ROLLUP (");
+                self.rollup_cube_items(items);
+                self.push(")");
+            }
+            GroupingElement::Cube(items) => {
+                self.push("CUBE (");
+                self.rollup_cube_items(items);
+                self.push(")");
+            }
+            GroupingElement::GroupingSets(elems) => {
+                self.push("GROUPING SETS (");
+                for (i, inner) in elems.iter().enumerate() {
+                    if i > 0 {
+                        self.push(", ");
+                    }
+                    self.grouping_element(inner);
+                }
+                self.push(")");
+            }
+        }
+    }
+
+    /** Write comma-separated items inside `ROLLUP (...)` or `CUBE (...)`. */
+    fn rollup_cube_items(&mut self, items: &[Vec<Expr>]) {
+        for (i, item) in items.iter().enumerate() {
+            if i > 0 {
+                self.push(", ");
+            }
+            if let [single] = item.as_slice() {
+                self.expr(single, false);
+            } else {
+                self.push("(");
+                let refs: Vec<&Expr> = item.iter().collect();
+                self.args(&refs);
+                self.push(")");
+            }
+        }
+    }
+
+    /** Write `ORDER BY`, optional `INTERPOLATE`, optional `LIMIT BY`, and `LIMIT` / `FETCH` of a core. */
     fn order_and_limit(
         &mut self,
         order_by: &[crate::ast_select::OrderingTerm],
+        interpolate: Option<&InterpolateClause>,
+        limit_by: Option<&LimitBy>,
         limit: Option<&Limit>,
     ) {
         if !order_by.is_empty() {
@@ -285,40 +385,113 @@ impl Writer {
             self.push("ORDER BY");
             self.list(order_by, |w, term| w.ordering_term(term));
         }
+        if let Some(interp) = interpolate {
+            self.clause_break();
+            match interp {
+                InterpolateClause::All => self.push("INTERPOLATE"),
+                InterpolateClause::Columns(items) => {
+                    self.push("INTERPOLATE (");
+                    for (i, item) in items.iter().enumerate() {
+                        if i > 0 {
+                            self.push(", ");
+                        }
+                        self.push(&quote_identifier(&item.column));
+                        if let Some(val) = &item.value {
+                            self.push(" AS ");
+                            match val {
+                                InterpolateValue::Locf => self.push("LOCF"),
+                                InterpolateValue::Expr(expr) => self.expr(expr, false),
+                            }
+                        }
+                    }
+                    self.push(")");
+                }
+            }
+        }
+        if let Some(lb) = limit_by {
+            self.clause_break();
+            self.push("LIMIT ");
+            self.expr(&lb.limit, false);
+            if let Some(off) = &lb.offset {
+                self.push(" OFFSET ");
+                self.expr(off, false);
+            }
+            self.push(" BY ");
+            let refs: Vec<&Expr> = lb.by.iter().collect();
+            self.args(&refs);
+        }
         if let Some(limit) = limit {
             self.clause_break();
-            match (&limit.limit, &limit.offset) {
-                (Some(n), Some(m)) => {
-                    self.push("LIMIT ");
-                    self.expr(m, false);
-                    self.push(", ");
-                    self.expr(n, false);
-                }
-                (Some(n), None) => {
-                    self.push("LIMIT ");
-                    self.expr(n, false);
-                }
-                (None, Some(m)) => {
+            if limit.with_ties {
+                if let Some(m) = &limit.offset {
                     self.push("OFFSET ");
                     self.expr(m, false);
+                    self.push(" ROWS ");
                 }
-                (None, None) => {}
+                if let Some(n) = &limit.limit {
+                    self.push("FETCH FIRST ");
+                    self.expr(n, false);
+                    self.push(" ROWS WITH TIES");
+                }
+            } else {
+                match (&limit.limit, &limit.offset) {
+                    (Some(n), Some(m)) => {
+                        self.push("LIMIT ");
+                        self.expr(m, false);
+                        self.push(", ");
+                        self.expr(n, false);
+                    }
+                    (Some(n), None) => {
+                        self.push("LIMIT ");
+                        self.expr(n, false);
+                    }
+                    (None, Some(m)) => {
+                        self.push("OFFSET ");
+                        self.expr(m, false);
+                    }
+                    (None, None) => {}
+                }
             }
         }
     }
 
-    /** Write one result column: `expr [AS alias]`, `*`, or `t.*`. */
-    fn result_column(&mut self, column: &ResultColumn) {
+    /** Write one result column: `expr [AS alias]`, `* [EXCLUDE/REPLACE]`, or `t.* [EXCLUDE/REPLACE]`. */
+    pub(super) fn result_column(&mut self, column: &ResultColumn) {
         match column {
             ResultColumn::Expr { expr, alias } => {
                 self.expr(expr, false);
                 self.alias(alias.as_deref());
             }
-            ResultColumn::Star => self.push("*"),
-            ResultColumn::TableStar(table) => {
+            ResultColumn::Star(modifiers) => {
+                self.push("*");
+                self.star_modifiers(modifiers);
+            }
+            ResultColumn::TableStar(table, modifiers) => {
                 self.push(&quote_identifier(table));
                 self.push(".*");
+                self.star_modifiers(modifiers);
             }
+        }
+    }
+
+    /** Write optional `EXCLUDE (...)` and `REPLACE (...)` modifiers after `*` or `t.*`. */
+    fn star_modifiers(&mut self, modifiers: &StarModifiers) {
+        if !modifiers.exclude.is_empty() {
+            self.push(" EXCLUDE (");
+            self.names(&modifiers.exclude);
+            self.push(")");
+        }
+        if !modifiers.replace.is_empty() {
+            self.push(" REPLACE (");
+            for (i, (expr, col)) in modifiers.replace.iter().enumerate() {
+                if i > 0 {
+                    self.push(", ");
+                }
+                self.expr(expr, false);
+                self.push(" AS ");
+                self.push(&quote_identifier(col));
+            }
+            self.push(")");
         }
     }
 
@@ -335,7 +508,7 @@ impl Writer {
      * join on a line of its own in the multi-line layout (a comma join stays on the
      * line: `t1, t2`).
      */
-    fn join_tree(&mut self, tree: &JoinTree) {
+    pub(super) fn join_tree(&mut self, tree: &JoinTree) {
         // The left spine, iteratively: a comma list of many tables is as deep as it is
         // wide.
         let mut joins: Vec<(&JoinOperator, &TableOrSubquery, Option<&JoinConstraint>)> = Vec::new();
@@ -371,6 +544,10 @@ impl Writer {
                     JoinKind::Cross => "CROSS JOIN",
                     JoinKind::Semi => "SEMI JOIN",
                     JoinKind::Anti => "ANTI JOIN",
+                    JoinKind::RightSemi => "RIGHT SEMI JOIN",
+                    JoinKind::RightAnti => "RIGHT ANTI JOIN",
+                    JoinKind::Asof => "ASOF JOIN",
+                    JoinKind::AsofLeft => "ASOF LEFT JOIN",
                 });
             }
             self.source(right);
@@ -394,19 +571,48 @@ impl Writer {
      * block in the multi-line layout. A parenthesized join is the query `SELECT * FROM`
      * the join, as the engine's parser reads it.
      */
-    fn source(&mut self, source: &TableOrSubquery) {
+    pub(super) fn source(&mut self, source: &TableOrSubquery) {
         match source {
-            TableOrSubquery::Table { name, alias } => {
+            TableOrSubquery::Table {
+                name,
+                alias,
+                sample,
+            } => {
                 self.push(" ");
                 self.qualified(name.schema.as_deref(), &name.name);
+                self.alias(alias.as_deref());
+                if let Some(sample) = sample {
+                    self.sample_clause(sample);
+                }
+            }
+            TableOrSubquery::Pivot {
+                source,
+                spec,
+                alias,
+            } => {
+                self.source(source);
+                self.pivot_spec(spec);
+                self.alias(alias.as_deref());
+            }
+            TableOrSubquery::Unpivot {
+                source,
+                spec,
+                alias,
+            } => {
+                self.source(source);
+                self.unpivot_spec(spec);
                 self.alias(alias.as_deref());
             }
             TableOrSubquery::Subquery {
                 select,
                 alias,
                 column_aliases,
+                lateral,
             } => {
                 self.clause_break();
+                if *lateral {
+                    self.push("LATERAL ");
+                }
                 self.subquery_block(select);
                 self.alias(alias.as_deref());
                 if !column_aliases.is_empty() {
@@ -420,8 +626,16 @@ impl Writer {
                     self.push(")");
                 }
             }
-            TableOrSubquery::TableFunction { name, args, alias } => {
+            TableOrSubquery::TableFunction {
+                name,
+                args,
+                alias,
+                lateral,
+            } => {
                 self.push(" ");
+                if *lateral {
+                    self.push("LATERAL ");
+                }
                 self.qualified(name.schema.as_deref(), &name.name);
                 self.push("(");
                 for (index, arg) in args.iter().enumerate() {
@@ -443,6 +657,107 @@ impl Writer {
                 });
             }
         }
+    }
+
+    /** Write ` SAMPLE k [OFFSET m]`. */
+    fn sample_clause(&mut self, sample: &SampleClause) {
+        self.push(" SAMPLE ");
+        self.sample_size(&sample.factor);
+        if let Some(offset) = &sample.offset {
+            self.push(" OFFSET ");
+            self.sample_size(offset);
+        }
+    }
+
+    /** Write one sample size (`0.1`, `1/10`, or `10000`). */
+    fn sample_size(&mut self, size: &SampleSize) {
+        match size {
+            SampleSize::Fraction(f) => {
+                let mut s = format!("{f}");
+                if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+                    s.push_str(".0");
+                }
+                self.push(&s);
+            }
+            SampleSize::Ratio(num, den) => {
+                self.push(&format!("{num}/{den}"));
+            }
+            SampleSize::Rows(n) => {
+                self.push(&n.to_string());
+            }
+        }
+    }
+
+    /** Write ` PIVOT (...)`. */
+    fn pivot_spec(&mut self, spec: &PivotSpec) {
+        self.push(" PIVOT (");
+        for (i, agg) in spec.aggregates.iter().enumerate() {
+            if i > 0 {
+                self.push(", ");
+            }
+            self.expr(&agg.expr, false);
+            self.alias(agg.alias.as_deref());
+        }
+        self.push(" FOR ");
+        if spec.for_columns.len() == 1 {
+            self.push(&quote_identifier(&spec.for_columns[0]));
+        } else {
+            self.push("(");
+            self.names(&spec.for_columns);
+            self.push(")");
+        }
+        self.push(" IN (");
+        for (i, val) in spec.values.iter().enumerate() {
+            if i > 0 {
+                self.push(", ");
+            }
+            if val.values.len() == 1 {
+                self.expr(&val.values[0], false);
+            } else {
+                self.push("(");
+                let refs: Vec<&Expr> = val.values.iter().collect();
+                self.args(&refs);
+                self.push(")");
+            }
+            self.alias(val.alias.as_deref());
+        }
+        self.push("))");
+    }
+
+    /** Write ` UNPIVOT [INCLUDE NULLS] (...)`. */
+    fn unpivot_spec(&mut self, spec: &UnpivotSpec) {
+        if spec.include_nulls {
+            self.push(" UNPIVOT INCLUDE NULLS (");
+        } else {
+            self.push(" UNPIVOT (");
+        }
+        if spec.value_columns.len() == 1 {
+            self.push(&quote_identifier(&spec.value_columns[0]));
+        } else {
+            self.push("(");
+            self.names(&spec.value_columns);
+            self.push(")");
+        }
+        self.push(" FOR ");
+        self.push(&quote_identifier(&spec.name_column));
+        self.push(" IN (");
+        for (i, entry) in spec.entries.iter().enumerate() {
+            if i > 0 {
+                self.push(", ");
+            }
+            if entry.columns.len() == 1 {
+                self.push(&quote_identifier(&entry.columns[0]));
+            } else {
+                self.push("(");
+                self.names(&entry.columns);
+                self.push(")");
+            }
+            if let Some(alias) = &entry.alias {
+                self.push(" AS ");
+                self.push(&quote_string(alias.as_bytes()));
+            }
+        }
+        self.push("))");
     }
 
     fn table_function_arg(&mut self, arg: &TableFunctionArg) {

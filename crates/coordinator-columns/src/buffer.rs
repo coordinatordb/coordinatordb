@@ -504,7 +504,9 @@ impl<'a> ColumnViewWithNulls<'a> {
 }
 
 fn bytes_of<T: bytemuck::NoUninit>(values: &[T], row: usize) -> &[u8] {
-    debug_assert!(cfg!(target_endian = "little"));
+    const {
+        assert!(cfg!(target_endian = "little"));
+    }
     bytemuck::bytes_of(&values[row])
 }
 
@@ -513,7 +515,9 @@ fn width_of<T>(_: &[T]) -> usize {
 }
 
 fn append_native<T: bytemuck::Pod>(values: &mut Vec<T>, bytes: &[u8]) {
-    debug_assert!(cfg!(target_endian = "little"));
+    const {
+        assert!(cfg!(target_endian = "little"));
+    }
     let width = size_of::<T>();
     assert!(bytes.len().is_multiple_of(width));
     let rows = bytes.len() / width;
@@ -980,7 +984,7 @@ impl Data {
                 Ok(())
             }
             Data::Int64(values) => {
-                values.push(value as i64);
+                values.push(value);
                 Ok(())
             }
             Data::UInt128(values) => {

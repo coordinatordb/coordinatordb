@@ -14,6 +14,7 @@ pub enum Privilege {
     Change,
     Optimize,
     System,
+    Execute,
 }
 
 impl Privilege {
@@ -28,6 +29,7 @@ impl Privilege {
             Self::Change => "CHANGE",
             Self::Optimize => "OPTIMIZE",
             Self::System => "SYSTEM",
+            Self::Execute => "EXECUTE",
         }
     }
 }
@@ -47,6 +49,10 @@ pub trait SelectAccess: Send + Sync {
     ) -> bool {
         true
     }
+    /** Whether this policy grants unrestricted access to all objects (e.g. [`AllowAll`]). */
+    fn is_unrestricted(&self) -> bool {
+        false
+    }
 }
 
 /** The policy for embedded and unauthenticated connections. */
@@ -59,6 +65,10 @@ impl SelectAccess for AllowAll {
     }
 
     fn dictionary_allowed(&self, _user: &str, _database: &str, _object: &str) -> bool {
+        true
+    }
+
+    fn is_unrestricted(&self) -> bool {
         true
     }
 }

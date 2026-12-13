@@ -14,7 +14,7 @@ use std::sync::{Arc, mpsc};
 
 use coordinator_columns::{Block, BlockSchema, Column, ColumnBuffer, ColumnView, RowSelection};
 use coordinator_expr::{
-    AggregateAccumulator, AggregateCall, EvalContext, EvalExpr, eval, eval_block_auto,
+    AggregateAccumulator, AggregateCall, EvalContext, EvalExpr, SortKey, eval, eval_block_auto,
     new_group_aggregate,
 };
 use coordinator_fileformat::leb128;
@@ -42,7 +42,10 @@ const NO_OUTER: &[Value] = &[];
 
 /** A wrapping sum over a byte-string expression can consume one subtotal per block. */
 pub(super) fn string_sum(call: &AggregateCall, block: &Block) -> Result<Option<u64>> {
-    if !call.bound.kernel.is_unsigned_sum() || call.distinct || call.arg_types != [DataType::UInt64]
+    if !call.bound.kernel.is_unsigned_sum()
+        || call.distinct
+        || !call.order_by.is_empty()
+        || call.arg_types != [DataType::UInt64]
     {
         return Ok(None);
     }
@@ -132,7 +135,8 @@ pub(crate) fn aggregate<'e>(
 
 /** A key-only aggregate can stream the first row for each native distinct key. */
 pub(super) fn distinct_key(a: &Aggregate) -> bool {
-    a.aggregates.is_empty()
+    a.grouping_sets.is_empty()
+        && a.aggregates.is_empty()
         && a.having.is_none()
         && (a.group_types == [DataType::UInt64]
             || (a.key_limit.is_none()
@@ -197,7 +201,7 @@ impl<'e> BlockAggregateCursor<'e> {
     fn output_schema(&self) -> Arc<BlockSchema> {
         Arc::new(BlockSchema::new(
             self.a
-                .group_types
+                .output_key_types()
                 .iter()
                 .cloned()
                 .chain(
@@ -238,18 +242,45 @@ impl<'e> BlockAggregateCursor<'e> {
         }
         let mut groups = Vec::new();
         let mut index = HashMap::new();
+        let mut held = reservation(rt);
+        let mut scratch = Vec::new();
+        if !self.a.grouping_sets.is_empty() {
+            let mut seq = 0u128;
+            while let Some(block) = input.next_block(rt)? {
+                rt.check_deadline()?;
+                let mut ctx = EvalCtx {
+                    rt,
+                    env: self.env,
+                    outer: NO_OUTER,
+                };
+                ingest_multi_set_block(
+                    self.a,
+                    &mut ctx,
+                    &block,
+                    seq,
+                    &mut groups,
+                    &mut index,
+                    &mut held,
+                    &mut scratch,
+                    true,
+                )?;
+                seq = seq.saturating_add(block.rows() as u128);
+            }
+            ensure_empty_grouping_sets(self.a, &mut groups, &index, &mut held)?;
+            self.held = Some(held);
+            return Ok(GroupRows::generic(self.a, self.env, groups, true));
+        }
         let mut typed_index = GroupTable::new(&self.a.group_types, &self.a.group_collations);
         let mut string_index = HashMap::new();
         let mut numeric_index = HashMap::new();
         let string_group = string_group_column(self.a);
         let numeric_group = numeric_group(self.a);
-        let mut held = reservation(rt);
         if self.a.group_by.is_empty() {
             let group = GroupState::new(Vec::new(), &self.a.aggregates);
             held.grow(group.aggs.iter().map(AggState::bytes).sum::<usize>() as u64)?;
             groups.push(group);
         }
-        let mut scratch = Vec::new();
+        let mut seq = 0u128;
         while let Some(block) = input.next_block(rt)? {
             rt.check_deadline()?;
             if let Some(register) = string_group {
@@ -268,6 +299,7 @@ impl<'e> BlockAggregateCursor<'e> {
                     &mut held,
                     None,
                 )?;
+                seq = seq.saturating_add(block.rows() as u128);
                 continue;
             }
             if numeric_group {
@@ -293,11 +325,12 @@ impl<'e> BlockAggregateCursor<'e> {
                     &mut numeric_index,
                     &mut held,
                 )?;
+                seq = seq.saturating_add(block.rows() as u128);
                 continue;
             }
             if self.a.group_by.is_empty() {
                 for (position, call) in self.a.aggregates.iter().enumerate() {
-                    let input = if let Some(filter) = &call.filter {
+                    let (input_block, selection) = if let Some(filter) = &call.filter {
                         let mut ctx = EvalCtx {
                             rt,
                             env: self.env,
@@ -314,11 +347,14 @@ impl<'e> BlockAggregateCursor<'e> {
                         else {
                             continue;
                         };
-                        block.selected(filter.true_selection())?
+                        let sel = filter.true_selection();
+                        (block.selected(sel.clone())?, sel)
                     } else {
-                        block.clone()
+                        (block.clone(), RowSelection::All)
                     };
-                    if let Some(sum) = string_sum(call, &input)? {
+                    if call.order_by.is_empty()
+                        && let Some(sum) = string_sum(call, &input_block)?
+                    {
                         groups[0].aggs[position].acc.step(
                             &[Value::UInt64(sum)],
                             &mut EvalCtx {
@@ -335,17 +371,44 @@ impl<'e> BlockAggregateCursor<'e> {
                         args.push(super::block::eval_typed(
                             expr,
                             ty,
-                            &input,
+                            &input_block,
                             self.env,
                             rt,
                             &mut scratch,
                         )?);
                     }
+                    if !call.order_by.is_empty() {
+                        let mut order_cols = Vec::with_capacity(call.order_by.len());
+                        for key in &call.order_by {
+                            order_cols.push(super::block::eval_typed(
+                                &key.expr,
+                                &key.ty,
+                                &input_block,
+                                self.env,
+                                rt,
+                                &mut scratch,
+                            )?);
+                        }
+                        let state = &mut groups[0].aggs[position];
+                        for row in 0..input_block.rows() {
+                            let arg_vals = args
+                                .iter()
+                                .map(|c| c.value(row))
+                                .collect::<Result<Vec<_>>>()?;
+                            let sort_vals = order_cols
+                                .iter()
+                                .map(|c| c.value(row))
+                                .collect::<Result<Vec<_>>>()?;
+                            let orig_row = selection.source_row(row) as u128;
+                            state.push_ordered(sort_vals, arg_vals, seq + orig_row, &mut held)?;
+                        }
+                        continue;
+                    }
                     if args.is_empty() {
                         args.push(coordinator_columns::Column::constant(
                             coordinator_types::DataType::UInt8,
                             Value::UInt64(1),
-                            input.rows(),
+                            input_block.rows(),
                         ));
                     }
                     if call.distinct {
@@ -377,10 +440,11 @@ impl<'e> BlockAggregateCursor<'e> {
                     env: self.env,
                     outer: NO_OUTER,
                 };
-                ingest_grouped_block(
+                ingest_grouped_block_seq(
                     self.a,
                     &mut ctx,
                     &block,
+                    seq,
                     &mut groups,
                     &mut typed_index,
                     &mut index,
@@ -389,6 +453,7 @@ impl<'e> BlockAggregateCursor<'e> {
                     true,
                 )?;
             }
+            seq = seq.saturating_add(block.rows() as u128);
         }
         self.held = Some(held);
         Ok(GroupRows::generic(self.a, self.env, groups, true))
@@ -549,7 +614,7 @@ fn fold_filtered(
     ctx: &mut dyn EvalContext,
     held: &mut Reservation,
 ) -> Result<Option<Column>> {
-    let Some(state) = state.filter(|_| !call.distinct) else {
+    let Some(state) = state.filter(|_| !call.distinct && call.order_by.is_empty()) else {
         return eval_block_auto(expr, block, ctx).map(Some);
     };
     if call.args.is_empty() && call.func.is_row_count() {
@@ -598,14 +663,16 @@ fn fold_filtered(
 
 /** Whether grouping can use dense multi-group states without per-group accumulator allocations. */
 pub(super) fn dense_grouping(a: &Aggregate) -> bool {
-    !a.group_by.is_empty()
+    a.grouping_sets.is_empty()
+        && !a.group_by.is_empty()
         && a.aggregates.iter().all(|call| {
-            !call.distinct
-                || call
-                    .bound
-                    .kernel
-                    .dense_distinct_groups(&call.arg_types)
-                    .is_some()
+            call.order_by.is_empty()
+                && (!call.distinct
+                    || call
+                        .bound
+                        .kernel
+                        .dense_distinct_groups(&call.arg_types)
+                        .is_some())
         })
         && GroupTable::new(&a.group_types, &a.group_collations).is_some()
 }
@@ -712,7 +779,8 @@ pub(super) fn ordered_input(a: &Aggregate, env: Env<'_>) -> bool {
         return false;
     };
     // Group keys distinguish signed floating zeros, while sorting may tie them.
-    !a.group_by.is_empty()
+    a.grouping_sets.is_empty()
+        && !a.group_by.is_empty()
         && a.group_by.len() <= key.columns.len()
         && a.group_by
             .iter()
@@ -723,6 +791,7 @@ pub(super) fn ordered_input(a: &Aggregate, env: Env<'_>) -> bool {
         && a.aggregates.iter().all(|call| {
             !call.distinct
                 && call.filter.is_none()
+                && call.order_by.is_empty()
                 && call
                     .args
                     .iter()
@@ -770,7 +839,7 @@ fn run_boundaries(keys: &[Column], rows: usize, sample: bool) -> Option<Vec<u32>
         let mut row = 1;
         // Compare adjacent slices in bulk. Only chunks crossing a run boundary
         // need individual positions, including keys that reappear later.
-        for chunk in values[1..].chunks_exact(16) {
+        for chunk in values[1..].as_chunks::<16>().0 {
             if chunk != &values[row - 1..row + 15] {
                 bounds.extend((row..row + 16).filter(|&r| !equal(r)).map(|r| r as u32));
             }
@@ -1727,6 +1796,8 @@ pub(super) fn merge_dense_groups<'e>(
         group_by: a.group_by.clone(),
         group_types: a.group_types.clone(),
         group_collations: a.group_collations.clone(),
+        grouping_sets: Vec::new(),
+        totals_set_id: None,
         aggregates: a.aggregates.clone(),
         having: None,
     };
@@ -1806,7 +1877,7 @@ pub(super) fn merge_dense_groups<'e>(
                     let mut pairs = Vec::new();
                     for &group in &source.partitions[bucket] {
                         let group = group as usize;
-                        let numeric = source.numeric.as_ref().map_or(None, |keys| keys[group]);
+                        let numeric = source.numeric.as_ref().and_then(|keys| keys[group]);
                         let key_vals = if source.numeric.is_some() {
                             &[] as &[Value]
                         } else {
@@ -1953,6 +2024,8 @@ impl<'e> BlockAggregateCursor<'e> {
             group_by: a.group_by.clone(),
             group_types: a.group_types.clone(),
             group_collations: a.group_collations.clone(),
+            grouping_sets: Vec::new(),
+            totals_set_id: None,
             aggregates: a.aggregates.clone(),
             having: None,
         });
@@ -2162,8 +2235,11 @@ pub(super) struct GroupRows<'e> {
     a: &'e Aggregate,
     env: Env<'e>,
     groups: Groups,
+    /** Deferred `WITH TOTALS` row emitted last, bypassing `HAVING`. */
+    deferred_totals: Option<Row>,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum Groups {
     One(Option<Row>),
     Generic {
@@ -2179,7 +2255,12 @@ enum Groups {
 
 impl<'e> GroupRows<'e> {
     fn new(a: &'e Aggregate, env: Env<'e>, groups: Groups) -> Self {
-        Self { a, env, groups }
+        Self {
+            a,
+            env,
+            groups,
+            deferred_totals: None,
+        }
     }
 
     pub(super) fn generic(
@@ -2188,7 +2269,7 @@ impl<'e> GroupRows<'e> {
         mut groups: Vec<GroupState>,
         count_from_set: bool,
     ) -> Self {
-        if a.group_by.is_empty() && groups.is_empty() {
+        if a.grouping_sets.is_empty() && a.group_by.is_empty() && groups.is_empty() {
             groups.push(GroupState::new(Vec::new(), &a.aggregates));
         }
         Self::new(
@@ -2284,23 +2365,21 @@ impl<'e> GroupRows<'e> {
                 }
                 Groups::Generic { .. } | Groups::External(_) => {
                     let Some(mut group) = state else {
-                        return Ok(None);
+                        return Ok(self.deferred_totals.take());
                     };
                     for (call, agg) in self.a.aggregates.iter().zip(&mut group.aggs) {
-                        let count = if count_from_set && is_distinct_count(call) {
-                            agg.seen.as_ref().and_then(DistinctSet::cardinality)
-                        } else {
-                            None
-                        };
-                        let value = match count {
-                            Some(count) => Value::UInt64(count as u64),
-                            None => agg.acc.finalize(&mut ctx)?,
-                        };
+                        let value = agg.finalize_call(call, count_from_set, &mut ctx)?;
                         group.key_vals.push(value);
                     }
                     group.key_vals
                 }
             };
+            if let Some(totals_id) = self.a.totals_set_id
+                && result.get(self.a.group_by.len()) == Some(&Value::UInt64(totals_id as u64))
+            {
+                self.deferred_totals = Some(result);
+                continue;
+            }
             ctx.outer = &result;
             if let Some(having) = &self.a.having
                 && truth(&eval(having, &result, &mut ctx)?) != Some(true)
@@ -2586,6 +2665,7 @@ impl<'e> AggregateCursor<'e> {
         let mut index: HashMap<Vec<CellKey>, usize> = HashMap::new();
         let held = self.held.insert(reservation(rt));
 
+        let mut seq = 0u128;
         while let Some(row) = self.input.next_row(rt)? {
             rt.check_deadline()?;
             let mut ctx = EvalCtx {
@@ -2593,7 +2673,15 @@ impl<'e> AggregateCursor<'e> {
                 env: self.env,
                 outer: &row,
             };
-            ingest_row(self.a, &mut ctx, &row, &mut groups, &mut index, held)?;
+            if !self.a.grouping_sets.is_empty() {
+                ingest_row_multi_set(self.a, &mut ctx, &row, seq, &mut groups, &mut index, held)?;
+            } else {
+                ingest_row_seq(self.a, &mut ctx, &row, seq, &mut groups, &mut index, held)?;
+            }
+            seq = seq.saturating_add(1);
+        }
+        if !self.a.grouping_sets.is_empty() {
+            ensure_empty_grouping_sets_cell(self.a, &mut groups, &index, held)?;
         }
         Ok(GroupRows::generic(self.a, self.env, groups, false))
     }
@@ -2653,17 +2741,19 @@ impl<'e> AggregateCursor<'e> {
         let mut seq = 0;
         while let Some(row) = self.input.next_row(rt)? {
             rt.check_deadline()?;
-            let record = eval_record(
-                self.a,
-                &row,
-                seq,
-                &mut EvalCtx {
-                    rt,
-                    env: self.env,
-                    outer: &row,
-                },
-            )?;
-            writer.raw(self.a, record)?;
+            let mut ctx = EvalCtx {
+                rt,
+                env: self.env,
+                outer: &row,
+            };
+            if self.a.grouping_sets.is_empty() {
+                let record = eval_record(self.a, &row, seq, &mut ctx)?;
+                writer.raw(self.a, record)?;
+            } else {
+                for record in eval_records_multi_set(self.a, &row, seq, &mut ctx)? {
+                    writer.raw(self.a, record)?;
+                }
+            }
             seq += 1;
         }
         external::merge(self.a, vec![writer.finish(self.a)?], self.env, rt, 0)
@@ -2680,12 +2770,61 @@ fn eval_record<C: EvalContext>(
     for expr in &a.group_by {
         key_vals.push(eval(expr, row, ctx)?);
     }
+    let (args, order_keys) = eval_record_calls(a, row, ctx)?;
+    Ok(AggRecord {
+        key_vals,
+        args,
+        order_keys,
+        seq,
+    })
+}
+
+fn eval_records_multi_set<C: EvalContext>(
+    a: &Aggregate,
+    row: &[Value],
+    seq: u128,
+    ctx: &mut C,
+) -> Result<Vec<AggRecord>> {
+    let mut raw_keys = Vec::with_capacity(a.group_by.len());
+    for expr in &a.group_by {
+        raw_keys.push(eval(expr, row, ctx)?);
+    }
+    let (args, order_keys) = eval_record_calls(a, row, ctx)?;
+    let mut records = Vec::with_capacity(a.grouping_sets.len());
+    for (set_id, gset) in a.grouping_sets.iter().enumerate() {
+        let mut key_vals = Vec::with_capacity(a.group_by.len() + 1);
+        for (k, raw_key) in raw_keys.iter().enumerate() {
+            if gset.keys.contains(&k) {
+                key_vals.push(raw_key.clone());
+            } else {
+                key_vals.push(a.grouping_set_fill(k));
+            }
+        }
+        key_vals.push(Value::UInt64(set_id as u64));
+        records.push(AggRecord {
+            key_vals,
+            args: args.clone(),
+            order_keys: order_keys.clone(),
+            seq,
+        });
+    }
+    Ok(records)
+}
+
+#[allow(clippy::type_complexity)]
+fn eval_record_calls<C: EvalContext>(
+    a: &Aggregate,
+    row: &[Value],
+    ctx: &mut C,
+) -> Result<(Vec<Option<Vec<Value>>>, Vec<Option<Vec<Value>>>)> {
     let mut args = Vec::with_capacity(a.aggregates.len());
+    let mut order_keys = Vec::with_capacity(a.aggregates.len());
     for call in &a.aggregates {
         if let Some(filter) = &call.filter
             && truth(&eval(filter, row, ctx)?) != Some(true)
         {
             args.push(None);
+            order_keys.push(None);
             continue;
         }
         let mut values = Vec::with_capacity(call.args.len());
@@ -2693,12 +2832,17 @@ fn eval_record<C: EvalContext>(
             values.push(eval(arg, row, ctx)?);
         }
         args.push(Some(values));
+        if !call.order_by.is_empty() {
+            let mut keys = Vec::with_capacity(call.order_by.len());
+            for key in &call.order_by {
+                keys.push(eval(&key.expr, row, ctx)?);
+            }
+            order_keys.push(Some(keys));
+        } else {
+            order_keys.push(None);
+        }
     }
-    Ok(AggRecord {
-        key_vals,
-        args,
-        seq,
-    })
+    Ok((args, order_keys))
 }
 
 fn encode_record(a: &Aggregate, record: &AggRecord) -> Result<Vec<u8>> {
@@ -2709,13 +2853,27 @@ fn encode_record(a: &Aggregate, record: &AggRecord) -> Result<Vec<u8>> {
 
 fn encode_record_into(a: &Aggregate, record: &AggRecord, out: &mut Vec<u8>) -> Result<()> {
     write_u128(record.seq, out);
-    write_values(&a.group_types, &record.key_vals, out)?;
+    let key_types = a.output_key_types();
+    write_values(&key_types, &record.key_vals, out)?;
     leb128::write_var_uint(record.args.len() as u64, out);
-    for (call, args) in a.aggregates.iter().zip(&record.args) {
+    for ((call, args), okeys) in a
+        .aggregates
+        .iter()
+        .zip(&record.args)
+        .zip(&record.order_keys)
+    {
         match args {
             Some(args) => {
                 out.push(1);
                 write_values(&call.arg_types, args, out)?;
+                if !call.order_by.is_empty() {
+                    let order_types: Vec<DataType> =
+                        call.order_by.iter().map(|k| k.ty.clone()).collect();
+                    let vals = okeys.as_deref().ok_or_else(|| {
+                        Error::internal("ordered aggregate spill record is missing sort keys")
+                    })?;
+                    write_values(&order_types, vals, out)?;
+                }
             }
             None => out.push(0),
         }
@@ -2725,7 +2883,8 @@ fn encode_record_into(a: &Aggregate, record: &AggRecord, out: &mut Vec<u8>) -> R
 
 fn parse_record(a: &Aggregate, mut input: &[u8]) -> Result<AggRecord> {
     let seq = read_u128(&mut input)?;
-    let key_vals = read_values_prefix(&a.group_types, &mut input)?;
+    let key_types = a.output_key_types();
+    let key_vals = read_values_prefix(&key_types, &mut input)?;
     let count = leb128::read_var_uint(&mut input)? as usize;
     if count != a.aggregates.len() {
         return Err(coordinator_types::Error::format(
@@ -2733,6 +2892,7 @@ fn parse_record(a: &Aggregate, mut input: &[u8]) -> Result<AggRecord> {
         ));
     }
     let mut args = Vec::with_capacity(count);
+    let mut order_keys = Vec::with_capacity(count);
     for call in &a.aggregates {
         let (&present, rest) = input.split_first().ok_or_else(|| {
             coordinator_types::Error::format("aggregate spill record is truncated")
@@ -2740,8 +2900,16 @@ fn parse_record(a: &Aggregate, mut input: &[u8]) -> Result<AggRecord> {
         input = rest;
         if present == 1 {
             args.push(Some(read_values_prefix(&call.arg_types, &mut input)?));
+            if !call.order_by.is_empty() {
+                let order_types: Vec<DataType> =
+                    call.order_by.iter().map(|k| k.ty.clone()).collect();
+                order_keys.push(Some(read_values_prefix(&order_types, &mut input)?));
+            } else {
+                order_keys.push(None);
+            }
         } else {
             args.push(None);
+            order_keys.push(None);
         }
     }
     if !input.is_empty() {
@@ -2752,6 +2920,7 @@ fn parse_record(a: &Aggregate, mut input: &[u8]) -> Result<AggRecord> {
     Ok(AggRecord {
         key_vals,
         args,
+        order_keys,
         seq,
     })
 }
@@ -2766,10 +2935,14 @@ fn is_row_count_only(a: &Aggregate) -> bool {
         group_by,
         group_types: _,
         group_collations: _,
+        grouping_sets,
+        totals_set_id,
         aggregates,
         having,
     } = a;
     group_by.is_empty()
+        && grouping_sets.is_empty()
+        && totals_set_id.is_none()
         && having.is_none()
         && !aggregates.is_empty()
         && aggregates.iter().all(|ac| {
@@ -2782,16 +2955,22 @@ fn is_row_count_only(a: &Aggregate) -> bool {
                 filter,
                 arg_collations: _,
                 params: _,
+                order_by,
             } = ac;
 
-            func.is_row_count() && args.is_empty() && filter.is_none() && !*distinct
+            func.is_row_count()
+                && args.is_empty()
+                && filter.is_none()
+                && order_by.is_empty()
+                && !*distinct
         })
 }
 
-pub(crate) fn ingest_row<C: EvalContext>(
+fn ingest_row_seq<C: EvalContext>(
     a: &Aggregate,
     ctx: &mut C,
     row: &Row,
+    seq: u128,
     groups: &mut Vec<GroupState>,
     index: &mut HashMap<Vec<CellKey>, usize>,
     held: &mut Reservation,
@@ -2834,6 +3013,15 @@ pub(crate) fn ingest_row<C: EvalContext>(
             args.push(eval(arg, row, ctx)?);
         }
 
+        if !ac.order_by.is_empty() {
+            let mut sort_keys = Vec::with_capacity(ac.order_by.len());
+            for sk in &ac.order_by {
+                sort_keys.push(eval(&sk.expr, row, ctx)?);
+            }
+            groups[idx].aggs[j].push_ordered(sort_keys, args, seq, held)?;
+            continue;
+        }
+
         let ag = &mut groups[idx].aggs[j];
 
         // (c) DISTINCT deduplicates the argument tuple within this group and aggregate.
@@ -2865,17 +3053,123 @@ pub(crate) fn ingest_row<C: EvalContext>(
     Ok(())
 }
 
+/** Single-pass row ingestion across all `grouping_sets` (compatibility `RowCursor` path). */
+fn ingest_row_multi_set<C: EvalContext>(
+    a: &Aggregate,
+    ctx: &mut C,
+    row: &Row,
+    seq: u128,
+    groups: &mut Vec<GroupState>,
+    index: &mut HashMap<Vec<CellKey>, usize>,
+    held: &mut Reservation,
+) -> Result<()> {
+    let mut raw_keys = Vec::with_capacity(a.group_by.len());
+    for g in &a.group_by {
+        raw_keys.push(eval(g, row, ctx)?);
+    }
+    let (call_args, call_order_keys) = eval_record_calls(a, row, ctx)?;
+    let key_collations = a.output_key_collations();
+    for (set_id, gset) in a.grouping_sets.iter().enumerate() {
+        let mut key_vals = Vec::with_capacity(a.group_by.len() + 1);
+        for (k, raw_key) in raw_keys.iter().enumerate() {
+            if gset.keys.contains(&k) {
+                key_vals.push(raw_key.clone());
+            } else {
+                key_vals.push(a.grouping_set_fill(k));
+            }
+        }
+        key_vals.push(Value::UInt64(set_id as u64));
+        let key = row_key(&key_vals, &key_collations);
+        let idx = match index.get(&key) {
+            Some(&i) => i,
+            None => {
+                let i = groups.len();
+                held.grow(GroupState::bytes(&key_vals, &key, a.aggregates.len()) as u64)?;
+                let gs = GroupState::new(key_vals, &a.aggregates);
+                held.grow(gs.aggs.iter().map(AggState::bytes).sum::<usize>() as u64)?;
+                groups.push(gs);
+                groups[i].first = seq;
+                index.insert(key, i);
+                i
+            }
+        };
+        for (j, ac) in a.aggregates.iter().enumerate() {
+            let Some(args) = &call_args[j] else {
+                continue;
+            };
+            if !ac.order_by.is_empty() {
+                let sort_keys = call_order_keys[j].clone().unwrap_or_default();
+                groups[idx].aggs[j].push_ordered(sort_keys, args.clone(), seq, held)?;
+                continue;
+            }
+            let ag = &mut groups[idx].aggs[j];
+            if let Some(seen) = ag.seen.as_mut() {
+                let dkey: Vec<BlockKey> = args
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| {
+                        BlockKey::Value(cell_key(
+                            v,
+                            ac.arg_collations
+                                .get(i)
+                                .copied()
+                                .unwrap_or(Collation::Binary),
+                        ))
+                    })
+                    .collect();
+                let bytes = dkey.iter().map(BlockKey::bytes).sum::<u64>();
+                if !seen.insert_key(dkey) {
+                    continue;
+                }
+                held.grow(bytes)?;
+            }
+            ag.acc.step(args, ctx)?;
+            ag.track_heap(held)?;
+        }
+    }
+    Ok(())
+}
+
 struct AggRecord {
     key_vals: Vec<Value>,
     args: Vec<Option<Vec<Value>>>,
+    order_keys: Vec<Option<Vec<Value>>>,
     seq: u128,
 }
 
 /** Group and aggregate one block without materializing an input `Row`. */
+#[allow(clippy::too_many_arguments)]
 pub(super) fn ingest_grouped_block<C: EvalContext>(
     a: &Aggregate,
     ctx: &mut C,
     block: &Block,
+    groups: &mut Vec<GroupState>,
+    typed_index: &mut Option<GroupTable>,
+    index: &mut HashMap<Vec<BlockKey>, usize>,
+    held: &mut Reservation,
+    scratch: &mut Vec<Value>,
+    count_from_set: bool,
+) -> Result<Vec<usize>> {
+    ingest_grouped_block_seq(
+        a,
+        ctx,
+        block,
+        0,
+        groups,
+        typed_index,
+        index,
+        held,
+        scratch,
+        count_from_set,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ingest_grouped_block_seq<C: EvalContext>(
+    a: &Aggregate,
+    ctx: &mut C,
+    block: &Block,
+    base_seq: u128,
     groups: &mut Vec<GroupState>,
     typed_index: &mut Option<GroupTable>,
     index: &mut HashMap<Vec<BlockKey>, usize>,
@@ -2909,7 +3203,10 @@ pub(super) fn ingest_grouped_block<C: EvalContext>(
             groups.push(state);
             created.push(0);
         }
-        if a.aggregates.iter().any(|call| call.distinct) {
+        if a.aggregates
+            .iter()
+            .any(|call| call.distinct || !call.order_by.is_empty())
+        {
             vec![0; block.rows()]
         } else {
             Vec::new()
@@ -2977,7 +3274,7 @@ pub(super) fn ingest_grouped_block<C: EvalContext>(
 
     for (position, call) in a.aggregates.iter().enumerate() {
         let mut call_bytes = 0u64;
-        let global = a.group_by.is_empty() && !call.distinct;
+        let global = a.group_by.is_empty() && !call.distinct && call.order_by.is_empty();
         let selection = if let Some(filter) = &call.filter {
             let state = if global {
                 Some(&mut groups[0].aggs[position])
@@ -3005,13 +3302,53 @@ pub(super) fn ingest_grouped_block<C: EvalContext>(
         let input = if matches!(selection, RowSelection::All) {
             block.clone()
         } else {
-            block.selected(selection)?
+            block.selected(selection.clone())?
         };
         let mut args = Vec::with_capacity(call.args.len().max(1));
         for (expr, ty) in call.args.iter().zip(&call.arg_types) {
             args.push(super::block::eval_typed_with(
                 expr, ty, &input, ctx, scratch,
             )?);
+        }
+        if !call.order_by.is_empty() {
+            let mut order_cols = Vec::with_capacity(call.order_by.len());
+            for key in &call.order_by {
+                order_cols.push(super::block::eval_typed_with(
+                    &key.expr, &key.ty, &input, ctx, scratch,
+                )?);
+            }
+            call_bytes += args
+                .iter()
+                .chain(&order_cols)
+                .filter(|column| {
+                    !block
+                        .columns()
+                        .iter()
+                        .flatten()
+                        .any(|source| source.shares_buffer_with(column))
+                })
+                .map(coordinator_columns::Column::allocated_bytes)
+                .sum::<u64>();
+            held.grow(call_bytes)?;
+            for (row, &gid) in selected_ids.iter().enumerate() {
+                let arg_vals = args
+                    .iter()
+                    .map(|c| c.value(row))
+                    .collect::<Result<Vec<_>>>()?;
+                let sort_vals = order_cols
+                    .iter()
+                    .map(|c| c.value(row))
+                    .collect::<Result<Vec<_>>>()?;
+                let orig_row = selection.source_row(row) as u128;
+                groups[gid as usize].aggs[position].push_ordered(
+                    sort_vals,
+                    arg_vals,
+                    base_seq + orig_row,
+                    held,
+                )?;
+            }
+            held.shrink(call_bytes);
+            continue;
         }
         if args.is_empty() {
             args.push(coordinator_columns::Column::constant(
@@ -3169,6 +3506,344 @@ pub(super) fn ingest_grouped_block<C: EvalContext>(
     Ok(created)
 }
 
+/**
+ * Single-pass block ingestion for `GROUPING SETS`, `ROLLUP`, `CUBE`, and `WITH TOTALS`.
+ *
+ * Grouping key expressions and aggregate arguments / filters / ORDER BY keys are each
+ * evaluated once per input block and reused across all grouping sets. Every group stores
+ * its internal `__grouping_id: UInt64` at `key_vals[a.group_by.len()]`.
+ */
+#[allow(clippy::too_many_arguments)]
+pub(super) fn ingest_multi_set_block<C: EvalContext>(
+    a: &Aggregate,
+    ctx: &mut C,
+    block: &Block,
+    base_seq: u128,
+    groups: &mut Vec<GroupState>,
+    index: &mut HashMap<Vec<BlockKey>, usize>,
+    held: &mut Reservation,
+    scratch: &mut Vec<Value>,
+    count_from_set: bool,
+) -> Result<Vec<usize>> {
+    let rows = block.rows();
+    if rows == 0 {
+        return Ok(Vec::new());
+    }
+    let mut keys = Vec::with_capacity(a.group_by.len());
+    for (expr, ty) in a.group_by.iter().zip(&a.group_types) {
+        keys.push(super::block::eval_typed_with(
+            expr, ty, block, ctx, scratch,
+        )?);
+    }
+    let mut temp_bytes = keys
+        .iter()
+        .filter(|column| {
+            !block
+                .columns()
+                .iter()
+                .flatten()
+                .any(|source| source.shares_buffer_with(column))
+        })
+        .map(coordinator_columns::Column::allocated_bytes)
+        .sum::<u64>();
+    held.grow(temp_bytes)?;
+
+    struct PreparedCall {
+        selection: RowSelection,
+        args: Vec<Column>,
+        order_cols: Vec<Column>,
+        raw_args_empty: bool,
+    }
+
+    let mut prepared = Vec::with_capacity(a.aggregates.len());
+    for call in &a.aggregates {
+        let selection = if let Some(filter) = &call.filter {
+            let cond = eval_block_auto(filter, block, ctx)?;
+            let b = cond.allocated_bytes();
+            temp_bytes += b;
+            held.grow(b)?;
+            cond.true_selection()
+        } else {
+            RowSelection::All
+        };
+        let input = if matches!(selection, RowSelection::All) {
+            block.clone()
+        } else {
+            block.selected(selection.clone())?
+        };
+        let mut args = Vec::with_capacity(call.args.len().max(1));
+        for (expr, ty) in call.args.iter().zip(&call.arg_types) {
+            args.push(super::block::eval_typed_with(
+                expr, ty, &input, ctx, scratch,
+            )?);
+        }
+        let raw_args_empty = call.args.is_empty();
+        if args.is_empty() && call.order_by.is_empty() {
+            args.push(Column::constant(
+                DataType::UInt8,
+                Value::UInt64(1),
+                input.rows(),
+            ));
+        }
+        let mut order_cols = Vec::with_capacity(call.order_by.len());
+        for key in &call.order_by {
+            order_cols.push(super::block::eval_typed_with(
+                &key.expr, &key.ty, &input, ctx, scratch,
+            )?);
+        }
+        let call_bytes = args
+            .iter()
+            .chain(&order_cols)
+            .filter(|column| {
+                !block
+                    .columns()
+                    .iter()
+                    .flatten()
+                    .any(|source| source.shares_buffer_with(column))
+            })
+            .map(Column::allocated_bytes)
+            .sum::<u64>();
+        temp_bytes += call_bytes;
+        held.grow(call_bytes)?;
+        prepared.push(PreparedCall {
+            selection,
+            args,
+            order_cols,
+            raw_args_empty,
+        });
+    }
+
+    let mut created = Vec::new();
+    let mut set_group_ids = Vec::with_capacity(rows);
+    let num_keys = a.group_by.len();
+
+    for (set_id, gset) in a.grouping_sets.iter().enumerate() {
+        set_group_ids.clear();
+        if gset.keys.is_empty() {
+            let key = vec![BlockKey::Unsigned(set_id as u64)];
+            let group = match index.get(&key) {
+                Some(&group) => group,
+                None => {
+                    let group = groups.len();
+                    let mut key_vals = Vec::with_capacity(num_keys + 1);
+                    for k in 0..num_keys {
+                        key_vals.push(a.grouping_set_fill(k));
+                    }
+                    key_vals.push(Value::UInt64(set_id as u64));
+                    held.grow(
+                        (size_of::<GroupState>()
+                            + row_bytes(&key_vals) as usize
+                            + size_of::<usize>()
+                            + a.aggregates.len() * size_of::<AggState>())
+                            as u64
+                            + key.iter().map(BlockKey::bytes).sum::<u64>(),
+                    )?;
+                    let mut state = GroupState::new(key_vals, &a.aggregates);
+                    state.first = base_seq;
+                    held.grow(state.aggs.iter().map(AggState::bytes).sum::<usize>() as u64)?;
+                    groups.push(state);
+                    index.insert(key, group);
+                    created.push(0);
+                    group
+                }
+            };
+            set_group_ids.resize(rows, group as u32);
+        } else {
+            for row in 0..rows {
+                let mut key = Vec::with_capacity(gset.keys.len() + 1);
+                key.push(BlockKey::Unsigned(set_id as u64));
+                for &k in &gset.keys {
+                    key.push(crate::keys::column_key(
+                        &keys[k],
+                        row,
+                        a.group_collations
+                            .get(k)
+                            .copied()
+                            .unwrap_or(Collation::Binary),
+                    ));
+                }
+                let group = match index.get(&key) {
+                    Some(&group) => group,
+                    None => {
+                        let group = groups.len();
+                        let mut key_vals = Vec::with_capacity(num_keys + 1);
+                        for (k, key_col) in keys.iter().enumerate() {
+                            if gset.keys.contains(&k) {
+                                key_vals.push(key_col.value(row)?);
+                            } else {
+                                key_vals.push(a.grouping_set_fill(k));
+                            }
+                        }
+                        key_vals.push(Value::UInt64(set_id as u64));
+                        held.grow(
+                            (size_of::<GroupState>()
+                                + row_bytes(&key_vals) as usize
+                                + size_of::<usize>()
+                                + a.aggregates.len() * size_of::<AggState>())
+                                as u64
+                                + key.iter().map(BlockKey::bytes).sum::<u64>(),
+                        )?;
+                        let mut state = GroupState::new(key_vals, &a.aggregates);
+                        state.first = base_seq + row as u128;
+                        held.grow(state.aggs.iter().map(AggState::bytes).sum::<usize>() as u64)?;
+                        groups.push(state);
+                        index.insert(key, group);
+                        created.push(row);
+                        group
+                    }
+                };
+                set_group_ids.push(group as u32);
+            }
+        }
+
+        for (position, (call, prep)) in a.aggregates.iter().zip(&prepared).enumerate() {
+            let mut selected_ids: Cow<'_, [u32]> = match &prep.selection {
+                RowSelection::All => Cow::Borrowed(&set_group_ids),
+                RowSelection::Range { start, end } => {
+                    Cow::Borrowed(&set_group_ids[*start as usize..*end as usize])
+                }
+                RowSelection::Indices(indices) => Cow::Owned(
+                    indices
+                        .iter()
+                        .map(|&row| set_group_ids[row as usize])
+                        .collect(),
+                ),
+            };
+            if selected_ids.is_empty() {
+                continue;
+            }
+            if !call.order_by.is_empty() {
+                for (row, &gid) in selected_ids.iter().enumerate() {
+                    let arg_vals = if prep.raw_args_empty {
+                        Vec::new()
+                    } else {
+                        prep.args
+                            .iter()
+                            .map(|c| c.value(row))
+                            .collect::<Result<Vec<_>>>()?
+                    };
+                    let sort_vals = prep
+                        .order_cols
+                        .iter()
+                        .map(|c| c.value(row))
+                        .collect::<Result<Vec<_>>>()?;
+                    let orig_row = prep.selection.source_row(row) as u128;
+                    groups[gid as usize].aggs[position].push_ordered(
+                        sort_vals,
+                        arg_vals,
+                        base_seq + orig_row,
+                        held,
+                    )?;
+                }
+                continue;
+            }
+            if count_from_set && is_distinct_count(call) {
+                for (row, &group) in selected_ids.iter().enumerate() {
+                    groups[group as usize].aggs[position]
+                        .seen
+                        .as_mut()
+                        .expect("DISTINCT aggregate state")
+                        .insert_row(&prep.args, row, call, held)?;
+                }
+                continue;
+            }
+            let args_to_step: Cow<'_, [Column]> = if call.distinct {
+                let mut retained = Vec::with_capacity(selected_ids.len());
+                let mut retained_ids = Vec::with_capacity(selected_ids.len());
+                for (row, &id) in selected_ids.iter().enumerate() {
+                    let inserted = groups[id as usize].aggs[position]
+                        .seen
+                        .as_mut()
+                        .expect("DISTINCT aggregate state")
+                        .insert_row(&prep.args, row, call, held)?;
+                    if inserted {
+                        retained.push(row as u32);
+                        retained_ids.push(id);
+                    }
+                }
+                selected_ids = Cow::Owned(retained_ids);
+                Cow::Owned(
+                    prep.args
+                        .iter()
+                        .map(|column| column.selected(RowSelection::indices(retained.clone())))
+                        .collect(),
+                )
+            } else {
+                Cow::Borrowed(&prep.args)
+            };
+            step_touched_groups(
+                groups,
+                position,
+                call,
+                &selected_ids,
+                &args_to_step,
+                ctx,
+                held,
+            )?;
+        }
+    }
+
+    held.shrink(temp_bytes);
+    Ok(created)
+}
+
+/** Ensure every empty grouping set `()` emits one zero-step row even when input is empty. */
+fn ensure_empty_grouping_sets(
+    a: &Aggregate,
+    groups: &mut Vec<GroupState>,
+    index: &HashMap<Vec<BlockKey>, usize>,
+    held: &mut Reservation,
+) -> Result<()> {
+    let num_keys = a.group_by.len();
+    for (set_id, gset) in a.grouping_sets.iter().enumerate() {
+        if !gset.keys.is_empty() {
+            continue;
+        }
+        let key = vec![BlockKey::Unsigned(set_id as u64)];
+        if index.contains_key(&key) {
+            continue;
+        }
+        let mut key_vals = Vec::with_capacity(num_keys + 1);
+        for k in 0..num_keys {
+            key_vals.push(a.grouping_set_fill(k));
+        }
+        key_vals.push(Value::UInt64(set_id as u64));
+        let state = GroupState::new(key_vals, &a.aggregates);
+        held.grow(state.aggs.iter().map(AggState::bytes).sum::<usize>() as u64)?;
+        groups.push(state);
+    }
+    Ok(())
+}
+
+/** Row-cursor counterpart to [`ensure_empty_grouping_sets`]. */
+fn ensure_empty_grouping_sets_cell(
+    a: &Aggregate,
+    groups: &mut Vec<GroupState>,
+    index: &HashMap<Vec<CellKey>, usize>,
+    held: &mut Reservation,
+) -> Result<()> {
+    let num_keys = a.group_by.len();
+    let key_collations = a.output_key_collations();
+    for (set_id, gset) in a.grouping_sets.iter().enumerate() {
+        if !gset.keys.is_empty() {
+            continue;
+        }
+        let mut key_vals = Vec::with_capacity(num_keys + 1);
+        for k in 0..num_keys {
+            key_vals.push(a.grouping_set_fill(k));
+        }
+        key_vals.push(Value::UInt64(set_id as u64));
+        let key = row_key(&key_vals, &key_collations);
+        if index.contains_key(&key) {
+            continue;
+        }
+        let state = GroupState::new(key_vals, &a.aggregates);
+        held.grow(state.aggs.iter().map(AggState::bytes).sum::<usize>() as u64)?;
+        groups.push(state);
+    }
+    Ok(())
+}
+
 /** Give the kernel references only to groups it updates while preserving input row order. */
 fn step_touched_groups<C: EvalContext>(
     groups: &mut [GroupState],
@@ -3257,10 +3932,12 @@ fn step_touched_groups<C: EvalContext>(
 
 /** A single fixed-width integer-like key whose aggregate arguments are direct columns. */
 pub(super) fn numeric_group(a: &Aggregate) -> bool {
-    if a.group_by.len() != 1
+    if !a.grouping_sets.is_empty()
+        || a.group_by.len() != 1
         || a.aggregates.iter().any(|call| {
             call.distinct
                 || call.filter.is_some()
+                || !call.order_by.is_empty()
                 || call
                     .args
                     .iter()
@@ -3377,7 +4054,8 @@ fn integer_column_value(column: &coordinator_columns::Column, row: usize) -> Res
 
 /** A single binary String key whose aggregate arguments are direct columns. */
 pub(super) fn string_group_column(a: &Aggregate) -> Option<usize> {
-    if a.group_by.len() != 1
+    if !a.grouping_sets.is_empty()
+        || a.group_by.len() != 1
         || a.group_collations
             .first()
             .copied()
@@ -3387,6 +4065,7 @@ pub(super) fn string_group_column(a: &Aggregate) -> Option<usize> {
         || a.aggregates.iter().any(|call| {
             call.distinct
                 || call.filter.is_some()
+                || !call.order_by.is_empty()
                 || call
                     .args
                     .iter()
@@ -3402,6 +4081,7 @@ pub(super) fn string_group_column(a: &Aggregate) -> Option<usize> {
 }
 
 /** Group one String column by borrowed bytes, allocating a key only for a new group. */
+#[allow(clippy::too_many_arguments)]
 pub(super) fn ingest_string_block<C: EvalContext>(
     a: &Aggregate,
     ctx: &mut C,
@@ -3564,7 +4244,10 @@ pub(crate) struct DistinctSet {
 
 /** The in-memory count can finalize directly from a typed set. */
 pub(super) fn is_distinct_count(call: &AggregateCall) -> bool {
-    call.distinct && call.func.is_row_count() && DistinctSet::new(call).cardinality().is_some()
+    call.distinct
+        && call.order_by.is_empty()
+        && call.func.is_row_count()
+        && DistinctSet::new(call).cardinality().is_some()
 }
 
 impl DistinctSet {
@@ -3907,7 +4590,10 @@ impl DistinctSet {
             (DistinctValues::U64(values), Some(BlockKey::Unsigned(key))) => values.insert(key),
             (DistinctValues::I64(values), Some(BlockKey::Signed(key))) => values.insert(key),
             (DistinctValues::F64(values), Some(BlockKey::Float(key))) => values.insert(key),
-            (DistinctValues::String(values), Some(BlockKey::String(key))) => values.insert(key),
+            (
+                DistinctValues::String(values),
+                Some(BlockKey::String(key) | BlockKey::SortKey(key)),
+            ) => values.insert(key),
             (DistinctValues::U64(values), Some(BlockKey::Value(value))) => {
                 value.as_u64().is_some_and(|key| values.insert(key))
             }
@@ -4038,18 +4724,49 @@ impl DistinctSet {
     }
 }
 
+/** One buffered row for an aggregate call carrying `ORDER BY` or `WITHIN GROUP`. */
+pub(crate) struct OrderedAggEntry {
+    sort_keys: Vec<Value>,
+    args: Vec<Value>,
+    seq: u128,
+}
+
+/** Per-group buffer of rows awaiting sort before stepping into the accumulator. */
+pub(crate) struct OrderedAggBuffer {
+    entries: Vec<OrderedAggEntry>,
+    bytes: usize,
+}
+
+/** Compare two evaluated sort-key tuples under `keys` (`ASC`/`DESC`, `NULLS FIRST`/`LAST`, collation). */
+fn compare_value_sort_keys(
+    left: &[Value],
+    right: &[Value],
+    keys: &[SortKey],
+) -> std::cmp::Ordering {
+    for ((a, b), key) in left.iter().zip(right).zip(keys) {
+        let ord = key.order().compare(&key.ty, a, b);
+        if !ord.is_eq() {
+            return ord;
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
 pub(crate) struct AggState {
-    /** The call's accumulator; it only sees values that passed FILTER and DISTINCT. */
+    /** The call's accumulator; it only sees values that passed FILTER, ORDER BY, and DISTINCT. */
     pub(crate) acc: Box<dyn AggregateAccumulator>,
     /** What the accumulator held on the heap when last counted ([`AggregateAccumulator::heap_bytes`]). */
     heap: usize,
     /** Seen argument tuples, present iff the call is `DISTINCT`. */
     pub(crate) seen: Option<DistinctSet>,
+    /** Buffered rows for `ORDER BY` / `WITHIN GROUP (ORDER BY ...)`, sorted on finalization. */
+    pub(crate) ordered: Option<OrderedAggBuffer>,
 }
 
 impl AggState {
     /**
-     * A zero-step state for `call`, with a DISTINCT set only when the call uses one.
+     * A zero-step state for `call`, with a DISTINCT set and/or ordered buffer only when
+     * the call requests them.
      */
     fn new(call: &AggregateCall) -> AggState {
         let acc = call.bound.kernel.new_accumulator();
@@ -4062,12 +4779,94 @@ impl AggState {
             } else {
                 None
             },
+            ordered: (!call.order_by.is_empty()).then(|| OrderedAggBuffer {
+                entries: Vec::new(),
+                bytes: 0,
+            }),
         }
     }
 
-    /** The bytes the state's accumulator takes: itself and what it holds on the heap. */
+    /** Append one post-`FILTER` entry to the per-group ordered buffer, reserving its memory. */
+    pub(super) fn push_ordered(
+        &mut self,
+        sort_keys: Vec<Value>,
+        args: Vec<Value>,
+        seq: u128,
+        held: &mut Reservation,
+    ) -> Result<()> {
+        let bytes = size_of::<OrderedAggEntry>()
+            + row_bytes(&sort_keys) as usize
+            + row_bytes(&args) as usize;
+        held.grow(bytes as u64)?;
+        let buf = self
+            .ordered
+            .as_mut()
+            .expect("ordered aggregate state present");
+        buf.bytes = buf.bytes.saturating_add(bytes);
+        buf.entries.push(OrderedAggEntry {
+            sort_keys,
+            args,
+            seq,
+        });
+        Ok(())
+    }
+
+    /** Sort and replay any buffered ordered inputs, apply optional `DISTINCT`, and finalize. */
+    fn finalize_call(
+        &mut self,
+        call: &AggregateCall,
+        count_from_set: bool,
+        ctx: &mut EvalCtx<'_>,
+    ) -> Result<Value> {
+        if let Some(mut buf) = self.ordered.take() {
+            let mut held = Reservation::batched(ctx.rt.memory());
+            buf.entries.sort_by(|a, b| {
+                compare_value_sort_keys(&a.sort_keys, &b.sort_keys, &call.order_by)
+                    .then_with(|| a.seq.cmp(&b.seq))
+            });
+            for (idx, entry) in buf.entries.into_iter().enumerate() {
+                if idx % 1024 == 0 {
+                    ctx.rt.check_deadline()?;
+                }
+                if let Some(seen) = self.seen.as_mut() {
+                    let dkey: Vec<BlockKey> = entry
+                        .args
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| {
+                            BlockKey::Value(cell_key(
+                                v,
+                                call.arg_collations
+                                    .get(i)
+                                    .copied()
+                                    .unwrap_or(Collation::Binary),
+                            ))
+                        })
+                        .collect();
+                    if !seen.insert_key(dkey) {
+                        continue;
+                    }
+                    held.grow(row_bytes(&entry.args) + 32)?;
+                }
+                self.acc.step(&entry.args, ctx)?;
+                self.track_heap(&mut held)?;
+            }
+            return self.acc.finalize(ctx);
+        }
+        let count = if count_from_set && is_distinct_count(call) {
+            self.seen.as_ref().and_then(DistinctSet::cardinality)
+        } else {
+            None
+        };
+        match count {
+            Some(count) => Ok(Value::UInt64(count as u64)),
+            None => self.acc.finalize(ctx),
+        }
+    }
+
+    /** The bytes the state's accumulator takes: itself, its heap, and any ordered buffer. */
     fn bytes(&self) -> usize {
-        size_of_val(&*self.acc) + self.heap
+        size_of_val(&*self.acc) + self.heap + self.ordered.as_ref().map_or(0, |o| o.bytes)
     }
 
     /** Reconcile the accumulator's current heap usage with the operator's memory reservation. */

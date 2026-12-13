@@ -262,6 +262,29 @@ pub fn check_name(name: &str) -> Result<()> {
     LocaleCollator::new(name).map(drop)
 }
 
+impl coordinator_types::TextCollator for LocaleCollator {
+    fn name(&self) -> &str {
+        self.name()
+    }
+
+    fn write_sort_key(&self, bytes: &[u8], out: &mut Vec<u8>) {
+        LocaleCollator::write_sort_key(self, bytes, out);
+    }
+}
+
+/**
+ * Validate `name` and intern a [`coordinator_types::Collation`] handle for it in the
+ * process-global registry.
+ *
+ * # Errors
+ *
+ * `UNSUPPORTED_COLLATION_LOCALE` and `INTERNAL_ERROR`, as [`LocaleCollator::new`] raises
+ * them.
+ */
+pub fn intern(name: &str) -> Result<coordinator_types::Collation> {
+    coordinator_types::intern_collator(name, |n| Ok(std::sync::Arc::new(LocaleCollator::new(n)?)))
+}
+
 impl fmt::Debug for LocaleCollator {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LocaleCollator")

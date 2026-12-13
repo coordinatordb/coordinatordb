@@ -4,12 +4,14 @@
  */
 
 use crate::ast_expr::{
-    BinaryOp, ElementStep, Expr, FrameBound, FrameUnits, FunctionArgs, InRhs, LikeKind, Literal,
-    NumberLiteral, NumberValue, OverClause, UnaryOp, WindowFrame, WindowSpec,
+    BinaryOp, ElementStep, Expr, FrameBound, FrameExclude, FrameUnits, FunctionArgs, InRhs,
+    LikeKind, Literal, NullTreatment, NumberLiteral, NumberValue, OverClause, QueryParam, UnaryOp,
+    WindowFrame, WindowSpec,
 };
+use crate::ast_select::OrderingTerm;
 use crate::keyword::Keyword;
 use crate::parser::{MAX_EXPR_DEPTH, MAX_PARSE_DEPTH, Parser};
-use crate::token::TokenKind;
+use crate::token::{ParamToken, TokenKind};
 use coordinator_types::{IntervalKind, Result};
 
 /** Binding power of `->`, below every binary operator and right-associative. */
@@ -29,6 +31,14 @@ const PREC_NOT: u8 = 30;
 const PREC_EQ: u8 = 40;
 /** `< <= > >=`. */
 const PREC_CMP: u8 = 50;
+/** Bitwise OR `|`. */
+const PREC_BIT_OR: u8 = 54;
+/** Bitwise XOR `^`. */
+const PREC_BIT_XOR: u8 = 56;
+/** Bitwise AND `&`. */
+const PREC_BIT_AND: u8 = 58;
+/** Bitwise shifts `<< >>`. */
+const PREC_BIT_SHIFT: u8 = 62;
 /** Binary `+ -`. */
 const PREC_ADD: u8 = 70;
 /** `* / %`. */
@@ -139,6 +149,10 @@ impl<'a> Parser<'a> {
                 self.bump();
                 Ok(unary(UnaryOp::Positive, self.parse_expr_bp(PREC_UNARY)?))
             }
+            TokenKind::Tilde => {
+                self.bump();
+                Ok(unary(UnaryOp::BitNot, self.parse_expr_bp(PREC_UNARY)?))
+            }
             TokenKind::Keyword(Keyword::Not) => {
                 self.bump();
                 Ok(unary(UnaryOp::Not, self.parse_expr_bp(PREC_NOT)?))
@@ -157,6 +171,10 @@ impl<'a> Parser<'a> {
             TokenKind::Concat => Some(PREC_CONCAT),
             TokenKind::Star | TokenKind::Slash | TokenKind::Percent => Some(PREC_MUL),
             TokenKind::Plus | TokenKind::Minus => Some(PREC_ADD),
+            TokenKind::Shl | TokenKind::Shr => Some(PREC_BIT_SHIFT),
+            TokenKind::Amp => Some(PREC_BIT_AND),
+            TokenKind::Caret => Some(PREC_BIT_XOR),
+            TokenKind::Pipe => Some(PREC_BIT_OR),
             TokenKind::Lt | TokenKind::LtEq | TokenKind::Gt | TokenKind::GtEq => Some(PREC_CMP),
             TokenKind::Eq | TokenKind::Ne | TokenKind::NullSafeEq => Some(PREC_EQ),
             TokenKind::Keyword(k) => match k {
@@ -269,6 +287,11 @@ impl<'a> Parser<'a> {
             TokenKind::Percent => BinaryOp::Mod,
             TokenKind::Plus => BinaryOp::Add,
             TokenKind::Minus => BinaryOp::Sub,
+            TokenKind::Shl => BinaryOp::Shl,
+            TokenKind::Shr => BinaryOp::Shr,
+            TokenKind::Amp => BinaryOp::BitAnd,
+            TokenKind::Caret => BinaryOp::BitXor,
+            TokenKind::Pipe => BinaryOp::BitOr,
             TokenKind::Lt => BinaryOp::Lt,
             TokenKind::LtEq => BinaryOp::Le,
             TokenKind::Gt => BinaryOp::Gt,
@@ -447,7 +470,7 @@ impl<'a> Parser<'a> {
             let call = self.parse_function_call(name.name)?;
             // The formatter spells an empty IN list as tuple(), the native empty set.
             // Preserve that AST shape when reading metadata back.
-            if matches!(&call, Expr::Function { name, distinct: false, args: FunctionArgs::Empty, filter: None, over: None, params: _ } if name == "tuple")
+            if matches!(&call, Expr::Function { name, distinct: false, args: FunctionArgs::Empty, order_by, within_group: false, null_treatment: None, filter: None, over: None, params: _ } if name == "tuple" && order_by.is_empty())
             {
                 return Ok(Expr::In {
                     negated,
@@ -514,6 +537,25 @@ impl<'a> Parser<'a> {
                 self.bump();
                 Ok(Expr::Literal(Literal::Blob(b)))
             }
+            TokenKind::Param(param) => {
+                self.bump();
+                let query_param = match param {
+                    ParamToken::Anonymous => {
+                        self.next_anon_param = self.next_anon_param.saturating_add(1);
+                        QueryParam::Positional(self.next_anon_param)
+                    }
+                    ParamToken::Positional(index) => QueryParam::Positional(index),
+                    ParamToken::Named(name) => QueryParam::Named {
+                        name,
+                        type_name: None,
+                    },
+                    ParamToken::TypedNamed { name, type_name } => QueryParam::Named {
+                        name,
+                        type_name: Some(type_name),
+                    },
+                };
+                Ok(Expr::Param(query_param))
+            }
             TokenKind::LParen => self.parse_paren_expr(),
             TokenKind::LBracket => self.parse_array(),
             TokenKind::Ident | TokenKind::QuotedIdent { .. } => self.parse_identifier_expr(),
@@ -561,6 +603,9 @@ impl<'a> Parser<'a> {
                         params: vec![],
                         distinct: false,
                         args: FunctionArgs::List(vec![expr, element]),
+                        order_by: Vec::new(),
+                        within_group: false,
+                        null_treatment: None,
                         filter: None,
                         over: None,
                     };
@@ -902,11 +947,14 @@ impl<'a> Parser<'a> {
         {
             name.make_ascii_lowercase();
         }
-        let (distinct, args) = self.parse_function_arguments()?;
+        let (mut distinct, args, mut order_by) = self.parse_function_arguments()?;
         let mut params = Vec::new();
         let args = if self.check(&TokenKind::LParen) {
             if distinct {
                 return self.error("DISTINCT cannot open an aggregate parameter list");
+            }
+            if !order_by.is_empty() {
+                return self.error("ORDER BY cannot appear inside an aggregate parameter list");
             }
             let FunctionArgs::List(items) = args else {
                 return self.error("aggregate parameters must be literals");
@@ -930,10 +978,46 @@ impl<'a> Parser<'a> {
                         .error("aggregate parameters must be numbers, strings, booleans, or NULL"),
                 })
                 .collect::<Result<Vec<_>>>()?;
-            self.parse_function_arguments()?.1
+            let (inner_distinct, inner_args, inner_order) = self.parse_function_arguments()?;
+            distinct = inner_distinct;
+            order_by = inner_order;
+            inner_args
         } else {
             args
         };
+
+        let within_group =
+            if self.check_kw(Keyword::Within) && self.kw_at(1) == Some(Keyword::Group) {
+                self.bump(); // WITHIN
+                self.bump(); // GROUP
+                self.expect(&TokenKind::LParen, "'(' after WITHIN GROUP")?;
+                self.expect_kw(Keyword::Order)?;
+                self.expect_kw(Keyword::By)?;
+                let terms = self.parse_ordering_terms()?;
+                self.expect(&TokenKind::RParen, "')' after WITHIN GROUP (ORDER BY ...)")?;
+                if !order_by.is_empty() {
+                    return self.error(
+                        "cannot specify both in-argument ORDER BY and WITHIN GROUP (ORDER BY ...)",
+                    );
+                }
+                order_by = terms;
+                true
+            } else {
+                false
+            };
+
+        let null_treatment =
+            if self.check_kw(Keyword::Ignore) && self.kw_at(1) == Some(Keyword::Nulls) {
+                self.bump();
+                self.bump();
+                Some(NullTreatment::IgnoreNulls)
+            } else if self.check_kw(Keyword::Respect) && self.kw_at(1) == Some(Keyword::Nulls) {
+                self.bump();
+                self.bump();
+                Some(NullTreatment::RespectNulls)
+            } else {
+                None
+            };
 
         let filter = if self.eat_kw(Keyword::Filter) {
             self.expect(&TokenKind::LParen, "'(' after FILTER")?;
@@ -954,18 +1038,21 @@ impl<'a> Parser<'a> {
             params,
             distinct,
             args,
+            order_by,
+            within_group,
+            null_treatment,
             filter,
             over,
         })
     }
 
-    /** Parse `(*)`, `()`, or `([DISTINCT|ALL] args)` after a function name. */
-    fn parse_function_arguments(&mut self) -> Result<(bool, FunctionArgs)> {
+    /** Parse `(*)`, `()`, or `([DISTINCT|ALL] args [ORDER BY ...])` after a function name. */
+    fn parse_function_arguments(&mut self) -> Result<(bool, FunctionArgs, Vec<OrderingTerm>)> {
         self.expect(&TokenKind::LParen, "'(' in function call")?;
-        let (distinct, args) = if self.eat(&TokenKind::Star) {
-            (false, FunctionArgs::Star)
+        let (distinct, args, order_by) = if self.eat(&TokenKind::Star) {
+            (false, FunctionArgs::Star, Vec::new())
         } else if self.check(&TokenKind::RParen) {
-            (false, FunctionArgs::Empty)
+            (false, FunctionArgs::Empty, Vec::new())
         } else {
             let distinct = self.eat_kw(Keyword::Distinct);
             if !distinct {
@@ -975,13 +1062,15 @@ impl<'a> Parser<'a> {
             while self.eat(&TokenKind::Comma) {
                 list.push(self.parse_expr()?);
             }
-            if self.check_kw(Keyword::Order) {
-                return self.error("ORDER BY inside aggregate arguments is not supported");
-            }
-            (distinct, FunctionArgs::List(list))
+            let order_by = if self.eat_kw2(Keyword::Order, Keyword::By) {
+                self.parse_ordering_terms()?
+            } else {
+                Vec::new()
+            };
+            (distinct, FunctionArgs::List(list), order_by)
         };
         self.expect(&TokenKind::RParen, "')' after function arguments")?;
-        Ok((distinct, args))
+        Ok((distinct, args, order_by))
     }
 
     /**
@@ -1084,10 +1173,29 @@ impl<'a> Parser<'a> {
         } else {
             (self.parse_frame_bound()?, None)
         };
-        if self.check_kw(Keyword::Exclude) {
-            return self.error("EXCLUDE in a window frame is not supported");
-        }
-        Ok(WindowFrame { units, start, end })
+        let exclude = if self.eat_kw(Keyword::Exclude) {
+            if self.eat_kw(Keyword::Current) {
+                self.expect_kw(Keyword::Row)?;
+                Some(FrameExclude::CurrentRow)
+            } else if self.eat_kw(Keyword::Group) {
+                Some(FrameExclude::Group)
+            } else if self.eat_kw(Keyword::Ties) {
+                Some(FrameExclude::Ties)
+            } else if self.eat_kw(Keyword::No) {
+                self.expect_kw(Keyword::Others)?;
+                Some(FrameExclude::NoOthers)
+            } else {
+                return self.error("expected CURRENT ROW, GROUP, TIES, or NO OTHERS after EXCLUDE");
+            }
+        } else {
+            None
+        };
+        Ok(WindowFrame {
+            units,
+            start,
+            end,
+            exclude,
+        })
     }
 
     /**
@@ -1188,6 +1296,9 @@ impl<'a> Parser<'a> {
                     params: vec![],
                     distinct: false,
                     args: FunctionArgs::List(vec![e, ty]),
+                    order_by: Vec::new(),
+                    within_group: false,
+                    null_treatment: None,
                     filter: None,
                     over: None,
                 });
@@ -1599,7 +1710,7 @@ fn is_integer_type_name(upper: &str) -> bool {
  * `INTERVAL n`: the singular and plural names, the `SQL_TSI_` names, and the short
  * forms.
  */
-fn interval_unit(word: &str) -> Option<IntervalKind> {
+pub(super) fn interval_unit(word: &str) -> Option<IntervalKind> {
     const UNITS: [(IntervalKind, &[&str]); 11] = [
         (
             IntervalKind::Nanosecond,

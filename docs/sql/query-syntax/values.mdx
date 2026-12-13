@@ -1,23 +1,16 @@
 ---
 title: "VALUES Clause"
-description: "Construct inline row sets from expressions in INSERT statements, FROM subqueries, CTEs, and set operations."
+description: "Build inline rows directly in SQL for INSERT, FROM subqueries, and joins."
 language: en
 navigation:
-  group: "SQL Query Syntax"
-  order: 103
   label: "VALUES"
-related:
-  - ./from.mdx
-  - ../statements/insert.mdx
-  - ../data-types/typecasting.mdx
-  - ./setops.mdx
 ---
 
 # VALUES Clause
 
-The `VALUES` clause constructs an inline table of rows directly in SQL without reading from a stored table. Use it as the row source of `INSERT INTO`, as a subquery in `FROM (VALUES ...) AS t(...)`, inside a CTE, or inside a set operation wrapped in `SELECT ... FROM (VALUES ...)`.
+The `VALUES` clause builds a small inline table directly in SQL without creating a stored table. Use it inside `INSERT INTO`, in a `FROM (VALUES ...) AS t(...)` subquery, or inside a CTE.
 
-> Bare top-level `VALUES (...)` queries are accepted only as `INSERT` input. To query inline rows directly, wrap `VALUES` in `SELECT * FROM (VALUES ...) AS t(...)` or use the [`values()`](../functions/table-functions.mdx) table function.
+> Standalone top-level `VALUES (...)` queries are not supported outside `INSERT`. Wrap `VALUES` in `SELECT * FROM (VALUES ...) AS t(...)`.
 
 ## Syntax
 
@@ -25,12 +18,12 @@ The `VALUES` clause constructs an inline table of rows directly in SQL without r
 SELECT ...
 FROM (
     VALUES (expr1, expr2, ...) [, (expr1, expr2, ...), ...]
-) AS alias(col1, col2, ...)
+) AS alias(col1, col2, ...);
 ```
 
 ## Examples
 
-### Querying inline rows with `FROM (VALUES ...)`
+Query inline rows directly:
 
 ```sql
 SELECT id, name, active
@@ -51,17 +44,12 @@ LIMIT 2;
 | 2 | bob | false |
 :::
 
-### Joining a table against inline `VALUES`
-
-Combine `VALUES` with derived-table column aliases `AS t(col1, col2, ...)` to join a stored table against small inline lookup rows:
+Join a stored table against a small inline lookup list:
 
 ```sql
-CREATE TABLE users (id UInt64, name String, status_id UInt8) ORDER BY id;
-
+CREATE TABLE users (id UInt64, name String, status_id UInt8);
 INSERT INTO users VALUES (1, 'Alice', 1), (2, 'Bob', 2);
-```
 
-```sql
 SELECT u.name, s.label
 FROM users AS u
 INNER JOIN (
@@ -77,26 +65,7 @@ ORDER BY u.id;
 | Bob | active |
 :::
 
-### Combining `VALUES` with set operations
+## Rules
 
-```sql
-SELECT id, country
-FROM (VALUES (1, 'US'), (2, 'DE')) AS a(id, country)
-UNION ALL
-SELECT id, country
-FROM (VALUES (3, 'JP')) AS b(id, country);
-```
-
-::: sql-output
-| id | country |
-| ---: | --- |
-| 1 | US |
-| 2 | DE |
-| 3 | JP |
-:::
-
-## Type resolution and rules
-
-- Every tuple in a `VALUES` list must have the exact same number of expressions as the first row, or CoordinatorDB raises `COLUMN_COUNT_MISMATCH`.
-- Each column's static type is the strict least supertype of the expressions in that column across all rows (for example, `1` as `UInt8` and `300` as `UInt16` widen to `UInt16`; `1` and `NULL` widen to `Nullable(UInt8)`). Incompatible column types, such as an integer and a string in the same column, fail with `NO_COMMON_TYPE`; cast explicitly when needed.
-- Row entries can be literals, function calls, arbitrary expressions, or correlated column references when `VALUES` appears inside a correlated subquery.
+- Every row in a `VALUES` list must have the same number of columns.
+- Each column's type is the smallest common type across all rows in that column (for example, `1` and `300` widen to `UInt16`; `1` and `NULL` widen to `Nullable(UInt8)`). Mixing incompatible types such as a number and a string fails with `NO_COMMON_TYPE` — add an explicit `CAST`. See [Typecasting](../data-types/typecasting.mdx).

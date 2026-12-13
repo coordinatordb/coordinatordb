@@ -1,3 +1,4 @@
+mod asof;
 mod full_keys;
 mod totals;
 mod weighted;
@@ -60,6 +61,7 @@ pub(crate) fn join<'e>(
             key_types: _,
             key_collations,
         } => hash_join(j, env, outer, left_keys, right_keys, key_collations),
+        JoinStrategy::Asof { .. } => asof::asof_join(j, env, outer),
     }
 }
 
@@ -375,7 +377,7 @@ fn direct_join_aggregate<'e>(
                 | PlanNode::Project { input, .. }
                 | PlanNode::Filter { input, .. } => input,
                 // A non-empty grouping key produces at most one group per input row.
-                PlanNode::Aggregate(a) if !a.group_by.is_empty() => {
+                PlanNode::Aggregate(a) if !a.group_by.is_empty() && a.grouping_sets.is_empty() => {
                     grouped = true;
                     &a.input
                 }
@@ -748,6 +750,8 @@ impl<'e> DirectJoinAggregate<'e> {
             group_by: self.a.group_by.clone(),
             group_types: self.a.group_types.clone(),
             group_collations: self.a.group_collations.clone(),
+            grouping_sets: Vec::new(),
+            totals_set_id: None,
             aggregates: self.a.aggregates.clone(),
             having: None,
         });
@@ -1032,6 +1036,7 @@ fn probe_direct_block<C: EvalContext>(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn probe_direct_rows<C: EvalContext>(
     a: &coordinator_plan::Aggregate,
     table: &DirectJoinTable,
@@ -1071,6 +1076,7 @@ fn probe_direct_rows<C: EvalContext>(
         Ok(())
     };
     let mut sequence = 0u128;
+    #[allow(clippy::needless_range_loop)]
     for row in 0..block.rows() {
         if row % 256 == 0 {
             check_direct_control(table)?;
@@ -1273,6 +1279,9 @@ fn block_join_projected<'e>(
     env: Env<'e>,
     required: Option<Vec<bool>>,
 ) -> Result<Option<Box<dyn BlockCursor + 'e>>> {
+    if matches!(j.strategy, JoinStrategy::Asof { .. }) {
+        return asof::build_block(j, env, required);
+    }
     let JoinStrategy::Hash {
         left_keys,
         right_keys,
@@ -1290,6 +1299,8 @@ fn block_join_projected<'e>(
             | JoinType::Full
             | JoinType::Semi
             | JoinType::Anti
+            | JoinType::RightSemi
+            | JoinType::RightAnti
     ) || j
         .on
         .as_ref()
@@ -1337,45 +1348,77 @@ fn block_join_projected<'e>(
     {
         return Ok(Some(cursor));
     }
-    if matches!(j.join_type, JoinType::Semi | JoinType::Anti)
-        && j.on.is_none()
+    if matches!(
+        j.join_type,
+        JoinType::Semi | JoinType::Anti | JoinType::RightSemi | JoinType::RightAnti
+    ) && j.on.is_none()
         && matches!(
             &key_types[..],
             [DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64]
         )
         && let Some((probe, build)) = direct
         && let Some(used) = &required
-        && used[j.left_width..].iter().all(|used| !*used)
-        && let Some(left) = super::block::build(&j.left, env, &[])?
-        && let Some(right) = super::block::build(&j.right, env, &[])?
-        && let (Some(ls), Some(rs)) = (left.schema(), right.schema())
     {
-        let mut types = ls.types().to_vec();
-        types.extend(rs.types().iter().map(|t| {
-            if j.right_fill.is_empty() {
-                t.clone()
+        let right_side = matches!(j.join_type, JoinType::RightSemi | JoinType::RightAnti);
+        let other_unused = if right_side {
+            used[..j.left_width].iter().all(|u| !*u)
+        } else {
+            used[j.left_width..].iter().all(|u| !*u)
+        };
+        if other_unused
+            && let Some(left) = super::block::build(&j.left, env, &[])?
+            && let Some(right) = super::block::build(&j.right, env, &[])?
+            && let (Some(ls), Some(rs)) = (left.schema(), right.schema())
+        {
+            let mut types = ls
+                .types()
+                .iter()
+                .map(|t| {
+                    if j.left_fill.is_empty() {
+                        t.clone()
+                    } else {
+                        t.make_nullable()
+                    }
+                })
+                .collect::<Vec<_>>();
+            types.extend(rs.types().iter().map(|t| {
+                if j.right_fill.is_empty() {
+                    t.clone()
+                } else {
+                    t.make_nullable()
+                }
+            }));
+            let (probe_cursor, build_cursor, probe_col, build_col) = if right_side {
+                (right, left, build, probe)
             } else {
-                t.make_nullable()
-            }
-        }));
-        return Ok(Some(Box::new(MembershipJoin {
-            left,
-            right: Some(right),
-            probe,
-            build,
-            anti: matches!(j.join_type, JoinType::Anti),
-            used: used.clone(),
-            schema: Arc::new(BlockSchema::new(types)),
-            set: crate::runtime::InSet::u64(),
-            held: None,
-        })));
+                (left, right, probe, build)
+            };
+            return Ok(Some(Box::new(MembershipJoin {
+                left: probe_cursor,
+                right: Some(build_cursor),
+                probe: probe_col,
+                build: build_col,
+                anti: matches!(j.join_type, JoinType::Anti | JoinType::RightAnti),
+                right_side,
+                left_width: j.left_width,
+                used: used.clone(),
+                schema: Arc::new(BlockSchema::new(types)),
+                set: crate::runtime::InSet::u64(),
+                held: None,
+            })));
+        }
     }
+    let is_right_membership = matches!(j.join_type, JoinType::RightSemi | JoinType::RightAnti);
     let swap = j.on.is_none()
         && left_keys
             .iter()
             .chain(right_keys)
             .all(coordinator_plan::safe_to_defer)
-        && should_swap_join(j, env)?;
+        && (is_right_membership || should_swap_join(j, env)?);
+    if is_right_membership && !swap {
+        // Right semi/anti with residual ON falls back to row-mode HashJoinCursor.
+        return Ok(None);
+    }
     let build_input = |node: &'e PlanNode| {
         let node = match node {
             PlanNode::Parallel { input } => &**input,
@@ -1443,7 +1486,11 @@ fn block_join_projected<'e>(
             JoinType::Left => JoinType::Right,
             JoinType::Right => JoinType::Left,
             JoinType::Inner => JoinType::Inner,
-            _ => unreachable!("build-side swap is restricted to inner and outer hash joins"),
+            JoinType::RightSemi => JoinType::Semi,
+            JoinType::RightAnti => JoinType::Anti,
+            _ => unreachable!(
+                "build-side swap is restricted to inner, outer, and right semi/anti hash joins"
+            ),
         }
     } else {
         j.join_type.clone()
@@ -1672,6 +1719,8 @@ struct MembershipJoin<'a> {
     probe: usize,
     build: usize,
     anti: bool,
+    right_side: bool,
+    left_width: usize,
     used: Vec<bool>,
     schema: Arc<BlockSchema>,
     set: crate::runtime::InSet,
@@ -1771,7 +1820,12 @@ impl BlockCursor for MembershipJoin<'_> {
                 .enumerate()
                 .map(|(r, &used)| {
                     if used {
-                        block.columns()[r].clone()
+                        let src = if self.right_side {
+                            r - self.left_width
+                        } else {
+                            r
+                        };
+                        block.columns()[src].clone()
                     } else {
                         None
                     }
@@ -1958,7 +2012,7 @@ impl DenseJoinPair {
         let mut high = 0;
         for bin in bins {
             rt.check_deadline()?;
-            for pair in bin.bytes.chunks_exact(16) {
+            for pair in bin.bytes.as_chunks::<16>().0 {
                 let first = decode(pair);
                 low = low.min(first);
                 high = high.max(first);
@@ -1975,7 +2029,7 @@ impl DenseJoinPair {
         let mut slots = vec![(0, usize::MAX); len];
         for bin in bins {
             rt.check_deadline()?;
-            for (pair, &(_, row, _)) in bin.bytes.chunks_exact(16).zip(&bin.rows) {
+            for (pair, &(_, row, _)) in bin.bytes.as_chunks::<16>().0.iter().zip(&bin.rows) {
                 let slot = &mut slots[(decode(pair) - low) as usize];
                 if slot.1 != usize::MAX {
                     return Ok(None);
@@ -3400,7 +3454,7 @@ impl BlockHashJoin<'_> {
         };
         while self.unmatched_position < addresses.len() && right_rows.len() < limit {
             let index = self.unmatched_position;
-            if index % 4096 == 0 {
+            if index.is_multiple_of(4096) {
                 rt.check_deadline()?;
             }
             self.unmatched_position += 1;
@@ -3572,6 +3626,7 @@ fn matched_nullable(column: &Column, selection: &RowSelection) -> Result<Option<
     ))))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn assemble_output(
     right_blocks: &[Block],
     right_schema: &Arc<BlockSchema>,
@@ -3688,11 +3743,13 @@ fn assemble_output(
     Block::new(Arc::new(BlockSchema::new(types)), columns, rows)
 }
 
+type PackedProbeKeys = (Arc<PackedJoinIndex>, Arc<[(EvalExpr, DataType)]>);
+
 #[derive(Clone)]
 struct ParallelProbe {
     slots: Arc<crate::worker::WorkerSlots>,
     left_register: usize,
-    packed: Option<(Arc<PackedJoinIndex>, Arc<[(EvalExpr, DataType)]>)>,
+    packed: Option<PackedProbeKeys>,
     left_fill: Arc<[Value]>,
     right_fill: Arc<[Value]>,
     right_blocks: Arc<[Block]>,
@@ -4128,7 +4185,7 @@ impl BlockCursor for BlockHashJoin<'_> {
             }
             if probe.next_match == usize::MAX {
                 let row = probe.next_row;
-                if row % 256 == 0 {
+                if row.is_multiple_of(256) {
                     rt.check_deadline()?;
                 }
                 probe.next_row += 1;
@@ -4379,11 +4436,11 @@ fn eval_cell_keys_into(
  */
 fn outer_fills(t: &JoinType) -> (bool, bool) {
     match t {
-        JoinType::Inner => (false, false),
-        JoinType::Left => (true, false),
-        JoinType::Right => (false, true),
+        JoinType::Inner | JoinType::Asof => (false, false),
+        JoinType::Left | JoinType::AsofLeft => (true, false),
+        JoinType::Right | JoinType::RightAnti => (false, true),
         JoinType::Full => (true, true),
-        JoinType::Cross | JoinType::Semi => (false, false),
+        JoinType::Cross | JoinType::Semi | JoinType::RightSemi => (false, false),
         JoinType::Anti => (true, false),
     }
 }
@@ -4522,7 +4579,8 @@ impl NestedLoopCursor<'_> {
             held.grow(row_bytes(&r))?;
             rows.push(r);
         }
-        self.right_matched = if self.need_right_fill {
+        let track_right = self.need_right_fill || matches!(self.join_type, JoinType::RightSemi);
+        self.right_matched = if track_right {
             held.grow(rows.len() as u64)?;
             vec![false; rows.len()]
         } else {
@@ -4572,6 +4630,17 @@ impl RowCursor for NestedLoopCursor<'_> {
                 };
                 if let Some(row) = pair {
                     self.cur_left_matched = true;
+                    if matches!(self.join_type, JoinType::RightAnti) {
+                        self.right_matched[idx] = true;
+                        continue;
+                    }
+                    if matches!(self.join_type, JoinType::RightSemi) {
+                        if self.right_matched[idx] {
+                            continue;
+                        }
+                        self.right_matched[idx] = true;
+                        return Ok(Some(row));
+                    }
                     if self.need_right_fill {
                         self.right_matched[idx] = true;
                     }
@@ -4813,8 +4882,9 @@ impl HashJoinCursor<'_> {
             flat_buckets.append(&mut idxs);
             table.insert(key, (start, len));
         }
-        // Only Right/Full read `right_matched`; skip the allocation for Inner/Left.
-        self.right_matched = if self.need_right_fill {
+        // Right/Full/RightAnti/RightSemi read `right_matched`; skip the allocation for Inner/Left.
+        let track_right = self.need_right_fill || matches!(self.join_type, JoinType::RightSemi);
+        self.right_matched = if track_right {
             held.grow(rows.len() as u64)?;
             vec![false; rows.len()]
         } else {
@@ -4895,6 +4965,17 @@ impl RowCursor for HashJoinCursor<'_> {
                 };
                 if let Some(row) = pair {
                     self.cur_left_matched = true;
+                    if matches!(self.join_type, JoinType::RightAnti) {
+                        self.right_matched[idx] = true;
+                        continue;
+                    }
+                    if matches!(self.join_type, JoinType::RightSemi) {
+                        if self.right_matched[idx] {
+                            continue;
+                        }
+                        self.right_matched[idx] = true;
+                        return Ok(Some(row));
+                    }
                     if self.need_right_fill {
                         self.right_matched[idx] = true;
                     }
@@ -4911,15 +4992,16 @@ impl RowCursor for HashJoinCursor<'_> {
 
             // Bucket exhausted: null-fill an unmatched left row (Left/Full), then
             // advance. `take` clears cur_left so the next pull loads a new one.
-            if let Some(l) = self.cur_left.take() {
-                if self.need_left_fill && !self.cur_left_matched {
-                    return Ok(Some(fill_right(
-                        &l,
-                        self.outer.len(),
-                        self.left_width,
-                        self.right_fill,
-                    )));
-                }
+            if let Some(l) = self.cur_left.take()
+                && self.need_left_fill
+                && !self.cur_left_matched
+            {
+                return Ok(Some(fill_right(
+                    &l,
+                    self.outer.len(),
+                    self.left_width,
+                    self.right_fill,
+                )));
             }
 
             if self.load_next_probe(rt)? {
@@ -4957,7 +5039,13 @@ impl RowCursor for HashJoinCursor<'_> {
      * returned count is identical — this changes cost, not results.
      */
     fn count_rows(&mut self, rt: &mut Runtime) -> Result<usize> {
-        if self.need_left_fill || self.need_right_fill || matches!(self.join_type, JoinType::Semi) {
+        if self.need_left_fill
+            || self.need_right_fill
+            || matches!(
+                self.join_type,
+                JoinType::Semi | JoinType::RightSemi | JoinType::RightAnti
+            )
+        {
             let mut n = 0usize;
             while self.next_row(rt)?.is_some() {
                 n += 1;
@@ -4975,7 +5063,7 @@ impl RowCursor for HashJoinCursor<'_> {
             // Count the in-flight probe's remaining matches. A freshly built cursor has
             // `cur_left == None`, so this is skipped until the first probe is loaded; it
             // also correctly resumes if some rows were already pulled via `next_row`.
-            if self.cur_left.is_some() {
+            if let Some(l) = self.cur_left.as_ref() {
                 match self.on {
                     // ON fully captured by the hash keys: EVERY entry in the bucket
                     // matches (this mirrors `try_pair(None, ..)`, which never evaluates a
@@ -4991,10 +5079,6 @@ impl RowCursor for HashJoinCursor<'_> {
                     // `on_keeps` — the single home of the join-`on` 3VL rule — so the count
                     // path cannot drift from `next_row`/`try_pair`.
                     Some(_) => {
-                        let l = self
-                            .cur_left
-                            .as_ref()
-                            .expect("cur_left present during probe");
                         while self.cur_pos < self.cur_len {
                             let idx = self.flat_buckets[self.cur_start + self.cur_pos];
                             self.cur_pos += 1;
@@ -5084,6 +5168,7 @@ mod tests {
             subqueries: Vec::new(),
             mutates: false,
             generated: Vec::new(),
+            triggers: Vec::new(),
         }
     }
 

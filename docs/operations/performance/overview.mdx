@@ -1,0 +1,28 @@
+---
+title: "Performance Overview"
+description: "High-impact rules for fast analytical queries and data loading in CoordinatorDB."
+language: en
+navigation:
+  label: "Overview"
+---
+
+# Performance Overview
+
+CoordinatorDB stores columns separately in sorted `MergeColumns` blocks (<Tooltip headline="Granule" tip="The smallest block of consecutive rows (default 8,192) that a MergeColumns scan can skip via the sparse primary key index.">granules</Tooltip> of 8,192 rows) and scans them in parallel across CPU cores. A few simple habits account for most of your query and ingest speed.
+
+## The 6 Highest-Impact Rules
+
+1. **Choose the right `ORDER BY` key**: put frequent equality filter columns first (low to high cardinality), then time or range columns. See [Schema Design](./schema.mdx).
+2. **Select only the columns you need**: `MergeColumns` skips reading column files that are not referenced in your query. Avoid `SELECT *` on wide tables.
+3. **Insert in batches, not one row at a time**: batch tens of thousands to hundreds of thousands of rows per `INSERT` so `MergeColumns` creates fewer parts and less merge work. See [Import Performance](./import.mdx).
+4. **Use compact types**: pick `UInt32` over `UInt64`, `Date` over `DateTime`, and <Tooltip headline="LowCardinality(T)" tip="Dictionary-encodes repeated string values into small integer IDs, shrinking disk usage and speeding up GROUP BY and filters.">`LowCardinality(String)`</Tooltip> for repeated text values like countries or statuses.
+5. **Add skipping indexes or projections for secondary filters**: when queries filter on columns outside the front of `ORDER BY`, add `minmax`, `set`, `bloom_filter`, or a <Tooltip headline="Projection" tip="An extra physical sort order or pre-aggregated layout stored inside each MergeColumns data part and selected automatically by the planner.">`PROJECTION`</Tooltip> and verify pruning with `EXPLAIN`. See [Indexing](./indexing.mdx).
+6. **Set memory limits and spilling**: cap `<limits><max_server_memory>` to 70%–80% of RAM and enable `max_sort_memory` / `max_group_by_memory` for queries larger than RAM. See [Out-of-Memory Issues](./out-of-memory.mdx).
+
+## Guides in This Section
+
+- [Import Performance](./import.mdx) — fast bulk loading and format choices.
+- [Schema Design](./schema.mdx) — sorting keys, data types, and compression.
+- [Indexing](./indexing.mdx) — skipping indexes, `REALIZE INDEX`, and projections.
+- [My Workload Is Slow](./my-workload-is-slow.mdx) — checklist using `EXPLAIN` and `system.*`.
+- [Out-of-Memory Issues](./out-of-memory.mdx) — memory limits, caches, and disk spilling.

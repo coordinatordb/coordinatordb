@@ -1,0 +1,83 @@
+---
+title: "CLI Client Overview"
+description: "Run interactive SQL sessions, batch scripts, and streaming stdin inserts with coordinator-db."
+language: en
+navigation:
+  label: "Overview"
+---
+
+# CLI Client
+
+The `coordinator-db` binary works both as an interactive SQL console (`coordinator-db client`) and as a batch command-line runner (`--query`, `--queries-file`, positional SQL, or piped stdin).
+
+## Interactive Console
+
+Connect to the local server and start an interactive prompt:
+
+```bash
+coordinator-db client
+```
+
+```text
+default> SELECT 1 + 1 AS two
+┌─two─┐
+│   2 │
+└─────┘
+
+1 row in set. Elapsed: 0.001 sec.
+
+default> exit
+```
+
+- Connection messages print to `stderr`, keeping `stdout` clean.
+- Results render in compact `table` format with a row count and elapsed time.
+- `USE`, `SET`, `TEMPORARY` tables, and prepared statements persist until you exit.
+
+## Batch Mode
+
+Run SQL non-interactively in scripts and pipelines:
+
+```bash
+# Single or repeated --query flags (run in order on one session)
+coordinator-db \
+  -q "CREATE TEMPORARY TABLE nums (n UInt64)" \
+  -q "INSERT INTO nums VALUES (1), (2), (3)" \
+  -q "SELECT sum(n) FROM nums"
+
+# Positional SQL string
+coordinator-db "SELECT 1 + 1"
+
+# Run one or more SQL files
+coordinator-db --queries-file schema.sql --queries-file seed.sql
+
+# Pipe SQL over stdin
+printf 'SELECT 1;\nSELECT 2;\n' | coordinator-db client
+```
+
+In batch mode:
+
+- Output defaults to plain `tsv` with no banner, header, or timing footer.
+- Execution stops on the first SQL error and exits with code `1` (pass `--ignore-error` to keep going and exit `0`).
+- Pass `--interactive` to run batch files first and then drop into the interactive console on the same session.
+
+## Streaming Inserts from Stdin
+
+Pipe text or binary files directly into `INSERT ... FORMAT`:
+
+```bash
+cat users.csv | coordinator-db --query "INSERT INTO users FORMAT csv_with_column_names"
+cat users.parquet | coordinator-db --query "INSERT INTO users FORMAT parquet"
+```
+
+## Exit Codes
+
+| Exit Code | Meaning |
+| --- | --- |
+| `0` | Success (or `--help` / `--version`, or errors ignored via `--ignore-error`). |
+| `1` | Invalid flags, connection/auth failure, or first unignored batch SQL error. |
+
+## Next Steps
+
+- [CLI Arguments](./arguments.mdx)
+- [Console Commands](./console-commands.mdx)
+- [Output Formats](./output-formats.mdx)

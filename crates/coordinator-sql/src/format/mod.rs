@@ -51,16 +51,24 @@
 
 mod ddl;
 mod expr;
+mod proc;
 mod query;
 
 pub use ddl::{
-    TypedColumn, format_create_dictionary, format_create_function, format_create_table,
-    format_create_view, format_storage_clause,
+    TypedColumn, format_change_sequence, format_create_dictionary, format_create_function,
+    format_create_materialized_view, format_create_sequence, format_create_table,
+    format_create_trigger, format_create_view, format_refresh_materialized_view,
+    format_storage_clause,
 };
+pub use proc::{can_format_proc_embedded_sql, format_call, format_create_procedure, format_do};
 
 use coordinator_types::{DataType, TextStyle, Value, write_quoted, write_text};
 
 use crate::ast_ddl::{ChangeCommand, ColumnDef};
+use crate::ast_dml::{
+    ConflictAction, Delete, Insert, InsertOverriding, InsertSource, Merge, MergeAction,
+    MergeMatchKind, Update,
+};
 use crate::ast_expr::{Expr, NumberLiteral, NumberValue};
 use crate::ast_select::Select;
 use crate::ast_stmt::Statement;
@@ -96,13 +104,43 @@ pub fn format_statement(stmt: &Statement, layout: Layout) -> Option<String> {
     let mut w = Writer::new(layout);
     match stmt {
         Statement::Select(select) => w.select(select),
+        Statement::Insert(insert) => w.insert_stmt(insert),
+        Statement::Update(update) => w.update_stmt(update),
+        Statement::Delete(delete) => w.delete_stmt(delete),
+        Statement::Merge(merge) => w.merge_stmt(merge),
+        Statement::ChangeTable(alter) => w.change_table_stmt(alter),
+        Statement::Explain(inner) => {
+            let formatted = format_statement(inner, layout)?;
+            w.push("EXPLAIN ");
+            w.push(&formatted);
+        }
         Statement::CreateTable(create) => w.create_table(create),
         Statement::CreateView(view) => w.create_view(view, None),
+        Statement::CreateMaterializedView(mv) => w.create_materialized_view(mv, None),
+        Statement::RefreshMaterializedView(refresh) => w.refresh_materialized_view(refresh),
         Statement::CreateDictionary(create) => {
             return Some(format_create_dictionary(create, layout));
         }
         Statement::CreateFunction(create) => {
             return Some(format_create_function(create, layout));
+        }
+        Statement::CreateSequence(create) => {
+            return Some(format_create_sequence(create, layout));
+        }
+        Statement::ChangeSequence(change) => {
+            return Some(format_change_sequence(change, layout));
+        }
+        Statement::CreateTrigger(create) => {
+            return Some(format_create_trigger(create, layout));
+        }
+        Statement::CreateProcedure(create) => {
+            return Some(format_create_procedure(create, layout));
+        }
+        Statement::Call(call) => {
+            return Some(format_call(call, layout));
+        }
+        Statement::Do(stmt) => {
+            return Some(format_do(stmt, layout));
         }
         Statement::CreateDatabase(database) => {
             w.push("CREATE DATABASE ");
@@ -457,6 +495,276 @@ impl Writer {
     /** The written text. */
     pub(crate) fn finish(self) -> String {
         self.out
+    }
+
+    fn insert_stmt(&mut self, insert: &Insert) {
+        if let Some(with) = &insert.with {
+            self.with_clause(with);
+            self.clause_break();
+        }
+        self.push(if insert.replace {
+            "REPLACE INTO "
+        } else {
+            "INSERT INTO "
+        });
+        self.qualified(insert.table.schema.as_deref(), &insert.table.name);
+        if let Some(columns) = &insert.columns {
+            self.push(" (");
+            for (i, col) in columns.iter().enumerate() {
+                if i > 0 {
+                    self.push(", ");
+                }
+                self.push(&quote_identifier(col));
+            }
+            self.push(")");
+        }
+        if let Some(overriding) = insert.overriding {
+            self.push(match overriding {
+                InsertOverriding::SystemValue => " OVERRIDING SYSTEM VALUE",
+                InsertOverriding::UserValue => " OVERRIDING USER VALUE",
+            });
+        }
+        match &insert.source {
+            InsertSource::DefaultValues => {
+                self.push(" DEFAULT VALUES");
+            }
+            InsertSource::Values(rows) => {
+                self.push(" VALUES ");
+                for (i, row) in rows.iter().enumerate() {
+                    if i > 0 {
+                        self.push(", ");
+                    }
+                    self.push("(");
+                    for (j, expr) in row.iter().enumerate() {
+                        if j > 0 {
+                            self.push(", ");
+                        }
+                        self.expr(expr, false);
+                    }
+                    self.push(")");
+                }
+            }
+            InsertSource::Select(select) => {
+                self.clause_break();
+                self.select(select);
+            }
+            InsertSource::SelectWithFormat(select, format) => {
+                self.clause_break();
+                self.select(select);
+                self.push(" FORMAT ");
+                self.push(format);
+            }
+            InsertSource::Format(format) => {
+                self.push(" FORMAT ");
+                self.push(format);
+            }
+        }
+        if let Some(conflict) = &insert.on_conflict {
+            self.push(" ON CONFLICT");
+            if !conflict.columns.is_empty() {
+                self.push(" (");
+                for (i, col) in conflict.columns.iter().enumerate() {
+                    if i > 0 {
+                        self.push(", ");
+                    }
+                    self.push(&quote_identifier(col));
+                }
+                self.push(")");
+            }
+            match &conflict.action {
+                ConflictAction::DoNothing => self.push(" DO NOTHING"),
+                ConflictAction::DoUpdate {
+                    assignments,
+                    where_clause,
+                } => {
+                    self.push(" DO UPDATE SET ");
+                    self.format_assignments(assignments);
+                    if let Some(cond) = where_clause {
+                        self.push(" WHERE ");
+                        self.expr(cond, false);
+                    }
+                }
+            }
+        }
+        if let Some(returning) = &insert.returning {
+            self.push(" RETURNING");
+            self.list(returning, |w, col| w.result_column(col));
+        }
+    }
+
+    fn format_assignments(&mut self, assignments: &[(String, Expr)]) {
+        for (i, (col, expr)) in assignments.iter().enumerate() {
+            if i > 0 {
+                self.push(", ");
+            }
+            self.push(&quote_identifier(col));
+            self.push(" = ");
+            self.expr(expr, false);
+        }
+    }
+
+    fn update_stmt(&mut self, update: &Update) {
+        if let Some(with) = &update.with {
+            self.with_clause(with);
+            self.clause_break();
+        }
+        self.push("UPDATE ");
+        self.qualified(update.table.schema.as_deref(), &update.table.name);
+        if let Some(alias) = &update.alias {
+            self.push(" AS ");
+            self.push(&quote_identifier(alias));
+        }
+        self.push(" SET ");
+        self.format_assignments(&update.assignments);
+        if let Some(from) = &update.from {
+            self.clause_break();
+            self.push("FROM");
+            self.join_tree(from);
+        }
+        if let Some(selection) = &update.selection {
+            self.push(" WHERE ");
+            self.expr(selection, false);
+        }
+        if let Some(returning) = &update.returning {
+            self.push(" RETURNING");
+            self.list(returning, |w, col| w.result_column(col));
+        }
+        if !update.settings.is_empty() {
+            self.clause_break();
+            self.push("SETTINGS ");
+            self.settings(&update.settings);
+        }
+    }
+
+    fn delete_stmt(&mut self, delete: &Delete) {
+        if let Some(with) = &delete.with {
+            self.with_clause(with);
+            self.clause_break();
+        }
+        self.push("DELETE FROM ");
+        self.qualified(delete.table.schema.as_deref(), &delete.table.name);
+        if let Some(alias) = &delete.alias {
+            self.push(" AS ");
+            self.push(&quote_identifier(alias));
+        }
+        if let Some(using) = &delete.using {
+            self.clause_break();
+            self.push("USING");
+            self.join_tree(using);
+        }
+        if let Some(where_clause) = &delete.where_clause {
+            self.push(" WHERE ");
+            self.expr(where_clause, false);
+        }
+        if let Some(returning) = &delete.returning {
+            self.push(" RETURNING");
+            self.list(returning, |w, col| w.result_column(col));
+        }
+        if !delete.settings.is_empty() {
+            self.clause_break();
+            self.push("SETTINGS ");
+            self.settings(&delete.settings);
+        }
+    }
+
+    fn merge_stmt(&mut self, merge: &Merge) {
+        if let Some(with) = &merge.with {
+            self.with_clause(with);
+            self.clause_break();
+        }
+        self.push("MERGE INTO ");
+        self.qualified(merge.target.schema.as_deref(), &merge.target.name);
+        if let Some(alias) = &merge.target_alias {
+            self.push(" AS ");
+            self.push(&quote_identifier(alias));
+        }
+        self.clause_break();
+        self.push("USING");
+        self.source(&merge.source);
+        self.push(" ON ");
+        self.expr(&merge.on, false);
+        for clause in &merge.clauses {
+            self.clause_break();
+            match clause.match_kind {
+                MergeMatchKind::Matched => self.push("WHEN MATCHED"),
+                MergeMatchKind::NotMatchedByTarget => self.push("WHEN NOT MATCHED"),
+                MergeMatchKind::NotMatchedBySource => self.push("WHEN NOT MATCHED BY SOURCE"),
+            }
+            if let Some(cond) = &clause.condition {
+                self.push(" AND ");
+                self.expr(cond, false);
+            }
+            self.push(" THEN ");
+            match &clause.action {
+                MergeAction::Update(assignments) => {
+                    self.push("UPDATE SET ");
+                    self.format_assignments(assignments);
+                }
+                MergeAction::Delete => self.push("DELETE"),
+                MergeAction::Insert {
+                    columns,
+                    overriding,
+                    values,
+                } => {
+                    self.push("INSERT");
+                    if let Some(cols) = columns {
+                        self.push(" (");
+                        for (i, col) in cols.iter().enumerate() {
+                            if i > 0 {
+                                self.push(", ");
+                            }
+                            self.push(&quote_identifier(col));
+                        }
+                        self.push(")");
+                    }
+                    if let Some(ov) = overriding {
+                        self.push(match ov {
+                            InsertOverriding::SystemValue => " OVERRIDING SYSTEM VALUE",
+                            InsertOverriding::UserValue => " OVERRIDING USER VALUE",
+                        });
+                    }
+                    match values {
+                        None => self.push(" DEFAULT VALUES"),
+                        Some(vals) => {
+                            self.push(" VALUES (");
+                            for (i, expr) in vals.iter().enumerate() {
+                                if i > 0 {
+                                    self.push(", ");
+                                }
+                                self.expr(expr, false);
+                            }
+                            self.push(")");
+                        }
+                    }
+                }
+                MergeAction::DoNothing => self.push("DO NOTHING"),
+            }
+        }
+        if let Some(returning) = &merge.returning {
+            self.push(" RETURNING");
+            self.list(returning, |w, col| w.result_column(col));
+        }
+        if !merge.settings.is_empty() {
+            self.clause_break();
+            self.push("SETTINGS ");
+            self.settings(&merge.settings);
+        }
+    }
+
+    fn change_table_stmt(&mut self, alter: &crate::ast_ddl::ChangeTable) {
+        self.push("CHANGE TABLE ");
+        self.qualified(alter.name.schema.as_deref(), &alter.name.name);
+        self.push(" ");
+        for (i, cmd) in alter.commands.iter().enumerate() {
+            if i > 0 {
+                self.push(", ");
+            }
+            self.change_command(cmd);
+        }
+        if !alter.settings.is_empty() {
+            self.clause_break();
+            self.settings(&alter.settings);
+        }
     }
 
     /** Whether the layout is multi-line. */

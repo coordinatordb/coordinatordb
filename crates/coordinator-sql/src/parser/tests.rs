@@ -62,6 +62,11 @@ fn op_sym(op: BinaryOp) -> &'static str {
         BinaryOp::Mod => "%",
         BinaryOp::Add => "+",
         BinaryOp::Sub => "-",
+        BinaryOp::Shl => "<<",
+        BinaryOp::Shr => ">>",
+        BinaryOp::BitAnd => "&",
+        BinaryOp::BitXor => "^",
+        BinaryOp::BitOr => "|",
         BinaryOp::Lt => "<",
         BinaryOp::Le => "<=",
         BinaryOp::Gt => ">",
@@ -98,6 +103,17 @@ fn join(exprs: &[Expr]) -> String {
 fn sexpr(e: &Expr) -> String {
     match e {
         Expr::Literal(l) => lit(l),
+        Expr::Param(p) => match p {
+            crate::QueryParam::Positional(n) => format!("${n}"),
+            crate::QueryParam::Named {
+                name,
+                type_name: None,
+            } => format!(":{name}"),
+            crate::QueryParam::Named {
+                name,
+                type_name: Some(ty),
+            } => format!("{{{name}:{ty}}}"),
+        },
         Expr::Column {
             schema,
             table,
@@ -121,6 +137,7 @@ fn sexpr(e: &Expr) -> String {
                 UnaryOp::Negative => "neg",
                 UnaryOp::Positive => "pos",
                 UnaryOp::Not => "not",
+                UnaryOp::BitNot => "bitnot",
             };
             format!("({o} {})", sexpr(expr))
         }
@@ -226,6 +243,7 @@ fn sexpr(e: &Expr) -> String {
             ElementStep::SubObject(n) => format!("(.^ {} {n})", sexpr(expr)),
         },
         Expr::Interval { expr, unit } => format!("(interval {} {})", sexpr(expr), unit.name()),
+        Expr::Default => "default".into(),
     }
 }
 
@@ -1695,7 +1713,7 @@ fn select_full_shape() {
     assert_eq!(*distinct, Distinct::Distinct);
     assert_eq!(columns.len(), 3);
     assert!(matches!(&columns[1], ResultColumn::Expr { alias: Some(a), .. } if a == "c"));
-    assert!(matches!(&columns[2], ResultColumn::TableStar(t) if t == "x"));
+    assert!(matches!(&columns[2], ResultColumn::TableStar(t, _) if t == "x"));
     assert!(matches!(from.as_ref().unwrap(), JoinTree::Join { .. }));
     assert!(where_clause.is_some());
     assert_eq!(group_by.len(), 1);
@@ -2635,6 +2653,7 @@ fn deep_compound_and_join_trees_drop_without_overflowing_the_stack() {
             name: String::from("t"),
         },
         alias: None,
+        sample: None,
     };
     let mut tree = JoinTree::Table(leaf());
     for _ in 0..100_000 {
@@ -2954,6 +2973,7 @@ fn object(kind: ObjectKind, temporary: bool, schema: Option<&str>, name: &str) -
         kind,
         temporary,
         name: qname(schema, name),
+        table: None,
     }
 }
 
@@ -3332,4 +3352,711 @@ fn highlight_mask_follows_parser_context() {
     );
     assert_eq!(marked("SELECT 1 FORMAT JSON"), ["SELECT", "FORMAT"]);
     assert_eq!(marked("SELECT 1 AS left"), ["SELECT", "AS"]);
+}
+
+#[test]
+fn prepare_execute_deallocate_and_bind_params() {
+    use crate::{QueryParam, Statement, format_expr, parse};
+
+    // Anonymous `?` placeholders number 1..N per top-level statement.
+    let ast = parse("SELECT ?, ?; SELECT ?").unwrap();
+    assert_eq!(ast.statements.len(), 2);
+    let Statement::Select(s1) = &ast.statements[0] else {
+        panic!("expected SELECT");
+    };
+    let SelectBody::Select(SelectCore::Query { columns, .. }) = &s1.body else {
+        panic!("expected Query");
+    };
+    let ResultColumn::Expr { expr: e1, .. } = &columns[0] else {
+        panic!("expected expr");
+    };
+    let ResultColumn::Expr { expr: e2, .. } = &columns[1] else {
+        panic!("expected expr");
+    };
+    assert_eq!(*e1, Expr::Param(QueryParam::Positional(1)));
+    assert_eq!(*e2, Expr::Param(QueryParam::Positional(2)));
+    assert_eq!(format_expr(e1), "$1");
+
+    let Statement::Select(s2) = &ast.statements[1] else {
+        panic!("expected SELECT");
+    };
+    let SelectBody::Select(SelectCore::Query { columns: c2, .. }) = &s2.body else {
+        panic!("expected Query");
+    };
+    let ResultColumn::Expr { expr: e3, .. } = &c2[0] else {
+        panic!("expected expr");
+    };
+    assert_eq!(*e3, Expr::Param(QueryParam::Positional(1)));
+
+    // Named and typed parameters + formatting.
+    let named = parse_expr_str(":user_id").unwrap();
+    assert_eq!(
+        named,
+        Expr::Param(QueryParam::Named {
+            name: "user_id".into(),
+            type_name: None,
+        })
+    );
+    assert_eq!(format_expr(&named), ":user_id");
+
+    let at_param = parse_expr_str("@tenant").unwrap();
+    assert_eq!(
+        at_param,
+        Expr::Param(QueryParam::Named {
+            name: "tenant".into(),
+            type_name: None,
+        })
+    );
+
+    let typed = parse_expr_str("{items:Array(Nullable(Int64))}").unwrap();
+    assert_eq!(
+        typed,
+        Expr::Param(QueryParam::Named {
+            name: "items".into(),
+            type_name: Some("Array(Nullable(Int64))".into()),
+        })
+    );
+    assert_eq!(format_expr(&typed), "{items:Array(Nullable(Int64))}");
+
+    // PREPARE with declared types.
+    let prep = parse_one(
+        "PREPARE find_user (Int64, Nullable(String)) AS SELECT * FROM users WHERE id = $1 AND name = $2",
+    )
+    .unwrap();
+    let Statement::Prepare {
+        name,
+        param_types,
+        statement,
+    } = prep
+    else {
+        panic!("expected Prepare");
+    };
+    assert_eq!(name, "find_user");
+    assert_eq!(param_types, vec!["Int64", "Nullable(String)"]);
+    assert!(matches!(*statement, Statement::Select(_)));
+
+    // EXECUTE with and without argument list.
+    let exec = parse_one("EXECUTE find_user(1, 'ada')").unwrap();
+    let Statement::Execute { name, args } = exec else {
+        panic!("expected Execute");
+    };
+    assert_eq!(name, "find_user");
+    assert_eq!(args.len(), 2);
+
+    let exec_bare = parse_one("EXECUTE all_rows").unwrap();
+    assert_eq!(
+        exec_bare,
+        Statement::Execute {
+            name: "all_rows".into(),
+            args: Vec::new(),
+        }
+    );
+
+    // DEALLOCATE forms.
+    assert_eq!(
+        parse_one("DEALLOCATE find_user").unwrap(),
+        Statement::Deallocate {
+            name: Some("find_user".into()),
+        }
+    );
+    assert_eq!(
+        parse_one("DEALLOCATE PREPARE find_user").unwrap(),
+        Statement::Deallocate {
+            name: Some("find_user".into()),
+        }
+    );
+    assert_eq!(
+        parse_one("DEALLOCATE ALL").unwrap(),
+        Statement::Deallocate { name: None }
+    );
+    assert_eq!(
+        parse_one("DEALLOCATE PREPARE ALL").unwrap(),
+        Statement::Deallocate { name: None }
+    );
+
+    // Non-reserved keywords remain usable as identifiers.
+    assert!(parse("SELECT prepare, execute, deallocate FROM tasks").is_ok());
+}
+
+#[test]
+fn sequence_ddl_identity_columns_and_insert_overriding() {
+    // CREATE SEQUENCE with all options.
+    let cs = parse_one(
+        "CREATE SEQUENCE IF NOT EXISTS app.order_seq AS UInt64 \
+         INCREMENT BY 5 MINVALUE 10 MAXVALUE 1000 START WITH 20 CACHE 16 CYCLE",
+    )
+    .unwrap();
+    let Statement::CreateSequence(seq) = cs else {
+        panic!("expected CreateSequence");
+    };
+    assert!(!seq.temp);
+    assert!(seq.if_not_exists);
+    assert_eq!(seq.name.schema.as_deref(), Some("app"));
+    assert_eq!(seq.name.name, "order_seq");
+    assert_eq!(seq.options.data_type.as_deref(), Some("UInt64"));
+    assert_eq!(seq.options.increment, Some(5));
+    assert_eq!(seq.options.min_value, Some(Some(10)));
+    assert_eq!(seq.options.max_value, Some(Some(1000)));
+    assert_eq!(seq.options.start, Some(20));
+    assert_eq!(seq.options.cache, Some(16));
+    assert_eq!(seq.options.cycle, Some(true));
+    let formatted = crate::format_create_sequence(&seq, crate::Layout::OneLine);
+    let reparsed = parse_one(&formatted).unwrap();
+    assert_eq!(Statement::CreateSequence(seq), reparsed);
+
+    // CREATE TEMPORARY SEQUENCE + NO MINVALUE / NO MAXVALUE / NO CYCLE.
+    let tcs = parse_one(
+        "CREATE TEMPORARY SEQUENCE tmp_seq INCREMENT -1 NO MINVALUE NO MAXVALUE NO CYCLE",
+    )
+    .unwrap();
+    let Statement::CreateSequence(tseq) = tcs else {
+        panic!("expected temporary CreateSequence");
+    };
+    assert!(tseq.temp);
+    assert_eq!(tseq.options.increment, Some(-1));
+    assert_eq!(tseq.options.min_value, Some(None));
+    assert_eq!(tseq.options.max_value, Some(None));
+    assert_eq!(tseq.options.cycle, Some(false));
+
+    // CHANGE SEQUENCE (strictly CHANGE SEQUENCE; ALTER SEQUENCE must be rejected).
+    let ch =
+        parse_one("CHANGE SEQUENCE IF EXISTS order_seq INCREMENT BY 2 RESTART WITH 50 CACHE 8")
+            .unwrap();
+    let Statement::ChangeSequence(ch_seq) = ch else {
+        panic!("expected ChangeSequence");
+    };
+    assert!(ch_seq.if_exists);
+    assert_eq!(ch_seq.options.increment, Some(2));
+    assert_eq!(ch_seq.options.restart, Some(Some(50)));
+    assert_eq!(ch_seq.options.cache, Some(8));
+    let ch_formatted = crate::format_change_sequence(&ch_seq, crate::Layout::OneLine);
+    assert_eq!(
+        parse_one(&ch_formatted).unwrap(),
+        Statement::ChangeSequence(ch_seq)
+    );
+    assert_eq!(
+        parse_code("ALTER SEQUENCE order_seq RESTART WITH 1"),
+        ErrorCode::SyntaxError
+    );
+
+    // DROP / SHOW CREATE / EXISTS SEQUENCE.
+    let drop_seq = parse_one("DROP TEMPORARY SEQUENCE IF EXISTS tmp_seq SYNC").unwrap();
+    let Statement::Drop(drop) = drop_seq else {
+        panic!("expected Drop");
+    };
+    assert_eq!(drop.kind, DropKind::Sequence);
+    assert!(drop.temporary);
+    assert!(drop.if_exists);
+    assert!(drop.sync);
+
+    let show_seq = parse_one("SHOW CREATE SEQUENCE order_seq").unwrap();
+    assert!(matches!(
+        show_seq,
+        Statement::ShowCreate(ObjectRef {
+            kind: ObjectKind::Sequence,
+            ..
+        })
+    ));
+    let exists_seq = parse_one("EXISTS TEMPORARY SEQUENCE tmp_seq").unwrap();
+    assert!(matches!(
+        exists_seq,
+        Statement::Exists(ObjectRef {
+            kind: ObjectKind::Sequence,
+            temporary: true,
+            ..
+        })
+    ));
+
+    // Column identity / auto-increment / serial syntax.
+    let ct = parse_one(
+        "CREATE TABLE items (\
+            id Int64 GENERATED ALWAYS AS IDENTITY (START WITH 10 INCREMENT BY 2), \
+            alt Int32 GENERATED BY DEFAULT AS IDENTITY, \
+            ai UInt64 AUTO_INCREMENT, \
+            s SERIAL, \
+            bs BIGSERIAL, \
+            ss SMALLSERIAL\
+         ) ENGINE = Memory",
+    )
+    .unwrap();
+    let Statement::CreateTable(ct) = ct else {
+        panic!("expected CreateTable");
+    };
+    let CreateTableBody::Columns { columns: cols, .. } = ct.body else {
+        panic!("expected column list");
+    };
+    assert_eq!(cols.len(), 6);
+    assert!(cols[0].constraints.iter().any(|c| matches!(
+        &c.kind,
+        ColumnConstraintKind::Identity(spec)
+            if spec.kind == IdentityKind::Always
+                && spec.options.start == Some(10)
+                && spec.options.increment == Some(2)
+    )));
+    assert!(cols[1].constraints.iter().any(|c| matches!(
+        &c.kind,
+        ColumnConstraintKind::Identity(spec) if spec.kind == IdentityKind::ByDefault
+    )));
+    assert!(cols[2].constraints.iter().any(|c| matches!(
+        &c.kind,
+        ColumnConstraintKind::Identity(spec) if spec.kind == IdentityKind::AutoIncrement
+    )));
+
+    // INSERT OVERRIDING {SYSTEM | USER} VALUE and DEFAULT cells.
+    let ins_sys =
+        parse_one("INSERT INTO items (id, alt) OVERRIDING SYSTEM VALUE VALUES (1, DEFAULT)")
+            .unwrap();
+    let Statement::Insert(ins) = ins_sys else {
+        panic!("expected Insert");
+    };
+    assert_eq!(ins.overriding, Some(InsertOverriding::SystemValue));
+    let InsertSource::Values(rows) = &ins.source else {
+        panic!("expected Values");
+    };
+    assert_eq!(rows[0][1], Expr::Default);
+
+    let ins_usr = parse_one("INSERT INTO items (id) OVERRIDING USER VALUE SELECT 99").unwrap();
+    let Statement::Insert(ins_u) = ins_usr else {
+        panic!("expected Insert");
+    };
+    assert_eq!(ins_u.overriding, Some(InsertOverriding::UserValue));
+
+    // Non-reserved sequence keywords remain usable as column identifiers.
+    assert!(
+        parse("SELECT sequence, increment, minvalue, maxvalue, cache, cycle, restart FROM t")
+            .is_ok()
+    );
+}
+
+#[test]
+fn grouping_sets_rollup_cube_totals_and_ordered_aggregates() {
+    use crate::format::{Layout, format_select};
+
+    // Non-reserved analytical keywords remain usable as column identifiers and aliases.
+    assert!(parse("SELECT rollup, cube, grouping, sets, totals, within FROM t AS within").is_ok());
+
+    // GROUPING SETS, ROLLUP, CUBE, composite items, empty set, mixed GROUP BY, and modifiers.
+    for sql in [
+        "SELECT a, b, count(*) FROM t GROUP BY GROUPING SETS ((a, b), (a), ())",
+        "SELECT a, b, count(*) FROM t GROUP BY GROUPING SETS (a, b, ())",
+        "SELECT a, b, count(*) FROM t GROUP BY ROLLUP(a, b)",
+        "SELECT a, b, c, count(*) FROM t GROUP BY ROLLUP(a, (b, c))",
+        "SELECT a, b, count(*) FROM t GROUP BY CUBE(a, b)",
+        "SELECT a, b, c, count(*) FROM t GROUP BY a, ROLLUP(b, c)",
+        "SELECT count(*) FROM t GROUP BY ()",
+        "SELECT (a + b) * 2, count(*) FROM t GROUP BY ROLLUP((a + b) * 2)",
+        "SELECT a, b, count(*) FROM t GROUP BY a, b WITH ROLLUP",
+        "SELECT a, b, count(*) FROM t GROUP BY a, b WITH CUBE",
+        "SELECT a, count(*) FROM t GROUP BY a WITH TOTALS",
+        "SELECT a, count(*) FROM t GROUP BY a WITH ROLLUP WITH TOTALS",
+        "SELECT a, count(*) FROM t GROUP BY a HAVING count(*) > 1 WITH TOTALS",
+        "SELECT group_concat(x, ',' ORDER BY y DESC NULLS FIRST) FROM t",
+        "SELECT group_concat(DISTINCT x ORDER BY y ASC, z DESC NULLS LAST) FROM t",
+        "SELECT group_array(x) WITHIN GROUP (ORDER BY y DESC) FILTER (WHERE y > 0) FROM t",
+        "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY x) FROM t",
+        "SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY x DESC) FROM t",
+        "SELECT mode() WITHIN GROUP (ORDER BY x ASC) FROM t",
+    ] {
+        let stmt = parse_one(sql).unwrap_or_else(|e| panic!("failed to parse `{sql}`: {e}"));
+        let Statement::Select(select) = stmt else {
+            panic!("expected Select for `{sql}`");
+        };
+        let formatted = format_select(&select, Layout::OneLine);
+        let reparsed = parse_one(&formatted)
+            .unwrap_or_else(|e| panic!("failed to reparse `{formatted}` from `{sql}`: {e}"));
+        let Statement::Select(select2) = reparsed else {
+            panic!("expected Select on reparse");
+        };
+        assert_eq!(
+            format_select(&select2, Layout::OneLine),
+            formatted,
+            "format roundtrip mismatch for `{sql}`"
+        );
+    }
+
+    // Verify AST structure of WITHIN GROUP vs in-arg ORDER BY.
+    let Statement::Select(sel) =
+        parse_one("SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY x DESC) FROM t").unwrap()
+    else {
+        panic!("expected Select");
+    };
+    let SelectBody::Select(SelectCore::Query { columns, .. }) = &sel.body else {
+        panic!("expected Query");
+    };
+    let ResultColumn::Expr {
+        expr:
+            Expr::Function {
+                name,
+                order_by,
+                within_group,
+                ..
+            },
+        ..
+    } = &columns[0]
+    else {
+        panic!("expected Function");
+    };
+    assert_eq!(name, "percentile_cont");
+    assert!(*within_group);
+    assert_eq!(order_by.len(), 1);
+    assert_eq!(order_by[0].order, Some(SortOrder::Desc));
+
+    // Syntax error checks.
+    for bad in [
+        "SELECT count(*) FROM t GROUP BY ROLLUP()",
+        "SELECT count(*) FROM t GROUP BY CUBE()",
+        "SELECT count(*) FROM t GROUP BY GROUPING SETS ()",
+        "SELECT count(*) FROM t WITH TOTALS",
+        "SELECT count(*) FROM t WITH ROLLUP",
+        "SELECT a, count(*) FROM t GROUP BY a WITH ROLLUP WITH CUBE",
+        "SELECT a, count(*) FROM t GROUP BY a WITH TOTALS WITH TOTALS",
+        "SELECT group_concat(x ORDER BY y) WITHIN GROUP (ORDER BY z) FROM t",
+    ] {
+        assert!(parse(bad).is_err(), "expected parse error for `{bad}`");
+    }
+}
+
+#[test]
+fn analytical_filtering_projections_pivot_unpivot_and_sample() {
+    use crate::format::{Layout, format_create_table, format_select};
+
+    // Non-reserved Phase 3B keywords remain usable as column identifiers and bare aliases.
+    assert!(
+        parse(
+            "SELECT qualify, pivot, unpivot, sample, fetch, next, only, include \
+             FROM t AS sample"
+        )
+        .is_ok()
+    );
+    assert!(parse("SELECT a AS qualify, b fetch, c sample FROM t").is_ok());
+
+    // Round-trip every Phase 3B SELECT construct through parser -> formatter -> parser.
+    for sql in [
+        "SELECT a, row_number() OVER (PARTITION BY a ORDER BY b) AS rn FROM t QUALIFY rn = 1",
+        "SELECT a, sum(b) OVER w AS s FROM t WINDOW w AS (PARTITION BY a) QUALIFY s > 10",
+        "SELECT a, sum(b) OVER w AS s FROM t QUALIFY s > 10 WINDOW w AS (PARTITION BY a)",
+        "SELECT DISTINCT ON (a) a, b FROM t ORDER BY a, b DESC",
+        "SELECT DISTINCT ON (a, b) a, b, c FROM t ORDER BY a ASC NULLS FIRST, b DESC, c",
+        "SELECT a, b FROM t ORDER BY a, b LIMIT 2 BY a",
+        "SELECT a, b FROM t ORDER BY a, b LIMIT 2 OFFSET 1 BY a, b LIMIT 10 OFFSET 2",
+        "SELECT a, b FROM t ORDER BY a, b LIMIT 1, 2 BY a",
+        "SELECT a, b FROM t ORDER BY a FETCH FIRST 5 ROWS ONLY",
+        "SELECT a, b FROM t ORDER BY a FETCH NEXT ROW ONLY",
+        "SELECT a, b FROM t ORDER BY a FETCH FIRST 3 ROWS WITH TIES",
+        "SELECT a, b FROM t ORDER BY a OFFSET 2 ROWS FETCH NEXT 4 ROWS WITH TIES",
+        "SELECT a, b FROM t ORDER BY a LIMIT 5 WITH TIES",
+        "SELECT a, b FROM t ORDER BY a LIMIT 5 OFFSET 2 WITH TIES",
+        "SELECT * EXCLUDE (b) FROM t",
+        "SELECT * EXCLUDE b FROM t",
+        "SELECT * EXCLUDE (b, c) REPLACE (a + 1 AS a) FROM t",
+        "SELECT * REPLACE (a * 2 AS a, upper(b) AS b) FROM t",
+        "SELECT t.* EXCLUDE (c) REPLACE (a + 1 AS a) FROM t",
+        "SELECT * FROM sales PIVOT (sum(amount) FOR quarter IN ('Q1', 'Q2' AS q2)) AS p",
+        "SELECT * FROM sales PIVOT (sum(amount) AS total, count(*) AS cnt FOR (region, quarter) IN (('eu', 'Q1') AS eu_q1, ('us', 'Q2')))",
+        "SELECT * FROM metrics UNPIVOT (val FOR quarter IN (q1, q2 AS Q2)) AS u",
+        "SELECT * FROM metrics UNPIVOT INCLUDE NULLS (val FOR quarter IN (q1, q2))",
+        "SELECT * FROM metrics UNPIVOT EXCLUDE NULLS ((v1, v2) FOR period IN ((a1, b1) AS p1, (a2, b2) AS p2))",
+        "SELECT count(*) FROM events SAMPLE 0.1",
+        "SELECT count(*) FROM events SAMPLE 1.0",
+        "SELECT count(*) FROM events SAMPLE 1/10 OFFSET 2/10",
+        "SELECT count(*) FROM events SAMPLE 0.25 OFFSET 0.5 AS e",
+        "SELECT count(*) FROM events SAMPLE 10000",
+    ] {
+        let stmt = parse_one(sql).unwrap_or_else(|e| panic!("failed to parse `{sql}`: {e}"));
+        let Statement::Select(select) = stmt else {
+            panic!("expected Select for `{sql}`");
+        };
+        let formatted = format_select(&select, Layout::OneLine);
+        let reparsed = parse_one(&formatted)
+            .unwrap_or_else(|e| panic!("failed to reparse `{formatted}` from `{sql}`: {e}"));
+        let Statement::Select(select2) = reparsed else {
+            panic!("expected Select on reparse");
+        };
+        assert_eq!(
+            format_select(&select2, Layout::OneLine),
+            formatted,
+            "format roundtrip mismatch for `{sql}`"
+        );
+    }
+
+    // CREATE TABLE ... SAMPLE BY round-trip.
+    for ddl in [
+        "CREATE TABLE events (id UInt64, v Int64) ENGINE = MergeColumns ORDER BY id SAMPLE BY id",
+        "CREATE TABLE events (ts DateTime, id UInt64, v Int64) ENGINE = MergeColumns PRIMARY KEY (id) ORDER BY (id, ts) SAMPLE BY city_hash64(id)",
+    ] {
+        let stmt = parse_one(ddl).unwrap_or_else(|e| panic!("failed to parse `{ddl}`: {e}"));
+        let Statement::CreateTable(ct) = stmt else {
+            panic!("expected CreateTable for `{ddl}`");
+        };
+        assert!(
+            ct.storage
+                .as_ref()
+                .and_then(|s| s.sample_by.as_ref())
+                .is_some()
+        );
+        let formatted = format_create_table(&ct, Layout::OneLine);
+        let Statement::CreateTable(ct2) = parse_one(&formatted)
+            .unwrap_or_else(|e| panic!("failed to reparse `{formatted}`: {e}"))
+        else {
+            panic!("expected CreateTable on reparse");
+        };
+        assert_eq!(format_create_table(&ct2, Layout::OneLine), formatted);
+    }
+
+    // Syntax error checks.
+    for bad in [
+        "SELECT DISTINCT ON () a FROM t",
+        "SELECT * EXCLUDE () FROM t",
+        "SELECT * REPLACE () FROM t",
+        "SELECT * REPLACE (a + 1) FROM t",
+        "SELECT a FROM t ORDER BY a FETCH FIRST 5 ROWS",
+        "SELECT a FROM t ORDER BY a LIMIT 2 BY",
+        "SELECT * FROM t PIVOT (FOR q IN ('a'))",
+        "SELECT * FROM t PIVOT (sum(x) FOR q IN ())",
+        "SELECT * FROM t UNPIVOT (v FOR k IN ())",
+        "SELECT * FROM t SAMPLE",
+        "SELECT * FROM t SAMPLE 1/0",
+    ] {
+        assert!(parse(bad).is_err(), "expected parse error for `{bad}`");
+    }
+}
+
+#[test]
+fn phase_3c_analytical_joins_windows_operators_roundtrip() {
+    use crate::format::{Layout, format_create_table, format_select};
+
+    for sql in [
+        // ASOF JOIN variants
+        "SELECT * FROM a ASOF JOIN b ON a.k = b.k AND a.ts >= b.ts",
+        "SELECT * FROM a ASOF LEFT JOIN b ON a.k = b.k AND a.ts > b.ts",
+        "SELECT * FROM a LEFT ASOF JOIN b ON a.k = b.k AND a.ts <= b.ts",
+        "SELECT * FROM a INNER ASOF JOIN b USING (k, ts)",
+        // RIGHT SEMI / RIGHT ANTI
+        "SELECT b.id FROM a RIGHT SEMI JOIN b ON a.id = b.id",
+        "SELECT b.id FROM a RIGHT ANTI JOIN b ON a.id = b.id",
+        // LATERAL subqueries and table functions
+        "SELECT t.id, sub.y FROM t CROSS JOIN LATERAL (SELECT t.x + 1 AS y) AS sub",
+        "SELECT t.id, sub.y FROM t LEFT JOIN LATERAL (SELECT u.v AS y FROM u WHERE u.k = t.k) AS sub ON true",
+        "SELECT t.id, sub.y FROM t, LATERAL (SELECT t.x AS y) AS sub",
+        "SELECT t.id, n.number FROM t CROSS JOIN LATERAL numbers(t.n) AS n",
+        // ARRAY JOIN / LEFT ARRAY JOIN
+        "SELECT id, tags FROM t ARRAY JOIN tags",
+        "SELECT id, tag FROM t ARRAY JOIN tags AS tag",
+        "SELECT id, a, b FROM t LEFT ARRAY JOIN arr1 AS a, arr2 AS b",
+        "SELECT id, x, y FROM t ARRAY JOIN xs AS x LEFT ARRAY JOIN ys AS y",
+        // Window EXCLUDE and IGNORE/RESPECT NULLS
+        "SELECT sum(x) OVER (ORDER BY k ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) FROM t",
+        "SELECT sum(x) OVER (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE GROUP) FROM t",
+        "SELECT sum(x) OVER (ORDER BY k GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE TIES) FROM t",
+        "SELECT sum(x) OVER (ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE NO OTHERS) FROM t",
+        "SELECT first_value(x) IGNORE NULLS OVER (ORDER BY k) FROM t",
+        "SELECT last_value(x) RESPECT NULLS OVER (ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM t",
+        "SELECT nth_value(x, 2) IGNORE NULLS OVER (ORDER BY k) FROM t",
+        "SELECT lag(x, -1, 0) IGNORE NULLS OVER (ORDER BY k) FROM t",
+        "SELECT lead(x, -2) RESPECT NULLS OVER (ORDER BY k) FROM t",
+        // Bitwise operators & coexistence with JSON `.^`
+        "SELECT a & b | c ^ d, ~a, a << 2, b >> 1 FROM t",
+        "SELECT j.^sub, a ^ b FROM t",
+        // Recursive CTE UNION DISTINCT
+        "WITH RECURSIVE r(n) AS (SELECT 1 UNION DISTINCT SELECT n + 1 FROM r WHERE n < 5) SELECT n FROM r",
+        // Non-reserved keywords remain valid identifiers
+        "SELECT array, asof, lateral, respect FROM lateral",
+    ] {
+        let stmt = parse_one(sql).unwrap_or_else(|e| panic!("failed to parse `{sql}`: {e}"));
+        let Statement::Select(select) = stmt else {
+            panic!("expected Select for `{sql}`");
+        };
+        let formatted = format_select(&select, Layout::OneLine);
+        let reparsed = parse_one(&formatted)
+            .unwrap_or_else(|e| panic!("failed to reparse `{formatted}` from `{sql}`: {e}"));
+        let Statement::Select(select2) = reparsed else {
+            panic!("expected Select on reparse");
+        };
+        assert_eq!(
+            format_select(&select2, Layout::OneLine),
+            formatted,
+            "format roundtrip mismatch for `{sql}`"
+        );
+    }
+
+    // Bitwise operator precedence: ~ > + - > << >> > & > ^ > | > comparisons
+    assert_eq!(se("a | b ^ c & d"), "(| a (^ b (& c d)))");
+    assert_eq!(se("a & b << 2"), "(& a (<< b 2))");
+    assert_eq!(se("~a & b"), "(& (~ a) b)");
+    assert_eq!(se("a & 1 = 0"), "(= (& a 1) 0)");
+    assert_eq!(se("a + 1 << 2"), "(<< (+ a 1) 2)");
+
+    // Column-level COLLATE in CREATE TABLE and CHANGE TABLE round-trip.
+    for ddl in [
+        "CREATE TABLE words (id Int64, w String COLLATE 'de') ENGINE = Memory",
+        "CREATE TABLE words (w Nullable(String) DEFAULT 'a' COLLATE 'en-u-ks-level1') ENGINE = Memory",
+    ] {
+        let stmt = parse_one(ddl).unwrap_or_else(|e| panic!("failed to parse `{ddl}`: {e}"));
+        let Statement::CreateTable(ct) = stmt else {
+            panic!("expected CreateTable for `{ddl}`");
+        };
+        let formatted = format_create_table(&ct, Layout::OneLine);
+        let Statement::CreateTable(ct2) = parse_one(&formatted)
+            .unwrap_or_else(|e| panic!("failed to reparse `{formatted}` from `{ddl}`: {e}"))
+        else {
+            panic!("expected CreateTable on reparse");
+        };
+        assert_eq!(format_create_table(&ct2, Layout::OneLine), formatted);
+    }
+
+    assert!(parse("CHANGE TABLE words MODIFY COLUMN w COLLATE 'sv'").is_ok());
+
+    // Invalid column COLLATE locale fails at parse time with UNSUPPORTED_COLLATION_LOCALE.
+    let err = parse("CREATE TABLE words (w String COLLATE 'xx') ENGINE = Memory").unwrap_err();
+    assert_eq!(err.error_code(), ErrorCode::UnsupportedCollationLocale);
+}
+
+#[test]
+fn with_fill_interpolate_and_locf_roundtrip() {
+    for sql in [
+        "SELECT x, v FROM t ORDER BY x ASC WITH FILL FROM 1 TO 10 STEP 2",
+        "SELECT ts, v FROM t ORDER BY ts WITH FILL FROM '2024-01-01 00:00:00' TO '2024-01-02 00:00:00' STEP INTERVAL 1 HOUR STALENESS INTERVAL 3 HOUR",
+        "SELECT g, ts, v FROM t ORDER BY g ASC, ts DESC WITH FILL STEP -INTERVAL 10 SECOND INTERPOLATE",
+        "SELECT ts, a, b, c FROM t ORDER BY ts WITH FILL STEP 1 INTERPOLATE (a, b AS LOCF, c AS c + 1)",
+        "SELECT ts, v FROM t ORDER BY ts WITH FILL STEP 1 INTERPOLATE (v AS LOCF(v)) LIMIT 5",
+        // Non-reserved keywords remain valid identifiers.
+        "SELECT fill, step, staleness, interpolate, locf FROM fill",
+    ] {
+        let stmt = parse_one(sql).unwrap_or_else(|e| panic!("failed to parse `{sql}`: {e}"));
+        let Statement::Select(select) = stmt else {
+            panic!("expected Select for `{sql}`");
+        };
+        let formatted = crate::format_select(&select, crate::Layout::OneLine);
+        let Statement::Select(select2) = parse_one(&formatted)
+            .unwrap_or_else(|e| panic!("failed to reparse `{formatted}` from `{sql}`: {e}"))
+        else {
+            panic!("expected Select on reparse");
+        };
+        assert_eq!(
+            crate::format_select(&select2, crate::Layout::OneLine),
+            formatted,
+            "format roundtrip mismatch for `{sql}`"
+        );
+    }
+
+    assert!(parse("SELECT x FROM t ORDER BY x INTERPOLATE (x)").is_err());
+    assert!(parse("SELECT x FROM t ORDER BY x WITH FILL INTERPOLATE ()").is_err());
+    assert!(parse("SELECT x FROM t ORDER BY x WITH FILL FROM 1 FROM 2").is_err());
+    assert!(parse("SELECT x FROM t ORDER BY x WITH FILL STEP 1 STEP 2").is_err());
+}
+
+#[test]
+fn modern_dml_roundtrip_and_errors() {
+    use crate::format::{Layout, format_statement};
+
+    // Non-reserved Phase 5 keywords remain valid column identifiers and aliases.
+    assert!(parse("SELECT merge, matched, conflict, nothing, excluded FROM t AS merge").is_ok());
+
+    for sql in [
+        "INSERT INTO t DEFAULT VALUES",
+        "INSERT INTO t DEFAULT VALUES RETURNING *",
+        "INSERT INTO t (a, b) VALUES (1, 2) ON CONFLICT DO NOTHING",
+        "INSERT INTO t (a, b) VALUES (1, 2) ON CONFLICT (a) DO NOTHING RETURNING a, b",
+        "INSERT INTO t (a, b) VALUES (1, 2) ON CONFLICT (a) DO UPDATE SET b = excluded.b WHERE t.b < excluded.b RETURNING a, b AS new_b",
+        "REPLACE INTO t (a, b) VALUES (1, 2)",
+        "REPLACE INTO t (a, b) VALUES (1, 2) RETURNING *",
+        "REPLACE INTO t DEFAULT VALUES RETURNING *",
+        "UPDATE t SET b = 10",
+        "UPDATE t SET b = DEFAULT WHERE a = 1 RETURNING a, b",
+        "UPDATE t AS tgt SET b = s.b FROM src AS s WHERE tgt.a = s.a RETURNING tgt.*",
+        "WITH c AS (SELECT 1 AS a, 99 AS b) UPDATE t SET b = c.b FROM c WHERE t.a = c.a RETURNING t.a, t.b",
+        "DELETE FROM t",
+        "DELETE FROM t WHERE a = 1 RETURNING *",
+        "DELETE FROM t AS tgt USING src AS s WHERE tgt.a = s.a RETURNING tgt.a, s.b",
+        "WITH c AS (SELECT 1 AS a) DELETE FROM t USING c WHERE t.a = c.a RETURNING a",
+        "MERGE INTO t AS tgt USING s AS src ON tgt.a = src.a WHEN MATCHED AND src.b > 0 THEN UPDATE SET b = src.b WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT (a, b) VALUES (src.a, src.b) WHEN NOT MATCHED BY SOURCE THEN DO NOTHING RETURNING tgt.a, tgt.b",
+        "WITH c AS (SELECT 1 AS a, 2 AS b) MERGE INTO t USING c ON t.a = c.a WHEN NOT MATCHED BY TARGET THEN INSERT DEFAULT VALUES WHEN NOT MATCHED BY SOURCE AND t.b = 0 THEN DELETE",
+    ] {
+        let stmt = parse_one(sql).unwrap_or_else(|e| panic!("failed to parse `{sql}`: {e}"));
+        let formatted = format_statement(&stmt, Layout::OneLine)
+            .unwrap_or_else(|| panic!("format_statement returned None for `{sql}`"));
+        let reparsed = parse_one(&formatted)
+            .unwrap_or_else(|e| panic!("failed to reparse `{formatted}` from `{sql}`: {e}"));
+        assert_eq!(
+            format_statement(&reparsed, Layout::OneLine),
+            Some(formatted),
+            "format roundtrip mismatch for `{sql}`"
+        );
+    }
+
+    // REPLACE without INTO also parses.
+    let Statement::Insert(rep) = parse_one("REPLACE t (a, b) VALUES (1, 2)").unwrap() else {
+        panic!("expected Insert for REPLACE");
+    };
+    assert!(rep.replace);
+
+    // Syntax error checks.
+    for bad in [
+        "INSERT INTO t (a) DEFAULT VALUES",
+        "REPLACE INTO t VALUES (1) ON CONFLICT DO NOTHING",
+        "INSERT INTO t VALUES (1) ON CONFLICT DO UPDATE",
+        "MERGE INTO t USING s ON t.a = s.a",
+        "MERGE INTO t USING s WHEN MATCHED THEN DELETE",
+        "UPDATE t SET",
+    ] {
+        assert!(parse(bad).is_err(), "expected parse error for `{bad}`");
+    }
+}
+
+#[test]
+fn phase6_materialized_views_and_temporary_views_roundtrip() {
+    use crate::{Layout, format_statement};
+    for sql in [
+        "CREATE TEMPORARY VIEW tv AS SELECT 1 AS a",
+        "CREATE OR REPLACE TEMPORARY VIEW tv (x) AS SELECT 2",
+        "CREATE OR REPLACE VIEW v AS SELECT 1 AS a",
+        "CREATE MATERIALIZED VIEW mv TO dst AS SELECT id, v FROM src",
+        "CREATE MATERIALIZED VIEW IF NOT EXISTS mv ENGINE = Memory POPULATE AS SELECT id, v FROM src",
+        "CREATE OR REPLACE MATERIALIZED VIEW mv (id Int64, total Int64) ENGINE = MergeColumns ORDER BY id AS SELECT id, sum(v) FROM src GROUP BY id",
+        "CREATE MATERIALIZED VIEW mv REFRESH EVERY 5 MINUTE OFFSET 10 SECOND REPLACE AS SELECT count() FROM src",
+        "CREATE MATERIALIZED VIEW mv TO dst REFRESH AFTER 30 SECOND APPEND AS SELECT id FROM src",
+        "CREATE MATERIALIZED VIEW mv WITH NO DATA AS SELECT id FROM src",
+        "CREATE MATERIALIZED VIEW mv AS SELECT id FROM src WITH DATA",
+        "REFRESH MATERIALIZED VIEW mv",
+        "REFRESH MATERIALIZED VIEW CONCURRENTLY db.mv",
+        "REFRESH MATERIALIZED VIEW mv WITH NO DATA",
+    ] {
+        let stmt = parse_one(sql).unwrap_or_else(|e| panic!("failed to parse `{sql}`: {e}"));
+        let formatted = format_statement(&stmt, Layout::OneLine)
+            .unwrap_or_else(|| panic!("expected formatter output for `{sql}`"));
+        let reparsed = parse_one(&formatted)
+            .unwrap_or_else(|e| panic!("failed to reparse `{formatted}`: {e}"));
+        assert_eq!(
+            format_statement(&reparsed, Layout::OneLine),
+            Some(formatted),
+            "format roundtrip mismatch for `{sql}`"
+        );
+    }
+
+    // DROP / SHOW CREATE / EXISTS / SYSTEM PAUSE|RESUME REFRESH.
+    for sql in [
+        "DROP TEMPORARY VIEW IF EXISTS tv",
+        "DROP MATERIALIZED VIEW IF EXISTS db.mv SYNC",
+        "SHOW CREATE MATERIALIZED VIEW db.mv",
+        "EXISTS MATERIALIZED VIEW db.mv",
+        "SYSTEM PAUSE REFRESH",
+        "SYSTEM PAUSE REFRESH db.mv",
+        "SYSTEM RESUME REFRESH",
+        "SYSTEM RESUME REFRESH db.mv",
+    ] {
+        assert!(parse_one(sql).is_ok(), "expected `{sql}` to parse");
+    }
+
+    // Invalid combinations.
+    for bad in [
+        "CREATE OR REPLACE VIEW IF NOT EXISTS v AS SELECT 1",
+        "CREATE OR REPLACE MATERIALIZED VIEW IF NOT EXISTS mv AS SELECT 1",
+        "CREATE TEMPORARY MATERIALIZED VIEW mv AS SELECT 1",
+        "DROP TEMPORARY MATERIALIZED VIEW mv",
+        "CREATE MATERIALIZED VIEW mv REFRESH EVERY 0 SECOND AS SELECT 1",
+        "CREATE MATERIALIZED VIEW mv WITH DATA AS SELECT 1 WITH NO DATA",
+        "REFRESH VIEW mv",
+    ] {
+        assert!(parse(bad).is_err(), "expected parse error for `{bad}`");
+    }
 }

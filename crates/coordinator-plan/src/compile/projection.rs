@@ -21,6 +21,7 @@ pub(super) fn groups(
     scan: &SortingKeyScan,
 ) -> Option<AggregateProjection> {
     if aggregate.aggregates.is_empty()
+        || !aggregate.grouping_sets.is_empty()
         || aggregate.group_collations.iter().any(|&c| c != Collation::Binary)
         || scan.vector.is_some() || scan.text.is_some() || scan.qbit.is_some()
         // Compare against primary-key pruning only when the complete predicate is
@@ -124,6 +125,7 @@ pub(super) fn groups(
             arg_types: vec![ty.clone()],
             filter: None,
             arg_collations: vec![Collation::Binary],
+            order_by: Vec::new(),
         });
         inputs.push(if kind == ProjectionAggregateKind::Count {
             ProjectionInput::Count(stored.column)
@@ -145,6 +147,8 @@ pub(super) fn groups(
                 .collect(),
             group_types: aggregate.group_types.clone(),
             group_collations: aggregate.group_collations.clone(),
+            grouping_sets: Vec::new(),
+            totals_set_id: None,
             aggregates,
             having: aggregate.having.clone(),
         },
@@ -163,7 +167,11 @@ fn stored_call(
     registry: &FunctionRegistry,
     table: &TableDef,
 ) -> Option<ProjectionAggregate> {
-    if call.distinct || call.filter.is_some() || !call.params.is_empty() {
+    if call.distinct
+        || call.filter.is_some()
+        || !call.params.is_empty()
+        || !call.order_by.is_empty()
+    {
         return None;
     }
     let column = match call.args.as_slice() {

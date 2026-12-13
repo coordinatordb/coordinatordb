@@ -506,22 +506,17 @@ fn recursive_union_all_keeps_duplicate_paths() {
 }
 
 #[test]
-fn recursive_union_distinct_is_unsupported() {
-    // 26.8, a recursive CTE recurses only over UNION ALL: the same
-
-    // bare UNION is no operator at all.
+fn recursive_union_distinct_deduplicates_and_other_setops_fail() {
+    // Reachable-from-5 on (5->2, 5->4, 4->2) with UNION DISTINCT: node 2 is visited once.
+    // Bare UNION is still invalid syntax; EXCEPT/INTERSECT remain unsupported.
     let mut db = mem();
     insert_diamond_dag(&mut db);
-    let e = assert_query_error(
+    assert_rows(
         &mut db,
         "WITH RECURSIVE t(n) AS (\
             SELECT 5 UNION DISTINCT SELECT e.b FROM e JOIN t ON e.a = t.n\
          ) SELECT n FROM t ORDER BY n",
-        ErrorCode::UnsupportedFeature,
-    );
-    assert_eq!(
-        e.message(),
-        "the recursive common table expression \"t\" joins its selects with UNION DISTINCT; only UNION ALL is supported"
+        &[vec![int(2)], vec![int(4)], vec![int(5)]],
     );
     assert_query_error(
         &mut db,

@@ -74,6 +74,7 @@ pub(crate) fn bind_unary(
     match op {
         SqlUnaryOp::Positive => Ok(operand),
         SqlUnaryOp::Negative => unary(UnaryOp::Negate, operand),
+        SqlUnaryOp::BitNot => unary(UnaryOp::BitNot, operand),
         SqlUnaryOp::Not => logic_not(operand),
     }
 }
@@ -150,13 +151,17 @@ pub(crate) fn bind_binary(
     use BinaryOp::*;
     // The comparison's collation reads only the AST, before the operands are bound.
     let collation: Option<CompareCollation> = match op {
-        Lt | Le | Gt | Ge | Eq | Ne | Is | IsNot => Some(Collation::Binary.into()),
+        Lt | Le | Gt | Ge | Eq | Ne | Is | IsNot => {
+            Some(crate::bind::scope::compare_collation(scope, left, right)?)
+        }
         _ => None,
     };
     let l = bind_typed(scope, ctx, left)?;
     let r = bind_typed(scope, ctx, right)?;
     match op {
-        Add | Sub | Mul | Div | Mod => arithmetic(arithmetic_op(op), l, r),
+        Add | Sub | Mul | Div | Mod | BitAnd | BitOr | BitXor | Shl | Shr => {
+            arithmetic(arithmetic_op(op), l, r)
+        }
         Concat => call_function(scope, ctx, "concat", vec![l, r], Collation::Binary),
         Lt | Le | Gt | Ge | Eq | Ne => compare(
             comparison_op(op),
@@ -322,6 +327,11 @@ fn arithmetic_op(op: BinaryOp) -> ArithmeticOp {
         BinaryOp::Mul => ArithmeticOp::Multiply,
         BinaryOp::Div => ArithmeticOp::Divide,
         BinaryOp::Mod => ArithmeticOp::Modulo,
+        BinaryOp::BitAnd => ArithmeticOp::BitAnd,
+        BinaryOp::BitOr => ArithmeticOp::BitOr,
+        BinaryOp::BitXor => ArithmeticOp::BitXor,
+        BinaryOp::Shl => ArithmeticOp::BitShiftLeft,
+        BinaryOp::Shr => ArithmeticOp::BitShiftRight,
         other => unreachable!("{other:?} is not an arithmetic operator"),
     }
 }
@@ -568,8 +578,8 @@ pub(crate) fn bind_between(
     low_ast: &Expr,
     high_ast: &Expr,
 ) -> Result<Bound> {
-    let low_collation = Collation::Binary.into();
-    let high_collation = Collation::Binary.into();
+    let low_collation = crate::bind::scope::compare_collation(scope, subject_ast, low_ast)?;
+    let high_collation = crate::bind::scope::compare_collation(scope, subject_ast, high_ast)?;
     let subject = bind_typed(scope, ctx, subject_ast)?;
     let low = bind_typed(scope, ctx, low_ast)?;
     let high = bind_typed(scope, ctx, high_ast)?;
@@ -711,12 +721,11 @@ pub(crate) fn bind_in(
 ) -> Result<Bound> {
     let normalized_rhs = resolve_in_identifier(scope, ctx, rhs)?;
     let rhs = normalized_rhs.as_ref().unwrap_or(rhs);
-    let collation = Collation::Binary;
+    let collation = crate::bind::scope::expr_collation(scope, subject_ast)?;
     if let (Expr::Parenthesized(elems), InRhs::Select(_) | InRhs::Table { .. }) = (subject_ast, rhs)
+        && elems.len() != 1
     {
-        if elems.len() != 1 {
-            return bind_in_subquery_row(scope, ctx, negated, elems, rhs);
-        }
+        return bind_in_subquery_row(scope, ctx, negated, elems, rhs);
     }
     let subject = bind_typed(scope, ctx, subject_ast)?;
     let ty = in_result_type(subject.arg())?;
@@ -857,6 +866,7 @@ fn in_table_select_star(name: &QualifiedName, args: &[Expr]) -> Select {
         TableOrSubquery::Table {
             name: name.clone(),
             alias: None,
+            sample: None,
         }
     } else {
         TableOrSubquery::TableFunction {
@@ -867,19 +877,25 @@ fn in_table_select_star(name: &QualifiedName, args: &[Expr]) -> Select {
                 .map(coordinator_sql::TableFunctionArg::Expr)
                 .collect(),
             alias: None,
+            lateral: false,
         }
     };
     Select {
         with: None,
         body: SelectBody::Select(SelectCore::Query {
             distinct: Distinct::All,
-            columns: vec![ResultColumn::Star],
+            columns: vec![ResultColumn::Star(coordinator_sql::StarModifiers::default())],
             from: Some(JoinTree::Table(source)),
+            array_joins: Vec::new(),
             where_clause: None,
             group_by: Vec::new(),
+            group_by_modifiers: coordinator_sql::GroupByModifiers::default(),
             having: None,
             order_by: Vec::new(),
+            interpolate: None,
             windows: Vec::new(),
+            qualify: None,
+            limit_by: None,
             limit: None,
         }),
         settings: Vec::new(),
@@ -926,7 +942,7 @@ fn bind_in_subquery_row(
     let mut subjects = Vec::with_capacity(elems.len());
     let mut collations = Vec::with_capacity(elems.len());
     for elem in elems {
-        collations.push(Collation::Binary);
+        collations.push(crate::bind::scope::expr_collation(scope, elem)?);
         subjects.push(bind_typed(scope, ctx, elem)?);
     }
     let types: Vec<DataType> = subjects.iter().map(|s| s.ty.clone()).collect();
@@ -1031,10 +1047,10 @@ fn in_set(ty: DataType, collation: Collation, items: Vec<Bound>) -> Result<(InSe
  * conversion to `ty`.
  */
 fn set_value(ty: &DataType, from: &DataType, v: &Value) -> Result<Option<Value>> {
-    if let (Value::String(text), DataType::String) = (v, from) {
-        if !ty.is_string_or_fixed_string() {
-            return read_string_literal(ty, text);
-        }
+    if let (Value::String(text), DataType::String) = (v, from)
+        && !ty.is_string_or_fixed_string()
+    {
+        return read_string_literal(ty, text);
     }
     let c = set_caster(from, ty)?.cast(v.clone())?;
     Ok((!c.is_null()).then_some(c))
@@ -1106,7 +1122,10 @@ pub(crate) fn bind_case(
         leading = next;
         match &op {
             Some(o) => {
-                let collation: CompareCollation = Collation::Binary.into();
+                let collation: CompareCollation = match operand {
+                    Some(op_ast) => crate::bind::scope::compare_collation(scope, op_ast, when)?,
+                    None => Collation::Binary.into(),
+                };
                 let w = match string_operand(&o.ty, &w)? {
                     Some(StringOperand::Value(b)) => Some(b),
                     // An arm whose value no operand equals never matches.
@@ -1520,16 +1539,16 @@ pub(crate) fn like(
 ) -> Result<Bound> {
     let call = LikeSource::dispatch(negated, subject.arg(), pattern.arg())?;
     let ty = call.result_type().clone();
-    if let Some(e) = &escape {
-        if *e.ty.base() != DataType::String {
-            return Err(Error::new(
-                ErrorCode::IllegalTypeOfArgument,
-                format!(
-                    "Illegal type {} of the ESCAPE argument of function like: it must be a String",
-                    e.ty
-                ),
-            ));
-        }
+    if let Some(e) = &escape
+        && *e.ty.base() != DataType::String
+    {
+        return Err(Error::new(
+            ErrorCode::IllegalTypeOfArgument,
+            format!(
+                "Illegal type {} of the ESCAPE argument of function like: it must be a String",
+                e.ty
+            ),
+        ));
     }
     let constant = all_constant([&subject, &pattern]) && escape.as_ref().is_none_or(|e| e.constant);
     let literal_escape = match escape.as_ref().map(|bound| &bound.expr) {

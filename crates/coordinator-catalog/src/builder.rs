@@ -1,11 +1,11 @@
 /*! Build a typed definition from the same AST on CREATE and metadata reload. */
 use crate::{
     CheckDef, ColumnDef, ColumnExpression, ColumnTypeInference, ForeignKeyDef, GeneratedColumn,
-    StorageBinding, TableDef, UniqueDef,
+    IdentityColumn, SampleKey, SequenceDef, StorageBinding, TableDef, UniqueDef,
 };
 use coordinator_sql::{
     ColumnConstraintKind, ColumnDef as SqlColumnDef, CreateTable, CreateTableBody, DefaultValue,
-    Expr, Literal, TableConstraintKind, format_expr,
+    Expr, IdentityKind, Literal, SequenceOptions, TableConstraintKind, format_expr,
 };
 use coordinator_types::{CastMode, Caster, DataType, Error, ErrorCode, Result};
 
@@ -76,6 +76,12 @@ pub fn table_def_from_ast(
             &column.name,
             declared[position].clone().unwrap_or(DataType::Nothing),
         );
+        let is_serial = column
+            .type_name
+            .as_deref()
+            .and_then(serial_data_type)
+            .is_some();
+        let mut identity_count = 0usize;
         for constraint in &column.constraints {
             match &constraint.kind {
                 ColumnConstraintKind::Default(default) => {
@@ -90,16 +96,89 @@ pub fn table_def_from_ast(
                         stored: *stored,
                     })
                 }
+                ColumnConstraintKind::Identity(spec) => {
+                    identity_count += 1;
+                    definition.identity = Some(IdentityColumn {
+                        kind: spec.kind,
+                        sequence_name: spec.sequence_name.clone().unwrap_or_default(),
+                        sequence_uuid: spec.sequence_uuid.unwrap_or(0),
+                        options: spec.options.clone(),
+                    });
+                }
                 ColumnConstraintKind::Ttl(expr) => definition.ttl = Some(expr.clone()),
                 ColumnConstraintKind::Codec(codecs) => definition.codec = codecs.clone(),
+                ColumnConstraintKind::Collate(locale) => {
+                    if definition.collation.is_some() {
+                        return Err(Error::new(
+                            ErrorCode::InvalidDefinition,
+                            format!("Column {} specifies COLLATE more than once", column.name),
+                        ));
+                    }
+                    coordinator_collation::check_name(locale)?;
+                    definition.collation = Some(locale.clone());
+                }
                 _ => {}
             }
+        }
+        if is_serial {
+            if identity_count > 0 {
+                return Err(Error::new(
+                    ErrorCode::InvalidDefinition,
+                    format!(
+                        "Column {} cannot combine SERIAL with another identity/AUTO_INCREMENT clause",
+                        column.name
+                    ),
+                ));
+            }
+            definition.identity = Some(IdentityColumn {
+                kind: IdentityKind::AutoIncrement,
+                sequence_name: String::new(),
+                sequence_uuid: 0,
+                options: SequenceOptions::default(),
+            });
+        } else if identity_count > 1 {
+            return Err(Error::new(
+                ErrorCode::InvalidDefinition,
+                format!(
+                    "Column {} cannot declare multiple identity/AUTO_INCREMENT clauses",
+                    column.name
+                ),
+            ));
         }
         if definition.default.is_some() && definition.generated.is_some() {
             return Err(Error::new(
                 ErrorCode::InvalidDefinition,
                 "A computed column cannot also have a DEFAULT",
             ));
+        }
+        if let Some(identity) = &definition.identity {
+            if definition.default.is_some() || definition.generated.is_some() {
+                return Err(Error::new(
+                    ErrorCode::InvalidDefinition,
+                    format!(
+                        "Identity/AUTO_INCREMENT column {} cannot also have a DEFAULT or generated expression",
+                        column.name
+                    ),
+                ));
+            }
+            if definition.data_type.is_nullable() {
+                return Err(Error::new(
+                    ErrorCode::InvalidDefinition,
+                    format!(
+                        "Identity/AUTO_INCREMENT column {} cannot be Nullable",
+                        column.name
+                    ),
+                ));
+            }
+            // Validate data type and any identity sequence options immediately.
+            let _ = SequenceDef::from_options(
+                0,
+                column.name.clone(),
+                definition.data_type.clone(),
+                &identity.options,
+                None,
+                None,
+            )?;
         }
         built.push(definition);
     }
@@ -122,6 +201,19 @@ pub fn table_def_from_ast(
     };
     table.constraints = build_constraints(&table, columns, constraints)?;
     type_columns(&mut table, columns, &declared, inference)?;
+    for col in &table.columns {
+        if let Some(locale) = &col.collation
+            && !supports_column_collation(&col.data_type)
+        {
+            return Err(Error::new(
+                ErrorCode::BadCollation,
+                format!(
+                    "Collation '{locale}' is not supported for column {} of type {}",
+                    col.name, col.data_type
+                ),
+            ));
+        }
+    }
     for constraint in constraints {
         if let TableConstraintKind::Index(index) = &constraint.kind {
             let definition = build_index(&table, index, inference)
@@ -138,7 +230,109 @@ pub fn table_def_from_ast(
             std::sync::Arc::make_mut(projections).push(definition);
         }
     }
+    if let Some(sample_expr) = stmt
+        .storage
+        .as_ref()
+        .and_then(|storage| storage.sample_by.as_ref())
+    {
+        table.storage.sample_key = Some(build_sample_key(&table, sample_expr, inference)?);
+    }
     Ok(table)
+}
+
+/**
+ * Validate and resolve `SAMPLE BY expr` against `table`'s columns.
+ *
+ * The expression must evaluate to an unsigned integer (`UInt8`, `UInt16`, `UInt32`, or
+ * `UInt64`) and reference at least one stored column.
+ *
+ * # Errors
+ *
+ * * `UNKNOWN_COLUMN` - a bare column name does not exist on `table`.
+ * * `INVALID_DEFINITION` - references no table column, a virtual column directly, or a subquery.
+ * * `ILLEGAL_TYPE_OF_ARGUMENT` - expression result type is not an unsigned integer.
+ */
+fn build_sample_key(
+    table: &TableDef,
+    expr: &Expr,
+    inference: Option<&dyn ColumnTypeInference>,
+) -> Result<SampleKey> {
+    if has_subquery(expr) {
+        return Err(Error::new(
+            ErrorCode::InvalidDefinition,
+            "SAMPLE BY expression cannot contain a SELECT subquery",
+        ));
+    }
+    let (data_type, mut columns) = match expr {
+        Expr::Column {
+            schema: None,
+            table: None,
+            name,
+        } => {
+            let Some(pos) = table
+                .columns
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case(name))
+            else {
+                return Err(Error::new(
+                    ErrorCode::UnknownColumn,
+                    format!("table {} has no column named {name}", table.name),
+                ));
+            };
+            if !table.stores_column(pos) {
+                return Err(Error::new(
+                    ErrorCode::InvalidDefinition,
+                    format!(
+                        "column {}.{} of SAMPLE BY is not stored (a VIRTUAL generated column)",
+                        table.name, table.columns[pos].name
+                    ),
+                ));
+            }
+            (table.columns[pos].data_type.clone(), vec![pos])
+        }
+        _ => match inference {
+            Some(inf) => {
+                let inputs = inf.index_key(table, expr)?;
+                (inputs.data_type, inputs.dependencies)
+            }
+            None => {
+                let deps: Vec<usize> = table
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, col)| {
+                        crate::expr_references_column(expr, &col.name).then_some(i)
+                    })
+                    .collect();
+                (DataType::UInt64, deps)
+            }
+        },
+    };
+    columns.sort_unstable();
+    columns.dedup();
+    if columns.is_empty() {
+        return Err(Error::new(
+            ErrorCode::InvalidDefinition,
+            "SAMPLE BY expression must reference at least one table column",
+        ));
+    }
+    if !matches!(
+        data_type,
+        DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64
+    ) {
+        return Err(Error::new(
+            ErrorCode::IllegalTypeOfArgument,
+            format!(
+                "SAMPLE BY expression must return an unsigned integer type (UInt8, UInt16, UInt32, or UInt64), got {data_type}"
+            ),
+        ));
+    }
+    Ok(SampleKey {
+        expr: expr.clone(),
+        data_type,
+        columns,
+        primary_key_column: None,
+    })
 }
 
 /** Build typed key constraints after every table column has been resolved. */
@@ -413,6 +607,16 @@ fn build_index(
     })
 }
 
+/** Map `SMALLSERIAL` / `SERIAL` / `BIGSERIAL` column type aliases to their underlying integer types. */
+pub(crate) fn serial_data_type(name: &str) -> Option<DataType> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "smallserial" => Some(DataType::Int16),
+        "serial" => Some(DataType::Int32),
+        "bigserial" => Some(DataType::Int64),
+        _ => None,
+    }
+}
+
 fn column_data_type(
     c: &SqlColumnDef,
     inference: Option<&dyn ColumnTypeInference>,
@@ -424,7 +628,10 @@ fn column_data_type(
     // A user's `Nested` column reaches here flattened into its `Array` columns
     // (`flatten_nested_columns`); one that does not, from `CREATE TABLE ... AS SELECT`,
     // is a column of the `Nested` type.
-    let declared = DataType::from_name(name).map_err(in_column)?;
+    let declared = match serial_data_type(name) {
+        Some(serial_ty) => serial_ty,
+        None => DataType::from_name(name).map_err(in_column)?,
+    };
     // The parser accepts at most one nullability modifier per column.
     let modifier = c.constraints.iter().find_map(|k| match k.kind {
         ColumnConstraintKind::Null => Some(true),
@@ -668,7 +875,7 @@ fn has_subquery(expr: &Expr) -> bool {
     use coordinator_sql::{FunctionArgs, InRhs};
     match expr {
         Expr::Subquery(_) | Expr::Exists { .. } => true,
-        Expr::Literal(_) | Expr::Column { .. } => false,
+        Expr::Literal(_) | Expr::Param(_) | Expr::Default | Expr::Column { .. } => false,
         Expr::Unary { expr, .. }
         | Expr::Lambda { body: expr, .. }
         | Expr::Cast { expr, .. }
@@ -704,9 +911,27 @@ fn has_subquery(expr: &Expr) -> bool {
                 || else_expr.as_deref().is_some_and(has_subquery)
         }
         Expr::Parenthesized(exprs) | Expr::Array(exprs) => exprs.iter().any(has_subquery),
-        Expr::Function { args, filter, .. } => {
+        Expr::Function {
+            args,
+            order_by,
+            filter,
+            ..
+        } => {
             matches!(args, FunctionArgs::List(exprs) if exprs.iter().any(has_subquery))
+                || order_by.iter().any(|t| has_subquery(&t.expr))
                 || filter.as_deref().is_some_and(has_subquery)
         }
+    }
+}
+
+/** Whether a column of type `ty` supports a column-level `COLLATE 'locale'` clause. */
+fn supports_column_collation(ty: &DataType) -> bool {
+    match ty {
+        DataType::String => true,
+        DataType::Nullable(inner) | DataType::LowCardinality(inner) | DataType::Array(inner) => {
+            supports_column_collation(inner)
+        }
+        DataType::Tuple(tuple) => tuple.elements.iter().any(supports_column_collation),
+        _ => false,
     }
 }

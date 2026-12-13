@@ -15,7 +15,7 @@ use std::sync::Arc;
 use coordinator_catalog::{Catalog, ColumnTypeInference, TableDef, ViewDef};
 use coordinator_functions::FunctionRegistry;
 use coordinator_sql::Statement;
-use coordinator_types::{DataType, DatabaseId, Error, ErrorCode, Result};
+use coordinator_types::{DataType, DatabaseId, Error, ErrorCode, QueryParams, Result, Value};
 
 use crate::bind::ColumnTypeBinder;
 use crate::compile::{compile_insert, compile_select};
@@ -228,12 +228,36 @@ impl QueryPlanner {
         commands: &[coordinator_sql::ChangeCommand],
         access: crate::StatementAccess<'_>,
     ) -> Result<crate::compile::mutation::MutationPlan> {
+        self.mutation_with_access_and_params(
+            catalog,
+            db,
+            def,
+            commands,
+            access,
+            &QueryParams::empty(),
+        )
+    }
+
+    /**
+     * Compile row-mutation commands while enforcing `access` and resolving bind parameters
+     * from `params`.
+     */
+    pub fn mutation_with_access_and_params(
+        &self,
+        catalog: &dyn Catalog,
+        db: DatabaseId,
+        def: &TableDef,
+        commands: &[coordinator_sql::ChangeCommand],
+        access: crate::StatementAccess<'_>,
+        params: &QueryParams,
+    ) -> Result<crate::compile::mutation::MutationPlan> {
         let mut ctx = PlanCtx::with_access(
             &self.registry,
             catalog,
             Arc::new(coordinator_functions::TableFunctionBindResources::default()),
             access,
         );
+        ctx.params = params.clone();
         let planned =
             crate::compile::mutation::compile_mutation_commands(&mut ctx, db, def, commands)?;
         let ctes = std::mem::take(&mut ctx.ctes);
@@ -247,6 +271,7 @@ impl QueryPlanner {
             subqueries,
             mutates: false,
             generated: Vec::new(),
+            triggers: Vec::new(),
         };
         if !plan.subqueries.is_empty() || !plan.ctes.is_empty() {
             crate::compile::generated::populate_generated(&mut plan, &self.registry, catalog)?;
@@ -378,8 +403,34 @@ impl QueryPlanner {
         access: crate::StatementAccess,
         storage: Option<coordinator_storage::StorageView<'_>>,
     ) -> Result<Plan> {
+        self.plan_for_snapshot_with_params(
+            statement,
+            catalog,
+            resources,
+            access,
+            storage,
+            &QueryParams::empty(),
+        )
+    }
+
+    /**
+     * Plan a statement with optional storage estimates and bound [`QueryParams`].
+     *
+     * Every `Expr::Param` placeholder is resolved into a typed constant literal during
+     * expression binding, keeping constant folding and primary-key pruning intact.
+     */
+    pub fn plan_for_snapshot_with_params(
+        &self,
+        statement: &Statement,
+        catalog: &dyn Catalog,
+        resources: Arc<coordinator_functions::TableFunctionBindResources>,
+        access: crate::StatementAccess,
+        storage: Option<coordinator_storage::StorageView<'_>>,
+        params: &QueryParams,
+    ) -> Result<Plan> {
         let mut ctx = PlanCtx::with_access(&self.registry, catalog, resources, access);
         ctx.storage = storage;
+        ctx.params = params.clone();
         let (root, result_columns, result_types, mutates) = match statement {
             Statement::Select(sel) => {
                 let rel = compile_select(&mut ctx, sel)?;
@@ -404,12 +455,20 @@ impl QueryPlanner {
                 let (root, result_columns, result_types) = compile_insert(&mut ctx, ins)?;
                 (root, result_columns, result_types, true)
             }
-
-            Statement::Delete(_del) => {
-                return Err(Error::new(
-                    ErrorCode::UnsupportedFeature,
-                    "Use CHANGE TABLE ... UPDATE or DELETE for data mutations",
-                ));
+            Statement::Update(upd) => {
+                let (root, result_columns, result_types) =
+                    crate::compile::compile_update(&mut ctx, upd)?;
+                (root, result_columns, result_types, true)
+            }
+            Statement::Delete(del) => {
+                let (root, result_columns, result_types) =
+                    crate::compile::compile_delete(&mut ctx, del)?;
+                (root, result_columns, result_types, true)
+            }
+            Statement::Merge(merge) => {
+                let (root, result_columns, result_types) =
+                    crate::compile::compile_merge(&mut ctx, merge)?;
+                (root, result_columns, result_types, true)
             }
             other => {
                 return Err(Error::internal(format!(
@@ -422,6 +481,7 @@ impl QueryPlanner {
         // so the generated-column pass can re-borrow them.
         let ctes = std::mem::take(&mut ctx.ctes);
         let subqueries = std::mem::take(&mut ctx.subqueries);
+        let triggers = std::mem::take(&mut ctx.triggers);
         drop(ctx);
         let mut plan = Plan {
             root,
@@ -431,6 +491,7 @@ impl QueryPlanner {
             subqueries,
             mutates,
             generated: Vec::new(),
+            triggers,
         };
         // Bind each table's generated expressions once. Scans select the requested ALIAS
         // dependency closure; INSERT carries its stored-value and constraint fills.
@@ -440,6 +501,56 @@ impl QueryPlanner {
         // `Parallel` node. Runs last, over the final shape of every other pass.
         crate::compile::parallel::mark_parallel(catalog, &mut plan);
         Ok(plan)
+    }
+
+    /**
+     * Bind one `EXECUTE` argument expression against an empty scope and fold it when pure.
+     *
+     * Returns `Ok(Some((value, ty)))` for pure constant expressions, or `Ok(None)` when
+     * the expression reads session state or the clock (such as `now()` or
+     * `current_database()`) and must be evaluated against the live execution runtime.
+     *
+     * # Errors
+     *
+     * - `INVALID_ARGUMENT` - the argument contains a subquery.
+     * - Any expression binding or constant-folding error (`UNKNOWN_COLUMN`, `TYPE_MISMATCH`, ...).
+     */
+    pub fn eval_constant_arg(
+        &self,
+        expr: &coordinator_sql::Expr,
+        catalog: &dyn Catalog,
+        params: &QueryParams,
+    ) -> Result<Option<(Value, DataType)>> {
+        let mut ctx = PlanCtx::new(&self.registry, catalog);
+        ctx.params = params.clone();
+        let bound = crate::bind::bind_typed(&crate::bind::Scope::empty(), &mut ctx, expr)?;
+        if !ctx.subqueries.is_empty() {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "EXECUTE arguments must not contain subqueries",
+            ));
+        }
+        if let Some(value) = bound.value {
+            return Ok(Some((value, bound.ty)));
+        }
+        Ok(None)
+    }
+
+    /**
+     * Validate a `CREATE TRIGGER` statement against `catalog` and target table `td`
+     * using this planner's function registry and statement access policy.
+     */
+    pub fn validate_trigger(
+        &self,
+        catalog: &dyn Catalog,
+        db: DatabaseId,
+        td: &TableDef,
+        create: &coordinator_sql::CreateTrigger,
+        input_resources: Arc<coordinator_functions::TableFunctionBindResources>,
+        access: crate::StatementAccess<'_>,
+    ) -> Result<()> {
+        let mut ctx = PlanCtx::with_access(&self.registry, catalog, input_resources, access);
+        crate::compile::trigger::validate_trigger(&mut ctx, db, td, create)
     }
 }
 
@@ -456,11 +567,18 @@ fn stmt_kind(s: &Statement) -> &'static str {
         Statement::Truncate { .. } => "TRUNCATE TABLE",
         Statement::Update(_) => "UPDATE",
         Statement::Delete(_) => "DELETE",
+        Statement::Merge(_) => "MERGE",
         Statement::CreateTable(_) => "CREATE TABLE",
         Statement::CreateIndex(_) => "CREATE INDEX",
         Statement::CreateView(_) => "CREATE VIEW",
         Statement::CreateDictionary(_) => "CREATE DICTIONARY",
         Statement::CreateFunction(_) => "CREATE FUNCTION",
+        Statement::CreateSequence(_) => "CREATE SEQUENCE",
+        Statement::ChangeSequence(_) => "CHANGE SEQUENCE",
+        Statement::CreateTrigger(_) => "CREATE TRIGGER",
+        Statement::CreateProcedure(_) => "CREATE PROCEDURE",
+        Statement::Call(_) => "CALL",
+        Statement::Do(_) => "DO",
 
         Statement::Drop(_) => "DROP",
         Statement::ChangeTable(_) => "CHANGE TABLE",
@@ -483,5 +601,10 @@ fn stmt_kind(s: &Statement) -> &'static str {
         Statement::Describe(_) => "DESCRIBE",
         Statement::Exists(_) => "EXISTS",
         Statement::Explain(_) => "EXPLAIN",
+        Statement::Prepare { .. } => "PREPARE",
+        Statement::Execute { .. } => "EXECUTE",
+        Statement::Deallocate { .. } => "DEALLOCATE",
+        Statement::CreateMaterializedView(_) => "CREATE MATERIALIZED VIEW",
+        Statement::RefreshMaterializedView(_) => "REFRESH MATERIALIZED VIEW",
     }
 }

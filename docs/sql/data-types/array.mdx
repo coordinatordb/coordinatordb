@@ -1,70 +1,140 @@
 ---
 title: "Array Type"
-description: "Store typed homogeneous arrays and nested multi-dimensional arrays using Array(T)."
+description: "Store ordered, variable-length lists of values of the same type with Array(T)."
 language: en
 navigation:
-  group: "SQL Data Types"
-  order: 114
   label: "Array"
-related:
-  - ../functions/array.mdx
-  - ../functions/lambda.mdx
-  - ./nested.mdx
-  - ../expressions/subcolumns.mdx
 ---
 
 # Array Type
 
-`Array(T)` stores an ordered, variable-length sequence of elements of type `T`. Arrays can hold scalars, `Nullable` elements, tuples, maps, or nested arrays (`Array(Array(T))`) up to the maximum type nesting depth.
+An `Array(T)` column stores an ordered list of values of the same type `T`.
 
-## Syntax and literals
+Each row can have an array of a different length, including an empty array `[]`. Arrays can hold numbers, strings, tuples, maps, or other arrays (`Array(Array(T))`).
 
-The family name `Array` matches case-insensitively. Build array literals with square brackets `[...]` or the `array(...)` function:
+## Creating Arrays
+
+Write an array with square brackets `[...]` or the `array()` function:
 
 ```sql
-CREATE TABLE posts (
-    id UInt64,
-    tags Array(String)
-) ORDER BY id;
-
-INSERT INTO posts VALUES
-    (1, ['sql', 'arrays']),
-    (2, []);
+SELECT [1, 2, 3];
+SELECT array(1, 2, 3);
 ```
 
+Arrays can be nested:
+
 ```sql
-SELECT
-    id,
-    tags[1] AS first_tag,
-    tags.size0 AS tag_count
-FROM posts
-ORDER BY id;
+SELECT [[1, 2], [3, 4]];
+```
+
+Arrays can also store tuples:
+
+```sql
+SELECT [(1, 'a'), (2, 'b')];
+```
+
+## Defining an Array Column
+
+Write `Array(T)` as the column type, where `T` is the type of each item:
+
+```sql
+CREATE TABLE articles (
+    title String,
+    tags Array(String)
+);
+
+INSERT INTO articles VALUES
+    ('SQL Basics', ['sql', 'beginner', 'guide']),
+    ('Fast Queries', ['sql', 'speed']),
+    ('Draft', []);
+```
+
+## Reading Elements
+
+Array indexes start at **1**, so `tags[1]` is the first item. Negative indexes count from the end, so `tags[-1]` is the last item.
+
+```sql
+SELECT title, tags[1] AS first_tag, tags[-1] AS last_tag
+FROM articles
+ORDER BY title;
 ```
 
 ::: sql-output
-| id | first_tag | tag_count |
-| ---: | --- | ---: |
-| 1 | sql | 2 |
-| 2 |  | 0 |
+| title | first_tag | last_tag |
+| --- | --- | --- |
+| Draft | | |
+| Fast Queries | sql | speed |
+| SQL Basics | sql | guide |
 :::
 
-> Array indexing `arr[i]` and `array_element(arr, i)` are 1-based, so `arr[1]` is the first element. Negative indexes count from the end (`arr[-1]` is the last element). An out-of-bounds index returns the element type's default value (`0`, `''`, `NULL`, and so on).
+`array_element(tags, 1)` returns the same value as `tags[1]`.
 
-## Default values, nullability, and empty arrays
+If an index is out of bounds (such as `tags[1]` on an empty array), CoordinatorDB returns the element type's default value. That is `''` for `String`, `0` for numbers, or `NULL` for `Nullable`.
 
-- The default value of an array column is `[]` (empty array).
-- The literal `[]` has type `Array(Nothing)`. When inserted into a typed column or combined with a typed array (for example, in `CASE` or `UNION ALL`), `Array(Nothing)` widens to `Array(T)`.
-- `Array` itself cannot be placed inside `Nullable` (`INVALID_TYPE_DEFINITION`). Make the elements nullable (`Array(Nullable(T))`), or use an empty array `[]` to represent absence.
-- An array literal like `[1, 300, NULL]` infers its element type as the least supertype of all items (`Array(Nullable(UInt16))`). When items share no lossless common supertype (such as `[1, 'a']`), the element type becomes a `Variant` (`Array(Variant(String, UInt8))`).
+Take a slice with `array_slice(array, start, length)`:
 
-## Array subcolumns
+```sql
+SELECT title, array_slice(tags, 1, 2) AS first_two
+FROM articles
+ORDER BY title;
+```
 
-Arrays expose length and element subcolumns via dot notation:
+::: sql-output
+| title | first_two |
+| --- | --- |
+| Draft | `[]` |
+| Fast Queries | `['sql','speed']` |
+| SQL Basics | `['sql','beginner']` |
+:::
 
-- `arr.size0` returns the number of elements in the outermost array (`UInt64`).
-- `matrix.size1` returns the lengths of inner arrays in an `Array(Array(T))` (`Array(UInt64)`). In general, `sizeN` counts the length at nesting depth `N`, zero-based across arrays and maps.
-- Accessing a subcolumn of `T` on `Array(T)` lifts it across every element: `tags.size` on `Array(String)` returns `Array(UInt64)`, and `opt.null` on `Array(Nullable(Int64))` returns `Array(UInt8)`.
+Get the number of items with `length()`:
 
-## Comparisons and functions
+```sql
+SELECT title, length(tags) AS tag_count
+FROM articles
+ORDER BY title;
+```
 
-Arrays compare lexicographically element by element when their element types are comparable. Use `array_map`, `array_filter`, `array_fold`, `array_distinct`, `array_sort`, `array_contains`, `array_slice`, `array_concat`, `array_intersect`, and `array_expand_rows` to transform arrays.
+::: sql-output
+| title | tag_count |
+| --- | ---: |
+| Draft | 0 |
+| Fast Queries | 2 |
+| SQL Basics | 3 |
+:::
+
+## Empty Arrays and NULL
+
+- The default value of an `Array` column is `[]`.
+- An `Array` column cannot be wrapped in `Nullable` (`Nullable(Array(Int32))` is an error). Use `[]` for an empty list, or make the items nullable instead:
+
+```sql
+CREATE TABLE results (id UInt64, scores Array(Nullable(Int32)));
+INSERT INTO results VALUES (1, [10, NULL, 30]);
+```
+
+## Functions
+
+CoordinatorDB has built-in functions for checking, sorting, combining, and filtering arrays:
+
+```sql
+SELECT array_contains(['sql', 'speed'], 'sql');   -- 1
+SELECT array_sort([3, 1, 2]);                     -- [1,2,3]
+SELECT array_concat([1, 2], [3, 4]);              -- [1,2,3,4]
+SELECT array_distinct([1, 2, 2, 3]);              -- [1,2,3]
+SELECT array_filter(x -> x > 2, [1, 2, 3, 4]);    -- [3,4]
+```
+
+See [Array Functions](../functions/array.mdx) for the full list.
+
+## Ordering
+
+Arrays are compared item by item from left to right. A shorter array comes before a longer one with the same start, and `NULL` items sort last:
+
+```text
+[]  <  [1]  <  [1, 1]  <  [1, 2]  <  [1, NULL]
+```
+
+## See Also
+
+- [Array Functions](../functions/array.mdx) for transforming arrays

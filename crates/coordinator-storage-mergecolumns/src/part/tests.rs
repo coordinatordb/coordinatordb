@@ -507,7 +507,13 @@ fn address_projection_requires_local_key_ranges() {
                 high: bound,
             }],
         };
-        let chosen = super::projection::addresses(&reader, &def, &[1], &[request], &[0..8]);
+        let chosen = super::projection::addresses(
+            &reader,
+            &def,
+            &[1],
+            &[request],
+            std::slice::from_ref(&(0..8)),
+        );
         if clustered {
             let (id, rows) = chosen.unwrap();
             assert_eq!(id, 1);

@@ -375,6 +375,7 @@ pub(crate) fn subquery_holder(def: &TableDef, db: DatabaseId) -> PlanNode {
         table: def.name.clone(),
         db,
         column_count: def.columns.len(),
+        include_row_locator: false,
     })
 }
 

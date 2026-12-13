@@ -1,0 +1,81 @@
+---
+title: "Quickstart"
+description: "Start a CoordinatorDB server, create a table, add a few rows, and run your first query."
+language: en
+navigation:
+  label: "Quickstart"
+---
+
+# Quickstart
+
+Start a server, create a table, add a few rows, and run your first query.
+
+## Install CoordinatorDB
+
+Follow the [installation instructions](./installation.mdx) for your platform.
+
+## Start the Server
+
+In your terminal, run:
+
+```bash
+coordinator-db serve --path ./my-db
+```
+
+This creates a folder called `my-db` where your data is saved. Leave this terminal open.
+
+## Connect
+
+Open a second terminal and run:
+
+```bash
+coordinator-db client
+```
+
+You see the `default>` prompt. Type the queries below and press `Enter` after each one.
+
+## Create a Table
+
+```sql
+CREATE TABLE fruits (name String, price Float64);
+```
+
+## Add Rows
+
+```sql
+INSERT INTO fruits VALUES ('apple', 1.2), ('banana', 0.5), ('cherry', 3.0);
+```
+
+## Run a Query
+
+```sql
+SELECT * FROM fruits;
+```
+
+::: sql-output
+| name | price |
+| --- | ---: |
+| apple | 1.2 |
+| banana | 0.5 |
+| cherry | 3 |
+:::
+
+Find the fruits that cost more than 1:
+
+```sql
+SELECT name, price FROM fruits WHERE price > 1;
+```
+
+::: sql-output
+| name | price |
+| --- | ---: |
+| apple | 1.2 |
+| cherry | 3 |
+:::
+
+Enter `exit` to close the client. Your table stays in `my-db`.
+
+## Next Steps
+
+- [SQL introduction](./sql/introduction.mdx) to learn more queries
+- [How-to Guides](./guides/overview.mdx) for specific tasks

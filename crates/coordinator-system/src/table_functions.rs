@@ -53,17 +53,23 @@ impl SystemTable for TableFunctions {
 
     fn objects<'c>(
         &self,
-        _ctx: &dyn SystemContext<'c>,
+        ctx: &dyn SystemContext<'c>,
         filter: &SystemFilter,
     ) -> Result<Vec<Object<'c>>> {
-        Ok(FUNCTION_NAMES
+        let mut out: Vec<Object<'c>> = FUNCTION_NAMES
             .iter()
             .filter(|function| {
                 function.kind == FunctionKind::Table
                     && filter.allows(NAME, function.name.as_bytes())
             })
             .map(Object::Function)
-            .collect())
+            .collect();
+        for function in ctx.catalog().user_functions()? {
+            if function.is_table() && filter.allows(NAME, function.name.as_bytes()) {
+                out.push(Object::UserFunction(function));
+            }
+        }
+        Ok(out)
     }
 
     fn rows<'c>(
@@ -73,14 +79,23 @@ impl SystemTable for TableFunctions {
         need: &Need,
         out: &mut Vec<Row>,
     ) -> Result<()> {
-        let Object::Function(function) = object else {
-            return Ok(());
-        };
-        let mut row = Cells::new(need);
-        row.put(|| string(function.name))
-            .put(|| string(function.documentation.description))
-            .put(|| flag(function.allow_readonly));
-        out.push(row.finish());
+        match object {
+            Object::Function(function) => {
+                let mut row = Cells::new(need);
+                row.put(|| string(function.name))
+                    .put(|| string(function.documentation.description))
+                    .put(|| flag(function.allow_readonly));
+                out.push(row.finish());
+            }
+            Object::UserFunction(function) => {
+                let mut row = Cells::new(need);
+                row.put(|| string(&function.name))
+                    .put(|| string("SQL user-defined table function."))
+                    .put(|| flag(true));
+                out.push(row.finish());
+            }
+            _ => {}
+        }
         Ok(())
     }
 }

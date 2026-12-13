@@ -267,7 +267,7 @@ impl IntervalRound {
                 align_days(&parts, unit, count, origin_parts.as_ref()).clamp(0, i64::from(u16::MAX))
             }
             DataType::DateTime(_) => {
-                let local = align_seconds(&parts, unit, count, &zone, origin_parts.as_ref());
+                let local = align_seconds(&parts, unit, count, zone, origin_parts.as_ref());
                 zone.local_to_utc(local).clamp(0, i64::from(u32::MAX))
             }
             DataType::DateTime64(_, _)
@@ -279,7 +279,7 @@ impl IntervalRound {
                             | IntervalKind::Millisecond
                     ) =>
             {
-                let local = align_seconds(&parts, unit, count, &zone, origin_parts.as_ref());
+                let local = align_seconds(&parts, unit, count, zone, origin_parts.as_ref());
                 zone.local_to_utc(local).clamp(0, i64::from(u32::MAX))
             }
             DataType::DateTime64(precision, _) => {
@@ -321,7 +321,7 @@ impl IntervalRound {
                         aligned.rem_euclid(nanos_per_second),
                     )
                 } else {
-                    let local = align_seconds(&parts, unit, count, &zone, origin_parts.as_ref());
+                    let local = align_seconds(&parts, unit, count, zone, origin_parts.as_ref());
                     let remainder =
                         origin_nanos.map_or(0, |nanos| nanos.rem_euclid(nanos_per_second));
                     (i128::from(local), remainder)

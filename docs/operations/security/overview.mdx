@@ -1,0 +1,110 @@
+---
+title: "Security Overview"
+description: "Configure authentication with users.xml, RBAC roles, native TCP TLS, and security audit logging."
+language: en
+navigation:
+  label: "Security"
+---
+
+# Security
+
+CoordinatorDB secures access through `users.xml` authentication and roles, native TCP TLS encryption, loopback-only HTTP binding, and optional JSON Lines audit logging.
+
+## Authentication (`users.xml`)
+
+Both native TCP and HTTP clients authenticate against one shared `users.xml` file (placed next to `config.xml` or configured via `<security><users_file>`).
+
+- Without `users.xml` (or with an empty `<users/>`), the server runs in **anonymous mode** (`default` user with empty password and full access).
+- Once `users.xml` defines at least one user, every connection and HTTP request (except `/ping` and `OPTIONS /`) requires valid credentials.
+- Passwords are stored only as 64-character lowercase SHA-256 hex digests:
+
+```bash
+printf '%s' 'strong-random-password' | shasum -a 256
+```
+
+## Roles and Privileges (RBAC)
+
+Users are **fail-closed by default**: a user without `<admin>true</admin>` or assigned `<roles>` has no privileges.
+
+```xml
+<coordinator>
+  <roles>
+    <role>
+      <name>reader</name>
+      <select>
+        <table>default.events</table>
+        <table>analytics.*</table>
+      </select>
+    </role>
+    <role>
+      <name>writer</name>
+      <select><table>*.*</table></select>
+      <insert><table>default.events</table></insert>
+    </role>
+  </roles>
+
+  <users>
+    <user>
+      <name>admin</name>
+      <password_sha256>9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08</password_sha256>
+      <admin>true</admin>
+    </user>
+    <user>
+      <name>alice</name>
+      <password_sha256>9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08</password_sha256>
+      <roles>
+        <role>reader</role>
+      </roles>
+    </user>
+  </users>
+</coordinator>
+```
+
+| Privilege Tag | Allows |
+| --- | --- |
+| `<select>` | `SELECT` on tables, views, and `<dictionary>` objects |
+| `<insert>` | `INSERT INTO` |
+| `<update>` | `UPDATE` |
+| `<delete>` | `DELETE FROM` and `TRUNCATE TABLE` |
+| `<create>` | `CREATE` DDL (and `RENAME TABLE` target) |
+| `<drop>` | `DROP` DDL |
+| `<change>` | `CHANGE TABLE` (and `RENAME TABLE` source) |
+| `<optimize>` | `OPTIMIZE TABLE` |
+| `<execute>` | `CALL` stored procedures (`<procedure>db.name</procedure>`, `<procedure>db.*</procedure>`, `<procedure>*.*</procedure>`, or `true`/`false`) and anonymous `DO` blocks |
+| `<system>` | `true`/`false`: `SYSTEM`, `KILL MUTATION`, `file()`, `url()`, `filesystem()` |
+
+Restart the server after editing `users.xml`. Invalid XML or unknown tags fail startup immediately with `CONFIGURATION_ERROR`.
+
+## Encrypting Connections (TLS)
+
+### Native TCP TLS
+
+Add `<tls>` under `<native>` in `config.xml`:
+
+```xml
+<coordinator>
+  <native>
+    <host>0.0.0.0</host>
+    <port>24700</port>
+    <tls>
+      <enabled>true</enabled>
+      <certificate>certs/server-cert.pem</certificate>
+      <private_key>certs/server-key.pem</private_key>
+    </tls>
+  </native>
+</coordinator>
+```
+
+Connect from the CLI with `tls=true` (and optional `tls_ca=` for private CAs):
+
+```bash
+coordinator-db client 'coordinatordb://alice@db.example.com:24700/default?tls=true' --ask-password
+```
+
+### HTTP over HTTPS
+
+The HTTP listener binds only to loopback (`127.0.0.1`, `::1`, `localhost`). To expose HTTP or Playground remotely, terminate HTTPS in a reverse proxy — see [Reverse Proxy](../../server/reverse-proxy.mdx).
+
+## Audit Logging
+
+Enable `<security><audit_log>` in `config.xml` to log every login attempt and completed query (without passwords or raw SQL text) as JSON Lines. See [Logging](../logging.mdx).

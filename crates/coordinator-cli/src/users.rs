@@ -427,6 +427,7 @@ fn parse_roles(file: &File<'_, '_>, roles: Node<'_, '_>) -> CliResult<BTreeMap<S
                 "change" => Privilege::Change,
                 "optimize" => Privilege::Optimize,
                 "system" => Privilege::System,
+                "execute" => Privilege::Execute,
                 _ => {
                     return Err(
                         file.invalid(child, format_args!("unknown privilege <{key}> in <role>"))
@@ -475,6 +476,31 @@ fn parse_role_grants(
     }
     if privilege == Privilege::Select {
         return parse_select(file, grant, role);
+    }
+    if privilege == Privilege::Execute {
+        file.no_attributes(grant)?;
+        let has_elements = grant.children().any(|n| n.is_element());
+        if !has_elements {
+            let value = file.value(grant)?;
+            let allowed = parse_bool(file, grant, value)?;
+            return Ok(Grants {
+                all: allowed,
+                ..Grants::default()
+            });
+        }
+        let mut grants = Grants::default();
+        for object in file.elements(grant)? {
+            let tag = object.tag_name().name();
+            if tag != "procedure" && tag != "table" {
+                return Err(file.invalid(
+                    object,
+                    format_args!("expected <procedure> or <table> in <execute> for role {role}"),
+                ));
+            }
+            let (database, name) = parse_target(file, object, role)?;
+            insert_target(&mut grants, database, name, false);
+        }
+        return Ok(grants);
     }
     file.no_attributes(grant)?;
     let mut grants = Grants::default();
@@ -899,6 +925,92 @@ mod tests {
         assert!(!coordinator::SelectAccess::table_allowed(
             &users, "ops", "default", "public"
         ));
+    }
+
+    #[test]
+    fn roles_support_execute_privilege_for_procedures() {
+        let hash = "a".repeat(64);
+        let users = parse_text(&format!(
+            "<coordinator>\
+               <roles>\
+                 <role>\
+                   <name>runner</name>\
+                   <execute>\
+                     <procedure>default.transfer</procedure>\
+                     <procedure>analytics.*</procedure>\
+                   </execute>\
+                 </role>\
+                 <role>\
+                   <name>super_runner</name>\
+                   <execute>true</execute>\
+                 </role>\
+               </roles>\
+               <users>\
+                 <user><name>alice</name><password_sha256>{hash}</password_sha256><roles><role>runner</role></roles></user>\
+                 <user><name>bob</name><password_sha256>{hash}</password_sha256><roles><role>super_runner</role></roles></user>\
+               </users>\
+             </coordinator>"
+        ))
+        .unwrap();
+
+        assert!(coordinator::SelectAccess::statement_allowed(
+            &users,
+            "alice",
+            Privilege::Execute,
+            "default",
+            "transfer"
+        ));
+        assert!(!coordinator::SelectAccess::statement_allowed(
+            &users,
+            "alice",
+            Privilege::Execute,
+            "default",
+            "other"
+        ));
+        assert!(coordinator::SelectAccess::statement_allowed(
+            &users,
+            "alice",
+            Privilege::Execute,
+            "analytics",
+            "anything"
+        ));
+        assert!(coordinator::SelectAccess::statement_allowed(
+            &users,
+            "alice",
+            Privilege::Execute,
+            "analytics",
+            "*"
+        ));
+        assert!(!coordinator::SelectAccess::statement_allowed(
+            &users,
+            "alice",
+            Privilege::Execute,
+            "default",
+            "*"
+        ));
+        assert!(coordinator::SelectAccess::statement_allowed(
+            &users,
+            "bob",
+            Privilege::Execute,
+            "default",
+            "*"
+        ));
+        assert!(coordinator::SelectAccess::statement_allowed(
+            &users,
+            "bob",
+            Privilege::Execute,
+            "any_db",
+            "any_proc"
+        ));
+
+        let err = parse_text(&format!(
+            "<coordinator>\
+               <roles><role><name>bad</name><execute><view>default.v</view></execute></role></roles>\
+               <users><user><name>u</name><password_sha256>{hash}</password_sha256></user></users>\
+             </coordinator>"
+        ))
+        .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::ConfigurationError);
     }
 
     #[test]

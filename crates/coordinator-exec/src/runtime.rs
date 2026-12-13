@@ -486,6 +486,10 @@ pub struct Runtime {
     spill: Option<Arc<SpillManager>>,
     /** The bounded decoded payload available to an `input(...)` scan in this batch. */
     input_rows: Vec<Row>,
+    /** In-memory captured row blocks for active incremental materialized view triggers. */
+    inserted_batches: HashMap<usize, Arc<Vec<coordinator_columns::Block>>>,
+    /** Current nesting depth of executing SQL triggers (`<= MAX_TRIGGER_DEPTH`). */
+    trigger_depth: usize,
     /** The server connection registry exposed through `system.client_connections`, if any. */
     connections: Option<Arc<dyn ConnectionSource>>,
     /** The server cluster topology source exposed through `system.nodes`, if any. */
@@ -494,6 +498,8 @@ pub struct Runtime {
     replication: Option<Arc<dyn coordinator_system::ReplicationSource>>,
     /** The active-transaction source exposed through `system.transactions`, if any. */
     transactions: Option<Arc<dyn coordinator_system::TransactionSource>>,
+    /** The materialized-view refresh source exposed through `system.materialized_view_refreshes`, if any. */
+    mv_refreshes: Option<Arc<dyn coordinator_system::MvRefreshSource>>,
     /** The running-query registry exposed through `system.running_queries`. */
     processes: Arc<ProcessList>,
     /** The current statement's registration, kept across streaming batches when needed. */
@@ -516,6 +522,18 @@ pub struct Runtime {
      * to rows belonging to that authenticated user (preventing cross-user disclosure).
      */
     system_user_scope: Option<String>,
+    /** Backing FileStore for persistent sequence state (`store/<3hex>/<uuid>/state.bin`). */
+    sequence_files: Option<Arc<dyn coordinator_files::FileStore>>,
+    /** Shared server-wide persistent sequence counter store. */
+    sequence_store: Option<Arc<coordinator_catalog::SequenceStateStore>>,
+    /** Session-local in-memory counter store for `TEMPORARY` sequences. */
+    temp_sequence_store: Arc<coordinator_catalog::SequenceStateStore>,
+    /** Most recent `nextval` value per sequence UUID in this session (`currval`). */
+    session_sequence_values: HashMap<u128, Value>,
+    /** Most recent `nextval` value across any sequence in this session (`lastval`). */
+    session_last_sequence: Option<Value>,
+    /** Whether persistent sequence mutations (`nextval`/`setval`) are currently blocked (`READ ONLY` tx or replica). */
+    sequence_writes_blocked: bool,
 }
 
 impl Runtime {
@@ -542,10 +560,13 @@ impl Runtime {
             spill_root: None,
             spill: None,
             input_rows: Vec::new(),
+            inserted_batches: HashMap::new(),
+            trigger_depth: 0,
             connections: None,
             nodes: None,
             replication: None,
             transactions: None,
+            mv_refreshes: None,
             processes: ProcessList::global(),
             process_guard: None,
             process: None,
@@ -556,7 +577,67 @@ impl Runtime {
             cancellation: QueryCancellation::default(),
             table_function_resources: None,
             system_user_scope: None,
+            sequence_files: None,
+            sequence_store: None,
+            temp_sequence_store: coordinator_catalog::SequenceStateStore::new_in_memory(),
+            session_sequence_values: HashMap::new(),
+            session_last_sequence: None,
+            sequence_writes_blocked: false,
         }
+    }
+
+    /** Attach the shared persistent [`FileStore`] and its [`SequenceStateStore`] to this runtime. */
+    pub fn set_sequence_files(&mut self, files: Arc<dyn coordinator_files::FileStore>) {
+        self.sequence_store = Some(coordinator_catalog::SequenceStateStore::of(&*files));
+        self.sequence_files = Some(files);
+    }
+
+    /** Backing [`FileStore`] for persistent sequences, if configured. */
+    pub fn sequence_files(&self) -> Option<&Arc<dyn coordinator_files::FileStore>> {
+        self.sequence_files.as_ref()
+    }
+
+    /** Shared persistent [`SequenceStateStore`], if configured. */
+    pub fn sequence_store(&self) -> Option<&Arc<coordinator_catalog::SequenceStateStore>> {
+        self.sequence_store.as_ref()
+    }
+
+    /** Session-local in-memory [`SequenceStateStore`] for `TEMPORARY` sequences. */
+    pub fn temp_sequence_store(&self) -> &Arc<coordinator_catalog::SequenceStateStore> {
+        &self.temp_sequence_store
+    }
+
+    /** Enable or disable blocking of persistent sequence advances (`READ ONLY` tx or replica). */
+    pub fn set_sequence_writes_blocked(&mut self, blocked: bool) {
+        self.sequence_writes_blocked = blocked;
+    }
+
+    /** Whether persistent sequence advances are currently blocked. */
+    pub fn sequence_writes_blocked(&self) -> bool {
+        self.sequence_writes_blocked
+    }
+
+    /** Record the most recent `nextval` value returned for sequence `uuid` in this session. */
+    pub fn record_sequence_value(&mut self, uuid: u128, value: Value) {
+        self.session_sequence_values.insert(uuid, value.clone());
+        self.session_last_sequence = Some(value);
+    }
+
+    /** Look up the session's `currval` for sequence `uuid`. */
+    pub fn session_sequence_value(&self, uuid: u128) -> Option<&Value> {
+        self.session_sequence_values.get(&uuid)
+    }
+
+    /** Look up the session's `lastval`. */
+    pub fn session_last_sequence(&self) -> Option<&Value> {
+        self.session_last_sequence.as_ref()
+    }
+
+    /** Clear all session-local sequence state (`currval`, `lastval`, and temporary counters). */
+    pub fn reset_sequence_session(&mut self) {
+        self.session_sequence_values.clear();
+        self.session_last_sequence = None;
+        self.temp_sequence_store.clear();
     }
 
     /** Expose `source` through `system.client_connections`; `None` leaves the table empty. */
@@ -603,6 +684,19 @@ impl Runtime {
         source: Option<Arc<dyn coordinator_system::TransactionSource>>,
     ) {
         self.transactions = source;
+    }
+
+    /** Expose `source` through `system.materialized_view_refreshes`; `None` leaves the table empty. */
+    pub fn set_mv_refresh_source(
+        &mut self,
+        source: Option<Arc<dyn coordinator_system::MvRefreshSource>>,
+    ) {
+        self.mv_refreshes = source;
+    }
+
+    /** The materialized-view refresh source, borrowed for one system-table context. */
+    pub(crate) fn mv_refresh_source(&self) -> Option<&dyn coordinator_system::MvRefreshSource> {
+        self.mv_refreshes.as_deref()
     }
 
     /** The active-transaction source, borrowed for one system-table context. */
@@ -775,6 +869,8 @@ impl Runtime {
         self.deadline = None;
         self.spill = None;
         self.input_rows.clear();
+        self.inserted_batches.clear();
+        self.trigger_depth = 0;
         self.table_function_resources = None;
         self.system_user_scope = None;
     }
@@ -825,6 +921,62 @@ impl Runtime {
     /** Clone one row of the current input batch for its streaming scan. */
     pub(crate) fn input_row(&self, index: usize) -> Option<Row> {
         self.input_rows.get(index).cloned()
+    }
+
+    /**
+     * Register captured source blocks for an incremental materialized view delta plan,
+     * returning any previously bound batch for `batch_id` so re-entrant triggers can restore it.
+     */
+    pub(crate) fn set_inserted_batch(
+        &mut self,
+        batch_id: usize,
+        blocks: Arc<Vec<coordinator_columns::Block>>,
+    ) -> Option<Arc<Vec<coordinator_columns::Block>>> {
+        self.inserted_batches.insert(batch_id, blocks)
+    }
+
+    /** Fetch captured source blocks for `PlanNode::InsertedBatch { batch_id }`. */
+    pub(crate) fn inserted_batch(
+        &self,
+        batch_id: usize,
+    ) -> Option<Arc<Vec<coordinator_columns::Block>>> {
+        self.inserted_batches.get(&batch_id).cloned()
+    }
+
+    /** Restore a previously bound batch for `batch_id`, or clear it when `previous` is `None`. */
+    pub(crate) fn restore_inserted_batch(
+        &mut self,
+        batch_id: usize,
+        previous: Option<Arc<Vec<coordinator_columns::Block>>>,
+    ) {
+        if let Some(prev) = previous {
+            self.inserted_batches.insert(batch_id, prev);
+        } else {
+            self.inserted_batches.remove(&batch_id);
+        }
+    }
+
+    /**
+     * Increment the active SQL trigger nesting depth, failing with `TRIGGER_RECURSION_LIMIT`
+     * (`1121`) when `MAX_TRIGGER_DEPTH` (`16`) would be exceeded.
+     */
+    pub(crate) fn enter_trigger(&mut self, trigger_name: &str) -> Result<()> {
+        if self.trigger_depth >= coordinator_plan::MAX_TRIGGER_DEPTH {
+            return Err(Error::new(
+                ErrorCode::TriggerRecursionLimit,
+                format!(
+                    "Trigger {trigger_name} exceeded maximum trigger recursion depth of {}",
+                    coordinator_plan::MAX_TRIGGER_DEPTH
+                ),
+            ));
+        }
+        self.trigger_depth += 1;
+        Ok(())
+    }
+
+    /** Decrement the active SQL trigger nesting depth on exit from a trigger invocation. */
+    pub(crate) fn exit_trigger(&mut self) {
+        self.trigger_depth = self.trigger_depth.saturating_sub(1);
     }
 
     /**
@@ -1337,7 +1489,7 @@ mod tests {
         }
         match rt.cached_subquery(3) {
             Some(CachedSubquery::InRowSet(rows)) => {
-                assert!(rows.contains(&vec![Value::Int64(1), Value::Int64(2)]));
+                assert!(rows.contains(&[Value::Int64(1), Value::Int64(2)]));
             }
             other => panic!("expected InRowSet, got {other:?}"),
         }

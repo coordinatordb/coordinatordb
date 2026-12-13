@@ -2,7 +2,9 @@ use std::cmp::Ordering;
 
 use coordinator_columns::{Column, ColumnView, OffsetsView, RowSelection};
 use coordinator_expr::SortKey;
-use coordinator_types::{NullOrder, Result, Value, compare_bytes, compare_values};
+use coordinator_types::{
+    NullOrder, Result, Value, compare_bytes, compare_values, compare_with_sort_key,
+};
 
 use crate::keys::BlockKey;
 
@@ -280,6 +282,11 @@ pub(crate) fn compare_column_block_keys(
                     bytes,
                     key.collation,
                 ),
+                BlockKey::SortKey(sort_key) => compare_with_sort_key(
+                    column.as_bytes(row).unwrap_or_default(),
+                    sort_key,
+                    key.collation,
+                ),
                 BlockKey::Value(value) => {
                     compare_values(&key.ty, &column.value(row)?, value, nulls, key.collation)
                 }
@@ -329,6 +336,9 @@ pub(crate) fn compare_dense_block_keys(
             }
             (KeySlice::String { ends, bytes, start }, BlockKey::String(other)) => {
                 compare_bytes(string_row(*ends, bytes, start + row), other, key.collation)
+            }
+            (KeySlice::String { ends, bytes, start }, BlockKey::SortKey(other)) => {
+                compare_with_sort_key(string_row(*ends, bytes, start + row), other, key.collation)
             }
             _ => return None,
         };

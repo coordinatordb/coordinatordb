@@ -1,190 +1,115 @@
 ---
 title: "Array Functions"
-description: "Construct, slice, inspect, transform, sort, and expand arrays including array_expand_rows."
+description: "Create, slice, search, sort, transform, and expand Array values."
 language: en
 navigation:
-  group: "SQL Functions"
-  order: 143
   label: "Array"
-related:
-  - ../data-types/array.mdx
-  - ../data-types/nested.mdx
-  - ./lambda.mdx
-  - ./tuple.mdx
-  - ./string.mdx
 ---
 
 # Array Functions
 
-Array functions create, index, slice, compare, transform, summarize, and unfold `Array(T)` values. Array indexes in CoordinatorDB are 1-based, and negative indexes count backward from the end of the array.
+Functions for working with [`Array(T)`](../data-types/array.mdx) values.
 
-## Quick examples
+Array indexes start at **1**, and negative indexes count from the end (`-1` is the last item). All functions below are case-sensitive except `length` and `array_shuffle`.
+
+## Creating and Changing Arrays
+
+| Function | Description | Example | Result |
+| --- | --- | --- | --- |
+| `array(x, ...)` | Creates an array (same as `[x, ...]`). | `array(1, 2, 3)` | `[1,2,3]` |
+| `array_element(arr, n)` | Returns item `n` (same as `arr[n]`). | `array_element([10, 20, 30], -1)` | `30` |
+| `array_concat(arr1, ...)` | Joins two or more arrays together. | `array_concat([1, 2], [3, 4])` | `[1,2,3,4]` |
+| `array_append(arr, x)` | Adds `x` to the end. | `array_append([1, 2], 3)` | `[1,2,3]` |
+| `array_prepend(arr, x)` | Adds `x` to the start. | `array_prepend([2, 3], 1)` | `[1,2,3]` |
+| `array_remove_first(arr)` | Removes the first item. | `array_remove_first([1, 2, 3])` | `[2,3]` |
+| `array_remove_last(arr)` | Removes the last item. | `array_remove_last([1, 2, 3])` | `[1,2]` |
+| `array_remove(arr, x)` | Removes every item equal to `x`. | `array_remove([1, 2, 2, 3], 2)` | `[1,3]` |
+| `array_resize(arr, n[, fill])` | Cuts or pads the array to length `n`. | `array_resize([1, 2], 4, 0)` | `[1,2,0,0]` |
+| `array_slice(arr, start[, len])` | Returns a slice starting at `start` of up to `len` items. | `array_slice([10, 20, 30, 40], 2, 2)` | `[20,30]` |
+| `array_reverse(arr)` | Reverses the order of items. | `array_reverse([1, 2, 3])` | `[3,2,1]` |
+| `array_shuffle(arr[, seed])` | Randomly shuffles items (case-insensitive). | `array_shuffle([1, 2, 3], 42)` | `[3,2,1]` |
+| `array_indices(arr)` | Returns `[1, 2, ..., length(arr)]`. | `array_indices(['a', 'b', 'c'])` | `[1,2,3]` |
+| `array_zip(arr1, ...)` | Pairs items from equal-length arrays into tuples. | `array_zip(['a', 'b'], [1, 2])` | `[('a',1),('b',2)]` |
+| `array_join_to_string(arr[, sep])` | Joins items into a string with `sep` (default `''`). | `array_join_to_string(['a', 'b', 'c'], ', ')` | `'a, b, c'` |
+
+## Inspecting and Searching
+
+| Function | Description | Example | Result |
+| --- | --- | --- | --- |
+| `length(arr)` | Number of items (case-insensitive). | `length([10, 20, 30])` | `3` |
+| `is_empty(arr)` | Returns `1` if the array has no items, else `0`. | `is_empty([])` | `1` |
+| `is_not_empty(arr)` | Returns `1` if the array has at least one item, else `0`. | `is_not_empty([1])` | `1` |
+| `array_index_of(arr, x)` | Position of the first `x`, or `0` if not found. | `array_index_of(['a', 'b', 'c'], 'b')` | `2` |
+| `array_count_equal(arr, x)` | Counts how many items equal `x`. | `array_count_equal([1, 2, 2, 3], 2)` | `2` |
+| `array_count_distinct(arr, ...)` | Counts unique items. | `array_count_distinct([1, 2, 2, 3])` | `3` |
+| `array_contains(arr, x)` | Returns `1` if `x` is in `arr`, else `0`. | `array_contains([1, 2, 3], 2)` | `1` |
+| `array_contains_all(arr, sub)` | Returns `1` if every item of `sub` is in `arr`. | `array_contains_all([1, 2, 3], [1, 3])` | `1` |
+| `array_contains_any(arr1, arr2)` | Returns `1` if the arrays share at least one item. | `array_contains_any([1, 2], [2, 3])` | `1` |
+| `array_contains_sequence(arr, seq)` | Returns `1` if `seq` appears in order inside `arr`. | `array_contains_sequence([1, 2, 3, 4], [2, 3])` | `1` |
+
+## Set Operations
+
+| Function | Description | Example | Result |
+| --- | --- | --- | --- |
+| `array_distinct(arr)` | Removes duplicate items. | `array_distinct([1, 2, 2, 3])` | `[1,2,3]` |
+| `array_intersect(arr1, ...)` | Unique items present in all arrays. | `array_intersect([1, 2, 3], [2, 3, 4])` | `[2,3]` |
+| `array_union(arr1, arr2, ...)` | Unique items present in any array. | `array_union([1, 2], [2, 3])` | `[1,2,3]` |
+| `array_except(arr, exclude)` | Items from `arr` that are not in `exclude`. | `array_except([1, 2, 3], [2])` | `[1,3]` |
+
+## Sorting and Math
+
+All functions in this table except `array_adjacent_differences` also accept an optional lambda as the first argument to transform or pick sort keys.
+
+| Function | Description | Example | Result |
+| --- | --- | --- | --- |
+| `array_sort([fn,] arr)` | Sorts items from smallest to largest. | `array_sort([3, 1, 2])` | `[1,2,3]` |
+| `array_sort_descending([fn,] arr)` | Sorts items from largest to smallest. | `array_sort_descending([3, 1, 2])` | `[3,2,1]` |
+| `array_min([fn,] arr)` | Smallest item. | `array_min([10, 20, 30])` | `10` |
+| `array_max([fn,] arr)` | Largest item. | `array_max([10, 20, 30])` | `30` |
+| `array_sum([fn,] arr)` | Sum of items. | `array_sum([10, 20, 30])` | `60` |
+| `array_avg([fn,] arr)` | Average of items. | `array_avg([10, 20, 30])` | `20` |
+| `array_product([fn,] arr)` | Product of items. | `array_product([2, 3, 4])` | `24` |
+| `array_cumulative_sum([fn,] arr)` | Running total at each position. | `array_cumulative_sum([1, 2, 3])` | `[1,3,6]` |
+| `array_adjacent_differences(arr)` | Difference between each item and the previous one. | `array_adjacent_differences([10, 15, 22])` | `[0,5,7]` |
+
+## Lambda Functions
+
+These functions take an arrow lambda (`x -> expr`) as their first argument. See [Lambda Functions](./lambda.mdx) for details.
+
+| Function | Description | Example | Result |
+| --- | --- | --- | --- |
+| `array_map(fn, arr, ...)` | Applies `fn` to every item. | `array_map(x -> x * 2, [1, 2, 3])` | `[2,4,6]` |
+| `array_filter(fn, arr, ...)` | Keeps items where `fn` is true. | `array_filter(x -> x > 2, [1, 2, 3, 4])` | `[3,4]` |
+| `array_fold(fn, arr, init)` | Reduces the array to one value starting at `init`. | `array_fold((acc, x) -> acc + x, [1, 2, 3], to_int64(0))` | `6` |
+| `array_count(fn, arr, ...)` | Counts items where `fn` is true. | `array_count(x -> x > 2, [1, 2, 3, 4])` | `2` |
+| `array_any(fn, arr, ...)` | Returns `1` if `fn` is true for any item. | `array_any(x -> x > 2, [1, 2, 3])` | `1` |
+| `array_all(fn, arr, ...)` | Returns `1` if `fn` is true for every item. | `array_all(x -> x > 0, [1, 2, 3])` | `1` |
+| `array_first(fn, arr, ...)` | First matching item, or the type's default. | `array_first(x -> x > 2, [1, 2, 3, 4])` | `3` |
+| `array_first_or_null(fn, arr, ...)` | First matching item, or `NULL`. | `array_first_or_null(x -> x > 9, [1, 2, 3])` | `NULL` |
+| `array_first_index(fn, arr, ...)` | Index of the first match, or `0`. | `array_first_index(x -> x > 2, [1, 2, 3, 4])` | `3` |
+| `array_last(fn, arr, ...)` | Last matching item, or the type's default. | `array_last(x -> x > 2, [1, 2, 3, 4])` | `4` |
+| `array_last_or_null(fn, arr, ...)` | Last matching item, or `NULL`. | `array_last_or_null(x -> x > 9, [1, 2, 3])` | `NULL` |
+| `array_last_index(fn, arr, ...)` | Index of the last match, or `0`. | `array_last_index(x -> x > 2, [1, 2, 3, 4])` | `4` |
+
+## Expanding into Rows
+
+`array_expand_rows(arr)` turns each item of an array into its own output row (empty arrays produce no rows):
 
 ```sql
--- Construct, concatenate, slice, and index arrays (1-based)
-SELECT
-    array_concat([1, 2], [3, 4]) AS joined,
-    array_slice([10, 20, 30, 40], 2, 2) AS middle,
-    array_element([10, 20, 30], -1) AS last_elem;
+SELECT array_expand_rows(['a', 'b', 'c']) AS item;
 ```
 
 ::: sql-output
-| joined | middle | last_elem |
-| --- | --- | ---: |
-| `[1,2,3,4]` | `[20,30]` | 30 |
+| item |
+| --- |
+| a |
+| b |
+| c |
 :::
 
-```sql
--- Set operations and deduplication
-SELECT
-    array_distinct([1, 2, 2, 3]) AS uniq_vals,
-    array_intersect([1, 2, 3], [2, 3, 4]) AS common,
-    array_except([1, 2, 3], [2]) AS diff;
-```
+You can also expand arrays in the `FROM` clause with `ARRAY JOIN`.
 
-::: sql-output
-| uniq_vals | common | diff |
-| --- | --- | --- |
-| `[1,2,3]` | `[2,3]` | `[1,3]` |
-:::
+## See Also
 
-```sql
--- Sort, zip, and summarize elements
-SELECT
-    array_sort([3, 1, 2]) AS asc_vals,
-    array_sum([10, 20, 30]) AS total,
-    array_zip(['a', 'b'], [1, 2]) AS pairs;
-```
-
-::: sql-output
-| asc_vals | total | pairs |
-| --- | ---: | --- |
-| `[1,2,3]` | 60 | `[('a',1),('b',2)]` |
-:::
-
-```sql
--- Unfold an array column into multiple rows
-SELECT id, array_expand_rows(tags) AS tag
-FROM VALUES('id UInt32, tags Array(String)', (1, ['sql', 'db']), (2, ['fast']));
-```
-
-::: sql-output
-| id | tag |
-| ---: | --- |
-| 1 | sql |
-| 1 | db |
-| 2 | fast |
-:::
-
-## Construction, access, and reshaping
-
-All functions below are case-sensitive unless marked *(case-insensitive)*.
-
-| Function | Syntax | Description |
-|---|---|---|
-| `array` | `array([x1, x2, ...])` | Creates an array from its arguments (equivalent to `[x1, x2, ...]`). Mixed incompatible types widen to `Variant`. |
-| `array_element` | `array_element(arr, n)` | Returns the 1-based element `n` (equivalent to `arr[n]`). Negative `n` counts from the end; a constant `0` index fails with `INVALID_ARGUMENT`, and other out-of-bounds indexes return the element type's default (`NULL` for `Nullable`). Also indexes `Map` values by key. |
-| `array_concat` | `array_concat(arr1[, arr2, ...])` | Concatenates one or more arrays into a single array. |
-| `array_append` | `array_append(arr, x)` | Appends one element `x` to the end of `arr`. |
-| `array_prepend` | `array_prepend(arr, x)` | Prepends one element `x` to the beginning of `arr`. |
-| `array_remove_first` | `array_remove_first(arr)` | Removes the first element of `arr`. |
-| `array_remove_last` | `array_remove_last(arr)` | Removes the last element of `arr`. |
-| `array_remove` | `array_remove(arr, elem)` | Removes every element equal to `elem` from `arr`. |
-| `array_resize` | `array_resize(arr, size[, extender])` | Resizes `arr` to `size` elements, truncating or padding with `extender` (or the element type's default value). |
-| `array_slice` | `array_slice(arr, offset[, length])` | Returns a slice starting at 1-based `offset` (negative counts from the end) of up to `length` elements. |
-| `array_indices` | `array_indices(arr)` | Returns `[1, 2, ..., length(arr)]` as `Array(UInt32)`. |
-| `array_zip` | `array_zip(arr1[, arr2, ...])` | Combines equal-length arrays positionally into an array of tuples. |
-| `array_join_to_string` | `array_join_to_string(arr[, separator])` | Formats and joins array elements into a `String` using an optional constant `separator` (default `''`). |
-| `nested` | `nested(names, arr1[, arr2, ...])` | Internal helper that zips equal-length arrays into `Array(Tuple(name1 T1, ...))` using a constant `names` array; used internally to read `Nested` columns. |
-
-## Inspection, membership, and set operations
-
-| Function | Syntax | Description |
-|---|---|---|
-| `length` | `length(x)` | *(case-insensitive)* Returns the number of elements in an array or map (or bytes in a string) as `UInt64`. |
-| `is_empty` | `is_empty(x)` | Returns `1` (`UInt8`) if `x` has zero elements (or bytes), otherwise `0`. Accepts `Array`, `Map`, `String`, and `FixedString`. |
-| `is_not_empty` | `is_not_empty(x)` | Returns `1` (`UInt8`) if `x` has at least one element (or byte), otherwise `0`. Accepts `Array`, `Map`, `String`, and `FixedString`. |
-| `array_reverse` | `array_reverse(arr)` | Reverses the order of elements in `arr`. |
-| `array_shuffle` | `array_shuffle(arr[, seed])` | *(case-insensitive)* Returns a randomly shuffled copy of `arr`, with an optional integer seed. Non-deterministic. |
-| `array_index_of` | `array_index_of(arr, x)` | Returns the 1-based index of the first element equal to `x`, or `0` if not found. |
-| `array_count_equal` | `array_count_equal(arr, x)` | Counts elements in `arr` equal to `x`. |
-| `array_count_distinct` | `array_count_distinct(arr1[, arr2, ...])` | Counts distinct elements in one array, or distinct positional tuples across multiple equal-length arrays. |
-| `array_contains` | `array_contains(haystack, needle)` | Returns `1` if `haystack` contains `needle`, otherwise `0`. |
-| `array_contains_all` | `array_contains_all(set, subset)` | Returns `1` if every element of `subset` appears in `set`, otherwise `0`. |
-| `array_contains_any` | `array_contains_any(arr1, arr2)` | Returns `1` if `arr1` and `arr2` share at least one element, otherwise `0`. |
-| `array_contains_sequence` | `array_contains_sequence(arr1, arr2)` | Returns `1` if all elements of `arr2` appear contiguously in `arr1` in the same order, otherwise `0`. |
-| `array_distinct` | `array_distinct(arr)` | Returns an array containing only the distinct elements of `arr`. |
-| `array_intersect` | `array_intersect(arr1[, arr2, ...])` | Returns unique elements present in all input arrays. |
-| `array_union` | `array_union(arr1, arr2[, ...])` | Returns unique elements present in any of the input arrays. |
-| `array_except` | `array_except(source, except)` | Returns elements of `source` not present in `except`, preserving order. |
-| `array_adjacent_differences` | `array_adjacent_differences(arr)` | Returns `[0, arr[2] - arr[1], arr[3] - arr[2], ...]` for numeric arrays. |
-
-## Sorting, summarizing, and higher-order functions
-
-Functions below accept arrow lambdas (`x -> expr`). Functions marked with `[func,]` can also be called directly on a single array without a lambda. See [Lambda and Higher-Order Functions](./lambda.mdx) for multi-array lambda rules and examples.
-
-| Function | Syntax | Description |
-|---|---|---|
-| `array_sort` | `array_sort([func,] arr[, arr2, ...])` | Sorts `arr` in ascending order, or by keys returned by `func`. |
-| `array_sort_descending` | `array_sort_descending([func,] arr[, arr2, ...])` | Sorts `arr` in descending order, or by keys returned by `func`. |
-| `array_cumulative_sum` | `array_cumulative_sum([func,] arr[, arr2, ...])` | Returns running partial sums of elements (or of values mapped by `func`). |
-| `array_min` | `array_min([func,] arr[, arr2, ...])` | Returns the minimum element (or minimum mapped value). |
-| `array_max` | `array_max([func,] arr[, arr2, ...])` | Returns the maximum element (or maximum mapped value). |
-| `array_sum` | `array_sum([func,] arr[, arr2, ...])` | Returns the sum of elements (or of mapped values). |
-| `array_avg` | `array_avg([func,] arr[, arr2, ...])` | Returns the average of elements (or of mapped values). |
-| `array_product` | `array_product([func,] arr[, arr2, ...])` | Returns the product of elements (or of mapped values). |
-| `array_map` | `array_map(func, arr1[, arr2, ...])` | Applies `func` element-wise to one or more equal-length arrays. |
-| `array_filter` | `array_filter(func, arr1[, arr2, ...])` | Keeps elements of `arr1` where `func` returns true. |
-| `array_fold` | `array_fold((acc, x1[, ...]) -> expr, arr1[, ...], init)` | Folds one or more equal-length arrays left-to-right into an accumulator starting at `init`. |
-| `array_count` | `array_count(func, arr1[, arr2, ...])` | Counts elements where `func` returns true. Requires a lambda. |
-| `array_any` | `array_any(func, arr1[, arr2, ...])` | Returns `1` if `func` returns true for at least one element, otherwise `0`. |
-| `array_all` | `array_all(func, arr1[, arr2, ...])` | Returns `1` if `func` returns true for every element, otherwise `0`. |
-| `array_first` | `array_first(func, arr1[, arr2, ...])` | Returns the first element of `arr1` where `func` is true, or the element type's default value. |
-| `array_first_or_null` | `array_first_or_null(func, arr1[, arr2, ...])` | Like `array_first`, returning `NULL` if no element matches. |
-| `array_first_index` | `array_first_index(func, arr1[, arr2, ...])` | Returns the 1-based index of the first matching element, or `0` if none matches. |
-| `array_last` | `array_last(func, arr1[, arr2, ...])` | Returns the last element of `arr1` where `func` is true, or the element type's default value. |
-| `array_last_or_null` | `array_last_or_null(func, arr1[, arr2, ...])` | Like `array_last`, returning `NULL` if no element matches. |
-| `array_last_index` | `array_last_index(func, arr1[, arr2, ...])` | Returns the 1-based index of the last matching element, or `0` if none matches. |
-
-## Row expansion (`array_expand_rows`)
-
-| Function | Syntax | Description |
-|---|---|---|
-| `array_expand_rows` | `array_expand_rows(arr)` | Set-returning function that unfolds each element of `arr` into a separate output row. Empty arrays produce zero rows. |
-
-`array_expand_rows` multiplies rows across the query projection. Calling it multiple times on distinct expressions produces the Cartesian product of those arrays; calling it twice on the exact same expression reuses the same expanded element per row:
-
-```sql
--- Cartesian product of two distinct arrays
-SELECT
-    array_expand_rows(['a', 'b']) AS letter,
-    array_expand_rows([1, 2]) AS num;
-```
-
-::: sql-output
-| letter | num |
-| --- | ---: |
-| a | 1 |
-| a | 2 |
-| b | 1 |
-| b | 2 |
-:::
-
-```sql
--- Expand zipped arrays together without a Cartesian product
-SELECT
-    tuple_element(pair, 1) AS city,
-    tuple_element(pair, 2) AS code
-FROM (
-    SELECT array_expand_rows(array_zip(['Berlin', 'Tokyo'], ['DE', 'JP'])) AS pair
-);
-```
-
-::: sql-output
-| city | code |
-| --- | --- |
-| Berlin | DE |
-| Tokyo | JP |
-:::
-
-You cannot use `array_expand_rows` inside a `JOIN ON` condition that references both sides of a join; expand the array in a subquery before joining instead.
+- [Array Type](../data-types/array.mdx)
+- [Lambda Functions](./lambda.mdx)

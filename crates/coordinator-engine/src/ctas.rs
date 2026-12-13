@@ -31,7 +31,11 @@ impl SqlEngine {
             with: None,
             table: create.name.clone(),
             columns: None,
+            overriding: None,
             source: InsertSource::Select(Box::new(select.clone())),
+            on_conflict: None,
+            replace: false,
+            returning: None,
         }));
         if let Err(error) = self.plan_and_collect(&insert) {
             self.session.abort_statement();

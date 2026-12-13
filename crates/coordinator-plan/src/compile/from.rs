@@ -1,4 +1,7 @@
-use coordinator_catalog::{Catalog, DictionaryDef, TableDef};
+use coordinator_catalog::{
+    Catalog, DictionaryDef, TableDef, UserFunctionDef, UserFunctionKind, UserFunctionParam,
+};
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use coordinator_expr::EvalExpr;
@@ -7,8 +10,10 @@ use coordinator_functions::{
     TableFunctionSourceSpec,
 };
 use coordinator_sql::{
-    BinaryOp, Expr, FromClause, FunctionArgs, JoinConstraint, JoinKind, JoinOperator, JoinTree,
-    QualifiedName, ResultColumn, Select, SelectBody, SelectCore, TableFunctionArg, TableOrSubquery,
+    BinaryOp, Distinct, Expr, FromClause, FunctionArgs, GroupByModifiers, GroupingElement,
+    JoinConstraint, JoinKind, JoinOperator, JoinTree, Literal, NumberLiteral, NumberValue,
+    PivotSpec, QualifiedName, ResultColumn, SampleSize, Select, SelectBody, SelectCore,
+    StarModifiers, TableFunctionArg, TableOrSubquery, UnpivotSpec, format_expr,
 };
 use coordinator_types::{
     CastMode, Caster, Collation, ComparisonOp, DataType, DatabaseId, Error, ErrorCode, Regex,
@@ -20,12 +25,15 @@ use crate::access_path::{
     add_system_keys, conjuncts_of, expand_betweens, plan_table_access, sorting_key_access,
     sorting_key_terms, takes_sorting_key_scan,
 };
-use crate::bind::scope::SynthCol;
+use crate::bind::scope::{LateralCompiled, SynthCol};
 use crate::bind::{
     Coalesced, ResolvedColumn, Scope, Source, bind_condition, bind_expr, bind_typed,
 };
 use crate::colname::output_column_name;
-use crate::plan::{CtePlan, Join, JoinStrategy, JoinType, PlanNode, SetOp, SetOpKind};
+use crate::plan::{
+    CtePlan, Join, JoinStrategy, JoinType, LateralJoin, LateralRight, LateralTableArg, PlanNode,
+    SetOp, SetOpKind, Unpivot, UnpivotItem,
+};
 use crate::plan_ctx::PlanCtx;
 
 fn table_width(source: &Source) -> usize {
@@ -40,7 +48,17 @@ pub fn resolve_from<'a>(
     catalog: &'a dyn Catalog,
     from: &Option<FromClause>,
     base_offset: usize,
+    ctx: Option<&mut PlanCtx>,
+) -> Result<(Vec<Source<'a>>, Vec<Coalesced>)> {
+    resolve_from_scoped(catalog, from, base_offset, ctx, None)
+}
+
+pub(crate) fn resolve_from_scoped<'a>(
+    catalog: &'a dyn Catalog,
+    from: &Option<FromClause>,
+    base_offset: usize,
     mut ctx: Option<&mut PlanCtx>,
+    parent: Option<&Scope>,
 ) -> Result<(Vec<Source<'a>>, Vec<Coalesced>)> {
     let mut sources = Vec::new();
     let mut coalesced = Vec::new();
@@ -50,11 +68,20 @@ pub fn resolve_from<'a>(
             &mut ctx,
             tree,
             base_offset,
+            parent,
             &mut sources,
             &mut coalesced,
         )?;
     }
     Ok((sources, coalesced))
+}
+
+fn is_lateral_source(tos: &TableOrSubquery) -> bool {
+    matches!(
+        tos,
+        TableOrSubquery::Subquery { lateral: true, .. }
+            | TableOrSubquery::TableFunction { lateral: true, .. }
+    )
 }
 
 /** Whether outer joins fill their non-preserved side with NULLs and type defaults. */
@@ -65,11 +92,14 @@ fn resolve_tree<'a>(
     ctx: &mut Option<&mut PlanCtx>,
     tree: &JoinTree,
     base_offset: usize,
+    parent: Option<&Scope>,
     sources: &mut Vec<Source<'a>>,
     coalesced: &mut Vec<Coalesced>,
 ) -> Result<usize> {
     match tree {
-        JoinTree::Table(tos) => resolve_leaf(catalog, ctx, tos, base_offset, sources, coalesced),
+        JoinTree::Table(tos) => {
+            resolve_leaf(catalog, ctx, tos, base_offset, parent, sources, coalesced)
+        }
 
         // a parenthesized sub-join contributing MULTIPLE sources ([`resolve_leaf`]) —
         JoinTree::Join {
@@ -79,13 +109,27 @@ fn resolve_tree<'a>(
             constraint,
         } => {
             let left_start = sources.len();
-            let left_width = resolve_tree(catalog, ctx, left, base_offset, sources, coalesced)?;
+            let left_width =
+                resolve_tree(catalog, ctx, left, base_offset, parent, sources, coalesced)?;
             let right_start = sources.len();
+            if is_lateral_source(right)
+                && (op.natural
+                    || !matches!(
+                        op.kind,
+                        JoinKind::Comma | JoinKind::Cross | JoinKind::Inner | JoinKind::Left
+                    ))
+            {
+                return Err(Error::new(
+                    ErrorCode::InvalidDefinition,
+                    "LATERAL is only supported on CROSS, INNER, LEFT, or comma joins",
+                ));
+            }
             let right_width = resolve_leaf(
                 catalog,
                 ctx,
                 right,
                 base_offset + left_width,
+                parent,
                 sources,
                 coalesced,
             )?;
@@ -103,13 +147,16 @@ fn resolve_tree<'a>(
             // a reference to one of its columns is `Nullable`. Marked after the USING key
             // types above, which are the copies' types before this join extends them.
             let (left_extended, right_extended) = match op.kind {
-                JoinKind::Left => (false, JOIN_FILL_NULLS),
-                JoinKind::Right => (JOIN_FILL_NULLS, false),
+                JoinKind::Left | JoinKind::AsofLeft => (false, JOIN_FILL_NULLS),
+                JoinKind::Right | JoinKind::RightAnti => (JOIN_FILL_NULLS, false),
                 JoinKind::Full => (JOIN_FILL_NULLS, JOIN_FILL_NULLS),
                 JoinKind::Anti => (false, JOIN_FILL_NULLS),
-                JoinKind::Comma | JoinKind::Inner | JoinKind::Cross | JoinKind::Semi => {
-                    (false, false)
-                }
+                JoinKind::Comma
+                | JoinKind::Inner
+                | JoinKind::Cross
+                | JoinKind::Semi
+                | JoinKind::RightSemi
+                | JoinKind::Asof => (false, false),
             };
             let (left_side, right_side) =
                 sources[left_start..].split_at_mut(right_start - left_start);
@@ -147,12 +194,55 @@ fn resolve_leaf<'a>(
     ctx: &mut Option<&mut PlanCtx>,
     tos: &TableOrSubquery,
     base_offset: usize,
+    parent: Option<&Scope>,
     sources: &mut Vec<Source<'a>>,
     coalesced: &mut Vec<Coalesced>,
 ) -> Result<usize> {
     match tos {
         TableOrSubquery::Join(jt) => {
-            resolve_tree(catalog, ctx, jt, base_offset, sources, coalesced)
+            resolve_tree(catalog, ctx, jt, base_offset, parent, sources, coalesced)
+        }
+        TableOrSubquery::Subquery {
+            select,
+            alias,
+            column_aliases,
+            lateral: true,
+        } => {
+            let src = resolve_lateral_subquery(
+                catalog,
+                ctx,
+                select,
+                alias.as_deref(),
+                column_aliases,
+                base_offset,
+                parent,
+                sources,
+                coalesced,
+            )?;
+            let width = table_width(&src);
+            sources.push(src);
+            Ok(width)
+        }
+        TableOrSubquery::TableFunction {
+            name,
+            args,
+            alias,
+            lateral: true,
+        } => {
+            let src = resolve_lateral_table_function(
+                catalog,
+                ctx,
+                name,
+                args,
+                alias.as_deref(),
+                base_offset,
+                parent,
+                sources,
+                coalesced,
+            )?;
+            let width = table_width(&src);
+            sources.push(src);
+            Ok(width)
         }
         _ => {
             let src = resolve_table(catalog, ctx, tos, base_offset)?;
@@ -216,11 +306,12 @@ fn collect_coalesced(
             JoinKind::Full => key_type.make_nullable(),
             _ => key_type.clone(),
         };
+        let collation = crate::bind::scope::combine_collations(left.collation, right.collation)?;
         coalesced.push(Coalesced {
             name: name.clone(),
             left: left.reg,
             right: right.reg,
-            collation: left.collation,
+            collation,
             data_type,
             key_type,
         });
@@ -254,7 +345,11 @@ fn resolve_table<'a>(
     base: usize,
 ) -> Result<Source<'a>> {
     match tos {
-        TableOrSubquery::Table { name, alias } => {
+        TableOrSubquery::Table {
+            name,
+            alias,
+            sample,
+        } => {
             // A common table expression from an enclosing `WITH` shadows a base table of
             // the same name and is matched ONLY by an unqualified reference (a
             // schema-qualified `db.name` is always a real table). It resolves to a
@@ -262,16 +357,22 @@ fn resolve_table<'a>(
             // `CteScan`, or a `RecursiveScan` inside the recursive step) is emitted in
             // Phase 2 by [`build_source_leaf`] from the SAME CTE-scope entry, so both
             // phases agree on the width and the pre-registered id.
-            if name.schema.is_none() {
-                if let Some(cte) = crate::compile::cte::lookup_cte(&name.name) {
-                    if let crate::compile::cte::CteLeaf::Forbidden(op) = cte.leaf {
-                        return Err(crate::compile::cte::recursive_operator_error(
-                            &name.name, op,
-                        ));
-                    }
-                    let exposed_name = alias.clone().unwrap_or_else(|| name.name.clone());
-                    return Ok(Source::derived(exposed_name, cte.columns, base));
+            if name.schema.is_none()
+                && let Some(cte) = crate::compile::cte::lookup_cte(&name.name)
+            {
+                if sample.is_some() {
+                    return Err(Error::new(
+                        ErrorCode::UnsupportedFeature,
+                        "SAMPLE is only supported on base tables with SAMPLE BY",
+                    ));
                 }
+                if let crate::compile::cte::CteLeaf::Forbidden(op) = cte.leaf {
+                    return Err(crate::compile::cte::recursive_operator_error(
+                        &name.name, op,
+                    ));
+                }
+                let exposed_name = alias.clone().unwrap_or_else(|| name.name.clone());
+                return Ok(Source::derived(exposed_name, cte.columns, base));
             }
             let explicit_system = name.schema.as_deref() == Some(coordinator_system::DATABASE);
             let current_system = name.schema.is_none()
@@ -280,6 +381,12 @@ fn resolve_table<'a>(
             if (explicit_system || current_system)
                 && let Some(id) = coordinator_system::lookup(&name.name)
             {
+                if sample.is_some() {
+                    return Err(Error::new(
+                        ErrorCode::UnsupportedFeature,
+                        "SAMPLE is only supported on base tables with SAMPLE BY",
+                    ));
+                }
                 if let Some(ctx) = ctx.as_deref() {
                     ctx.access
                         .check_table(coordinator_system::DATABASE, &name.name)?;
@@ -301,9 +408,94 @@ fn resolve_table<'a>(
                     check_table(ctx, db, table)?;
                 }
                 let exposed_name = alias.clone().unwrap_or_else(|| name.name.clone());
+                if let Some(ctx) = ctx.as_deref_mut()
+                    && !ctx.schema_only
+                    && let Some(ov) = ctx.inserted_batch_override.as_mut()
+                    && !ov.consumed
+                    && ov.table_uuid == table.storage.table_id
+                {
+                    ov.consumed = true;
+                    let batch_id = ov.batch_id;
+                    let types = ov.types.clone();
+                    let columns: Vec<SynthCol> = table
+                        .columns
+                        .iter()
+                        .map(|c| {
+                            let collation = match &c.collation {
+                                Some(locale) => coordinator_collation::intern(locale)?,
+                                None => Collation::Binary,
+                            };
+                            Ok(SynthCol {
+                                name: c.name.clone(),
+                                collation,
+                                data_type: c.data_type.clone(),
+                                hidden: false,
+                                register: None,
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let id = ctx.ctes.len();
+                    ctx.ctes.push(CtePlan::Materialized {
+                        name: exposed_name.clone(),
+                        column_count: columns.len(),
+                        body: PlanNode::InsertedBatch { batch_id, types },
+                    });
+                    return Ok(Source::materialized(exposed_name, columns, base, id));
+                }
                 return Ok(Source::base_table(exposed_name, table, db, base));
             }
-            // Not a CTE and not a base table: a VIEW is expanded inline exactly like a
+            // Materialized view: scan its physical backing table directly (inheriting full
+            // sorting-key pruning, PREWHERE, skipping/vector/text indexes, and parallel scan),
+            // or substitute `PlanNode::InsertedBatch` when chaining incremental MVs.
+            if let Some(mv) = catalog.materialized_view_in(db, &name.name)? {
+                if let Some(ctx) = ctx.as_deref() {
+                    let database = catalog.database_name(db).unwrap_or("");
+                    ctx.access.check_table(database, &mv.name)?;
+                }
+                let target = catalog.table_by_uuid(mv.target_table_uuid).ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::UnknownTable,
+                        format!("Materialized view {} backing table is missing", mv.name),
+                    )
+                })?;
+                let exposed_name = alias.clone().unwrap_or_else(|| name.name.clone());
+                if let Some(ctx) = ctx.as_deref_mut()
+                    && !ctx.schema_only
+                    && let Some(ov) = ctx.inserted_batch_override.as_mut()
+                    && !ov.consumed
+                    && ov.table_uuid == target.storage.table_id
+                {
+                    ov.consumed = true;
+                    let batch_id = ov.batch_id;
+                    let types = ov.types.clone();
+                    let columns: Vec<SynthCol> = target
+                        .columns
+                        .iter()
+                        .map(|c| {
+                            let collation = match &c.collation {
+                                Some(locale) => coordinator_collation::intern(locale)?,
+                                None => Collation::Binary,
+                            };
+                            Ok(SynthCol {
+                                name: c.name.clone(),
+                                collation,
+                                data_type: c.data_type.clone(),
+                                hidden: false,
+                                register: None,
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let id = ctx.ctes.len();
+                    ctx.ctes.push(CtePlan::Materialized {
+                        name: exposed_name.clone(),
+                        column_count: columns.len(),
+                        body: PlanNode::InsertedBatch { batch_id, types },
+                    });
+                    return Ok(Source::materialized(exposed_name, columns, base, id));
+                }
+                return Ok(Source::base_table(exposed_name, target, mv.target_db, base));
+            }
+            // Not a CTE and not a base table or MV: a VIEW is expanded inline exactly like a
             // `FROM (SELECT …)` derived table. Its schema comes from the stored SELECT
             // (Phase 1, here); Phase 2's `build_source_leaf` compiles the SAME SELECT
             // and substitutes its plan, so both phases agree on the width. The view is
@@ -311,7 +503,15 @@ fn resolve_table<'a>(
             // guards against a circular definition rather than recursing forever. `columns`
             // is owned, so the borrowed `view` does not escape into the returned `Source`.
             if let Some(view) = catalog.view_in(db, &name.name)? {
-                if let Some(ctx) = ctx.as_deref() {
+                if sample.is_some() {
+                    return Err(Error::new(
+                        ErrorCode::UnsupportedFeature,
+                        "SAMPLE is only supported on base tables with SAMPLE BY",
+                    ));
+                }
+                if db != DatabaseId::TEMPORARY
+                    && let Some(ctx) = ctx.as_deref()
+                {
                     let database = catalog.database_name(db).unwrap_or("");
                     ctx.access.check_table(database, &view.name)?;
                 }
@@ -344,6 +544,7 @@ fn resolve_table<'a>(
             select,
             alias,
             column_aliases,
+            ..
         } => {
             // An unaliased derived table has no qualifier (empty exposed name); its
             // columns are still visible unqualified.
@@ -377,7 +578,14 @@ fn resolve_table<'a>(
                 Some(_) | None => Source::derived(exposed_name, columns, base),
             })
         }
-        TableOrSubquery::TableFunction { name, args, alias } => {
+        TableOrSubquery::TableFunction {
+            name, args, alias, ..
+        } => {
+            if name.schema.is_none()
+                && let Some(udf) = catalog.user_function(&name.name)?
+            {
+                return resolve_sql_udtf(catalog, ctx, udf, args, alias.as_deref(), base);
+            }
             let bound = match ctx {
                 Some(ctx) => bind_table_function(ctx, name, args)?,
                 None => {
@@ -400,16 +608,755 @@ fn resolve_table<'a>(
                     collation: Collation::Binary,
                     data_type: column.data_type.clone(),
                     hidden: column.hidden,
+                    register: None,
                 })
                 .collect();
             let exposed_name = alias.clone().unwrap_or_else(|| name.name.clone());
             Ok(Source::table_function(exposed_name, columns, base, bound))
         }
+        TableOrSubquery::Pivot {
+            source,
+            spec,
+            alias,
+        } => resolve_pivot(catalog, ctx, source, spec, alias.as_deref(), base),
+        TableOrSubquery::Unpivot {
+            source,
+            spec,
+            alias,
+        } => resolve_unpivot(catalog, ctx, source, spec, alias.as_deref(), base),
         TableOrSubquery::Join(_) => Err(Error::internal(
             "a parenthesized join reached resolve_table; \
              it must be routed through resolve_leaf",
         )),
     }
+}
+
+/** Collect every column name referenced anywhere inside an AST expression (case-folded). */
+fn collect_expr_column_names(expr: &Expr, out: &mut Vec<String>) {
+    match expr {
+        Expr::Column { name, .. } => {
+            if !out
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(name))
+            {
+                out.push(name.clone());
+            }
+        }
+        Expr::Unary { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::IsNull(expr)
+        | Expr::NotNull(expr)
+        | Expr::Element { expr, .. }
+        | Expr::Interval { expr, .. }
+        | Expr::Lambda { body: expr, .. } => collect_expr_column_names(expr, out),
+        Expr::Binary { left, right, .. } => {
+            collect_expr_column_names(left, out);
+            collect_expr_column_names(right, out);
+        }
+        Expr::Subscript { expr, index } => {
+            collect_expr_column_names(expr, out);
+            collect_expr_column_names(index, out);
+        }
+        Expr::Like {
+            lhs, rhs, escape, ..
+        } => {
+            collect_expr_column_names(lhs, out);
+            collect_expr_column_names(rhs, out);
+            if let Some(e) = escape {
+                collect_expr_column_names(e, out);
+            }
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            collect_expr_column_names(expr, out);
+            collect_expr_column_names(low, out);
+            collect_expr_column_names(high, out);
+        }
+        Expr::In { expr, rhs, .. } => {
+            collect_expr_column_names(expr, out);
+            if let coordinator_sql::InRhs::List(items) = rhs {
+                for item in items {
+                    collect_expr_column_names(item, out);
+                }
+            }
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_expr,
+        } => {
+            if let Some(o) = operand {
+                collect_expr_column_names(o, out);
+            }
+            for (w, t) in whens {
+                collect_expr_column_names(w, out);
+                collect_expr_column_names(t, out);
+            }
+            if let Some(e) = else_expr {
+                collect_expr_column_names(e, out);
+            }
+        }
+        Expr::Function {
+            args,
+            order_by,
+            filter,
+            ..
+        } => {
+            if let FunctionArgs::List(items) = args {
+                for item in items {
+                    collect_expr_column_names(item, out);
+                }
+            }
+            for term in order_by {
+                collect_expr_column_names(&term.expr, out);
+            }
+            if let Some(f) = filter {
+                collect_expr_column_names(f, out);
+            }
+        }
+        Expr::Parenthesized(items) | Expr::Array(items) => {
+            for item in items {
+                collect_expr_column_names(item, out);
+            }
+        }
+        Expr::Literal(_)
+        | Expr::Param(_)
+        | Expr::Default
+        | Expr::Exists { .. }
+        | Expr::Subquery(_) => {}
+    }
+}
+
+/** Format a default output column label for one `PIVOT ... IN (...)` value tuple. */
+fn pivot_value_label(values: &[Expr]) -> String {
+    let single_label = |expr: &Expr| -> String {
+        match expr {
+            Expr::Literal(Literal::Text(s)) => s.clone(),
+            Expr::Literal(Literal::Null) => "NULL".to_owned(),
+            Expr::Literal(Literal::True) => "true".to_owned(),
+            Expr::Literal(Literal::False) => "false".to_owned(),
+            Expr::Literal(Literal::Number(n)) => n.text.clone(),
+            other => format_expr(other),
+        }
+    };
+    if let [only] = values {
+        single_label(only)
+    } else {
+        values
+            .iter()
+            .map(single_label)
+            .collect::<Vec<_>>()
+            .join("_")
+    }
+}
+
+/** Resolve the output column names of an arbitrary `TableOrSubquery` without mutating plan state. */
+fn inner_source_column_names(
+    catalog: &dyn Catalog,
+    ctx: &mut Option<&mut PlanCtx>,
+    source: &TableOrSubquery,
+) -> Result<Vec<String>> {
+    let mut inner_sources = Vec::new();
+    let mut inner_coalesced = Vec::new();
+    if let Some(plan_ctx) = ctx.as_deref_mut() {
+        let prev_schema_only = plan_ctx.schema_only;
+        plan_ctx.schema_only = true;
+        let res = resolve_leaf(
+            catalog,
+            &mut Some(plan_ctx),
+            source,
+            0,
+            None,
+            &mut inner_sources,
+            &mut inner_coalesced,
+        );
+        plan_ctx.schema_only = prev_schema_only;
+        res?;
+    } else {
+        resolve_leaf(
+            catalog,
+            &mut None,
+            source,
+            0,
+            None,
+            &mut inner_sources,
+            &mut inner_coalesced,
+        )?;
+    }
+    let scope = Scope {
+        sources: &inner_sources,
+        coalesced: &inner_coalesced,
+        parent: None,
+        grouping: None,
+        saw_correlated: None,
+        correlated_cols: None,
+        nondeterministic: None,
+        windowing: None,
+        set_returning: None,
+        udf_frame: None,
+    };
+    Ok(scope
+        .expand_star(None)?
+        .into_iter()
+        .map(|(_, name)| name)
+        .collect())
+}
+
+/**
+ * Resolve `source PIVOT (...) [[AS] alias]` by rewriting it into a grouped `SELECT`
+ * whose aggregates carry `FILTER (WHERE ...)` clauses, then compiling it as an inline
+ * derived table.
+ */
+fn resolve_pivot<'a>(
+    catalog: &'a dyn Catalog,
+    ctx: &mut Option<&mut PlanCtx>,
+    source: &TableOrSubquery,
+    spec: &PivotSpec,
+    alias: Option<&str>,
+    base: usize,
+) -> Result<Source<'a>> {
+    let inner_cols = inner_source_column_names(catalog, ctx, source)?;
+    for (i, col) in spec.for_columns.iter().enumerate() {
+        if spec.for_columns[..i]
+            .iter()
+            .any(|prev| prev.eq_ignore_ascii_case(col))
+        {
+            return Err(Error::new(
+                ErrorCode::DuplicateColumn,
+                format!("duplicate column '{col}' in PIVOT FOR"),
+            ));
+        }
+        if !inner_cols.iter().any(|c| c.eq_ignore_ascii_case(col)) {
+            return Err(Error::new(
+                ErrorCode::UnknownColumn,
+                format!("unknown column '{col}' in PIVOT FOR"),
+            ));
+        }
+    }
+    let mut consumed_cols: Vec<String> = spec.for_columns.clone();
+    let registry_ref = ctx.as_deref().map(|c| c.registry);
+    for agg in &spec.aggregates {
+        let Expr::Function {
+            name, args, over, ..
+        } = &agg.expr
+        else {
+            return Err(Error::new(
+                ErrorCode::FunctionMisuse,
+                "PIVOT requires aggregate function calls",
+            ));
+        };
+        if over.is_some() {
+            return Err(Error::new(
+                ErrorCode::FunctionMisuse,
+                "window functions are not allowed in PIVOT",
+            ));
+        }
+        if let Some(reg) = registry_ref
+            && !crate::bind::function_is_aggregate_in_catalog(reg, catalog, name, args, false)
+        {
+            return Err(Error::new(
+                ErrorCode::FunctionMisuse,
+                format!("'{name}' is not an aggregate function in PIVOT"),
+            ));
+        }
+        collect_expr_column_names(&agg.expr, &mut consumed_cols);
+    }
+    for val in &spec.values {
+        if val.values.len() != spec.for_columns.len() {
+            return Err(Error::new(
+                ErrorCode::ColumnCountMismatch,
+                format!(
+                    "PIVOT IN entry has {} value(s), expected {}",
+                    val.values.len(),
+                    spec.for_columns.len()
+                ),
+            ));
+        }
+    }
+
+    let group_cols: Vec<String> = inner_cols
+        .iter()
+        .filter(|col| !consumed_cols.iter().any(|c| c.eq_ignore_ascii_case(col)))
+        .cloned()
+        .collect();
+
+    let mut select_cols: Vec<ResultColumn> = Vec::new();
+    let mut out_names: Vec<String> = Vec::new();
+    for g in &group_cols {
+        select_cols.push(ResultColumn::Expr {
+            expr: Expr::Column {
+                schema: None,
+                table: None,
+                name: g.clone(),
+            },
+            alias: Some(g.clone()),
+        });
+        out_names.push(g.clone());
+    }
+    for val in &spec.values {
+        let val_label = val
+            .alias
+            .clone()
+            .unwrap_or_else(|| pivot_value_label(&val.values));
+        let mut cond: Option<Expr> = None;
+        for (for_col, v_expr) in spec.for_columns.iter().zip(&val.values) {
+            let col_expr = Expr::Column {
+                schema: None,
+                table: None,
+                name: for_col.clone(),
+            };
+            let eq = if matches!(v_expr, Expr::Literal(Literal::Null)) {
+                Expr::IsNull(Box::new(col_expr))
+            } else {
+                Expr::Binary {
+                    op: BinaryOp::Eq,
+                    left: Box::new(col_expr),
+                    right: Box::new(v_expr.clone()),
+                }
+            };
+            cond = Some(match cond {
+                Some(prev) => Expr::Binary {
+                    op: BinaryOp::And,
+                    left: Box::new(prev),
+                    right: Box::new(eq),
+                },
+                None => eq,
+            });
+        }
+        let filter_cond = cond.expect("PIVOT FOR has at least one column");
+        for agg in &spec.aggregates {
+            let out_name = if spec.aggregates.len() == 1 && agg.alias.is_none() {
+                val_label.clone()
+            } else {
+                let agg_label = agg.alias.clone().unwrap_or_else(|| format_expr(&agg.expr));
+                format!("{val_label}_{agg_label}")
+            };
+            if out_names
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&out_name))
+            {
+                return Err(Error::new(
+                    ErrorCode::DuplicateColumn,
+                    format!("duplicate output column '{out_name}' in PIVOT"),
+                ));
+            }
+            let mut filtered_expr = agg.expr.clone();
+            if let Expr::Function { filter, .. } = &mut filtered_expr {
+                *filter = Some(Box::new(match filter.take() {
+                    Some(existing) => Expr::Binary {
+                        op: BinaryOp::And,
+                        left: existing,
+                        right: Box::new(filter_cond.clone()),
+                    },
+                    None => filter_cond.clone(),
+                }));
+            }
+            select_cols.push(ResultColumn::Expr {
+                expr: filtered_expr,
+                alias: Some(out_name.clone()),
+            });
+            out_names.push(out_name);
+        }
+    }
+
+    let select = Select {
+        with: None,
+        body: SelectBody::Select(SelectCore::Query {
+            distinct: Distinct::All,
+            columns: select_cols,
+            from: Some(JoinTree::Table(source.clone())),
+            array_joins: Vec::new(),
+            where_clause: None,
+            group_by: group_cols
+                .into_iter()
+                .map(|g| {
+                    GroupingElement::Expr(Expr::Column {
+                        schema: None,
+                        table: None,
+                        name: g,
+                    })
+                })
+                .collect(),
+            group_by_modifiers: GroupByModifiers::default(),
+            having: None,
+            windows: Vec::new(),
+            qualify: None,
+            order_by: Vec::new(),
+            interpolate: None,
+            limit_by: None,
+            limit: None,
+        }),
+        settings: Vec::new(),
+    };
+    let exposed_name = alias.unwrap_or_default().to_owned();
+    let mut columns: Vec<SynthCol> = out_names
+        .into_iter()
+        .map(|name| synth_col_collated(name, Collation::Binary))
+        .collect();
+    Ok(match ctx {
+        Some(ctx) if !ctx.schema_only => {
+            let id = compile_derived(ctx, &select, &exposed_name, &mut columns)?;
+            Source::materialized(exposed_name, columns, base, id)
+        }
+        Some(_) | None => Source::derived(exposed_name, columns, base),
+    })
+}
+
+/**
+ * Resolve `source UNPIVOT [INCLUDE|EXCLUDE NULLS] (...) [[AS] alias]` into a
+ * [`PlanNode::Unpivot`] wrapped as an inline derived source.
+ */
+fn resolve_unpivot<'a>(
+    catalog: &'a dyn Catalog,
+    ctx: &mut Option<&mut PlanCtx>,
+    source: &TableOrSubquery,
+    spec: &UnpivotSpec,
+    alias: Option<&str>,
+    base: usize,
+) -> Result<Source<'a>> {
+    for entry in &spec.entries {
+        if entry.columns.len() != spec.value_columns.len() {
+            return Err(Error::new(
+                ErrorCode::ColumnCountMismatch,
+                format!(
+                    "UNPIVOT IN entry has {} column(s), expected {}",
+                    entry.columns.len(),
+                    spec.value_columns.len()
+                ),
+            ));
+        }
+    }
+    let exposed_name = alias.unwrap_or_default().to_owned();
+    let can_compile = ctx.as_deref().is_some_and(|c| !c.schema_only);
+    if !can_compile {
+        let inner_cols = inner_source_column_names(catalog, ctx, source)?;
+        let mut consumed = Vec::new();
+        for entry in &spec.entries {
+            for col in &entry.columns {
+                let Some(pos) = inner_cols.iter().position(|c| c.eq_ignore_ascii_case(col)) else {
+                    return Err(Error::new(
+                        ErrorCode::UnknownColumn,
+                        format!("unknown column '{col}' in UNPIVOT"),
+                    ));
+                };
+                if !consumed.contains(&pos) {
+                    consumed.push(pos);
+                }
+            }
+        }
+        let mut out_cols = Vec::new();
+        for (i, name) in inner_cols.into_iter().enumerate() {
+            if !consumed.contains(&i) {
+                out_cols.push(synth_col_collated(name, Collation::Binary));
+            }
+        }
+        out_cols.push(synth_col(spec.name_column.clone(), DataType::String));
+        for val_col in &spec.value_columns {
+            out_cols.push(synth_col_collated(val_col.clone(), Collation::Binary));
+        }
+        check_unique_unpivot_names(&out_cols)?;
+        return Ok(Source::derived(exposed_name, out_cols, base));
+    }
+
+    let plan_ctx = ctx.as_deref_mut().expect("checked above");
+    let inner_select = Select {
+        with: None,
+        body: SelectBody::Select(SelectCore::Query {
+            distinct: Distinct::All,
+            columns: vec![ResultColumn::Star(StarModifiers::default())],
+            from: Some(JoinTree::Table(source.clone())),
+            array_joins: Vec::new(),
+            where_clause: None,
+            group_by: Vec::new(),
+            group_by_modifiers: GroupByModifiers::default(),
+            having: None,
+            windows: Vec::new(),
+            qualify: None,
+            order_by: Vec::new(),
+            interpolate: None,
+            limit_by: None,
+            limit: None,
+        }),
+        settings: Vec::new(),
+    };
+    let rel = crate::compile::select::compile_select(plan_ctx, &inner_select)?;
+    let mut consumed = Vec::new();
+    let mut entry_positions: Vec<Vec<usize>> = Vec::with_capacity(spec.entries.len());
+    for entry in &spec.entries {
+        let mut positions = Vec::with_capacity(entry.columns.len());
+        for col in &entry.columns {
+            let Some(pos) = rel.names.iter().position(|n| n.eq_ignore_ascii_case(col)) else {
+                return Err(Error::new(
+                    ErrorCode::UnknownColumn,
+                    format!("unknown column '{col}' in UNPIVOT"),
+                ));
+            };
+            positions.push(pos);
+            if !consumed.contains(&pos) {
+                consumed.push(pos);
+            }
+        }
+        entry_positions.push(positions);
+    }
+
+    let mut pass_through = Vec::new();
+    let mut pass_through_types = Vec::new();
+    let mut out_cols = Vec::new();
+    for (i, (name, ty)) in rel.names.iter().zip(&rel.types).enumerate() {
+        if !consumed.contains(&i) {
+            pass_through.push(i);
+            pass_through_types.push(ty.clone());
+            out_cols.push(synth_col(name.clone(), ty.clone()));
+        }
+    }
+    out_cols.push(synth_col(spec.name_column.clone(), DataType::String));
+
+    let num_val_cols = spec.value_columns.len();
+    let mut value_types = Vec::with_capacity(num_val_cols);
+    for k in 0..num_val_cols {
+        let col_types: Vec<DataType> = entry_positions
+            .iter()
+            .map(|positions| rel.types[positions[k]].clone())
+            .collect();
+        let target_ty = least_supertype(&col_types, SupertypeMode::Strict)?;
+        out_cols.push(synth_col(spec.value_columns[k].clone(), target_ty.clone()));
+        value_types.push(target_ty);
+    }
+    check_unique_unpivot_names(&out_cols)?;
+
+    let mut items = Vec::with_capacity(spec.entries.len());
+    for (entry, positions) in spec.entries.iter().zip(entry_positions) {
+        let label = entry
+            .alias
+            .clone()
+            .unwrap_or_else(|| entry.columns.join("_"));
+        let mut sources = Vec::with_capacity(num_val_cols);
+        for (pos, target_ty) in positions.into_iter().zip(&value_types) {
+            let src_ty = &rel.types[pos];
+            let caster = if src_ty == target_ty {
+                None
+            } else {
+                Some(Arc::new(Caster::new(src_ty, target_ty, CastMode::Cast)?))
+            };
+            sources.push((pos, caster));
+        }
+        items.push(UnpivotItem { label, sources });
+    }
+
+    let unpivot_node = PlanNode::Unpivot(Unpivot {
+        input: Box::new(rel.node),
+        pass_through,
+        pass_through_types,
+        entries: items,
+        value_types,
+        include_nulls: spec.include_nulls,
+    });
+    let id = plan_ctx.ctes.len();
+    plan_ctx.ctes.push(CtePlan::Materialized {
+        name: exposed_name.clone(),
+        column_count: out_cols.len(),
+        body: unpivot_node,
+    });
+    Ok(Source::materialized(exposed_name, out_cols, base, id))
+}
+
+fn check_unique_unpivot_names(cols: &[SynthCol]) -> Result<()> {
+    for (i, col) in cols.iter().enumerate() {
+        if cols[..i]
+            .iter()
+            .any(|prev| prev.name.eq_ignore_ascii_case(&col.name))
+        {
+            return Err(Error::new(
+                ErrorCode::DuplicateColumn,
+                format!("duplicate output column '{}' in UNPIVOT", col.name),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/**
+ * If `tos` carries a `SAMPLE k [OFFSET m]` clause, validate it against `table`'s
+ * `SAMPLE BY` key and conjoin the resulting range predicate with `pred` so primary-key
+ * granule pruning and PREWHERE apply automatically.
+ */
+fn apply_sample_predicate(
+    ctx: &mut PlanCtx,
+    tos: &TableOrSubquery,
+    src: &Source,
+    table: &TableDef,
+    db: DatabaseId,
+    pred: Option<EvalExpr>,
+) -> Result<Option<EvalExpr>> {
+    let TableOrSubquery::Table {
+        sample: Some(sample),
+        ..
+    } = tos
+    else {
+        return Ok(pred);
+    };
+    let Some(sample_key) = &table.storage.sample_key else {
+        return Err(Error::new(
+            ErrorCode::UnsupportedFeature,
+            format!(
+                "Table {} does not support SAMPLE: define SAMPLE BY in CREATE TABLE",
+                table.name
+            ),
+        ));
+    };
+    let (domain, max_val) = (
+        1u128 << sample_key.bit_width(),
+        ((1u128 << sample_key.bit_width()) - 1) as u64,
+    );
+    let width: u128 = match sample.factor {
+        SampleSize::Fraction(f) => {
+            if !f.is_finite() || f <= 0.0 || f > 1.0 {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    format!("SAMPLE fraction must be in (0, 1], got {f}"),
+                ));
+            }
+            if f >= 1.0 {
+                domain
+            } else {
+                ((f * domain as f64).round() as u128).clamp(1, domain)
+            }
+        }
+        SampleSize::Ratio(num, den) => {
+            if den == 0 || num == 0 || num > den {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    format!("SAMPLE ratio must satisfy 0 < num <= den, got {num}/{den}"),
+                ));
+            }
+            if num == den {
+                domain
+            } else {
+                ((num as u128).saturating_mul(domain) / den as u128).clamp(1, domain)
+            }
+        }
+        SampleSize::Rows(target_rows) => {
+            if target_rows == 0 {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    "SAMPLE row count must be positive",
+                ));
+            }
+            let total_rows = ctx.storage.and_then(|storage| {
+                let tbl = storage.table(ctx.catalog, db, table).ok()?;
+                let rctx = storage.read(db).ok()?;
+                tbl.total_rows(rctx).ok().flatten()
+            });
+            match total_rows {
+                Some(total) if total > target_rows => {
+                    ((target_rows as u128).saturating_mul(domain) / total as u128).clamp(1, domain)
+                }
+                _ => domain,
+            }
+        }
+    };
+    let offset_start: u128 = match sample.offset {
+        None => 0,
+        Some(SampleSize::Fraction(o)) => {
+            if !o.is_finite() || !(0.0..1.0).contains(&o) {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    format!("SAMPLE OFFSET must be in [0, 1), got {o}"),
+                ));
+            }
+            ((o * domain as f64).round() as u128).min(domain - 1)
+        }
+        Some(SampleSize::Ratio(num, den)) => {
+            if den == 0 || num >= den {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    format!("SAMPLE OFFSET ratio must satisfy 0 <= num < den, got {num}/{den}"),
+                ));
+            }
+            (num as u128).saturating_mul(domain) / den as u128
+        }
+        Some(SampleSize::Rows(0)) => 0,
+        Some(SampleSize::Rows(_)) => {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "SAMPLE OFFSET must be a relative fraction in [0, 1)",
+            ));
+        }
+    };
+    if width >= domain {
+        return Ok(pred);
+    }
+    let lit_u64 = |v: u64| {
+        Expr::Literal(Literal::Number(NumberLiteral {
+            text: v.to_string(),
+            value: NumberValue::UInt64(v),
+        }))
+    };
+    let ast_pred = if offset_start + width <= domain {
+        let low = offset_start as u64;
+        let high = (offset_start + width - 1) as u64;
+        if low == 0 {
+            Expr::Binary {
+                op: BinaryOp::Le,
+                left: Box::new(sample_key.expr.clone()),
+                right: Box::new(lit_u64(high)),
+            }
+        } else if high == max_val {
+            Expr::Binary {
+                op: BinaryOp::Ge,
+                left: Box::new(sample_key.expr.clone()),
+                right: Box::new(lit_u64(low)),
+            }
+        } else {
+            Expr::Binary {
+                op: BinaryOp::And,
+                left: Box::new(Expr::Binary {
+                    op: BinaryOp::Ge,
+                    left: Box::new(sample_key.expr.clone()),
+                    right: Box::new(lit_u64(low)),
+                }),
+                right: Box::new(Expr::Binary {
+                    op: BinaryOp::Le,
+                    left: Box::new(sample_key.expr.clone()),
+                    right: Box::new(lit_u64(high)),
+                }),
+            }
+        }
+    } else {
+        let low = offset_start as u64;
+        let wrap_high = (offset_start + width - domain - 1) as u64;
+        Expr::Binary {
+            op: BinaryOp::Or,
+            left: Box::new(Expr::Binary {
+                op: BinaryOp::Ge,
+                left: Box::new(sample_key.expr.clone()),
+                right: Box::new(lit_u64(low)),
+            }),
+            right: Box::new(Expr::Binary {
+                op: BinaryOp::Le,
+                left: Box::new(sample_key.expr.clone()),
+                right: Box::new(lit_u64(wrap_high)),
+            }),
+        }
+    };
+    let local_scope = Scope {
+        sources: std::slice::from_ref(src),
+        coalesced: &[],
+        parent: None,
+        grouping: None,
+        saw_correlated: None,
+        correlated_cols: None,
+        nondeterministic: None,
+        windowing: None,
+        set_returning: None,
+        udf_frame: None,
+    };
+    let sample_pred = bind_condition(&local_scope, ctx, &ast_pred, "SAMPLE")?;
+    Ok(Some(match pred {
+        Some(existing) => EvalExpr::And(Box::new(existing), Box::new(sample_pred)),
+        None => sample_pred,
+    }))
 }
 
 /** Bind a FROM function's arguments and schema without involving its execution operator. */
@@ -543,6 +1490,404 @@ fn bind_table_function(
     Ok(bound)
 }
 
+/** Sample non-zero constant of `ty` for probing a dynamic `LATERAL` table function's schema. */
+fn sample_value_for_type(ty: &DataType) -> Value {
+    match ty.base() {
+        DataType::Bool
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64 => Value::UInt64(1),
+        DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => Value::Int64(1),
+        DataType::Float16 | DataType::BFloat16 | DataType::Float32 | DataType::Float64 => {
+            Value::Float64(1.0)
+        }
+        DataType::String => Value::string(""),
+        _ => ty.default_value(),
+    }
+}
+
+/** Resolve a `LATERAL (SELECT ...)` subquery against the preceding FROM sources. */
+#[allow(clippy::too_many_arguments)]
+fn resolve_lateral_subquery<'a>(
+    catalog: &'a dyn Catalog,
+    ctx: &mut Option<&mut PlanCtx>,
+    select: &Select,
+    alias: Option<&str>,
+    column_aliases: &[String],
+    base_offset: usize,
+    parent: Option<&Scope>,
+    left_sources: &[Source<'a>],
+    coalesced: &[Coalesced],
+) -> Result<Source<'a>> {
+    let exposed_name = alias.unwrap_or_default().to_owned();
+    let Some(plan_ctx) = ctx.as_deref_mut().filter(|c| !c.schema_only) else {
+        let mut columns = match ctx.as_deref() {
+            Some(c) => derived_schema_with(
+                catalog,
+                select,
+                c.insert_source,
+                c.schema_seed,
+                &c.input_resources,
+            )?,
+            None => derived_schema(catalog, select)?,
+        };
+        if !column_aliases.is_empty() {
+            if column_aliases.len() != columns.len() {
+                return Err(Error::new(
+                    ErrorCode::ColumnCountMismatch,
+                    "Derived-table column alias count differs from its result width",
+                ));
+            }
+            for (column, name) in columns.iter_mut().zip(column_aliases) {
+                column.name.clone_from(name);
+            }
+        }
+        return Ok(Source::derived(exposed_name, columns, base_offset));
+    };
+
+    let saw_corr = Cell::new(false);
+    let corr_cols = RefCell::new(Vec::new());
+    let nondet = Cell::new(false);
+    let lateral_scope = Scope {
+        sources: left_sources,
+        coalesced,
+        parent,
+        grouping: None,
+        saw_correlated: None,
+        correlated_cols: None,
+        nondeterministic: None,
+        windowing: None,
+        set_returning: None,
+        udf_frame: None,
+    };
+    let rel = crate::compile::select::compile_select_scoped(
+        plan_ctx,
+        select,
+        Some(&lateral_scope),
+        base_offset,
+        Some(&saw_corr),
+        Some(&corr_cols),
+        Some(&nondet),
+    )?;
+    if !column_aliases.is_empty() && column_aliases.len() != rel.names.len() {
+        return Err(Error::new(
+            ErrorCode::ColumnCountMismatch,
+            "Derived-table column alias count differs from its result width",
+        ));
+    }
+    let columns: Vec<SynthCol> = rel
+        .names
+        .into_iter()
+        .zip(&rel.types)
+        .enumerate()
+        .map(|(i, (name, ty))| SynthCol {
+            name: column_aliases.get(i).cloned().unwrap_or(name),
+            collation: Collation::Binary,
+            data_type: ty.clone(),
+            hidden: false,
+            register: None,
+        })
+        .collect();
+    let mut correlated_cols = corr_cols.into_inner();
+    correlated_cols.sort_unstable();
+    correlated_cols.dedup();
+    let deterministic = !nondet.get()
+        && !crate::compile::select::plan_reaches_materialized_body(&rel.node)
+        && !crate::compile::select::plan_reads_working_table(&rel.node, &plan_ctx.ctes);
+    Ok(Source::lateral_source(
+        exposed_name,
+        columns,
+        base_offset,
+        LateralCompiled {
+            right: LateralRight::Subquery(Box::new(rel.node)),
+            right_types: rel.types,
+            correlated_cols,
+            deterministic,
+        },
+    ))
+}
+
+/** Resolve a `LATERAL func(args)` table-valued function against the preceding FROM sources. */
+#[allow(clippy::too_many_arguments)]
+fn resolve_lateral_table_function<'a>(
+    catalog: &'a dyn Catalog,
+    ctx: &mut Option<&mut PlanCtx>,
+    name: &QualifiedName,
+    args: &[TableFunctionArg],
+    alias: Option<&str>,
+    base_offset: usize,
+    parent: Option<&Scope>,
+    left_sources: &[Source<'a>],
+    coalesced: &[Coalesced],
+) -> Result<Source<'a>> {
+    let exposed_name = alias.unwrap_or(&name.name).to_owned();
+    if name.schema.is_none()
+        && let Some(udf) = catalog.user_function(&name.name)?
+    {
+        return resolve_lateral_sql_udtf(
+            catalog,
+            ctx,
+            udf,
+            args,
+            &exposed_name,
+            base_offset,
+            parent,
+            left_sources,
+            coalesced,
+        );
+    }
+    let Some(plan_ctx) = ctx.as_deref_mut().filter(|c| !c.schema_only) else {
+        // Schema-only probe: try static binding if possible.
+        let bound = match ctx.as_deref_mut() {
+            Some(c) => bind_table_function(c, name, args)?,
+            None => {
+                static BUILTINS: std::sync::OnceLock<coordinator_functions::FunctionRegistry> =
+                    std::sync::OnceLock::new();
+                let registry =
+                    BUILTINS.get_or_init(coordinator_functions::FunctionRegistry::builtins);
+                let mut local = PlanCtx::new(registry, catalog);
+                bind_table_function(&mut local, name, args)?
+            }
+        };
+        let columns = bound
+            .columns
+            .iter()
+            .map(|c| SynthCol {
+                name: c.name.clone(),
+                collation: Collation::Binary,
+                data_type: c.data_type.clone(),
+                hidden: c.hidden,
+                register: None,
+            })
+            .collect();
+        return Ok(Source::table_function(
+            exposed_name,
+            columns,
+            base_offset,
+            bound,
+        ));
+    };
+
+    if name.schema.is_some() {
+        return Err(Error::new(
+            ErrorCode::UnknownFunction,
+            format!("Unknown table function {}", qualified_table_name(name)),
+        ));
+    }
+
+    let saw_corr = Cell::new(false);
+    let corr_cols = RefCell::new(Vec::new());
+    let nondet = Cell::new(false);
+    let lateral_scope = Scope {
+        sources: left_sources,
+        coalesced,
+        parent,
+        grouping: None,
+        saw_correlated: Some(&saw_corr),
+        correlated_cols: Some(&corr_cols),
+        nondeterministic: Some(&nondet),
+        windowing: None,
+        set_returning: None,
+        udf_frame: None,
+    };
+
+    let mut lateral_args = Vec::with_capacity(args.len());
+    let mut probe_args = Vec::with_capacity(args.len());
+    let mut any_dynamic = false;
+
+    for arg in args {
+        match arg {
+            TableFunctionArg::Expr(expr) => {
+                // First try binding as an expression in `lateral_scope`. If it is a bare
+                // identifier that does not resolve to a column, preserve table-function
+                // identifier semantics (e.g., format or table name).
+                let bound_res = bind_typed(&lateral_scope, plan_ctx, expr);
+                match bound_res {
+                    Ok(bound) => {
+                        let refs = coordinator_expr::column_refs(&bound.expr);
+                        if !refs.is_empty() {
+                            any_dynamic = true;
+                            corr_cols.borrow_mut().extend(refs);
+                        }
+                        let sample = bound
+                            .value
+                            .clone()
+                            .unwrap_or_else(|| sample_value_for_type(&bound.ty));
+                        probe_args.push(TableFunctionArgument {
+                            data_type: bound.ty.clone(),
+                            constant: true,
+                            value: Some(sample),
+                            kind: TableFunctionArgumentKind::Expression,
+                        });
+                        lateral_args.push(LateralTableArg::Expr {
+                            expr: bound.expr,
+                            data_type: bound.ty,
+                        });
+                    }
+                    Err(_) => {
+                        if let Expr::Column {
+                            schema,
+                            table,
+                            name: col_name,
+                        } = expr
+                        {
+                            let qualified = QualifiedName {
+                                schema: schema.clone().or_else(|| table.clone()),
+                                name: col_name.clone(),
+                            };
+                            let static_arg = TableFunctionArgument {
+                                data_type: DataType::Nothing,
+                                constant: false,
+                                value: None,
+                                kind: TableFunctionArgumentKind::Identifier(qualified),
+                            };
+                            probe_args.push(static_arg.clone());
+                            lateral_args.push(LateralTableArg::Static(static_arg));
+                        } else {
+                            return Err(bound_res.unwrap_err());
+                        }
+                    }
+                }
+            }
+            TableFunctionArg::Settings(settings) => {
+                let static_arg = TableFunctionArgument {
+                    data_type: DataType::Nothing,
+                    constant: false,
+                    value: None,
+                    kind: TableFunctionArgumentKind::Settings(settings.clone()),
+                };
+                probe_args.push(static_arg.clone());
+                lateral_args.push(LateralTableArg::Static(static_arg));
+            }
+            TableFunctionArg::Select(select) => {
+                let static_arg = TableFunctionArgument {
+                    data_type: DataType::Nothing,
+                    constant: false,
+                    value: None,
+                    kind: TableFunctionArgumentKind::Query((**select).clone()),
+                };
+                probe_args.push(static_arg.clone());
+                lateral_args.push(LateralTableArg::Static(static_arg));
+            }
+            TableFunctionArg::Explain(select) => {
+                let static_arg = TableFunctionArgument {
+                    data_type: DataType::Nothing,
+                    constant: false,
+                    value: None,
+                    kind: TableFunctionArgumentKind::ExplainQuery((**select).clone()),
+                };
+                probe_args.push(static_arg.clone());
+                lateral_args.push(LateralTableArg::Static(static_arg));
+            }
+            TableFunctionArg::TableFunction {
+                name: nested_name,
+                args: nested_args,
+            } => {
+                let static_arg = TableFunctionArgument {
+                    data_type: DataType::Nothing,
+                    constant: false,
+                    value: None,
+                    kind: TableFunctionArgumentKind::Source {
+                        name: nested_name.clone(),
+                        args: nested_args.clone(),
+                    },
+                };
+                probe_args.push(static_arg.clone());
+                lateral_args.push(LateralTableArg::Static(static_arg));
+            }
+            TableFunctionArg::Else { query, fallback } => {
+                let TableFunctionArg::Select(select) = query.as_ref() else {
+                    return Err(Error::new(
+                        ErrorCode::IllegalTypeOfArgument,
+                        "Expected SELECT before ELSE",
+                    ));
+                };
+                let static_arg = TableFunctionArgument {
+                    data_type: DataType::Nothing,
+                    constant: false,
+                    value: None,
+                    kind: TableFunctionArgumentKind::PermittedQuery {
+                        select: (**select).clone(),
+                        fallback: (**fallback).clone(),
+                    },
+                };
+                probe_args.push(static_arg.clone());
+                lateral_args.push(LateralTableArg::Static(static_arg));
+            }
+        }
+    }
+
+    if !any_dynamic && !saw_corr.get() {
+        let bound = bind_table_function(plan_ctx, name, args)?;
+        let columns = bound
+            .columns
+            .iter()
+            .map(|c| SynthCol {
+                name: c.name.clone(),
+                collation: Collation::Binary,
+                data_type: c.data_type.clone(),
+                hidden: c.hidden,
+                register: None,
+            })
+            .collect();
+        return Ok(Source::table_function(
+            exposed_name,
+            columns,
+            base_offset,
+            bound,
+        ));
+    }
+
+    let function = plan_ctx.registry.resolve_table(&name.name, args.len())?;
+    let host = PlanTableFunctionBindContext {
+        catalog: plan_ctx.catalog,
+        insert_source: plan_ctx.insert_source,
+        schema_seed: plan_ctx.schema_seed,
+        resources: Arc::clone(&plan_ctx.input_resources),
+        access: plan_ctx.access,
+    };
+    let mut bound = function.bind(&name.name, &probe_args, &host)?;
+    resolve_source_schema(plan_ctx, &mut bound)?;
+    let columns: Vec<SynthCol> = bound
+        .columns
+        .iter()
+        .map(|c| SynthCol {
+            name: c.name.clone(),
+            collation: Collation::Binary,
+            data_type: c.data_type.clone(),
+            hidden: c.hidden,
+            register: None,
+        })
+        .collect();
+    let right_types: Vec<DataType> = columns.iter().map(|c| c.data_type.clone()).collect();
+    let deterministic = !nondet.get()
+        && bound
+            .native_source()
+            .is_ok_and(|src| src.is_deterministic());
+    let mut correlated_cols = corr_cols.into_inner();
+    correlated_cols.sort_unstable();
+    correlated_cols.dedup();
+    Ok(Source::lateral_source(
+        exposed_name,
+        columns,
+        base_offset,
+        LateralCompiled {
+            right: LateralRight::TableFunction {
+                name: name.name.clone(),
+                function,
+                args: lateral_args,
+                resources: Arc::clone(&plan_ctx.input_resources),
+                schema_seed: plan_ctx.schema_seed,
+                insert_source: plan_ctx.insert_source,
+            },
+            right_types,
+            correlated_cols,
+            deterministic,
+        },
+    ))
+}
+
 struct PlanTableFunctionBindContext<'a> {
     catalog: &'a dyn Catalog,
     insert_source: bool,
@@ -655,7 +2000,7 @@ fn resolve_source_schema(ctx: &mut PlanCtx, bound: &mut BoundTableFunction) -> R
             bind_table_function(ctx, name, args)?.columns
         }
         TableFunctionSourceSpec::Merge { database, pattern } => {
-            merge_columns(ctx, database.as_deref(), &pattern)?
+            merge_columns(ctx, database.as_deref(), pattern)?
         }
         TableFunctionSourceSpec::Dictionary { name } => {
             let (_, table, _) = dictionary_source(ctx, name)?;
@@ -868,6 +2213,7 @@ fn compile_table_source(
                 table: table.name.clone(),
                 db,
                 column_count: table.columns.len(),
+                include_row_locator: false,
             });
             Ok(if repeat {
                 PlanNode::Loop {
@@ -901,6 +2247,7 @@ fn compile_table_source(
                 table: table.name.clone(),
                 db,
                 column_count: table.columns.len(),
+                include_row_locator: false,
             }))
         }
         TableFunctionSourceSpec::Input => Ok(PlanNode::Input {
@@ -929,6 +2276,7 @@ fn compile_merge(
             table: table.name.clone(),
             db,
             column_count: table.columns.len(),
+            include_row_locator: false,
         });
         let mut expressions = Vec::with_capacity(columns.len());
         for column in columns {
@@ -1122,7 +2470,12 @@ pub(crate) fn derived_schema_with(
                 .map(|i| synth_col(format!("column{i}"), pending_type()))
                 .collect())
         }
-        SelectCore::Query { columns, from, .. } => {
+        SelectCore::Query {
+            columns,
+            from,
+            array_joins,
+            ..
+        } => {
             // Resolve the inner FROM's sources (catalog-only) so `*` / `table.*` expand
             // against the same columns Phase 2's projection will see. The coalesced list
             // makes an inner unqualified `*` over a NATURAL/USING join drop the right copy
@@ -1133,7 +2486,59 @@ pub(crate) fn derived_schema_with(
             let mut local = PlanCtx::with_resources(registry, catalog, Arc::clone(resources));
             local.insert_source = insert_source;
             local.schema_seed = schema_seed;
-            let (sources, coalesced) = resolve_from(catalog, from, 0, Some(&mut local))?;
+            let (mut sources, coalesced) = resolve_from(catalog, from, 0, Some(&mut local))?;
+            let mut aj_base = sources
+                .iter()
+                .map(|s| s.base() + s.width())
+                .max()
+                .unwrap_or(0);
+            for aj in array_joins {
+                let mut extra = Vec::new();
+                {
+                    let aj_scope = Scope {
+                        sources: &sources,
+                        coalesced: &coalesced,
+                        parent: None,
+                        grouping: None,
+                        saw_correlated: None,
+                        correlated_cols: None,
+                        nondeterministic: None,
+                        windowing: None,
+                        set_returning: None,
+                        udf_frame: None,
+                    };
+                    for item in &aj.items {
+                        let col_collation = match &item.expr {
+                            Expr::Column { table, name, .. } => aj_scope
+                                .try_resolve_column(table.as_deref(), name)?
+                                .map(|rc| rc.collation)
+                                .unwrap_or(Collation::Binary),
+                            _ => Collation::Binary,
+                        };
+                        if let Some(alias) = &item.alias {
+                            extra.push(SynthCol {
+                                name: alias.clone(),
+                                collation: col_collation,
+                                data_type: pending_type(),
+                                hidden: false,
+                                register: Some(aj_base),
+                            });
+                        } else if !matches!(&item.expr, Expr::Column { .. }) {
+                            extra.push(SynthCol {
+                                name: output_column_name(&aj_scope, &item.expr),
+                                collation: col_collation,
+                                data_type: pending_type(),
+                                hidden: false,
+                                register: Some(aj_base),
+                            });
+                        }
+                        aj_base += 1;
+                    }
+                }
+                if !extra.is_empty() {
+                    sources.push(Source::derived(String::new(), extra, aj_base));
+                }
+            }
             let scope = Scope {
                 sources: &sources,
                 coalesced: &coalesced,
@@ -1154,17 +2559,29 @@ pub(crate) fn derived_schema_with(
                         let name = alias
                             .clone()
                             .unwrap_or_else(|| output_column_name(&scope, expr));
-                        let collation = Collation::Binary;
+                        let collation = crate::bind::scope::expr_collation(&scope, expr)?;
                         out.push(synth_col_collated(name, collation));
                     }
-                    ResultColumn::Star => {
-                        for (name, collation, _) in scope.expand_star_cols(None)? {
-                            out.push(synth_col_collated(name, collation));
+                    ResultColumn::Star(mods) => {
+                        let expanded = scope.expand_star_cols(None)?;
+                        let names: Vec<String> =
+                            expanded.iter().map(|(n, _, _)| n.clone()).collect();
+                        crate::compile::aggregate::validate_star_modifiers(&names, mods)?;
+                        for (name, collation, _) in expanded {
+                            if !mods.exclude.iter().any(|ex| ex.eq_ignore_ascii_case(&name)) {
+                                out.push(synth_col_collated(name, collation));
+                            }
                         }
                     }
-                    ResultColumn::TableStar(t) => {
-                        for (name, collation, _) in scope.expand_star_cols(Some(t))? {
-                            out.push(synth_col_collated(name, collation));
+                    ResultColumn::TableStar(t, mods) => {
+                        let expanded = scope.expand_star_cols(Some(t))?;
+                        let names: Vec<String> =
+                            expanded.iter().map(|(n, _, _)| n.clone()).collect();
+                        crate::compile::aggregate::validate_star_modifiers(&names, mods)?;
+                        for (name, collation, _) in expanded {
+                            if !mods.exclude.iter().any(|ex| ex.eq_ignore_ascii_case(&name)) {
+                                out.push(synth_col_collated(name, collation));
+                            }
                         }
                     }
                 }
@@ -1220,6 +2637,7 @@ fn synth_col(name: String, data_type: DataType) -> SynthCol {
         collation: Collation::Binary,
         data_type,
         hidden: false,
+        register: None,
     }
 }
 
@@ -1233,6 +2651,7 @@ fn synth_col_collated(name: String, collation: Collation) -> SynthCol {
         collation,
         data_type: pending_type(),
         hidden: false,
+        register: None,
     }
 }
 
@@ -1322,6 +2741,44 @@ fn build_join(
             let right_start = *next;
             let join_type = join_type_of(op.kind);
 
+            // A `LATERAL` right leaf compiles to `PlanNode::LateralJoin` so the executor
+            // evaluates the correlated subquery or dynamic table function per left row.
+            if !matches!(right, TableOrSubquery::Join(_))
+                && let Some(compiled) = source_at(scope, right_start)?.lateral_compiled()
+            {
+                let right_src = source_at(scope, right_start)?;
+                *next += 1;
+                let right_width = table_width(right_src);
+                let left_sources = &scope.sources[left_start..right_start];
+                let right_sources = &scope.sources[right_start..=right_start];
+                let on = build_on(
+                    ctx,
+                    scope,
+                    op,
+                    constraint.as_ref(),
+                    left_sources,
+                    right_sources,
+                )?;
+                let right_fill = if matches!(op.kind, JoinKind::Left) {
+                    outer_fill(right_sources)
+                } else {
+                    Vec::new()
+                };
+                let node = PlanNode::LateralJoin(Box::new(LateralJoin {
+                    left: left_node,
+                    left_width,
+                    right: compiled.right.clone(),
+                    right_width,
+                    right_types: compiled.right_types.clone(),
+                    join_type,
+                    on,
+                    right_fill,
+                    correlated_cols: compiled.correlated_cols.clone(),
+                    deterministic: compiled.deterministic,
+                }));
+                return Ok((node, left_width + right_width));
+            }
+
             // Build the RIGHT operand (a single leaf, or a whole parenthesized sub-join),
             // its bound `on`, and its physical strategy. `next` enters at the right
             // operand's first source and leaves past its last, so the running cursor —
@@ -1341,12 +2798,15 @@ fn build_join(
                 next,
             )?;
             let (fill_left, fill_right) = match op.kind {
-                JoinKind::Left => (false, true),
-                JoinKind::Right => (true, false),
+                JoinKind::Left | JoinKind::AsofLeft => (false, true),
+                JoinKind::Right | JoinKind::RightAnti => (true, false),
                 JoinKind::Full => (true, true),
-                JoinKind::Comma | JoinKind::Inner | JoinKind::Cross | JoinKind::Semi => {
-                    (false, false)
-                }
+                JoinKind::Comma
+                | JoinKind::Inner
+                | JoinKind::Cross
+                | JoinKind::Semi
+                | JoinKind::RightSemi
+                | JoinKind::Asof => (false, false),
                 JoinKind::Anti => (false, true),
             };
             let left_fill = if fill_left {
@@ -1454,6 +2914,7 @@ fn build_subjoin(
         &mut Some(&mut local),
         jt,
         0,
+        scope.parent,
         &mut sources,
         &mut coalesced,
     )?;
@@ -1521,8 +2982,9 @@ fn build_right(
                 "parenthesized sub-join width matches the outer sources it spans",
             );
             let on = build_on(ctx, scope, op, constraint, left_sources, right_sources)?;
-            // Hash joins consume exact equality keys; nested loops keep the full predicate.
-            let (strategy, on) = choose_join_strategy(on, base_offset, left_width, right_width);
+            // Hash joins consume exact equality keys; ASOF consumes eq keys + one inequality.
+            let (strategy, on) =
+                choose_join_strategy_for(join_type, on, base_offset, left_width, right_width)?;
             Ok((right_node, right_width, on, strategy))
         }
         _ => {
@@ -1573,7 +3035,7 @@ fn choose_right_and_strategy(
     catalog: &dyn Catalog,
     tos: &TableOrSubquery,
     right_src: &Source,
-    _join_type: &JoinType,
+    join_type: &JoinType,
     on: Option<EvalExpr>,
     base_offset: usize,
     left_width: usize,
@@ -1581,7 +3043,8 @@ fn choose_right_and_strategy(
 ) -> Result<(PlanNode, JoinStrategy, Option<EvalExpr>)> {
     let (right, _residual) =
         build_source_leaf(ctx, scope, catalog, tos, right_src, base_offset, None)?;
-    let (strategy, on) = choose_join_strategy(on, base_offset, left_width, right_width);
+    let (strategy, on) =
+        choose_join_strategy_for(join_type, on, base_offset, left_width, right_width)?;
     Ok((right, strategy, on))
 }
 
@@ -1605,6 +3068,7 @@ fn build_source_leaf(
             used,
             ..
         } if takes_sorting_key_scan(table) => {
+            let pred = apply_sample_predicate(ctx, tos, src, table, *db, pred)?;
             let indexes = super::skipping::filters(ctx, table, *base, pred.iter())?;
             let mut access = sorting_key_access(table, *db, pred, *base, Some(used.id()));
             if let PlanNode::SortingKeyScan(scan) = &mut access.node {
@@ -1622,6 +3086,7 @@ fn build_source_leaf(
             used,
             ..
         } => {
+            let pred = apply_sample_predicate(ctx, tos, src, table, *db, pred)?;
             // This access planner expects table-local registers. A correlated table
             // starts after the outer prefix, so keep its predicate as a residual
             // rather than mistaking an outer register for a local access key.
@@ -1632,6 +3097,7 @@ fn build_source_leaf(
                     table: table.name.clone(),
                     db: *db,
                     column_count: table.columns.len(),
+                    include_row_locator: false,
                 });
                 return Ok((node, pred));
             }
@@ -1664,6 +3130,24 @@ fn build_source_leaf(
             }
             Ok((PlanNode::SystemTableScan(scan), pred))
         }
+        Source::Derived {
+            lateral: Some(compiled),
+            ..
+        } => Ok((
+            PlanNode::LateralJoin(Box::new(LateralJoin {
+                left: PlanNode::SingleRow,
+                left_width: 0,
+                right: compiled.right.clone(),
+                right_width: src.width(),
+                right_types: compiled.right_types.clone(),
+                join_type: JoinType::Cross,
+                on: None,
+                right_fill: Vec::new(),
+                correlated_cols: compiled.correlated_cols.clone(),
+                deterministic: compiled.deterministic,
+            })),
+            pred,
+        )),
         // Inline views and derived tables are compiled for one reference at base 0. Inside a
         // correlated subquery (`base_offset > 0`), keep `CteScan` so its standalone 0-based body
         // does not collide with or drop the prepended outer prefix.
@@ -1715,34 +3199,34 @@ fn build_source_leaf(
                 // would resolve to the VIEW in Phase 1 yet scan the CTE's body here in
                 // Phase 2 — a silent wrong-body scan (the width fence only guards the
                 // neither-CTE-nor-view case, not the ambiguous both case).
-                if name.schema.is_none() {
-                    if let Some(cte) = crate::compile::cte::lookup_cte(&name.name) {
-                        let column_count = src.width();
-                        let node = match cte.leaf {
-                            crate::compile::cte::CteLeaf::Scan(id) => {
-                                PlanNode::CteScan { id, column_count }
-                            }
-                            crate::compile::cte::CteLeaf::Recursive => {
-                                PlanNode::RecursiveScan { column_count }
-                            }
-                            // A schema-only entry is a Phase-1 placeholder (see `push_cte_schemas`)
-                            // that must be popped before Phase 2; reaching it here means a WITH scope
-                            // outlived its schema computation — a bug, not a user error.
-                            crate::compile::cte::CteLeaf::SchemaOnly => {
-                                return Err(Error::internal(format!(
-                                    "CTE {} is a Phase-1 schema-only entry at Phase 2",
-                                    name.name
-                                )));
-                            }
-                            // Phase 1 (`resolve_table`) already refused the reference.
-                            crate::compile::cte::CteLeaf::Forbidden(op) => {
-                                return Err(crate::compile::cte::recursive_operator_error(
-                                    &name.name, op,
-                                ));
-                            }
-                        };
-                        return Ok((node, pred));
-                    }
+                if name.schema.is_none()
+                    && let Some(cte) = crate::compile::cte::lookup_cte(&name.name)
+                {
+                    let column_count = src.width();
+                    let node = match cte.leaf {
+                        crate::compile::cte::CteLeaf::Scan(id) => {
+                            PlanNode::CteScan { id, column_count }
+                        }
+                        crate::compile::cte::CteLeaf::Recursive => {
+                            PlanNode::RecursiveScan { column_count }
+                        }
+                        // A schema-only entry is a Phase-1 placeholder (see `push_cte_schemas`)
+                        // that must be popped before Phase 2; reaching it here means a WITH scope
+                        // outlived its schema computation — a bug, not a user error.
+                        crate::compile::cte::CteLeaf::SchemaOnly => {
+                            return Err(Error::internal(format!(
+                                "CTE {} is a Phase-1 schema-only entry at Phase 2",
+                                name.name
+                            )));
+                        }
+                        // Phase 1 (`resolve_table`) already refused the reference.
+                        crate::compile::cte::CteLeaf::Forbidden(op) => {
+                            return Err(crate::compile::cte::recursive_operator_error(
+                                &name.name, op,
+                            ));
+                        }
+                    };
+                    return Ok((node, pred));
                 }
                 // Not a CTE: a view, which Phase 1 compiles whenever it resolves with a
                 // context, so reaching here means a FROM was built without that pass.
@@ -1813,9 +3297,62 @@ fn inline_derived_filter(
                 types,
             })
         }
+        PlanNode::Filter {
+            input,
+            predicate: inner,
+        } => {
+            if let PlanNode::SortingKeyScan(scan) = *input {
+                if scan.key.is_empty()
+                    && scan.projection_keys.is_empty()
+                    && scan.aggregate_projection.is_none()
+                    && scan.null_maps.is_empty()
+                    && scan.lengths.is_empty()
+                    && scan.indexes.is_empty()
+                    && scan.vector.is_none()
+                    && scan.text.is_none()
+                    && scan.qbit.is_none()
+                {
+                    let table = ctx.catalog.table_in(scan.db, &scan.table)?.ok_or_else(|| {
+                        Error::internal("an inlined scan references a missing table")
+                    })?;
+                    let existing_prewhere = scan.prewhere;
+                    let access =
+                        sorting_key_access(table, scan.db, Some(predicate), 0, scan.source);
+                    let PlanNode::SortingKeyScan(mut rewritten) = access.node else {
+                        unreachable!("sorting_key_access returns a sorting-key scan")
+                    };
+                    rewritten.columns = scan.columns;
+                    rewritten.prewhere = existing_prewhere;
+                    let filtered = PlanNode::Filter {
+                        input: Box::new(PlanNode::SortingKeyScan(rewritten)),
+                        predicate: inner,
+                    };
+                    return Ok(match access.residual {
+                        Some(residual) => PlanNode::Filter {
+                            input: Box::new(filtered),
+                            predicate: residual,
+                        },
+                        None => filtered,
+                    });
+                }
+                return Ok(PlanNode::Filter {
+                    input: Box::new(PlanNode::Filter {
+                        input: Box::new(PlanNode::SortingKeyScan(scan)),
+                        predicate: inner,
+                    }),
+                    predicate,
+                });
+            }
+            Ok(PlanNode::Filter {
+                input: Box::new(PlanNode::Filter {
+                    input,
+                    predicate: inner,
+                }),
+                predicate,
+            })
+        }
         PlanNode::SortingKeyScan(scan)
             if scan.key.is_empty()
-                && scan.prewhere.is_none()
                 && scan.projection_keys.is_empty()
                 && scan.aggregate_projection.is_none()
                 && scan.null_maps.is_empty()
@@ -1829,11 +3366,13 @@ fn inline_derived_filter(
                 .catalog
                 .table_in(scan.db, &scan.table)?
                 .ok_or_else(|| Error::internal("an inlined scan references a missing table"))?;
+            let existing_prewhere = scan.prewhere;
             let access = sorting_key_access(table, scan.db, Some(predicate), 0, scan.source);
             let PlanNode::SortingKeyScan(mut rewritten) = access.node else {
                 unreachable!("sorting_key_access returns a sorting-key scan")
             };
             rewritten.columns = scan.columns;
+            rewritten.prewhere = existing_prewhere;
             match access.residual {
                 Some(predicate) => Ok(PlanNode::Filter {
                     input: Box::new(PlanNode::SortingKeyScan(rewritten)),
@@ -1847,6 +3386,300 @@ fn inline_derived_filter(
             predicate,
         }),
     }
+}
+
+/**
+ * Compile a SQL user-defined table function (`CREATE [TEMPORARY] FUNCTION ... RETURNS TABLE`)
+ * as a parameterized inline derived table, preserving full predicate and column pushdown.
+ */
+fn resolve_sql_udtf<'a>(
+    _catalog: &'a dyn Catalog,
+    ctx: &mut Option<&mut PlanCtx>,
+    udf: &'a UserFunctionDef,
+    args: &[TableFunctionArg],
+    alias: Option<&str>,
+    base_offset: usize,
+) -> Result<Source<'a>> {
+    let (parameters, returns, body) = match &udf.kind {
+        UserFunctionKind::Table {
+            parameters,
+            returns,
+            body,
+        } => (parameters, returns, body),
+        _ => {
+            return Err(Error::new(
+                ErrorCode::FunctionMisuse,
+                format!("Function {}() is not a table function", udf.name),
+            ));
+        }
+    };
+    if args.len() != parameters.len() {
+        return Err(Error::new(
+            ErrorCode::WrongArgumentCount,
+            format!(
+                "wrong number of arguments to table function {}(): expected {}, got {}",
+                udf.name,
+                parameters.len(),
+                args.len()
+            ),
+        ));
+    }
+    let exposed_name = alias.unwrap_or(&udf.name).to_owned();
+    let columns: Vec<SynthCol> = returns
+        .iter()
+        .map(|col| SynthCol {
+            name: col.name.clone(),
+            collation: Collation::Binary,
+            data_type: col.data_type.clone(),
+            hidden: false,
+            register: None,
+        })
+        .collect();
+    let Some(plan_ctx) = ctx.as_deref_mut().filter(|c| !c.schema_only) else {
+        return Ok(Source::derived(exposed_name, columns, base_offset));
+    };
+    if plan_ctx.udf_stack.iter().any(|active| active == &udf.name) {
+        return Err(Error::new(
+            ErrorCode::CircularReference,
+            format!(
+                "Recursive user-defined table function {} is not allowed",
+                udf.name
+            ),
+        ));
+    }
+    if plan_ctx.udf_stack.len() >= crate::bind::user_function::MAX_UDF_DEPTH {
+        return Err(Error::new(
+            ErrorCode::FunctionMisuse,
+            format!(
+                "User-defined function nesting depth exceeded at {}",
+                udf.name
+            ),
+        ));
+    }
+
+    let empty = Scope::empty();
+    let bindings = bind_udtf_arguments(&empty, plan_ctx, &udf.name, parameters, args)?;
+    plan_ctx.udf_stack.push(udf.name.clone());
+    plan_ctx.udtf_params.push(bindings);
+    let _iso = crate::compile::cte::IsolatedCteScope::enter();
+    let compiled = crate::compile::select::compile_select(plan_ctx, body);
+    plan_ctx.udtf_params.pop();
+    plan_ctx.udf_stack.pop();
+    let rel = compiled?;
+
+    let node = coerce_udtf_output(plan_ctx, &udf.name, rel.node, &rel.types, returns)?;
+    let id = plan_ctx.ctes.len();
+    plan_ctx.ctes.push(CtePlan::Materialized {
+        name: exposed_name.clone(),
+        column_count: returns.len(),
+        body: node,
+    });
+    Ok(Source::materialized(exposed_name, columns, base_offset, id))
+}
+
+/**
+ * Compile a `LATERAL` SQL user-defined table function (`LATERAL my_udtf(t.col, ...)`)
+ * as a correlated [`LateralRight::Subquery`] with strict lexical isolation.
+ */
+#[allow(clippy::too_many_arguments)]
+fn resolve_lateral_sql_udtf<'a>(
+    _catalog: &'a dyn Catalog,
+    ctx: &mut Option<&mut PlanCtx>,
+    udf: &'a UserFunctionDef,
+    args: &[TableFunctionArg],
+    exposed_name: &str,
+    base_offset: usize,
+    parent: Option<&Scope>,
+    left_sources: &[Source<'a>],
+    coalesced: &[Coalesced],
+) -> Result<Source<'a>> {
+    let (parameters, returns, body) = match &udf.kind {
+        UserFunctionKind::Table {
+            parameters,
+            returns,
+            body,
+        } => (parameters, returns, body),
+        _ => {
+            return Err(Error::new(
+                ErrorCode::FunctionMisuse,
+                format!("Function {}() is not a table function", udf.name),
+            ));
+        }
+    };
+    if args.len() != parameters.len() {
+        return Err(Error::new(
+            ErrorCode::WrongArgumentCount,
+            format!(
+                "wrong number of arguments to table function {}(): expected {}, got {}",
+                udf.name,
+                parameters.len(),
+                args.len()
+            ),
+        ));
+    }
+    let columns: Vec<SynthCol> = returns
+        .iter()
+        .map(|col| SynthCol {
+            name: col.name.clone(),
+            collation: Collation::Binary,
+            data_type: col.data_type.clone(),
+            hidden: false,
+            register: None,
+        })
+        .collect();
+    let Some(plan_ctx) = ctx.as_deref_mut().filter(|c| !c.schema_only) else {
+        return Ok(Source::derived(
+            exposed_name.to_owned(),
+            columns,
+            base_offset,
+        ));
+    };
+    if plan_ctx.udf_stack.iter().any(|active| active == &udf.name) {
+        return Err(Error::new(
+            ErrorCode::CircularReference,
+            format!(
+                "Recursive user-defined table function {} is not allowed",
+                udf.name
+            ),
+        ));
+    }
+    if plan_ctx.udf_stack.len() >= crate::bind::user_function::MAX_UDF_DEPTH {
+        return Err(Error::new(
+            ErrorCode::FunctionMisuse,
+            format!(
+                "User-defined function nesting depth exceeded at {}",
+                udf.name
+            ),
+        ));
+    }
+
+    let saw_corr = Cell::new(false);
+    let corr_cols = RefCell::new(Vec::new());
+    let nondet = Cell::new(false);
+    let lateral_scope = Scope {
+        sources: left_sources,
+        coalesced,
+        parent,
+        grouping: None,
+        saw_correlated: Some(&saw_corr),
+        correlated_cols: Some(&corr_cols),
+        nondeterministic: Some(&nondet),
+        windowing: None,
+        set_returning: None,
+        udf_frame: None,
+    };
+    let bindings = bind_udtf_arguments(&lateral_scope, plan_ctx, &udf.name, parameters, args)?;
+    for (_, b) in &bindings {
+        let refs = coordinator_expr::column_refs(&b.expr);
+        if !refs.is_empty() {
+            saw_corr.set(true);
+            corr_cols.borrow_mut().extend(refs);
+        }
+    }
+
+    plan_ctx.udf_stack.push(udf.name.clone());
+    plan_ctx.udtf_params.push(bindings);
+    let _iso = crate::compile::cte::IsolatedCteScope::enter();
+    // Pass `parent = None` with `base_offset` so the UDTF body cannot read unpassed outer
+    // columns while outer parameter expressions (`0..base_offset`) remain register-aligned.
+    let compiled = crate::compile::select::compile_select_scoped(
+        plan_ctx,
+        body,
+        None,
+        base_offset,
+        Some(&saw_corr),
+        Some(&corr_cols),
+        Some(&nondet),
+    );
+    plan_ctx.udtf_params.pop();
+    plan_ctx.udf_stack.pop();
+    let rel = compiled?;
+
+    let node = coerce_udtf_output(plan_ctx, &udf.name, rel.node, &rel.types, returns)?;
+    let right_types: Vec<DataType> = returns.iter().map(|c| c.data_type.clone()).collect();
+    let mut correlated_cols = corr_cols.into_inner();
+    correlated_cols.sort_unstable();
+    correlated_cols.dedup();
+    let deterministic = !nondet.get()
+        && !crate::compile::select::plan_reaches_materialized_body(&node)
+        && !crate::compile::select::plan_reads_working_table(&node, &plan_ctx.ctes);
+    Ok(Source::lateral_source(
+        exposed_name.to_owned(),
+        columns,
+        base_offset,
+        LateralCompiled {
+            right: LateralRight::Subquery(Box::new(node)),
+            right_types,
+            correlated_cols,
+            deterministic,
+        },
+    ))
+}
+
+fn bind_udtf_arguments(
+    scope: &Scope,
+    ctx: &mut PlanCtx,
+    fn_name: &str,
+    parameters: &[UserFunctionParam],
+    args: &[TableFunctionArg],
+) -> Result<Vec<(String, crate::bind::Bound)>> {
+    let mut bindings = Vec::with_capacity(parameters.len());
+    for (param, arg) in parameters.iter().zip(args) {
+        let TableFunctionArg::Expr(expr) = arg else {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                format!("Table function {fn_name}() requires scalar expression arguments"),
+            ));
+        };
+        let bound = bind_typed(scope, ctx, expr)?;
+        let coerced =
+            crate::bind::user_function::cast_bound_to_type(bound, &param.data_type, ctx.registry)?;
+        bindings.push((param.name.clone(), coerced));
+    }
+    Ok(bindings)
+}
+
+fn coerce_udtf_output(
+    ctx: &PlanCtx,
+    fn_name: &str,
+    node: PlanNode,
+    actual_types: &[DataType],
+    returns: &[UserFunctionParam],
+) -> Result<PlanNode> {
+    if actual_types.len() != returns.len() {
+        return Err(Error::new(
+            ErrorCode::ColumnCountMismatch,
+            format!(
+                "Table function {fn_name}() RETURNS TABLE declares {} columns, but SELECT produces {}",
+                returns.len(),
+                actual_types.len()
+            ),
+        ));
+    }
+    let needs_cast = actual_types
+        .iter()
+        .zip(returns)
+        .any(|(actual, ret)| *actual != ret.data_type);
+    if !needs_cast {
+        return Ok(node);
+    }
+    let mut exprs = Vec::with_capacity(returns.len());
+    let mut types = Vec::with_capacity(returns.len());
+    for (i, (actual, ret)) in actual_types.iter().zip(returns).enumerate() {
+        let col_bound = crate::bind::Bound::new(EvalExpr::Column(i), actual.clone());
+        let coerced = crate::bind::user_function::cast_bound_to_type(
+            col_bound,
+            &ret.data_type,
+            ctx.registry,
+        )?;
+        exprs.push(coerced.expr);
+        types.push(coerced.ty);
+    }
+    Ok(PlanNode::Project {
+        input: Box::new(node),
+        exprs,
+        types,
+    })
 }
 
 fn compile_derived(
@@ -1918,7 +3751,92 @@ enum KeySide {
     Neither,
 }
 
-fn choose_join_strategy(
+fn choose_join_strategy_for(
+    join_type: &JoinType,
+    on: Option<EvalExpr>,
+    base_offset: usize,
+    left_width: usize,
+    right_width: usize,
+) -> Result<(JoinStrategy, Option<EvalExpr>)> {
+    if matches!(join_type, JoinType::Asof | JoinType::AsofLeft) {
+        return choose_asof_strategy(on, base_offset, left_width, right_width);
+    }
+    Ok(choose_join_strategy(
+        on,
+        base_offset,
+        left_width,
+        right_width,
+    ))
+}
+
+fn choose_asof_strategy(
+    on: Option<EvalExpr>,
+    base_offset: usize,
+    left_width: usize,
+    right_width: usize,
+) -> Result<(JoinStrategy, Option<EvalExpr>)> {
+    let Some(on) = on else {
+        return Err(Error::new(
+            ErrorCode::InvalidDefinition,
+            "ASOF JOIN requires an ON or USING clause with an inequality condition",
+        ));
+    };
+    let ranges = JoinRanges::new(base_offset, left_width, right_width);
+    let right_shift = base_offset + left_width;
+
+    let mut conjuncts = Vec::new();
+    flatten_conjuncts(&on, &mut conjuncts);
+    let mut left_eq_keys = Vec::new();
+    let mut right_eq_keys = Vec::new();
+    let mut eq_key_types = Vec::new();
+    let mut eq_key_collations = Vec::new();
+    let mut ineq: Option<AsofIneqKey> = None;
+    let mut residual: Vec<&EvalExpr> = Vec::new();
+
+    for c in conjuncts {
+        if let Some(key) = equijoin_key(c, &ranges, right_shift) {
+            left_eq_keys.push(key.left);
+            right_eq_keys.push(key.right);
+            eq_key_types.push(key.ty);
+            eq_key_collations.push(key.collation);
+        } else if let Some(key) = asof_ineq_key(c, &ranges, right_shift) {
+            if ineq.is_some() {
+                return Err(Error::new(
+                    ErrorCode::InvalidDefinition,
+                    "ASOF JOIN supports exactly one inequality condition (<, <=, >, >=) between the left and right tables",
+                ));
+            }
+            ineq = Some(key);
+        } else {
+            residual.push(c);
+        }
+    }
+
+    let Some(ineq) = ineq else {
+        return Err(Error::new(
+            ErrorCode::InvalidDefinition,
+            "ASOF JOIN requires an inequality condition (<, <=, >, >=) between the left and right tables",
+        ));
+    };
+
+    let residual = rebuild_conjunction(residual.into_iter().cloned().collect());
+    Ok((
+        JoinStrategy::Asof {
+            left_eq_keys,
+            right_eq_keys,
+            eq_key_types,
+            eq_key_collations,
+            left_ineq_key: ineq.left,
+            right_ineq_key: ineq.right,
+            ineq_op: ineq.op,
+            ineq_type: ineq.ty,
+            ineq_collation: ineq.collation,
+        },
+        residual,
+    ))
+}
+
+pub(crate) fn choose_join_strategy(
     on: Option<EvalExpr>,
     base_offset: usize,
     left_width: usize,
@@ -2206,7 +4124,7 @@ fn distribute_into_spine(
             }
             if let Some(predicate) = rebuild_conjunction(predicates) {
                 let input = std::mem::replace(&mut j.left, Box::new(PlanNode::SingleRow));
-                j.left = Box::new(PlanNode::Filter { input, predicate });
+                *j.left = PlanNode::Filter { input, predicate };
             }
         }
     }
@@ -2456,6 +4374,7 @@ pub(crate) fn reorder_comma_join(
         &mut None,
         from,
         base_offset,
+        None,
         &mut sources,
         &mut coalesced,
     )
@@ -2715,6 +4634,10 @@ pub(super) fn reorder_inner_joins(
         | PlanNode::Distinct { input, .. }
         | PlanNode::Limit { input, .. }
         | PlanNode::Sort { input, .. } => return reorder_inner_joins(input, catalog, storage),
+        PlanNode::DistinctOn(d) => return reorder_inner_joins(&mut d.input, catalog, storage),
+        PlanNode::LimitBy(lb) => return reorder_inner_joins(&mut lb.input, catalog, storage),
+        PlanNode::Fill(fill) => return reorder_inner_joins(&mut fill.input, catalog, storage),
+        PlanNode::Unpivot(u) => return reorder_inner_joins(&mut u.input, catalog, storage),
         PlanNode::Aggregate(aggregate) => {
             return reorder_inner_joins(&mut aggregate.input, catalog, storage);
         }
@@ -2765,7 +4688,9 @@ fn choose_inner_order(
             }
             let mut tuples = neighbors.values();
             let first = tuples.next()?;
-            tuples.all(|tuple| tuple == first).then(|| first.as_slice())
+            tuples
+                .all(|tuple| tuple == first)
+                .then_some(first.as_slice())
         })
         .collect();
     let use_distinct = keys.iter().all(Option::is_some)
@@ -3221,6 +5146,80 @@ fn equijoin_key(c: &EvalExpr, ranges: &JoinRanges, right_shift: usize) -> Option
     })
 }
 
+struct AsofIneqKey {
+    left: EvalExpr,
+    right: EvalExpr,
+    op: ComparisonOp,
+    ty: DataType,
+    collation: Collation,
+}
+
+fn asof_ineq_key(c: &EvalExpr, ranges: &JoinRanges, right_shift: usize) -> Option<AsofIneqKey> {
+    let EvalExpr::Compare {
+        op,
+        null_safe: false,
+        call,
+        left,
+        right,
+    } = c
+    else {
+        return None;
+    };
+    if !matches!(
+        op,
+        ComparisonOp::Less
+            | ComparisonOp::LessOrEquals
+            | ComparisonOp::Greater
+            | ComparisonOp::GreaterOrEquals
+    ) {
+        return None;
+    }
+    let collation = &call.source().collation;
+    if collation.elements.is_some() {
+        return None;
+    }
+    let types = call.arg_types();
+    let (norm_op, (left_op, left_ty), (right_op, right_ty)) =
+        match (operand_side(left, ranges), operand_side(right, ranges)) {
+            (KeySide::LeftOnly, KeySide::RightOnly) => {
+                (*op, (left.as_ref(), &types[0]), (right.as_ref(), &types[1]))
+            }
+            (KeySide::RightOnly, KeySide::LeftOnly) => {
+                let flipped = match op {
+                    ComparisonOp::Less => ComparisonOp::Greater,
+                    ComparisonOp::LessOrEquals => ComparisonOp::GreaterOrEquals,
+                    ComparisonOp::Greater => ComparisonOp::Less,
+                    ComparisonOp::GreaterOrEquals => ComparisonOp::LessOrEquals,
+                    _ => unreachable!(),
+                };
+                (
+                    flipped,
+                    (right.as_ref(), &types[1]),
+                    (left.as_ref(), &types[0]),
+                )
+            }
+            _ => return None,
+        };
+    let ty = hash_key_type(left_ty, right_ty).or_else(|| {
+        least_supertype(
+            &[left_ty.base().clone(), right_ty.base().clone()],
+            SupertypeMode::Strict,
+        )
+        .ok()
+        .map(|t| t.base().clone())
+    })?;
+    let left_key = hash_key(left_op.clone(), left_ty, &ty)?;
+    let mut right_key = hash_key(right_op.clone(), right_ty, &ty)?;
+    rebase_columns(&mut right_key, right_shift);
+    Some(AsofIneqKey {
+        left: left_key,
+        right: right_key,
+        op: norm_op,
+        ty,
+        collation: collation.whole,
+    })
+}
+
 /**
  * The type the hash keys of a `left = right` equijoin take: the operands' common base
  * type, when they have one, or the least supertype of two numbers (which compare by
@@ -3582,13 +5581,18 @@ fn build_on(
             ));
         }
         let names = natural_columns(left_sources, right_sources);
-        return build_using(ctx, scope, &names, left_sources, right_sources);
+        return build_using(ctx, scope, &names, left_sources, right_sources, false);
     }
     match constraint {
         Some(JoinConstraint::On(expr)) => Ok(Some(bind_condition(scope, ctx, expr, "ON")?)),
-        Some(JoinConstraint::Using(cols)) => {
-            build_using(ctx, scope, cols, left_sources, right_sources)
-        }
+        Some(JoinConstraint::Using(cols)) => build_using(
+            ctx,
+            scope,
+            cols,
+            left_sources,
+            right_sources,
+            matches!(op.kind, JoinKind::Asof | JoinKind::AsofLeft),
+        ),
         None => Ok(None),
     }
 }
@@ -3599,14 +5603,20 @@ fn build_using(
     cols: &[String],
     left_sources: &[Source],
     right_sources: &[Source],
+    asof: bool,
 ) -> Result<Option<EvalExpr>> {
     let mut acc: Option<EvalExpr> = None;
-    for name in cols {
+    for (i, name) in cols.iter().enumerate() {
         let left_tab = source_containing(left_sources, name).ok_or_else(|| missing_using(name))?;
         let right_tab =
             source_containing(right_sources, name).ok_or_else(|| missing_using(name))?;
+        let bin_op = if asof && i + 1 == cols.len() {
+            BinaryOp::Ge
+        } else {
+            BinaryOp::Eq
+        };
         let eq_ast = Expr::Binary {
-            op: BinaryOp::Eq,
+            op: bin_op,
             left: Box::new(column_ast(left_tab, name)),
             right: Box::new(column_ast(right_tab, name)),
         };
@@ -3672,6 +5682,10 @@ fn join_type_of(kind: JoinKind) -> JoinType {
         JoinKind::Cross => JoinType::Cross,
         JoinKind::Semi => JoinType::Semi,
         JoinKind::Anti => JoinType::Anti,
+        JoinKind::RightSemi => JoinType::RightSemi,
+        JoinKind::RightAnti => JoinType::RightAnti,
+        JoinKind::Asof => JoinType::Asof,
+        JoinKind::AsofLeft => JoinType::AsofLeft,
         JoinKind::Comma => JoinType::Cross,
     }
 }

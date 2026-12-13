@@ -67,6 +67,12 @@ mod tests {
                 db: "default".into(),
                 frames: vec![(10, 1, vec![9, 8]), (20, 2, vec![7, 6, 5])],
             },
+            ReplicationEntry::SequenceAdvance {
+                db: "analytics".into(),
+                sequence_id: 777,
+                last_value: -1234567890123456789012345i128,
+                is_called: true,
+            },
         ];
 
         for entry in entries {

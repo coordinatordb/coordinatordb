@@ -210,7 +210,7 @@ impl RowSelection {
                 self.slice(*start as usize..*end as usize, source_rows)
             }
             (Self::Range { start: 0, .. }, _) => selection.clone(),
-            (_, Self::Indices(rows)) if rows.len() == 0 => selection.clone(),
+            (_, Self::Indices(rows)) if rows.is_empty() => selection.clone(),
             (Self::Range { start, .. }, Self::Indices(rows)) => {
                 Self::indices(rows.iter().map(|&row| start + row).collect::<Vec<_>>())
             }
@@ -897,6 +897,10 @@ impl BlockSchema {
 
     pub fn len(&self) -> usize {
         self.types.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.types.is_empty()
     }
 }
 

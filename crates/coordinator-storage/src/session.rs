@@ -163,10 +163,13 @@ impl StorageSession {
         self.tx_active.set(false);
         self.unpin_snapshot();
     }
-    /** Finish an explicit transaction after commit publication, releasing the snapshot pin. */
+    /** Finish an explicit transaction after commit publication, releasing any leftover engine tx state and the snapshot pin. */
     pub fn end_tx(&mut self) {
         self.participants.borrow_mut().clear();
         self.open.as_mut().clear();
+        for engine in self.registry.engines() {
+            engine.abort_tx(&self.state);
+        }
         self.tx_active.set(false);
         self.unpin_snapshot();
     }
@@ -236,7 +239,21 @@ impl StorageSession {
             && database != DatabaseId::SYSTEM
             && let Some(db_name) = catalog.database_name(database)
         {
-            table = provider.wrap_table(db_name, def, table)?;
+            // Owned MV inner tables (`.inner_id.<uuid>`) carry per-shard UUIDs when
+            // created via cluster DDL broadcast; address remote shards by the logical
+            // materialized view name so each shard resolves its own inner table.
+            if coordinator_catalog::is_inner_mv_table_name(&def.name)
+                && let Ok(mvs) = catalog.materialized_views_in(database)
+                && let Some(owner) = mvs
+                    .into_iter()
+                    .find(|mv| mv.owns_inner_table && mv.target_table_uuid == def.storage.table_id)
+            {
+                let mut remote_def = def.clone();
+                remote_def.name = owner.name.clone();
+                table = provider.wrap_table(db_name, &remote_def, table)?;
+            } else {
+                table = provider.wrap_table(db_name, def, table)?;
+            }
         }
         Ok(&*self
             .open

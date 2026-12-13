@@ -1,7 +1,8 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use coordinator_expr::{AggregateCall, EvalExpr, SortKey};
-use coordinator_types::{Caster, Collation, DataType, DatabaseId, Value};
+use coordinator_types::{Caster, Collation, ComparisonOp, DataType, DatabaseId, Value};
 
 use crate::access::{SeqScan, SortingKeyScan, SystemTableScan, TableFunctionScan};
 use crate::limit::RowBound;
@@ -54,9 +55,15 @@ pub struct Plan {
      * values or constraints. ALIAS columns have no stored value.
      */
     pub generated: Vec<TableGenerated>,
+    /** Compiled SQL triggers referenced by index from DML plan nodes (`Insert`, `Update`, `Delete`, `Merge`). */
+    pub triggers: Vec<CompiledTrigger>,
 }
 
 impl Plan {
+    /** Whether this plan may invoke at least one SQL trigger during execution. */
+    pub fn has_triggers(&self) -> bool {
+        !self.triggers.is_empty()
+    }
     pub fn generated_programs(&self, db: DatabaseId, table: &str) -> &[GeneratedProgram] {
         self.generated
             .iter()
@@ -102,12 +109,37 @@ fn input_scan<'a>(node: &'a PlanNode, ctes: &'a [CtePlan]) -> InputScan<'a> {
         | PlanNode::Expand { input, .. }
         | PlanNode::Project { input, .. }
         | PlanNode::Parallel { input } => input_scan(input, ctes),
+        PlanNode::Unpivot(unpivot) => input_scan(&unpivot.input, ctes),
         PlanNode::Insert(insert) => input_scan(&insert.source, ctes),
+        PlanNode::Update(update) => {
+            let scan = input_scan(&update.input, ctes);
+            (scan.0, false, scan.2)
+        }
+        PlanNode::Delete(delete) => {
+            let scan = input_scan(&delete.input, ctes);
+            (scan.0, false, scan.2)
+        }
+        PlanNode::Merge(merge) => {
+            let scan = input_scan(&merge.input, ctes);
+            (scan.0, false, scan.2)
+        }
         PlanNode::Sort { input, .. }
         | PlanNode::Limit { input, .. }
         | PlanNode::Distinct { input, .. }
         | PlanNode::Loop { input, .. } => {
             let scan = input_scan(input, ctes);
+            (scan.0, false, scan.2)
+        }
+        PlanNode::DistinctOn(d) => {
+            let scan = input_scan(&d.input, ctes);
+            (scan.0, false, scan.2)
+        }
+        PlanNode::LimitBy(lb) => {
+            let scan = input_scan(&lb.input, ctes);
+            (scan.0, false, scan.2)
+        }
+        PlanNode::Fill(fill) => {
+            let scan = input_scan(&fill.input, ctes);
             (scan.0, false, scan.2)
         }
         PlanNode::Aggregate(aggregate) => {
@@ -120,6 +152,16 @@ fn input_scan<'a>(node: &'a PlanNode, ctes: &'a [CtePlan]) -> InputScan<'a> {
         }
         PlanNode::Join(join) => {
             let mut scan = merge_scans(input_scan(&join.left, ctes), input_scan(&join.right, ctes));
+            scan.1 = false;
+            scan
+        }
+        PlanNode::LateralJoin(lj) => {
+            let mut scan = match &lj.right {
+                LateralRight::Subquery(sub) => {
+                    merge_scans(input_scan(&lj.left, ctes), input_scan(sub, ctes))
+                }
+                LateralRight::TableFunction { .. } => input_scan(&lj.left, ctes),
+            };
             scan.1 = false;
             scan
         }
@@ -224,6 +266,7 @@ pub struct TableGenerated {
  * ROW/REGISTER convention.
  */
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum PlanNode {
     /** Plan text and table scans whose index selection is inspected on the reader's snapshot. */
     Explain {
@@ -255,6 +298,16 @@ pub enum PlanNode {
         columns: Vec<coordinator_functions::TableFunctionColumn>,
     },
     /**
+     * Read the in-memory batch of rows inserted into a source table during the current
+     * statement, used as the delta input leaf of an incremental materialized view.
+     */
+    InsertedBatch {
+        /** Slot identifier in `Runtime` carrying the captured `Vec<Block>`. */
+        batch_id: usize,
+        /** Full logical schema of the triggering source table. */
+        types: Vec<DataType>,
+    },
+    /**
      * Keep rows where `predicate` is TRUE. Three-valued: a NULL or FALSE result
      * drops the row. Passes the row through unchanged (input layout).
      */
@@ -262,11 +315,19 @@ pub enum PlanNode {
         input: Box<PlanNode>,
         predicate: EvalExpr,
     },
-    /** Append each element of a set-returning expression's array as a new output row. */
+    /**
+     * Expand one or more array expressions into zero or more rows per input row
+     * (set-returning `array_expand_rows` and `[LEFT] ARRAY JOIN`).
+     *
+     * Multiple expressions in one `Expand` are zipped element-wise and must have equal
+     * length per row (`SIZES_OF_ARRAYS_DONT_MATCH`). When `left` is true, an empty or
+     * NULL array emits one row filled with each element type's default value.
+     */
     Expand {
         input: Box<PlanNode>,
-        expr: EvalExpr,
-        array_type: DataType,
+        exprs: Vec<EvalExpr>,
+        array_types: Vec<DataType>,
+        left: bool,
     },
     /**
      * Evaluate `exprs` against the input row and emit them as the new row. Output
@@ -297,14 +358,17 @@ pub enum PlanNode {
         limit: Option<SortLimit>,
     },
     /**
-     * `LIMIT`/`OFFSET` ([`crate::limit`]): skip the rows
-     * `offset` names, then take the rows `limit` names from what remains. `None` means no
-     * limit / no offset. Passes rows through unchanged (input layout).
+     * `LIMIT`/`OFFSET` ([`crate::limit`]): skip the rows `offset` names, then take the
+     * rows `limit` names from what remains. `None` means no limit / no offset. When
+     * `tie_keys` is non-empty (`WITH TIES`), also emit all subsequent rows whose `ORDER BY`
+     * keys tie with the last emitted row. Passes rows through unchanged (input layout).
      */
     Limit {
         input: Box<PlanNode>,
         limit: Option<RowBound>,
         offset: Option<RowBound>,
+        /** Non-empty for `FETCH ... WITH TIES` / `LIMIT ... WITH TIES`. */
+        tie_keys: Vec<SortKey>,
     },
 
     Distinct {
@@ -312,10 +376,20 @@ pub enum PlanNode {
         column_types: Vec<DataType>,
         column_collations: Vec<Collation>,
     },
+    /** `DISTINCT ON (keys...)`: keep the first row for each distinct key tuple. */
+    DistinctOn(DistinctOn),
+    /** `LIMIT n [OFFSET m] BY keys...`: keep up to `n` rows per distinct key tuple. */
+    LimitBy(LimitBy),
+    /** `ORDER BY ... WITH FILL [INTERPOLATE ...]`: densify ordered gaps and interpolate values. */
+    Fill(Fill),
+    /** `UNPIVOT`: expand multiple columns into rows `[pass_through..., name, value...]`. */
+    Unpivot(Unpivot),
     /** Grouping / aggregation. Emits `[group_keys…, agg_results…]`; see [`Aggregate`]. */
     Aggregate(Aggregate),
 
     Join(Join),
+    /** A `LATERAL` join evaluating a correlated subquery or table function per left row. */
+    LateralJoin(Box<LateralJoin>),
     /**
      * A literal row set (`VALUES` / an `INSERT` source). Every inner `Vec` is one
      * row and all rows have equal width; output width = that width. Each expression
@@ -377,14 +451,156 @@ pub enum PlanNode {
     Parallel {
         input: Box<PlanNode>,
     },
-    /** `INSERT`; see [`Insert`]. */
+    /** `INSERT` / `REPLACE`; see [`Insert`]. */
     Insert(Insert),
+    /** Row-addressed `UPDATE`; see [`UpdatePlan`]. */
+    Update(Box<UpdatePlan>),
+    /** Row-addressed `DELETE`; see [`DeletePlan`]. */
+    Delete(Box<DeletePlan>),
+    /** `MERGE INTO`; see [`MergePlan`]. */
+    Merge(Box<MergePlan>),
 }
 
 #[derive(Debug, Clone)]
 pub struct SortLimit {
     /** How many of the first sorted rows the `Limit` above can reach. */
     pub retain: u64,
+    /** Keep all rows whose sort keys tie with the `retain`-th row (`WITH TIES`). */
+    pub with_ties: bool,
+}
+
+/**
+ * `DISTINCT ON (keys...)`: emit the first row for each distinct tuple of `keys`,
+ * preserving input order. Uses O(1) streaming when equal key tuples arrive contiguously
+ * (`sorted == true` or input cursor reports matching order), else tracks seen keys under
+ * a [`Reservation`].
+ */
+#[derive(Debug, Clone)]
+pub struct DistinctOn {
+    pub input: Box<PlanNode>,
+    /** Types of the input row (passed through unchanged). */
+    pub input_types: Vec<DataType>,
+    /** Key expressions evaluated on each input row. */
+    pub keys: Vec<EvalExpr>,
+    /** Static types of `keys`. */
+    pub key_types: Vec<DataType>,
+    /** Collations used to compare `keys`. */
+    pub key_collations: Vec<Collation>,
+    /** True when the planner guarantees equal key tuples arrive contiguously. */
+    pub sorted: bool,
+}
+
+/**
+ * `LIMIT n [OFFSET m] BY keys...`: emit up to `n` rows (after skipping `m`) for each
+ * distinct tuple of `keys`. Uses O(1) streaming when input is grouped/sorted by `keys`,
+ * else tracks per-key counters in a hash map under a [`Reservation`].
+ */
+#[derive(Debug, Clone)]
+pub struct LimitBy {
+    pub input: Box<PlanNode>,
+    /** Types of the input row (passed through unchanged). */
+    pub input_types: Vec<DataType>,
+    /** Maximum rows per distinct key tuple. */
+    pub limit: RowBound,
+    /** Optional rows to skip per distinct key tuple. */
+    pub offset: Option<RowBound>,
+    /** Grouping key expressions evaluated on each input row. */
+    pub keys: Vec<EvalExpr>,
+    /** Static types of `keys`. */
+    pub key_types: Vec<DataType>,
+    /** Collations used to compare `keys`. */
+    pub key_collations: Vec<Collation>,
+    /** True when the planner guarantees equal key tuples arrive contiguously. */
+    pub sorted: bool,
+}
+
+/** One column specification inside [`Fill::keys`], aligned with the `ORDER BY` terms. */
+#[derive(Debug, Clone)]
+pub struct FillKey {
+    /** Register index of this `ORDER BY` key in the input/output row. */
+    pub column: usize,
+    /** Physical type of this column (may be `Nullable(T)`). */
+    pub ty: DataType,
+    /** Collation used to compare string keys in partition prefixes. */
+    pub collation: Collation,
+    /** Sort direction (`true` for `DESC`). */
+    pub desc: bool,
+    /** `Some` when this term has `WITH FILL`; `None` for a non-fill partition prefix key. */
+    pub fill: Option<FillSpec>,
+}
+
+/** Bound `WITH FILL [FROM ...] [TO ...] [STEP ...] [STALENESS ...]` specification for one key. */
+#[derive(Debug, Clone)]
+pub struct FillSpec {
+    /** Optional inclusive starting bound (cast to the key's base type). */
+    pub from: Option<EvalExpr>,
+    /** Optional exclusive ending bound (cast to the key's base type). */
+    pub to: Option<EvalExpr>,
+    /** Step increment (numeric or `Interval`; positive for `ASC`, negative for `DESC`). */
+    pub step: EvalExpr,
+    /** Static type of `step`. */
+    pub step_type: DataType,
+    /** Optional maximum staleness duration from the last real row. */
+    pub staleness: Option<EvalExpr>,
+    /** Static type of `staleness`, when present. */
+    pub staleness_type: Option<DataType>,
+}
+
+/** How a non-key output register is populated in synthetic rows emitted by [`Fill`]. */
+#[derive(Debug, Clone)]
+pub enum FillInterpolate {
+    /** Carry forward the previous emitted row's value (or default if none yet in this partition). */
+    PrevRow,
+    /** Last Observation Carried Forward: last non-NULL value from a real row in this partition. */
+    Locf,
+    /** Evaluate `expr` against the previous emitted row (cast to target column type). */
+    Expr(EvalExpr),
+}
+
+/**
+ * `ORDER BY ... WITH FILL [FROM ...] [TO ...] [STEP ...] [STALENESS ...] [INTERPOLATE (...)]`:
+ * densify an already-sorted input stream by inserting synthetic rows for missing key steps,
+ * preserving leading partition-prefix columns and populating non-key columns via defaults,
+ * `INTERPOLATE`, or `LOCF`.
+ */
+#[derive(Debug, Clone)]
+pub struct Fill {
+    pub input: Box<PlanNode>,
+    /** Types of every input/output register (visible outputs + any hidden sort columns). */
+    pub input_types: Vec<DataType>,
+    /** Ordered key specifications (partition prefixes and `WITH FILL` columns). */
+    pub keys: Vec<FillKey>,
+    /** Per-register interpolation rules `(register_index, rule)`. Unlisted non-key registers use `default_value()`. */
+    pub interpolations: Vec<(usize, FillInterpolate)>,
+}
+
+/** One source mapping inside [`Unpivot::entries`]. */
+#[derive(Debug, Clone)]
+pub struct UnpivotItem {
+    /** Label emitted into the unpivoted name column (`String`). */
+    pub label: String,
+    /** `(input_register, optional_caster)` for each output value column. */
+    pub sources: Vec<(usize, Option<Arc<Caster>>)>,
+}
+
+/**
+ * Unpivot multiple input columns into rows.
+ *
+ * Output layout: `[pass_through..., name_col: String, value_cols...]`.
+ */
+#[derive(Debug, Clone)]
+pub struct Unpivot {
+    pub input: Box<PlanNode>,
+    /** Input registers copied unchanged to every unpivoted row. */
+    pub pass_through: Vec<usize>,
+    /** Static types of `pass_through`. */
+    pub pass_through_types: Vec<DataType>,
+    /** Entries in `IN (...)`, each emitting up to one row per input row. */
+    pub entries: Vec<UnpivotItem>,
+    /** Output static types of the unpivoted value columns. */
+    pub value_types: Vec<DataType>,
+    /** When `false` (`EXCLUDE NULLS`), skip rows where all unpivoted value columns are NULL. */
+    pub include_nulls: bool,
 }
 
 /**
@@ -407,6 +623,14 @@ pub enum JoinType {
     Semi,
     /** One output row for each left row without a match. */
     Anti,
+    /** One output row for each right row with at least one match. */
+    RightSemi,
+    /** One output row for each right row without a match. */
+    RightAnti,
+    /** Closest-match join on equality keys plus one inequality key (`ASOF [INNER] JOIN`). */
+    Asof,
+    /** Left-preserving closest-match join (`ASOF LEFT JOIN` / `LEFT ASOF JOIN`). */
+    AsofLeft,
 }
 
 /**
@@ -415,6 +639,7 @@ pub enum JoinType {
  * without re-deciding.
  */
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum JoinStrategy {
     NestedLoop,
     /**
@@ -430,6 +655,22 @@ pub enum JoinStrategy {
         right_keys: Vec<EvalExpr>,
         key_types: Vec<DataType>,
         key_collations: Vec<Collation>,
+    },
+    /**
+     * ASOF join: hash-partition the right side by `right_eq_keys`, sort each bucket by
+     * `right_ineq_key`, and binary-search (`partition_point`) per left row for the single
+     * closest right row satisfying `left_ineq_key <ineq_op> right_ineq_key`.
+     */
+    Asof {
+        left_eq_keys: Vec<EvalExpr>,
+        right_eq_keys: Vec<EvalExpr>,
+        eq_key_types: Vec<DataType>,
+        eq_key_collations: Vec<Collation>,
+        left_ineq_key: EvalExpr,
+        right_ineq_key: EvalExpr,
+        ineq_op: ComparisonOp,
+        ineq_type: DataType,
+        ineq_collation: Collation,
     },
 }
 
@@ -472,11 +713,81 @@ pub struct Join {
 }
 
 /**
+ * A `LATERAL` join: for each left row, evaluates a correlated subquery or table-valued
+ * function with the left row exposed as outer columns, optionally memoizing results by
+ * `correlated_cols` when `deterministic` is true.
+ */
+#[derive(Debug, Clone)]
+pub struct LateralJoin {
+    pub left: PlanNode,
+    pub left_width: usize,
+    pub right: LateralRight,
+    pub right_width: usize,
+    /** Output column types of `right` (before any LEFT NULL-extension). */
+    pub right_types: Vec<DataType>,
+    /** `Cross`, `Inner`, or `Left`. */
+    pub join_type: JoinType,
+    /** Optional `ON` filter evaluated against `[outer ++ left ++ right]`. */
+    pub on: Option<EvalExpr>,
+    /** Fill values for unmatched left rows when `join_type == JoinType::Left`. */
+    pub right_fill: Vec<Value>,
+    /** Sorted, deduplicated outer/left register indices read by `right` (memo key). */
+    pub correlated_cols: Vec<usize>,
+    /** Whether `right` is deterministic and safe to memoize by `correlated_cols`. */
+    pub deterministic: bool,
+}
+
+/** Right-hand side of a [`LateralJoin`]. */
+#[derive(Debug, Clone)]
+pub enum LateralRight {
+    /** Correlated subquery compiled with `outer_width = base_offset + left_width`. */
+    Subquery(Box<PlanNode>),
+    /** Table-valued function whose expression arguments reference left columns. */
+    TableFunction {
+        name: String,
+        function: Arc<dyn coordinator_functions::TableFunction>,
+        args: Vec<LateralTableArg>,
+        resources: Arc<coordinator_functions::TableFunctionBindResources>,
+        schema_seed: u64,
+        insert_source: bool,
+    },
+}
+
+/** One argument of a dynamic `LATERAL` table function call. */
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
+pub enum LateralTableArg {
+    /** Expression evaluated against the current left row to produce a constant argument. */
+    Expr { expr: EvalExpr, data_type: DataType },
+    /** Static non-expression argument (e.g., `SETTINGS`, nested source, identifier). */
+    Static(coordinator_functions::TableFunctionArgument),
+}
+
+/**
+ * One grouping set within a multi-set [`Aggregate`] (`GROUPING SETS`, `ROLLUP`, `CUBE`,
+ * or `WITH TOTALS`).
+ *
+ * `keys` lists the distinct 0-based indices into [`Aggregate::group_by`] that are active
+ * (grouped) in this set; every other index in `0..group_by.len()` is rolled up to its
+ * `NULL` (or non-nullable type default) fill value.
+ */
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupingSet {
+    /** Sorted, deduplicated indices into [`Aggregate::group_by`] active in this set. */
+    pub keys: Vec<usize>,
+}
+
+/**
  * Group rows by typed keys and evaluate one result per bound aggregate call.
  *
- * The output is [group keys, aggregate results]. FILTER and DISTINCT are applied
- * before stepping each accumulator; HAVING checks the finalized result row.
- * Empty ungrouped input still emits one row.
+ * For a plain `GROUP BY` (`grouping_sets.is_empty()`), the output is
+ * `[group_keys..., agg_results...]`. For multi-set grouping (`!grouping_sets.is_empty()`),
+ * the output is `[group_keys..., __grouping_id: UInt64, agg_results...]`, where
+ * `__grouping_id` holds the 0-based index into `grouping_sets`.
+ *
+ * FILTER, per-group ORDER BY, and DISTINCT are applied before stepping each accumulator;
+ * HAVING checks the finalized result row (bypassed for `totals_set_id`).
+ * Empty ungrouped input (or any empty grouping set `()`) emits one row.
  */
 #[derive(Debug, Clone)]
 pub struct Aggregate {
@@ -496,13 +807,69 @@ pub struct Aggregate {
      * group under the right collating sequence.
      */
     pub group_collations: Vec<Collation>,
-    /** The aggregate invocations, in output order after the group keys. */
+    /**
+     * Grouping sets for `GROUPING SETS`, `ROLLUP`, `CUBE`, and `WITH TOTALS`.
+     * Empty for ordinary single-set `GROUP BY` (including ungrouped queries).
+     * When non-empty, the operator emits an internal `__grouping_id: UInt64` column at
+     * register `group_by.len()`, shifting aggregate results to `group_by.len() + 1 + j`.
+     */
+    pub grouping_sets: Vec<GroupingSet>,
+    /**
+     * Set index of the `WITH TOTALS` grand-total row inside `grouping_sets`, if any.
+     * That row is emitted last and bypasses `having`.
+     */
+    pub totals_set_id: Option<usize>,
+    /** The aggregate invocations, in output order after the group keys (and optional `__grouping_id`). */
     pub aggregates: Vec<AggregateCall>,
     /**
-     * `HAVING` predicate, bound against the emitted `[group_keys…, agg_results…]`
+     * `HAVING` predicate, bound against the emitted `[group_keys..., [__grouping_id,] agg_results...]`
      * row (post-aggregation). `None` = no `HAVING`.
      */
     pub having: Option<EvalExpr>,
+}
+
+impl Aggregate {
+    /** Whether this aggregate emits the internal `__grouping_id: UInt64` key column. */
+    pub fn has_grouping_id(&self) -> bool {
+        !self.grouping_sets.is_empty()
+    }
+
+    /** Number of leading key registers before aggregate results (`group_by.len()` + optional `__grouping_id`). */
+    pub fn output_key_count(&self) -> usize {
+        self.group_by.len() + usize::from(self.has_grouping_id())
+    }
+
+    /** Types of all emitted key registers (including `__grouping_id: UInt64` when multi-set). */
+    pub fn output_key_types(&self) -> Cow<'_, [DataType]> {
+        if !self.has_grouping_id() {
+            return Cow::Borrowed(&self.group_types);
+        }
+        let mut types = Vec::with_capacity(self.group_types.len() + 1);
+        types.extend(self.group_types.iter().cloned());
+        types.push(DataType::UInt64);
+        Cow::Owned(types)
+    }
+
+    /** Collations of all emitted key registers (including `Binary` for `__grouping_id`). */
+    pub fn output_key_collations(&self) -> Cow<'_, [Collation]> {
+        if !self.has_grouping_id() {
+            return Cow::Borrowed(&self.group_collations);
+        }
+        let mut collations = Vec::with_capacity(self.group_collations.len() + 1);
+        collations.extend(self.group_collations.iter().copied());
+        collations.push(Collation::Binary);
+        Cow::Owned(collations)
+    }
+
+    /** Value substituted for `group_by[key_index]` when that key is omitted from a grouping set. */
+    pub fn grouping_set_fill(&self, key_index: usize) -> Value {
+        let ty = &self.group_types[key_index];
+        if ty.holds_null() {
+            Value::Null
+        } else {
+            ty.default_value()
+        }
+    }
 }
 
 /** Which compound set operator combines the two inputs. */
@@ -556,6 +923,7 @@ pub struct SetOp {
  * [`PlanNode::CteScan`] by their index in [`Plan::ctes`].
  */
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum CtePlan {
     /**
      * A plain (non-recursive) CTE, or a compiled inline view/derived body retained as
@@ -568,11 +936,11 @@ pub enum CtePlan {
         body: PlanNode,
     },
     /**
-     * A recursive CTE (`UNION ALL` only): its rows are those of `seed`,
+     * A recursive CTE (`UNION ALL` or `UNION DISTINCT`): its rows are those of `seed`,
      * then those of each round of `step`, which reads the previous round's rows via
-     * [`PlanNode::RecursiveScan`], until a round yields no rows. `column_count` is the
-     * CTE's output width. The ORDER BY / LIMIT of each select live inside `seed` and
-     * `step`, so a recursive select's apply to every round.
+     * [`PlanNode::RecursiveScan`], until a round yields no rows. When `distinct` is true
+     * (`UNION DISTINCT`), previously seen rows are deduplicated before entering the next
+     * working table or output. `column_count` is the CTE's output width.
      */
     Recursive {
         /** The CTE's name, for the recursion-depth error. */
@@ -583,6 +951,8 @@ pub enum CtePlan {
         seed: PlanNode,
         /** The recursive part, run once a round. */
         step: PlanNode,
+        /** Whether `UNION DISTINCT` deduplicates across rounds (and within the seed). */
+        distinct: bool,
     },
 }
 
@@ -763,6 +1133,260 @@ pub struct Insert {
     pub nested_fills: Vec<NestedFill>,
 
     pub fills: Vec<RowFill>,
+    /** Conflict handling (`ON CONFLICT` or `REPLACE INTO`). */
+    pub on_conflict: Option<ConflictPlan>,
+    /** Optional `RETURNING` projection over each affected logical row (`0..column_count`). */
+    pub returning: Option<ReturningPlan>,
+    /** Batch slot ID capturing inserted logical rows when at least one incremental
+     * materialized view depends on this table.
+     */
+    pub capture_batch_id: Option<usize>,
+    /** Incremental materialized view delta plans triggered by rows inserted into this table. */
+    pub mv_plans: Vec<MaterializedViewPlan>,
+    /** SQL triggers firing on `INSERT` into this table. */
+    pub triggers: TriggerHooks,
+    /** SQL triggers firing on `UPDATE` when `ON CONFLICT DO UPDATE` updates a conflicting row. */
+    pub conflict_update_triggers: TriggerHooks,
+    /** SQL triggers firing on `DELETE` when `REPLACE INTO` removes a conflicting row. */
+    pub conflict_delete_triggers: TriggerHooks,
+}
+
+/** Compiled SQL trigger indices grouped by timing and granularity for one DML event. */
+#[derive(Debug, Clone, Default)]
+pub struct TriggerHooks {
+    pub before_statement: Vec<usize>,
+    pub before_row: Vec<usize>,
+    pub after_row: Vec<usize>,
+    pub after_statement: Vec<usize>,
+}
+
+impl TriggerHooks {
+    /** Whether no triggers are registered for this event. */
+    pub fn is_empty(&self) -> bool {
+        self.before_statement.is_empty()
+            && self.before_row.is_empty()
+            && self.after_row.is_empty()
+            && self.after_statement.is_empty()
+    }
+}
+
+/** One compiled SQL trigger stored in [`Plan::triggers`], indexed to support recursive chains. */
+#[derive(Debug, Clone)]
+pub struct CompiledTrigger {
+    pub name: String,
+    pub table_name: String,
+    pub timing: coordinator_sql::TriggerTiming,
+    pub level: coordinator_sql::TriggerLevel,
+    /** Logical column count `N` of the target table (`OLD` occupies `0..N`, `NEW` occupies `N..2N`). */
+    pub column_count: usize,
+    /** Optional compiled `WHEN (cond)` guard expression. */
+    pub when: Option<EvalExpr>,
+    /** Logical column indices assigned via `SET NEW.<col>` (pre-populated before compiling nested DML). */
+    pub set_new_columns: Vec<usize>,
+    /** Ordered compiled actions in the trigger body. */
+    pub body: Vec<CompiledTriggerAction>,
+}
+
+/** One compiled action inside a [`CompiledTrigger`] body. */
+#[derive(Debug, Clone)]
+pub enum CompiledTriggerAction {
+    /** `SET NEW.col = expr` (already cast to the target column type). */
+    SetNew { column_index: usize, expr: EvalExpr },
+    /** `RETURN NULL` — skip the current row in a `BEFORE ROW` trigger. */
+    ReturnNull,
+    /** `RETURN [NEW | OLD]` — exit the current trigger early and accept the row. */
+    Return,
+    /** `RAISE EXCEPTION expr` — abort the statement with the evaluated message. */
+    RaiseException(EvalExpr),
+    /** `IF cond THEN ... [ELSIF ...] [ELSE ...] END IF`. */
+    If {
+        branches: Vec<(EvalExpr, Vec<CompiledTriggerAction>)>,
+        else_branch: Vec<CompiledTriggerAction>,
+    },
+    /** Nested DML statement (`Insert`, `Update`, `Delete`, `Merge`) with `[OLD..., NEW...]` as `outer`. */
+    Dml(Box<PlanNode>),
+}
+
+/** Compiled incremental materialized view delta-insert plan triggered by a source write. */
+#[derive(Debug, Clone)]
+pub struct MaterializedViewPlan {
+    /** Materialized view name (for diagnostics and EXPLAIN). */
+    pub mv_name: String,
+    /** Batch slot ID in `Runtime` read by this MV's `PlanNode::InsertedBatch` leaf. */
+    pub input_batch_id: usize,
+    /** Compiled `Insert` writing the delta query output into the MV's target table. */
+    pub insert: Box<Insert>,
+}
+
+/** Bound `RETURNING` projection for `INSERT`, `UPDATE`, `DELETE`, and `MERGE`. */
+#[derive(Debug, Clone)]
+pub struct ReturningPlan {
+    /** Expressions evaluated per affected row. */
+    pub exprs: Vec<EvalExpr>,
+    /** Static output types aligned with `exprs`. */
+    pub types: Vec<DataType>,
+}
+
+/** How conflicting rows are located for `ON CONFLICT` / `REPLACE INTO`. */
+#[derive(Debug, Clone)]
+pub enum ConflictMode {
+    /** Probe `Memory` `UNIQUE` constraint indexes via [`StorageTable::probe_unique_key`]. */
+    UniqueProbe {
+        groups: Vec<Vec<usize>>,
+        collations: Vec<Vec<Collation>>,
+    },
+    /** Build a snapshot hash index over explicit conflict columns or `PRIMARY KEY` (`MergeColumns`). */
+    SnapshotHash {
+        key_columns: Vec<usize>,
+        key_types: Vec<DataType>,
+        key_collations: Vec<Collation>,
+    },
+}
+
+/** Action executed when an incoming `INSERT`/`REPLACE` row conflicts with an existing row. */
+#[derive(Debug, Clone)]
+pub enum ConflictActionPlan {
+    /** `ON CONFLICT DO NOTHING`: discard the conflicting row. */
+    DoNothing,
+    /** `REPLACE INTO`: delete the conflicting row and insert the replacement row. */
+    Replace,
+    /** `ON CONFLICT DO UPDATE SET ... [WHERE ...]`. */
+    DoUpdate {
+        /** `(target_col_index, expr)` evaluated over `[existing_row (0..N), excluded_row (N..2N)]`. */
+        assignments: Vec<(usize, EvalExpr)>,
+        /** Sorted, unique logical column indices modified (including dependent REALIZED columns). */
+        updated_columns: Vec<usize>,
+        /** Generated columns (`REALIZED` and needed `ALIAS`) recomputed after assignments. */
+        derived: Vec<RowFill>,
+        /** Optional `WHERE` guard over `[existing_row (0..N), excluded_row (N..2N)]`. */
+        where_clause: Option<EvalExpr>,
+    },
+}
+
+/** Compiled conflict-resolution plan attached to [`Insert`]. */
+#[derive(Debug, Clone)]
+pub struct ConflictPlan {
+    pub mode: ConflictMode,
+    pub action: ConflictActionPlan,
+}
+
+/** Compiled row-addressed `UPDATE` plan supporting `WITH`, `FROM`, `CHECK`, and `RETURNING`. */
+#[derive(Debug, Clone)]
+pub struct UpdatePlan {
+    pub table: String,
+    pub db: DatabaseId,
+    pub column_count: usize,
+    /** Register offset where target table columns start (`0` at top-level, `outer_width` inside a trigger). */
+    pub target_base: usize,
+    /**
+     * Input pipeline emitting `[outer..., target_cols (target_base..+N), target_locator, from_cols...]`.
+     */
+    pub input: Box<PlanNode>,
+    /** Register index holding the target row's packed `UInt128` [`RowLocator`]. */
+    pub locator_col: usize,
+    /** Assignments `(target_col_index, bound_expr)` evaluated against the input row. */
+    pub assignments: Vec<(usize, EvalExpr)>,
+    /** Sorted, unique logical column indices modified (including dependent REALIZED columns). */
+    pub updated_columns: Vec<usize>,
+    /** Generated columns (`REALIZED` and needed `ALIAS`) recomputed after assignments. */
+    pub derived: Vec<RowFill>,
+    /** Table `CHECK` constraints enforced on every updated row. */
+    pub checks: Vec<CheckConstraint>,
+    /** `Nested` array-length constraints enforced on every updated row. */
+    pub nested: Vec<NestedSizes>,
+    /** Optional `RETURNING` projection evaluated over `[outer..., updated_target, locator, from_cols]`. */
+    pub returning: Option<ReturningPlan>,
+    /** SQL triggers firing on this `UPDATE`. */
+    pub triggers: TriggerHooks,
+}
+
+/** Compiled row-addressed `DELETE` plan supporting `WITH`, `USING`, and `RETURNING`. */
+#[derive(Debug, Clone)]
+pub struct DeletePlan {
+    pub table: String,
+    pub db: DatabaseId,
+    pub column_count: usize,
+    /** Register offset where target table columns start (`0` at top-level, `outer_width` inside a trigger). */
+    pub target_base: usize,
+    /**
+     * Input pipeline emitting `[outer..., target_cols (target_base..+N), target_locator, using_cols...]`.
+     */
+    pub input: Box<PlanNode>,
+    /** Register index holding the target row's packed `UInt128` [`RowLocator`]. */
+    pub locator_col: usize,
+    /** Optional `RETURNING` projection evaluated over `[outer..., deleted_target, locator, using_cols]`. */
+    pub returning: Option<ReturningPlan>,
+    /** SQL triggers firing on this `DELETE`. */
+    pub triggers: TriggerHooks,
+}
+
+/** Compiled `MERGE INTO` plan over a target-source join with ordered `WHEN` clauses. */
+#[derive(Debug, Clone)]
+pub struct MergePlan {
+    pub table: String,
+    pub db: DatabaseId,
+    pub column_count: usize,
+    /** Register offset where target table columns start (`0` at top-level, `outer_width` inside a trigger). */
+    pub target_base: usize,
+    /**
+     * Input join emitting `[outer..., target_cols, target_locator, source_cols, source_marker]`.
+     * `target_locator` is `NULL` when unmatched by target; `source_marker` is `NULL` when unmatched by source.
+     */
+    pub input: Box<PlanNode>,
+    /** Register index of the target row's `UInt128` [`RowLocator`] (`Nullable(UInt128)` on outer join). */
+    pub locator_col: usize,
+    /** Register index of the `Bool` source-presence marker (`Nullable(Bool)` on full outer join). */
+    pub source_marker_col: usize,
+    /** Ordered `WHEN` branches; the first matching clause wins for each joined row. */
+    pub clauses: Vec<MergeClausePlan>,
+    /** Table `CHECK` constraints enforced on every `UPDATE` and `INSERT` branch. */
+    pub checks: Vec<CheckConstraint>,
+    /** `Nested` array-length constraints enforced on every `UPDATE` and `INSERT` branch. */
+    pub nested: Vec<NestedSizes>,
+    /** Optional `RETURNING` projection evaluated over the post-action row `[outer..., target, locator, source, marker]`. */
+    pub returning: Option<ReturningPlan>,
+    /** Batch slot ID capturing rows inserted by `WHEN NOT MATCHED THEN INSERT` for incremental MVs. */
+    pub capture_batch_id: Option<usize>,
+    /** Incremental materialized view delta plans triggered by rows inserted by this `MERGE`. */
+    pub mv_plans: Vec<MaterializedViewPlan>,
+    /** SQL triggers firing on `INSERT` branches of this `MERGE`. */
+    pub insert_triggers: TriggerHooks,
+    /** Statement-level `UPDATE` triggers for this `MERGE` (row-level triggers live per `MergeActionPlan::Update`). */
+    pub update_triggers: TriggerHooks,
+    /** SQL triggers firing on `DELETE` branches of this `MERGE`. */
+    pub delete_triggers: TriggerHooks,
+}
+
+/** One compiled `WHEN` branch of a [`MergePlan`]. */
+#[derive(Debug, Clone)]
+pub struct MergeClausePlan {
+    pub match_kind: coordinator_sql::MergeMatchKind,
+    pub condition: Option<EvalExpr>,
+    pub action: MergeActionPlan,
+}
+
+/** Compiled action for one [`MergeClausePlan`]. */
+#[derive(Debug, Clone)]
+pub enum MergeActionPlan {
+    Update {
+        assignments: Vec<(usize, EvalExpr)>,
+        updated_columns: Vec<usize>,
+        derived: Vec<RowFill>,
+        /** Row-level `UPDATE` triggers matching this branch's updated columns. */
+        triggers: TriggerHooks,
+    },
+    Delete,
+    Insert {
+        /** Target column indices aligned with `values`; `None` means `0..column_count`. */
+        columns: Option<Vec<usize>>,
+        /** Expressions evaluated against the joined row to produce the source tuple. */
+        values: Vec<EvalExpr>,
+        /** `Nested` fills for omitted sibling array columns. */
+        nested_fills: Vec<NestedFill>,
+        /** Row fills (defaults, identity `nextval`, `REALIZED`/`ALIAS` generated columns). */
+        fills: Vec<RowFill>,
+    },
+    DoNothing,
 }
 
 /**
@@ -829,6 +1453,7 @@ mod tests {
             table: "t".to_string(),
             db: DatabaseId::DEFAULT,
             column_count: 2,
+            include_row_locator: false,
         });
         let root = PlanNode::Filter {
             input: Box::new(scan),
@@ -842,6 +1467,7 @@ mod tests {
             subqueries: Vec::new(),
             mutates: false,
             generated: Vec::new(),
+            triggers: Vec::new(),
         };
         let cloned = plan.clone();
         assert!(!format!("{plan:?}").is_empty());
@@ -865,6 +1491,13 @@ mod tests {
             nested: Vec::new(),
             nested_fills: Vec::new(),
             fills: Vec::new(),
+            on_conflict: None,
+            returning: None,
+            capture_batch_id: None,
+            mv_plans: Vec::new(),
+            triggers: TriggerHooks::default(),
+            conflict_update_triggers: TriggerHooks::default(),
+            conflict_delete_triggers: TriggerHooks::default(),
         });
         let plan = Plan {
             root,
@@ -874,6 +1507,7 @@ mod tests {
             subqueries: Vec::new(),
             mutates: true,
             generated: Vec::new(),
+            triggers: Vec::new(),
         };
         assert!(plan.mutates);
         assert!(!format!("{plan:?}").is_empty());
@@ -900,6 +1534,13 @@ mod tests {
             nested: Vec::new(),
             nested_fills: Vec::new(),
             fills: Vec::new(),
+            on_conflict: None,
+            returning: None,
+            capture_batch_id: None,
+            mv_plans: Vec::new(),
+            triggers: TriggerHooks::default(),
+            conflict_update_triggers: TriggerHooks::default(),
+            conflict_delete_triggers: TriggerHooks::default(),
         };
         let cloned = insert.clone();
         assert_eq!(cloned.checks.len(), 1, "the check survives the clone");

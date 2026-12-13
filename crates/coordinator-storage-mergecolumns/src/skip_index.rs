@@ -411,8 +411,11 @@ impl<'a> Block<'a> {
                     return Err(malformed());
                 }
                 let words = bytes
-                    .chunks_exact(8)
-                    .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u64::from_le_bytes)
                     .collect();
                 Ok(Self::Bloom(
                     BloomFilter::from_vec(words).hashes(count as u32),

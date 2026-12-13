@@ -1,64 +1,33 @@
 ---
 title: "SHOW Statements"
-description: "List databases and tables with SHOW DATABASES and SHOW TABLES, or inspect DDL with SHOW CREATE."
+description: "List databases and tables with SHOW DATABASES and SHOW TABLES, or print DDL with SHOW CREATE."
 language: en
 navigation:
-  group: "SQL Statements"
-  order: 85
   label: "SHOW"
-related:
-  - ./create-function.mdx
-  - ./describe.mdx
-  - ./exists.mdx
-  - ../system-tables/database-catalog.mdx
-  - ../system-tables/table-catalog.mdx
 ---
 
 # SHOW Statements
 
-`SHOW` statements list databases, list tables and views, or print the canonical `CREATE` DDL of an object.
+`SHOW` lists databases and tables, or prints the `CREATE` statement of an existing object.
 
 ## Examples
 
-Create a sample database and table:
-
-```sql
-CREATE DATABASE IF NOT EXISTS app;
-
-CREATE TABLE users (
-    id UInt64,
-    name String
-) ORDER BY id;
-```
-
-List databases:
+List all databases:
 
 ```sql
 SHOW DATABASES;
 ```
 
-::: sql-output
-| name |
-| --- |
-| app |
-| default |
-| system |
-:::
-
-List tables in the current database or a named database:
+List tables in the current database:
 
 ```sql
 SHOW TABLES;
 ```
 
-::: sql-output
-| name |
-| --- |
-| users |
-:::
+Or filter tables in another database with `LIKE`:
 
 ```sql
-SHOW TABLES FROM system LIKE '%catalog%' LIMIT 5;
+SHOW TABLES FROM system LIKE '%catalog%';
 ```
 
 ::: sql-output
@@ -69,64 +38,31 @@ SHOW TABLES FROM system LIKE '%catalog%' LIMIT 5;
 | table_catalog |
 :::
 
-Print the canonical DDL of a table or database:
+Print the `CREATE` statement of a table or database:
 
 ```sql
 SHOW CREATE TABLE users;
-```
-
-::: sql-output DDL Output
-```sql
-CREATE TABLE default.users
-(
-    `id` UInt64,
-    `name` String
-)
-ENGINE = MergeColumns
-ORDER BY id
-SETTINGS index_step = 8192
-```
-:::
-
-```sql
 SHOW CREATE DATABASE default;
 ```
-
-::: sql-output DDL Output
-```sql
-CREATE DATABASE default
-ENGINE = Atomic
-```
-:::
-
-```sql
-SHOW CREATE FUNCTION double_array;
-```
-
-::: sql-output DDL Output
-```sql
-CREATE FUNCTION double_array AS (arr) -> array_map(x -> x * 2, arr)
-```
-:::
 
 ## Syntax
 
 ```sql
-SHOW DATABASES [[NOT] LIKE 'pattern'] [LIMIT n]
-SHOW TABLES [{FROM | IN} database] [[NOT] LIKE 'pattern'] [LIMIT n]
-SHOW TEMPORARY TABLES [[NOT] LIKE 'pattern'] [LIMIT n]
-SHOW CREATE [TEMPORARY] [TABLE | VIEW] [database.]name
-SHOW CREATE DICTIONARY [database.]name
-SHOW CREATE FUNCTION name
-SHOW CREATE DATABASE name
+SHOW DATABASES [[NOT] LIKE 'pattern'] [LIMIT n];
+SHOW TABLES [{FROM | IN} database] [[NOT] LIKE 'pattern'] [LIMIT n];
+SHOW TEMPORARY TABLES [[NOT] LIKE 'pattern'] [LIMIT n];
+SHOW CREATE [TEMPORARY] [TABLE | VIEW | SEQUENCE] [database.]name;
+SHOW CREATE MATERIALIZED VIEW [database.]name;
+SHOW CREATE DICTIONARY [database.]name;
+SHOW CREATE [TEMPORARY] FUNCTION name;
+SHOW CREATE TRIGGER trigger_name [ON [database.]table_name];
+SHOW CREATE PROCEDURE [database.]procedure_name;
+SHOW CREATE DATABASE name;
 ```
 
-## Behavior
+## Notes
 
-- `SHOW TABLES` without `FROM` or `IN` lists tables and views in the session's current database.
-- `SHOW TEMPORARY TABLES` lists only session-local temporary tables and cannot be combined with `FROM` or `IN`.
-- `[NOT] LIKE` accepts only a string literal pattern, not a general expression.
-- `SHOW CREATE` returns the canonical statement stored in the catalog, including bound engine clauses, sorting keys, indexes, projections, TTL rules, and settings.
-- `SHOW CREATE [TABLE]` also matches views and system tables. `SHOW CREATE TEMPORARY DICTIONARY` and `SHOW CREATE TEMPORARY FUNCTION` are not supported because dictionaries and user-defined functions are always persistent.
-- `SHOW CREATE FUNCTION` prints the canonical single-line `CREATE FUNCTION` definition for a user-defined function, or fails with `UNKNOWN_FUNCTION` if it does not exist.
-- `SHOW` statements are read-only and work over HTTP `GET /?query=...`.
+- `SHOW TABLES` lists tables, views, and materialized views in the current database (excluding hidden `.inner_id.<uuid>` backing tables).
+- `SHOW TEMPORARY TABLES` lists only session-local temporary tables and temporary views.
+- Use `EXISTS [TEMPORARY] [TABLE | VIEW | SEQUENCE | FUNCTION] name`, `EXISTS MATERIALIZED VIEW name`, `EXISTS TRIGGER name [ON table]`, or `EXISTS PROCEDURE [db.]name` to check existence (`1` or `0`).
+- See [DESCRIBE](./describe.mdx) to list the columns and types of a single table, view, or materialized view.

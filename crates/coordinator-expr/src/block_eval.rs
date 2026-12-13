@@ -991,8 +991,10 @@ pub fn eval_block(
                     && map.key == DataType::String
                     && inputs.len() == types.len()
                     && inputs
-                        .chunks_exact(2)
-                        .zip(types.chunks_exact(2))
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .zip(types.as_chunks::<2>().0)
                         .all(|(args, ts)| {
                             ts[0] == map.key
                                 && ts[1] == map.value
@@ -1000,7 +1002,7 @@ pub fn eval_block(
                         })
                 {
                     let mut mask = vec![0; rows];
-                    for pair in inputs.chunks_exact(2) {
+                    for pair in inputs.as_chunks::<2>().0 {
                         let key_column = eval_block(&pair[0], &DataType::String, block, ctx)?;
                         if let Some(value) = key_column.constant_value() {
                             if value.as_bytes() == Some(key) {
@@ -1572,7 +1574,12 @@ fn constructed_map_element(
         return Ok(None);
     }
     let mut entries = Vec::with_capacity(pairs.len() / 2);
-    for (pair, types) in pairs.chunks_exact(2).zip(types.chunks_exact(2)) {
+    for (pair, types) in pairs
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(types.as_chunks::<2>().0)
+    {
         let [
             EvalExpr::Literal(Value::UInt64(key)),
             value @ (EvalExpr::Column(_) | EvalExpr::Literal(_)),
@@ -4022,10 +4029,11 @@ fn compare_const(
         }
         _ => None,
     };
-    Ok(output.transpose()?)
+    output.transpose()
 }
 
 /** Compare a dense string column against a literal without materializing a `Value` per row. */
+#[allow(clippy::too_many_arguments)]
 fn compare_string_const(
     values: ColumnView<'_>,
     source_rows: usize,

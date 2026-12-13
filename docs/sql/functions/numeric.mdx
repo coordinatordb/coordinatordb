@@ -1,27 +1,20 @@
 ---
-title: "Numeric and Math Functions"
-description: "Arithmetic, mathematical, trigonometric, logarithmic, rounding, and random number functions."
+title: "Numeric Functions"
+description: "Rounding, arithmetic, powers, logarithms, trigonometry, floating-point checks, and random generators."
 language: en
 navigation:
-  group: "SQL Functions"
-  order: 138
-  label: "Numeric & Math"
-related:
-  - ../data-types/numeric.mdx
-  - ./bit.mdx
-  - ./type-conversion.mdx
-  - ./utility.mdx
-  - ./aggregates.mdx
+  label: "Numeric"
 ---
 
-# Numeric and Math Functions
+# Numeric Functions
 
-These functions cover arithmetic helpers, floating-point checks, rounding to positive or negative decimal places, exponential, logarithmic, and trigonometric math, plus non-deterministic random generators. Floating-point operations follow IEEE 754 semantics (`sqrt(-1)` returns `NaN`, and `ln(0)` returns `-inf`).
+Functions for arithmetic, rounding, exponents, logarithms, trigonometry, floating-point checks, and random value generation on [numeric types](../data-types/numeric.mdx). Floating-point functions follow IEEE 754 rules (`sqrt(-1)` returns `NaN`; `ln(0)` returns `-inf`).
 
-## Quick examples
+## Examples
+
+Arithmetic and rounding (positive `N` rounds decimal places; negative `N` rounds tens, hundreds, etc.):
 
 ```sql
--- Arithmetic and rounding (positive or negative decimal places)
 SELECT
     abs(-42) AS abs_val,
     round(3.14159, 2) AS rounded,
@@ -34,113 +27,75 @@ SELECT
 | 42 | 3.14 | 1200 |
 :::
 
+Powers, roots, logarithms, and float checks:
+
 ```sql
--- Powers, roots, and logarithms
 SELECT
-    pow(2, 10) AS k,
+    pow(2, 10) AS p,
     sqrt(81) AS root,
-    log10(1000) AS l10;
-```
-
-::: sql-output
-| k | root | l10 |
-| ---: | ---: | ---: |
-| 1024 | 9 | 3 |
-:::
-
-```sql
--- Checking special IEEE 754 float values
-SELECT
+    log10(1000) AS l10,
     is_finite(1.5) AS fin,
-    is_infinite(1.0 / 0.0) AS inf,
     is_nan(sqrt(-1)) AS nan;
 ```
 
 ::: sql-output
-| fin | inf | nan |
-| ---: | ---: | ---: |
-| 1 | 1 | 1 |
+| p | root | l10 | fin | nan |
+| ---: | ---: | ---: | ---: | ---: |
+| 1024 | 9 | 3 | 1 | 1 |
 :::
 
-```sql
--- Random numbers and random strings
-SELECT
-    random_uint32() AS r32,
-    random_printable_ascii(8) AS token;
-```
+## Arithmetic and Float Checks
 
-::: sql-output
-| r32 | token |
-| ---: | --- |
-| 981837020 | hhnnllRR |
-:::
+Functions below are case-sensitive unless marked *(case-insensitive)*.
 
-*Example output (runtime values vary per run).*
+| Function | Description | Example | Result |
+| --- | --- | --- | --- |
+| `abs(x)` | *(case-insensitive)* Absolute value of `x`. | `abs(-42)` | `42` |
+| `mod(a, b)` | *(case-insensitive)* Remainder of `a / b` (same as `a % b`). | `mod(10, 3)` | `1` |
+| `sign(x)` | *(case-insensitive)* `-1` if negative, `0` if zero, `1` if positive. | `sign(-7)` | `-1` |
+| `is_finite(x)` | Returns `1` if `x` is finite (not `inf` or `NaN`), else `0`. | `is_finite(1.5)` | `1` |
+| `is_infinite(x)` | Returns `1` if `x` is `+inf` or `-inf`, else `0`. | `is_infinite(1.0 / 0.0)` | `1` |
+| `is_nan(x)` | Returns `1` if `x` is `NaN`, else `0`. | `is_nan(sqrt(-1))` | `1` |
 
-## Arithmetic and floating-point predicates
+## Rounding
 
-Functions below are case-sensitive unless marked *(case-insensitive)*. `is_finite`, `is_infinite`, and `is_nan` accept any numeric, `Decimal`, or `Bool` value: on non-float inputs, `is_finite` always returns `1`, while `is_infinite` and `is_nan` always return `0`. Both `abs` and `sign` reject `BFloat16`.
+All rounding functions keep the input type and take an optional integer `N` (default `0`):
 
-| Function | Syntax | Description |
-|---|---|---|
-| `abs` | `abs(x)` | *(case-insensitive)* Absolute value of `x`. Signed integer inputs return the matching unsigned integer type. Rejects `BFloat16`. |
-| `mod` | `mod(dividend, divisor)` | *(case-insensitive)* Remainder of division (equivalent to `dividend % divisor`). |
-| `sign` | `sign(x)` | *(case-insensitive)* Returns `-1` if `x` is negative, `0` if zero, or `1` if positive (`Int8`). Returns `1` for `NaN`, and rejects `BFloat16`. |
-| `is_finite` | `is_finite(x)` | Returns `1` (`UInt8`) if `x` is neither infinite nor `NaN`, otherwise `0`. Accepts any numeric, `Decimal`, or `Bool` type (always `1` on non-floats). |
-| `is_infinite` | `is_infinite(x)` | Returns `1` (`UInt8`) if `x` is `+inf` or `-inf`, otherwise `0`. Accepts any numeric, `Decimal`, or `Bool` type (always `0` on non-floats). |
-| `is_nan` | `is_nan(x)` | Returns `1` (`UInt8`) if `x` is `NaN`, otherwise `0`. Accepts any numeric, `Decimal`, or `Bool` type (always `0` on non-floats). |
+| Function | Description | Example | Result |
+| --- | --- | --- | --- |
+| `round(x[, N])` | *(case-insensitive)* Rounds to `N` decimal places. | `round(3.14159, 2)` | `3.14` |
+| `ceil(x[, N])` | *(case-insensitive)* Rounds up toward `+inf`. | `ceil(2.1)` | `3` |
+| `floor(x[, N])` | *(case-insensitive)* Rounds down toward `-inf`. | `floor(2.9)` | `2` |
+| `trunc(x[, N])` | *(case-insensitive)* Truncates toward zero. | `trunc(-2.9)` | `-2` |
 
-## Rounding functions
+## Math and Trigonometry
 
-All four rounding functions keep the input's data type and take an optional native integer `N` (default `0`). Positive `N` rounds to `N` digits after the decimal point; negative `N` rounds to multiples of `10^(-N)` such as tens or hundreds.
+`exp`, `ln`, and `tanh` preserve `Float32` and `BFloat16`; all other functions below return `Float64`.
 
-| Function | Syntax | Description |
-|---|---|---|
-| `round` | `round(x[, N])` | *(case-insensitive)* Rounds `x` to `N` decimal places (ties to even for floats; ties away from zero for integers and `Decimal`). |
-| `ceil` | `ceil(x[, N])` | *(case-insensitive)* Rounds `x` upward toward positive infinity to `N` decimal places. |
-| `floor` | `floor(x[, N])` | *(case-insensitive)* Rounds `x` downward toward negative infinity to `N` decimal places. |
-| `trunc` | `trunc(x[, N])` | *(case-insensitive)* Truncates `x` toward zero to `N` decimal places. |
+| Function | Description |
+| --- | --- |
+| `pow(x, y)`, `sqrt(x)` | *(case-insensitive)* Power `x^y` and square root. |
+| `exp(x)`, `ln(x)`, `log2(x)`, `log10(x)` | *(case-insensitive)* Exponential `e^x` and base-`e`, base-2, base-10 logarithms. |
+| `pi()` | *(case-insensitive)* Constant `pi` (`3.141592653589793`). Use `exp(1)` for Euler's `e`. |
+| `degrees(x)`, `radians(x)` | *(case-insensitive)* Convert between radians and degrees. |
+| `sin(x)`, `cos(x)`, `tan(x)` | *(case-insensitive)* Standard trig functions (radians). |
+| `asin(x)`, `acos(x)`, `atan(x)`, `atan2(y, x)` | *(case-insensitive)* Inverse trig functions (radians). |
+| `sinh(x)`, `cosh(x)`, `tanh(x)`, `asinh(x)`, `acosh(x)`, `atanh(x)` | Hyperbolic and inverse hyperbolic functions (`tanh` is case-insensitive). |
 
-## Mathematical, logarithmic, and trigonometric functions
+## Random Generators
 
-`exp`, `ln`, and `tanh` preserve `Float32` and `BFloat16` return types; every other function below returns `Float64`. Both `pow` and `atan2` reject 128- and 256-bit integers.
+Random generators are non-deterministic. Pass an optional dummy argument `x` (such as a row ID) to prevent two calls in the same query from sharing one value.
 
-| Function | Syntax | Description |
-|---|---|---|
-| `pow` | `pow(x, y)` | *(case-insensitive)* Raises `x` to the power `y`. Rejects 128- and 256-bit integers. |
-| `sqrt` | `sqrt(x)` | *(case-insensitive)* Square root of `x`. |
-| `exp` | `exp(x)` | *(case-insensitive)* Exponential function `e^x`. |
-| `ln` | `ln(x)` | *(case-insensitive)* Natural logarithm (base `e`). |
-| `log2` | `log2(x)` | *(case-insensitive)* Base-2 logarithm. |
-| `log10` | `log10(x)` | *(case-insensitive)* Base-10 logarithm. |
-| `pi` | `pi()` | *(case-insensitive)* Returns the mathematical constant pi (`3.141592653589793`). |
-| `e` | `e()` | Cataloged in `system.sql_functions` as a special form for Euler's constant; use `exp(1)` in queries. |
-| `degrees` | `degrees(x)` | *(case-insensitive)* Converts radians to degrees. |
-| `radians` | `radians(x)` | *(case-insensitive)* Converts degrees to radians. |
-| `sin` | `sin(x)` | *(case-insensitive)* Sine of `x` (radians). |
-| `cos` | `cos(x)` | *(case-insensitive)* Cosine of `x` (radians). |
-| `tan` | `tan(x)` | *(case-insensitive)* Tangent of `x` (radians). |
-| `asin` | `asin(x)` | *(case-insensitive)* Arc sine of `x` (radians). |
-| `acos` | `acos(x)` | *(case-insensitive)* Arc cosine of `x` (radians). |
-| `atan` | `atan(x)` | *(case-insensitive)* Arc tangent of `x` (radians). |
-| `atan2` | `atan2(y, x)` | *(case-insensitive)* Two-argument arc tangent returning the angle in radians in `[-pi, pi]`. Rejects 128- and 256-bit integers. |
-| `sinh` | `sinh(x)` | Hyperbolic sine of `x`. |
-| `cosh` | `cosh(x)` | Hyperbolic cosine of `x`. |
-| `tanh` | `tanh(x)` | *(case-insensitive)* Hyperbolic tangent of `x`. |
-| `asinh` | `asinh(x)` | Inverse hyperbolic sine of `x`. |
-| `acosh` | `acosh(x)` | Inverse hyperbolic cosine of `x`. |
-| `atanh` | `atanh(x)` | Inverse hyperbolic tangent of `x`. |
+| Function | Description |
+| --- | --- |
+| `random_uint32([x])` | *(case-insensitive)* Random `UInt32`. |
+| `random_uint64([x])` | Random `UInt64`. |
+| `random_string(len[, x])` | `String` of `len` random bytes. |
+| `random_fixed_string(len)` | `FixedString(len)` of random bytes (`len` must be constant). |
+| `random_printable_ascii(len[, x])` | `String` of `len` printable ASCII characters. |
 
-## Random generators
+## See Also
 
-Random generators are non-deterministic. Pass an optional dummy expression `x` to stop common-subexpression elimination from reusing a single call across columns in the same row.
-
-| Function | Syntax | Description |
-|---|---|---|
-| `random_uint32` | `random_uint32([x])` | *(case-insensitive)* Returns a uniformly distributed random `UInt32`. |
-| `random_uint64` | `random_uint64([x])` | Returns a uniformly distributed random `UInt64`. |
-| `random_string` | `random_string(length[, x])` | Returns a `String` of `length` random bytes (may contain non-UTF-8 bytes). |
-| `random_fixed_string` | `random_fixed_string(length)` | Returns a `FixedString(length)` of random bytes. `length` must be a constant unsigned integer. |
-| `random_printable_ascii` | `random_printable_ascii(length[, x])` | Returns a `String` of `length` random printable ASCII characters (`0x20`–`0x7E`). |
-
-For scalar multi-argument minimum and maximum (`least` and `greatest`), see [Conditional, Null, and Utility Functions](./utility.mdx).
+- [Numeric Types](../data-types/numeric.mdx)
+- [Bit Functions](./bit.mdx)
+- [Utility Functions](./utility.mdx) (for `least` and `greatest`)

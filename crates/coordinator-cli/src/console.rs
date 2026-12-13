@@ -69,7 +69,7 @@ pub fn recognize(line: &str, statement_start: bool) -> Option<ConsoleCommand<'_>
         }
         return None;
     }
-    (statement_start && word.eq_ignore_ascii_case("help")).then(|| ConsoleCommand::Help(topic))
+    (statement_start && word.eq_ignore_ascii_case("help")).then_some(ConsoleCommand::Help(topic))
 }
 
 #[cfg(test)]

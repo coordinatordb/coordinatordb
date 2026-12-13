@@ -28,10 +28,14 @@ pub enum Keyword {
     And,
     /** `ANTI` */
     Anti,
+    /** `ARRAY` */
+    Array,
     /** `AS` */
     As,
     /** `ASC` */
     Asc,
+    /** `ASOF` */
+    Asof,
     /** `AUTOINCREMENT` */
     Autoincrement,
     /** `BEFORE` */
@@ -66,6 +70,8 @@ pub enum Keyword {
     Create,
     /** `CROSS` */
     Cross,
+    /** `CUBE` */
+    Cube,
     /** `CURRENT` */
     Current,
     /** `CURRENT_DATE` */
@@ -74,6 +80,8 @@ pub enum Keyword {
     CurrentTimestamp,
     /** `DATABASE` */
     Database,
+    /** `DEALLOCATE` */
+    Deallocate,
     /** `DEFAULT` */
     Default,
     /** `DEFERRABLE` */
@@ -102,12 +110,18 @@ pub enum Keyword {
     Except,
     /** `EXCLUDE` */
     Exclude,
+    /** `EXECUTE` */
+    Execute,
     /** `EXISTS` */
     Exists,
     /** `EXPLAIN` */
     Explain,
     /** `FAIL` */
     Fail,
+    /** `FETCH` */
+    Fetch,
+    /** `FILL` */
+    Fill,
     /** `FILTER` */
     Filter,
     /** `FIRST` */
@@ -128,6 +142,8 @@ pub enum Keyword {
     Glob,
     /** `GROUP` */
     Group,
+    /** `GROUPING` */
+    Grouping,
     /** `GROUPS` */
     Groups,
     /** `HAVING` */
@@ -140,6 +156,8 @@ pub enum Keyword {
     Immediate,
     /** `IN` */
     In,
+    /** `INCLUDE` */
+    Include,
     /** `INDEX` */
     Index,
     /** `INDEXED` */
@@ -152,6 +170,8 @@ pub enum Keyword {
     Insert,
     /** `INSTEAD` */
     Instead,
+    /** `INTERPOLATE` */
+    Interpolate,
     /** `INTERSECT` */
     Intersect,
     /** `INTO` */
@@ -164,16 +184,26 @@ pub enum Keyword {
     Key,
     /** `LAST` */
     Last,
+    /** `LATERAL` */
+    Lateral,
     /** `LEFT` */
     Left,
     /** `LIKE` */
     Like,
     /** `LIMIT` */
     Limit,
+    /** `LOCF` */
+    Locf,
     /** `MATCH` */
     Match,
+    /** `MATCHED` */
+    Matched,
+    /** `MERGE` */
+    Merge,
     /** `NATURAL` */
     Natural,
+    /** `NEXT` */
+    Next,
     /** `NO` */
     No,
     /** `NOT` */
@@ -190,6 +220,8 @@ pub enum Keyword {
     Offset,
     /** `ON` */
     On,
+    /** `ONLY` */
+    Only,
     /** `OR` */
     Or,
     /** `ORDER` */
@@ -202,12 +234,18 @@ pub enum Keyword {
     Over,
     /** `PARTITION` */
     Partition,
+    /** `PIVOT` */
+    Pivot,
     /** `PLAN` */
     Plan,
     /** `PRECEDING` */
     Preceding,
+    /** `PREPARE` */
+    Prepare,
     /** `PRIMARY` */
     Primary,
+    /** `QUALIFY` */
+    Qualify,
     /** `QUERY` */
     Query,
     /** `RANGE` */
@@ -226,6 +264,8 @@ pub enum Keyword {
     Rename,
     /** `REPLACE` */
     Replace,
+    /** `RESPECT` */
+    Respect,
     /** `RESTRICT` */
     Restrict,
     /** `RETURNING` */
@@ -234,16 +274,26 @@ pub enum Keyword {
     Right,
     /** `ROLLBACK` */
     Rollback,
+    /** `ROLLUP` */
+    Rollup,
     /** `ROW` */
     Row,
     /** `ROWS` */
     Rows,
+    /** `SAMPLE` */
+    Sample,
     /** `SELECT` */
     Select,
     /** `SEMI` */
     Semi,
     /** `SET` */
     Set,
+    /** `SETS` */
+    Sets,
+    /** `STALENESS` */
+    Staleness,
+    /** `STEP` */
+    Step,
     /** `TABLE` */
     Table,
     /** `TEMP` */
@@ -256,6 +306,8 @@ pub enum Keyword {
     Ties,
     /** `TO` */
     To,
+    /** `TOTALS` */
+    Totals,
     /** `TRANSACTION` */
     Transaction,
     /** `TRIGGER` */
@@ -266,6 +318,8 @@ pub enum Keyword {
     Union,
     /** `UNIQUE` */
     Unique,
+    /** `UNPIVOT` */
+    Unpivot,
     /** `UPDATE` */
     Update,
     /** `USING` */
@@ -286,6 +340,8 @@ pub enum Keyword {
     Window,
     /** `WITH` */
     With,
+    /** `WITHIN` */
+    Within,
     /** `WITHOUT` */
     Without,
 }
@@ -301,7 +357,7 @@ impl Keyword {
      * ```
      * use coordinator_sql::Keyword;
      *
-     * assert_eq!(Keyword::ALL.len(), 139);
+     * assert_eq!(Keyword::ALL.len(), 165);
      * let with_sel: Vec<&str> = Keyword::ALL
      *     .iter()
      *     .map(|keyword| keyword.as_str())
@@ -310,7 +366,7 @@ impl Keyword {
      * assert_eq!(with_sel, ["SELECT"]);
      * ```
      */
-    pub const ALL: [Keyword; 139] = {
+    pub const ALL: [Keyword; 167] = {
         use Keyword::*;
         [
             Abort,
@@ -322,8 +378,10 @@ impl Keyword {
             Analyze,
             And,
             Anti,
+            Array,
             As,
             Asc,
+            Asof,
             Autoincrement,
             Before,
             Begin,
@@ -341,10 +399,12 @@ impl Keyword {
             Constraint,
             Create,
             Cross,
+            Cube,
             Current,
             CurrentDate,
             CurrentTimestamp,
             Database,
+            Deallocate,
             Default,
             Deferrable,
             Deferred,
@@ -359,9 +419,12 @@ impl Keyword {
             Escape,
             Except,
             Exclude,
+            Execute,
             Exists,
             Explain,
             Fail,
+            Fetch,
+            Fill,
             Filter,
             First,
             Following,
@@ -372,29 +435,37 @@ impl Keyword {
             Generated,
             Glob,
             Group,
+            Grouping,
             Groups,
             Having,
             If,
             Ignore,
             Immediate,
             In,
+            Include,
             Index,
             Indexed,
             Initially,
             Inner,
             Insert,
             Instead,
+            Interpolate,
             Intersect,
             Into,
             Is,
             Join,
             Key,
             Last,
+            Lateral,
             Left,
             Like,
             Limit,
+            Locf,
             Match,
+            Matched,
+            Merge,
             Natural,
+            Next,
             No,
             Not,
             Nothing,
@@ -403,15 +474,19 @@ impl Keyword {
             Of,
             Offset,
             On,
+            Only,
             Or,
             Order,
             Others,
             Outer,
             Over,
             Partition,
+            Pivot,
             Plan,
             Preceding,
+            Prepare,
             Primary,
+            Qualify,
             Query,
             Range,
             Realized,
@@ -421,26 +496,34 @@ impl Keyword {
             Reindex,
             Rename,
             Replace,
+            Respect,
             Restrict,
             Returning,
             Right,
             Rollback,
+            Rollup,
             Row,
             Rows,
+            Sample,
             Select,
             Semi,
             Set,
+            Sets,
+            Staleness,
+            Step,
             Table,
             Temp,
             Temporary,
             Then,
             Ties,
             To,
+            Totals,
             Transaction,
             Trigger,
             Unbounded,
             Union,
             Unique,
+            Unpivot,
             Update,
             Using,
             Vacuum,
@@ -451,6 +534,7 @@ impl Keyword {
             Where,
             Window,
             With,
+            Within,
             Without,
         ]
     };
@@ -471,8 +555,10 @@ impl Keyword {
             Analyze => "ANALYZE",
             And => "AND",
             Anti => "ANTI",
+            Array => "ARRAY",
             As => "AS",
             Asc => "ASC",
+            Asof => "ASOF",
             Autoincrement => "AUTOINCREMENT",
             Before => "BEFORE",
             Begin => "BEGIN",
@@ -490,10 +576,12 @@ impl Keyword {
             Constraint => "CONSTRAINT",
             Create => "CREATE",
             Cross => "CROSS",
+            Cube => "CUBE",
             Current => "CURRENT",
             CurrentDate => "CURRENT_DATE",
             CurrentTimestamp => "CURRENT_TIMESTAMP",
             Database => "DATABASE",
+            Deallocate => "DEALLOCATE",
             Default => "DEFAULT",
             Deferrable => "DEFERRABLE",
             Deferred => "DEFERRED",
@@ -508,9 +596,12 @@ impl Keyword {
             Escape => "ESCAPE",
             Except => "EXCEPT",
             Exclude => "EXCLUDE",
+            Execute => "EXECUTE",
             Exists => "EXISTS",
             Explain => "EXPLAIN",
             Fail => "FAIL",
+            Fetch => "FETCH",
+            Fill => "FILL",
             Filter => "FILTER",
             First => "FIRST",
             Following => "FOLLOWING",
@@ -521,29 +612,37 @@ impl Keyword {
             Generated => "GENERATED",
             Glob => "GLOB",
             Group => "GROUP",
+            Grouping => "GROUPING",
             Groups => "GROUPS",
             Having => "HAVING",
             If => "IF",
             Ignore => "IGNORE",
             Immediate => "IMMEDIATE",
             In => "IN",
+            Include => "INCLUDE",
             Index => "INDEX",
             Indexed => "INDEXED",
             Initially => "INITIALLY",
             Inner => "INNER",
             Insert => "INSERT",
             Instead => "INSTEAD",
+            Interpolate => "INTERPOLATE",
             Intersect => "INTERSECT",
             Into => "INTO",
             Is => "IS",
             Join => "JOIN",
             Key => "KEY",
             Last => "LAST",
+            Lateral => "LATERAL",
             Left => "LEFT",
             Like => "LIKE",
             Limit => "LIMIT",
+            Locf => "LOCF",
             Match => "MATCH",
+            Matched => "MATCHED",
+            Merge => "MERGE",
             Natural => "NATURAL",
+            Next => "NEXT",
             No => "NO",
             Not => "NOT",
             Nothing => "NOTHING",
@@ -552,15 +651,19 @@ impl Keyword {
             Of => "OF",
             Offset => "OFFSET",
             On => "ON",
+            Only => "ONLY",
             Or => "OR",
             Order => "ORDER",
             Others => "OTHERS",
             Outer => "OUTER",
             Over => "OVER",
             Partition => "PARTITION",
+            Pivot => "PIVOT",
             Plan => "PLAN",
             Preceding => "PRECEDING",
+            Prepare => "PREPARE",
             Primary => "PRIMARY",
+            Qualify => "QUALIFY",
             Query => "QUERY",
             Range => "RANGE",
             Realized => "REALIZED",
@@ -570,26 +673,34 @@ impl Keyword {
             Reindex => "REINDEX",
             Rename => "RENAME",
             Replace => "REPLACE",
+            Respect => "RESPECT",
             Restrict => "RESTRICT",
             Returning => "RETURNING",
             Right => "RIGHT",
             Rollback => "ROLLBACK",
+            Rollup => "ROLLUP",
             Row => "ROW",
             Rows => "ROWS",
+            Sample => "SAMPLE",
             Select => "SELECT",
             Semi => "SEMI",
             Set => "SET",
+            Sets => "SETS",
+            Staleness => "STALENESS",
+            Step => "STEP",
             Table => "TABLE",
             Temp => "TEMP",
             Temporary => "TEMPORARY",
             Then => "THEN",
             Ties => "TIES",
             To => "TO",
+            Totals => "TOTALS",
             Transaction => "TRANSACTION",
             Trigger => "TRIGGER",
             Unbounded => "UNBOUNDED",
             Union => "UNION",
             Unique => "UNIQUE",
+            Unpivot => "UNPIVOT",
             Update => "UPDATE",
             Using => "USING",
             Vacuum => "VACUUM",
@@ -600,6 +711,7 @@ impl Keyword {
             Where => "WHERE",
             Window => "WINDOW",
             With => "WITH",
+            Within => "WITHIN",
             Without => "WITHOUT",
         }
     }
@@ -658,8 +770,10 @@ impl Keyword {
             "ANALYZE" => Analyze,
             "AND" => And,
             "ANTI" => Anti,
+            "ARRAY" => Array,
             "AS" => As,
             "ASC" => Asc,
+            "ASOF" => Asof,
             "AUTOINCREMENT" => Autoincrement,
             "BEFORE" => Before,
             "BEGIN" => Begin,
@@ -677,10 +791,12 @@ impl Keyword {
             "CONSTRAINT" => Constraint,
             "CREATE" => Create,
             "CROSS" => Cross,
+            "CUBE" => Cube,
             "CURRENT" => Current,
             "CURRENT_DATE" => CurrentDate,
             "CURRENT_TIMESTAMP" => CurrentTimestamp,
             "DATABASE" => Database,
+            "DEALLOCATE" => Deallocate,
             "DEFAULT" => Default,
             "DEFERRABLE" => Deferrable,
             "DEFERRED" => Deferred,
@@ -695,9 +811,12 @@ impl Keyword {
             "ESCAPE" => Escape,
             "EXCEPT" => Except,
             "EXCLUDE" => Exclude,
+            "EXECUTE" => Execute,
             "EXISTS" => Exists,
             "EXPLAIN" => Explain,
             "FAIL" => Fail,
+            "FETCH" => Fetch,
+            "FILL" => Fill,
             "FILTER" => Filter,
             "FIRST" => First,
             "FOLLOWING" => Following,
@@ -708,29 +827,37 @@ impl Keyword {
             "GENERATED" => Generated,
             "GLOB" => Glob,
             "GROUP" => Group,
+            "GROUPING" => Grouping,
             "GROUPS" => Groups,
             "HAVING" => Having,
             "IF" => If,
             "IGNORE" => Ignore,
             "IMMEDIATE" => Immediate,
             "IN" => In,
+            "INCLUDE" => Include,
             "INDEX" => Index,
             "INDEXED" => Indexed,
             "INITIALLY" => Initially,
             "INNER" => Inner,
             "INSERT" => Insert,
             "INSTEAD" => Instead,
+            "INTERPOLATE" => Interpolate,
             "INTERSECT" => Intersect,
             "INTO" => Into,
             "IS" => Is,
             "JOIN" => Join,
             "KEY" => Key,
             "LAST" => Last,
+            "LATERAL" => Lateral,
             "LEFT" => Left,
             "LIKE" => Like,
             "LIMIT" => Limit,
+            "LOCF" => Locf,
             "MATCH" => Match,
+            "MATCHED" => Matched,
+            "MERGE" => Merge,
             "NATURAL" => Natural,
+            "NEXT" => Next,
             "NO" => No,
             "NOT" => Not,
             "NOTHING" => Nothing,
@@ -739,15 +866,19 @@ impl Keyword {
             "OF" => Of,
             "OFFSET" => Offset,
             "ON" => On,
+            "ONLY" => Only,
             "OR" => Or,
             "ORDER" => Order,
             "OTHERS" => Others,
             "OUTER" => Outer,
             "OVER" => Over,
             "PARTITION" => Partition,
+            "PIVOT" => Pivot,
             "PLAN" => Plan,
             "PRECEDING" => Preceding,
+            "PREPARE" => Prepare,
             "PRIMARY" => Primary,
+            "QUALIFY" => Qualify,
             "QUERY" => Query,
             "RANGE" => Range,
             "REALIZED" => Realized,
@@ -757,26 +888,34 @@ impl Keyword {
             "REINDEX" => Reindex,
             "RENAME" => Rename,
             "REPLACE" => Replace,
+            "RESPECT" => Respect,
             "RESTRICT" => Restrict,
             "RETURNING" => Returning,
             "RIGHT" => Right,
             "ROLLBACK" => Rollback,
+            "ROLLUP" => Rollup,
             "ROW" => Row,
             "ROWS" => Rows,
+            "SAMPLE" => Sample,
             "SELECT" => Select,
             "SEMI" => Semi,
             "SET" => Set,
+            "SETS" => Sets,
+            "STALENESS" => Staleness,
+            "STEP" => Step,
             "TABLE" => Table,
             "TEMP" => Temp,
             "TEMPORARY" => Temporary,
             "THEN" => Then,
             "TIES" => Ties,
             "TO" => To,
+            "TOTALS" => Totals,
             "TRANSACTION" => Transaction,
             "TRIGGER" => Trigger,
             "UNBOUNDED" => Unbounded,
             "UNION" => Union,
             "UNIQUE" => Unique,
+            "UNPIVOT" => Unpivot,
             "UPDATE" => Update,
             "USING" => Using,
             "VACUUM" => Vacuum,
@@ -787,6 +926,7 @@ impl Keyword {
             "WHERE" => Where,
             "WINDOW" => Window,
             "WITH" => With,
+            "WITHIN" => Within,
             "WITHOUT" => Without,
             _ => return None,
         })
@@ -894,7 +1034,7 @@ impl Keyword {
         use Keyword::*;
         matches!(
             self,
-            Natural | Left | Right | Full | Inner | Outer | Cross | Semi | Anti
+            Natural | Left | Right | Full | Inner | Outer | Cross | Semi | Anti | Asof
         )
     }
 }

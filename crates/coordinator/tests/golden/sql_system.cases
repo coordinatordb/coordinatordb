@@ -25,7 +25,7 @@ SHOW TEMPORARY TABLES
 SHOW DATABASES LIKE 'default'
 SHOW DATABASES LIKE 'sys%'
 SHOW DATABASES NOT LIKE '%' LIMIT 1
-# DESCRIBE. The reference column catalog omits the per-column TTL expression.
+# DESCRIBE. The reference column catalog omits the per-column TTL expression and collation.
 # Compare the shared columns here. system_tables.rs checks the full project schema.
 DESCRIBE m
 DESCRIBE TABLE default.mt
@@ -35,7 +35,7 @@ DESCRIBE system.databases	=>	DESCRIBE system.database_catalog
 DESCRIBE system.disks	=>	DESCRIBE system.storage_targets
 DESCRIBE system.formats	=>	DESCRIBE system.data_formats
 DESCRIBE system.tables	=>	DESCRIBE system.table_catalog
-DESCRIBE system.columns	=>	SELECT column_name, data_type, default_clause_kind, default_sql, column_comment, codec_name, expiry_expression FROM system.column_catalog WHERE database_name = 'system' AND table_name = 'column_catalog' AND column_name != 'expiry_expression' ORDER BY ordinal
+DESCRIBE system.columns	=>	SELECT column_name, data_type, default_clause_kind, default_sql, column_comment, codec_name, expiry_expression FROM system.column_catalog WHERE database_name = 'system' AND table_name = 'column_catalog' AND column_name NOT IN ('expiry_expression', 'collation') ORDER BY ordinal
 DESCRIBE system.parts	=>	DESCRIBE system.data_parts
 DESCRIBE nope
 DESCRIBE nope.m
@@ -85,7 +85,7 @@ SELECT count() FROM system.tables WHERE database = 'default' AND name = 'nope'	=
 SELECT table, name, type, position, default_kind, default_expression FROM system.columns WHERE database = 'default' AND table IN ('m', 'v') ORDER BY table, position	=>	SELECT table_name, column_name, data_type, ordinal, default_clause_kind, default_sql FROM system.column_catalog WHERE database_name = 'default' AND table_name IN ('m', 'v') ORDER BY table_name, ordinal
 SELECT name, is_in_sorting_key, is_in_primary_key FROM system.columns WHERE database = 'default' AND table = 'mt' ORDER BY position	=>	SELECT column_name, used_in_sort_key, used_in_primary_key FROM system.column_catalog WHERE database_name = 'default' AND table_name = 'mt' ORDER BY ordinal
 SELECT column, type FROM system.columns WHERE database = 'system' AND table = 'databases' ORDER BY position	=>	SELECT field_name, data_type FROM system.column_catalog WHERE database_name = 'system' AND table_name = 'database_catalog' ORDER BY ordinal
-SELECT table, count() FROM system.columns WHERE database = 'system' AND table IN ('databases', 'tables', 'columns', 'parts') GROUP BY table ORDER BY table	=>	SELECT table_name, count() FROM system.column_catalog WHERE database_name = 'system' AND table_name IN ('database_catalog', 'table_catalog', 'column_catalog', 'data_parts') AND NOT (table_name = 'column_catalog' AND column_name = 'expiry_expression') GROUP BY table_name ORDER BY table_name
+SELECT table, count() FROM system.columns WHERE database = 'system' AND table IN ('databases', 'tables', 'columns', 'parts') GROUP BY table ORDER BY table	=>	SELECT table_name, count() FROM system.column_catalog WHERE database_name = 'system' AND table_name IN ('database_catalog', 'table_catalog', 'column_catalog', 'data_parts') AND NOT (table_name = 'column_catalog' AND column_name IN ('expiry_expression', 'collation')) GROUP BY table_name ORDER BY table_name
 # system.parts.
 SELECT name, part_name, rows, level, min_block_number, max_block_number, active FROM system.parts WHERE database = 'default' AND table = 'mt' ORDER BY name	=>	SELECT data_part_name, object_name, row_count, merge_depth, min_source_block, max_source_block, is_active FROM system.data_parts WHERE database_name = 'default' AND table_name = 'mt' ORDER BY data_part_name
 SELECT partition, partition_id FROM system.parts WHERE database = 'default' AND table = 'mt' ORDER BY name	=>	SELECT partition_value, partition_id FROM system.data_parts WHERE database_name = 'default' AND table_name = 'mt' ORDER BY data_part_name

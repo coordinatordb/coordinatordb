@@ -464,11 +464,12 @@ impl AggregateAccumulator for UniqAcc {
         let rows = args.first().map_or(0, coordinator_columns::Column::len);
         let mut values = vec![Value::Null; args.len()];
         for row in 0..rows {
-            if args.len() == 1 && !args[0].is_null(row) {
-                if let Some(key) = self.column_key(&args[0], row) {
-                    self.insert(key);
-                    continue;
-                }
+            if args.len() == 1
+                && !args[0].is_null(row)
+                && let Some(key) = self.column_key(&args[0], row)
+            {
+                self.insert(key);
+                continue;
             }
             for (value, column) in values.iter_mut().zip(args) {
                 *value = column.value(row)?;

@@ -150,6 +150,10 @@ pub const QUERY_SETTINGS: &[QuerySettingDescriptor] = &[
         name: "system_events_show_zero_values",
         kind: QuerySettingKind::Boolean,
     },
+    QuerySettingDescriptor {
+        name: "allow_unfiltered_mutations",
+        kind: QuerySettingKind::Boolean,
+    },
 ];
 
 /** Whether the setting is supported by this engine. */
@@ -344,6 +348,7 @@ impl SqlEngine {
             Statement::ChangeTable(alter) => &alter.settings[..],
             Statement::Update(update) => &update.settings[..],
             Statement::Delete(delete) => &delete.settings[..],
+            Statement::Merge(merge) => &merge.settings[..],
             _ => &[],
         };
         let session = self.rt.query_settings().clone();
@@ -439,6 +444,7 @@ impl SqlEngine {
             );
         }
         changed!(system_events_show_zero_values);
+        changed!(allow_unfiltered_mutations);
         macro_rules! changed_format {
             ($name:ident) => {
                 if forced(stringify!($name))
@@ -474,14 +480,19 @@ fn statement_may_write_async(stmt: &Statement) -> bool {
         Statement::Insert(_)
             | Statement::Update(_)
             | Statement::Delete(_)
+            | Statement::Merge(_)
             | Statement::Truncate { .. }
             | Statement::ChangeTable(_)
             | Statement::CreateDatabase(_)
             | Statement::DropDatabase(_)
             | Statement::CreateTable(_)
             | Statement::CreateView(_)
+            | Statement::CreateMaterializedView(_)
+            | Statement::RefreshMaterializedView(_)
             | Statement::CreateDictionary(_)
             | Statement::CreateFunction(_)
+            | Statement::CreateSequence(_)
+            | Statement::ChangeSequence(_)
             | Statement::CreateIndex(_)
             | Statement::Drop(_)
             | Statement::RenameTable { .. }
@@ -576,6 +587,10 @@ pub(crate) fn with_settings(base: QuerySettings, settings: &[Setting]) -> Result
         }
         if setting.name == "system_events_show_zero_values" {
             out.system_events_show_zero_values = boolean(setting)?;
+            continue;
+        }
+        if setting.name == "allow_unfiltered_mutations" {
+            out.allow_unfiltered_mutations = boolean(setting)?;
             continue;
         }
         if setting.name == "vector_search_index_fetch_multiplier" {

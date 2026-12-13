@@ -41,18 +41,21 @@ pub(crate) fn build<'e>(
         }
         PlanNode::Expand {
             input,
-            expr,
-            array_type,
-        } if coordinator_plan::runs_anywhere(expr) => {
+            exprs,
+            array_types,
+            left,
+        } if exprs.iter().all(coordinator_plan::runs_anywhere) => {
             let Some(input) = build(input, env, outer)? else {
                 return Ok(None);
             };
             Ok(Some(Box::new(super::expand::BlockExpand {
                 input,
-                expr,
-                array: array_type,
+                exprs,
+                arrays: array_types,
+                left: *left,
                 env,
                 current: None,
+                multi: None,
             })))
         }
         PlanNode::Project {
@@ -151,12 +154,43 @@ pub(crate) fn build<'e>(
                 column_collations,
             )))
         }
+        PlanNode::DistinctOn(distinct_on) => {
+            let Some(input) = build(&distinct_on.input, env, outer)? else {
+                return Ok(None);
+            };
+            Ok(Some(super::distinct_on::block_distinct_on(
+                distinct_on,
+                env,
+                input,
+            )))
+        }
+        PlanNode::LimitBy(limit_by) => {
+            let Some(input) = build(&limit_by.input, env, outer)? else {
+                return Ok(None);
+            };
+            Ok(Some(super::limit_by::block_limit_by(limit_by, env, input)))
+        }
+        PlanNode::Fill(fill) => {
+            let Some(input) = build(&fill.input, env, outer)? else {
+                return Ok(None);
+            };
+            Ok(Some(super::fill::block_fill(fill, env, input)))
+        }
+        PlanNode::Unpivot(unpivot) => {
+            let Some(input) = build(&unpivot.input, env, outer)? else {
+                return Ok(None);
+            };
+            Ok(Some(super::unpivot::block_unpivot(unpivot, input)))
+        }
         PlanNode::Limit {
             input,
             limit,
             offset,
+            tie_keys,
         } => {
-            if let Some(cursor) = super::ranked::build(input, env, limit.as_ref(), offset.as_ref())?
+            if tie_keys.is_empty()
+                && let Some(cursor) =
+                    super::ranked::build(input, env, limit.as_ref(), offset.as_ref())?
             {
                 return Ok(Some(cursor));
             }
@@ -167,6 +201,7 @@ pub(crate) fn build<'e>(
                 env,
                 limit.as_ref(),
                 offset.as_ref(),
+                tie_keys,
                 input,
             )))
         }
@@ -179,11 +214,13 @@ pub(crate) fn build<'e>(
             let retain = limit
                 .as_ref()
                 .and_then(|limit| usize::try_from(limit.retain).ok());
-            if let PlanNode::Project {
-                input: source,
-                exprs,
-                types,
-            } = input.as_ref()
+            let with_ties = limit.as_ref().is_some_and(|limit| limit.with_ties);
+            if !with_ties
+                && let PlanNode::Project {
+                    input: source,
+                    exprs,
+                    types,
+                } = input.as_ref()
                 && let PlanNode::Window(window) = source.as_ref()
                 && exprs.iter().all(|expr| matches!(expr, EvalExpr::Column(_)))
                 && let Some(mapped) = map_project_order(exprs, keys)
@@ -206,6 +243,7 @@ pub(crate) fn build<'e>(
                 input_types,
                 keys,
                 retain,
+                with_ties,
                 input,
             )))
         }
@@ -232,6 +270,13 @@ pub(crate) fn build<'e>(
             Ok(Some(super::window::block_window(window, env, input)))
         }
         PlanNode::Join(join) => super::join::block_join(join, env),
+        PlanNode::LateralJoin(lj) => super::lateral::block_lateral_join(lj, env),
+        PlanNode::InsertedBatch { batch_id, types } => Ok(Some(Box::new(BlockInsertedBatch {
+            batch_id: *batch_id,
+            schema: Arc::new(BlockSchema::new(types.clone())),
+            blocks: None,
+            index: 0,
+        }))),
         _ => Ok(None),
     }
 }
@@ -243,6 +288,9 @@ pub(crate) fn plan_sorted_by(node: &PlanNode, keys: &[SortKey]) -> bool {
         PlanNode::Filter { input, .. } | PlanNode::Limit { input, .. } => {
             plan_sorted_by(input, keys)
         }
+        PlanNode::DistinctOn(d) => plan_sorted_by(&d.input, keys),
+        PlanNode::LimitBy(lb) => plan_sorted_by(&lb.input, keys),
+        PlanNode::Fill(fill) => plan_sorted_by(&fill.input, keys),
         PlanNode::Project { input, exprs, .. } => {
             let Some(mapped) = map_project_order(exprs, keys) else {
                 return false;
@@ -297,16 +345,16 @@ fn plan_schema(node: &PlanNode, env: Env<'_>) -> Result<Option<Arc<BlockSchema>>
     match node {
         PlanNode::SeqScan(scan) => {
             let def = resolve_base_table(env.catalog, scan.db, &scan.table)?;
-            Ok(Some(schema(def)))
+            Ok(Some(schema_with_locator(def, scan.include_row_locator)))
         }
         PlanNode::SortingKeyScan(scan) => {
             let def = resolve_base_table(env.catalog, scan.db, &scan.table)?;
-            Ok(Some(schema(def)))
+            Ok(Some(schema_with_locator(def, scan.include_row_locator)))
         }
         PlanNode::Expand {
-            input, array_type, ..
+            input, array_types, ..
         } => plan_schema(input, env)?
-            .map(|s| super::expand::schema(&s, array_type))
+            .map(|s| super::expand::schema_multi(&s, array_types))
             .transpose(),
         PlanNode::Project { exprs, types, .. } => {
             Ok((types.len() == exprs.len()).then(|| Arc::new(BlockSchema::new(types.clone()))))
@@ -318,9 +366,13 @@ fn plan_schema(node: &PlanNode, env: Env<'_>) -> Result<Option<Arc<BlockSchema>>
         PlanNode::Distinct { column_types, .. } => {
             Ok(Some(Arc::new(BlockSchema::new(column_types.clone()))))
         }
+        PlanNode::DistinctOn(d) => Ok(Some(Arc::new(BlockSchema::new(d.input_types.clone())))),
+        PlanNode::LimitBy(lb) => Ok(Some(Arc::new(BlockSchema::new(lb.input_types.clone())))),
+        PlanNode::Fill(fill) => Ok(Some(Arc::new(BlockSchema::new(fill.input_types.clone())))),
+        PlanNode::Unpivot(u) => Ok(Some(super::unpivot::schema(u))),
         PlanNode::Aggregate(aggregate) => Ok(Some(Arc::new(BlockSchema::new(
             aggregate
-                .group_types
+                .output_key_types()
                 .iter()
                 .cloned()
                 .chain(
@@ -363,13 +415,19 @@ impl BlockCursor for SingleBlock {
     }
 }
 
-fn schema(def: &coordinator_catalog::TableDef) -> Arc<BlockSchema> {
-    Arc::new(BlockSchema::new(
-        def.columns
-            .iter()
-            .map(|column| column.data_type.clone())
-            .collect::<Vec<_>>(),
-    ))
+fn schema_with_locator(
+    def: &coordinator_catalog::TableDef,
+    include_row_locator: bool,
+) -> Arc<BlockSchema> {
+    let mut types: Vec<DataType> = def
+        .columns
+        .iter()
+        .map(|column| column.data_type.clone())
+        .collect();
+    if include_row_locator {
+        types.push(DataType::UInt128);
+    }
+    Arc::new(BlockSchema::new(types))
 }
 
 fn seq_scan<'e>(scan: &'e SeqScan, env: Env<'e>) -> Result<Option<Box<dyn BlockCursor + 'e>>> {
@@ -386,6 +444,7 @@ fn seq_scan<'e>(scan: &'e SeqScan, env: Env<'e>) -> Result<Option<Box<dyn BlockC
     let ctx = env.storage.read(scan.db)?;
     let request = ScanRequest {
         columns: scan.columns.as_deref(),
+        include_row_locator: scan.include_row_locator,
         ..ScanRequest::default()
     };
     let rows = table.scan(ctx, &request)?;
@@ -395,7 +454,7 @@ fn seq_scan<'e>(scan: &'e SeqScan, env: Env<'e>) -> Result<Option<Box<dyn BlockC
         env,
         table,
         ctx,
-        schema: schema(def),
+        schema: schema_with_locator(def, scan.include_row_locator),
         total_rows: table.total_rows(ctx)?,
         reported: false,
         probe: None,
@@ -426,7 +485,7 @@ fn sorting_key_scan<'e>(
         env,
         table,
         ctx,
-        schema: schema(def),
+        schema: schema_with_locator(def, scan.include_row_locator),
         total_rows: table.total_rows(ctx)?,
         reported: false,
         probe: None,
@@ -492,6 +551,7 @@ impl NativeScan<'_> {
             null_maps: &node.null_maps,
             lengths: &node.lengths,
             probe_read_ahead: false,
+            include_row_locator: node.include_row_locator,
         };
         let intersection = self.key_probe.as_ref().and_then(|(points, held)| {
             if held.bytes().saturating_mul(ranges.len().max(1) as u64) > 512 * 1024 {
@@ -996,6 +1056,37 @@ impl BlockCursor for BlockProject<'_> {
         let mut held = Reservation::batched(rt.memory());
         held.grow(computed)?;
         Ok(Some(output.with_reservation(held)))
+    }
+}
+
+/** Native block cursor over an in-memory captured INSERT batch for incremental MVs. */
+struct BlockInsertedBatch {
+    batch_id: usize,
+    schema: Arc<BlockSchema>,
+    blocks: Option<Arc<Vec<Block>>>,
+    index: usize,
+}
+
+impl BlockCursor for BlockInsertedBatch {
+    fn schema(&self) -> Option<Arc<BlockSchema>> {
+        Some(Arc::clone(&self.schema))
+    }
+
+    fn next_block(&mut self, rt: &mut Runtime) -> Result<Option<Block>> {
+        rt.check_deadline()?;
+        if self.blocks.is_none() {
+            self.blocks = Some(
+                rt.inserted_batch(self.batch_id)
+                    .unwrap_or_else(|| Arc::new(Vec::new())),
+            );
+        }
+        let blocks = self.blocks.as_ref().expect("initialized above");
+        if self.index >= blocks.len() {
+            return Ok(None);
+        }
+        let block = blocks[self.index].clone();
+        self.index += 1;
+        Ok(Some(block))
     }
 }
 

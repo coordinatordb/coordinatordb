@@ -1,4 +1,4 @@
-use std::hash::{BuildHasher, Hash, Hasher};
+use std::hash::{BuildHasher, Hash};
 use std::mem::size_of;
 
 use bumpalo::Bump;
@@ -34,6 +34,7 @@ pub(crate) struct KeyBatch {
 }
 
 /** A compact group-key index selected from the bound key types. */
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum GroupTable {
     Direct {
         values: Vec<u32>,
@@ -314,6 +315,7 @@ pub(crate) struct BytesTable {
     coded_groups: HashMap<Box<[u8]>, u32>,
     pair_groups: HashMap<(u64, u64), u32>,
     /** Two inline label/group pairs per integer in a small dense range. */
+    #[allow(clippy::type_complexity)]
     pair_slots: Option<(u64, Vec<[(u32, u32); 2]>)>,
     labels: HashMap<Box<[u8]>, u64>,
     pair_layout: Option<PairLayout>,
@@ -1198,6 +1200,7 @@ impl GroupTable {
 
 const DIRECT_U64_KEYS: u64 = 1 << 24;
 
+#[allow(clippy::too_many_arguments)]
 fn intern_u64(
     values: &mut HashTable<(u64, u32)>,
     direct: &mut Option<Vec<u32>>,
@@ -2121,9 +2124,7 @@ fn pack_component(
 }
 
 pub(crate) fn hash_value(value: impl Hash) -> u64 {
-    let mut hasher = FixedState::default().build_hasher();
-    value.hash(&mut hasher);
-    hasher.finish()
+    FixedState::default().hash_one(&value)
 }
 
 fn hash_bytes(value: &[u8]) -> u64 {

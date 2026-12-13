@@ -1429,14 +1429,14 @@ fn step_dense_averages(
 /** Sum non-NULL floats through independent accumulators so addition latency does not serialize the scan. */
 fn sum_f64_values(values: &[f64]) -> f64 {
     let mut partial = [0.0f64; 16];
-    let mut chunks = values.chunks_exact(16);
-    for chunk in &mut chunks {
+    let (chunks, remainder) = values.as_chunks::<16>();
+    for chunk in chunks {
         for lane in 0..16 {
             partial[lane] += chunk[lane];
         }
     }
     let mut sum = partial.into_iter().sum::<f64>();
-    for &value in chunks.remainder() {
+    for &value in remainder {
         sum += value;
     }
     sum
@@ -1450,14 +1450,14 @@ fn sum_f64_selected(values: &[f64], selection: &RowSelection) -> f64 {
         }
         RowSelection::Indices(indices) => {
             let mut partial = [0.0f64; 4];
-            let mut chunks = indices.chunks_exact(4);
-            for chunk in &mut chunks {
+            let (chunks, remainder) = indices.as_chunks::<4>();
+            for chunk in chunks {
                 for lane in 0..4 {
                     partial[lane] += values[chunk[lane] as usize];
                 }
             }
             let mut sum = partial.into_iter().sum::<f64>();
-            for &row in chunks.remainder() {
+            for &row in remainder {
                 sum += values[row as usize];
             }
             sum
@@ -1544,14 +1544,14 @@ unsafe fn sum_u64_neon(values: &[u64]) -> u64 {
     use std::arch::aarch64::{vaddq_u64, vgetq_lane_u64, vld1q_dup_u64, vld1q_u64};
 
     let mut lanes = unsafe { vld1q_dup_u64(&0) };
-    let mut chunks = values.chunks_exact(2);
-    for chunk in &mut chunks {
+    let (chunks, remainder) = values.as_chunks::<2>();
+    for chunk in chunks {
         unsafe {
             lanes = vaddq_u64(lanes, vld1q_u64(chunk.as_ptr()));
         }
     }
     let mut sum = vgetq_lane_u64::<0>(lanes).wrapping_add(vgetq_lane_u64::<1>(lanes));
-    for &value in chunks.remainder() {
+    for &value in remainder {
         sum = sum.wrapping_add(value);
     }
     sum

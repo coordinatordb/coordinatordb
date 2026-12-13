@@ -142,14 +142,33 @@ impl Parser<'_> {
         let temporary = self.eat_kw(Keyword::Temporary);
         let kind = if self.eat_object_word(Keyword::Table) {
             ObjectKind::Table
+        } else if !temporary
+            && self.at_ident_eq("materialized")
+            && matches!(self.kind_at(1), TokenKind::Keyword(Keyword::View))
+        {
+            self.mark_keyword(self.pos);
+            self.bump();
+            self.expect_kw(Keyword::View)?;
+            ObjectKind::MaterializedView
         } else if self.eat_object_word(Keyword::View) {
             ObjectKind::View
         } else if !temporary && self.at_ident_eq("dictionary") {
             self.bump();
             ObjectKind::Dictionary
-        } else if !temporary && self.at_ident_eq("function") && self.name_follows() {
+        } else if self.at_ident_eq("sequence") && self.name_follows() {
+            self.mark_keyword(self.pos);
+            self.bump();
+            ObjectKind::Sequence
+        } else if self.at_ident_eq("function") && self.name_follows() {
+            self.mark_keyword(self.pos);
             self.bump();
             ObjectKind::Function
+        } else if !temporary && self.eat_object_word(Keyword::Trigger) {
+            ObjectKind::Trigger
+        } else if !temporary && self.at_ident_eq("procedure") && self.name_follows() {
+            self.mark_keyword(self.pos);
+            self.bump();
+            ObjectKind::Procedure
         } else if !temporary && self.eat_object_word(Keyword::Database) {
             ObjectKind::Database
         } else {
@@ -163,14 +182,24 @@ impl Parser<'_> {
                 }
                 QualifiedName::bare(ident)
             }
-            ObjectKind::Table | ObjectKind::View | ObjectKind::Dictionary => {
-                self.parse_qualified_name()?
-            }
+            ObjectKind::Table
+            | ObjectKind::View
+            | ObjectKind::MaterializedView
+            | ObjectKind::Dictionary
+            | ObjectKind::Sequence
+            | ObjectKind::Trigger
+            | ObjectKind::Procedure => self.parse_qualified_name()?,
+        };
+        let table = if kind == ObjectKind::Trigger && self.eat_kw(Keyword::On) {
+            Some(self.parse_qualified_name()?)
+        } else {
+            None
         };
         Ok(ObjectRef {
             kind,
             temporary,
             name,
+            table,
         })
     }
 

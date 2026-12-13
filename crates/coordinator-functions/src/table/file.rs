@@ -253,6 +253,7 @@ impl TableFunctionSource for FileSource {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum CurrentCursor {
     Formatted(super::input::FormattedCursor),
     Arrow(super::arrow::ArrowCursor),

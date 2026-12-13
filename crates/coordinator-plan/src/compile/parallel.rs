@@ -101,13 +101,19 @@ fn mark(node: &mut PlanNode, catalog: &dyn Catalog, prepared_scalars: &[bool]) {
             input,
             limit,
             offset,
-        } if small_unfiltered_limit(input, limit.as_ref(), offset.as_ref()) => {}
+            tie_keys,
+        } if tie_keys.is_empty()
+            && small_unfiltered_limit(input, limit.as_ref(), offset.as_ref()) => {}
         PlanNode::Filter { input, .. }
         | PlanNode::Expand { input, .. }
         | PlanNode::Project { input, .. }
         | PlanNode::Sort { input, .. }
         | PlanNode::Limit { input, .. }
         | PlanNode::Distinct { input, .. } => mark(input, catalog, prepared_scalars),
+        PlanNode::DistinctOn(d) => mark(&mut d.input, catalog, prepared_scalars),
+        PlanNode::LimitBy(lb) => mark(&mut lb.input, catalog, prepared_scalars),
+        PlanNode::Fill(fill) => mark(&mut fill.input, catalog, prepared_scalars),
+        PlanNode::Unpivot(u) => mark(&mut u.input, catalog, prepared_scalars),
         PlanNode::Aggregate(a) => {
             // A count over an unfiltered chain asks its input for the count, which the
             // table answers without reading a row; a parallel input would read them all.
@@ -120,6 +126,12 @@ fn mark(node: &mut PlanNode, catalog: &dyn Catalog, prepared_scalars: &[bool]) {
             mark(&mut j.left, catalog, prepared_scalars);
             mark(&mut j.right, catalog, prepared_scalars);
         }
+        PlanNode::LateralJoin(lj) => {
+            mark(&mut lj.left, catalog, prepared_scalars);
+            if let crate::LateralRight::Subquery(sub) = &mut lj.right {
+                mark(sub, catalog, prepared_scalars);
+            }
+        }
         PlanNode::SetOp(s) => {
             s.shared_input = shared_set_scan(s, catalog);
             if let Some((input, _)) = &mut s.shared_input {
@@ -128,7 +140,20 @@ fn mark(node: &mut PlanNode, catalog: &dyn Catalog, prepared_scalars: &[bool]) {
             mark(&mut s.left, catalog, prepared_scalars);
             mark(&mut s.right, catalog, prepared_scalars);
         }
-        PlanNode::Insert(insert) => mark(&mut insert.source, catalog, prepared_scalars),
+        PlanNode::Insert(insert) => {
+            mark(&mut insert.source, catalog, prepared_scalars);
+            for mv in &mut insert.mv_plans {
+                mark_insert(&mut mv.insert, catalog, prepared_scalars);
+            }
+        }
+        PlanNode::Update(update) => mark(&mut update.input, catalog, prepared_scalars),
+        PlanNode::Delete(delete) => mark(&mut delete.input, catalog, prepared_scalars),
+        PlanNode::Merge(merge) => {
+            mark(&mut merge.input, catalog, prepared_scalars);
+            for mv in &mut merge.mv_plans {
+                mark_insert(&mut mv.insert, catalog, prepared_scalars);
+            }
+        }
         // Leaves and already-wrapped parallel branches need no further descent.
         PlanNode::SeqScan(_)
         | PlanNode::SortingKeyScan(_)
@@ -141,7 +166,15 @@ fn mark(node: &mut PlanNode, catalog: &dyn Catalog, prepared_scalars: &[bool]) {
         | PlanNode::TableFunctionScan(_)
         | PlanNode::Loop { .. }
         | PlanNode::Input { .. }
+        | PlanNode::InsertedBatch { .. }
         | PlanNode::Parallel { .. } => {}
+    }
+}
+
+fn mark_insert(insert: &mut crate::plan::Insert, catalog: &dyn Catalog, prepared_scalars: &[bool]) {
+    mark(&mut insert.source, catalog, prepared_scalars);
+    for mv in &mut insert.mv_plans {
+        mark_insert(&mut mv.insert, catalog, prepared_scalars);
     }
 }
 
@@ -176,7 +209,7 @@ fn bound_union_arms(node: &mut PlanNode) {
         node => node,
     };
     let PlanNode::SetOp(set) = input else { return };
-    if !matches!(set.op, SetOpKind::UnionAll) || bound.retain == 0 {
+    if !matches!(set.op, SetOpKind::UnionAll) || bound.retain == 0 || bound.with_ties {
         return;
     }
     for arm in [&mut set.left, &mut set.right] {
@@ -225,6 +258,7 @@ fn bound_union_arms(node: &mut PlanNode) {
             }),
             limit: Some(RowBound::Known(RowCount::Head(bound.retain))),
             offset: None,
+            tie_keys: Vec::new(),
         };
     }
 }
@@ -371,13 +405,12 @@ pub(super) fn is_parallel_top(
                 && is_parallel_chain(&a.input, catalog, prepared_scalars)
         }
         PlanNode::Sort {
-            input,
-            keys,
-            limit: _,
-            ..
+            input, keys, limit, ..
         } => {
-            keys.iter()
-                .all(|k| runs_with_prepared_scalars(&k.expr, prepared_scalars))
+            limit.as_ref().is_none_or(|b| !b.with_ties)
+                && keys
+                    .iter()
+                    .all(|k| runs_with_prepared_scalars(&k.expr, prepared_scalars))
                 && is_parallel_chain(input, catalog, prepared_scalars)
         }
         PlanNode::Distinct { input, .. } => is_parallel_chain(input, catalog, prepared_scalars),
@@ -398,10 +431,13 @@ fn is_parallel_chain(node: &PlanNode, catalog: &dyn Catalog, prepared_scalars: &
             (shared_set || runs_with_prepared_scalars(predicate, prepared_scalars))
                 && is_parallel_chain(input, catalog, prepared_scalars)
         }
-        PlanNode::Expand { input, expr, .. } => {
-            runs_with_prepared_scalars(expr, prepared_scalars)
+        PlanNode::Expand {
+            input, exprs, left, ..
+        } if !left && exprs.len() == 1 => {
+            runs_with_prepared_scalars(&exprs[0], prepared_scalars)
                 && is_parallel_chain(input, catalog, prepared_scalars)
         }
+        PlanNode::Expand { .. } => false,
         PlanNode::Project { input, exprs, .. } => {
             exprs
                 .iter()
@@ -409,11 +445,19 @@ fn is_parallel_chain(node: &PlanNode, catalog: &dyn Catalog, prepared_scalars: &
                 && is_parallel_chain(input, catalog, prepared_scalars)
         }
         PlanNode::SeqScan(SeqScan {
-            table, db, columns, ..
-        }) => splits(catalog, *db, table, columns.as_deref()),
+            table,
+            db,
+            columns,
+            include_row_locator,
+            ..
+        }) => !*include_row_locator && splits(catalog, *db, table, columns.as_deref()),
         PlanNode::SortingKeyScan(SortingKeyScan {
-            table, db, columns, ..
-        }) => splits(catalog, *db, table, columns.as_deref()),
+            table,
+            db,
+            columns,
+            include_row_locator,
+            ..
+        }) => !*include_row_locator && splits(catalog, *db, table, columns.as_deref()),
         PlanNode::TableFunctionScan(scan) => scan
             .function
             .native_source()
@@ -445,17 +489,22 @@ fn splits(catalog: &dyn Catalog, db: DatabaseId, table: &str, columns: Option<&[
  * arguments and optional filters either are independent or read prepared scalar values.
  */
 fn aggregate_splits(a: &Aggregate, prepared_scalars: &[bool]) -> bool {
-    a.group_by
-        .iter()
-        .all(|expr| runs_with_prepared_scalars(expr, prepared_scalars))
+    a.grouping_sets.is_empty()
+        && a.group_by
+            .iter()
+            .all(|expr| runs_with_prepared_scalars(expr, prepared_scalars))
         && a.aggregates.iter().all(|call| {
             let collation = call
                 .arg_collations
                 .first()
                 .copied()
                 .unwrap_or(Collation::Binary);
-            call.func
-                .merges_in_any_order_with_params(&call.params, &call.arg_types, collation)
+            call.order_by.is_empty()
+                && call.func.merges_in_any_order_with_params(
+                    &call.params,
+                    &call.arg_types,
+                    collation,
+                )
                 && call
                     .args
                     .iter()
@@ -474,12 +523,14 @@ fn aggregate_splits(a: &Aggregate, prepared_scalars: &[bool]) -> bool {
  */
 fn counts_unfiltered_rows(a: &Aggregate) -> bool {
     let bare_count = a.group_by.is_empty()
+        && a.grouping_sets.is_empty()
         && a.having.is_none()
         && !a.aggregates.is_empty()
         && a.aggregates.iter().all(|call| {
             call.func.is_row_count()
                 && call.args.is_empty()
                 && call.filter.is_none()
+                && call.order_by.is_empty()
                 && !call.distinct
         });
     let mut input = &*a.input;

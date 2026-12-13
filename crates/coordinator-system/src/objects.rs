@@ -2,7 +2,9 @@
 
 use std::path::Path;
 
-use coordinator_catalog::{Catalog, TableDef, UserFunctionDef, ViewDef};
+use coordinator_catalog::{
+    Catalog, MaterializedViewDef, TableDef, UserFunctionDef, ViewDef, is_inner_mv_table_name,
+};
 use coordinator_fileformat::format::FormatInfo;
 use coordinator_functions::FunctionName;
 use coordinator_sql::QualifiedName;
@@ -11,8 +13,8 @@ use coordinator_types::{
 };
 
 use crate::context::{
-    SystemConnection, SystemContext, SystemDisk, SystemNode, SystemReplicationStatus,
-    SystemTransaction,
+    SystemConnection, SystemContext, SystemDisk, SystemMvRefresh, SystemNode, SystemProcedure,
+    SystemReplicationStatus, SystemSequence, SystemTransaction, SystemTrigger,
 };
 use crate::filter::SystemFilter;
 use crate::process_list::SystemProcess;
@@ -101,7 +103,11 @@ pub enum Object<'c> {
     Connection(SystemConnection),
     Node(SystemNode),
     Replication(SystemReplicationStatus),
+    Sequence(SystemSequence),
+    Trigger(SystemTrigger),
+    Procedure(SystemProcedure),
     Transaction(SystemTransaction),
+    MvRefresh(SystemMvRefresh),
     Disk(SystemDisk),
     Error(SystemError),
     Process(Box<SystemProcess>),
@@ -115,6 +121,10 @@ pub enum Object<'c> {
     View {
         database: Database<'c>,
         def: &'c ViewDef,
+    },
+    MaterializedView {
+        database: Database<'c>,
+        def: &'c MaterializedViewDef,
     },
 }
 
@@ -201,6 +211,12 @@ pub(crate) fn objects<'c>(
                             catalog.view_in(db, name)?.filter(|view| view.name == name)
                     {
                         out.push(Object::View { database, def });
+                    } else if include.views
+                        && let Some(def) = catalog
+                            .materialized_view_in(db, name)?
+                            .filter(|mv| mv.name == name)
+                    {
+                        out.push(Object::MaterializedView { database, def });
                     }
                 }
             }
@@ -209,6 +225,7 @@ pub(crate) fn objects<'c>(
                     catalog
                         .tables_in(db)?
                         .into_iter()
+                        .filter(|def| !is_inner_mv_table_name(&def.name))
                         .map(|def| Object::Table { database, def }),
                 );
                 if include.views {
@@ -217,6 +234,12 @@ pub(crate) fn objects<'c>(
                             .views_in(db)?
                             .into_iter()
                             .map(|def| Object::View { database, def }),
+                    );
+                    out.extend(
+                        catalog
+                            .materialized_views_in(db)?
+                            .into_iter()
+                            .map(|def| Object::MaterializedView { database, def }),
                     );
                 }
             }
@@ -234,7 +257,11 @@ pub(crate) fn object_name<'a, 'c: 'a>(object: &'a Object<'c>) -> &'a str {
         Object::Connection(_) => "client_connections",
         Object::Node(node) => &node.node_id,
         Object::Replication(rep) => &rep.peer_id,
+        Object::Sequence(seq) => &seq.sequence_name,
+        Object::Trigger(trig) => &trig.trigger_name,
+        Object::Procedure(proc_row) => &proc_row.procedure_name,
         Object::Transaction(_) => "transactions",
+        Object::MvRefresh(info) => &info.view,
         Object::Disk(disk) => &disk.name,
         Object::Error(error) => error.code.name(),
         Object::Process(process) => &process.query_id,
@@ -243,6 +270,7 @@ pub(crate) fn object_name<'a, 'c: 'a>(object: &'a Object<'c>) -> &'a str {
         Object::UserFunction(function) => &function.name,
         Object::Table { def, .. } => &def.name,
         Object::View { def, .. } => &def.name,
+        Object::MaterializedView { def, .. } => &def.name,
     }
 }
 
@@ -319,9 +347,12 @@ pub fn object_in<'c>(
     if let Some(def) = catalog.table_in(db, name)? {
         return Ok(Some(Object::Table { database, def }));
     }
+    if let Some(def) = catalog.view_in(db, name)? {
+        return Ok(Some(Object::View { database, def }));
+    }
     Ok(catalog
-        .view_in(db, name)?
-        .map(|def| Object::View { database, def }))
+        .materialized_view_in(db, name)?
+        .map(|def| Object::MaterializedView { database, def }))
 }
 
 /** Resolve an introspection target using temporary-first or current-database rules. */

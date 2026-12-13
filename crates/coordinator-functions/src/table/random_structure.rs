@@ -92,8 +92,8 @@ fn random_type(column: &str, rng: &mut Pcg64, depth: usize, complex: bool) -> St
                 return format!("Nullable({})", random_type(column, rng, depth + 1, false));
             }
             "LowCardinality" => {
-                let nullable = rng.next_u64() % 2 != 0;
-                let inner = if rng.next_u64() % 2 != 0 {
+                let nullable = !rng.next_u64().is_multiple_of(2);
+                let inner = if !rng.next_u64().is_multiple_of(2) {
                     "String".to_owned()
                 } else {
                     format!("FixedString({})", rng.next_u64() % MAX_FIXED_STRING + 1)
@@ -114,8 +114,8 @@ fn random_type(column: &str, rng: &mut Pcg64, depth: usize, complex: bool) -> St
             }
             "Tuple" => {
                 let elements = rng.next_u64() % MAX_TUPLE_ELEMENTS + 1;
-                let nested = rng.next_u64() % 2 != 0;
-                let named = rng.next_u64() % 2 != 0;
+                let nested = !rng.next_u64().is_multiple_of(2);
+                let named = !rng.next_u64().is_multiple_of(2);
                 let kind = if nested { "Nested" } else { "Tuple" };
                 let mut fields = Vec::with_capacity(elements as usize);
                 for index in 0..elements {
@@ -133,7 +133,7 @@ fn random_type(column: &str, rng: &mut Pcg64, depth: usize, complex: bool) -> St
         }
     }
     match SIMPLE_TYPES[index] {
-        "UInt8" if rng.next_u64() % 2 == 0 => "Bool".to_owned(),
+        "UInt8" if rng.next_u64().is_multiple_of(2) => "Bool".to_owned(),
         "FixedString" => format!("FixedString({})", rng.next_u64() % MAX_FIXED_STRING + 1),
         "DateTime64" => format!("DateTime64({})", rng.next_u64() % 10),
         "Decimal32" => format!("Decimal32({})", rng.next_u64() % 9 + 1),
@@ -175,7 +175,7 @@ fn map_key_type(column: &str, rng: &mut Pcg64) -> String {
     match MAP_KEY_TYPES[rng.next_u64() as usize % MAP_KEY_TYPES.len()] {
         "FixedString" => format!("FixedString({})", rng.next_u64() % MAX_FIXED_STRING + 1),
         "LowCardinality" => {
-            if rng.next_u64() % 2 != 0 {
+            if !rng.next_u64().is_multiple_of(2) {
                 "LowCardinality(String)".to_owned()
             } else {
                 format!(

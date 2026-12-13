@@ -250,6 +250,7 @@ fn order_by_output_column_then_limit() {
             input,
             limit,
             offset,
+            ..
         } => {
             assert!(limit.is_some());
             assert!(offset.is_none());
@@ -1020,12 +1021,20 @@ fn recursive_cte_builds_a_recursive_plan_whose_step_reads_the_working_table() {
 }
 
 #[test]
-fn a_recursive_cte_recurses_only_over_union_all() {
-    // a recursive CTE whose selects are joined by another set operator
-    // is not supported.
+fn a_recursive_cte_recurses_over_union_all_and_union_distinct() {
+    // `UNION DISTINCT` compiles into a deduplicated recursive CTE; other set operators
+    // (`EXCEPT`, `INTERSECT`) remain unsupported.
     let cat = cat_t();
-    for sql in [
+    let plan = plan_sql(
         "WITH RECURSIVE c(n) AS (SELECT 1 UNION DISTINCT SELECT n+1 FROM c WHERE n<3) SELECT n FROM c",
+        &cat,
+    )
+    .expect("UNION DISTINCT recursive CTE must plan");
+    match plan.ctes.first() {
+        Some(CtePlan::Recursive { distinct: true, .. }) => {}
+        other => panic!("expected Recursive CTE with distinct=true, got {other:?}"),
+    }
+    for sql in [
         "WITH RECURSIVE c(n) AS (SELECT 1 EXCEPT SELECT n FROM c) SELECT n FROM c",
         "WITH RECURSIVE c(n) AS (SELECT 1 INTERSECT DISTINCT SELECT n FROM c) SELECT n FROM c",
     ] {
@@ -1133,6 +1142,7 @@ fn recursive_cte_arm_limit_cuts_each_round_inside_the_step() {
                     input,
                     limit,
                     offset,
+                    ..
                 } => {
                     assert!(
                         matches!(limit, Some(RowBound::Known(RowCount::Head(3)))),
@@ -1517,17 +1527,294 @@ fn cte_scans(node: &PlanNode) -> usize {
         | PlanNode::Parallel { input } => cte_scans(input),
         PlanNode::Aggregate(aggregate) => cte_scans(&aggregate.input),
         PlanNode::Window(window) => cte_scans(&window.input),
+        PlanNode::DistinctOn(distinct_on) => cte_scans(&distinct_on.input),
+        PlanNode::LimitBy(limit_by) => cte_scans(&limit_by.input),
+        PlanNode::Fill(fill) => cte_scans(&fill.input),
+        PlanNode::Unpivot(unpivot) => cte_scans(&unpivot.input),
         PlanNode::Join(join) => cte_scans(&join.left) + cte_scans(&join.right),
+        PlanNode::LateralJoin(lj) => {
+            cte_scans(&lj.left)
+                + match &lj.right {
+                    crate::LateralRight::Subquery(sub) => cte_scans(sub),
+                    crate::LateralRight::TableFunction { .. } => 0,
+                }
+        }
         PlanNode::SetOp(set) => cte_scans(&set.left) + cte_scans(&set.right),
         PlanNode::Insert(insert) => cte_scans(&insert.source),
+        PlanNode::Update(update) => cte_scans(&update.input),
+        PlanNode::Delete(delete) => cte_scans(&delete.input),
+        PlanNode::Merge(merge) => cte_scans(&merge.input),
         PlanNode::Explain { probes, .. } => probes.iter().map(cte_scans).sum(),
         PlanNode::SeqScan(_)
         | PlanNode::SortingKeyScan(_)
         | PlanNode::SystemTableScan(_)
         | PlanNode::TableFunctionScan(_)
         | PlanNode::Input { .. }
+        | PlanNode::InsertedBatch { .. }
         | PlanNode::Values { .. }
         | PlanNode::SingleRow
         | PlanNode::RecursiveScan { .. } => 0,
     }
+}
+
+fn contains_node(node: &PlanNode, pred: &dyn Fn(&PlanNode) -> bool) -> bool {
+    if pred(node) {
+        return true;
+    }
+    match node {
+        PlanNode::Filter { input, .. }
+        | PlanNode::Expand { input, .. }
+        | PlanNode::Project { input, .. }
+        | PlanNode::Sort { input, .. }
+        | PlanNode::Limit { input, .. }
+        | PlanNode::Distinct { input, .. }
+        | PlanNode::Loop { input, .. }
+        | PlanNode::Parallel { input } => contains_node(input, pred),
+        PlanNode::Aggregate(a) => contains_node(&a.input, pred),
+        PlanNode::Window(w) => contains_node(&w.input, pred),
+        PlanNode::DistinctOn(d) => contains_node(&d.input, pred),
+        PlanNode::LimitBy(lb) => contains_node(&lb.input, pred),
+        PlanNode::Fill(fill) => contains_node(&fill.input, pred),
+        PlanNode::Unpivot(u) => contains_node(&u.input, pred),
+        PlanNode::Join(j) => contains_node(&j.left, pred) || contains_node(&j.right, pred),
+        PlanNode::LateralJoin(lj) => {
+            contains_node(&lj.left, pred)
+                || match &lj.right {
+                    crate::LateralRight::Subquery(sub) => contains_node(sub, pred),
+                    crate::LateralRight::TableFunction { .. } => false,
+                }
+        }
+        PlanNode::SetOp(s) => contains_node(&s.left, pred) || contains_node(&s.right, pred),
+        PlanNode::Insert(i) => contains_node(&i.source, pred),
+        PlanNode::Update(u) => contains_node(&u.input, pred),
+        PlanNode::Delete(d) => contains_node(&d.input, pred),
+        PlanNode::Merge(m) => contains_node(&m.input, pred),
+        PlanNode::Explain { probes, .. } => probes.iter().any(|p| contains_node(p, pred)),
+        PlanNode::SeqScan(_)
+        | PlanNode::SortingKeyScan(_)
+        | PlanNode::SystemTableScan(_)
+        | PlanNode::TableFunctionScan(_)
+        | PlanNode::CteScan { .. }
+        | PlanNode::Input { .. }
+        | PlanNode::InsertedBatch { .. }
+        | PlanNode::Values { .. }
+        | PlanNode::SingleRow
+        | PlanNode::RecursiveScan { .. } => false,
+    }
+}
+
+#[test]
+fn qualify_places_filter_immediately_after_window() {
+    let cat = cat_t();
+    let plan = plan_sql(
+        "SELECT a, row_number() OVER (PARTITION BY a ORDER BY b) AS rn FROM t QUALIFY rn = 1",
+        &cat,
+    )
+    .expect("QUALIFY query plans");
+    assert!(
+        contains_node(&plan.root, &|n| matches!(
+            n,
+            PlanNode::Filter { input, .. } if matches!(input.as_ref(), PlanNode::Window(_))
+        )),
+        "expected Filter immediately over Window, got {:?}",
+        plan.root
+    );
+}
+
+#[test]
+fn distinct_on_validates_order_by_prefix_and_builds_node() {
+    let cat = cat_t();
+    let ok = plan_sql(
+        "SELECT DISTINCT ON (a) a, b FROM t ORDER BY a, b DESC",
+        &cat,
+    )
+    .expect("DISTINCT ON with matching ORDER BY prefix plans");
+    assert!(contains_node(&ok.root, &|n| matches!(
+        n,
+        PlanNode::DistinctOn(d) if d.sorted && d.keys.len() == 1
+    )));
+
+    let err = plan_sql("SELECT DISTINCT ON (a) a, b FROM t ORDER BY b, a", &cat).unwrap_err();
+    assert_eq!(err.error_code(), ErrorCode::InvalidArgument);
+
+    // Duplicate ORDER BY key in prefix cannot cover a missing DISTINCT ON key.
+    let dup_err = plan_sql(
+        "SELECT DISTINCT ON (a, b) a, b, c FROM t ORDER BY a, a, c",
+        &cat,
+    )
+    .unwrap_err();
+    assert_eq!(dup_err.error_code(), ErrorCode::InvalidArgument);
+}
+
+#[test]
+fn limit_by_sets_sorted_flag_when_order_by_prefixes_by_keys() {
+    let cat = cat_t();
+    let sorted_plan = plan_sql("SELECT a, b FROM t ORDER BY a, b LIMIT 2 BY a", &cat)
+        .expect("sorted LIMIT BY plans");
+    assert!(contains_node(&sorted_plan.root, &|n| matches!(
+        n,
+        PlanNode::LimitBy(lb) if lb.sorted && lb.keys.len() == 1
+    )));
+
+    let unsorted_plan = plan_sql("SELECT a, b FROM t ORDER BY b LIMIT 2 BY a", &cat)
+        .expect("unsorted LIMIT BY plans");
+    assert!(contains_node(&unsorted_plan.root, &|n| matches!(
+        n,
+        PlanNode::LimitBy(lb) if !lb.sorted && lb.keys.len() == 1
+    )));
+
+    // Duplicate ORDER BY key in prefix does not falsely mark multi-key LIMIT BY as sorted.
+    let dup_unsorted = plan_sql(
+        "SELECT a, b, c FROM t ORDER BY a, a, c LIMIT 1 BY a, b",
+        &cat,
+    )
+    .expect("duplicate prefix LIMIT BY plans as unsorted");
+    assert!(contains_node(&dup_unsorted.root, &|n| matches!(
+        n,
+        PlanNode::LimitBy(lb) if !lb.sorted && lb.keys.len() == 2
+    )));
+}
+
+#[test]
+fn fetch_with_ties_requires_order_by_and_propagates_tie_keys() {
+    let cat = cat_t();
+    let err = plan_sql("SELECT a FROM t FETCH FIRST 2 ROWS WITH TIES", &cat).unwrap_err();
+    assert_eq!(err.error_code(), ErrorCode::InvalidArgument);
+
+    let plan = plan_sql(
+        "SELECT a, b FROM t ORDER BY a FETCH FIRST 2 ROWS WITH TIES",
+        &cat,
+    )
+    .expect("WITH TIES plans");
+    assert!(contains_node(&plan.root, &|n| matches!(
+        n,
+        PlanNode::Limit { tie_keys, .. } if tie_keys.len() == 1
+    )));
+    assert!(contains_node(&plan.root, &|n| matches!(
+        n,
+        PlanNode::Sort { limit: Some(sl), .. } if sl.with_ties && sl.retain == 2
+    )));
+}
+
+#[test]
+fn star_exclude_and_replace_projections_and_errors() {
+    let cat = cat_t();
+    let plan = plan_sql("SELECT * EXCLUDE (c) REPLACE (a + 1 AS a) FROM t", &cat)
+        .expect("star modifiers plan");
+    assert_eq!(plan.result_columns, vec!["a", "b"]);
+
+    let unknown = plan_sql("SELECT * EXCLUDE (nope) FROM t", &cat).unwrap_err();
+    assert_eq!(unknown.error_code(), ErrorCode::UnknownColumn);
+
+    let overlap = plan_sql("SELECT * EXCLUDE (a) REPLACE (a + 1 AS a) FROM t", &cat).unwrap_err();
+    assert_eq!(overlap.error_code(), ErrorCode::InvalidArgument);
+
+    let empty = plan_sql("SELECT * EXCLUDE (a, b, c) FROM t", &cat).unwrap_err();
+    assert_eq!(empty.error_code(), ErrorCode::InvalidArgument);
+}
+
+#[test]
+fn pivot_and_unpivot_planning() {
+    let cat = TestCatalog::single(
+        coordinator_types::DatabaseId::DEFAULT,
+        vec![tdef(
+            "sales",
+            vec![col("region", TEXT), col("q1", INT), col("q2", INT)],
+        )],
+    );
+    let pivot = plan_sql(
+        "SELECT * FROM sales PIVOT (sum(q1) FOR region IN ('eu' AS eu, 'us' AS us))",
+        &cat,
+    )
+    .expect("PIVOT plans");
+    assert_eq!(pivot.result_columns, vec!["q2", "eu", "us"]);
+
+    let unpivot = plan_sql(
+        "SELECT * FROM sales UNPIVOT (val FOR quarter IN (q1, q2))",
+        &cat,
+    )
+    .expect("UNPIVOT plans");
+    assert_eq!(unpivot.result_columns, vec!["region", "quarter", "val"]);
+    assert!(
+        unpivot.ctes.iter().any(|c| match c {
+            CtePlan::Materialized { body, .. } => matches!(body, PlanNode::Unpivot(_)),
+            _ => false,
+        }),
+        "expected materialized Unpivot node"
+    );
+}
+
+#[test]
+fn sample_on_primary_key_generates_sorting_key_range() {
+    use coordinator_catalog::{SampleKey, SortingKey};
+
+    let mut td = tdef("events", vec![col("id", "UInt64"), col("v", INT)]);
+    td.storage.sorting_key = Some(SortingKey {
+        columns: vec![0],
+        primary_len: 1,
+    });
+    td.storage.sample_key = Some(SampleKey {
+        expr: coordinator_sql::Expr::Column {
+            schema: None,
+            table: None,
+            name: "id".to_string(),
+        },
+        data_type: DataType::UInt64,
+        columns: vec![0],
+        primary_key_column: Some((0, 0)),
+    });
+    let cat = TestCatalog::single(coordinator_types::DatabaseId::DEFAULT, vec![td]);
+
+    let plan = plan_sql("SELECT id, v FROM events SAMPLE 0.1", &cat)
+        .expect("SAMPLE on SAMPLE BY table plans");
+    assert!(
+        contains_node(&plan.root, &|n| matches!(
+            n,
+            PlanNode::SortingKeyScan(scan) if !scan.key.is_empty()
+        )),
+        "expected SortingKeyScan with primary-key range for SAMPLE, got {:?}",
+        plan.root
+    );
+
+    // Table without SAMPLE BY fails with UnsupportedFeature.
+    let plain_cat = cat_t();
+    let err = plan_sql("SELECT a FROM t SAMPLE 0.1", &plain_cat).unwrap_err();
+    assert_eq!(err.error_code(), ErrorCode::UnsupportedFeature);
+}
+
+#[test]
+fn with_fill_builds_fill_node_after_sort_and_disables_sort_limit() {
+    let cat = TestCatalog::single(
+        coordinator_types::DatabaseId::DEFAULT,
+        vec![tdef(
+            "ts_data",
+            vec![col("g", TEXT), col("ts", INT), col("v", INT)],
+        )],
+    );
+    let plan = plan_sql(
+        "SELECT g, ts, v FROM ts_data ORDER BY g ASC, ts ASC WITH FILL FROM 0 TO 10 STEP 2 STALENESS 4 INTERPOLATE (v AS LOCF) LIMIT 5",
+        &cat,
+    )
+    .expect("WITH FILL query plans");
+
+    assert!(
+        contains_node(&plan.root, &|n| matches!(
+            n,
+            PlanNode::Fill(fill)
+                if fill.keys.len() == 2
+                    && fill.keys[0].fill.is_none()
+                    && fill.keys[1].fill.is_some()
+                    && matches!(fill.interpolations.as_slice(), [(2, crate::FillInterpolate::Locf)])
+        )),
+        "expected PlanNode::Fill with partition key + fill key + LOCF, got {:?}",
+        plan.root
+    );
+    // Sort under Fill must not carry a retention bound so Fill sees all sorted rows.
+    assert!(
+        contains_node(&plan.root, &|n| matches!(
+            n,
+            PlanNode::Sort { limit: None, .. }
+        )),
+        "Sort under Fill must disable retention bound"
+    );
 }

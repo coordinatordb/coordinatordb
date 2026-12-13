@@ -16,13 +16,13 @@ use std::sync::Arc;
 /** A native client connection, plaintext or authenticated TLS. */
 pub(crate) enum ClientStream {
     Plain(TcpStream),
-    Tls(std::cell::RefCell<StreamOwned<ClientConnection, TcpStream>>),
+    Tls(Box<std::cell::RefCell<StreamOwned<ClientConnection, TcpStream>>>),
 }
 
 /** A native server connection, plaintext or TLS. */
 pub(crate) enum ServerStream {
     Plain(TcpStream),
-    Tls(StreamOwned<ServerConnection, TcpStream>),
+    Tls(Box<StreamOwned<ServerConnection, TcpStream>>),
 }
 
 impl Read for ClientStream {
@@ -101,7 +101,8 @@ impl ServerStream {
     /** Clone the underlying socket for connection-local shutdown supervision. */
     pub(crate) fn socket(&self) -> io::Result<TcpStream> {
         match self {
-            Self::Plain(stream) | Self::Tls(StreamOwned { sock: stream, .. }) => stream.try_clone(),
+            Self::Plain(stream) => stream.try_clone(),
+            Self::Tls(stream) => stream.sock.try_clone(),
         }
     }
 }
@@ -158,7 +159,7 @@ pub(crate) fn accept(
             .complete_io(&mut stream.sock)
             .map_err(|error| Error::from(error).with_context("native TLS handshake failed"))?;
     }
-    Ok(ServerStream::Tls(stream))
+    Ok(ServerStream::Tls(Box::new(stream)))
 }
 
 /** Connect with public WebPKI roots or an explicitly trusted PEM certificate chain. */
@@ -236,7 +237,7 @@ fn connect_with_host(
             Error::from(error).with_context(format!("native TLS handshake with {address} failed"))
         })?;
     }
-    Ok(ClientStream::Tls(std::cell::RefCell::new(stream)))
+    Ok(ClientStream::Tls(Box::new(std::cell::RefCell::new(stream))))
 }
 
 /** Extract the bare host or IP literal from `host:port` or `[ipv6]:port`. */

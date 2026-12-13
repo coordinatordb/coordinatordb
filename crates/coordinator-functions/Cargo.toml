@@ -30,6 +30,11 @@ siphasher = { version = "1.0.1", default-features = false }
 twox-hash = { version = "2.1.2", default-features = false, features = ["xxhash64"] }
 # CRC32C used by approximate distinct-count correction.
 crc32c = { version = "0.6.8", default-features = false }
+# Pure-Rust geospatial primitives, WKT/GeoJSON codecs, and H3 hexagonal indexing.
+geo = { version = "0.34", default-features = false, features = ["earcut", "spade"] }
+wkt = { version = "0.15", default-features = false, features = ["geo-types"] }
+geojson = { version = "1.0", default-features = false, features = ["geo-types"] }
+h3o = { version = "0.11", default-features = false, features = ["std"] }
 rand_pcg = "0.10"
 memchr = "2"
 hashbrown = "0.17"

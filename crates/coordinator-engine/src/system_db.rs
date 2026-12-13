@@ -57,6 +57,11 @@ pub(crate) fn system_ddl(stmt: &Statement, catalog: &CatalogSnapshot) -> Option<
         {
             refused(&delete.table, SystemWrite::Delete)
         }
+        Statement::Merge(merge)
+            if in_system(&merge.target) && lookup(&merge.target.name).is_some() =>
+        {
+            refused(&merge.target, SystemWrite::Alter("MERGE"))
+        }
         Statement::CreateTable(ct)
             if !ct.temp && system_target(&ct.name) && exists(ct.if_not_exists, &ct.name) =>
         {
@@ -64,6 +69,11 @@ pub(crate) fn system_ddl(stmt: &Statement, catalog: &CatalogSnapshot) -> Option<
         }
         Statement::CreateView(cv)
             if !cv.temp && system_target(&cv.name) && exists(cv.if_not_exists, &cv.name) =>
+        {
+            Some(Ok(()))
+        }
+        Statement::CreateMaterializedView(mv)
+            if system_target(&mv.name) && exists(mv.if_not_exists, &mv.name) =>
         {
             Some(Ok(()))
         }
@@ -77,6 +87,32 @@ pub(crate) fn system_ddl(stmt: &Statement, catalog: &CatalogSnapshot) -> Option<
         }
         Statement::CreateView(cv)
             if !cv.temp && system_target(&cv.name) && lookup(&cv.name.name).is_some() =>
+        {
+            Some(Err(Error::new(
+                ErrorCode::ObjectAlreadyExists,
+                "System table already exists",
+            )))
+        }
+        Statement::CreateMaterializedView(mv)
+            if system_target(&mv.name) && lookup(&mv.name.name).is_some() =>
+        {
+            Some(Err(Error::new(
+                ErrorCode::ObjectAlreadyExists,
+                "System table already exists",
+            )))
+        }
+        Statement::RefreshMaterializedView(rmv)
+            if in_system(&rmv.name) && lookup(&rmv.name.name).is_some() =>
+        {
+            refused(&rmv.name, SystemWrite::Alter("REFRESH"))
+        }
+        Statement::CreateSequence(cs)
+            if !cs.temp && system_target(&cs.name) && exists(cs.if_not_exists, &cs.name) =>
+        {
+            Some(Ok(()))
+        }
+        Statement::CreateSequence(cs)
+            if !cs.temp && system_target(&cs.name) && lookup(&cs.name.name).is_some() =>
         {
             Some(Err(Error::new(
                 ErrorCode::ObjectAlreadyExists,
@@ -99,6 +135,10 @@ pub(crate) fn system_ddl(stmt: &Statement, catalog: &CatalogSnapshot) -> Option<
                 "System table already exists",
             )))
         }
+        Statement::CreateTrigger(ct) if in_system(&ct.table) => {
+            refused(&ct.table, SystemWrite::Trigger)
+        }
+        Statement::CreateProcedure(cp) if in_system(&cp.name) => Some(Err(read_only_database())),
         Statement::Drop(drop)
             if drop.kind == DropKind::Index
                 && let Some(table) = &drop.table
@@ -121,10 +161,16 @@ pub(crate) fn system_ddl(stmt: &Statement, catalog: &CatalogSnapshot) -> Option<
                 _ if drop.if_exists => Some(Ok(())),
                 DropKind::Table => Some(Err(missing(ErrorCode::UnknownTable, "table"))),
                 DropKind::View => Some(Err(missing(ErrorCode::UnknownView, "view"))),
+                DropKind::MaterializedView => {
+                    Some(Err(missing(ErrorCode::UnknownView, "materialized view")))
+                }
                 DropKind::Index => Some(Err(missing(ErrorCode::UnknownIndex, "index"))),
                 DropKind::Dictionary => {
                     Some(Err(missing(ErrorCode::UnknownDictionary, "dictionary")))
                 }
+                DropKind::Sequence => Some(Err(missing(ErrorCode::UnknownTable, "sequence"))),
+                DropKind::Trigger => Some(Err(missing(ErrorCode::UnknownTable, "trigger"))),
+                DropKind::Procedure => Some(Err(missing(ErrorCode::UnknownFunction, "procedure"))),
                 DropKind::Function => None,
             }
         }

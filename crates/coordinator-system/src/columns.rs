@@ -7,9 +7,8 @@
  * table kept in parts (every column there is written whole, never sparse) and `NULL`
  * elsewhere. A column of a system table has the engine's comment.
  * Columns without meaning here hold the engine's default: `column_comment` of a table's
- * column (columns take no comment), the partition and
- * sampling keys, `codec_name` (no per-column codec), and `statistic_types` (none are
- * kept).
+ * column (columns take no comment), the partition key, `codec_name` (no per-column codec),
+ * and `statistic_types` (none are kept). `used_in_sample_key` reflects `SAMPLE BY`.
  */
 
 use coordinator_catalog::{TableDef, ViewDef, column_default};
@@ -122,6 +121,11 @@ const COLUMNS: &[SystemColumn] = &[
         "String",
         "The types of statistics created in this columns.",
     ),
+    SystemColumn::new(
+        "collation",
+        "String",
+        "Declared ICU collation locale for this column, or empty string for binary byte order.",
+    ),
     SystemColumn::alias("field_name", "String", "column_name"),
 ];
 
@@ -209,6 +213,15 @@ impl SystemTable for Columns {
         match object {
             Object::Table { database, def } => table_rows(ctx, *database, def, need, out),
             Object::View { database, def } => view_rows(ctx, *database, def, need, out),
+            Object::MaterializedView { database, def } => {
+                if let Some(target) = ctx.catalog().table_by_uuid(def.target_table_uuid) {
+                    let mut virtual_def = target.clone();
+                    virtual_def.name = def.name.clone();
+                    table_rows(ctx, *database, &virtual_def, need, out)
+                } else {
+                    Ok(())
+                }
+            }
             Object::SystemTable(id) => {
                 system_table_rows(*id, need, out);
                 Ok(())
@@ -217,7 +230,11 @@ impl SystemTable for Columns {
             | Object::Connection(_)
             | Object::Node(_)
             | Object::Replication(_)
+            | Object::Sequence(_)
+            | Object::Trigger(_)
+            | Object::Procedure(_)
             | Object::Transaction(_)
+            | Object::MvRefresh(_)
             | Object::Disk(_)
             | Object::Error(_)
             | Object::Process(_)
@@ -237,12 +254,14 @@ struct ColumnFacts {
     comment: &'static str,
     /** The compressed, uncompressed, and mark bytes over the active parts. */
     sizes: (u64, u64, u64),
-    /** Whether it is in the sorting key, and in the primary key. */
-    keys: (bool, bool),
+    /** Whether it is in the sorting key, the primary key, and the sampling key. */
+    keys: (bool, bool, bool),
     /** `serialization_preference`. */
     serialization: Option<&'static str>,
     /** The column expiration expression. */
     ttl: String,
+    /** Declared column collation locale; empty for binary ordering. */
+    collation: String,
 }
 
 /**
@@ -285,6 +304,11 @@ fn table_rows(
         Some(key) => (key.columns.as_slice(), key.primary_len),
         None => (&[][..], 0),
     };
+    let sample_columns = def
+        .storage
+        .sample_key
+        .as_ref()
+        .map_or(&[][..], |sample| sample.columns.as_slice());
     for (i, column) in def.columns.iter().enumerate() {
         let default = match need.any(DEFAULTS) {
             true => column_default(column)?.unwrap_or_default(),
@@ -297,6 +321,7 @@ fn table_rows(
             keys: (
                 key_index.is_some(),
                 key_index.is_some_and(|k| k < primary_len),
+                sample_columns.contains(&i),
             ),
             serialization: (parts.is_some() && !column.is_virtual_generated())
                 .then_some(DEFAULT_SERIALIZATION),
@@ -306,6 +331,7 @@ fn table_rows(
                 .as_ref()
                 .map(coordinator_sql::format_expr)
                 .unwrap_or_default(),
+            collation: column.collation.clone().unwrap_or_default(),
         };
         out.push(column_row(
             database.name(),
@@ -414,7 +440,7 @@ fn column_row(
         .put(|| flag(false))
         .put(|| flag(facts.keys.0))
         .put(|| flag(facts.keys.1))
-        .put(|| flag(false))
+        .put(|| flag(facts.keys.2))
         .put(|| string(""))
         .put(|| string(&facts.ttl))
         .put(|| nullable(type_facts.character_octet_length))
@@ -423,6 +449,7 @@ fn column_row(
         .put(|| nullable(type_facts.numeric_scale))
         .put(|| nullable(type_facts.datetime_precision))
         .put(|| nullable_string(facts.serialization))
-        .put(|| string(""));
+        .put(|| string(""))
+        .put(|| string(&facts.collation));
     row.finish()
 }

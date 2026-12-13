@@ -68,6 +68,7 @@ fn run(root: PlanNode, result_columns: &[&str]) -> Vec<Vec<Value>> {
         subqueries: vec![],
         mutates: false,
         generated: vec![],
+        triggers: vec![],
     };
     support::execute(&mut session, &cat, &plan, &mut Runtime::new()).unwrap()
 }

@@ -415,22 +415,28 @@ fn schemas_parse_and_aliases_resolve() {
             "data_parts",
             "database_catalog",
             "errors",
+            "materialized_view_refreshes",
             "nodes",
             "placement_policies",
+            "procedures",
             "replication_status",
             "running_queries",
+            "sequences",
             "source_functions",
             "sql_functions",
             "storage_targets",
             "table_catalog",
             "table_changes",
             "transactions",
+            "triggers",
         ]
     );
     let widths: Vec<usize> = all().map(|t| t.table().columns().len()).collect();
     assert_eq!(
         widths,
-        [14, 25, 17, 70, 9, 11, 20, 3, 14, 48, 3, 16, 15, 44, 18, 10]
+        [
+            14, 26, 17, 70, 9, 11, 14, 20, 3, 6, 14, 48, 16, 3, 16, 15, 44, 18, 10, 11
+        ]
     );
     for t in all() {
         let table = t.table();
@@ -616,16 +622,20 @@ fn objects_come_by_database_then_name() {
         ("system", "data_parts"),
         ("system", "database_catalog"),
         ("system", "errors"),
+        ("system", "materialized_view_refreshes"),
         ("system", "nodes"),
         ("system", "placement_policies"),
+        ("system", "procedures"),
         ("system", "replication_status"),
         ("system", "running_queries"),
+        ("system", "sequences"),
         ("system", "source_functions"),
         ("system", "sql_functions"),
         ("system", "storage_targets"),
         ("system", "table_catalog"),
         ("system", "table_changes"),
         ("system", "transactions"),
+        ("system", "triggers"),
     ];
     assert_eq!(
         listed,

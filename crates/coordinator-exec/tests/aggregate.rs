@@ -199,6 +199,7 @@ fn plan(root: PlanNode, columns: &[&str]) -> Plan {
         subqueries: Vec::new(),
         mutates: false,
         generated: Vec::new(),
+        triggers: Vec::new(),
     }
 }
 
@@ -209,6 +210,7 @@ fn seqscan(table: &str, column_count: usize) -> PlanNode {
         db: DatabaseId::DEFAULT,
         table: table.to_string(),
         column_count,
+        include_row_locator: false,
     })
 }
 
@@ -274,7 +276,7 @@ fn call(
         args,
         arg_types,
         filter: None,
-
+        order_by: Vec::new(),
         arg_collations: Vec::new(),
     }
 }
@@ -318,6 +320,8 @@ fn agg(
         group_types: vec![int_column(); group_by.len()],
         group_by,
         group_collations,
+        grouping_sets: Vec::new(),
+        totals_set_id: None,
         aggregates,
         having,
     })
@@ -732,4 +736,171 @@ fn having_drops_a_non_last_group() {
     assert_eq!(rows.len(), 2, "the first group (b=1, count 1) is dropped");
     assert_eq!((int(&rows[0][0]), int(&rows[0][1])), (2, 2));
     assert_eq!((int(&rows[1][0]), int(&rows[1][1])), (3, 2));
+}
+
+// ----- (8) multi-set grouping (GROUPING SETS / WITH TOTALS) & ORDER BY -----
+
+/** Order-sensitive integer list joiner (`"1,2,3"`) for testing per-group `ORDER BY`. */
+#[derive(Debug)]
+struct JoinIntAgg;
+
+impl AggregateFunction for JoinIntAgg {
+    fn bind(
+        &self,
+        _name: &str,
+        _args: &[DataType],
+        _collation: Collation,
+    ) -> Result<BoundAggregate> {
+        Ok(BoundAggregate {
+            return_type: DataType::String,
+            kernel: Arc::new(JoinIntAgg),
+        })
+    }
+
+    fn merges_in_any_order_with_params(
+        &self,
+        _params: &[coordinator_types::AggregateParam],
+        _args: &[DataType],
+        _collation: Collation,
+    ) -> bool {
+        false
+    }
+}
+
+impl AggregateKernel for JoinIntAgg {
+    fn new_accumulator(&self) -> Box<dyn AggregateAccumulator> {
+        Box::new(JoinIntAcc { items: Vec::new() })
+    }
+}
+
+struct JoinIntAcc {
+    items: Vec<String>,
+}
+
+impl AggregateAccumulator for JoinIntAcc {
+    fn write_state(&self, _: &mut Vec<u8>) -> Result<()> {
+        Ok(())
+    }
+
+    fn merge_state(&mut self, _: &mut &[u8]) -> Result<()> {
+        Ok(())
+    }
+
+    fn step(&mut self, args: &[Value], _ctx: &mut dyn FnContext) -> Result<()> {
+        if let Value::Int64(v) = args[0] {
+            self.items.push(v.to_string());
+        }
+        Ok(())
+    }
+
+    fn finalize(&mut self, _ctx: &mut dyn FnContext) -> Result<Value> {
+        Ok(Value::string(self.items.join(",")))
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.items.iter().map(String::len).sum()
+    }
+}
+
+#[test]
+fn grouping_sets_and_totals_emit_grouping_id_and_bypass_having() {
+    let (mut session, cat) = db_with_table("CREATE TABLE t(a Int64 NULL, b Int64 NULL)");
+    let root = table_id(&cat, "t");
+    seed(
+        &mut session,
+        &cat,
+        root,
+        &[
+            (1, vec![Value::Int64(10), Value::Int64(1)]),
+            (2, vec![Value::Int64(20), Value::Int64(1)]),
+            (3, vec![Value::Int64(5), Value::Int64(2)]),
+        ],
+    );
+
+    // Output layout for multi-set Aggregate: [b, __grouping_id, count(*), sum(a)].
+    // HAVING filters on count(*) (register 2) > 1, dropping b=2 while keeping totals row last.
+    let tree = PlanNode::Aggregate(Aggregate {
+        key_limit: None,
+        input: Box::new(seqscan("t", 2)),
+        group_by: vec![col(1)],
+        group_types: vec![int_column()],
+        group_collations: vec![Collation::Binary],
+        grouping_sets: vec![
+            coordinator_plan::GroupingSet { keys: vec![0] },
+            coordinator_plan::GroupingSet { keys: Vec::new() },
+        ],
+        totals_set_id: Some(1),
+        aggregates: vec![count_star(false, None), sum_of(col(0))],
+        having: Some(gt(col(2), &DataType::UInt64, 1)),
+    });
+    let rows = run(
+        &plan(tree, &["b", "__grouping_id", "n", "s"]),
+        &cat,
+        &mut session,
+    );
+
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows[0],
+        vec![
+            Value::Int64(1),
+            Value::UInt64(0),
+            Value::UInt64(2),
+            Value::Int64(30),
+        ]
+    );
+    assert_eq!(
+        rows[1],
+        vec![
+            Value::Null,
+            Value::UInt64(1),
+            Value::UInt64(3),
+            Value::Int64(35),
+        ]
+    );
+}
+
+#[test]
+fn ordered_aggregate_sorts_within_each_group() {
+    let (mut session, cat) =
+        db_with_table("CREATE TABLE t(grp Int64 NULL, val Int64 NULL, ord Int64 NULL)");
+    let root = table_id(&cat, "t");
+    seed(
+        &mut session,
+        &cat,
+        root,
+        &[
+            (1, vec![Value::Int64(1), Value::Int64(30), Value::Int64(3)]),
+            (2, vec![Value::Int64(1), Value::Int64(10), Value::Int64(1)]),
+            (3, vec![Value::Int64(1), Value::Int64(20), Value::Int64(2)]),
+            (4, vec![Value::Int64(2), Value::Int64(90), Value::Int64(2)]),
+            (5, vec![Value::Int64(2), Value::Int64(80), Value::Int64(1)]),
+        ],
+    );
+
+    let ordered_call = AggregateCall {
+        order_by: vec![coordinator_expr::SortKey {
+            expr: col(2),
+            ty: int_column(),
+            desc: true,
+            nulls_first: Some(false),
+            collation: Collation::Binary,
+        }],
+        ..call(Arc::new(JoinIntAgg), vec![col(1)], vec![int_column()])
+    };
+    let tree = agg(
+        seqscan("t", 3),
+        vec![col(0)],
+        vec![Collation::Binary],
+        vec![ordered_call],
+        None,
+    );
+    let rows = run(&plan(tree, &["grp", "joined"]), &cat, &mut session);
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::Int64(1), Value::string("30,20,10")],
+            vec![Value::Int64(2), Value::string("90,80")],
+        ]
+    );
 }

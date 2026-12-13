@@ -143,6 +143,7 @@ fn seqscan(table: &str, column_count: usize) -> PlanNode {
         db: DatabaseId::DEFAULT,
         table: table.to_string(),
         column_count,
+        include_row_locator: false,
     })
 }
 
@@ -196,6 +197,7 @@ fn plan_subs(root: PlanNode, columns: &[&str], subqueries: Vec<SubPlan>) -> Plan
         subqueries,
         mutates: false,
         generated: Vec::new(),
+        triggers: Vec::new(),
     }
 }
 

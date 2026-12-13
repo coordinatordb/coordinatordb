@@ -18,15 +18,17 @@
  * past it the cursor fails with `QUERY_MEMORY_LIMIT_EXCEEDED`.
  */
 
+use std::cmp::Ordering;
 use std::collections::VecDeque;
 
-use coordinator_expr::eval;
+use coordinator_expr::{SortKey, eval};
 use coordinator_plan::{RowBound, RowCount, check_row_counts, slice};
-use coordinator_types::{Result, Row};
+use coordinator_types::{Error, ErrorCode, Result, Row};
 
 use crate::RowCursor;
 use crate::context::EvalCtx;
 use crate::env::Env;
+use crate::keys::{BlockKey, compare_key_lists};
 use crate::memory::{Reservation, row_bytes};
 use crate::runtime::Runtime;
 
@@ -41,12 +43,14 @@ pub(crate) fn limit<'a>(
     env: Env<'a>,
     limit: Option<&'a RowBound>,
     offset: Option<&'a RowBound>,
+    tie_keys: &'a [SortKey],
     input: Box<dyn RowCursor + 'a>,
 ) -> Box<dyn RowCursor + 'a> {
     Box::new(LimitCursor {
         env,
         limit,
         offset,
+        tie_keys,
         input,
         state: None,
         held: None,
@@ -61,6 +65,8 @@ struct LimitCursor<'a> {
     limit: Option<&'a RowBound>,
     /** The `OFFSET`; `None` when the clause is absent. */
     offset: Option<&'a RowBound>,
+    /** Non-empty for `FETCH ... WITH TIES` / `LIMIT ... WITH TIES`. */
+    tie_keys: &'a [SortKey],
     /** The child operator the rows are pulled from. */
     input: Box<dyn RowCursor + 'a>,
     /** How the rows are picked, decided on the first pull. `None` until then. */
@@ -77,6 +83,13 @@ enum State {
         skip: u64,
         /** Rows still to emit; `None` when unbounded. */
         take: Option<u64>,
+    },
+    /** `WITH TIES`: skip `skip` rows, emit `take` rows, then emit matching-key ties. */
+    StreamTies {
+        skip: u64,
+        take: u64,
+        tie_boundary: Option<Vec<BlockKey>>,
+        done: bool,
     },
     /** Emit each row once `back` rows came after it, up to `take` rows. */
     HoldBack {
@@ -120,12 +133,67 @@ impl RowCursor for LimitCursor<'_> {
                     *skip -= 1;
                 }
                 let row = self.input.next_row(rt)?;
-                if row.is_some() {
-                    if let Some(n) = take {
-                        *n -= 1;
-                    }
+                if row.is_some()
+                    && let Some(n) = take
+                {
+                    *n -= 1;
                 }
                 Ok(row)
+            }
+            State::StreamTies {
+                skip,
+                take,
+                tie_boundary,
+                done,
+            } => {
+                if *done {
+                    return Ok(None);
+                }
+                while *skip > 0 {
+                    if self.input.next_row(rt)?.is_none() {
+                        *done = true;
+                        return Ok(None);
+                    }
+                    *skip -= 1;
+                }
+                let Some(row) = self.input.next_row(rt)? else {
+                    *done = true;
+                    return Ok(None);
+                };
+                if *take > 0 {
+                    *take -= 1;
+                    if *take == 0 {
+                        let mut ctx = EvalCtx {
+                            rt,
+                            env: self.env,
+                            outer: &row,
+                        };
+                        let mut key = Vec::with_capacity(self.tie_keys.len());
+                        for k in self.tie_keys {
+                            let val = eval(&k.expr, &row, &mut ctx)?;
+                            key.push(BlockKey::from_value(val, k.collation));
+                        }
+                        *tie_boundary = Some(key);
+                    }
+                    return Ok(Some(row));
+                }
+                let boundary = tie_boundary.as_ref().expect("tie boundary captured");
+                let mut ctx = EvalCtx {
+                    rt,
+                    env: self.env,
+                    outer: &row,
+                };
+                let mut key = Vec::with_capacity(self.tie_keys.len());
+                for k in self.tie_keys {
+                    let val = eval(&k.expr, &row, &mut ctx)?;
+                    key.push(BlockKey::from_value(val, k.collation));
+                }
+                if compare_key_lists(boundary, &key, self.tie_keys) == Ordering::Equal {
+                    Ok(Some(row))
+                } else {
+                    *done = true;
+                    Ok(None)
+                }
             }
             State::HoldBack { held, back, take } => {
                 if *take == Some(0) {
@@ -236,6 +304,34 @@ impl LimitCursor<'_> {
         let limit = self.count(rt, self.limit, "LIMIT")?;
         let offset = self.count(rt, self.offset, "OFFSET")?;
         check_row_counts(limit, offset)?;
+        if !self.tie_keys.is_empty() {
+            let skip = match offset {
+                None => 0,
+                Some(RowCount::Head(m)) => m,
+                Some(_) => {
+                    return Err(Error::new(
+                        ErrorCode::UnsupportedFeature,
+                        "WITH TIES is only supported with non-negative integer LIMIT and OFFSET",
+                    ));
+                }
+            };
+            let take = match limit {
+                Some(RowCount::Head(n)) => n,
+                None => return Ok(State::Stream { skip, take: None }),
+                Some(_) => {
+                    return Err(Error::new(
+                        ErrorCode::UnsupportedFeature,
+                        "WITH TIES is only supported with non-negative integer LIMIT and OFFSET",
+                    ));
+                }
+            };
+            return Ok(State::StreamTies {
+                skip,
+                take,
+                tie_boundary: None,
+                done: take == 0,
+            });
+        }
         Ok(match (limit, offset) {
             (None | Some(RowCount::Head(_)), None | Some(RowCount::Head(_))) => State::Stream {
                 skip: match offset {
@@ -359,6 +455,7 @@ mod tests {
             subqueries: Vec::new(),
             mutates: false,
             generated: Vec::new(),
+            triggers: Vec::new(),
         };
         let session = coordinator_storage::StorageSession::new(
             std::sync::Arc::new(coordinator_storage::EngineRegistry::new()),
@@ -379,6 +476,7 @@ mod tests {
             env,
             limit_bound.as_ref(),
             offset_bound.as_ref(),
+            &[],
             Box::new(source),
         );
         let mut rt = Runtime::new();
@@ -511,6 +609,7 @@ mod tests {
                 subqueries: Vec::new(),
                 mutates: false,
                 generated: Vec::new(),
+                triggers: Vec::new(),
             };
             let session = coordinator_storage::StorageSession::new(
                 std::sync::Arc::new(coordinator_storage::EngineRegistry::new()),
@@ -530,6 +629,7 @@ mod tests {
                 env,
                 limit_bound.as_ref(),
                 offset_bound.as_ref(),
+                &[],
                 Box::new(source),
             );
             let mut rt = Runtime::new();

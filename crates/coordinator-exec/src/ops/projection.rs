@@ -26,6 +26,7 @@ pub(super) fn grouped<'e>(
         return Ok(None);
     };
     if aggregate.group_by.is_empty()
+        && aggregate.grouping_sets.is_empty()
         && aggregate.having.is_none()
         && !aggregate.aggregates.is_empty()
         && scan.prewhere.is_none()
@@ -45,7 +46,11 @@ pub(super) fn grouped<'e>(
                     [Column(arg), Column(key)] => (*key, Some(*arg)),
                     _ => return None,
                 };
-                if call.distinct || call.filter.is_some() || !call.params.is_empty() {
+                if call.distinct
+                    || call.filter.is_some()
+                    || !call.params.is_empty()
+                    || !call.order_by.is_empty()
+                {
                     return None;
                 }
                 Some(coordinator_storage::Extremum {

@@ -5,6 +5,7 @@ pub(crate) use arithmetic::start_interval_block;
 mod extract;
 mod format;
 mod parse;
+mod windows;
 
 use crate::builtin::{Body, Call, body, standard_scalar};
 use crate::signature::check_args;
@@ -26,6 +27,7 @@ pub(crate) fn register(reg: &mut FunctionRegistry) {
     );
     extract::register(reg);
     arithmetic::register(reg);
+    windows::register(reg);
     parse::register(reg);
     format::register(reg);
 }

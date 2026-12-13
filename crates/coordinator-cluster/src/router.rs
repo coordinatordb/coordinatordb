@@ -9,11 +9,12 @@
 
 use crate::merge::MergePlan;
 use coordinator_sql::{
-    CompoundOp, CreateTable, CreateTableBody, DropKind, Expr, FunctionArgs, InRhs, InsertSource,
-    JoinTree, Layout, QualifiedName, ResultColumn, Select, SelectBody, SelectCore, Statement,
-    TableFunctionArg, TableOrSubquery, format_select, parse,
+    ChangeCommand, ColumnConstraintKind, CompoundOp, CreateTable, CreateTableBody, DropKind, Expr,
+    FunctionArgs, InRhs, InsertSource, JoinTree, Layout, QualifiedName, ResultColumn, Select,
+    SelectBody, SelectCore, Statement, TableFunctionArg, TableOrSubquery, With, format_select,
+    parse,
 };
-use coordinator_types::Result;
+use coordinator_types::{Error, ErrorCode, Result};
 
 /** What cache entries on remote peers should be invalidated after a DDL statement. */
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +79,11 @@ pub(crate) enum RoutePlan {
      * functions, compound `SELECT` (`UNION`/`INTERSECT`/`EXCEPT`), `VIEW`s, and all aggregates.
      */
     SelectDistributed,
+    /**
+     * `EXECUTE name [(args...)]`: resolve the session-local prepared statement and bind its
+     * arguments on the coordinator, then route the resulting concrete statement across shards.
+     */
+    ExecutePrepared { name: String, args: Vec<Expr> },
 }
 
 /** Whether `db` is a strictly local system database that is never distributed. */
@@ -104,6 +110,21 @@ fn is_local_object(
     is_system_database(db)
 }
 
+/** Whether `name` is a session-stateful sequence function that must run on the coordinator. */
+fn is_sequence_function_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("nextval")
+        || name.eq_ignore_ascii_case("currval")
+        || name.eq_ignore_ascii_case("lastval")
+        || name.eq_ignore_ascii_case("setval")
+}
+
+/** Whether `col` declares an identity / `SERIAL` / `AUTO_INCREMENT` owned sequence. */
+fn column_has_identity(col: &coordinator_sql::ColumnDef) -> bool {
+    col.constraints
+        .iter()
+        .any(|c| matches!(c.kind, ColumnConstraintKind::Identity(_)))
+}
+
 /**
  * Classify a parsed [`Statement`] for peer execution.
  *
@@ -111,11 +132,26 @@ fn is_local_object(
  * persistent `VIEW` objects in `(db, name)` so views over sharded tables always route
  * through Level-2 distributed execution rather than single-table scatter-merge.
  */
+#[allow(dead_code)]
 pub(crate) fn classify_statement(
     stmt: &Statement,
     current_db: &str,
     is_temp: impl Fn(&str) -> bool,
     is_view: impl Fn(&str, &str) -> bool,
+) -> Result<RoutePlan> {
+    classify_statement_with_udaf(stmt, current_db, is_temp, is_view, |_| false)
+}
+
+/**
+ * Classify a parsed [`Statement`] for peer execution, also routing `SELECT`s that invoke
+ * persistent aggregate UDFs (`is_aggregate_udf`) through Level-2 distributed execution.
+ */
+pub(crate) fn classify_statement_with_udaf(
+    stmt: &Statement,
+    current_db: &str,
+    is_temp: impl Fn(&str) -> bool,
+    is_view: impl Fn(&str, &str) -> bool,
+    is_aggregate_udf: impl Fn(&str) -> bool,
 ) -> Result<RoutePlan> {
     match stmt {
         Statement::UseDatabase(_)
@@ -134,7 +170,19 @@ pub(crate) fn classify_statement(
         | Statement::Describe(_)
         | Statement::Exists(_)
         | Statement::KillMutation { .. }
-        | Statement::System { .. } => Ok(RoutePlan::LocalOnly),
+        | Statement::System { .. }
+        | Statement::Prepare { .. }
+        | Statement::Deallocate { .. } => Ok(RoutePlan::LocalOnly),
+
+        Statement::Call(_) | Statement::Do(_) => Err(Error::new(
+            ErrorCode::UnsupportedFeature,
+            "CALL and DO procedural execution are not supported in multi-shard cluster mode",
+        )),
+
+        Statement::Execute { name, args } => Ok(RoutePlan::ExecutePrepared {
+            name: name.clone(),
+            args: args.clone(),
+        }),
 
         Statement::CreateDatabase(cd) => {
             if is_system_database(&cd.name) {
@@ -159,6 +207,14 @@ pub(crate) fn classify_statement(
         Statement::CreateTable(ct) => {
             if ct.temp || is_local_object(&ct.name, current_db, &is_temp) {
                 return Ok(RoutePlan::LocalOnly);
+            }
+            if let CreateTableBody::Columns { columns, .. } = &ct.body
+                && columns.iter().any(column_has_identity)
+            {
+                return Err(Error::new(
+                    ErrorCode::UnsupportedFeature,
+                    "IDENTITY / SERIAL / AUTO_INCREMENT columns are not supported in multi-shard cluster mode; use a TEMPORARY table or standalone/replicated shard",
+                ));
             }
             if let CreateTableBody::AsSelect(select) = &ct.body {
                 if select_references_user_table(select, current_db, &is_temp) {
@@ -189,6 +245,26 @@ pub(crate) fn classify_statement(
                 })
             }
         }
+        Statement::CreateMaterializedView(mv) => {
+            if is_local_object(&mv.name, current_db, &is_temp) {
+                Ok(RoutePlan::LocalOnly)
+            } else {
+                Err(Error::new(
+                    ErrorCode::UnsupportedFeature,
+                    "Materialized views are not supported in multi-shard cluster mode",
+                ))
+            }
+        }
+        Statement::RefreshMaterializedView(rmv) => {
+            if is_local_object(&rmv.name, current_db, &is_temp) {
+                Ok(RoutePlan::LocalOnly)
+            } else {
+                Err(Error::new(
+                    ErrorCode::UnsupportedFeature,
+                    "REFRESH MATERIALIZED VIEW is not supported in multi-shard cluster mode",
+                ))
+            }
+        }
         Statement::CreateIndex(ci) => {
             if is_local_object(&ci.table, current_db, &is_temp) {
                 Ok(RoutePlan::LocalOnly)
@@ -209,21 +285,82 @@ pub(crate) fn classify_statement(
                 })
             }
         }
-        Statement::CreateFunction(_) => Ok(RoutePlan::DdlBroadcast {
-            invalidate: CacheInvalidation::None,
-            created_table: None,
-        }),
-        Statement::Drop(drop) => {
-            if drop.kind == DropKind::Function {
-                return Ok(RoutePlan::DdlBroadcast {
+        Statement::CreateFunction(cf) => {
+            if cf.temp {
+                Ok(RoutePlan::LocalOnly)
+            } else {
+                Ok(RoutePlan::DdlBroadcast {
                     invalidate: CacheInvalidation::None,
                     created_table: None,
-                });
+                })
             }
-            if drop.temporary || is_local_object(&drop.name, current_db, &is_temp) {
+        }
+        Statement::CreateSequence(cs) => {
+            if cs.temp || is_local_object(&cs.name, current_db, &is_temp) {
+                Ok(RoutePlan::LocalOnly)
+            } else {
+                Err(Error::new(
+                    ErrorCode::UnsupportedFeature,
+                    "Persistent sequences are not supported in multi-shard cluster mode; use a TEMPORARY sequence or standalone/replicated shard",
+                ))
+            }
+        }
+        Statement::ChangeSequence(cs) => {
+            if is_local_object(&cs.name, current_db, &is_temp) {
+                Ok(RoutePlan::LocalOnly)
+            } else {
+                Err(Error::new(
+                    ErrorCode::UnsupportedFeature,
+                    "Persistent sequences are not supported in multi-shard cluster mode",
+                ))
+            }
+        }
+        Statement::CreateTrigger(ct) => {
+            if is_local_object(&ct.table, current_db, &is_temp) {
+                Ok(RoutePlan::LocalOnly)
+            } else {
+                Ok(RoutePlan::DdlBroadcast {
+                    invalidate: CacheInvalidation::None,
+                    created_table: None,
+                })
+            }
+        }
+        Statement::CreateProcedure(cp) => {
+            if is_local_object(&cp.name, current_db, &is_temp) {
+                Ok(RoutePlan::LocalOnly)
+            } else {
+                Ok(RoutePlan::DdlBroadcast {
+                    invalidate: CacheInvalidation::None,
+                    created_table: None,
+                })
+            }
+        }
+        Statement::Drop(drop) => {
+            if drop.kind == DropKind::Function {
+                return if drop.temporary || is_temp(&drop.name.name) {
+                    Ok(RoutePlan::LocalOnly)
+                } else {
+                    Ok(RoutePlan::DdlBroadcast {
+                        invalidate: CacheInvalidation::None,
+                        created_table: None,
+                    })
+                };
+            }
+            if drop.kind == DropKind::Sequence {
+                return if drop.temporary || is_local_object(&drop.name, current_db, &is_temp) {
+                    Ok(RoutePlan::LocalOnly)
+                } else {
+                    Err(Error::new(
+                        ErrorCode::UnsupportedFeature,
+                        "Persistent sequences are not supported in multi-shard cluster mode",
+                    ))
+                };
+            }
+            let target = drop.table.as_ref().unwrap_or(&drop.name);
+            if drop.temporary || is_local_object(target, current_db, &is_temp) {
                 return Ok(RoutePlan::LocalOnly);
             }
-            let invalidate = if drop.kind == DropKind::Table {
+            let invalidate = if matches!(drop.kind, DropKind::Table | DropKind::MaterializedView) {
                 let (db, table) = resolve_table(&drop.name, current_db);
                 CacheInvalidation::Table(db, table)
             } else {
@@ -249,6 +386,16 @@ pub(crate) fn classify_statement(
         Statement::ChangeTable(ct) => {
             if is_local_object(&ct.name, current_db, &is_temp) {
                 Ok(RoutePlan::LocalOnly)
+            } else if ct.commands.iter().any(|cmd| match cmd {
+                ChangeCommand::AddColumn { def, .. } | ChangeCommand::ModifyColumn { def, .. } => {
+                    column_has_identity(def)
+                }
+                _ => false,
+            }) {
+                Err(Error::new(
+                    ErrorCode::UnsupportedFeature,
+                    "IDENTITY / SERIAL / AUTO_INCREMENT columns are not supported in multi-shard cluster mode",
+                ))
             } else if ct.commands.iter().all(|c| c.changes_rows()) {
                 Ok(RoutePlan::DmlBroadcast)
             } else {
@@ -270,44 +417,153 @@ pub(crate) fn classify_statement(
             }
         }
         Statement::Update(u) => {
-            if is_local_object(&u.table, current_db, &is_temp) {
+            let modern =
+                u.from.is_some() || u.with.is_some() || u.returning.is_some() || u.alias.is_some();
+            if modern {
+                let (with_uses_user, ctes) =
+                    with_references_user_table(u.with.as_ref(), current_db, &is_temp);
+                let from_uses_user = u.from.as_ref().is_some_and(|f| {
+                    join_tree_references_user_table(f, current_db, &is_temp, &ctes)
+                });
+                if is_local_object(&u.table, current_db, &is_temp)
+                    && !with_uses_user
+                    && !from_uses_user
+                {
+                    Ok(RoutePlan::LocalOnly)
+                } else {
+                    Err(Error::new(
+                        ErrorCode::UnsupportedFeature,
+                        "UPDATE with FROM, WITH, alias, or RETURNING is not supported across distributed shards",
+                    ))
+                }
+            } else if is_local_object(&u.table, current_db, &is_temp) {
                 Ok(RoutePlan::LocalOnly)
             } else {
                 Ok(RoutePlan::DmlBroadcast)
             }
         }
         Statement::Delete(d) => {
-            if is_local_object(&d.table, current_db, &is_temp) {
+            let modern =
+                d.using.is_some() || d.with.is_some() || d.returning.is_some() || d.alias.is_some();
+            if modern {
+                let (with_uses_user, ctes) =
+                    with_references_user_table(d.with.as_ref(), current_db, &is_temp);
+                let using_uses_user = d.using.as_ref().is_some_and(|u| {
+                    join_tree_references_user_table(u, current_db, &is_temp, &ctes)
+                });
+                if is_local_object(&d.table, current_db, &is_temp)
+                    && !with_uses_user
+                    && !using_uses_user
+                {
+                    Ok(RoutePlan::LocalOnly)
+                } else {
+                    Err(Error::new(
+                        ErrorCode::UnsupportedFeature,
+                        "DELETE with USING, WITH, alias, or RETURNING is not supported across distributed shards",
+                    ))
+                }
+            } else if is_local_object(&d.table, current_db, &is_temp) {
                 Ok(RoutePlan::LocalOnly)
             } else {
                 Ok(RoutePlan::DmlBroadcast)
             }
         }
+        Statement::Merge(m) => {
+            let (with_uses_user, ctes) =
+                with_references_user_table(m.with.as_ref(), current_db, &is_temp);
+            let source_uses_user =
+                source_references_user_table(&m.source, current_db, &is_temp, &ctes);
+            if is_local_object(&m.target, current_db, &is_temp)
+                && !with_uses_user
+                && !source_uses_user
+            {
+                Ok(RoutePlan::LocalOnly)
+            } else {
+                Err(Error::new(
+                    ErrorCode::UnsupportedFeature,
+                    "MERGE is not supported across distributed shards",
+                ))
+            }
+        }
         Statement::Insert(ins) => {
+            let modern = ins.on_conflict.is_some() || ins.replace || ins.returning.is_some();
+            if modern {
+                let (with_uses_user, ctes) =
+                    with_references_user_table(ins.with.as_ref(), current_db, &is_temp);
+                let src_uses_user = match &ins.source {
+                    InsertSource::Select(select) | InsertSource::SelectWithFormat(select, _) => {
+                        select_references_user_table_with_ctes(select, current_db, &is_temp, &ctes)
+                    }
+                    InsertSource::Values(_)
+                    | InsertSource::DefaultValues
+                    | InsertSource::Format(_) => false,
+                };
+                if is_local_object(&ins.table, current_db, &is_temp)
+                    && !with_uses_user
+                    && !src_uses_user
+                {
+                    return Ok(RoutePlan::LocalOnly);
+                }
+                return Err(Error::new(
+                    ErrorCode::UnsupportedFeature,
+                    "INSERT with ON CONFLICT, REPLACE, or RETURNING is not supported across distributed shards",
+                ));
+            }
             if is_local_object(&ins.table, current_db, &is_temp) {
                 return Ok(RoutePlan::LocalOnly);
             }
             let (db, table) = resolve_table(&ins.table, current_db);
             match &ins.source {
-                InsertSource::Values(_) => Ok(RoutePlan::InsertValues { db, table }),
-                InsertSource::Select(select) => Ok(RoutePlan::InsertSelect {
-                    db,
-                    table,
-                    columns: ins.columns.clone(),
-                    source_select: select.clone(),
-                }),
+                InsertSource::Values(_) | InsertSource::DefaultValues => {
+                    Ok(RoutePlan::InsertValues { db, table })
+                }
+                InsertSource::Select(select) => {
+                    let mut merged_select = (**select).clone();
+                    if let Some(ins_with) = &ins.with {
+                        match &mut merged_select.with {
+                            Some(sel_with) => {
+                                let mut combined = ins_with.ctes.clone();
+                                combined.extend(std::mem::take(&mut sel_with.ctes));
+                                sel_with.ctes = combined;
+                                sel_with.recursive |= ins_with.recursive;
+                            }
+                            None => {
+                                merged_select.with = Some(With {
+                                    recursive: ins_with.recursive,
+                                    ctes: ins_with.ctes.clone(),
+                                });
+                            }
+                        }
+                    }
+                    Ok(RoutePlan::InsertSelect {
+                        db,
+                        table,
+                        columns: ins.columns.clone(),
+                        source_select: Box::new(merged_select),
+                    })
+                }
                 InsertSource::Format(_) | InsertSource::SelectWithFormat(_, _) => {
                     Ok(RoutePlan::LocalOnly)
                 }
             }
         }
         Statement::Select(select) => {
+            // Persistent and temporary views can reference sharded user tables via joins,
+            // aggregates, or subqueries: expand them through Level-2 distributed execution
+            // so semantics always match single-node (temporary base tables stay local).
+            if select_references_view(select, current_db, &is_temp, &is_view) {
+                return Ok(RoutePlan::SelectDistributed);
+            }
             if !select_references_user_table(select, current_db, &is_temp) {
                 return Ok(RoutePlan::LocalOnly);
             }
-            // Views can contain joins, aggregates, or subqueries over sharded tables: expand
-            // them through Level-2 distributed execution so semantics always match single-node.
-            if select_references_view(select, current_db, &is_temp, &is_view) {
+            // Queries invoking session-local temporary functions, persistent aggregate UDFs,
+            // or session-stateful sequence functions over distributed tables must evaluate on
+            // the coordinator via Level-2 SelectDistributed.
+            let is_coord_fn = |name: &str| {
+                is_temp(name) || is_aggregate_udf(name) || is_sequence_function_name(name)
+            };
+            if select_calls_temp_function(select, &is_coord_fn) {
                 return Ok(RoutePlan::SelectDistributed);
             }
             if let Some(branches) = try_plan_union_all(select, current_db, &is_temp)? {
@@ -332,21 +588,55 @@ pub(crate) fn extract_streaming_insert_target(
     format: &str,
     current_db: &str,
     is_temp: impl Fn(&str) -> bool,
-) -> Option<(Statement, String, String)> {
+) -> Result<Option<(Statement, String, String)>> {
     let probe_sql = format!("{prefix} FORMAT {format}");
-    let mut ast = parse(&probe_sql).ok()?;
+    let Ok(mut ast) = parse(&probe_sql) else {
+        return Ok(None);
+    };
     if ast.statements.len() != 1 {
-        return None;
+        return Ok(None);
     }
-    let stmt = ast.statements.pop()?;
+    let Some(stmt) = ast.statements.pop() else {
+        return Ok(None);
+    };
     let Statement::Insert(ref ins) = stmt else {
-        return None;
+        return Ok(None);
     };
     if is_local_object(&ins.table, current_db, &is_temp) {
-        return None;
+        return Ok(None);
+    }
+    if ins.replace || ins.on_conflict.is_some() || ins.returning.is_some() {
+        return Err(Error::new(
+            ErrorCode::UnsupportedFeature,
+            "INSERT with ON CONFLICT, REPLACE, or RETURNING is not supported across distributed shards",
+        ));
     }
     let (db, table) = resolve_table(&ins.table, current_db);
-    Some((stmt, db, table))
+    Ok(Some((stmt, db, table)))
+}
+
+/** Inspect a DML `WITH` clause for user-table references and return the defined CTE names. */
+fn with_references_user_table(
+    with: Option<&coordinator_sql::With>,
+    current_db: &str,
+    is_temp: &impl Fn(&str) -> bool,
+) -> (bool, Vec<String>) {
+    let mut ctes = Vec::new();
+    let mut uses_user = false;
+    if let Some(with) = with {
+        for cte in &with.ctes {
+            if with.recursive {
+                ctes.push(cte.name.to_ascii_lowercase());
+            }
+            if select_references_user_table_with_ctes(&cte.select, current_db, is_temp, &ctes) {
+                uses_user = true;
+            }
+            if !with.recursive {
+                ctes.push(cte.name.to_ascii_lowercase());
+            }
+        }
+    }
+    (uses_user, ctes)
 }
 
 /** Whether `select` references any non-system, non-temporary table (ignoring CTE names). */
@@ -423,34 +713,87 @@ fn core_references_user_table(
     match core {
         SelectCore::Values { .. } => false,
         SelectCore::Query {
+            distinct,
             columns,
             from,
+            array_joins,
             where_clause,
             group_by,
             having,
+            qualify,
             order_by,
+            interpolate,
+            limit_by,
             ..
         } => {
             from.as_ref()
                 .is_some_and(|f| join_tree_references_user_table(f, current_db, is_temp, ctes))
+                || array_joins.iter().any(|aj| {
+                    aj.items
+                        .iter()
+                        .any(|i| expr_references_user_table(&i.expr, current_db, is_temp, ctes))
+                })
+                || matches!(distinct, coordinator_sql::Distinct::On(exprs) if exprs.iter().any(|e| expr_references_user_table(e, current_db, is_temp, ctes)))
                 || columns.iter().any(|c| match c {
                     ResultColumn::Expr { expr, .. } => {
                         expr_references_user_table(expr, current_db, is_temp, ctes)
                     }
-                    ResultColumn::Star | ResultColumn::TableStar(_) => false,
+                    ResultColumn::Star(mods) | ResultColumn::TableStar(_, mods) => mods
+                        .replace
+                        .iter()
+                        .any(|(e, _)| expr_references_user_table(e, current_db, is_temp, ctes)),
                 })
                 || where_clause
                     .as_ref()
                     .is_some_and(|e| expr_references_user_table(e, current_db, is_temp, ctes))
-                || group_by
-                    .iter()
-                    .any(|e| expr_references_user_table(e, current_db, is_temp, ctes))
+                || group_by.iter().any(|elem| {
+                    let mut found = false;
+                    elem.visit_exprs(&mut |e| {
+                        if !found && expr_references_user_table(e, current_db, is_temp, ctes) {
+                            found = true;
+                        }
+                    });
+                    found
+                })
                 || having
                     .as_ref()
                     .is_some_and(|e| expr_references_user_table(e, current_db, is_temp, ctes))
-                || order_by
-                    .iter()
-                    .any(|o| expr_references_user_table(&o.expr, current_db, is_temp, ctes))
+                || qualify
+                    .as_ref()
+                    .is_some_and(|e| expr_references_user_table(e, current_db, is_temp, ctes))
+                || order_by.iter().any(|o| {
+                    expr_references_user_table(&o.expr, current_db, is_temp, ctes)
+                        || o.with_fill.as_deref().is_some_and(|wf| {
+                            [
+                                wf.from.as_ref(),
+                                wf.to.as_ref(),
+                                wf.step.as_ref(),
+                                wf.staleness.as_ref(),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .any(|e| expr_references_user_table(e, current_db, is_temp, ctes))
+                        })
+                })
+                || matches!(
+                    interpolate,
+                    Some(coordinator_sql::InterpolateClause::Columns(items))
+                        if items.iter().any(|item| matches!(
+                            &item.value,
+                            Some(coordinator_sql::InterpolateValue::Expr(e))
+                                if expr_references_user_table(e, current_db, is_temp, ctes)
+                        ))
+                )
+                || limit_by.as_deref().is_some_and(|lb| {
+                    expr_references_user_table(&lb.limit, current_db, is_temp, ctes)
+                        || lb.offset.as_ref().is_some_and(|e| {
+                            expr_references_user_table(e, current_db, is_temp, ctes)
+                        })
+                        || lb
+                            .by
+                            .iter()
+                            .any(|e| expr_references_user_table(e, current_db, is_temp, ctes))
+                })
         }
     }
 }
@@ -489,6 +832,9 @@ fn source_references_user_table(
         TableOrSubquery::TableFunction { args, .. } => args
             .iter()
             .any(|arg| table_fn_arg_references_user_table(arg, current_db, is_temp, ctes)),
+        TableOrSubquery::Pivot { source, .. } | TableOrSubquery::Unpivot { source, .. } => {
+            source_references_user_table(source, current_db, is_temp, ctes)
+        }
         TableOrSubquery::Join(tree) => {
             join_tree_references_user_table(tree, current_db, is_temp, ctes)
         }
@@ -546,7 +892,12 @@ fn expr_references_user_table(
                         .any(|a| expr_references_user_table(a, current_db, is_temp, ctes)),
                 }
         }
-        Expr::Function { args, filter, .. } => {
+        Expr::Function {
+            args,
+            order_by,
+            filter,
+            ..
+        } => {
             let arg_has = match args {
                 FunctionArgs::List(v) => v
                     .iter()
@@ -554,6 +905,9 @@ fn expr_references_user_table(
                 FunctionArgs::Star | FunctionArgs::Empty => false,
             };
             arg_has
+                || order_by
+                    .iter()
+                    .any(|t| expr_references_user_table(&t.expr, current_db, is_temp, ctes))
                 || filter
                     .as_deref()
                     .is_some_and(|f| expr_references_user_table(f, current_db, is_temp, ctes))
@@ -608,7 +962,7 @@ fn expr_references_user_table(
         Expr::Parenthesized(v) | Expr::Array(v) => v
             .iter()
             .any(|e| expr_references_user_table(e, current_db, is_temp, ctes)),
-        Expr::Literal(_) | Expr::Column { .. } => false,
+        Expr::Literal(_) | Expr::Param(_) | Expr::Column { .. } | Expr::Default => false,
     }
 }
 
@@ -731,9 +1085,77 @@ fn body_references_view(
 ) -> bool {
     match body {
         SelectBody::Select(SelectCore::Query {
-            from: Some(tree), ..
-        }) => join_tree_references_view(tree, current_db, is_temp, is_view, ctes),
-        SelectBody::Select(_) => false,
+            distinct,
+            columns,
+            from,
+            array_joins,
+            where_clause,
+            group_by,
+            having,
+            windows,
+            qualify,
+            order_by,
+            limit_by,
+            limit,
+            ..
+        }) => {
+            from.as_ref().is_some_and(|tree| {
+                join_tree_references_view(tree, current_db, is_temp, is_view, ctes)
+            }) || matches!(distinct, coordinator_sql::Distinct::On(exprs) if exprs.iter().any(|e| expr_references_view(e, current_db, is_temp, is_view, ctes)))
+                || columns.iter().any(|c| match c {
+                    ResultColumn::Expr { expr, .. } => {
+                        expr_references_view(expr, current_db, is_temp, is_view, ctes)
+                    }
+                    ResultColumn::Star(m) | ResultColumn::TableStar(_, m) => m
+                        .replace
+                        .iter()
+                        .any(|(e, _)| expr_references_view(e, current_db, is_temp, is_view, ctes)),
+                })
+                || array_joins.iter().any(|aj| {
+                    aj.items
+                        .iter()
+                        .any(|i| expr_references_view(&i.expr, current_db, is_temp, is_view, ctes))
+                })
+                || where_clause
+                    .as_ref()
+                    .is_some_and(|e| expr_references_view(e, current_db, is_temp, is_view, ctes))
+                || group_by
+                    .iter()
+                    .any(|g| grouping_references_view(g, current_db, is_temp, is_view, ctes))
+                || having
+                    .as_ref()
+                    .is_some_and(|e| expr_references_view(e, current_db, is_temp, is_view, ctes))
+                || windows.iter().any(|(_, spec)| {
+                    window_spec_references_view(spec, current_db, is_temp, is_view, ctes)
+                })
+                || qualify
+                    .as_ref()
+                    .is_some_and(|e| expr_references_view(e, current_db, is_temp, is_view, ctes))
+                || order_by
+                    .iter()
+                    .any(|t| expr_references_view(&t.expr, current_db, is_temp, is_view, ctes))
+                || limit_by.as_ref().is_some_and(|lb| {
+                    expr_references_view(&lb.limit, current_db, is_temp, is_view, ctes)
+                        || lb.offset.as_ref().is_some_and(|e| {
+                            expr_references_view(e, current_db, is_temp, is_view, ctes)
+                        })
+                        || lb
+                            .by
+                            .iter()
+                            .any(|e| expr_references_view(e, current_db, is_temp, is_view, ctes))
+                })
+                || limit.as_ref().is_some_and(|l| {
+                    l.limit.as_ref().is_some_and(|e| {
+                        expr_references_view(e, current_db, is_temp, is_view, ctes)
+                    }) || l.offset.as_ref().is_some_and(|e| {
+                        expr_references_view(e, current_db, is_temp, is_view, ctes)
+                    })
+                })
+        }
+        SelectBody::Select(SelectCore::Values { rows, .. }) => rows.iter().any(|row| {
+            row.iter()
+                .any(|e| expr_references_view(e, current_db, is_temp, is_view, ctes))
+        }),
         SelectBody::Paren(inner) => {
             select_references_view_with_ctes(inner, current_db, is_temp, is_view, ctes)
         }
@@ -741,6 +1163,157 @@ fn body_references_view(
             body_references_view(left, current_db, is_temp, is_view, ctes)
                 || body_references_view(right, current_db, is_temp, is_view, ctes)
         }
+    }
+}
+
+fn grouping_references_view(
+    elem: &coordinator_sql::GroupingElement,
+    current_db: &str,
+    is_temp: &impl Fn(&str) -> bool,
+    is_view: &impl Fn(&str, &str) -> bool,
+    ctes: &[String],
+) -> bool {
+    match elem {
+        coordinator_sql::GroupingElement::Expr(e) => {
+            expr_references_view(e, current_db, is_temp, is_view, ctes)
+        }
+        coordinator_sql::GroupingElement::Rollup(sets)
+        | coordinator_sql::GroupingElement::Cube(sets) => sets.iter().any(|s| {
+            s.iter()
+                .any(|e| expr_references_view(e, current_db, is_temp, is_view, ctes))
+        }),
+        coordinator_sql::GroupingElement::Set(exprs) => exprs
+            .iter()
+            .any(|e| expr_references_view(e, current_db, is_temp, is_view, ctes)),
+        coordinator_sql::GroupingElement::GroupingSets(elems) => elems
+            .iter()
+            .any(|el| grouping_references_view(el, current_db, is_temp, is_view, ctes)),
+    }
+}
+
+fn window_spec_references_view(
+    spec: &coordinator_sql::WindowSpec,
+    current_db: &str,
+    is_temp: &impl Fn(&str) -> bool,
+    is_view: &impl Fn(&str, &str) -> bool,
+    ctes: &[String],
+) -> bool {
+    spec.partition_by
+        .iter()
+        .any(|e| expr_references_view(e, current_db, is_temp, is_view, ctes))
+        || spec
+            .order_by
+            .iter()
+            .any(|t| expr_references_view(&t.expr, current_db, is_temp, is_view, ctes))
+        || spec.frame.as_ref().is_some_and(|frame| {
+            std::iter::once(&frame.start)
+                .chain(frame.end.iter())
+                .any(|b| match b {
+                    coordinator_sql::FrameBound::Preceding(e)
+                    | coordinator_sql::FrameBound::Following(e) => {
+                        expr_references_view(e, current_db, is_temp, is_view, ctes)
+                    }
+                    _ => false,
+                })
+        })
+}
+
+fn expr_references_view(
+    expr: &Expr,
+    current_db: &str,
+    is_temp: &impl Fn(&str) -> bool,
+    is_view: &impl Fn(&str, &str) -> bool,
+    ctes: &[String],
+) -> bool {
+    match expr {
+        Expr::Subquery(s) | Expr::Exists { select: s, .. } => {
+            select_references_view_with_ctes(s, current_db, is_temp, is_view, ctes)
+        }
+        Expr::In { expr, rhs, .. } => {
+            expr_references_view(expr, current_db, is_temp, is_view, ctes)
+                || match rhs {
+                    InRhs::Select(s) => {
+                        select_references_view_with_ctes(s, current_db, is_temp, is_view, ctes)
+                    }
+                    InRhs::List(v) => v
+                        .iter()
+                        .any(|a| expr_references_view(a, current_db, is_temp, is_view, ctes)),
+                    InRhs::Table { name, args } => {
+                        let (db, table) = resolve_table(name, current_db);
+                        (!is_system_database(&db) && is_view(&db, &table))
+                            || args.iter().any(|a| {
+                                expr_references_view(a, current_db, is_temp, is_view, ctes)
+                            })
+                    }
+                }
+        }
+        Expr::Function {
+            args,
+            order_by,
+            filter,
+            over,
+            ..
+        } => {
+            matches!(args, FunctionArgs::List(v) if v.iter().any(|a| expr_references_view(a, current_db, is_temp, is_view, ctes)))
+                || order_by
+                    .iter()
+                    .any(|t| expr_references_view(&t.expr, current_db, is_temp, is_view, ctes))
+                || filter
+                    .as_deref()
+                    .is_some_and(|f| expr_references_view(f, current_db, is_temp, is_view, ctes))
+                || matches!(over, Some(coordinator_sql::OverClause::Spec(spec)) if window_spec_references_view(spec, current_db, is_temp, is_view, ctes))
+        }
+        Expr::Unary { expr, .. }
+        | Expr::Lambda { body: expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::Element { expr, .. }
+        | Expr::Interval { expr, .. }
+        | Expr::IsNull(expr)
+        | Expr::NotNull(expr) => expr_references_view(expr, current_db, is_temp, is_view, ctes),
+        Expr::Binary { left, right, .. } => {
+            expr_references_view(left, current_db, is_temp, is_view, ctes)
+                || expr_references_view(right, current_db, is_temp, is_view, ctes)
+        }
+        Expr::Subscript { expr, index } => {
+            expr_references_view(expr, current_db, is_temp, is_view, ctes)
+                || expr_references_view(index, current_db, is_temp, is_view, ctes)
+        }
+        Expr::Like {
+            lhs, rhs, escape, ..
+        } => {
+            expr_references_view(lhs, current_db, is_temp, is_view, ctes)
+                || expr_references_view(rhs, current_db, is_temp, is_view, ctes)
+                || escape
+                    .as_deref()
+                    .is_some_and(|e| expr_references_view(e, current_db, is_temp, is_view, ctes))
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_references_view(expr, current_db, is_temp, is_view, ctes)
+                || expr_references_view(low, current_db, is_temp, is_view, ctes)
+                || expr_references_view(high, current_db, is_temp, is_view, ctes)
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_expr,
+        } => {
+            operand
+                .as_deref()
+                .is_some_and(|e| expr_references_view(e, current_db, is_temp, is_view, ctes))
+                || whens.iter().any(|(w, t)| {
+                    expr_references_view(w, current_db, is_temp, is_view, ctes)
+                        || expr_references_view(t, current_db, is_temp, is_view, ctes)
+                })
+                || else_expr
+                    .as_deref()
+                    .is_some_and(|e| expr_references_view(e, current_db, is_temp, is_view, ctes))
+        }
+        Expr::Parenthesized(v) | Expr::Array(v) => v
+            .iter()
+            .any(|e| expr_references_view(e, current_db, is_temp, is_view, ctes)),
+        Expr::Literal(_) | Expr::Param(_) | Expr::Column { .. } | Expr::Default => false,
     }
 }
 
@@ -753,9 +1326,15 @@ fn join_tree_references_view(
 ) -> bool {
     match tree {
         JoinTree::Table(src) => source_references_view(src, current_db, is_temp, is_view, ctes),
-        JoinTree::Join { left, right, .. } => {
+        JoinTree::Join {
+            left,
+            right,
+            constraint,
+            ..
+        } => {
             join_tree_references_view(left, current_db, is_temp, is_view, ctes)
                 || source_references_view(right, current_db, is_temp, is_view, ctes)
+                || matches!(constraint, Some(coordinator_sql::JoinConstraint::On(e)) if expr_references_view(e, current_db, is_temp, is_view, ctes))
         }
     }
 }
@@ -769,13 +1348,17 @@ fn source_references_view(
 ) -> bool {
     match src {
         TableOrSubquery::Table { name, .. } => {
-            if name.schema.is_none()
-                && (ctes.iter().any(|c| c.eq_ignore_ascii_case(&name.name)) || is_temp(&name.name))
-            {
+            if name.schema.is_none() && ctes.iter().any(|c| c.eq_ignore_ascii_case(&name.name)) {
                 return false;
             }
             let (db, table) = resolve_table(name, current_db);
-            !is_system_database(&db) && is_view(&db, &table)
+            if !is_system_database(&db) && is_view(&db, &table) {
+                return true;
+            }
+            if name.schema.is_none() && is_temp(&name.name) {
+                return false;
+            }
+            false
         }
         TableOrSubquery::Subquery { select, .. } => {
             select_references_view_with_ctes(select, current_db, is_temp, is_view, ctes)
@@ -783,7 +1366,295 @@ fn source_references_view(
         TableOrSubquery::Join(tree) => {
             join_tree_references_view(tree, current_db, is_temp, is_view, ctes)
         }
-        TableOrSubquery::TableFunction { .. } => false,
+        TableOrSubquery::Pivot { source, .. } | TableOrSubquery::Unpivot { source, .. } => {
+            source_references_view(source, current_db, is_temp, is_view, ctes)
+        }
+        TableOrSubquery::TableFunction { name, .. } => {
+            name.schema.is_none() && is_view(current_db, &name.name)
+        }
+    }
+}
+
+/** Whether `select` invokes any session-local temporary function in `is_temp`. */
+fn select_calls_temp_function(select: &Select, is_temp: &impl Fn(&str) -> bool) -> bool {
+    if let Some(with) = &select.with {
+        for cte in &with.ctes {
+            if select_calls_temp_function(&cte.select, is_temp) {
+                return true;
+            }
+        }
+    }
+    body_calls_temp_function(&select.body, is_temp)
+}
+
+fn body_calls_temp_function(body: &SelectBody, is_temp: &impl Fn(&str) -> bool) -> bool {
+    match body {
+        SelectBody::Select(SelectCore::Query {
+            distinct,
+            columns,
+            from,
+            array_joins,
+            where_clause,
+            group_by,
+            having,
+            windows,
+            qualify,
+            order_by,
+            limit_by,
+            limit,
+            ..
+        }) => {
+            matches!(distinct, coordinator_sql::Distinct::On(exprs) if exprs.iter().any(|e| expr_calls_temp_function(e, is_temp)))
+                || columns.iter().any(|c| match c {
+                    ResultColumn::Expr { expr, .. } => expr_calls_temp_function(expr, is_temp),
+                    ResultColumn::Star(m) | ResultColumn::TableStar(_, m) => m
+                        .replace
+                        .iter()
+                        .any(|(e, _)| expr_calls_temp_function(e, is_temp)),
+                })
+                || from
+                    .as_ref()
+                    .is_some_and(|tree| join_tree_calls_temp_function(tree, is_temp))
+                || array_joins.iter().any(|aj| {
+                    aj.items
+                        .iter()
+                        .any(|i| expr_calls_temp_function(&i.expr, is_temp))
+                })
+                || where_clause
+                    .as_ref()
+                    .is_some_and(|e| expr_calls_temp_function(e, is_temp))
+                || group_by
+                    .iter()
+                    .any(|g| grouping_calls_temp_function(g, is_temp))
+                || having
+                    .as_ref()
+                    .is_some_and(|e| expr_calls_temp_function(e, is_temp))
+                || windows
+                    .iter()
+                    .any(|(_, spec)| window_spec_calls_temp_function(spec, is_temp))
+                || qualify
+                    .as_ref()
+                    .is_some_and(|e| expr_calls_temp_function(e, is_temp))
+                || order_by
+                    .iter()
+                    .any(|t| expr_calls_temp_function(&t.expr, is_temp))
+                || limit_by.as_ref().is_some_and(|lb| {
+                    expr_calls_temp_function(&lb.limit, is_temp)
+                        || lb
+                            .offset
+                            .as_ref()
+                            .is_some_and(|e| expr_calls_temp_function(e, is_temp))
+                        || lb.by.iter().any(|e| expr_calls_temp_function(e, is_temp))
+                })
+                || limit.as_ref().is_some_and(|l| {
+                    l.limit
+                        .as_ref()
+                        .is_some_and(|e| expr_calls_temp_function(e, is_temp))
+                        || l.offset
+                            .as_ref()
+                            .is_some_and(|e| expr_calls_temp_function(e, is_temp))
+                })
+        }
+        SelectBody::Select(SelectCore::Values { rows, .. }) => rows
+            .iter()
+            .any(|row| row.iter().any(|e| expr_calls_temp_function(e, is_temp))),
+        SelectBody::Paren(inner) => select_calls_temp_function(inner, is_temp),
+        SelectBody::Compound { left, right, .. } => {
+            body_calls_temp_function(left, is_temp) || body_calls_temp_function(right, is_temp)
+        }
+    }
+}
+
+fn join_tree_calls_temp_function(tree: &JoinTree, is_temp: &impl Fn(&str) -> bool) -> bool {
+    match tree {
+        JoinTree::Table(src) => source_calls_temp_function(src, is_temp),
+        JoinTree::Join {
+            left,
+            right,
+            constraint,
+            ..
+        } => {
+            join_tree_calls_temp_function(left, is_temp)
+                || source_calls_temp_function(right, is_temp)
+                || matches!(constraint, Some(coordinator_sql::JoinConstraint::On(e)) if expr_calls_temp_function(e, is_temp))
+        }
+    }
+}
+
+fn source_calls_temp_function(src: &TableOrSubquery, is_temp: &impl Fn(&str) -> bool) -> bool {
+    match src {
+        TableOrSubquery::Table { .. } => false,
+        TableOrSubquery::Subquery { select, .. } => select_calls_temp_function(select, is_temp),
+        TableOrSubquery::Join(tree) => join_tree_calls_temp_function(tree, is_temp),
+        TableOrSubquery::Pivot { source, spec, .. } => {
+            source_calls_temp_function(source, is_temp)
+                || spec
+                    .aggregates
+                    .iter()
+                    .any(|a| expr_calls_temp_function(&a.expr, is_temp))
+                || spec.values.iter().any(|v| {
+                    v.values
+                        .iter()
+                        .any(|e| expr_calls_temp_function(e, is_temp))
+                })
+        }
+        TableOrSubquery::Unpivot { source, .. } => source_calls_temp_function(source, is_temp),
+        TableOrSubquery::TableFunction { name, args, .. } => {
+            (name.schema.is_none() && is_temp(&name.name))
+                || args
+                    .iter()
+                    .any(|a| table_fn_arg_calls_temp_function(a, is_temp))
+        }
+    }
+}
+
+fn table_fn_arg_calls_temp_function(
+    arg: &TableFunctionArg,
+    is_temp: &impl Fn(&str) -> bool,
+) -> bool {
+    match arg {
+        TableFunctionArg::Expr(e) => expr_calls_temp_function(e, is_temp),
+        TableFunctionArg::Select(s) | TableFunctionArg::Explain(s) => {
+            select_calls_temp_function(s, is_temp)
+        }
+        TableFunctionArg::Settings(_) => false,
+        TableFunctionArg::TableFunction { name, args } => {
+            (name.schema.is_none() && is_temp(&name.name))
+                || args
+                    .iter()
+                    .any(|a| table_fn_arg_calls_temp_function(a, is_temp))
+        }
+        TableFunctionArg::Else { query, fallback } => {
+            table_fn_arg_calls_temp_function(query, is_temp)
+                || table_fn_arg_calls_temp_function(fallback, is_temp)
+        }
+    }
+}
+
+fn grouping_calls_temp_function(
+    elem: &coordinator_sql::GroupingElement,
+    is_temp: &impl Fn(&str) -> bool,
+) -> bool {
+    match elem {
+        coordinator_sql::GroupingElement::Expr(e) => expr_calls_temp_function(e, is_temp),
+        coordinator_sql::GroupingElement::Rollup(sets)
+        | coordinator_sql::GroupingElement::Cube(sets) => sets
+            .iter()
+            .any(|s| s.iter().any(|e| expr_calls_temp_function(e, is_temp))),
+        coordinator_sql::GroupingElement::Set(exprs) => {
+            exprs.iter().any(|e| expr_calls_temp_function(e, is_temp))
+        }
+        coordinator_sql::GroupingElement::GroupingSets(elems) => elems
+            .iter()
+            .any(|el| grouping_calls_temp_function(el, is_temp)),
+    }
+}
+
+fn window_spec_calls_temp_function(
+    spec: &coordinator_sql::WindowSpec,
+    is_temp: &impl Fn(&str) -> bool,
+) -> bool {
+    spec.partition_by
+        .iter()
+        .any(|e| expr_calls_temp_function(e, is_temp))
+        || spec
+            .order_by
+            .iter()
+            .any(|t| expr_calls_temp_function(&t.expr, is_temp))
+        || spec.frame.as_ref().is_some_and(|frame| {
+            std::iter::once(&frame.start)
+                .chain(frame.end.iter())
+                .any(|b| match b {
+                    coordinator_sql::FrameBound::Preceding(e)
+                    | coordinator_sql::FrameBound::Following(e) => {
+                        expr_calls_temp_function(e, is_temp)
+                    }
+                    _ => false,
+                })
+        })
+}
+
+fn expr_calls_temp_function(expr: &Expr, is_temp: &impl Fn(&str) -> bool) -> bool {
+    match expr {
+        Expr::Function {
+            name,
+            args,
+            order_by,
+            filter,
+            over,
+            ..
+        } => {
+            is_temp(name)
+                || matches!(args, FunctionArgs::List(items) if items.iter().any(|a| expr_calls_temp_function(a, is_temp)))
+                || order_by
+                    .iter()
+                    .any(|t| expr_calls_temp_function(&t.expr, is_temp))
+                || filter
+                    .as_ref()
+                    .is_some_and(|f| expr_calls_temp_function(f, is_temp))
+                || matches!(over, Some(coordinator_sql::OverClause::Spec(spec)) if window_spec_calls_temp_function(spec, is_temp))
+        }
+        Expr::Unary { expr, .. }
+        | Expr::Lambda { body: expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::IsNull(expr)
+        | Expr::NotNull(expr)
+        | Expr::Element { expr, .. }
+        | Expr::Interval { expr, .. } => expr_calls_temp_function(expr, is_temp),
+        Expr::Binary { left, right, .. } => {
+            expr_calls_temp_function(left, is_temp) || expr_calls_temp_function(right, is_temp)
+        }
+        Expr::Subscript { expr, index } => {
+            expr_calls_temp_function(expr, is_temp) || expr_calls_temp_function(index, is_temp)
+        }
+        Expr::Like {
+            lhs, rhs, escape, ..
+        } => {
+            expr_calls_temp_function(lhs, is_temp)
+                || expr_calls_temp_function(rhs, is_temp)
+                || escape
+                    .as_ref()
+                    .is_some_and(|e| expr_calls_temp_function(e, is_temp))
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_calls_temp_function(expr, is_temp)
+                || expr_calls_temp_function(low, is_temp)
+                || expr_calls_temp_function(high, is_temp)
+        }
+        Expr::In { expr, rhs, .. } => {
+            expr_calls_temp_function(expr, is_temp)
+                || match rhs {
+                    coordinator_sql::InRhs::List(items) => {
+                        items.iter().any(|e| expr_calls_temp_function(e, is_temp))
+                    }
+                    coordinator_sql::InRhs::Select(s) => select_calls_temp_function(s, is_temp),
+                    coordinator_sql::InRhs::Table { .. } => false,
+                }
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_expr,
+        } => {
+            operand
+                .as_ref()
+                .is_some_and(|e| expr_calls_temp_function(e, is_temp))
+                || whens.iter().any(|(w, t)| {
+                    expr_calls_temp_function(w, is_temp) || expr_calls_temp_function(t, is_temp)
+                })
+                || else_expr
+                    .as_ref()
+                    .is_some_and(|e| expr_calls_temp_function(e, is_temp))
+        }
+        Expr::Parenthesized(items) | Expr::Array(items) => {
+            items.iter().any(|e| expr_calls_temp_function(e, is_temp))
+        }
+        Expr::Subquery(s) | Expr::Exists { select: s, .. } => {
+            select_calls_temp_function(s, is_temp)
+        }
+        Expr::Literal(_) | Expr::Param(_) | Expr::Default | Expr::Column { .. } => false,
     }
 }
 
@@ -929,17 +1800,273 @@ mod tests {
                 "default",
                 |_| false
             )
+            .unwrap()
             .map(|(_, db, table)| (db, table)),
             Some(("analytics".to_owned(), "docs".to_owned()))
         );
         assert!(
             extract_streaming_insert_target("INSERT INTO tmp_t", "TSV", "default", |n| n
                 == "tmp_t")
+            .unwrap()
             .is_none()
         );
         assert!(
             extract_streaming_insert_target("INSERT INTO system.logs", "TSV", "default", |_| false)
+                .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn prepared_statement_classification() {
+        let prep = parse("PREPARE q(Int64) AS SELECT * FROM t WHERE id = $1").unwrap();
+        assert!(matches!(
+            classify_statement(&prep.statements[0], "default", |_| false, |_, _| false).unwrap(),
+            RoutePlan::LocalOnly
+        ));
+
+        let dealloc = parse("DEALLOCATE q").unwrap();
+        assert!(matches!(
+            classify_statement(&dealloc.statements[0], "default", |_| false, |_, _| false).unwrap(),
+            RoutePlan::LocalOnly
+        ));
+
+        let exec = parse("EXECUTE q(42)").unwrap();
+        assert!(matches!(
+            classify_statement(&exec.statements[0], "default", |_| false, |_, _| false).unwrap(),
+            RoutePlan::ExecutePrepared { ref name, ref args } if name == "q" && args.len() == 1
+        ));
+    }
+
+    #[test]
+    fn sequence_classification_allows_temp_and_rejects_clustered_persistent() {
+        let create_tmp = parse("CREATE TEMPORARY SEQUENCE tmp_s").unwrap();
+        assert!(matches!(
+            classify_statement(
+                &create_tmp.statements[0],
+                "default",
+                |_| false,
+                |_, _| false
+            )
+            .unwrap(),
+            RoutePlan::LocalOnly
+        ));
+
+        let change_tmp = parse("CHANGE SEQUENCE tmp_s RESTART WITH 10").unwrap();
+        assert!(matches!(
+            classify_statement(
+                &change_tmp.statements[0],
+                "default",
+                |n| n == "tmp_s",
+                |_, _| false
+            )
+            .unwrap(),
+            RoutePlan::LocalOnly
+        ));
+
+        let drop_tmp = parse("DROP TEMPORARY SEQUENCE tmp_s").unwrap();
+        assert!(matches!(
+            classify_statement(&drop_tmp.statements[0], "default", |_| false, |_, _| false)
+                .unwrap(),
+            RoutePlan::LocalOnly
+        ));
+
+        for sql in [
+            "CREATE SEQUENCE prod_s",
+            "CHANGE SEQUENCE prod_s INCREMENT BY 2",
+            "DROP SEQUENCE prod_s",
+        ] {
+            let stmt = parse(sql).unwrap();
+            let err = classify_statement(&stmt.statements[0], "default", |_| false, |_, _| false)
+                .unwrap_err();
+            assert_eq!(err.error_code(), ErrorCode::UnsupportedFeature, "{sql}");
+        }
+    }
+
+    #[test]
+    fn grouping_sets_totals_and_ordered_aggregates_route_distributed() {
+        for sql in [
+            "SELECT a, b, sum(x) FROM sales GROUP BY GROUPING SETS ((a, b), (a), ())",
+            "SELECT a, b, sum(x) FROM sales GROUP BY ROLLUP(a, b)",
+            "SELECT a, b, sum(x) FROM sales GROUP BY CUBE(a, b)",
+            "SELECT a, sum(x) FROM sales GROUP BY a WITH ROLLUP",
+            "SELECT a, sum(x) FROM sales GROUP BY a WITH CUBE",
+            "SELECT a, sum(x) FROM sales GROUP BY a WITH TOTALS",
+            "SELECT a, grouping(a), sum(x) FROM sales GROUP BY a",
+            "SELECT a, group_concat(b, ',' ORDER BY x DESC) FROM sales GROUP BY a",
+            "SELECT a, percentile_cont(0.5) WITHIN GROUP (ORDER BY x ASC) FROM sales GROUP BY a",
+            "SELECT mode() WITHIN GROUP (ORDER BY a ASC) FROM sales",
+        ] {
+            let stmt = parse(sql).unwrap();
+            let route = classify_statement(&stmt.statements[0], "default", |_| false, |_, _| false)
+                .unwrap();
+            assert!(
+                matches!(route, RoutePlan::SelectDistributed),
+                "expected SelectDistributed for `{sql}`, got {route:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn analytical_filtering_and_projections_route_distributed() {
+        for sql in [
+            "SELECT a, row_number() OVER (PARTITION BY a ORDER BY b) AS rn FROM sales QUALIFY rn = 1",
+            "SELECT DISTINCT ON (a) a, b FROM sales ORDER BY a, b DESC",
+            "SELECT a, b FROM sales ORDER BY a, b LIMIT 2 BY a",
+            "SELECT a, b FROM sales ORDER BY a FETCH FIRST 5 ROWS WITH TIES",
+            "SELECT a, b FROM sales ORDER BY a LIMIT 5 WITH TIES",
+            "SELECT * EXCLUDE (b) REPLACE (a + 1 AS a) FROM sales",
+            "SELECT * FROM sales PIVOT (sum(x) FOR a IN ('eu', 'us'))",
+            "SELECT * FROM sales UNPIVOT (v FOR k IN (a, b))",
+            "SELECT count(*) FROM sales SAMPLE 0.1",
+        ] {
+            let stmt = parse(sql).unwrap();
+            let route = classify_statement(&stmt.statements[0], "default", |_| false, |_, _| false)
+                .unwrap();
+            assert!(
+                matches!(route, RoutePlan::SelectDistributed),
+                "expected SelectDistributed for `{sql}`, got {route:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn modern_dml_cluster_guardrails_reject_sharded_and_allow_temp() {
+        for sql in [
+            "INSERT INTO prod VALUES (1) ON CONFLICT DO NOTHING",
+            "INSERT INTO prod VALUES (1) ON CONFLICT (id) DO UPDATE SET v = excluded.v",
+            "REPLACE INTO prod VALUES (1, 'a')",
+            "INSERT INTO prod VALUES (1, 'a') RETURNING *",
+            "UPDATE prod SET v = s.v FROM src s WHERE prod.id = s.id",
+            "UPDATE prod SET v = 'x' WHERE id = 1 RETURNING *",
+            "DELETE FROM prod USING src s WHERE prod.id = s.id",
+            "DELETE FROM prod WHERE id = 1 RETURNING *",
+            "MERGE INTO prod USING src ON prod.id = src.id WHEN MATCHED THEN DELETE",
+        ] {
+            let stmt = parse(sql).unwrap();
+            let err = classify_statement(&stmt.statements[0], "default", |_| false, |_, _| false)
+                .unwrap_err();
+            assert_eq!(err.error_code(), ErrorCode::UnsupportedFeature, "{sql}");
+        }
+
+        // DEFAULT VALUES without ON CONFLICT/RETURNING routes via InsertValues placement.
+        let dv = parse("INSERT INTO prod DEFAULT VALUES").unwrap();
+        assert!(matches!(
+            classify_statement(&dv.statements[0], "default", |_| false, |_, _| false).unwrap(),
+            RoutePlan::InsertValues { ref db, ref table } if db == "default" && table == "prod"
+        ));
+
+        // Temporary-only modern DML stays LocalOnly.
+        for sql in [
+            "INSERT INTO tmp_t VALUES (1) ON CONFLICT DO NOTHING RETURNING *",
+            "REPLACE INTO tmp_t VALUES (1, 'a')",
+            "UPDATE tmp_t SET v = s.v FROM tmp_s s WHERE tmp_t.id = s.id RETURNING *",
+            "DELETE FROM tmp_t USING tmp_s s WHERE tmp_t.id = s.id RETURNING *",
+            "MERGE INTO tmp_t USING tmp_s ON tmp_t.id = tmp_s.id WHEN MATCHED THEN DELETE RETURNING *",
+        ] {
+            let stmt = parse(sql).unwrap();
+            let route = classify_statement(
+                &stmt.statements[0],
+                "default",
+                |name| name == "tmp_t" || name == "tmp_s",
+                |_, _| false,
+            )
+            .unwrap();
+            assert!(
+                matches!(route, RoutePlan::LocalOnly),
+                "expected LocalOnly for `{sql}`, got {route:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn extended_sql_udf_routing() {
+        // Temporary functions stay LocalOnly; persistent functions broadcast DDL.
+        for sql in [
+            "CREATE TEMPORARY FUNCTION f AS (x) -> x + 1",
+            "CREATE OR REPLACE TEMPORARY FUNCTION tf(n Int64) RETURNS TABLE (a Int64) AS $$ SELECT n AS a $$",
+            "CREATE TEMPORARY FUNCTION af(x Int64) RETURNS Int64 AGGREGATE (INIT = 0, STEP = state + x, MERGE = state1 + state2)",
+            "DROP TEMPORARY FUNCTION f",
+            "DROP FUNCTION tmp_fn",
+        ] {
+            let stmt = parse(sql).unwrap();
+            let route = classify_statement(
+                &stmt.statements[0],
+                "default",
+                |name| name == "tmp_fn",
+                |_, _| false,
+            )
+            .unwrap();
+            assert!(
+                matches!(route, RoutePlan::LocalOnly),
+                "expected LocalOnly for `{sql}`, got {route:?}"
+            );
+        }
+
+        for sql in [
+            "CREATE FUNCTION pf AS (x) -> x + 1",
+            "CREATE FUNCTION ptf(n Int64) RETURNS TABLE (a Int64) AS $$ SELECT n AS a $$",
+            "CREATE FUNCTION paf(x Int64) RETURNS Int64 AGGREGATE (INIT = 0, STEP = state + x, MERGE = state1 + state2)",
+            "DROP FUNCTION pf",
+        ] {
+            let stmt = parse(sql).unwrap();
+            let route = classify_statement(&stmt.statements[0], "default", |_| false, |_, _| false)
+                .unwrap();
+            assert!(
+                matches!(route, RoutePlan::DdlBroadcast { .. }),
+                "expected DdlBroadcast for `{sql}`, got {route:?}"
+            );
+        }
+
+        // UDTF queries (marked via is_view) and queries invoking a temporary function over user
+        // tables route through Level-2 SelectDistributed.
+        let udtf_select = parse("SELECT * FROM my_udtf(10)").unwrap();
+        assert!(matches!(
+            classify_statement(
+                &udtf_select.statements[0],
+                "default",
+                |_| false,
+                |_, name| name == "my_udtf",
+            )
+            .unwrap(),
+            RoutePlan::SelectDistributed
+        ));
+
+        let temp_fn_select = parse("SELECT tmp_fn(id) FROM docs").unwrap();
+        assert!(matches!(
+            classify_statement(
+                &temp_fn_select.statements[0],
+                "default",
+                |name| name == "tmp_fn",
+                |_, _| false,
+            )
+            .unwrap(),
+            RoutePlan::SelectDistributed
+        ));
+
+        // UDTF inside scalar subquery (even without outer user table) and temp function in GROUP BY.
+        let subq_udtf = parse("SELECT (SELECT count() FROM my_udtf(10))").unwrap();
+        assert!(matches!(
+            classify_statement(
+                &subq_udtf.statements[0],
+                "default",
+                |_| false,
+                |_, name| name == "my_udtf",
+            )
+            .unwrap(),
+            RoutePlan::SelectDistributed
+        ));
+
+        let group_temp_fn = parse("SELECT count() FROM docs GROUP BY tmp_fn(id)").unwrap();
+        assert!(matches!(
+            classify_statement(
+                &group_temp_fn.statements[0],
+                "default",
+                |name| name == "tmp_fn",
+                |_, _| false,
+            )
+            .unwrap(),
+            RoutePlan::SelectDistributed
+        ));
     }
 }

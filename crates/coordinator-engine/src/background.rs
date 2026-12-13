@@ -569,13 +569,12 @@ impl DbMaintenance {
         });
         let _recovery_scope = recovery.as_ref().map(|(_, _, _, io)| io.enter());
         let mut ran = catch_unwind(AssertUnwindSafe(|| task.run(&cancel)));
-        if let Some((files, journal, group, io)) = &recovery {
-            if io.recovery_dirty()
-                && let Err(error) = journal.commit(files.as_ref(), *group, io.recovery_sync())
-                && matches!(ran, Ok(Ok(_)))
-            {
-                ran = Ok(Err(error));
-            }
+        if let Some((files, journal, group, io)) = &recovery
+            && io.recovery_dirty()
+            && let Err(error) = journal.commit(files.as_ref(), *group, io.recovery_sync())
+            && matches!(ran, Ok(Ok(_)))
+        {
+            ran = Ok(Err(error));
         }
         drop(_recovery_scope);
         let pool = pool();

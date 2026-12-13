@@ -850,10 +850,30 @@ impl GroupAggregate for UnsignedGroups {
             let view = buffer.view();
             if view.nulls.is_none() {
                 match view.values {
-                    ColumnView::UInt8(v) => return Ok(self.step_values(ids, v, selection)),
-                    ColumnView::UInt16(v) => return Ok(self.step_values(ids, v, selection)),
-                    ColumnView::UInt32(v) => return Ok(self.step_values(ids, v, selection)),
-                    ColumnView::UInt64(v) => return Ok(self.step_values(ids, v, selection)),
+                    ColumnView::UInt8(v) => {
+                        return {
+                            self.step_values(ids, v, selection);
+                            Ok(())
+                        };
+                    }
+                    ColumnView::UInt16(v) => {
+                        return {
+                            self.step_values(ids, v, selection);
+                            Ok(())
+                        };
+                    }
+                    ColumnView::UInt32(v) => {
+                        return {
+                            self.step_values(ids, v, selection);
+                            Ok(())
+                        };
+                    }
+                    ColumnView::UInt64(v) => {
+                        return {
+                            self.step_values(ids, v, selection);
+                            Ok(())
+                        };
+                    }
                     _ => {}
                 }
             }

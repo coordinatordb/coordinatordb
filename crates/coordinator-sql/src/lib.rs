@@ -18,6 +18,7 @@
 pub mod ast_ddl;
 pub mod ast_dml;
 pub mod ast_expr;
+pub mod ast_proc;
 pub mod ast_select;
 pub mod ast_stmt;
 pub mod format;
@@ -29,13 +30,16 @@ pub mod token;
 pub use ast_ddl::*;
 pub use ast_dml::*;
 pub use ast_expr::*;
+pub use ast_proc::*;
 pub use ast_select::*;
 pub use ast_stmt::*;
 pub use format::{
-    Layout, TypedColumn, back_quote, format_change_command, format_column_def,
-    format_create_dictionary, format_create_function, format_create_table, format_create_view,
-    format_expr, format_number, format_select, format_statement, format_storage_clause,
-    quote_identifier, quote_string,
+    Layout, TypedColumn, back_quote, can_format_proc_embedded_sql, format_call,
+    format_change_command, format_change_sequence, format_column_def, format_create_dictionary,
+    format_create_function, format_create_materialized_view, format_create_procedure,
+    format_create_sequence, format_create_table, format_create_trigger, format_create_view,
+    format_do, format_expr, format_number, format_refresh_materialized_view, format_select,
+    format_statement, format_storage_clause, quote_identifier, quote_string,
 };
 pub use keyword::Keyword;
 pub use normalized::{
@@ -43,7 +47,7 @@ pub use normalized::{
 };
 pub use parser::{highlight_keywords, parse_qualified_name_text};
 pub use token::{
-    LossyTokens, QuoteKind, Token, TokenKind, is_ident_continue, is_ident_start,
+    LossyTokens, ParamToken, QuoteKind, Token, TokenKind, is_ident_continue, is_ident_start,
     statement_recovery_offset, tokenize, tokenize_lossy,
 };
 

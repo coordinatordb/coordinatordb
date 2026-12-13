@@ -12,10 +12,31 @@
  * [`QueryPlanner`]: crate::QueryPlanner
  */
 
+use std::collections::HashMap;
+
 use coordinator_catalog::Catalog;
 use coordinator_functions::{FunctionRegistry, TableFunctionBindResources};
+use coordinator_types::{DataType, QueryParams};
 
-use crate::plan::{CtePlan, SubPlan};
+use crate::plan::{CompiledTrigger, CtePlan, SubPlan};
+
+/** Maximum allowed nesting depth of chained incremental materialized view triggers. */
+pub const MAX_MV_DEPTH: usize = 16;
+
+/** Maximum allowed nesting depth of recursive or chained SQL triggers. */
+pub const MAX_TRIGGER_DEPTH: usize = 16;
+
+/**
+ * Active substitution state while compiling one incremental materialized view's delta query:
+ * replaces the first reference to `table_uuid` with `PlanNode::InsertedBatch { batch_id, types }`.
+ */
+#[derive(Clone)]
+pub(crate) struct InsertedBatchOverride {
+    pub(crate) table_uuid: u128,
+    pub(crate) batch_id: usize,
+    pub(crate) types: Vec<DataType>,
+    pub(crate) consumed: bool,
+}
 
 /**
  * Per-statement compilation state. Lifetime `'a` borrows the registry and catalog
@@ -66,6 +87,20 @@ pub struct PlanCtx<'a> {
     pub ctes: Vec<CtePlan>,
     /** Active user-defined SQL function call stack for cycle and depth protection. */
     pub udf_stack: Vec<String>,
+    /** Active parameter bindings while compiling a SQL UDTF (`RETURNS TABLE`) SELECT body. */
+    pub(crate) udtf_params: Vec<Vec<(String, crate::bind::typed::Bound)>>,
+    /** Bound query parameters for resolving `Expr::Param` placeholders into typed literals. */
+    pub params: QueryParams,
+    /** Active table UUID stack for incremental materialized view cycle and depth protection. */
+    pub(crate) mv_stack: Vec<u128>,
+    /** Monotonic allocator for `PlanNode::InsertedBatch::batch_id` slots within one statement. */
+    pub(crate) next_mv_batch_id: usize,
+    /** Active source-table substitution when compiling an incremental MV delta SELECT. */
+    pub(crate) inserted_batch_override: Option<InsertedBatchOverride>,
+    /** Compiled SQL triggers collected during DML planning; moved into `Plan::triggers`. */
+    pub triggers: Vec<CompiledTrigger>,
+    /** Deduplication map from trigger UUID to its slot index in `self.triggers` (breaks compile-time cycles). */
+    pub(crate) trigger_slots: HashMap<u128, usize>,
 }
 
 /**
@@ -79,6 +114,8 @@ pub struct Savepoint {
     subqueries: usize,
     /** `ctes.len()` when the savepoint was taken. */
     ctes: usize,
+    /** Whether `inserted_batch_override` had already been consumed when the savepoint was taken. */
+    inserted_batch_consumed: Option<bool>,
 }
 
 impl<'a> PlanCtx<'a> {
@@ -129,7 +166,50 @@ impl<'a> PlanCtx<'a> {
             subqueries: Vec::new(),
             ctes: Vec::new(),
             udf_stack: Vec::new(),
+            udtf_params: Vec::new(),
+            params: QueryParams::empty(),
+            mv_stack: Vec::new(),
+            next_mv_batch_id: 0,
+            inserted_batch_override: None,
+            triggers: Vec::new(),
+            trigger_slots: HashMap::new(),
         }
+    }
+
+    /** Allocate a fresh `InsertedBatch` slot identifier within this statement plan. */
+    pub(crate) fn alloc_mv_batch_id(&mut self) -> usize {
+        let id = self.next_mv_batch_id;
+        self.next_mv_batch_id += 1;
+        id
+    }
+
+    /** Resolve an unqualified parameter name against the innermost active SQL UDTF call. */
+    pub(crate) fn resolve_udtf_param(
+        &self,
+        table: Option<&str>,
+        name: &str,
+    ) -> Option<crate::bind::typed::Bound> {
+        if table.is_some() {
+            return None;
+        }
+        let frame = self.udtf_params.last()?;
+        frame
+            .iter()
+            .find(|(param, _)| param == name)
+            .map(|(_, bound)| bound.clone())
+    }
+
+    /**
+     * Resolve an unqualified variable or `record.field` reference from procedural
+     * [`QueryParams`] when bare-identifier fallback is enabled on the statement.
+     */
+    pub(crate) fn resolve_bare_param(
+        &self,
+        table: Option<&str>,
+        name: &str,
+    ) -> Option<crate::bind::typed::Bound> {
+        let (value, ty) = self.params.lookup_bare(table, name)?;
+        Some(crate::bind::typed::Bound::known(value, ty))
     }
 
     /**
@@ -156,6 +236,7 @@ impl<'a> PlanCtx<'a> {
         Savepoint {
             subqueries: self.subqueries.len(),
             ctes: self.ctes.len(),
+            inserted_batch_consumed: self.inserted_batch_override.as_ref().map(|o| o.consumed),
         }
     }
 
@@ -167,5 +248,11 @@ impl<'a> PlanCtx<'a> {
     pub fn restore(&mut self, sp: Savepoint) {
         self.subqueries.truncate(sp.subqueries);
         self.ctes.truncate(sp.ctes);
+        if let (Some(ov), Some(was_consumed)) = (
+            self.inserted_batch_override.as_mut(),
+            sp.inserted_batch_consumed,
+        ) {
+            ov.consumed = was_consumed;
+        }
     }
 }

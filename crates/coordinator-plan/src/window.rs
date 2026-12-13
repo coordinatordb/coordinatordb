@@ -90,6 +90,8 @@ pub enum WindowFuncKind {
         default: EvalExpr,
         /** `lagInFrame`: accept the target only inside the current frame, not the partition. */
         in_frame: bool,
+        /** `IGNORE NULLS`: skip NULL values when stepping to the target row. */
+        ignore_nulls: bool,
     },
     /**
      * `lead(expr[, offset[, default]])` — `expr` evaluated against the row `offset` rows
@@ -102,6 +104,8 @@ pub enum WindowFuncKind {
         default: EvalExpr,
         /** `leadInFrame`: accept the target only inside the current frame, not the partition. */
         in_frame: bool,
+        /** `IGNORE NULLS`: skip NULL values when stepping to the target row. */
+        ignore_nulls: bool,
     },
     /**
      * `nth_value(expr, N)` — `expr` evaluated against row `N` (1-based) of the window
@@ -112,6 +116,26 @@ pub enum WindowFuncKind {
         expr: EvalExpr,
         n: EvalExpr,
         default: Value,
+        /** `IGNORE NULLS`: count only non-NULL values within the frame. */
+        ignore_nulls: bool,
+    },
+    /**
+     * `first_value(expr) {IGNORE | RESPECT} NULLS` — value of `expr` at the first row
+     * (or first non-NULL row when `ignore_nulls`) of the window frame.
+     */
+    FirstValue {
+        expr: EvalExpr,
+        default: Value,
+        ignore_nulls: bool,
+    },
+    /**
+     * `last_value(expr) {IGNORE | RESPECT} NULLS` — value of `expr` at the last row
+     * (or last non-NULL row when `ignore_nulls`) of the window frame.
+     */
+    LastValue {
+        expr: EvalExpr,
+        default: Value,
+        ignore_nulls: bool,
     },
 }
 
@@ -152,9 +176,23 @@ pub enum FrameBound {
     UnboundedFollowing,
 }
 
+/** Which rows to exclude from an otherwise-bounded window frame. */
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FrameExclude {
+    /** `EXCLUDE NO OTHERS`: keep every row in the frame (the SQL default). */
+    #[default]
+    NoOthers,
+    /** `EXCLUDE CURRENT ROW`: omit the current row from the frame. */
+    CurrentRow,
+    /** `EXCLUDE GROUP`: omit the current row and all its `ORDER BY` peers. */
+    Group,
+    /** `EXCLUDE TIES`: omit the current row's `ORDER BY` peers while keeping the current row. */
+    Ties,
+}
+
 /**
- * A resolved window frame specification: its units and start and end boundaries. The default (when a window has
- * no explicit `frame-spec`) is [`WindowFrame::default_frame`].
+ * A resolved window frame specification: its units, start and end boundaries, and exclusion.
+ * The default (when a window has no explicit `frame-spec`) is [`WindowFrame::default_frame`].
  */
 #[derive(Debug, Clone)]
 pub struct WindowFrame {
@@ -164,6 +202,8 @@ pub struct WindowFrame {
     pub start: FrameBound,
     /** The end boundary (the frame's upper edge). */
     pub end: FrameBound,
+    /** Optional frame exclusion (`EXCLUDE CURRENT ROW | GROUP | TIES | NO OTHERS`). */
+    pub exclude: FrameExclude,
 }
 
 impl WindowFrame {
@@ -188,6 +228,7 @@ impl WindowFrame {
             units: FrameUnits::Range,
             start: FrameBound::UnboundedPreceding,
             end: FrameBound::CurrentRow,
+            exclude: FrameExclude::NoOthers,
         }
     }
 }
@@ -259,29 +300,34 @@ mod tests {
                 offset: lit(1),
                 default: EvalExpr::Literal(Value::Null),
                 in_frame: false,
+                ignore_nulls: false,
             },
             WindowFuncKind::Lead {
                 expr: EvalExpr::Column(0),
                 offset: lit(2),
                 default: lit(0),
                 in_frame: false,
+                ignore_nulls: false,
             },
             WindowFuncKind::Lag {
                 expr: EvalExpr::Column(0),
                 offset: lit(1),
                 default: EvalExpr::Literal(Value::Null),
                 in_frame: true,
+                ignore_nulls: false,
             },
             WindowFuncKind::Lead {
                 expr: EvalExpr::Column(0),
                 offset: lit(2),
                 default: lit(0),
                 in_frame: true,
+                ignore_nulls: false,
             },
             WindowFuncKind::NthValue {
                 expr: EvalExpr::Column(1),
                 n: lit(3),
                 default: Value::Null,
+                ignore_nulls: false,
             },
         ];
         for k in &kinds {
@@ -304,6 +350,7 @@ mod tests {
             units: FrameUnits::Rows,
             start: FrameBound::Preceding(lit(2)),
             end: FrameBound::Following(lit(1)),
+            exclude: FrameExclude::NoOthers,
         };
         assert_ne!(f.units, FrameUnits::Range);
         assert!(matches!(f.start, FrameBound::Preceding(_)));

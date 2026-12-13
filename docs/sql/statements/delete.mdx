@@ -1,103 +1,89 @@
 ---
 title: "DELETE Statement"
-description: "Remove rows matching a predicate using lightweight DELETE FROM."
+description: "Remove rows from a table that match a condition."
 language: en
 navigation:
-  group: "SQL Statements"
-  order: 71
   label: "DELETE"
-related:
-  - ./truncate.mdx
-  - ./update.mdx
-  - ./change-table.mdx
-  - ./kill-mutation.mdx
-  - ../../storage/mutations.mdx
 ---
 
 # DELETE Statement
 
-The `DELETE` statement removes rows matching a `WHERE` predicate using lightweight deletion masks on both `MergeColumns` and `Memory` tables. Existing concurrent readers retain their pinned snapshot, while subsequent queries immediately stop seeing deleted rows once the mutation completes.
+The `DELETE` statement removes rows from a table.
+
+Only rows where the `WHERE` condition is true are removed. Rows where the condition is false or `NULL` stay in the table.
+
+`WHERE` is always required, so you cannot empty a table by accident.
 
 ## Examples
 
-Create and populate a sample `events` table:
+The examples below use the `books` and `authors` tables from [SQL Introduction](../introduction.mdx).
+
+Remove one book by title:
 
 ```sql
-CREATE TABLE events (
-    id UInt64,
-    user_id UInt64,
-    kind String
-) ORDER BY id;
-
-INSERT INTO events VALUES
-    (1, 10, 'debug'),
-    (2, 10, 'click'),
-    (3, 20, 'buy');
+DELETE FROM books WHERE title = 'Emma';
 ```
 
-Delete rows matching a condition:
+Remove rows using another table in a subquery:
 
 ```sql
-DELETE FROM events
-WHERE kind = 'debug';
+DELETE FROM books
+WHERE author IN (SELECT name FROM authors WHERE country = 'United States');
 ```
 
-Run a lightweight delete asynchronously on a large `MergeColumns` table:
+Remove rows by joining another table (`USING`) and returning the deleted rows:
 
 ```sql
-DELETE FROM events
-WHERE user_id = 10
+DELETE FROM books AS b
+USING archived_titles AS a
+WHERE b.title = a.title
+RETURNING b.title, b.author;
+```
+
+### Deleting in the Background
+
+By default, `DELETE` waits until the rows are removed before returning. On a large table, you can set `wait_for_deletes = 0` to return right away while the server finishes in the background:
+
+```sql
+DELETE FROM books
+WHERE year < 1950
 SETTINGS wait_for_deletes = 0;
-
-SELECT table_name, mutation_id, is_complete
-FROM system.table_changes
-WHERE table_name = 'events';
 ```
-
-::: sql-output
-| table_name | mutation_id | is_complete |
-| --- | --- | ---: |
-| events | mutation_2.txt | 1 |
-| events | mutation_3.txt | 0 |
-:::
-
-*Example output (runtime values vary per run).*
 
 ## Syntax
 
 ```sql
-DELETE FROM [database.]table_name
-WHERE predicate
-[SETTINGS wait_for_deletes = value [, ...]]
+[WITH [RECURSIVE] ...]
+DELETE FROM [database.]table_name [[AS] alias]
+[USING from_item [, ...]]
+[WHERE condition]
+[RETURNING expr [[AS] alias] [, ...]]
+[SETTINGS setting_name = value [, ...]];
 ```
 
-| Clause | Requirement | Description |
-|---|---|---|
-| `[database.]table_name` | Required | Target `MergeColumns` or `Memory` table. |
-| `WHERE predicate` | Required | Predicate selecting rows to remove. Missing `WHERE` fails with `SYNTAX_ERROR`. To delete all rows, use [`TRUNCATE TABLE`](./truncate.mdx) or `WHERE true`. |
-| `SETTINGS` | Optional | Per-statement settings, notably `wait_for_deletes` (default `2`). |
+- `table_name [[AS] alias]` — the target table and optional alias.
+- `USING from_item [, ...]` — optional auxiliary tables or subqueries joined to select rows to delete. Each matching target row is deleted at most once.
+- `WHERE condition` — required by default. To run `DELETE FROM table_name` without `WHERE`, explicitly enable `SET allow_unfiltered_mutations = 1` (or pass `SETTINGS allow_unfiltered_mutations = 1`).
+- `RETURNING` — optional projection returning the deleted rows (and any joined `USING` columns).
+- `SETTINGS` — optional per-statement settings such as `wait_for_deletes = 0` or `allow_unfiltered_mutations = 1`.
+- Cross-shard `DELETE` with `USING`, `WITH`, alias, or `RETURNING` on distributed tables is rejected with `UNSUPPORTED_FEATURE`.
 
-> `DELETE FROM` does not accept a leading `WITH` clause or a table alias (`DELETE FROM t AS x` fails with `SYNTAX_ERROR`).
+## Delete All Rows
 
-## Engine behavior
+Because `DELETE` always requires `WHERE`, use `TRUNCATE TABLE` to remove every row from a table:
 
-### `MergeColumns`
+```sql
+TRUNCATE TABLE books;
+```
 
-- Submits a lightweight mutation (`UPDATE _row_exists = 0 WHERE predicate`) that writes a compact deletion mask per affected part without rewriting column data files.
-- `wait_for_deletes` controls waiting: the default (`2`) waits until the deletion masks apply across active parts, while `0` returns right away and lets background workers finish the mutation.
-- Physical disk space is reclaimed later during background merges or [`OPTIMIZE TABLE ... FINAL`](./optimize.mdx).
-- Vector similarity (`HNSW`) indexes skip masked row IDs directly without rebuilding graphs; full-text (`full_text`) parts with active deletion masks fall back to exact evaluation until merged.
+You can also run `DELETE FROM books WHERE true;`, though `TRUNCATE TABLE` is faster because it clears the table at once.
 
-### `Memory`
+## Reclaiming Disk Space
 
-- Applies deletion masks synchronously before returning and appends the delta to `memory.bin`.
-- Enforces `FOREIGN KEY` `ON DELETE` referential actions (`NO ACTION`, `RESTRICT`, `CASCADE`, `SET NULL`, `SET DEFAULT`) atomically across all related tables before publishing.
-- Run `OPTIMIZE TABLE` (or let background compaction run) to compact sparse blocks containing removed rows.
+Running `DELETE` does not free disk space right away. CoordinatorDB marks the rows as deleted and hides them from new queries.
 
-## `DELETE FROM` vs. `CHANGE TABLE ... DELETE` vs. `TRUNCATE TABLE`
+Space is freed later when the server merges table files in the background. To free it right away, run `OPTIMIZE TABLE ... FINAL`:
 
-| Statement | Best for | Mechanism on `MergeColumns` |
-|---|---|---|
-| `DELETE FROM t WHERE ...` | Fast targeted row removals | Writes lightweight deletion masks (`wait_for_deletes`, default `2`) |
-| `CHANGE TABLE t DELETE WHERE ...` | Immediate physical removal of rows or batching with other mutations | Rewrites affected parts physically (`wait_for_mutations`, default `0`) |
-| `TRUNCATE TABLE t` | Removing every row in a table | Drops all rows immediately without evaluating a row predicate |
+```sql
+OPTIMIZE TABLE books FINAL;
+```

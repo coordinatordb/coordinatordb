@@ -26,10 +26,10 @@
  */
 
 pub use coordinator_engine::{
-    BootstrapCatalogExport, BootstrapTableInfo, ClientHistoryConfig, ClientInfo, ConnectionSource,
-    DistributedTableProvider, EngineConfig, INTERFACE_HTTP, INTERFACE_TCP,
-    MAX_CLIENT_HISTORY_ENTRIES, MIN_CLIENT_HISTORY_FLUSH_INTERVAL_MS, NodeSource, Privilege,
-    QUERY_SETTINGS, QueryCancellation, QueryId, QueryStream, ReplicationAdmin,
+    BootstrapCatalogExport, BootstrapSequenceInfo, BootstrapTableInfo, ClientHistoryConfig,
+    ClientInfo, ConnectionSource, DistributedTableProvider, EngineConfig, INTERFACE_HTTP,
+    INTERFACE_TCP, MAX_CLIENT_HISTORY_ENTRIES, MIN_CLIENT_HISTORY_FLUSH_INTERVAL_MS, NodeSource,
+    Privilege, QUERY_SETTINGS, QueryCancellation, QueryId, QueryStream, ReplicationAdmin,
     ReplicationBootstrapMode, ReplicationSource, ScheduledHandle, SelectAccess, ServerContext,
     StatementPrefix, StreamBatch, StreamBlock, StreamMetadata, SystemConnection, SystemNode,
     SystemReplicationStatus, format_options_with_settings, is_query_setting, parse_query_setting,
@@ -39,7 +39,8 @@ pub use coordinator_fileformat::options::{
     ArrowCompression, FormatOptions, MessagePackUuidFormat, ParquetCompression, RegexpValueFormat,
 };
 pub use coordinator_types::{
-    DataType, Error, ErrorCategory, ErrorCode, ErrorQueryContext, QueryResult, Result, Row, Value,
+    DataType, Error, ErrorCategory, ErrorCode, ErrorQueryContext, ParamValue, QueryParams,
+    QueryResult, Result, Row, Value,
 };
 
 use coordinator_engine::Engine;
@@ -266,6 +267,180 @@ impl Connection {
         settings: &[coordinator_engine::Setting],
     ) -> Result<QueryResult> {
         self.engine.query_with_settings(sql, settings)
+    }
+
+    /**
+     * Prepare a SQL statement in this session under `name` for repeated execution.
+     *
+     * # Errors
+     *
+     * - `PREPARED_STATEMENT_ALREADY_EXISTS` - `name` is already prepared in this session.
+     * - `SYNTAX_ERROR` - `sql` is malformed or contains more than one statement.
+     * - `UNKNOWN_TYPE` / `INVALID_TYPE_DEFINITION` - invalid `{name:Type}` annotation.
+     */
+    pub fn prepare(&mut self, name: &str, sql: &str) -> Result<()> {
+        self.engine.prepare(name, sql)
+    }
+
+    /**
+     * Prepare a SQL statement with explicit declared positional parameter types.
+     *
+     * # Errors
+     *
+     * Same as [`Self::prepare`], plus `INVALID_PARAMETER_COUNT` if placeholders exceed `param_types`.
+     */
+    pub fn prepare_typed(&mut self, name: &str, param_types: &[DataType], sql: &str) -> Result<()> {
+        self.engine.prepare_typed(name, param_types, sql)
+    }
+
+    /**
+     * Execute a previously prepared statement with positional arguments.
+     *
+     * # Errors
+     *
+     * - `UNKNOWN_PREPARED_STATEMENT` - `name` is not prepared in this session.
+     * - `INVALID_PARAMETER_COUNT` - wrong number of positional arguments.
+     */
+    pub fn execute_prepared(&mut self, name: &str, params: &[Value]) -> Result<QueryResult> {
+        let bound = QueryParams::positional(params.iter().cloned());
+        self.engine.execute_prepared(name, &bound)
+    }
+
+    /** Execute a previously prepared statement with full [`QueryParams`] (positional or named). */
+    pub fn execute_prepared_params(
+        &mut self,
+        name: &str,
+        params: &QueryParams,
+    ) -> Result<QueryResult> {
+        self.engine.execute_prepared(name, params)
+    }
+
+    /** Remove one prepared statement from this session (`DEALLOCATE name`). */
+    pub fn deallocate(&mut self, name: &str) -> Result<()> {
+        self.engine.deallocate_prepared(Some(name))
+    }
+
+    /** Remove all prepared statements from this session (`DEALLOCATE ALL`). */
+    pub fn deallocate_all(&mut self) -> Result<()> {
+        self.engine.deallocate_prepared(None)
+    }
+
+    /**
+     * Execute parameterized SQL with 1-based positional arguments (`?`, `$1`, `$2`, ...).
+     *
+     * # Errors
+     *
+     * - `UNKNOWN_QUERY_PARAMETER` - a placeholder index is missing from `params`.
+     * - Any parsing, binding, authorization, or execution error.
+     */
+    pub fn query_with_params(&mut self, sql: &str, params: &[Value]) -> Result<QueryResult> {
+        let bound = QueryParams::positional(params.iter().cloned());
+        self.engine.query_with_params(sql, &bound)
+    }
+
+    /**
+     * Execute parameterized SQL with named arguments (`:name`, `@name`, `{name:Type}`).
+     *
+     * # Errors
+     *
+     * - `UNKNOWN_QUERY_PARAMETER` - a named placeholder is missing from `params`.
+     * - `CANNOT_CONVERT_TYPE` or a text-parse error - a `{name:Type}` coercion failed.
+     */
+    pub fn query_with_named_params(
+        &mut self,
+        sql: &str,
+        params: &[(&str, Value)],
+    ) -> Result<QueryResult> {
+        let bound = QueryParams::named(params.iter().map(|(k, v)| ((*k).to_owned(), v.clone())));
+        self.engine.query_with_params(sql, &bound)
+    }
+
+    /** Execute parameterized SQL with full [`QueryParams`] and request-level settings. */
+    pub fn query_with_query_params(
+        &mut self,
+        sql: &str,
+        params: &QueryParams,
+        settings: &[coordinator_engine::Setting],
+    ) -> Result<QueryResult> {
+        self.engine
+            .query_with_params_and_settings(sql, params, settings)
+    }
+
+    /** Execute one parameterized SQL statement with positional arguments as a typed pull stream. */
+    pub fn query_stream_with_params(
+        &mut self,
+        sql: &str,
+        params: &[Value],
+    ) -> Result<Box<dyn QueryStream + '_>> {
+        let bound = QueryParams::positional(params.iter().cloned());
+        self.engine.query_stream_with_params(sql, &bound)
+    }
+
+    /** Execute one parameterized SQL statement with named arguments as a typed pull stream. */
+    pub fn query_stream_with_named_params(
+        &mut self,
+        sql: &str,
+        params: &[(&str, Value)],
+    ) -> Result<Box<dyn QueryStream + '_>> {
+        let bound = QueryParams::named(params.iter().map(|(k, v)| ((*k).to_owned(), v.clone())));
+        self.engine.query_stream_with_params(sql, &bound)
+    }
+
+    /** Execute one parameterized SQL statement with full [`QueryParams`] as a pull stream. */
+    pub fn query_stream_with_query_params(
+        &mut self,
+        sql: &str,
+        params: &QueryParams,
+    ) -> Result<Box<dyn QueryStream + '_>> {
+        self.engine.query_stream_with_params(sql, params)
+    }
+
+    /** Execute a validated statement prefix with bound [`QueryParams`] as a pull stream. */
+    pub fn query_stream_prefix_with_params(
+        &mut self,
+        prefix: Option<StatementPrefix>,
+        params: &QueryParams,
+        read_only: bool,
+    ) -> Result<Box<dyn QueryStream + '_>> {
+        self.engine
+            .query_stream_prefix_with_params(prefix, params, read_only)
+    }
+
+    /** Execute a validated statement prefix with bound [`QueryParams`] and a distributed provider. */
+    pub fn query_stream_prefix_with_params_and_distributed_provider(
+        &mut self,
+        prefix: Option<StatementPrefix>,
+        params: &QueryParams,
+        read_only: bool,
+        provider: std::sync::Arc<dyn DistributedTableProvider>,
+    ) -> Result<Box<dyn QueryStream + '_>> {
+        self.engine
+            .query_stream_prefix_with_params_and_distributed_provider(
+                prefix, params, read_only, provider,
+            )
+    }
+
+    /** Expand `EXECUTE name(args...)` into concrete SQL for distributed cluster routing. */
+    pub fn expand_prepared_sql(
+        &mut self,
+        name: &str,
+        args: &[coordinator_engine::Expr],
+    ) -> Result<String> {
+        self.engine.expand_prepared_sql(name, args)
+    }
+
+    /** Expand prepared `name` with pre-bound `params` into concrete SQL for cluster routing. */
+    pub fn expand_prepared_sql_with_params(
+        &self,
+        name: &str,
+        params: &QueryParams,
+    ) -> Result<String> {
+        self.engine.expand_prepared_sql_with_params(name, params)
+    }
+
+    /** Substitute `params` into `sql` and return concrete SQL for distributed cluster routing. */
+    pub fn expand_parameterized_sql(&self, sql: &str, params: &QueryParams) -> Result<String> {
+        self.engine.expand_parameterized_sql(sql, params)
     }
 
     /**
@@ -501,6 +676,11 @@ impl Connection {
     /** Return whether `db.name` resolves to a persistent `VIEW` in the current catalog snapshot. */
     pub fn is_view(&self, db: &str, name: &str) -> bool {
         self.engine.is_view(db, name)
+    }
+
+    /** Return whether `name` resolves to a persistent aggregate user-defined function (UDAF). */
+    pub fn is_aggregate_udf(&self, name: &str) -> bool {
+        self.engine.is_aggregate_udf(name)
     }
 
     /** Return whether this connection currently has an open explicit transaction (`Active` or `Aborted`). */

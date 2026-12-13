@@ -1,4 +1,5 @@
 use coordinator_expr::SortKey;
+use coordinator_plan::FrameExclude;
 use coordinator_types::Value;
 
 use super::partition::Partition;
@@ -45,6 +46,8 @@ pub(crate) struct ResolvedFrame {
     pub(crate) start: ResolvedBound,
     /** The frame's end boundary. */
     pub(crate) end: ResolvedBound,
+    /** Frame exclusion mode (`NO OTHERS` by default). */
+    pub(crate) exclude: FrameExclude,
 }
 
 impl ResolvedFrame {
@@ -58,7 +61,7 @@ impl ResolvedFrame {
                 _ => None,
             }
         }
-        if self.units != FrameUnits::Rows {
+        if self.units != FrameUnits::Rows || self.exclude != FrameExclude::NoOthers {
             return None;
         }
         let start = offset(&self.start)?;
@@ -70,49 +73,90 @@ impl ResolvedFrame {
         self.units == FrameUnits::Range
             && matches!(self.start, ResolvedBound::UnboundedPreceding)
             && matches!(self.end, ResolvedBound::CurrentRow)
+            && self.exclude == FrameExclude::NoOthers
     }
 }
 
 pub(crate) struct Frame {
-    /** Inclusive `[lo, hi]` range of ordered positions, or `None` for an empty frame. */
-    range: Option<(usize, usize)>,
+    /** Up to three disjoint sorted inclusive `[lo, hi]` ranges of ordered positions. */
+    segments: [(usize, usize); 3],
+    /** Number of active segments in `segments` (`0..=3`). */
+    count: u8,
 }
 
 impl Frame {
-    pub(crate) fn range(&self) -> Option<(usize, usize)> {
-        self.range
+    fn empty() -> Self {
+        Self {
+            segments: [(0, 0); 3],
+            count: 0,
+        }
     }
 
-    pub(crate) fn positions(&self) -> impl Iterator<Item = usize> + '_ {
-        let (lo, hi) = self.range.unwrap_or((1, 0));
-        lo..=hi
+    fn push(&mut self, lo: usize, hi: usize) {
+        if lo > hi {
+            return;
+        }
+        let n = self.count as usize;
+        if n > 0 && self.segments[n - 1].1.saturating_add(1) == lo {
+            self.segments[n - 1].1 = hi;
+            return;
+        }
+        debug_assert!(n < 3, "frame exclusion produces at most three segments");
+        self.segments[n] = (lo, hi);
+        self.count += 1;
+    }
+
+    pub(crate) fn segments(&self) -> &[(usize, usize)] {
+        &self.segments[..self.count as usize]
+    }
+
+    /** Single contiguous inclusive range, or `None` when empty or split by `EXCLUDE`. */
+    pub(crate) fn range(&self) -> Option<(usize, usize)> {
+        (self.count == 1).then_some(self.segments[0])
+    }
+
+    /** Total number of rows in the frame across all segments. */
+    pub(crate) fn len(&self) -> usize {
+        self.segments().iter().map(|&(lo, hi)| hi - lo + 1).sum()
+    }
+
+    pub(crate) fn positions(&self) -> impl DoubleEndedIterator<Item = usize> + '_ {
+        self.segments().iter().flat_map(|&(lo, hi)| lo..=hi)
     }
 
     // `first`/`last`/`nth` are the O(1) navigation primitives the
     // `first_value`/`last_value`/`nth_value` kinds read via `super::navigation::value_fn`;
     // each reads `segments()` (at most three flanks) rather than walking `positions()`.
-    // (`is_empty` below is exercised only by the unit tests — no non-test call site — so it
-    // keeps `allow(dead_code)`.)
 
-    #[cfg(test)]
     pub(crate) fn first(&self) -> Option<usize> {
-        self.range.map(|(lo, _)| lo)
+        self.segments().first().map(|&(lo, _)| lo)
     }
 
-    pub(crate) fn nth(&self, n: usize) -> Option<usize> {
-        self.range
-            .and_then(|(lo, hi)| n.checked_add(lo).filter(|position| *position <= hi))
+    pub(crate) fn last(&self) -> Option<usize> {
+        self.segments().last().map(|&(_, hi)| hi)
+    }
+
+    pub(crate) fn nth(&self, mut n: usize) -> Option<usize> {
+        for &(lo, hi) in self.segments() {
+            let seg_len = hi - lo + 1;
+            if n < seg_len {
+                return Some(lo + n);
+            }
+            n -= seg_len;
+        }
+        None
     }
 
     /** Whether an ordered partition position belongs to this frame, in O(1). */
     pub(crate) fn contains(&self, position: usize) -> bool {
-        self.range
-            .is_some_and(|(lo, hi)| (lo..=hi).contains(&position))
+        self.segments()
+            .iter()
+            .any(|&(lo, hi)| (lo..=hi).contains(&position))
     }
 
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
-        self.first().is_none()
+        self.count == 0
     }
 }
 
@@ -132,7 +176,7 @@ pub(crate) fn frame_positions(
 ) -> Frame {
     let len = part.len();
     if len == 0 {
-        return Frame { range: None };
+        return Frame::empty();
     }
 
     let desc = order_by.first().map(|k| k.desc).unwrap_or(false);
@@ -167,7 +211,47 @@ pub(crate) fn frame_positions(
         _ => None,
     };
 
-    Frame { range }
+    let mut out = Frame::empty();
+    let Some((lo, hi)) = range else {
+        return out;
+    };
+    match frame.exclude {
+        FrameExclude::NoOthers => out.push(lo, hi),
+        FrameExclude::CurrentRow => {
+            if c < lo || c > hi {
+                out.push(lo, hi);
+            } else {
+                if c > lo {
+                    out.push(lo, c - 1);
+                }
+                if c < hi {
+                    out.push(c + 1, hi);
+                }
+            }
+        }
+        FrameExclude::Group => {
+            let (g_lo, g_hi) = part.peer_bounds(c);
+            if g_lo > lo {
+                out.push(lo, (g_lo - 1).min(hi));
+            }
+            if g_hi <= hi {
+                out.push(g_hi.max(lo), hi);
+            }
+        }
+        FrameExclude::Ties => {
+            let (g_lo, g_hi) = part.peer_bounds(c);
+            if g_lo > lo {
+                out.push(lo, (g_lo - 1).min(hi));
+            }
+            if c >= lo && c <= hi {
+                out.push(c, c);
+            }
+            if g_hi <= hi {
+                out.push(g_hi.max(lo), hi);
+            }
+        }
+    }
+    out
 }
 
 /**
@@ -334,10 +418,10 @@ fn range_bound(
     // `in_band` over `[num_lo, num_hi)` is partitioned (SUFFIX for START, PREFIX for END).
     // A non-numeric position is never in-band — matching the linear reference and keeping
     // this total even if the run somehow held one (it never does for a sorted partition).
-    let in_band_at = |p: usize| numeric_at(part, p).map(|xi| in_band(xi)).unwrap_or(false);
+    let in_band_at = |p: usize| numeric_at(part, p).map(&in_band).unwrap_or(false);
     if is_start {
         // First in-band position; `num_hi` (none in-band) ⇒ empty from this side.
-        let p = first_true(num_lo, num_hi, &in_band_at);
+        let p = first_true(num_lo, num_hi, in_band_at);
         (p < num_hi).then_some(p as i64)
     } else {
         // Last in-band position = one before the first non-in-band; `num_lo` ⇒ none in-band.
@@ -363,7 +447,7 @@ pub(super) fn numeric_key(value: &BlockKey) -> Option<f64> {
             (!value.is_nan()).then_some(value)
         }
         BlockKey::Value(value) => numeric_f64(value),
-        BlockKey::Null | BlockKey::String(_) => None,
+        BlockKey::Null | BlockKey::String(_) | BlockKey::SortKey(_) => None,
     }
 }
 
@@ -426,20 +510,20 @@ fn range_bound_linear(
 
     if is_start {
         for p in 0..part.len() {
-            if let Some(xi) = part.numeric_order(p) {
-                if in_band(xi) {
-                    return Some(p as i64);
-                }
+            if let Some(xi) = part.numeric_order(p)
+                && in_band(xi)
+            {
+                return Some(p as i64);
             }
         }
         None
     } else {
         let mut found = None;
         for p in 0..part.len() {
-            if let Some(xi) = part.numeric_order(p) {
-                if in_band(xi) {
-                    found = Some(p as i64);
-                }
+            if let Some(xi) = part.numeric_order(p)
+                && in_band(xi)
+            {
+                found = Some(p as i64);
             }
         }
         found
@@ -551,7 +635,12 @@ mod tests {
 
     /** Shorthand constructor for a [`ResolvedFrame`]. */
     fn f(units: FrameUnits, start: ResolvedBound, end: ResolvedBound) -> ResolvedFrame {
-        ResolvedFrame { units, start, end }
+        ResolvedFrame {
+            units,
+            start,
+            end,
+            exclude: FrameExclude::NoOthers,
+        }
     }
 
     /**

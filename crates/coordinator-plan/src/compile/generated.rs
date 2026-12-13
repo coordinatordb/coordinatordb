@@ -305,6 +305,11 @@ pub(crate) fn populate_generated(
     for sub in &plan.subqueries {
         collect_tables(&sub.plan, &mut tables);
     }
+    for trig in &plan.triggers {
+        crate::compile::trigger::visit_trigger_actions(&trig.body, &mut |node| {
+            collect_tables(node, &mut tables);
+        });
+    }
 
     for (db, name) in &tables {
         // Bind a self-joined table once, while keeping same-named tables in different
@@ -348,6 +353,24 @@ fn collect_tables(node: &PlanNode, out: &mut Vec<(DatabaseId, String)>) {
         PlanNode::Insert(ins) => {
             out.push((ins.db, ins.table.clone()));
             collect_tables(&ins.source, out);
+            for mv in &ins.mv_plans {
+                collect_tables_insert(&mv.insert, out);
+            }
+        }
+        PlanNode::Update(upd) => {
+            out.push((upd.db, upd.table.clone()));
+            collect_tables(&upd.input, out);
+        }
+        PlanNode::Delete(del) => {
+            out.push((del.db, del.table.clone()));
+            collect_tables(&del.input, out);
+        }
+        PlanNode::Merge(merge) => {
+            out.push((merge.db, merge.table.clone()));
+            collect_tables(&merge.input, out);
+            for mv in &merge.mv_plans {
+                collect_tables_insert(&mv.insert, out);
+            }
         }
 
         PlanNode::Filter { input, .. }
@@ -356,6 +379,10 @@ fn collect_tables(node: &PlanNode, out: &mut Vec<(DatabaseId, String)>) {
         | PlanNode::Sort { input, .. }
         | PlanNode::Limit { input, .. }
         | PlanNode::Distinct { input, .. }
+        | PlanNode::DistinctOn(crate::plan::DistinctOn { input, .. })
+        | PlanNode::LimitBy(crate::plan::LimitBy { input, .. })
+        | PlanNode::Fill(crate::plan::Fill { input, .. })
+        | PlanNode::Unpivot(crate::plan::Unpivot { input, .. })
         | PlanNode::Window(crate::plan::Window { input, .. })
         | PlanNode::Loop { input, .. }
         | PlanNode::Parallel { input } => collect_tables(input, out),
@@ -363,6 +390,12 @@ fn collect_tables(node: &PlanNode, out: &mut Vec<(DatabaseId, String)>) {
         PlanNode::Join(join) => {
             collect_tables(&join.left, out);
             collect_tables(&join.right, out);
+        }
+        PlanNode::LateralJoin(lj) => {
+            collect_tables(&lj.left, out);
+            if let crate::LateralRight::Subquery(sub) = &lj.right {
+                collect_tables(sub, out);
+            }
         }
         PlanNode::SetOp(setop) => {
             collect_tables(&setop.left, out);
@@ -377,6 +410,15 @@ fn collect_tables(node: &PlanNode, out: &mut Vec<(DatabaseId, String)>) {
         | PlanNode::RecursiveScan { .. }
         | PlanNode::SystemTableScan(_)
         | PlanNode::TableFunctionScan(_)
-        | PlanNode::Input { .. } => {}
+        | PlanNode::Input { .. }
+        | PlanNode::InsertedBatch { .. } => {}
+    }
+}
+
+fn collect_tables_insert(ins: &crate::plan::Insert, out: &mut Vec<(DatabaseId, String)>) {
+    out.push((ins.db, ins.table.clone()));
+    collect_tables(&ins.source, out);
+    for mv in &ins.mv_plans {
+        collect_tables_insert(&mv.insert, out);
     }
 }

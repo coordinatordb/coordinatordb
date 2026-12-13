@@ -382,7 +382,7 @@ fn random_column(
         }
         DataType::BFloat16 => {
             for value in packed_unsigned(rows, 2, rng) {
-                values.push(Value::Float64(f32::from(bf16_to_f32(value as u16)) as f64));
+                values.push(Value::Float64(bf16_to_f32(value as u16) as f64));
             }
         }
         DataType::Float32 => {
@@ -706,8 +706,8 @@ mod tests {
     #[test]
     fn null_threshold_preserves_native_default_bit_reversal() {
         let mut rng = pcg(1);
-        assert_eq!(draw_null(&mut rng, 0), false);
-        assert_eq!(draw_null(&mut rng, 65_536), true);
+        assert!(!draw_null(&mut rng, 0));
+        assert!(draw_null(&mut rng, 65_536));
     }
 
     #[test]

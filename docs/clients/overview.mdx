@@ -1,0 +1,35 @@
+---
+title: "Clients Overview"
+description: "Connect to CoordinatorDB via the interactive CLI console, batch CLI mode, HTTP SQL API, or built-in browser Playground."
+language: en
+navigation:
+  label: "Overview"
+---
+
+# Clients
+
+You can query a running CoordinatorDB server using the interactive CLI console, non-interactive CLI scripts, the HTTP API, or the built-in browser Playground. Every interface uses the same SQL engine and `users.xml` permissions.
+
+## Choosing a Client
+
+| Interface | Transport | Default Address | Session State | Default Output | Best For |
+| --- | --- | --- | --- | --- | --- |
+| [CLI Console](./cli/overview.mdx) | Native TCP (+ optional TLS) | `127.0.0.1:24700` | Stateful | `table` | Interactive queries, Tab completion, `help`, `\G` |
+| [CLI Batch](./cli/overview.mdx) | Native TCP (+ optional TLS) | `127.0.0.1:24700` | Stateful per run | `tsv` | Scripts, pipes, streaming `INSERT` from stdin |
+| Browser Playground | HTTP + WebSocket | `http://127.0.0.1:24702/play` | Stateful per tab | `table` | Interactive exploration and file uploads in a browser |
+| HTTP SQL API | Loopback HTTP/1.1 | `http://127.0.0.1:24702/` | Stateless | `tsv` | `curl`, web services behind an HTTPS reverse proxy |
+
+## Stateful vs Stateless Connections
+
+- **Native TCP** (`coordinator-db client`, batch runs, Playground tabs) keeps session state (`USE database`, `SET`, `TEMPORARY` tables, prepared statements, open transactions) until the connection closes.
+- **HTTP** resets session state before every request. Pass `?database=<name>`, query parameters (`&param_x=...`), and statement `SETTINGS` per request.
+
+## Pages in This Section
+
+- [Connecting](./connecting.mdx) — `coordinatordb://` URIs, passwords, native TLS, and HTTP URLs.
+- [CLI Overview](./cli/overview.mdx) — interactive console, batch scripts, and exit codes.
+- [CLI Arguments](./cli/arguments.mdx) — all subcommands, flags, and dynamic query setting flags.
+- [Console Commands](./cli/console-commands.mdx) — `help`, `exit`, `import`, and `\G`.
+- [Output Formats](./cli/output-formats.mdx) — all 18 formats, precedence, and TTY checks.
+- [Editing and History](./cli/editing.mdx) — multiline `-m` mode, shortcuts, and `system.client_history`.
+- [Autocomplete](./cli/autocomplete.mdx) — server-backed Tab completion and SQL highlighting.

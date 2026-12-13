@@ -134,6 +134,7 @@ impl LambdaBinder for CallBinder<'_, '_, '_, '_, '_> {
                 collation: Collation::Binary,
                 data_type: ty.clone(),
                 hidden: false,
+                register: None,
             })
             .collect();
         let sources = [Source::derived(String::new(), columns, base)];

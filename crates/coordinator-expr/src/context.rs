@@ -41,6 +41,67 @@ pub trait FnContext {
     fn random_i64(&mut self) -> i64;
     /** Fill `buf` with pseudo-random bytes from the connection's RNG. */
     fn fill_random(&mut self, buf: &mut [u8]);
+
+    /**
+     * Advance the named sequence and return its next value.
+     *
+     * # Errors
+     *
+     * * `UNKNOWN_TABLE` / `UNKNOWN_DATABASE` when the sequence does not exist.
+     * * `SEQUENCE_EXHAUSTED` when a `NO CYCLE` sequence exceeds its bounds.
+     * * `READ_ONLY` when called on a persistent sequence in a read-only transaction or replica.
+     */
+    fn sequence_nextval(&mut self, _name: &str) -> Result<Value> {
+        Err(coordinator_types::Error::new(
+            coordinator_types::ErrorCode::UnsupportedFeature,
+            "sequences are not supported in this evaluation context",
+        ))
+    }
+
+    /**
+     * Return the most recent value obtained from `name` by `nextval` in this session.
+     *
+     * # Errors
+     *
+     * * `UNKNOWN_TABLE` / `UNKNOWN_DATABASE` when the sequence does not exist.
+     * * `INVALID_ARGUMENT` when `nextval` has not yet been called for `name` in this session.
+     */
+    fn sequence_currval(&self, _name: &str) -> Result<Value> {
+        Err(coordinator_types::Error::new(
+            coordinator_types::ErrorCode::UnsupportedFeature,
+            "sequences are not supported in this evaluation context",
+        ))
+    }
+
+    /**
+     * Return the most recent value obtained from any sequence by `nextval` in this session.
+     *
+     * # Errors
+     *
+     * * `INVALID_ARGUMENT` when `nextval` has not yet been called in this session.
+     */
+    fn sequence_lastval(&self) -> Result<Value> {
+        Err(coordinator_types::Error::new(
+            coordinator_types::ErrorCode::UnsupportedFeature,
+            "sequences are not supported in this evaluation context",
+        ))
+    }
+
+    /**
+     * Set the named sequence's current value and `is_called` flag, returning the set value.
+     *
+     * # Errors
+     *
+     * * `UNKNOWN_TABLE` / `UNKNOWN_DATABASE` when the sequence does not exist.
+     * * `INVALID_ARGUMENT` when `value` is outside `[min_value, max_value]`.
+     * * `READ_ONLY` when called on a persistent sequence in a read-only transaction or replica.
+     */
+    fn sequence_setval(&mut self, _name: &str, _value: i128, _is_called: bool) -> Result<Value> {
+        Err(coordinator_types::Error::new(
+            coordinator_types::ErrorCode::UnsupportedFeature,
+            "sequences are not supported in this evaluation context",
+        ))
+    }
 }
 
 /**

@@ -313,6 +313,7 @@ impl<'a> RealizedProjection<'a> {
         Ok(())
     }
 
+    #[allow(clippy::type_complexity)]
     pub fn finish(
         mut self,
         cancel: Option<&Cancel>,
@@ -803,6 +804,7 @@ impl Pages {
     }
 
     /** A failed page returns its base granule, allowing lossless fallback after earlier pages. */
+    #[allow(clippy::type_complexity)]
     pub fn next_groups(&mut self) -> Option<(u64, Option<(u128, Vec<Row>)>)> {
         let page = self.directory.pages.get(self.next)?;
         self.next += 1;
@@ -1329,7 +1331,7 @@ pub(crate) fn ranked_addresses(
         if cost >= base / 2 {
             return None;
         }
-        for mut row in data.decode(&page).ok()? {
+        for mut row in data.decode(page).ok()? {
             let address = row.pop()?.as_u64()?;
             if address >= meta.rows
                 || (!data.directory.sorted_part && meta.layout().granule(address) != page.granule)

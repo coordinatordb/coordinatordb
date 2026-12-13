@@ -1,0 +1,80 @@
+---
+title: "MERGE Statement"
+description: "Conditionally insert, update, or delete rows in a target table from a source relation in one atomic statement."
+language: en
+navigation:
+  label: "MERGE"
+---
+
+# MERGE Statement
+
+The `MERGE` statement synchronizes a target table with a source table, subquery, or CTE in a single atomic statement, applying `UPDATE`, `DELETE`, `INSERT`, or `DO NOTHING` actions depending on whether each row matches.
+
+## Examples
+
+Synchronize an inventory table from a staging batch and return the affected rows:
+
+```sql
+MERGE INTO inventory AS t
+USING staging AS s
+ON t.sku = s.sku
+WHEN MATCHED AND s.op = 'delete' THEN
+    DELETE
+WHEN MATCHED THEN
+    UPDATE SET qty = t.qty + s.delta
+WHEN NOT MATCHED THEN
+    INSERT (sku, qty) VALUES (s.sku, s.delta)
+WHEN NOT MATCHED BY SOURCE AND t.qty = 0 THEN
+    DELETE
+RETURNING t.sku, t.qty;
+```
+
+Use a leading `WITH` CTE as the source:
+
+```sql
+WITH incoming AS (
+    SELECT 1 AS id, 50 AS balance
+    UNION ALL
+    SELECT 2 AS id, 75 AS balance
+)
+MERGE INTO accounts AS a
+USING incoming AS i
+ON a.id = i.id
+WHEN MATCHED THEN UPDATE SET balance = i.balance
+WHEN NOT MATCHED BY TARGET THEN INSERT (id, balance) VALUES (i.id, i.balance);
+```
+
+## Syntax
+
+```sql
+[WITH [RECURSIVE] ...]
+MERGE INTO [database.]target_table [[AS] target_alias]
+USING source_table_or_subquery [[AS] source_alias]
+ON join_condition
+{
+    WHEN MATCHED [AND condition] THEN {
+        UPDATE SET col = { expr | DEFAULT } [, ...]
+        | DELETE
+        | DO NOTHING
+    }
+    | WHEN NOT MATCHED [BY TARGET] [AND condition] THEN {
+        INSERT [(col1, ...)] [OVERRIDING { SYSTEM | USER } VALUE] { VALUES (expr, ...) | DEFAULT VALUES }
+        | DO NOTHING
+    }
+    | WHEN NOT MATCHED BY SOURCE [AND condition] THEN {
+        UPDATE SET col = { expr | DEFAULT } [, ...]
+        | DELETE
+        | DO NOTHING
+    }
+}+
+[RETURNING expr [[AS] alias] [, ...]]
+[SETTINGS setting_name = value [, ...]];
+```
+
+## Notes
+
+- Supported on both `Memory` and `MergeColumns` tables, inside autocommit statements and explicit MVCC transactions (`BEGIN`/`COMMIT`/`ROLLBACK`/`SAVEPOINT`).
+- `WHEN` clauses are evaluated in written order; only the first matching clause whose optional `AND condition` evaluates to true runs for each joined candidate pair.
+- If multiple source rows attempt to `UPDATE` or `DELETE` the same target row in a single `MERGE`, CoordinatorDB rejects the statement with `INCORRECT_DATA` and leaves the target table unchanged.
+- `CHECK`, `UNIQUE`, and `FOREIGN KEY` [constraints](../constraints.mdx) are enforced on all inserted and updated rows.
+- Cross-shard `MERGE` over distributed tables is rejected with `UNSUPPORTED_FEATURE`; temporary and standalone/replicated tables are fully supported.

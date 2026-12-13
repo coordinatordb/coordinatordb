@@ -68,8 +68,8 @@ use crate::protocol::{
     PROTOCOL_VERSION, Request, STATUS_ERROR, STATUS_OK, binary_size,
     completion_response_with_limit, decode_error, decode_request, emit_stream_batch_frames,
     error_response_with_limit, hello_response, history_append_response,
-    history_response_with_limit, node_status_response, read_frame, read_frame_with_limit,
-    result_response_with_limit, stream_end_response, stream_header_response,
+    history_response_with_limit, node_status_response, ok_empty_response, read_frame,
+    read_frame_with_limit, result_response_with_limit, stream_end_response, stream_header_response,
     write_frame_with_limit,
 };
 use crate::replication::{ReplicationService, ReplicationSessionState};
@@ -344,6 +344,7 @@ fn bind_http(config: &config::HttpConfig) -> CliResult<Option<TcpListener>> {
     Ok(Some(listener))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn listen(
     addr: &str,
     database: Option<PathBuf>,
@@ -414,7 +415,7 @@ fn listen(
         .as_deref()
         .map(hash_node_secret);
     let replication = if nodes_config.has_replication() {
-        let svc = ReplicationService::start(&nodes_config, &absolute, Arc::clone(&context))
+        let svc = ReplicationService::start(nodes_config, &absolute, Arc::clone(&context))
             .map_err(cannot_open)?;
         APPLICATION.information(format_args!(
             "Replication enabled: self_id={}, role={}, mode={}, replicas={}, read_preference={}",
@@ -1063,6 +1064,126 @@ fn serve_requests(
                     max_message_size,
                 ),
             },
+            Ok(Request::QueryParams {
+                sql,
+                params,
+                settings,
+            }) => match admission.queries.acquire() {
+                Some(permit) => run_query_params(
+                    peer,
+                    client,
+                    sql,
+                    &params,
+                    &settings,
+                    max_message_size,
+                    &permit,
+                ),
+                None => refuse(
+                    peer,
+                    &Error::new(
+                        ErrorCode::TooManyQueries,
+                        format!(
+                            "Too many simultaneous queries. Maximum: {}",
+                            admission.queries.limit
+                        ),
+                    ),
+                    max_message_size,
+                ),
+            },
+            Ok(Request::Prepare {
+                name,
+                param_types,
+                sql,
+            }) => match admission.queries.acquire() {
+                Some(_permit) => {
+                    let id = QueryId::random();
+                    let started = Instant::now();
+                    let parsed_types: coordinator::Result<Vec<coordinator::DataType>> = param_types
+                        .iter()
+                        .map(|ty| coordinator::DataType::from_name(ty))
+                        .collect();
+                    let outcome =
+                        parsed_types.and_then(|types| client.db.prepare_typed(name, &types, sql));
+                    let elapsed = started.elapsed();
+                    crate::audit::query(
+                        "native",
+                        &client.user,
+                        peer,
+                        id,
+                        "Prepare",
+                        outcome.is_ok(),
+                        outcome.as_ref().err().map(Error::error_code),
+                        elapsed,
+                    );
+                    match outcome {
+                        Ok(()) => ok_empty_response(),
+                        Err(error) => refuse(peer, &error, max_message_size),
+                    }
+                }
+                None => refuse(
+                    peer,
+                    &Error::new(
+                        ErrorCode::TooManyQueries,
+                        format!(
+                            "Too many simultaneous queries. Maximum: {}",
+                            admission.queries.limit
+                        ),
+                    ),
+                    max_message_size,
+                ),
+            },
+            Ok(Request::Execute { name, params }) => match admission.queries.acquire() {
+                Some(permit) => {
+                    run_execute_prepared(peer, client, name, &params, max_message_size, &permit)
+                }
+                None => refuse(
+                    peer,
+                    &Error::new(
+                        ErrorCode::TooManyQueries,
+                        format!(
+                            "Too many simultaneous queries. Maximum: {}",
+                            admission.queries.limit
+                        ),
+                    ),
+                    max_message_size,
+                ),
+            },
+            Ok(Request::Deallocate { name }) => match admission.queries.acquire() {
+                Some(_permit) => {
+                    let id = QueryId::random();
+                    let started = Instant::now();
+                    let outcome = match name {
+                        Some(name) => client.db.deallocate(name),
+                        None => client.db.deallocate_all(),
+                    };
+                    let elapsed = started.elapsed();
+                    crate::audit::query(
+                        "native",
+                        &client.user,
+                        peer,
+                        id,
+                        "Deallocate",
+                        outcome.is_ok(),
+                        outcome.as_ref().err().map(Error::error_code),
+                        elapsed,
+                    );
+                    match outcome {
+                        Ok(()) => ok_empty_response(),
+                        Err(error) => refuse(peer, &error, max_message_size),
+                    }
+                }
+                None => refuse(
+                    peer,
+                    &Error::new(
+                        ErrorCode::TooManyQueries,
+                        format!(
+                            "Too many simultaneous queries. Maximum: {}",
+                            admission.queries.limit
+                        ),
+                    ),
+                    max_message_size,
+                ),
+            },
             Ok(Request::QueryStream(sql)) => match admission.queries.acquire() {
                 Some(permit) => {
                     run_query_stream(stream, peer, client, sql, &[], max_message_size, &permit)?
@@ -1360,6 +1481,7 @@ impl InsertDecoder {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_insert(
     stream: &mut crate::tls::ServerStream,
     client: &mut ClientSession,
@@ -1812,6 +1934,170 @@ fn run_query(
                     "{} (from {peer}) (in query: {}) (elapsed: {:.3} sec)",
                     OneLine(line),
                     OneLine(logged),
+                    elapsed.as_secs_f64()
+                ),
+            );
+        }),
+    }
+}
+
+fn run_query_params(
+    peer: &str,
+    client: &mut ClientSession,
+    sql: &str,
+    params: &coordinator::QueryParams,
+    settings: &[coordinator_sql::Setting],
+    max_message_size: usize,
+    _permit: &Permit,
+) -> Vec<u8> {
+    let cancellation = QueryCancellation::default();
+    let ClientSession {
+        db,
+        nodes,
+        local_only,
+        connection,
+        process_client,
+        error_query,
+        user,
+        ..
+    } = client;
+    let id = QueryId::random();
+    *error_query = Some(ErrorQueryContext::enter(id.to_string()));
+    let _activity = connection
+        .as_ref()
+        .map(|connection| connection.start_query(id));
+    db.begin_query(id, process_client.clone(), cancellation);
+    let logged = sql.trim_end();
+    EXECUTE_QUERY.write(
+        Level::Debug,
+        Some(&id),
+        format_args!("(from {peer})\n{}", KeepLines(logged)),
+    );
+    let started = Instant::now();
+    let parsed = coordinator_sql::parse(sql);
+    let statement = parsed
+        .as_ref()
+        .ok()
+        .and_then(|ast| ast.statements.first().map(coordinator_sql::query_kind))
+        .unwrap_or("Unknown");
+    let outcome = match parsed {
+        Ok(ast) if ast.statements.len() == 1 => {
+            if !*local_only && let Some(nodes) = nodes.as_ref() {
+                let mut local_exec = ConnectionLocalExecutor::new(db);
+                nodes.execute_query_with_params(&mut local_exec, sql, params, settings)
+            } else {
+                db.query_with_query_params(sql, params, settings)
+            }
+        }
+        Ok(_) => Err(Error::new(
+            ErrorCode::SyntaxError,
+            "Multi-statements are not allowed",
+        )),
+        Err(error) => Err(error),
+    }
+    .and_then(|result| {
+        let rows = result.rows.len();
+        result_response_with_limit(&result, max_message_size).map(|payload| (payload, rows))
+    });
+    let elapsed = started.elapsed();
+    let (success, error_code) = match &outcome {
+        Ok(_) => (true, None),
+        Err(error) => (false, Some(error.error_code())),
+    };
+    crate::audit::query(
+        "native", user, peer, id, statement, success, error_code, elapsed,
+    );
+    match outcome {
+        Ok((payload, rows)) => {
+            EXECUTE_QUERY.write(
+                Level::Debug,
+                Some(&id),
+                format_args!("Query finished: {} (from {peer})", summary(rows, elapsed)),
+            );
+            payload
+        }
+        Err(error) => reject(&error, max_message_size, |line| {
+            EXECUTE_QUERY.write(
+                Level::Error,
+                Some(&id),
+                format_args!(
+                    "{} (from {peer}) (in query: {}) (elapsed: {:.3} sec)",
+                    OneLine(line),
+                    OneLine(logged),
+                    elapsed.as_secs_f64()
+                ),
+            );
+        }),
+    }
+}
+
+fn run_execute_prepared(
+    peer: &str,
+    client: &mut ClientSession,
+    name: &str,
+    params: &coordinator::QueryParams,
+    max_message_size: usize,
+    _permit: &Permit,
+) -> Vec<u8> {
+    let cancellation = QueryCancellation::default();
+    let ClientSession {
+        db,
+        nodes,
+        local_only,
+        connection,
+        process_client,
+        error_query,
+        user,
+        ..
+    } = client;
+    let id = QueryId::random();
+    *error_query = Some(ErrorQueryContext::enter(id.to_string()));
+    let _activity = connection
+        .as_ref()
+        .map(|connection| connection.start_query(id));
+    db.begin_query(id, process_client.clone(), cancellation);
+    let logged = format!("EXECUTE {name}");
+    EXECUTE_QUERY.write(
+        Level::Debug,
+        Some(&id),
+        format_args!("(from {peer})\n{logged}"),
+    );
+    let started = Instant::now();
+    let outcome = if !*local_only && let Some(nodes) = nodes.as_ref() {
+        let mut local_exec = ConnectionLocalExecutor::new(db);
+        nodes.execute_prepared_with_params(&mut local_exec, name, params, &[])
+    } else {
+        db.execute_prepared_params(name, params)
+    }
+    .and_then(|result| {
+        let rows = result.rows.len();
+        result_response_with_limit(&result, max_message_size).map(|payload| (payload, rows))
+    });
+    let elapsed = started.elapsed();
+    let (success, error_code) = match &outcome {
+        Ok(_) => (true, None),
+        Err(error) => (false, Some(error.error_code())),
+    };
+    crate::audit::query(
+        "native", user, peer, id, "Execute", success, error_code, elapsed,
+    );
+    match outcome {
+        Ok((payload, rows)) => {
+            EXECUTE_QUERY.write(
+                Level::Debug,
+                Some(&id),
+                format_args!("Query finished: {} (from {peer})", summary(rows, elapsed)),
+            );
+            payload
+        }
+        Err(error) => reject(&error, max_message_size, |line| {
+            EXECUTE_QUERY.write(
+                Level::Error,
+                Some(&id),
+                format_args!(
+                    "{} (from {peer}) (in query: {}) (elapsed: {:.3} sec)",
+                    OneLine(line),
+                    OneLine(&logged),
                     elapsed.as_secs_f64()
                 ),
             );

@@ -154,11 +154,10 @@ pub(crate) fn restore(
     Ok(())
 }
 
+type OpenedStore = (Arc<DatabaseDir>, Vec<Arc<DatabaseDir>>, Arc<dyn FileStore>);
+
 /** Open one locked database directory and its configured disk registry. */
-fn open_store(
-    database: &Path,
-    storage: &StorageConfig,
-) -> CliResult<(Arc<DatabaseDir>, Vec<Arc<DatabaseDir>>, Arc<dyn FileStore>)> {
+fn open_store(database: &Path, storage: &StorageConfig) -> CliResult<OpenedStore> {
     storage.validate()?;
     let owner = Arc::new(DatabaseDir::open(database)?);
     let mut additional = std::collections::BTreeMap::new();

@@ -138,7 +138,7 @@ pub(crate) fn recursive_operator_error(name: &str, op: CompoundOp) -> Error {
         ErrorCode::UnsupportedFeature,
         format!(
             "the recursive common table expression \"{name}\" joins its selects with {}; \
-             only UNION ALL is supported",
+             only UNION ALL and UNION DISTINCT are supported",
             op_name(op)
         ),
     )
@@ -355,8 +355,8 @@ fn register_cte(ctx: &mut PlanCtx, cte: &Cte, recursive: bool) -> Result<()> {
     let mut forbidden = None;
     if recursive {
         match recursion_shape(&cte.select) {
-            RecursionShape::UnionAll(operands) => {
-                if register_recursive(ctx, cte, &columns, &operands)? {
+            RecursionShape::Union { distinct, operands } => {
+                if register_recursive(ctx, cte, &columns, &operands, distinct)? {
                     return Ok(());
                 }
             }
@@ -420,6 +420,14 @@ pub(crate) fn inline_single_use(plan: &mut Plan) {
     for subquery in &plan.subqueries {
         count_references(&subquery.plan, &mut references);
     }
+    // Triggers may execute multiple times across rows; mark any CTE referenced inside a
+    // trigger twice so it stays materialized rather than being single-use inlined.
+    for trig in &plan.triggers {
+        crate::compile::trigger::visit_trigger_actions(&trig.body, &mut |node| {
+            count_references(node, &mut references);
+            count_references(node, &mut references);
+        });
+    }
     let bodies = plan
         .ctes
         .iter()
@@ -464,17 +472,40 @@ fn count_references(node: &PlanNode, references: &mut [usize]) {
         | PlanNode::Distinct { input, .. }
         | PlanNode::Loop { input, .. }
         | PlanNode::Parallel { input } => count_references(input, references),
+        PlanNode::DistinctOn(d) => count_references(&d.input, references),
+        PlanNode::LimitBy(lb) => count_references(&lb.input, references),
+        PlanNode::Fill(fill) => count_references(&fill.input, references),
+        PlanNode::Unpivot(u) => count_references(&u.input, references),
         PlanNode::Aggregate(aggregate) => count_references(&aggregate.input, references),
         PlanNode::Window(window) => count_references(&window.input, references),
         PlanNode::Join(join) => {
             count_references(&join.left, references);
             count_references(&join.right, references);
         }
+        PlanNode::LateralJoin(lj) => {
+            count_references(&lj.left, references);
+            if let crate::LateralRight::Subquery(sub) = &lj.right {
+                count_references(sub, references);
+            }
+        }
         PlanNode::SetOp(set) => {
             count_references(&set.left, references);
             count_references(&set.right, references);
         }
-        PlanNode::Insert(insert) => count_references(&insert.source, references),
+        PlanNode::Insert(insert) => {
+            count_references(&insert.source, references);
+            for mv in &insert.mv_plans {
+                count_insert_references(&mv.insert, references);
+            }
+        }
+        PlanNode::Update(update) => count_references(&update.input, references),
+        PlanNode::Delete(delete) => count_references(&delete.input, references),
+        PlanNode::Merge(merge) => {
+            count_references(&merge.input, references);
+            for mv in &merge.mv_plans {
+                count_insert_references(&mv.insert, references);
+            }
+        }
         PlanNode::Explain { probes, .. } => {
             for probe in probes {
                 count_references(probe, references);
@@ -485,9 +516,17 @@ fn count_references(node: &PlanNode, references: &mut [usize]) {
         | PlanNode::SystemTableScan(_)
         | PlanNode::TableFunctionScan(_)
         | PlanNode::Input { .. }
+        | PlanNode::InsertedBatch { .. }
         | PlanNode::Values { .. }
         | PlanNode::SingleRow
         | PlanNode::RecursiveScan { .. } => {}
+    }
+}
+
+fn count_insert_references(insert: &crate::plan::Insert, references: &mut [usize]) {
+    count_references(&insert.source, references);
+    for mv in &insert.mv_plans {
+        count_insert_references(&mv.insert, references);
     }
 }
 
@@ -506,17 +545,40 @@ fn inline_references(node: &mut PlanNode, bodies: &[Option<PlanNode>]) {
         | PlanNode::Distinct { input, .. }
         | PlanNode::Loop { input, .. }
         | PlanNode::Parallel { input } => inline_references(input, bodies),
+        PlanNode::DistinctOn(d) => inline_references(&mut d.input, bodies),
+        PlanNode::LimitBy(lb) => inline_references(&mut lb.input, bodies),
+        PlanNode::Fill(fill) => inline_references(&mut fill.input, bodies),
+        PlanNode::Unpivot(u) => inline_references(&mut u.input, bodies),
         PlanNode::Aggregate(aggregate) => inline_references(&mut aggregate.input, bodies),
         PlanNode::Window(window) => inline_references(&mut window.input, bodies),
         PlanNode::Join(join) => {
             inline_references(&mut join.left, bodies);
             inline_references(&mut join.right, bodies);
         }
+        PlanNode::LateralJoin(lj) => {
+            inline_references(&mut lj.left, bodies);
+            if let crate::LateralRight::Subquery(sub) = &mut lj.right {
+                inline_references(sub, bodies);
+            }
+        }
         PlanNode::SetOp(set) => {
             inline_references(&mut set.left, bodies);
             inline_references(&mut set.right, bodies);
         }
-        PlanNode::Insert(insert) => inline_references(&mut insert.source, bodies),
+        PlanNode::Insert(insert) => {
+            inline_references(&mut insert.source, bodies);
+            for mv in &mut insert.mv_plans {
+                inline_insert_references(&mut mv.insert, bodies);
+            }
+        }
+        PlanNode::Update(update) => inline_references(&mut update.input, bodies),
+        PlanNode::Delete(delete) => inline_references(&mut delete.input, bodies),
+        PlanNode::Merge(merge) => {
+            inline_references(&mut merge.input, bodies);
+            for mv in &mut merge.mv_plans {
+                inline_insert_references(&mut mv.insert, bodies);
+            }
+        }
         PlanNode::Explain { probes, .. } => {
             for probe in probes {
                 inline_references(probe, bodies);
@@ -527,10 +589,18 @@ fn inline_references(node: &mut PlanNode, bodies: &[Option<PlanNode>]) {
         | PlanNode::SystemTableScan(_)
         | PlanNode::TableFunctionScan(_)
         | PlanNode::Input { .. }
+        | PlanNode::InsertedBatch { .. }
         | PlanNode::Values { .. }
         | PlanNode::SingleRow
         | PlanNode::CteScan { .. }
         | PlanNode::RecursiveScan { .. } => {}
+    }
+}
+
+fn inline_insert_references(insert: &mut crate::plan::Insert, bodies: &[Option<PlanNode>]) {
+    inline_references(&mut insert.source, bodies);
+    for mv in &mut insert.mv_plans {
+        inline_insert_references(&mut mv.insert, bodies);
     }
 }
 
@@ -575,6 +645,7 @@ fn register_recursive(
     cte: &Cte,
     columns: &[SynthCol],
     operands: &[&SelectBody],
+    distinct: bool,
 ) -> Result<bool> {
     let sp = ctx.savepoint();
     // The body's own `WITH` (`WITH RECURSIVE r AS (WITH c AS (…) SELECT … UNION ALL …)`)
@@ -601,6 +672,7 @@ fn register_recursive(
         column_count: columns.len(),
         seed,
         step,
+        distinct,
     });
     push_cte_entry(CteEntry::new(
         cte.name.clone(),
@@ -764,14 +836,17 @@ fn check_arm_width(name: &str, got: usize, want: usize) -> Result<()> {
 enum RecursionShape<'a> {
     /** One select, with no set operator: it cannot reference itself. */
     Single,
-    /** A compound whose root operator is this one, not `UNION ALL`. */
+    /** A compound whose root operator is neither `UNION ALL` nor `UNION DISTINCT`. */
     Other(CompoundOp),
-    /** The operands of the root `UNION ALL` chain, in source order (two or more). */
-    UnionAll(Vec<&'a SelectBody>),
+    /** The operands of the root `UNION ALL` or `UNION DISTINCT` chain, in source order. */
+    Union {
+        distinct: bool,
+        operands: Vec<&'a SelectBody>,
+    },
 }
 
 /**
- * The shape of `select`'s body for recursion. a `UNION ALL` chain is
+ * The shape of `select`'s body for recursion. A `UNION ALL` or `UNION DISTINCT` chain is
  * flattened through parentheses: `(a UNION ALL b) UNION ALL c` and
  * `a UNION ALL (b UNION ALL c)` both have the operands `a`, `b`, `c`. A parenthesized
  * query with its own `WITH` stays one operand, as its CTEs scope over it alone.
@@ -779,26 +854,23 @@ enum RecursionShape<'a> {
 fn recursion_shape(select: &Select) -> RecursionShape<'_> {
     match unparenthesize(&select.body) {
         root @ SelectBody::Compound {
-            op: CompoundOp::UnionAll,
+            op: root_op @ (CompoundOp::UnionAll | CompoundOp::UnionDistinct),
             ..
         } => {
+            let distinct = *root_op == CompoundOp::UnionDistinct;
             let mut operands = Vec::new();
             // Depth-first, left operand first, so the operands come in source order.
             let mut pending = vec![root];
             while let Some(node) = pending.pop() {
                 match unparenthesize(node) {
-                    SelectBody::Compound {
-                        op: CompoundOp::UnionAll,
-                        left,
-                        right,
-                    } => {
+                    SelectBody::Compound { op, left, right } if op == root_op => {
                         pending.push(right);
                         pending.push(left);
                     }
                     operand => operands.push(operand),
                 }
             }
-            RecursionShape::UnionAll(operands)
+            RecursionShape::Union { distinct, operands }
         }
         SelectBody::Compound { op, .. } => RecursionShape::Other(*op),
         _ => RecursionShape::Single,

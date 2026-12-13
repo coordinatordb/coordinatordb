@@ -1,26 +1,16 @@
 ---
 title: "UPDATE Statement"
-description: "Modify existing rows matching a predicate using lightweight UPDATE."
+description: "Change column values in existing rows that match a WHERE condition."
 language: en
 navigation:
-  group: "SQL Statements"
-  order: 70
   label: "UPDATE"
-related:
-  - ./delete.mdx
-  - ./change-table.mdx
-  - ../../storage/mutations.mdx
-  - ./kill-mutation.mdx
-  - ../constraints.mdx
 ---
 
 # UPDATE Statement
 
-The `UPDATE` statement modifies column values in existing rows that match a `WHERE` predicate. On `MergeColumns` tables, `UPDATE` writes lightweight sparse patches without rewriting untouched column files. On `Memory` tables, it updates blocks in place and enforces `UNIQUE` and `FOREIGN KEY` constraints.
+The `UPDATE` statement changes values in existing rows that match a `WHERE` condition. `WHERE` is required so you cannot overwrite an entire table by accident.
 
 ## Examples
-
-Create and populate a sample `items` table:
 
 ```sql
 CREATE TABLE items (
@@ -35,7 +25,7 @@ INSERT INTO items VALUES
     (3, 'sold', 200);
 ```
 
-Update a single column:
+Update one column:
 
 ```sql
 UPDATE items
@@ -43,51 +33,51 @@ SET status = 'active'
 WHERE id = 1;
 ```
 
-Update multiple columns in one statement:
+Update multiple columns at once:
 
 ```sql
 UPDATE items
 SET status = 'sale', price = price - 10
 WHERE status = 'new' AND price >= 40;
+
+SELECT id, status, price FROM items ORDER BY id;
+```
+
+::: sql-output
+| id | status | price |
+| ---: | --- | ---: |
+| 1 | active | 100 |
+| 2 | sale | 30 |
+| 3 | sold | 200 |
+:::
+
+Update rows by joining another table (`UPDATE ... FROM`), resetting defaults, and returning updated values:
+
+```sql
+UPDATE items AS i
+SET price = i.price - d.discount, status = DEFAULT
+FROM discounts AS d
+WHERE i.id = d.item_id
+RETURNING i.id, i.status, i.price;
 ```
 
 ## Syntax
 
 ```sql
-UPDATE [database.]table_name
-SET column1 = expr1 [, column2 = expr2, ...]
-WHERE predicate
-[SETTINGS setting_name = value [, ...]]
+[WITH [RECURSIVE] ...]
+UPDATE [database.]table_name [[AS] alias]
+SET col1 = { expr1 | DEFAULT } [, col2 = { expr2 | DEFAULT }, ...]
+[FROM from_item [, ...]]
+[WHERE condition]
+[RETURNING expr [[AS] alias] [, ...]]
+[SETTINGS setting_name = value [, ...]];
 ```
 
-| Clause | Requirement | Description |
-|---|---|---|
-| `[database.]table_name` | Required | Target `MergeColumns` or `Memory` table. Views cannot be updated. |
-| `SET col = expr [, ...]` | Required | One or more stored column assignments evaluated against each matching row. `ALIAS`, `REALIZED`, and sorting or primary key columns (as well as columns that a materialized key depends on) cannot be assigned. |
-| `WHERE predicate` | Required | Row filter. To update every row in a table, write `WHERE true`. |
-| `SETTINGS` | Optional | Per-statement query settings such as `max_query_memory` or `max_query_time`. |
+## Notes
 
-> Leading `WITH` CTE clauses are not supported on `UPDATE` (`SYNTAX_ERROR: UPDATE does not take WITH`).
-
-## Engine behavior
-
-### `MergeColumns`
-
-- Runs as a lightweight sparse-patch mutation (`LIGHTWEIGHT UPDATE`) rather than rewriting full column files for the entire part.
-- Waits synchronously until every affected active part receives its patch, so a subsequent `SELECT` immediately sees the updated values.
-- Background merges (or `OPTIMIZE TABLE ... FINAL`) later fold sparse patches into rewritten parts.
-- Existing concurrent readers keep their pinned snapshot and do not see in-flight changes.
-- Progress and history appear in `system.table_changes`.
-
-### `Memory`
-
-- Applies row updates synchronously before returning and appends the physical delta to the table's persistence journal (`memory.bin`).
-- Enforces `UNIQUE` and `FOREIGN KEY` constraints, including `ON UPDATE` referential actions (`NO ACTION`, `RESTRICT`, `CASCADE`, `SET NULL`, `SET DEFAULT`), atomically before publishing changes. `UPDATE` does not evaluate `CHECK` constraints.
-
-## `UPDATE` vs. `CHANGE TABLE ... UPDATE`
-
-| Aspect | `UPDATE ... SET ... WHERE ...` | `CHANGE TABLE ... UPDATE ... WHERE ...` |
-|---|---|---|
-| `MergeColumns` mechanism | Writes lightweight sparse patches | Rewrites affected column files in every part (unless `LIGHTWEIGHT UPDATE` is specified) |
-| Wait behavior | Always waits synchronously before returning | Controlled by `wait_for_mutations` (default `0`, asynchronous) |
-| Combine with other commands | Single update only | Can batch multiple `UPDATE` / `DELETE` commands in one mutation |
+- `WHERE` is required by default so you cannot overwrite an entire table by accident. To run an unfiltered `UPDATE` without `WHERE`, either write `WHERE true` or explicitly enable `SET allow_unfiltered_mutations = 1` (or append `SETTINGS allow_unfiltered_mutations = 1`).
+- All `SET` expressions are evaluated against the pre-update row, so column swaps (`SET a = b, b = a`) work deterministically.
+- `CHECK`, `UNIQUE`, and `FOREIGN KEY` [constraints](../constraints.mdx) are enforced on updated rows; any violation rolls back the entire statement atomically.
+- Generated columns (`REALIZED`, `ALIAS`) cannot be assigned directly (`REALIZED` columns are recomputed automatically when their inputs change), and views cannot be updated.
+- On `MergeColumns` tables, updating non-key columns writes sparse column patches; updating a sorting-key column is supported via atomic delete + append. On `Memory` tables, rows are updated in place with full MVCC transaction and savepoint support.
+- Cross-shard `UPDATE` with `FROM`, `WITH`, alias, or `RETURNING` on distributed tables is rejected with `UNSUPPORTED_FEATURE`.

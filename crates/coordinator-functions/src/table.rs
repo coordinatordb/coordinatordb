@@ -199,6 +199,7 @@ impl TableFunctionColumn {
 
 /** The non-scalar argument forms preserved by the SQL parser and FROM binder. */
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum TableFunctionArgumentKind {
     Expression,
     Query(coordinator_sql::Select),
@@ -236,6 +237,7 @@ impl TableFunctionArgument {
 
 /** A source that needs the planner's query/catalog services rather than only a native cursor. */
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum TableFunctionSourceSpec {
     Stream(std::sync::Arc<dyn TableFunctionSource>),
     Query {
@@ -448,6 +450,11 @@ pub trait TableFunctionSource: std::fmt::Debug + Send + Sync {
 pub trait TableFunctionMorsels: std::fmt::Debug + Send + Sync {
     /** The number of ranges; an unbounded source returns `usize::MAX`. */
     fn len(&self) -> usize;
+
+    /** Whether the source has zero ranges. */
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 
     /** The exact or approximate total row count used for query progress. */
     fn total_rows(&self) -> Option<u64> {

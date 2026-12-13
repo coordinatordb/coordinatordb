@@ -292,6 +292,7 @@ fn parse_file(name: &str, bytes: &[u8]) -> Result<(u64, Vec<String>, String)> {
  *
  * `IO_ERROR` from the file store; nothing is left under the file's name then.
  */
+#[allow(clippy::too_many_arguments)]
 pub fn write_file(
     files: &dyn FileStore,
     table_id: u128,

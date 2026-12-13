@@ -598,6 +598,7 @@ mod tests {
                 table_id: 77,
                 clause: None,
                 sorting_key: None,
+                sample_key: None,
                 key_error: None,
                 skipping_indexes: Vec::new(),
                 projections: None,

@@ -16,8 +16,9 @@ use crate::protocol::{
 };
 use crate::tls::ClientStream;
 use coordinator::{
-    BootstrapCatalogExport, BootstrapTableInfo, Error, ErrorCode, ReplicationAdmin,
-    ReplicationBootstrapMode, ReplicationSource, ServerContext, SystemReplicationStatus,
+    BootstrapCatalogExport, BootstrapSequenceInfo, BootstrapTableInfo, Error, ErrorCode,
+    ReplicationAdmin, ReplicationBootstrapMode, ReplicationSource, ServerContext,
+    SystemReplicationStatus,
 };
 use coordinator_cluster::{
     AckLevel, ClusterConfig, NodeAuth, NodeEndpoint, NodeRoleKind, OnSyncTimeout,
@@ -524,15 +525,35 @@ impl ReplicationService {
                 for func_sql in &catalog.functions {
                     self.context.apply_replicated_ddl("default", func_sql)?;
                 }
+                for seq in &catalog.sequences {
+                    if !seq.owned {
+                        self.context
+                            .apply_replicated_ddl(&seq.db, &seq.create_sql)?;
+                    }
+                }
                 for table in &catalog.tables {
                     self.context
                         .apply_replicated_ddl(&table.db, &table.create_sql)?;
+                }
+                for seq in &catalog.sequences {
+                    self.context.apply_replicated_sequence_advance(
+                        &seq.db,
+                        seq.sequence_id,
+                        seq.last_value,
+                        seq.is_called,
+                    )?;
                 }
                 for (db, view_sql) in &catalog.views {
                     self.context.apply_replicated_ddl(db, view_sql)?;
                 }
                 for (db, dict_sql) in &catalog.dictionaries {
                     self.context.apply_replicated_ddl(db, dict_sql)?;
+                }
+                for (db, trig_sql) in &catalog.triggers {
+                    self.context.apply_replicated_ddl(db, trig_sql)?;
+                }
+                for (db, proc_sql) in &catalog.procedures {
+                    self.context.apply_replicated_ddl(db, proc_sql)?;
                 }
 
                 session.in_flight_bootstrap = Some(InFlightBootstrap {
@@ -684,6 +705,17 @@ impl ReplicationService {
                 .context
                 .apply_replicated_memory_group(frames)
                 .map(|_| ()),
+            ReplicationEntry::SequenceAdvance {
+                db,
+                sequence_id,
+                last_value,
+                is_called,
+            } => self.context.apply_replicated_sequence_advance(
+                db,
+                *sequence_id,
+                *last_value,
+                *is_called,
+            ),
         }
     }
 
@@ -1728,6 +1760,18 @@ fn encode_bootstrap_catalog(export: &BootstrapCatalogExport) -> Vec<u8> {
     }
     put_pair_list(&mut out, &export.views);
     put_pair_list(&mut out, &export.dictionaries);
+    out.extend_from_slice(&(export.sequences.len() as u32).to_be_bytes());
+    for s in &export.sequences {
+        put_len_str(&mut out, &s.db);
+        put_len_str(&mut out, &s.name);
+        out.extend_from_slice(&s.sequence_id.to_be_bytes());
+        out.push(u8::from(s.owned));
+        put_len_str(&mut out, &s.create_sql);
+        out.extend_from_slice(&s.last_value.to_be_bytes());
+        out.push(u8::from(s.is_called));
+    }
+    put_pair_list(&mut out, &export.triggers);
+    put_pair_list(&mut out, &export.procedures);
     out
 }
 
@@ -1752,6 +1796,41 @@ fn decode_bootstrap_catalog(mut input: &[u8]) -> Result<BootstrapCatalogExport, 
     }
     let views = take_pair_list(&mut input)?;
     let dictionaries = take_pair_list(&mut input)?;
+    let sequences = if input.is_empty() {
+        Vec::new()
+    } else {
+        let seq_count = take_u32(&mut input)? as usize;
+        let mut seqs = Vec::with_capacity(seq_count.min(4096));
+        for _ in 0..seq_count {
+            let db = take_len_str(&mut input)?;
+            let name = take_len_str(&mut input)?;
+            let sequence_id = take_u128(&mut input)?;
+            let owned = take_exact(&mut input, 1)?[0] != 0;
+            let create_sql = take_len_str(&mut input)?;
+            let last_value = i128::from_be_bytes(take_exact(&mut input, 16)?.try_into().unwrap());
+            let is_called = take_exact(&mut input, 1)?[0] != 0;
+            seqs.push(BootstrapSequenceInfo {
+                db,
+                name,
+                sequence_id,
+                owned,
+                create_sql,
+                last_value,
+                is_called,
+            });
+        }
+        seqs
+    };
+    let triggers = if input.is_empty() {
+        Vec::new()
+    } else {
+        take_pair_list(&mut input)?
+    };
+    let procedures = if input.is_empty() {
+        Vec::new()
+    } else {
+        take_pair_list(&mut input)?
+    };
     if !input.is_empty() {
         return Err(Error::new(
             ErrorCode::FormatError,
@@ -1761,9 +1840,12 @@ fn decode_bootstrap_catalog(mut input: &[u8]) -> Result<BootstrapCatalogExport, 
     Ok(BootstrapCatalogExport {
         databases,
         functions,
+        sequences,
         tables,
         views,
         dictionaries,
+        triggers,
+        procedures,
     })
 }
 

@@ -1,58 +1,47 @@
 ---
 title: "Geometry Types"
-description: "Store spatial domains including Point, Ring, LineString, MultiLineString, Polygon, MultiPolygon, MultiPoint, and Geometry."
+description: "Store 2D points, lines, rings, and polygons with built-in Geometry types."
 language: en
 navigation:
-  group: "SQL Data Types"
-  order: 125
   label: "Geometry"
-related:
-  - ./tuple.mdx
-  - ./array.mdx
-  - ./variant.mdx
-  - ../expressions/subcolumns.mdx
 ---
 
 # Geometry Types
 
-CoordinatorDB defines eight spatial domain types for 2D planar coordinates and geographic shapes. Each geometry type wraps a native `Tuple`, `Array`, or `Variant` storage type, so spatial columns keep columnar compression and tuple or array subcolumn access.
+CoordinatorDB has eight built-in geometry types for 2D points and shapes.
 
-## Geometry type hierarchy
-
-| Canonical Type | Underlying Storage Type | Default Value | Description |
+| Type | Stored As | Default Value | Description |
 | --- | --- | --- | --- |
-| `Point` | `Tuple(Float64, Float64)` | `(0.0, 0.0)` | A single 2D coordinate `(x, y)` or `(lon, lat)`. |
-| `Ring` | `Array(Point)` | `[]` | A closed simple linear ring of points. |
-| `LineString` | `Array(Point)` | `[]` | An open polyline of points. |
+| `Point` | `Tuple(Float64, Float64)` | `(0, 0)` | A single `(x, y)` or `(lon, lat)` coordinate. |
+| `Ring` | `Array(Point)` | `[]` | A closed ring of points. |
+| `LineString` | `Array(Point)` | `[]` | An open line of points. |
 | `MultiPoint` | `Array(Point)` | `[]` | A collection of points. |
-| `MultiLineString` | `Array(LineString)` | `[]` | A collection of polylines. |
-| `Polygon` | `Array(Ring)` | `[]` | A polygon: first ring is the outer boundary, remaining rings are holes. |
+| `MultiLineString` | `Array(LineString)` | `[]` | A collection of lines. |
+| `Polygon` | `Array(Ring)` | `[]` | An outer ring, optionally followed by hole rings. |
 | `MultiPolygon` | `Array(Polygon)` | `[]` | A collection of polygons. |
-| `Geometry` | `Variant(LineString, MultiLineString, MultiPolygon, Point, Polygon, Ring, MultiPoint)` | `NULL` | Heterogeneous spatial union holding any of the seven concrete geometry types above, or `NULL`. |
+| `Geometry` | `Variant(...)` of all 7 types | `NULL` | Holds any of the seven shape types above, or `NULL`. |
 
-All eight names are case-sensitive and take no arguments (`GEOMETRY` in all caps is also accepted as a case-sensitive alias for `Geometry`).
+All eight type names are case-sensitive (`GEOMETRY` in all caps is also accepted).
 
 ## Examples
 
-### Storing points, polygons, and heterogeneous geometries
+Store points and polygons directly as tuples and nested arrays:
 
 ```sql
 CREATE TABLE places (
     name String,
     location Point,
     area Polygon
-) ORDER BY name;
+);
 
 INSERT INTO places VALUES
     ('Park', (13.4, 52.5), [[(0, 0), (1, 0), (1, 1), (0, 0)]]);
-```
 
-```sql
 SELECT
     name,
     location.1 AS lon,
     location.2 AS lat,
-    area.size0 AS rings
+    length(area) AS rings
 FROM places;
 ```
 
@@ -62,7 +51,7 @@ FROM places;
 | Park | 13.4 | 52.5 | 1 |
 :::
 
-Cast any concrete geometry value to `Geometry` to store mixed shapes in one column:
+Cast a specific shape to `Geometry` to store mixed shapes in one column:
 
 ```sql
 SELECT CAST(CAST((13.4, 52.5) AS Point) AS Geometry) AS shape;
@@ -74,16 +63,11 @@ SELECT CAST(CAST((13.4, 52.5) AS Point) AS Geometry) AS shape;
 | `(13.4,52.5)` |
 :::
 
-### Subcolumn access
+## Notes
 
-Because geometry domains delegate to their underlying storage types:
+- Geometry columns cannot be wrapped in `Nullable(...)`. `Geometry` already allows `NULL`, and array-based shapes use `[]` when empty.
+- `Geometry` columns cannot be used in `PRIMARY KEY`, `UNIQUE`, or index keys.
 
-- `pt.1` and `pt.2` return the `Float64` coordinates of a `Point`.
-- `ring.size0` returns the number of vertices (`UInt64`), and `ring.1` returns `Array(Float64)` of all `x` coordinates.
-- `poly.size0` returns the number of rings (`UInt64`), and `poly.size1` returns the vertex count of each ring (`Array(UInt64)`).
+## Functions
 
-## Rules and caveats
-
-- `Geometry` already holds `NULL` natively as a `Variant` domain, so `Nullable(Geometry)` is forbidden. Array-based geometry types (`Ring`, `LineString`, `MultiLineString`, `Polygon`, `MultiPolygon`, `MultiPoint`) cannot be placed inside `Nullable(...)`; empty arrays `[]` represent absence. `Nullable(Point)` is also rejected for table columns and cast targets because `Point` is backed by `Tuple(Float64, Float64)`.
-- `Geometry` cannot appear in `PRIMARY KEY`, `UNIQUE`, or index keys (`ILLEGAL_TYPE_OF_ARGUMENT`).
-- In expressions and casts, concrete geometry domains behave like their underlying tuple or array types (so you can cast `Tuple(Float64, Float64)` to `Point`, or compare `Point` with a 2-element float tuple). `Geometry` preserves its fixed 7-member discriminator order (`LineString`, `MultiLineString`, `MultiPolygon`, `Point`, `Polygon`, `Ring`, `MultiPoint`).
+See [Geospatial Functions](../functions/geospatial.mdx) for distances, areas, WKT/GeoJSON parsing, and H3 indexing.

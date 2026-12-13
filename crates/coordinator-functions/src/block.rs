@@ -1241,18 +1241,26 @@ mod tests {
 
         // to_date and year on Nullable(DateTime('Asia/Tokyo')) preserve timezone and NULL.
         assert_eq!(
-            eval_block("to_date", &[ArgType::column(&dt_tokyo)], &[dt_col.clone()]),
+            eval_block(
+                "to_date",
+                &[ArgType::column(&dt_tokyo)],
+                std::slice::from_ref(&dt_col)
+            ),
             vec![Value::UInt64(19_726), Value::Null]
         );
         assert_eq!(
-            eval_block("year", &[ArgType::column(&dt_tokyo)], &[dt_col.clone()]),
+            eval_block(
+                "year",
+                &[ArgType::column(&dt_tokyo)],
+                std::slice::from_ref(&dt_col)
+            ),
             vec![Value::UInt64(2024), Value::Null]
         );
         assert_eq!(
             eval_block(
                 "day_of_month",
                 &[ArgType::column(&dt_tokyo)],
-                &[dt_col.clone()]
+                std::slice::from_ref(&dt_col)
             ),
             vec![Value::UInt64(4), Value::Null]
         );

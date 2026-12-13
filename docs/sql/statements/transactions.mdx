@@ -1,91 +1,103 @@
 ---
-title: "Transactions"
-description: "Multi-statement ACID transactions with MVCC Snapshot Isolation, savepoints, and transactional DDL."
+title: "Transaction Management"
+description: "Group statements atomically with BEGIN, COMMIT, ROLLBACK, and SAVEPOINT."
 language: en
 navigation:
-  group: "SQL Statements"
-  order: 89
   label: "Transactions"
-related:
-  - ../dialect/transactions.mdx
-  - ../system-tables/transactions.mdx
-  - ../../operations/error-codes.mdx
 ---
 
-# Transactions
+# Transaction Management
 
-CoordinatorDB supports multi-statement ACID transactions across `MergeColumns`, `Memory`, and catalog DDL (`AtomicCatalog`) using MVCC Snapshot Isolation with First-Committer-Wins conflict detection.
+Transactions group multiple SQL statements so that either all of them succeed together or none of them take effect. CoordinatorDB supports multi-statement ACID transactions across `MergeColumns` tables, `Memory` tables, and DDL (`CREATE`, `CHANGE`, `DROP`).
 
 ## Syntax
 
 ```sql
-BEGIN [TRANSACTION] [READ WRITE | READ ONLY]
-START TRANSACTION [READ WRITE | READ ONLY]
+BEGIN [TRANSACTION] [READ WRITE | READ ONLY];
+START TRANSACTION [READ WRITE | READ ONLY];
 
-COMMIT [TRANSACTION]
-ROLLBACK [TRANSACTION]
+COMMIT [TRANSACTION];
+ROLLBACK [TRANSACTION];
 
-SAVEPOINT savepoint_name
-ROLLBACK [TRANSACTION] TO [SAVEPOINT] savepoint_name
-RELEASE [SAVEPOINT] savepoint_name
+SAVEPOINT name;
+ROLLBACK [TRANSACTION] TO [SAVEPOINT] name;
+RELEASE [SAVEPOINT] name;
 
-SET TRANSACTION { READ WRITE | READ ONLY }
+SET TRANSACTION { READ WRITE | READ ONLY };
 ```
 
 ## Examples
 
-### Atomic multi-table transfer
+```sql
+CREATE TABLE accounts (id UInt64, balance Int64) ENGINE = Memory;
+INSERT INTO accounts VALUES (1, 500), (2, 100);
+CREATE TABLE ledger (from_id UInt64, to_id UInt64, amount Int64) ORDER BY from_id;
+CREATE TABLE events (id UInt64, msg String) ORDER BY id;
+```
+
+### Atomic Multi-Table Update
 
 ```sql
 BEGIN;
 UPDATE accounts SET balance = balance - 100 WHERE id = 1;
 UPDATE accounts SET balance = balance + 100 WHERE id = 2;
-INSERT INTO ledger VALUES (1, 2, 100);
+INSERT INTO ledger SELECT 1, 2, 100;
 COMMIT;
+
+SELECT id, balance FROM accounts ORDER BY id;
 ```
 
-### Savepoints and error recovery
+::: sql-output
+| id | balance |
+| ---: | ---: |
+| 1 | 400 |
+| 2 | 200 |
+:::
+
+### Savepoints
+
+Use `SAVEPOINT` and `ROLLBACK TO SAVEPOINT` to undo part of a transaction without aborting the whole block:
 
 ```sql
 BEGIN;
-INSERT INTO events VALUES (1, 'started');
+INSERT INTO events SELECT 1, 'started';
 SAVEPOINT before_optional;
-INSERT INTO missing_table VALUES (99); -- fails and moves transaction to Aborted state
-ROLLBACK TO SAVEPOINT before_optional; -- recovers back to Active state
-INSERT INTO events VALUES (2, 'finished');
+INSERT INTO events SELECT 99, 'discarded';
+ROLLBACK TO SAVEPOINT before_optional;
+INSERT INTO events SELECT 2, 'finished';
 RELEASE SAVEPOINT before_optional;
 COMMIT;
+
+SELECT id, msg FROM events ORDER BY id;
 ```
 
-### Transactional DDL
+::: sql-output
+| id | msg |
+| ---: | --- |
+| 1 | started |
+| 2 | finished |
+:::
+
+### Consistent Snapshot Reads
+
+Run multiple queries against the exact same point-in-time snapshot:
 
 ```sql
 BEGIN;
-CREATE TABLE staging (id Int64, name String) ENGINE = MergeColumns ORDER BY id;
-INSERT INTO staging VALUES (1, 'alpha'), (2, 'beta');
-RENAME TABLE staging TO production;
+SELECT count() AS transfers, sum(amount) AS total FROM ledger;
 COMMIT;
 ```
 
-### Read-only snapshot
+::: sql-output
+| transfers | total |
+| ---: | ---: |
+| 1 | 100 |
+:::
 
-```sql
-BEGIN READ ONLY;
-SELECT count() FROM orders;
-SELECT sum(amount) FROM orders;
-COMMIT;
-```
+## Notes
 
-## Semantics
-
-- **Snapshot Isolation & Read-Your-Own-Writes:** `BEGIN` pins a consistent MVCC snapshot across all engines and the catalog. Readers never block writers and writers never block readers. Every uncommitted `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, and DDL statement is immediately visible inside the same transaction and invisible to other sessions until `COMMIT`.
-- **First-Committer-Wins:** If two concurrent transactions modify the same row, violate a `FOREIGN KEY` reference across concurrent commits (write skew), or race with concurrent DDL on a touched table, the first committer succeeds and the second fails at `COMMIT` with `TRANSACTION_CONFLICT` (code `1110`, HTTP `409 Conflict`) and rolls back automatically. Disjoint row updates in the same `MergeColumns` part rebase automatically without conflict.
-- **Aborted State:** Any execution error inside a transaction moves it to `aborted`. While aborted, only `ROLLBACK` or `ROLLBACK TO SAVEPOINT <name>` is accepted; all other statements fail with `INVALID_TRANSACTION_STATE` (`1014`).
-- **Savepoints:** `SAVEPOINT name` snapshots catalog metadata, temporary tables, active database, session settings, and storage overlays. `ROLLBACK TO SAVEPOINT name` rewinds state while keeping `name` active for repeated rollbacks. Referencing a missing savepoint returns `UNKNOWN_SAVEPOINT` (`1111`).
-- **Crash Safety:** Multi-engine and DDL commits are anchored on a single CRC32C-verified commit log (`tx_commit.log`) inside `system-head.cdb`. If the process crashes mid-commit, startup recovery deterministically rolls forward committed intents or cleans up uncommitted ones.
-- **Disallowed Maintenance Commands:** Background maintenance commands (`OPTIMIZE TABLE`, `SYSTEM ...`, `KILL MUTATION`, and `CHANGE TABLE ... REALIZE *` / `CLEAR INDEX`) cannot run inside an open transaction and fail with `INVALID_TRANSACTION_STATE`.
-- **Session & Transport Boundaries:**
-  - Native TCP, CLI, Playground, and embedded Rust `Connection` support interactive multi-request transactions and auto-rollback on disconnect or drop.
-  - Stateless HTTP supports a complete transaction inside a single `POST` request (`BEGIN; ...; COMMIT;`). A bare `BEGIN` or uncommitted HTTP transaction is rolled back automatically and rejected with `INVALID_TRANSACTION_STATE`.
-  - Distributed multi-shard clusters (`<cluster><nodes>` with remote shards) reject `BEGIN` with `UNSUPPORTED_FEATURE`. Single-node servers and primary-to-replica replication support transactions fully.
-- **Observability:** Inspect active transactions live via [`system.transactions`](../system-tables/transactions.mdx).
+- **Snapshot Isolation**: `BEGIN` pins a consistent snapshot so readers never block writers and writers never block readers. Your own uncommitted changes are visible inside the same transaction and hidden from other sessions until `COMMIT`.
+- **Conflict detection**: if two transactions change the same row concurrently, the first to commit wins and the second fails with `TRANSACTION_CONFLICT` and rolls back automatically.
+- **Disconnects**: if a client disconnects before `COMMIT`, the transaction rolls back automatically.
+- **HTTP**: over stateless HTTP, a full transaction (`BEGIN; ...; COMMIT;`) must finish inside one `POST` request.
+- Maintenance commands (`OPTIMIZE TABLE`, `SYSTEM ...`, `KILL MUTATION`, `REALIZE ...`) cannot run inside an open transaction.

@@ -24,6 +24,8 @@ mod block;
 mod builtin;
 mod datetime;
 mod documentation;
+mod geo;
+mod grouping;
 mod json;
 mod locale_key;
 mod names;
@@ -40,8 +42,13 @@ mod value_text;
 
 pub use agg::combinator::aggregate_base;
 pub use agg::state_check::StateCheck;
+pub use agg::user_aggregate::{
+    SqlUserAggregateFunction, SqlUserAggregateKernel, SqlUserAggregateSpec,
+};
+pub use grouping::GroupingLookup;
 pub use locale_key::LocaleSortKey;
 pub use registry::{Arity, FunctionRegistry, aggregate_modifiers};
+pub use scalar::sequence::bind_sequence_u64;
 pub use table::{
     BoundTableFunction, DefaultTableFunctionBindContext, NativeInputDecoder, StatementCheck,
     TableFunction, TableFunctionArgument, TableFunctionArgumentKind, TableFunctionBindContext,

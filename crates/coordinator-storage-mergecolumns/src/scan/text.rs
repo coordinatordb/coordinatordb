@@ -320,13 +320,15 @@ impl ScanMorsels for TextMorsels {
             current: None,
             emitted_row: None,
             sorted: None,
+            include_row_locator: false,
+            part_indices: std::collections::HashMap::new(),
         }))
     }
 }
 
 fn score_reservation(scores: &[(u64, f64)], memory: &MemoryTracker) -> Result<Reservation> {
     let mut held = Reservation::batched(memory);
-    held.grow((scores.len() * size_of::<(u64, f64)>()) as u64)?;
+    held.grow(std::mem::size_of_val(scores) as u64)?;
     Ok(held)
 }
 

@@ -1,0 +1,75 @@
+---
+title: "Building from Source"
+description: "Prerequisites and commands for building CoordinatorDB and running its test suite from source."
+language: en
+navigation:
+  label: "Building"
+---
+
+# Building from Source
+
+## Prerequisites
+
+- **Rust toolchain** supporting the **Rust 2024 edition** (`rustc` and `cargo`)
+- **Node.js and npm** (only needed to bundle the embedded browser Playground frontend)
+
+## Build the Release Binary
+
+On a fresh checkout, install the Playground frontend dependencies once, then run the build script:
+
+```bash
+npm --prefix crates/coordinator-playground/web ci
+./scripts/build.sh
+```
+
+This bundles the Playground assets and builds the release binary (with thin LTO) at:
+
+```text
+target/release/coordinator-db
+```
+
+Verify the build:
+
+```bash
+./target/release/coordinator-db --version
+```
+
+If you only want to rebuild the Rust binary without rebuilding Playground frontend assets:
+
+```bash
+cargo build --release -p coordinator-cli
+```
+
+## Running Tests
+
+Run tests across the entire workspace:
+
+```bash
+cargo test --workspace
+```
+
+Or test a single crate while iterating:
+
+```bash
+cargo test -p coordinator-sql
+cargo test -p coordinator-functions
+```
+
+## Git Hooks and Formatting
+
+Install the repository's pre-commit hooks (`rustfmt` and validation checks) once in a fresh clone:
+
+```bash
+make hooks
+```
+
+Run checks across all tracked files manually with:
+
+```bash
+make check
+```
+
+## See Also
+
+- [Architecture](./architecture.mdx)
+- [Benchmarks](./benchmarks.mdx)

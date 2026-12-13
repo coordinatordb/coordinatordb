@@ -274,8 +274,8 @@ impl LoadedVectorIndex {
                 ));
             }
             let mut ids = Vec::with_capacity(rows as usize);
-            for chunk in trailing.chunks_exact(8) {
-                let row = u64::from_le_bytes(chunk.try_into().expect("eight bytes"));
+            for &chunk in trailing.as_chunks::<8>().0 {
+                let row = u64::from_le_bytes(chunk);
                 if ids.last().is_some_and(|&last| row <= last) {
                     return Err(Error::format(
                         "duplicate or unordered row in vector index payload",

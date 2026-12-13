@@ -22,6 +22,7 @@ pub(crate) fn block_sort<'e>(
     input_types: &'e [DataType],
     keys: &'e [SortKey],
     retain: Option<usize>,
+    with_ties: bool,
     input: Box<dyn BlockCursor + 'e>,
 ) -> Box<dyn BlockCursor + 'e> {
     Box::new(ColumnSort {
@@ -29,6 +30,7 @@ pub(crate) fn block_sort<'e>(
         input_types,
         keys,
         retain,
+        with_ties,
         input: Some(input),
         arena: Vec::new(),
         winners: Vec::new(),
@@ -70,12 +72,15 @@ impl SortItem<'_> {
                 .unwrap_or(0)
     }
 
-    fn output_cmp(&self, other: &Self) -> Ordering {
-        let order = match (self.encoded, other.encoded) {
+    fn key_cmp(&self, other: &Self) -> Ordering {
+        match (self.encoded, other.encoded) {
             (Some(left), Some(right)) => left.cmp(&right),
             _ => compare_key_lists(&self.keys, &other.keys, self.sort_keys),
-        };
-        order.then(self.seq.cmp(&other.seq))
+        }
+    }
+
+    fn output_cmp(&self, other: &Self) -> Ordering {
+        self.key_cmp(other).then(self.seq.cmp(&other.seq))
     }
 }
 
@@ -96,25 +101,12 @@ impl PartialEq for SortItem<'_> {
 }
 impl Eq for SortItem<'_> {}
 
-/** Compare a candidate still resident in its key columns with a retained Top-N item. */
-fn candidate_cmp(
-    key_columns: &[coordinator_columns::Column],
-    row: usize,
-    sequence: u128,
-    retained: &SortItem<'_>,
-    sort_keys: &[SortKey],
-) -> Result<Ordering> {
-    Ok(
-        compare_column_block_keys(key_columns, row, &retained.keys, sort_keys)?
-            .then(sequence.cmp(&retained.seq)),
-    )
-}
-
 struct ColumnSort<'e> {
     env: Env<'e>,
     input_types: &'e [DataType],
     keys: &'e [SortKey],
     retain: Option<usize>,
+    with_ties: bool,
     input: Option<Box<dyn BlockCursor + 'e>>,
     arena: Vec<Block>,
     winners: Vec<SortItem<'e>>,
@@ -133,6 +125,7 @@ impl<'e> ColumnSort<'e> {
         let mut all = Vec::new();
         let mut top: Vec<SortItem<'e>> = Vec::new();
         let mut truncated = false;
+        let mut compact_threshold = self.retain.map_or(0, |r| r.saturating_mul(2));
         let mut sequence = 0u128;
         let bounded = self.retain.is_some();
         // Numeric keys have a fixed-width encoding even when every row is retained.
@@ -231,6 +224,7 @@ impl<'e> ColumnSort<'e> {
             let first_sequence = sequence;
             sequence += block.rows() as u128;
             let candidates = if let Some(retain) = self.retain
+                && !self.with_ties
                 && retain > 0
                 && block.rows() / 2 > retain
                 && (packed.is_some() || dense.is_some())
@@ -265,21 +259,32 @@ impl<'e> ColumnSort<'e> {
                     && top.len() >= retain
                 {
                     let last = &top[retain - 1];
-                    let ordering = match &dense {
-                        _ if packed.is_some() && last.encoded.is_some() => encoded_at(row)
-                            .cmp(&last.encoded)
-                            .then(sequence.cmp(&last.seq)),
+                    let key_ordering = match &dense {
+                        _ if packed.is_some() && last.encoded.is_some() => {
+                            encoded_at(row).cmp(&last.encoded)
+                        }
                         Some(slices) => {
                             compare_dense_block_keys(slices, row, &last.keys, self.keys)
-                                .map(|ordering| ordering.then(sequence.cmp(&last.seq)))
                                 .map(Ok)
                                 .unwrap_or_else(|| {
-                                    candidate_cmp(&key_columns, row, sequence, last, self.keys)
+                                    compare_column_block_keys(
+                                        &key_columns,
+                                        row,
+                                        &last.keys,
+                                        self.keys,
+                                    )
                                 })?
                         }
-                        None => candidate_cmp(&key_columns, row, sequence, last, self.keys)?,
+                        None => {
+                            compare_column_block_keys(&key_columns, row, &last.keys, self.keys)?
+                        }
                     };
-                    if ordering != Ordering::Less {
+                    let skip = if self.with_ties {
+                        key_ordering == Ordering::Greater
+                    } else {
+                        key_ordering.then(sequence.cmp(&last.seq)) != Ordering::Less
+                    };
+                    if skip {
                         continue;
                     }
                 }
@@ -312,10 +317,34 @@ impl<'e> ColumnSort<'e> {
                 held.shrink((block.rows() * size_of::<u32>()) as u64);
             }
             if let Some(retain) = self.retain {
-                if retain > 0 && top.len() >= retain.saturating_mul(2) {
+                if retain > 0 && top.len() >= compact_threshold {
                     top.select_nth_unstable_by(retain - 1, SortItem::output_cmp);
-                    for dropped in top.drain(retain..) {
-                        held.shrink(dropped.bytes());
+                    if self.with_ties {
+                        let pivot_encoded = top[retain - 1].encoded;
+                        let pivot_keys = top[retain - 1].keys.clone();
+                        let mut keep_end = retain;
+                        for idx in retain..top.len() {
+                            let tied = match (top[idx].encoded, pivot_encoded) {
+                                (Some(a), Some(b)) => a == b,
+                                _ => {
+                                    compare_key_lists(&top[idx].keys, &pivot_keys, self.keys)
+                                        == Ordering::Equal
+                                }
+                            };
+                            if tied {
+                                top.swap(keep_end, idx);
+                                keep_end += 1;
+                            }
+                        }
+                        for dropped in top.drain(keep_end..) {
+                            held.shrink(dropped.bytes());
+                        }
+                        compact_threshold =
+                            top.len().saturating_mul(2).max(retain.saturating_mul(2));
+                    } else {
+                        for dropped in top.drain(retain..) {
+                            held.shrink(dropped.bytes());
+                        }
                     }
                     truncated = true;
                     first_new = 0;
@@ -343,12 +372,32 @@ impl<'e> ColumnSort<'e> {
         if let Some(retain) = self.retain
             && winners.len() > retain
         {
-            winners.select_nth_unstable_by(retain, SortItem::output_cmp);
-            for dropped in winners.drain(retain..) {
-                held.shrink(dropped.bytes());
+            if self.with_ties {
+                winners.sort_unstable_by(SortItem::output_cmp);
+                let cut = if retain == 0 {
+                    0
+                } else {
+                    let mut idx = retain;
+                    while idx < winners.len()
+                        && winners[idx].key_cmp(&winners[retain - 1]) == Ordering::Equal
+                    {
+                        idx += 1;
+                    }
+                    idx
+                };
+                for dropped in winners.drain(cut..) {
+                    held.shrink(dropped.bytes());
+                }
+            } else {
+                winners.select_nth_unstable_by(retain, SortItem::output_cmp);
+                for dropped in winners.drain(retain..) {
+                    held.shrink(dropped.bytes());
+                }
+                winners.sort_unstable_by(SortItem::output_cmp);
             }
+        } else {
+            winners.sort_unstable_by(SortItem::output_cmp);
         }
-        winners.sort_unstable_by(SortItem::output_cmp);
         let schema =
             first_schema.unwrap_or_else(|| Arc::new(BlockSchema::new(self.input_types.to_vec())));
         held.settle();
@@ -439,10 +488,11 @@ impl BlockCursor for ColumnSort<'_> {
         if rt.query_settings().max_sort_memory > 0
             && let Some(mut input) = self.input.take()
         {
+            let spill_retain = if self.with_ties { None } else { self.retain };
             let mut buffer = SortBuffer::new(
                 self.keys,
                 self.input_types,
-                self.retain,
+                spill_retain,
                 rt.query_settings().max_sort_memory,
                 Some(rt.spill_manager()?),
                 rt.memory(),
@@ -464,7 +514,7 @@ impl BlockCursor for ColumnSort<'_> {
             self.merged = Some(SortedRuns::new(
                 rt,
                 buffer.finish().into_runs(self.keys, self.input_types),
-                self.retain.unwrap_or(usize::MAX),
+                spill_retain.unwrap_or(usize::MAX),
                 self.keys,
                 self.input_types,
             )?);

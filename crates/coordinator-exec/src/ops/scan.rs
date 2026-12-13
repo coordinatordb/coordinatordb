@@ -46,6 +46,7 @@ pub(crate) fn seq_scan<'a>(
     // Read only the physical columns required by the projection and ALIAS expressions.
     let request = ScanRequest {
         columns: generated.columns.as_deref(),
+        include_row_locator: node.include_row_locator,
         ..ScanRequest::default()
     };
     let ctx = env.storage.read(node.db)?;
@@ -451,6 +452,7 @@ impl SortingKeyScanCursor<'_> {
             null_maps: &self.node.null_maps,
             lengths: &self.node.lengths,
             probe_read_ahead: false,
+            include_row_locator: self.node.include_row_locator,
         };
         self.phase = Phase::Range(self.table.scan(self.ctx, &request)?);
         Ok(())

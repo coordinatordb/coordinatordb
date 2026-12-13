@@ -1,58 +1,38 @@
 ---
 title: "WITH Clause (CTEs)"
-description: "Define non-recursive, REALIZED, and RECURSIVE common table expressions in queries."
+description: "Break complex queries into named temporary steps with WITH and WITH RECURSIVE."
 language: en
 navigation:
-  group: "SQL Query Syntax"
-  order: 99
-  label: "WITH (CTEs)"
-related:
-  - ./setops.mdx
-  - ../expressions/subqueries.mdx
-  - ../statements/insert.mdx
-  - ../statements/create-view.mdx
+  label: "WITH"
 ---
 
 # WITH Clause (CTEs)
 
-The `WITH` clause defines one or more common table expressions (CTEs): named temporary queries scoped to a single `SELECT`, `INSERT`, subquery, or view definition. Later CTEs in the same `WITH` list can read earlier CTEs.
+The `WITH` clause defines one or more **common table expressions (CTEs)** — named temporary queries that exist only for the current `SELECT`, `INSERT`, or view. Later CTEs in the same `WITH` list can read from earlier ones.
 
 ## Syntax
 
 ```sql
 WITH [RECURSIVE]
-    cte_name [(col1, col2, ...)] AS [REALIZED] (select_stmt)
+    cte_name [(col1, col2, ...)] AS (select_stmt)
     [, ...]
-{ select_stmt | insert_stmt }
-```
-
-For a recursive CTE, the body joins an initial anchor query with one or more recursive steps using `UNION ALL`:
-
-```sql
-WITH RECURSIVE cte_name [(col1, col2, ...)] AS (
-    initial_select
-    UNION ALL
-    recursive_select
-    [UNION ALL ...]
-)
 SELECT ...
-```
-
-## Sample data
-
-The examples below reuse these `users` and `orders` tables:
-
-```sql
-CREATE TABLE users (id UInt64, name String, manager_id Nullable(UInt64)) ORDER BY id;
-CREATE TABLE orders (id UInt64, user_id UInt64, status String, amount Int64) ORDER BY id;
-
-INSERT INTO users VALUES (1, 'Alice', NULL), (2, 'Bob', 1), (3, 'Carol', 2);
-INSERT INTO orders VALUES (101, 2, 'paid', 120), (102, 2, 'paid', 80), (103, 3, 'refunded', 50);
 ```
 
 ## Examples
 
-### Basic CTEs and chaining
+```sql
+CREATE TABLE users (id UInt64, name String, manager_id Nullable(UInt64));
+CREATE TABLE orders (id UInt64, user_id UInt64, status String, amount Int64);
+
+INSERT INTO users VALUES (1, 'Alice', NULL), (2, 'Bob', 1), (3, 'Carol', 2);
+INSERT INTO orders VALUES
+    (101, 2, 'paid', 120),
+    (102, 2, 'paid', 80),
+    (103, 3, 'refunded', 50);
+```
+
+### Chaining CTEs
 
 ```sql
 WITH
@@ -73,52 +53,9 @@ INNER JOIN totals AS t ON u.id = t.user_id;
 | Bob | 200 |
 :::
 
-When an explicit column list `cte_name(col1, col2, ...)` is supplied, it renames the output columns of the CTE and must have the exact same column count as the CTE query (`COLUMN_COUNT_MISMATCH` otherwise).
-
-### `REALIZED` CTEs
-
-CoordinatorDB accepts `AS REALIZED` syntactically on CTE definitions, while the planner currently decides whether to <Tooltip headline="Materialize" tip="Compute a subquery or CTE once into an in-memory buffer and reuse its result across multiple references instead of re-evaluating it.">materialize</Tooltip> a CTE based on its reference count:
-
-```sql
-WITH big_orders AS REALIZED (
-    SELECT status, amount FROM orders WHERE amount >= 80
-)
-SELECT status, count() AS total
-FROM big_orders
-GROUP BY status;
-```
-
-::: sql-output
-| status | total |
-| --- | ---: |
-| paid | 2 |
-:::
-
-> `NOT REALIZED` is rejected with a syntax error.
-
 ### Recursive CTEs (`WITH RECURSIVE`)
 
-Under `WITH RECURSIVE`, a CTE can reference itself in the `SELECT` arms after its initial anchor query (in `FROM`, joins, or subqueries). Each round runs the recursive arm against the rows produced by the previous round until a round adds zero rows:
-
-```sql
--- Generate integers 1 through 3
-WITH RECURSIVE seq(n) AS (
-    SELECT 1
-    UNION ALL
-    SELECT n + 1 FROM seq WHERE n < 3
-)
-SELECT n FROM seq;
-```
-
-::: sql-output
-| n |
-| ---: |
-| 1 |
-| 2 |
-| 3 |
-:::
-
-Traversing a hierarchy with depth tracking:
+A recursive CTE references itself to walk trees, hierarchies, or generate sequences. Start with a base query, then join a recursive step with `UNION ALL` or `UNION DISTINCT`:
 
 ```sql
 WITH RECURSIVE org(id, name, depth) AS (
@@ -141,7 +78,7 @@ ORDER BY depth, name;
 | 3 | Carol | 2 |
 :::
 
-An outer `LIMIT` stops recursion early as soon as the requested rows are produced:
+Use `LIMIT` on the outer `SELECT` to stop an infinite sequence early:
 
 ```sql
 WITH RECURSIVE seq(n) AS (
@@ -161,10 +98,8 @@ SELECT n FROM seq LIMIT 4;
 | 4 |
 :::
 
-## Rules and limits
+## Rules
 
-- CTE names are matched ASCII case-insensitively and exist only for the enclosing statement. An inner `WITH` shadows an outer CTE with the same name, while views run in an isolated CTE scope and cannot see the caller's CTEs.
-- Recursive CTEs support only `UNION ALL`. Using `UNION DISTINCT`, `INTERSECT`, or `EXCEPT` in a self-referencing CTE raises `UNSUPPORTED_FEATURE`.
-- Because `UNION ALL` keeps every row, cycles do not stop on their own; more than 1000 rounds fail with `TOO_DEEP_RECURSION`.
-- An `ORDER BY` or `LIMIT` inside the recursive arm applies to each round independently, not to the combined recursion. Put `LIMIT` on the outer `SELECT` to cap total rows.
-- The initial (leftmost) `SELECT` of a recursive CTE runs once and cannot reference the CTE itself.
+- In a recursive CTE, use `UNION ALL` or `UNION DISTINCT` (bare `UNION` is not allowed). `UNION DISTINCT` removes duplicate rows across rounds so graphs with cycles stop automatically.
+- `UNION ALL` stops after 1,000 rounds with an error (`TOO_DEEP_RECURSION`) if the recursion does not end.
+- CTE names are case-insensitive and scoped to the enclosing statement.

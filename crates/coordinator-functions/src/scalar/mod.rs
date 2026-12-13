@@ -16,6 +16,7 @@ mod membership;
 pub(crate) mod misc;
 pub(crate) mod random;
 mod search;
+pub(crate) mod sequence;
 pub(crate) mod string;
 mod vector;
 
@@ -35,4 +36,5 @@ pub(crate) fn register(reg: &mut FunctionRegistry) {
     composite::register(reg);
     vector::register(reg);
     search::register(reg);
+    sequence::register(reg);
 }

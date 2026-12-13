@@ -1,53 +1,41 @@
 ---
 title: "LIMIT and OFFSET Clauses"
-description: "Restrict the number of returned rows and skip leading rows with LIMIT and OFFSET."
+description: "Restrict the number of returned rows and skip leading rows with LIMIT, OFFSET, FETCH, and LIMIT BY."
 language: en
 navigation:
-  group: "SQL Query Syntax"
-  order: 98
-  label: "LIMIT & OFFSET"
-related:
-  - ./orderby.mdx
-  - ./setops.mdx
-  - ./with.mdx
-  - ../dialect/order-preservation.mdx
+  label: "LIMIT and OFFSET"
 ---
 
 # LIMIT and OFFSET Clauses
 
-The `LIMIT` and `OFFSET` clauses restrict how many rows a query core (`SELECT` or `VALUES`) returns and how many rows it skips. `OFFSET` is applied first, and `LIMIT` slices the remaining rows.
+`LIMIT` restricts how many rows a query returns, and `OFFSET` skips rows from the start. Always pair them with [`ORDER BY`](./orderby.mdx) when you want predictable results.
 
 ## Syntax
 
 ```sql
--- Take count rows, optionally skipping skip rows first
-LIMIT count [OFFSET skip]
-
--- Comma form: skip comes FIRST, then count
+LIMIT count [OFFSET skip] [WITH TIES]
 LIMIT skip, count
-
--- Skip rows without an upper row cap
-OFFSET skip
-```
-
-> `OFFSET` can appear after `LIMIT` or stand alone without `LIMIT`, but it cannot appear before `LIMIT`. Always combine `LIMIT` and `OFFSET` with `ORDER BY` if you need deterministic pagination.
-
-## Sample data
-
-The examples below query the following `items` table:
-
-```sql
-CREATE TABLE items (id UInt64, price Int64) ORDER BY id;
-
-INSERT INTO items VALUES (1, 10), (2, 20), (3, 30), (4, 40), (5, 50);
+OFFSET skip [ROW | ROWS]
+[OFFSET skip [ROW | ROWS]] FETCH {FIRST | NEXT} [count] {ROW | ROWS} {ONLY | WITH TIES}
+LIMIT count [OFFSET skip] BY expr [, ...]
 ```
 
 ## Examples
 
-### Standard pagination
+```sql
+CREATE TABLE items (id UInt64, category String, price Int64);
+
+INSERT INTO items VALUES
+    (1, 'book', 10),
+    (2, 'book', 20),
+    (3, 'book', 30),
+    (4, 'game', 40),
+    (5, 'game', 40);
+```
+
+Take the first 2 rows:
 
 ```sql
--- First 2 rows
 SELECT id, price FROM items ORDER BY id LIMIT 2;
 ```
 
@@ -58,8 +46,9 @@ SELECT id, price FROM items ORDER BY id LIMIT 2;
 | 2 | 20 |
 :::
 
+Skip 2 rows and take the next 2 (or write `LIMIT 2, 2` with offset first):
+
 ```sql
--- Page 2 (skip 2, return 2)
 SELECT id, price FROM items ORDER BY id LIMIT 2 OFFSET 2;
 ```
 
@@ -70,46 +59,25 @@ SELECT id, price FROM items ORDER BY id LIMIT 2 OFFSET 2;
 | 4 | 40 |
 :::
 
+Skip rows without an upper limit:
+
 ```sql
--- Equivalent comma syntax (offset first, count second)
-SELECT id, price FROM items ORDER BY id LIMIT 2, 2;
+SELECT id, price FROM items ORDER BY id OFFSET 3;
 ```
 
 ::: sql-output
 | id | price |
 | ---: | ---: |
-| 3 | 30 |
 | 4 | 40 |
+| 5 | 40 |
 :::
 
-### Bare `OFFSET`
+### Negative and Fractional Limits
 
-Skip leading rows and return everything after them:
-
-```sql
-SELECT id, price FROM items ORDER BY id OFFSET 2;
-```
-
-::: sql-output
-| id | price |
-| ---: | ---: |
-| 3 | 30 |
-| 4 | 40 |
-| 5 | 50 |
-:::
-
-### Negative and fractional bounds
-
-`LIMIT` and `OFFSET` accept constant expressions of native integer, float, or `Bool` types (including integral floats like `2.0` or uncorrelated scalar subqueries). In addition to non-negative row counts, CoordinatorDB supports negative tail counts and fractional shares strictly between `0` and `1`:
-
-| Value | Behavior as `OFFSET` | Behavior as `LIMIT` |
-| --- | --- | --- |
-| `n` (`n >= 0`) | Skips the first `n` rows | Takes the first `n` rows |
-| `-n` (`n > 0`) | Skips the last `n` rows | Takes the last `n` rows |
-| `f` (`0 < f < 1`) | Skips the first `ceil(f * total)` rows | Takes the first `ceil(f * total)` rows (from the remaining slice, capped by `total`) |
+- A **negative** `LIMIT` takes rows from the end (`LIMIT -2` returns the last 2 rows).
+- A **fraction** between `0` and `1` takes that share of rows, rounded up (`LIMIT 0.4` returns the first 40%).
 
 ```sql
--- Last 2 rows
 SELECT id, price FROM items ORDER BY id LIMIT -2;
 ```
 
@@ -117,36 +85,46 @@ SELECT id, price FROM items ORDER BY id LIMIT -2;
 | id | price |
 | ---: | ---: |
 | 4 | 40 |
-| 5 | 50 |
+| 5 | 40 |
 :::
 
+### Keeping Ties with `WITH TIES`
+
+Add `WITH TIES` (or use `FETCH FIRST n ROWS WITH TIES`) to also include any extra rows that tie with the last row on the `ORDER BY` key:
+
 ```sql
--- Skip the last 1 row, then take the last 2 remaining rows
-SELECT id, price FROM items ORDER BY id LIMIT -2 OFFSET -1;
+SELECT id, price
+FROM items
+ORDER BY price DESC
+FETCH FIRST 1 ROW WITH TIES;
 ```
 
 ::: sql-output
 | id | price |
 | ---: | ---: |
-| 3 | 30 |
 | 4 | 40 |
+| 5 | 40 |
 :::
 
+### Top N per Group with `LIMIT ... BY`
+
+`LIMIT n BY col` keeps at most `n` rows for each group of `col`:
+
 ```sql
--- First 40% of rows (rounded up)
-SELECT id, price FROM items ORDER BY id LIMIT 0.4;
+SELECT category, id, price
+FROM items
+ORDER BY category, price DESC, id ASC
+LIMIT 1 BY category;
 ```
 
 ::: sql-output
-| id | price |
-| ---: | ---: |
-| 1 | 10 |
-| 2 | 20 |
+| category | id | price |
+| --- | ---: | ---: |
+| book | 3 | 30 |
+| game | 4 | 40 |
 :::
 
-## Restrictions and caveats
+## Notes
 
-- Mixing a negative `LIMIT` with a fractional `OFFSET`, or a fractional `LIMIT` with a negative `OFFSET`, is not supported and raises `UNSUPPORTED_FEATURE`.
-- Values that evaluate to `NULL`, `NaN`, `inf`, negative fractions (such as `-0.5`), or non-integral floats above `1.0` (such as `1.5`) raise `INVALID_LIMIT_EXPRESSION`.
-- In compound queries (`UNION ALL`, `UNION DISTINCT`, `INTERSECT`, `EXCEPT`), `LIMIT` and `OFFSET` apply to the individual arm they follow. Wrap the compound query in a subquery to limit the combined output.
-- In a `WITH RECURSIVE` query, a `LIMIT` on the outer `SELECT` stops recursion as soon as enough rows are produced, whereas a `LIMIT` inside the recursive arm applies to each round independently.
+- `OFFSET` must come after `LIMIT` (or before `FETCH`), not before `LIMIT`.
+- In `UNION` / `INTERSECT` / `EXCEPT` queries, `LIMIT` applies only to the branch right before it. Wrap the combined query in `SELECT * FROM (...) LIMIT ...` to limit the final result.

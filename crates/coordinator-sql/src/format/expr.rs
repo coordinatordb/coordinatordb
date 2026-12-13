@@ -7,8 +7,8 @@ use coordinator_types::IntervalKind;
 
 use super::{Writer, format_number, quote_identifier, quote_string, type_text};
 use crate::ast_expr::{
-    BinaryOp, ElementStep, Expr, FrameBound, FrameUnits, FunctionArgs, InRhs, LikeKind, Literal,
-    OverClause, UnaryOp, WindowFrame, WindowSpec,
+    BinaryOp, ElementStep, Expr, FrameBound, FrameExclude, FrameUnits, FunctionArgs, InRhs,
+    LikeKind, Literal, NullTreatment, OverClause, QueryParam, UnaryOp, WindowFrame, WindowSpec,
 };
 use crate::ast_select::{NullsOrder, OrderingTerm, SortOrder};
 
@@ -43,6 +43,11 @@ fn binary_text(op: BinaryOp) -> &'static str {
         BinaryOp::Mod => "%",
         BinaryOp::Add => "+",
         BinaryOp::Sub => "-",
+        BinaryOp::Shl => "<<",
+        BinaryOp::Shr => ">>",
+        BinaryOp::BitAnd => "&",
+        BinaryOp::BitXor => "^",
+        BinaryOp::BitOr => "|",
         BinaryOp::Lt => "<",
         BinaryOp::Le => "<=",
         BinaryOp::Gt => ">",
@@ -111,6 +116,18 @@ impl Writer {
     fn expr_inner(&mut self, e: &Expr) {
         match e {
             Expr::Literal(lit) => self.literal(lit),
+            Expr::Param(param) => match param {
+                QueryParam::Positional(index) => self.push(&format!("${index}")),
+                QueryParam::Named {
+                    name,
+                    type_name: None,
+                } => self.push(&format!(":{name}")),
+                QueryParam::Named {
+                    name,
+                    type_name: Some(ty),
+                } => self.push(&format!("{{{name}:{}}}", type_text(ty))),
+            },
+            Expr::Default => self.push("DEFAULT"),
             Expr::Column {
                 schema,
                 table,
@@ -191,43 +208,101 @@ impl Writer {
                 params,
                 distinct,
                 args,
+                order_by,
+                within_group,
+                null_treatment,
                 filter,
                 over,
             } => {
-                let mut fname = name.clone();
-                if *distinct {
-                    fname.push_str("Distinct");
-                }
-                let mut list: Vec<&Expr> = match args {
-                    FunctionArgs::List(v) => v.iter().collect(),
-                    FunctionArgs::Star | FunctionArgs::Empty => Vec::new(),
-                };
-                if let Some(cond) = filter {
-                    fname.push_str("If");
-                    list.push(cond);
-                }
-                self.push(&fname);
-                if !params.is_empty() {
-                    self.push("(");
-                    for (i, param) in params.iter().enumerate() {
-                        if i > 0 {
-                            self.push(", ");
+                let has_order = !order_by.is_empty() || *within_group || null_treatment.is_some();
+                if has_order {
+                    self.push(name);
+                    if !params.is_empty() {
+                        self.push("(");
+                        for (i, param) in params.iter().enumerate() {
+                            if i > 0 {
+                                self.push(", ");
+                            }
+                            self.push(&param.sql());
                         }
-                        self.push(&param.sql());
+                        self.push(")");
+                    }
+                    self.push("(");
+                    match args {
+                        FunctionArgs::Star => self.push("*"),
+                        FunctionArgs::Empty => {}
+                        FunctionArgs::List(v) => {
+                            if *distinct {
+                                self.push("DISTINCT ");
+                            }
+                            let refs: Vec<&Expr> = v.iter().collect();
+                            self.args(&refs);
+                        }
+                    }
+                    if !*within_group && !order_by.is_empty() {
+                        self.push(" ORDER BY ");
+                        self.ordering_terms(order_by);
                     }
                     self.push(")");
-                }
-                self.push("(");
-                if matches!(args, FunctionArgs::Star) && filter.is_none() {
-                    self.push("*");
-                }
-                self.args(&list);
-                self.push(")");
-                if let Some(over) = over {
-                    self.push(" OVER ");
-                    match over {
-                        OverClause::WindowName(window) => self.push(&quote_identifier(window)),
-                        OverClause::Spec(spec) => self.window_spec(spec),
+                    if *within_group {
+                        self.push(" WITHIN GROUP (ORDER BY ");
+                        self.ordering_terms(order_by);
+                        self.push(")");
+                    }
+                    if let Some(nt) = null_treatment {
+                        match nt {
+                            NullTreatment::IgnoreNulls => self.push(" IGNORE NULLS"),
+                            NullTreatment::RespectNulls => self.push(" RESPECT NULLS"),
+                        }
+                    }
+                    if let Some(cond) = filter {
+                        self.push(" FILTER (WHERE ");
+                        self.expr(cond, false);
+                        self.push(")");
+                    }
+                    if let Some(over) = over {
+                        self.push(" OVER ");
+                        match over {
+                            OverClause::WindowName(window) => self.push(&quote_identifier(window)),
+                            OverClause::Spec(spec) => self.window_spec(spec),
+                        }
+                    }
+                } else {
+                    let mut fname = name.clone();
+                    if *distinct {
+                        fname.push_str("Distinct");
+                    }
+                    let mut list: Vec<&Expr> = match args {
+                        FunctionArgs::List(v) => v.iter().collect(),
+                        FunctionArgs::Star | FunctionArgs::Empty => Vec::new(),
+                    };
+                    if let Some(cond) = filter {
+                        fname.push_str("If");
+                        list.push(cond);
+                    }
+                    self.push(&fname);
+                    if !params.is_empty() {
+                        self.push("(");
+                        for (i, param) in params.iter().enumerate() {
+                            if i > 0 {
+                                self.push(", ");
+                            }
+                            self.push(&param.sql());
+                        }
+                        self.push(")");
+                    }
+                    self.push("(");
+                    if matches!(args, FunctionArgs::Star) && filter.is_none() {
+                        self.push("*");
+                    }
+                    self.args(&list);
+                    self.push(")");
+                    if let Some(over) = over {
+                        self.push(" OVER ");
+                        match over {
+                            OverClause::WindowName(window) => self.push(&quote_identifier(window)),
+                            OverClause::Spec(spec) => self.window_spec(spec),
+                        }
                     }
                 }
             }
@@ -454,6 +529,10 @@ impl Writer {
                 self.push("NOT ");
                 self.expr(operand, true);
             }
+            UnaryOp::BitNot => {
+                self.push("~");
+                self.expr(operand, true);
+            }
         }
     }
 
@@ -514,6 +593,25 @@ impl Writer {
             self.push(" COLLATE ");
             self.push(&quote_string(locale.as_bytes()));
         }
+        if let Some(fill) = &term.with_fill {
+            self.push(" WITH FILL");
+            if let Some(from) = &fill.from {
+                self.push(" FROM ");
+                self.expr(from, false);
+            }
+            if let Some(to) = &fill.to {
+                self.push(" TO ");
+                self.expr(to, false);
+            }
+            if let Some(step) = &fill.step {
+                self.push(" STEP ");
+                self.expr(step, false);
+            }
+            if let Some(staleness) = &fill.staleness {
+                self.push(" STALENESS ");
+                self.expr(staleness, false);
+            }
+        }
     }
 
     /**
@@ -564,6 +662,14 @@ impl Writer {
         match &frame.end {
             Some(end) => self.frame_bound(end),
             None => self.push("CURRENT ROW"),
+        }
+        if let Some(exclude) = frame.exclude {
+            self.push(match exclude {
+                FrameExclude::CurrentRow => " EXCLUDE CURRENT ROW",
+                FrameExclude::Group => " EXCLUDE GROUP",
+                FrameExclude::Ties => " EXCLUDE TIES",
+                FrameExclude::NoOthers => " EXCLUDE NO OTHERS",
+            });
         }
     }
 

@@ -57,6 +57,12 @@ pub struct SynthCol {
      * and CTE columns are visible (`false`).
      */
     pub hidden: bool,
+    /**
+     * Optional explicit register index overriding `source.base + col_idx`.
+     * Used when unaliased `ARRAY JOIN col` shadows an input column with the expanded
+     * element appended at a later register while keeping its name, qualifier, and `*` order.
+     */
+    pub register: Option<usize>,
 }
 
 /**
@@ -102,6 +108,20 @@ pub struct Coalesced {
      * this type, made `Nullable` when its source is NULL-extended.
      */
     pub key_type: DataType,
+}
+
+impl Coalesced {
+    /** Shift register references by `delta` (for placing a `FROM`/`USING` subtree after target columns). */
+    pub(crate) fn shifted(&self, delta: usize) -> Self {
+        Self {
+            name: self.name.clone(),
+            left: self.left + delta,
+            right: self.right + delta,
+            collation: self.collation,
+            data_type: self.data_type.clone(),
+            key_type: self.key_type.clone(),
+        }
+    }
 }
 
 /**
@@ -189,7 +209,17 @@ pub struct SystemSource {
     pub used: Rc<ColumnUse>,
 }
 
+/** Compiled right-hand plan of a `LATERAL` subquery or table function attached to a `Source::Derived`. */
+#[derive(Debug, Clone)]
+pub struct LateralCompiled {
+    pub right: crate::LateralRight,
+    pub right_types: Vec<DataType>,
+    pub correlated_cols: Vec<usize>,
+    pub deterministic: bool,
+}
+
 /** A base table or derived relation. Each occupies exactly its typed columns in the combined row.*/
+#[allow(clippy::large_enum_variant)]
 pub enum Source<'a> {
     /** A catalog relation whose columns occupy one register each, starting at base. */
     BaseTable {
@@ -234,6 +264,8 @@ pub enum Source<'a> {
         system: Option<SystemSource>,
         /** The bound table function retained for the execution phase. */
         function: Option<coordinator_functions::BoundTableFunction>,
+        /** Compiled lateral subquery or dynamic table function, when this leaf is `LATERAL`. */
+        lateral: Option<Box<LateralCompiled>>,
         /** Columns read by a schema-aware table-function leaf. */
         used: Rc<ColumnUse>,
     },
@@ -251,7 +283,37 @@ impl<'a> Source<'a> {
             materialized: None,
             system: None,
             function: None,
+            lateral: None,
             used,
+        }
+    }
+
+    /** Build a `Derived` source backed by a compiled `LATERAL` subquery or table function. */
+    pub(crate) fn lateral_source(
+        exposed_name: String,
+        columns: Vec<SynthCol>,
+        base: usize,
+        compiled: LateralCompiled,
+    ) -> Source<'a> {
+        let used = Rc::new(ColumnUse::new(columns.len()));
+        Source::Derived {
+            exposed_name,
+            columns,
+            base,
+            null_extended: false,
+            materialized: None,
+            system: None,
+            function: None,
+            lateral: Some(Box::new(compiled)),
+            used,
+        }
+    }
+
+    /** Return the compiled `LATERAL` descriptor when this source is a lateral leaf. */
+    pub(crate) fn lateral_compiled(&self) -> Option<&LateralCompiled> {
+        match self {
+            Source::Derived { lateral, .. } => lateral.as_deref(),
+            Source::BaseTable { .. } => None,
         }
     }
 
@@ -274,6 +336,7 @@ impl<'a> Source<'a> {
                 collation: Collation::Binary,
                 data_type: c.data_type(),
                 hidden: c.alias_of.is_some(),
+                register: None,
             })
             .collect();
         let used = Rc::new(ColumnUse::new(schema.len()));
@@ -288,6 +351,7 @@ impl<'a> Source<'a> {
                 used: Rc::clone(&used),
             }),
             function: None,
+            lateral: None,
             used,
         }
     }
@@ -311,6 +375,7 @@ impl<'a> Source<'a> {
             materialized: None,
             system: None,
             function: Some(function),
+            lateral: None,
             used,
         }
     }
@@ -330,6 +395,7 @@ impl<'a> Source<'a> {
             materialized: Some(id),
             system: None,
             function: None,
+            lateral: None,
             used,
         }
     }
@@ -512,6 +578,57 @@ impl<'a> Source<'a> {
         }
     }
 
+    /**
+     * Clone this source with all register indices shifted forward by `delta`, sharing the
+     * underlying [`ColumnUse`] so column marks propagate back to the scan leaves.
+     */
+    pub(crate) fn shifted(&self, delta: usize) -> Self {
+        match self {
+            Source::BaseTable {
+                exposed_name,
+                table,
+                db,
+                base,
+                null_extended,
+                used,
+            } => Source::BaseTable {
+                exposed_name: exposed_name.clone(),
+                table,
+                db: *db,
+                base: base + delta,
+                null_extended: *null_extended,
+                used: Rc::clone(used),
+            },
+            Source::Derived {
+                exposed_name,
+                columns,
+                base,
+                null_extended,
+                materialized,
+                system,
+                function,
+                lateral,
+                used,
+            } => Source::Derived {
+                exposed_name: exposed_name.clone(),
+                columns: columns
+                    .iter()
+                    .map(|c| SynthCol {
+                        register: c.register.map(|r| r + delta),
+                        ..c.clone()
+                    })
+                    .collect(),
+                base: base + delta,
+                null_extended: *null_extended,
+                materialized: *materialized,
+                system: system.clone(),
+                function: function.clone(),
+                lateral: lateral.clone(),
+                used: Rc::clone(used),
+            },
+        }
+    }
+
     /** The types of all registers of this source, in column order.*/
     pub fn register_types(&self) -> Vec<DataType> {
         match self {
@@ -529,7 +646,80 @@ impl<'a> Source<'a> {
     /** Map a source column index to its register in the combined input row.*/
     fn column_register(&self, i: usize) -> usize {
         match self {
-            Source::BaseTable { base, .. } | Source::Derived { base, .. } => *base + i,
+            Source::BaseTable { base, .. } => *base + i,
+            Source::Derived { base, columns, .. } => columns[i].register.unwrap_or(*base + i),
+        }
+    }
+
+    /**
+     * Shadow the column at register `orig_reg` with the expanded element column at
+     * `new_reg` (`ARRAY JOIN col` without an alias). Preserves the source's exposed
+     * qualifier, column order for `*`, and shared [`ColumnUse`] tracker.
+     */
+    pub(crate) fn shadow_register(
+        &mut self,
+        orig_reg: usize,
+        new_reg: usize,
+        new_type: DataType,
+        new_collation: Collation,
+    ) -> Result<bool> {
+        match self {
+            Source::BaseTable {
+                exposed_name,
+                table,
+                base,
+                null_extended,
+                used,
+                ..
+            } => {
+                if orig_reg < *base || orig_reg >= *base + table.columns.len() {
+                    return Ok(false);
+                }
+                let target_idx = orig_reg - *base;
+                let mut cols = Vec::with_capacity(table.columns.len());
+                for (i, col) in table.columns.iter().enumerate() {
+                    let collation = base_column_collation(table, i)?;
+                    let ty = if *null_extended {
+                        col.data_type.make_nullable()
+                    } else {
+                        col.data_type.clone()
+                    };
+                    cols.push(SynthCol {
+                        name: col.name.clone(),
+                        collation,
+                        data_type: ty,
+                        hidden: col.generated.is_some(),
+                        register: Some(*base + i),
+                    });
+                }
+                cols[target_idx].register = Some(new_reg);
+                cols[target_idx].data_type = new_type;
+                cols[target_idx].collation = new_collation;
+                *self = Source::Derived {
+                    exposed_name: exposed_name.clone(),
+                    columns: cols,
+                    base: *base,
+                    null_extended: false,
+                    materialized: None,
+                    system: None,
+                    function: None,
+                    lateral: None,
+                    used: Rc::clone(used),
+                };
+                Ok(true)
+            }
+            Source::Derived { base, columns, .. } => {
+                for (i, col) in columns.iter_mut().enumerate() {
+                    let reg = col.register.unwrap_or(*base + i);
+                    if reg == orig_reg {
+                        col.register = Some(new_reg);
+                        col.data_type = new_type;
+                        col.collation = new_collation;
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
         }
     }
 
@@ -820,8 +1010,21 @@ pub struct Grouping<'a> {
      * for the common case of a simple-column group key referenced by name.
      */
     pub col_to_group: HashMap<usize, usize>,
-    /** Number of group keys (an aggregate result lands at register `num_keys + k`). */
+    /** Number of user group keys (`0..num_keys`). */
     pub num_keys: usize,
+    /**
+     * Register offset where aggregate results begin: `num_keys` for plain `GROUP BY`,
+     * or `num_keys + 1` when multi-set grouping emits `__grouping_id: UInt64` at `num_keys`.
+     */
+    pub agg_base: usize,
+    /** Register holding internal `__grouping_id: UInt64` for multi-set grouping, if any. */
+    pub grouping_id_reg: Option<usize>,
+    /** Active key indices per grouping set; empty for single-set `GROUP BY`. */
+    pub grouping_sets: &'a [Vec<usize>],
+    /** Output column names (for alias lookup inside `GROUPING(...)`). */
+    pub out_names: &'a [String],
+    /** Output column source ASTs (aligned with `out_names`). */
+    pub out_asts: &'a [Option<Expr>],
     /** Aggregate calls discovered while binding, in first-seen (output) order. */
     pub aggregates: RefCell<Vec<AggregateCall>>,
     /**
@@ -968,11 +1171,39 @@ impl<'a> Scope<'a> {
         }
     }
 
-    /** A scope over the given sources with an optional enclosing (parent) scope. */
-    pub fn with_parent(sources: &'a [Source<'a>], parent: Option<&'a Scope<'a>>) -> Scope<'a> {
+    /** A scope over the given sources and coalesced USING/NATURAL join columns. */
+    pub(crate) fn with_coalesced(
+        sources: &'a [Source<'a>],
+        coalesced: &'a [Coalesced],
+    ) -> Scope<'a> {
         Scope {
             sources,
-            coalesced: &[],
+            coalesced,
+            parent: None,
+            grouping: None,
+            saw_correlated: None,
+            correlated_cols: None,
+            nondeterministic: None,
+            windowing: None,
+            set_returning: None,
+            udf_frame: None,
+        }
+    }
+
+    /** A scope over the given sources with an optional enclosing (parent) scope. */
+    pub fn with_parent(sources: &'a [Source<'a>], parent: Option<&'a Scope<'a>>) -> Scope<'a> {
+        Self::with_parent_and_coalesced(sources, &[], parent)
+    }
+
+    /** A scope over the given sources, coalesced USING/NATURAL columns, and an optional parent scope. */
+    pub(crate) fn with_parent_and_coalesced(
+        sources: &'a [Source<'a>],
+        coalesced: &'a [Coalesced],
+        parent: Option<&'a Scope<'a>>,
+    ) -> Scope<'a> {
+        Scope {
+            sources,
+            coalesced,
             parent,
             grouping: None,
             saw_correlated: None,
@@ -1064,6 +1295,15 @@ impl<'a> Scope<'a> {
      * register).
      */
     pub fn register_type(&self, reg: usize) -> Option<DataType> {
+        for s in self.sources {
+            if let Source::Derived { columns, .. } = s {
+                for col in columns {
+                    if col.register == Some(reg) {
+                        return Some(s.reference_type(col.data_type.clone()));
+                    }
+                }
+            }
+        }
         let s = self
             .sources
             .iter()
@@ -1095,7 +1335,20 @@ impl<'a> Scope<'a> {
      * window runs over for a no-FROM core) — see `compile::select::compile_core`.
      */
     pub(crate) fn max_source_end(&self) -> Option<usize> {
-        self.sources.iter().map(|s| s.base() + s.width()).max()
+        self.sources
+            .iter()
+            .map(|s| {
+                let mut end = s.base() + s.width();
+                if let Source::Derived { columns, .. } = s {
+                    for col in columns {
+                        if let Some(r) = col.register {
+                            end = end.max(r + 1);
+                        }
+                    }
+                }
+                end
+            })
+            .max()
     }
 
     /**
@@ -1176,10 +1429,10 @@ impl<'a> Scope<'a> {
         table: Option<&str>,
         name: &str,
     ) -> Result<Option<EvalExpr>> {
-        if table.is_none() {
-            if let Some(ev) = self.coalesced_value(name) {
-                return Ok(Some(ev));
-            }
+        if table.is_none()
+            && let Some(ev) = self.coalesced_value(name)
+        {
+            return Ok(Some(ev));
         }
         Ok(self
             .try_resolve_column(table, name)?
@@ -1522,7 +1775,11 @@ impl<'a> Scope<'a> {
             ));
         }
         match g.col_to_group.get(&rc.reg) {
-            Some(&gk) => Ok(ResolvedColumn { reg: gk, ..rc }),
+            Some(&gk) => Ok(ResolvedColumn {
+                reg: gk,
+                data_type: g.key_types[gk].clone(),
+                ..rc
+            }),
             None => Err(Error::new(
                 ErrorCode::UnsupportedFeature,
                 "a correlated subquery in the SELECT list or HAVING of an aggregate query may \
@@ -1844,10 +2101,8 @@ impl<'a> Scope<'a> {
      * chain (where a 2-ary fold over the first entry alone would drop a later operand).
      */
     fn star_column_expr(&self, reg: usize, coalesce: bool) -> EvalExpr {
-        if coalesce {
-            if let Some(regs) = self.coalesced_regs_by_left(reg) {
-                return fold_coalesce(regs);
-            }
+        if coalesce && let Some(regs) = self.coalesced_regs_by_left(reg) {
+            return fold_coalesce(regs);
         }
         EvalExpr::Column(reg)
     }
@@ -1937,10 +2192,98 @@ fn mark_system_column(system: &Option<SystemSource>, i: usize) {
 }
 
 /**
- * Native comparison operands use byte ordering.
+ * Resolve a column's declared `COLLATE 'locale'` into an interned [`Collation`],
+ * or [`Collation::Binary`] when no collation was declared.
  */
-fn collation_of(_: &ColumnDef) -> Result<Collation> {
-    Ok(Collation::Binary)
+fn collation_of(col: &ColumnDef) -> Result<Collation> {
+    match &col.collation {
+        Some(locale) => coordinator_collation::intern(locale),
+        None => Ok(Collation::Binary),
+    }
+}
+
+/**
+ * Derive the inherited collation of an AST expression in `scope` (without recording
+ * column-use or correlation side effects). Bare or parenthesized column references
+ * inherit their column's collation; other expressions default to [`Collation::Binary`].
+ */
+pub(crate) fn expr_collation(scope: &Scope, expr: &coordinator_sql::Expr) -> Result<Collation> {
+    use coordinator_sql::Expr;
+    match expr {
+        Expr::Column { table, name, .. } => {
+            match scope.probe(|s| s.try_resolve_column(table.as_deref(), name)) {
+                Ok(Some(rc)) => Ok(rc.collation),
+                _ => Ok(Collation::Binary),
+            }
+        }
+        Expr::Parenthesized(items) if items.len() == 1 => expr_collation(scope, &items[0]),
+        _ => Ok(Collation::Binary),
+    }
+}
+
+/**
+ * Combine two operand collations in a comparison or set operation: an explicit locale
+ * collation overrides [`Collation::Binary`], identical collations stay unchanged, and
+ * two distinct non-binary locales fail with `BAD_COLLATION`.
+ */
+pub(crate) fn combine_collations(a: Collation, b: Collation) -> Result<Collation> {
+    match (a, b) {
+        (Collation::Binary, other) | (other, Collation::Binary) => Ok(other),
+        (x, y) if x == y => Ok(x),
+        (x, y) => Err(Error::new(
+            ErrorCode::BadCollation,
+            format!(
+                "Conflicting collations '{}' and '{}'",
+                coordinator_types::collation_name(x).unwrap_or_else(|| "BINARY".into()),
+                coordinator_types::collation_name(y).unwrap_or_else(|| "BINARY".into()),
+            ),
+        )),
+    }
+}
+
+/**
+ * Derive the [`coordinator_types::CompareCollation`] for comparing `left` and `right`
+ * in `scope`, supporting element-wise tuple collations and conflict checking.
+ */
+pub(crate) fn compare_collation(
+    scope: &Scope,
+    left: &coordinator_sql::Expr,
+    right: &coordinator_sql::Expr,
+) -> Result<coordinator_types::CompareCollation> {
+    use coordinator_sql::{Expr, FunctionArgs};
+    fn tuple_items(e: &Expr) -> Option<&[Expr]> {
+        match e {
+            Expr::Parenthesized(items) if items.len() > 1 => Some(items.as_slice()),
+            Expr::Function {
+                name,
+                args: FunctionArgs::List(items),
+                over: None,
+                filter: None,
+                ..
+            } if name.eq_ignore_ascii_case("tuple") && items.len() > 1 => Some(items.as_slice()),
+            _ => None,
+        }
+    }
+    if let (Some(ls), Some(rs)) = (tuple_items(left), tuple_items(right))
+        && ls.len() == rs.len()
+    {
+        let mut elems = Vec::with_capacity(ls.len());
+        let mut any_locale = false;
+        for (l, r) in ls.iter().zip(rs) {
+            let c = combine_collations(expr_collation(scope, l)?, expr_collation(scope, r)?)?;
+            if !c.is_binary() {
+                any_locale = true;
+            }
+            elems.push(c);
+        }
+        if any_locale {
+            return Ok(coordinator_types::CompareCollation::elements(elems));
+        }
+        return Ok(Collation::Binary.into());
+    }
+    let l = expr_collation(scope, left)?;
+    let r = expr_collation(scope, right)?;
+    Ok(combine_collations(l, r)?.into())
 }
 
 #[cfg(test)]
@@ -1964,6 +2307,7 @@ mod tests {
             collation: Collation::Binary,
             data_type: DataType::Int64,
             hidden: false,
+            register: None,
         }
     }
 

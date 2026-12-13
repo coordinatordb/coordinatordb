@@ -438,6 +438,34 @@ error_codes! {
     TransactionConflict = 1110, "TRANSACTION_CONFLICT";
     /** `ROLLBACK TO` or `RELEASE` named a savepoint that does not exist in the current transaction. */
     UnknownSavepoint = 1111, "UNKNOWN_SAVEPOINT";
+    /** A query references a positional or named bind parameter that was not supplied. */
+    UnknownQueryParameter = 1112, "UNKNOWN_QUERY_PARAMETER";
+    /** `EXECUTE` received a different number of arguments than the prepared statement requires. */
+    InvalidParameterCount = 1113, "INVALID_PARAMETER_COUNT";
+    /** `PREPARE` named a prepared statement that already exists in this session. */
+    PreparedStatementAlreadyExists = 1114, "PREPARED_STATEMENT_ALREADY_EXISTS";
+    /** `EXECUTE` or `DEALLOCATE` named a prepared statement that does not exist in this session. */
+    UnknownPreparedStatement = 1115, "UNKNOWN_PREPARED_STATEMENT";
+    /** `INSERT` supplied a non-`DEFAULT` value for a `GENERATED ALWAYS AS IDENTITY` column without `OVERRIDING SYSTEM VALUE`. */
+    GeneratedAlwaysColumn = 1116, "GENERATED_ALWAYS_COLUMN";
+    /** `nextval` reached the maximum or minimum bound of a `NO CYCLE` sequence. */
+    SequenceExhausted = 1117, "SEQUENCE_EXHAUSTED";
+    /** `GROUPING SETS`, `ROLLUP`, `CUBE`, or `WITH TOTALS` expanded past the engine's grouping-set limit. */
+    TooManyGroupingSets = 1118, "TOO_MANY_GROUPING_SETS";
+    /** `ON CONFLICT` or `REPLACE INTO` lacks a usable conflict target (`UNIQUE` constraint, explicit columns, or `PRIMARY KEY`). */
+    ConflictTargetRequired = 1119, "CONFLICT_TARGET_REQUIRED";
+    /** A materialized view references itself directly or transitively, or its incremental trigger chain exceeded the nesting limit. */
+    MaterializedViewCycle = 1120, "MATERIALIZED_VIEW_CYCLE";
+    /** A trigger execution chain exceeded the maximum nesting depth (`MAX_TRIGGER_DEPTH = 16`). */
+    TriggerRecursionLimit = 1121, "TRIGGER_RECURSION_LIMIT";
+    /** A stored procedure call chain exceeded the maximum nesting depth (`MAX_CALL_DEPTH = 32`). */
+    ProcedureRecursionLimit = 1122, "PROCEDURE_RECURSION_LIMIT";
+    /** A stored procedure or `DO` block raised an explicit user exception via `RAISE EXCEPTION`. */
+    ProcedureException = 1123, "PROCEDURE_EXCEPTION";
+    /** `SELECT ... INTO STRICT` inside a stored procedure or `DO` block returned zero rows. */
+    NoDataFound = 1124, "NO_DATA_FOUND";
+    /** `SELECT ... INTO STRICT` inside a stored procedure or `DO` block returned more than one row. */
+    TooManyRows = 1125, "TOO_MANY_ROWS";
 
     // 2000–2999: the database file or a table's data file is corrupt.
 
@@ -706,6 +734,20 @@ mod tests {
         (1109, "UNKNOWN_PROJECTION"),
         (1110, "TRANSACTION_CONFLICT"),
         (1111, "UNKNOWN_SAVEPOINT"),
+        (1112, "UNKNOWN_QUERY_PARAMETER"),
+        (1113, "INVALID_PARAMETER_COUNT"),
+        (1114, "PREPARED_STATEMENT_ALREADY_EXISTS"),
+        (1115, "UNKNOWN_PREPARED_STATEMENT"),
+        (1116, "GENERATED_ALWAYS_COLUMN"),
+        (1117, "SEQUENCE_EXHAUSTED"),
+        (1118, "TOO_MANY_GROUPING_SETS"),
+        (1119, "CONFLICT_TARGET_REQUIRED"),
+        (1120, "MATERIALIZED_VIEW_CYCLE"),
+        (1121, "TRIGGER_RECURSION_LIMIT"),
+        (1122, "PROCEDURE_RECURSION_LIMIT"),
+        (1123, "PROCEDURE_EXCEPTION"),
+        (1124, "NO_DATA_FOUND"),
+        (1125, "TOO_MANY_ROWS"),
     ];
 
     #[test]

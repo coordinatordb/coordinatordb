@@ -85,6 +85,7 @@ struct StagedColumnAlter {
 #[derive(Clone)]
 struct TxTableSnapshot {
     truncated: bool,
+    staged_start: usize,
     staged_len: usize,
     staged_masks: HashMap<PartName, Arc<RoaringTreemap>>,
     staged_patches: HashMap<PartName, StagedPatch>,
@@ -94,6 +95,20 @@ struct TxTableSnapshot {
     shape: Arc<TableShape>,
     dirty: bool,
 }
+
+type TxReadView = (
+    Arc<PartVersion>,
+    Arc<Vec<PendingCommand>>,
+    Option<Arc<TxOverlay>>,
+);
+
+type MutatedBaseSpec = (
+    PartName,
+    PartName,
+    Option<Arc<RoaringTreemap>>,
+    Option<StagedPatch>,
+    RoaringTreemap,
+);
 
 struct TxTableState {
     table_id: u128,
@@ -106,6 +121,7 @@ struct TxTableState {
     is_created: bool,
     dropped: bool,
     truncated: bool,
+    staged_start: usize,
     staged_parts: Vec<StagedPart>,
     staged_masks: HashMap<PartName, Arc<RoaringTreemap>>,
     staged_patches: HashMap<PartName, StagedPatch>,
@@ -113,11 +129,7 @@ struct TxTableState {
     schema_epoch: u64,
     merge_pins: HashSet<PartName>,
     dirty: bool,
-    cached_view: Option<(
-        Arc<PartVersion>,
-        Arc<Vec<PendingCommand>>,
-        Option<Arc<TxOverlay>>,
-    )>,
+    cached_view: Option<TxReadView>,
 }
 
 impl TxTableState {
@@ -144,13 +156,15 @@ impl TxTableState {
         }
     }
 
-    fn release_unused_pins(&mut self) {
+    fn release_unused_pins_keeping(&mut self, keep: &HashSet<PartName>) {
         let to_release: Vec<PartName> = self
             .merge_pins
             .iter()
             .copied()
             .filter(|name| {
-                !self.staged_masks.contains_key(name) && !self.staged_patches.contains_key(name)
+                !self.staged_masks.contains_key(name)
+                    && !self.staged_patches.contains_key(name)
+                    && !keep.contains(name)
             })
             .collect();
         for name in to_release {
@@ -211,7 +225,7 @@ impl TxTableState {
             }
         }
 
-        for staged in &self.staged_parts {
+        for staged in &self.staged_parts[self.staged_start..] {
             let name = staged.entry.name;
             let tx_mask = self.staged_masks.get(&name).cloned();
             let tx_patch = self.staged_patches.get(&name);
@@ -275,6 +289,24 @@ struct MergeColumnsSavepoint {
     tables: HashMap<u128, TxTableSnapshot>,
 }
 
+/** Collect every base part still referenced by any active savepoint for `table_id`. */
+fn savepoint_pins_for_table(
+    savepoints: &[MergeColumnsSavepoint],
+    table_id: u128,
+) -> HashSet<PartName> {
+    let mut keep = HashSet::new();
+    for sp in savepoints {
+        if let Some(snap) = sp.tables.get(&table_id) {
+            for &name in snap.staged_masks.keys().chain(snap.staged_patches.keys()) {
+                if !TxTableState::is_staged_name(name) {
+                    keep.insert(name);
+                }
+            }
+        }
+    }
+    keep
+}
+
 struct ActiveMergeColumnsTx {
     snapshot_lsn: u64,
     tables: HashMap<u128, TxTableState>,
@@ -322,6 +354,7 @@ impl MergeColumnsTxState {
                     is_created: false,
                     dropped: false,
                     truncated: false,
+                    staged_start: 0,
                     staged_parts: Vec::new(),
                     staged_masks: HashMap::new(),
                     staged_patches: HashMap::new(),
@@ -357,6 +390,7 @@ impl MergeColumnsTxState {
                 is_created: true,
                 dropped: false,
                 truncated: false,
+                staged_start: 0,
                 staged_parts: Vec::new(),
                 staged_masks: HashMap::new(),
                 staged_patches: HashMap::new(),
@@ -375,13 +409,21 @@ impl MergeColumnsTxState {
         let Some(tx) = borrow.as_mut() else {
             return;
         };
+        let keep_pins = savepoint_pins_for_table(&tx.savepoints, table_id);
+        let has_savepoints = !tx.savepoints.is_empty();
         if let Some(table) = tx.tables.get_mut(&table_id) {
-            for part in table.staged_parts.drain(..) {
-                let _ = files.remove_dir(&part_dir(table_id, &part.tmp_dir));
+            if has_savepoints {
+                // Keep pre-drop staged parts on disk until commit/rollback so ROLLBACK TO SAVEPOINT can restore them.
+                table.staged_start = table.staged_parts.len();
+            } else {
+                for part in table.staged_parts.drain(..) {
+                    let _ = files.remove_dir(&part_dir(table_id, &part.tmp_dir));
+                }
+                table.staged_start = 0;
             }
             table.staged_masks.clear();
             table.staged_patches.clear();
-            table.release_all_pins();
+            table.release_unused_pins_keeping(&keep_pins);
             table.dropped = true;
             table.dirty = false;
             table.invalidate_cache();
@@ -428,13 +470,7 @@ impl MergeColumnsTxState {
         files: &dyn FileStore,
         shape: &Arc<TableShape>,
         set: &Arc<PartSet>,
-    ) -> Result<
-        Option<(
-            Arc<PartVersion>,
-            Arc<Vec<PendingCommand>>,
-            Option<Arc<TxOverlay>>,
-        )>,
-    > {
+    ) -> Result<Option<TxReadView>> {
         let mut borrow = self.active.borrow_mut();
         let Some(tx) = borrow.as_mut() else {
             return Ok(None);
@@ -581,6 +617,76 @@ impl MergeColumnsTxState {
         Ok(affected_rows)
     }
 
+    /**
+     * Atomically stage row-addressed per-part delete masks, sparse column patches, and newly
+     * written parts into the active transaction's private overlay.
+     */
+    pub(crate) fn stage_row_deltas(
+        &self,
+        files: &dyn FileStore,
+        shape: &Arc<TableShape>,
+        set: &Arc<PartSet>,
+        per_part: Vec<(PartName, RoaringTreemap, Patch, Vec<usize>, RoaringTreemap)>,
+        extra_parts: Vec<NewPart>,
+    ) -> Result<()> {
+        if per_part.is_empty() && extra_parts.is_empty() {
+            return Ok(());
+        }
+        let mut borrow = self.active.borrow_mut();
+        let Some(tx) = borrow.as_mut() else {
+            return Err(Error::internal(
+                "stage_row_deltas called outside a transaction",
+            ));
+        };
+        let table_id = shape.def.storage.table_id;
+        let table = Self::ensure_table(tx, files, shape, set)?;
+
+        // Pre-read staged part metas before mutating `table` so failure leaves overlay untouched.
+        let mut prepared_parts = Vec::with_capacity(extra_parts.len());
+        for new_part in extra_parts {
+            let id = next_tmp();
+            let dir = part_dir(table_id, &new_part.tmp_dir);
+            let meta = Arc::new(PartMeta::read(files, &dir)?);
+            let synth_name = TxTableState::synthetic_name(id);
+            let mut entry = new_part.entry;
+            entry.name = synth_name;
+            prepared_parts.push(StagedPart {
+                tmp_dir: new_part.tmp_dir,
+                entry,
+                meta,
+            });
+        }
+
+        for (name, del_rows, delta_patch, touched_cols, touched_granules) in per_part {
+            if !del_rows.is_empty() {
+                table.pin_base_part(name);
+                let mask_arc = table
+                    .staged_masks
+                    .entry(name)
+                    .or_insert_with(|| Arc::new(RoaringTreemap::new()));
+                let mask = Arc::make_mut(mask_arc);
+                *mask |= &del_rows;
+                mask.optimize();
+            }
+            if !delta_patch.is_empty() {
+                table.pin_base_part(name);
+                let entry = table.staged_patches.entry(name).or_default();
+                let merged = entry.patch.merge_overlay(&delta_patch);
+                entry.patch = Arc::new(merged);
+                let cols = Arc::make_mut(&mut entry.touched_columns);
+                cols.extend(touched_cols);
+                cols.sort_unstable();
+                cols.dedup();
+                let grans = Arc::make_mut(&mut entry.touched_granules);
+                *grans |= &touched_granules;
+            }
+        }
+        table.staged_parts.extend(prepared_parts);
+        table.dirty = true;
+        table.invalidate_cache();
+        Ok(())
+    }
+
     /** Stage `TRUNCATE TABLE` privately without publishing yet. */
     pub(crate) fn stage_truncate(
         &self,
@@ -594,15 +700,22 @@ impl MergeColumnsTxState {
                 "stage_truncate called outside a transaction",
             ));
         };
+        let has_savepoints = !tx.savepoints.is_empty();
+        let keep_pins = savepoint_pins_for_table(&tx.savepoints, shape.def.storage.table_id);
         let table = Self::ensure_table(tx, files, shape, set)?;
         let table_id = table.table_id;
-        // Remove all uncommitted staged parts written before TRUNCATE.
-        for part in table.staged_parts.drain(..) {
-            let _ = files.remove_dir(&part_dir(table_id, &part.tmp_dir));
+        // Hide or remove all uncommitted staged parts written before TRUNCATE.
+        if has_savepoints {
+            table.staged_start = table.staged_parts.len();
+        } else {
+            for part in table.staged_parts.drain(..) {
+                let _ = files.remove_dir(&part_dir(table_id, &part.tmp_dir));
+            }
+            table.staged_start = 0;
         }
         table.staged_masks.clear();
         table.staged_patches.clear();
-        table.release_all_pins();
+        table.release_unused_pins_keeping(&keep_pins);
         table.truncated = true;
         table.dirty = true;
         table.invalidate_cache();
@@ -623,6 +736,7 @@ impl MergeColumnsTxState {
                     id,
                     TxTableSnapshot {
                         truncated: t.truncated,
+                        staged_start: t.staged_start,
                         staged_len: t.staged_parts.len(),
                         staged_masks: t.staged_masks.clone(),
                         staged_patches: t.staged_patches.clone(),
@@ -660,9 +774,11 @@ impl MergeColumnsTxState {
         let mut remove_ids = Vec::new();
         for (&table_id, table) in &mut tx.tables {
             if let Some(snap) = sp_tables.get(&table_id) {
-                for part in table.staged_parts.drain(snap.staged_len..) {
+                let new_len = snap.staged_len.min(table.staged_parts.len());
+                for part in table.staged_parts.drain(new_len..) {
                     let _ = files.remove_dir(&part_dir(table_id, &part.tmp_dir));
                 }
+                table.staged_start = snap.staged_start.min(table.staged_parts.len());
                 table.truncated = snap.truncated;
                 table.staged_masks = snap.staged_masks.clone();
                 table.staged_patches = snap.staged_patches.clone();
@@ -671,12 +787,23 @@ impl MergeColumnsTxState {
                 table.schema_epoch = snap.schema_epoch;
                 table.shape = Arc::clone(&snap.shape);
                 table.dirty = snap.dirty;
-                table.release_unused_pins();
+                let restore_pins: Vec<PartName> = table
+                    .staged_masks
+                    .keys()
+                    .chain(table.staged_patches.keys())
+                    .copied()
+                    .collect();
+                for part_name in restore_pins {
+                    table.pin_base_part(part_name);
+                }
+                let keep_pins = savepoint_pins_for_table(&tx.savepoints, table_id);
+                table.release_unused_pins_keeping(&keep_pins);
                 table.invalidate_cache();
             } else {
                 for part in table.staged_parts.drain(..) {
                     let _ = files.remove_dir(&part_dir(table_id, &part.tmp_dir));
                 }
+                table.staged_start = 0;
                 table.release_all_pins();
                 remove_ids.push(table_id);
             }
@@ -762,8 +889,11 @@ impl MergeColumnsTxState {
             .collect();
         dirty_ids.sort_unstable();
         if dirty_ids.is_empty() {
-            // Release any read-only merge pins and clear tx state.
-            for (_, t) in tx.tables.iter_mut() {
+            // Release any read-only merge pins, clean up hidden pre-drop staged dirs, and clear tx state.
+            for (&table_id, t) in tx.tables.iter_mut() {
+                for part in t.staged_parts.drain(..) {
+                    let _ = files.remove_dir(&part_dir(table_id, &part.tmp_dir));
+                }
                 t.release_all_pins();
             }
             *borrow = None;
@@ -780,13 +910,7 @@ impl MergeColumnsTxState {
             commit_guards.push(table.set.commit());
 
             // 1. Validate live table state and detect conflicts under `PartSet::commit()`.
-            let mut mutated_base_specs: Vec<(
-                PartName,
-                PartName,
-                Option<Arc<RoaringTreemap>>,
-                Option<StagedPatch>,
-                RoaringTreemap,
-            )> = Vec::new();
+            let mut mutated_base_specs: Vec<MutatedBaseSpec> = Vec::new();
             let mut truncate_replaced: Vec<PartName> = Vec::new();
             let mut truncate_cover_name: Option<PartName> = None;
 
@@ -938,17 +1062,16 @@ impl MergeColumnsTxState {
                                         mutation,
                                         modified_rows,
                                     } if *mutation > base_name.mutation
-                                        && *mutation <= cur.name.mutation =>
+                                        && *mutation <= cur.name.mutation
+                                        && !my_rows.is_disjoint(modified_rows) =>
                                     {
-                                        if !my_rows.is_disjoint(modified_rows) {
-                                            return Err(Error::new(
-                                                ErrorCode::TransactionConflict,
-                                                format!(
-                                                    "Transaction conflicted with concurrent write to same rows on table {}",
-                                                    table.table_name
-                                                ),
-                                            ));
-                                        }
+                                        return Err(Error::new(
+                                            ErrorCode::TransactionConflict,
+                                            format!(
+                                                "Transaction conflicted with concurrent write to same rows on table {}",
+                                                table.table_name
+                                            ),
+                                        ));
                                     }
                                     _ => {}
                                 }
@@ -965,8 +1088,9 @@ impl MergeColumnsTxState {
                 return Err(err);
             }
 
-            // 2. Reserve block/mutation numbers for mutated base parts + staged insert parts.
-            let num_alloc = (mutated_base_specs.len() + table.staged_parts.len()) as u64;
+            // 2. Reserve block/mutation numbers for mutated base parts + active staged insert parts.
+            let active_staged = &table.staged_parts[table.staged_start..];
+            let num_alloc = (mutated_base_specs.len() + active_staged.len()) as u64;
             let mut next_num = if num_alloc > 0 {
                 table.set.reserve_blocks(num_alloc)
             } else {
@@ -1059,8 +1183,8 @@ impl MergeColumnsTxState {
                 repl_parts.push(crate::replication::part_ref(final_name));
             }
 
-            // 2c. Finalize staged insert parts (materializing masks/patches if updated inside same tx).
-            for staged in &table.staged_parts {
+            // 2c. Finalize active staged insert parts (materializing masks/patches if updated inside same tx).
+            for staged in active_staged {
                 let block_num = next_num;
                 next_num += 1;
                 let final_name = PartName::new_block(block_num);
@@ -1117,14 +1241,18 @@ impl MergeColumnsTxState {
             let new_shape = (!table.staged_alters.is_empty() || table.is_created)
                 .then(|| Arc::clone(&table.shape));
             let release_pins: Vec<PartName> = table.merge_pins.iter().copied().collect();
-            let staged_cleanup: Vec<String> = table
-                .staged_parts
+            let staged_cleanup: Vec<String> = table.staged_parts[..table.staged_start]
                 .iter()
-                .filter(|s| {
-                    table.staged_masks.contains_key(&s.entry.name)
-                        || table.staged_patches.contains_key(&s.entry.name)
-                })
                 .map(|s| s.tmp_dir.clone())
+                .chain(
+                    active_staged
+                        .iter()
+                        .filter(|s| {
+                            table.staged_masks.contains_key(&s.entry.name)
+                                || table.staged_patches.contains_key(&s.entry.name)
+                        })
+                        .map(|s| s.tmp_dir.clone()),
+                )
                 .collect();
             let pending_alters = table.staged_alters.clone();
             let replace_range = replaced_names
@@ -1193,9 +1321,12 @@ impl MergeColumnsTxState {
             }
         }
 
-        // Release pins of any non-dirty read tables and clear connection tx state.
+        // Release pins and hidden staged dirs of any non-dirty/dropped tables and clear tx state.
         for (&id, table) in tx.tables.iter_mut() {
             if !dirty_ids.contains(&id) {
+                for part in table.staged_parts.drain(..) {
+                    let _ = files.remove_dir(&part_dir(id, &part.tmp_dir));
+                }
                 table.release_all_pins();
             }
         }
@@ -1304,7 +1435,13 @@ impl PreparedEngineTx for PreparedMergeColumnsTx {
     fn abort(self: Box<Self>, files: &dyn FileStore) {
         rollback_moved_parts(files, &self.all_commit_parts);
         cleanup_temp_dirs(files, &self.temp_dirs_created);
+        for part in &self.all_commit_parts {
+            let _ = files.remove_dir(&part_dir(part.table_id, &part.tmp_dir));
+        }
         for plan in &self.per_table_plans {
+            for tmp in &plan.staged_cleanup {
+                let _ = files.remove_dir(&part_dir(plan.table_id, tmp));
+            }
             for pin in &plan.release_pins {
                 plan.set.unpin_merge(*pin);
             }

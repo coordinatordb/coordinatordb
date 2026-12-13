@@ -113,6 +113,7 @@ mod tests {
             subqueries: vec![],
             mutates: false,
             generated: vec![],
+            triggers: vec![],
         };
         let env = crate::env::Env::new(
             &catalog,

@@ -9,9 +9,15 @@ use crate::plan::PlanNode;
 use crate::plan_ctx::PlanCtx;
 
 pub(crate) fn optimize(ctx: &PlanCtx, node: &mut PlanNode, projections: &[EvalExpr]) {
-    let PlanNode::Limit { input, .. } = node else {
+    let PlanNode::Limit {
+        input, tie_keys, ..
+    } = node
+    else {
         return;
     };
+    if !tie_keys.is_empty() {
+        return;
+    }
     let mut sort_input = input.as_mut();
     if let PlanNode::Project { input, .. } = sort_input {
         sort_input = input;
@@ -30,7 +36,7 @@ pub(crate) fn optimize(ctx: &PlanCtx, node: &mut PlanNode, projections: &[EvalEx
     };
     // ANN, QBit, and BM25 candidate scans rank finite matching scores and do not
     // prioritize NaN/NULL rows; NULLS FIRST or LIMIT 0 must keep the ordinary sort path.
-    if key.nulls_first == Some(true) || limit.retain == 0 {
+    if key.nulls_first == Some(true) || limit.retain == 0 || limit.with_ties {
         return;
     }
     let PlanNode::Project { input, .. } = input.as_mut() else {

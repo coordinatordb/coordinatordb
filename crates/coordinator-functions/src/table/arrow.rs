@@ -471,6 +471,7 @@ pub(super) struct ArrowCursor {
 }
 
 impl ArrowCursor {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         access: InputAccess,
         path: &str,

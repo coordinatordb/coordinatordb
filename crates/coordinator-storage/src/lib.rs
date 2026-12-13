@@ -32,9 +32,9 @@ pub use table::{
     AddressedRows, ColumnSizes, DistributedTableProvider, Extremum, IndexPruning, JoinKeyStats,
     KeyPrefix, KeyRange, OnReadCounts, OwnedTextScan, OwnedVectorScan, PartInfo, PartSizes,
     ProjectionBatch, ProjectionGroups, ProjectionRange, QBitScan, RankTraversal, RankVisitor,
-    RankedScan, RowAddress, ScanCursor, ScanMorsels, ScanRequest, StatsRequest, StorageTable,
-    TableStats, TextScan, TtlPartInfo, TtlRangeInfo, VectorAddress, VectorCandidate,
-    VectorCandidateCursor, VectorMaterialization, VectorScan, VectorScanMorsels,
+    RankedScan, RowAddress, RowLocator, RowUpdate, ScanCursor, ScanMorsels, ScanRequest,
+    StatsRequest, StorageTable, TableStats, TextScan, TtlPartInfo, TtlRangeInfo, VectorAddress,
+    VectorCandidate, VectorCandidateCursor, VectorMaterialization, VectorScan, VectorScanMorsels,
     supports_join_key_stats,
 };
 pub use tx::{ActiveTxRecord, OwnedLock, OwnedLockGuard, PreparedEngineTx, TxRegistry};

@@ -223,15 +223,15 @@ impl crate::BlockCursor for ParallelBlocks<'_> {
         if let State::Pending = self.inner.state {
             self.inner.state = self.inner.start(rt)?;
         }
-        if matches!(&self.inner.state, State::Single(_)) {
-            if let Some(input) = super::block::build(self.inner.input, self.inner.env, &[])? {
-                self.single = Some(input);
-                return self
-                    .single
-                    .as_mut()
-                    .expect("single block input")
-                    .next_block(rt);
-            }
+        if matches!(&self.inner.state, State::Single(_))
+            && let Some(input) = super::block::build(self.inner.input, self.inner.env, &[])?
+        {
+            self.single = Some(input);
+            return self
+                .single
+                .as_mut()
+                .expect("single block input")
+                .next_block(rt);
         }
         let schema = Arc::clone(&self.schema);
         match &mut self.inner.state {
@@ -560,7 +560,7 @@ impl PartialEq for CandidateScore {
 impl Eq for CandidateScore {}
 impl PartialOrd for CandidateScore {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.output_cmp(other))
+        Some(self.cmp(other))
     }
 }
 impl Ord for CandidateScore {
@@ -920,6 +920,7 @@ impl<'e> ParallelCursor<'e> {
                 }
                 let remaining = limit
                     .as_ref()
+                    .filter(|l| !l.with_ties)
                     .and_then(|l| usize::try_from(l.retain).ok())
                     .unwrap_or(usize::MAX);
                 Ok(State::Sorted(SortedRuns::new(
@@ -994,6 +995,7 @@ impl<'e> ParallelCursor<'e> {
                 null_maps: &scan.null_maps,
                 lengths: &scan.lengths,
                 probe_read_ahead: false,
+                include_row_locator: false,
             };
             selectivity = table.sample_filter(env.storage.read(scan.db)?, &request)?;
             if let Some(fraction) = selectivity {
@@ -1026,6 +1028,7 @@ impl<'e> ParallelCursor<'e> {
                 null_maps: &scan.null_maps,
                 lengths: &scan.lengths,
                 probe_read_ahead: false,
+                include_row_locator: false,
             };
             let Some(morsels) = table.parallel_vector_scan(
                 env.storage.read(scan.db)?,
@@ -1301,6 +1304,7 @@ impl<'e> ParallelCursor<'e> {
                     null_maps: &s.null_maps,
                     lengths: &s.lengths,
                     probe_read_ahead: false,
+                    include_row_locator: false,
                 };
                 // Keep readers open across neighboring blocks in a full reduction.
                 // Two tasks per worker leave room to rebalance unequal group costs.
@@ -2369,6 +2373,8 @@ impl Segment {
                     group_by: a.group_by.clone(),
                     group_types: a.group_types.clone(),
                     group_collations: a.group_collations.clone(),
+                    grouping_sets: Vec::new(),
+                    totals_set_id: None,
                     aggregates: a.aggregates.clone(),
                     having: None,
                 };
@@ -2380,7 +2386,10 @@ impl Segment {
                 limit,
                 input_types,
             } => {
-                let retain = limit.as_ref().and_then(|l| usize::try_from(l.retain).ok());
+                let retain = limit
+                    .as_ref()
+                    .filter(|l| !l.with_ties)
+                    .and_then(|l| usize::try_from(l.retain).ok());
                 (
                     Top::Sort {
                         keys: keys.clone(),
@@ -2412,10 +2421,11 @@ impl Segment {
                 }
                 PlanNode::Expand {
                     input,
-                    expr,
-                    array_type,
-                } => {
-                    steps.push(Step::Expand(expr.clone(), array_type.clone()));
+                    exprs,
+                    array_types,
+                    left,
+                } if !left && exprs.len() == 1 => {
+                    steps.push(Step::Expand(exprs[0].clone(), array_types[0].clone()));
                     node = input;
                 }
                 PlanNode::Project {
@@ -2462,7 +2472,11 @@ impl Segment {
         };
         if !matches!(exprs.as_slice(), [EvalExpr::Column(r)] if *r == width)
             || aggregate.key_limit.is_some()
-            || aggregate.aggregates.iter().any(|a| a.filter.is_some())
+            || !aggregate.grouping_sets.is_empty()
+            || aggregate
+                .aggregates
+                .iter()
+                .any(|a| a.filter.is_some() || !a.order_by.is_empty())
         {
             return None;
         }
@@ -2942,6 +2956,7 @@ struct Slot {
 }
 
 /** What one thread ends with. */
+#[allow(clippy::large_enum_variant)]
 enum Outcome {
     /** Rows mode: everything went through the exchange. */
     Rows,
@@ -3281,9 +3296,10 @@ fn aggregate_worker(shared: &Shared, ctx: &mut WorkerCtx, a: &Aggregate) -> Fini
         return aggregate_numeric_worker(shared, ctx, a);
     }
     if a.group_by.is_empty()
+        && a.grouping_sets.is_empty()
         && a.aggregates
             .iter()
-            .all(|call| !call.distinct && call.filter.is_none())
+            .all(|call| !call.distinct && call.filter.is_none() && call.order_by.is_empty())
     {
         return aggregate_global_worker(shared, ctx, a);
     }
@@ -3428,6 +3444,7 @@ impl GroupRouting {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ingest(
         &self,
         a: &Aggregate,
@@ -3945,8 +3962,11 @@ fn sort_worker(
     types: &[DataType],
     retain: Option<usize>,
 ) -> Finished {
-    if retain.is_some() && shared.spill.is_none() && shared.morsels.schema().is_some() {
-        return sort_block_worker(shared, ctx, keys, retain.unwrap());
+    if let Some(retain) = retain
+        && shared.spill.is_none()
+        && shared.morsels.schema().is_some()
+    {
+        return sort_block_worker(shared, ctx, keys, retain);
     }
     let mut buffer = super::sort::SortBuffer::new(
         keys,
@@ -4073,43 +4093,41 @@ impl RowsStream {
     /** Return the next transformed block in scan order. */
     fn next_block(&mut self) -> Result<Option<Block>> {
         self.current = None;
+        if self.done {
+            return Ok(None);
+        }
+        let shared = &self.workers.shared;
+        let mut exchange = shared.lock();
         loop {
-            if self.done {
+            if exchange.base >= shared.morsels.len() {
+                self.done = true;
                 return Ok(None);
             }
-            let shared = &self.workers.shared;
-            let mut exchange = shared.lock();
-            loop {
-                if exchange.base >= shared.morsels.len() {
-                    self.done = true;
-                    return Ok(None);
-                }
-                let base = exchange.base;
-                let slot = exchange.slot(base);
-                if let Some((block, bytes)) = slot.chunks.pop_front() {
-                    shared.memory.release(bytes);
-                    if slot.chunks.len() + 1 == MAX_CHUNKS {
-                        shared.space.notify_all();
-                    }
-                    return Ok(Some(block));
-                }
-                if let Some(e) = slot.error.take() {
-                    self.done = true;
-                    drop(exchange);
-                    shared.stop();
-                    return Err(e);
-                }
-                if slot.done {
-                    exchange.slots.pop_front();
-                    exchange.base += 1;
+            let base = exchange.base;
+            let slot = exchange.slot(base);
+            if let Some((block, bytes)) = slot.chunks.pop_front() {
+                shared.memory.release(bytes);
+                if slot.chunks.len() + 1 == MAX_CHUNKS {
                     shared.space.notify_all();
-                    continue;
                 }
-                exchange = shared
-                    .ready
-                    .wait(exchange)
-                    .unwrap_or_else(|error| error.into_inner());
+                return Ok(Some(block));
             }
+            if let Some(e) = slot.error.take() {
+                self.done = true;
+                drop(exchange);
+                shared.stop();
+                return Err(e);
+            }
+            if slot.done {
+                exchange.slots.pop_front();
+                exchange.base += 1;
+                shared.space.notify_all();
+                continue;
+            }
+            exchange = shared
+                .ready
+                .wait(exchange)
+                .unwrap_or_else(|error| error.into_inner());
         }
     }
 

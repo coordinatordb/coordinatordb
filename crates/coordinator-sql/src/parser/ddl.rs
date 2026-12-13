@@ -1,15 +1,18 @@
 /*! Native DDL parsing for tables, indexes, views, databases, and column changes. */
 
 use crate::ast_ddl::{
-    ChangeCommand, ChangeTable, CodecSpec, ColumnConstraint, ColumnConstraintKind, ColumnDef,
-    ColumnPosition, CreateFunction, CreateIndex, CreateTable, CreateTableBody, CreateView,
-    DefaultValue, DropKind, EngineSpec, IndexDeclaration, IndexType, IndexedColumn,
-    IndexedColumnTarget, Setting, StorageClause, StorageKey, TableConstraint, TableConstraintKind,
-    TtlAction, TtlRule,
+    ChangeCommand, ChangeSequence, ChangeTable, CodecSpec, ColumnConstraint, ColumnConstraintKind,
+    ColumnDef, ColumnPosition, CreateFunction, CreateFunctionBody, CreateIndex,
+    CreateMaterializedView, CreateSequence, CreateTable, CreateTableBody, CreateTrigger,
+    CreateView, DefaultValue, DropKind, EngineSpec, FunctionParam, IdentityKind, IdentitySpec,
+    IndexDeclaration, IndexType, IndexedColumn, IndexedColumnTarget, RefreshInterval,
+    RefreshMaterializedView, RefreshMode, RefreshSchedule, RefreshTrigger, SequenceOptions,
+    Setting, StorageClause, StorageKey, TableConstraint, TableConstraintKind, TriggerAction,
+    TriggerEvent, TriggerLevel, TriggerTiming, TtlAction, TtlRule,
 };
 use crate::ast_expr::{Expr, Literal, UnaryOp};
 use crate::ast_select::SortOrder;
-use crate::ast_stmt::Statement;
+use crate::ast_stmt::{QualifiedName, Statement};
 use crate::keyword::Keyword;
 use crate::parser::Parser;
 use crate::token::TokenKind;
@@ -17,7 +20,7 @@ use coordinator_types::{Error, ErrorCode, Result};
 
 impl<'a> Parser<'a> {
     /** Read the explicit UUID preserved in Atomic metadata. */
-    fn parse_metadata_uuid(&mut self) -> Result<Option<u128>> {
+    pub(crate) fn parse_metadata_uuid(&mut self) -> Result<Option<u128>> {
         if !self.at_ident_eq("uuid") {
             return Ok(None);
         }
@@ -54,37 +57,40 @@ impl<'a> Parser<'a> {
         let temp = self.eat_kw(Keyword::Temporary);
 
         if self.at_ident_eq("function") {
+            return self.parse_create_function(or_replace, temp);
+        }
+
+        if self.at_ident_eq("materialized") {
             if temp {
-                return self.error("A function cannot be temporary");
+                return self.error("A materialized view cannot be temporary");
             }
-            self.bump();
-            let if_not_exists = self.parse_if_not_exists()?;
-            if or_replace && if_not_exists {
-                return self.error("OR REPLACE and IF NOT EXISTS cannot be used together");
+            return self.parse_create_materialized_view(or_replace);
+        }
+
+        if self.check_kw(Keyword::View) {
+            return self.parse_create_view(or_replace, temp);
+        }
+
+        if self.check_kw(Keyword::Trigger) {
+            if temp {
+                return self.error(
+                    "TEMPORARY is not written on CREATE TRIGGER; triggers on TEMPORARY tables are automatically session-scoped",
+                );
             }
-            let name = self.parse_ident()?;
-            if self.check(&TokenKind::Dot) {
-                return self.error("Function names cannot be qualified with a database");
+            return self.parse_create_trigger(or_replace);
+        }
+
+        if self.at_ident_eq("procedure") {
+            if temp {
+                return self.error("A stored procedure cannot be temporary");
             }
-            self.expect_kw(Keyword::As)?;
-            let expr = self.parse_expr()?;
-            let Expr::Lambda { parameters, body } = &expr else {
-                return Err(Error::new(
-                    ErrorCode::SyntaxError,
-                    "CREATE FUNCTION requires a lambda expression: (params) -> expr",
-                ));
-            };
-            return Ok(Statement::CreateFunction(Box::new(CreateFunction {
-                or_replace,
-                if_not_exists,
-                name,
-                parameters: parameters.clone(),
-                body: body.clone(),
-            })));
+            return self.parse_create_procedure(or_replace);
         }
 
         if or_replace {
-            return self.error("OR REPLACE is only supported for CREATE FUNCTION");
+            return self.error(
+                "OR REPLACE is only supported for CREATE FUNCTION, VIEW, MATERIALIZED VIEW, TRIGGER, or PROCEDURE",
+            );
         }
 
         if self.eat_kw(Keyword::Database) {
@@ -137,14 +143,11 @@ impl<'a> Parser<'a> {
             }));
         }
 
+        if self.at_ident_eq("sequence") {
+            return self.parse_create_sequence(temp);
+        }
         if self.check_kw(Keyword::Table) {
             return self.parse_create_table(temp);
-        }
-        if self.check_kw(Keyword::View) {
-            return self.parse_create_view(temp);
-        }
-        if self.check_kw(Keyword::Trigger) {
-            return self.error("CREATE TRIGGER is not supported");
         }
         if self.check_kw(Keyword::Unique) || self.check_kw(Keyword::Index) {
             if temp {
@@ -166,7 +169,7 @@ impl<'a> Parser<'a> {
      * Returns a parse error when `IF` is not followed by
      * `NOT EXISTS`.
      */
-    fn parse_if_not_exists(&mut self) -> Result<bool> {
+    pub(crate) fn parse_if_not_exists(&mut self) -> Result<bool> {
         if self.eat_kw(Keyword::If) {
             self.expect_kw(Keyword::Not)?;
             self.expect_kw(Keyword::Exists)?;
@@ -270,6 +273,9 @@ impl<'a> Parser<'a> {
                             params: vec![],
                             distinct: false,
                             args: crate::ast_expr::FunctionArgs::List(keys),
+                            order_by: Vec::new(),
+                            within_group: false,
+                            null_treatment: None,
                             filter: None,
                             over: None,
                         }],
@@ -334,6 +340,10 @@ impl<'a> Parser<'a> {
                 self.bump();
                 self.expect_kw(Keyword::By)?;
                 clause.order_by = Some(self.parse_storage_key()?);
+            } else if clause.sample_by.is_none() && self.check_kw(Keyword::Sample) {
+                self.bump();
+                self.expect_kw(Keyword::By)?;
+                clause.sample_by = Some(self.parse_expr()?);
             } else {
                 break;
             }
@@ -792,10 +802,10 @@ impl<'a> Parser<'a> {
     fn parse_column_def(&mut self) -> Result<ColumnDef> {
         let name_pos = self.pos;
         let name = self.parse_ident()?;
-        // `GENERATED` may be a type word, but `GENERATED ALWAYS` starts the generated
-        // column of a column without a type.
+        // `GENERATED` may be a type word, but `GENERATED ALWAYS` / `GENERATED BY` starts
+        // a generated/identity column constraint.
         let generated = (self.kw() == Some(Keyword::Generated)
-            && self.kw_at(1) == Some(Keyword::Always))
+            && matches!(self.kw_at(1), Some(Keyword::Always | Keyword::By)))
             || self.check_kw(Keyword::Realized)
             || self.at_ident_eq("alias");
         let type_name = if self.at_type_word() && !generated && !self.at_column_constraint_start() {
@@ -829,7 +839,9 @@ impl<'a> Parser<'a> {
             || constraints.iter().any(|c| {
                 matches!(
                     c.kind,
-                    ColumnConstraintKind::Default(_) | ColumnConstraintKind::Generated { .. }
+                    ColumnConstraintKind::Default(_)
+                        | ColumnConstraintKind::Generated { .. }
+                        | ColumnConstraintKind::Collate(_)
                 )
             });
         if !typed {
@@ -859,6 +871,7 @@ impl<'a> Parser<'a> {
             || self.at_ident_eq("alias")
             || self.at_ident_eq("ttl")
             || self.at_ident_eq("codec")
+            || self.at_ident_eq("auto_increment")
             || matches!(
                 self.kw(),
                 Some(
@@ -873,6 +886,7 @@ impl<'a> Parser<'a> {
                         | Keyword::References
                         | Keyword::Generated
                         | Keyword::As
+                        | Keyword::Autoincrement
                 )
             )
     }
@@ -932,19 +946,24 @@ impl<'a> Parser<'a> {
             }
             return Ok(ColumnConstraintKind::Codec(codecs));
         }
+        if self.at_ident_eq("auto_increment") || self.check_kw(Keyword::Autoincrement) {
+            self.mark_keyword(self.pos);
+            self.bump();
+            let (sequence_name, sequence_uuid) = self.parse_identity_metadata_sequence()?;
+            return Ok(ColumnConstraintKind::Identity(IdentitySpec {
+                kind: IdentityKind::AutoIncrement,
+                options: SequenceOptions::default(),
+                sequence_name,
+                sequence_uuid,
+            }));
+        }
         match self.kw() {
             Some(Keyword::Primary) => {
                 self.bump();
                 self.expect_kw(Keyword::Key)?;
                 if matches!(
                     self.kw(),
-                    Some(
-                        Keyword::Asc
-                            | Keyword::Desc
-                            | Keyword::Autoincrement
-                            | Keyword::On
-                            | Keyword::Collate
-                    )
+                    Some(Keyword::Asc | Keyword::Desc | Keyword::On | Keyword::Collate)
                 ) {
                     return self.error("unexpected modifier after PRIMARY KEY");
                 }
@@ -974,9 +993,19 @@ impl<'a> Parser<'a> {
                 self.bump();
                 Ok(ColumnConstraintKind::Default(self.parse_default_value()?))
             }
-            Some(Keyword::Collate) => self.error("Column COLLATE is not supported"),
+            Some(Keyword::Collate) => {
+                self.bump();
+                let locale = self.parse_string_literal()?;
+                if let Err(err) = coordinator_collation::check_name(&locale)
+                    && self.collation_error.is_none()
+                {
+                    self.collation_error = Some(err);
+                }
+                Ok(ColumnConstraintKind::Collate(locale))
+            }
             Some(Keyword::References) => self.error("unexpected REFERENCES"),
-            Some(Keyword::Generated | Keyword::As) => self.error("expected REALIZED or ALIAS"),
+            Some(Keyword::Generated) => self.parse_generated_identity_constraint(),
+            Some(Keyword::As) => self.error("expected REALIZED or ALIAS"),
             _ => self.error("expected a column constraint"),
         }
     }
@@ -985,8 +1014,8 @@ impl<'a> Parser<'a> {
      * The value after `DEFAULT`: any expression, parenthesized or not
      * (`DEFAULT 1 + 2`, `DEFAULT (1 + 2)`, `DEFAULT [1, 2]`, `DEFAULT abs(-1)`). At the
      * outermost level, `NOT NULL` ends the expression for the column's nullability
-     * modifier (`a Int8 DEFAULT 1 NOT NULL`). Column COLLATE also ends parsing here
-     * and is rejected by the column-constraint parser.
+     * modifier (`a Int8 DEFAULT 1 NOT NULL`). Column `COLLATE` also ends parsing here
+     * and is parsed as a column constraint.
      *
      * A literal, also inside parentheses or after a sign (`DEFAULT -1`, `DEFAULT
      * (5)`), is a [`DefaultValue::Literal`]. Any other expression is a
@@ -1280,6 +1309,227 @@ impl<'a> Parser<'a> {
         })))
     }
 
+    // --- CREATE FUNCTION ------------------------------------------------------
+
+    /**
+     * Parse scalar lambda UDF, SQL UDTF (`RETURNS TABLE (...) AS $$ SELECT ... $$`),
+     * or SQL UDAF (`RETURNS R AGGREGATE (INIT = ..., STEP = ..., MERGE = ...[, FINALIZE = ...])`).
+     *
+     * # Errors
+     *
+     * Returns a parse error when any clause is missing, duplicated, or malformed.
+     */
+    fn parse_create_function(&mut self, or_replace: bool, temp: bool) -> Result<Statement> {
+        self.mark_keyword(self.pos);
+        self.bump(); // function
+        let if_not_exists = self.parse_if_not_exists()?;
+        if or_replace && if_not_exists {
+            return self.error("OR REPLACE and IF NOT EXISTS cannot be used together");
+        }
+        let name = self.parse_ident()?;
+        if self.check(&TokenKind::Dot) {
+            return self.error("Function names cannot be qualified with a database");
+        }
+
+        // Scalar lambda UDF: `CREATE [OR REPLACE] [TEMPORARY] FUNCTION [IF NOT EXISTS] name AS (params) -> expr`
+        if self.eat_kw(Keyword::As) {
+            let expr = self.parse_expr()?;
+            let Expr::Lambda { parameters, body } = &expr else {
+                return Err(Error::new(
+                    ErrorCode::SyntaxError,
+                    "CREATE FUNCTION ... AS requires a lambda expression: (params) -> expr",
+                ));
+            };
+            return Ok(Statement::CreateFunction(Box::new(CreateFunction {
+                or_replace,
+                temp,
+                if_not_exists,
+                name,
+                body: CreateFunctionBody::Scalar {
+                    parameters: parameters.clone(),
+                    body: body.clone(),
+                },
+            })));
+        }
+
+        // Typed UDTF or UDAF: `name(p1 T1, ...) RETURNS ...`
+        if !self.check(&TokenKind::LParen) {
+            return self.error("expected AS or parameter list (...) after function name");
+        }
+        let parameters = self.parse_function_param_list(true)?;
+        if !self.at_ident_eq("returns") {
+            return self.error("expected RETURNS after function parameter list");
+        }
+        self.mark_keyword(self.pos);
+        self.bump(); // returns
+
+        if self.eat_kw(Keyword::Table) {
+            // SQL UDTF: `RETURNS TABLE (c1 R1, ...) AS $$ SELECT ... $$`
+            let returns = self.parse_function_param_list(false)?;
+            self.expect_kw(Keyword::As)?;
+            let body = match self.kind().clone() {
+                TokenKind::Str(sql_text) => {
+                    self.bump();
+                    let mut parsed = crate::parse(&sql_text)?;
+                    if parsed.statements.len() != 1 {
+                        return self.error(
+                            "CREATE FUNCTION ... RETURNS TABLE body must contain a single SELECT statement",
+                        );
+                    }
+                    match parsed.statements.remove(0) {
+                        Statement::Select(select) => select,
+                        _ => {
+                            return self.error(
+                                "CREATE FUNCTION ... RETURNS TABLE body must be a SELECT statement",
+                            );
+                        }
+                    }
+                }
+                TokenKind::LParen => {
+                    self.bump();
+                    let select = self.parse_select()?;
+                    self.expect(&TokenKind::RParen, ")")?;
+                    Box::new(select)
+                }
+                _ if self.check_kw(Keyword::Select) || self.check_kw(Keyword::With) => {
+                    Box::new(self.parse_select()?)
+                }
+                _ => {
+                    return self
+                        .error("CREATE FUNCTION ... RETURNS TABLE requires AS $$ SELECT ... $$");
+                }
+            };
+            return Ok(Statement::CreateFunction(Box::new(CreateFunction {
+                or_replace,
+                temp,
+                if_not_exists,
+                name,
+                body: CreateFunctionBody::Table {
+                    parameters,
+                    returns,
+                    body,
+                },
+            })));
+        }
+
+        // SQL UDAF: `RETURNS R AGGREGATE (INIT = ..., STEP = ..., MERGE = ...[, FINALIZE = ...])`
+        let return_type = self.parse_type_name()?;
+        if !self.at_ident_eq("aggregate") {
+            return self.error("expected AGGREGATE after RETURNS <type>");
+        }
+        self.mark_keyword(self.pos);
+        self.bump(); // aggregate
+        self.expect(&TokenKind::LParen, "(")?;
+
+        let mut init: Option<Box<Expr>> = None;
+        let mut step: Option<Box<Expr>> = None;
+        let mut merge: Option<Box<Expr>> = None;
+        let mut finalize: Option<Box<Expr>> = None;
+
+        while !self.check(&TokenKind::RParen) && !self.at_eof() {
+            let clause = if self.at_ident_eq("init") {
+                "init"
+            } else if self.at_ident_eq("step") {
+                "step"
+            } else if self.at_ident_eq("merge") {
+                "merge"
+            } else if self.at_ident_eq("finalize") {
+                "finalize"
+            } else {
+                return self
+                    .error("expected INIT, STEP, MERGE, or FINALIZE inside AGGREGATE (...)");
+            };
+            self.mark_keyword(self.pos);
+            self.bump();
+            self.expect(&TokenKind::Eq, "=")?;
+            let expr = Box::new(self.parse_expr()?);
+            match clause {
+                "init" => {
+                    if init.is_some() {
+                        return self.error("Duplicate INIT clause in AGGREGATE function");
+                    }
+                    init = Some(expr);
+                }
+                "step" => {
+                    if step.is_some() {
+                        return self.error("Duplicate STEP clause in AGGREGATE function");
+                    }
+                    step = Some(expr);
+                }
+                "merge" => {
+                    if merge.is_some() {
+                        return self.error("Duplicate MERGE clause in AGGREGATE function");
+                    }
+                    merge = Some(expr);
+                }
+                "finalize" => {
+                    if finalize.is_some() {
+                        return self.error("Duplicate FINALIZE clause in AGGREGATE function");
+                    }
+                    finalize = Some(expr);
+                }
+                _ => unreachable!(),
+            }
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RParen, ")")?;
+
+        let init = init.ok_or_else(|| {
+            Error::new(
+                ErrorCode::SyntaxError,
+                "AGGREGATE function requires an INIT clause",
+            )
+        })?;
+        let step = step.ok_or_else(|| {
+            Error::new(
+                ErrorCode::SyntaxError,
+                "AGGREGATE function requires a STEP clause",
+            )
+        })?;
+        let merge = merge.ok_or_else(|| {
+            Error::new(
+                ErrorCode::SyntaxError,
+                "AGGREGATE function requires a MERGE clause",
+            )
+        })?;
+
+        Ok(Statement::CreateFunction(Box::new(CreateFunction {
+            or_replace,
+            temp,
+            if_not_exists,
+            name,
+            body: CreateFunctionBody::Aggregate {
+                parameters,
+                return_type,
+                init,
+                step,
+                merge,
+                finalize,
+            },
+        })))
+    }
+
+    /** Parse `([name Type (, name Type)*])` for UDTF/UDAF parameter and return-column lists. */
+    fn parse_function_param_list(&mut self, allow_empty: bool) -> Result<Vec<FunctionParam>> {
+        self.expect(&TokenKind::LParen, "(")?;
+        let mut params = Vec::new();
+        while !self.check(&TokenKind::RParen) && !self.at_eof() {
+            let name = self.parse_ident()?;
+            let data_type = self.parse_type_name()?;
+            params.push(FunctionParam { name, data_type });
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RParen, ")")?;
+        if !allow_empty && params.is_empty() {
+            return self.error("expected at least one column in RETURNS TABLE (...)");
+        }
+        Ok(params)
+    }
+
     // --- CREATE VIEW ----------------------------------------------------------
 
     /**
@@ -1289,9 +1539,12 @@ impl<'a> Parser<'a> {
      *
      * Returns a parse error when any part fails to parse.
      */
-    fn parse_create_view(&mut self, temp: bool) -> Result<Statement> {
+    fn parse_create_view(&mut self, or_replace: bool, temp: bool) -> Result<Statement> {
         self.expect_kw(Keyword::View)?;
         let if_not_exists = self.parse_if_not_exists()?;
+        if or_replace && if_not_exists {
+            return self.error("OR REPLACE and IF NOT EXISTS cannot be used together");
+        }
         let name = self.parse_qualified_name()?;
         let uuid = self.parse_metadata_uuid()?;
         let columns = if self.check(&TokenKind::LParen) {
@@ -1303,12 +1556,252 @@ impl<'a> Parser<'a> {
         let select = self.parse_select()?;
         Ok(Statement::CreateView(Box::new(CreateView {
             uuid,
+            or_replace,
             temp,
             if_not_exists,
             name,
             columns,
             select: Box::new(select),
         })))
+    }
+
+    /**
+     * `MATERIALIZED VIEW [IF NOT EXISTS] name [UUID '...'] [INNER UUID '...'] [(columns)]
+     * [TO target] [ENGINE = ... ORDER BY ...] [POPULATE]
+     * [REFRESH EVERY|AFTER interval [OFFSET interval] [APPEND|REPLACE]]
+     * [WITH [NO] DATA] AS select [WITH [NO] DATA]`.
+     *
+     * # Errors
+     *
+     * Returns a parse error when any clause is malformed or duplicated.
+     */
+    fn parse_create_materialized_view(&mut self, or_replace: bool) -> Result<Statement> {
+        self.mark_keyword(self.pos);
+        self.bump(); // materialized
+        self.expect_kw(Keyword::View)?;
+        let if_not_exists = self.parse_if_not_exists()?;
+        if or_replace && if_not_exists {
+            return self.error("OR REPLACE and IF NOT EXISTS cannot be used together");
+        }
+        let name = self.parse_qualified_name()?;
+        let uuid = self.parse_metadata_uuid()?;
+        let inner_uuid = if self.at_ident_eq("inner")
+            && matches!(
+                self.tokens.get(self.pos + 1),
+                Some(t) if t.kind == TokenKind::Ident && t.text(self.src).eq_ignore_ascii_case("uuid")
+            ) {
+            self.bump(); // inner
+            self.parse_metadata_uuid()?
+        } else {
+            None
+        };
+
+        let (columns, column_names) = if self.check(&TokenKind::LParen) {
+            // Distinguish `(a, b)` untyped column names from `(a Int64, b String)` typed column definitions.
+            let is_untyped_names = matches!(self.kind_at(2), TokenKind::Comma | TokenKind::RParen);
+            if is_untyped_names {
+                (None, Some(self.parse_paren_name_list()?))
+            } else {
+                self.expect(&TokenKind::LParen, "(")?;
+                let mut defs = Vec::new();
+                while !self.check(&TokenKind::RParen) && !self.at_eof() {
+                    defs.push(self.parse_column_def()?);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RParen, ")")?;
+                if defs.is_empty() {
+                    return self.error("expected at least one column definition");
+                }
+                (Some(defs), None)
+            }
+        } else {
+            (None, None)
+        };
+
+        let mut to: Option<QualifiedName> = None;
+        let mut storage: Option<StorageClause> = None;
+        let mut populate = false;
+        let mut refresh: Option<RefreshSchedule> = None;
+        let mut with_data: Option<bool> = None;
+
+        loop {
+            if self.check_kw(Keyword::As) {
+                break;
+            }
+            if to.is_none() && self.eat_kw(Keyword::To) {
+                to = Some(self.parse_qualified_name()?);
+            } else if !populate && self.at_ident_eq("populate") {
+                self.mark_keyword(self.pos);
+                self.bump();
+                populate = true;
+            } else if refresh.is_none() && self.at_ident_eq("refresh") {
+                refresh = Some(self.parse_refresh_schedule()?);
+            } else if with_data.is_none() && self.check_kw(Keyword::With) {
+                with_data = Some(self.parse_with_data_clause()?);
+            } else if storage.is_none() {
+                if let Some(clause) = self.parse_storage_clause()? {
+                    storage = Some(clause);
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
+        self.expect_kw(Keyword::As)?;
+        let select = self.parse_select()?;
+
+        if self.check_kw(Keyword::With) {
+            let trailing = self.parse_with_data_clause()?;
+            if with_data.is_some() {
+                return self.error("Duplicate WITH [NO] DATA clause");
+            }
+            with_data = Some(trailing);
+        }
+
+        Ok(Statement::CreateMaterializedView(Box::new(
+            CreateMaterializedView {
+                uuid,
+                inner_uuid,
+                or_replace,
+                if_not_exists,
+                name,
+                to,
+                columns,
+                column_names,
+                storage,
+                populate,
+                with_data,
+                refresh,
+                select: Box::new(select),
+            },
+        )))
+    }
+
+    /** Parse `REFRESH {EVERY | AFTER} [INTERVAL] <n> <unit> [OFFSET [INTERVAL] <n> <unit>] [APPEND | REPLACE]`. */
+    fn parse_refresh_schedule(&mut self) -> Result<RefreshSchedule> {
+        self.mark_keyword(self.pos);
+        self.bump(); // refresh
+        let trigger = if self.at_ident_eq("every") {
+            self.mark_keyword(self.pos);
+            self.bump();
+            RefreshTrigger::Every
+        } else if self.eat_kw(Keyword::After) {
+            RefreshTrigger::After
+        } else {
+            return self.error("expected EVERY or AFTER after REFRESH");
+        };
+        let interval = self.parse_refresh_interval()?;
+        let offset = if self.eat_kw(Keyword::Offset) {
+            Some(self.parse_refresh_interval()?)
+        } else {
+            None
+        };
+        let mode = if self.at_ident_eq("append") {
+            self.mark_keyword(self.pos);
+            self.bump();
+            RefreshMode::Append
+        } else {
+            self.eat_kw(Keyword::Replace);
+            RefreshMode::Replace
+        };
+        Ok(RefreshSchedule {
+            trigger,
+            interval,
+            offset,
+            mode,
+        })
+    }
+
+    /** Parse `[INTERVAL] <positive_u64> <unit>` for a refresh schedule. */
+    fn parse_refresh_interval(&mut self) -> Result<RefreshInterval> {
+        if self.at_ident_eq("interval") {
+            self.mark_keyword(self.pos);
+            self.bump();
+        }
+        let value = match self.kind() {
+            TokenKind::Number(_) => {
+                let text = self.tokens[self.pos].text(self.src);
+                let parsed: u64 = match text.parse() {
+                    Ok(v) => v,
+                    Err(_) => return self.error("expected a positive integer interval"),
+                };
+                if parsed == 0 {
+                    return self.error("refresh interval must be greater than zero");
+                }
+                self.bump();
+                parsed
+            }
+            _ => return self.error("expected a positive integer interval"),
+        };
+        let unit = {
+            let Some(tok) = self.tokens.get(self.pos) else {
+                return self.error("expected an interval unit (e.g. SECOND, MINUTE, HOUR, DAY)");
+            };
+            if tok.kind != TokenKind::Ident {
+                return self.error("expected an interval unit (e.g. SECOND, MINUTE, HOUR, DAY)");
+            }
+            let Some(kind) = super::expr::interval_unit(tok.text(self.src)) else {
+                return self.error("unknown interval unit");
+            };
+            self.mark_keyword(self.pos);
+            self.bump();
+            kind
+        };
+        Ok(RefreshInterval { value, unit })
+    }
+
+    /** Parse `WITH [NO] DATA`, returning `true` for `WITH DATA` and `false` for `WITH NO DATA`. */
+    fn parse_with_data_clause(&mut self) -> Result<bool> {
+        self.expect_kw(Keyword::With)?;
+        let no = self.eat_kw(Keyword::No);
+        if !self.at_ident_eq("data") {
+            return self.error("expected DATA after WITH");
+        }
+        self.mark_keyword(self.pos);
+        self.bump();
+        Ok(!no)
+    }
+
+    /**
+     * Parse `REFRESH MATERIALIZED VIEW [CONCURRENTLY] name [WITH [NO] DATA]`.
+     *
+     * # Errors
+     *
+     * Returns a parse error when `MATERIALIZED VIEW` or the view name is missing.
+     */
+    pub(crate) fn parse_refresh_materialized_view(&mut self) -> Result<Statement> {
+        self.mark_keyword(self.pos);
+        self.bump(); // refresh
+        if !self.at_ident_eq("materialized") {
+            return self.error("expected MATERIALIZED after REFRESH");
+        }
+        self.mark_keyword(self.pos);
+        self.bump();
+        self.expect_kw(Keyword::View)?;
+        let concurrently = if self.at_ident_eq("concurrently") {
+            self.mark_keyword(self.pos);
+            self.bump();
+            true
+        } else {
+            false
+        };
+        let name = self.parse_qualified_name()?;
+        let with_data = if self.check_kw(Keyword::With) {
+            self.parse_with_data_clause()?
+        } else {
+            true
+        };
+        Ok(Statement::RefreshMaterializedView(
+            RefreshMaterializedView {
+                concurrently,
+                name,
+                with_data,
+            },
+        ))
     }
 
     // --- DROP -----------------------------------------------------------------
@@ -1345,20 +1838,42 @@ impl<'a> Parser<'a> {
         } else if self.at_ident_eq("dictionary") {
             self.bump();
             DropKind::Dictionary
+        } else if self.at_ident_eq("sequence") {
+            self.mark_keyword(self.pos);
+            self.bump();
+            DropKind::Sequence
         } else if self.eat_kw(Keyword::Index) {
             DropKind::Index
         } else if self.eat_kw(Keyword::View) {
             DropKind::View
-        } else if self.at_ident_eq("function") {
+        } else if self.at_ident_eq("materialized") {
             if temporary {
-                return self.error("A function cannot be temporary");
+                return self.error("A materialized view cannot be temporary");
             }
+            self.mark_keyword(self.pos);
+            self.bump();
+            self.expect_kw(Keyword::View)?;
+            DropKind::MaterializedView
+        } else if self.at_ident_eq("function") {
+            self.mark_keyword(self.pos);
             self.bump();
             DropKind::Function
-        } else if self.check_kw(Keyword::Trigger) {
-            return self.error("expected TABLE, VIEW, INDEX or FUNCTION after DROP");
+        } else if self.eat_kw(Keyword::Trigger) {
+            if temporary {
+                return self.error("TEMPORARY is not valid with DROP TRIGGER");
+            }
+            DropKind::Trigger
+        } else if self.at_ident_eq("procedure") {
+            if temporary {
+                return self.error("TEMPORARY is not valid with DROP PROCEDURE");
+            }
+            self.mark_keyword(self.pos);
+            self.bump();
+            DropKind::Procedure
         } else {
-            return self.error("expected TABLE, INDEX, VIEW, DICTIONARY or FUNCTION after DROP");
+            return self.error(
+                "expected TABLE, INDEX, VIEW, MATERIALIZED VIEW, DICTIONARY, SEQUENCE, FUNCTION, TRIGGER or PROCEDURE after DROP",
+            );
         };
         let if_exists = if self.eat_kw(Keyword::If) {
             self.expect_kw(Keyword::Exists)?;
@@ -1375,7 +1890,7 @@ impl<'a> Parser<'a> {
         } else {
             self.parse_qualified_name()?
         };
-        let table = if kind == DropKind::Index {
+        let table = if kind == DropKind::Index || kind == DropKind::Trigger {
             self.expect_kw(Keyword::On)?;
             Some(self.parse_qualified_name()?)
         } else {
@@ -1408,8 +1923,315 @@ impl<'a> Parser<'a> {
      * Returns a parse error for any other command or a malformed operand. `MODIFY SETTING`
      * reads its list to the end, so a command after it is one as well.
      */
-    pub(crate) fn parse_change_table(&mut self) -> Result<Statement> {
+    /**
+     * Dispatch `CHANGE TABLE ...` or `CHANGE SEQUENCE ...`.
+     *
+     * Strictly uses `CHANGE SEQUENCE` (no `ALTER SEQUENCE` alias), matching `CHANGE TABLE`.
+     *
+     * # Errors
+     *
+     * Returns a parse error when neither `TABLE` nor `SEQUENCE` follows `CHANGE`.
+     */
+    pub(crate) fn parse_change(&mut self) -> Result<Statement> {
         self.expect_kw(Keyword::Change)?;
+        if self.check_kw(Keyword::Table) {
+            return self.parse_change_table_after_change();
+        }
+        if self.at_ident_eq("sequence") {
+            return self.parse_change_sequence();
+        }
+        self.error("expected TABLE or SEQUENCE after CHANGE")
+    }
+
+    /**
+     * Parse `CREATE [TEMPORARY] SEQUENCE [IF NOT EXISTS] name [UUID '...'] [options...]`.
+     */
+    fn parse_create_sequence(&mut self, temp: bool) -> Result<Statement> {
+        self.mark_keyword(self.pos);
+        self.bump(); // SEQUENCE
+        let if_not_exists = self.parse_if_not_exists()?;
+        let name = self.parse_qualified_name()?;
+        let uuid = self.parse_metadata_uuid()?;
+        let options = self.parse_sequence_options(false)?;
+        let (owned_by_table_uuid, owned_by_column) = self.parse_sequence_owned_by_metadata()?;
+        Ok(Statement::CreateSequence(Box::new(CreateSequence {
+            uuid,
+            temp,
+            if_not_exists,
+            name,
+            options,
+            owned_by_table_uuid,
+            owned_by_column,
+        })))
+    }
+
+    /**
+     * Parse `CHANGE SEQUENCE [IF EXISTS] name <options...>`, after `CHANGE`.
+     */
+    fn parse_change_sequence(&mut self) -> Result<Statement> {
+        self.mark_keyword(self.pos);
+        self.bump(); // SEQUENCE
+        let if_exists = self.parse_change_if_exists()?;
+        let name = self.parse_qualified_name()?;
+        let options = self.parse_sequence_options(true)?;
+        if options.is_empty() {
+            return self.error("expected at least one sequence option in CHANGE SEQUENCE");
+        }
+        Ok(Statement::ChangeSequence(Box::new(ChangeSequence {
+            if_exists,
+            name,
+            options,
+        })))
+    }
+
+    /** Parse `GENERATED {ALWAYS | BY DEFAULT} AS IDENTITY [(sequence_options)]`. */
+    fn parse_generated_identity_constraint(&mut self) -> Result<ColumnConstraintKind> {
+        let is_always = self.kw_at(1) == Some(Keyword::Always)
+            && self.kw_at(2) == Some(Keyword::As)
+            && self.ident_eq_at(3, "identity");
+        let is_by_default = self.kw_at(1) == Some(Keyword::By)
+            && self.kw_at(2) == Some(Keyword::Default)
+            && self.kw_at(3) == Some(Keyword::As)
+            && self.ident_eq_at(4, "identity");
+        if !is_always && !is_by_default {
+            return self.error("expected REALIZED or ALIAS");
+        }
+        self.bump(); // GENERATED
+        let kind = if is_always {
+            self.bump(); // ALWAYS
+            IdentityKind::Always
+        } else {
+            self.bump(); // BY
+            self.bump(); // DEFAULT
+            IdentityKind::ByDefault
+        };
+        self.bump(); // AS
+        self.mark_keyword(self.pos);
+        self.bump(); // IDENTITY
+        let options = if self.eat(&TokenKind::LParen) {
+            let opts = self.parse_sequence_options(false)?;
+            self.expect(&TokenKind::RParen, "')' after identity sequence options")?;
+            opts
+        } else {
+            SequenceOptions::default()
+        };
+        let (sequence_name, sequence_uuid) = self.parse_identity_metadata_sequence()?;
+        Ok(ColumnConstraintKind::Identity(IdentitySpec {
+            kind,
+            options,
+            sequence_name,
+            sequence_uuid,
+        }))
+    }
+
+    /** Helper to check if the token at `self.pos + offset` is an unquoted identifier matching `word`. */
+    fn ident_eq_at(&self, offset: usize, word: &str) -> bool {
+        let idx = (self.pos + offset).min(self.tokens.len() - 1);
+        matches!(self.tokens[idx].kind, TokenKind::Ident)
+            && self.tokens[idx].text(self.src).eq_ignore_ascii_case(word)
+    }
+
+    /** Parse optional internal `SEQUENCE '<name>' [UUID '<uuid>']` persisted on identity columns. */
+    fn parse_identity_metadata_sequence(&mut self) -> Result<(Option<String>, Option<u128>)> {
+        if !self.at_ident_eq("sequence") {
+            return Ok((None, None));
+        }
+        if !matches!(self.kind_at(1), TokenKind::Str(_)) {
+            return Ok((None, None));
+        }
+        self.bump(); // SEQUENCE
+        let TokenKind::Str(seq_name) = self.kind().clone() else {
+            unreachable!()
+        };
+        self.bump();
+        let seq_uuid = self.parse_metadata_uuid()?;
+        Ok((Some(seq_name), seq_uuid))
+    }
+
+    /** Parse optional internal `OWNED BY TABLE UUID '<uuid>' COLUMN '<col>'` persisted in sequence metadata. */
+    fn parse_sequence_owned_by_metadata(&mut self) -> Result<(Option<u128>, Option<String>)> {
+        if !self.at_ident_eq("owned") {
+            return Ok((None, None));
+        }
+        self.bump(); // OWNED
+        self.expect_kw(Keyword::By)?;
+        if self.at_ident_eq("none") {
+            self.bump();
+            return Ok((None, None));
+        }
+        self.expect_kw(Keyword::Table)?;
+        let Some(table_uuid) = self.parse_metadata_uuid()? else {
+            return self.error("expected UUID after OWNED BY TABLE");
+        };
+        self.expect_kw(Keyword::Column)?;
+        let TokenKind::Str(col_name) = self.kind().clone() else {
+            return self.error("expected column name string after OWNED BY TABLE UUID ... COLUMN");
+        };
+        self.bump();
+        Ok((Some(table_uuid), Some(col_name)))
+    }
+
+    /**
+     * Parse zero or more sequence options in any order, rejecting duplicate options.
+     */
+    fn parse_sequence_options(&mut self, allow_restart: bool) -> Result<SequenceOptions> {
+        let mut opts = SequenceOptions::default();
+        loop {
+            if self.eat_kw(Keyword::As) {
+                if opts.data_type.is_some() {
+                    return self.error("duplicate AS option in sequence definition");
+                }
+                opts.data_type = Some(self.parse_type_name()?);
+            } else if self.at_ident_eq("increment") {
+                if opts.increment.is_some() {
+                    return self.error("duplicate INCREMENT option in sequence definition");
+                }
+                self.mark_keyword(self.pos);
+                self.bump();
+                let _ = self.eat_kw(Keyword::By);
+                opts.increment = Some(self.parse_sequence_i128("INCREMENT")?);
+            } else if self.at_ident_eq("minvalue") {
+                if opts.min_value.is_some() {
+                    return self.error("duplicate MINVALUE option in sequence definition");
+                }
+                self.mark_keyword(self.pos);
+                self.bump();
+                opts.min_value = Some(Some(self.parse_sequence_i128("MINVALUE")?));
+            } else if self.at_ident_eq("maxvalue") {
+                if opts.max_value.is_some() {
+                    return self.error("duplicate MAXVALUE option in sequence definition");
+                }
+                self.mark_keyword(self.pos);
+                self.bump();
+                opts.max_value = Some(Some(self.parse_sequence_i128("MAXVALUE")?));
+            } else if self.at_ident_eq("start") {
+                if opts.start.is_some() {
+                    return self.error("duplicate START option in sequence definition");
+                }
+                self.mark_keyword(self.pos);
+                self.bump();
+                let _ = self.eat_kw(Keyword::With);
+                opts.start = Some(self.parse_sequence_i128("START")?);
+            } else if allow_restart && self.at_ident_eq("restart") {
+                if opts.restart.is_some() {
+                    return self.error("duplicate RESTART option in CHANGE SEQUENCE");
+                }
+                self.mark_keyword(self.pos);
+                self.bump();
+                if self.eat_kw(Keyword::With) {
+                    opts.restart = Some(Some(self.parse_sequence_i128("RESTART WITH")?));
+                } else if matches!(
+                    self.kind(),
+                    TokenKind::Minus | TokenKind::Plus | TokenKind::Number(_)
+                ) {
+                    opts.restart = Some(Some(self.parse_sequence_i128("RESTART")?));
+                } else {
+                    opts.restart = Some(None);
+                }
+            } else if self.at_ident_eq("cache") {
+                if opts.cache.is_some() {
+                    return self.error("duplicate CACHE option in sequence definition");
+                }
+                self.mark_keyword(self.pos);
+                self.bump();
+                let val = self.parse_sequence_i128("CACHE")?;
+                let cache = u64::try_from(val).map_err(|_| {
+                    Error::new(
+                        ErrorCode::InvalidDefinition,
+                        format!("CACHE ({val}) must be a positive integer"),
+                    )
+                })?;
+                opts.cache = Some(cache);
+            } else if self.at_ident_eq("cycle") {
+                if opts.cycle.is_some() {
+                    return self.error("duplicate CYCLE option in sequence definition");
+                }
+                self.mark_keyword(self.pos);
+                self.bump();
+                opts.cycle = Some(true);
+            } else if self.check_kw(Keyword::No) {
+                if self.ident_eq_at(1, "minvalue") {
+                    if opts.min_value.is_some() {
+                        return self.error("duplicate MINVALUE option in sequence definition");
+                    }
+                    self.bump(); // NO
+                    self.mark_keyword(self.pos);
+                    self.bump(); // MINVALUE
+                    opts.min_value = Some(None);
+                } else if self.ident_eq_at(1, "maxvalue") {
+                    if opts.max_value.is_some() {
+                        return self.error("duplicate MAXVALUE option in sequence definition");
+                    }
+                    self.bump(); // NO
+                    self.mark_keyword(self.pos);
+                    self.bump(); // MAXVALUE
+                    opts.max_value = Some(None);
+                } else if self.ident_eq_at(1, "cycle") {
+                    if opts.cycle.is_some() {
+                        return self.error("duplicate CYCLE option in sequence definition");
+                    }
+                    self.bump(); // NO
+                    self.mark_keyword(self.pos);
+                    self.bump(); // CYCLE
+                    opts.cycle = Some(false);
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        Ok(opts)
+    }
+
+    /** Parse a signed 128-bit integer literal for a sequence option. */
+    fn parse_sequence_i128(&mut self, option_name: &str) -> Result<i128> {
+        let negative = self.eat(&TokenKind::Minus);
+        if !negative {
+            self.eat(&TokenKind::Plus);
+        }
+        let TokenKind::Number(_) = self.kind() else {
+            return self.error(&format!("expected an integer after {option_name}"));
+        };
+        let text = self.tokens[self.pos].text(self.src);
+        let unsigned =
+            if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+                u128::from_str_radix(hex, 16)
+            } else if let Some(bin) = text.strip_prefix("0b").or_else(|| text.strip_prefix("0B")) {
+                u128::from_str_radix(bin, 2)
+            } else {
+                text.parse::<u128>()
+            };
+        let Ok(mag) = unsigned else {
+            return self.error(&format!("expected an integer after {option_name}"));
+        };
+        self.bump();
+        let value = if negative {
+            if mag == (i128::MAX as u128) + 1 {
+                i128::MIN
+            } else {
+                match i128::try_from(mag) {
+                    Ok(v) => -v,
+                    Err(_) => {
+                        return Err(Error::new(
+                            ErrorCode::InvalidDefinition,
+                            format!("{option_name} value is out of range"),
+                        ));
+                    }
+                }
+            }
+        } else {
+            i128::try_from(mag).map_err(|_| {
+                Error::new(
+                    ErrorCode::InvalidDefinition,
+                    format!("{option_name} value is out of range"),
+                )
+            })?
+        };
+        Ok(value)
+    }
+
+    fn parse_change_table_after_change(&mut self) -> Result<Statement> {
         self.expect_kw(Keyword::Table)?;
         let name = self.parse_qualified_name()?;
         let mut commands = vec![self.parse_change_command()?];
@@ -1636,9 +2458,325 @@ impl<'a> Parser<'a> {
             self.bump();
             return Ok(ChangeCommand::ModifySetting(self.parse_setting_list()?));
         }
+        if self.at_ident_eq("enable") {
+            self.mark_keyword(self.pos);
+            self.bump();
+            self.expect_kw(Keyword::Trigger)?;
+            let name = if self.eat_kw(Keyword::All) {
+                None
+            } else {
+                Some(self.parse_ident()?)
+            };
+            return Ok(ChangeCommand::EnableTrigger { name });
+        }
+        if self.at_ident_eq("disable") {
+            self.mark_keyword(self.pos);
+            self.bump();
+            self.expect_kw(Keyword::Trigger)?;
+            let name = if self.eat_kw(Keyword::All) {
+                None
+            } else {
+                Some(self.parse_ident()?)
+            };
+            return Ok(ChangeCommand::DisableTrigger { name });
+        }
         self.error(
-            "expected ADD, CLEAR, DELETE, DROP, LIGHTWEIGHT UPDATE, MODIFY, REALIZE, REMOVE, RENAME or UPDATE in CHANGE TABLE",
+            "expected ADD, CLEAR, DELETE, DISABLE, DROP, ENABLE, LIGHTWEIGHT UPDATE, MODIFY, REALIZE, REMOVE, RENAME or UPDATE in CHANGE TABLE",
         )
+    }
+
+    // --- CREATE TRIGGER -------------------------------------------------------
+
+    /**
+     * Parse `CREATE [OR REPLACE] TRIGGER [IF NOT EXISTS] name [UUID '...']
+     * {BEFORE | AFTER} {INSERT | UPDATE [OF cols] | DELETE} [OR ...]
+     * ON [db.]table [UUID '...'] [FOR EACH {ROW | STATEMENT}] [WHEN (cond)]
+     * [ENABLED | DISABLED] [EXECUTE] <body | BEGIN ... END | $$ ... $$>`.
+     */
+    fn parse_create_trigger(&mut self, or_replace: bool) -> Result<Statement> {
+        self.expect_kw(Keyword::Trigger)?;
+        let if_not_exists = self.parse_if_not_exists()?;
+        if or_replace && if_not_exists {
+            return self.error("OR REPLACE and IF NOT EXISTS cannot be used together");
+        }
+        let name = self.parse_ident()?;
+        if self.check(&TokenKind::Dot) {
+            return self.error(
+                "Trigger name cannot be schema-qualified; qualify the table after ON instead",
+            );
+        }
+        let uuid = self.parse_metadata_uuid()?;
+
+        let timing = if self.eat_kw(Keyword::Before) {
+            TriggerTiming::Before
+        } else if self.eat_kw(Keyword::After) {
+            TriggerTiming::After
+        } else {
+            return self.error("expected BEFORE or AFTER in CREATE TRIGGER");
+        };
+
+        let mut events = Vec::new();
+        loop {
+            let ev = if self.eat_kw(Keyword::Insert) {
+                TriggerEvent::Insert
+            } else if self.eat_kw(Keyword::Update) {
+                let mut columns = Vec::new();
+                if self.eat_kw(Keyword::Of) {
+                    columns.push(self.parse_column_name()?);
+                    while self.eat(&TokenKind::Comma) {
+                        columns.push(self.parse_column_name()?);
+                    }
+                }
+                TriggerEvent::Update { columns }
+            } else if self.eat_kw(Keyword::Delete) {
+                TriggerEvent::Delete
+            } else {
+                return self.error("expected INSERT, UPDATE, or DELETE in CREATE TRIGGER");
+            };
+            events.push(ev);
+            if !self.eat_kw(Keyword::Or) {
+                break;
+            }
+        }
+
+        self.expect_kw(Keyword::On)?;
+        let table = self.parse_qualified_name()?;
+        let table_uuid = self.parse_metadata_uuid()?;
+
+        let level = if self.eat_kw(Keyword::For) {
+            self.expect_kw(Keyword::Each)?;
+            if self.eat_kw(Keyword::Row) {
+                TriggerLevel::Row
+            } else if self.at_ident_eq("statement") {
+                self.mark_keyword(self.pos);
+                self.bump();
+                TriggerLevel::Statement
+            } else {
+                return self.error("expected ROW or STATEMENT after FOR EACH");
+            }
+        } else {
+            TriggerLevel::Row
+        };
+
+        let when = if self.eat_kw(Keyword::When) {
+            self.expect(&TokenKind::LParen, "'(' after WHEN in CREATE TRIGGER")?;
+            let expr = self.parse_expr()?;
+            self.expect(
+                &TokenKind::RParen,
+                "')' after WHEN condition in CREATE TRIGGER",
+            )?;
+            Some(expr)
+        } else {
+            None
+        };
+
+        let enabled = if self.at_ident_eq("disabled") {
+            self.mark_keyword(self.pos);
+            self.bump();
+            false
+        } else if self.at_ident_eq("enabled") {
+            self.mark_keyword(self.pos);
+            self.bump();
+            true
+        } else {
+            true
+        };
+
+        let had_execute = self.eat_kw(Keyword::Execute);
+        if had_execute && (self.at_ident_eq("procedure") || self.at_ident_eq("function")) {
+            return self.unsupported("EXECUTE PROCEDURE / FUNCTION in triggers");
+        }
+        let body = if had_execute {
+            if let TokenKind::Str(text) = self.kind().clone() {
+                self.bump();
+                let mut inner = Parser::new(&text)?;
+                let actions = inner.parse_trigger_body_root()?;
+                if inner.kind() != &TokenKind::Eof {
+                    return inner.error("unexpected token after trigger body");
+                }
+                actions
+            } else {
+                self.parse_trigger_body_root()?
+            }
+        } else if self.check_kw(Keyword::Begin) {
+            self.parse_trigger_block()?
+        } else {
+            return self.error("expected EXECUTE or BEGIN in CREATE TRIGGER");
+        };
+
+        if body.is_empty() {
+            return self.error("trigger body must contain at least one action");
+        }
+
+        Ok(Statement::CreateTrigger(Box::new(CreateTrigger {
+            uuid,
+            or_replace,
+            if_not_exists,
+            name,
+            timing,
+            events,
+            table,
+            table_uuid,
+            level,
+            when,
+            enabled,
+            body,
+        })))
+    }
+
+    /** Parse either a `BEGIN ... END` compound block or a single trigger action. */
+    fn parse_trigger_body_root(&mut self) -> Result<Vec<TriggerAction>> {
+        if self.check_kw(Keyword::Begin) {
+            let actions = self.parse_trigger_block()?;
+            // Optional trailing semicolon inside a dollar-quoted trigger string.
+            let _ = self.eat(&TokenKind::Semicolon);
+            Ok(actions)
+        } else {
+            let action = self.parse_trigger_action()?;
+            Ok(vec![action])
+        }
+    }
+
+    /** Parse `BEGIN action1; action2; ... END`. */
+    fn parse_trigger_block(&mut self) -> Result<Vec<TriggerAction>> {
+        self.expect_kw(Keyword::Begin)?;
+        let actions = self.parse_trigger_action_list(|p| p.check_kw(Keyword::End))?;
+        self.expect_kw(Keyword::End)?;
+        Ok(actions)
+    }
+
+    /** Parse zero or more `;`-separated trigger actions until `stop(self)` returns true. */
+    fn parse_trigger_action_list(
+        &mut self,
+        stop: impl Fn(&Self) -> bool,
+    ) -> Result<Vec<TriggerAction>> {
+        let mut actions = Vec::new();
+        while !stop(self) {
+            if self.eat(&TokenKind::Semicolon) {
+                continue;
+            }
+            if self.kind() == &TokenKind::Eof {
+                return self.error("expected END to close trigger block");
+            }
+            actions.push(self.parse_trigger_action()?);
+            if !self.eat(&TokenKind::Semicolon) && !stop(self) {
+                return self.error("expected ';' or END after trigger action");
+            }
+        }
+        Ok(actions)
+    }
+
+    /** Parse one action inside a trigger body. */
+    fn parse_trigger_action(&mut self) -> Result<TriggerAction> {
+        if self.eat_kw(Keyword::Set) {
+            let qualifier = self.parse_ident()?;
+            if qualifier.eq_ignore_ascii_case("old") {
+                return Err(Error::new(
+                    ErrorCode::InvalidDefinition,
+                    "Cannot modify OLD row in a trigger; only NEW columns can be assigned",
+                ));
+            }
+            if !qualifier.eq_ignore_ascii_case("new") {
+                return self.error("expected NEW.<column> after SET in trigger body");
+            }
+            self.expect(&TokenKind::Dot, "'.' after NEW in trigger SET")?;
+            let column = self.parse_column_name()?;
+            self.expect(&TokenKind::Eq, "'=' after NEW.<column> in trigger SET")?;
+            let value = self.parse_expr()?;
+            return Ok(TriggerAction::SetNew { column, value });
+        }
+
+        if self.at_ident_eq("return") {
+            self.mark_keyword(self.pos);
+            self.bump();
+            if self.eat_kw(Keyword::Null) {
+                return Ok(TriggerAction::ReturnNull);
+            }
+            if self.at_ident_eq("new") || self.at_ident_eq("old") {
+                self.bump();
+            }
+            return Ok(TriggerAction::Return);
+        }
+
+        if self.at_ident_eq("raise") {
+            self.mark_keyword(self.pos);
+            self.bump();
+            if !self.at_ident_eq("exception") {
+                return self.error("expected EXCEPTION after RAISE in trigger body");
+            }
+            self.mark_keyword(self.pos);
+            self.bump();
+            let expr = self.parse_expr()?;
+            return Ok(TriggerAction::RaiseException(expr));
+        }
+
+        if self.eat_kw(Keyword::If) {
+            return self.parse_trigger_if();
+        }
+
+        let with = if self.check_kw(Keyword::With) {
+            Some(self.parse_with()?)
+        } else {
+            None
+        };
+
+        if self.check_kw(Keyword::Insert) || self.check_kw(Keyword::Replace) {
+            return Ok(TriggerAction::Insert(Box::new(self.parse_insert(with)?)));
+        }
+        if self.check_kw(Keyword::Update) {
+            return Ok(TriggerAction::Update(Box::new(self.parse_update(with)?)));
+        }
+        if self.check_kw(Keyword::Delete) {
+            return Ok(TriggerAction::Delete(Box::new(self.parse_delete(with)?)));
+        }
+        if self.check_kw(Keyword::Merge) {
+            return Ok(TriggerAction::Merge(Box::new(self.parse_merge(with)?)));
+        }
+
+        self.error(
+            "expected SET NEW.<col>, RETURN, RAISE EXCEPTION, IF, INSERT, UPDATE, DELETE, or MERGE in trigger body",
+        )
+    }
+
+    /** Parse `IF cond THEN stmts [ELSIF cond THEN stmts]* [ELSE stmts] END IF` (after `IF`). */
+    fn parse_trigger_if(&mut self) -> Result<TriggerAction> {
+        let mut branches = Vec::new();
+        let cond = self.parse_expr()?;
+        self.expect_kw(Keyword::Then)?;
+        let body = self.parse_trigger_action_list(|p| {
+            p.at_ident_eq("elsif")
+                || p.at_ident_eq("elseif")
+                || p.check_kw(Keyword::Else)
+                || p.check_kw(Keyword::End)
+        })?;
+        branches.push((cond, body));
+
+        while self.at_ident_eq("elsif") || self.at_ident_eq("elseif") {
+            self.mark_keyword(self.pos);
+            self.bump();
+            let cond = self.parse_expr()?;
+            self.expect_kw(Keyword::Then)?;
+            let body = self.parse_trigger_action_list(|p| {
+                p.at_ident_eq("elsif")
+                    || p.at_ident_eq("elseif")
+                    || p.check_kw(Keyword::Else)
+                    || p.check_kw(Keyword::End)
+            })?;
+            branches.push((cond, body));
+        }
+
+        let else_branch = if self.eat_kw(Keyword::Else) {
+            self.parse_trigger_action_list(|p| p.check_kw(Keyword::End))?
+        } else {
+            Vec::new()
+        };
+
+        self.expect_kw(Keyword::End)?;
+        self.expect_kw(Keyword::If)?;
+        Ok(TriggerAction::If {
+            branches,
+            else_branch,
+        })
     }
 
     /** An optional `IF EXISTS` of a command of `CHANGE TABLE`. */

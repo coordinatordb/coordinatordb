@@ -146,6 +146,7 @@ struct Seam<'a> {
  * the column types are known: a leaf may itself compile to a `SetOp` (a parenthesized
  * compound), and only this tree tells it from an operator of this compound.
  */
+#[allow(clippy::large_enum_variant)]
 enum ArmTree {
     /** A compiled leaf, its columns not converted yet. */
     Arm(PlanNode),
@@ -281,9 +282,16 @@ fn compile_setop_tree(ctx: &mut PlanCtx, body: &SelectBody, seam: &Seam) -> Resu
     debug_assert_eq!(left_up.len(), width, "left operand collation vec width");
     debug_assert_eq!(right_up.len(), width, "right operand collation vec width");
 
-    // Preserve the first supplied comparison metadata for each output. Current query
-    // leaves report no override, so every set operator uses binary string equality.
-    let col_up: Vec<Option<Collation>> = (0..width).map(|i| left_up[i].or(right_up[i])).collect();
+    // Combine per-column collations across operands; conflicting non-binary locales
+    // fail with `BAD_COLLATION`.
+    let mut col_up: Vec<Option<Collation>> = Vec::with_capacity(width);
+    for i in 0..width {
+        let combined = crate::bind::scope::combine_collations(
+            left_up[i].unwrap_or(Collation::Binary),
+            right_up[i].unwrap_or(Collation::Binary),
+        )?;
+        col_up.push((!combined.is_binary()).then_some(combined));
+    }
     // The whole-row comparison of every operator but `UNION ALL` applies exactly this per
     // column via `row_key` in the executor. `UNION ALL` never compares rows, so its vector
     // is unused, but a correctly-sized one is still supplied.

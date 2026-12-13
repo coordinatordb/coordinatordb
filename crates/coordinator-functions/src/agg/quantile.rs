@@ -1767,6 +1767,7 @@ fn visit_tags(tags: &[u8], bins: &[u8], wanted: &[bool; 256], mut visit: impl Fn
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn select_counted_bins(
     parts: &mut [&mut [f64]],
     rows: usize,
@@ -2305,7 +2306,7 @@ mod tests {
                         AggregateParam::UInt(0),
                         AggregateParam::UInt(1),
                     ],
-                    &[ty.clone()],
+                    std::slice::from_ref(&ty),
                     Collation::Binary,
                 )
                 .unwrap();
@@ -2315,7 +2316,7 @@ mod tests {
             let mut column = coordinator_columns::ColumnBuffer::new(&ty);
             for value in &values {
                 column.push(value.clone()).unwrap();
-                row_acc.step(&[value.clone()], &mut ctx).unwrap();
+                row_acc.step(std::slice::from_ref(value), &mut ctx).unwrap();
             }
             block_acc
                 .step_block(
@@ -2339,7 +2340,9 @@ mod tests {
             assert_eq!(merged.finalize(&mut ctx).unwrap(), expected, "{type_name}");
 
             let extra = values.last().unwrap().clone();
-            block_acc.step(&[extra.clone()], &mut ctx).unwrap();
+            block_acc
+                .step(std::slice::from_ref(&extra), &mut ctx)
+                .unwrap();
             row_acc.step(&[extra], &mut ctx).unwrap();
             assert_eq!(
                 block_acc.finalize(&mut ctx).unwrap(),

@@ -52,6 +52,136 @@ impl FnContext for EvalCtx<'_> {
     fn fill_random(&mut self, buf: &mut [u8]) {
         self.rt.fill_random(buf)
     }
+
+    fn sequence_nextval(&mut self, name: &str) -> Result<Value> {
+        let (def, db_name, is_temp) = resolve_sequence_ref(self.env.catalog, name)?;
+        if !is_temp && self.rt.sequence_writes_blocked() {
+            return Err(Error::new(
+                ErrorCode::ReadOnly,
+                "Cannot advance sequence in a read-only transaction or on a read-only replica",
+            ));
+        }
+        let raw = if is_temp {
+            self.rt.temp_sequence_store().nextval(None, None, def)?
+        } else {
+            let store = self
+                .rt
+                .sequence_store()
+                .ok_or_else(|| Error::internal("persistent sequence store is not configured"))?;
+            let files = self.rt.sequence_files().ok_or_else(|| {
+                Error::internal("persistent sequence file store is not configured")
+            })?;
+            store.nextval(Some(files.as_ref()), db_name.as_deref(), def)?
+        };
+        let value = def.value_from_i128(raw)?;
+        self.rt.record_sequence_value(def.uuid, value.clone());
+        Ok(value)
+    }
+
+    fn sequence_currval(&self, name: &str) -> Result<Value> {
+        let (def, _, _) = resolve_sequence_ref(self.env.catalog, name)?;
+        self.rt
+            .session_sequence_value(def.uuid)
+            .cloned()
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::InvalidArgument,
+                    format!(
+                        "currval of sequence \"{}\" is not yet defined in this session",
+                        def.name
+                    ),
+                )
+            })
+    }
+
+    fn sequence_lastval(&self) -> Result<Value> {
+        self.rt.session_last_sequence().cloned().ok_or_else(|| {
+            Error::new(
+                ErrorCode::InvalidArgument,
+                "lastval is not yet defined in this session",
+            )
+        })
+    }
+
+    fn sequence_setval(&mut self, name: &str, value: i128, is_called: bool) -> Result<Value> {
+        let (def, db_name, is_temp) = resolve_sequence_ref(self.env.catalog, name)?;
+        if !is_temp && self.rt.sequence_writes_blocked() {
+            return Err(Error::new(
+                ErrorCode::ReadOnly,
+                "Cannot modify sequence in a read-only transaction or on a read-only replica",
+            ));
+        }
+        let raw = if is_temp {
+            self.rt
+                .temp_sequence_store()
+                .setval(None, None, def, value, is_called)?
+        } else {
+            let store = self
+                .rt
+                .sequence_store()
+                .ok_or_else(|| Error::internal("persistent sequence store is not configured"))?;
+            let files = self.rt.sequence_files().ok_or_else(|| {
+                Error::internal("persistent sequence file store is not configured")
+            })?;
+            store.setval(
+                Some(files.as_ref()),
+                db_name.as_deref(),
+                def,
+                value,
+                is_called,
+            )?
+        };
+        def.value_from_i128(raw)
+    }
+}
+
+/** Resolve a sequence name string (`seq`, `db.seq`, or quoted) against `catalog`. */
+fn resolve_sequence_ref<'c>(
+    catalog: &'c dyn coordinator_catalog::Catalog,
+    raw: &str,
+) -> Result<(&'c coordinator_catalog::SequenceDef, Option<String>, bool)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            "Sequence name must not be empty",
+        ));
+    }
+    let qn = coordinator_sql::parse_qualified_name_text(trimmed)
+        .unwrap_or_else(|_| coordinator_sql::QualifiedName::bare(trimmed));
+    match qn.schema {
+        Some(schema) => {
+            let db = catalog.db_of_schema(&schema)?.ok_or_else(|| {
+                Error::new(
+                    ErrorCode::UnknownDatabase,
+                    format!("Unknown database {schema}"),
+                )
+            })?;
+            let def = catalog.sequence_in(db, &qn.name)?.ok_or_else(|| {
+                Error::new(
+                    ErrorCode::UnknownTable,
+                    format!("Unknown sequence {schema}.{}", qn.name),
+                )
+            })?;
+            Ok((def, Some(schema), false))
+        }
+        None => {
+            if let Some(def) =
+                catalog.sequence_in(coordinator_types::DatabaseId::TEMPORARY, &qn.name)?
+            {
+                return Ok((def, None, true));
+            }
+            let db = catalog.current_database();
+            let def = catalog.sequence_in(db, &qn.name)?.ok_or_else(|| {
+                Error::new(
+                    ErrorCode::UnknownTable,
+                    format!("Unknown sequence {}", qn.name),
+                )
+            })?;
+            let db_name = catalog.database_name(db).map(str::to_owned);
+            Ok((def, db_name, false))
+        }
+    }
 }
 
 impl coordinator_functions::TableFunctionContext for EvalCtx<'_> {
@@ -116,15 +246,15 @@ impl EvalContext for EvalCtx<'_> {
         // Correlated + eligible: serve the memo on a HIT; on a miss remember the key so the
         // value computed below is stored under it (see the callbacks' doc for eligibility).
         let memo_key = correlated_memo_key(self.env, sub, regs, self.rt);
-        if let Some(key) = &memo_key {
-            if let Some(cached) = self.rt.cached_correlated_subquery(id, key) {
-                return match cached {
-                    CachedSubquery::Scalar(v) => Ok(v.clone()),
-                    _ => Err(Error::internal(
-                        "cached correlated subquery kind mismatch for scalar subquery",
-                    )),
-                };
-            }
+        if let Some(key) = &memo_key
+            && let Some(cached) = self.rt.cached_correlated_subquery(id, key)
+        {
+            return match cached {
+                CachedSubquery::Scalar(v) => Ok(v.clone()),
+                _ => Err(Error::internal(
+                    "cached correlated subquery kind mismatch for scalar subquery",
+                )),
+            };
         }
         // First column of the first row; no rows is NULL where the type can hold it. Only
         // the first row is consumed — a scalar subquery ignores the rest. (`open_subquery`
@@ -184,15 +314,15 @@ impl EvalContext for EvalCtx<'_> {
         // Correlated + eligible: serve the memoized truth on a HIT; on a miss remember the
         // key so the boolean computed below is cached under it.
         let memo_key = correlated_memo_key(self.env, sub, regs, self.rt);
-        if let Some(key) = &memo_key {
-            if let Some(cached) = self.rt.cached_correlated_subquery(id, key) {
-                return match cached {
-                    CachedSubquery::Exists(b) => Ok(*b),
-                    _ => Err(Error::internal(
-                        "cached correlated subquery kind mismatch for EXISTS subquery",
-                    )),
-                };
-            }
+        if let Some(key) = &memo_key
+            && let Some(cached) = self.rt.cached_correlated_subquery(id, key)
+        {
+            return match cached {
+                CachedSubquery::Exists(b) => Ok(*b),
+                _ => Err(Error::internal(
+                    "cached correlated subquery kind mismatch for EXISTS subquery",
+                )),
+            };
         }
         // EXISTS is true iff the subplan yields at least one row; stop at the first
         // rather than draining.
@@ -321,7 +451,7 @@ impl EvalContext for EvalCtx<'_> {
         if sub.correlated {
             return Ok(None);
         }
-        if probe.len() == 0
+        if probe.is_empty()
             || (probe.data_type().holds_null() && (0..probe.len()).all(|i| probe.is_null(i)))
         {
             return Ok(Some(Column::constant(ty.clone(), Value::Null, probe.len())));
@@ -658,7 +788,7 @@ impl PreparedSubquery {
         negated: bool,
         ty: &DataType,
     ) -> Result<Option<Column>> {
-        if probe.len() == 0
+        if probe.is_empty()
             || (probe.data_type().holds_null() && (0..probe.len()).all(|i| probe.is_null(i)))
         {
             return Ok(Some(Column::constant(ty.clone(), Value::Null, probe.len())));
@@ -954,7 +1084,17 @@ fn open_subquery<'e>(
     sub: &'e SubPlan,
     regs: &'e [Value],
 ) -> Result<Box<dyn RowCursor + 'e>> {
-    let outer: &[Value] = if sub.correlated { regs } else { &[] };
+    // Trim any trailing operator-internal columns (such as DML `RowLocator` or `MERGE`
+    // source markers) so the subquery's own columns begin at `sub.outer_width`.
+    let outer: &[Value] = if sub.correlated {
+        if sub.outer_width > 0 && sub.outer_width < regs.len() {
+            &regs[..sub.outer_width]
+        } else {
+            regs
+        }
+    } else {
+        &[]
+    };
     build_cursor(&sub.plan, env, outer)
 }
 

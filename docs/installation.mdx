@@ -1,0 +1,62 @@
+---
+title: "Installation"
+description: "Install CoordinatorDB on macOS or Linux in two commands."
+language: en
+navigation:
+  label: "Installation"
+---
+
+# Installation
+
+CoordinatorDB is a single file called `coordinator-db`. It runs on macOS and Linux.
+
+## Download
+
+In your terminal, run:
+
+```bash
+curl -fsSL https://coordinatordb.com/install | bash
+```
+
+This downloads `coordinator-db` into the current folder.
+
+## Make It Available Everywhere
+
+Move the file to a folder on your `PATH`, so you can run it from anywhere:
+
+```bash
+sudo mkdir -p /usr/local/bin && sudo mv coordinator-db /usr/local/bin/
+```
+
+## Check the Installation
+
+```bash
+coordinator-db --version
+```
+
+You see the version number, for example:
+
+```text
+coordinator-db 0.1.13
+```
+
+## Supported Systems
+
+- macOS on Apple Silicon or Intel
+- Linux on x86_64 or ARM64
+
+On Windows, use [WSL](https://learn.microsoft.com/windows/wsl/install) and follow the Linux steps.
+
+## Update or Remove
+
+To update, run both commands from [Download](#download) and [Make It Available Everywhere](#make-it-available-everywhere) again.
+
+To remove CoordinatorDB, delete the file:
+
+```bash
+sudo rm /usr/local/bin/coordinator-db
+```
+
+## Next Steps
+
+Run your first query with the [Quickstart](./quickstart.mdx).

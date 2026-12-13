@@ -182,7 +182,7 @@ impl ClusterConfig {
 }
 
 /** Live health and disk-capacity snapshot of one node (local or remote). */
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct NodeHealth {
     pub alive: bool,
     pub probed: bool,
@@ -198,27 +198,6 @@ pub struct NodeHealth {
     pub applied_lsn: u64,
     pub lag_ms: u64,
     pub replication_state: String,
-}
-
-impl Default for NodeHealth {
-    fn default() -> Self {
-        Self {
-            alive: false,
-            probed: false,
-            readonly: false,
-            free_bytes: 0,
-            total_bytes: 0,
-            server_version: String::new(),
-            last_checked: None,
-            last_checked_unix: None,
-            consecutive_failures: 0,
-            last_error: String::new(),
-            epoch: 0,
-            applied_lsn: 0,
-            lag_ms: 0,
-            replication_state: String::new(),
-        }
-    }
 }
 
 impl NodeHealth {
@@ -448,8 +427,10 @@ impl Topology {
             });
         }
 
-        let mut initial_local = NodeHealth::default();
-        initial_local.server_version = local_version.to_owned();
+        let initial_local = NodeHealth {
+            server_version: local_version.to_owned(),
+            ..NodeHealth::default()
+        };
 
         Self {
             local_shard_id,

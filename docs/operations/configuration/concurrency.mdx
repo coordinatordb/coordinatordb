@@ -1,0 +1,53 @@
+---
+title: "Concurrency and Snapshots"
+description: "How CoordinatorDB handles concurrent readers and writers, MVCC snapshots, and single-process directory locks."
+language: en
+navigation:
+  label: "Concurrency"
+---
+
+# Concurrency and Snapshots
+
+CoordinatorDB supports many concurrent readers and writers in one server process without a global writer lock. Readers never block writers, and writers never block readers.
+
+## Single-Process Directory Lock
+
+Only **one** OS process can open a data directory at a time. When CoordinatorDB starts, it acquires an exclusive OS <Tooltip headline="flock" tip="An operating-system advisory file lock held directly on system-head.cdb (there is no separate LOCK file).">`flock`</Tooltip> on `system-head.cdb`.
+
+- All TCP sessions, HTTP requests, and background merges inside that server process share one catalog, cache pool, and snapshot manager.
+- Starting a second process (another `coordinator-db serve` or an offline `coordinator-db backup`) against the same directory fails immediately with `DATABASE_IN_USE` (`3002`). Stop the server before running offline backup or restore.
+
+## Snapshot Isolation and Transactions
+
+- **Autocommit statements**: each statement pins a point-in-time <Tooltip headline="Snapshot" tip="An immutable point-in-time view of the catalog and active table parts pinned when a statement or transaction starts.">snapshot</Tooltip> of the catalog and active table parts, runs against that snapshot, and publishes changes atomically.
+- **Multi-statement transactions**: `BEGIN ... COMMIT` pins a consistent <Tooltip headline="MVCC Snapshot Isolation" tip="Multi-Version Concurrency Control: readers see a consistent point-in-time snapshot without blocking writers, and writers never block readers.">MVCC</Tooltip> snapshot across `MergeColumns` tables, `Memory` tables, and <Tooltip headline="DDL (Data Definition Language)" tip="Schema-changing SQL statements such as CREATE, CHANGE TABLE, RENAME TABLE, and DROP.">DDL</Tooltip>. Your own writes are visible inside the transaction and hidden from others until `COMMIT`. Concurrent writes to the same row use First-Committer-Wins (`TRANSACTION_CONFLICT`). See [Transactions](../../sql/statements/transactions.mdx).
+- **Safe self-inserts**: `INSERT INTO t SELECT ... FROM t` reads the snapshot taken before the insert begins, so newly inserted rows are never re-read.
+
+## Concurrent Writes and Background Merges
+
+- Writes synchronize **per table**, so inserts into different tables run in parallel.
+- In `MergeColumns`, each `INSERT` writes new immutable parts and swaps them in atomically. Background merges and mutations run asynchronously without blocking reads or new inserts.
+- If a table's schema changes (`CHANGE TABLE`) while another session is inserting into it, the insert fails safely with `CONCURRENT_DDL` (`1108`) so you can retry.
+
+## Monitoring Live Activity
+
+Check running queries and open connections:
+
+```sql
+SELECT query_id, user_name, elapsed_seconds, memory_bytes
+FROM system.running_queries
+ORDER BY elapsed_seconds DESC;
+```
+
+```sql
+SELECT connection_protocol, user_name, connection_state
+FROM system.client_connections;
+```
+
+Check active or pending background mutations:
+
+```sql
+SELECT table_name, mutation_id, pending_part_count, is_complete
+FROM system.table_changes
+WHERE is_complete = 0;
+```

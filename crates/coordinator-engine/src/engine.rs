@@ -16,8 +16,10 @@ use coordinator_sql::{StatementPrefix, parse};
 use coordinator_storage::{
     EngineRegistry, FillCompilerSlot, StorageSession, StorageSet, TtlCompilerSlot,
 };
-use coordinator_types::{DatabaseId, Error, ErrorCode, QueryResult, Result, Row};
-use std::collections::{BTreeMap, HashSet};
+use coordinator_types::{
+    DataType, DatabaseId, Error, ErrorCode, QueryParams, QueryResult, Result, Row,
+};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -44,6 +46,8 @@ pub struct SqlEngine {
     pub(crate) statement_input: Option<Arc<coordinator_functions::TableFunctionBindResources>>,
     /** Buffered persistent system log tables (absent on internal helper sessions). */
     pub(crate) system_logs: Option<Arc<SystemLogService>>,
+    /** Periodic background driver for refreshable materialized views (absent on internal sessions). */
+    pub(crate) mv_scheduler: Option<Arc<crate::mv_refresh::MaterializedViewScheduler>>,
     /** Whether `url()` rejects private/loopback networks (SSRF protection). */
     pub(crate) block_private_url_networks: bool,
     /** Late-bound server replication administration controller (absent on embedded connections). */
@@ -52,6 +56,12 @@ pub struct SqlEngine {
     pub(crate) bypass_replication_guards: bool,
     /** Explicit multi-statement transaction state machine (`Idle` / `Active` / `Aborted`). */
     pub(crate) tx: crate::tx::SessionTxState,
+    /** Session-local prepared statements registered via `PREPARE` or `Connection::prepare`. */
+    pub(crate) prepared: HashMap<String, crate::prepared::PreparedStmt>,
+    /** Active nested `CALL` / `DO` recursion depth (bounded by `MAX_CALL_DEPTH = 32`). */
+    pub(crate) proc_call_depth: usize,
+    /** Monotonic per-session sequence for unique internal `BEGIN ... EXCEPTION` savepoints. */
+    pub(crate) proc_savepoint_seq: u64,
 }
 
 struct InputBatch {
@@ -178,7 +188,7 @@ impl SqlEngine {
             }
             None => files,
         };
-        files.caches().get_with(|| crate::memory::server_memory());
+        files.caches().get_with(crate::memory::server_memory);
         let catalog = AtomicCatalog::open(
             Arc::clone(&files),
             root.clone(),
@@ -200,6 +210,15 @@ impl SqlEngine {
             &registry,
             planner.clone(),
         );
+        let mv_scheduler = crate::mv_refresh::MaterializedViewScheduler::new(
+            &catalog,
+            &files,
+            &registry,
+            planner.clone(),
+            root.as_ref()
+                .map(|r| coordinator_types::database_temp_dir(r, "tmp")),
+        );
+        mv_scheduler.ensure_scheduler_started();
         let request_defaults = coordinator_exec::QuerySettings {
             max_query_time: config.max_query_time,
             max_sort_memory: config.max_sort_memory,
@@ -207,7 +226,9 @@ impl SqlEngine {
             ..coordinator_exec::QuerySettings::default()
         };
         let mut rt = Runtime::with_config(crate::memory::server_memory(), request_defaults.clone());
+        rt.set_sequence_files(Arc::clone(&files));
         rt.set_transaction_source(Some(crate::tx::TxRegistrySource::of(&*files)));
+        rt.set_mv_refresh_source(Some(crate::mv_refresh::MvRefreshRegistry::of(&*files)));
         if let Some(root) = &root {
             rt.set_spill_root(&coordinator_types::database_temp_dir(root, "tmp"));
         }
@@ -230,10 +251,14 @@ impl SqlEngine {
             stream_plan: None,
             statement_input: None,
             system_logs: Some(system_logs),
+            mv_scheduler: Some(mv_scheduler),
             block_private_url_networks: config.block_private_url_networks,
             replication_admin: None,
             bypass_replication_guards: false,
             tx: crate::tx::SessionTxState::Idle,
+            prepared: HashMap::new(),
+            proc_call_depth: 0,
+            proc_savepoint_seq: 0,
         };
         engine.install_compilers();
         if root.is_none() {
@@ -262,7 +287,11 @@ impl SqlEngine {
         let repl_source: Arc<dyn coordinator_system::ReplicationSource> =
             shared.replication.clone();
         rt.set_replication_source(Some(repl_source));
+        rt.set_sequence_files(Arc::clone(&shared.files));
         rt.set_transaction_source(Some(crate::tx::TxRegistrySource::of(&*shared.files)));
+        rt.set_mv_refresh_source(Some(crate::mv_refresh::MvRefreshRegistry::of(
+            &*shared.files,
+        )));
         Ok(Self {
             catalog: Arc::clone(&shared.catalog),
             snapshot,
@@ -285,10 +314,17 @@ impl SqlEngine {
                 .system_logs
                 .as_ref()
                 .map(SystemLogService::clone_owner),
+            mv_scheduler: shared
+                .mv_scheduler
+                .as_ref()
+                .map(crate::mv_refresh::MaterializedViewScheduler::clone_owner),
             block_private_url_networks: shared.block_private_url_networks,
             replication_admin: Some(Arc::clone(&shared.replication_admin)),
             bypass_replication_guards: false,
             tx: crate::tx::SessionTxState::Idle,
+            prepared: HashMap::new(),
+            proc_call_depth: 0,
+            proc_savepoint_seq: 0,
         })
     }
 
@@ -312,7 +348,9 @@ impl SqlEngine {
         let session = StorageSession::new(Arc::clone(&registry), Arc::clone(&files));
         let request_defaults = coordinator_exec::QuerySettings::default();
         let mut rt = Runtime::with_config(crate::memory::server_memory(), request_defaults.clone());
+        rt.set_sequence_files(Arc::clone(&files));
         rt.set_transaction_source(Some(crate::tx::TxRegistrySource::of(&*files)));
+        rt.set_mv_refresh_source(Some(crate::mv_refresh::MvRefreshRegistry::of(&*files)));
         let engine = Self {
             catalog,
             snapshot,
@@ -332,10 +370,14 @@ impl SqlEngine {
             stream_plan: None,
             statement_input: None,
             system_logs: None,
+            mv_scheduler: None,
             block_private_url_networks: true,
             replication_admin: None,
             bypass_replication_guards: true,
             tx: crate::tx::SessionTxState::Idle,
+            prepared: HashMap::new(),
+            proc_call_depth: 0,
+            proc_savepoint_seq: 0,
         };
         engine.install_compilers();
         Ok(engine)
@@ -456,23 +498,33 @@ impl SqlEngine {
         sql: &str,
         settings: &[coordinator_sql::Setting],
     ) -> Result<Option<QueryResult>> {
+        self.run_program_with_settings_and_params(sql, settings, &QueryParams::empty())
+    }
+
+    pub(crate) fn run_program_with_settings_and_params(
+        &mut self,
+        sql: &str,
+        settings: &[coordinator_sql::Setting],
+        params: &QueryParams,
+    ) -> Result<Option<QueryResult>> {
         let ast = parse(sql)?;
         let mut last = None;
         for (statement, source) in ast.statements.iter().zip(&ast.statement_sources) {
-            if let Some(result) =
-                self.run_parsed_statement_with_settings(statement, source, settings)?
-            {
+            if let Some(result) = self.run_parsed_statement_with_settings_and_params(
+                statement, source, settings, params,
+            )? {
                 last = Some(result);
             }
         }
         Ok(last)
     }
 
-    pub(crate) fn run_parsed_statement_with_settings(
+    pub(crate) fn run_parsed_statement_with_settings_and_params(
         &mut self,
         statement: &coordinator_sql::Statement,
         source: &str,
         settings: &[coordinator_sql::Setting],
+        params: &QueryParams,
     ) -> Result<Option<QueryResult>> {
         let session_settings = self.rt.query_settings().clone();
         let request: Vec<_> = settings
@@ -490,7 +542,7 @@ impl SqlEngine {
             self.rt.set_query_settings(request_settings);
         }
         let ran = self.run_with_statement_settings(statement, source, &request, |engine| {
-            let result = engine.run_statement(statement, source)?;
+            let result = engine.run_statement_with_params(statement, source, params)?;
             engine.rt.check_deadline()?;
             Ok(result)
         });
@@ -778,6 +830,7 @@ impl SqlEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_input_batch(
         &mut self,
         statement: &coordinator_sql::Statement,
@@ -788,13 +841,13 @@ impl SqlEngine {
         settings: &[coordinator_sql::Setting],
         finish: bool,
     ) -> Result<QueryResult> {
-        if let Some(batch) = &self.input_batch {
-            if batch.prefix != prefix || !batch.format.eq_ignore_ascii_case(format) {
-                return Err(Error::new(
-                    ErrorCode::InvalidArgument,
-                    "Cannot change the statement or format during a streaming INSERT",
-                ));
-            }
+        if let Some(batch) = &self.input_batch
+            && (batch.prefix != prefix || !batch.format.eq_ignore_ascii_case(format))
+        {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "Cannot change the statement or format during a streaming INSERT",
+            ));
         }
         self.tx_check_allowed(statement)?;
         self.check_replication_writable(statement)?;
@@ -1000,7 +1053,22 @@ impl SqlEngine {
         self.session.unpin_snapshot();
     }
 
+    /** Return whether persistent sequence mutations (`nextval`/`setval`) must be blocked right now. */
+    pub(crate) fn should_block_sequence_writes(&self) -> bool {
+        self.tx.is_read_only()
+            || (!self.bypass_replication_guards
+                && coordinator_replication::ReplicationHookSlot::of(self.session.files())
+                    .reject_user_writes())
+    }
+
+    /** Synchronize the runtime sequence write guard with transaction and replication state. */
+    pub(crate) fn sync_sequence_write_guard(&mut self, extra_read_only: bool) {
+        let blocked = extra_read_only || self.should_block_sequence_writes();
+        self.rt.set_sequence_writes_blocked(blocked);
+    }
+
     pub(crate) fn execute_plan_collect(&mut self, plan: &Plan) -> Result<Vec<Row>> {
+        self.sync_sequence_write_guard(false);
         let mut cursor = self.executor.execute(
             plan,
             &self.snapshot,
@@ -1055,6 +1123,17 @@ impl SqlEngine {
                 ]);
             }
         }
+        if let Ok(views) = self.snapshot.views_in(DatabaseId::TEMPORARY) {
+            for view in views {
+                self.catalog.retire_temporary(view.uuid);
+            }
+        }
+        if let Ok(sequences) = self.snapshot.sequences_in(DatabaseId::TEMPORARY) {
+            for seq in sequences {
+                self.catalog.retire_temporary(seq.uuid);
+            }
+        }
+        self.rt.reset_sequence_session();
     }
 
     pub(crate) fn reset_for_request(
@@ -1071,6 +1150,9 @@ impl SqlEngine {
         self.stream_plan = None;
         self.statement_input = None;
         self.overridden_settings.clear();
+        self.prepared.clear();
+        self.proc_call_depth = 0;
+        self.proc_savepoint_seq = 0;
         self.clear_temporary_tables();
         self.temporary = TemporaryCatalog::default();
         self.current = DatabaseId::DEFAULT;
@@ -1090,9 +1172,15 @@ impl Drop for SqlEngine {
         if let Some(logs) = self.system_logs.take() {
             logs.release_owner(&self.catalog, self.session.shared_files(), &self.registry);
         }
+        if let Some(sched) = self.mv_scheduler.take() {
+            sched.release_owner();
+        }
         self.session.abort_statement();
         self.session.end_statement();
         self.session.unpin_snapshot();
+        self.prepared.clear();
+        self.proc_call_depth = 0;
+        self.proc_savepoint_seq = 0;
         self.clear_temporary_tables();
     }
 }
@@ -1103,6 +1191,9 @@ impl Engine for SqlEngine {
 
     fn set_select_access(&mut self, access: Arc<dyn SelectAccess>) {
         self.access = access;
+        for entry in self.prepared.values_mut() {
+            entry.cached_plan = None;
+        }
         self.sync_system_user_scope();
     }
 
@@ -1158,6 +1249,92 @@ impl Engine for SqlEngine {
                 rows: Vec::new(),
             })
         })
+    }
+
+    fn prepare(&mut self, name: &str, sql: &str) -> Result<()> {
+        self.prepare_sql(name, &[], sql)
+    }
+
+    fn prepare_typed(&mut self, name: &str, param_types: &[DataType], sql: &str) -> Result<()> {
+        self.prepare_sql(name, param_types, sql)
+    }
+
+    fn execute_prepared(&mut self, name: &str, params: &QueryParams) -> Result<QueryResult> {
+        self.execute_prepared_with_params(name, params)
+    }
+
+    fn deallocate_prepared(&mut self, name: Option<&str>) -> Result<()> {
+        self.exec_deallocate(name)
+    }
+
+    fn query_with_params(&mut self, sql: &str, params: &QueryParams) -> Result<QueryResult> {
+        self.query_with_params_and_settings(sql, params, &[])
+    }
+
+    fn query_with_params_and_settings(
+        &mut self,
+        sql: &str,
+        params: &QueryParams,
+        settings: &[coordinator_sql::Setting],
+    ) -> Result<QueryResult> {
+        self.run_program_with_settings_and_params(sql, settings, params)
+            .map(|result| {
+                result.unwrap_or_else(|| QueryResult {
+                    columns: Vec::new(),
+                    types: Vec::new(),
+                    rows: Vec::new(),
+                })
+            })
+    }
+
+    fn query_stream_with_params<'a>(
+        &'a mut self,
+        sql: &str,
+        params: &QueryParams,
+    ) -> Result<Box<dyn crate::QueryStream + 'a>> {
+        SqlEngine::query_stream_with_settings_and_params(self, sql, &[], params, false)
+    }
+
+    fn query_stream_prefix_with_params<'a>(
+        &'a mut self,
+        prefix: Option<StatementPrefix>,
+        params: &QueryParams,
+        read_only: bool,
+    ) -> Result<Box<dyn crate::QueryStream + 'a>> {
+        SqlEngine::query_stream_prefix_with_params(self, prefix, &[], params, read_only)
+    }
+
+    fn query_stream_prefix_with_params_and_distributed_provider<'a>(
+        &'a mut self,
+        prefix: Option<StatementPrefix>,
+        params: &QueryParams,
+        read_only: bool,
+        provider: Arc<dyn coordinator_storage::DistributedTableProvider>,
+    ) -> Result<Box<dyn crate::QueryStream + 'a>> {
+        SqlEngine::query_stream_prefix_with_params_and_distributed_provider(
+            self,
+            prefix,
+            &[],
+            params,
+            read_only,
+            provider,
+        )
+    }
+
+    fn expand_prepared_sql(
+        &mut self,
+        name: &str,
+        args: &[coordinator_sql::Expr],
+    ) -> Result<String> {
+        SqlEngine::expand_prepared_sql(self, name, args)
+    }
+
+    fn expand_prepared_sql_with_params(&self, name: &str, params: &QueryParams) -> Result<String> {
+        SqlEngine::expand_prepared_sql_with_params(self, name, params)
+    }
+
+    fn expand_parameterized_sql(&self, sql: &str, params: &QueryParams) -> Result<String> {
+        SqlEngine::expand_parameterized_sql(self, sql, params)
     }
 
     fn query_with_distributed_provider(
@@ -1320,15 +1497,40 @@ impl Engine for SqlEngine {
     }
 
     fn has_temporary_object(&self, name: &str) -> bool {
-        self.temporary.contains_object(name)
+        self.temporary.contains_object(name) || self.temporary.function(name).is_some()
     }
 
     fn is_view(&self, db: &str, name: &str) -> bool {
+        if db.eq_ignore_ascii_case(self.current_name()) {
+            if self.temporary.table(name).is_some() {
+                return false;
+            }
+            if self.temporary.view(name).is_some() {
+                return true;
+            }
+        }
         let snapshot = self.catalog.snapshot(self.current, &self.temporary);
+        if snapshot
+            .user_function(name)
+            .ok()
+            .flatten()
+            .is_some_and(coordinator_catalog::UserFunctionDef::is_table)
+        {
+            return true;
+        }
         let Ok(Some(db_id)) = snapshot.db_of_schema(db) else {
             return false;
         };
         matches!(snapshot.view_in(db_id, name), Ok(Some(_)))
+    }
+
+    fn is_aggregate_udf(&self, name: &str) -> bool {
+        let snapshot = self.catalog.snapshot(self.current, &self.temporary);
+        snapshot
+            .user_function(name)
+            .ok()
+            .flatten()
+            .is_some_and(coordinator_catalog::UserFunctionDef::is_aggregate)
     }
 
     fn in_transaction(&self) -> bool {

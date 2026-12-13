@@ -4,7 +4,7 @@ resolver = "2"
 
 [workspace.package]
 edition = "2024"
-version = "0.1.13"
+version = "0.1.14"
 publish = false
 
 [profile.release]

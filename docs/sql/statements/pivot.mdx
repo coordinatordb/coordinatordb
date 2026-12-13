@@ -1,0 +1,57 @@
+---
+title: "PIVOT Statement"
+description: "Turn row values into columns with PIVOT inside a FROM clause."
+language: en
+navigation:
+  label: "PIVOT"
+---
+
+# PIVOT Statement
+
+`PIVOT` turns unique values from a column into new output columns, computing an aggregate for each one. Any remaining columns become the grouping keys automatically.
+
+## Examples
+
+```sql
+CREATE TABLE quarterly_sales (
+    region String,
+    quarter String,
+    revenue Int64
+);
+
+INSERT INTO quarterly_sales VALUES
+    ('US', 'Q1', 100),
+    ('US', 'Q2', 150),
+    ('DE', 'Q1', 200),
+    ('DE', 'Q2', 180);
+
+SELECT *
+FROM quarterly_sales
+PIVOT (
+    sum(revenue) FOR quarter IN ('Q1' AS q1, 'Q2' AS q2)
+)
+ORDER BY region;
+```
+
+::: sql-output
+| region | q1 | q2 |
+| --- | ---: | ---: |
+| DE | 200 | 180 |
+| US | 100 | 150 |
+:::
+
+## Syntax
+
+```sql
+SELECT ...
+FROM table_source
+PIVOT (
+    agg_expr [[AS] alias] [, ...]
+    FOR col_or_tuple IN (value [[AS] alias] [, ...])
+) [[AS] table_alias];
+```
+
+## Notes
+
+- `PIVOT` can compute multiple aggregates (for example, `sum(revenue) AS rev, count() AS cnt`) and pivot on multi-column tuples (`FOR (year, quarter) IN ((2026, 'Q1') AS y26_q1, ...)`).
+- To convert columns back into rows, see [`UNPIVOT`](./unpivot.mdx).

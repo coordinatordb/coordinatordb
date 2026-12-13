@@ -313,6 +313,95 @@ pub struct SystemTransaction {
     pub tables_modified: u64,
 }
 
+/** One persistent or temporary sequence exposed by `system.sequences`. */
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SystemSequence {
+    /** Owning database name; empty for session-scoped temporary sequences. */
+    pub database_name: String,
+    /** Sequence name. */
+    pub sequence_name: String,
+    /** Stable UUID identifying the sequence. */
+    pub uuid: u128,
+    /** `true` for a session-scoped `TEMPORARY` sequence. */
+    pub is_session_scoped: bool,
+    /** SQL integer type name (`Int16`, `Int32`, `Int64`, or `UInt64`). */
+    pub data_type: String,
+    /** Configured initial value. */
+    pub start_value: i128,
+    /** Minimum allowed value. */
+    pub min_value: i128,
+    /** Maximum allowed value. */
+    pub max_value: i128,
+    /** Step size per `nextval` call. */
+    pub increment_by: i128,
+    /** Preallocated cache block size. */
+    pub cache_size: u64,
+    /** Whether the sequence wraps around upon reaching a bound. */
+    pub cycle: bool,
+    /** Last allocated value, or `None` when not yet called. */
+    pub last_value: Option<i128>,
+    /** Whether `nextval` advances from `last_value` rather than returning the starting value. */
+    pub is_called: bool,
+    /** Name of the owning table for identity/auto-increment sequences, or empty. */
+    pub owned_by_table: String,
+    /** Name of the owning column for identity/auto-increment sequences, or empty. */
+    pub owned_by_column: String,
+    /** Canonical `CREATE [TEMPORARY] SEQUENCE ...` DDL statement. */
+    pub create_statement: String,
+}
+
+/** One materialized view refresh record exposed through `system.materialized_view_refreshes`. */
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SystemMvRefresh {
+    pub database: String,
+    pub view: String,
+    pub uuid: u128,
+    pub status: String,
+    pub mode: String,
+    pub refresh_period_ms: u64,
+    pub last_refresh_time: Option<i64>,
+    pub last_refresh_duration_ms: u64,
+    pub last_success_time: Option<i64>,
+    pub next_refresh_time: Option<i64>,
+    pub refresh_count: u64,
+    pub retry_count: u64,
+    pub written_rows: u64,
+    pub exception: String,
+}
+
+/** The engine-owned registry read by `system.materialized_view_refreshes`. */
+pub trait MvRefreshSource: Send + Sync {
+    /** Clone one consistent snapshot of refresh state across materialized views in `catalog`. */
+    fn snapshot(&self, catalog: &dyn Catalog) -> Vec<SystemMvRefresh>;
+}
+
+/** One persistent or session-scoped trigger exposed by `system.triggers`. */
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SystemTrigger {
+    pub database_name: String,
+    pub trigger_name: String,
+    pub uuid: u128,
+    pub table_name: String,
+    pub table_uuid: u128,
+    pub timing: String,
+    pub events: String,
+    pub level: String,
+    pub enabled: bool,
+    pub is_session_scoped: bool,
+    pub create_statement: String,
+}
+
+/** One persistent stored procedure exposed by `system.procedures`. */
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SystemProcedure {
+    pub database_name: String,
+    pub procedure_name: String,
+    pub uuid: u128,
+    pub parameters: String,
+    pub parameter_count: u32,
+    pub create_statement: String,
+}
+
 /** The engine-owned registry read by `system.transactions` without a storage dependency. */
 pub trait TransactionSource: Send + Sync {
     /** Clone one consistent snapshot of all currently open explicit transactions. */
@@ -370,6 +459,26 @@ pub trait SystemContext<'c> {
 
     /** Active explicit transactions on this database instance. */
     fn transactions(&self) -> Vec<SystemTransaction> {
+        Vec::new()
+    }
+
+    /** Persistent and session-scoped sequences visible in the statement snapshot. */
+    fn sequences(&self) -> Result<Vec<SystemSequence>> {
+        Ok(Vec::new())
+    }
+
+    /** Persistent and session-scoped SQL triggers visible in the statement snapshot. */
+    fn triggers(&self) -> Result<Vec<SystemTrigger>> {
+        Ok(Vec::new())
+    }
+
+    /** Persistent SQL stored procedures visible in the statement snapshot. */
+    fn procedures(&self) -> Result<Vec<SystemProcedure>> {
+        Ok(Vec::new())
+    }
+
+    /** Refresh status records for materialized views (`system.materialized_view_refreshes`). */
+    fn mv_refreshes(&self) -> Vec<SystemMvRefresh> {
         Vec::new()
     }
 

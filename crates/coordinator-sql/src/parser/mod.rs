@@ -23,6 +23,7 @@
 mod ddl;
 mod dml;
 mod expr;
+mod proc;
 mod select;
 mod show;
 #[cfg(test)]
@@ -62,10 +63,10 @@ pub fn highlight_keywords(sql: &str) -> Vec<bool> {
         return Vec::new();
     };
     parser.keyword_highlight = Some(RefCell::new(vec![false; parser.tokens.len()]));
-    if let Ok(Some((start, _))) = output_format_clause(sql) {
-        if let Some(pos) = parser.tokens.iter().position(|token| token.start == start) {
-            parser.mark_keyword(pos);
-        }
+    if let Ok(Some((start, _))) = output_format_clause(sql)
+        && let Some(pos) = parser.tokens.iter().position(|token| token.start == start)
+    {
+        parser.mark_keyword(pos);
     }
     let _ = parser.parse_program();
     parser.keyword_highlight.expect("initialized").into_inner()
@@ -233,6 +234,14 @@ pub(crate) struct Parser<'a> {
     pub(crate) collation_error: Option<Error>,
     /** Token indices accepted as grammar words when highlighting; disabled for ordinary parsing. */
     keyword_highlight: Option<RefCell<Vec<bool>>>,
+    /** Sequential 1-based counter for anonymous `?` placeholders within one top-level statement. */
+    pub(crate) next_anon_param: u32,
+    /** Whether the current top-level `SELECT` inside a procedure may capture `INTO [STRICT] vars`. */
+    pub(crate) allow_select_into: bool,
+    /** Captured `INTO [STRICT] var1, var2, ...` targets for the active procedural `SELECT`. */
+    pub(crate) select_into: Option<(Vec<String>, bool)>,
+    /** Whether bare table/column aliases must stop before contextual `LOOP` (in unparenthesized `FOR rec IN SELECT ... LOOP`). */
+    pub(crate) stop_at_loop: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -254,6 +263,10 @@ impl<'a> Parser<'a> {
             column_default: None,
             collation_error: None,
             keyword_highlight: None,
+            next_anon_param: 0,
+            allow_select_into: false,
+            select_into: None,
+            stop_at_loop: false,
         })
     }
 
@@ -650,6 +663,7 @@ impl<'a> Parser<'a> {
             // `skip_trivia`, so leading/trailing whitespace and comments fall outside
             // the span; the terminating `;` is a separate later token, also outside.
             let first = self.pos;
+            self.next_anon_param = 0;
             let stmt = self.parse_statement()?;
             // Every statement parser consumes at least its leading keyword, so the
             // statement's last token is at `pos - 1`. Guard that invariant explicitly
@@ -738,6 +752,9 @@ impl<'a> Parser<'a> {
         if self.at_ident_eq("system") {
             return self.parse_system();
         }
+        if self.at_ident_eq("refresh") {
+            return self.parse_refresh_materialized_view();
+        }
         if self.at_ident_eq("show") {
             return self.parse_show();
         }
@@ -761,6 +778,9 @@ impl<'a> Parser<'a> {
             self.bump();
             return Ok(Statement::UseDatabase(self.parse_ident()?));
         }
+        if self.at_ident_eq("call") {
+            return self.parse_call();
+        }
         let Some(kw) = self.kw() else {
             return self.error("expected a statement");
         };
@@ -776,7 +796,7 @@ impl<'a> Parser<'a> {
                 let to = self.parse_qualified_name()?;
                 Ok(Statement::RenameTable { from, to })
             }
-            Keyword::Insert => {
+            Keyword::Insert | Keyword::Replace => {
                 let ins = self.parse_insert(None)?;
                 Ok(Statement::Insert(Box::new(ins)))
             }
@@ -788,9 +808,13 @@ impl<'a> Parser<'a> {
                 let del = self.parse_delete(None)?;
                 Ok(Statement::Delete(Box::new(del)))
             }
+            Keyword::Merge => {
+                let merge = self.parse_merge(None)?;
+                Ok(Statement::Merge(Box::new(merge)))
+            }
             Keyword::Create => self.parse_create(),
             Keyword::Drop => self.parse_drop(),
-            Keyword::Change => self.parse_change_table(),
+            Keyword::Change => self.parse_change(),
             Keyword::Begin => self.parse_begin(),
             Keyword::Commit => self.parse_commit(),
             Keyword::Rollback => self.parse_rollback(),
@@ -808,6 +832,10 @@ impl<'a> Parser<'a> {
             }
             Keyword::Desc => self.parse_describe(),
             Keyword::Exists => self.parse_exists(),
+            Keyword::Prepare => self.parse_prepare(),
+            Keyword::Execute => self.parse_execute(),
+            Keyword::Deallocate => self.parse_deallocate(),
+            Keyword::Do => self.parse_do(),
             _ => self.error("expected a statement"),
         }
     }
@@ -837,7 +865,13 @@ impl<'a> Parser<'a> {
                 let del = self.parse_delete(with)?;
                 Ok(Statement::Delete(Box::new(del)))
             }
-            _ => self.error("expected SELECT, VALUES, INSERT, UPDATE or DELETE after WITH"),
+            Some(Keyword::Merge) => {
+                let merge = self.parse_merge(with)?;
+                Ok(Statement::Merge(Box::new(merge)))
+            }
+            _ => self.error(
+                "expected SELECT, VALUES, INSERT, REPLACE, UPDATE, DELETE or MERGE after WITH",
+            ),
         }
     }
 
@@ -963,16 +997,22 @@ impl<'a> Parser<'a> {
             SystemAction::SyncReplica
         } else if self.at_ident_eq("pause") {
             self.bump();
-            if !self.at_ident_eq("replication") {
-                return self.error("expected REPLICATION");
+            if self.at_ident_eq("replication") {
+                SystemAction::PauseReplication
+            } else if self.at_ident_eq("refresh") {
+                SystemAction::PauseRefresh
+            } else {
+                return self.error("expected REPLICATION or REFRESH");
             }
-            SystemAction::PauseReplication
         } else if self.at_ident_eq("resume") {
             self.bump();
-            if !self.at_ident_eq("replication") {
-                return self.error("expected REPLICATION");
+            if self.at_ident_eq("replication") {
+                SystemAction::ResumeReplication
+            } else if self.at_ident_eq("refresh") {
+                SystemAction::ResumeRefresh
+            } else {
+                return self.error("expected REPLICATION or REFRESH");
             }
-            SystemAction::ResumeReplication
         } else if self.at_ident_eq("promote") {
             self.bump();
             if !self.at_ident_eq("replica") {
@@ -1089,6 +1129,79 @@ impl<'a> Parser<'a> {
             Ok(crate::TransactionMode::ReadOnly)
         } else {
             self.error("expected WRITE or ONLY after READ")
+        }
+    }
+
+    // --- prepared statements --------------------------------------------------
+
+    /**
+     * Parse `PREPARE name [(type1, type2, ...)] AS <statement>`.
+     *
+     * # Errors
+     *
+     * Returns a parse error when the name, parameter type list, `AS`, or inner
+     * statement is malformed.
+     */
+    fn parse_prepare(&mut self) -> Result<Statement> {
+        self.expect_kw(Keyword::Prepare)?;
+        let name = self.parse_ident()?;
+        let mut param_types = Vec::new();
+        if self.eat(&TokenKind::LParen) && !self.eat(&TokenKind::RParen) {
+            loop {
+                param_types.push(self.parse_type_name()?);
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RParen, "')' after PREPARE parameter types")?;
+        }
+        self.expect_kw(Keyword::As)?;
+        let statement = Box::new(self.parse_statement()?);
+        Ok(Statement::Prepare {
+            name,
+            param_types,
+            statement,
+        })
+    }
+
+    /**
+     * Parse `EXECUTE name [(arg1, arg2, ...)]`.
+     *
+     * # Errors
+     *
+     * Returns a parse error when the name or argument list is malformed.
+     */
+    fn parse_execute(&mut self) -> Result<Statement> {
+        self.expect_kw(Keyword::Execute)?;
+        let name = self.parse_ident()?;
+        let mut args = Vec::new();
+        if self.eat(&TokenKind::LParen) && !self.eat(&TokenKind::RParen) {
+            loop {
+                args.push(self.parse_expr()?);
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RParen, "')' after EXECUTE arguments")?;
+        }
+        Ok(Statement::Execute { name, args })
+    }
+
+    /**
+     * Parse `DEALLOCATE [PREPARE] { ALL | name }`.
+     *
+     * # Errors
+     *
+     * Returns a parse error when the target name or `ALL` is missing.
+     */
+    fn parse_deallocate(&mut self) -> Result<Statement> {
+        self.expect_kw(Keyword::Deallocate)?;
+        let _ = self.eat_kw(Keyword::Prepare);
+        if self.eat_kw(Keyword::All) {
+            Ok(Statement::Deallocate { name: None })
+        } else {
+            let name = self.parse_ident()?;
+            Ok(Statement::Deallocate { name: Some(name) })
         }
     }
 

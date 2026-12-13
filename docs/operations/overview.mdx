@@ -1,0 +1,36 @@
+---
+title: "Performance and Operations Overview"
+description: "Configure, tune, secure, and operate CoordinatorDB in development and production."
+language: en
+navigation:
+  label: "Overview"
+---
+
+# Performance and Operations
+
+This section covers how to tune query speed, control memory, configure CoordinatorDB, secure access, and understand the files stored on disk.
+
+## Quick Links
+
+### Performance
+
+- [Performance Overview](./performance/overview.mdx) — the fastest ways to speed up queries and loads.
+- [Import Performance](./performance/import.mdx) — batch sizing, formats, and fast bulk loading.
+- [Schema Design](./performance/schema.mdx) — sorting keys, types, `LowCardinality`, and compression.
+- [Indexing](./performance/indexing.mdx) — primary key pruning, data skipping indexes, and projections.
+- [My Workload Is Slow](./performance/my-workload-is-slow.mdx) — diagnosing slow queries with `EXPLAIN` and `system.running_queries`.
+- [Out-of-Memory Issues](./performance/out-of-memory.mdx) — memory limits, caches, and disk spilling.
+
+### Configuration and Operations
+
+- [Configuration](./configuration/overview.mdx) — `config.xml`, session `SET`, statement `SETTINGS`, and CLI flags.
+- [Concurrency](./configuration/concurrency.mdx) — snapshots, parallel reads/writes, and directory locks.
+- [Security](./security/overview.mdx) — `users.xml`, RBAC roles, native TCP TLS, and audit logs.
+- [Limits](./limits.mdx) — parser, type, memory, and storage limits.
+- [Files on Disk](./storage/files.mdx) — `<db>-head.cdb` and `<db>-data-N.cdb` container layout.
+- [Logging](./logging.mdx) — server logs, log levels, and JSON Lines audit logs.
+
+## See Also
+
+- [Server Overview](../server/overview.mdx)
+- [Troubleshooting](../troubleshooting.mdx)

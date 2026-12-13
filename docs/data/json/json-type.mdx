@@ -1,0 +1,113 @@
+---
+title: "JSON Type"
+description: "Store semi-structured JSON objects in native JSON columns with dot-path access, type hints, and skip rules."
+language: en
+navigation:
+  label: "JSON Type"
+---
+
+# JSON Type
+
+The native `JSON` data type stores structured JSON objects so you can query fields with dot notation (`data.user.name`) without re-parsing raw JSON text on every scan.
+
+## Basic Example
+
+```sql
+CREATE TABLE users (
+    id UInt64,
+    data JSON
+) ORDER BY id;
+
+INSERT INTO users VALUES
+    (1, '{"name":"Alice","age":30}'),
+    (2, '{"name":"Bob","age":25}');
+
+SELECT id, data.name AS name, data.age AS age
+FROM users
+ORDER BY id;
+```
+
+::: sql-output
+| id | name | age |
+| ---: | --- | ---: |
+| 1 | Alice | 30 |
+| 2 | Bob | 25 |
+:::
+
+## Typed Path Hints and `SKIP` Rules
+
+You can optionally pin fixed types for frequently queried fields, limit dynamic paths, or drop unwanted subtrees on ingest:
+
+```sql
+CREATE TABLE events (
+    id UInt64,
+    data JSON(user.id UInt64, SKIP debug)
+) ORDER BY id;
+
+INSERT INTO events VALUES
+    (1, '{"user":{"id":101,"plan":"pro"},"debug":{"trace":1}}'),
+    (2, '{"user":{"id":102},"score":9.5}');
+```
+
+## Reading Paths from `JSON` Columns
+
+| Syntax | What It Returns |
+| --- | --- |
+| `col.path.to.field` | Field value (declared type if hinted, otherwise `Dynamic`; `NULL` if missing on a dynamic path). |
+| `col.path.to.field.:Type` | Only values matching concrete `Type` (as `Nullable(Type)`), `NULL` otherwise. |
+| `col.^path` | Nested sub-object under `path` as a `JSON` value. |
+
+```sql
+SELECT
+    data.user.id AS user_id,
+    data.user.plan AS plan,
+    data.score.:Float64 AS score,
+    data.^user AS user_obj
+FROM events
+ORDER BY id;
+```
+
+::: sql-output
+| user_id | plan | score | user_obj |
+| ---: | --- | ---: | --- |
+| 101 | pro | NULL | `{"id":101,"plan":"pro"}` |
+| 102 | NULL | 9.5 | `{"id":102}` |
+:::
+
+For JSON expressions (not just table columns), use `tuple_element(j, 'field')`:
+
+```sql
+SELECT tuple_element(CAST('{"a":{"b":1,"c":"x"}}' AS JSON), 'a') AS sub_obj;
+```
+
+::: sql-output
+| sub_obj |
+| --- |
+| `{"b":1,"c":"x"}` |
+:::
+
+## Syntax and Options
+
+```sql
+JSON
+JSON(
+    [max_dynamic_paths = N,]
+    [max_dynamic_types = M,]
+    [path.to.field DataType,]
+    [SKIP path.to.ignore,]
+    [SKIP REGEXP 'pattern']
+)
+```
+
+- `max_dynamic_paths` (default `1024`, range `0`–`10000`): maximum dynamic subcolumns stored separately.
+- `max_dynamic_types` (default `32`, range `0`–`254`): maximum distinct types per dynamic path.
+
+## Notes
+
+- `Nullable(JSON)` is supported.
+- A `JSON` column cannot be placed directly in `ORDER BY`, `PRIMARY KEY`, `UNIQUE`, or an index. To sort or index on a JSON field, extract it into a <Tooltip headline="REALIZED column" tip="A generated column evaluated at INSERT time and stored on disk so it can participate in sorting keys and indexes.">`REALIZED`</Tooltip> generated column or regular typed column.
+
+## See Also
+
+- [JSON Functions](./json-functions.mdx)
+- [JSON Files Overview](./overview.mdx)

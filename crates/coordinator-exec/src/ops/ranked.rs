@@ -68,12 +68,15 @@ fn ranked_limit<'a>(
     let PlanNode::Sort {
         input: project,
         keys,
-        limit: Some(_),
+        limit: Some(bound),
         ..
     } = sort
     else {
         return Ok(None);
     };
+    if bound.with_ties {
+        return Ok(None);
+    }
     let PlanNode::Project {
         input: leaf,
         exprs,
@@ -190,10 +193,14 @@ pub(super) fn explain(node: &PlanNode, env: Env<'_>, rt: &Runtime) -> Result<Vec
         input,
         limit,
         offset,
+        tie_keys,
     } = node
     else {
         return Ok(Vec::new());
     };
+    if !tie_keys.is_empty() {
+        return Ok(Vec::new());
+    }
     let Some(ranked) = ranked_limit(input, env, limit.as_ref(), offset.as_ref())? else {
         return Ok(Vec::new());
     };
@@ -370,7 +377,7 @@ pub(super) fn encode_keys<'a>(key: &SortKey, column: &'a Column) -> Result<Optio
                     .map(|row| pack(column.as_bytes(row).expect("binary sort key")))
                     .collect(),
             };
-            return Ok(complete.then(|| Cow::Owned(values)));
+            return Ok(complete.then_some(Cow::Owned(values)));
         }
         DataType::Float64 => {
             let least = key.order().null_order() == coordinator_types::NullOrder::Least;
@@ -1223,6 +1230,7 @@ impl<'a> RankedLimit<'a> {
             self.env,
             self.limit,
             self.offset,
+            &[],
             input,
         ));
         Ok(())

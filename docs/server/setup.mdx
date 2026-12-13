@@ -1,0 +1,122 @@
+---
+title: "Server Setup"
+description: "Configure ports, data directories, limits, config.xml, and systemd for coordinator-db serve."
+language: en
+navigation:
+  label: "Setup"
+---
+
+# Server Setup
+
+Generate starter configuration files in your target directory with `coordinator-db init`:
+
+```bash
+coordinator-db init --path /etc/coordinatordb
+```
+
+This creates `config.xml` and `users.xml.example`.
+
+## Command-Line Options
+
+```bash
+coordinator-db serve [--addr HOST:PORT] [--path PATH] [--config PATH]
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--config PATH` | Auto-discovered `config.xml` | Path to `config.xml`. Without `--config`, the server checks the current working directory first, then the directory next to the `coordinator-db` binary. |
+| `--path PATH` | `<storage><data_dir>` in XML (or binary directory) | Data directory. Created automatically if its parent exists. Overrides `<storage><data_dir>`. |
+| `--addr HOST:PORT` | `127.0.0.1:24700` (or `<native>` in XML) | Native TCP listen address. Use port `0` to pick any free port. HTTP is configured separately under `<http>`. |
+
+Relative paths inside `config.xml` resolve against the directory containing `config.xml`, not your shell's current directory.
+
+## Starter Production `config.xml`
+
+```xml
+<coordinator>
+  <storage>
+    <data_dir>/var/lib/coordinatordb/data</data_dir>
+  </storage>
+
+  <native>
+    <host>0.0.0.0</host>
+    <port>24700</port>
+    <tls>
+      <enabled>true</enabled>
+      <certificate>/etc/coordinatordb/certs/server-cert.pem</certificate>
+      <private_key>/etc/coordinatordb/certs/server-key.pem</private_key>
+    </tls>
+  </native>
+
+  <http>
+    <playground>
+      <enabled>false</enabled>
+    </playground>
+  </http>
+
+  <security>
+    <users_file>/etc/coordinatordb/users.xml</users_file>
+    <audit_log>/var/log/coordinatordb/audit.jsonl</audit_log>
+  </security>
+
+  <limits>
+    <max_server_memory>24G</max_server_memory>
+    <max_query_time_sec>300</max_query_time_sec>
+  </limits>
+</coordinator>
+```
+
+Start the server with that config:
+
+```bash
+coordinator-db serve --config /etc/coordinatordb/config.xml
+```
+
+## Key Server Limits
+
+| XML Setting | Default | What It Controls |
+| --- | --- | --- |
+| `<limits><max_server_memory>` | `0` (unlimited) | Process-wide memory cap for query buffers and caches (typically 70%–80% of host RAM). |
+| `<limits><max_clients>` | `4096` | Maximum simultaneous TCP connections and HTTP requests. |
+| `<limits><max_running_queries>` | `0` (unlimited) | Maximum concurrent running queries across TCP and HTTP. |
+| `<limits><max_query_time_sec>` | `0` (unlimited) | Default per-query timeout in seconds. |
+| `<background><threads>` | `16` | Worker threads for background merges, mutations, and TTL cleanup. |
+
+## Health Check and `systemd`
+
+Use `/ping` for health checks. It requires no authentication and returns HTTP `200 OK` with body `Ok.`:
+
+```bash
+curl -s http://127.0.0.1:24702/ping
+```
+
+Example `/etc/systemd/system/coordinatordb.service`:
+
+<Accordion title="Example systemd unit file (`/etc/systemd/system/coordinatordb.service`)" id="systemd-unit">
+```ini
+[Unit]
+Description=CoordinatorDB Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=coordinatordb
+Group=coordinatordb
+ExecStart=/usr/local/bin/coordinator-db serve --config /etc/coordinatordb/config.xml
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Raise `LimitNOFILE` on busy servers so CoordinatorDB has enough file descriptors for database container files, client sockets, and cluster connections.
+</Accordion>
+
+## See Also
+
+- [Reverse Proxy](./reverse-proxy.mdx)
+- [Logging](../operations/logging.mdx)
+- [Configuration](../operations/configuration/overview.mdx)

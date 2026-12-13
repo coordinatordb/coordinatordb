@@ -19,7 +19,6 @@ mod tests;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
-use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -497,7 +496,8 @@ impl ContainerInner {
         }
 
         // Encode pending operations under `state_write()` and check whether they fit in the current WAL extent.
-        let (writes, end_seq, wal_segs): (Vec<(u32, u64, Vec<u8>)>, u64, Vec<u32>) = {
+        type WalFlushBatch = (Vec<(u32, u64, Vec<u8>)>, u64, Vec<u32>);
+        let (writes, end_seq, wal_segs): WalFlushBatch = {
             let mut state = self.state_write();
             if state.wal.pending_ops.is_empty() {
                 let flushed = state.wal.flushed_seq;
@@ -2444,12 +2444,10 @@ fn sync_os_dir(dir: &Path) -> Result<()> {
 }
 
 fn fs_io_error(op: &str, path: &Path, error: std::io::Error) -> Error {
-    let code = if error.kind() == ErrorKind::NotFound {
-        ErrorCode::IoError
-    } else {
-        ErrorCode::IoError
-    };
-    Error::new(code, format!("cannot {op} {}: {error}", path.display()))
+    Error::new(
+        ErrorCode::IoError,
+        format!("cannot {op} {}: {error}", path.display()),
+    )
 }
 
 fn statvfs_space(dir: &Path) -> Result<Option<DiskSpace>> {

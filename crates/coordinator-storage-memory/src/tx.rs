@@ -106,6 +106,40 @@ impl MemoryTxState {
             .and_then(|tx| tx.created.get(&table_id).map(|(_, t)| Arc::clone(t)))
     }
 
+    /**
+     * Probe the transaction's current view of `def` (`working` or `snapshot`) for a live row
+     * matching `key` on a `UNIQUE` constraint over `columns`.
+     */
+    pub(crate) fn probe_unique(
+        &self,
+        def: &TableDef,
+        version: &Version,
+        columns: &[usize],
+        key: &[coordinator_types::Value],
+    ) -> Result<Option<crate::constraints::RowId>> {
+        let mut borrow = self.active.borrow_mut();
+        let Some(tx) = borrow.as_mut() else {
+            return Ok(None);
+        };
+        let uuid = def.storage.table_id;
+        let idx = if let Some(staged) = tx.dirty.get_mut(&uuid) {
+            if let Some(cached) = &staged.working_index {
+                Arc::clone(cached)
+            } else {
+                let built = TableIndex::build(def, version)?;
+                staged.working_index = Some(Arc::clone(&built));
+                built
+            }
+        } else if let Some(cached) = tx.snapshot_indexes.get(&uuid) {
+            Arc::clone(cached)
+        } else {
+            let built = TableIndex::build(def, version)?;
+            tx.snapshot_indexes.insert(uuid, Arc::clone(&built));
+            built
+        };
+        Ok(idx.probe_unique(def, columns, key))
+    }
+
     /** Return effective `Settings` if `table_id` was staged or altered inside this transaction. */
     pub(crate) fn effective_settings(&self, table_id: u128) -> Option<Settings> {
         let borrow = self.active.borrow();
@@ -202,12 +236,19 @@ impl MemoryTxState {
         }
         let store = files.caches().get::<MemoryStore>();
         let staged = tx.dirty.entry(uuid).or_insert_with(|| {
-            let base = tx.snapshot.get(&uuid).cloned();
             let table = tx
                 .created
                 .get(&uuid)
                 .map(|(_, t)| Arc::clone(t))
                 .unwrap_or_else(|| store.table(uuid));
+            let base = if tx.created.contains_key(&uuid) {
+                None
+            } else {
+                tx.snapshot
+                    .get(&uuid)
+                    .cloned()
+                    .or_else(|| Some(table.committed_entry()))
+            };
             let working = base
                 .as_ref()
                 .map_or_else(|| table.current(), |b| Arc::clone(&b.version));
@@ -273,7 +314,14 @@ impl MemoryTxState {
 
         let is_related = is_related_in(&defs, uuid);
         if !is_related {
-            let base = tx.snapshot.get(&uuid).cloned();
+            let base = if tx.created.contains_key(&uuid) {
+                None
+            } else {
+                tx.snapshot
+                    .get(&uuid)
+                    .cloned()
+                    .or_else(|| Some(table.committed_entry()))
+            };
             let base_schema_gen = table.schema_generation();
             let entry = tx.dirty.entry(uuid).or_insert_with(|| StagedMemoryTable {
                 name: def.name.clone(),

@@ -1,0 +1,57 @@
+---
+title: "UNPIVOT Statement"
+description: "Turn columns into rows with UNPIVOT inside a FROM clause."
+language: en
+navigation:
+  label: "UNPIVOT"
+---
+
+# UNPIVOT Statement
+
+`UNPIVOT` rotates multiple columns into two columns: one holding the original column name (or alias) and one holding its value. It is the reverse of [`PIVOT`](./pivot.mdx).
+
+## Examples
+
+```sql
+CREATE TABLE wide_sales (
+    region String,
+    q1 Int64,
+    q2 Int64
+);
+
+INSERT INTO wide_sales VALUES
+    ('US', 100, 150),
+    ('DE', 200, 180);
+
+SELECT *
+FROM wide_sales
+UNPIVOT (
+    revenue FOR quarter IN (q1 AS Q1, q2 AS Q2)
+)
+ORDER BY region, quarter;
+```
+
+::: sql-output
+| region | quarter | revenue |
+| --- | --- | ---: |
+| DE | Q1 | 200 |
+| DE | Q2 | 180 |
+| US | Q1 | 100 |
+| US | Q2 | 150 |
+:::
+
+## Syntax
+
+```sql
+SELECT ...
+FROM table_source
+UNPIVOT [INCLUDE NULLS | EXCLUDE NULLS] (
+    value_col FOR name_col IN (col1 [[AS] alias1], col2 [[AS] alias2], ...)
+) [[AS] table_alias];
+```
+
+## Notes
+
+- By default (`EXCLUDE NULLS`), rows where the unpivoted value is `NULL` are skipped. Add `INCLUDE NULLS` to keep them.
+- All unpivoted value columns must share a common data type (for example, all integers or all strings).
+- You can also unpivot multiple columns at once using tuples in `FOR (...) IN ((...), ...)`.

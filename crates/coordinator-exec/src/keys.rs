@@ -1,16 +1,19 @@
 use std::cmp::Ordering;
 
 use coordinator_columns::Column;
-use coordinator_types::{Collation, DataType, NullOrder, Value, compare_bytes, compare_values};
+use coordinator_types::{
+    Collation, DataType, NullOrder, Value, compare_bytes, compare_values, sort_key_bytes,
+};
 
 /** One column's canonical key: a [`Value`] whose `Eq` and `Hash` tell groups apart. */
 pub(crate) type CellKey = Value;
 
-pub(crate) fn cell_key(v: &Value, _c: Collation) -> CellKey {
+pub(crate) fn cell_key(v: &Value, c: Collation) -> CellKey {
     match v {
         Value::Float64(f) if f.is_nan() => Value::Float64(f64::NAN),
-        Value::Array(items) => Value::Array(items.iter().map(nested_key).collect()),
-        Value::Tuple(items) => Value::Tuple(items.iter().map(nested_key).collect()),
+        Value::String(bytes) if !c.is_binary() => Value::String(sort_key_bytes(bytes, c)),
+        Value::Array(items) => Value::Array(items.iter().map(|it| cell_key(it, c)).collect()),
+        Value::Tuple(items) => Value::Tuple(items.iter().map(|it| cell_key(it, c)).collect()),
         Value::Map(entries) => Value::Map(
             entries
                 .iter()
@@ -63,6 +66,8 @@ pub(crate) enum BlockKey {
     Signed(i64),
     Float(u64),
     String(Box<[u8]>),
+    /** Pre-computed ICU locale sort-key bytes (compared & hashed directly bytewise). */
+    SortKey(Box<[u8]>),
     Value(Value),
 }
 
@@ -70,7 +75,7 @@ impl BlockKey {
     pub(crate) fn bytes(&self) -> u64 {
         (size_of::<BlockKey>()
             + match self {
-                Self::String(bytes) => bytes.len(),
+                Self::String(bytes) | Self::SortKey(bytes) => bytes.len(),
                 Self::Value(value) => coordinator_types::value_bytes(value),
                 _ => 0,
             }) as u64
@@ -104,6 +109,7 @@ impl BlockKey {
                 }
             }
             (Self::String(a), Self::String(b)) => compare_bytes(a, b, collation),
+            (Self::SortKey(a), Self::SortKey(b)) => a.cmp(b),
             _ => compare_values(ty, &self.value(), &other.value(), nulls, collation),
         }
     }
@@ -114,7 +120,7 @@ impl BlockKey {
             Self::Unsigned(value) => Value::UInt64(*value),
             Self::Signed(value) => Value::Int64(*value),
             Self::Float(bits) => Value::Float64(f64::from_bits(*bits)),
-            Self::String(bytes) => Value::String(bytes.clone()),
+            Self::String(bytes) | Self::SortKey(bytes) => Value::String(bytes.clone()),
             Self::Value(value) => value.clone(),
         }
     }
@@ -129,6 +135,7 @@ impl BlockKey {
             } else {
                 value.to_bits()
             }),
+            Value::String(value) if !collation.is_binary() => Self::SortKey(value),
             Value::String(value) => Self::String(value),
             value => Self::Value(value),
         }
@@ -173,7 +180,12 @@ pub(crate) fn column_key(column: &Column, row: usize, collation: Collation) -> B
         | DataType::DateTime(_)
         | DataType::IPv4 => BlockKey::Unsigned(column.as_u64(row).unwrap_or_default()),
         DataType::String | DataType::FixedString(_) => {
-            BlockKey::String(column.as_bytes(row).unwrap_or_default().into())
+            let bytes = column.as_bytes(row).unwrap_or_default();
+            if collation.is_binary() {
+                BlockKey::String(bytes.into())
+            } else {
+                BlockKey::SortKey(sort_key_bytes(bytes, collation))
+            }
         }
         _ => BlockKey::Value(cell_key(
             &column.value(row).unwrap_or(Value::Null),

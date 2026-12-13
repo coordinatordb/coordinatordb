@@ -215,10 +215,42 @@ pub struct StorageBinding {
     pub table_id: u128,
     pub clause: Option<StorageClause>,
     pub sorting_key: Option<SortingKey>,
+    /** Resolved `SAMPLE BY` specification when declared on the table. */
+    pub sample_key: Option<SampleKey>,
     pub key_error: Option<String>,
     pub skipping_indexes: Vec<crate::SkippingIndex>,
     /** Query snapshots share immutable projection definitions until a schema change. */
     pub projections: Option<std::sync::Arc<Vec<crate::ProjectionDef>>>,
+}
+
+/** Resolved `SAMPLE BY` specification of a table. */
+#[derive(Debug, Clone, PartialEq)]
+pub struct SampleKey {
+    /** The original SQL expression from `SAMPLE BY expr`. */
+    pub expr: coordinator_sql::Expr,
+    /** Result unsigned integer data type (`UInt8`, `UInt16`, `UInt32`, or `UInt64`). */
+    pub data_type: coordinator_types::DataType,
+    /** Stored column positions referenced by `expr` (populates `system.column_catalog.used_in_sample_key`). */
+    pub columns: Vec<usize>,
+    /**
+     * When `expr` is a single bare column that also belongs to `sorting_key.primary()`,
+     * holds `(column_pos, primary_key_index)` so `SAMPLE` queries can prune granules via
+     * primary-key ranges.
+     */
+    pub primary_key_column: Option<(usize, usize)>,
+}
+
+impl SampleKey {
+    /** Bit width of the sampling key's unsigned domain (`8`, `16`, `32`, or `64`). */
+    pub fn bit_width(&self) -> u8 {
+        match self.data_type {
+            coordinator_types::DataType::UInt8 => 8,
+            coordinator_types::DataType::UInt16 => 16,
+            coordinator_types::DataType::UInt32 => 32,
+            coordinator_types::DataType::UInt64 => 64,
+            _ => 64,
+        }
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SortingKey {
@@ -340,11 +372,9 @@ pub trait StorageBinder: Send + Sync {
 }
 pub fn required_capabilities(stmt: &CreateTable) -> Capabilities {
     let mut needs = Capabilities::EMPTY;
-    if stmt
-        .storage
-        .as_ref()
-        .is_some_and(|clause| clause.order_by.is_some() || clause.primary_key.is_some())
-    {
+    if stmt.storage.as_ref().is_some_and(|clause| {
+        clause.order_by.is_some() || clause.primary_key.is_some() || clause.sample_by.is_some()
+    }) {
         needs = needs | Capability::SortingKey;
     }
     if let coordinator_sql::CreateTableBody::Columns { constraints, .. } = &stmt.body

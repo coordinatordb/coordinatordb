@@ -156,6 +156,22 @@ query_id	query_id	String
 last_error_symbols	stack_symbols	Array(LowCardinality(String))
 last_error_lines	stack_locations	Array(LowCardinality(String))
 
+materialized_view_refreshes	materialized_view_refreshes
+database	database	String
+view	view	String
+uuid	uuid	UUID
+status	status	LowCardinality(String)
+mode	mode	LowCardinality(String)
+refresh_period_ms	refresh_period_ms	UInt64
+last_refresh_time	last_refresh_time	Nullable(DateTime)
+last_refresh_duration_ms	last_refresh_duration_ms	UInt64
+last_success_time	last_success_time	Nullable(DateTime)
+next_refresh_time	next_refresh_time	Nullable(DateTime)
+refresh_count	refresh_count	UInt64
+retry_count	retry_count	UInt64
+written_rows	written_rows	UInt64
+exception	exception	String
+
 nodes	nodes
 shard_id	shard_id	String
 node_id	node_id	String

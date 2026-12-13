@@ -888,7 +888,7 @@ fn a_mutation_reads_only_the_columns_its_commands_name() {
         let tables = test_paths::table_directories(&dir.0);
         assert_eq!(tables.len(), 1, "{tables:?}");
         for column in damaged {
-            let file = tables[0].join("all_1_1_0").join(&format!("{column}.bin"));
+            let file = tables[0].join("all_1_1_0").join(format!("{column}.bin"));
             let mut bytes = file.read().unwrap_or_else(|e| panic!("{file:?}: {e}"));
             *bytes.last_mut().expect("a byte") ^= 0x20;
             file.write(&bytes).expect("write");

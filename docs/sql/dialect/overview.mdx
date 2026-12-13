@@ -1,0 +1,84 @@
+---
+title: "SQL Dialect Overview"
+description: "Key conventions in CoordinatorDB SQL: CHANGE TABLE, non-nullable defaults, strict UNION, and generated columns."
+language: en
+navigation:
+  label: "SQL Dialect"
+---
+
+# SQL Dialect
+
+CoordinatorDB uses a strongly typed analytical SQL dialect. Most standard SQL works out of the box, with a few explicit rules that keep schemas and queries predictable.
+
+## Key Differences from Other SQL Databases
+
+| Topic | CoordinatorDB Behavior |
+| --- | --- |
+| Modifying tables | Uses [`CHANGE TABLE`](../statements/change-table.mdx) (and `CHANGE SEQUENCE`) instead of `ALTER TABLE`. |
+| Nullable columns | Columns are **non-nullable by default**. Declare `NULL` or `Nullable(T)` to allow `NULL` values. |
+| Default engine | Persistent tables use `MergeColumns`; `CREATE TEMPORARY TABLE` defaults to `Memory`. |
+| Temporary tables | Requires the full keyword `TEMPORARY` (`CREATE TEMP TABLE` is not supported). |
+| `UNION` | Always write `UNION ALL` or `UNION DISTINCT` — bare `UNION` is a syntax error. |
+| `UPDATE` and `DELETE` | Both require a `WHERE` clause (use `WHERE true` to match all rows, or `TRUNCATE TABLE` to empty a table). |
+| Generated columns | Uses `REALIZED expr` (stored on write) and `ALIAS expr` (computed on read). Both are omitted from `SELECT *`. |
+| Row order | A table's `ORDER BY` key sorts data inside disk parts for fast pruning, not query output. Add `ORDER BY` to `SELECT` when order matters. |
+| Metadata | Uses [`system.*` tables](../meta/overview.mdx) (`system.table_catalog`, `system.column_catalog`) instead of `information_schema`. |
+
+## Examples
+
+Modify a table with `CHANGE TABLE`:
+
+```sql
+CREATE TABLE events (id UInt64) ORDER BY id;
+
+CHANGE TABLE events ADD COLUMN region String DEFAULT 'US';
+```
+
+Use `UNION ALL` or `UNION DISTINCT` explicitly, and wrap the union to sort the combined result:
+
+```sql
+SELECT id
+FROM (
+    SELECT 2 AS id
+    UNION DISTINCT
+    SELECT 1 AS id
+    UNION DISTINCT
+    SELECT 2 AS id
+)
+ORDER BY id;
+```
+
+::: sql-output
+| id |
+| ---: |
+| 1 |
+| 2 |
+:::
+
+Define `REALIZED` and `ALIAS` generated columns and select them explicitly:
+
+```sql
+CREATE TABLE items (
+    qty UInt32,
+    price Float64,
+    subtotal Float64 REALIZED qty * price,
+    tax Float64 ALIAS subtotal * 0.1
+) ORDER BY qty;
+
+INSERT INTO items (qty, price) VALUES (2, 10), (5, 10);
+
+SELECT qty, price, subtotal, tax FROM items ORDER BY qty;
+```
+
+::: sql-output
+| qty | price | subtotal | tax |
+| ---: | ---: | ---: | ---: |
+| 2 | 10 | 20 | 2 |
+| 5 | 10 | 50 | 5 |
+:::
+
+## Pages in This Section
+
+- [Keywords and Identifiers](./keywords-and-identifiers.mdx): quoting, case sensitivity, comments, literals, and parser limits.
+- [Order Preservation](./order-preservation.mdx): why physical table sorting does not guarantee query output order.
+- [Friendly SQL](../friendly-sql.mdx): concise SQL shortcuts supported by CoordinatorDB.

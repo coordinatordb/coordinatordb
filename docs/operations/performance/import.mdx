@@ -1,0 +1,49 @@
+---
+title: "Import Performance"
+description: "Load data quickly into CoordinatorDB using large batches, columnar formats, and parallel reads."
+language: en
+navigation:
+  label: "Import"
+---
+
+# Import Performance
+
+How to load millions of rows quickly into `MergeColumns` tables without overloading background merges.
+
+## 1. Batch Your Inserts
+
+Every `INSERT` into a `MergeColumns` table writes at least one new immutable disk part. Sending thousands of single-row `INSERT` statements creates thousands of tiny parts, slows reads, and can hit `TOO_MANY_PARTS` (`part_limit`, default `3000`).
+
+- Batch **10,000 to 1,000,000 rows** per `INSERT` whenever possible.
+- `MergeColumns` automatically splits very large streams into parts of up to `max_insert_batch_rows` (default `1,048,449` rows).
+
+## 2. Prefer Parquet, Arrow, or Binary Formats Over CSV / JSON
+
+Text formats (`csv`, `tsv`, `json_lines`) spend CPU parsing numbers and quotes on every row. For high-throughput loads, use a binary or columnar format:
+
+- **Parquet (`parquet`)**: compressed, typed, and fast to load from local `file()` or CLI stdin.
+- **Arrow (`arrow_stream`, `arrow_file`)** or **`binary_column_blocks`**: fastest streaming formats with minimal parsing overhead.
+
+```bash
+cat events.parquet | coordinator-db --query "INSERT INTO events FORMAT parquet"
+```
+
+## 3. Load Local Parquet Files with `file()` to Avoid Spooling
+
+Piping Parquet over CLI stdin or HTTP POST spools the stream to a temporary file first (`max_input_temp_file_bytes`, default `1 GiB`). Placing uncompressed `.parquet` files inside `user_files/` lets `INSERT INTO ... SELECT * FROM file('events.parquet')` seek directly without spooling.
+
+## 4. Keep Input Roughly Ordered by the Table's `ORDER BY` Key
+
+`MergeColumns` sorts each inserted batch by the table's `ORDER BY` key before writing it. If your input is already roughly ordered (for example, append-only logs ordered by timestamp), sorting is much faster and background merges touch fewer overlapping parts.
+
+## 5. Add Secondary Indexes After Bulk Backfills
+
+Every data skipping index, `full_text` index, `vector_similarity` HNSW graph, and `PROJECTION` adds work on every `INSERT`. For a massive one-time import:
+
+1. Load the raw data into the table first.
+2. Add indexes or projections afterward, then build them once with `CHANGE TABLE t REALIZE INDEX idx SETTINGS wait_for_mutations = 1;`.
+
+## See Also
+
+- [INSERT Statements](../../data/insert.mdx)
+- [Parquet Tips](../../data/parquet/tips.mdx)

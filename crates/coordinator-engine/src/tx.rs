@@ -118,6 +118,14 @@ impl SessionTxState {
         matches!(self, Self::Aborted(_))
     }
 
+    /** Whether the active transaction is `READ ONLY`. */
+    pub(crate) fn is_read_only(&self) -> bool {
+        match self {
+            Self::Active(tx) | Self::Aborted(tx) => tx.mode == TransactionMode::ReadOnly,
+            Self::Idle => false,
+        }
+    }
+
     /** Borrow the active transaction's catalog overlay, if any. */
     pub(crate) fn overlay(&self) -> Option<&CatalogTxOverlay> {
         match self {
@@ -159,14 +167,21 @@ fn statement_writes_state(statement: &Statement) -> bool {
         Statement::Insert(_)
             | Statement::Update(_)
             | Statement::Delete(_)
+            | Statement::Merge(_)
             | Statement::Truncate { .. }
             | Statement::ChangeTable(_)
             | Statement::CreateDatabase(_)
             | Statement::DropDatabase(_)
             | Statement::CreateTable(_)
             | Statement::CreateView(_)
+            | Statement::CreateMaterializedView(_)
+            | Statement::RefreshMaterializedView(_)
             | Statement::CreateDictionary(_)
             | Statement::CreateFunction(_)
+            | Statement::CreateSequence(_)
+            | Statement::ChangeSequence(_)
+            | Statement::CreateTrigger(_)
+            | Statement::CreateProcedure(_)
             | Statement::CreateIndex(_)
             | Statement::Drop(_)
             | Statement::RenameTable { .. }
@@ -208,6 +223,17 @@ impl SqlEngine {
      * maintenance statements) before executing `statement`.
      */
     pub(crate) fn tx_check_allowed(&self, statement: &Statement) -> Result<()> {
+        if self.proc_call_depth > 0
+            && matches!(
+                statement,
+                Statement::Begin { .. } | Statement::Commit | Statement::Rollback
+            )
+        {
+            return Err(Error::new(
+                ErrorCode::InvalidTransactionState,
+                "BEGIN, COMMIT, and ROLLBACK are not allowed inside a stored procedure or DO block",
+            ));
+        }
         match &self.tx {
             SessionTxState::Idle => Ok(()),
             SessionTxState::Aborted(_) => {
@@ -633,6 +659,18 @@ impl SqlEngine {
         }
 
         self.refresh_snapshot();
+        if catalog_dirty {
+            let refresh_reg = crate::mv_refresh::MvRefreshRegistry::of(&*files);
+            for dropped in tx.catalog_overlay.dropped_objects() {
+                refresh_reg.unregister_mv(dropped.uuid);
+            }
+            if let Ok(mvs) = self.snapshot.materialized_views() {
+                let now_ms = crate::mv_refresh::now_epoch_ms();
+                for mv in mvs {
+                    refresh_reg.ensure_registered(mv, now_ms);
+                }
+            }
+        }
         self.settle_maintenance();
 
         if let Some(err) = catalog_pub_err {
@@ -757,6 +795,64 @@ impl SqlEngine {
                     let _ = self.session.files().remove_after_readers(vec![
                         coordinator_types::table_data_path(table.storage.table_id),
                     ]);
+                }
+            }
+        }
+        let target_view_ids: HashSet<u128> = self
+            .catalog
+            .snapshot(DatabaseId::TEMPORARY, target)
+            .views_in(DatabaseId::TEMPORARY)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|v| v.uuid)
+            .collect();
+        if let Ok(current_views) = self
+            .catalog
+            .snapshot(DatabaseId::TEMPORARY, &self.temporary)
+            .views_in(DatabaseId::TEMPORARY)
+        {
+            for view in current_views {
+                if !target_view_ids.contains(&view.uuid) {
+                    self.catalog.retire_temporary(view.uuid);
+                }
+            }
+        }
+        let target_seq_ids: HashSet<u128> = self
+            .catalog
+            .snapshot(DatabaseId::TEMPORARY, target)
+            .sequences_in(DatabaseId::TEMPORARY)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| s.uuid)
+            .collect();
+        if let Ok(current_seqs) = self
+            .catalog
+            .snapshot(DatabaseId::TEMPORARY, &self.temporary)
+            .sequences_in(DatabaseId::TEMPORARY)
+        {
+            for seq in current_seqs {
+                if !target_seq_ids.contains(&seq.uuid) {
+                    self.rt.temp_sequence_store().remove(seq.uuid, None);
+                    self.catalog.retire_temporary(seq.uuid);
+                }
+            }
+        }
+        let target_trig_ids: HashSet<u128> = self
+            .catalog
+            .snapshot(DatabaseId::TEMPORARY, target)
+            .triggers_in(DatabaseId::TEMPORARY)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|t| t.uuid)
+            .collect();
+        if let Ok(current_trigs) = self
+            .catalog
+            .snapshot(DatabaseId::TEMPORARY, &self.temporary)
+            .triggers_in(DatabaseId::TEMPORARY)
+        {
+            for trig in current_trigs {
+                if !target_trig_ids.contains(&trig.uuid) {
+                    self.catalog.retire_temporary(trig.uuid);
                 }
             }
         }

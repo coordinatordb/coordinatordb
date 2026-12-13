@@ -18,7 +18,7 @@ const TRACE_LIMIT: usize = 64;
 
 thread_local! {
     /** The query whose code is running on this thread, innermost first through guards. */
-    static QUERY_ID: RefCell<String> = RefCell::new(String::new());
+    static QUERY_ID: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
 /**
@@ -361,7 +361,9 @@ mod tests {
         let zero = stats.snapshot(true, None);
         assert_eq!(zero.len(), ErrorCode::ALL.len() * 2);
         assert!(
-            zero.chunks_exact(2)
+            zero.as_chunks::<2>()
+                .0
+                .iter()
                 .all(|pair| !pair[0].remote && pair[1].remote)
         );
         assert!(zero.iter().all(|row| {

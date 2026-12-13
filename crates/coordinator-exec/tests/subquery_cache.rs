@@ -99,6 +99,7 @@ fn seqscan(table: &str, column_count: usize) -> PlanNode {
         db: DatabaseId::DEFAULT,
         table: table.to_string(),
         column_count,
+        include_row_locator: false,
     })
 }
 
@@ -145,6 +146,7 @@ fn plan_subs(root: PlanNode, columns: &[&str], subqueries: Vec<SubPlan>) -> Plan
         subqueries,
         mutates: false,
         generated: Vec::new(),
+        triggers: Vec::new(),
     }
 }
 
@@ -298,9 +300,11 @@ fn uncorrelated_scalar_is_prepared_once_for_parallel_workers() {
         &["s"],
         vec![sub(subplan, false)],
     );
-    let mut settings = QuerySettings::default();
-    settings.max_workers = 4;
-    settings.merge_min_rows_per_task = 1;
+    let settings = QuerySettings {
+        max_workers: 4,
+        merge_min_rows_per_task: 1,
+        ..QuerySettings::default()
+    };
     let mut rt = Runtime::new();
     rt.set_query_settings(settings);
     let rows = run_rt(&p, &cat, &mut session, &mut rt);
@@ -1494,6 +1498,13 @@ fn correlated_memo_disabled_when_statement_mutates() {
         nested: vec![],
         nested_fills: vec![],
         fills: vec![],
+        on_conflict: None,
+        returning: None,
+        capture_batch_id: None,
+        mv_plans: vec![],
+        triggers: coordinator_plan::TriggerHooks::default(),
+        conflict_update_triggers: coordinator_plan::TriggerHooks::default(),
+        conflict_delete_triggers: coordinator_plan::TriggerHooks::default(),
     });
     plan.mutates = true;
     let mut rt = Runtime::new();

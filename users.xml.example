@@ -6,6 +6,7 @@
   <!-- Optional named roles. A role grants only the privileges listed in it.
        Table privileges accept qualified targets: database.table, database.*, or *.*.
        <select> also accepts <dictionary>database.name</dictionary> and <dictionary>database.*</dictionary>.
+       <execute> accepts <procedure>database.name</procedure>, <procedure>database.*</procedure>, <procedure>*.*</procedure>, or true/false.
        <system> accepts true or false. -->
   <roles>
     <role>
@@ -22,6 +23,9 @@
       <insert><table>default.events</table></insert>
       <update><table>default.events</table></update>
       <delete><table>default.events</table></delete>
+      <execute>
+        <procedure>default.*</procedure>
+      </execute>
     </role>
     <role>
       <name>operator</name>

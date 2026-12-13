@@ -1,57 +1,35 @@
 ---
 title: "Enum Types"
-description: "Store compact named integer enumerations with Enum8, Enum16, and Enum."
+description: "Store a fixed set of named values compactly with Enum, Enum8, and Enum16."
 language: en
 navigation:
-  group: "SQL Data Types"
-  order: 113
   label: "Enum"
-related:
-  - ./string.mdx
-  - ./lowcardinality.mdx
-  - ./typecasting.mdx
-  - ../statements/create-table.mdx
 ---
 
 # Enum Types
 
-Enumeration types (`Enum8`, `Enum16`, and `Enum`) map a fixed set of string names to compact signed integers. Columns store only the 1-byte or 2-byte integer on disk while accepting and displaying readable names in SQL.
+An `Enum` stores a fixed list of named values as compact integers on disk (`1` or `2` bytes), while letting you read and write readable text in SQL.
 
-## Type variants
-
-| Type | Width | Allowed Integer Values | Max Distinct Elements |
+| Type | Size | Max Values | Allowed Codes |
 | --- | --- | --- | --- |
-| `Enum8(...)` | 1 byte (`Int8`) | `-128` to `127` | 256 |
-| `Enum16(...)` | 2 bytes (`Int16`) | `-32,768` to `32,767` | 65,536 |
-| `Enum(...)` | Automatic | Picks `Enum8` if all values fit in `Int8`, otherwise `Enum16` | 65,536 |
+| `Enum8(...)` | 1 byte | 256 | `-128` to `127` |
+| `Enum16(...)` | 2 bytes | 65,536 | `-32,768` to `32,767` |
+| `Enum(...)` | 1 or 2 bytes | 65,536 | Picks `Enum8` if codes fit in 1 byte, else `Enum16` |
 
-- `Enum` matches case-insensitively. `Enum8` and `Enum16` are case-sensitive unless every element uses explicit `'name' = value` syntax.
-- Every name and integer value in an enum definition must be unique, and the list cannot be empty (`INVALID_TYPE_DEFINITION`).
-- Elements are stored and printed in ascending integer value order, regardless of the order written in `CREATE TABLE`.
+## Creating and Using Enums
 
-## Auto-numbering rules
-
-You can supply explicit integer values or let CoordinatorDB assign them:
-
-- All implicit: `Enum('pending', 'paid', 'refunded')` numbers from `1` upward (`'pending' = 1, 'paid' = 2, 'refunded' = 3`).
-- First explicit, rest implicit: `Enum('draft' = 0, 'active', 'closed')` counts upward from the first value (`0, 1, 2`).
-- First implicit, rest explicit: `Enum('a', 'b' = 10, 'c' = 20)` assigns `1` to the first element.
-- Mixing implicit and explicit numbering after the first element (such as `Enum8('a', 'b' = 2, 'c')`) raises `INVALID_TYPE_DEFINITION`.
-
-## Examples
+You can assign integer codes yourself or let CoordinatorDB number them starting from `1`:
 
 ```sql
 CREATE TABLE orders (
     id UInt64,
     status Enum8('pending' = 1, 'paid' = 2, 'cancelled' = 3)
-) ORDER BY id;
+);
 
 INSERT INTO orders VALUES
     (1, 'paid'),
     (2, 1);
-```
 
-```sql
 SELECT id, status, CAST(status AS Int8) AS code
 FROM orders
 ORDER BY id;
@@ -64,11 +42,13 @@ ORDER BY id;
 | 2 | pending | 1 |
 :::
 
-## Behavior and caveats
+Without explicit codes, `Enum('pending', 'paid', 'cancelled')` assigns `1`, `2`, `3` automatically. If you only give the first code (`Enum('draft' = 0, 'active', 'closed')`), the rest count up from it (`0`, `1`, `2`).
 
-- An enum's default value is the element with the smallest integer value (for example, `'a' = -3` in `Enum8('b' = 2, 'a' = -3)`).
-- Enums compare and sort by their underlying integer values, not alphabetically by name. Comparing two `Enum` columns requires identical definitions.
-- Comparing an `Enum` with a constant `String` literal that is not in the enum folds to a non-match (`0` for `=`, `<`, `<=`, `>`, `>=`, and `1` for `!=`). Comparing an `Enum` with a non-constant `String` column widens the `Enum` to `String` and compares lexicographically. `UNKNOWN_ELEMENT_OF_ENUM` is raised on `INSERT` and `CAST` when a name or number does not exist in the enum, not on `=` or `!=` comparisons.
-- `enum_col LIKE 'p%'` matches against the element's string name.
-- Mixing an `Enum` with a `String` widens to `String`. Mixing an `Enum` with a numeric type treats `Enum8` as `Int8` and `Enum16` as `Int16`.
-- `Nullable(Enum8(...))` and `Nullable(Enum16(...))` are supported; `LowCardinality(Enum8(...))` is not.
+Inserting a name or number that is not in the enum fails with an error (`UNKNOWN_ELEMENT_OF_ENUM`).
+
+## Ordering and Defaults
+
+- The default value of an enum is the item with the **smallest integer code**.
+- Enums sort by their **integer codes**, not alphabetically by name.
+- `LIKE` matches against the enum's text name (for example, `status LIKE 'p%'`).
+- Wrap an enum in [`Nullable`](./nulls.mdx) if missing values are allowed (`Nullable(Enum8(...))`).

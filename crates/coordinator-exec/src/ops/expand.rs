@@ -1,42 +1,65 @@
 /*! Generic expansion of a set-returning expression into one row per array element. */
 
 use coordinator_expr::{EvalExpr, eval};
-use coordinator_types::{Error, Result, Row, Value};
+use coordinator_types::{Error, ErrorCode, Result, Row, Value};
 
 use crate::RowCursor;
 use crate::context::EvalCtx;
 use crate::env::Env;
 use crate::runtime::Runtime;
 
-/** Build a streaming expansion cursor; one input array produces zero or more output rows. */
+/**
+ * Build a streaming row-mode expansion cursor for `array_expand_rows` and
+ * `[LEFT] ARRAY JOIN`. Multiple expressions are zipped element-wise and must
+ * agree in length (`SIZES_OF_ARRAYS_DONT_MATCH`). When `left` is true, an empty
+ * or NULL array produces one row filled with each element type's default value.
+ */
 pub(crate) fn expand<'a>(
     env: Env<'a>,
-    expr: &'a EvalExpr,
+    exprs: &'a [EvalExpr],
+    array_types: &'a [DataType],
+    left: bool,
     input: Box<dyn RowCursor + 'a>,
 ) -> Box<dyn RowCursor + 'a> {
+    let defaults = array_types
+        .iter()
+        .map(|ty| match ty.base() {
+            DataType::Array(elem) => elem.default_value(),
+            _ => Value::Null,
+        })
+        .collect();
     Box::new(ExpandCursor {
         env,
-        expr,
+        exprs,
+        defaults,
+        left,
         input,
         current: None,
     })
 }
 
+type ExpandedRowState = (Row, Vec<Box<[Value]>>, usize, usize);
+
 struct ExpandCursor<'a> {
     env: Env<'a>,
-    expr: &'a EvalExpr,
+    exprs: &'a [EvalExpr],
+    defaults: Vec<Value>,
+    left: bool,
     input: Box<dyn RowCursor + 'a>,
-    current: Option<(Row, Value, usize)>,
+    current: Option<ExpandedRowState>,
 }
 
 impl RowCursor for ExpandCursor<'_> {
     fn next_row(&mut self, rt: &mut Runtime) -> Result<Option<Row>> {
         loop {
-            if let Some((row, Value::Array(items), index)) = &mut self.current
-                && *index < items.len()
+            if let Some((row, arrays, len, index)) = &mut self.current
+                && *index < *len
             {
-                let mut out = row.clone();
-                out.push(items[*index].clone());
+                let mut out = Vec::with_capacity(row.len() + arrays.len());
+                out.extend_from_slice(row);
+                for arr in arrays.iter() {
+                    out.push(arr[*index].clone());
+                }
                 *index += 1;
                 return Ok(Some(out));
             }
@@ -44,21 +67,51 @@ impl RowCursor for ExpandCursor<'_> {
             let Some(row) = self.input.next_row(rt)? else {
                 return Ok(None);
             };
-            let mut ctx = EvalCtx {
-                rt,
-                env: self.env,
-                outer: &row,
-            };
-            let value = eval(self.expr, &row, &mut ctx)?;
-            if value.is_null() {
+            let mut arrays: Vec<Box<[Value]>> = Vec::with_capacity(self.exprs.len());
+            let mut expected_len: Option<usize> = None;
+            for expr in self.exprs {
+                let mut ctx = EvalCtx {
+                    rt,
+                    env: self.env,
+                    outer: &row,
+                };
+                let value = eval(expr, &row, &mut ctx)?;
+                let items: Box<[Value]> = match value {
+                    Value::Null => Box::new([]),
+                    Value::Array(items) => items,
+                    _ => {
+                        return Err(Error::internal(
+                            "set-returning expression produced a non-array",
+                        ));
+                    }
+                };
+                if let Some(prev) = expected_len {
+                    if items.len() != prev {
+                        return Err(Error::new(
+                            ErrorCode::SizesOfArraysDontMatch,
+                            format!(
+                                "Sizes of arrays in ARRAY JOIN do not match: {} vs {}",
+                                prev,
+                                items.len()
+                            ),
+                        ));
+                    }
+                } else {
+                    expected_len = Some(items.len());
+                }
+                arrays.push(items);
+            }
+            let len = expected_len.unwrap_or(0);
+            if len == 0 {
+                if self.left {
+                    let mut out = Vec::with_capacity(row.len() + self.defaults.len());
+                    out.extend_from_slice(&row);
+                    out.extend(self.defaults.iter().cloned());
+                    return Ok(Some(out));
+                }
                 continue;
             }
-            if !matches!(value, Value::Array(_)) {
-                return Err(Error::internal(
-                    "set-returning expression produced a non-array",
-                ));
-            }
-            self.current = Some((row, value, 0));
+            self.current = Some((row, arrays, len, 0));
         }
     }
 }
@@ -106,11 +159,17 @@ fn float_slice(column: &Column) -> Option<&[f64]> {
 }
 
 pub(super) fn schema(input: &BlockSchema, array: &DataType) -> Result<Arc<BlockSchema>> {
-    let DataType::Array(element) = array.base() else {
-        return Err(Error::internal("expansion requires an array"));
-    };
+    schema_multi(input, std::slice::from_ref(array))
+}
+
+pub(super) fn schema_multi(input: &BlockSchema, arrays: &[DataType]) -> Result<Arc<BlockSchema>> {
     let mut types = input.types().to_vec();
-    types.push(element.as_ref().clone());
+    for array in arrays {
+        let DataType::Array(element) = array.base() else {
+            return Err(Error::internal("expansion requires an array"));
+        };
+        types.push(element.as_ref().clone());
+    }
     Ok(Arc::new(BlockSchema::new(types)))
 }
 
@@ -313,17 +372,186 @@ impl Expansion {
     }
 }
 
+/**
+ * Block-native multi-column / `LEFT ARRAY JOIN` expander. Evaluates every array
+ * expression in blocks, validates equal array lengths per input row, and emits
+ * bounded 8192-row blocks with zero-copy `RowSelection` for all input columns.
+ */
+pub(super) struct MultiExpansion {
+    input: Block,
+    schema: Arc<BlockSchema>,
+    array_cols: Vec<Column>,
+    elem_types: Vec<DataType>,
+    defaults: Vec<Value>,
+    left: bool,
+    row: usize,
+    offset: usize,
+    cached_row: Option<(usize, Vec<Box<[Value]>>)>,
+    _held: Reservation,
+}
+
+impl MultiExpansion {
+    fn new(
+        input: Block,
+        exprs: &[EvalExpr],
+        arrays: &[DataType],
+        left: bool,
+        ctx: &mut dyn EvalContext,
+        memory: &MemoryTracker,
+    ) -> Result<Self> {
+        let schema = schema_multi(input.schema(), arrays)?;
+        let mut held = Reservation::new(memory);
+        let mut array_cols = Vec::with_capacity(exprs.len());
+        let mut elem_types = Vec::with_capacity(arrays.len());
+        let mut defaults = Vec::with_capacity(arrays.len());
+        for (expr, arr_ty) in exprs.iter().zip(arrays) {
+            let col = eval_block(expr, arr_ty, &input, ctx)?;
+            if !matches!(expr, EvalExpr::Column(_)) {
+                held.grow(col.allocated_bytes())?;
+            }
+            let DataType::Array(elem) = arr_ty.base() else {
+                return Err(Error::internal("expansion requires an array"));
+            };
+            elem_types.push(elem.as_ref().clone());
+            defaults.push(elem.default_value());
+            array_cols.push(col);
+        }
+        Ok(Self {
+            input,
+            schema,
+            array_cols,
+            elem_types,
+            defaults,
+            left,
+            row: 0,
+            offset: 0,
+            cached_row: None,
+            _held: held,
+        })
+    }
+
+    fn read_row_arrays(&mut self, row: usize) -> Result<&[Box<[Value]>]> {
+        if self.cached_row.as_ref().is_none_or(|(r, _)| *r != row) {
+            let mut row_arrays: Vec<Box<[Value]>> = Vec::with_capacity(self.array_cols.len());
+            let mut expected_len: Option<usize> = None;
+            for col in &self.array_cols {
+                let items: Box<[Value]> = if col.is_null(row) {
+                    Box::new([])
+                } else {
+                    match col.value(row)? {
+                        Value::Null => Box::new([]),
+                        Value::Array(items) => items,
+                        _ => {
+                            return Err(Error::internal(
+                                "set-returning expression produced a non-array",
+                            ));
+                        }
+                    }
+                };
+                if let Some(prev) = expected_len {
+                    if items.len() != prev {
+                        return Err(Error::new(
+                            ErrorCode::SizesOfArraysDontMatch,
+                            format!(
+                                "Sizes of arrays in ARRAY JOIN do not match: {} vs {}",
+                                prev,
+                                items.len()
+                            ),
+                        ));
+                    }
+                } else {
+                    expected_len = Some(items.len());
+                }
+                row_arrays.push(items);
+            }
+            self.cached_row = Some((row, row_arrays));
+        }
+        Ok(&self.cached_row.as_ref().unwrap().1)
+    }
+
+    fn next(&mut self, memory: &MemoryTracker) -> Result<Option<Block>> {
+        const BATCH_LIMIT: usize = 8192;
+        if self.row == self.input.rows() {
+            return Ok(None);
+        }
+        let mut indices: Vec<u32> = Vec::new();
+        let mut builders: Vec<ColumnBuffer> =
+            self.elem_types.iter().map(ColumnBuffer::new).collect();
+
+        while self.row < self.input.rows() && indices.len() < BATCH_LIMIT {
+            let cur_row = self.row;
+            let len = {
+                let row_arrays = self.read_row_arrays(cur_row)?;
+                row_arrays.first().map_or(0, |a| a.len())
+            };
+            if len == 0 {
+                if self.left {
+                    indices.push(cur_row as u32);
+                    for (b, def) in builders.iter_mut().zip(&self.defaults) {
+                        b.push(def.clone())?;
+                    }
+                }
+                self.row += 1;
+                self.offset = 0;
+                self.cached_row = None;
+                continue;
+            }
+            let take = (BATCH_LIMIT - indices.len()).min(len - self.offset);
+            let start = self.offset;
+            let end = start + take;
+            indices.resize(indices.len() + take, cur_row as u32);
+            {
+                let row_arrays = &self.cached_row.as_ref().unwrap().1;
+                for (b, arr) in builders.iter_mut().zip(row_arrays.iter()) {
+                    for val in &arr[start..end] {
+                        b.push(val.clone())?;
+                    }
+                }
+            }
+            if end == len {
+                self.row += 1;
+                self.offset = 0;
+                self.cached_row = None;
+            } else {
+                self.offset = end;
+            }
+        }
+        if indices.is_empty() {
+            return Ok(None);
+        }
+        let mut held = Reservation::new(memory);
+        let mut extra_bytes = (indices.len() * size_of::<u32>()) as u64;
+        for b in &mut builders {
+            b.find_string_cycle();
+            extra_bytes += b.allocated_bytes();
+        }
+        held.grow(extra_bytes)?;
+        let selected = self.input.selected(RowSelection::indices(indices))?;
+        let mut columns = selected.columns().to_vec();
+        for b in builders {
+            columns.push(Some(Column::new(Arc::new(b))));
+        }
+        Ok(Some(
+            selected
+                .project(self.schema.clone(), columns)?
+                .with_reservation(held),
+        ))
+    }
+}
+
 pub(super) struct BlockExpand<'a> {
     pub input: Box<dyn BlockCursor + 'a>,
-    pub expr: &'a EvalExpr,
-    pub array: &'a DataType,
+    pub exprs: &'a [EvalExpr],
+    pub arrays: &'a [DataType],
+    pub left: bool,
     pub env: Env<'a>,
     pub current: Option<Expansion>,
+    pub multi: Option<MultiExpansion>,
 }
 
 impl BlockCursor for BlockExpand<'_> {
     fn schema(&self) -> Option<Arc<BlockSchema>> {
-        schema(self.input.schema()?.as_ref(), self.array).ok()
+        schema_multi(self.input.schema()?.as_ref(), self.arrays).ok()
     }
 
     fn next_block(&mut self, rt: &mut Runtime) -> Result<Option<Block>> {
@@ -331,6 +559,11 @@ impl BlockCursor for BlockExpand<'_> {
             rt.check_deadline()?;
             if let Some(expansion) = &mut self.current
                 && let Some(out) = expansion.next(rt.memory())?
+            {
+                return Ok(Some(out));
+            }
+            if let Some(multi) = &mut self.multi
+                && let Some(out) = multi.next(rt.memory())?
             {
                 return Ok(Some(out));
             }
@@ -343,9 +576,24 @@ impl BlockCursor for BlockExpand<'_> {
                 env: self.env,
                 outer: &[],
             };
-            self.current = Some(Expansion::new(
-                block, self.expr, self.array, &mut ctx, &memory,
-            )?);
+            if !self.left && self.exprs.len() == 1 {
+                self.current = Some(Expansion::new(
+                    block,
+                    &self.exprs[0],
+                    &self.arrays[0],
+                    &mut ctx,
+                    &memory,
+                )?);
+            } else {
+                self.multi = Some(MultiExpansion::new(
+                    block,
+                    self.exprs,
+                    self.arrays,
+                    self.left,
+                    &mut ctx,
+                    &memory,
+                )?);
+            }
         }
     }
 }

@@ -432,6 +432,7 @@ impl RankedScan for RankedParts {
                     &schema,
                     scan.visible.clone(),
                     scan.rows,
+                    false,
                 )?;
                 visitor.block(
                     &block,
@@ -585,6 +586,7 @@ impl RankedScan for RankedParts {
                                     &schema,
                                     scan.visible.clone(),
                                     scan.rows,
+                                    false,
                                 )?;
                                 visitor.block(
                                     &block,
@@ -655,6 +657,7 @@ impl RankedScan for RankedParts {
                         &schema,
                         scan.visible.clone(),
                         scan.rows,
+                        false,
                     )?;
                     visitor.block(
                         &block,

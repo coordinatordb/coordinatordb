@@ -10,6 +10,7 @@ path = "src/lib.rs"
 [dependencies]
 coordinator-storage = { path = "../coordinator-storage" }
 coordinator-types = { path = "../coordinator-types" }
+coordinator-collation = { path = "../coordinator-collation" }
 coordinator-sql = { path = "../coordinator-sql" }
 coordinator-catalog = { path = "../coordinator-catalog" }
 # The binder lowers the SQL AST into `coordinator-expr`'s

@@ -127,6 +127,7 @@ fn plan(root: PlanNode, columns: &[&str]) -> Plan {
         subqueries: Vec::new(),
         mutates: false,
         generated: Vec::new(),
+        triggers: Vec::new(),
     }
 }
 
@@ -137,6 +138,7 @@ fn seqscan(table: &str, column_count: usize) -> PlanNode {
         db: DatabaseId::DEFAULT,
         table: table.to_string(),
         column_count,
+        include_row_locator: false,
     })
 }
 
@@ -308,6 +310,7 @@ fn limit_offset_returns_the_window() {
         input: Box::new(seqscan("t", 1)),
         limit: Some(RowBound::Known(RowCount::Head(2))),
         offset: Some(RowBound::Known(RowCount::Head(1))),
+        tie_keys: Vec::new(),
     };
     let rows = run(&plan(tree, &["a"]), &cat, &mut session);
     assert_eq!(rows.len(), 2);
@@ -331,6 +334,7 @@ fn limit_streams_without_scanning_the_whole_table() {
         input: Box::new(seqscan("t", 1)),
         limit: Some(RowBound::Known(RowCount::Head(2))),
         offset: None,
+        tie_keys: Vec::new(),
     };
     let out = run(&plan(tree, &["a"]), &cat, &mut session);
     assert_eq!(out.len(), 2);
@@ -451,6 +455,7 @@ fn limit_a_values(limit: Option<RowCount>, offset: Option<RowCount>) -> Vec<i64>
         input: Box::new(seqscan("t", 1)),
         limit: limit.map(RowBound::Known),
         offset: offset.map(RowBound::Known),
+        tie_keys: Vec::new(),
     };
     run(&plan(tree, &["a"]), &cat, &mut session)
         .iter()
@@ -480,6 +485,7 @@ fn null_limit_is_an_error() {
         input: Box::new(seqscan("t", 1)),
         limit: Some(RowBound::Deferred(lit(Value::Null))),
         offset: None,
+        tie_keys: Vec::new(),
     };
     let err = run_err(&plan(tree, &["a"]), &cat, &mut session).unwrap_err();
     assert_eq!(err.error_code(), ErrorCode::InvalidLimitExpression);

@@ -7,7 +7,7 @@ use crate::env::Env;
 use crate::runtime::Runtime;
 
 use super::partition::Partition;
-use super::{NO_OUTER, ResolvedFrame, WindowInput, WindowOutput};
+use super::{NO_OUTER, ResolvedFrame, WindowContext, WindowInput, WindowOutput};
 
 /** The function-specific arguments of one offset-navigation call. */
 pub(super) struct OffsetArgs<'a> {
@@ -16,6 +16,7 @@ pub(super) struct OffsetArgs<'a> {
     pub default: &'a EvalExpr,
     pub lead: bool,
     pub in_frame: bool,
+    pub ignore_nulls: bool,
 }
 
 /** Resolve a lag/lead offset and its optional in-frame bounds before partitioning. */
@@ -26,22 +27,6 @@ pub(super) fn prepare_lag_lead(
     args: &OffsetArgs<'_>,
 ) -> Result<(i64, Option<ResolvedFrame>)> {
     let offset = super::integer_value(&eval_const(args.offset, env, rt)?).unwrap_or(0);
-    if offset < 0 {
-        let name = match (args.lead, args.in_frame) {
-            (false, false) => "lag",
-            (true, false) => "lead",
-            (false, true) => "lagInFrame",
-            (true, true) => "leadInFrame",
-        };
-        return Err(Error::new(
-            if args.in_frame {
-                ErrorCode::InvalidArgument
-            } else {
-                ErrorCode::UnsupportedFeature
-            },
-            format!("a negative {name}() offset is not supported"),
-        ));
-    }
     let resolved = if args.in_frame {
         Some(super::resolve_frame(&wf.frame, env, rt)?)
     } else {
@@ -51,7 +36,8 @@ pub(super) fn prepare_lag_lead(
 }
 
 /** Compute one partition of lag/lead with an already resolved constant offset. */
-pub(super) fn lag_lead_partition<C: EvalContext, I: WindowInput + ?Sized>(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn lag_lead_partition<C: WindowContext, I: WindowInput + ?Sized>(
     wf: &WindowFunc,
     args: OffsetArgs<'_>,
     offset: i64,
@@ -63,24 +49,102 @@ pub(super) fn lag_lead_partition<C: EvalContext, I: WindowInput + ?Sized>(
     ctx: &mut C,
 ) -> Result<()> {
     let len = part.len() as i64;
+    // Signed step from current position: positive moves forward, negative moves backward.
+    // `i64::MIN` cannot be negated without overflow, so `step_dir` + `distance` keeps it exact.
+    let (forward, distance): (bool, u64) = if args.lead {
+        if offset >= 0 {
+            (true, offset as u64)
+        } else {
+            (false, offset.unsigned_abs())
+        }
+    } else if offset >= 0 {
+        (false, offset as u64)
+    } else {
+        (true, offset.unsigned_abs())
+    };
+
     for position in 0..part.len() {
-        let target = if args.lead {
-            (position as i64).saturating_add(offset)
+        let value = if !args.ignore_nulls {
+            let target = if args.lead {
+                (position as i64).saturating_add(offset)
+            } else {
+                (position as i64).saturating_sub(offset)
+            };
+            let readable = if !(0..len).contains(&target) {
+                false
+            } else if let Some(frame) = resolved {
+                super::frame::frame_positions(part, position, frame, &wf.order_by)
+                    .contains(target as usize)
+            } else {
+                true
+            };
+            if readable {
+                all_rows.eval_at(args.expr, part.input_index(target as usize), ctx)?
+            } else {
+                all_rows.eval_at(args.default, part.input_index(position), ctx)?
+            }
         } else {
-            position as i64 - offset
-        };
-        let readable = if !(0..len).contains(&target) {
-            false
-        } else if let Some(frame) = resolved {
-            super::frame::frame_positions(part, position, frame, &wf.order_by)
-                .contains(target as usize)
-        } else {
-            true
-        };
-        let value = if readable {
-            all_rows.eval_at(args.expr, part.input_index(target as usize), ctx)?
-        } else {
-            all_rows.eval_at(args.default, part.input_index(position), ctx)?
+            let frame =
+                resolved.map(|f| super::frame::frame_positions(part, position, f, &wf.order_by));
+            let in_scope = |pos: usize| frame.as_ref().is_none_or(|f| f.contains(pos));
+            if distance == 0 {
+                let candidate = if in_scope(position) {
+                    let v = all_rows.eval_at(args.expr, part.input_index(position), ctx)?;
+                    if matches!(v, Value::Null) {
+                        None
+                    } else {
+                        Some(v)
+                    }
+                } else {
+                    None
+                };
+                match candidate {
+                    Some(v) => v,
+                    None => all_rows.eval_at(args.default, part.input_index(position), ctx)?,
+                }
+            } else {
+                let mut remaining = distance;
+                let mut found = None;
+                if forward {
+                    for (steps, pos) in ((position + 1)..part.len()).enumerate() {
+                        if steps % 1024 == 0 {
+                            ctx.check_deadline()?;
+                        }
+                        if !in_scope(pos) {
+                            continue;
+                        }
+                        let v = all_rows.eval_at(args.expr, part.input_index(pos), ctx)?;
+                        if !matches!(v, Value::Null) {
+                            remaining -= 1;
+                            if remaining == 0 {
+                                found = Some(v);
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    for (steps, pos) in (0..position).rev().enumerate() {
+                        if steps % 1024 == 0 {
+                            ctx.check_deadline()?;
+                        }
+                        if !in_scope(pos) {
+                            continue;
+                        }
+                        let v = all_rows.eval_at(args.expr, part.input_index(pos), ctx)?;
+                        if !matches!(v, Value::Null) {
+                            remaining -= 1;
+                            if remaining == 0 {
+                                found = Some(v);
+                                break;
+                            }
+                        }
+                    }
+                }
+                match found {
+                    Some(v) => v,
+                    None => all_rows.eval_at(args.default, part.input_index(position), ctx)?,
+                }
+            }
         };
         results.set(part.input_index(position), column, value)?;
     }
@@ -107,11 +171,13 @@ pub(super) fn prepare_value_fn(
 }
 
 /** Compute one partition of `nth_value`. */
-pub(super) fn value_fn_partition<C: EvalContext, I: WindowInput + ?Sized>(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn value_fn_partition<C: WindowContext, I: WindowInput + ?Sized>(
     wf: &WindowFunc,
     expression: &EvalExpr,
     default: &Value,
     index: usize,
+    ignore_nulls: bool,
     resolved: &ResolvedFrame,
     part: &Partition,
     all_rows: &I,
@@ -121,9 +187,83 @@ pub(super) fn value_fn_partition<C: EvalContext, I: WindowInput + ?Sized>(
 ) -> Result<()> {
     for position in 0..part.len() {
         let frame = super::frame::frame_positions(part, position, resolved, &wf.order_by);
-        let value = match frame.nth(index) {
-            Some(picked) => all_rows.eval_at(expression, part.input_index(picked), ctx)?,
-            None => default.clone(),
+        let value = if !ignore_nulls {
+            match frame.nth(index) {
+                Some(picked) => all_rows.eval_at(expression, part.input_index(picked), ctx)?,
+                None => default.clone(),
+            }
+        } else {
+            let mut seen = 0usize;
+            let mut found = None;
+            for (steps, pos) in frame.positions().enumerate() {
+                if steps % 1024 == 0 {
+                    ctx.check_deadline()?;
+                }
+                let v = all_rows.eval_at(expression, part.input_index(pos), ctx)?;
+                if !matches!(v, Value::Null) {
+                    if seen == index {
+                        found = Some(v);
+                        break;
+                    }
+                    seen += 1;
+                }
+            }
+            found.unwrap_or_else(|| default.clone())
+        };
+        results.set(part.input_index(position), column, value)?;
+    }
+    Ok(())
+}
+
+/** Compute one partition of `first_value` or `last_value` with explicit NULL handling. */
+#[allow(clippy::too_many_arguments)]
+pub(super) fn first_last_partition<C: WindowContext, I: WindowInput + ?Sized>(
+    wf: &WindowFunc,
+    expression: &EvalExpr,
+    default: &Value,
+    last: bool,
+    ignore_nulls: bool,
+    resolved: &ResolvedFrame,
+    part: &Partition,
+    all_rows: &I,
+    column: usize,
+    results: &mut dyn WindowOutput,
+    ctx: &mut C,
+) -> Result<()> {
+    for position in 0..part.len() {
+        let frame = super::frame::frame_positions(part, position, resolved, &wf.order_by);
+        let value = if !ignore_nulls {
+            let picked = if last { frame.last() } else { frame.first() };
+            match picked {
+                Some(picked) => all_rows.eval_at(expression, part.input_index(picked), ctx)?,
+                None => default.clone(),
+            }
+        } else {
+            let mut found = None;
+            if last {
+                for (steps, pos) in frame.positions().rev().enumerate() {
+                    if steps % 1024 == 0 {
+                        ctx.check_deadline()?;
+                    }
+                    let v = all_rows.eval_at(expression, part.input_index(pos), ctx)?;
+                    if !matches!(v, Value::Null) {
+                        found = Some(v);
+                        break;
+                    }
+                }
+            } else {
+                for (steps, pos) in frame.positions().enumerate() {
+                    if steps % 1024 == 0 {
+                        ctx.check_deadline()?;
+                    }
+                    let v = all_rows.eval_at(expression, part.input_index(pos), ctx)?;
+                    if !matches!(v, Value::Null) {
+                        found = Some(v);
+                        break;
+                    }
+                }
+            }
+            found.unwrap_or_else(|| default.clone())
         };
         results.set(part.input_index(position), column, value)?;
     }

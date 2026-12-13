@@ -8,7 +8,7 @@ use coordinator_exec::Runtime;
 use coordinator_fileformat::options::FormatOptions;
 use coordinator_sql::{Setting, Statement, StatementPrefix, parse, parse_statement_prefix};
 use coordinator_storage::{StorageSession, StorageSet};
-use coordinator_types::{DataType, Error, ErrorCode, QueryResult, Result, Row};
+use coordinator_types::{DataType, Error, ErrorCode, QueryParams, QueryResult, Result, Row};
 use std::sync::Arc;
 
 /** The largest number of rows handed to one output consumer. */
@@ -71,8 +71,18 @@ impl SqlEngine {
         settings: &[Setting],
         read_only: bool,
     ) -> Result<Box<dyn QueryStream + '_>> {
+        self.query_stream_with_settings_and_params(sql, settings, &QueryParams::empty(), read_only)
+    }
+
+    pub(crate) fn query_stream_with_settings_and_params(
+        &mut self,
+        sql: &str,
+        settings: &[Setting],
+        params: &QueryParams,
+        read_only: bool,
+    ) -> Result<Box<dyn QueryStream + '_>> {
         let prefix = parse_statement_prefix(sql)?;
-        self.query_stream_parsed(prefix, sql, settings, read_only)
+        self.query_stream_parsed_with_params(prefix, sql, settings, params, read_only)
     }
 
     pub(crate) fn query_stream_parsed(
@@ -82,6 +92,23 @@ impl SqlEngine {
         settings: &[Setting],
         read_only: bool,
     ) -> Result<Box<dyn QueryStream + '_>> {
+        self.query_stream_parsed_with_params(
+            prefix,
+            sql,
+            settings,
+            &QueryParams::empty(),
+            read_only,
+        )
+    }
+
+    pub(crate) fn query_stream_parsed_with_params(
+        &mut self,
+        prefix: Option<StatementPrefix>,
+        sql: &str,
+        settings: &[Setting],
+        params: &QueryParams,
+        read_only: bool,
+    ) -> Result<Box<dyn QueryStream + '_>> {
         let consumed = match &prefix {
             Some(StatementPrefix::Statement { consumed, .. }) => *consumed,
             _ => 0,
@@ -89,13 +116,23 @@ impl SqlEngine {
         if !parse(&sql[consumed..])?.statements.is_empty() {
             return Err(one_statement_error());
         }
-        self.query_stream_prefix(prefix, settings, read_only)
+        self.query_stream_prefix_with_params(prefix, settings, params, read_only)
     }
 
     pub(crate) fn query_stream_prefix(
         &mut self,
         prefix: Option<StatementPrefix>,
         settings: &[Setting],
+        read_only: bool,
+    ) -> Result<Box<dyn QueryStream + '_>> {
+        self.query_stream_prefix_with_params(prefix, settings, &QueryParams::empty(), read_only)
+    }
+
+    pub(crate) fn query_stream_prefix_with_params(
+        &mut self,
+        prefix: Option<StatementPrefix>,
+        settings: &[Setting],
+        params: &QueryParams,
         read_only: bool,
     ) -> Result<Box<dyn QueryStream + '_>> {
         let Some(prefix) = prefix else {
@@ -137,7 +174,9 @@ impl SqlEngine {
             ));
         }
         if !matches!(statement, Statement::Select(_)) {
-            let res = self.run_parsed_statement_with_settings(&statement, &source, settings);
+            let res = self.run_parsed_statement_with_settings_and_params(
+                &statement, &source, settings, params,
+            );
             self.session.set_distributed_provider(None);
             let result = res?.unwrap_or_else(empty_result);
             return Ok(Box::new(CollectedStream {
@@ -151,18 +190,28 @@ impl SqlEngine {
                 first_row: 0,
             }));
         }
-        self.select_stream(&statement, &source, output_format, settings)
+        self.select_stream_with_params(
+            &statement,
+            &source,
+            output_format,
+            settings,
+            params,
+            read_only,
+        )
     }
 
-    fn select_stream<'a>(
+    fn select_stream_with_params<'a>(
         &'a mut self,
         statement: &Statement,
         source: &str,
         output_format: Option<String>,
         settings: &[Setting],
+        params: &QueryParams,
+        read_only: bool,
     ) -> Result<Box<dyn QueryStream + 'a>> {
         let session_settings = self.rt.query_settings().clone();
         self.tx_check_allowed(statement)?;
+        self.sync_sequence_write_guard(read_only);
         let request: Vec<_> = settings
             .iter()
             .filter(|setting| !self.overridden_settings.contains(&setting.name))
@@ -185,7 +234,7 @@ impl SqlEngine {
                 return Err(error);
             }
         };
-        let plan = match self.planner.plan_for_snapshot(
+        let plan = match self.planner.plan_for_snapshot_with_params(
             statement,
             &self.snapshot,
             self.statement_input_resources(),
@@ -196,6 +245,7 @@ impl SqlEngine {
                 }
                 .view(),
             ),
+            params,
         ) {
             Ok(plan) => plan,
             Err(error) => {
@@ -266,12 +316,29 @@ impl SqlEngine {
         read_only: bool,
         provider: Arc<dyn coordinator_storage::DistributedTableProvider>,
     ) -> Result<Box<dyn QueryStream + '_>> {
+        self.query_stream_prefix_with_params_and_distributed_provider(
+            prefix,
+            settings,
+            &QueryParams::empty(),
+            read_only,
+            provider,
+        )
+    }
+
+    pub(crate) fn query_stream_prefix_with_params_and_distributed_provider(
+        &mut self,
+        prefix: Option<StatementPrefix>,
+        settings: &[Setting],
+        params: &QueryParams,
+        read_only: bool,
+        provider: Arc<dyn coordinator_storage::DistributedTableProvider>,
+    ) -> Result<Box<dyn QueryStream + '_>> {
         if !matches!(prefix, Some(StatementPrefix::Statement { .. })) {
             return Err(one_statement_error());
         }
         self.session.set_distributed_provider(Some(provider));
-        // Every error exit inside `query_stream_prefix` / `select_stream` clears the provider.
-        self.query_stream_prefix(prefix, settings, read_only)
+        // Every error exit inside `query_stream_prefix_with_params` / `select_stream_with_params` clears the provider.
+        self.query_stream_prefix_with_params(prefix, settings, params, read_only)
     }
 
     fn finish_select_start(

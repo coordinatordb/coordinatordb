@@ -1,0 +1,55 @@
+---
+title: "Files Created by CoordinatorDB"
+description: "Understand the <db>-head.cdb metadata containers, <db>-data-N.cdb data segments, and temporary spill directories."
+language: en
+navigation:
+  label: "Files on Disk"
+---
+
+# Files Created by CoordinatorDB
+
+CoordinatorDB stores each SQL database in compact binary container files inside your data directory (`--path` or `<storage><data_dir>` in `config.xml`):
+
+```text
+<data_dir>/
+├── system-head.cdb       # System metadata, global catalog state, WAL, and OS flock lock
+├── system-data-1.cdb     # Data segments for system tables (such as system.client_history)
+├── default-head.cdb      # Metadata, A/B superblocks, checkpoint index, and WAL for `default`
+├── default-data-1.cdb    # Table data segment 1 for `default` (rolls over at max_segment_size)
+├── analytics-head.cdb    # Metadata and WAL for database `analytics`
+├── analytics-data-1.cdb  # Table data segment 1 for `analytics`
+├── analytics-data-2.cdb  # Overflow data segment 2 for `analytics`
+└── user_files/           # Sandbox directory for file() and filesystem() queries
+```
+
+## What Each File Does
+
+| File or Folder | Purpose |
+| --- | --- |
+| `<db>-head.cdb` | Stores alternating A/B CRC32C-checksummed superblocks, checkpoint index, embedded WAL, and SQL definitions (`metadata/`). `system-head.cdb` also holds the exclusive OS process lock (`flock`). |
+| `<db>-data-N.cdb` | Created lazily on the first write in `<db>`. Stores `MergeColumns` data parts and persistent `Memory` journals, rolling over to `-data-2.cdb`, `-data-3.cdb`, ... once a segment reaches `<storage><max_segment_size>` (default `1 GiB`). |
+| `user_files/` | Local file sandbox read by [`file()` and `filesystem()`](../../data/data-sources.mdx). |
+| `$TMPDIR/coordinatordb-tmp-<hash>/` | Temporary directory created in the OS temp folder for `ORDER BY` / `GROUP BY` disk spills and streamed Parquet/Arrow spools. Cleaned up automatically on completion and startup. |
+
+## Inside a Table's Container Storage
+
+<AccordionGroup>
+  <Accordion title="`MergeColumns` tables" id="mergecolumns-files">
+    Each table stores immutable sorted parts (`all_<min>_<max>_<level>`) containing column `.bin` streams, granule mark files (`.mrk`), `primary.idx`, optional delete masks, projections, and data skipping indexes. Temporary staging folders (`tmp_insert_*`, `tmp_merge_*`) are cleaned up automatically on error or restart.
+  </Accordion>
+
+  <Accordion title="Persistent `Memory` tables" id="memory-files">
+    Each persistent `Memory` table stores `memory.bin` (base snapshot plus append-only delta journal), compacted automatically or via `OPTIMIZE TABLE`. `TEMPORARY` tables live in session RAM only and never write to `.cdb` container files.
+  </Accordion>
+</AccordionGroup>
+
+## Lifecycle Notes
+
+- **Do not edit or delete `.cdb` files manually** while CoordinatorDB is running. Use SQL (`DROP TABLE`, `DROP DATABASE`, `TRUNCATE TABLE`, `OPTIMIZE TABLE`) or `coordinator-db backup` / `restore`.
+- When you `DROP DATABASE`, CoordinatorDB automatically removes `<db>-head.cdb` and all `<db>-data-N.cdb` files for that database once active readers finish.
+- Table storage inside containers is keyed by immutable table UUID, so `RENAME TABLE` only updates metadata and never rewrites table data.
+
+## See Also
+
+- [Server Setup](../../server/setup.mdx)
+- [Concurrency](../configuration/concurrency.mdx)

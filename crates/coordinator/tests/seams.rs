@@ -120,10 +120,10 @@ fn crate_dirs(crates_dir: &Path) -> BTreeSet<String> {
     let mut set = BTreeSet::new();
     if let Ok(entries) = fs::read_dir(crates_dir) {
         for entry in entries.flatten() {
-            if entry.path().is_dir() {
-                if let Some(n) = entry.file_name().to_str() {
-                    set.insert(n.to_string());
-                }
+            if entry.path().is_dir()
+                && let Some(n) = entry.file_name().to_str()
+            {
+                set.insert(n.to_string());
             }
         }
     }

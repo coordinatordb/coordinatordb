@@ -17,8 +17,9 @@ use coordinator_types::{Error, Result, Value};
 use crate::env::Env;
 use crate::executor::{BlockRowsCursor, Executor, RowCursor};
 use crate::ops::{
-    aggregate, cte, distinct, expand, filter, insert, join, limit, parallel, project, scan, setop,
-    sort, system_scan, table_function, values, window,
+    aggregate, cte, distinct, distinct_on, dml, expand, fill, filter, insert, join, lateral, limit,
+    limit_by, parallel, project, scan, setop, sort, system_scan, table_function, unpivot, values,
+    window,
 };
 use crate::statement::{CheckedCursor, StatementRoot};
 
@@ -39,6 +40,16 @@ impl StreamingExecutor {
         catalog: &'a dyn Catalog,
         storage: StorageSet<'a>,
     ) -> Result<Box<dyn crate::BlockCursor + 'a>> {
+        if is_dml_root(&plan.root) {
+            let rows = build_dml(&plan.root, catalog, storage, plan, EMPTY_OUTER)?;
+            let blocks = Box::new(crate::executor::RowBlocksCursor::new(
+                rows,
+                std::sync::Arc::new(coordinator_columns::BlockSchema::new(
+                    plan.result_types.clone(),
+                )),
+            ));
+            return Ok(Box::new(crate::statement::StatementBlockRoot::new(blocks)));
+        }
         let env = Env::new(catalog, storage.into_view(), plan);
         let blocks = if let Some(blocks) = crate::ops::block::build(&plan.root, env, EMPTY_OUTER)? {
             blocks
@@ -62,7 +73,7 @@ impl Executor for StreamingExecutor {
         catalog: &'a dyn Catalog,
         storage: StorageSet<'a>,
     ) -> Result<Box<dyn RowCursor + 'a>> {
-        if matches!(plan.root, PlanNode::Insert(_)) {
+        if is_dml_root(&plan.root) {
             let inner = build_dml(&plan.root, catalog, storage, plan, EMPTY_OUTER)?;
             return Ok(Box::new(StatementRoot::new(inner)));
         }
@@ -106,6 +117,9 @@ pub(crate) fn build_cursor<'e>(
             column_count,
         } => table_function::repeat(input, env, outer, *column_count),
         PlanNode::Input { columns } => Ok(table_function::input(columns.len(), outer)),
+        PlanNode::InsertedBatch { batch_id, types } => {
+            Ok(insert::inserted_batch_rows(*batch_id, types.len(), outer))
+        }
 
         // --- interior read operators (build input, wrap) ---
         PlanNode::Filter { input, predicate } => {
@@ -114,11 +128,12 @@ pub(crate) fn build_cursor<'e>(
         }
         PlanNode::Expand {
             input,
-            expr,
-            array_type: _,
+            exprs,
+            array_types,
+            left,
         } => {
             let input = build_cursor(input, env, outer)?;
-            Ok(expand::expand(env, expr, input))
+            Ok(expand::expand(env, exprs, array_types, *left, input))
         }
         PlanNode::Project { input, exprs, .. } => {
             let input = build_cursor(input, env, outer)?;
@@ -137,12 +152,14 @@ pub(crate) fn build_cursor<'e>(
             input,
             limit: limit_expr,
             offset,
+            tie_keys,
         } => {
             let input = build_cursor(input, env, outer)?;
             Ok(limit::limit(
                 env,
                 limit_expr.as_ref(),
                 offset.as_ref(),
+                tie_keys,
                 input,
             ))
         }
@@ -156,6 +173,22 @@ pub(crate) fn build_cursor<'e>(
             let input = build_cursor(input, env, outer)?;
             Ok(distinct::distinct(input, column_collations))
         }
+        PlanNode::DistinctOn(d) => {
+            let input = build_cursor(&d.input, env, outer)?;
+            Ok(distinct_on::distinct_on(d, env, outer, input))
+        }
+        PlanNode::LimitBy(lb) => {
+            let input = build_cursor(&lb.input, env, outer)?;
+            Ok(limit_by::limit_by(lb, env, outer, input))
+        }
+        PlanNode::Fill(f) => {
+            let input = build_cursor(&f.input, env, outer)?;
+            Ok(fill::fill(f, env, outer, input))
+        }
+        PlanNode::Unpivot(u) => {
+            let input = build_cursor(&u.input, env, outer)?;
+            Ok(unpivot::unpivot(u, input))
+        }
 
         // --- literal / no-table leaves ---
         PlanNode::Values { rows } => Ok(values::values(env, rows, outer)),
@@ -164,6 +197,7 @@ pub(crate) fn build_cursor<'e>(
         // --- read operators (build input, wrap) ---
         PlanNode::Aggregate(a) => aggregate::aggregate(a, env, outer),
         PlanNode::Join(j) => join::join(j, env, outer),
+        PlanNode::LateralJoin(lj) => lateral::lateral_join(lj, env, outer),
         PlanNode::SetOp(s) => setop::set_op(s, env, outer),
         PlanNode::CteScan { id, column_count } => cte::cte_scan(*id, *column_count, env, outer),
         PlanNode::RecursiveScan { column_count } => Ok(cte::recursive_scan(*column_count)),
@@ -174,9 +208,18 @@ pub(crate) fn build_cursor<'e>(
         PlanNode::Parallel { input } => Ok(parallel::parallel(input, env, outer)),
 
         // --- nodes that never belong on the read path ---
-        PlanNode::Insert(_) => Err(Error::internal("DML node reached read dispatch")),
+        PlanNode::Insert(_) | PlanNode::Update(_) | PlanNode::Delete(_) | PlanNode::Merge(_) => {
+            Err(Error::internal("DML node reached read dispatch"))
+        }
     };
     Ok(Box::new(CheckedCursor::new(cursor?)))
+}
+
+fn is_dml_root(node: &PlanNode) -> bool {
+    matches!(
+        node,
+        PlanNode::Insert(_) | PlanNode::Update(_) | PlanNode::Delete(_) | PlanNode::Merge(_)
+    )
 }
 
 pub(crate) fn build_dml<'e>(
@@ -188,7 +231,9 @@ pub(crate) fn build_dml<'e>(
 ) -> Result<Box<dyn RowCursor + 'e>> {
     let cursor = match node {
         PlanNode::Insert(i) => insert::insert(i, catalog, storage, plan, outer),
-
+        PlanNode::Update(u) => dml::update(u, catalog, storage, plan, outer),
+        PlanNode::Delete(d) => dml::delete(d, catalog, storage, plan, outer),
+        PlanNode::Merge(m) => dml::merge(m, catalog, storage, plan, outer),
         _ => Err(Error::internal("build_dml received a non-DML node")),
     };
     Ok(Box::new(CheckedCursor::new(cursor?)))

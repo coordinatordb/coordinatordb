@@ -28,6 +28,19 @@ pub enum QuoteKind {
     Backtick,
 }
 
+/** A lexical bind-parameter placeholder token. */
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParamToken {
+    /** `?` anonymous placeholder, assigned 1-based positions `1..N` in source order by the parser. */
+    Anonymous,
+    /** `$1`, `$2`, ... 1-based positional placeholder. */
+    Positional(u32),
+    /** `:name` or `@name` named placeholder. */
+    Named(String),
+    /** `{name:Type}` typed named placeholder. */
+    TypedNamed { name: String, type_name: String },
+}
+
 /** The lexical category of a token, with any decoded payload. */
 #[derive(Debug, Clone, PartialEq)]
 pub enum TokenKind {
@@ -52,6 +65,8 @@ pub enum TokenKind {
     QuotedIdent { value: String, quote: QuoteKind },
     /** A keyword; original spelling is the source slice `[start, end)`. */
     Keyword(Keyword),
+    /** A query bind parameter (`?`, `$1`, `:name`, `@name`, or `{name:Type}`). */
+    Param(ParamToken),
 
     // Operators and punctuation.
     /** `+` */
@@ -68,6 +83,16 @@ pub enum TokenKind {
     Percent,
     /** `||` */
     Concat,
+    /** `&` */
+    Amp,
+    /** `|` */
+    Pipe,
+    /** `~` */
+    Tilde,
+    /** `<<` */
+    Shl,
+    /** `>>` */
+    Shr,
     /** `=` or `==` */
     Eq,
     /** `!=` or `<>` */
@@ -94,8 +119,12 @@ pub enum TokenKind {
     Comma,
     /** `.` */
     Dot,
+    /** `..`, the inclusive integer range separator in `FOR i IN 1..10 LOOP`. */
+    DotDot,
     /** `::`, the cast operator. */
     DoubleColon,
+    /** `:=`, the procedural assignment and default-value operator. */
+    ColonEq,
     /** `:` right after a [`TokenKind::Dot`], as in the JSON typed path `j.a.:Int64`. */
     Colon,
     /** `^`, as in the JSON sub-object path `j.^a`. */
@@ -214,24 +243,74 @@ pub fn tokenize_lossy(sql: &str) -> LossyTokens {
 pub(crate) fn statement_prefix_len(sql: &str) -> Result<Option<usize>> {
     let mut lexer = Lexer::new(sql);
     let mut previous: Option<Token> = None;
+    let mut block_depth: usize = 0;
+    let mut case_depth: usize = 0;
+    let mut is_proc_stmt = false;
+    let mut in_declare = false;
+    let mut pending_end = false;
     loop {
         let token = lexer.next_token(previous.as_ref())?;
+        if pending_end {
+            pending_end = false;
+            // `END IF`, `END LOOP`, `END WHILE`, `END FOR` close a nested control construct,
+            // not a `BEGIN ... END` block.
+            let is_control_end =
+                matches!(token.kind, TokenKind::Keyword(Keyword::If | Keyword::For))
+                    || (matches!(token.kind, TokenKind::Ident)
+                        && (token.text(sql).eq_ignore_ascii_case("loop")
+                            || token.text(sql).eq_ignore_ascii_case("while")));
+            if !is_control_end {
+                if case_depth > 0 {
+                    case_depth -= 1;
+                } else {
+                    block_depth = block_depth.saturating_sub(1);
+                }
+            }
+        }
         match token.kind {
-            TokenKind::Semicolon => return Ok(Some(token.end)),
+            TokenKind::Semicolon if block_depth == 0 && !in_declare => {
+                return Ok(Some(token.end));
+            }
             TokenKind::Eof if previous.is_none() => return Ok(None),
             TokenKind::Eof => return Ok(Some(sql.len())),
-            _ => previous = Some(token),
+            TokenKind::Keyword(Keyword::Do) if previous.is_none() => {
+                is_proc_stmt = true;
+            }
+            TokenKind::Ident
+                if block_depth == 0 && token.text(sql).eq_ignore_ascii_case("procedure") =>
+            {
+                is_proc_stmt = true;
+            }
+            TokenKind::Ident
+                if is_proc_stmt
+                    && block_depth == 0
+                    && token.text(sql).eq_ignore_ascii_case("declare") =>
+            {
+                in_declare = true;
+            }
+            TokenKind::Keyword(Keyword::Begin) if previous.is_some() => {
+                in_declare = false;
+                block_depth += 1;
+            }
+            TokenKind::Keyword(Keyword::Case) => {
+                case_depth += 1;
+            }
+            TokenKind::Keyword(Keyword::End) if block_depth > 0 || case_depth > 0 => {
+                pending_end = true;
+            }
+            _ => {}
         }
+        previous = Some(token);
     }
 }
+
+pub(crate) type FormattedInsertPrefix = (usize, usize, String, usize, usize);
 
 /**
  * Locate `INSERT ... FORMAT <identifier>` before raw payload reaches the SQL lexer.
  * Returns the SQL-prefix end, FORMAT start, format, data start, and script boundary.
  */
-pub(crate) fn formatted_insert_prefix(
-    sql: &str,
-) -> Result<Option<(usize, usize, String, usize, usize)>> {
+pub(crate) fn formatted_insert_prefix(sql: &str) -> Result<Option<FormattedInsertPrefix>> {
     let mut lexer = Lexer::new(sql);
     let mut previous: Option<Token> = None;
     loop {
@@ -241,6 +320,24 @@ pub(crate) fn formatted_insert_prefix(
             TokenKind::Keyword(Keyword::Insert) if previous.is_none() => {}
             TokenKind::Keyword(Keyword::Values) => {
                 let consumed = statement_prefix_len(sql)?.unwrap_or(sql.len());
+                // Parameterized `INSERT INTO t VALUES ($1, ?)` must go through the SQL
+                // parser rather than the raw `sql_values` literal decoder.
+                let mut probe = Lexer::new(&sql[token.end..consumed]);
+                let mut probe_prev: Option<Token> = None;
+                let mut has_param = false;
+                while let Ok(tok) = probe.next_token(probe_prev.as_ref()) {
+                    match tok.kind {
+                        TokenKind::Eof | TokenKind::Semicolon => break,
+                        TokenKind::Param(_) => {
+                            has_param = true;
+                            break;
+                        }
+                        _ => probe_prev = Some(tok),
+                    }
+                }
+                if has_param {
+                    return Ok(None);
+                }
                 let mut data_start = token.end;
                 if data_start < sql.len() && is_space(sql.as_bytes()[data_start]) {
                     data_start += 1;
@@ -590,18 +687,25 @@ impl<'a> Lexer<'a> {
             b'"' => self.quoted_ident(b'"', QuoteKind::Double),
             b'`' => self.quoted_ident(b'`', QuoteKind::Backtick),
             b'$' if self.heredoc_tag_len().is_some() => self.heredoc(),
+            b'$' if self.positional_param_len().is_some() => self.positional_param(),
             b':' if self.peek_at(1) == Some(b':') => {
                 self.pos += 2;
                 Ok(TokenKind::DoubleColon)
+            }
+            b':' if self.peek_at(1) == Some(b'=') => {
+                self.pos += 2;
+                Ok(TokenKind::ColonEq)
             }
             b':' if after_dot => {
                 self.pos += 1;
                 Ok(TokenKind::Colon)
             }
-            b'?' | b':' | b'@' => self.err(
-                ErrorCode::SyntaxError,
-                "Query bind parameters are not supported",
-            ),
+            b'?' => {
+                self.pos += 1;
+                Ok(TokenKind::Param(ParamToken::Anonymous))
+            }
+            b':' | b'@' => self.named_param(),
+            b'{' => self.typed_named_param(),
             b'0'..=b'9' if after_dot => self.element_position(),
             b'0'..=b'9' => self.number(),
             b'.' if self.peek_at(1).is_some_and(|c| c.is_ascii_digit())
@@ -628,6 +732,7 @@ impl<'a> Lexer<'a> {
             Some((
                 TokenKind::Ident
                 | TokenKind::QuotedIdent { .. }
+                | TokenKind::Param(_)
                 | TokenKind::RParen
                 | TokenKind::RBracket
                 | TokenKind::Number(_),
@@ -652,6 +757,182 @@ impl<'a> Lexer<'a> {
             end += 1;
         }
         (end > self.pos + 1 && self.bytes.get(end) == Some(&b'$')).then_some(end - self.pos - 1)
+    }
+
+    /**
+     * Digit count of a `$1`, `$2`, ... positional parameter at the cursor, or `None`
+     * when `$` introduces a heredoc (`$tag$...$tag$`) or an identifier (`$abc`).
+     */
+    fn positional_param_len(&self) -> Option<usize> {
+        if self.peek() != Some(b'$') {
+            return None;
+        }
+        let mut end = self.pos + 1;
+        while self.bytes.get(end).is_some_and(u8::is_ascii_digit) {
+            end += 1;
+        }
+        if end == self.pos + 1 {
+            return None;
+        }
+        // Only a positional parameter if not immediately followed by another identifier character.
+        if self.bytes.get(end).is_some_and(|&b| is_ident_continue(b)) {
+            return None;
+        }
+        Some(end - self.pos - 1)
+    }
+
+    /** Scan `$1`, `$2`, ... into [`TokenKind::Param`] with a 1-based `u32` index. */
+    fn positional_param(&mut self) -> Result<TokenKind> {
+        let len = self
+            .positional_param_len()
+            .expect("positional param dispatch checked digits");
+        let digits = &self.src[self.pos + 1..self.pos + 1 + len];
+        let index: u32 = digits.parse().map_err(|_| {
+            Error::new(
+                ErrorCode::SyntaxError,
+                format!("positional query parameter ${digits} index is out of range"),
+            )
+        })?;
+        if index == 0 {
+            return self.err(
+                ErrorCode::SyntaxError,
+                "positional query parameter index must be >= 1 ($0 is not valid)",
+            );
+        }
+        self.pos += 1 + len;
+        Ok(TokenKind::Param(ParamToken::Positional(index)))
+    }
+
+    /** Scan `:name` or `@name` into [`TokenKind::Param`]. */
+    fn named_param(&mut self) -> Result<TokenKind> {
+        let sigil = self.peek().expect("named param starts with ':' or '@'") as char;
+        let start = self.pos + 1;
+        if !self
+            .bytes
+            .get(start)
+            .is_some_and(|&b| is_ident_start(b) && b != b'$')
+        {
+            return self.err(
+                ErrorCode::SyntaxError,
+                format!("expected parameter name after '{sigil}'"),
+            );
+        }
+        let mut end = start;
+        while self
+            .bytes
+            .get(end)
+            .is_some_and(|&b| is_ident_continue(b) && b != b'$')
+        {
+            end += 1;
+        }
+        let name = self.src[start..end].to_owned();
+        self.pos = end;
+        Ok(TokenKind::Param(ParamToken::Named(name)))
+    }
+
+    /** Scan `{name:Type}` into [`TokenKind::Param`], handling nested type arguments. */
+    fn typed_named_param(&mut self) -> Result<TokenKind> {
+        self.pos += 1; // consume '{'
+        while matches!(self.peek(), Some(b' ' | b'\t')) {
+            self.pos += 1;
+        }
+        let name_start = self.pos;
+        match self.peek() {
+            None => {
+                return self.err(
+                    ErrorCode::IncompleteInput,
+                    "unterminated typed query parameter",
+                );
+            }
+            Some(b) if is_ident_start(b) && b != b'$' => {
+                while self
+                    .peek()
+                    .is_some_and(|b| is_ident_continue(b) && b != b'$')
+                {
+                    self.pos += 1;
+                }
+            }
+            Some(_) => {
+                return self.err(ErrorCode::SyntaxError, "expected parameter name after '{'");
+            }
+        }
+        let name = self.src[name_start..self.pos].to_owned();
+        while matches!(self.peek(), Some(b' ' | b'\t')) {
+            self.pos += 1;
+        }
+        match self.peek() {
+            None => {
+                return self.err(
+                    ErrorCode::IncompleteInput,
+                    "unterminated typed query parameter",
+                );
+            }
+            Some(b':') => self.pos += 1,
+            Some(_) => {
+                return self.err(
+                    ErrorCode::SyntaxError,
+                    "expected ':' after parameter name in '{name:Type}'",
+                );
+            }
+        }
+        let type_start = self.pos;
+        let mut paren_depth: usize = 0;
+        let mut in_quote = false;
+        let type_end = loop {
+            match self.peek() {
+                None => {
+                    return self.err(
+                        ErrorCode::IncompleteInput,
+                        "unterminated typed query parameter",
+                    );
+                }
+                Some(b'\\') if in_quote => {
+                    self.pos += 1;
+                    if self.peek().is_none() {
+                        return self.err(
+                            ErrorCode::IncompleteInput,
+                            "unterminated typed query parameter",
+                        );
+                    }
+                    self.pos += 1;
+                }
+                Some(b'\'') if in_quote => {
+                    self.pos += 1;
+                    if self.peek() == Some(b'\'') {
+                        self.pos += 1;
+                    } else {
+                        in_quote = false;
+                    }
+                }
+                Some(_) if in_quote => self.pos += 1,
+                Some(b'\'') => {
+                    in_quote = true;
+                    self.pos += 1;
+                }
+                Some(b'(') => {
+                    paren_depth += 1;
+                    self.pos += 1;
+                }
+                Some(b')') => {
+                    paren_depth = paren_depth.saturating_sub(1);
+                    self.pos += 1;
+                }
+                Some(b'}') if paren_depth == 0 => {
+                    let end = self.pos;
+                    self.pos += 1;
+                    break end;
+                }
+                Some(_) => self.pos += 1,
+            }
+        };
+        let type_name = self.src[type_start..type_end].trim().to_owned();
+        if type_name.is_empty() {
+            return self.err(
+                ErrorCode::SyntaxError,
+                "empty type name in typed query parameter",
+            );
+        }
+        Ok(TokenKind::Param(ParamToken::TypedNamed { name, type_name }))
     }
 
     /** Read `$tag$...$tag$` as a string without interpreting escapes or semicolons. */
@@ -870,7 +1151,7 @@ impl<'a> Lexer<'a> {
         // before the value is parsed.
         let mut is_real = false;
         self.consume_digit_run(u8::is_ascii_digit);
-        if self.peek() == Some(b'.') {
+        if self.peek() == Some(b'.') && self.peek_at(1) != Some(b'.') {
             is_real = true;
             self.pos += 1;
             self.consume_digit_run(u8::is_ascii_digit);
@@ -1018,10 +1299,22 @@ impl<'a> Lexer<'a> {
                 self.pos += 2;
                 TokenKind::Concat
             }
-            b'|' | b'&' | b'~' => return self.err(ErrorCode::SyntaxError, "Unsupported operator"),
+            b'|' => {
+                self.pos += 1;
+                TokenKind::Pipe
+            }
+            b'&' => {
+                self.pos += 1;
+                TokenKind::Amp
+            }
+            b'~' => {
+                self.pos += 1;
+                TokenKind::Tilde
+            }
             b'<' => match two {
                 Some(b'<') => {
-                    return self.err(ErrorCode::SyntaxError, "Unsupported shift operator");
+                    self.pos += 2;
+                    TokenKind::Shl
                 }
                 Some(b'=') if self.peek_at(2) == Some(b'>') => {
                     self.pos += 3;
@@ -1042,7 +1335,8 @@ impl<'a> Lexer<'a> {
             },
             b'>' => match two {
                 Some(b'>') => {
-                    return self.err(ErrorCode::SyntaxError, "Unsupported shift operator");
+                    self.pos += 2;
+                    TokenKind::Shr
                 }
                 Some(b'=') => {
                     self.pos += 2;
@@ -1095,6 +1389,10 @@ impl<'a> Lexer<'a> {
             b',' => {
                 self.pos += 1;
                 TokenKind::Comma
+            }
+            b'.' if self.peek_at(1) == Some(b'.') => {
+                self.pos += 2;
+                TokenKind::DotDot
             }
             b'.' => {
                 self.pos += 1;
@@ -1297,10 +1595,13 @@ mod tests {
                 TokenKind::Eof
             ]
         );
-        // A colon is reserved for a subcolumn type after a dot.
+        // `:name` is a named bind parameter; a lone `:` surrounded by spaces is still invalid.
         assert_eq!(
-            tokenize(":a").unwrap_err().error_code(),
-            ErrorCode::SyntaxError
+            kinds(":a"),
+            vec![
+                TokenKind::Param(ParamToken::Named("a".into())),
+                TokenKind::Eof
+            ]
         );
         assert_eq!(
             tokenize("a : b").unwrap_err().error_code(),
@@ -1412,6 +1713,70 @@ mod tests {
         assert!(
             tokenize("0x1_").is_err(),
             "trailing _ after hex digits must error"
+        );
+    }
+
+    #[test]
+    fn bind_parameter_tokens_and_disambiguation() {
+        assert_eq!(
+            kinds("? $1 $23 :name @user {id:Int64} {arr:Array(Nullable(String))}"),
+            vec![
+                TokenKind::Param(ParamToken::Anonymous),
+                TokenKind::Param(ParamToken::Positional(1)),
+                TokenKind::Param(ParamToken::Positional(23)),
+                TokenKind::Param(ParamToken::Named("name".into())),
+                TokenKind::Param(ParamToken::Named("user".into())),
+                TokenKind::Param(ParamToken::TypedNamed {
+                    name: "id".into(),
+                    type_name: "Int64".into(),
+                }),
+                TokenKind::Param(ParamToken::TypedNamed {
+                    name: "arr".into(),
+                    type_name: "Array(Nullable(String))".into(),
+                }),
+                TokenKind::Eof,
+            ]
+        );
+        // Heredoc and `$abc` identifiers stay untouched.
+        assert_eq!(
+            kinds("$tag$hello $1 world$tag$ $abc"),
+            vec![
+                TokenKind::Str("hello $1 world".into()),
+                TokenKind::Ident,
+                TokenKind::Eof,
+            ]
+        );
+        // Typed parameter with nested parens and quoted timezone string.
+        assert_eq!(
+            kinds("{ts:DateTime64(3, 'UTC')} {d:Decimal(10, 2)}"),
+            vec![
+                TokenKind::Param(ParamToken::TypedNamed {
+                    name: "ts".into(),
+                    type_name: "DateTime64(3, 'UTC')".into(),
+                }),
+                TokenKind::Param(ParamToken::TypedNamed {
+                    name: "d".into(),
+                    type_name: "Decimal(10, 2)".into(),
+                }),
+                TokenKind::Eof,
+            ]
+        );
+        // Invalid parameter forms error with the right codes.
+        assert_eq!(
+            tokenize("$0").unwrap_err().error_code(),
+            ErrorCode::SyntaxError
+        );
+        assert_eq!(
+            tokenize("@").unwrap_err().error_code(),
+            ErrorCode::SyntaxError
+        );
+        assert_eq!(
+            tokenize("{x:}").unwrap_err().error_code(),
+            ErrorCode::SyntaxError
+        );
+        assert_eq!(
+            tokenize("{x:Int64").unwrap_err().error_code(),
+            ErrorCode::IncompleteInput
         );
     }
 }

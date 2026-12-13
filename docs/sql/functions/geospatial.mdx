@@ -1,0 +1,127 @@
+---
+title: "Geospatial Functions"
+description: "Compute geodesic and planar distances, areas, spatial predicates, WKT/GeoJSON conversions, and H3 hexagonal cells."
+language: en
+navigation:
+  label: "Geospatial"
+---
+
+# Geospatial Functions
+
+CoordinatorDB includes 44 built-in geospatial and H3 hexagonal indexing functions for [`Point`, `LineString`, `Polygon`, `Geometry`](../data-types/geometry.mdx), and coordinate tuples. All geospatial and H3 function names are **case-insensitive**.
+
+## Examples
+
+Geodesic distance (in meters), planar distance, area, and perimeter:
+
+```sql
+SELECT
+    round(geo_distance(37.6173, 55.7558, 30.3351, 59.9343), 1) AS geodesic_m,
+    st_distance((0, 0)::Point, (3, 4)::Point) AS planar_d,
+    st_area([[(0, 0), (4, 0), (4, 3), (0, 3), (0, 0)]]::Polygon) AS area,
+    st_perimeter([[(0, 0), (4, 0), (4, 3), (0, 3), (0, 0)]]::Polygon) AS perimeter;
+```
+
+::: sql-output
+| geodesic_m | planar_d | area | perimeter |
+| ---: | ---: | ---: | ---: |
+| 634601.9 | 5 | 12 | 14 |
+:::
+
+Parse WKT/GeoJSON and run boolean spatial operations:
+
+```sql
+WITH shapes AS (
+    SELECT
+        st_geom_from_wkt('POLYGON((0 0, 2 0, 2 2, 0 2, 0 0))') AS a,
+        st_geom_from_geojson('{"type":"Polygon","coordinates":[[[1,0],[3,0],[3,2],[1,2],[1,0]]]}') AS b
+)
+SELECT
+    st_area(st_intersection(a, b)) AS inter_area,
+    st_area(st_union(a, b)) AS union_area,
+    st_area(st_difference(a, b)) AS diff_area,
+    st_as_wkt(st_centroid(a)) AS centroid_wkt
+FROM shapes;
+```
+
+::: sql-output
+| inter_area | union_area | diff_area | centroid_wkt |
+| ---: | ---: | ---: | --- |
+| 2 | 6 | 2 | `POINT(1 1)` |
+:::
+
+H3 hexagonal cell indexing:
+
+```sql
+WITH cell_row AS (
+    SELECT h3_lat_lng_to_cell(52.52, 13.405, 7) AS cell
+)
+SELECT
+    h3_is_valid(cell) AS valid,
+    h3_resolution(cell) AS res,
+    length(h3_cell_to_children(cell, 8)) AS children,
+    length(h3_grid_disk(cell, 1)) AS ring1_cells,
+    h3_grid_distance(cell, cell) AS self_dist
+FROM cell_row;
+```
+
+::: sql-output
+| valid | res | children | ring1_cells | self_dist |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 7 | 7 | 7 | 0 |
+:::
+
+## Distances and Metrics
+
+| Function | Description |
+| --- | --- |
+| `geo_distance(lon1, lat1, lon2, lat2)` or `geo_distance(p1, p2)` | WGS84 ellipsoidal distance in meters. |
+| `great_circle_distance(...)` | Spherical Haversine distance in meters. |
+| `great_circle_angle(...)` | Central angle in degrees (`0`–`180`). |
+| `st_distance(g1, g2)` | Minimum planar Euclidean distance (`NaN` if empty). |
+| `st_area(g)`, `polygon_area(p)` | Unsigned planar area. |
+| `st_perimeter(g)`, `polygon_perimeter(p)` | Planar perimeter of polygonal geometries. |
+| `st_length(g)` | Planar length of `LineString`, `MultiLineString`, or `Ring`. |
+
+## Spatial Predicates
+
+All predicates return `UInt8` (`1` or `0`):
+
+| Function | Description |
+| --- | --- |
+| `point_in_polygon(pt, poly[, hole...])` | `1` if `pt` is inside or on the boundary of the polygon. |
+| `point_in_ellipses(x, y, x0, y0, a0, b0[, ...])` | `1` if `(x, y)` lies inside at least one axis-aligned ellipse. |
+| `st_contains(g1, g2)`, `st_within(g1, g2)` | OGC `Contains` / `Within` relationship. |
+| `st_intersects(g1, g2)`, `st_disjoint(g1, g2)` | Whether two geometries share any point (or none). |
+| `st_touches(g1, g2)` | Shared boundary with disjoint interiors. |
+| `st_is_valid(g)`, `st_is_empty(g)` | Topological validity and emptiness checks. |
+
+## Construction, Accessors, and Formats
+
+| Function | Description |
+| --- | --- |
+| `st_x(pt)`, `st_y(pt)` | X (longitude) and Y (latitude) coordinates of a `Point`. |
+| `st_centroid(g)`, `st_envelope(g)` | Geometric center (`Nullable(Point)`) and bounding box (`Geometry`). |
+| `st_convex_hull(g)`, `polygon_convex_hull(g)` | Convex hull as `Geometry` or `Polygon`. |
+| `st_intersection(g1, g2)`, `polygons_intersection(p1, p2)` | Geometric intersection. |
+| `st_union(g1, g2)`, `polygons_union(p1, p2)` | Geometric union. |
+| `st_difference(g1, g2)` | Geometric difference `g1 \ g2`. |
+| `st_simplify(g, tolerance)` | Ramer-Douglas-Peucker simplification. |
+| `st_num_points(g)`, `st_geometry_type(g)` | Vertex count (`UInt64`) and type name (`String`). |
+| `st_geom_from_wkt(s)`, `st_as_wkt(g)` | Parse / format Well-Known Text (WKT). |
+| `st_geom_from_geojson(s)`, `st_as_geojson(g)` | Parse / format RFC 7946 GeoJSON. |
+
+## H3 Hexagonal Indexing
+
+| Function | Description |
+| --- | --- |
+| `h3_lat_lng_to_cell(lat, lng, res)` | Convert `(lat, lng)` at resolution `0`–`15` to an H3 `UInt64` cell. |
+| `h3_cell_to_lat_lng(cell)` | Center `(lat, lng)` tuple of an H3 cell. |
+| `h3_cell_to_parent(cell, res)`, `h3_cell_to_children(cell, res)` | Parent cell or array of child cells (capped at 1,000,000 cells). |
+| `h3_grid_disk(cell, k)` | Array of cells within `k` grid hops (capped at 1,000,000 cells). |
+| `h3_grid_distance(a, b)` | Minimum grid hop distance between two same-resolution cells. |
+| `h3_resolution(cell)`, `h3_is_valid(cell)` | Cell resolution (`0`–`15`) and validity check (`1` or `0`). |
+
+## See Also
+
+- [Geometry Types](../data-types/geometry.mdx)

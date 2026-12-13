@@ -23,6 +23,11 @@ pub struct ScanRequest<'a> {
     pub qbit: Option<QBitScan<'a>>,
     /** Keep adaptive read-ahead for ranges supplied by a join's probe keys. */
     pub probe_read_ahead: bool,
+    /**
+     * Append a hidden `UInt128` column at index `def.columns.len()` carrying each row's
+     * [`RowLocator`] packed via [`RowLocator::to_u128`].
+     */
+    pub include_row_locator: bool,
 }
 
 /** Bounds on the ordered keys of one projection generation. */
@@ -128,6 +133,62 @@ pub struct Extremum {
 pub struct RowAddress {
     pub part: usize,
     pub row: u64,
+}
+
+/**
+ * Opaque physical identifier of one row within a scan's pinned table snapshot.
+ *
+ * Storage engines pack their native container and physical row offset into `(container, row)`:
+ * - `Memory`: `(block_id, row_in_block)`
+ * - `MergeColumns`: `(part_index_in_snapshot, physical_row_in_part)`
+ *
+ * A `RowLocator` is valid only against the exact [`StorageTable`] snapshot that emitted it
+ * during the same statement.
+ */
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RowLocator {
+    pub container: u64,
+    pub row: u64,
+}
+
+impl RowLocator {
+    /** Construct a locator from its engine-specific `(container, row)` coordinates. */
+    #[inline]
+    pub const fn new(container: u64, row: u64) -> Self {
+        Self { container, row }
+    }
+
+    /** Pack into a fixed-width `u128` suitable for a `UInt128` execution column. */
+    #[inline]
+    pub const fn to_u128(self) -> u128 {
+        ((self.container as u128) << 64) | (self.row as u128)
+    }
+
+    /** Unpack a `u128` produced by [`Self::to_u128`]. */
+    #[inline]
+    pub const fn from_u128(packed: u128) -> Self {
+        Self {
+            container: (packed >> 64) as u64,
+            row: packed as u64,
+        }
+    }
+}
+
+/**
+ * One row-addressed update staged against a pinned table snapshot.
+ *
+ * Engines that support sparse column patches (`MergeColumns`) update only `updated_columns`
+ * when no sorting-key or unstored column is touched, and fall back to atomic delete + append
+ * using `new_row` otherwise.
+ */
+#[derive(Debug, Clone)]
+pub struct RowUpdate {
+    /** Physical row location returned by a scan with `ScanRequest::include_row_locator`. */
+    pub locator: RowLocator,
+    /** Sorted, unique logical column positions modified by this update. */
+    pub updated_columns: Vec<usize>,
+    /** Complete logical row after assignments, generated-column fills, and CHECK validation. */
+    pub new_row: Row,
 }
 
 pub use AddressedRows as VectorMaterialization;
@@ -746,6 +807,61 @@ pub trait StorageTable {
     /** Stage `TRUNCATE TABLE` privately inside the active transaction without publishing yet. */
     fn stage_truncate(&self, ctx: ReadCtx<'_>) -> Result<()> {
         self.truncate(ctx)
+    }
+
+    /**
+     * Stage row-addressed deletions for the running statement (autocommit or active transaction).
+     *
+     * Deletions become durable and visible atomically together with any staged updates and
+     * `append`ed rows when [`StorageSession::finish_statement`](crate::StorageSession::finish_statement)
+     * commits or stages the statement, and are discarded by [`Self::rolled_back`].
+     *
+     * # Errors
+     *
+     * `UPDATE_DELETE_NOT_SUPPORTED_BY_ENGINE` for engines without row-addressed delete support,
+     * or `INTERNAL_ERROR` / `TRANSACTION_CONFLICT` if a locator does not belong to the snapshot.
+     */
+    fn stage_row_deletes(&self, ctx: ReadCtx<'_>, locators: &[RowLocator]) -> Result<()> {
+        let _ = (ctx, locators);
+        Err(self.refusal(Capability::LightweightDelete))
+    }
+
+    /**
+     * Stage row-addressed updates for the running statement (autocommit or active transaction).
+     *
+     * Updates become durable and visible atomically together with any staged deletes and
+     * `append`ed rows when [`StorageSession::finish_statement`](crate::StorageSession::finish_statement)
+     * commits or stages the statement, and are discarded by [`Self::rolled_back`].
+     *
+     * # Errors
+     *
+     * `UPDATE_DELETE_NOT_SUPPORTED_BY_ENGINE` for engines without row-addressed update support,
+     * or `UNIQUE_VIOLATION` / `FOREIGN_KEY_VIOLATION` / `TRANSACTION_CONFLICT` / storage errors.
+     */
+    fn stage_row_updates(&self, ctx: ReadCtx<'_>, updates: &[RowUpdate]) -> Result<()> {
+        let _ = (ctx, updates);
+        Err(self.refusal(Capability::LightweightUpdate))
+    }
+
+    /**
+     * Probe the statement's pinned snapshot for an existing live row whose values in `columns`
+     * match `key` (SQL equality; NULLs never conflict).
+     *
+     * Engines maintaining a `UNIQUE` index (`Memory`) answer in O(1). Engines without an
+     * exact key index return `Ok(None)` so the executor builds a snapshot hash index instead.
+     *
+     * # Returns
+     *
+     * `Some((locator, full_logical_row))` if a matching live row exists in the current snapshot.
+     */
+    fn probe_unique_key(
+        &self,
+        ctx: ReadCtx<'_>,
+        columns: &[usize],
+        key: &[Value],
+    ) -> Result<Option<(RowLocator, Row)>> {
+        let _ = (ctx, columns, key);
+        Ok(None)
     }
 
     fn add_mutation(

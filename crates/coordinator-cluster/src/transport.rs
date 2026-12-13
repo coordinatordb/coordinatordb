@@ -7,7 +7,7 @@ use crate::topology::NodeEndpoint;
 use coordinator_files::DiskSpace;
 use coordinator_sql::Setting;
 use coordinator_storage::DistributedTableProvider;
-use coordinator_types::{DataType, Error, ErrorCode, QueryResult, Row};
+use coordinator_types::{DataType, Error, ErrorCode, QueryParams, QueryResult, Row};
 use std::sync::Arc;
 
 /** Status metrics returned by a remote node's `REQUEST_NODE_STATUS` probe. */
@@ -157,6 +157,11 @@ pub trait LocalExecutor {
         false
     }
 
+    /** Whether `name` resolves to a persistent aggregate user-defined function (UDAF). */
+    fn is_aggregate_udf(&self, _name: &str) -> bool {
+        false
+    }
+
     /** Whether this session currently has an active explicit transaction. */
     fn in_transaction(&self) -> bool {
         false
@@ -176,6 +181,63 @@ pub trait LocalExecutor {
 
     /** Execute `sql` strictly on the local node. */
     fn query_local(&mut self, sql: &str, settings: &[Setting]) -> Result<QueryResult, Error>;
+
+    /** Execute parameterized `sql` strictly on the local node. */
+    fn query_local_with_params(
+        &mut self,
+        sql: &str,
+        _params: &QueryParams,
+        settings: &[Setting],
+    ) -> Result<QueryResult, Error> {
+        self.query_local(sql, settings)
+    }
+
+    /** Execute a prepared statement strictly on the local node. */
+    fn execute_prepared_local(
+        &mut self,
+        _name: &str,
+        _params: &QueryParams,
+    ) -> Result<QueryResult, Error> {
+        Err(Error::new(
+            ErrorCode::UnsupportedFeature,
+            "Prepared statements are not supported by this executor",
+        ))
+    }
+
+    /**
+     * Evaluate `EXECUTE name(args...)`, substitute bound literals into the prepared AST,
+     * and return concrete SQL for distributed cluster routing.
+     */
+    fn expand_prepared_statement(
+        &mut self,
+        _name: &str,
+        _args: &[coordinator_sql::Expr],
+    ) -> Result<String, Error> {
+        Err(Error::new(
+            ErrorCode::UnsupportedFeature,
+            "Prepared statements are not supported by this executor",
+        ))
+    }
+
+    /**
+     * Resolve prepared statement `name` with pre-bound `params` into concrete SQL for
+     * distributed cluster routing.
+     */
+    fn expand_prepared_with_params(
+        &self,
+        _name: &str,
+        _params: &QueryParams,
+    ) -> Result<String, Error> {
+        Err(Error::new(
+            ErrorCode::UnsupportedFeature,
+            "Prepared statements are not supported by this executor",
+        ))
+    }
+
+    /** Substitute `params` into `sql` and return concrete SQL for distributed cluster routing. */
+    fn expand_parameterized_sql(&self, sql: &str, _params: &QueryParams) -> Result<String, Error> {
+        Ok(sql.to_owned())
+    }
 
     /**
      * Execute `sql` using the local vectorized engine with `provider` wrapping user base

@@ -38,7 +38,8 @@ use axum::serve::ListenerExt;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use coordinator::{
-    ClientInfo, Connection, Error, ErrorCode, ErrorQueryContext, QueryCancellation, ServerContext,
+    ClientInfo, Connection, Error, ErrorCode, ErrorQueryContext, QueryCancellation, QueryParams,
+    ServerContext, Value,
 };
 use coordinator_cluster::{
     LocalExecutor, NodeCoordinator, StreamingInsertTarget, is_transport_error,
@@ -271,6 +272,7 @@ impl HttpServer {
      *
      * Returns `IO_ERROR` when the runtime, thread, or async listener cannot be created.
      */
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start(
         listener: TcpListener,
         users: Arc<Users>,
@@ -580,9 +582,7 @@ async fn serve_playground_terminal(connection: ConsoleConnection, mut socket: We
                         if matches!(fields.next(), Some("resize"))
                             && let (Some(columns), Some(rows), None) = (fields.next(), fields.next(), fields.next())
                             && let (Ok(columns), Ok(rows)) = (columns.parse(), rows.parse())
-                        {
-                            if connection.resize(columns, rows).is_err() { break; }
-                        }
+                            && connection.resize(columns, rows).is_err() { break; }
                     }
                     Some(Ok(Message::Ping(bytes))) => {
                         if socket.send(Message::Pong(bytes)).await.is_err() { break; }
@@ -835,6 +835,7 @@ fn json_string(text: &str) -> String {
 }
 
 /** SQL and its optional formatted INSERT payload. */
+#[allow(clippy::large_enum_variant)]
 enum RequestWork {
     Query {
         sql: String,
@@ -956,6 +957,7 @@ async fn root(
     };
     let read_only = method == Method::GET;
     let request_database = parameters.database.clone();
+    let query_params = QueryParams::named(parameters.query_params);
     let body = request.into_body();
     if read_only && parameters.query.is_none() {
         if let Err(error) = ensure_empty_body(body).await {
@@ -1040,6 +1042,7 @@ async fn root(
         _permit: permit,
         cancellation,
         database: request_database,
+        query_params,
         work,
         input: receiver,
         output: None,
@@ -1055,18 +1058,38 @@ async fn root(
 }
 
 /** URL parameters accepted by the SQL endpoint. */
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Parameters {
     query: Option<String>,
     database: Option<String>,
+    query_params: std::collections::HashMap<String, Value>,
 }
 
-/** Decode parameters and reject repeated or unsupported names. */
+/** Decode parameters (`query`, `database`, `param_<name>`) and reject repeated or unsupported names. */
 fn parameters(raw: Option<&str>) -> coordinator::Result<Parameters> {
     let mut parsed = Parameters::default();
     for (name, value) in form_urlencoded::parse(raw.unwrap_or("").as_bytes()) {
         let name = name.into_owned();
         let value = value.into_owned();
+        if let Some(param_name) = name.strip_prefix("param_") {
+            if param_name.is_empty() {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    "HTTP parameter param_ requires a parameter name",
+                ));
+            }
+            if parsed
+                .query_params
+                .insert(param_name.to_owned(), Value::string(value))
+                .is_some()
+            {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    format!("HTTP parameter {name} is repeated"),
+                ));
+            }
+            continue;
+        }
         let slot = match name.as_str() {
             "query" => &mut parsed.query,
             "database" => &mut parsed.database,
@@ -1115,9 +1138,31 @@ fn parse_request_sql(sql: String, read_only: bool) -> coordinator::Result<(Reque
             Vec::new(),
         ));
     };
-    let has_trailing = !parse(&sql[*consumed..])?.statements.is_empty();
-    if has_trailing {
+    if matches!(
+        statement,
+        Statement::Prepare { .. } | Statement::Execute { .. } | Statement::Deallocate { .. }
+    ) {
+        return Err(Error::new(
+            ErrorCode::UnsupportedFeature,
+            "Stateless HTTP does not support PREPARE, EXECUTE, or DEALLOCATE; use URL query parameters (param_<name>=<value>) or the native TCP protocol.",
+        ));
+    }
+    let trailing = parse(&sql[*consumed..])?;
+    if !trailing.statements.is_empty() {
         if !read_only && matches!(statement, Statement::Begin { .. }) {
+            if trailing.statements.iter().any(|stmt| {
+                matches!(
+                    stmt,
+                    Statement::Prepare { .. }
+                        | Statement::Execute { .. }
+                        | Statement::Deallocate { .. }
+                )
+            }) {
+                return Err(Error::new(
+                    ErrorCode::UnsupportedFeature,
+                    "Stateless HTTP does not support PREPARE, EXECUTE, or DEALLOCATE; use URL query parameters (param_<name>=<value>) or the native TCP protocol.",
+                ));
+            }
             return Ok((RequestWork::Transaction { sql }, Vec::new()));
         }
         return Err(Error::new(
@@ -1234,6 +1279,7 @@ struct WorkerJob {
     _permit: Permit,
     cancellation: QueryCancellation,
     database: Option<String>,
+    query_params: QueryParams,
     work: RequestWork,
     input: Option<async_mpsc::Receiver<InputEvent>>,
     output: Option<async_mpsc::Sender<OutputEvent>>,
@@ -1262,6 +1308,7 @@ fn run_worker(job: WorkerJob, db: &mut Connection) {
         _permit,
         cancellation,
         database,
+        query_params,
         work,
         input,
         output,
@@ -1316,8 +1363,10 @@ fn run_worker(job: WorkerJob, db: &mut Connection) {
             sql: _,
             prefix,
             read_only,
-        } => execute_query(db, nodes, prefix, read_only, &output),
-        RequestWork::Transaction { sql } => execute_transaction(db, nodes, &sql, &output),
+        } => execute_query(db, nodes, prefix, &query_params, read_only, &output),
+        RequestWork::Transaction { sql } => {
+            execute_transaction(db, nodes, &sql, &query_params, &output)
+        }
         RequestWork::Insert { prefix, format } => execute_insert(
             db,
             nodes,
@@ -1345,6 +1394,7 @@ fn execute_query(
     db: &mut Connection,
     nodes: Option<&NodeCoordinator>,
     prefix: Option<StatementPrefix>,
+    query_params: &QueryParams,
     read_only: bool,
     output: &async_mpsc::Sender<OutputEvent>,
 ) -> coordinator::Result<WorkerSuccess> {
@@ -1371,10 +1421,18 @@ fn execute_query(
             if nodes.is_distributed_stream_query(&local_exec, source) {
                 let current_db = local_exec.current_database().to_owned();
                 let provider = nodes.distributed_table_provider(&current_db, &[]);
-                drop(local_exec);
-                db.query_stream_prefix_with_distributed_provider(prefix, read_only, provider)?
+                db.query_stream_prefix_with_params_and_distributed_provider(
+                    prefix,
+                    query_params,
+                    read_only,
+                    provider,
+                )?
             } else {
-                let result = nodes.execute_query(&mut local_exec, source, &[])?;
+                let result = if query_params.is_empty() {
+                    nodes.execute_query(&mut local_exec, source, &[])?
+                } else {
+                    nodes.execute_query_with_params(&mut local_exec, source, query_params, &[])?
+                };
                 let format = output_format
                     .as_deref()
                     .map(Format::resolve)
@@ -1402,11 +1460,10 @@ fn execute_query(
                 ));
             }
         } else {
-            drop(local_exec);
-            db.query_stream_prefix(prefix, read_only)?
+            db.query_stream_prefix_with_params(prefix, query_params, read_only)?
         }
     } else {
-        db.query_stream_prefix(prefix, read_only)?
+        db.query_stream_prefix_with_params(prefix, query_params, read_only)?
     };
     let metadata = query.metadata().clone();
     let format = metadata
@@ -1456,15 +1513,24 @@ fn execute_transaction(
     db: &mut Connection,
     nodes: Option<&NodeCoordinator>,
     sql: &str,
+    query_params: &QueryParams,
     output: &async_mpsc::Sender<OutputEvent>,
 ) -> coordinator::Result<WorkerSuccess> {
     if let Some(nodes) = nodes {
         let mut local_exec = ConnectionLocalExecutor::new(db);
         if !nodes.is_local_only_query(&local_exec, sql) {
-            let _ = nodes.execute_query(&mut local_exec, sql, &[])?;
+            let _ = if query_params.is_empty() {
+                nodes.execute_query(&mut local_exec, sql, &[])?
+            } else {
+                nodes.execute_query_with_params(&mut local_exec, sql, query_params, &[])?
+            };
         }
     }
-    let result = match db.query(sql) {
+    let result = match if query_params.is_empty() {
+        db.query(sql)
+    } else {
+        db.query_with_query_params(sql, query_params, &[])
+    } {
         Ok(result) => result,
         Err(err) => {
             if db.in_transaction() {
@@ -1695,6 +1761,7 @@ impl Write for ChannelSink {
 }
 
 /** Log and send the terminal worker event without replacing its original error. */
+#[allow(clippy::too_many_arguments)]
 fn send_outcome(
     output: &async_mpsc::Sender<OutputEvent>,
     id: QueryId,
@@ -2054,4 +2121,55 @@ fn text_response(status: StatusCode, text: &str) -> Response {
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .body(Body::from(text.to_owned()))
         .expect("static response headers are valid")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_parameters_accept_param_prefix_and_reject_duplicates_or_empty() {
+        let parsed = parameters(Some(
+            "database=analytics&query=SELECT+{x:Int64}&param_x=42&param_name=ada",
+        ))
+        .unwrap();
+        assert_eq!(parsed.database.as_deref(), Some("analytics"));
+        assert_eq!(parsed.query.as_deref(), Some("SELECT {x:Int64}"));
+        assert_eq!(parsed.query_params.get("x"), Some(&Value::string("42")));
+        assert_eq!(parsed.query_params.get("name"), Some(&Value::string("ada")));
+
+        // Duplicate param_x is rejected.
+        assert_eq!(
+            parameters(Some("param_x=1&param_x=2"))
+                .unwrap_err()
+                .error_code(),
+            ErrorCode::InvalidArgument
+        );
+        // Empty param_ name is rejected.
+        assert_eq!(
+            parameters(Some("param_=1")).unwrap_err().error_code(),
+            ErrorCode::InvalidArgument
+        );
+        // Unknown parameter still rejected.
+        assert_eq!(
+            parameters(Some("unknown=1")).unwrap_err().error_code(),
+            ErrorCode::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn stateless_http_rejects_prepare_execute_deallocate() {
+        for sql in [
+            "PREPARE q AS SELECT 1",
+            "EXECUTE q(1)",
+            "DEALLOCATE q",
+            "DEALLOCATE ALL",
+            "BEGIN; PREPARE q AS SELECT 1; EXECUTE q; COMMIT;",
+        ] {
+            let err = parse_request_sql(sql.to_owned(), false)
+                .err()
+                .expect("must reject stateful prepared statement over HTTP");
+            assert_eq!(err.error_code(), ErrorCode::UnsupportedFeature, "{sql}");
+        }
+    }
 }

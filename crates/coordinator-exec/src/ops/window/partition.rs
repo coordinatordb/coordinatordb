@@ -384,7 +384,7 @@ impl Partition {
     pub(crate) fn num_groups(&self) -> usize {
         match &self.peers {
             Peers::Unique => self.len(),
-            Peers::All => usize::from(self.len() != 0),
+            Peers::All => usize::from(!self.is_empty()),
             Peers::Runs { bounds, .. } => bounds.len(),
         }
     }

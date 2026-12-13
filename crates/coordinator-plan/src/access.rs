@@ -18,6 +18,8 @@ pub struct SeqScan {
     pub columns: Option<Vec<usize>>,
     /** FROM source id used to finalize this leaf's requested columns after binding. */
     pub source: Option<usize>,
+    /** Emit a hidden `UInt128` [`RowLocator`] column at index `column_count` for row-addressed DML. */
+    pub include_row_locator: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -98,6 +100,8 @@ pub struct SortingKeyScan {
      * source. The executor does not read this id.
      */
     pub source: Option<usize>,
+    /** Emit a hidden `UInt128` [`RowLocator`] column at index `column_count` for row-addressed DML. */
+    pub include_row_locator: bool,
 }
 
 /** The common input layout for stored groups and ordinary rows from uncovered parts. */

@@ -93,6 +93,7 @@ fn window_plan(input: PlanNode, functions: Vec<WindowFunc>) -> Plan {
         subqueries: Vec::new(),
         mutates: false,
         generated: Vec::new(),
+        triggers: Vec::new(),
     }
 }
 

@@ -5,8 +5,10 @@ mod collection_extra;
 pub(crate) mod combinator;
 mod concat;
 mod count;
+mod event;
 mod map;
 mod minmax;
+mod ordered_set;
 mod quantile;
 pub(crate) mod state;
 pub(crate) mod state_check;
@@ -16,6 +18,7 @@ mod theta;
 mod topk;
 mod uniq;
 mod uniq_bias;
+pub(crate) mod user_aggregate;
 
 use std::sync::Arc;
 
@@ -60,9 +63,11 @@ pub(crate) fn register(reg: &mut FunctionRegistry) {
     map::register(reg);
     statistics::register(reg);
     quantile::register(reg);
+    ordered_set::register(reg);
     uniq::register(reg);
     topk::register(reg);
     concat::register(reg);
+    event::register(reg);
 }
 
 /**
@@ -533,10 +538,7 @@ impl AggregateAccumulator for SkipNullsAcc {
     }
 
     fn merge_state(&mut self, input: &mut &[u8]) -> Result<()> {
-        if self.legacy {
-            self.inner.merge_state(input)?;
-            self.seen = true;
-        } else if read_flag(input, "the value flag of a state under -Null")? {
+        if self.legacy || read_flag(input, "the value flag of a state under -Null")? {
             self.inner.merge_state(input)?;
             self.seen = true;
         }

@@ -91,6 +91,8 @@ pub struct QuerySettings {
      * other value waits. The default is `1`.
      */
     pub wait_for_alter: u64,
+    /** Whether `UPDATE` and `DELETE` without a `WHERE` clause are permitted (default `false`). */
+    pub allow_unfiltered_mutations: bool,
     /** Whether system event tables include rows whose counters are zero. */
     pub system_events_show_zero_values: bool,
     /** HNSW candidate list size during one graph search; the recall/latency control. */
@@ -120,6 +122,7 @@ impl Default for QuerySettings {
             wait_for_mutations: 0,
             wait_for_deletes: 2,
             wait_for_alter: 1,
+            allow_unfiltered_mutations: false,
             system_events_show_zero_values: false,
             hnsw_candidate_list_size_for_search: 256,
             vector_search_index_fetch_multiplier: 1.0,

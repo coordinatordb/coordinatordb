@@ -1,0 +1,54 @@
+---
+title: "Statements Overview"
+description: "Every SQL statement supported by CoordinatorDB."
+language: en
+navigation:
+  label: "Statements"
+---
+
+# Statements Overview
+
+Every SQL statement supported by CoordinatorDB.
+
+## Querying Data
+
+| Statement | Description |
+| --- | --- |
+| [`SELECT`](./select.mdx) | Read, filter, join, group, and sort rows. |
+| [`PIVOT`](./pivot.mdx) | Turn rows into columns. |
+| [`UNPIVOT`](./unpivot.mdx) | Turn columns into rows. |
+
+## Modifying Data
+
+| Statement | Description |
+| --- | --- |
+| [`INSERT`](./insert.mdx) | Add or upsert rows (`VALUES`, `DEFAULT VALUES`, `SELECT`, `ON CONFLICT`, `REPLACE`, `RETURNING`). |
+| [`UPDATE`](./update.mdx) | Change existing rows (`SET`, `FROM`, `WITH`, `WHERE`, `RETURNING`). |
+| [`DELETE`](./delete.mdx) | Remove rows (`USING`, `WITH`, `WHERE`, `RETURNING`). |
+| [`MERGE`](./merge.mdx) | Conditionally insert, update, or delete rows from a source relation (`RETURNING`). |
+
+## Creating and Changing Objects
+
+| Statement | Description |
+| --- | --- |
+| [`CREATE TABLE`](./create-table.mdx) | Create a table. |
+| [`CREATE VIEW`](./create-view.mdx) | Save a query under a name (`OR REPLACE`, `TEMPORARY`). |
+| [`CREATE MATERIALIZED VIEW`](./create-materialized-view.mdx) | Store incremental or periodically refreshable query results (`TO`, `POPULATE`, `REFRESH`). |
+| [`CREATE FUNCTION`](./create-function.mdx) | Define persistent or temporary SQL scalar UDFs, table-valued UDTFs (`RETURNS TABLE`), and aggregate UDAFs (`AGGREGATE`). |
+| [`CREATE TRIGGER`](./create-trigger.mdx) | Attach `BEFORE` or `AFTER` SQL triggers to `INSERT`, `UPDATE`, and `DELETE` events on tables. |
+| [`CREATE PROCEDURE / CALL / DO`](./create-procedure.mdx) | Define and run procedural SQL stored procedures and anonymous `DO` blocks with control flow and MVCC exception savepoints. |
+| [`CREATE INDEX`](./create-index.mdx) | Add an index to a table. |
+| [`CREATE SEQUENCE`](./create-sequence.mdx) | Create a number generator. |
+| [`CHANGE TABLE`](./change-table.mdx) | Add, change, or drop columns, indexes, and table settings. |
+| [`DROP`](./drop.mdx) | Delete a table, view, database, or other object. |
+
+## Sessions and Inspection
+
+| Statement | Description |
+| --- | --- |
+| [`USE`](./use.mdx) | Switch the current database. |
+| [`SET`](./set.mdx) | Change a setting for the current session. |
+| [`Transactions`](./transactions.mdx) | Group statements with `BEGIN`, `COMMIT`, `ROLLBACK`, and savepoints. |
+| [`PREPARE and EXECUTE`](./prepare.mdx) | Save a query once and run it with different parameters. |
+| [`SHOW`](./show.mdx) | List databases, tables, or an object's `CREATE` statement. |
+| [`DESCRIBE`](./describe.mdx) | List the columns and types of a table. |

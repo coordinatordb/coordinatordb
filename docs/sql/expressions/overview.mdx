@@ -1,0 +1,37 @@
+---
+title: "Expressions Overview"
+description: "Operators, conditions, casts, and subqueries you can use inside SQL statements."
+language: en
+navigation:
+  label: "Expressions"
+---
+
+# Expressions
+
+An expression combines values, columns, operators, and functions to produce a result. You can use expressions in `SELECT`, `WHERE`, `GROUP BY`, `ORDER BY`, and most other SQL clauses.
+
+```sql
+SELECT
+    10 * 2 + 5 AS total,
+    'Hello' || ' ' || 'SQL' AS greeting,
+    [10, 20, 30][1] AS first_item;
+```
+
+::: sql-output
+| total | greeting | first_item |
+| ---: | --- | ---: |
+| 25 | Hello SQL | 10 |
+:::
+
+## Pages in This Section
+
+| Topic | Description |
+| --- | --- |
+| [CASE](./case.mdx) | Choose a value based on conditions (`CASE WHEN ... THEN ... ELSE ... END`). |
+| [Casting](./cast.mdx) | Convert a value to another type (`CAST` and `::`). |
+| [Collations](./collations.mdx) | Compare and sort text using language rules (`COLLATE`). |
+| [Comparisons](./comparison-operators.mdx) | Compare values with `=`, `<`, `BETWEEN`, `LIKE`, `REGEXP`, and `IS NULL`. |
+| [IN Operator](./in.mdx) | Check whether a value matches a list, array column, subquery, or table. |
+| [Logical Operators](./logical-operators.mdx) | Combine conditions with `AND`, `OR`, and `NOT`. |
+| [Star Expression](./star.mdx) | Select all columns with `*`, `table.*`, `EXCLUDE`, and `REPLACE`. |
+| [Subqueries](./subqueries.mdx) | Use a query inside another query (`IN`, `EXISTS`, and scalar subqueries). |

@@ -10,6 +10,7 @@ use coordinator_expr::SortKey;
 mod partition;
 use partition::Partitions;
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Batch {
     Sorted(Runs),
     Partitioned(Partitions),
@@ -116,6 +117,7 @@ impl GroupWriter {
     ) -> Self {
         let partial = a.aggregates.iter().all(|call| {
             !call.distinct
+                && call.order_by.is_empty()
                 && call.func.merges_in_any_order_with_params(
                     &call.params,
                     &call.arg_types,
@@ -126,14 +128,14 @@ impl GroupWriter {
                 )
         });
         let budget = SpillManager::working_budget(memory, budget);
-        let count_distinct =
-            matches!(a.aggregates.as_slice(), [call] if call.distinct && call.func.is_row_count());
+        let count_distinct = matches!(a.aggregates.as_slice(), [call] if call.distinct && call.order_by.is_empty() && call.func.is_row_count());
         let string_columns = Self::string_distinct_columns(a);
-        let partitions = ((budget >= 256 * 1024
-            && ((partial && !a.group_by.is_empty()) || count_distinct))
-            || (budget >= 8 * 1024
-                && (memory.limit() == 0 || memory.limit() >= 4 * 1024 * 1024)
-                && string_columns.is_some()))
+        let partitions = (a.grouping_sets.is_empty()
+            && a.aggregates.iter().all(|call| call.order_by.is_empty())
+            && ((budget >= 256 * 1024 && ((partial && !a.group_by.is_empty()) || count_distinct))
+                || (budget >= 8 * 1024
+                    && (memory.limit() == 0 || memory.limit() >= 4 * 1024 * 1024)
+                    && string_columns.is_some())))
         .then(|| {
             let mut partitions = Partitions::new(memory, count_distinct);
             partitions.string_distinct = string_columns.is_some();
@@ -158,11 +160,9 @@ impl GroupWriter {
 
     fn record(&mut self, key: &[Value], a: &Aggregate, seq: u128, payload: Vec<u8>) -> Result<()> {
         let mut bytes = Vec::new();
-        write_values(
-            &a.group_types,
-            &row_key(key, &a.group_collations),
-            &mut bytes,
-        )?;
+        let key_types = a.output_key_types();
+        let key_collations = a.output_key_collations();
+        write_values(&key_types, &row_key(key, &key_collations), &mut bytes)?;
         self.runs.push(
             HeapItem {
                 keys: vec![Value::String(bytes.into())],
@@ -214,10 +214,11 @@ impl GroupWriter {
 
     fn spill_groups(&mut self, a: &Aggregate) -> Result<()> {
         self.index = HashMap::new();
+        let key_types = a.output_key_types();
         for g in std::mem::take(&mut self.groups) {
             self.held.shrink(g.held_bytes(&[]) as u64);
             let mut payload = vec![1];
-            write_values(&a.group_types, &g.key_vals, &mut payload)?;
+            write_values(&key_types, &g.key_vals, &mut payload)?;
             for state in &g.aggs {
                 state.acc.write_state(&mut payload)?;
             }
@@ -312,17 +313,31 @@ impl GroupWriter {
                 start = end;
                 continue;
             }
-            let created = ingest_grouped_block(
-                a,
-                ctx,
-                &batch,
-                &mut self.groups,
-                &mut None,
-                &mut self.index,
-                &mut self.held,
-                &mut self.scratch,
-                false,
-            )?;
+            let created = if a.grouping_sets.is_empty() {
+                ingest_grouped_block(
+                    a,
+                    ctx,
+                    &batch,
+                    &mut self.groups,
+                    &mut None,
+                    &mut self.index,
+                    &mut self.held,
+                    &mut self.scratch,
+                    false,
+                )?
+            } else {
+                ingest_multi_set_block(
+                    a,
+                    ctx,
+                    &batch,
+                    first + start as u128,
+                    &mut self.groups,
+                    &mut self.index,
+                    &mut self.held,
+                    &mut self.scratch,
+                    false,
+                )?
+            };
             let initial = self.groups.len() - created.len();
             for (group, row) in self.groups[initial..].iter_mut().zip(created) {
                 group.first = first + (start + row) as u128;
@@ -345,6 +360,9 @@ impl GroupWriter {
     }
 
     pub(in crate::ops) fn string_distinct_columns(a: &Aggregate) -> Option<(usize, usize)> {
+        if !a.grouping_sets.is_empty() {
+            return None;
+        }
         let [call] = a.aggregates.as_slice() else {
             return None;
         };
@@ -355,6 +373,7 @@ impl GroupWriter {
             return None;
         };
         if !call.distinct
+            || !call.order_by.is_empty()
             || !call.func.is_row_count()
             || call.filter.is_some()
             || call
@@ -433,6 +452,7 @@ impl GroupWriter {
                     AggRecord {
                         key_vals: vec![Value::UInt64(group)],
                         args: vec![Some(vec![key.map_or(Value::Null, Value::string)])],
+                        order_keys: vec![None],
                         seq: first + row as u128,
                     },
                 )?;
@@ -441,7 +461,7 @@ impl GroupWriter {
         Ok(true)
     }
 
-    /** Evaluate each argument column only on the rows kept by that aggregate's FILTER. */
+    /** Evaluate each argument (and ORDER BY) column only on the rows kept by that aggregate's FILTER. */
     fn raw_block<C: EvalContext>(
         &mut self,
         a: &Aggregate,
@@ -468,15 +488,21 @@ impl GroupWriter {
                 .zip(&call.arg_types)
                 .map(|(expr, ty)| coordinator_expr::eval_block(expr, ty, &input, ctx))
                 .collect::<Result<Vec<_>>>()?;
-            calls.push((selection, args, 0));
+            let order_cols = call
+                .order_by
+                .iter()
+                .map(|key| coordinator_expr::eval_block(&key.expr, &key.ty, &input, ctx))
+                .collect::<Result<Vec<_>>>()?;
+            calls.push((selection, args, order_cols, !call.order_by.is_empty(), 0));
         }
         for row in 0..block.rows() {
-            let key_vals = keys
+            let raw_keys = keys
                 .iter()
                 .map(|c| c.value(row))
                 .collect::<Result<Vec<_>>>()?;
             let mut args = Vec::with_capacity(calls.len());
-            for (selection, columns, next) in &mut calls {
+            let mut order_keys = Vec::with_capacity(calls.len());
+            for (selection, columns, order_cols, has_order, next) in &mut calls {
                 if *next < selection.len(block.rows()) && selection.source_row(*next) == row {
                     args.push(Some(
                         columns
@@ -484,19 +510,54 @@ impl GroupWriter {
                             .map(|c| c.value(*next))
                             .collect::<Result<Vec<_>>>()?,
                     ));
+                    if *has_order {
+                        order_keys.push(Some(
+                            order_cols
+                                .iter()
+                                .map(|c| c.value(*next))
+                                .collect::<Result<Vec<_>>>()?,
+                        ));
+                    } else {
+                        order_keys.push(None);
+                    }
                     *next += 1;
                 } else {
                     args.push(None);
+                    order_keys.push(None);
                 }
             }
-            self.raw(
-                a,
-                AggRecord {
-                    key_vals,
-                    args,
-                    seq: first + row as u128,
-                },
-            )?;
+            if a.grouping_sets.is_empty() {
+                self.raw(
+                    a,
+                    AggRecord {
+                        key_vals: raw_keys,
+                        args,
+                        order_keys,
+                        seq: first + row as u128,
+                    },
+                )?;
+            } else {
+                for (set_id, gset) in a.grouping_sets.iter().enumerate() {
+                    let mut key_vals = Vec::with_capacity(a.group_by.len() + 1);
+                    for (k, raw_key) in raw_keys.iter().enumerate() {
+                        if gset.keys.contains(&k) {
+                            key_vals.push(raw_key.clone());
+                        } else {
+                            key_vals.push(a.grouping_set_fill(k));
+                        }
+                    }
+                    key_vals.push(Value::UInt64(set_id as u64));
+                    self.raw(
+                        a,
+                        AggRecord {
+                            key_vals,
+                            args: args.clone(),
+                            order_keys: order_keys.clone(),
+                            seq: first + row as u128,
+                        },
+                    )?;
+                }
+            }
         }
         Ok(())
     }
@@ -518,7 +579,11 @@ impl GroupWriter {
             }
             return partitions.push(a, &record, &self.manager, self.budget);
         }
-        if !a.aggregates.iter().any(|c| c.distinct) {
+        let has_unordered_distinct = a
+            .aggregates
+            .iter()
+            .any(|c| c.distinct && c.order_by.is_empty());
+        if !has_unordered_distinct {
             let mut payload = vec![0];
             payload.extend(encode_record(a, &record)?);
             return self.record(&record.key_vals, a, record.seq, payload);
@@ -526,15 +591,22 @@ impl GroupWriter {
         // A distinct tuple is sorted under (group, call, arguments, input sequence).
         // The first occurrence alone is replayed, even when one group has millions of tuples.
         let mut prefix = vec![0; 8];
+        let key_types = a.output_key_types();
+        let key_collations = a.output_key_collations();
         write_values(
-            &a.group_types,
-            &row_key(&record.key_vals, &a.group_collations),
+            &key_types,
+            &row_key(&record.key_vals, &key_collations),
             &mut prefix,
         )?;
         let end = prefix.len() as u64;
         prefix[..8].copy_from_slice(&end.to_le_bytes());
         let mut emitted = false;
-        for (i, call) in a.aggregates.iter().enumerate().filter(|(_, c)| c.distinct) {
+        for (i, call) in a
+            .aggregates
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.distinct && c.order_by.is_empty())
+        {
             let Some(args) = record.args[i].take() else {
                 continue;
             };
@@ -550,6 +622,7 @@ impl GroupWriter {
                 key_vals: record.key_vals.clone(),
                 seq: record.seq,
                 args: vec![None; record.args.len()],
+                order_keys: vec![None; record.order_keys.len()],
             };
             single.args[i] = Some(args);
             self.raw_item(a, key, &single)?;
@@ -652,7 +725,11 @@ pub(in crate::ops) fn merge<'e>(
             result.fallback.append(&mut runs, GROUP_ORDER, PAYLOAD);
         }
     }
-    if !runs.is_empty() && a.aggregates.iter().any(|call| call.distinct) {
+    if !runs.is_empty()
+        && a.aggregates
+            .iter()
+            .any(|call| call.distinct && call.order_by.is_empty())
+    {
         let input = SortedRuns::with_budget(rt, runs, usize::MAX, GROUP_ORDER, PAYLOAD, budget)?;
         runs = Vec::new();
         unique_arguments(input, rt, budget)?.append(&mut runs, GROUP_ORDER, PAYLOAD);
@@ -666,6 +743,8 @@ pub(in crate::ops) fn merge<'e>(
             input,
             pending: None,
             empty: true,
+            seen_empty_sets: 0,
+            next_empty_set: 0,
             held: Reservation::new(rt.memory()),
         }),
     ))
@@ -676,6 +755,8 @@ pub(super) struct ExternalGroups {
     input: SortedRuns<'static>,
     pending: Option<HeapItem<'static>>,
     empty: bool,
+    seen_empty_sets: u64,
+    next_empty_set: usize,
     held: Reservation,
 }
 
@@ -688,6 +769,7 @@ impl ExternalGroups {
     ) -> Result<Option<GroupState>> {
         let held = &mut self.held;
         held.shrink(held.bytes());
+        let key_types = a.output_key_types();
         let mut group: Option<GroupState> = None;
         let mut previous = None;
         loop {
@@ -712,14 +794,20 @@ impl ExternalGroups {
             let (&tag, mut data) = bytes
                 .split_first()
                 .ok_or_else(|| Error::format("empty group run"))?;
-            let (values, args) = match tag {
+            let (values, raw_call_data) = match tag {
                 0 => {
                     let record = parse_record(a, data)?;
-                    (record.key_vals, Some(record.args))
+                    (record.key_vals, Some((record.args, record.order_keys)))
                 }
-                1 => (read_values_prefix(&a.group_types, &mut data)?, None),
+                1 => (read_values_prefix(&key_types, &mut data)?, None),
                 _ => return Err(Error::format("invalid group record tag")),
             };
+            if !a.grouping_sets.is_empty()
+                && let Some(Value::UInt64(set_id)) = values.get(a.group_by.len())
+                && (*set_id as usize) < 64
+            {
+                self.seen_empty_sets |= 1u64 << (*set_id as u32);
+            }
             if group.is_none() {
                 let mut state = GroupState::new(values, &a.aggregates);
                 state.first = item.seq;
@@ -727,16 +815,21 @@ impl ExternalGroups {
                 group = Some(state);
             }
             for (i, agg) in group.as_mut().unwrap().aggs.iter_mut().enumerate() {
-                if let Some(args) = &args {
+                if let Some((args, order_keys)) = &raw_call_data {
                     if let Some(values) = &args[i] {
-                        agg.acc.step(
-                            values,
-                            &mut EvalCtx {
-                                rt,
-                                env,
-                                outer: NO_OUTER,
-                            },
-                        )?;
+                        if !a.aggregates[i].order_by.is_empty() {
+                            let sort_keys = order_keys[i].clone().unwrap_or_default();
+                            agg.push_ordered(sort_keys, values.clone(), item.seq, held)?;
+                        } else {
+                            agg.acc.step(
+                                values,
+                                &mut EvalCtx {
+                                    rt,
+                                    env,
+                                    outer: NO_OUTER,
+                                },
+                            )?;
+                        }
                     }
                 } else {
                     agg.acc.merge_state(&mut data)?;
@@ -749,13 +842,31 @@ impl ExternalGroups {
                 }
                 agg.heap = heap;
             }
-            if args.is_none() && !data.is_empty() {
+            if raw_call_data.is_none() && !data.is_empty() {
                 return Err(Error::format("trailing bytes in aggregate states"));
             }
         }
-        if self.empty && a.group_by.is_empty() {
-            self.empty = false;
-            group = Some(GroupState::new(Vec::new(), &a.aggregates));
+        if group.is_none() {
+            if !a.grouping_sets.is_empty() {
+                while self.next_empty_set < a.grouping_sets.len() {
+                    let set_id = self.next_empty_set;
+                    self.next_empty_set += 1;
+                    if a.grouping_sets[set_id].keys.is_empty()
+                        && (set_id >= 64 || (self.seen_empty_sets & (1u64 << set_id)) == 0)
+                    {
+                        let mut key_vals = Vec::with_capacity(a.group_by.len() + 1);
+                        for k in 0..a.group_by.len() {
+                            key_vals.push(a.grouping_set_fill(k));
+                        }
+                        key_vals.push(Value::UInt64(set_id as u64));
+                        group = Some(GroupState::new(key_vals, &a.aggregates));
+                        break;
+                    }
+                }
+            } else if self.empty && a.group_by.is_empty() {
+                self.empty = false;
+                group = Some(GroupState::new(Vec::new(), &a.aggregates));
+            }
         }
         Ok(group)
     }

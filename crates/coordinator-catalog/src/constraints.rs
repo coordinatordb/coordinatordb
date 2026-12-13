@@ -43,18 +43,17 @@ pub(crate) fn link_constraints(
         }
         for &position in &columns {
             let column = &table.columns[position];
-            if matches!(key.on_delete, ReferentialAction::SetNull)
-                || matches!(key.on_update, ReferentialAction::SetNull)
+            if (matches!(key.on_delete, ReferentialAction::SetNull)
+                || matches!(key.on_update, ReferentialAction::SetNull))
+                && !column.data_type.is_nullable_or_lc_nullable()
             {
-                if !column.data_type.is_nullable_or_lc_nullable() {
-                    return Err(Error::new(
-                        ErrorCode::InvalidDefinition,
-                        format!(
-                            "SET NULL requires Nullable column {}.{}",
-                            table.name, column.name
-                        ),
-                    ));
-                }
+                return Err(Error::new(
+                    ErrorCode::InvalidDefinition,
+                    format!(
+                        "SET NULL requires Nullable column {}.{}",
+                        table.name, column.name
+                    ),
+                ));
             }
             if (matches!(key.on_delete, ReferentialAction::SetDefault)
                 || matches!(key.on_update, ReferentialAction::SetDefault))
@@ -337,6 +336,21 @@ pub fn check_parent_available(snapshot: &CatalogSnapshot, uuid: u128) -> Result<
                 "Table {} has a FOREIGN KEY dependent on this table",
                 child.name
             ),
+        ));
+    }
+    Ok(())
+}
+
+/** Refuse removal of a table still targeted by a live materialized view. */
+pub fn check_mv_target_available(snapshot: &CatalogSnapshot, uuid: u128) -> Result<()> {
+    if let Some(mv) = snapshot
+        .materialized_views()?
+        .into_iter()
+        .find(|mv| mv.target_table_uuid == uuid)
+    {
+        return Err(Error::new(
+            ErrorCode::DependentObjectsExist,
+            format!("Materialized view {} depends on this table", mv.name),
         ));
     }
     Ok(())

@@ -1,0 +1,77 @@
+---
+title: "Console Commands"
+description: "Use interactive console commands (help, exit, import) and the \\G vertical output terminator."
+language: en
+navigation:
+  label: "Console Commands"
+---
+
+# Console Commands
+
+In interactive `coordinator-db client` sessions, three commands are handled locally (`help`, `exit`, and `import`) alongside the `\G` vertical output terminator. Commands ignore case and allow an optional trailing `;`.
+
+## `help [TOPIC]`
+
+Opens CoordinatorDB's built-in offline manual right in the console:
+
+```text
+default> help
+default> help select
+default> help CREATE TABLE
+default> help create
+```
+
+- An exact name or alias opens that page immediately.
+- A leading-word prefix matching multiple pages (such as `help create`) lists all matching topics.
+- `help` commands are saved in command history.
+
+## `exit`
+
+Closes the connection and exits with status `0`:
+
+```text
+default> exit
+```
+
+- Works even inside an unfinished multiline statement (discards the buffered text).
+- `Ctrl+C` also exits immediately. `Ctrl+D` on an empty line submits any buffered unfinished SQL and exits.
+
+## `import UPLOAD`
+
+Creates a table on the current session from a file previously uploaded through Playground (`POST /play/files?name=...`):
+
+```text
+default> import 4ca8d4f30b304f6ea5b20d43fd2e49d8
+Created table sales.
+```
+
+- Uses the uploaded filename as the table name, appending `_1`, `_2`, ... if that table already exists.
+- If the import fails, no partial table is left behind.
+
+## Vertical Output (`\G` and `\G;`)
+
+End an interactive query with `\G` (or `\G;`) to display wide rows with one column per line (`one_field_per_line`):
+
+```text
+default> SELECT id, name, plan FROM users ORDER BY id LIMIT 2\G
+Row 1:
+──────
+id  : 1
+name: Alice
+plan: pro
+Row 2:
+──────
+id  : 2
+name: Bob
+plan: free
+
+2 rows in set. Elapsed: 0.001 sec.
+```
+
+- In multiline mode (`-m`), `\G` submits the buffered query just like `;`.
+- `\G` cannot be combined with a SQL `FORMAT` clause in the same statement.
+
+## See Also
+
+- [Output Formats](./output-formats.mdx)
+- [Editing and History](./editing.mdx)

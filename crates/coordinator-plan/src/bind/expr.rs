@@ -19,7 +19,8 @@ use coordinator_functions::{
     FunctionRegistry, LocaleSortKey, aggregate_base, canonical_function_name,
 };
 use coordinator_sql::{
-    Expr, FunctionArgs, Literal, NullsOrder, NumberValue, OrderingTerm, OverClause, SortOrder,
+    Expr, FunctionArgs, Literal, NullsOrder, NumberValue, OrderingTerm, OverClause, QueryParam,
+    SortOrder,
 };
 use coordinator_types::{
     AggregateParam, ArgType, Collation, ConditionalOp, DataType, Error, ErrorCode, Result, Value,
@@ -145,10 +146,10 @@ pub fn bind_expr(scope: &Scope, ctx: &mut PlanCtx, e: &Expr) -> Result<EvalExpr>
 pub fn bind_typed(scope: &Scope, ctx: &mut PlanCtx, e: &Expr) -> Result<Bound> {
     // A whole GROUP BY key reads its key register before a dotted key (`GROUP BY
     // n.null`) is read as a subcolumn of an ungrouped column.
-    if let Some(g) = scope.grouping {
-        if let Some(i) = g.key_asts.iter().position(|key| key == e) {
-            return Ok(Bound::new(EvalExpr::Column(i), g.key_types[i].clone()));
-        }
+    if let Some(g) = scope.grouping
+        && let Some(i) = g.key_asts.iter().position(|key| key == e)
+    {
+        return Ok(Bound::new(EvalExpr::Column(i), g.key_types[i].clone()));
     }
     if let Some(bound) = bind_subcolumn(scope, ctx, e)? {
         return Ok(bound);
@@ -165,10 +166,10 @@ pub fn bind_typed(scope: &Scope, ctx: &mut PlanCtx, e: &Expr) -> Result<Bound> {
  * Every error of [`bind_expr`].
  */
 pub(crate) fn bind_typed_plain(scope: &Scope, ctx: &mut PlanCtx, e: &Expr) -> Result<Bound> {
-    if let Some(g) = scope.grouping {
-        if let Some(bound) = bind_grouped_node(scope, g, ctx, e)? {
-            return Ok(bound);
-        }
+    if let Some(g) = scope.grouping
+        && let Some(bound) = bind_grouped_node(scope, g, ctx, e)?
+    {
+        return Ok(bound);
     }
     bind_expr_normal(scope, ctx, e)
 }
@@ -239,34 +240,87 @@ fn bind_grouped_node(
             )));
         }
     }
-    // 2. An aggregate call is collected; its result lands after the group keys.
+    // 2. `GROUPING(expr, ...)` special form on the post-aggregate row.
     if let Expr::Function {
         name,
         params,
         distinct,
         args,
+        order_by,
+        within_group,
+        null_treatment,
         filter,
         over,
     } = e
     {
-        if function_is_aggregate(ctx.registry, name, args, over.is_some()) {
+        if name.eq_ignore_ascii_case("grouping") {
+            if null_treatment.is_some() {
+                return Err(Error::new(
+                    ErrorCode::FunctionMisuse,
+                    "IGNORE/RESPECT NULLS is not supported on GROUPING()",
+                ));
+            }
+            return Ok(Some(bind_grouping_call(
+                scope,
+                g,
+                params,
+                *distinct,
+                args,
+                order_by,
+                *within_group,
+                filter,
+                over,
+            )?));
+        }
+        // 3. An aggregate call is collected; its result lands after the group keys (and optional `__grouping_id`).
+        if function_is_aggregate_in_catalog(ctx.registry, ctx.catalog, name, args, over.is_some()) {
+            if null_treatment.is_some() {
+                return Err(Error::new(
+                    ErrorCode::FunctionMisuse,
+                    format!(
+                        "IGNORE/RESPECT NULLS is only supported on window navigation functions, not {name}()"
+                    ),
+                ));
+            }
             return Ok(Some(bind_aggregate(
-                scope, g, ctx, name, params, *distinct, args, filter,
+                scope,
+                g,
+                ctx,
+                name,
+                params,
+                *distinct,
+                args,
+                order_by,
+                *within_group,
+                filter,
             )?));
         }
     }
-    // 3. A bare column normally must be a group key (matched by resolved register).
+    // 4. A bare column normally must be a group key (matched by resolved register),
+    // or a parameter of an enclosing SQL UDTF.
     if let Expr::Column { table, name, .. } = e {
         let rc = match scope
             .without_grouping()
             .try_resolve_column(table.as_deref(), name)
         {
             Ok(Some(rc)) => rc,
-            Ok(None) => return Err(scope.unknown_column(name)),
+            Ok(None) => {
+                if let Some(bound) = ctx.resolve_udtf_param(table.as_deref(), name) {
+                    record_udtf_param_correlation(scope, &bound.expr);
+                    return Ok(Some(bound));
+                }
+                if let Some(bound) = ctx.resolve_bare_param(table.as_deref(), name) {
+                    return Ok(Some(bound));
+                }
+                return Err(scope.unknown_column(name));
+            }
             Err(e) => return Err(e),
         };
         if let Some(&gk) = g.col_to_group.get(&rc.reg) {
-            return Ok(Some(Bound::new(EvalExpr::Column(gk), rc.data_type)));
+            return Ok(Some(Bound::new(
+                EvalExpr::Column(gk),
+                g.key_types[gk].clone(),
+            )));
         }
         // Otherwise it is an ungrouped reference — a loud error, never a silent wrong
         // register.
@@ -281,16 +335,149 @@ fn bind_grouped_node(
 }
 
 /**
+ * Bind SQL `GROUPING(expr1, expr2, ...)` against the active [`Grouping`] context.
+ *
+ * Each argument must match an expression in the `GROUP BY` clause (by structural AST
+ * match, by resolved input column register, or through a SELECT-list alias that resolves
+ * to a group key). For each grouping set, bit `(m - 1 - j)` is `0` when argument `j` is
+ * grouped in that set and `1` when it is aggregated/rolled up.
+ *
+ * # Errors
+ *
+ * * `FUNCTION_MISUSE` - `DISTINCT`, `FILTER`, `ORDER BY`, `WITHIN GROUP`, `OVER`, or parameters.
+ * * `WRONG_ARGUMENT_COUNT` - `GROUPING()` with 0, `*`, or more than 64 arguments.
+ * * `NOT_AN_AGGREGATE` - an argument does not appear in `GROUP BY`.
+ */
+#[allow(clippy::too_many_arguments)]
+fn bind_grouping_call(
+    scope: &Scope,
+    g: &Grouping,
+    params: &[Literal],
+    distinct: bool,
+    args: &FunctionArgs,
+    order_by: &[OrderingTerm],
+    within_group: bool,
+    filter: &Option<Box<Expr>>,
+    over: &Option<OverClause>,
+) -> Result<Bound> {
+    if !params.is_empty()
+        || distinct
+        || !order_by.is_empty()
+        || within_group
+        || filter.is_some()
+        || over.is_some()
+    {
+        return Err(Error::new(
+            ErrorCode::FunctionMisuse,
+            "GROUPING() does not support DISTINCT, FILTER, ORDER BY, WITHIN GROUP, or OVER",
+        ));
+    }
+    let FunctionArgs::List(items) = args else {
+        return Err(Error::new(
+            ErrorCode::WrongArgumentCount,
+            "GROUPING() requires between 1 and 64 arguments",
+        ));
+    };
+    if items.is_empty() || items.len() > 64 {
+        return Err(Error::new(
+            ErrorCode::WrongArgumentCount,
+            "GROUPING() requires between 1 and 64 arguments",
+        ));
+    }
+    let pre = scope.without_grouping();
+    let mut arg_keys = Vec::with_capacity(items.len());
+    for arg in items {
+        let key_idx = resolve_grouping_arg(arg, &pre, g)?;
+        arg_keys.push(key_idx);
+    }
+    if g.grouping_sets.is_empty() {
+        return Ok(Bound::known(Value::UInt64(0), DataType::UInt64));
+    }
+    let mut masks = Vec::with_capacity(g.grouping_sets.len());
+    for active in g.grouping_sets {
+        let mut mask = 0u64;
+        for &key_idx in &arg_keys {
+            mask <<= 1;
+            if !active.contains(&key_idx) {
+                mask |= 1;
+            }
+        }
+        masks.push(mask);
+    }
+    if masks.iter().all(|&m| m == masks[0]) {
+        return Ok(Bound::known(Value::UInt64(masks[0]), DataType::UInt64));
+    }
+    let gid_reg = g.grouping_id_reg.ok_or_else(|| {
+        Error::internal("multi-set grouping context is missing __grouping_id register")
+    })?;
+    let (func, kernel) = coordinator_functions::GroupingLookup::bind_parts(masks);
+    Ok(Bound::new(
+        EvalExpr::Func {
+            func,
+            kernel,
+            args: vec![EvalExpr::Column(gid_reg)],
+        },
+        DataType::UInt64,
+    ))
+}
+
+/** Resolve one argument of `GROUPING(...)` to its 0-based group-key index in `g`. */
+fn resolve_grouping_arg(arg: &Expr, pre: &Scope, g: &Grouping) -> Result<usize> {
+    if let Some(i) = g.key_asts.iter().position(|key| key == arg) {
+        return Ok(i);
+    }
+    if let Expr::Column { table, name, .. } = arg {
+        if let Some(rc) = pre.try_resolve_column(table.as_deref(), name)? {
+            if let Some(&gk) = g.col_to_group.get(&rc.reg) {
+                return Ok(gk);
+            }
+        } else if table.is_none()
+            && let Some(idx) = g
+                .out_names
+                .iter()
+                .position(|n| n.eq_ignore_ascii_case(name))
+            && let Some(Some(source_ast)) = g.out_asts.get(idx)
+        {
+            if let Some(i) = g.key_asts.iter().position(|key| key == source_ast) {
+                return Ok(i);
+            }
+            if let Expr::Column {
+                table: src_table,
+                name: src_name,
+                ..
+            } = source_ast
+                && let Some(rc) = pre.try_resolve_column(src_table.as_deref(), src_name)?
+                && let Some(&gk) = g.col_to_group.get(&rc.reg)
+            {
+                return Ok(gk);
+            }
+        }
+    }
+    Err(Error::new(
+        ErrorCode::NotAnAggregate,
+        "arguments to GROUPING() must appear in the GROUP BY clause",
+    ))
+}
+
+/** Whether `name` is an ordered-set aggregate requiring `WITHIN GROUP (ORDER BY ...)`. */
+fn is_ordered_set_aggregate(name: &str) -> bool {
+    name.eq_ignore_ascii_case("percentile_cont")
+        || name.eq_ignore_ascii_case("percentile_disc")
+        || name.eq_ignore_ascii_case("mode")
+}
+
+/**
  * Build and register one aggregate call, returning a reference to its result register
- * (`num_keys + index`) of the type the aggregate is planned for over its argument types.
- * Its arguments and FILTER bind against the pre-aggregate input row (grouping
- * turned off).
+ * (`agg_base + index`) of the type the aggregate is planned for over its argument types.
+ * Its arguments, ORDER BY keys, and FILTER bind against the pre-aggregate input row
+ * (grouping turned off).
  *
  * # Errors
  *
  * * Every error of [`aggregate_call`].
- * * Any error binding an argument or FILTER.
+ * * Any error binding an argument, ORDER BY key, or FILTER.
  */
+#[allow(clippy::too_many_arguments)]
 fn bind_aggregate(
     scope: &Scope,
     g: &Grouping,
@@ -299,38 +486,166 @@ fn bind_aggregate(
     params: &[Literal],
     distinct: bool,
     args: &FunctionArgs,
+    order_by: &[OrderingTerm],
+    within_group: bool,
     filter: &Option<Box<Expr>>,
 ) -> Result<Bound> {
     let inner = scope.without_grouping();
-    let bound_args = bind_aggregate_args(&inner, ctx, args)?;
-    validate_aggregate_arguments(name, distinct, args)?;
     let bound_filter = match filter {
         Some(fe) => Some(bind_typed(&inner, ctx, fe)?),
         None => None,
     };
-    let arg_collations = match args {
-        FunctionArgs::List(items) => vec![Collation::Binary; items.len()],
-        _ => Vec::new(),
+
+    let (call, ty) = if is_ordered_set_aggregate(name) {
+        if !within_group {
+            return Err(Error::new(
+                ErrorCode::FunctionMisuse,
+                format!("{name}() requires WITHIN GROUP (ORDER BY ...)"),
+            ));
+        }
+        if distinct || !params.is_empty() {
+            return Err(Error::new(
+                ErrorCode::FunctionMisuse,
+                format!("{name}() does not support DISTINCT or parameter lists"),
+            ));
+        }
+        if order_by.len() != 1 {
+            return Err(Error::new(
+                ErrorCode::WrongArgumentCount,
+                format!("{name}() WITHIN GROUP requires a single ORDER BY expression"),
+            ));
+        }
+        let ordered_term = &order_by[0];
+        let bound_val = bind_typed(&inner, ctx, &ordered_term.expr)?;
+        let ord_expr_collation = crate::bind::scope::expr_collation(&inner, &ordered_term.expr)?;
+        let is_tuple = builds_tuple(&ordered_term.expr, &bound_val.expr);
+        let sort_key = term_sort_key(
+            ordered_term,
+            bound_val.expr.clone(),
+            bound_val.ty.clone(),
+            ord_expr_collation,
+            is_tuple,
+        )?;
+        let ord_collation = sort_key.collation;
+        let agg_params = if name.eq_ignore_ascii_case("mode") {
+            if !matches!(args, FunctionArgs::Empty) {
+                return Err(wrong_args(name));
+            }
+            Vec::new()
+        } else {
+            let FunctionArgs::List(items) = args else {
+                return Err(wrong_args(name));
+            };
+            if items.len() != 1 {
+                return Err(wrong_args(name));
+            }
+            let bound_frac = bind_typed(&inner, ctx, &items[0])?;
+            let Some(val) = fold_constant(&bound_frac)? else {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    format!("{name}() fraction must be a constant between 0 and 1"),
+                ));
+            };
+            let level = if let DataType::Decimal { scale, .. } = bound_frac.ty.base() {
+                val.as_i256()
+                    .map(|unscaled| coordinator_types::decimal_to_f64(unscaled, *scale))
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::InvalidArgument,
+                            format!("{name}() fraction must be a numeric constant between 0 and 1"),
+                        )
+                    })?
+            } else {
+                match val {
+                    Value::UInt64(n) => n as f64,
+                    Value::Int64(n) => n as f64,
+                    Value::Float64(f) => f,
+                    _ => {
+                        return Err(Error::new(
+                            ErrorCode::InvalidArgument,
+                            format!("{name}() fraction must be a numeric constant between 0 and 1"),
+                        ));
+                    }
+                }
+            };
+            if !level.is_finite() || !(0.0..=1.0).contains(&level) {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    format!("{name}() fraction must be between 0 and 1"),
+                ));
+            }
+            vec![AggregateParam::Float(level)]
+        };
+        aggregate_call_with_params_and_order(
+            ctx.registry,
+            name,
+            agg_params,
+            false,
+            vec![bound_val],
+            bound_filter,
+            vec![ord_collation],
+            vec![sort_key],
+        )?
+    } else {
+        let bound_args = bind_aggregate_args(&inner, ctx, args)?;
+        validate_aggregate_arguments(name, distinct, args)?;
+        let arg_collations = match args {
+            FunctionArgs::List(items) => items
+                .iter()
+                .map(|it| crate::bind::scope::expr_collation(&inner, it))
+                .collect::<Result<Vec<_>>>()?,
+            _ => Vec::new(),
+        };
+        let mut bound_order_by = Vec::with_capacity(order_by.len());
+        for term in order_by {
+            let bound = bind_typed(&inner, ctx, &term.expr)?;
+            let term_collation = crate::bind::scope::expr_collation(&inner, &term.expr)?;
+            let is_tuple = builds_tuple(&term.expr, &bound.expr);
+            bound_order_by.push(term_sort_key(
+                term,
+                bound.expr,
+                bound.ty,
+                term_collation,
+                is_tuple,
+            )?);
+        }
+        let agg_params = aggregate_params(params)?;
+        if let Some(udf) = ctx.catalog.user_function(name)?.cloned()
+            && udf.is_aggregate()
+        {
+            crate::bind::user_function::bind_user_aggregate(
+                ctx,
+                &udf,
+                params,
+                distinct,
+                bound_args,
+                bound_filter,
+                arg_collations,
+                bound_order_by,
+            )?
+        } else {
+            aggregate_call_with_params_and_order(
+                ctx.registry,
+                name,
+                agg_params,
+                distinct,
+                bound_args,
+                bound_filter,
+                arg_collations,
+                bound_order_by,
+            )?
+        }
     };
-    let (call, ty) = aggregate_call(
-        ctx.registry,
-        name,
-        params,
-        distinct,
-        bound_args,
-        bound_filter,
-        arg_collations,
-    )?;
     let mut aggs = g.aggregates.borrow_mut();
     let idx = aggs.len();
     // Collect in source order, matching walk_agg_calls and its provisional row width.
     // The binder keeps repeated calls as distinct output registers.
     // This ordering determines the aggregate result
-    // offset `num_keys + num_aggregates` and `agg_index` before binding. Teaching this to
+    // offset `agg_base + num_aggregates` and `agg_index` before binding. Teaching this to
     // dedup identical calls, or reordering the collection, would silently shift that offset
     // in release builds — keep the two traversals in step (backstopped by a debug assert).
     aggs.push(call);
-    Ok(Bound::new(EvalExpr::Column(g.num_keys + idx), ty))
+    Ok(Bound::new(EvalExpr::Column(g.agg_base + idx), ty))
 }
 
 /**
@@ -413,6 +728,9 @@ pub(crate) fn bind_ttl_aggregate(
         params,
         distinct,
         args,
+        order_by,
+        within_group,
+        null_treatment,
         filter,
         over,
     } = expr
@@ -422,7 +740,15 @@ pub(crate) fn bind_ttl_aggregate(
             "a TTL SET value must be an aggregate function",
         ));
     };
-    if over.is_some() || !function_is_aggregate(ctx.registry, name, args, false) {
+    if !order_by.is_empty() || *within_group || null_treatment.is_some() {
+        return Err(Error::new(
+            ErrorCode::UnsupportedFeature,
+            "ORDER BY / WITHIN GROUP is not supported in TTL SET aggregates",
+        ));
+    }
+    if over.is_some()
+        || !function_is_aggregate_in_catalog(ctx.registry, ctx.catalog, name, args, false)
+    {
         return Err(Error::new(
             ErrorCode::NotAnAggregate,
             format!("TTL SET value {name} must be an aggregate without OVER"),
@@ -438,6 +764,20 @@ pub(crate) fn bind_ttl_aggregate(
         FunctionArgs::List(items) => vec![Collation::Binary; items.len()],
         _ => Vec::new(),
     };
+    if let Some(udf) = ctx.catalog.user_function(name)?.cloned()
+        && udf.is_aggregate()
+    {
+        return crate::bind::user_function::bind_user_aggregate(
+            ctx,
+            &udf,
+            params,
+            *distinct,
+            bound_args,
+            bound_filter,
+            arg_collations,
+            Vec::new(),
+        );
+    }
     aggregate_call(
         ctx.registry,
         name,
@@ -482,6 +822,29 @@ pub(crate) fn aggregate_call(
     arg_collations: Vec<Collation>,
 ) -> Result<(AggregateCall, DataType)> {
     let params = aggregate_params(params)?;
+    aggregate_call_with_params_and_order(
+        registry,
+        name,
+        params,
+        distinct,
+        args,
+        filter,
+        arg_collations,
+        Vec::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn aggregate_call_with_params_and_order(
+    registry: &FunctionRegistry,
+    name: &str,
+    params: Vec<AggregateParam>,
+    distinct: bool,
+    args: Vec<Bound>,
+    filter: Option<Bound>,
+    arg_collations: Vec<Collation>,
+    order_by: Vec<SortKey>,
+) -> Result<(AggregateCall, DataType)> {
     let (name, modifier_distinct, modifier_if) = coordinator_functions::aggregate_modifiers(name);
     let mut args = args;
     let mut arg_collations = arg_collations;
@@ -506,6 +869,7 @@ pub(crate) fn aggregate_call(
         && !distinct
         && filter.is_none()
         && params.is_empty()
+        && order_by.is_empty()
         && args.len() == 1
         && !args[0].ty.holds_null()
         && let Some((value, condition)) = conditional_sum_argument(&args[0])
@@ -518,6 +882,7 @@ pub(crate) fn aggregate_call(
     // as its component columns. A tuple containing NULL is itself still non-NULL.
     if name.eq_ignore_ascii_case("uniqExact")
         && !distinct
+        && order_by.is_empty()
         && let [arg] = args.as_slice()
         && let DataType::Tuple(tuple) = &arg.ty
         && !tuple.elements.is_empty()
@@ -565,6 +930,7 @@ pub(crate) fn aggregate_call(
         arg_types,
         filter,
         arg_collations,
+        order_by,
     };
     Ok((call, ty))
 }
@@ -633,9 +999,10 @@ pub(crate) fn bind_sort_key(
     ctx: &mut PlanCtx,
     term: &OrderingTerm,
 ) -> Result<SortKey> {
+    let collation = crate::bind::scope::expr_collation(scope, &term.expr)?;
     let key = bind_typed(scope, ctx, &term.expr)?;
     // The `ORDER BY` of a call keeps a tuple term whole, as the engine keeps a window's.
-    term_sort_key(term, key.expr, key.ty, Collation::Binary, false)
+    term_sort_key(term, key.expr, key.ty, collation, false)
 }
 
 /**
@@ -788,6 +1155,13 @@ pub(crate) fn check_sort_type(ty: &DataType) -> Result<()> {
 fn bind_expr_normal(scope: &Scope, ctx: &mut PlanCtx, e: &Expr) -> Result<Bound> {
     let out = match e {
         Expr::Literal(lit) => bind_literal(scope, lit),
+        Expr::Param(param) => bind_param(ctx, param)?,
+        Expr::Default => {
+            return Err(Error::new(
+                ErrorCode::SyntaxError,
+                "DEFAULT is only allowed inside INSERT ... VALUES",
+            ));
+        }
 
         // A NATURAL/USING coalesced column resolves to `COALESCE(left, right)` (one
         // value, unambiguous); every other column to its single register. Routed through
@@ -795,21 +1169,29 @@ fn bind_expr_normal(scope: &Scope, ctx: &mut PlanCtx, e: &Expr) -> Result<Bound>
         // column reference in an expression (a qualified reference names one side and is
         // never coalesced).
         Expr::Column {
-            schema: _,
+            schema,
             table,
             name,
-        } => {
-            match scope.try_resolve_column_typed(table.as_deref(), name) {
-                Ok(Some(bound)) => bound,
-                // A name that is no column but the `Nested` structure of `Array` columns
-                // `name.element` reads as the structure.
-                Ok(None) => match bind_nested_group(scope, ctx, table.as_deref(), name)? {
-                    Some(bound) => bound,
-                    None => return Err(scope.unknown_column(name)),
-                },
-                Err(e) => return Err(e),
+        } => match scope.try_resolve_column_typed(table.as_deref(), name) {
+            Ok(Some(bound)) => bound,
+            Ok(None) => {
+                if schema.is_none()
+                    && let Some(bound) = ctx.resolve_udtf_param(table.as_deref(), name)
+                {
+                    record_udtf_param_correlation(scope, &bound.expr);
+                    bound
+                } else if schema.is_none()
+                    && let Some(bound) = ctx.resolve_bare_param(table.as_deref(), name)
+                {
+                    bound
+                } else if let Some(bound) = bind_nested_group(scope, ctx, table.as_deref(), name)? {
+                    bound
+                } else {
+                    return Err(scope.unknown_column(name));
+                }
             }
-        }
+            Err(e) => return Err(e),
+        },
 
         Expr::Unary { op, expr } => bind_unary(scope, ctx, *op, expr)?,
         Expr::Binary { op, left, right } => bind_binary(scope, ctx, *op, left, right)?,
@@ -893,9 +1275,24 @@ fn bind_expr_normal(scope: &Scope, ctx: &mut PlanCtx, e: &Expr) -> Result<Bound>
             params,
             distinct,
             args,
+            order_by,
+            within_group,
+            null_treatment,
             filter,
             over,
-        } => bind_function(scope, ctx, name, params, *distinct, args, filter, over)?,
+        } => bind_function(
+            scope,
+            ctx,
+            name,
+            params,
+            *distinct,
+            args,
+            order_by,
+            *within_group,
+            *null_treatment,
+            filter,
+            over,
+        )?,
     };
     Ok(out)
 }
@@ -919,6 +1316,30 @@ fn bind_literal(scope: &Scope, lit: &Literal) -> Bound {
     };
     scope.note_nondeterministic();
     Bound::new(EvalExpr::Now(kind), lit.data_type())
+}
+
+/**
+ * Resolve a bind parameter placeholder into a known constant [`EvalExpr::Literal`].
+ *
+ * Binding directly to a typed literal preserves constant folding, primary-key range
+ * pruning, `LIMIT`/`OFFSET` Top-N optimization, and full immunity to SQL injection.
+ *
+ * # Errors
+ *
+ * - `UNKNOWN_QUERY_PARAMETER` - the positional or named placeholder has no binding.
+ * - `UNKNOWN_TYPE` / `INVALID_TYPE_DEFINITION` - a `{name:Type}` annotation names an
+ *   unknown or malformed type.
+ * - `CANNOT_CONVERT_TYPE` or a text-parse error - the bound value cannot be coerced to
+ *   the `{name:Type}` or `PREPARE` declared type.
+ */
+fn bind_param(ctx: &PlanCtx, param: &QueryParam) -> Result<Bound> {
+    let (value, ty) = match param {
+        QueryParam::Positional(index) => ctx.params.resolve_positional(*index)?,
+        QueryParam::Named { name, type_name } => {
+            ctx.params.resolve_named(name, type_name.as_deref())?
+        }
+    };
+    Ok(Bound::known(value, ty))
 }
 
 /**
@@ -983,6 +1404,7 @@ fn subquery_column_type(ctx: &PlanCtx, id: usize) -> Result<DataType> {
  * * `ILLEGAL_TYPE_OF_ARGUMENT`, ... - the function does not take its argument types.
  * * A window call the window binder rejects, or an argument that does not bind.
  */
+#[allow(clippy::too_many_arguments)]
 fn bind_function(
     scope: &Scope,
     ctx: &mut PlanCtx,
@@ -990,10 +1412,35 @@ fn bind_function(
     params: &[Literal],
     distinct: bool,
     args: &FunctionArgs,
+    order_by: &[OrderingTerm],
+    within_group: bool,
+    null_treatment: Option<coordinator_sql::NullTreatment>,
     filter: &Option<Box<Expr>>,
     over: &Option<OverClause>,
 ) -> Result<Bound> {
+    if name.eq_ignore_ascii_case("grouping") {
+        return Err(Error::new(
+            ErrorCode::FunctionMisuse,
+            "GROUPING() requires a GROUP BY clause",
+        ));
+    }
+    if !order_by.is_empty() || within_group {
+        return Err(Error::new(
+            ErrorCode::FunctionMisuse,
+            format!(
+                "ORDER BY / WITHIN GROUP is only supported on aggregate functions, not {name}()"
+            ),
+        ));
+    }
     let over_some = over.is_some();
+    if null_treatment.is_some() && !over_some {
+        return Err(Error::new(
+            ErrorCode::FunctionMisuse,
+            format!(
+                "IGNORE/RESPECT NULLS is only supported on window navigation functions, not {name}()"
+            ),
+        ));
+    }
     let lname = canonical_function_name(name)
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
@@ -1001,7 +1448,9 @@ fn bind_function(
         return Ok(bound);
     }
     let catalog = ctx.catalog;
-    if let Some(udf) = catalog.user_function(name)? {
+    if let Some(udf) = catalog.user_function(name)?
+        && !(over.is_some() && udf.is_aggregate())
+    {
         return crate::bind::user_function::bind_user_function(
             scope, ctx, udf, params, distinct, args, filter, over,
         );
@@ -1011,7 +1460,17 @@ fn bind_function(
         // WindowFuncKind (aggregate, ranking, offset, or value function), resolves the
         // PARTITION BY / ORDER BY / frame from the OVER clause, and collects a WindowFunc
         // that resolves to the column the Window operator appends.
-        return bind_window_function(scope, ctx, name, params, distinct, args, filter, over);
+        return bind_window_function(
+            scope,
+            ctx,
+            name,
+            params,
+            distinct,
+            args,
+            null_treatment,
+            filter,
+            over,
+        );
     }
     if !params.is_empty() && !function_is_aggregate(ctx.registry, name, args, false) {
         return Err(Error::new(
@@ -1081,6 +1540,17 @@ pub(crate) fn call_function(
     collation: Collation,
 ) -> Result<Bound> {
     let func = ctx.registry.resolve_scalar(name, args.len())?;
+    if is_u64_sequence_call(ctx, name, &args) {
+        let types = arg_types(&args);
+        let (seq_func, bound) = coordinator_functions::bind_sequence_u64(name, &types)?;
+        scope.note_nondeterministic();
+        let expr = EvalExpr::Func {
+            func: seq_func,
+            kernel: bound.kernel,
+            args: exprs(args),
+        };
+        return Ok(Bound::with_constness(expr, bound.return_type, false));
+    }
     // A conversion function's source is its first argument (`CAST(x, 'T')`,
     // `checked_cast(x, 'T')`).
     let from = args.first().map(|a| a.ty.clone());
@@ -1093,6 +1563,40 @@ pub(crate) fn call_function(
         Some(from) => check_states(ctx.registry, &from, bound),
         None => Ok(bound),
     }
+}
+
+/** Whether a `nextval`/`currval`/`setval` call names a constant `UInt64` sequence in `ctx.catalog`. */
+fn is_u64_sequence_call(ctx: &PlanCtx, name: &str, args: &[Bound]) -> bool {
+    if !(name.eq_ignore_ascii_case("nextval")
+        || name.eq_ignore_ascii_case("currval")
+        || name.eq_ignore_ascii_case("setval"))
+    {
+        return false;
+    }
+    let Some(raw) = args
+        .first()
+        .and_then(|a| a.value.as_ref())
+        .and_then(|v| v.as_bytes())
+        .and_then(|b| std::str::from_utf8(b).ok())
+    else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let qn = coordinator_sql::parse_qualified_name_text(trimmed)
+        .unwrap_or_else(|_| coordinator_sql::QualifiedName::bare(trimmed));
+    let def = match qn.schema {
+        Some(schema) => ctx
+            .catalog
+            .db_of_schema(&schema)
+            .ok()
+            .flatten()
+            .and_then(|db| ctx.catalog.sequence_in(db, &qn.name).ok().flatten()),
+        None => ctx.catalog.sequence(&qn.name).ok().flatten(),
+    };
+    def.is_some_and(|seq| seq.data_type == DataType::UInt64)
 }
 
 /**
@@ -1271,7 +1775,10 @@ fn try_special_form(
             if items.len() != 2 {
                 return Err(wrong_args("nullif"));
             }
-            let collation = Collation::Binary;
+            let collation = crate::bind::scope::combine_collations(
+                crate::bind::scope::expr_collation(scope, &items[0])?,
+                crate::bind::scope::expr_collation(scope, &items[1])?,
+            )?;
             let left = bind_typed(scope, ctx, &items[0])?;
             let right = bind_typed(scope, ctx, &items[1])?;
             bind_nullif(collation, left, right)?
@@ -1403,6 +1910,36 @@ pub fn function_is_aggregate(
         }
         FunctionArgs::Empty => reg.is_aggregate(name),
         FunctionArgs::List(_) => reg.is_aggregate(name),
+    }
+}
+
+/**
+ * Like [`function_is_aggregate`], additionally recognizing SQL user-defined aggregate
+ * functions (UDAFs) stored in `catalog`.
+ */
+pub(crate) fn function_is_aggregate_in_catalog(
+    reg: &FunctionRegistry,
+    catalog: &dyn coordinator_catalog::Catalog,
+    name: &str,
+    args: &FunctionArgs,
+    over_some: bool,
+) -> bool {
+    function_is_aggregate(reg, name, args, over_some)
+        || (!over_some
+            && !matches!(args, FunctionArgs::Star)
+            && crate::bind::user_function::is_user_aggregate(catalog, name))
+}
+
+/** Record any outer column references carried inside a LATERAL UDTF parameter expression. */
+fn record_udtf_param_correlation(scope: &Scope, expr: &EvalExpr) {
+    let refs = coordinator_expr::column_refs(expr);
+    if !refs.is_empty() {
+        if let Some(flag) = scope.saw_correlated {
+            flag.set(true);
+        }
+        if let Some(cols) = scope.correlated_cols {
+            cols.borrow_mut().extend(refs);
+        }
     }
 }
 

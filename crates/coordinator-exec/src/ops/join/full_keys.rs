@@ -195,7 +195,7 @@ impl BlockCursor for FullKeys<'_> {
                     while rows < capacity && self.right_pos < self.right_rows.len() {
                         let key = self.right_rows[self.right_pos];
                         self.right_pos += 1;
-                        if self.right_pos % ROWS == 0 {
+                        if self.right_pos.is_multiple_of(ROWS) {
                             rt.check_deadline()?;
                         }
                         if !self.matched.contains_unsigned(key) {

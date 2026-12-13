@@ -11,37 +11,45 @@ use crate::errors::Errors;
 use crate::formats::Formats;
 use crate::functions::Functions;
 use crate::mutations::Mutations;
+use crate::mv_refreshes::MaterializedViewRefreshes;
 use crate::nodes::Nodes;
 use crate::parts::Parts;
+use crate::procedures::Procedures;
 use crate::processes::Processes;
 use crate::replication_status::ReplicationStatus;
+use crate::sequences::Sequences;
 use crate::storage_policies::StoragePolicies;
 use crate::table::SystemTable;
 use crate::table_functions::TableFunctions;
 use crate::tables::Tables;
 use crate::transactions::Transactions;
+use crate::triggers::Triggers;
 
 /** The name of the `system` database. Names in the engine are case-sensitive, so it matches only in lower case. */
 pub const DATABASE: &str = "system";
 
 /** Every system table, by name (bytes), the order `system.table_catalog` lists them in. */
-static TABLES: [&dyn SystemTable; 16] = [
+static TABLES: [&dyn SystemTable; 20] = [
     &Connections,
     &Columns,
     &Formats,
     &Parts,
     &Databases,
     &Errors,
+    &MaterializedViewRefreshes,
     &Nodes,
     &StoragePolicies,
+    &Procedures,
     &ReplicationStatus,
     &Processes,
+    &Sequences,
     &TableFunctions,
     &Functions,
     &Disks,
     &Tables,
     &Mutations,
     &Transactions,
+    &Triggers,
 ];
 
 /**

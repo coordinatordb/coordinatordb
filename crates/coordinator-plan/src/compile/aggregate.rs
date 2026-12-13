@@ -19,22 +19,30 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use coordinator_expr::{AggregateCall, EvalExpr};
 use coordinator_functions::FunctionRegistry;
 use coordinator_sql::{
-    Expr, FrameBound as AstFrameBound, FunctionArgs, InRhs, OrderingTerm, OverClause, ResultColumn,
-    WindowSpec,
+    Expr, FrameBound as AstFrameBound, FunctionArgs, GroupByModifiers, GroupingElement, InRhs,
+    OrderingTerm, OverClause, ResultColumn, StarModifiers, WindowSpec,
 };
-use coordinator_types::{Collation, DataType, Error, ErrorCode, Result};
+use coordinator_types::{CastMode, Caster, DataType, Error, ErrorCode, Result};
 
 use crate::bind::{
-    Bound, Grouping, Scope, Windowing, bind_condition, bind_typed, function_is_aggregate,
-    ordinal_literal,
+    Bound, Grouping, Scope, Windowing, bind_condition, bind_typed,
+    function_is_aggregate_in_catalog, ordinal_literal,
 };
 use crate::colname::output_column_name;
-use crate::plan::{Aggregate, PlanNode, Window, WindowFunc};
+use crate::plan::{Aggregate, GroupingSet, PlanNode, Window, WindowFunc};
 use crate::plan_ctx::PlanCtx;
+
+/**
+ * Maximum number of expanded grouping sets permitted in a single `GROUP BY` clause
+ * (`GROUPING SETS`, `ROLLUP`, `CUBE`, and `WITH TOTALS`). Expanding past this bound
+ * fails with [`ErrorCode::TooManyGroupingSets`].
+ */
+pub const MAX_GROUPING_SETS: usize = 64;
 
 /**
  * The output layer of a SELECT core, minus the DISTINCT/ORDER BY/LIMIT the
@@ -82,6 +90,12 @@ pub struct Compiled {
      * hidden expression.
      */
     pub order_pre: Option<Vec<OrderResolved>>,
+    /** Bound post-window `QUALIFY` predicate, if any. */
+    pub qualify: Option<EvalExpr>,
+    /** For an aggregate query, pre-resolved `DISTINCT ON` expressions. */
+    pub distinct_on_pre: Option<Vec<OrderResolved>>,
+    /** For an aggregate query, pre-resolved `LIMIT ... BY` expressions. */
+    pub limit_by_pre: Option<Vec<OrderResolved>>,
     /** The pre-expansion window width and provisional result registers to relocate at assembly. */
     pub window_results: Option<(usize, Vec<usize>)>,
 }
@@ -141,20 +155,117 @@ pub(crate) fn match_output_column(
         name,
         ..
     } = &term.expr
+        && let Some(idx) = names.iter().position(|n| n.eq_ignore_ascii_case(name))
     {
-        if let Some(idx) = names.iter().position(|n| n.eq_ignore_ascii_case(name)) {
-            return Ok(Some(idx));
-        }
+        return Ok(Some(idx));
     }
     // 3. A structural match to one of the result-column source expressions.
     for (idx, ast) in result_asts.iter().enumerate() {
-        if let Some(a) = ast {
-            if a == &term.expr {
-                return Ok(Some(idx));
-            }
+        if let Some(a) = ast
+            && a == &term.expr
+        {
+            return Ok(Some(idx));
         }
     }
     Ok(None)
+}
+
+/**
+ * Try to match an expression (such as a `DISTINCT ON` or `LIMIT BY` key) to an existing
+ * output column by bare alias/name or structural AST equality, without treating integer
+ * literals as ordinals.
+ */
+pub(crate) fn match_output_expr(
+    expr: &Expr,
+    result_asts: &[Option<Expr>],
+    names: &[String],
+) -> Option<usize> {
+    if let Expr::Column {
+        schema: None,
+        table: None,
+        name,
+        ..
+    } = expr
+        && let Some(idx) = names.iter().position(|n| n.eq_ignore_ascii_case(name))
+    {
+        return Some(idx);
+    }
+    for (idx, ast) in result_asts.iter().enumerate() {
+        if let Some(a) = ast
+            && a == expr
+        {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+/** Validate `EXCLUDE (...)` and `REPLACE (...)` modifiers against the expanded star names. */
+pub(crate) fn validate_star_modifiers(
+    col_names: &[String],
+    modifiers: &StarModifiers,
+) -> Result<()> {
+    if modifiers.is_empty() {
+        return Ok(());
+    }
+    for (i, name) in modifiers.exclude.iter().enumerate() {
+        if modifiers.exclude[..i]
+            .iter()
+            .any(|prev| prev.eq_ignore_ascii_case(name))
+        {
+            return Err(Error::new(
+                ErrorCode::DuplicateColumn,
+                format!("duplicate column '{name}' in EXCLUDE"),
+            ));
+        }
+        if !col_names.iter().any(|c| c.eq_ignore_ascii_case(name)) {
+            return Err(Error::new(
+                ErrorCode::UnknownColumn,
+                format!("unknown column '{name}' in EXCLUDE"),
+            ));
+        }
+    }
+    for (i, (_, target)) in modifiers.replace.iter().enumerate() {
+        if modifiers.replace[..i]
+            .iter()
+            .any(|(_, prev)| prev.eq_ignore_ascii_case(target))
+        {
+            return Err(Error::new(
+                ErrorCode::DuplicateColumn,
+                format!("duplicate column '{target}' in REPLACE"),
+            ));
+        }
+        if !col_names.iter().any(|c| c.eq_ignore_ascii_case(target)) {
+            return Err(Error::new(
+                ErrorCode::UnknownColumn,
+                format!("unknown column '{target}' in REPLACE"),
+            ));
+        }
+        if modifiers
+            .exclude
+            .iter()
+            .any(|ex| ex.eq_ignore_ascii_case(target))
+        {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                format!("column '{target}' cannot appear in both EXCLUDE and REPLACE"),
+            ));
+        }
+    }
+    if !col_names.is_empty()
+        && col_names.iter().all(|c| {
+            modifiers
+                .exclude
+                .iter()
+                .any(|ex| ex.eq_ignore_ascii_case(c))
+        })
+    {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            "SELECT * EXCLUDE removed all columns",
+        ));
+    }
+    Ok(())
 }
 
 /** Bind a SELECT projection, collecting aggregates when GROUP BY, HAVING or an aggregate call requires them. Ungrouped columns return NOT_AN_AGGREGATE.
@@ -174,13 +285,13 @@ pub(crate) fn match_output_column(
  *
  * let ast = parse("SELECT count(*) AS n")?;
  * let Statement::Select(sel) = &ast.statements[0] else { unreachable!() };
- * let SelectBody::Select(SelectCore::Query { columns, group_by, having, order_by, .. }) = &sel.body
+ * let SelectBody::Select(SelectCore::Query { columns, group_by, group_by_modifiers, having, qualify, order_by, .. }) = &sel.body
  * else {
  *     unreachable!()
  * };
  *
  * let out = compile_result(
- *     &mut ctx, &Scope::empty(), columns, group_by, having, order_by, PlanNode::SingleRow,
+ *     &mut ctx, &Scope::empty(), columns, group_by, *group_by_modifiers, having, qualify, &[], &[], order_by, PlanNode::SingleRow,
  * )?;
  * assert!(out.is_agg);
  * assert_eq!(out.names, ["n"]);
@@ -189,34 +300,61 @@ pub(crate) fn match_output_column(
  * # }
  * ```
  */
+#[allow(clippy::too_many_arguments)]
 pub fn compile_result(
     ctx: &mut PlanCtx,
     scope: &Scope,
     columns: &[ResultColumn],
-    group_by: &[Expr],
+    group_by: &[GroupingElement],
+    group_by_modifiers: GroupByModifiers,
     having: &Option<Expr>,
+    qualify: &Option<Expr>,
+    distinct_on: &[Expr],
+    limit_by: &[Expr],
     order_by: &[OrderingTerm],
     input: PlanNode,
 ) -> Result<Compiled> {
     let named: &[(String, WindowSpec)] = scope.windowing.map_or(&[], |w| w.named);
     let is_agg = !group_by.is_empty()
         || having.is_some()
-        || columns_contain_aggregate(ctx.registry, columns, named)
+        || columns_contain_aggregate(ctx.registry, ctx.catalog, columns, named)
+        || qualify
+            .as_ref()
+            .is_some_and(|q| expr_contains_aggregate(ctx.registry, ctx.catalog, q, named))
+        || distinct_on
+            .iter()
+            .any(|e| expr_contains_aggregate(ctx.registry, ctx.catalog, e, named))
+        || limit_by
+            .iter()
+            .any(|e| expr_contains_aggregate(ctx.registry, ctx.catalog, e, named))
         || order_by
             .iter()
-            .any(|term| expr_contains_aggregate(ctx.registry, &term.expr, named));
+            .any(|term| expr_contains_aggregate(ctx.registry, ctx.catalog, &term.expr, named));
     if is_agg {
-        compile_aggregate(ctx, scope, columns, group_by, having, order_by, input)
+        compile_aggregate(
+            ctx,
+            scope,
+            columns,
+            group_by,
+            group_by_modifiers,
+            having,
+            qualify,
+            distinct_on,
+            limit_by,
+            order_by,
+            input,
+        )
     } else {
-        // A plain query resolves ORDER BY later against the FROM scope (the projection is
-        // bound over that row), so nothing to pre-resolve here.
-        compile_projection(ctx, scope, columns, input)
+        // A plain query resolves ORDER BY, DISTINCT ON, and LIMIT BY later against the FROM
+        // scope; bind QUALIFY right here under `scope` so its window calls are collected.
+        compile_projection(ctx, scope, columns, qualify, input)
     }
 }
 
 /**
  * The plain (non-aggregate) projection: bind each result column against the FROM
- * scope, expanding `*` / `table.*` in place.
+ * scope, expanding `*` / `table.*` (with optional `EXCLUDE`/`REPLACE`) in place, and
+ * binding any `QUALIFY` predicate in the same windowing scope.
  *
  * # Errors
  *
@@ -226,6 +364,7 @@ fn compile_projection(
     ctx: &mut PlanCtx,
     scope: &Scope,
     columns: &[ResultColumn],
+    qualify: &Option<Expr>,
     input: PlanNode,
 ) -> Result<Compiled> {
     let mut out = OutputColumns::default();
@@ -252,8 +391,10 @@ fn compile_projection(
                     expr.clone(),
                 );
             }
-            ResultColumn::Star => expand_star_into(scope, None, &mut out)?,
-            ResultColumn::TableStar(t) => expand_star_into(scope, Some(t), &mut out)?,
+            ResultColumn::Star(mods) => expand_star_into(ctx, scope, None, mods, &mut out)?,
+            ResultColumn::TableStar(t, mods) => {
+                expand_star_into(ctx, scope, Some(t), mods, &mut out)?
+            }
         }
     }
     let OutputColumns {
@@ -262,6 +403,13 @@ fn compile_projection(
         types,
         result_asts,
     } = out;
+    let bound_qualify = match qualify {
+        Some(q) => {
+            let resolved = resolve_output_aliases(q, scope, &names, &result_asts)?;
+            Some(bind_condition(scope, ctx, &resolved, "QUALIFY")?)
+        }
+        None => None,
+    };
     Ok(Compiled {
         input,
         projections,
@@ -270,6 +418,9 @@ fn compile_projection(
         result_asts,
         is_agg: false,
         order_pre: None,
+        qualify: bound_qualify,
+        distinct_on_pre: None,
+        limit_by_pre: None,
         window_results: None,
     })
 }
@@ -309,10 +460,45 @@ impl OutputColumns {
  * * `UNKNOWN_TABLE` `Unknown table t` - `table` names no source in scope.
  * * `SYNTAX_ERROR` `no tables specified` - `*` is used with no FROM sources.
  */
-fn expand_star_into(scope: &Scope, table: Option<&str>, out: &mut OutputColumns) -> Result<()> {
-    for (bound, name) in scope.expand_star_typed(table)? {
-        let source = star_source_ast(&name);
-        out.push(bound.expr, bound.ty, name, source);
+fn expand_star_into(
+    ctx: &mut PlanCtx,
+    scope: &Scope,
+    table: Option<&str>,
+    modifiers: &StarModifiers,
+    out: &mut OutputColumns,
+) -> Result<()> {
+    let expanded = scope.expand_star_typed(table)?;
+    let col_names: Vec<String> = expanded.iter().map(|(_, n)| n.clone()).collect();
+    validate_star_modifiers(&col_names, modifiers)?;
+    for (bound, name) in expanded {
+        if modifiers
+            .exclude
+            .iter()
+            .any(|ex| ex.eq_ignore_ascii_case(&name))
+        {
+            continue;
+        }
+        if let Some((rep_expr, _)) = modifiers
+            .replace
+            .iter()
+            .find(|(_, target)| target.eq_ignore_ascii_case(&name))
+        {
+            let resolved = resolve_output_aliases(
+                rep_expr,
+                scope,
+                scope
+                    .windowing
+                    .map_or(&[], |windowing| windowing.output_names),
+                scope
+                    .windowing
+                    .map_or(&[], |windowing| windowing.output_asts),
+            )?;
+            let rep_bound = bind_typed(scope, ctx, &resolved)?;
+            out.push(rep_bound.expr, rep_bound.ty, name, rep_expr.clone());
+        } else {
+            let source = star_source_ast(&name);
+            out.push(bound.expr, bound.ty, name, source);
+        }
     }
     Ok(())
 }
@@ -366,9 +552,11 @@ pub(crate) fn output_columns(
                 );
                 result_asts.push(Some(expr.clone()));
             }
-            ResultColumn::Star => push_star_columns(scope, None, &mut names, &mut result_asts)?,
-            ResultColumn::TableStar(t) => {
-                push_star_columns(scope, Some(t), &mut names, &mut result_asts)?
+            ResultColumn::Star(mods) => {
+                push_star_columns(scope, None, mods, &mut names, &mut result_asts)?
+            }
+            ResultColumn::TableStar(t, mods) => {
+                push_star_columns(scope, Some(t), mods, &mut names, &mut result_asts)?
             }
         }
     }
@@ -397,12 +585,32 @@ pub(crate) fn resolve_output_aliases(
 fn push_star_columns(
     scope: &Scope,
     table: Option<&str>,
+    modifiers: &StarModifiers,
     names: &mut Vec<String>,
     result_asts: &mut Vec<Option<Expr>>,
 ) -> Result<()> {
-    for (_reg, name) in scope.expand_star(table)? {
-        result_asts.push(Some(star_source_ast(&name)));
-        names.push(name);
+    let expanded = scope.expand_star(table)?;
+    let col_names: Vec<String> = expanded.iter().map(|(_, n)| n.clone()).collect();
+    validate_star_modifiers(&col_names, modifiers)?;
+    for (_reg, name) in expanded {
+        if modifiers
+            .exclude
+            .iter()
+            .any(|ex| ex.eq_ignore_ascii_case(&name))
+        {
+            continue;
+        }
+        if let Some((rep_expr, _)) = modifiers
+            .replace
+            .iter()
+            .find(|(_, target)| target.eq_ignore_ascii_case(&name))
+        {
+            result_asts.push(Some(rep_expr.clone()));
+            names.push(name);
+        } else {
+            result_asts.push(Some(star_source_ast(&name)));
+            names.push(name);
+        }
     }
     Ok(())
 }
@@ -459,12 +667,10 @@ fn resolve_group_key<'a>(
         name,
         ..
     } = key
+        && key_scope.try_resolve_column(None, name)?.is_none()
+        && let Some(idx) = out_names.iter().position(|n| n.eq_ignore_ascii_case(name))
     {
-        if key_scope.try_resolve_column(None, name)?.is_none() {
-            if let Some(idx) = out_names.iter().position(|n| n.eq_ignore_ascii_case(name)) {
-                return output_source(out_asts, idx);
-            }
-        }
+        return output_source(out_asts, idx);
     }
     // 3. An ordinary expression, an input column, or a non-integer constant binds as-is.
     Ok(key)
@@ -538,15 +744,15 @@ fn resolve_having_aliases(
             name,
             ..
         } => {
-            if key_scope.try_resolve_column(None, name)?.is_none() {
-                if let Some(idx) = out_names.iter().position(|n| n.eq_ignore_ascii_case(name)) {
-                    return Ok(output_source(out_asts, idx)?.clone());
-                }
+            if key_scope.try_resolve_column(None, name)?.is_none()
+                && let Some(idx) = out_names.iter().position(|n| n.eq_ignore_ascii_case(name))
+            {
+                return Ok(output_source(out_asts, idx)?.clone());
             }
             Ok(expr.clone())
         }
         // A qualified column and the leaves carry no rewritable child.
-        Expr::Column { .. } | Expr::Literal(_) => Ok(expr.clone()),
+        Expr::Column { .. } | Expr::Literal(_) | Expr::Param(_) | Expr::Default => Ok(expr.clone()),
         // Subquery boundaries: names inside resolve against the subquery's own scope, not the
         // outer SELECT-list aliases — clone without descending.
         Expr::Exists { .. } | Expr::Subquery(_) | Expr::Lambda { .. } => Ok(expr.clone()),
@@ -648,6 +854,9 @@ fn resolve_having_aliases(
             params,
             distinct,
             args,
+            order_by,
+            within_group,
+            null_treatment,
             filter,
             over,
         } => {
@@ -658,12 +867,27 @@ fn resolve_having_aliases(
                 FunctionArgs::Star => FunctionArgs::Star,
                 FunctionArgs::Empty => FunctionArgs::Empty,
             };
+            let order_by = order_by
+                .iter()
+                .map(|term| {
+                    Ok(OrderingTerm {
+                        expr: resolve_having_aliases(&term.expr, key_scope, out_names, out_asts)?,
+                        order: term.order,
+                        nulls: term.nulls,
+                        locale: term.locale.clone(),
+                        with_fill: None,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
             let filter = rewrite_child_opt(filter, key_scope, out_names, out_asts)?;
             Ok(Expr::Function {
                 name: name.clone(),
                 params: params.clone(),
                 distinct: *distinct,
                 args,
+                order_by,
+                within_group: *within_group,
+                null_treatment: *null_treatment,
                 filter,
                 // A window function is invalid in HAVING and errors regardless of its OVER
                 // spec's contents, so the spec is cloned untouched (no alias resolution inside a
@@ -771,13 +995,159 @@ fn ordinal_suffix(n: usize) -> &'static str {
     }
 }
 
+/**
+ * Expand `GROUP BY` elements (`GROUPING SETS`, `ROLLUP`, `CUBE`, `()`, plain keys) and
+ * `WITH ROLLUP` / `WITH CUBE` / `WITH TOTALS` modifiers into concrete grouping sets.
+ *
+ * # Returns
+ *
+ * `(sets, totals_set_id)` where `sets` is non-empty and every entry is one grouping set's
+ * raw AST key list. `totals_set_id` is `Some(idx)` when `WITH TOTALS` is active.
+ *
+ * # Errors
+ *
+ * * `TOO_MANY_GROUPING_SETS` - the expansion produces more than [`MAX_GROUPING_SETS`] sets.
+ * * `INVALID_DEFINITION` - `WITH ROLLUP` / `WITH CUBE` is combined with explicit
+ *   `ROLLUP(...)` / `CUBE(...)` / `GROUPING SETS(...)`.
+ */
+fn expand_grouping_elements(
+    elements: &[GroupingElement],
+    modifiers: GroupByModifiers,
+) -> Result<(Vec<Vec<Expr>>, Option<usize>)> {
+    let mut sets = if modifiers.with_rollup || modifiers.with_cube {
+        let mut items = Vec::with_capacity(elements.len());
+        for elem in elements {
+            match elem {
+                GroupingElement::Expr(expr) => items.push(vec![expr.clone()]),
+                _ => {
+                    return Err(Error::new(
+                        ErrorCode::InvalidDefinition,
+                        "cannot combine WITH ROLLUP / WITH CUBE with ROLLUP, CUBE, or GROUPING SETS",
+                    ));
+                }
+            }
+        }
+        if modifiers.with_rollup {
+            expand_rollup(&items)?
+        } else {
+            expand_cube(&items)?
+        }
+    } else {
+        let mut sets = vec![Vec::new()];
+        for elem in elements {
+            let elem_sets = expand_element(elem)?;
+            sets = cartesian_sets(sets, elem_sets)?;
+        }
+        sets
+    };
+
+    let totals_set_id = if modifiers.with_totals {
+        if sets.last().is_some_and(Vec::is_empty) {
+            Some(sets.len() - 1)
+        } else {
+            check_grouping_set_limit(sets.len().saturating_add(1))?;
+            sets.push(Vec::new());
+            Some(sets.len() - 1)
+        }
+    } else {
+        None
+    };
+
+    Ok((sets, totals_set_id))
+}
+
+fn check_grouping_set_limit(count: usize) -> Result<()> {
+    if count > MAX_GROUPING_SETS {
+        return Err(Error::new(
+            ErrorCode::TooManyGroupingSets,
+            format!(
+                "GROUP BY expands to {count} grouping sets, exceeding the limit of {MAX_GROUPING_SETS}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn expand_element(elem: &GroupingElement) -> Result<Vec<Vec<Expr>>> {
+    match elem {
+        GroupingElement::Expr(expr) => Ok(vec![vec![expr.clone()]]),
+        GroupingElement::Set(exprs) => Ok(vec![exprs.clone()]),
+        GroupingElement::Rollup(items) => expand_rollup(items),
+        GroupingElement::Cube(items) => expand_cube(items),
+        GroupingElement::GroupingSets(children) => {
+            let mut out = Vec::new();
+            for child in children {
+                let expanded = expand_element(child)?;
+                check_grouping_set_limit(out.len().saturating_add(expanded.len()))?;
+                out.extend(expanded);
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn expand_rollup(items: &[Vec<Expr>]) -> Result<Vec<Vec<Expr>>> {
+    let count = items.len().saturating_add(1);
+    check_grouping_set_limit(count)?;
+    let mut out = Vec::with_capacity(count);
+    for prefix_len in (0..=items.len()).rev() {
+        let mut set = Vec::new();
+        for item in &items[..prefix_len] {
+            set.extend(item.iter().cloned());
+        }
+        out.push(set);
+    }
+    Ok(out)
+}
+
+fn expand_cube(items: &[Vec<Expr>]) -> Result<Vec<Vec<Expr>>> {
+    let n = items.len();
+    let count = if n >= usize::BITS as usize {
+        usize::MAX
+    } else {
+        1usize << n
+    };
+    check_grouping_set_limit(count)?;
+    let mut out = Vec::with_capacity(count);
+    for mask in (0..count).rev() {
+        let mut set = Vec::new();
+        for (i, item) in items.iter().enumerate() {
+            if (mask & (1usize << (n - 1 - i))) != 0 {
+                set.extend(item.iter().cloned());
+            }
+        }
+        out.push(set);
+    }
+    Ok(out)
+}
+
+fn cartesian_sets(left: Vec<Vec<Expr>>, right: Vec<Vec<Expr>>) -> Result<Vec<Vec<Expr>>> {
+    let total = left.len().saturating_mul(right.len());
+    check_grouping_set_limit(total)?;
+    let mut out = Vec::with_capacity(total);
+    for l in &left {
+        for r in &right {
+            let mut combined = Vec::with_capacity(l.len() + r.len());
+            combined.extend(l.iter().cloned());
+            combined.extend(r.iter().cloned());
+            out.push(combined);
+        }
+    }
+    Ok(out)
+}
+
 /** Bind aggregate output and HAVING, then add any window stage. A trial pass determines the row width used by correlated subqueries; only a changed width requires rebinding.*/
+#[allow(clippy::too_many_arguments)]
 fn compile_aggregate(
     ctx: &mut PlanCtx,
     scope: &Scope,
     columns: &[ResultColumn],
-    group_by: &[Expr],
+    group_by: &[GroupingElement],
+    group_by_modifiers: GroupByModifiers,
     having: &Option<Expr>,
+    qualify: &Option<Expr>,
+    distinct_on: &[Expr],
+    limit_by: &[Expr],
     order_by: &[OrderingTerm],
     input: PlanNode,
 ) -> Result<Compiled> {
@@ -817,44 +1187,138 @@ fn compile_aggregate(
         )?),
         None => None,
     };
+    let qualify_resolved: Option<Expr> = match qualify {
+        Some(q) => Some(resolve_having_aliases(
+            q, &key_scope, &out_names, &out_asts,
+        )?),
+        None => None,
+    };
+
+    let (expanded_sets, totals_set_id) = if group_by.is_empty() {
+        (vec![Vec::new()], None)
+    } else {
+        expand_grouping_elements(group_by, group_by_modifiers)?
+    };
+    let is_multi_set = expanded_sets.len() > 1 || totals_set_id.is_some();
+
     // The RESOLVED group-key expressions (an ordinal/alias replaced by its output column's
     // source expression, every other key unchanged). This — not the raw ordinal/alias AST —
     // is what the grouping context matches projection sub-expressions against
     // (`bind::bind_grouped_node` step 1: `e == key`), so `SELECT a%2 AS p ... GROUP BY 1`
     // has its projected `a%2` recognized as the group key.
-    let mut resolved_keys = Vec::with_capacity(group_by.len());
-    let mut group_by_bound = Vec::with_capacity(group_by.len());
-    let mut key_types = Vec::with_capacity(group_by.len());
-    let mut group_collations = Vec::with_capacity(group_by.len());
+    let mut resolved_keys = Vec::new();
+    let mut group_by_bound = Vec::new();
+    let mut raw_key_types = Vec::new();
+    let mut group_collations = Vec::new();
     let mut col_to_group = HashMap::new();
-    for (i, key) in group_by.iter().enumerate() {
-        // Bind the RESOLVED expression (over the pre-aggregate input row) so grouping, the
-        // operand collation, and the `col_to_group` map are all computed on it — `GROUP BY 1`
-        // groups by the first output column's source, never the constant integer 1.
-        let resolved = resolve_group_key(key, &key_scope, &out_names, &out_asts, i + 1)?;
-        let bound = bind_typed(&key_scope, ctx, resolved)?;
-        group_collations.push(Collation::Binary);
-        if let EvalExpr::Column(r) = &bound.expr {
-            col_to_group.entry(*r).or_insert(i);
+    let mut set_key_indices: Vec<Vec<usize>> = Vec::with_capacity(expanded_sets.len());
+
+    if !is_multi_set {
+        let keys = &expanded_sets[0];
+        for (i, key) in keys.iter().enumerate() {
+            let resolved = resolve_group_key(key, &key_scope, &out_names, &out_asts, i + 1)?;
+            let coll = crate::bind::scope::expr_collation(&key_scope, resolved)?;
+            let bound = bind_typed(&key_scope, ctx, resolved)?;
+            group_collations.push(coll);
+            if let EvalExpr::Column(r) = &bound.expr {
+                col_to_group.entry(*r).or_insert(i);
+            }
+            resolved_keys.push(resolved.clone());
+            raw_key_types.push(bound.ty);
+            group_by_bound.push(bound.expr);
         }
-        resolved_keys.push(resolved.clone());
-        key_types.push(bound.ty);
-        group_by_bound.push(bound.expr);
+    } else {
+        let mut position = 0usize;
+        for set in &expanded_sets {
+            let mut active = Vec::with_capacity(set.len());
+            for key in set {
+                position += 1;
+                let resolved = resolve_group_key(key, &key_scope, &out_names, &out_asts, position)?;
+                let existing = resolved_keys.iter().position(|k| k == resolved);
+                let idx = if let Some(idx) = existing {
+                    idx
+                } else {
+                    let bound = bind_typed(&key_scope, ctx, resolved)?;
+                    if let EvalExpr::Column(r) = &bound.expr
+                        && let Some(&idx) = col_to_group.get(r)
+                    {
+                        idx
+                    } else {
+                        let idx = resolved_keys.len();
+                        let coll = crate::bind::scope::expr_collation(&key_scope, resolved)?;
+                        group_collations.push(coll);
+                        if let EvalExpr::Column(r) = &bound.expr {
+                            col_to_group.entry(*r).or_insert(idx);
+                        }
+                        resolved_keys.push(resolved.clone());
+                        raw_key_types.push(bound.ty);
+                        group_by_bound.push(bound.expr);
+                        idx
+                    }
+                };
+                if !active.contains(&idx) {
+                    active.push(idx);
+                }
+            }
+            active.sort_unstable();
+            set_key_indices.push(active);
+        }
+    }
+
+    // Any grouping key omitted in at least one grouping set may become NULL on rolled-up rows:
+    // promote its post-aggregate type with `make_nullable()` and cast its evaluated key column
+    // so BlockSchema, GroupState, spill encoding, and downstream projections agree on types.
+    let mut key_types = Vec::with_capacity(raw_key_types.len());
+    if is_multi_set {
+        for (i, raw_ty) in raw_key_types.into_iter().enumerate() {
+            let omitted = set_key_indices.iter().any(|active| !active.contains(&i));
+            if omitted {
+                let out_ty = raw_ty.make_nullable();
+                if out_ty != raw_ty {
+                    let caster = Arc::new(Caster::new(&raw_ty, &out_ty, CastMode::Cast)?);
+                    let prev = std::mem::replace(
+                        &mut group_by_bound[i],
+                        EvalExpr::Literal(coordinator_types::Value::Null),
+                    );
+                    group_by_bound[i] = EvalExpr::Cast {
+                        caster,
+                        operand: Box::new(prev),
+                    };
+                }
+                key_types.push(out_ty);
+            } else {
+                key_types.push(raw_ty);
+            }
+        }
+    } else {
+        key_types = raw_key_types;
     }
 
     // A post-aggregate `OVER window-name` resolves against the query's `WINDOW` clause,
     // carried on the FROM-scope's windowing context (built in `compile::select`).
     let named: &[(String, WindowSpec)] = scope.windowing.map_or(&[], |w| w.named);
 
-    let num_keys = group_by.len();
+    let num_keys = resolved_keys.len();
+    let agg_base = num_keys + usize::from(is_multi_set);
+    let grouping_id_reg = is_multi_set.then_some(num_keys);
+    let grouping_sets_slice: &[Vec<usize>] = if is_multi_set { &set_key_indices } else { &[] };
     // Count projection and HAVING aggregates before binding correlated subqueries.
     // ORDER BY and window expressions may widen this provisional output row.
-    let subplan_outer_width =
-        num_keys + count_aggregates(ctx.registry, columns, &having_resolved, named);
+    let subplan_outer_width = agg_base
+        + count_aggregates(
+            ctx.registry,
+            ctx.catalog,
+            columns,
+            &having_resolved,
+            &qualify_resolved,
+            distinct_on,
+            limit_by,
+            named,
+        );
 
-    // PASS 1 (trial): bind the projection + HAVING, collecting aggregates and
+    // PASS 1 (trial): bind the projection + HAVING + QUALIFY, collecting aggregates and
     // post-aggregate window calls. The window input width is provisional
-    // (`num_keys`) — it only sets a window call's OWN result register, which pass 2
+    // (`agg_base`) — it only sets a window call's OWN result register, which pass 2
     // re-derives with the true post-aggregate width; pass 1's job is to COUNT. Its
     // subquery side-table changes are rolled back before pass 2 via the
     // savepoint, exactly as the correlated-subquery re-bind does.
@@ -864,12 +1328,20 @@ fn compile_aggregate(
         scope,
         columns,
         &having_resolved,
+        &qualify_resolved,
+        distinct_on,
+        limit_by,
         order_by,
         &resolved_keys,
         &key_types,
         &col_to_group,
         num_keys,
-        num_keys,
+        agg_base,
+        grouping_id_reg,
+        grouping_sets_slice,
+        &out_names,
+        &out_asts,
+        agg_base,
         subplan_outer_width,
         subplan_outer_width,
         named,
@@ -894,7 +1366,7 @@ fn compile_aggregate(
     );
 
     // Pass 1 bound any CORRELATED subquery in the projection / HAVING / ORDER BY against the
-    // PROVISIONAL post-aggregate width `subplan_outer_width = num_keys + num_aggregates`. That
+    // PROVISIONAL post-aggregate width `subplan_outer_width = agg_base + num_aggregates`. That
     // width is exact only when nothing widens the row the executor prepends as the subquery's
     // outer; a post-aggregate window call or an ORDER BY-introduced aggregate can widen
     // it. When such a subquery is present and
@@ -905,37 +1377,18 @@ fn compile_aggregate(
     let total_aggs = pass1.aggregates.len();
     let num_window = pass1.window_funcs.len();
 
-    // The TRUE widths of the rows the executor prepends as the `outer` of a correlated subquery.
-    // They differ BY HOST CLAUSE on the window path (Aggregate → Window → Project; see
-    // `Grouping::subplan_outer_width`):
-    //   * HAVING runs in the aggregate operator over `[group_keys.., agg_results..]`,
-    //     before any window results are appended;
-    //   * the projection / ORDER BY run over the post-WINDOW row
-    //     `[group_keys.., agg_results.., window_results..]`.
-    // Off the window path `num_window == 0`, so the two coincide and a correlated HAVING
-    // subquery in a non-window aggregate query needs no special handling. On the window path
-    // this split is what lets a correlated HAVING subquery bind at the narrower pre-window width.
-    let having_outer_width = num_keys + total_aggs;
+    let having_outer_width = agg_base + total_aggs;
     let projection_outer_width = having_outer_width + num_window;
 
-    // Re-bind when the window stage is present (its result registers were provisional in pass 1)
-    // OR a correlated subquery was bound against a width that now undercounts the real row (either
-    // clause's true width moved off the provisional). Otherwise pass 1 is already the final,
-    // correctly-bound plan — the common case, including a PLAIN correlated subquery whose
-    // provisional width was already exact.
     let need_rebind = has_window
         || (saw_corr
             && (having_outer_width != subplan_outer_width
                 || projection_outer_width != subplan_outer_width));
 
-    // The window operator appends each result column after the aggregate row, so on the window
-    // path the window-input width is the aggregate output row width `num_keys + total_aggs`;
-    // off the window path pass 1 used `num_keys` and any re-bind keeps that (no window call
-    // reads it).
     let window_input_width = if has_window {
-        num_keys + total_aggs
+        agg_base + total_aggs
     } else {
-        num_keys
+        agg_base
     };
 
     let final_pass = if need_rebind {
@@ -945,20 +1398,24 @@ fn compile_aggregate(
             scope,
             columns,
             &having_resolved,
+            &qualify_resolved,
+            distinct_on,
+            limit_by,
             order_by,
             &resolved_keys,
             &key_types,
             &col_to_group,
             num_keys,
+            agg_base,
+            grouping_id_reg,
+            grouping_sets_slice,
+            &out_names,
+            &out_asts,
             window_input_width,
             having_outer_width,
             projection_outer_width,
             named,
         )?;
-        // The re-bind is a pure function of the same inputs (only the correlated-subquery base
-        // and the window-result registers move), so its shape MUST match pass 1's counts; a
-        // divergence would mean a register was placed against a width that no longer holds.
-        // These asserts turn that into a loud failure (debug/test) rather than a wrong row.
         debug_assert_eq!(
             pass2.aggregates.len(),
             total_aggs,
@@ -980,6 +1437,15 @@ fn compile_aggregate(
         group_by: group_by_bound,
         group_types: key_types,
         group_collations,
+        grouping_sets: if is_multi_set {
+            set_key_indices
+                .into_iter()
+                .map(|keys| GroupingSet { keys })
+                .collect()
+        } else {
+            Vec::new()
+        },
+        totals_set_id,
         aggregates: final_pass.aggregates,
         having: final_pass.having_bound,
     };
@@ -1001,6 +1467,9 @@ fn compile_aggregate(
             result_asts: final_pass.result_asts,
             is_agg: true,
             order_pre: Some(final_pass.order_resolved),
+            qualify: final_pass.qualify_bound,
+            distinct_on_pre: Some(final_pass.distinct_on_resolved),
+            limit_by_pre: Some(final_pass.limit_by_resolved),
             window_results: None,
         });
     }
@@ -1020,6 +1489,9 @@ fn compile_aggregate(
         result_asts: final_pass.result_asts,
         is_agg: true,
         order_pre: Some(final_pass.order_resolved),
+        qualify: final_pass.qualify_bound,
+        distinct_on_pre: Some(final_pass.distinct_on_resolved),
+        limit_by_pre: Some(final_pass.limit_by_resolved),
         window_results: Some((
             window_input_width,
             (0..num_window)
@@ -1041,10 +1513,16 @@ struct GroupedOutput {
     result_asts: Vec<Option<Expr>>,
     /** The bound HAVING predicate, evaluated by the aggregate operator per group row. */
     having_bound: Option<EvalExpr>,
-    /** Every aggregate call collected, in first-seen order (projection, HAVING, ORDER BY). */
+    /** The bound QUALIFY predicate, evaluated after the post-aggregate window stage. */
+    qualify_bound: Option<EvalExpr>,
+    /** Every aggregate call collected, in first-seen order (projection, HAVING, QUALIFY, ORDER BY). */
     aggregates: Vec<AggregateCall>,
-    /** The post-aggregate window calls collected from the projection and ORDER BY. */
+    /** The post-aggregate window calls collected from the projection, QUALIFY, and ORDER BY. */
     window_funcs: Vec<WindowFunc>,
+    /** Pre-resolved `DISTINCT ON` expressions against this post-aggregate relation. */
+    distinct_on_resolved: Vec<OrderResolved>,
+    /** Pre-resolved `LIMIT BY` expressions against this post-aggregate relation. */
+    limit_by_resolved: Vec<OrderResolved>,
     /**
      * Each ORDER BY term resolved against this post-aggregate relation (same length and
      * order as the query's ORDER BY), an output-column reference or a bound hidden
@@ -1069,11 +1547,19 @@ fn bind_grouped_output(
     scope: &Scope,
     columns: &[ResultColumn],
     having: &Option<Expr>,
+    qualify: &Option<Expr>,
+    distinct_on: &[Expr],
+    limit_by: &[Expr],
     order_by: &[OrderingTerm],
     resolved_keys: &[Expr],
     key_types: &[DataType],
     col_to_group: &HashMap<usize, usize>,
     num_keys: usize,
+    agg_base: usize,
+    grouping_id_reg: Option<usize>,
+    grouping_sets: &[Vec<usize>],
+    out_names: &[String],
+    out_asts: &[Option<Expr>],
     window_input_width: usize,
     having_outer_width: usize,
     projection_outer_width: usize,
@@ -1090,6 +1576,11 @@ fn bind_grouped_output(
         // computes it once and both passes share the same shape.
         col_to_group: col_to_group.clone(),
         num_keys,
+        agg_base,
+        grouping_id_reg,
+        grouping_sets,
+        out_names,
+        out_asts,
         aggregates: RefCell::new(Vec::new()),
         // The post-aggregate width a correlated subquery uses as its outer_width. Starts at the
         // projection/ORDER BY width; the HAVING bind below re-points it to the pre-window
@@ -1156,9 +1647,11 @@ fn bind_grouped_output(
                     expr.clone(),
                 );
             }
-            ResultColumn::Star => expand_grouped_star(&gscope, &grouping, None, &mut out)?,
-            ResultColumn::TableStar(t) => {
-                expand_grouped_star(&gscope, &grouping, Some(t), &mut out)?
+            ResultColumn::Star(mods) => {
+                expand_grouped_star(ctx, &gscope, &grouping, None, mods, &mut out)?
+            }
+            ResultColumn::TableStar(t, mods) => {
+                expand_grouped_star(ctx, &gscope, &grouping, Some(t), mods, &mut out)?
             }
         }
     }
@@ -1188,6 +1681,34 @@ fn bind_grouped_output(
         None => None,
     };
     grouping.subplan_outer_width.set(projection_outer_width);
+
+    // QUALIFY runs after post-aggregate window evaluation, so it binds against `gscope`
+    // (with both `grouping` and `windowing` enabled).
+    let qualify_bound = match qualify {
+        Some(q) => Some(bind_condition(&gscope, ctx, q, "QUALIFY")?),
+        None => None,
+    };
+
+    let mut distinct_on_resolved = Vec::with_capacity(distinct_on.len());
+    for expr in distinct_on {
+        match match_output_expr(expr, &result_asts, &names) {
+            Some(idx) => distinct_on_resolved.push(OrderResolved::Output(idx)),
+            None => {
+                let bound = bind_typed(&gscope, ctx, expr)?;
+                distinct_on_resolved.push(OrderResolved::Hidden(bound));
+            }
+        }
+    }
+    let mut limit_by_resolved = Vec::with_capacity(limit_by.len());
+    for expr in limit_by {
+        match match_output_expr(expr, &result_asts, &names) {
+            Some(idx) => limit_by_resolved.push(OrderResolved::Output(idx)),
+            None => {
+                let bound = bind_typed(&gscope, ctx, expr)?;
+                limit_by_resolved.push(OrderResolved::Hidden(bound));
+            }
+        }
+    }
 
     // ORDER BY: in an aggregate query, an ORDER BY term is
     // evaluated over the post-aggregate relation just like the projection — it may name a
@@ -1229,41 +1750,66 @@ fn bind_grouped_output(
         types,
         result_asts,
         having_bound,
+        qualify_bound,
         aggregates,
         window_funcs,
+        distinct_on_resolved,
+        limit_by_resolved,
         order_resolved,
         saw_correlated_subplan,
     })
 }
 
-/** Count projection and HAVING aggregates in the binder's traversal order. */
+/** Count projection, HAVING, QUALIFY, DISTINCT ON, and LIMIT BY aggregates in traversal order. */
+#[allow(clippy::too_many_arguments)]
 fn count_aggregates(
     reg: &FunctionRegistry,
+    catalog: &dyn coordinator_catalog::Catalog,
     columns: &[ResultColumn],
     having: &Option<Expr>,
+    qualify: &Option<Expr>,
+    distinct_on: &[Expr],
+    limit_by: &[Expr],
     named: &[(String, WindowSpec)],
 ) -> usize {
     let mut n = 0usize;
     for col in columns {
-        if let ResultColumn::Expr { expr, .. } = col {
-            walk_agg_calls(reg, named, expr, &mut |_| n += 1);
+        match col {
+            ResultColumn::Expr { expr, .. } => {
+                walk_agg_calls(reg, catalog, named, expr, &mut |_| n += 1);
+            }
+            ResultColumn::Star(mods) | ResultColumn::TableStar(_, mods) => {
+                for (expr, _) in &mods.replace {
+                    walk_agg_calls(reg, catalog, named, expr, &mut |_| n += 1);
+                }
+            }
         }
     }
     if let Some(h) = having {
-        walk_agg_calls(reg, named, h, &mut |_| n += 1);
+        walk_agg_calls(reg, catalog, named, h, &mut |_| n += 1);
+    }
+    if let Some(q) = qualify {
+        walk_agg_calls(reg, catalog, named, q, &mut |_| n += 1);
+    }
+    for expr in distinct_on.iter().chain(limit_by) {
+        walk_agg_calls(reg, catalog, named, expr, &mut |_| n += 1);
     }
     n
 }
 
-/** Expand visible columns, requiring each to be a GROUP BY key. A nongrouped column returns NOT_AN_AGGREGATE.*/
+/** Expand visible columns, requiring each kept unreplaced column to be a GROUP BY key. */
 fn expand_grouped_star(
+    ctx: &mut PlanCtx,
     scope: &Scope,
     grouping: &Grouping,
     table: Option<&str>,
+    modifiers: &StarModifiers,
     out: &mut OutputColumns,
 ) -> Result<()> {
     let plain = scope.without_grouping();
     let cols = plain.expand_star(table)?;
+    let col_names: Vec<String> = cols.iter().map(|(_, n)| n.clone()).collect();
+    validate_star_modifiers(&col_names, modifiers)?;
     // The type a bare reference to each star column has, in the same column order.
     let col_types = plain.expand_star_cols(table)?;
     debug_assert_eq!(
@@ -1272,6 +1818,22 @@ fn expand_grouped_star(
         "the two star expansions keep one column set"
     );
     for ((reg, name), _) in cols.into_iter().zip(col_types) {
+        if modifiers
+            .exclude
+            .iter()
+            .any(|ex| ex.eq_ignore_ascii_case(&name))
+        {
+            continue;
+        }
+        if let Some((rep_expr, _)) = modifiers
+            .replace
+            .iter()
+            .find(|(_, target)| target.eq_ignore_ascii_case(&name))
+        {
+            let bound = bind_typed(scope, ctx, rep_expr)?;
+            out.push(bound.expr, bound.ty, name, rep_expr.clone());
+            continue;
+        }
         let source = star_source_ast(&name);
         // A star column that is a plain-column group key reads that key's register.
         if let Some(&gk) = grouping.col_to_group.get(&reg) {
@@ -1289,16 +1851,16 @@ fn expand_grouped_star(
         // binder's bare-`k`-vs-key match (`bind_grouped_node` step 1). Star-path-local: a
         // qualified `a.k` binds through `bind_expr`, where it must stay the raw left copy
         // (NULL-extended on an outer-join group), so this never runs for it.
-        if table.is_none() {
-            if let Some(gk) = coalesced_star_group_key(scope, grouping, reg, &name) {
-                out.push(
-                    EvalExpr::Column(gk),
-                    grouping.key_types[gk].clone(),
-                    name,
-                    source,
-                );
-                continue;
-            }
+        if table.is_none()
+            && let Some(gk) = coalesced_star_group_key(scope, grouping, reg, &name)
+        {
+            out.push(
+                EvalExpr::Column(gk),
+                grouping.key_types[gk].clone(),
+                name,
+                source,
+            );
+            continue;
         }
         return Err(Error::new(
             ErrorCode::NotAnAggregate,
@@ -1359,6 +1921,7 @@ fn is_bare_column_named(e: &Expr, name: &str) -> bool {
 /** Visit aggregate calls in source order, without descending into their arguments or into subqueries. This is shared by aggregate detection and provisional row sizing.*/
 fn walk_agg_calls(
     reg: &FunctionRegistry,
+    catalog: &dyn coordinator_catalog::Catalog,
     named: &[(String, WindowSpec)],
     e: &Expr,
     f: &mut impl FnMut(&str),
@@ -1367,61 +1930,65 @@ fn walk_agg_calls(
         Expr::Function {
             name,
             args,
+            order_by,
             filter,
             over,
             ..
         } => {
-            if function_is_aggregate(reg, name, args, over.is_some()) {
+            if function_is_aggregate_in_catalog(reg, catalog, name, args, over.is_some()) {
                 f(name);
                 return;
             }
             if let FunctionArgs::List(list) = args {
                 for a in list {
-                    walk_agg_calls(reg, named, a, f);
+                    walk_agg_calls(reg, catalog, named, a, f);
                 }
             }
+            for term in order_by {
+                walk_agg_calls(reg, catalog, named, &term.expr, f);
+            }
             if let Some(filter) = filter.as_deref() {
-                walk_agg_calls(reg, named, filter, f);
+                walk_agg_calls(reg, catalog, named, filter, f);
             }
             if let Some(over) = over {
                 match over {
                     OverClause::Spec(spec) => {
-                        walk_window_spec(reg, named, spec, &mut Vec::new(), f);
+                        walk_window_spec(reg, catalog, named, spec, &mut Vec::new(), f);
                     }
                     OverClause::WindowName(window_name) => {
-                        walk_named_window(reg, named, window_name, &mut Vec::new(), f);
+                        walk_named_window(reg, catalog, named, window_name, &mut Vec::new(), f);
                     }
                 }
             }
         }
         Expr::Unary { expr, .. } | Expr::Lambda { body: expr, .. } | Expr::Cast { expr, .. } => {
-            walk_agg_calls(reg, named, expr, f)
+            walk_agg_calls(reg, catalog, named, expr, f)
         }
         Expr::Binary { left, right, .. } => {
-            walk_agg_calls(reg, named, left, f);
-            walk_agg_calls(reg, named, right, f);
+            walk_agg_calls(reg, catalog, named, left, f);
+            walk_agg_calls(reg, catalog, named, right, f);
         }
         Expr::Like {
             lhs, rhs, escape, ..
         } => {
-            walk_agg_calls(reg, named, lhs, f);
-            walk_agg_calls(reg, named, rhs, f);
+            walk_agg_calls(reg, catalog, named, lhs, f);
+            walk_agg_calls(reg, catalog, named, rhs, f);
             if let Some(x) = escape.as_deref() {
-                walk_agg_calls(reg, named, x, f);
+                walk_agg_calls(reg, catalog, named, x, f);
             }
         }
         Expr::Between {
             expr, low, high, ..
         } => {
-            walk_agg_calls(reg, named, expr, f);
-            walk_agg_calls(reg, named, low, f);
-            walk_agg_calls(reg, named, high, f);
+            walk_agg_calls(reg, catalog, named, expr, f);
+            walk_agg_calls(reg, catalog, named, low, f);
+            walk_agg_calls(reg, catalog, named, high, f);
         }
         Expr::In { expr, rhs, .. } => {
-            walk_agg_calls(reg, named, expr, f);
+            walk_agg_calls(reg, catalog, named, expr, f);
             if let InRhs::List(items) = rhs {
                 for x in items {
-                    walk_agg_calls(reg, named, x, f);
+                    walk_agg_calls(reg, catalog, named, x, f);
                 }
             }
         }
@@ -1431,54 +1998,60 @@ fn walk_agg_calls(
             else_expr,
         } => {
             if let Some(o) = operand.as_deref() {
-                walk_agg_calls(reg, named, o, f);
+                walk_agg_calls(reg, catalog, named, o, f);
             }
             for (w, t) in whens {
-                walk_agg_calls(reg, named, w, f);
-                walk_agg_calls(reg, named, t, f);
+                walk_agg_calls(reg, catalog, named, w, f);
+                walk_agg_calls(reg, catalog, named, t, f);
             }
             if let Some(e) = else_expr.as_deref() {
-                walk_agg_calls(reg, named, e, f);
+                walk_agg_calls(reg, catalog, named, e, f);
             }
         }
-        Expr::IsNull(x) | Expr::NotNull(x) => walk_agg_calls(reg, named, x, f),
+        Expr::IsNull(x) | Expr::NotNull(x) => walk_agg_calls(reg, catalog, named, x, f),
         Expr::Parenthesized(list) | Expr::Array(list) => {
             for x in list {
-                walk_agg_calls(reg, named, x, f);
+                walk_agg_calls(reg, catalog, named, x, f);
             }
         }
         Expr::Element { expr, .. } | Expr::Interval { expr, .. } => {
-            walk_agg_calls(reg, named, expr, f)
+            walk_agg_calls(reg, catalog, named, expr, f)
         }
         Expr::Subscript { expr, index } => {
-            walk_agg_calls(reg, named, expr, f);
-            walk_agg_calls(reg, named, index, f);
+            walk_agg_calls(reg, catalog, named, expr, f);
+            walk_agg_calls(reg, catalog, named, index, f);
         }
-        Expr::Literal(_) | Expr::Column { .. } | Expr::Exists { .. } | Expr::Subquery(_) => {}
+        Expr::Literal(_)
+        | Expr::Param(_)
+        | Expr::Default
+        | Expr::Column { .. }
+        | Expr::Exists { .. }
+        | Expr::Subquery(_) => {}
     }
 }
 
 /** Visit aggregate calls inside a window specification's base chain, PARTITION BY, ORDER BY, and frame bounds. */
 fn walk_window_spec(
     reg: &FunctionRegistry,
+    catalog: &dyn coordinator_catalog::Catalog,
     named: &[(String, WindowSpec)],
     spec: &WindowSpec,
     visited: &mut Vec<usize>,
     f: &mut impl FnMut(&str),
 ) {
     if let Some(base) = &spec.base {
-        walk_named_window(reg, named, base, visited, f);
+        walk_named_window(reg, catalog, named, base, visited, f);
     }
     for p in &spec.partition_by {
-        walk_agg_calls(reg, named, p, f);
+        walk_agg_calls(reg, catalog, named, p, f);
     }
     for term in &spec.order_by {
-        walk_agg_calls(reg, named, &term.expr, f);
+        walk_agg_calls(reg, catalog, named, &term.expr, f);
     }
     if let Some(frame) = &spec.frame {
-        walk_frame_bound(reg, named, &frame.start, f);
+        walk_frame_bound(reg, catalog, named, &frame.start, f);
         if let Some(end) = &frame.end {
-            walk_frame_bound(reg, named, end, f);
+            walk_frame_bound(reg, catalog, named, end, f);
         }
     }
 }
@@ -1486,6 +2059,7 @@ fn walk_window_spec(
 /** Visit aggregate calls inside a named window while guarding against cyclic base references. */
 fn walk_named_window(
     reg: &FunctionRegistry,
+    catalog: &dyn coordinator_catalog::Catalog,
     named: &[(String, WindowSpec)],
     window_name: &str,
     visited: &mut Vec<usize>,
@@ -1498,7 +2072,7 @@ fn walk_named_window(
         && !visited.contains(&idx)
     {
         visited.push(idx);
-        walk_window_spec(reg, named, spec, visited, f);
+        walk_window_spec(reg, catalog, named, spec, visited, f);
         visited.pop();
     }
 }
@@ -1506,12 +2080,13 @@ fn walk_named_window(
 /** Visit aggregate calls inside a window frame boundary offset expression. */
 fn walk_frame_bound(
     reg: &FunctionRegistry,
+    catalog: &dyn coordinator_catalog::Catalog,
     named: &[(String, WindowSpec)],
     bound: &AstFrameBound,
     f: &mut impl FnMut(&str),
 ) {
     if let AstFrameBound::Preceding(expr) | AstFrameBound::Following(expr) = bound {
-        walk_agg_calls(reg, named, expr, f);
+        walk_agg_calls(reg, catalog, named, expr, f);
     }
 }
 
@@ -1521,12 +2096,16 @@ fn walk_frame_bound(
  */
 fn columns_contain_aggregate(
     reg: &FunctionRegistry,
+    catalog: &dyn coordinator_catalog::Catalog,
     columns: &[ResultColumn],
     named: &[(String, WindowSpec)],
 ) -> bool {
     columns.iter().any(|c| match c {
-        ResultColumn::Expr { expr, .. } => expr_contains_aggregate(reg, expr, named),
-        _ => false,
+        ResultColumn::Expr { expr, .. } => expr_contains_aggregate(reg, catalog, expr, named),
+        ResultColumn::Star(mods) | ResultColumn::TableStar(_, mods) => mods
+            .replace
+            .iter()
+            .any(|(expr, _)| expr_contains_aggregate(reg, catalog, expr, named)),
     })
 }
 
@@ -1538,11 +2117,12 @@ fn columns_contain_aggregate(
  */
 pub(crate) fn expr_contains_aggregate(
     reg: &FunctionRegistry,
+    catalog: &dyn coordinator_catalog::Catalog,
     e: &Expr,
     named: &[(String, WindowSpec)],
 ) -> bool {
     let mut found = false;
-    walk_agg_calls(reg, named, e, &mut |_| found = true);
+    walk_agg_calls(reg, catalog, named, e, &mut |_| found = true);
     found
 }
 
@@ -1759,14 +2339,65 @@ mod tests {
                 match node {
                     PlanNode::Aggregate(_) => true,
                     PlanNode::Project { input, .. }
+                    | PlanNode::Filter { input, .. }
                     | PlanNode::Sort { input, .. }
                     | PlanNode::Limit { input, .. }
                     | PlanNode::Distinct { input, .. } => has_aggregate(input),
+                    PlanNode::DistinctOn(d) => has_aggregate(&d.input),
+                    PlanNode::LimitBy(lb) => has_aggregate(&lb.input),
+                    PlanNode::Fill(fill) => has_aggregate(&fill.input),
+                    PlanNode::Unpivot(u) => has_aggregate(&u.input),
                     PlanNode::Window(window) => has_aggregate(&window.input),
                     _ => false,
                 }
             }
             assert!(has_aggregate(&plan.root), "missing Aggregate in `{sql}`");
         }
+    }
+
+    #[test]
+    fn grouping_sets_plan_layout_limit_and_ordered_agg() {
+        let cat = cat_t();
+        let plan = plan_sql(
+            "SELECT a, b, grouping(a, b), group_concat(a ORDER BY b DESC) FROM t GROUP BY ROLLUP(a, b) WITH TOTALS",
+            &cat,
+        )
+        .expect("plan rollup with totals and ordered agg");
+        let PlanNode::Project { input, .. } = &plan.root else {
+            panic!("expected Project");
+        };
+        let PlanNode::Aggregate(agg) = input.as_ref() else {
+            panic!("expected Aggregate");
+        };
+        assert_eq!(agg.group_by.len(), 2);
+        assert_eq!(agg.grouping_sets.len(), 3);
+        assert_eq!(agg.totals_set_id, Some(2));
+        assert!(agg.has_grouping_id());
+        assert_eq!(agg.output_key_count(), 3);
+        assert!(agg.group_types[0].is_nullable());
+        assert!(agg.group_types[1].is_nullable());
+        assert_eq!(agg.aggregates.len(), 1);
+        assert_eq!(agg.aggregates[0].order_by.len(), 1);
+        assert!(agg.aggregates[0].order_by[0].desc);
+
+        // EXPLAIN prints grouping sets and with totals.
+        let explain = plan_sql(
+            "EXPLAIN SELECT a, b, grouping(a, b), group_concat(a ORDER BY b DESC) FROM t GROUP BY ROLLUP(a, b) WITH TOTALS",
+            &cat,
+        )
+        .expect("explain rollup");
+        let PlanNode::Explain { text, .. } = explain.root else {
+            panic!("expected Explain");
+        };
+        assert!(text.contains("grouping sets: 3"), "{text}");
+        assert!(text.contains("with totals"), "{text}");
+
+        // 7-column CUBE expands to 128 > MAX_GROUPING_SETS (64) -> TooManyGroupingSets (1118).
+        let err = plan_sql(
+            "SELECT count(*) FROM (SELECT 1 c1, 2 c2, 3 c3, 4 c4, 5 c5, 6 c6, 7 c7) GROUP BY CUBE(c1, c2, c3, c4, c5, c6, c7)",
+            &cat,
+        )
+        .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::TooManyGroupingSets);
     }
 }

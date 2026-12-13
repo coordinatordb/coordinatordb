@@ -1,0 +1,76 @@
+---
+title: "My Workload Is Slow"
+description: "Step-by-step checklist for diagnosing and fixing slow queries in CoordinatorDB."
+language: en
+navigation:
+  label: "My Workload Is Slow"
+---
+
+# My Workload Is Slow
+
+Follow this checklist when a query runs slower than expected.
+
+## 1. Check the Plan with `EXPLAIN`
+
+Run `EXPLAIN` on the slow query to see the operator tree and index pruning:
+
+```sql
+CREATE TABLE events (
+    tenant_id UInt64,
+    status String,
+    amount Int64,
+    INDEX idx_status status TYPE bloom_filter GRANULARITY 1
+) ORDER BY tenant_id;
+
+INSERT INTO events VALUES (42, 'error', 100), (7, 'ok', 50);
+
+EXPLAIN
+SELECT status, count()
+FROM events
+WHERE tenant_id = 42 AND status = 'error'
+GROUP BY status;
+```
+
+Check:
+
+- Does `WHERE` filter on the leading columns of the table's `ORDER BY` key?
+- If you added a skipping index, does `Index ...: granules X -> Y` actually drop `Y` well below `X`? If not, run `CHANGE TABLE t REALIZE INDEX idx SETTINGS wait_for_mutations = 1;`.
+
+## 2. Check Live Queries and Part Count
+
+Inspect active queries, elapsed time, and memory use:
+
+```sql
+SELECT query_id, elapsed_seconds, memory_bytes
+FROM system.running_queries
+ORDER BY elapsed_seconds DESC;
+```
+
+Check whether a table has too many small active parts (caused by many tiny single-row inserts):
+
+```sql
+SELECT table_name, count() AS active_parts, sum(row_count) AS rows
+FROM system.data_parts
+WHERE is_active = 1
+GROUP BY table_name
+ORDER BY active_parts DESC;
+```
+
+If a table has hundreds of tiny parts, batch future inserts larger or compact existing parts with `OPTIMIZE TABLE table_name FINAL;`.
+
+## 3. Common Bottlenecks and Fixes
+
+| Symptom | Likely Cause | Fix |
+| --- | --- | --- |
+| Full table scan on every query | Filter column is not at the front of `ORDER BY` | Reorder `ORDER BY`, add a `PROJECTION`, or add a skipping index. |
+| High I/O on wide tables | `SELECT *` reads unused columns | Select only the columns your query needs. |
+| Slow repeated point lookups | Decompressing the same hot blocks repeatedly | Enable `<cache><uncompressed_cache_size>` (e.g., `512M`–`4G`) in `config.xml`. |
+| Slow `ORDER BY` or `GROUP BY` | Spilling to slow disk or single-threaded execution | Check `max_workers` (`0` uses all CPU cores) and point `TMPDIR` to fast SSD/NVMe. |
+| Slow text/CSV queries | Parsing text on every scan | Load into a `MergeColumns` table or convert files to [Parquet](../../data/parquet/overview.mdx). |
+| Slow `UPDATE` / `DELETE` | Frequent row-level mutations on `MergeColumns` | Batch mutations or use `TTL` / partition drops for bulk expiration. |
+
+## See Also
+
+- [Schema Design](./schema.mdx)
+- [Indexing Performance](./indexing.mdx)
+- [Out-of-Memory Issues](./out-of-memory.mdx)

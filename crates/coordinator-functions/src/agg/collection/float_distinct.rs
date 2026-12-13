@@ -1060,10 +1060,12 @@ pub(super) fn uuid_groups() -> Box<dyn GroupAggregate> {
     Box::new(FixedGroups::<[u8; 16]>::new(DataType::Uuid))
 }
 
+type SetWriter<K> = fn(&HashSet<K>, &mut Vec<u8>);
+
 struct FixedGroups<K> {
     ty: DataType,
     sets: Vec<HashSet<K>>,
-    write: Option<fn(&HashSet<K>, &mut Vec<u8>)>,
+    write: Option<SetWriter<K>>,
     slots: usize,
 }
 

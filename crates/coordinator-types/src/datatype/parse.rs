@@ -1676,6 +1676,9 @@ pub const AGGREGATE_SPELLINGS: &[(&str, &str)] = &[
     ("medianTiming", "quantileTiming"),
     ("medianTimingWeighted", "quantileTimingWeighted"),
     ("min", "min"),
+    ("mode", "mode"),
+    ("percentile_cont", "percentile_cont"),
+    ("percentile_disc", "percentile_disc"),
     ("quantile", "quantile"),
     ("quantileDeterministic", "quantileDeterministic"),
     ("quantileExact", "quantileExact"),
@@ -1692,6 +1695,10 @@ pub const AGGREGATE_SPELLINGS: &[(&str, &str)] = &[
     ("quantilesTDigestWeighted", "quantilesTDigestWeighted"),
     ("quantilesTiming", "quantilesTiming"),
     ("quantilesTimingWeighted", "quantilesTimingWeighted"),
+    ("retention", "retention"),
+    ("sequence_count", "sequence_count"),
+    ("sequence_match", "sequence_match"),
+    ("sequence_next_node", "sequence_next_node"),
     ("stddevPop", "stddevPop"),
     ("stddevSamp", "stddevSamp"),
     ("string_agg", "groupConcat"),
@@ -1710,6 +1717,7 @@ pub const AGGREGATE_SPELLINGS: &[(&str, &str)] = &[
     ("uniqUpTo", "uniqUpTo"),
     ("varPop", "varPop"),
     ("varSamp", "varSamp"),
+    ("window_funnel", "window_funnel"),
 ];
 
 /**

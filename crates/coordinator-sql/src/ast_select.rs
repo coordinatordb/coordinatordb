@@ -43,6 +43,7 @@ pub struct Select {
  * `a UNION ALL b INTERSECT c` as `a UNION ALL (b INTERSECT c)`.
  */
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum SelectBody {
     /** A single core with no set operator. */
     Select(SelectCore),
@@ -101,31 +102,42 @@ impl CompoundOp {
  * core's (see the module docs).
  */
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum SelectCore {
     /**
-     * `SELECT [DISTINCT|ALL] columns [FROM] [WHERE] [GROUP BY] [HAVING] [WINDOW]
-     * [ORDER BY] [LIMIT]`.
+     * `SELECT [DISTINCT [ON (...)]|ALL] columns [FROM] [WHERE] [GROUP BY] [HAVING]
+     * [WINDOW] [QUALIFY] [ORDER BY] [LIMIT BY] [LIMIT | FETCH]`.
      */
     Query {
-        /** `DISTINCT` or `ALL` (the default). */
+        /** `DISTINCT`, `DISTINCT ON (...)`, or `ALL` (the default). */
         distinct: Distinct,
         /** The result columns; never empty. */
         columns: Vec<ResultColumn>,
         /** The `FROM` join tree; `None` for a FROM-less `SELECT`. */
         from: Option<FromClause>,
+        /** Zero or more `[INNER | LEFT] ARRAY JOIN expr [AS alias], ...` clauses. */
+        array_joins: Vec<ArrayJoin>,
         /** The `WHERE` filter, if any. */
         where_clause: Option<Expr>,
-        /** The `GROUP BY` terms; empty when absent. */
-        group_by: Vec<Expr>,
+        /** The `GROUP BY` elements; empty when absent. */
+        group_by: Vec<GroupingElement>,
+        /** Optional `WITH ROLLUP` / `WITH CUBE` / `WITH TOTALS` modifiers on `GROUP BY`. */
+        group_by_modifiers: GroupByModifiers,
         /** The `HAVING` filter, if any. */
         having: Option<Expr>,
         /** Named windows from a `WINDOW name AS (...)` clause. */
         windows: Vec<(String, WindowSpec)>,
+        /** Post-window `QUALIFY <expr>` filter, if any. */
+        qualify: Option<Expr>,
         /** The `ORDER BY` terms; empty when absent. */
         order_by: Vec<OrderingTerm>,
+        /** Optional `INTERPOLATE [ ( col [AS expr | AS LOCF], ... ) ]` after `ORDER BY ... WITH FILL`. */
+        interpolate: Option<InterpolateClause>,
+        /** Optional `LIMIT n [OFFSET m] BY expr, ...` per-group limit clause. */
+        limit_by: Option<Box<LimitBy>>,
         /**
-         * The `LIMIT` clause, if any; boxed, as most cores have none and a nested
-         * subquery's descent holds several cores on the stack.
+         * The `LIMIT` / `OFFSET` / `FETCH` clause, if any; boxed, as most cores have none
+         * and a nested subquery's descent holds several cores on the stack.
          */
         limit: Option<Box<Limit>>,
     },
@@ -159,14 +171,129 @@ impl SelectCore {
     }
 }
 
-/** `ALL` (the default) or `DISTINCT` row duplicate handling. */
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/** `ALL` (the default), `DISTINCT`, or `DISTINCT ON (expr, ...)` row duplicate handling. */
+#[derive(Debug, Clone, PartialEq, Default)]
 pub enum Distinct {
     /** Keep duplicate rows (`ALL`, or no keyword). */
     #[default]
     All,
     /** Drop duplicate rows (`DISTINCT`). */
     Distinct,
+    /** Keep the first row for each distinct tuple of expressions (`DISTINCT ON (expr, ...)`). */
+    On(Vec<Expr>),
+}
+
+/**
+ * One element in a `GROUP BY` clause or inside `GROUPING SETS (...)`.
+ *
+ * Plain `GROUP BY a, b` stores `[Expr(a), Expr(b)]`. Analytical grouping constructs
+ * (`GROUPING SETS`, `ROLLUP`, `CUBE`, empty set `()`) preserve their syntax for
+ * canonical formatting and expand during planning.
+ */
+#[derive(Debug, Clone, PartialEq)]
+pub enum GroupingElement {
+    /** A single grouping expression: `a`. */
+    Expr(Expr),
+    /** A parenthesized expression set: `()` or `(a, b)`. */
+    Set(Vec<Expr>),
+    /** `ROLLUP (e1, (e2, e3), ...)`: each entry is a composite list of expressions. */
+    Rollup(Vec<Vec<Expr>>),
+    /** `CUBE (e1, (e2, e3), ...)`: each entry is a composite list of expressions. */
+    Cube(Vec<Vec<Expr>>),
+    /** `GROUPING SETS (elem, ...)`: union of nested grouping elements. */
+    GroupingSets(Vec<GroupingElement>),
+}
+
+impl GroupingElement {
+    /** Return the inner expression when this element is a plain single-expression key. */
+    pub fn as_plain_expr(&self) -> Option<&Expr> {
+        match self {
+            GroupingElement::Expr(expr) => Some(expr),
+            _ => None,
+        }
+    }
+
+    /** Visit every expression inside this grouping element in source order. */
+    pub fn visit_exprs(&self, f: &mut impl FnMut(&Expr)) {
+        match self {
+            GroupingElement::Expr(expr) => f(expr),
+            GroupingElement::Set(exprs) => {
+                for expr in exprs {
+                    f(expr);
+                }
+            }
+            GroupingElement::Rollup(items) | GroupingElement::Cube(items) => {
+                for item in items {
+                    for expr in item {
+                        f(expr);
+                    }
+                }
+            }
+            GroupingElement::GroupingSets(elems) => {
+                for elem in elems {
+                    elem.visit_exprs(f);
+                }
+            }
+        }
+    }
+
+    /** Visit every expression inside this grouping element mutably in source order. */
+    pub fn visit_exprs_mut(&mut self, f: &mut impl FnMut(&mut Expr)) {
+        match self {
+            GroupingElement::Expr(expr) => f(expr),
+            GroupingElement::Set(exprs) => {
+                for expr in exprs {
+                    f(expr);
+                }
+            }
+            GroupingElement::Rollup(items) | GroupingElement::Cube(items) => {
+                for item in items {
+                    for expr in item {
+                        f(expr);
+                    }
+                }
+            }
+            GroupingElement::GroupingSets(elems) => {
+                for elem in elems {
+                    elem.visit_exprs_mut(f);
+                }
+            }
+        }
+    }
+}
+
+/** Optional suffix modifiers on `GROUP BY`: `WITH ROLLUP`, `WITH CUBE`, `WITH TOTALS`. */
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GroupByModifiers {
+    /** `WITH ROLLUP` suffix modifier. */
+    pub with_rollup: bool,
+    /** `WITH CUBE` suffix modifier. */
+    pub with_cube: bool,
+    /** `WITH TOTALS` suffix modifier. */
+    pub with_totals: bool,
+}
+
+impl GroupByModifiers {
+    /** Whether any `WITH ROLLUP` / `WITH CUBE` / `WITH TOTALS` modifier is active. */
+    pub fn any(self) -> bool {
+        self.with_rollup || self.with_cube || self.with_totals
+    }
+}
+
+/** Modifiers on `*` or `table.*`: `EXCLUDE (...)` and `REPLACE (...)`. */
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct StarModifiers {
+    /** Column names removed from the star expansion (`EXCLUDE (c1, c2)` / `EXCLUDE c1`). */
+    pub exclude: Vec<String>,
+    /** Replacement `(expr, target_column_name)` pairs (`REPLACE (expr AS col, ...)`). */
+    pub replace: Vec<(Expr, String)>,
+}
+
+impl StarModifiers {
+    /** Whether neither `EXCLUDE` nor `REPLACE` was written. */
+    pub fn is_empty(&self) -> bool {
+        self.exclude.is_empty() && self.replace.is_empty()
+    }
 }
 
 /** One entry in a SELECT result-column list. */
@@ -174,10 +301,10 @@ pub enum Distinct {
 pub enum ResultColumn {
     /** `expr [[AS] alias]`; an `AS` alias may also be a string literal. */
     Expr { expr: Expr, alias: Option<String> },
-    /** `*` — all columns of all sources. */
-    Star,
-    /** `table.*` — all columns of one source. */
-    TableStar(String),
+    /** `* [EXCLUDE (...)] [REPLACE (...)]` — all columns of all sources, optionally modified. */
+    Star(StarModifiers),
+    /** `table.* [EXCLUDE (...)] [REPLACE (...)]` — all columns of one source, optionally modified. */
+    TableStar(String, StarModifiers),
 }
 
 /** The FROM clause is a join tree; see [`JoinTree`]. */
@@ -189,6 +316,7 @@ pub type FromClause = JoinTree;
  * Comma-separated tables use [`JoinKind::Comma`].
  */
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum JoinTree {
     /** A single source: the whole FROM clause, or the leftmost leaf of a join. */
     Table(TableOrSubquery),
@@ -205,25 +333,113 @@ pub enum JoinTree {
     },
 }
 
+/** Numeric value in a `SAMPLE` or `SAMPLE ... OFFSET` clause. */
+#[derive(Debug, Clone, PartialEq)]
+pub enum SampleSize {
+    /** Relative fraction in `(0, 1]` (or `[0, 1)` for `OFFSET`). */
+    Fraction(f64),
+    /** Exact ratio `numerator / denominator`. */
+    Ratio(u64, u64),
+    /** Absolute target row count (`SAMPLE 10000`). */
+    Rows(u64),
+}
+
+/** `SAMPLE factor [OFFSET offset]` clause attached to a `FROM` table source. */
+#[derive(Debug, Clone, PartialEq)]
+pub struct SampleClause {
+    /** Sampling coefficient (fraction, ratio, or target row count). */
+    pub factor: SampleSize,
+    /** Optional relative offset in `[0, 1)`. */
+    pub offset: Option<SampleSize>,
+}
+
+/** One aggregate entry inside `PIVOT (agg1 [AS alias1], ... FOR ...)`. */
+#[derive(Debug, Clone, PartialEq)]
+pub struct PivotAggregate {
+    /** Aggregate function expression (e.g. `sum(amount)`). */
+    pub expr: Expr,
+    /** Optional output suffix alias (`AS total`). */
+    pub alias: Option<String>,
+}
+
+/** One value (or value tuple) entry inside `PIVOT (... FOR col IN (v1 [AS a1], ...))`. */
+#[derive(Debug, Clone, PartialEq)]
+pub struct PivotValue {
+    /** One constant expression per `FOR` column. */
+    pub values: Vec<Expr>,
+    /** Optional output column name or prefix alias (`AS q1`). */
+    pub alias: Option<String>,
+}
+
+/** Specification of a `PIVOT (...)` relational transformation. */
+#[derive(Debug, Clone, PartialEq)]
+pub struct PivotSpec {
+    /** One or more aggregate expressions applied to each pivoted slice. */
+    pub aggregates: Vec<PivotAggregate>,
+    /** One or more pivot columns named after `FOR`. */
+    pub for_columns: Vec<String>,
+    /** Explicit pivot values listed in `IN (...)`. */
+    pub values: Vec<PivotValue>,
+}
+
+/** One entry in `UNPIVOT (... FOR name_col IN (col1 [AS alias1], ...))`. */
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnpivotEntry {
+    /** Source columns mapped to the unpivoted value column(s). */
+    pub columns: Vec<String>,
+    /** Optional label written to `name_column`; defaults to the column name(s). */
+    pub alias: Option<String>,
+}
+
+/** Specification of an `UNPIVOT [INCLUDE|EXCLUDE NULLS] (...)` transformation. */
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnpivotSpec {
+    /** Whether rows whose unpivoted value columns are all NULL are retained (`INCLUDE NULLS`). */
+    pub include_nulls: bool,
+    /** Output value column name(s) (1 for single-column, N for tuple unpivot). */
+    pub value_columns: Vec<String>,
+    /** Output column name receiving the entry label (`FOR name_col`). */
+    pub name_column: String,
+    /** Entries listed in `IN (...)`. */
+    pub entries: Vec<UnpivotEntry>,
+}
+
 /** One source in a FROM clause. */
 #[derive(Debug, Clone, PartialEq)]
 pub enum TableOrSubquery {
-    /** `[schema.]table [[AS] alias] [INDEXED BY x | NOT INDEXED]`. */
+    /** `[schema.]table [[AS] alias] [SAMPLE k [OFFSET m]]`. */
     Table {
         name: QualifiedName,
         alias: Option<String>,
+        sample: Option<SampleClause>,
     },
-    /** `(select) [[AS] alias]`. */
+    /** `[LATERAL] (select) [[AS] alias]`. */
     Subquery {
         select: Box<Select>,
         alias: Option<String>,
         /** Optional SQL-standard output names: `AS t(c1, c2, ...)`. */
         column_aliases: Vec<String>,
+        /** Whether `LATERAL` permits referencing preceding `FROM` items. */
+        lateral: bool,
     },
-    /** `[schema.]func(args) [[AS] alias]` — a table-valued function. */
+    /** `[LATERAL] [schema.]func(args) [[AS] alias]` — a table-valued function. */
     TableFunction {
         name: QualifiedName,
         args: Vec<TableFunctionArg>,
+        alias: Option<String>,
+        /** Whether `LATERAL` permits referencing preceding `FROM` items. */
+        lateral: bool,
+    },
+    /** `source PIVOT (...) [[AS] alias]`. */
+    Pivot {
+        source: Box<TableOrSubquery>,
+        spec: PivotSpec,
+        alias: Option<String>,
+    },
+    /** `source UNPIVOT [INCLUDE|EXCLUDE NULLS] (...) [[AS] alias]`. */
+    Unpivot {
+        source: Box<TableOrSubquery>,
+        spec: UnpivotSpec,
         alias: Option<String>,
     },
     /** A parenthesized join tree: `( join-clause )`. */
@@ -284,6 +500,32 @@ pub enum JoinKind {
     Semi,
     /** `[LEFT] ANTI JOIN`: one output row for each unmatched left row. */
     Anti,
+    /** `RIGHT SEMI JOIN`: one output row for each matching right row. */
+    RightSemi,
+    /** `RIGHT ANTI JOIN`: one output row for each unmatched right row. */
+    RightAnti,
+    /** `ASOF [INNER] JOIN`: match each left row to its single closest right row. */
+    Asof,
+    /** `ASOF LEFT [OUTER] JOIN` / `LEFT ASOF JOIN`: preserve unmatched left rows. */
+    AsofLeft,
+}
+
+/** One `[INNER | LEFT] ARRAY JOIN expr [AS alias], ...` clause on a `SELECT`. */
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArrayJoin {
+    /** `true` for `LEFT ARRAY JOIN` (emits a default row for empty/NULL arrays). */
+    pub left: bool,
+    /** One or more array expressions zipped element-wise; never empty. */
+    pub items: Vec<ArrayJoinItem>,
+}
+
+/** One item inside an `ARRAY JOIN` clause: `expr [[AS] alias]`. */
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArrayJoinItem {
+    /** The array-typed expression to expand. */
+    pub expr: Expr,
+    /** Optional alias for the expanded element column. */
+    pub alias: Option<String>,
 }
 
 /** A join constraint: `ON expr` or `USING (col, ...)`. */
@@ -313,6 +555,52 @@ pub struct OrderingTerm {
      * checked that it names one (see `coordinator_collation::check_name`).
      */
     pub locale: Option<String>,
+    /**
+     * Optional `WITH FILL [FROM ...] [TO ...] [STEP ...] [STALENESS ...]` gap-filling
+     * modifier for time-series and ordered sequence densification.
+     */
+    pub with_fill: Option<Box<WithFill>>,
+}
+
+/** `WITH FILL [FROM expr] [TO expr] [STEP expr] [STALENESS expr]` on an `ORDER BY` term. */
+#[derive(Debug, Clone, PartialEq)]
+pub struct WithFill {
+    /** Optional inclusive starting bound (`FROM expr`). */
+    pub from: Option<Expr>,
+    /** Optional exclusive ending bound (`TO expr`). */
+    pub to: Option<Expr>,
+    /** Optional step increment (`STEP expr`, numeric or `INTERVAL`). */
+    pub step: Option<Expr>,
+    /** Optional maximum gap duration from the last real observation (`STALENESS expr`). */
+    pub staleness: Option<Expr>,
+}
+
+/** `INTERPOLATE` clause following `ORDER BY ... WITH FILL`. */
+#[derive(Debug, Clone, PartialEq)]
+pub enum InterpolateClause {
+    /** Bare `INTERPOLATE`: carry forward all non-key output columns from the previous row. */
+    All,
+    /** Explicit `INTERPOLATE ( col [AS expr | AS LOCF], ... )` column list. */
+    Columns(Vec<InterpolateItem>),
+}
+
+/** One column rule inside `INTERPOLATE ( ... )`. */
+#[derive(Debug, Clone, PartialEq)]
+pub struct InterpolateItem {
+    /** Output column name to populate in synthetic filled rows. */
+    pub column: String,
+    /** How to compute the filled value; `None` means bare `col` (carry forward previous row value). */
+    pub value: Option<InterpolateValue>,
+}
+
+/** Value rule for an [`InterpolateItem`]. */
+#[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
+pub enum InterpolateValue {
+    /** Explicit `AS LOCF`: Last Observation Carried Forward (last non-NULL value in partition). */
+    Locf,
+    /** Arbitrary `AS expr` evaluated against the previous emitted row. */
+    Expr(Expr),
 }
 
 /** Sort direction. */
@@ -333,7 +621,7 @@ pub enum NullsOrder {
     Last,
 }
 
-/** A `LIMIT expr [OFFSET expr]`, `LIMIT expr, expr`, or `OFFSET expr` clause. */
+/** A `LIMIT expr [OFFSET expr]`, `LIMIT expr, expr`, `OFFSET expr`, or `FETCH ...` clause. */
 #[derive(Debug, Clone, PartialEq)]
 pub struct Limit {
     /** The row count to take; `None` for a bare `OFFSET`. */
@@ -343,6 +631,19 @@ pub struct Limit {
      * `LIMIT offset, limit`.
      */
     pub offset: Option<Expr>,
+    /** Whether `WITH TIES` was written (keeps extra rows tying with the last emitted row). */
+    pub with_ties: bool,
+}
+
+/** A `LIMIT expr [OFFSET expr] BY expr, ...` (or `LIMIT offset, limit BY expr, ...`) clause. */
+#[derive(Debug, Clone, PartialEq)]
+pub struct LimitBy {
+    /** Maximum rows to emit per distinct `by` key tuple. */
+    pub limit: Expr,
+    /** Optional rows to skip per distinct `by` key tuple. */
+    pub offset: Option<Expr>,
+    /** Grouping expressions for the per-group limit; never empty. */
+    pub by: Vec<Expr>,
 }
 
 // --- Iterative teardown -----------------------------------------------------
@@ -375,6 +676,7 @@ impl Drop for SelectBody {
  * Move each operand of `b` that is itself a `Compound` onto `out`, leaving an empty
  * `VALUES` core in its place. A terminal operand is left in place to drop normally.
  */
+#[allow(clippy::vec_box)]
 fn push_compound_operands(b: &mut SelectBody, out: &mut Vec<Box<SelectBody>>) {
     if let SelectBody::Compound { left, right, .. } = b {
         for operand in [left, right] {
@@ -409,19 +711,21 @@ impl Drop for JoinTree {
  * recursive spine), leaving a placeholder table leaf in its place; a terminal
  * `Table`/subquery left drops in place.
  */
+#[allow(clippy::vec_box)]
 fn push_join_spine(t: &mut JoinTree, out: &mut Vec<Box<JoinTree>>) {
-    if let JoinTree::Join { left, .. } = t {
-        if matches!(left.as_ref(), JoinTree::Join { .. }) {
-            out.push(std::mem::replace(
-                left,
-                Box::new(JoinTree::Table(TableOrSubquery::Table {
-                    name: QualifiedName {
-                        schema: None,
-                        name: String::new(),
-                    },
-                    alias: None,
-                })),
-            ));
-        }
+    if let JoinTree::Join { left, .. } = t
+        && matches!(left.as_ref(), JoinTree::Join { .. })
+    {
+        out.push(std::mem::replace(
+            left,
+            Box::new(JoinTree::Table(TableOrSubquery::Table {
+                name: QualifiedName {
+                    schema: None,
+                    name: String::new(),
+                },
+                alias: None,
+                sample: None,
+            })),
+        ));
     }
 }

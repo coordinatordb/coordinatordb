@@ -1,0 +1,114 @@
+---
+title: "Data Types Overview"
+description: "General-purpose, nested, and wrapper data types in CoordinatorDB."
+language: en
+navigation:
+  label: "Data Types"
+---
+
+# Data Types
+
+Every column and value in CoordinatorDB has a fixed data type. Columns do not allow `NULL` by default — wrap a type in [`Nullable(T)`](./nulls.mdx) when a value can be missing.
+
+## General-Purpose Data Types
+
+| Name | Common SQL Aliases | Description |
+| --- | --- | --- |
+| `Int8` | `TINYINT`, `INT1` | Signed 1-byte integer |
+| `Int16` | `SMALLINT` | Signed 2-byte integer |
+| `Int32` | `INTEGER`, `INT` | Signed 4-byte integer |
+| `Int64` | `BIGINT` | Signed 8-byte integer |
+| `Int128`, `Int256` | | Signed 16- and 32-byte integers |
+| `UInt8` .. `UInt256` | | Unsigned integers from 1 to 32 bytes |
+| `Float16`, `BFloat16` | | Half-precision floating-point numbers |
+| `Float32` | `FLOAT`, `REAL` | Single-precision floating-point number |
+| `Float64` | `DOUBLE` | Double-precision floating-point number |
+| `Decimal(P, S)` | `NUMERIC(P, S)` | Exact fixed-point decimal with precision `P` and scale `S` |
+| `Bool` | `BOOLEAN` | Logical boolean (`true` / `false`) |
+| `String` | `VARCHAR`, `TEXT`, `BLOB` | Variable-length text or binary string |
+| `FixedString(N)` | | Fixed-length string of `N` bytes |
+| `Date`, `Date32` | | Calendar date (year, month, day) |
+| `Time`, `Time64(P)` | | Time of day |
+| `DateTime`, `DateTime64(P)` | `TIMESTAMP` | Date and time, with optional precision and time zone |
+| `Interval` | | Date or time duration |
+| `UUID` | | Universally unique identifier |
+| `IPv4`, `IPv6` | `INET4`, `INET6` | IP addresses |
+| `Enum8`, `Enum16` | `Enum` | Fixed set of named values |
+| `Geometry` | | Points, lines, rings, and polygons |
+
+You can check the type of any expression with `toTypeName()`:
+
+```sql
+SELECT
+    toTypeName(42) AS int_type,
+    toTypeName(3.14) AS float_type,
+    toTypeName('hi') AS str_type,
+    toTypeName([1, 2]) AS arr_type;
+```
+
+::: sql-output
+| int_type | float_type | str_type | arr_type |
+| --- | --- | --- | --- |
+| UInt8 | Float64 | String | Array(UInt8) |
+:::
+
+See [Typecasting](./typecasting.mdx) for converting values between types.
+
+## Nested and Composite Types
+
+| Name | Description | Example value | Column type |
+| --- | --- | --- | --- |
+| [`Array`](./array.mdx) | Ordered, variable-length list of items of the same type | `[1, 2, 3]` | `Array(Int32)` |
+| [`Map`](./map.mdx) | Key-value pairs where all keys share a type and all values share a type | `map('a', 1, 'b', 2)` | `Map(String, Int32)` |
+| [`Tuple`](./tuple.mdx) | Fixed group of values that can have different types, positional or named | `(1, 'a')` | `Tuple(Int32, String)` |
+| `Nested` | Repeated group of named columns stored as parallel arrays | | `Nested(k String, v Int32)` |
+| [`JSON`](../../data/json/json-type.mdx) | Semi-structured JSON document | `'{"a": 1}'` | `JSON` |
+| [`Variant`](./variant.mdx) | Holds one value from a fixed list of allowed types | `'hi'` | `Variant(Int32, String)` |
+| `Dynamic` | Holds a value of any type, chosen per row | `42` | `Dynamic` |
+
+### Nesting
+
+Composite types can be nested inside each other.
+
+A tuple containing an array and a map:
+
+```sql
+SELECT ([1, 2], map('x', 10));
+```
+
+An array of maps:
+
+```sql
+SELECT [map('a', 1), map('b', 2)];
+```
+
+## Type Wrappers
+
+- [`Nullable(T)`](./nulls.mdx) allows a column to store `NULL` values. Without it, missing values become the type's default (such as `0` or `''`).
+- `LowCardinality(T)` compresses columns that repeat a small set of values, such as country codes or status names.
+
+## Case Sensitivity
+
+Standard SQL aliases (`integer`, `varchar`, `boolean`, `timestamp`) work in any case. Most native type names (`Int32`, `UInt64`, `String`, `UUID`, `Nullable`) are case-sensitive: `Int32` is valid, while `int32` is not.
+
+## Performance
+
+Choosing smaller types (for example, `UInt16` instead of `Int64`) and skipping `Nullable` when values cannot be missing saves disk space and makes queries faster. See [Schema Performance](../../operations/performance/schema.mdx) for tips.
+
+## Pages in This Section
+
+- [Numeric](./numeric.mdx)
+- [Boolean](./boolean.mdx)
+- [String](./string.mdx)
+- [Date](./date.mdx)
+- [Time](./time.mdx)
+- [DateTime](./datetime.mdx)
+- [Interval](./interval.mdx)
+- [Enum](./enum.mdx)
+- [Array](./array.mdx)
+- [Map](./map.mdx)
+- [Tuple](./tuple.mdx)
+- [Variant](./variant.mdx)
+- [NULL Values](./nulls.mdx)
+- [Geometry](./geometry.mdx)
+- [Typecasting](./typecasting.mdx)

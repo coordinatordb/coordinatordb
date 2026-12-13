@@ -1,0 +1,110 @@
+---
+title: "Configuration Overview"
+description: "How config.xml, CLI flags, session SET, statement SETTINGS, and table settings work together."
+language: en
+navigation:
+  label: "Overview"
+---
+
+# Configuration
+
+CoordinatorDB organizes settings into four layers. Every setting name is case-sensitive and validated strictly so typos fail loudly instead of being ignored.
+
+## Configuration Layers
+
+| Layer | Where It Lives | Scope | Takes Effect |
+| --- | --- | --- | --- |
+| Server config | `config.xml` + `coordinator-db serve` flags | Whole server process | At server startup |
+| Users & roles | `users.xml` | Auth and RBAC | At server startup |
+| Query settings | `config.xml` defaults, CLI flags, `SET`, `SETTINGS` | Current session or single query | Immediately |
+| Table settings | `CREATE TABLE ... SETTINGS` / `CHANGE TABLE ... MODIFY SETTING` | One table | Immediately (except `index_step`) |
+
+## Precedence for Query Settings
+
+From lowest to highest priority:
+
+1. Built-in defaults
+2. Server defaults in `config.xml` (`<limits>`)
+3. Session `SET` statements (applies to the rest of the TCP session)
+4. CLI flags (`coordinator-db --max_workers 4 --query "..."`)
+5. Statement `SETTINGS` clause (`SELECT ... SETTINGS max_workers = 2`) — overrides only that statement
+
+## Examples
+
+```sql
+CREATE TABLE events (id UInt64, category String) ORDER BY id;
+INSERT INTO events VALUES (1, 'click'), (2, 'signup'), (3, 'click');
+
+SET max_workers = 4, max_query_memory = 1073741824;
+
+SELECT category, count() AS cnt
+FROM events
+GROUP BY category
+ORDER BY category
+SETTINGS max_query_time = 30;
+```
+
+::: sql-output
+| category | cnt |
+| --- | ---: |
+| click | 2 |
+| signup | 1 |
+:::
+
+## Common Query Settings
+
+<ParamField name="max_workers" type="integer (>= 0)" default={0}>
+  Maximum worker threads for one query (`0` uses all available CPU cores).
+</ParamField>
+
+<ParamField name="max_query_memory" type="integer bytes (>= 0)" default={0}>
+  Maximum tracked RAM for one query (`0` is unlimited; exceeding raises `QUERY_MEMORY_LIMIT_EXCEEDED`).
+</ParamField>
+
+<ParamField name="max_query_time" type="integer seconds (>= 0)" default={0}>
+  Query timeout in seconds (`0` disables timeout; exceeding raises `TIMEOUT_EXCEEDED`).
+</ParamField>
+
+<ParamField name="max_sort_memory" type="integer bytes (>= 0)" default={0}>
+  Byte threshold where `ORDER BY` spills sorted runs to disk (`0` keeps sorts in RAM).
+</ParamField>
+
+<ParamField name="max_group_by_memory" type="integer bytes (>= 0)" default={0}>
+  Byte threshold where `GROUP BY` spills hash partitions to disk (`0` keeps aggregations in RAM).
+</ParamField>
+
+<ParamField name="merge_min_rows_per_task" type="integer (>= 1)" default={16384}>
+  Minimum rows per parallel scan worker task (default is 2 granules of 8,192 rows).
+</ParamField>
+
+<ParamField name="wait_for_mutations" type="integer (>= 0)" default={0}>
+  Set nonzero to wait for `CHANGE TABLE` mutations and `REALIZE` commands (`0` returns asynchronously).
+</ParamField>
+
+<ParamField name="wait_for_deletes" type="integer (>= 0)" default={2}>
+  Whether `DELETE FROM` waits for completion (`0` = async).
+</ParamField>
+
+<ParamField name="wait_for_alter" type="integer (>= 0)" default={1}>
+  Whether `CHANGE TABLE` column mutations wait for completion (`0` = async).
+</ParamField>
+
+<ParamField name="parquet_compression" type="enum" default="'zstd'">
+  Output Parquet page codec (`'zstd'`, `'gzip'`, or `'none'`).
+</ParamField>
+
+<ParamField name="parquet_rows_per_group" type="integer (>= 1)" default={1000000}>
+  Maximum rows per Parquet output row group.
+</ParamField>
+
+<ParamField name="max_input_temp_file_bytes" type="integer bytes (>= 0)" default={1073741824}>
+  Temporary spool cap (1 GiB default) for streamed Parquet/Arrow inputs (`0` disables the cap).
+</ParamField>
+
+Check modified settings on live queries with `SELECT query_id, query_settings FROM system.running_queries;`.
+
+## See Also
+
+- [SET Statement](../../sql/statements/set.mdx)
+- [Server Setup](../../server/setup.mdx)
+- [Concurrency](./concurrency.mdx)

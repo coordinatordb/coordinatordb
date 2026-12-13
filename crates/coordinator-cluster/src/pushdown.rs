@@ -438,6 +438,11 @@ fn format_eval_expr_sql(def: &TableDef, expr: &EvalExpr) -> Option<String> {
                 ArithmeticOp::Multiply => Some(format!("({ls} * {rs})")),
                 ArithmeticOp::Divide => Some(format!("({ls} / {rs})")),
                 ArithmeticOp::Modulo => Some(format!("({ls} % {rs})")),
+                ArithmeticOp::BitAnd => Some(format!("({ls} & {rs})")),
+                ArithmeticOp::BitOr => Some(format!("({ls} | {rs})")),
+                ArithmeticOp::BitXor => Some(format!("({ls} ^ {rs})")),
+                ArithmeticOp::BitShiftLeft => Some(format!("({ls} << {rs})")),
+                ArithmeticOp::BitShiftRight => Some(format!("({ls} >> {rs})")),
                 _ => None,
             }
         }
@@ -624,11 +629,13 @@ mod tests {
     use coordinator_types::DataType;
 
     fn sample_table() -> TableDef {
-        let mut storage = StorageBinding::default();
-        storage.sorting_key = Some(SortingKey {
-            columns: vec![0, 1],
-            primary_len: 2,
-        });
+        let storage = StorageBinding {
+            sorting_key: Some(SortingKey {
+                columns: vec![0, 1],
+                primary_len: 2,
+            }),
+            ..StorageBinding::default()
+        };
         TableDef {
             name: "orders".to_owned(),
             columns: vec![

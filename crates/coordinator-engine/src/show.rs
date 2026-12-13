@@ -107,6 +107,10 @@ impl SqlEngine {
                     let persistent = !db_name.is_empty();
                     (db_name, def.name.clone(), persistent)
                 }
+                Object::MaterializedView { database, def } => {
+                    let db_name = database.name().to_string();
+                    (db_name, def.name.clone(), true)
+                }
                 Object::SystemTable(id) => (
                     coordinator_system::DATABASE.to_string(),
                     id.table().name().to_string(),
@@ -118,11 +122,15 @@ impl SqlEngine {
                 | Object::Error(_)
                 | Object::Node(_)
                 | Object::Replication(_)
+                | Object::Sequence(_)
                 | Object::Transaction(_)
+                | Object::MvRefresh(_)
                 | Object::Process(_)
                 | Object::Format(_)
                 | Object::Function(_)
-                | Object::UserFunction(_) => {
+                | Object::UserFunction(_)
+                | Object::Trigger(_)
+                | Object::Procedure(_) => {
                     unreachable!("a name finds a table, a view, or a system table")
                 }
             };
@@ -167,7 +175,12 @@ impl SqlEngine {
     pub(crate) fn exec_show_create(&mut self, object: &ObjectRef) -> Result<Option<QueryResult>> {
         let catalog = self.snapshot.clone();
         if object.kind == ObjectKind::Function {
-            let definition = catalog.user_function(&object.name.name)?.ok_or_else(|| {
+            let definition = if object.temporary {
+                self.temporary.function(&object.name.name)
+            } else {
+                catalog.user_function(&object.name.name)?
+            }
+            .ok_or_else(|| {
                 Error::new(
                     ErrorCode::UnknownFunction,
                     format!("Unknown function {}", object.name.name),
@@ -223,10 +236,185 @@ impl SqlEngine {
                 Value::string(&text),
             )));
         }
+        if object.kind == ObjectKind::Sequence {
+            let (def, db_opt, is_temp) = if object.temporary {
+                if object.name.schema.is_some() {
+                    return Err(Error::new(
+                        ErrorCode::InvalidDefinition,
+                        "Temporary sequence name cannot be qualified with a database",
+                    ));
+                }
+                let def = catalog
+                    .sequence_in(coordinator_types::DatabaseId::TEMPORARY, &object.name.name)?
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::UnknownTable,
+                            format!("Unknown temporary sequence {}", object.name.name),
+                        )
+                    })?;
+                (def, None, true)
+            } else if object.name.schema.is_none()
+                && let Some(def) = catalog
+                    .sequence_in(coordinator_types::DatabaseId::TEMPORARY, &object.name.name)?
+            {
+                (def, None, true)
+            } else {
+                let db = match &object.name.schema {
+                    Some(schema) => catalog.resolve_database(schema).ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::UnknownDatabase,
+                            format!("unknown database {schema}"),
+                        )
+                    })?,
+                    None => self.current,
+                };
+                let db_name = object
+                    .name
+                    .schema
+                    .as_deref()
+                    .or_else(|| catalog.database_name(db))
+                    .unwrap_or(&self.current_name);
+                self.statement_access()
+                    .check_table(db_name, &object.name.name)?;
+                let def = catalog.sequence_in(db, &object.name.name)?.ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::UnknownTable,
+                        format!("Unknown sequence {}", qualified(&object.name)),
+                    )
+                })?;
+                (def, Some(db_name), false)
+            };
+            let create = def.to_create_ast(db_opt, is_temp, false);
+            let text = coordinator_sql::format_create_sequence(&create, Layout::OneLine);
+            return Ok(Some(single_value(
+                "statement",
+                DataType::String,
+                Value::string(&text),
+            )));
+        }
+        if object.kind == ObjectKind::Trigger {
+            let (def, db_opt) = if let Some(tbl) = &object.table {
+                let db = if tbl.schema.is_none()
+                    && catalog
+                        .table_in(coordinator_types::DatabaseId::TEMPORARY, &tbl.name)?
+                        .is_some()
+                {
+                    coordinator_types::DatabaseId::TEMPORARY
+                } else {
+                    match tbl.schema.as_deref().or(object.name.schema.as_deref()) {
+                        Some(schema) => catalog.resolve_database(schema).ok_or_else(|| {
+                            Error::new(
+                                ErrorCode::UnknownDatabase,
+                                format!("unknown database {schema}"),
+                            )
+                        })?,
+                        None => self.current,
+                    }
+                };
+                let db_opt = (db != coordinator_types::DatabaseId::TEMPORARY).then(|| {
+                    tbl.schema
+                        .as_deref()
+                        .or_else(|| catalog.database_name(db))
+                        .unwrap_or(&self.current_name)
+                });
+                if let Some(db_name) = db_opt {
+                    self.statement_access().check_table(db_name, &tbl.name)?;
+                }
+                let def = catalog.trigger_in(db, &object.name.name)?.ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::UnknownTable,
+                        format!("Unknown trigger {} ON {}", object.name.name, tbl.name),
+                    )
+                })?;
+                if !def.table_name.eq_ignore_ascii_case(&tbl.name) {
+                    return Err(Error::new(
+                        ErrorCode::UnknownTable,
+                        format!(
+                            "Trigger {} does not belong to table {}",
+                            object.name.name, tbl.name
+                        ),
+                    ));
+                }
+                (def, db_opt)
+            } else if object.name.schema.is_none()
+                && let Some(def) = catalog
+                    .trigger_in(coordinator_types::DatabaseId::TEMPORARY, &object.name.name)?
+            {
+                (def, None)
+            } else {
+                let db = match &object.name.schema {
+                    Some(schema) => catalog.resolve_database(schema).ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::UnknownDatabase,
+                            format!("unknown database {schema}"),
+                        )
+                    })?,
+                    None => self.current,
+                };
+                let db_name = object
+                    .name
+                    .schema
+                    .as_deref()
+                    .or_else(|| catalog.database_name(db))
+                    .unwrap_or(&self.current_name);
+                let def = catalog.trigger_in(db, &object.name.name)?.ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::UnknownTable,
+                        format!("Unknown trigger {}", qualified(&object.name)),
+                    )
+                })?;
+                self.statement_access()
+                    .check_table(db_name, &def.table_name)?;
+                (def, Some(db_name))
+            };
+            let text = def.show_create_sql(db_opt)?;
+            return Ok(Some(single_value(
+                "statement",
+                DataType::String,
+                Value::string(&text),
+            )));
+        }
+        if object.kind == ObjectKind::Procedure {
+            let db = match &object.name.schema {
+                Some(schema) => catalog.resolve_database(schema).ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::UnknownDatabase,
+                        format!("unknown database {schema}"),
+                    )
+                })?,
+                None => self.current,
+            };
+            let db_name = object
+                .name
+                .schema
+                .as_deref()
+                .or_else(|| catalog.database_name(db))
+                .unwrap_or(&self.current_name);
+            let def = catalog
+                .procedure_in(db, &object.name.name)?
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::UnknownFunction,
+                        format!("Unknown procedure {}", qualified(&object.name)),
+                    )
+                })?;
+            let text = def.show_create_sql(Some(db_name))?;
+            return Ok(Some(single_value(
+                "statement",
+                DataType::String,
+                Value::string(&text),
+            )));
+        }
         let found = match object.kind {
-            ObjectKind::Dictionary | ObjectKind::Function => unreachable!("handled above"),
+            ObjectKind::Dictionary
+            | ObjectKind::Function
+            | ObjectKind::Sequence
+            | ObjectKind::Trigger
+            | ObjectKind::Procedure => {
+                unreachable!("handled above")
+            }
             ObjectKind::Database => Object::Database(listed_database(&catalog, &object.name.name)?),
-            ObjectKind::Table | ObjectKind::View => {
+            ObjectKind::Table | ObjectKind::View | ObjectKind::MaterializedView => {
                 let lookup = if object.temporary {
                     Lookup::Temporary
                 } else {
@@ -234,10 +422,20 @@ impl SqlEngine {
                 };
                 match (find_object(&catalog, &object.name, lookup)?, object.kind) {
                     (Some(found @ Object::View { .. }), ObjectKind::View) => found,
+                    (
+                        Some(found @ Object::MaterializedView { .. }),
+                        ObjectKind::MaterializedView,
+                    ) => found,
                     (_, ObjectKind::View) => {
                         return Err(Error::new(
                             ErrorCode::UnknownView,
                             format!("no such view: {}", qualified(&object.name)),
+                        ));
+                    }
+                    (_, ObjectKind::MaterializedView) => {
+                        return Err(Error::new(
+                            ErrorCode::UnknownView,
+                            format!("no such materialized view: {}", qualified(&object.name)),
                         ));
                     }
                     (Some(found), _) => found,
@@ -251,6 +449,10 @@ impl SqlEngine {
                     .check_table(database.name(), &def.name)?;
             }
             Object::View { database, def } if !database.name().is_empty() => {
+                self.statement_access()
+                    .check_table(database.name(), &def.name)?;
+            }
+            Object::MaterializedView { database, def } if !database.name().is_empty() => {
                 self.statement_access()
                     .check_table(database.name(), &def.name)?;
             }
@@ -289,7 +491,13 @@ impl SqlEngine {
     pub(crate) fn exec_exists(&mut self, object: &ObjectRef) -> Result<Option<QueryResult>> {
         let catalog = self.snapshot.clone();
         let exists = match object.kind {
-            ObjectKind::Function => catalog.user_function(&object.name.name)?.is_some(),
+            ObjectKind::Function => {
+                if object.temporary {
+                    self.temporary.function(&object.name.name).is_some()
+                } else {
+                    catalog.user_function(&object.name.name)?.is_some()
+                }
+            }
             ObjectKind::Dictionary => {
                 let db = match &object.name.schema {
                     Some(schema) => catalog.resolve_database(schema),
@@ -309,8 +517,103 @@ impl SqlEngine {
                         .is_ok_and(|definition| definition.is_some())
                 })
             }
+            ObjectKind::Sequence => {
+                if object.temporary {
+                    object.name.schema.is_none()
+                        && catalog
+                            .sequence_in(
+                                coordinator_types::DatabaseId::TEMPORARY,
+                                &object.name.name,
+                            )?
+                            .is_some()
+                } else {
+                    let db = match &object.name.schema {
+                        Some(schema) => catalog.resolve_database(schema),
+                        None => Some(self.current),
+                    };
+                    let db_name = object
+                        .name
+                        .schema
+                        .as_deref()
+                        .or_else(|| db.and_then(|id| catalog.database_name(id)))
+                        .unwrap_or(&self.current_name);
+                    self.statement_access()
+                        .check_table(db_name, &object.name.name)?;
+                    db.is_some_and(|db| {
+                        catalog
+                            .sequence_in(db, &object.name.name)
+                            .is_ok_and(|s| s.is_some())
+                    })
+                }
+            }
+            ObjectKind::Trigger => {
+                if let Some(tbl) = &object.table {
+                    let db = if tbl.schema.is_none()
+                        && catalog
+                            .table_in(coordinator_types::DatabaseId::TEMPORARY, &tbl.name)?
+                            .is_some()
+                    {
+                        Some(coordinator_types::DatabaseId::TEMPORARY)
+                    } else {
+                        match tbl.schema.as_deref().or(object.name.schema.as_deref()) {
+                            Some(schema) => catalog.resolve_database(schema),
+                            None => Some(self.current),
+                        }
+                    };
+                    if db != Some(coordinator_types::DatabaseId::TEMPORARY) {
+                        let db_name = tbl
+                            .schema
+                            .as_deref()
+                            .or_else(|| db.and_then(|id| catalog.database_name(id)))
+                            .unwrap_or(&self.current_name);
+                        self.statement_access().check_table(db_name, &tbl.name)?;
+                    }
+                    db.is_some_and(|db| {
+                        catalog
+                            .trigger_in(db, &object.name.name)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|t| t.table_name.eq_ignore_ascii_case(&tbl.name))
+                    })
+                } else if object.name.schema.is_none()
+                    && catalog
+                        .trigger_in(coordinator_types::DatabaseId::TEMPORARY, &object.name.name)?
+                        .is_some()
+                {
+                    true
+                } else {
+                    let db = match &object.name.schema {
+                        Some(schema) => catalog.resolve_database(schema),
+                        None => Some(self.current),
+                    };
+                    let db_name = object
+                        .name
+                        .schema
+                        .as_deref()
+                        .or_else(|| db.and_then(|id| catalog.database_name(id)))
+                        .unwrap_or(&self.current_name);
+                    self.statement_access()
+                        .check_table(db_name, &object.name.name)?;
+                    db.is_some_and(|db| {
+                        catalog
+                            .trigger_in(db, &object.name.name)
+                            .is_ok_and(|t| t.is_some())
+                    })
+                }
+            }
+            ObjectKind::Procedure => {
+                let db = match &object.name.schema {
+                    Some(schema) => catalog.resolve_database(schema),
+                    None => Some(self.current),
+                };
+                db.is_some_and(|db| {
+                    catalog
+                        .procedure_in(db, &object.name.name)
+                        .is_ok_and(|p| p.is_some())
+                })
+            }
             ObjectKind::Database => listed_database(&catalog, &object.name.name).is_ok(),
-            ObjectKind::Table | ObjectKind::View => {
+            ObjectKind::Table | ObjectKind::View | ObjectKind::MaterializedView => {
                 if !object.temporary {
                     let db_name = object.name.schema.as_deref().unwrap_or(&self.current_name);
                     self.statement_access()
@@ -333,8 +636,17 @@ impl SqlEngine {
                     None
                 };
                 match object.kind {
-                    ObjectKind::Dictionary | ObjectKind::Function => unreachable!("handled above"),
+                    ObjectKind::Dictionary
+                    | ObjectKind::Function
+                    | ObjectKind::Sequence
+                    | ObjectKind::Trigger
+                    | ObjectKind::Procedure => {
+                        unreachable!("handled above")
+                    }
                     ObjectKind::View => matches!(found, Some(Object::View { .. })),
+                    ObjectKind::MaterializedView => {
+                        matches!(found, Some(Object::MaterializedView { .. }))
+                    }
                     _ => found.is_some(),
                 }
             }
@@ -374,6 +686,7 @@ impl SqlEngine {
             *slot = Some(Box::new(Limit {
                 limit: Some(limit.clone()),
                 offset: None,
+                with_ties: false,
             }));
         }
         self.run_statement(&Statement::Select(Box::new(select)), sql)

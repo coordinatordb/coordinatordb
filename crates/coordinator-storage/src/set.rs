@@ -61,6 +61,17 @@ impl<'a> StorageSet<'a> {
     pub fn reborrow(&self) -> Self {
         *self
     }
+    /**
+     * Flush staged writes of all current participants into the active transaction's private
+     * MVCC overlay so subsequent reads/writes inside the same statement (such as SQL triggers)
+     * immediately observe prior writes. No-op outside an active transaction.
+     */
+    pub fn stage_substatement(&self) -> Result<()> {
+        if self.session.in_transaction() {
+            self.session.finish_statement()?;
+        }
+        Ok(())
+    }
     pub fn target(&self, db: DatabaseId) -> Result<StorageTarget<'a>> {
         Ok(StorageTarget {
             session: self.session,

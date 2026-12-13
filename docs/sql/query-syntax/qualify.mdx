@@ -1,0 +1,81 @@
+---
+title: "QUALIFY Clause"
+description: "Filter query rows after window functions are evaluated."
+language: en
+navigation:
+  label: "QUALIFY"
+---
+
+# QUALIFY Clause
+
+The `QUALIFY` clause filters rows based on [window function](../functions/window-functions.mdx) results, just as [`HAVING`](./having.mdx) filters groups after `GROUP BY`. It lets you avoid wrapping the query in a subquery or CTE.
+
+`QUALIFY` goes after `HAVING` and [`WINDOW`](./window.mdx), and before [`ORDER BY`](./orderby.mdx).
+
+## Syntax
+
+```sql
+SELECT ...
+FROM table_source
+[WHERE ...]
+[GROUP BY ...]
+[HAVING ...]
+[WINDOW ...]
+QUALIFY window_condition
+[ORDER BY ...]
+[LIMIT ...];
+```
+
+## Examples
+
+```sql
+CREATE TABLE sales (id UInt64, team String, amount Int64);
+
+INSERT INTO sales VALUES
+    (1, 'A', 10),
+    (2, 'A', 20),
+    (3, 'A', 30),
+    (4, 'B', 15),
+    (5, 'B', 25);
+```
+
+Keep only the highest sale for each team by referencing a `SELECT` alias:
+
+```sql
+SELECT
+    team,
+    amount,
+    row_number() OVER (PARTITION BY team ORDER BY amount DESC) AS rn
+FROM sales
+QUALIFY rn = 1
+ORDER BY team;
+```
+
+::: sql-output
+| team | amount | rn |
+| --- | ---: | ---: |
+| A | 30 | 1 |
+| B | 25 | 1 |
+:::
+
+You can also put the window function directly in `QUALIFY` without including it in `SELECT`:
+
+```sql
+SELECT team, amount
+FROM sales
+QUALIFY row_number() OVER (PARTITION BY team ORDER BY amount DESC) = 1
+ORDER BY team;
+```
+
+::: sql-output
+| team | amount |
+| --- | ---: |
+| A | 30 |
+| B | 25 |
+:::
+
+## See Also
+
+- [WINDOW Clause](./window.mdx)
+- [Window Functions](../functions/window-functions.mdx)
+- [HAVING Clause](./having.mdx)

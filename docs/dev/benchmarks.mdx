@@ -1,0 +1,67 @@
+---
+title: "Benchmarks"
+description: "Run CoordinatorDB's end-to-end SQL benchmark suite, profile scenarios, and run Rust crate microbenchmarks."
+language: en
+navigation:
+  label: "Benchmarks"
+---
+
+# Benchmarks
+
+CoordinatorDB ships with an end-to-end SQL benchmark runner (`benchmarks/`) plus Criterion microbenchmarks inside individual crates.
+
+## Running End-to-End Scenarios
+
+Run the benchmark suite from the repository root:
+
+```bash
+./benchmarks/run.sh
+```
+
+By default, the runner loads 100,000 and 1,000,000 deterministic event rows, performs one unmeasured validation warmup per scenario, runs five measured iterations, and saves a JSON report under `benchmarks/results/`.
+
+### Useful Options
+
+```bash
+# Quick run on 100k rows with 3 measured iterations
+./benchmarks/run.sh --rows 100000 --runs 3
+
+# Run specific scenarios only
+./benchmarks/run.sh --scenario join_aggregate --scenario group_by
+
+# Save JSON report to a custom path
+./benchmarks/run.sh --rows 100000,1000000 --warmups 2 --runs 10 --output benchmarks/results/custom.json
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--rows N[,N...]` | `100000,1000000` | Comma-separated event row counts to benchmark. |
+| `--warmups N` | `1` | Unmeasured validation runs per scenario (at least `1`). |
+| `--runs N` | `5` | Measured repetitions per scenario. |
+| `--scenario NAME` | All scenarios | Run only named scenario(s); repeatable. |
+| `--output PATH` | `benchmarks/results/benchmark-*.json` | Destination path for the JSON report. |
+| `--profile DIR` | Off | Profile scenarios on an isolated CoordinatorDB release server and write profiles to `DIR`. |
+| `--profile-seconds N` | `10` | Sampling duration per profiled scenario. |
+
+## Profiling CoordinatorDB Directly
+
+Use `--profile` to sample CPU profiles on an isolated CoordinatorDB release server without needing any external containers:
+
+```bash
+./benchmarks/run.sh --profile /tmp/cdb-profiles --scenario group_by --profile-seconds 15
+```
+
+## Crate Microbenchmarks
+
+Run low-level Rust benchmarks for specific crates with `cargo bench`:
+
+```bash
+cargo bench -p coordinator
+cargo bench -p coordinator-collation
+cargo bench -p coordinator-fileformat
+```
+
+## See Also
+
+- [Building from Source](./building.mdx)
+- [Performance Overview](../operations/performance/overview.mdx)

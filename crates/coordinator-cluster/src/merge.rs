@@ -249,11 +249,16 @@ fn plan_core(
         distinct,
         columns,
         from,
+        array_joins,
         where_clause,
         group_by,
+        group_by_modifiers,
         having,
         windows,
+        qualify,
         order_by,
+        interpolate,
+        limit_by,
         limit,
     } = core
     else {
@@ -261,6 +266,41 @@ fn plan_core(
             "VALUES query cannot be merged as a distributed SELECT",
         ));
     };
+
+    if matches!(distinct, Distinct::On(_))
+        || !array_joins.is_empty()
+        || qualify.is_some()
+        || interpolate.is_some()
+        || order_by.iter().any(|t| t.with_fill.is_some())
+        || limit_by.is_some()
+        || limit.as_ref().is_some_and(|l| l.with_ties)
+        || columns.iter().any(|c| {
+            matches!(
+                c,
+                ResultColumn::Star(mods) | ResultColumn::TableStar(_, mods) if !mods.is_empty()
+            )
+        })
+    {
+        return Err(unsupported(
+            "QUALIFY, DISTINCT ON, LIMIT BY, WITH TIES, WITH FILL/INTERPOLATE, and * EXCLUDE/REPLACE use distributed execution",
+        ));
+    }
+
+    if group_by_modifiers.any() {
+        return Err(unsupported(
+            "WITH ROLLUP/CUBE/TOTALS across distributed peers uses distributed execution",
+        ));
+    }
+    let mut plain_group_by = Vec::with_capacity(group_by.len());
+    for elem in group_by {
+        let Some(expr) = elem.as_plain_expr() else {
+            return Err(unsupported(
+                "GROUPING SETS, ROLLUP, and CUBE across distributed peers use distributed execution",
+            ));
+        };
+        plain_group_by.push(expr.clone());
+    }
+    let group_by = &plain_group_by;
 
     if with_clause.is_some() {
         return Err(unsupported(
@@ -347,7 +387,7 @@ fn plan_row_query(
 
     let has_star = columns
         .iter()
-        .any(|c| matches!(c, ResultColumn::Star | ResultColumn::TableStar(_)));
+        .any(|c| matches!(c, ResultColumn::Star(_) | ResultColumn::TableStar(_, _)));
 
     for term in order_by {
         let sort_order = to_sort_order(term)?;
@@ -379,6 +419,7 @@ fn plan_row_query(
             Box::new(Limit {
                 limit: Some(Expr::Literal(Literal::number(take as u64))),
                 offset: None,
+                with_ties: false,
             })
         })
     };
@@ -393,11 +434,16 @@ fn plan_row_query(
             },
             columns: node_columns,
             from: from.clone(),
+            array_joins: Vec::new(),
             where_clause: where_clause.clone(),
             group_by: Vec::new(),
+            group_by_modifiers: coordinator_sql::GroupByModifiers::default(),
             having: None,
             windows: Vec::new(),
+            qualify: None,
             order_by: order_by.to_vec(),
+            interpolate: None,
+            limit_by: None,
             limit: node_limit,
         }),
         settings,
@@ -533,6 +579,9 @@ fn plan_aggregate_query(
                 params: Vec::new(),
                 distinct: false,
                 args: FunctionArgs::Empty,
+                order_by: Vec::new(),
+                within_group: false,
+                null_treatment: None,
                 filter: None,
                 over: None,
             },
@@ -565,11 +614,19 @@ fn plan_aggregate_query(
             distinct: Distinct::All,
             columns: node_columns,
             from: from.clone(),
+            array_joins: Vec::new(),
             where_clause: where_clause.clone(),
-            group_by: node_group_by,
+            group_by: node_group_by
+                .into_iter()
+                .map(coordinator_sql::GroupingElement::Expr)
+                .collect(),
+            group_by_modifiers: coordinator_sql::GroupByModifiers::default(),
             having: None,
             windows: Vec::new(),
+            qualify: None,
             order_by: Vec::new(),
+            interpolate: None,
+            limit_by: None,
             limit: None,
         }),
         settings,
@@ -848,27 +905,25 @@ fn merge_ungrouped_rows(
         }
     }
 
-    if !any_non_empty {
-        if let Some(empty_row) = first_empty_row {
-            let mut out = Vec::with_capacity(outputs.len());
-            for spec in outputs {
-                match spec.kind {
-                    AggOutputKind::GroupKey { node_idx }
-                    | AggOutputKind::Count { node_idx }
-                    | AggOutputKind::Sum { node_idx }
-                    | AggOutputKind::Min { node_idx }
-                    | AggOutputKind::Max { node_idx } => out.push(empty_row[node_idx].clone()),
-                    AggOutputKind::Avg { sum_idx, .. } => {
-                        if node_types[sum_idx].is_nullable() {
-                            out.push(Value::Null);
-                        } else {
-                            out.push(Value::Float64(f64::NAN));
-                        }
+    if !any_non_empty && let Some(empty_row) = first_empty_row {
+        let mut out = Vec::with_capacity(outputs.len());
+        for spec in outputs {
+            match spec.kind {
+                AggOutputKind::GroupKey { node_idx }
+                | AggOutputKind::Count { node_idx }
+                | AggOutputKind::Sum { node_idx }
+                | AggOutputKind::Min { node_idx }
+                | AggOutputKind::Max { node_idx } => out.push(empty_row[node_idx].clone()),
+                AggOutputKind::Avg { sum_idx, .. } => {
+                    if node_types[sum_idx].is_nullable() {
+                        out.push(Value::Null);
+                    } else {
+                        out.push(Value::Float64(f64::NAN));
                     }
                 }
             }
-            return Ok(out);
         }
+        return Ok(out);
     }
 
     Ok(finalize_agg_states(states, outputs, node_types))
@@ -1105,8 +1160,20 @@ fn validate_from_clause(from: &JoinTree) -> Result<()> {
         JoinTree::Table(TableOrSubquery::Subquery { .. }) => Err(unsupported(
             "subqueries in FROM across distributed peers are not supported yet",
         )),
-        JoinTree::Table(TableOrSubquery::Table { .. })
-        | JoinTree::Table(TableOrSubquery::TableFunction { .. }) => Ok(()),
+        JoinTree::Table(TableOrSubquery::Table {
+            sample: Some(_), ..
+        }) => Err(unsupported(
+            "SAMPLE across distributed peers uses distributed execution",
+        )),
+        JoinTree::Table(TableOrSubquery::Pivot { .. })
+        | JoinTree::Table(TableOrSubquery::Unpivot { .. }) => Err(unsupported(
+            "PIVOT/UNPIVOT across distributed peers uses distributed execution",
+        )),
+        JoinTree::Table(TableOrSubquery::TableFunction { lateral: true, .. }) => Err(unsupported(
+            "LATERAL table functions use distributed execution",
+        )),
+        JoinTree::Table(TableOrSubquery::Table { sample: None, .. })
+        | JoinTree::Table(TableOrSubquery::TableFunction { lateral: false, .. }) => Ok(()),
     }
 }
 
@@ -1323,6 +1390,7 @@ fn expr_matches_loosely(a: &Expr, b: &Expr) -> bool {
     false
 }
 
+#[allow(clippy::large_enum_variant)]
 enum SupportedAgg {
     Count,
     Sum,
@@ -1337,12 +1405,20 @@ fn parse_supported_aggregate(expr: &Expr) -> Result<Option<SupportedAgg>> {
         params,
         distinct,
         args,
+        order_by,
+        within_group,
+        null_treatment,
         filter,
         over,
     } = expr
     else {
         return Ok(None);
     };
+    if name.eq_ignore_ascii_case("grouping") {
+        return Err(unsupported(
+            "GROUPING() across distributed peers uses distributed execution",
+        ));
+    }
     if !is_aggregate_function_name(name) {
         return Ok(None);
     }
@@ -1351,9 +1427,15 @@ fn parse_supported_aggregate(expr: &Expr) -> Result<Option<SupportedAgg>> {
             "window functions across distributed peers are not supported yet",
         ));
     }
-    if *distinct || filter.is_some() || !params.is_empty() {
+    if *distinct
+        || filter.is_some()
+        || !params.is_empty()
+        || !order_by.is_empty()
+        || *within_group
+        || null_treatment.is_some()
+    {
         return Err(unsupported(format!(
-            "aggregate '{name}' with DISTINCT, FILTER, or parameters is not supported across distributed peers yet"
+            "aggregate '{name}' with DISTINCT, ORDER BY, WITHIN GROUP, FILTER, or parameters is not supported across distributed peers yet"
         )));
     }
     let lower = name.to_ascii_lowercase();
@@ -1432,7 +1514,7 @@ fn is_aggregate_function_name(name: &str) -> bool {
 fn result_column_has_aggregate(col: &ResultColumn) -> bool {
     match col {
         ResultColumn::Expr { expr, .. } => expr_has_aggregate(expr),
-        ResultColumn::Star | ResultColumn::TableStar(_) => false,
+        ResultColumn::Star(_) | ResultColumn::TableStar(_, _) => false,
     }
 }
 
@@ -1441,18 +1523,23 @@ fn expr_has_aggregate(expr: &Expr) -> bool {
         Expr::Function {
             name,
             args,
+            order_by,
             filter,
             over,
             ..
         } => {
-            if over.is_none() && is_aggregate_function_name(name) {
+            if over.is_none()
+                && (is_aggregate_function_name(name) || name.eq_ignore_ascii_case("grouping"))
+            {
                 return true;
             }
             let arg_has = match args {
                 FunctionArgs::List(v) => v.iter().any(expr_has_aggregate),
                 FunctionArgs::Star | FunctionArgs::Empty => false,
             };
-            arg_has || filter.as_deref().is_some_and(expr_has_aggregate)
+            arg_has
+                || order_by.iter().any(|t| expr_has_aggregate(&t.expr))
+                || filter.as_deref().is_some_and(expr_has_aggregate)
         }
         Expr::Unary { expr, .. }
         | Expr::Cast { expr, .. }
@@ -1494,21 +1581,30 @@ fn expr_has_aggregate(expr: &Expr) -> bool {
                 || else_expr.as_deref().is_some_and(expr_has_aggregate)
         }
         Expr::Parenthesized(v) | Expr::Array(v) => v.iter().any(expr_has_aggregate),
-        Expr::Literal(_) | Expr::Column { .. } | Expr::Exists { .. } | Expr::Subquery(_) => false,
+        Expr::Literal(_)
+        | Expr::Param(_)
+        | Expr::Column { .. }
+        | Expr::Default
+        | Expr::Exists { .. }
+        | Expr::Subquery(_) => false,
     }
 }
 
 fn result_column_has_window(col: &ResultColumn) -> bool {
     match col {
         ResultColumn::Expr { expr, .. } => expr_has_window(expr),
-        ResultColumn::Star | ResultColumn::TableStar(_) => false,
+        ResultColumn::Star(_) | ResultColumn::TableStar(_, _) => false,
     }
 }
 
 fn expr_has_window(expr: &Expr) -> bool {
     match expr {
         Expr::Function {
-            args, filter, over, ..
+            args,
+            order_by,
+            filter,
+            over,
+            ..
         } => {
             if over.is_some() {
                 return true;
@@ -1517,7 +1613,9 @@ fn expr_has_window(expr: &Expr) -> bool {
                 FunctionArgs::List(v) => v.iter().any(expr_has_window),
                 FunctionArgs::Star | FunctionArgs::Empty => false,
             };
-            arg_has || filter.as_deref().is_some_and(expr_has_window)
+            arg_has
+                || order_by.iter().any(|t| expr_has_window(&t.expr))
+                || filter.as_deref().is_some_and(expr_has_window)
         }
         Expr::Unary { expr, .. }
         | Expr::Cast { expr, .. }
@@ -1557,14 +1655,19 @@ fn expr_has_window(expr: &Expr) -> bool {
                 || else_expr.as_deref().is_some_and(expr_has_window)
         }
         Expr::Parenthesized(v) | Expr::Array(v) => v.iter().any(expr_has_window),
-        Expr::Literal(_) | Expr::Column { .. } | Expr::Exists { .. } | Expr::Subquery(_) => false,
+        Expr::Literal(_)
+        | Expr::Param(_)
+        | Expr::Column { .. }
+        | Expr::Default
+        | Expr::Exists { .. }
+        | Expr::Subquery(_) => false,
     }
 }
 
 fn result_column_has_subquery(col: &ResultColumn) -> bool {
     match col {
         ResultColumn::Expr { expr, .. } => expr_has_subquery(expr),
-        ResultColumn::Star | ResultColumn::TableStar(_) => false,
+        ResultColumn::Star(_) | ResultColumn::TableStar(_, _) => false,
     }
 }
 
@@ -1580,12 +1683,19 @@ fn expr_has_subquery(expr: &Expr) -> bool {
                     }
                 }
         }
-        Expr::Function { args, filter, .. } => {
+        Expr::Function {
+            args,
+            order_by,
+            filter,
+            ..
+        } => {
             let arg_has = match args {
                 FunctionArgs::List(v) => v.iter().any(expr_has_subquery),
                 FunctionArgs::Star | FunctionArgs::Empty => false,
             };
-            arg_has || filter.as_deref().is_some_and(expr_has_subquery)
+            arg_has
+                || order_by.iter().any(|t| expr_has_subquery(&t.expr))
+                || filter.as_deref().is_some_and(expr_has_subquery)
         }
         Expr::Unary { expr, .. }
         | Expr::Cast { expr, .. }
@@ -1618,7 +1728,7 @@ fn expr_has_subquery(expr: &Expr) -> bool {
                 || else_expr.as_deref().is_some_and(expr_has_subquery)
         }
         Expr::Parenthesized(v) | Expr::Array(v) => v.iter().any(expr_has_subquery),
-        Expr::Literal(_) | Expr::Column { .. } => false,
+        Expr::Literal(_) | Expr::Param(_) | Expr::Column { .. } | Expr::Default => false,
     }
 }
 
@@ -1683,6 +1793,9 @@ fn push_agg_output(
                     params: Vec::new(),
                     distinct: false,
                     args: FunctionArgs::List(vec![arg.clone()]),
+                    order_by: Vec::new(),
+                    within_group: false,
+                    null_treatment: None,
                     filter: None,
                     over: None,
                 },
@@ -1695,6 +1808,9 @@ fn push_agg_output(
                     params: Vec::new(),
                     distinct: false,
                     args: FunctionArgs::List(vec![arg]),
+                    order_by: Vec::new(),
+                    within_group: false,
+                    null_treatment: None,
                     filter: None,
                     over: None,
                 },
@@ -1761,6 +1877,9 @@ fn compile_having_expr(
                 UnaryOp::Positive => Ok(compiled),
                 UnaryOp::Negative => Ok(HavingExpr::UnaryNeg(Box::new(compiled))),
                 UnaryOp::Not => Ok(HavingExpr::Not(Box::new(compiled))),
+                UnaryOp::BitNot => Err(unsupported(
+                    "unsupported unary operator in HAVING fast path",
+                )),
             }
         }
         Expr::Binary { op, left, right } => {
@@ -1953,10 +2072,7 @@ fn having_literal_value(lit: &Literal) -> Result<Value> {
 }
 
 fn eval_having_bool(expr: &HavingExpr, row: &[Value], types: &[DataType]) -> bool {
-    match eval_having_tri(expr, row, types) {
-        Some(true) => true,
-        _ => false,
-    }
+    matches!(eval_having_tri(expr, row, types), Some(true))
 }
 
 fn eval_having_tri(expr: &HavingExpr, row: &[Value], types: &[DataType]) -> Option<bool> {

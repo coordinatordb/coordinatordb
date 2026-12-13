@@ -1,0 +1,54 @@
+---
+title: "List Tables"
+description: "See which tables and databases you have."
+language: en
+navigation:
+  label: "List Tables"
+---
+
+# List Tables
+
+See which tables and databases you have. The examples use the `fruits` table from the [Quickstart](../quickstart.mdx).
+
+## List Tables
+
+```sql
+SHOW TABLES;
+```
+
+::: sql-output
+| name |
+| --- |
+| fruits |
+:::
+
+## List Databases
+
+```sql
+SHOW DATABASES;
+```
+
+::: sql-output
+| name |
+| --- |
+| default |
+| system |
+:::
+
+Your tables live in `default`. The `system` database is built in and describes the server.
+
+## List Tables in Another Database
+
+Add `FROM` and the database name. Add `LIKE` to show only matching names. Here `'data%'` means "starts with `data`":
+
+```sql
+SHOW TABLES FROM system LIKE 'data%';
+```
+
+::: sql-output
+| name |
+| --- |
+| data_formats |
+| data_parts |
+| database_catalog |
+:::

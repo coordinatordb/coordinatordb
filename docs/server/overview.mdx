@@ -1,0 +1,64 @@
+---
+title: "Server Overview"
+description: "Run CoordinatorDB as a standalone server exposing native TCP, HTTP SQL, and the browser Playground."
+language: en
+navigation:
+  label: "Overview"
+---
+
+# Server Overview
+
+`coordinator-db serve` runs CoordinatorDB as a standalone server over one data directory. A single process serves native TCP clients, HTTP SQL requests, and the built-in browser Playground at the same time.
+
+## Starting the Server
+
+Start a local server with default settings:
+
+```bash
+coordinator-db serve
+```
+
+By default, the server listens on:
+
+- **Native TCP**: `127.0.0.1:24700` (for the CLI and native clients)
+- **HTTP SQL**: `http://127.0.0.1:24702/` (and health check at `/ping`)
+- **Playground**: `http://127.0.0.1:24702/play` (interactive browser console)
+
+Verify that the server is running:
+
+```bash
+curl -s http://127.0.0.1:24702/ping
+```
+
+```text
+Ok.
+```
+
+Run a quick query over HTTP or from the CLI:
+
+```bash
+curl -s 'http://127.0.0.1:24702/?query=SELECT+1+%2B+1'
+coordinator-db --query "SELECT 1 + 1"
+```
+
+## Comparing Listeners
+
+| Feature | Native TCP (`24700`) | HTTP SQL (`24702/`) | Playground (`24702/play`) |
+| --- | --- | --- | --- |
+| Session state (`USE`, `SET`, temp tables) | Stateful per connection | Stateless (reset per request) | Stateful per browser tab |
+| Bind address | Loopback or any network interface | Loopback only (`127.0.0.1`, `::1`, `localhost`) | Served on the HTTP listener |
+| Encryption | Built-in TLS (`<native><tls>`) | Place behind an HTTPS reverse proxy | Place behind an HTTPS reverse proxy |
+| Authentication | Native credentials (`users.xml`) | HTTP Basic Auth | HTTP Basic + session cookie |
+| Can be disabled | Always active | `<http><enabled>false</enabled></http>` | `<http><playground><enabled>false</enabled></playground></http>` |
+
+## How the Server Works
+
+- **One shared storage core**: all TCP, HTTP, and Playground requests share one catalog, storage engine, memory tracker, and background merge pool.
+- **Exclusive directory lock**: the server holds an OS lock on the data directory while running so two processes cannot corrupt the same files.
+- **Stateful TCP vs stateless HTTP**: each native TCP client keeps its own session (`USE`, `SET`, temporary tables, open transactions) until it disconnects. HTTP requests reset session state before every request and stream large results and uploads in 64 KiB chunks.
+
+## Next Steps
+
+- [Server Setup](./setup.mdx) — CLI flags, `config.xml`, memory limits, and `systemd`.
+- [Reverse Proxy](./reverse-proxy.mdx) — expose HTTP SQL and Playground safely over HTTPS.
+- [Security](../operations/security/overview.mdx) — users, RBAC, and native TLS.

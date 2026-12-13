@@ -1,26 +1,20 @@
 ---
 title: "Map Functions"
-description: "Create, query, filter, concatenate, merge, and update Map values."
+description: "Create, inspect, filter, transform, merge, and add Map values."
 language: en
 navigation:
-  group: "SQL Functions"
-  order: 144
   label: "Map"
-related:
-  - ../data-types/map.mdx
-  - ./lambda.mdx
-  - ./array.mdx
-  - ./tuple.mdx
 ---
 
 # Map Functions
 
-Map functions construct, inspect, filter, transform, and combine `Map(K, V)` key-value collections. You can also look up single entries with bracket syntax `m[key]` (or [`array_element(m, key)`](./array.mdx)) and check map size with `length(m)`, `is_empty(m)`, and `is_not_empty(m)`.
+Functions for working with [`Map(K, V)`](../data-types/map.mdx) key-value collections. You can also look up a key with `m[key]` and check size with `length(m)`, `is_empty(m)`, and `is_not_empty(m)`.
 
-## Quick examples
+## Examples
+
+Create maps and inspect keys and values:
 
 ```sql
--- Create maps and inspect keys, values, and membership
 SELECT
     map_keys(map('a', 1, 'b', 2)) AS ks,
     map_values(map('a', 1, 'b', 2)) AS vs,
@@ -33,8 +27,9 @@ SELECT
 | `['a','b']` | `[1,2]` | 1 |
 :::
 
+Build a map from arrays or a delimited string:
+
 ```sql
--- Build a map from arrays or from a delimited string (default kv_delim is ':')
 SELECT
     map_from_arrays(['x', 'y'], [10, 20]) AS from_arr,
     map_from_string('env:prod,region:eu') AS from_str;
@@ -46,8 +41,9 @@ SELECT
 | `{'x':10,'y':20}` | `{'env':'prod','region':'eu'}` |
 :::
 
+Update or sum maps by key:
+
 ```sql
--- Update and add maps
 SELECT
     map_update(map('a', 1, 'b', 2), map('b', 20, 'c', 30)) AS updated,
     map_add(map('a', 1, 'b', 2), map('b', 3, 'c', 4)) AS summed;
@@ -59,28 +55,32 @@ SELECT
 | `{'a':1,'b':20,'c':30}` | `{'a':1,'b':5,'c':4}` |
 :::
 
-## Complete reference
+## Reference
 
 All map functions are case-sensitive.
 
-| Function | Syntax | Description |
-|---|---|---|
-| `map` | `map(k1, v1[, k2, v2, ...])` | Creates a `Map(K, V)` from an even number of alternating key and value arguments (keys and values widen to their respective common types). |
-| `map_from_arrays` | `map_from_arrays(keys, values)` | Creates a `Map` from equal-length key and value arrays (or maps). |
-| `map_from_string` | `map_from_string(data[, kv_delim[, pair_delim[, quote[, unexpected_quote_strategy]]]])` | Parses key-value pairs out of a string into `Map(String, String)`. Defaults: `kv_delim = ':'`, `pair_delim = ' ,;'`, `quote = '"'`, `unexpected_quote_strategy = 'INVALID'`. |
-| `map_keys` | `map_keys(m)` | Returns an array of all keys in `m` in stored order. |
-| `map_values` | `map_values(m)` | Returns an array of all values in `m` in stored order. |
-| `map_contains_key` | `map_contains_key(m, key)` | Returns `1` (`UInt8`) if `key` exists in `m`, otherwise `0`. |
-| `map_filter` | `map_filter((k, v) -> cond, m)` | Returns a new map keeping only entries where the lambda evaluates to true. |
-| `map_filter_keys_like` | `map_filter_keys_like(m, pattern)` | Returns a map containing only string-keyed entries whose keys match the SQL `LIKE` pattern. |
-| `map_apply` | `map_apply((k, v) -> (k2, v2), m)` | Transforms every `(key, value)` entry in `m` into a new `(k2, v2)` pair via a lambda returning a 2-tuple. |
-| `map_concat` | `map_concat(m1[, m2, ...])` | Appends entries from one or more maps into a single map (keys and values widen to common types; duplicate keys are preserved in order). |
-| `map_update` | `map_update(m1, m2)` | Returns `m1` with keys present in `m2` replaced by `m2`'s values and new keys from `m2` appended. Both maps must have the same `Map(K, V)` type. |
-| `map_add` | `map_add(m1[, m2, ...])` | Combines maps (or `(keys_array, values_array)` tuples) by summing numeric values for matching keys; keys are sorted in the result. |
-| `map_subtract` | `map_subtract(m1[, m2, ...])` | Combines maps (or `(keys_array, values_array)` tuples) by subtracting subsequent maps' values from `m1` per matching key; keys are sorted in the result. |
+| Function | Description | Example | Result |
+| --- | --- | --- | --- |
+| `map(k1, v1, ...)` | Creates a map from alternating key/value pairs. | `map('a', 1, 'b', 2)` | `{'a':1,'b':2}` |
+| `map_from_arrays(keys, vals)` | Creates a map from equal-length key and value arrays. | `map_from_arrays(['a'], [1])` | `{'a':1}` |
+| `map_from_string(s[, kv[, pair[, q]]])` | Parses `k:v` pairs from text (defaults: `kv=':'`, `pair=' ,;'`). | `map_from_string('a:1,b:2')` | `{'a':'1','b':'2'}` |
+| `map_keys(m)` | Array of all keys in stored order. | `map_keys(map('a', 1))` | `['a']` |
+| `map_values(m)` | Array of all values in stored order. | `map_values(map('a', 1))` | `[1]` |
+| `map_contains_key(m, k)` | Returns `1` if key `k` exists, else `0`. | `map_contains_key(map('a', 1), 'a')` | `1` |
+| `map_filter(fn, m)` | Keeps entries where `(k, v) -> cond` is true. | `map_filter((k, v) -> v > 1, map('a', 1, 'b', 2))` | `{'b':2}` |
+| `map_filter_keys_like(m, pat)` | Keeps string keys matching SQL `LIKE` pattern `pat`. | `map_filter_keys_like(map('ab', 1, 'cd', 2), 'a%')` | `{'ab':1}` |
+| `map_apply(fn, m)` | Transforms entries via `(k, v) -> (k2, v2)`. | `map_apply((k, v) -> (upper(k), v), map('a', 1))` | `{'A':1}` |
+| `map_concat(m1, m2, ...)` | Appends entries from multiple maps (keeps duplicate keys). | `map_concat(map('a', 1), map('b', 2))` | `{'a':1,'b':2}` |
+| `map_update(m1, m2)` | Replaces matching keys in `m1` with `m2` and appends new ones. | `map_update(map('a', 1), map('a', 9))` | `{'a':9}` |
+| `map_add(m1, m2, ...)` | Sums numeric values for matching keys (returns sorted keys). | `map_add(map('a', 1), map('a', 2))` | `{'a':3}` |
+| `map_subtract(m1, m2, ...)` | Subtracts numeric values for matching keys (returns sorted keys). | `map_subtract(map('a', 5), map('a', 2))` | `{'a':3}` |
 
-## Duplicate keys and lookup behavior
+## Notes
 
-- `map()` and `map_concat()` keep all inserted pairs in stored order. Looking up a key with `m[key]` returns the first matching value, or the value type's default (`0`, `''`, or `NULL` if `Nullable`) when the key is missing.
-- `map_update(m1, m2)` replaces matching keys in `m1` with the entries from `m2`.
-- `map_add` and `map_subtract` combine duplicate keys across inputs and return keys sorted in ascending order.
+- Looking up a missing key with `m[key]` returns the value type's default (`0`, `''`, or `NULL` if `Nullable`).
+- `map_update(m1, m2)` requires both maps to have the same `Map(K, V)` type.
+
+## See Also
+
+- [Map Type](../data-types/map.mdx)
+- [Lambda Functions](./lambda.mdx)

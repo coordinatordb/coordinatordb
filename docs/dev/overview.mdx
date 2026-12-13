@@ -1,0 +1,29 @@
+---
+title: "Development and Internals Overview"
+description: "Build CoordinatorDB from source, understand its Rust workspace architecture, run benchmarks, and troubleshoot errors."
+language: en
+navigation:
+  label: "Overview"
+---
+
+# Development and Internals
+
+CoordinatorDB is written in Rust (2024 edition) as a multi-crate Cargo workspace that compiles into a single `coordinator-db` executable.
+
+## Workspace Layout
+
+| Crate Group | Key Crates | Responsibility |
+| --- | --- | --- |
+| SQL frontend | `coordinator-sql`, `coordinator-plan`, `coordinator-expr` | Lexer, parser, binder, optimizer, and expression evaluator |
+| Functions & types | `coordinator-types`, `coordinator-columns`, `coordinator-blocks`, `coordinator-functions`, `coordinator-collation` | Data types, columnar buffers, built-in functions, and ICU collations |
+| Execution & engine | `coordinator-exec`, `coordinator-engine`, `coordinator-memory`, `coordinator-catalog`, `coordinator-snapshot` | Parallel block execution, memory tracker, disk spilling, catalog, and MVCC snapshots |
+| Storage | `coordinator-storage`, `coordinator-storage-mergecolumns`, `coordinator-storage-memory`, `coordinator-files` | `MergeColumns` and `Memory` engines and segmented `.cdb` container storage |
+| I/O & formats | `coordinator-fileformat`, `coordinator-arrow`, `coordinator-output` | CSV, TSV, JSON Lines, Parquet, Arrow, Protobuf, MessagePack, and NumPy codecs |
+| Interfaces & cluster | `coordinator`, `coordinator-cli`, `coordinator-playground`, `coordinator-system`, `coordinator-cluster`, `coordinator-replication` | Embedded Rust facade, CLI/server binary, browser Playground, `system.*` tables, and replication |
+
+## Pages in This Section
+
+- [Building from Source](./building.mdx) — prerequisites, building `coordinator-db`, and running tests.
+- [Architecture](./architecture.mdx) — single-binary design, columnar execution, and storage engines.
+- [Benchmarks](./benchmarks.mdx) — running end-to-end scenarios, profiling, and crate microbenchmarks.
+- [Troubleshooting](../troubleshooting.mdx) — common errors, error codes, and how to diagnose issues.

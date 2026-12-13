@@ -1,4 +1,4 @@
-use coordinator_types::{QueryResult, Result};
+use coordinator_types::{DataType, QueryResult, Result};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -14,7 +14,10 @@ mod ddl;
 mod dispatch;
 mod engine;
 mod memory;
+mod mv_refresh;
 mod optimize;
+mod prepared;
+mod procedure;
 mod registry;
 mod resolve;
 mod scheduler;
@@ -25,7 +28,10 @@ mod system_db;
 mod system_logs;
 mod tx;
 
-pub use context::{BootstrapCatalogExport, BootstrapTableInfo, ReplicationAdmin, ServerContext};
+pub use context::{
+    BootstrapCatalogExport, BootstrapSequenceInfo, BootstrapTableInfo, ReplicationAdmin,
+    ServerContext,
+};
 pub use coordinator_storage::{DistributedTableProvider, EngineRegistry, ReplicationBootstrapMode};
 pub use registry::{builtin_registry, builtin_registry_with_config};
 pub use scheduler::{ScheduledHandle, schedule_periodic};
@@ -48,11 +54,12 @@ pub use coordinator_catalog::Catalog;
 pub use coordinator_exec::{Executor, RowCursor};
 pub use coordinator_plan::{Plan, Planner};
 pub use coordinator_plan::{Privilege, SelectAccess};
-pub use coordinator_sql::{Setting, Statement, StatementPrefix, parse};
+pub use coordinator_sql::{Expr, Setting, Statement, StatementPrefix, parse};
 pub use coordinator_system::{
     ClientInfo, ConnectionSource, INTERFACE_HTTP, INTERFACE_TCP, NodeSource, QueryCancellation,
     QueryId, ReplicationSource, SystemConnection, SystemNode, SystemReplicationStatus, thread_id,
 };
+pub use coordinator_types::{ParamValue, QueryParams};
 pub use stream::{QueryStream, StreamBatch, StreamBlock, StreamMetadata};
 
 /** Process maintenance, memory, part-cache, and default query-execution settings. */
@@ -180,6 +187,72 @@ pub trait Engine {
         sql: &str,
         settings: &[coordinator_sql::Setting],
     ) -> Result<QueryResult>;
+
+    /** Register a prepared statement in this session under `name`. */
+    fn prepare(&mut self, name: &str, sql: &str) -> Result<()>;
+
+    /** Register a prepared statement with explicit declared parameter types. */
+    fn prepare_typed(&mut self, name: &str, param_types: &[DataType], sql: &str) -> Result<()>;
+
+    /** Execute a previously prepared statement with bound parameters. */
+    fn execute_prepared(&mut self, name: &str, params: &QueryParams) -> Result<QueryResult>;
+
+    /** Deallocate one prepared statement (`Some(name)`) or all (`None`). */
+    fn deallocate_prepared(&mut self, name: Option<&str>) -> Result<()>;
+
+    /** Execute a parameterized SQL program with bound positional/named parameters. */
+    fn query_with_params(&mut self, sql: &str, params: &QueryParams) -> Result<QueryResult>;
+
+    /** Execute a parameterized SQL program with bound parameters and request settings. */
+    fn query_with_params_and_settings(
+        &mut self,
+        sql: &str,
+        params: &QueryParams,
+        settings: &[coordinator_sql::Setting],
+    ) -> Result<QueryResult>;
+
+    /** Execute one parameterized SQL statement as a typed pull stream. */
+    fn query_stream_with_params<'a>(
+        &'a mut self,
+        sql: &str,
+        params: &QueryParams,
+    ) -> Result<Box<dyn QueryStream + 'a>>;
+
+    /** Execute a validated statement prefix with bound parameters as a pull stream. */
+    fn query_stream_prefix_with_params<'a>(
+        &'a mut self,
+        prefix: Option<StatementPrefix>,
+        params: &QueryParams,
+        read_only: bool,
+    ) -> Result<Box<dyn QueryStream + 'a>>;
+
+    /** Execute a validated statement prefix with bound parameters and a distributed provider. */
+    fn query_stream_prefix_with_params_and_distributed_provider<'a>(
+        &'a mut self,
+        prefix: Option<StatementPrefix>,
+        params: &QueryParams,
+        read_only: bool,
+        provider: Arc<dyn DistributedTableProvider>,
+    ) -> Result<Box<dyn QueryStream + 'a>> {
+        let _ = provider;
+        self.query_stream_prefix_with_params(prefix, params, read_only)
+    }
+
+    /**
+     * Expand `EXECUTE name (args...)` into concrete SQL for distributed cluster routing.
+     */
+    fn expand_prepared_sql(&mut self, name: &str, args: &[coordinator_sql::Expr])
+    -> Result<String>;
+
+    /**
+     * Expand a prepared statement with pre-bound `params` into concrete SQL for cluster routing.
+     */
+    fn expand_prepared_sql_with_params(&self, name: &str, params: &QueryParams) -> Result<String>;
+
+    /**
+     * Substitute `params` into `sql` and return concrete SQL for distributed cluster routing.
+     */
+    fn expand_parameterized_sql(&self, sql: &str, params: &QueryParams) -> Result<String>;
 
     /**
      * Execute `sql` with a statement-scoped [`DistributedTableProvider`] attached to the
@@ -325,6 +398,11 @@ pub trait Engine {
 
     /** Whether `db.name` resolves to a persistent `VIEW` in the current catalog snapshot. */
     fn is_view(&self, _db: &str, _name: &str) -> bool {
+        false
+    }
+
+    /** Whether `name` resolves to a persistent aggregate user-defined function (UDAF). */
+    fn is_aggregate_udf(&self, _name: &str) -> bool {
         false
     }
 

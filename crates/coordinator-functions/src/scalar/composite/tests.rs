@@ -54,7 +54,7 @@ fn nested_zips_arrays_into_named_tuples() {
     let names = |ns: &[&str]| {
         constant(
             "Array(String)",
-            Value::Array(ns.iter().map(|n| Value::string(n)).collect()),
+            Value::Array(ns.iter().map(Value::string).collect()),
         )
     };
     let pair = |a: u64, b: u64| Value::Tuple(Box::new([Value::UInt64(a), Value::UInt64(b)]));

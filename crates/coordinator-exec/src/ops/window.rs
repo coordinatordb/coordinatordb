@@ -13,8 +13,8 @@ use coordinator_expr::{
     eval_block_auto, expression_type,
 };
 use coordinator_plan::{
-    FrameBound as PlanBound, FrameUnits as PlanUnits, Window, WindowFrame, WindowFunc,
-    WindowFuncKind, runs_anywhere,
+    FrameBound as PlanBound, FrameExclude, FrameUnits as PlanUnits, Window, WindowFrame,
+    WindowFunc, WindowFuncKind, runs_anywhere,
 };
 use coordinator_system::QueryStatus;
 use coordinator_types::{
@@ -147,17 +147,26 @@ impl WindowInput for Block {
 /** Evaluation context with the statement memory used by window accumulator states. */
 pub(super) trait WindowContext: EvalContext {
     fn memory(&self) -> &MemoryTracker;
+    fn check_deadline(&self) -> Result<()>;
 }
 
 impl WindowContext for EvalCtx<'_> {
     fn memory(&self) -> &MemoryTracker {
         self.rt.memory()
     }
+
+    fn check_deadline(&self) -> Result<()> {
+        self.rt.check_deadline()
+    }
 }
 
 impl WindowContext for WorkerCtx<'_> {
     fn memory(&self) -> &MemoryTracker {
         WorkerCtx::memory(self)
+    }
+
+    fn check_deadline(&self) -> Result<()> {
+        coordinator_functions::TableFunctionContext::check_deadline(self)
     }
 }
 
@@ -278,6 +287,7 @@ pub(super) fn ordered_window(
                 ))
         })
         || wf.frame.units != PlanUnits::Rows
+        || wf.frame.exclude != FrameExclude::NoOthers
     {
         return None;
     }
@@ -597,6 +607,7 @@ fn partition_aggregates(
     let mut functions = Vec::new();
     for wf in &w.functions {
         if !matches!(wf.partition_by.as_slice(),[EvalExpr::Column(r)] if r==group_register)
+            || wf.frame.exclude != FrameExclude::NoOthers
             || !matches!(wf.frame.start, PlanBound::UnboundedPreceding)
             || !(matches!(wf.frame.end, PlanBound::UnboundedFollowing)
                 || (wf.order_by.is_empty()
@@ -892,10 +903,11 @@ fn window_result_type(function: &WindowFunc, input: &Block) -> Result<coordinato
         WindowFuncKind::PercentRank
         | WindowFuncKind::CumeDist
         | WindowFuncKind::NonNegativeDerivative { .. } => coordinator_types::DataType::Float64,
-        WindowFuncKind::Lag { expr, .. } | WindowFuncKind::Lead { expr, .. } => {
-            expression_type(expr, input)?
-        }
-        WindowFuncKind::NthValue { expr, .. } => expression_type(expr, input)?,
+        WindowFuncKind::Lag { expr, .. }
+        | WindowFuncKind::Lead { expr, .. }
+        | WindowFuncKind::NthValue { expr, .. }
+        | WindowFuncKind::FirstValue { expr, .. }
+        | WindowFuncKind::LastValue { expr, .. } => expression_type(expr, input)?,
     })
 }
 
@@ -1199,6 +1211,7 @@ struct WindowLayout {
     _held: Reservation,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum PreparedFunction {
     Aggregate {
         wf: WindowFunc,
@@ -1221,6 +1234,12 @@ enum PreparedFunction {
     NthValue {
         wf: WindowFunc,
         index: usize,
+        frame: ResolvedFrame,
+        layout: Arc<WindowLayout>,
+    },
+    FirstLastValue {
+        wf: WindowFunc,
+        last: bool,
         frame: ResolvedFrame,
         layout: Arc<WindowLayout>,
     },
@@ -1298,7 +1317,7 @@ impl PreparedFunction {
         let output = ColumnBuffer::from_string_rows(len, |row, bytes| {
             let position = positions[row];
             bytes.extend_from_slice(if position == u32::MAX {
-                fill.as_ref()
+                fill
             } else {
                 read(position as usize).expect("non-null String")
             });
@@ -1367,6 +1386,7 @@ impl PreparedFunction {
             for part in self.partitions() {
                 rt.check_deadline()?;
                 if frame.units == FrameUnits::Range
+                    && frame.exclude == FrameExclude::NoOthers
                     && let (ResolvedBound::Preceding(offset), ResolvedBound::CurrentRow) =
                         (&frame.start, &frame.end)
                     && let [key] = wf.order_by.as_slice()
@@ -1377,9 +1397,7 @@ impl PreparedFunction {
                 }
                 for i in 0..part.len() {
                     output[part.input_index(i)] =
-                        frame::frame_positions(part, i, frame, &wf.order_by)
-                            .range()
-                            .map_or(0, |(lo, hi)| (hi - lo + 1) as u64);
+                        frame::frame_positions(part, i, frame, &wf.order_by).len() as u64;
                 }
             }
             return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_u64(output)))));
@@ -1391,10 +1409,22 @@ impl PreparedFunction {
             ..
         } = self
             && input.rows() <= u32::MAX as usize
+            && !matches!(
+                wf.kind,
+                WindowFuncKind::Lag {
+                    ignore_nulls: true,
+                    ..
+                } | WindowFuncKind::Lead {
+                    ignore_nulls: true,
+                    ..
+                }
+            )
         {
             let (expr, default, shift) = match &wf.kind {
                 WindowFuncKind::Lead { expr, default, .. } => (expr, default, *offset),
-                WindowFuncKind::Lag { expr, default, .. } => (expr, default, -*offset),
+                WindowFuncKind::Lag { expr, default, .. } => {
+                    (expr, default, offset.saturating_neg())
+                }
                 _ => unreachable!(),
             };
             if let (EvalExpr::Column(register), EvalExpr::Literal(Value::String(fill))) =
@@ -1504,7 +1534,8 @@ impl PreparedFunction {
                 frame,
                 moving_extremum,
                 ..
-            } if !call.distinct
+            } if frame.exclude == FrameExclude::NoOthers
+                && !call.distinct
                 && call.filter.is_none()
                 && call.arg_types == [DataType::Float64]
                 && call.bound.return_type == DataType::Float64 =>
@@ -1550,9 +1581,21 @@ impl PreparedFunction {
                 offset,
                 frame: None,
                 ..
-            } => {
+            } if !matches!(
+                wf.kind,
+                WindowFuncKind::Lag {
+                    ignore_nulls: true,
+                    ..
+                } | WindowFuncKind::Lead {
+                    ignore_nulls: true,
+                    ..
+                }
+            ) =>
+            {
                 let (expr, default, offset) = match &wf.kind {
-                    WindowFuncKind::Lag { expr, default, .. } => (expr, default, -*offset),
+                    WindowFuncKind::Lag { expr, default, .. } => {
+                        (expr, default, offset.saturating_neg())
+                    }
                     WindowFuncKind::Lead { expr, default, .. } => (expr, default, *offset),
                     _ => return Ok(None),
                 };
@@ -1662,6 +1705,7 @@ impl PreparedFunction {
             | Self::Ranking { layout, .. }
             | Self::LagLead { layout, .. }
             | Self::NthValue { layout, .. }
+            | Self::FirstLastValue { layout, .. }
             | Self::Derivative { layout, .. } => &layout.partitions,
         }
     }
@@ -1722,19 +1766,21 @@ impl PreparedFunction {
             Self::LagLead {
                 wf, offset, frame, ..
             } => {
-                let (expression, default, lead, in_frame) = match &wf.kind {
+                let (expression, default, lead, in_frame, ignore_nulls) = match &wf.kind {
                     WindowFuncKind::Lag {
                         expr,
                         default,
                         in_frame,
+                        ignore_nulls,
                         ..
-                    } => (expr, default, false, *in_frame),
+                    } => (expr, default, false, *in_frame, *ignore_nulls),
                     WindowFuncKind::Lead {
                         expr,
                         default,
                         in_frame,
+                        ignore_nulls,
                         ..
-                    } => (expr, default, true, *in_frame),
+                    } => (expr, default, true, *in_frame, *ignore_nulls),
                     _ => return Err(Error::internal("window navigation kind changed")),
                 };
                 navigation::lag_lead_partition(
@@ -1749,6 +1795,7 @@ impl PreparedFunction {
                         default,
                         lead,
                         in_frame,
+                        ignore_nulls,
                     },
                     *offset,
                     frame.as_ref(),
@@ -1762,11 +1809,57 @@ impl PreparedFunction {
             Self::NthValue {
                 wf, index, frame, ..
             } => {
-                let WindowFuncKind::NthValue { expr, default, .. } = &wf.kind else {
+                let WindowFuncKind::NthValue {
+                    expr,
+                    default,
+                    ignore_nulls,
+                    ..
+                } = &wf.kind
+                else {
                     return Err(Error::internal("window value kind changed"));
                 };
                 navigation::value_fn_partition(
-                    wf, expr, default, *index, frame, part, all_rows, column, results, ctx,
+                    wf,
+                    expr,
+                    default,
+                    *index,
+                    *ignore_nulls,
+                    frame,
+                    part,
+                    all_rows,
+                    column,
+                    results,
+                    ctx,
+                )
+            }
+            Self::FirstLastValue {
+                wf, last, frame, ..
+            } => {
+                let (expr, default, ignore_nulls) = match &wf.kind {
+                    WindowFuncKind::FirstValue {
+                        expr,
+                        default,
+                        ignore_nulls,
+                    }
+                    | WindowFuncKind::LastValue {
+                        expr,
+                        default,
+                        ignore_nulls,
+                    } => (expr, default, *ignore_nulls),
+                    _ => return Err(Error::internal("window first/last value kind changed")),
+                };
+                navigation::first_last_partition(
+                    wf,
+                    expr,
+                    default,
+                    *last,
+                    ignore_nulls,
+                    frame,
+                    part,
+                    all_rows,
+                    column,
+                    results,
+                    ctx,
                 )
             }
             Self::Derivative { wf, .. } => {
@@ -1831,6 +1924,7 @@ fn prepare_function<I: WindowInput + ?Sized>(
                 None
             };
             let moving_extremum = if frame.units == FrameUnits::Rows
+                && frame.exclude == FrameExclude::NoOthers
                 && !call.distinct
                 && call.filter.is_none()
                 && call.arg_types == [DataType::Float64]
@@ -1887,24 +1981,28 @@ fn prepare_function<I: WindowInput + ?Sized>(
                     offset,
                     default,
                     in_frame,
+                    ignore_nulls,
                 } => navigation::OffsetArgs {
                     expr,
                     offset,
                     default,
                     lead: false,
                     in_frame: *in_frame,
+                    ignore_nulls: *ignore_nulls,
                 },
                 WindowFuncKind::Lead {
                     expr,
                     offset,
                     default,
                     in_frame,
+                    ignore_nulls,
                 } => navigation::OffsetArgs {
                     expr,
                     offset,
                     default,
                     lead: true,
                     in_frame: *in_frame,
+                    ignore_nulls: *ignore_nulls,
                 },
                 _ => unreachable!(),
             };
@@ -1923,6 +2021,16 @@ fn prepare_function<I: WindowInput + ?Sized>(
             PreparedFunction::NthValue {
                 wf: wf.clone(),
                 index,
+                frame,
+                layout,
+            }
+        }
+        WindowFuncKind::FirstValue { .. } | WindowFuncKind::LastValue { .. } => {
+            let frame = resolve_frame(&wf.frame, env, rt)?;
+            let layout = layout(rt)?;
+            PreparedFunction::FirstLastValue {
+                wf: wf.clone(),
+                last: matches!(wf.kind, WindowFuncKind::LastValue { .. }),
                 frame,
                 layout,
             }
@@ -2287,6 +2395,7 @@ fn short_mean_value(
 
 /** Each row enters and leaves the queue once. Retain the first of equal extrema,
 including signed zero, and only prefer a NaN when the frame contains no number. */
+#[allow(clippy::too_many_arguments)]
 fn sliding_extremum(
     read: impl Fn(usize) -> f64,
     maximum: bool,
@@ -2323,6 +2432,7 @@ fn sliding_extremum(
 }
 
 // Choose the comparison once per partition, outside the queue's inner loop.
+#[allow(clippy::too_many_arguments)]
 fn slide_by(
     read: impl Fn(usize) -> f64,
     frame: &ResolvedFrame,
@@ -2445,6 +2555,7 @@ fn eval_default_frame<C: WindowContext, I: WindowInput + ?Sized>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_general_frame<C: WindowContext, I: WindowInput + ?Sized>(
     call: &AggregateCall,
     wf: &WindowFunc,
@@ -2460,7 +2571,10 @@ fn eval_general_frame<C: WindowContext, I: WindowInput + ?Sized>(
     let mut args = Vec::with_capacity(call.args.len());
     for position in 0..part.len() {
         let frame: Frame = frame::frame_positions(part, position, resolved, &wf.order_by);
-        match (previous, frame.range()) {
+        let reuse = (resolved.exclude == FrameExclude::NoOthers)
+            .then(|| frame.range())
+            .flatten();
+        match (previous, reuse) {
             (Some((previous_start, previous_end)), Some((start, end)))
                 if previous_start == start && previous_end <= end =>
             {
@@ -2492,7 +2606,7 @@ fn eval_general_frame<C: WindowContext, I: WindowInput + ?Sized>(
         let value = finalize_snapshot(state.acc.as_mut(), ctx)?;
         state.account_heap()?;
         results.set(part.input_index(position), column, value)?;
-        previous = frame.range();
+        previous = reuse;
     }
     Ok(())
 }
@@ -2505,7 +2619,12 @@ fn resolve_frame(spec: &WindowFrame, env: Env<'_>, rt: &mut Runtime) -> Result<R
     };
     let start = resolve_bound(&spec.start, units, env, rt, true)?;
     let end = resolve_bound(&spec.end, units, env, rt, false)?;
-    Ok(ResolvedFrame { units, start, end })
+    Ok(ResolvedFrame {
+        units,
+        start,
+        end,
+        exclude: spec.exclude,
+    })
 }
 
 fn resolve_bound(
@@ -2660,7 +2779,16 @@ fn step_row<C: WindowContext, I: WindowInput + ?Sized>(
     if let Some(seen) = state.seen.as_mut() {
         let key: Vec<CellKey> = args
             .iter()
-            .map(|value| cell_key(value, Collation::Binary))
+            .enumerate()
+            .map(|(i, value)| {
+                cell_key(
+                    value,
+                    call.arg_collations
+                        .get(i)
+                        .copied()
+                        .unwrap_or(Collation::Binary),
+                )
+            })
             .collect();
         if seen.contains(&key) {
             return Ok(());
@@ -2670,7 +2798,7 @@ fn step_row<C: WindowContext, I: WindowInput + ?Sized>(
         }
         seen.insert(key);
     }
-    state.acc.step(&args, ctx)?;
+    state.acc.step(args, ctx)?;
     state.account_heap()
 }
 
@@ -2722,6 +2850,9 @@ fn window_runs_anywhere(function: &WindowFunc) -> bool {
             ..
         } => runs_anywhere(expr) && runs_anywhere(offset) && runs_anywhere(default),
         WindowFuncKind::NthValue { expr, n, .. } => runs_anywhere(expr) && runs_anywhere(n),
+        WindowFuncKind::FirstValue { expr, .. } | WindowFuncKind::LastValue { expr, .. } => {
+            runs_anywhere(expr)
+        }
     };
     function.partition_by.iter().all(runs_anywhere)
         && function.order_by.iter().all(|key| runs_anywhere(&key.expr))

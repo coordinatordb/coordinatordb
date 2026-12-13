@@ -1,38 +1,62 @@
 ---
-title: "Star Expressions"
-description: "Expand all columns from all sources or a qualified source using * and table.*."
+title: "Star Expression"
+description: "Select all columns with * and table.*, and omit or transform columns with EXCLUDE and REPLACE."
 language: en
 navigation:
-  group: "SQL Expressions"
-  order: 134
-  label: "Star Expressions"
-related:
-  - ../query-syntax/select.mdx
-  - ../query-syntax/from.mdx
-  - ../statements/create-table.mdx
-  - ../functions/aggregates.mdx
+  label: "Star Expression"
 ---
 
-# Star Expressions
+# Star Expression
 
-Star expressions (`*` and `table.*`) expand all visible columns from the `FROM` clause into the `SELECT` projection list, or pass all rows to `count(*)`.
+Star expressions (`*` and `table.*`) expand all visible columns from your `FROM` tables into the `SELECT` list. You can also drop specific columns with `EXCLUDE` or transform them in place with `REPLACE`.
 
 ## Examples
 
-Create and populate sample `users` and `orders` tables:
+Create sample `users` and `orders` tables:
 
 ```sql
-CREATE TABLE users (id UInt64, name String) ORDER BY id;
+CREATE TABLE users (id UInt64, name String, email String) ORDER BY id;
 CREATE TABLE orders (id UInt64, user_id UInt64, amount Int64) ORDER BY id;
 
-INSERT INTO users VALUES (1, 'Alice'), (2, 'Bob');
+INSERT INTO users VALUES (1, 'Alice', 'alice@example.com'), (2, 'Bob', 'bob@example.com');
 INSERT INTO orders VALUES (101, 1, 150), (102, 2, 80);
 ```
 
-Select all visible columns from a single table, or combine a qualified star with extra columns:
+### Selecting All Columns (`*` and `table.*`)
 
 ```sql
 SELECT * FROM users ORDER BY id;
+```
+
+::: sql-output
+| id | name | email |
+| ---: | --- | --- |
+| 1 | Alice | alice@example.com |
+| 2 | Bob | bob@example.com |
+:::
+
+Prefix `*` with a table name or alias in a join:
+
+```sql
+SELECT u.name, o.*
+FROM users AS u
+JOIN orders AS o ON u.id = o.user_id
+ORDER BY o.id;
+```
+
+::: sql-output
+| name | id | user_id | amount |
+| --- | ---: | ---: | ---: |
+| Alice | 101 | 1 | 150 |
+| Bob | 102 | 2 | 80 |
+:::
+
+### Dropping Columns with `EXCLUDE`
+
+Omit one or more columns without listing all the rest:
+
+```sql
+SELECT * EXCLUDE (email) FROM users ORDER BY id;
 ```
 
 ::: sql-output
@@ -42,84 +66,71 @@ SELECT * FROM users ORDER BY id;
 | 2 | Bob |
 :::
 
+### Transforming Columns with `REPLACE`
+
+Replace one or more columns in place while keeping the rest unchanged:
+
 ```sql
-SELECT u.*, o.amount
-FROM users AS u
-JOIN orders AS o ON u.id = o.user_id
-ORDER BY u.id;
+SELECT * REPLACE (amount * 2 AS amount) FROM orders ORDER BY id;
 ```
 
 ::: sql-output
-| id | name | amount |
-| ---: | --- | ---: |
-| 1 | Alice | 150 |
-| 2 | Bob | 80 |
+| id | user_id | amount |
+| ---: | ---: | ---: |
+| 101 | 1 | 300 |
+| 102 | 2 | 160 |
 :::
 
-Count all rows with `count(*)`:
+You can combine `EXCLUDE` and `REPLACE` on either `*` or `table.*`:
 
 ```sql
-SELECT count(*) AS total_rows FROM orders;
+SELECT o.* EXCLUDE (user_id) REPLACE (amount + 10 AS amount)
+FROM orders AS o
+ORDER BY o.id;
 ```
 
 ::: sql-output
-| total_rows |
-| ---: |
-| 2 |
+| id | amount |
+| ---: | ---: |
+| 101 | 160 |
+| 102 | 90 |
+:::
+
+### Generated Columns
+
+`REALIZED` and `ALIAS` columns are not included in `*`. Select them explicitly when needed:
+
+```sql
+CREATE TABLE items (
+    qty UInt32,
+    price Float64,
+    total Float64 REALIZED qty * price
+) ORDER BY qty;
+
+INSERT INTO items (qty, price) VALUES (2, 15.0), (4, 10.0);
+
+SELECT *, total FROM items ORDER BY qty;
+```
+
+::: sql-output
+| qty | price | total |
+| ---: | ---: | ---: |
+| 2 | 15 | 30 |
+| 4 | 10 | 40 |
 :::
 
 ## Syntax
 
 ```sql
-SELECT * FROM ...
-SELECT table_or_alias.* FROM ...
-SELECT count(*) FROM ...
+SELECT [table_or_alias.]*
+    [EXCLUDE (col1, col2, ...)]
+    [REPLACE (expr1 AS col1, expr2 AS col2, ...)]
+FROM ...
 ```
 
-## Expansion rules
+## Notes
 
-- Using `*` without a `FROM` clause fails with `SYNTAX_ERROR` (`no tables specified`).
-- Qualified `table.*` expands all visible columns of the named table or alias (matched case-insensitively). Referencing an unknown table or alias fails with `UNKNOWN_TABLE`.
-- Generated columns (`REALIZED` and `ALIAS`) are excluded from `*` and `table.*`. Name them explicitly in the `SELECT` list when you want to read them:
-
-```sql
-CREATE TABLE line_items (
-    qty UInt32,
-    price Float64,
-    total Float64 REALIZED qty * price,
-    tax Float64 ALIAS total * 0.1
-)
-ORDER BY qty;
-
-INSERT INTO line_items (qty, price) VALUES
-    (2, 15.0),
-    (4, 10.0);
-
--- Returns only (qty, price)
-SELECT * FROM line_items ORDER BY qty;
-```
-
-::: sql-output
-| qty | price |
-| ---: | ---: |
-| 2 | 15 |
-| 4 | 10 |
-:::
-
-```sql
--- Returns (qty, price, total, tax)
-SELECT *, total, tax FROM line_items ORDER BY qty;
-```
-
-::: sql-output
-| qty | price | total | tax |
-| ---: | ---: | ---: | ---: |
-| 2 | 15 | 30 | 3 |
-| 4 | 10 | 40 | 4 |
-:::
-
-- Under an unqualified `*` with `NATURAL JOIN` or `JOIN ... USING (...)`, shared join keys appear once (in the left table's position) as the coalesced value `coalesce(left_key, right_key)`. Under a qualified `table.*`, every column of that single source is returned without dropping shared join columns.
-- Expanding `*` or `table.*` in a `GROUP BY` query is valid only when every expanded column appears in `GROUP BY`.
-- Selecting only the columns you need instead of `*` lets `MergeColumns` skip reading unused column files from disk.
-
-> Star modifiers such as `EXCLUDE`, `EXCEPT`, `REPLACE`, `APPLY`, or `RENAME`, and dynamic `COLUMNS(...)` selectors, are not supported. List columns explicitly when transforming or omitting specific columns.
+- Use `EXCLUDE`, not `EXCEPT` (`SELECT * EXCEPT (...)` is not supported). Dynamic `COLUMNS('regex')` selectors are also not supported.
+- In `NATURAL JOIN` or `JOIN ... USING`, unqualified `*` outputs each shared join key once. Qualified `table.*` outputs all columns of that table.
+- Because `MergeColumns` stores each column separately, listing only the columns you need is faster than `SELECT *` on wide tables.
+- Inside `count(*)`, `*` means "count all rows" rather than expanding columns.

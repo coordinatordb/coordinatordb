@@ -9,7 +9,7 @@ use crate::distributed_table::{ClusterTableProvider, ShardStreamOpener};
 use crate::merge::MergePlan;
 use crate::placement::{InsertCandidate, PlacementPolicy, build_policy};
 use crate::router::{
-    CacheInvalidation, RoutePlan, UnionAllBranch, classify_statement,
+    CacheInvalidation, RoutePlan, UnionAllBranch, classify_statement_with_udaf,
     extract_streaming_insert_target,
 };
 use crate::topology::{ClusterConfig, NodeRole, OnNodeError, RemoteMember, RemoteShard, Topology};
@@ -373,11 +373,12 @@ impl NodeCoordinator {
         }
         let current_db = local.current_database();
         matches!(
-            classify_statement(
+            classify_statement_with_udaf(
                 &ast.statements[0],
                 current_db,
                 |name| local.has_temporary_object(name),
                 |db, name| local.is_view(db, name),
+                |name| local.is_aggregate_udf(name),
             ),
             Ok(RoutePlan::SelectDistributed)
         )
@@ -401,11 +402,12 @@ impl NodeCoordinator {
         ast.statements.iter().all(|stmt| {
             !matches!(stmt, coordinator_sql::Statement::Begin { .. })
                 && matches!(
-                    classify_statement(
+                    classify_statement_with_udaf(
                         stmt,
                         current_db,
                         |name| local.has_temporary_object(name),
                         |db, name| local.is_view(db, name),
+                        |name| local.is_aggregate_udf(name),
                     ),
                     Ok(RoutePlan::LocalOnly)
                 )
@@ -441,11 +443,12 @@ impl NodeCoordinator {
                 ));
             }
             let current_db = local.current_database().to_owned();
-            let route = classify_statement(
+            let route = classify_statement_with_udaf(
                 stmt,
                 &current_db,
                 |name| local.has_temporary_object(name),
                 |db, name| local.is_view(db, name),
+                |name| local.is_aggregate_udf(name),
             )?;
             if !matches!(route, RoutePlan::LocalOnly) {
                 // Enforce session RBAC before forwarding any write/DML/DDL to remote shards
@@ -515,10 +518,44 @@ impl NodeCoordinator {
                 RoutePlan::SelectDistributed => {
                     self.run_select_distributed(local, &current_db, stmt_sql, settings)?
                 }
+                RoutePlan::ExecutePrepared { name, args } => {
+                    let expanded = local.expand_prepared_statement(&name, &args)?;
+                    self.execute_query(local, &expanded, settings)?
+                }
             };
         }
 
         Ok(last_result)
+    }
+
+    /** Execute a parameterized SQL statement across local and remote shards. */
+    pub fn execute_query_with_params(
+        &self,
+        local: &mut dyn LocalExecutor,
+        sql: &str,
+        params: &coordinator_types::QueryParams,
+        settings: &[Setting],
+    ) -> Result<QueryResult, Error> {
+        if self.topology.remote_shards.is_empty() || self.is_local_only_query(local, sql) {
+            return local.query_local_with_params(sql, params, settings);
+        }
+        let expanded = local.expand_parameterized_sql(sql, params)?;
+        self.execute_query(local, &expanded, settings)
+    }
+
+    /** Execute a prepared statement by name with bound parameters across local and remote shards. */
+    pub fn execute_prepared_with_params(
+        &self,
+        local: &mut dyn LocalExecutor,
+        name: &str,
+        params: &coordinator_types::QueryParams,
+        settings: &[Setting],
+    ) -> Result<QueryResult, Error> {
+        if self.topology.remote_shards.is_empty() {
+            return local.execute_prepared_local(name, params);
+        }
+        let expanded = local.expand_prepared_with_params(name, params)?;
+        self.execute_query(local, &expanded, settings)
     }
 
     /** Select and prepare the destination for a streaming formatted `INSERT`. */
@@ -536,7 +573,7 @@ impl NodeCoordinator {
         let Some((stmt, target_db, table)) =
             extract_streaming_insert_target(prefix, format, &current_db, |name| {
                 local.has_temporary_object(name)
-            })
+            })?
         else {
             return Ok(StreamingInsertTarget::Local);
         };

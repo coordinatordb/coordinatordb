@@ -730,7 +730,7 @@ mod tests {
     #[test]
     fn worker_errors_carry_the_query_id() {
         let list = Arc::new(ProcessList::new());
-        let id = QueryId::from_bits(0x0123_4567_89ab_4cde_8fab_cdef01234567);
+        let id = QueryId::from_bits(0x0123_4567_89ab_4cde_8fab_cdef_0123_4567);
         let guard = list.register(info(id)).unwrap();
         let status = guard.status();
         std::thread::spawn(move || {

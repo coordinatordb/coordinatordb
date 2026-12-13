@@ -2,12 +2,21 @@
 use crate::engine::SqlEngine;
 use coordinator_catalog::{Catalog, flatten_nested_columns};
 use coordinator_sql::{CreateTableBody, Statement, parse};
-use coordinator_types::{Error, ErrorCode, QueryResult, Result};
+use coordinator_types::{Error, ErrorCode, QueryParams, QueryResult, Result};
 impl SqlEngine {
     pub(crate) fn run_statement(
         &mut self,
         statement: &Statement,
         source: &str,
+    ) -> Result<Option<QueryResult>> {
+        self.run_statement_with_params(statement, source, &QueryParams::empty())
+    }
+
+    pub(crate) fn run_statement_with_params(
+        &mut self,
+        statement: &Statement,
+        source: &str,
+        params: &QueryParams,
     ) -> Result<Option<QueryResult>> {
         self.tx_check_allowed(statement)?;
         if let Some(outcome) = crate::system_db::system_ddl(statement, &self.snapshot) {
@@ -77,6 +86,12 @@ impl SqlEngine {
                     }
                 } else {
                     // DROP SYNC must not wait for its own statement pin.
+                    let dropped_mv_uuids: Vec<u128> = self
+                        .snapshot
+                        .materialized_views_in(db)?
+                        .into_iter()
+                        .map(|mv| mv.uuid)
+                        .collect();
                     for table in self.snapshot.tables_in(db)? {
                         crate::background::cancel_table_maintenance(
                             &self.session,
@@ -85,6 +100,11 @@ impl SqlEngine {
                     }
                     self.session.unpin_snapshot();
                     self.catalog.drop_database(db, drop.sync)?;
+                    let refresh_reg =
+                        crate::mv_refresh::MvRefreshRegistry::of(self.session.files());
+                    for mv_uuid in dropped_mv_uuids {
+                        refresh_reg.unregister_mv(mv_uuid);
+                    }
                 }
                 self.refresh_snapshot();
                 self.sync_tx_registry();
@@ -192,6 +212,14 @@ impl SqlEngine {
                 self.create_view(create)?;
                 Ok(None)
             }
+            Statement::CreateMaterializedView(create) => {
+                self.create_materialized_view(create)?;
+                Ok(None)
+            }
+            Statement::RefreshMaterializedView(refresh) => {
+                self.refresh_materialized_view(refresh)?;
+                Ok(None)
+            }
             Statement::CreateDictionary(create) => {
                 let db = self.explicit_target(&create.name)?;
                 let db_name = self
@@ -223,6 +251,24 @@ impl SqlEngine {
                 self.create_function(create)?;
                 Ok(None)
             }
+            Statement::CreateSequence(create) => {
+                self.create_sequence(create)?;
+                Ok(None)
+            }
+            Statement::ChangeSequence(change) => {
+                self.change_sequence(change)?;
+                Ok(None)
+            }
+            Statement::CreateTrigger(create) => {
+                self.create_trigger(create)?;
+                Ok(None)
+            }
+            Statement::CreateProcedure(create) => {
+                self.create_procedure(create)?;
+                Ok(None)
+            }
+            Statement::Call(call) => self.exec_call(call, params),
+            Statement::Do(do_stmt) => self.exec_do(do_stmt, params),
             Statement::CreateIndex(create) => {
                 self.create_index(create)?;
                 Ok(None)
@@ -248,7 +294,7 @@ impl SqlEngine {
                     .map(|d| d.name.clone())
                     .unwrap_or_else(|| self.current_name.to_string());
                 self.refuse_view_alter(db, alter)?;
-                self.exec_change(db, alter)?;
+                self.exec_change_with_params(db, alter, params)?;
                 let schema_cmds: Vec<_> = alter
                     .commands
                     .iter()
@@ -279,13 +325,38 @@ impl SqlEngine {
                 Ok(None)
             }
             Statement::Update(update) => {
-                self.exec_lightweight_update(update)?;
-                Ok(None)
+                if update.selection.is_none()
+                    && !self.rt.query_settings().allow_unfiltered_mutations
+                {
+                    return Err(Error::new(
+                        ErrorCode::SyntaxError,
+                        "UPDATE requires WHERE (or SET allow_unfiltered_mutations = 1)",
+                    ));
+                }
+                if self.update_needs_plan(update) {
+                    self.plan_and_collect_with_params(statement, params)
+                } else {
+                    self.exec_lightweight_update_with_params(update, params)?;
+                    Ok(None)
+                }
             }
             Statement::Delete(delete) => {
-                self.exec_lightweight_delete(delete)?;
-                Ok(None)
+                if delete.where_clause.is_none()
+                    && !self.rt.query_settings().allow_unfiltered_mutations
+                {
+                    return Err(Error::new(
+                        ErrorCode::SyntaxError,
+                        "DELETE FROM requires WHERE (or SET allow_unfiltered_mutations = 1)",
+                    ));
+                }
+                if self.delete_needs_plan(delete) {
+                    self.plan_and_collect_with_params(statement, params)
+                } else {
+                    self.exec_lightweight_delete_with_params(delete, params)?;
+                    Ok(None)
+                }
             }
+            Statement::Merge(_) => self.plan_and_collect_with_params(statement, params),
             Statement::Optimize { table, final_ } => {
                 self.exec_optimize(table, *final_)?;
                 Ok(None)
@@ -307,7 +378,26 @@ impl SqlEngine {
                 self.exec_kill_mutation(selection, *mode).map(Some)
             }
             Statement::Select(_) | Statement::Insert(_) | Statement::Explain(_) => {
-                self.plan_and_collect(statement)
+                self.plan_and_collect_with_params(statement, params)
+            }
+            Statement::Prepare {
+                name,
+                param_types,
+                statement: inner,
+            } => {
+                let inner_source = extract_prepare_body_sql(source)
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        coordinator_sql::format_statement(inner, coordinator_sql::Layout::OneLine)
+                    })
+                    .unwrap_or_else(|| source.to_owned());
+                self.exec_prepare(name, param_types, inner, &inner_source)?;
+                Ok(None)
+            }
+            Statement::Execute { name, args } => self.exec_execute(name, args, params),
+            Statement::Deallocate { name } => {
+                self.exec_deallocate(name.as_deref())?;
+                Ok(None)
             }
             Statement::Begin { mode } => {
                 self.exec_begin(*mode)?;
@@ -374,27 +464,48 @@ impl SqlEngine {
             | Statement::Savepoint(_)
             | Statement::RollbackToSavepoint(_)
             | Statement::ReleaseSavepoint(_)
-            | Statement::SetTransaction { .. } => true,
+            | Statement::SetTransaction { .. }
+            | Statement::Prepare { .. }
+            | Statement::Execute { .. }
+            | Statement::Deallocate { .. }
+            | Statement::Call(_)
+            | Statement::Do(_) => true,
             Statement::CreateTable(ct) => ct.temp || is_temp_or_system(&ct.name),
             Statement::CreateView(cv) => cv.temp || is_temp_or_system(&cv.name),
+            Statement::CreateMaterializedView(mv) => is_temp_or_system(&mv.name),
+            Statement::RefreshMaterializedView(rmv) => is_temp_or_system(&rmv.name),
             Statement::Drop(drop) => {
                 drop.temporary
+                    || (drop.kind == coordinator_sql::DropKind::Function
+                        && self.temporary.function(&drop.name.name).is_some())
+                    || (drop.kind == coordinator_sql::DropKind::Trigger
+                        && drop.table.as_ref().is_some_and(|t| {
+                            t.schema.is_none() && self.temporary.table(&t.name).is_some()
+                        }))
                     || (drop.kind != coordinator_sql::DropKind::Function
                         && is_temp_or_system(drop.table.as_ref().unwrap_or(&drop.name)))
             }
             Statement::Insert(ins) => is_temp_or_system(&ins.table),
             Statement::Update(u) => is_temp_or_system(&u.table),
             Statement::Delete(d) => is_temp_or_system(&d.table),
+            Statement::Merge(m) => is_temp_or_system(&m.target),
             Statement::Truncate { table, .. } | Statement::Optimize { table, .. } => {
                 is_temp_or_system(table)
             }
             Statement::ChangeTable(at) => is_temp_or_system(&at.name),
             Statement::CreateIndex(ci) => is_temp_or_system(&ci.table),
             Statement::CreateDictionary(cd) => is_temp_or_system(&cd.name),
+            Statement::CreateSequence(cs) => cs.temp || is_temp_or_system(&cs.name),
+            Statement::ChangeSequence(cs) => is_temp_or_system(&cs.name),
             Statement::RenameTable { from, to } => is_temp_or_system(from) && is_temp_or_system(to),
+            Statement::CreateFunction(cf) => cf.temp,
+            Statement::CreateTrigger(ct) => {
+                is_temp_or_system(&ct.table)
+                    || (ct.table.schema.is_none() && self.temporary.table(&ct.table.name).is_some())
+            }
+            Statement::CreateProcedure(cp) => is_temp_or_system(&cp.name),
             Statement::CreateDatabase(_)
             | Statement::DropDatabase(_)
-            | Statement::CreateFunction(_)
             | Statement::KillMutation { .. } => false,
         };
         if !allowed {
@@ -417,20 +528,98 @@ impl SqlEngine {
             )
         };
         match statement {
-            Statement::Insert(insert) => check(Privilege::Insert, &insert.table)?,
+            Statement::Insert(insert) => {
+                check(Privilege::Insert, &insert.table)?;
+                if insert.replace {
+                    check(Privilege::Delete, &insert.table)?;
+                }
+                if let Some(oc) = &insert.on_conflict
+                    && matches!(oc.action, coordinator_sql::ConflictAction::DoUpdate { .. })
+                {
+                    check(Privilege::Update, &insert.table)?;
+                }
+            }
             Statement::Update(update) => check(Privilege::Update, &update.table)?,
             Statement::Delete(delete) => check(Privilege::Delete, &delete.table)?,
+            Statement::Merge(merge) => {
+                let mut need_update = false;
+                let mut need_delete = false;
+                let mut need_insert = false;
+                for clause in &merge.clauses {
+                    match clause.action {
+                        coordinator_sql::MergeAction::Update(_) => need_update = true,
+                        coordinator_sql::MergeAction::Delete => need_delete = true,
+                        coordinator_sql::MergeAction::Insert { .. } => need_insert = true,
+                        coordinator_sql::MergeAction::DoNothing => {}
+                    }
+                }
+                if need_update {
+                    check(Privilege::Update, &merge.target)?;
+                }
+                if need_delete {
+                    check(Privilege::Delete, &merge.target)?;
+                }
+                if need_insert {
+                    check(Privilege::Insert, &merge.target)?;
+                }
+                if !need_update && !need_delete && !need_insert {
+                    check(Privilege::Select, &merge.target)?;
+                }
+            }
             Statement::Truncate { table, .. } => check(Privilege::Delete, table)?,
             Statement::CreateTable(create) => check(Privilege::Create, &create.name)?,
-            Statement::CreateView(create) => check(Privilege::Create, &create.name)?,
+            Statement::CreateView(create) => {
+                if !create.temp {
+                    check(Privilege::Create, &create.name)?;
+                }
+            }
+            Statement::CreateMaterializedView(create) => {
+                check(Privilege::Create, &create.name)?;
+                if let Some(to) = &create.to {
+                    check(Privilege::Insert, to)?;
+                }
+            }
+            Statement::RefreshMaterializedView(refresh) => {
+                check(Privilege::Insert, &refresh.name)?;
+            }
             Statement::CreateDictionary(create) => {
                 check(Privilege::Create, &create.name)?;
                 check(Privilege::Select, &create.source)?;
             }
-            Statement::CreateFunction(create) => self.statement_access().check_statement(
-                Privilege::Create,
+            Statement::CreateFunction(create) => {
+                if !create.temp {
+                    self.statement_access().check_statement(
+                        Privilege::Create,
+                        &self.current_name,
+                        &create.name,
+                    )?;
+                }
+            }
+            Statement::CreateSequence(create) => {
+                if !create.temp {
+                    check(Privilege::Create, &create.name)?;
+                }
+            }
+            Statement::ChangeSequence(change) => {
+                if change.name.schema.is_some()
+                    || !self.temporary.contains_object(&change.name.name)
+                {
+                    check(Privilege::Change, &change.name)?;
+                }
+            }
+            Statement::CreateTrigger(create) => {
+                if create.table.schema.is_some()
+                    || !self.temporary.contains_object(&create.table.name)
+                {
+                    check(Privilege::Create, &create.table)?;
+                }
+            }
+            Statement::CreateProcedure(create) => check(Privilege::Create, &create.name)?,
+            Statement::Call(call) => check(Privilege::Execute, &call.name)?,
+            Statement::Do(_) => self.statement_access().check_statement(
+                Privilege::Execute,
                 &self.current_name,
-                &create.name,
+                "*",
             )?,
             Statement::CreateIndex(create) => check(Privilege::Create, &create.table)?,
             Statement::CreateDatabase(create) => self.statement_access().check_statement(
@@ -443,12 +632,22 @@ impl SqlEngine {
                     .check_statement(Privilege::Drop, &drop.name, &drop.name)?
             }
             Statement::Drop(drop) => {
-                if drop.kind == coordinator_sql::DropKind::Function {
-                    self.statement_access().check_statement(
-                        Privilege::Drop,
-                        &self.current_name,
-                        &drop.name.name,
-                    )?;
+                if drop.temporary {
+                    // Session-local temporary objects belong exclusively to this session.
+                } else if drop.kind == coordinator_sql::DropKind::Function {
+                    if self.temporary.function(&drop.name.name).is_none() {
+                        self.statement_access().check_statement(
+                            Privilege::Drop,
+                            &self.current_name,
+                            &drop.name.name,
+                        )?;
+                    }
+                } else if drop.kind == coordinator_sql::DropKind::Trigger
+                    && drop.table.as_ref().is_some_and(|t| {
+                        t.schema.is_none() && self.temporary.contains_object(&t.name)
+                    })
+                {
+                    // Trigger on a session-local temporary table belongs exclusively to this session.
                 } else {
                     check(Privilege::Drop, drop.table.as_ref().unwrap_or(&drop.name))?;
                 }
@@ -488,7 +687,7 @@ impl SqlEngine {
     ) -> Result<Option<QueryResult>> {
         if matches!(statement, Statement::Insert(_)) {
             self.authorize_statement(statement)?;
-            self.plan_and_collect_with_finish(statement, finish)
+            self.plan_and_collect_with_finish(statement, finish, &QueryParams::empty())
         } else {
             self.run_statement(statement, source)
         }
@@ -498,15 +697,24 @@ impl SqlEngine {
         &mut self,
         statement: &Statement,
     ) -> Result<Option<QueryResult>> {
-        self.plan_and_collect_with_finish(statement, true)
+        self.plan_and_collect_with_finish(statement, true, &QueryParams::empty())
+    }
+
+    pub(crate) fn plan_and_collect_with_params(
+        &mut self,
+        statement: &Statement,
+        params: &QueryParams,
+    ) -> Result<Option<QueryResult>> {
+        self.plan_and_collect_with_finish(statement, true, params)
     }
 
     fn plan_and_collect_with_finish(
         &mut self,
         statement: &Statement,
         finish: bool,
+        params: &QueryParams,
     ) -> Result<Option<QueryResult>> {
-        let plan = self.planner.plan_for_snapshot(
+        let plan = self.planner.plan_for_snapshot_with_params(
             statement,
             &self.snapshot,
             self.statement_input_resources(),
@@ -514,41 +722,312 @@ impl SqlEngine {
             Some(coordinator_storage::StorageView {
                 session: &self.session,
             }),
+            params,
         )?;
-        let result = self.execute_plan_collect(&plan);
-        let rows = match result {
-            Ok(rows) => {
-                if plan.mutates && finish {
-                    self.session.finish_statement()?;
-                    if self.tx.is_active() {
-                        if let Statement::Insert(ins) = statement
-                            && let Ok(db) = self.alter_target_db(&ins.table)
-                            && let Ok(Some(def)) = self
-                                .snapshot
-                                .table_in(db, &ins.table.name)
-                                .map(|o| o.cloned())
-                        {
-                            self.note_tx_dml(db, &def);
-                        }
-                        self.sync_tx_registry();
-                    }
-                }
-                rows
-            }
-            Err(error) => {
-                self.session.abort_statement();
-                return Err(error);
-            }
-        };
+        let rows = self.execute_plan_with_trigger_tx(statement, &plan, finish)?;
+        if plan.result_columns.is_empty()
+            && matches!(
+                statement,
+                Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_)
+            )
+        {
+            return Ok(None);
+        }
         Ok(Some(QueryResult {
             columns: plan.result_columns,
             types: plan.result_types,
             rows,
         }))
     }
+
+    /**
+     * Execute a compiled [`Plan`] with full trigger transaction/savepoint safety.
+     *
+     * - Outside an explicit transaction, a statement with SQL triggers runs inside an
+     *   implicit MVCC transaction so multi-table trigger side effects see their own writes
+     *   across rows and commit or roll back atomically.
+     * - Inside an explicit transaction, a statement with SQL triggers uses an internal
+     *   storage savepoint so any sub-statements already staged by earlier rows or triggers
+     *   are rewound cleanly if a later row or trigger raises an error.
+     */
+    pub(crate) fn execute_plan_with_trigger_tx(
+        &mut self,
+        statement: &Statement,
+        plan: &coordinator_plan::Plan,
+        finish: bool,
+    ) -> Result<Vec<coordinator_types::Row>> {
+        const TRIGGER_STMT_SP: &str = "__coordinator_trigger_stmt";
+        let implicit_tx = finish && !self.tx.is_active() && plan.has_triggers();
+        let internal_sp = finish && self.tx.is_active() && plan.has_triggers();
+        if implicit_tx {
+            self.exec_begin(Some(coordinator_sql::TransactionMode::ReadWrite))?;
+        } else if internal_sp {
+            self.session.tx_savepoint(TRIGGER_STMT_SP);
+        }
+        let result = self.execute_plan_collect(plan);
+        match result {
+            Ok(rows) => {
+                if plan.mutates && finish {
+                    if let Err(err) = self.session.finish_statement() {
+                        if implicit_tx {
+                            self.rollback_active_tx();
+                        } else if internal_sp {
+                            self.session.abort_statement();
+                            self.session.tx_rollback_to(TRIGGER_STMT_SP);
+                            self.session.tx_release_savepoint(TRIGGER_STMT_SP);
+                        }
+                        return Err(err);
+                    }
+                    if self.tx.is_active() {
+                        self.note_tx_dml_for_statement(statement);
+                        self.note_tx_dml_for_modified_tables();
+                        self.sync_tx_registry();
+                    }
+                    if implicit_tx {
+                        self.exec_commit()?;
+                    } else if internal_sp {
+                        self.session.tx_release_savepoint(TRIGGER_STMT_SP);
+                    }
+                } else if implicit_tx {
+                    self.exec_commit()?;
+                } else if internal_sp {
+                    self.session.tx_release_savepoint(TRIGGER_STMT_SP);
+                }
+                Ok(rows)
+            }
+            Err(error) => {
+                if implicit_tx {
+                    self.rollback_active_tx();
+                } else {
+                    self.session.abort_statement();
+                    if internal_sp {
+                        self.session.tx_rollback_to(TRIGGER_STMT_SP);
+                        self.session.tx_release_savepoint(TRIGGER_STMT_SP);
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /** Record DML target table revision (and any triggered incremental MV targets) in the active transaction overlay. */
+    pub(crate) fn note_tx_dml_for_statement(&mut self, statement: &Statement) {
+        let (target, triggers_mvs) = match statement {
+            Statement::Insert(ins) => (Some(&ins.table), true),
+            Statement::Update(upd) => (Some(&upd.table), false),
+            Statement::Delete(del) => (Some(&del.table), false),
+            Statement::Merge(m) => (Some(&m.target), true),
+            _ => (None, false),
+        };
+        if let Some(target) = target
+            && let Ok(db) = self.alter_target_db(target)
+            && let Ok(Some(def)) = self.snapshot.table_in(db, &target.name).map(|o| o.cloned())
+        {
+            self.note_tx_dml(db, &def);
+            if triggers_mvs && db != coordinator_types::DatabaseId::TEMPORARY {
+                let mut stack = vec![def.storage.table_id];
+                let mut visited = std::collections::HashSet::new();
+                visited.insert(def.storage.table_id);
+                let mut downstream_targets: Vec<(
+                    coordinator_types::DatabaseId,
+                    coordinator_catalog::TableDef,
+                )> = Vec::new();
+                while let Some(src_uuid) = stack.pop() {
+                    for mv in self.snapshot.incremental_mvs_for_source(src_uuid) {
+                        let dst_uuid = mv.target_table_uuid;
+                        if visited.insert(dst_uuid) {
+                            if let Some(dst_def) = self.snapshot.table_by_uuid(dst_uuid) {
+                                downstream_targets.push((mv.target_db, dst_def.clone()));
+                            }
+                            stack.push(dst_uuid);
+                        }
+                    }
+                }
+                for (dst_db, dst_def) in downstream_targets {
+                    self.note_tx_dml(dst_db, &dst_def);
+                }
+            }
+        }
+    }
+
+    /** Record every table modified in the active transaction (including trigger targets) for FCW checks. */
+    fn note_tx_dml_for_modified_tables(&mut self) {
+        let uuids = self.session.tx_modified_tables();
+        let mut to_note = Vec::new();
+        for uuid in uuids {
+            for db_info in self.snapshot.databases() {
+                if db_info.temporary {
+                    continue;
+                }
+                if let Ok(tables) = self.snapshot.tables_in(db_info.id)
+                    && let Some(def) = tables.into_iter().find(|t| t.storage.table_id == uuid)
+                {
+                    to_note.push((db_info.id, def.clone()));
+                    break;
+                }
+            }
+        }
+        for (db, def) in to_note {
+            self.note_tx_dml(db, &def);
+        }
+    }
+
+    /**
+     * Whether an `UPDATE` statement must execute through the synchronous `PlanNode::Update`
+     * path rather than the single-table lightweight `DataProgram` path.
+     */
+    fn update_needs_plan(&self, update: &coordinator_sql::Update) -> bool {
+        if update.with.is_some()
+            || update.alias.is_some()
+            || update.from.is_some()
+            || update.returning.is_some()
+            || update.selection.is_none()
+            || update.assignments.iter().any(|(_, expr)| {
+                matches!(expr, coordinator_sql::Expr::Default) || expr_has_subquery(expr)
+            })
+            || update.selection.as_ref().is_some_and(expr_has_subquery)
+        {
+            return true;
+        }
+        if let Ok(db) = self.alter_target_db(&update.table)
+            && let Ok(Some(def)) = self.snapshot.table_in(db, &update.table.name)
+        {
+            if !def.checks.is_empty() {
+                return true;
+            }
+            if self
+                .snapshot
+                .triggers_on_table(def.storage.table_id)
+                .iter()
+                .any(|t| t.enabled && t.matches_update(None))
+            {
+                return true;
+            }
+            if let Some(key) = def.storage.sorting_key.as_ref() {
+                let touches_key = update.assignments.iter().any(|(col, _)| {
+                    def.columns
+                        .iter()
+                        .position(|c| c.name.eq_ignore_ascii_case(col))
+                        .is_some_and(|idx| key.columns.contains(&idx))
+                });
+                if touches_key {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /**
+     * Whether a `DELETE` statement must execute through the synchronous `PlanNode::Delete`
+     * path rather than the single-table lightweight `DataProgram` path.
+     */
+    fn delete_needs_plan(&self, delete: &coordinator_sql::Delete) -> bool {
+        if delete.with.is_some()
+            || delete.alias.is_some()
+            || delete.using.is_some()
+            || delete.returning.is_some()
+            || delete.where_clause.is_none()
+            || delete.where_clause.as_ref().is_some_and(expr_has_subquery)
+        {
+            return true;
+        }
+        if let Ok(db) = self.alter_target_db(&delete.table)
+            && let Ok(Some(def)) = self.snapshot.table_in(db, &delete.table.name)
+            && self
+                .snapshot
+                .triggers_on_table(def.storage.table_id)
+                .iter()
+                .any(|t| t.enabled && t.matches_delete())
+        {
+            return true;
+        }
+        false
+    }
+}
+
+/** Whether `expr` contains a scalar, `EXISTS`, or `IN (SELECT ...)` subquery. */
+fn expr_has_subquery(expr: &coordinator_sql::Expr) -> bool {
+    use coordinator_sql::{Expr, FunctionArgs, InRhs};
+    match expr {
+        Expr::Subquery(_) | Expr::Exists { .. } => true,
+        Expr::In { expr, rhs, .. } => {
+            expr_has_subquery(expr)
+                || match rhs {
+                    InRhs::Select(_) => true,
+                    InRhs::List(items) | InRhs::Table { args: items, .. } => {
+                        items.iter().any(expr_has_subquery)
+                    }
+                }
+        }
+        Expr::Binary { left, right, .. } => expr_has_subquery(left) || expr_has_subquery(right),
+        Expr::Unary { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::IsNull(expr)
+        | Expr::NotNull(expr)
+        | Expr::Element { expr, .. }
+        | Expr::Interval { expr, .. }
+        | Expr::Lambda { body: expr, .. } => expr_has_subquery(expr),
+        Expr::Subscript { expr, index } => expr_has_subquery(expr) || expr_has_subquery(index),
+        Expr::Between {
+            expr, low, high, ..
+        } => expr_has_subquery(expr) || expr_has_subquery(low) || expr_has_subquery(high),
+        Expr::Like {
+            lhs, rhs, escape, ..
+        } => {
+            expr_has_subquery(lhs)
+                || expr_has_subquery(rhs)
+                || escape.as_deref().is_some_and(expr_has_subquery)
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_expr,
+        } => {
+            operand.as_deref().is_some_and(expr_has_subquery)
+                || whens
+                    .iter()
+                    .any(|(w, t)| expr_has_subquery(w) || expr_has_subquery(t))
+                || else_expr.as_deref().is_some_and(expr_has_subquery)
+        }
+        Expr::Function {
+            args,
+            order_by,
+            filter,
+            ..
+        } => {
+            let in_args = match args {
+                FunctionArgs::List(list) => list.iter().any(expr_has_subquery),
+                FunctionArgs::Star | FunctionArgs::Empty => false,
+            };
+            in_args
+                || order_by.iter().any(|o| expr_has_subquery(&o.expr))
+                || filter.as_deref().is_some_and(expr_has_subquery)
+        }
+        Expr::Parenthesized(list) | Expr::Array(list) => list.iter().any(expr_has_subquery),
+        Expr::Literal(_) | Expr::Column { .. } | Expr::Default | Expr::Param(_) => false,
+    }
 }
 
 /** Resolve an ACL target without allocating a database name for every statement. */
 fn target_database<'a>(current: &'a str, name: &'a coordinator_sql::QualifiedName) -> &'a str {
     name.schema.as_deref().unwrap_or(current)
+}
+
+/** Extract the inner SQL body after the top-level `AS` keyword of `PREPARE name [(types...)] AS <stmt>`. */
+fn extract_prepare_body_sql(source: &str) -> Option<&str> {
+    let tokens = coordinator_sql::tokenize(source).ok()?;
+    let mut depth: usize = 0;
+    for tok in tokens {
+        match tok.kind {
+            coordinator_sql::TokenKind::LParen => depth += 1,
+            coordinator_sql::TokenKind::RParen => depth = depth.saturating_sub(1),
+            coordinator_sql::TokenKind::Keyword(coordinator_sql::Keyword::As) if depth == 0 => {
+                let body = source[tok.end..].trim();
+                return (!body.is_empty()).then_some(body);
+            }
+            _ => {}
+        }
+    }
+    None
 }

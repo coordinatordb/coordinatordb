@@ -1,0 +1,139 @@
+---
+title: "GROUPING SETS"
+description: "Compute multiple groupings, subtotals, and grand totals in one query with GROUPING SETS, ROLLUP, CUBE, and WITH TOTALS."
+language: en
+navigation:
+  label: "GROUPING SETS"
+---
+
+# GROUPING SETS
+
+`GROUPING SETS`, `ROLLUP`, and `CUBE` let you aggregate across several groupings in a single query instead of combining multiple `GROUP BY` queries with `UNION ALL`.
+
+## Examples
+
+```sql
+CREATE TABLE sales (
+    region String,
+    category String,
+    amount Int64
+);
+
+INSERT INTO sales VALUES
+    ('US', 'Books', 120),
+    ('US', 'Games', 80),
+    ('DE', 'Books', 200),
+    ('DE', 'Games', 100);
+```
+
+### `GROUPING SETS`
+
+List the exact groupings you want. `()` is the grand total across all rows:
+
+```sql
+SELECT region, category, sum(amount) AS total
+FROM sales
+GROUP BY GROUPING SETS ((region, category), (region), ())
+ORDER BY region NULLS LAST, category NULLS LAST;
+```
+
+::: sql-output
+| region | category | total |
+| --- | --- | ---: |
+| DE | Books | 200 |
+| DE | Games | 100 |
+| DE | NULL | 300 |
+| US | Books | 120 |
+| US | Games | 80 |
+| US | NULL | 200 |
+| NULL | NULL | 500 |
+:::
+
+### `ROLLUP`
+
+`ROLLUP(a, b)` is shorthand for progressive subtotals: `(a, b)`, `(a)`, and `()`:
+
+```sql
+SELECT region, category, sum(amount) AS total
+FROM sales
+GROUP BY ROLLUP (region, category)
+ORDER BY region NULLS LAST, category NULLS LAST;
+```
+
+You can also write `GROUP BY region, category WITH ROLLUP`.
+
+### `CUBE`
+
+`CUBE(a, b)` computes every combination: `(a, b)`, `(a)`, `(b)`, and `()`:
+
+```sql
+SELECT region, category, sum(amount) AS total
+FROM sales
+GROUP BY CUBE (region, category)
+ORDER BY region NULLS LAST, category NULLS LAST;
+```
+
+::: sql-output
+| region | category | total |
+| --- | --- | ---: |
+| DE | Books | 200 |
+| DE | Games | 100 |
+| DE | NULL | 300 |
+| US | Books | 120 |
+| US | Games | 80 |
+| US | NULL | 200 |
+| NULL | Books | 320 |
+| NULL | Games | 180 |
+| NULL | NULL | 500 |
+:::
+
+You can also write `GROUP BY region, category WITH CUBE`.
+
+### `WITH TOTALS`
+
+Add `WITH TOTALS` to append a grand-total row after the regular groups. The total row runs over all input rows and is kept even if `HAVING` filters out some groups:
+
+```sql
+SELECT region, sum(amount) AS total
+FROM sales
+GROUP BY region WITH TOTALS
+HAVING sum(amount) > 250;
+```
+
+::: sql-output
+| region | total |
+| --- | ---: |
+| DE | 300 |
+| NULL | 500 |
+:::
+
+## Identifying Subtotal Rows with `grouping()`
+
+Subtotal rows put `NULL` in columns that were rolled up. If your data can also contain real `NULL` values, call `grouping(col1, col2, ...)` to tell them apart: each bit is `0` when the column is active and `1` when it is rolled up:
+
+```sql
+SELECT
+    region,
+    category,
+    grouping(region, category) AS gid,
+    sum(amount) AS total
+FROM sales
+GROUP BY ROLLUP (region, category)
+ORDER BY gid, region NULLS LAST, category NULLS LAST;
+```
+
+::: sql-output
+| region | category | gid | total |
+| --- | --- | ---: | ---: |
+| DE | Books | 0 | 200 |
+| DE | Games | 0 | 100 |
+| US | Books | 0 | 120 |
+| US | Games | 0 | 80 |
+| DE | NULL | 1 | 300 |
+| US | NULL | 1 | 200 |
+| NULL | NULL | 3 | 500 |
+:::
+
+## Limits
+
+A single `GROUP BY` clause can expand to at most 64 grouping sets.

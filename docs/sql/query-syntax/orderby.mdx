@@ -1,33 +1,26 @@
 ---
 title: "ORDER BY Clause"
-description: "Sort query results with ASC, DESC, NULLS FIRST/LAST, locale COLLATE rules, and Top-N optimization."
+description: "Sort query results with ASC, DESC, NULLS FIRST/LAST, COLLATE, and WITH FILL."
 language: en
 navigation:
-  group: "SQL Query Syntax"
-  order: 97
   label: "ORDER BY"
-related:
-  - ./limit.mdx
-  - ../expressions/collations.mdx
-  - ../dialect/order-preservation.mdx
-  - ../../guides/performance/memory-and-spilling.mdx
 ---
 
 # ORDER BY Clause
 
-The `ORDER BY` clause sorts the rows produced by a query core (`SELECT` or `VALUES`). Without `ORDER BY`, CoordinatorDB does not guarantee row order across parallel workers, merges, or joins.
+The `ORDER BY` clause sorts the rows returned by a query. Without `ORDER BY`, rows can come back in any order.
 
 ## Syntax
 
 ```sql
-ORDER BY sort_expr [ASC | DESC] [NULLS FIRST | NULLS LAST] [COLLATE 'locale'] [, ...]
+ORDER BY expr [ASC | DESC] [NULLS FIRST | NULLS LAST] [COLLATE 'locale']
+    [WITH FILL [FROM expr] [TO expr] [STEP expr]] [, ...]
+[INTERPOLATE (...)]
 ```
 
-Each ordering term must place its modifiers in that exact order: direction (`ASC` or `DESC`), then `NULLS FIRST` or `NULLS LAST`, then `COLLATE 'locale'`. Writing `COLLATE` before `ASC`/`DESC` is a syntax error.
+Modifiers must appear in that order: `ASC`/`DESC`, then `NULLS FIRST`/`NULLS LAST`, then `COLLATE`.
 
-## Sample data
-
-The examples below query the following `users` table:
+## Examples
 
 ```sql
 CREATE TABLE users (
@@ -35,8 +28,7 @@ CREATE TABLE users (
     name String,
     country String,
     score Nullable(Int64)
-)
-ORDER BY id;
+);
 
 INSERT INTO users VALUES
     (1, 'Anna',  'DE', 95),
@@ -45,9 +37,7 @@ INSERT INTO users VALUES
     (4, 'Clara', 'US', 95);
 ```
 
-## Examples
-
-### Multi-column sorting and `NULLS` placement
+Sort by highest score first, breaking ties alphabetically by name:
 
 ```sql
 SELECT id, name, score
@@ -64,10 +54,11 @@ ORDER BY score DESC NULLS LAST, name ASC;
 | 3 | Bruno | NULL |
 :::
 
-By default, `ORDER BY` sorts ascending (`ASC`), and **`NULL` values sort last (`NULLS LAST`) for both `ASC` and `DESC`** unless `NULLS FIRST` is specified explicitly:
+### Controlling `NULL` Position
+
+By default, `ORDER BY` sorts ascending (`ASC`), and `NULL` values sort **last** for both `ASC` and `DESC`. Add `NULLS FIRST` to put `NULL` rows at the top:
 
 ```sql
--- Place rows with NULL scores at the top
 SELECT id, score
 FROM users
 ORDER BY score ASC NULLS FIRST, id ASC;
@@ -82,13 +73,9 @@ ORDER BY score ASC NULLS FIRST, id ASC;
 | 4 | 95 |
 :::
 
-### Ordering by aliases and positional ordinals
+### Ordering by Aliases and Column Numbers
 
-An ordering term can be:
-
-1. A 1-based positive integer ordinal referencing a `SELECT` output column (`ORDER BY 2 DESC`).
-2. An output column alias or name (`ORDER BY total_score DESC`).
-3. Any expression valid in the query scope (including grouping keys or aggregate calls not projected in the `SELECT` list, unless `SELECT DISTINCT` is used).
+You can sort by a `SELECT` alias or a 1-based column position:
 
 ```sql
 SELECT country, sum(score) AS total_score
@@ -104,9 +91,9 @@ ORDER BY total_score DESC, 1 ASC;
 | US | 95 |
 :::
 
-### Locale-aware string sorting with `COLLATE`
+### Language-Aware Sorting with `COLLATE`
 
-Append `COLLATE 'locale'` to sort string expressions according to a Unicode locale (BCP 47 tag, such as `'de'`, `'sv'`, `'en-u-kn'` for natural numeric ordering, or `'tr'`):
+Add `COLLATE 'locale'` to sort text by language rules instead of raw byte order (see [Collations](../expressions/collations.mdx)):
 
 ```sql
 SELECT id, name
@@ -123,32 +110,27 @@ ORDER BY name ASC COLLATE 'de', id ASC;
 | 4 | Clara |
 :::
 
-`DESC` reverses the locale order while keeping `NULL` values last unless `NULLS FIRST` is specified.
+### Filling Gaps with `WITH FILL`
 
-## Top-N optimization and external sorting
-
-When `ORDER BY` is paired with a non-negative `LIMIT` (and optional non-negative `OFFSET`), CoordinatorDB switches to a bounded Top-N heap instead of sorting the entire input, cutting memory and CPU cost.
-
-For large sorts that do not fit in memory, set `max_sort_memory` so the sort operator spills sorted runs to temporary disk files and merges them:
+Add `WITH FILL` to a numeric or date/time `ORDER BY` column to insert missing steps, and `INTERPOLATE` to fill values on the inserted rows:
 
 ```sql
-SELECT id, name, score
-FROM users
-ORDER BY score DESC, id ASC
-SETTINGS max_sort_memory = 134217728;
+SELECT x, y
+FROM (VALUES (1, 10), (4, 40)) AS t(x, y)
+ORDER BY x ASC WITH FILL STEP 1
+INTERPOLATE (y);
 ```
 
 ::: sql-output
-| id | name | score |
-| ---: | --- | ---: |
-| 1 | Anna | 95 |
-| 4 | Clara | 95 |
-| 2 | Änne | 80 |
-| 3 | Bruno | NULL |
+| x | y |
+| ---: | ---: |
+| 1 | 10 |
+| 2 | 10 |
+| 3 | 10 |
+| 4 | 40 |
 :::
 
-## Restrictions and caveats
+## Notes
 
-- Every sort key must be comparable. Types containing `AggregateFunction` or `QBit` at any depth cannot be sorted directly (`ILLEGAL_TYPE_OF_ARGUMENT`).
-- In a `SELECT DISTINCT` query, every `ORDER BY` term must resolve to an expression in the `SELECT` list.
-- In compound queries (`UNION ALL`, `UNION DISTINCT`, `INTERSECT`, `EXCEPT`), `ORDER BY` applies only to the arm immediately preceding it. Wrap the compound query in a subquery (`SELECT * FROM (... UNION ALL ...) ORDER BY ...`) to sort the combined rows.
+- In a `SELECT DISTINCT` query, every `ORDER BY` expression must appear in the `SELECT` list.
+- In a `UNION`, `INTERSECT`, or `EXCEPT` query, `ORDER BY` sorts only the branch right before it. Wrap the whole query in `SELECT * FROM (...) ORDER BY ...` to sort the combined result. See [Set Operations](./setops.mdx).

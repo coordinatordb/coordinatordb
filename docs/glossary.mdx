@@ -1,0 +1,91 @@
+---
+title: "Glossary"
+description: "Plain-language definitions of core CoordinatorDB terms for storage, indexing, execution, and operations."
+language: en
+navigation:
+  label: "Glossary"
+---
+
+# Glossary
+
+Plain-language definitions for common terms used across the CoordinatorDB documentation.
+
+## Interfaces and Layout
+
+<AccordionGroup>
+  <Accordion title="Connection string">
+    A `coordinatordb://user:password@host:port/database` URI used by native clients to connect to a server, with optional `?tls=true&tls_ca=PATH`.
+  </Accordion>
+
+  <Accordion title="Database">
+    A named group of tables, views, sequences, and dictionaries selected with `USE` or in the connection string.
+  </Accordion>
+
+  <Accordion title="Data directory">
+    The folder (`--path` or `<storage><data_dir>`) holding per-database `<db>-head.cdb` metadata files, `<db>-data-N.cdb` data segments, and `user_files/`. Only one server process can open a data directory at a time.
+  </Accordion>
+
+  <Accordion title="Playground">
+    The built-in browser SQL console served at `http://127.0.0.1:24702/play`.
+  </Accordion>
+</AccordionGroup>
+
+## Storage and Indexing
+
+<AccordionGroup>
+  <Accordion title="MergeColumns">
+    CoordinatorDB's default persistent table engine. Stores rows in compressed, sorted immutable column parts and merges small parts in the background.
+  </Accordion>
+
+  <Accordion title="Memory">
+    In-RAM table engine with optional durable snapshots. Supports `UNIQUE` and `FOREIGN KEY` constraints and backs `TEMPORARY` tables.
+  </Accordion>
+
+  <Accordion title="Data part">
+    An immutable sorted set of column files created by an `INSERT` (or background merge) in a `MergeColumns` table.
+  </Accordion>
+
+  <Accordion title="Granule">
+    The smallest block of consecutive rows in a `MergeColumns` part that a query can read or skip via the primary key index (default `8,192` rows, set by `index_step`).
+  </Accordion>
+
+  <Accordion title="Data skipping index">
+    An auxiliary index (`minmax`, `set`, `bloom_filter`, `full_text`, or `vector_similarity`) that summarizes groups of granules so queries skip blocks that cannot match a filter.
+  </Accordion>
+
+  <Accordion title="Projection">
+    An extra physical layout stored inside each `MergeColumns` part — either sorted by another `ORDER BY` key or pre-aggregated for a `GROUP BY` — chosen automatically by the planner.
+  </Accordion>
+
+  <Accordion title="REALIZED column">
+    A generated column (`col Type REALIZED expr`) computed at `INSERT` time and stored on disk so it can be used in `ORDER BY` and indexes.
+  </Accordion>
+
+  <Accordion title="ALIAS column">
+    A virtual generated column (`col Type ALIAS expr`) computed on read without taking disk space.
+  </Accordion>
+
+  <Accordion title="TTL (Time-To-Live)">
+    Automatic rules on a table or column that delete expired rows, roll up old data, recompress parts, or move parts between disks.
+  </Accordion>
+</AccordionGroup>
+
+## Query Execution and Memory
+
+<AccordionGroup>
+  <Accordion title="Column block">
+    A batch of rows stored as typed column arrays and passed between query operators without boxing individual rows.
+  </Accordion>
+
+  <Accordion title="Snapshot">
+    A consistent point-in-time view of the catalog and table parts pinned at the start of a statement or transaction so readers and writers never block each other.
+  </Accordion>
+
+  <Accordion title="Disk spilling">
+    Writing temporary `ORDER BY` sort runs or `GROUP BY` hash partitions to `$TMPDIR` when a query exceeds `max_sort_memory` or `max_group_by_memory`.
+  </Accordion>
+
+  <Accordion title="RBAC">
+    Role-Based Access Control configured in `users.xml`, granting table and system privileges to named roles assigned to users.
+  </Accordion>
+</AccordionGroup>

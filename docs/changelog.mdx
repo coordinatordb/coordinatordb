@@ -1,248 +1,114 @@
 ---
 title: "Changelog"
-description: "Release notes, engine improvements, SQL additions, and bug fixes for CoordinatorDB."
+description: "Release history for CoordinatorDB covering new SQL features, storage improvements, replication, and bug fixes."
 language: en
-updatedAt: "2026-12-11T00:00:00Z"
+updatedAt: "2026-12-13T00:00:00Z"
 rss: true
-updatesPerPage: 4
+updatesPerPage: 5
 filterTagMatch: any
 navigation:
-  group: "Introduction"
-  order: 20
   label: "Changelog"
-related:
-  - ./get-started/installation.mdx
-  - ./get-started/quickstart.mdx
-  - ./operations/backup-and-restore.mdx
 ---
 
 # Changelog
 
-Track new releases, query engine optimizations, SQL language additions, storage improvements, and bug fixes across CoordinatorDB.
+Summary of notable releases for CoordinatorDB. See [Installation](./installation.mdx) to download or update `coordinator-db`.
 
-<Update label="December 11, 2026" description="v0.3.1" tags={["Cluster", "SQL", "Engine", "Protocol"]}>
-  ## Full distributed SQL execution across cluster shards
+<Update label="December 13, 2026" description="Upcoming" tags={["Engine", "Transactions", "Cluster", "Security", "Fixes"]}>
+  ## Code Review Hardening: Transactions, Execution, Planner, and Cluster Fixes
 
-  CoordinatorDB clusters now execute the full SQL query surface across shards — including distributed `JOIN`, `WITH` / `WITH RECURSIVE` CTEs, correlated and uncorrelated subqueries, `HAVING`, window functions, compound `SELECT` (`UNION`, `INTERSECT`, `EXCEPT`), `VIEW`s over sharded tables, and `CREATE TABLE ... AS SELECT` (CTAS) — backed by a two-tier pushdown architecture and framed inter-node streaming.
-
-  ```sql
-  WITH totals AS (
-      SELECT user_id, sum(amount) AS total
-      FROM shop.orders
-      GROUP BY user_id
-      HAVING count() >= 2
-  )
-  SELECT u.region, u.name, t.total,
-         row_number() OVER (PARTITION BY u.region ORDER BY t.total DESC) AS rn
-  FROM shop.users u
-  INNER JOIN totals t ON u.id = t.user_id
-  ORDER BY u.region, rn;
-  ```
-
-  - **Two-tier distributed execution:** Preserved and extended the Level-1 scatter-merge fast path with two-stage `HAVING` pushdown over algebraic aggregates (`count`, `sum`, `min`, `max`, `avg`) and fast-path `UNION ALL`, while routing all remaining distributed queries (`JOIN`, CTEs, `WITH RECURSIVE`, subqueries, window functions, `UNION DISTINCT`/`INTERSECT`/`EXCEPT`, `VIEW`s, and non-algebraic aggregates) through a statement-scoped `DistributedTableProvider` seam on `StorageSession` into the single vectorized `BlockCursor` engine.
-  - **SQL pushdown & parallel shard scans:** Compiled `ScanRequest` column projections, primary-key `key_ranges` (including dynamic semi-join probes from `BlockHashJoin`), and safe `prewhere` conjuncts into minimal remote `SELECT ... WHERE ...` queries, evaluating any untranslatable residual `prewhere` locally via `eval_block_prewhere` and exposing remote shards as parallel `ScanMorsels` with bounded per-statement memoization for small repeated correlated scans.
-  - **Streaming native protocol v15:** Added `REQUEST_QUERY_STREAM` / `REQUEST_QUERY_STREAM_SETTINGS` with `STATUS_STREAM_HEADER`, chunked `STATUS_STREAM_BATCH`, and `STATUS_STREAM_END` frames so cross-shard reads stream unbounded results past the 16 MiB single-frame ceiling with automatic replica fallback, `on_node_error` enforcement, and native HTTP streaming for Level-2 queries.
-  - **Distributed `VIEW`s, `CTAS`, and snake_case aggregates:** Routed `VIEW` queries over sharded tables through full distributed expansion, enabled `CREATE TABLE ... AS SELECT` across cluster shards, and normalized snake_case/combinator aggregate detection in `MergePlan`.
+  - **Transactions, storage & catalog**: fixed `MergeColumns` `SAVEPOINT` + `TRUNCATE`/`DROP` + `ROLLBACK TO SAVEPOINT` panic and merge-pin loss; cleared non-dirty engine transaction state in `StorageSession::end_tx` and staged directories in `PreparedMergeColumnsTx::abort`; enforced fail-closed conflict detection on concurrent autocommit `UPDATE`/`DELETE`/`MERGE`; fixed `CREATE TEMPORARY TABLE` DML/DDL commits inside `BEGIN`/`CALL`/`DO`; preserved FK child and dictionary updates during transactional `RENAME TABLE`; fixed UUID and temporary sequence/trigger cleanup on rollback; and staged `DROP INDEX` replication inside transactions.
+  - **Execution & triggers**: tracked in-batch key updates in `ConflictMode::UniqueProbe` (`ON CONFLICT`/`REPLACE` on `Memory` tables); deduplicated and sorted multi-event `FOR EACH STATEMENT` triggers in `MERGE` and `ON CONFLICT`; restored re-entrant `InsertedBatch` bindings during nested incremental MV execution; fixed multi-column `WITH FILL FROM` partition interpolation resets; passed outer rows to `LATERAL ... ON` and `ASOF JOIN` keys; and added deadline checks and memory accounting to `ASOF JOIN`, `IGNORE NULLS` window navigation, `LATERAL` materialization, and ordered `DISTINCT` aggregate finalization.
+  - **Planner, procedures & functions**: validated arity before `UInt64` sequence binding (preventing out-of-bounds panic in `setval`); registered dedicated `ErrorCode::NoDataFound` (`1124`) and `ErrorCode::TooManyRows` (`1125`); blocked `BEGIN`/`COMMIT`/`ROLLBACK` via prepared `EXECUTE` inside procedures and rejected unformattable embedded SQL in `CREATE PROCEDURE`; fixed `merge_local` sort tracking in `window_funnel` and `sequence_*` aggregates; fixed `time_bucket` integer overload (excluding `Bool`) and checked overflow arithmetic in temporal window alignment; stabilized `percentile_cont` interpolation; shifted `DEFAULT` column indices inside row triggers; fixed `LowCardinality(Nullable(T))` UDAF binding and aggregate `ORDER BY` collations.
+  - **Cluster, protocol, RBAC & lint hygiene**: invalidated and guarded `PreparedStmt` plan caching under restricted `SelectAccess`; enforced `MAX_QUERY_PARAMS = 65_535` in native TCP v16 parameter decoding; boxed `ClientStream`/`ServerStream` TLS variants; clamped MV `REFRESH` schedule intervals; cleaned up leaked staging tables/savepoints/statement handles during MV refresh; dropped stale procedures in `default` on replication re-bootstrap; routed persistent UDAFs and sequence functions through Level-2 distributed execution; preserved `WITH` clauses in distributed `INSERT ... SELECT`; guarded cluster routing against unsupported multi-shard `IDENTITY`/`SERIAL`, `CALL`/`DO`, materialized views, and streaming `REPLACE`/`ON CONFLICT`/`RETURNING`; and resolved all 262 workspace `clippy::all` warnings.
 </Update>
 
-<Update label="December 11, 2026" description="v0.3.0" tags={["SQL", "Engine", "Storage", "Catalog"]}>
-  ## Multi-statement ACID transactions with MVCC Snapshot Isolation
+<Update label="December 13, 2026" description="Upcoming" tags={["SQL", "Procedures", "Programmability", "Security"]}>
+  ## Stored Procedures & Anonymous `DO` Blocks (`CREATE PROCEDURE`, `CALL`, `DO`, `system.procedures`)
 
-  CoordinatorDB now supports full multi-statement ACID transactions with MVCC Snapshot Isolation, savepoints, and transactional DDL across `MergeColumns`, `Memory`, and `AtomicCatalog`.
-
-  ```sql
-  BEGIN;
-  CREATE TABLE ledger (id Int64, amount Int64) ENGINE = MergeColumns ORDER BY id;
-  INSERT INTO ledger VALUES (1, 100), (2, -100);
-  SAVEPOINT before_adjustment;
-  UPDATE ledger SET amount = amount + 50 WHERE id = 1;
-  ROLLBACK TO SAVEPOINT before_adjustment;
-  COMMIT;
-  ```
-
-  - **SQL transaction & savepoint syntax:** Added `BEGIN [TRANSACTION] [READ WRITE | READ ONLY]`, `START TRANSACTION [READ WRITE | READ ONLY]`, `COMMIT [TRANSACTION]`, `ROLLBACK [TRANSACTION]`, `SAVEPOINT name`, `ROLLBACK [TRANSACTION] TO [SAVEPOINT] name`, `RELEASE [SAVEPOINT] name`, and `SET TRANSACTION READ WRITE | READ ONLY`.
-  - **MVCC Snapshot Isolation & RYOW:** Each transaction pins an MVCC `snapshot_lsn` across all engines and the catalog, reads its own uncommitted writes (`INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, and DDL) immediately without blocking readers, and detects conflicts at `COMMIT` via First-Committer-Wins (`TRANSACTION_CONFLICT = 1110`, HTTP `409 Conflict`), automatically rebasing disjoint row updates in `MergeColumns` and compactions in `Memory`.
-  - **Transactional DDL & crash-safe 3-phase commit:** Staged `CREATE`, `DROP`, `RENAME`, `CHANGE TABLE`, `CTAS`, `VIEW`, `INDEX`, `DICTIONARY`, `FUNCTION`, and `DATABASE` changes inside a copy-on-write catalog overlay committed atomically alongside storage changes via a single CRC32C-verified `tx_commit.log` in `system-head.cdb`.
-  - **Observability & transport boundaries:** Added the `system.transactions` virtual table, registered `TRANSACTION_CONFLICT` (`1110`) and `UNKNOWN_SAVEPOINT` (`1111`), enabled single-request transactions over HTTP (`BEGIN; ...; COMMIT;`), and enforced automatic rollback on session disconnect or drop.
-  - **Fixes & seam isolation:** Preserved raw NUL padding when casting `FixedString` to `Variant`, moved engine replication/bootstrap hooks behind `StorageEngine` (`ReplicationBootstrapMode`) to eliminate direct engine-crate/name coupling outside `coordinator-engine/src/registry.rs`, short-circuited `should_swap_join` cost checks, and aligned schemaless join and conditional `sum` tests with nullable semantics.
+  - **Procedural SQL**: added `CREATE [OR REPLACE] PROCEDURE [IF NOT EXISTS]` with `IN`/`OUT`/`INOUT` parameters and default values, `DROP PROCEDURE`, `SHOW CREATE PROCEDURE`, `EXISTS PROCEDURE`, `CALL`, and anonymous `DO $$ BEGIN ... END $$` blocks.
+  - **Interpreter & MVCC savepoints**: added `DECLARE`, `SET` / `:=`, `SELECT ... INTO [STRICT]`, `IF`/`ELSIF`/`ELSE`, `WHILE`, `LOOP`, `FOR` range (`REVERSE`, `BY`) and query (`FOR rec IN (SELECT ...)`), labeled `EXIT`/`CONTINUE`, `RETURN`, `RAISE EXCEPTION` (`ErrorCode::ProcedureException = 1123`), `BEGIN ... EXCEPTION WHEN ... THEN ... END` backed by MVCC `SAVEPOINT` / `ROLLBACK TO SAVEPOINT` (with `SQLSTATE`/`SQLERRM`/`SQLCODE`), typed `QueryParams` variable binding, `MAX_CALL_DEPTH = 32` (`ErrorCode::ProcedureRecursionLimit = 1122`), and per-iteration deadline/cancellation checks.
+  - **Catalog, RBAC & replication**: persisted procedures in `metadata/<db>/procedures/<name>.sql` with transactional DDL, savepoints, `DROP DATABASE` cascade, `system.procedures`, `BootstrapCatalogExport::procedures` replication, cluster DDL broadcast, and RBAC `Privilege::Execute` (`<execute>` in `users.xml`).
 </Update>
 
-<Update label="December 10, 2026" description="v0.2.1" tags={["SQL", "Engine", "Storage", "Formats"]}>
-  ## Native IEEE 754 `Float16` data type
+<Update label="December 13, 2026" description="Upcoming" tags={["SQL", "Triggers", "Programmability"]}>
+  ## SQL Triggers (`CREATE TRIGGER`, `BEFORE`/`AFTER`, `system.triggers`)
 
-  CoordinatorDB now supports native 16-bit IEEE 754 binary16 floating-point values (`Float16`) across storage, SQL expressions, vector search, and columnar file formats.
-
-  ```sql
-  CREATE TABLE embeddings (
-      id UInt64,
-      score Float16,
-      vec Array(Float16),
-      INDEX idx_vec vec TYPE vector_similarity('hnsw', 'cosine_distance', 4)
-  ) ORDER BY id;
-  ```
-
-  - **Type system & SQL functions:** Added `DataType::Float16` with IEEE 754 round-to-nearest-even semantics via the `half` crate, supertype/subtype and arithmetic rules, unary `-`/`abs`/`~`, `WHERE` truthiness, JSON typed paths (`JSON(score Float16)`), `to_float16`, `to_float16_or_zero`, `to_float16_or_null`, `to_float16_or_default`, math/rounding/hashing, and aggregate support (`sum`, `avg`, `sumWithOverflow`, `uniq*`, `quantile*`, `topK`).
-  - **Compact storage & vector search:** Stored `Float16` as dense 2-byte values in `ColumnBuffer` and `MergeColumns`/`Memory` tables, added `QBit(Float16, D)` bit-transposed vectors, and enabled `Array(Float16)` for `vector_similarity` HNSW indexes and exact distance functions.
-  - **File format interoperability:** Added native round-trip support for `Float16` in Apache Arrow IPC (`arrow_file`, `arrow_stream`), Parquet, NumPy (`<f2`/`>f2`), Protobuf, MessagePack, CSV, TSV, JSON Lines, and binary row/column codecs.
+  - **Table triggers**: added `CREATE [OR REPLACE] TRIGGER [IF NOT EXISTS]` for `BEFORE`/`AFTER` `INSERT`, `UPDATE [OF cols]`, and `DELETE` (`FOR EACH ROW` and `FOR EACH STATEMENT`), supporting `WHEN (cond)`, `OLD`/`NEW` access, `SET NEW.<col> = expr`, `RETURN NULL` row cancellation, `RETURN`, `RAISE EXCEPTION`, `IF`/`ELSIF`/`ELSE`, and nested `INSERT`/`UPDATE`/`DELETE`/`MERGE` across `Memory`, `MergeColumns`, and `TEMPORARY` tables.
+  - **DML & transaction integration**: wired triggers into `INSERT` (including `ON CONFLICT` and `REPLACE INTO`), `UPDATE`, `DELETE`, `MERGE INTO`, and prepared statements with automatic MVCC transaction wrapping, internal statement savepoints, `CHECK`/generated-column recomputation, `MAX_TRIGGER_DEPTH = 16` (`ErrorCode::TriggerRecursionLimit = 1121`), and primary-only execution under replication.
+  - **Catalog lifecycle & metadata**: added `DROP TRIGGER`, `CHANGE TABLE ... ENABLE|DISABLE TRIGGER name|ALL`, `SHOW CREATE TRIGGER`, `EXISTS TRIGGER`, `system.triggers`, transactional DDL/savepoint support, `RENAME TABLE` preservation, `DROP TABLE` cascade, `DROP COLUMN` dependency checks, and `BootstrapCatalogExport` replication.
 </Update>
 
-<Update label="December 10, 2026" description="v0.2.0" tags={["SQL", "Engine", "Catalog", "Cluster"]}>
-  ## Global SQL user-defined scalar functions
+<Update label="December 13, 2026" description="Upcoming" tags={["SQL", "Functions", "Programmability"]}>
+  ## Extended SQL UDFs (`TEMPORARY FUNCTION`, SQL UDTF, SQL UDAF)
 
-  You can now define reusable server-wide scalar SQL functions with lambda syntax, inspect them through `SHOW CREATE FUNCTION`, `EXISTS FUNCTION`, and `system.sql_functions`, and drop or replace them cleanly.
-
-  ```sql
-  CREATE FUNCTION double_array AS (arr) -> array_map(x -> x * 2, arr);
-  SELECT double_array([1, 2, 3]);
-  SELECT function_name, function_origin, create_statement
-  FROM system.sql_functions
-  WHERE function_origin = 'SQLUserDefined';
-  ```
-
-  - **SQL DDL & introspection:** Added `CREATE [OR REPLACE] FUNCTION [IF NOT EXISTS] name AS (params) -> expr`, `DROP FUNCTION [IF EXISTS] name`, `SHOW CREATE FUNCTION name`, and `EXISTS FUNCTION name`.
-  - **System catalog visibility:** Exposed user-defined SQL functions in `system.sql_functions` with `function_origin = 'SQLUserDefined'`, canonical `create_statement`, `is_aggregate_or_window = 0`, and `name_is_case_insensitive = 0`.
-  - **Durable storage & recovery:** Persisted global definitions atomically under `user_defined/<name>.sql` inside `system-head.cdb`, loading them before tables so column `DEFAULT`/`ALIAS`/`REALIZED` expressions resolve user-defined functions across restarts.
-  - **Scoped vectorized binding & validation:** Bound arguments once in the caller's scope via `UdfFrame` (preserving single-pass aggregate collection, constant folding, block execution, and capture-free nested lambdas), and enforced built-in collision, parameter scope, recursion cycle, and dependency checks.
-  - **Cluster DDL routing:** Broadcast `CREATE FUNCTION` and `DROP FUNCTION` across cluster nodes via `RoutePlan::DdlBroadcast`.
+  - **Session-temporary functions**: added `CREATE [OR REPLACE] TEMPORARY FUNCTION`, `DROP TEMPORARY FUNCTION`, `SHOW CREATE TEMPORARY FUNCTION`, and `EXISTS TEMPORARY FUNCTION` with session shadowing, connection isolation, transaction/savepoint rollback, and automatic cleanup on session reset.
+  - **SQL table-valued functions (UDTFs)**: added `CREATE [OR REPLACE] [TEMPORARY] FUNCTION name(p1 T1, ...) RETURNS TABLE (...) AS $$ SELECT ... $$` compiled as inline parameterized derived tables with full predicate and column pushdown, `LATERAL` support, disk persistence, and `system.source_functions` registration.
+  - **SQL aggregate functions (UDAFs)**: added `CREATE [OR REPLACE] [TEMPORARY] FUNCTION name(arg T, ...) RETURNS R AGGREGATE (INIT = ..., STEP = ..., MERGE = ...[, FINALIZE = ...])` backed by `SqlUserAggregateKernel` with fixpoint state-type inference, `NULL`-skipping semantics, parallel multi-threaded aggregation, external spill, window `OVER (...)` execution, and `system.sql_functions` registration (`is_aggregate_or_window = 1`).
 </Update>
 
-<Update label="December 10, 2026" description="v0.1.9" tags={["Fixes", "Engine", "Storage", "SQL", "Playground"]}>
-  ## Engine, storage, cluster, and SQL correctness hardening
+<Update label="December 13, 2026" description="Upcoming" tags={["SQL", "Materialized Views", "Views"]}>
+  ## Materialized Views & Temporary Views
 
-  CoordinatorDB `v0.1.9` delivers a broad reliability, security, and correctness release across query planning, block execution, storage recovery, distributed routing, SQL functions, and file formats.
+  - **Incremental and refreshable materialized views**: added `CREATE [OR REPLACE] MATERIALIZED VIEW` with `TO target` or auto-managed `.inner_id.<uuid>` backing tables, `POPULATE`, `WITH [NO] DATA`, periodic `REFRESH EVERY | AFTER ... [OFFSET ...] [APPEND | REPLACE]`, `REFRESH MATERIALIZED VIEW [CONCURRENTLY]`, `DROP/SHOW CREATE/EXISTS MATERIALIZED VIEW`, `SYSTEM PAUSE / RESUME REFRESH`, and `ErrorCode::MaterializedViewCycle` (`1120`).
+  - **Temporary views & view replacement**: added `CREATE [OR REPLACE] [TEMPORARY] VIEW`, `DROP TEMPORARY VIEW`, `SHOW CREATE TEMPORARY VIEW`, and `EXISTS TEMPORARY VIEW` with session-level shadowing and transactional rollback/savepoint support.
+  - **System metadata**: added `system.materialized_view_refreshes` and populated `dependent_databases`, `dependent_tables`, `destination_database`, `destination_table`, and `definer_name` in `system.table_catalog`.
+</Update>
 
-  ### Security, Cluster & Playground
+<Update label="December 11, 2026" description="v0.1.13" tags={["SQL", "Transactions", "Cluster"]}>
+  ## Multi-Statement ACID Transactions & Full Distributed SQL
 
-  - **Distributed RBAC enforcement:** Authorize `INSERT` (SQL and streaming `FORMAT`), `UPDATE`, `DELETE`, and `CHANGE TABLE` on the coordinator before forwarding requests to remote shards.
-  - **Distributed query fixes:** Fixed `GROUP BY` ordinal/alias resolution with `avg()` expansion, merged `Int256`/`UInt256`/`Decimal` partial sums cleanly, rejected unsupported distributed `WITH` (CTE) queries explicitly, fixed HTTP local `INSERT` byte accounting, and preserved UTF-8 boundaries when truncating node status fields.
-  - **Playground isolation & responsiveness:** Enforced session and upload ownership inside locks, enforced `file()` namespace isolation after brace expansion, validated upload paths, moved blocking PTY session creation/teardown off the HTTP Tokio runtime, woke failed console starts immediately, and isolated UTF-8 `TextDecoder` state per WebSocket stream.
+  - **Multi-statement ACID transactions**: added `BEGIN` / `START TRANSACTION`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `ROLLBACK TO`, and `RELEASE` under MVCC Snapshot Isolation across `MergeColumns`, `Memory`, and DDL, plus `system.transactions`.
+  - **Full distributed SQL execution**: added two-tier cross-shard query execution supporting distributed `JOIN`, CTEs, subqueries, `HAVING`, window functions, set operations, views, and `CREATE TABLE ... AS SELECT`, backed by streaming native protocol v15.
+  - **Fixes**: preserved NUL padding when casting `FixedString` to `Variant` and tightened storage replication boundaries.
+</Update>
 
-  ### Storage, Indexes & Recovery
+<Update label="December 10, 2026" description="v0.1.12" tags={["Data Types", "Storage", "Formats"]}>
+  ## Native `Float16` Data Type
 
-  - **MergeColumns reliability:** Fixed full-text and vector similarity index physical row addressing on parts with lightweight deletes, staged multi-part `INSERT` intent files atomically before rename, handled mutation patches across type mismatches and TTL-expired columns, activated two-stage top-K late materialization in ranked scans, fixed aggressive `OPTIMIZE TABLE` merge selection ratios and part limits, woke mutation waiters on directory sync errors, and prevented MinMax skipping index false-negative pruning on `!= NaN`.
-  - **Durable Memory engine & constraints:** Fixed snapshotting and commit-ordered interleaved recovery for constrained durable `Memory` tables, fixed multi-row `ON UPDATE CASCADE` overlapping updates and swaps, invalidated cached constraint indexes after compaction, and hardened group journal recovery.
-  - **Catalog & database lifecycle:** Eliminated a race condition when retiring empty per-database container files (`<db>-head.cdb` / `<db>-data-N.cdb`), fixed unqualified `FOREIGN KEY` resolution and AST-based `RENAME COLUMN` rewriting in `CHANGE TABLE`, and rejected invalid `TTL` virtual column reads or non-primary sorting-key rewrites.
+  - Added IEEE 754 binary16 `Float16` across storage (`MergeColumns` and `Memory`), SQL expressions, aggregates, `to_float16*` conversions, `vector_similarity` HNSW indexes, and Arrow, Parquet, NumPy, Protobuf, MessagePack, CSV, TSV, and JSON Lines codecs.
+</Update>
 
-  ### Query Engine & Memory Accounting
+<Update label="December 10, 2026" description="v0.1.11" tags={["Cluster", "Replication", "Operations"]}>
+  ## Primary-to-Replica Data Replication
 
-  - **Memory tracking & spilling:** Tracked accumulator heap growth consistently across ungrouped, grouped, parallel, and external-spill aggregation paths; spilled or re-partitioned instead of failing early on budget pressure; fell back to exact byte reservations when speculative batch-ahead exceeds the server budget; and released buffered reservations in `LIMIT` and Arrow/Parquet decoders.
-  - **Planner & block execution:** Fixed outer/anti `BlockHashJoin` schemaless-child handling and serial EOF draining, recursive CTE frame cleanup on errors, correlated `VALUES` subqueries, post-window `array_expand_rows` relocation, aggregate detection in window/`ORDER BY` clauses, cross-type constant comparisons in block evaluation, sorting-key pruning for `FixedString` and `Enum`-vs-`String` predicates, QBit transposed pruning dispatch, and guarded candidate scan rewrites in correlated subqueries or under `NULLS FIRST` / `LIMIT 0`.
-  - **Safety & system logs:** Replaced unchecked raw pointer reads in `coordinator-columns` with `bytemuck::bytes_of`, capped regex group nesting depth at 256 levels to prevent stack overflows, and preserved in-flight `system.client_history` rows if opening an internal flush session fails.
+  - Added per-shard replication for `MergeColumns` and `Memory` tables, `async` and `semi_sync` modes, online snapshot bootstrap, lag-aware read preference, `SYSTEM PROMOTE REPLICA` / `SYNC REPLICA` / `PAUSE` / `RESUME REPLICATION`, and `system.replication_status`.
+</Update>
 
-  ### SQL Functions, Types & File Formats
+<Update label="December 10, 2026" description="v0.1.10" tags={["SQL", "Functions"]}>
+  ## Global SQL User-Defined Functions
 
-  - **Aggregates & sketches:** Fixed `NULL` handling in `uniqExact` dense accumulators, `argMin`/`argMax` `Float64` fast paths, `DistinctSet` row-path `NULL` insertion, `Date32` quantiles, `-Null` aggregates with non-nullable outputs, signed integer/domain hashing in `cityhash64`/`uniqCombined`, and HLL/theta sketch validation.
-  - **Scalar functions & types:** Fixed `array_fold`, `array_product`, `array_contains*`, `array_index_of`, and `array_remove` edge cases; fixed higher-order lambda constant folding and captures; fixed `bit_shift_left`/signed right shifts, `format_datetime` ISO weeks and negative years, `start_of_interval` timezones, `date_diff`/`age`, `to_string(Bool)` block evaluation, string padding/splitting/regex edge cases, `Int256::MIN` vs `Float64` comparison, temporal cast bounds, and TZif/POSIX timezone parsing.
-  - **Formats & Arrow/Parquet:** Fixed CSV CRLF trailing empty rows, `LowCardinality(Nullable(T))` delimited decoding, overlapping tuple CSV headers, SQL `VALUES` comments, streaming `binary_rows` prefix compaction, `extract_json` typed map keys / `BFloat16` / `QBit` support, Arrow/Parquet projections, IPC `EofReader`, `UUID`/interval decoding, and empty T64 block/transform chain validation.
+  - Added `CREATE [OR REPLACE] FUNCTION name AS (params) -> expr`, `DROP FUNCTION`, `SHOW CREATE FUNCTION`, `EXISTS FUNCTION`, durable catalog storage, and `system.sql_functions` integration.
+</Update>
+
+<Update label="December 10, 2026" description="v0.1.9" tags={["Engine", "Security", "Fixes"]}>
+  ## Engine Hardening and Bug Fixes
+
+  - Enforced coordinator-side RBAC on distributed writes and DML, hardened `GROUP BY` spilling under tight `max_query_memory`, fixed `MergeColumns` mutation patches and top-K late materialization, fixed cross-type constant comparisons, fixed Arrow/Parquet/CSV/JSON edge cases, and isolated Playground sessions and uploads.
+</Update>
+
+<Update label="December 10, 2026" description="v0.1.8" tags={["Cluster", "Storage", "Security"]}>
+  ## Multi-Node Clusters, Segmented `.cdb` Files, and RBAC `users.xml`
+
+  - **Multi-node cluster support**: added `<cluster><nodes>` configuration, shards and replicas, per-node secrets, automatic replica read fallback, and `system.nodes`.
+  - **Per-database container files**: split storage into `<db>-head.cdb` (metadata, superblocks, WAL) and rolling `<db>-data-N.cdb` data segments, anchored by an exclusive lock on `system-head.cdb`.
+  - **Sectioned `config.xml` and fail-closed `users.xml`**: reorganized server configuration into clear XML sections and introduced role-based `users.xml` with SHA-256 passwords.
 </Update>
 
 <Update label="December 9, 2026" description="v0.1.7" tags={["CLI", "Operations"]}>
-  ## Starter config generation with `coordinator-db init`
+  ## `coordinator-db init` Command
 
-  You can now generate starter server and user configuration files directly from the single `coordinator-db` executable without downloading separate templates.
-
-  ```bash
-  coordinator-db init
-  coordinator-db init --path /etc/coordinatordb --force
-  ```
-
-  ::: sql-output CLI Output
-  ```text
-  Wrote config.xml
-  Wrote users.xml.example
-  ```
-  :::
-
-  - Added `coordinator-db init [--path DIRECTORY] [--force]` to write the embedded `config.xml` and `users.xml.example` templates. Existing files are never overwritten unless `--force` is passed.
-  - Updated `coordinator-db serve` to log an informational startup hint pointing to `coordinator-db init` whenever no `config.xml` is loaded, while keeping zero-config defaults unchanged.
-  - Fixed `file()` glob queries when `user_files` has not been created yet so unmatched globs return `CANNOT_EXTRACT_TABLE_STRUCTURE` instead of `IO_ERROR`.
-  - See [CLI Arguments & Options](./clients/cli/arguments.mdx) and [Server Configuration (`config.xml`)](./operations/configuration/server.mdx) for details.
+  - Added `coordinator-db init [--path DIR] [--force]` to generate starter `config.xml` and `users.xml.example` files.
 </Update>
 
-<Update label="December 7, 2026" description="v0.1.0" tags={["Engine", "Search", "Performance"]}>
-  ## Hybrid search with RRF and QBit vector pruning
+<Update label="December 8, 2026" description="v0.1.6" tags={["Docs", "Maintenance"]}>
+  ## Documentation & Formatting Improvements
 
-  CoordinatorDB `v0.1.0` introduces first-class hybrid retrieval combining full-text `bm25()` scoring with HNSW and QBit vector similarity via `rrf_score()`.
-
-  ```sql
-  SELECT
-      id,
-      title,
-      rrf_score(
-          bm25(body, 'columnar sql'),
-          cosineDistance(embedding, [0.12, 0.84, 0.31, 0.45])
-      ) AS score
-  FROM articles
-  ORDER BY score DESC
-  LIMIT 3;
-  ```
-
-  ::: sql-output
-  | id | title | score |
-  | ---: | --- | ---: |
-  | 42 | Columnar Block Execution | 0.0328 |
-  | 17 | Hybrid Retrieval in Practice | 0.0315 |
-  | 89 | Sparse Primary Key Indexes | 0.0294 |
-  :::
-
-  - Added bit-sliced `QBit` pruning to reduce memory bandwidth on high-dimensional float vectors.
-  - Improved parallel block scanning across wide `MergeColumns` parts by up to 1.8x on multi-core hosts.
-  - See [Hybrid Search (RRF)](./guides/search/hybrid-search.mdx) for query patterns and index tuning.
+  - Formatted Rust workspace sources and refreshed documentation components.
 </Update>
 
-<Update label="December 2, 2026" description="v0.0.9" tags={["Storage", "Fixes"]}>
-  ## Faster MergeColumns background compaction
+<Update label="December 8, 2026" description="v0.1.5" tags={["Release", "Linux"]}>
+  ## Linux `glibc 2.28` Compatibility & Stable Release URLs
 
-  - Reduced lock contention when publishing compacted parts to the active snapshot in [MergeColumns](./storage/engines/mergecolumns.mdx).
-  - Fixed an edge case where concurrent `TTL` disk moves could delay segment checkpointing under heavy `INSERT` throughput.
-  - Added stricter CRC32C verification on container superblock recovery after abrupt power loss.
-</Update>
-
-<Update
-  label="November 24, 2026"
-  description="Playground & CLI quality-of-life improvements"
-  tags={["CLI", "Playground"]}
-  rss={{
-    title: "Browser Playground and CLI workflow improvements",
-    description: "Multi-tab PTY consoles, sample dataset loader, and parser-aware SQL syntax highlighting.",
-    date: "2026-11-24"
-  }}
->
-  ## Multi-tab PTY consoles and one-click datasets
-
-  The embedded [Browser Playground](./clients/playground/index.mdx) now spawns isolated `coordinator-db client` PTY tabs with shared `system.client_history` and built-in CSV dataset imports.
-
-  | Capability | CLI Client | Browser Playground |
-  | --- | --- | --- |
-  | Parser-aware syntax highlighting | Yes | Yes |
-  | Server-backed Tab autocomplete | Yes | Yes |
-  | Drag-and-drop CSV / Parquet import | Via stdin | Built-in modal |
-
-  ::: tip
-  Start the server with `coordinator-db serve` and open `/play` to launch an interactive SQL console with zero extra dependencies.
-  :::
-</Update>
-
-<Update label="November 10, 2026" description="v0.0.8" tags={["SQL", "Engine"]}>
-  ## Window frames, CTE materialization, and external spilling
-
-  - Added full support for `RANGE` and `GROUPS` window frames alongside `QUALIFY` filtering.
-  - Introduced adaptive disk spilling for large `GROUP BY` aggregations and `ORDER BY` sorts when approaching memory limits.
-  - Added `system.running_queries` metrics for peak spilled bytes and active worker threads.
-</Update>
-
-<Update label="October 28, 2026" description="v0.0.7" tags={["Operations", "Fixes"]}>
-  ## Physical PITR backup and restore hardening
-
-  - Fixed timestamp boundary handling when restoring from a recovery journal with `coordinator-db restore --at`.
-  - Added symlink rejection inside source data directories during `coordinator-db backup` to keep offline snapshots hermetic.
-  - Documented full recovery procedures in [Backup & PITR Restore](./operations/backup-and-restore.mdx).
-</Update>
-
-<Update label="October 12, 2026" description="v0.0.6" tags={["SQL", "Storage", "Performance"]}>
-  ## Projections, ZSTD codecs, and Arrow IPC streaming
-
-  - Added table projections for accelerating secondary aggregation and sort orders automatically during query planning.
-  - Enabled column-level `Delta`, `DoubleDelta`, `Gorilla`, and `ZSTD` codec chains on `MergeColumns` tables.
-  - Added native `arrow_file` and `arrow_stream` ingestion and export formats over HTTP and CLI pipes.
+  - Built Linux `x86_64` and `aarch64` release binaries against `glibc 2.28` (`manylinux_2_28`) and switched to versionless GitHub release archive URLs.
 </Update>

@@ -119,7 +119,7 @@ impl SystemTable for Functions {
             .map(Object::Function)
             .collect();
         for function in ctx.catalog().user_functions()? {
-            if filter.allows(NAME, function.name.as_bytes()) {
+            if !function.is_table() && filter.allows(NAME, function.name.as_bytes()) {
                 out.push(Object::UserFunction(function));
             }
         }
@@ -170,11 +170,11 @@ fn row(function: &'static FunctionName, need: &Need) -> Row {
     row.finish()
 }
 
-/** Materialize one metadata row for a SQL user-defined function. */
+/** Materialize one metadata row for a SQL user-defined scalar or aggregate function. */
 fn user_row(function: &UserFunctionDef, need: &Need) -> Row {
     let mut row = Cells::new(need);
     row.put(|| string(&function.name))
-        .put(|| flag(false))
+        .put(|| flag(function.is_aggregate()))
         .put(|| flag(false))
         .put(|| string(""))
         .put(|| string(&function.sql))

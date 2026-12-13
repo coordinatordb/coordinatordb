@@ -897,16 +897,20 @@ fn builtin_system_tables_refuse_writes() {
             "data_parts",
             "database_catalog",
             "errors",
+            "materialized_view_refreshes",
             "nodes",
             "placement_policies",
+            "procedures",
             "replication_status",
             "running_queries",
+            "sequences",
             "source_functions",
             "sql_functions",
             "storage_targets",
             "table_catalog",
             "table_changes",
             "transactions",
+            "triggers",
         ]
     );
 }
@@ -1167,15 +1171,15 @@ fn processes_report_live_select_progress() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         let result = observer.query(observe_sql).expect("observe select");
-        if let Some(row) = result.rows.first() {
-            if matches!(row[0], coordinator::Value::UInt64(rows) if rows > 0) {
-                assert!(matches!(row[1], coordinator::Value::UInt64(bytes) if bytes > 0));
-                assert!(matches!(row[2], coordinator::Value::Int64(bytes) if bytes >= 0));
-                assert!(matches!(row[3], coordinator::Value::Int64(bytes) if bytes >= 0));
-                assert!(!matches!(&row[4], coordinator::Value::Array(ids) if ids.is_empty()));
-                assert!(matches!(row[5], coordinator::Value::UInt64(n) if n >= 1));
-                break;
-            }
+        if let Some(row) = result.rows.first()
+            && matches!(row[0], coordinator::Value::UInt64(rows) if rows > 0)
+        {
+            assert!(matches!(row[1], coordinator::Value::UInt64(bytes) if bytes > 0));
+            assert!(matches!(row[2], coordinator::Value::Int64(bytes) if bytes >= 0));
+            assert!(matches!(row[3], coordinator::Value::Int64(bytes) if bytes >= 0));
+            assert!(!matches!(&row[4], coordinator::Value::Array(ids) if ids.is_empty()));
+            assert!(matches!(row[5], coordinator::Value::UInt64(n) if n >= 1));
+            break;
         }
         assert!(
             std::time::Instant::now() < deadline,

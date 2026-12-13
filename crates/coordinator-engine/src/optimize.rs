@@ -98,6 +98,48 @@ impl SqlEngine {
                     })?
                     .promote_replica();
             }
+            SystemAction::PauseRefresh => {
+                let reg = crate::mv_refresh::MvRefreshRegistry::of(self.session.files());
+                let uuid = match table {
+                    Some(name) => {
+                        let db = self.alter_target_db(name)?;
+                        let mv = self
+                            .snapshot
+                            .materialized_view_in(db, &name.name)?
+                            .ok_or_else(|| {
+                                Error::new(
+                                    ErrorCode::UnknownView,
+                                    format!("Unknown materialized view {}", name.name),
+                                )
+                            })?;
+                        Some(mv.uuid)
+                    }
+                    None => None,
+                };
+                reg.pause(uuid);
+                return Ok(());
+            }
+            SystemAction::ResumeRefresh => {
+                let reg = crate::mv_refresh::MvRefreshRegistry::of(self.session.files());
+                let (uuid, sched) = match table {
+                    Some(name) => {
+                        let db = self.alter_target_db(name)?;
+                        let mv = self
+                            .snapshot
+                            .materialized_view_in(db, &name.name)?
+                            .ok_or_else(|| {
+                                Error::new(
+                                    ErrorCode::UnknownView,
+                                    format!("Unknown materialized view {}", name.name),
+                                )
+                            })?;
+                        (Some(mv.uuid), mv.refresh_schedule().cloned())
+                    }
+                    None => (None, None),
+                };
+                reg.resume(uuid, sched.as_ref());
+                return Ok(());
+            }
             _ => {}
         }
         if action == SystemAction::FlushLogs {
@@ -142,7 +184,9 @@ impl SqlEngine {
             | SystemAction::SyncReplica
             | SystemAction::PauseReplication
             | SystemAction::ResumeReplication
-            | SystemAction::PromoteReplica => unreachable!("handled above"),
+            | SystemAction::PromoteReplica
+            | SystemAction::PauseRefresh
+            | SystemAction::ResumeRefresh => unreachable!("handled above"),
         }
 
         Ok(())

@@ -8,12 +8,15 @@
  * explicit parentheses where a storage key requires them.
  */
 
-use super::{Layout, Writer, back_quote, quote_identifier, type_text};
+use super::{Layout, Writer, back_quote, quote_identifier, quote_string, type_text};
 use crate::ast_ddl::{
-    ChangeCommand, CodecSpec, ColumnConstraint, ColumnConstraintKind, ColumnDef, ColumnPosition,
-    CreateFunction, CreateTable, CreateTableBody, CreateView, DefaultValue, ForeignKey,
-    IndexedColumn, IndexedColumnTarget, ReferentialAction, StorageClause, StorageKey,
-    TableConstraint, TableConstraintKind, TtlAction, TtlRule,
+    ChangeCommand, ChangeSequence, CodecSpec, ColumnConstraint, ColumnConstraintKind, ColumnDef,
+    ColumnPosition, CreateFunction, CreateFunctionBody, CreateMaterializedView, CreateSequence,
+    CreateTable, CreateTableBody, CreateTrigger, CreateView, DefaultValue, ForeignKey,
+    FunctionParam, IdentityKind, IndexedColumn, IndexedColumnTarget, ReferentialAction,
+    RefreshInterval, RefreshMaterializedView, RefreshMode, RefreshSchedule, RefreshTrigger,
+    SequenceOptions, StorageClause, StorageKey, TableConstraint, TableConstraintKind,
+    TriggerAction, TriggerEvent, TriggerLevel, TriggerTiming, TtlAction, TtlRule,
 };
 use crate::ast_expr::Expr;
 use crate::ast_select::SortOrder;
@@ -56,32 +59,151 @@ pub struct TypedColumn {
  * ```
  */
 /**
- * Format a `CREATE [OR REPLACE] FUNCTION` statement in canonical SQL syntax.
+ * Format a `CREATE [OR REPLACE] [TEMPORARY] FUNCTION` statement in canonical SQL syntax.
  *
- * Parameters are always written in parentheses (`() -> ...`, `(x) -> ...`, `(a, b) -> ...`)
- * so persisted definitions, `SHOW CREATE FUNCTION`, and `system.sql_functions.create_statement`
- * share one unambiguous representation.
+ * Covers scalar lambda UDFs, SQL table functions (`RETURNS TABLE (...) AS $$ ... $$`),
+ * and SQL user-defined aggregate functions (`RETURNS R AGGREGATE (...)`) so persisted
+ * definitions, `SHOW CREATE FUNCTION`, and system catalog metadata share one unambiguous
+ * lossless representation.
  */
 pub fn format_create_function(create: &CreateFunction, layout: Layout) -> String {
     let mut w = Writer::new(layout);
-    w.push(if create.or_replace {
-        "CREATE OR REPLACE FUNCTION "
-    } else {
-        "CREATE FUNCTION "
-    });
+    w.push("CREATE ");
+    if create.or_replace {
+        w.push("OR REPLACE ");
+    }
+    if create.temp {
+        w.push("TEMPORARY ");
+    }
+    w.push("FUNCTION ");
     if create.if_not_exists {
         w.push("IF NOT EXISTS ");
     }
     w.push(&quote_identifier(&create.name));
-    w.push(" AS (");
-    for (i, param) in create.parameters.iter().enumerate() {
+    match &create.body {
+        CreateFunctionBody::Scalar { parameters, body } => {
+            w.push(" AS (");
+            for (i, param) in parameters.iter().enumerate() {
+                if i > 0 {
+                    w.push(", ");
+                }
+                w.push(&quote_identifier(param));
+            }
+            w.push(") -> ");
+            w.expr(body, false);
+        }
+        CreateFunctionBody::Table {
+            parameters,
+            returns,
+            body,
+        } => {
+            write_function_params(&mut w, parameters);
+            w.push(" RETURNS TABLE ");
+            write_function_params(&mut w, returns);
+            let select_sql = super::format_select(body, Layout::OneLine);
+            let delim = dollar_quote_delimiter(&select_sql);
+            w.push(" AS ");
+            w.push(&delim);
+            w.push(&select_sql);
+            w.push(&delim);
+        }
+        CreateFunctionBody::Aggregate {
+            parameters,
+            return_type,
+            init,
+            step,
+            merge,
+            finalize,
+        } => {
+            write_function_params(&mut w, parameters);
+            w.push(" RETURNS ");
+            w.push(&type_text(return_type));
+            w.push(" AGGREGATE (INIT = ");
+            w.expr(init, false);
+            w.push(", STEP = ");
+            w.expr(step, false);
+            w.push(", MERGE = ");
+            w.expr(merge, false);
+            if let Some(fin) = finalize {
+                w.push(", FINALIZE = ");
+                w.expr(fin, false);
+            }
+            w.push(")");
+        }
+    }
+    w.finish()
+}
+
+fn write_function_params(w: &mut Writer, params: &[FunctionParam]) {
+    w.push("(");
+    for (i, param) in params.iter().enumerate() {
         if i > 0 {
             w.push(", ");
         }
-        w.push(&quote_identifier(param));
+        w.push(&quote_identifier(&param.name));
+        w.push(" ");
+        w.push(&type_text(&param.data_type));
     }
-    w.push(") -> ");
-    w.expr(&create.body, false);
+    w.push(")");
+}
+
+fn dollar_quote_delimiter(body: &str) -> String {
+    if !body.contains("$$") {
+        return "$$".to_string();
+    }
+    let mut n = 0usize;
+    loop {
+        let tag = if n == 0 {
+            "$fn$".to_string()
+        } else {
+            format!("$fn{n}$")
+        };
+        if !body.contains(&tag) {
+            return tag;
+        }
+        n += 1;
+    }
+}
+
+/** Format a `CREATE [TEMPORARY] SEQUENCE` statement in canonical SQL syntax. */
+pub fn format_create_sequence(create: &CreateSequence, layout: Layout) -> String {
+    let mut w = Writer::new(layout);
+    w.push(if create.temp {
+        "CREATE TEMPORARY SEQUENCE "
+    } else {
+        "CREATE SEQUENCE "
+    });
+    if create.if_not_exists {
+        w.push("IF NOT EXISTS ");
+    }
+    w.qualified(create.name.schema.as_deref(), &create.name.name);
+    if let Some(uuid) = create.uuid {
+        w.push(" UUID '");
+        w.push(&coordinator_types::uuid_text(uuid));
+        w.push("'");
+    }
+    w.sequence_options(&create.options);
+    if let (Some(table_uuid), Some(col_name)) = (
+        create.owned_by_table_uuid,
+        create.owned_by_column.as_deref(),
+    ) {
+        w.push(" OWNED BY TABLE UUID '");
+        w.push(&coordinator_types::uuid_text(table_uuid));
+        w.push("' COLUMN ");
+        w.push(&super::quote_string(col_name.as_bytes()));
+    }
+    w.finish()
+}
+
+/** Format a `CHANGE SEQUENCE` statement in canonical SQL syntax. */
+pub fn format_change_sequence(change: &ChangeSequence, layout: Layout) -> String {
+    let mut w = Writer::new(layout);
+    w.push("CHANGE SEQUENCE ");
+    if change.if_exists {
+        w.push("IF EXISTS ");
+    }
+    w.qualified(change.name.schema.as_deref(), &change.name.name);
+    w.sequence_options(&change.options);
     w.finish()
 }
 
@@ -148,6 +270,24 @@ pub fn format_create_view(
 ) -> String {
     let mut w = Writer::new(layout);
     w.create_view(view, columns);
+    w.finish()
+}
+
+/** Format `CREATE [OR REPLACE] MATERIALIZED VIEW ...` in canonical SQL. */
+pub fn format_create_materialized_view(
+    view: &CreateMaterializedView,
+    columns: Option<&[TypedColumn]>,
+    layout: Layout,
+) -> String {
+    let mut w = Writer::new(layout);
+    w.create_materialized_view(view, columns);
+    w.finish()
+}
+
+/** Format `REFRESH MATERIALIZED VIEW [CONCURRENTLY] name [WITH [NO] DATA]`. */
+pub fn format_refresh_materialized_view(refresh: &RefreshMaterializedView) -> String {
+    let mut w = Writer::new(Layout::OneLine);
+    w.refresh_materialized_view(refresh);
     w.finish()
 }
 
@@ -221,11 +361,14 @@ impl Writer {
      * the query.
      */
     pub(super) fn create_view(&mut self, view: &CreateView, columns: Option<&[TypedColumn]>) {
-        self.push(if view.temp {
-            "CREATE TEMPORARY VIEW "
-        } else {
-            "CREATE VIEW "
-        });
+        self.push("CREATE ");
+        if view.or_replace {
+            self.push("OR REPLACE ");
+        }
+        if view.temp {
+            self.push("TEMPORARY ");
+        }
+        self.push("VIEW ");
         if view.if_not_exists {
             self.push("IF NOT EXISTS ");
         }
@@ -255,6 +398,114 @@ impl Writer {
         self.clause_break();
         self.push("AS ");
         self.select(&view.select);
+    }
+
+    /** Write `CREATE [OR REPLACE] MATERIALIZED VIEW ...`. */
+    pub(super) fn create_materialized_view(
+        &mut self,
+        mv: &CreateMaterializedView,
+        columns: Option<&[TypedColumn]>,
+    ) {
+        self.push("CREATE ");
+        if mv.or_replace {
+            self.push("OR REPLACE ");
+        }
+        self.push("MATERIALIZED VIEW ");
+        if mv.if_not_exists {
+            self.push("IF NOT EXISTS ");
+        }
+        self.qualified(mv.name.schema.as_deref(), &mv.name.name);
+        if let Some(uuid) = mv.uuid {
+            self.push(" UUID '");
+            self.push(&coordinator_types::uuid_text(uuid));
+            self.push("'");
+        }
+        if let Some(inner_uuid) = mv.inner_uuid {
+            self.push(" INNER UUID '");
+            self.push(&coordinator_types::uuid_text(inner_uuid));
+            self.push("'");
+        }
+        if let Some(typed) = columns {
+            self.column_block(typed.len(), |w, i| {
+                w.push(&back_quote(&typed[i].name));
+                w.push(" ");
+                w.push(&type_text(&typed[i].type_name));
+            });
+        } else if let Some(cols) = &mv.columns {
+            self.column_block(cols.len(), |w, i| {
+                w.column_def(&cols[i]);
+            });
+        } else if let Some(names) = &mv.column_names {
+            self.clause_break();
+            self.push("(");
+            self.names(names);
+            if self.multiline() {
+                self.newline();
+            }
+            self.push(")");
+        }
+        if let Some(to) = &mv.to {
+            self.clause_break();
+            self.push("TO ");
+            self.qualified(to.schema.as_deref(), &to.name);
+        }
+        if let Some(storage) = &mv.storage {
+            self.clause_break();
+            self.storage(storage, true);
+        }
+        if let Some(refresh) = &mv.refresh {
+            self.clause_break();
+            self.refresh_schedule(refresh);
+        }
+        if mv.populate {
+            self.clause_break();
+            self.push("POPULATE");
+        }
+        if let Some(with_data) = mv.with_data {
+            self.clause_break();
+            self.push(if with_data {
+                "WITH DATA"
+            } else {
+                "WITH NO DATA"
+            });
+        }
+        self.clause_break();
+        self.push("AS ");
+        self.select(&mv.select);
+    }
+
+    fn refresh_schedule(&mut self, schedule: &RefreshSchedule) {
+        self.push("REFRESH ");
+        self.push(match schedule.trigger {
+            RefreshTrigger::Every => "EVERY ",
+            RefreshTrigger::After => "AFTER ",
+        });
+        self.refresh_interval(&schedule.interval);
+        if let Some(offset) = &schedule.offset {
+            self.push(" OFFSET ");
+            self.refresh_interval(offset);
+        }
+        if schedule.mode == RefreshMode::Append {
+            self.push(" APPEND");
+        }
+    }
+
+    fn refresh_interval(&mut self, interval: &RefreshInterval) {
+        self.push(&interval.value.to_string());
+        self.push(" ");
+        self.push(&interval.unit.name().to_ascii_uppercase());
+    }
+
+    /** Write `REFRESH MATERIALIZED VIEW [CONCURRENTLY] name [WITH [NO] DATA]`. */
+    pub(super) fn refresh_materialized_view(&mut self, refresh: &RefreshMaterializedView) {
+        self.push("REFRESH MATERIALIZED VIEW ");
+        if refresh.concurrently {
+            self.push("CONCURRENTLY ");
+        }
+        self.qualified(refresh.name.schema.as_deref(), &refresh.name.name);
+        if !refresh.with_data {
+            self.push(" WITH NO DATA");
+        }
     }
 
     /**
@@ -444,6 +695,20 @@ impl Writer {
                 self.push(&name_of(name));
                 self.push(" REMOVE TTL");
             }
+            ChangeCommand::EnableTrigger { name } => {
+                self.push("ENABLE TRIGGER ");
+                match name {
+                    Some(n) => self.push(&name_of(n)),
+                    None => self.push("ALL"),
+                }
+            }
+            ChangeCommand::DisableTrigger { name } => {
+                self.push("DISABLE TRIGGER ");
+                match name {
+                    Some(n) => self.push(&name_of(n)),
+                    None => self.push("ALL"),
+                }
+            }
         }
     }
 
@@ -631,6 +896,82 @@ impl Writer {
                 }
                 self.push(")");
             }
+            ColumnConstraintKind::Collate(locale) => {
+                self.push(" COLLATE ");
+                self.push(&quote_string(locale.as_bytes()));
+            }
+            ColumnConstraintKind::Identity(spec) => {
+                match spec.kind {
+                    IdentityKind::AutoIncrement => self.push(" AUTO_INCREMENT"),
+                    IdentityKind::Always => {
+                        self.push(" GENERATED ALWAYS AS IDENTITY");
+                        if !spec.options.is_empty() {
+                            self.push(" (");
+                            let mut inner = Writer::new(Layout::OneLine);
+                            inner.sequence_options(&spec.options);
+                            self.push(inner.finish().trim_start());
+                            self.push(")");
+                        }
+                    }
+                    IdentityKind::ByDefault => {
+                        self.push(" GENERATED BY DEFAULT AS IDENTITY");
+                        if !spec.options.is_empty() {
+                            self.push(" (");
+                            let mut inner = Writer::new(Layout::OneLine);
+                            inner.sequence_options(&spec.options);
+                            self.push(inner.finish().trim_start());
+                            self.push(")");
+                        }
+                    }
+                }
+                if let Some(seq_name) = &spec.sequence_name {
+                    self.push(" SEQUENCE ");
+                    self.push(&super::quote_string(seq_name.as_bytes()));
+                    if let Some(seq_uuid) = spec.sequence_uuid {
+                        self.push(" UUID '");
+                        self.push(&coordinator_types::uuid_text(seq_uuid));
+                        self.push("'");
+                    }
+                }
+            }
+        }
+    }
+
+    /** Write canonical sequence options, each preceded by a single space. */
+    pub(super) fn sequence_options(&mut self, opts: &SequenceOptions) {
+        if let Some(ty) = &opts.data_type {
+            self.push(" AS ");
+            self.push(&type_text(ty));
+        }
+        if let Some(inc) = opts.increment {
+            self.push(&format!(" INCREMENT BY {inc}"));
+        }
+        if let Some(min) = opts.min_value {
+            match min {
+                Some(v) => self.push(&format!(" MINVALUE {v}")),
+                None => self.push(" NO MINVALUE"),
+            }
+        }
+        if let Some(max) = opts.max_value {
+            match max {
+                Some(v) => self.push(&format!(" MAXVALUE {v}")),
+                None => self.push(" NO MAXVALUE"),
+            }
+        }
+        if let Some(start) = opts.start {
+            self.push(&format!(" START WITH {start}"));
+        }
+        if let Some(restart) = opts.restart {
+            match restart {
+                Some(v) => self.push(&format!(" RESTART WITH {v}")),
+                None => self.push(" RESTART"),
+            }
+        }
+        if let Some(cache) = opts.cache {
+            self.push(&format!(" CACHE {cache}"));
+        }
+        if let Some(cycle) = opts.cycle {
+            self.push(if cycle { " CYCLE" } else { " NO CYCLE" });
         }
     }
 
@@ -764,6 +1105,11 @@ impl Writer {
             self.push("ORDER BY ");
             self.key(key);
         }
+        if let Some(sample_by) = &storage.sample_by {
+            part(self);
+            self.push("SAMPLE BY ");
+            self.expr(sample_by, false);
+        }
         if !storage.ttl.is_empty() {
             part(self);
             self.push("TTL ");
@@ -795,4 +1141,127 @@ impl Writer {
             }
         }
     }
+
+    /** Format a `CREATE [OR REPLACE] TRIGGER` statement. */
+    pub(super) fn create_trigger(&mut self, create: &CreateTrigger) {
+        self.push("CREATE ");
+        if create.or_replace {
+            self.push("OR REPLACE ");
+        }
+        self.push("TRIGGER ");
+        if create.if_not_exists {
+            self.push("IF NOT EXISTS ");
+        }
+        self.push(&quote_identifier(&create.name));
+        if let Some(uuid) = create.uuid {
+            self.push(" UUID '");
+            self.push(&coordinator_types::uuid_text(uuid));
+            self.push("'");
+        }
+        self.push(match create.timing {
+            TriggerTiming::Before => " BEFORE ",
+            TriggerTiming::After => " AFTER ",
+        });
+        for (i, event) in create.events.iter().enumerate() {
+            if i > 0 {
+                self.push(" OR ");
+            }
+            match event {
+                TriggerEvent::Insert => self.push("INSERT"),
+                TriggerEvent::Delete => self.push("DELETE"),
+                TriggerEvent::Update { columns } => {
+                    self.push("UPDATE");
+                    if !columns.is_empty() {
+                        self.push(" OF ");
+                        for (j, col) in columns.iter().enumerate() {
+                            if j > 0 {
+                                self.push(", ");
+                            }
+                            self.push(&quote_identifier(col));
+                        }
+                    }
+                }
+            }
+        }
+        self.push(" ON ");
+        self.qualified(create.table.schema.as_deref(), &create.table.name);
+        if let Some(table_uuid) = create.table_uuid {
+            self.push(" UUID '");
+            self.push(&coordinator_types::uuid_text(table_uuid));
+            self.push("'");
+        }
+        self.push(match create.level {
+            TriggerLevel::Row => " FOR EACH ROW",
+            TriggerLevel::Statement => " FOR EACH STATEMENT",
+        });
+        if let Some(when) = &create.when {
+            self.push(" WHEN (");
+            self.expr(when, false);
+            self.push(")");
+        }
+        if !create.enabled {
+            self.push(" DISABLED");
+        }
+        self.push(" EXECUTE BEGIN ");
+        for action in &create.body {
+            self.trigger_action(action);
+            self.push("; ");
+        }
+        self.push("END");
+    }
+
+    /** Format one action inside a trigger body. */
+    fn trigger_action(&mut self, action: &TriggerAction) {
+        match action {
+            TriggerAction::SetNew { column, value } => {
+                self.push("SET NEW.");
+                self.push(&quote_identifier(column));
+                self.push(" = ");
+                self.expr(value, false);
+            }
+            TriggerAction::ReturnNull => self.push("RETURN NULL"),
+            TriggerAction::Return => self.push("RETURN"),
+            TriggerAction::RaiseException(expr) => {
+                self.push("RAISE EXCEPTION ");
+                self.expr(expr, false);
+            }
+            TriggerAction::If {
+                branches,
+                else_branch,
+            } => {
+                for (i, (cond, body)) in branches.iter().enumerate() {
+                    if i == 0 {
+                        self.push("IF ");
+                    } else {
+                        self.push(" ELSIF ");
+                    }
+                    self.expr(cond, false);
+                    self.push(" THEN ");
+                    for stmt in body {
+                        self.trigger_action(stmt);
+                        self.push("; ");
+                    }
+                }
+                if !else_branch.is_empty() {
+                    self.push("ELSE ");
+                    for stmt in else_branch {
+                        self.trigger_action(stmt);
+                        self.push("; ");
+                    }
+                }
+                self.push("END IF");
+            }
+            TriggerAction::Insert(ins) => self.insert_stmt(ins),
+            TriggerAction::Update(upd) => self.update_stmt(upd),
+            TriggerAction::Delete(del) => self.delete_stmt(del),
+            TriggerAction::Merge(m) => self.merge_stmt(m),
+        }
+    }
+}
+
+/** Format a [`CreateTrigger`] statement canonically so it round-trips through [`crate::parse`]. */
+pub fn format_create_trigger(create: &CreateTrigger, layout: Layout) -> String {
+    let mut w = Writer::new(layout);
+    w.create_trigger(create);
+    w.finish()
 }

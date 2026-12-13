@@ -247,7 +247,7 @@ impl RecoveryJournal {
         }
         put_u32(&mut manifest, snapshots.len() as u32);
         for (path, index) in &snapshots {
-            put_u32(&mut manifest, *index as u32);
+            put_u32(&mut manifest, *index);
             put_string(&mut manifest, path);
         }
         let manifest_path = temporary.join("manifest");
@@ -728,7 +728,7 @@ impl<'a> Reader<'a> {
 fn snapshot_from_store_file(source: &dyn StoreFile, destination: &Path) -> Result<()> {
     let total = source.len()?;
     let mut output = std::fs::File::create(destination)?;
-    let mut buf = vec![0u8; (total as usize).min(256 * 1024).max(1)];
+    let mut buf = vec![0u8; (total as usize).clamp(1, 256 * 1024)];
     let mut offset = 0u64;
     while offset < total {
         let take = ((total - offset) as usize).min(buf.len());

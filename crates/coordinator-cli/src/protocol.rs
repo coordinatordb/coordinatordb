@@ -65,7 +65,7 @@
  * ```
  */
 
-use coordinator::{DataType, Error, ErrorCode, QueryResult, Value};
+use coordinator::{DataType, Error, ErrorCode, ParamValue, QueryParams, QueryResult, Value};
 use coordinator_fileformat::{leb128, value_codec};
 use std::io::{self, IoSlice, Read, Write};
 
@@ -103,15 +103,14 @@ pub const MIN_FRAME: usize = 1024;
 /**
  * The protocol version this build speaks. It changes whenever a frame layout or the
  * meaning of a kind or status byte changes; client and server must speak the same
- * version. Version 15 adds framed streaming query responses ([`REQUEST_QUERY_STREAM`] /
- * [`REQUEST_QUERY_STREAM_SETTINGS`] with [`STATUS_STREAM_HEADER`], [`STATUS_STREAM_BATCH`],
- * and [`STATUS_STREAM_END`]) for unbounded inter-node distributed scans.
+ * version. Version 16 adds bind-parameter query execution and session prepared statements
+ * ([`REQUEST_QUERY_PARAMS`], [`REQUEST_PREPARE`], [`REQUEST_EXECUTE`], [`REQUEST_DEALLOCATE`]).
  *
  * Keep the error response layout (see [`error_response`]) in every later version:
  * a server refuses a hello of another version with an error response, and the
  * client can print that refusal only if it can still read it.
  */
-pub const PROTOCOL_VERSION: u32 = 15;
+pub const PROTOCOL_VERSION: u32 = 16;
 
 /** HELLO session flag: execute all statements locally only (never forward to `<cluster>`). */
 pub const HELLO_FLAG_LOCAL_ONLY: u8 = 0x01;
@@ -139,7 +138,7 @@ pub(crate) fn message_size(bytes: usize) -> String {
         ("B", 1),
     ];
     for (name, size) in UNITS {
-        if bytes >= size && bytes % size == 0 {
+        if bytes >= size && bytes.is_multiple_of(size) {
             return format!("{} {name}", bytes / size);
         }
     }
@@ -206,6 +205,14 @@ pub const REQUEST_REPL_BOOTSTRAP_END: u8 = 17;
 pub const REQUEST_QUERY_STREAM: u8 = 18;
 /** Request kind: run SQL with request-level settings and stream typed result batches. */
 pub const REQUEST_QUERY_STREAM_SETTINGS: u8 = 19;
+/** Request kind: run SQL with typed positional/named bind parameters and optional settings. */
+pub const REQUEST_QUERY_PARAMS: u8 = 20;
+/** Request kind: prepare a named statement in the current native session. */
+pub const REQUEST_PREPARE: u8 = 21;
+/** Request kind: execute a previously prepared statement with typed bind parameters. */
+pub const REQUEST_EXECUTE: u8 = 22;
+/** Request kind: deallocate one named prepared statement or all prepared statements. */
+pub const REQUEST_DEALLOCATE: u8 = 23;
 
 /** Response status: the request succeeded; the rest is its result. */
 pub const STATUS_OK: u8 = 0;
@@ -246,6 +253,27 @@ pub enum Request<'a> {
     QueryStreamWithSettings {
         sql: &'a str,
         settings: Vec<coordinator_sql::Setting>,
+    },
+    /** Run `sql` with bound positional/named parameters and request-level settings. */
+    QueryParams {
+        sql: &'a str,
+        params: QueryParams,
+        settings: Vec<coordinator_sql::Setting>,
+    },
+    /** Prepare `sql` under `name` with optional declared parameter type names. */
+    Prepare {
+        name: &'a str,
+        param_types: Vec<&'a str>,
+        sql: &'a str,
+    },
+    /** Execute prepared statement `name` with bound positional/named parameters. */
+    Execute {
+        name: &'a str,
+        params: QueryParams,
+    },
+    /** Deallocate prepared statement `name`, or all prepared statements when `None`. */
+    Deallocate {
+        name: Option<&'a str>,
     },
     Insert {
         prefix: &'a str,
@@ -466,6 +494,217 @@ pub fn write_query_stream_settings_with_limit(
     append_settings(&mut payload, settings)?;
     payload.extend_from_slice(sql.as_bytes());
     write_parts(writer, &[&payload], ErrorCode::RequestTooLarge, max_message)
+}
+
+/** Send one parameterized SQL statement with bound parameters and request settings. */
+#[allow(dead_code)]
+pub fn write_query_params_with_limit(
+    writer: &mut impl Write,
+    sql: &str,
+    params: &QueryParams,
+    settings: &[coordinator_sql::Setting],
+    max_message: usize,
+) -> io::Result<()> {
+    let mut payload = Vec::with_capacity(sql.len() + 64);
+    payload.push(REQUEST_QUERY_PARAMS);
+    append_settings(&mut payload, settings)?;
+    append_query_params(&mut payload, params)?;
+    let sql_len = u32::try_from(sql.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "SQL text is too long"))?;
+    payload.extend_from_slice(&sql_len.to_be_bytes());
+    payload.extend_from_slice(sql.as_bytes());
+    write_parts(writer, &[&payload], ErrorCode::RequestTooLarge, max_message)
+}
+
+/** Send a [`REQUEST_PREPARE`] frame registering a session prepared statement. */
+#[allow(dead_code)]
+pub fn write_prepare_with_limit(
+    writer: &mut impl Write,
+    name: &str,
+    param_types: &[&str],
+    sql: &str,
+    max_message: usize,
+) -> io::Result<()> {
+    let mut payload = Vec::with_capacity(name.len() + sql.len() + 16);
+    payload.push(REQUEST_PREPARE);
+    push_short_str(&mut payload, name);
+    let count = u16::try_from(param_types.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "too many PREPARE parameter types",
+        )
+    })?;
+    payload.extend_from_slice(&count.to_be_bytes());
+    for ty in param_types {
+        push_short_str(&mut payload, ty);
+    }
+    payload.extend_from_slice(sql.as_bytes());
+    write_parts(writer, &[&payload], ErrorCode::RequestTooLarge, max_message)
+}
+
+/** Send a [`REQUEST_EXECUTE`] frame running prepared `name` with typed parameters. */
+#[allow(dead_code)]
+pub fn write_execute_with_limit(
+    writer: &mut impl Write,
+    name: &str,
+    params: &QueryParams,
+    max_message: usize,
+) -> io::Result<()> {
+    let mut payload = Vec::with_capacity(name.len() + 64);
+    payload.push(REQUEST_EXECUTE);
+    push_short_str(&mut payload, name);
+    append_query_params(&mut payload, params)?;
+    write_parts(writer, &[&payload], ErrorCode::RequestTooLarge, max_message)
+}
+
+/** Send a [`REQUEST_DEALLOCATE`] frame dropping one prepared statement or all (`None`). */
+#[allow(dead_code)]
+pub fn write_deallocate_with_limit(
+    writer: &mut impl Write,
+    name: Option<&str>,
+    max_message: usize,
+) -> io::Result<()> {
+    let mut payload = Vec::with_capacity(2 + name.map_or(0, str::len));
+    payload.push(REQUEST_DEALLOCATE);
+    match name {
+        Some(name) => {
+            payload.push(0);
+            payload.extend_from_slice(name.as_bytes());
+        }
+        None => payload.push(1),
+    }
+    write_parts(writer, &[&payload], ErrorCode::RequestTooLarge, max_message)
+}
+
+/** Encode one [`ParamValue`] as tag (`0`=untyped NULL, `1`=typed RowBinary, `2`=typed NULL). */
+#[allow(dead_code)]
+fn append_param_value(payload: &mut Vec<u8>, param: &ParamValue) -> io::Result<()> {
+    if param.value.is_null() {
+        if let Some(ty) = &param.ty {
+            payload.push(2);
+            push_short_str(payload, &ty.to_string());
+        } else {
+            payload.push(0);
+        }
+        return Ok(());
+    }
+    let ty = param.data_type();
+    let ty_name = ty.to_string();
+    let mut encoded = Vec::new();
+    value_codec::write_value(&ty, &param.value, &mut encoded)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    let val_len = u32::try_from(encoded.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "encoded parameter value is too long",
+        )
+    })?;
+    payload.push(1);
+    push_short_str(payload, &ty_name);
+    payload.extend_from_slice(&val_len.to_be_bytes());
+    payload.extend_from_slice(&encoded);
+    Ok(())
+}
+
+/** Encode [`QueryParams`] (positional values followed by named values). */
+#[allow(dead_code)]
+fn append_query_params(payload: &mut Vec<u8>, params: &QueryParams) -> io::Result<()> {
+    let pos_count = u32::try_from(params.positional.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "too many positional parameters",
+        )
+    })?;
+    payload.extend_from_slice(&pos_count.to_be_bytes());
+    for param in &params.positional {
+        append_param_value(payload, param)?;
+    }
+    let named_count = u32::try_from(params.named.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many named parameters"))?;
+    payload.extend_from_slice(&named_count.to_be_bytes());
+    for (name, param) in &params.named {
+        push_short_str(payload, name);
+        append_param_value(payload, param)?;
+    }
+    Ok(())
+}
+
+/** Decode one [`ParamValue`] from wire bytes. */
+fn decode_param_value(rest: &mut &[u8]) -> Result<ParamValue, Error> {
+    let invalid = || Error::new(ErrorCode::ProtocolError, "invalid query parameter payload");
+    let tag = take_byte(rest).ok_or_else(invalid)?;
+    match tag {
+        0 => Ok(ParamValue::untyped(Value::Null)),
+        2 => {
+            let ty_name = read_short_str(rest).ok_or_else(invalid)?;
+            let ty = DataType::from_name(&ty_name).map_err(|_| invalid())?;
+            Ok(ParamValue::typed(Value::Null, ty))
+        }
+        1 => {
+            let ty_name = read_short_str(rest).ok_or_else(invalid)?;
+            let ty = DataType::from_name(&ty_name).map_err(|_| invalid())?;
+            let (len_bytes, after_len) = rest.split_first_chunk::<4>().ok_or_else(invalid)?;
+            let len = u32::from_be_bytes(*len_bytes) as usize;
+            let (mut val_bytes, after_val) = after_len.split_at_checked(len).ok_or_else(invalid)?;
+            let value = value_codec::read_value(&ty, &mut val_bytes).map_err(|_| invalid())?;
+            if !val_bytes.is_empty() {
+                return Err(invalid());
+            }
+            *rest = after_val;
+            Ok(ParamValue::typed(value, ty))
+        }
+        _ => Err(invalid()),
+    }
+}
+
+/** Hard ceiling on positional + named bind parameters decoded from a single native TCP frame. */
+const MAX_QUERY_PARAMS: usize = 65_535;
+
+/** Decode [`QueryParams`] from wire bytes. */
+fn decode_query_params(rest: &mut &[u8]) -> Result<QueryParams, Error> {
+    let invalid = || Error::new(ErrorCode::ProtocolError, "invalid query parameters payload");
+    let (pos_bytes, after_pos) = rest.split_first_chunk::<4>().ok_or_else(invalid)?;
+    *rest = after_pos;
+    let pos_count = u32::from_be_bytes(*pos_bytes) as usize;
+    if pos_count > MAX_QUERY_PARAMS {
+        return Err(Error::new(
+            ErrorCode::ProtocolError,
+            format!("too many positional query parameters ({pos_count} > {MAX_QUERY_PARAMS})"),
+        ));
+    }
+    let mut positional = Vec::with_capacity(pos_count.min(256));
+    for _ in 0..pos_count {
+        positional.push(decode_param_value(rest)?);
+    }
+    let (named_bytes, after_named) = rest.split_first_chunk::<4>().ok_or_else(invalid)?;
+    *rest = after_named;
+    let named_count = u32::from_be_bytes(*named_bytes) as usize;
+    if named_count > MAX_QUERY_PARAMS || pos_count.saturating_add(named_count) > MAX_QUERY_PARAMS {
+        return Err(Error::new(
+            ErrorCode::ProtocolError,
+            format!(
+                "too many query parameters ({} > {MAX_QUERY_PARAMS})",
+                pos_count.saturating_add(named_count)
+            ),
+        ));
+    }
+    let mut named = std::collections::HashMap::with_capacity(named_count.min(256));
+    for _ in 0..named_count {
+        let name = read_short_str(rest).ok_or_else(invalid)?;
+        let value = decode_param_value(rest)?;
+        named.insert(name, value);
+    }
+    Ok(QueryParams {
+        positional,
+        declared_types: Vec::new(),
+        named,
+        resolve_bare_identifiers: false,
+    })
+}
+
+/** Build an empty [`STATUS_OK`] response (used by `REQUEST_PREPARE` / `REQUEST_DEALLOCATE`). */
+pub fn ok_empty_response() -> Vec<u8> {
+    vec![STATUS_OK]
 }
 
 /** Begin a streaming INSERT, then use `write_insert_data` and `write_insert_end`. */
@@ -1146,6 +1385,65 @@ pub fn decode_request(payload: &[u8]) -> Result<Request<'_>, Error> {
                 sql: text(body)?,
                 settings,
             })
+        }
+        REQUEST_QUERY_PARAMS => {
+            let (settings, mut rest) = decode_query_settings(body)?;
+            let params = decode_query_params(&mut rest)?;
+            let (sql_len, rest) = rest
+                .split_first_chunk::<4>()
+                .ok_or_else(|| invalid("invalid parameterized query request"))?;
+            let sql_len = u32::from_be_bytes(*sql_len) as usize;
+            let (sql_bytes, tail) = rest
+                .split_at_checked(sql_len)
+                .ok_or_else(|| invalid("invalid parameterized query request"))?;
+            if !tail.is_empty() {
+                return Err(invalid("invalid parameterized query request"));
+            }
+            Ok(Request::QueryParams {
+                sql: text(sql_bytes)?,
+                params,
+                settings,
+            })
+        }
+        REQUEST_PREPARE => {
+            let mut r = body;
+            let name = take_str_ref(&mut r).ok_or_else(|| invalid("invalid prepare request"))?;
+            let (count_bytes, after_count) = r
+                .split_first_chunk::<2>()
+                .ok_or_else(|| invalid("invalid prepare request"))?;
+            r = after_count;
+            let count = u16::from_be_bytes(*count_bytes) as usize;
+            let mut param_types = Vec::with_capacity(count.min(64));
+            for _ in 0..count {
+                param_types
+                    .push(take_str_ref(&mut r).ok_or_else(|| invalid("invalid prepare request"))?);
+            }
+            Ok(Request::Prepare {
+                name,
+                param_types,
+                sql: text(r)?,
+            })
+        }
+        REQUEST_EXECUTE => {
+            let mut r = body;
+            let name = take_str_ref(&mut r).ok_or_else(|| invalid("invalid execute request"))?;
+            let params = decode_query_params(&mut r)?;
+            if !r.is_empty() {
+                return Err(invalid("invalid execute request"));
+            }
+            Ok(Request::Execute { name, params })
+        }
+        REQUEST_DEALLOCATE => {
+            let (&flag, rest) = body
+                .split_first()
+                .ok_or_else(|| invalid("invalid deallocate request"))?;
+            match flag {
+                0 => Ok(Request::Deallocate {
+                    name: Some(text(rest)?),
+                }),
+                1 if rest.is_empty() => Ok(Request::Deallocate { name: None }),
+                _ => Err(invalid("invalid deallocate request")),
+            }
         }
         REQUEST_INSERT => {
             let (settings, body) = decode_query_settings(body)?;
@@ -2077,7 +2375,7 @@ where
     if rows.is_empty() {
         return Ok(());
     }
-    let chunk_limit = max_message.min(STREAM_BATCH_TARGET_BYTES).max(1024);
+    let chunk_limit = max_message.clamp(1024, STREAM_BATCH_TARGET_BYTES);
     let layout = RowBinaryLayout::new(types);
     let mut payload = Vec::with_capacity(chunk_limit.min(64 * 1024));
     payload.push(STATUS_STREAM_BATCH);
@@ -2892,5 +3190,96 @@ mod tests {
 
         let end = stream_end_response();
         assert_eq!(end, vec![STATUS_STREAM_END]);
+    }
+
+    #[test]
+    fn query_params_prepare_execute_deallocate_round_trip() {
+        let mut params = QueryParams::positional_typed([
+            (Value::Int64(-42), DataType::Int64),
+            (
+                Value::Null,
+                DataType::Nullable(std::sync::Arc::new(DataType::String)),
+            ),
+        ]);
+        params.named.insert(
+            "tag".into(),
+            ParamValue::typed(Value::string("v16"), DataType::String),
+        );
+        params
+            .named
+            .insert("opt".into(), ParamValue::untyped(Value::Null));
+
+        // REQUEST_QUERY_PARAMS
+        let mut buf = Vec::new();
+        write_query_params_with_limit(&mut buf, "SELECT $1, :tag", &params, &[], MAX_FRAME)
+            .unwrap();
+        let frame = read_frame(&mut buf.as_slice()).unwrap().unwrap();
+        assert_eq!(frame[0], REQUEST_QUERY_PARAMS);
+        match decode_request(&frame).unwrap() {
+            Request::QueryParams {
+                sql,
+                params: decoded,
+                settings,
+            } => {
+                assert_eq!(sql, "SELECT $1, :tag");
+                assert!(settings.is_empty());
+                assert_eq!(decoded, params);
+            }
+            other => panic!("expected QueryParams, got {other:?}"),
+        }
+
+        // REQUEST_PREPARE
+        buf.clear();
+        write_prepare_with_limit(
+            &mut buf,
+            "get_user",
+            &["Int64", "String"],
+            "SELECT * FROM users WHERE id = $1 AND name = $2",
+            MAX_FRAME,
+        )
+        .unwrap();
+        let frame = read_frame(&mut buf.as_slice()).unwrap().unwrap();
+        assert_eq!(frame[0], REQUEST_PREPARE);
+        assert_eq!(
+            decode_request(&frame).unwrap(),
+            Request::Prepare {
+                name: "get_user",
+                param_types: vec!["Int64", "String"],
+                sql: "SELECT * FROM users WHERE id = $1 AND name = $2",
+            }
+        );
+
+        // REQUEST_EXECUTE
+        buf.clear();
+        write_execute_with_limit(&mut buf, "get_user", &params, MAX_FRAME).unwrap();
+        let frame = read_frame(&mut buf.as_slice()).unwrap().unwrap();
+        assert_eq!(frame[0], REQUEST_EXECUTE);
+        assert_eq!(
+            decode_request(&frame).unwrap(),
+            Request::Execute {
+                name: "get_user",
+                params: params.clone(),
+            }
+        );
+
+        // REQUEST_DEALLOCATE (named and ALL)
+        buf.clear();
+        write_deallocate_with_limit(&mut buf, Some("get_user"), MAX_FRAME).unwrap();
+        let frame = read_frame(&mut buf.as_slice()).unwrap().unwrap();
+        assert_eq!(frame[0], REQUEST_DEALLOCATE);
+        assert_eq!(
+            decode_request(&frame).unwrap(),
+            Request::Deallocate {
+                name: Some("get_user"),
+            }
+        );
+
+        buf.clear();
+        write_deallocate_with_limit(&mut buf, None, MAX_FRAME).unwrap();
+        let frame = read_frame(&mut buf.as_slice()).unwrap().unwrap();
+        assert_eq!(
+            decode_request(&frame).unwrap(),
+            Request::Deallocate { name: None }
+        );
     }
 }

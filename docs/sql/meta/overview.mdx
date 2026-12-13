@@ -1,0 +1,118 @@
+---
+title: "System Tables and Metadata"
+description: "Inspect tables, columns, storage parts, running queries, functions, and server state using system.* tables."
+language: en
+navigation:
+  label: "Metadata & System Tables"
+---
+
+# System Tables and Metadata
+
+CoordinatorDB exposes live metadata and server state through tables in the `system` database. You query them with ordinary SQL `SELECT` statements.
+
+## Examples
+
+List tables in the `system` database:
+
+```sql
+SELECT object_name, engine_name
+FROM system.table_catalog
+WHERE database_name = 'system'
+ORDER BY object_name
+LIMIT 5;
+```
+
+::: sql-output
+| object_name | engine_name |
+| --- | --- |
+| client_connections | SystemConnections |
+| client_history | MergeColumns |
+| column_catalog | SystemColumns |
+| data_formats | SystemFormats |
+| data_parts | SystemParts |
+:::
+
+Inspect the columns of a table via `system.column_catalog`:
+
+```sql
+SELECT column_name, data_type, column_comment
+FROM system.column_catalog
+WHERE database_name = 'system'
+  AND table_name = 'database_catalog'
+ORDER BY ordinal
+LIMIT 5;
+```
+
+::: sql-output
+| column_name | data_type | column_comment |
+| --- | --- | --- |
+| object_name | String | Database name. |
+| engine_name | String | Database engine. |
+| data_directory | String | Data path. |
+| definition_path | String | Metadata path. |
+| uuid | UUID | Database UUID. |
+:::
+
+Search built-in functions:
+
+```sql
+SELECT function_name, summary
+FROM system.sql_functions
+WHERE function_name LIKE 'bit_%'
+ORDER BY function_name
+LIMIT 4;
+```
+
+::: sql-output
+| function_name | summary |
+| --- | --- |
+| bit_and | Performs bitwise AND operation between two values. |
+| bit_count | Calculates the number of bits set to one in the binary representation of a number. |
+| bit_not | Performs the bitwise NOT operation. |
+| bit_or | Performs bitwise OR operation between two values. |
+:::
+
+## Available System Tables
+
+### Catalog and Schema
+
+| Table | Purpose |
+| --- | --- |
+| `system.database_catalog` | Persistent databases, engines, UUIDs, and paths. |
+| `system.table_catalog` | Tables, views, materialized views (with `destination_*`, `dependent_*`, `definer_name`), and system tables with DDL, keys, and storage totals. |
+| `system.materialized_view_refreshes` | Refresh status, mode, schedule period, timestamps, duration, row counts, retries, and last error for materialized views. |
+| `system.column_catalog` | Columns, data types, defaults, collations, sizes, and key flags. |
+| `system.sequences` | Persistent and temporary sequences, bounds, and current counter state. |
+| `system.triggers` | Persistent and session-scoped SQL triggers attached to tables, with timing, events, granularity, and enabled state. |
+| `system.procedures` | Persistent SQL stored procedures with parameter signatures, parameter counts, and canonical `CREATE PROCEDURE` definitions. |
+| `system.sql_functions` | Built-in and user-defined SQL functions with summaries. |
+| `system.source_functions` | Built-in table functions used in `FROM` (`file`, `url`, `numbers`, etc.). |
+| `system.data_formats` | Built-in input and output data formats and their capabilities. |
+
+### Storage and Mutations
+
+| Table | Purpose |
+| --- | --- |
+| `system.data_parts` | Active and inactive `MergeColumns` disk parts, row counts, byte sizes, and marks. |
+| `system.table_changes` | Pending, running, finished, and failed `CHANGE TABLE` mutations. |
+| `system.storage_targets` | Configured local disks, paths, and free/total capacity. |
+| `system.placement_policies` | Configured storage placement policies and volumes. |
+
+### Sessions, Queries, and Cluster State
+
+| Table | Purpose |
+| --- | --- |
+| `system.running_queries` | Currently running queries, elapsed time, memory use, and progress. |
+| `system.transactions` | Currently open explicit transactions, access modes, and savepoints. |
+| `system.client_connections` | Active native TCP and HTTP client connections. |
+| `system.client_history` | Persistent interactive CLI command history (a writable `MergeColumns` log table). |
+| `system.errors` | Error counters and last error messages since server start. |
+| `system.nodes` | Configured cluster nodes, shards, replicas, and health status. |
+| `system.replication_status` | Live primary-to-replica replication streams, lag, and errors. |
+
+## Notes
+
+- Both `system` and every `system.*` table name are **lowercase and case-sensitive** (`system.table_catalog`, not `SYSTEM.TABLE_CATALOG`).
+- All virtual system tables are read-only; only `system.client_history` is a persistent `MergeColumns` log table.
+- Filter by `database_name` and `table_name` (or `object_name`) when querying catalog or part tables so CoordinatorDB only inspects matching tables.
+- For quick schema checks, you can also use [`SHOW`](../statements/show.mdx) and [`DESCRIBE`](../statements/describe.mdx).

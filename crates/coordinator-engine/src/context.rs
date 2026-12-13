@@ -2,7 +2,10 @@
 
 use crate::engine::SqlEngine;
 use crate::system_logs::SystemLogService;
-use coordinator_catalog::{AtomicCatalog, Catalog, TableDef, TableText, view_create_query};
+use coordinator_catalog::{
+    AtomicCatalog, Catalog, SequenceStateStore, TableDef, encode_filename,
+    table_create_with_metadata, view_create_query,
+};
 use coordinator_exec::QuerySettings;
 use coordinator_files::{FileStore, QueryIo};
 use coordinator_plan::QueryPlanner;
@@ -45,14 +48,29 @@ pub struct BootstrapTableInfo {
     pub create_sql: String,
 }
 
+/** One user sequence exported in a consistent Online Snapshot Bootstrap manifest. */
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootstrapSequenceInfo {
+    pub db: String,
+    pub name: String,
+    pub sequence_id: u128,
+    pub owned: bool,
+    pub create_sql: String,
+    pub last_value: i128,
+    pub is_called: bool,
+}
+
 /** Complete user catalog schema exported for Online Snapshot Bootstrap. */
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BootstrapCatalogExport {
     pub databases: Vec<String>,
     pub functions: Vec<String>,
+    pub sequences: Vec<BootstrapSequenceInfo>,
     pub tables: Vec<BootstrapTableInfo>,
     pub views: Vec<(String, String)>,
     pub dictionaries: Vec<(String, String)>,
+    pub triggers: Vec<(String, String)>,
+    pub procedures: Vec<(String, String)>,
 }
 
 /** Shared late-bound holder for the cluster [`NodeSource`] exposed by `system.nodes`. */
@@ -141,6 +159,7 @@ pub(crate) struct Shared {
     pub(crate) replication: Arc<SharedReplicationSource>,
     pub(crate) replication_admin: Arc<SharedReplicationAdmin>,
     pub(crate) system_logs: Option<Arc<SystemLogService>>,
+    pub(crate) mv_scheduler: Option<Arc<crate::mv_refresh::MaterializedViewScheduler>>,
     pub(crate) block_private_url_networks: bool,
 }
 
@@ -148,6 +167,9 @@ impl Drop for Shared {
     fn drop(&mut self) {
         if let Some(logs) = self.system_logs.take() {
             logs.release_owner(&self.catalog, &self.files, &self.registry);
+        }
+        if let Some(sched) = self.mv_scheduler.take() {
+            sched.release_owner();
         }
     }
 }
@@ -170,6 +192,10 @@ impl ServerContext {
                     .system_logs
                     .as_ref()
                     .map(SystemLogService::clone_owner),
+                mv_scheduler: engine
+                    .mv_scheduler
+                    .as_ref()
+                    .map(crate::mv_refresh::MaterializedViewScheduler::clone_owner),
                 block_private_url_networks: engine.block_private_url_networks,
             }),
         }
@@ -257,12 +283,23 @@ impl ServerContext {
         }
         export.databases.sort();
 
-        for func in snap.user_functions()? {
-            export.functions.push(func.sql.clone());
+        let ordered_funcs = topo_sort_user_functions(snap.user_functions()?);
+        let mut table_udfs: Vec<(String, String)> = Vec::new();
+        for func in ordered_funcs {
+            if func.is_table() {
+                // Table functions (UDTFs) can reference user tables and views, so replay them
+                // after tables/views during online snapshot bootstrap.
+                table_udfs.push(("default".to_string(), func.sql.clone()));
+            } else {
+                export.functions.push(func.sql.clone());
+            }
         }
 
-        // Gather all user tables across all user databases, then sort parents before FK children.
+        // Gather all user tables, views, MVs, and sequences across all user databases.
+        let seq_store = SequenceStateStore::of(self.shared.files.as_ref());
         let mut raw_tables: Vec<(String, &TableDef)> = Vec::new();
+        let mut raw_views: Vec<(String, String)> = Vec::new();
+        let mut raw_mvs: Vec<(String, &coordinator_catalog::MaterializedViewDef)> = Vec::new();
         for db in snap.databases() {
             if db.temporary
                 || db.name.eq_ignore_ascii_case("system")
@@ -271,6 +308,27 @@ impl ServerContext {
                     .eq_ignore_ascii_case("_temporary_and_external_tables")
             {
                 continue;
+            }
+            for seq in snap.sequences_in(db.id)? {
+                let state = seq_store.inspect(Some(self.shared.files.as_ref()), seq)?;
+                let (last_value, is_called) = if state.is_called {
+                    // Export the durable high-water mark so failover never duplicates cached values.
+                    (state.logged_limit, true)
+                } else {
+                    (state.current, false)
+                };
+                let mut ast = seq.to_create_ast(Some(&db.name), false, true);
+                ast.if_not_exists = true;
+                let create_sql = coordinator_sql::format_create_sequence(&ast, Layout::OneLine);
+                export.sequences.push(BootstrapSequenceInfo {
+                    db: db.name.clone(),
+                    name: seq.name.clone(),
+                    sequence_id: seq.uuid,
+                    owned: seq.owned_by_table_uuid.is_some(),
+                    create_sql,
+                    last_value,
+                    is_called,
+                });
             }
             for def in snap.tables_in(db.id)? {
                 raw_tables.push((db.name.clone(), def));
@@ -288,7 +346,10 @@ impl ServerContext {
                     cv.uuid = Some(view.uuid);
                     sql = coordinator_sql::format_create_view(&cv, None, Layout::OneLine);
                 }
-                export.views.push((db.name.clone(), sql));
+                raw_views.push((db.name.clone(), sql));
+            }
+            for mv in snap.materialized_views_in(db.id)? {
+                raw_mvs.push((db.name.clone(), mv));
             }
             for dict in snap.dictionaries_in(db.id)? {
                 let cd = coordinator_sql::CreateDictionary {
@@ -305,15 +366,57 @@ impl ServerContext {
                 let sql = coordinator_sql::format_create_dictionary(&cd, Layout::OneLine);
                 export.dictionaries.push((db.name.clone(), sql));
             }
+            for trig in snap.triggers_in(db.id)? {
+                let mut ast = trig.parse_ast()?;
+                ast.uuid = Some(trig.uuid);
+                ast.table_uuid = Some(trig.table_uuid);
+                ast.if_not_exists = true;
+                ast.or_replace = false;
+                ast.enabled = trig.enabled;
+                ast.table = coordinator_sql::QualifiedName {
+                    schema: Some(db.name.clone()),
+                    name: trig.table_name.clone(),
+                };
+                let sql = coordinator_sql::format_create_trigger(&ast, Layout::OneLine);
+                export.triggers.push((db.name.clone(), sql));
+            }
+            for proc_def in snap.procedures_in(db.id)? {
+                let mut ast = proc_def.parse_ast()?;
+                ast.uuid = Some(proc_def.uuid);
+                ast.if_not_exists = true;
+                ast.or_replace = false;
+                ast.name = coordinator_sql::QualifiedName {
+                    schema: Some(db.name.clone()),
+                    name: proc_def.name.clone(),
+                };
+                let sql = coordinator_sql::format_create_procedure(&ast, Layout::OneLine);
+                export.procedures.push((db.name.clone(), sql));
+            }
         }
+
+        // Emit materialized views in dependency order before regular views so chained MVs
+        // and views reading from MVs replay cleanly regardless of alphabetical order.
+        for (db_name, mv) in topo_sort_mvs(raw_mvs) {
+            let mut ast = coordinator_catalog::parse_mv(mv)?;
+            ast.name = coordinator_sql::QualifiedName {
+                schema: Some(db_name.clone()),
+                name: mv.name.clone(),
+            };
+            ast.if_not_exists = true;
+            ast.or_replace = false;
+            ast.uuid = Some(mv.uuid);
+            ast.inner_uuid = mv.owns_inner_table.then_some(mv.target_table_uuid);
+            ast.populate = false;
+            let sql = coordinator_sql::format_create_materialized_view(&ast, None, Layout::OneLine);
+            export.views.push((db_name, sql));
+        }
+        export.views.extend(raw_views);
+        export.views.extend(table_udfs);
 
         let ordered = topo_sort_tables(raw_tables);
         for (db_name, def) in ordered {
-            let show = TableText::new(Some(&db_name), def, &[])?;
-            let create_sql = inject_table_uuid_and_ine(
-                &show.create_query(Layout::OneLine),
-                def.storage.table_id,
-            )?;
+            let raw_sql = table_create_with_metadata(Some(&db_name), def, Layout::OneLine)?;
+            let create_sql = inject_table_uuid_and_ine(&raw_sql, def.storage.table_id)?;
             export.tables.push(BootstrapTableInfo {
                 db: db_name,
                 name: def.name.clone(),
@@ -349,7 +452,29 @@ impl ServerContext {
         Ok(())
     }
 
-    /** Drop all non-system user tables/views/dictionaries/databases before applying a fresh bootstrap. */
+    /** Apply a replicated `SequenceAdvance` or bootstrap sequence state directly on a replica. */
+    pub fn apply_replicated_sequence_advance(
+        &self,
+        db: &str,
+        sequence_id: u128,
+        last_value: i128,
+        is_called: bool,
+    ) -> Result<()> {
+        if !db.is_empty() {
+            let dir = coordinator_types::table_data_path(sequence_id);
+            self.shared
+                .files
+                .assign_path_owner(&dir, &encode_filename(db))?;
+        }
+        SequenceStateStore::of(self.shared.files.as_ref()).apply_replicated_advance(
+            self.shared.files.as_ref(),
+            sequence_id,
+            last_value,
+            is_called,
+        )
+    }
+
+    /** Drop all non-system user tables/views/dictionaries/sequences/databases before applying a fresh bootstrap. */
     pub fn clear_user_databases_for_bootstrap(&self) -> Result<()> {
         let io = Arc::new(QueryIo::default());
         io.set_suppress_replication(true);
@@ -363,10 +488,46 @@ impl ServerContext {
         )?;
 
         let export = self.export_bootstrap_catalog()?;
+        // Drop stored procedures in every non-system database (including `default`) before
+        // dropping functions, tables, and databases so re-bootstrap never leaves stale bodies.
+        {
+            let temp = coordinator_catalog::TemporaryCatalog::default();
+            let snap = self.shared.catalog.snapshot(DatabaseId::DEFAULT, &temp);
+            for db in &export.databases {
+                if let Some(db_id) = snap.db_of_schema(db)? {
+                    for proc_def in snap.procedures_in(db_id)? {
+                        let _ = engine.run_program(&format!(
+                            "DROP PROCEDURE IF EXISTS {}.{}",
+                            quote_identifier(db),
+                            quote_identifier(&proc_def.name)
+                        ));
+                    }
+                }
+            }
+        }
+        // Drop persistent user functions in reverse dependency order before tables/views/databases.
+        {
+            let temp = coordinator_catalog::TemporaryCatalog::default();
+            let snap = self.shared.catalog.snapshot(DatabaseId::DEFAULT, &temp);
+            let ordered_funcs = topo_sort_user_functions(snap.user_functions()?);
+            for func in ordered_funcs.into_iter().rev() {
+                let _ = engine.run_program(&format!(
+                    "DROP FUNCTION IF EXISTS {}",
+                    quote_identifier(&func.name)
+                ));
+            }
+        }
         for (db, _) in &export.views {
             let temp = coordinator_catalog::TemporaryCatalog::default();
             let snap = self.shared.catalog.snapshot(DatabaseId::DEFAULT, &temp);
             if let Some(db_id) = snap.db_of_schema(db)? {
+                for mv in snap.materialized_views_in(db_id)? {
+                    let _ = engine.run_program(&format!(
+                        "DROP MATERIALIZED VIEW IF EXISTS {}.{} SYNC",
+                        quote_identifier(db),
+                        quote_identifier(&mv.name)
+                    ));
+                }
                 for view in snap.views_in(db_id)? {
                     let _ = engine.run_program(&format!(
                         "DROP VIEW IF EXISTS {}.{}",
@@ -396,6 +557,16 @@ impl ServerContext {
                 quote_identifier(&table.db),
                 quote_identifier(&table.name)
             ))?;
+        }
+        // Drop remaining standalone sequences after their tables have been removed.
+        for seq in &export.sequences {
+            if !seq.owned {
+                engine.run_program(&format!(
+                    "DROP SEQUENCE IF EXISTS {}.{} SYNC",
+                    quote_identifier(&seq.db),
+                    quote_identifier(&seq.name)
+                ))?;
+            }
         }
         for db in &export.databases {
             if !db.eq_ignore_ascii_case("default") {
@@ -619,6 +790,94 @@ fn topo_sort_tables<'a>(tables: Vec<(String, &'a TableDef)>) -> Vec<(String, &'a
     let mut visiting = HashSet::new();
     for &id in by_id.keys() {
         visit(id, &by_id, &mut visited, &mut visiting, &mut ordered);
+    }
+    ordered
+}
+
+fn topo_sort_mvs<'a>(
+    mvs: Vec<(String, &'a coordinator_catalog::MaterializedViewDef)>,
+) -> Vec<(String, &'a coordinator_catalog::MaterializedViewDef)> {
+    let by_name: BTreeMap<
+        (String, String),
+        (String, &'a coordinator_catalog::MaterializedViewDef),
+    > = mvs
+        .into_iter()
+        .map(|(db, mv)| {
+            (
+                (db.to_ascii_lowercase(), mv.name.to_ascii_lowercase()),
+                (db, mv),
+            )
+        })
+        .collect();
+    let mut visited = HashSet::new();
+    let mut visiting = HashSet::new();
+    let mut ordered = Vec::with_capacity(by_name.len());
+
+    fn visit<'a>(
+        key: &(String, String),
+        by_name: &BTreeMap<
+            (String, String),
+            (String, &'a coordinator_catalog::MaterializedViewDef),
+        >,
+        visited: &mut HashSet<(String, String)>,
+        visiting: &mut HashSet<(String, String)>,
+        ordered: &mut Vec<(String, &'a coordinator_catalog::MaterializedViewDef)>,
+    ) {
+        if visited.contains(key) || !visiting.insert(key.clone()) {
+            return;
+        }
+        if let Some((db, mv)) = by_name.get(key) {
+            for (dep_db, dep_name) in &mv.dependencies {
+                let dep_key = (dep_db.to_ascii_lowercase(), dep_name.to_ascii_lowercase());
+                if &dep_key != key && by_name.contains_key(&dep_key) {
+                    visit(&dep_key, by_name, visited, visiting, ordered);
+                }
+            }
+            visited.insert(key.clone());
+            ordered.push((db.clone(), *mv));
+        }
+        visiting.remove(key);
+    }
+
+    for key in by_name.keys() {
+        visit(key, &by_name, &mut visited, &mut visiting, &mut ordered);
+    }
+    ordered
+}
+
+fn topo_sort_user_functions<'a>(
+    funcs: Vec<&'a coordinator_catalog::UserFunctionDef>,
+) -> Vec<&'a coordinator_catalog::UserFunctionDef> {
+    let by_name: BTreeMap<String, &'a coordinator_catalog::UserFunctionDef> =
+        funcs.into_iter().map(|f| (f.name.clone(), f)).collect();
+    let mut visited = HashSet::new();
+    let mut visiting = HashSet::new();
+    let mut ordered = Vec::with_capacity(by_name.len());
+
+    fn visit<'a>(
+        name: &str,
+        by_name: &BTreeMap<String, &'a coordinator_catalog::UserFunctionDef>,
+        visited: &mut HashSet<String>,
+        visiting: &mut HashSet<String>,
+        ordered: &mut Vec<&'a coordinator_catalog::UserFunctionDef>,
+    ) {
+        if visited.contains(name) || !visiting.insert(name.to_string()) {
+            return;
+        }
+        if let Some(def) = by_name.get(name) {
+            for dep in coordinator_plan::called_user_function_names(def) {
+                if dep != name && by_name.contains_key(&dep) {
+                    visit(&dep, by_name, visited, visiting, ordered);
+                }
+            }
+            visited.insert(name.to_string());
+            ordered.push(*def);
+        }
+        visiting.remove(name);
+    }
+
+    for name in by_name.keys() {
+        visit(name, &by_name, &mut visited, &mut visiting, &mut ordered);
     }
     ordered
 }

@@ -1,22 +1,14 @@
 ---
 title: "CLI Arguments and Options"
-description: "Reference for all coordinator-db subcommands, connection flags, query options, and dynamic setting flags."
+description: "Complete reference for coordinator-db subcommands, client flags, and dynamic query setting flags."
 language: en
 navigation:
-  group: "Clients & Interfaces"
-  order: 7
-  label: "Arguments & Options"
-related:
-  - ./index.mdx
-  - ./output-formats.mdx
-  - ../connecting.mdx
-  - ../../operations/configuration/query-settings.mdx
-  - ../../operations/backup-and-restore.mdx
+  label: "Arguments"
 ---
 
 # CLI Arguments and Options
 
-The `coordinator-db` executable covers server operation, offline backup and restore, interactive client sessions, and batch query execution. Running `coordinator-db` with no arguments prints usage help and exits with code `0`.
+Running `coordinator-db` with no arguments (or `-h` / `--help`) prints usage help. Run `coordinator-db --version` to print the version.
 
 ## Subcommands
 
@@ -29,83 +21,60 @@ coordinator-db client [--tcp] [CONNECTION_STRING] [--ask-password] [client optio
 coordinator-db [--tcp] [CONNECTION_STRING] [--query SQL | --queries-file PATH | SQL] [client options]
 ```
 
-| Mode | Purpose |
-| --- | --- |
-| `init` | Write the embedded starter `config.xml` and `users.xml.example` files into the current directory or `--path`. |
-| `serve` | Open a data directory and listen for native TCP (`127.0.0.1:24700`) and HTTP (`127.0.0.1:24702`) connections. |
-| `backup` | Create an offline physical backup image of a data directory. |
-| `restore` | Restore a backup image, optionally replaying the recovery journal to a target timestamp. |
-| `client` | Start an interactive SQL console (or execute piped stdin). |
-| Query mode (default) | Execute `--query`, `--queries-file`, positional SQL, or piped stdin; enters interactive mode if no query source is given and stdin is a terminal. |
-| `-h`, `--help` | Print command-line help and exit `0`. |
-| `-v`, `--version` | Print `coordinator-db <version>` and exit `0`. |
-
-## Server, init, backup, and restore options
-
-<ParamField name="--addr" type="HOST:PORT" post={["serve"]}>
-  Override the native TCP listen address (`HOST:PORT`, bracketed IPv6 such as `[::1]:24700`; port `0` picks a free port). Does not override `<http>` in `config.xml`.
-</ParamField>
+## Server, Init, Backup, and Restore Flags
 
 <ParamField name="--path" type="PATH" post={["init", "serve", "backup", "restore"]}>
-  Target directory for `init` (defaults to the current directory; created if missing), or storage directory path for `serve`, `backup`, and `restore` (overrides `<data_dir>` in `config.xml`; defaults to the directory containing the `coordinator-db` executable).
-</ParamField>
-
-<ParamField name="--force" type="flag" post={["init"]}>
-  Overwrite existing `config.xml` and `users.xml.example` files instead of failing with `INVALID_ARGUMENT`.
+  Target directory for `init`, or database directory for `serve`, `backup`, and `restore` (overrides `<storage><data_dir>`).
 </ParamField>
 
 <ParamField name="--config" type="PATH" post={["serve", "backup", "restore"]}>
-  Path to XML server configuration. For `serve`, omitting `--config` auto-discovers `config.xml` in the current directory or beside the executable if present. `backup` and `restore` do not auto-discover `config.xml`; pass `--config` explicitly if you want them to read it.
+  Explicit path to `config.xml`.
+</ParamField>
+
+<ParamField name="--addr" type="HOST:PORT" default="127.0.0.1:24700" post={["serve"]}>
+  Native TCP listen address (use port `0` for an ephemeral port). Does not override `<http>`.
+</ParamField>
+
+<ParamField name="--force" type="flag" post={["init"]}>
+  Overwrite existing `config.xml` and `users.xml.example` files.
 </ParamField>
 
 <ParamField name="--to" type="DIRECTORY" required post={["backup"]}>
-  Destination directory for a new backup image.
+  New destination directory for an offline backup image.
 </ParamField>
 
 <ParamField name="--from" type="DIRECTORY" required post={["restore"]}>
-  Existing backup image directory to restore from.
+  Existing backup directory to restore from.
 </ParamField>
 
 <ParamField name="--journal" type="DIRECTORY" post={["restore"]}>
-  Committed recovery journal directory; defaults to the journal stored inside the backup.
+  Recovery journal directory for point-in-time recovery.
 </ParamField>
 
 <ParamField name="--at" type="TIME" default="now" post={["restore"]}>
-  Point-in-time recovery target as Unix nanoseconds or RFC 3339 timestamp.
+  Restore target time as Unix nanoseconds or an RFC 3339 timestamp.
 </ParamField>
 
-## Connection options
-
-Accepted in `client` and query modes:
+## Client and Query Flags
 
 <ParamField name="--tcp" type="flag">
-  Use the native TCP transport (default; optional).
+  Use native TCP transport (the default).
 </ParamField>
 
 <ParamField name="CONNECTION_STRING" type="URI" default="coordinatordb://default@127.0.0.1:24700/default">
-  `coordinatordb://[user[:password]@]host[:port][/database][?tls=true[&tls_ca=PATH]]`. At most one connection string may be supplied.
+  `coordinatordb://` connection URI.
 </ParamField>
 
 <ParamField name="--ask-password" type="flag">
-  Prompt for a password on `/dev/tty` with echo disabled. Cannot be combined with a password in `CONNECTION_STRING` (including an empty `user:@`).
+  Prompt for a password on `/dev/tty` without echoing.
 </ParamField>
 
-## Query and session options
-
 <ParamField name="-q, --query" type="SQL" id="query" post={["Query mode"]}>
-  Execute SQL (may contain multiple `;`-separated statements). May be repeated; runs in argument order. Cannot be combined with `--queries-file` or positional SQL.
+  Run SQL (may be repeated; cannot combine with `--queries-file` or positional SQL).
 </ParamField>
 
 <ParamField name="--queries-file" type="PATH" post={["Query mode"]}>
-  Read and execute SQL from a UTF-8 file. May be repeated; runs in argument order. Cannot be combined with `--query` or positional SQL.
-</ParamField>
-
-<ParamField name="SQL" type="positional" id="positional-sql" post={["Query mode"]}>
-  Single positional SQL string (any non-URI, non-flag argument). Cannot be combined with `--query` or `--queries-file`.
-</ParamField>
-
-<ParamField name="-n, --multiquery" type="flag" id="multiquery" deprecated post={["client", "Query mode"]}>
-  Obsolete no-op; multiple statements are always supported.
+  Run SQL from a UTF-8 file (may be repeated).
 </ParamField>
 
 <ParamField name="-m, --multiline" type="flag" id="multiline" post={["client", "Query mode"]}>
@@ -113,63 +82,36 @@ Accepted in `client` and query modes:
 </ParamField>
 
 <ParamField name="--interactive" type="flag" post={["client", "Query mode"]}>
-  Process batch queries, files, or piped stdin first, then enter the interactive console on the same session.
+  Run batch inputs first, then enter interactive mode on the same session.
 </ParamField>
 
 <ParamField name="--ignore-error" type="flag" post={["client", "Query mode"]}>
-  In batch mode, report SQL errors to `stderr`, recover to the next statement, continue executing, and exit with status `0`.
+  Print batch SQL errors to `stderr`, continue running, and exit with code `0`.
 </ParamField>
 
 <ParamField name="--format" type="NAME" post={["client", "Query mode"]}>
-  Set default output format for statements without an explicit `FORMAT` clause or `\G`. Case-insensitive.
-</ParamField>
-
-<ParamField name="--output-format" type="NAME" post={["client", "Query mode"]}>
-  Alias for `--format`.
+  Default output format for queries without an explicit `FORMAT` or `\G` (alias `--output-format`).
 </ParamField>
 
 <ParamField name="--vertical" type="flag" post={["client", "Query mode"]}>
   Shorthand for `--format one_field_per_line`.
 </ParamField>
 
-## Dynamic query setting flags
+<ParamField name="-v, --version" type="flag" id="version">
+  Print version and exit `0` (use `-h, --help` for usage help).
+</ParamField>
 
-You can pass any supported engine query setting as `--<setting_name> <value>` in `client` or query mode. The CLI validates these settings locally before connecting and sends them with every statement as request-level settings.
+## Dynamic Query Setting Flags
 
-First, create and populate a sample `events` table:
-
-```sql
-CREATE TABLE events (
-    id UInt64,
-    category String
-) ORDER BY id;
-
-INSERT INTO events VALUES
-    (1, 'click'),
-    (2, 'signup'),
-    (3, 'click');
-```
-
-Then pass query or format settings directly on the command line:
+Any engine query setting can be passed directly as `--<setting_name> <value>`:
 
 ```bash
 coordinator-db \
   --max_workers 4 \
-  --query "SELECT count() FROM events"
-
-coordinator-db \
+  --max_query_time 30 \
   --parquet_compression zstd \
   --format parquet \
   --query "SELECT * FROM events" > events.parquet
 ```
 
-Supported setting flags match the SQL `SET` / `SETTINGS` registry:
-
-| Category | Setting flags |
-| --- | --- |
-| Execution and memory | `--max_workers`, `--max_query_memory`, `--max_query_time`, `--max_sort_memory`, `--max_group_by_memory`, `--merge_min_rows_per_task` |
-| Mutation and DDL sync | `--wait_for_mutations`, `--wait_for_deletes`, `--wait_for_alter` |
-| Format options | `--regexp_pattern`, `--regexp_value_format`, `--regexp_skip_unmatched_lines`, `--protobuf_schema`, `--protobuf_schema_directory`, `--protobuf_generate_schema`, `--messagepack_columns_per_row`, `--messagepack_uuid_format`, `--arrow_compression`, `--parquet_compression`, `--parquet_rows_per_group`, `--parquet_bytes_per_group`, `--max_input_temp_file_bytes` |
-| Vector search and system | `--hnsw_candidate_list_size_for_search`, `--vector_search_index_fetch_multiplier`, `--max_limit_for_vector_search_queries`, `--vector_search_filter_strategy`, `--system_events_show_zero_values` |
-
-> Per-statement `SETTINGS` override CLI setting flags for that statement only. Running `SET` in an interactive session updates format options for subsequent statements in that session.
+Setting names are case-sensitive and validated before connecting. See [Configuration](../../operations/configuration/overview.mdx) for the list of query settings.

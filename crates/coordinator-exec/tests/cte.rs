@@ -164,6 +164,7 @@ fn recursive(name: &str, column_count: usize, seed: PlanNode, step: PlanNode) ->
         column_count,
         seed,
         step,
+        distinct: false,
     }
 }
 
@@ -176,6 +177,7 @@ fn limit_node(input: PlanNode, limit: Option<i64>, offset: Option<i64>) -> PlanN
         input: Box::new(input),
         limit: limit.map(|n| RowBound::Known(RowCount::from_value(&int(n), "LIMIT").unwrap())),
         offset: offset.map(|n| RowBound::Known(RowCount::from_value(&int(n), "OFFSET").unwrap())),
+        tie_keys: Vec::new(),
     }
 }
 
@@ -223,6 +225,7 @@ fn plan_with_ctes(root: PlanNode, ctes: Vec<CtePlan>) -> Plan {
         subqueries: Vec::new(),
         mutates: false,
         generated: Vec::new(),
+        triggers: Vec::new(),
     }
 }
 

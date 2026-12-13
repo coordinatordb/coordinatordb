@@ -17,15 +17,16 @@
  * [`PlanNode::SystemTableScan`]: coordinator_plan::PlanNode::SystemTableScan
  */
 
-use coordinator_catalog::{Catalog, TableDef, ViewDef};
+use coordinator_catalog::{Catalog, SequenceStateStore, TableDef, ViewDef};
 use coordinator_expr::eval;
 use coordinator_plan::SystemTableScan;
 use coordinator_storage::{StorageView, TtlPartInfo, TtlRangeInfo};
 use coordinator_system::{
-    ConnectionSource, NodeSource, PartSizes, ProcessList, ReplicationSource, Setting,
-    SystemConnection, SystemContext, SystemDisk, SystemFilter, SystemMutation, SystemNode,
-    SystemPart, SystemProcess, SystemReplicationStatus, SystemScan, SystemStoragePolicy,
-    SystemTransaction, SystemTtlPartInfo, SystemTtlRangeInfo, Totals, TransactionSource,
+    ConnectionSource, MvRefreshSource, NodeSource, PartSizes, ProcessList, ReplicationSource,
+    Setting, SystemConnection, SystemContext, SystemDisk, SystemFilter, SystemMutation,
+    SystemMvRefresh, SystemNode, SystemPart, SystemProcedure, SystemProcess,
+    SystemReplicationStatus, SystemScan, SystemSequence, SystemStoragePolicy, SystemTransaction,
+    SystemTrigger, SystemTtlPartInfo, SystemTtlRangeInfo, Totals, TransactionSource,
 };
 use coordinator_types::{DataType, DatabaseId, Result, Row, SystemError, Value};
 
@@ -82,6 +83,8 @@ impl RowCursor for SystemScanCursor<'_> {
             .with_node_source(rt.node_source())
             .with_replication_source(rt.replication_source())
             .with_transaction_source(rt.transaction_source())
+            .with_mv_refresh_source(rt.mv_refresh_source())
+            .with_temp_sequence_store(Some(rt.temp_sequence_store()))
             .with_zero_error_values(rt.query_settings().system_events_show_zero_values)
             .with_process_list(rt.process_list())
             .with_user_scope(rt.system_user_scope())
@@ -137,6 +140,8 @@ impl SystemScanCursor<'_> {
             .with_node_source(rt.node_source())
             .with_replication_source(rt.replication_source())
             .with_transaction_source(rt.transaction_source())
+            .with_mv_refresh_source(rt.mv_refresh_source())
+            .with_temp_sequence_store(Some(rt.temp_sequence_store()))
             .with_zero_error_values(rt.query_settings().system_events_show_zero_values)
             .with_process_list(rt.process_list())
             .with_user_scope(rt.system_user_scope())
@@ -164,6 +169,10 @@ pub struct StorageSystem<'e, 'c> {
     replication: Option<&'c dyn ReplicationSource>,
     /** Active explicit transactions registry, absent if unset. */
     transactions: Option<&'c dyn TransactionSource>,
+    /** Materialized view refresh status registry, absent if unset. */
+    mv_refreshes: Option<&'c dyn MvRefreshSource>,
+    /** Session-scoped temporary sequence state store, absent if unset. */
+    temp_sequences: Option<&'c SequenceStateStore>,
     /** The running-query registry. */
     processes: Option<&'c ProcessList>,
     /** Whether `system.errors` includes untouched counters. */
@@ -184,6 +193,8 @@ impl<'e> StorageSystem<'e, 'static> {
             nodes: None,
             replication: None,
             transactions: None,
+            mv_refreshes: None,
+            temp_sequences: None,
             processes: None,
             show_zero_errors: false,
             resources: std::sync::Arc::new(
@@ -210,6 +221,8 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             nodes: self.nodes,
             replication: self.replication,
             transactions: self.transactions,
+            mv_refreshes: self.mv_refreshes,
+            temp_sequences: self.temp_sequences,
             processes: self.processes,
             show_zero_errors: self.show_zero_errors,
             resources: self.resources,
@@ -229,6 +242,8 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             nodes: source,
             replication: self.replication,
             transactions: self.transactions,
+            mv_refreshes: self.mv_refreshes,
+            temp_sequences: self.temp_sequences,
             processes: self.processes,
             show_zero_errors: self.show_zero_errors,
             resources: self.resources,
@@ -251,6 +266,8 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             nodes: self.nodes,
             replication: source,
             transactions: self.transactions,
+            mv_refreshes: self.mv_refreshes,
+            temp_sequences: self.temp_sequences,
             processes: self.processes,
             show_zero_errors: self.show_zero_errors,
             resources: self.resources,
@@ -273,6 +290,56 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             nodes: self.nodes,
             replication: self.replication,
             transactions: source,
+            mv_refreshes: self.mv_refreshes,
+            temp_sequences: self.temp_sequences,
+            processes: self.processes,
+            show_zero_errors: self.show_zero_errors,
+            resources: self.resources,
+            user_scope: self.user_scope,
+        }
+    }
+
+    /** Include the materialized view refresh source in reads of `system.materialized_view_refreshes`. */
+    pub fn with_mv_refresh_source<'s>(
+        self,
+        source: Option<&'s dyn MvRefreshSource>,
+    ) -> StorageSystem<'e, 's>
+    where
+        'c: 's,
+    {
+        StorageSystem {
+            catalog: self.catalog,
+            storage: self.storage,
+            connections: self.connections,
+            nodes: self.nodes,
+            replication: self.replication,
+            transactions: self.transactions,
+            mv_refreshes: source,
+            temp_sequences: self.temp_sequences,
+            processes: self.processes,
+            show_zero_errors: self.show_zero_errors,
+            resources: self.resources,
+            user_scope: self.user_scope,
+        }
+    }
+
+    /** Include the session-scoped temporary sequence state store in reads of `system.sequences`. */
+    pub fn with_temp_sequence_store<'s>(
+        self,
+        store: Option<&'s SequenceStateStore>,
+    ) -> StorageSystem<'e, 's>
+    where
+        'c: 's,
+    {
+        StorageSystem {
+            catalog: self.catalog,
+            storage: self.storage,
+            connections: self.connections,
+            nodes: self.nodes,
+            replication: self.replication,
+            transactions: self.transactions,
+            mv_refreshes: self.mv_refreshes,
+            temp_sequences: store,
             processes: self.processes,
             show_zero_errors: self.show_zero_errors,
             resources: self.resources,
@@ -345,6 +412,163 @@ impl<'e, 'c> SystemContext<'e> for StorageSystem<'e, 'c> {
             list.retain(|tx| tx.user == user);
         }
         list
+    }
+
+    fn mv_refreshes(&self) -> Vec<SystemMvRefresh> {
+        self.mv_refreshes
+            .as_ref()
+            .map_or_else(Vec::new, |source| source.snapshot(self.catalog))
+    }
+
+    fn sequences(&self) -> Result<Vec<SystemSequence>> {
+        let files = self.storage.session.files();
+        let persistent_store = SequenceStateStore::of(files);
+        let mut out = Vec::new();
+        for db in self.catalog.databases() {
+            if db.temporary {
+                continue;
+            }
+            for def in self.catalog.sequences_in(db.id)? {
+                let state = persistent_store.inspect(Some(files), def)?;
+                let owned_by_table = def
+                    .owned_by_table_uuid
+                    .and_then(|uuid| self.catalog.table_by_uuid(uuid))
+                    .map(|t| t.name.clone())
+                    .unwrap_or_default();
+                let owned_by_column = def.owned_by_column.clone().unwrap_or_default();
+                let create_statement = coordinator_sql::format_create_sequence(
+                    &def.to_create_ast(Some(&db.name), false, false),
+                    coordinator_sql::Layout::OneLine,
+                );
+                out.push(SystemSequence {
+                    database_name: db.name.clone(),
+                    sequence_name: def.name.clone(),
+                    uuid: def.uuid,
+                    is_session_scoped: false,
+                    data_type: def.data_type.to_string(),
+                    start_value: def.start_value,
+                    min_value: def.min_value,
+                    max_value: def.max_value,
+                    increment_by: def.increment,
+                    cache_size: def.cache,
+                    cycle: def.cycle,
+                    last_value: state.is_called.then_some(state.current),
+                    is_called: state.is_called,
+                    owned_by_table,
+                    owned_by_column,
+                    create_statement,
+                });
+            }
+        }
+        for def in self.catalog.sequences_in(DatabaseId::TEMPORARY)? {
+            let state = match self.temp_sequences {
+                Some(store) => store.inspect(None, def)?,
+                None => coordinator_catalog::SequenceRuntimeState {
+                    current: def.start_value,
+                    is_called: false,
+                    logged_limit: def.start_value,
+                    logged_is_called: false,
+                },
+            };
+            let owned_by_table = def
+                .owned_by_table_uuid
+                .and_then(|uuid| self.catalog.table_by_uuid(uuid))
+                .map(|t| t.name.clone())
+                .unwrap_or_default();
+            let owned_by_column = def.owned_by_column.clone().unwrap_or_default();
+            let create_statement = coordinator_sql::format_create_sequence(
+                &def.to_create_ast(None, true, false),
+                coordinator_sql::Layout::OneLine,
+            );
+            out.push(SystemSequence {
+                database_name: String::new(),
+                sequence_name: def.name.clone(),
+                uuid: def.uuid,
+                is_session_scoped: true,
+                data_type: def.data_type.to_string(),
+                start_value: def.start_value,
+                min_value: def.min_value,
+                max_value: def.max_value,
+                increment_by: def.increment,
+                cache_size: def.cache,
+                cycle: def.cycle,
+                last_value: state.is_called.then_some(state.current),
+                is_called: state.is_called,
+                owned_by_table,
+                owned_by_column,
+                create_statement,
+            });
+        }
+        Ok(out)
+    }
+
+    fn triggers(&self) -> Result<Vec<SystemTrigger>> {
+        let mut out = Vec::new();
+        for db in self.catalog.databases() {
+            if db.temporary {
+                continue;
+            }
+            for def in self.catalog.triggers_in(db.id)? {
+                let create_statement = def
+                    .show_create_sql(Some(&db.name))
+                    .unwrap_or_else(|_| def.sql.clone());
+                out.push(SystemTrigger {
+                    database_name: db.name.clone(),
+                    trigger_name: def.name.clone(),
+                    uuid: def.uuid,
+                    table_name: def.table_name.clone(),
+                    table_uuid: def.table_uuid,
+                    timing: def.timing_str().to_owned(),
+                    events: def.event_labels(),
+                    level: def.level_str().to_owned(),
+                    enabled: def.enabled,
+                    is_session_scoped: false,
+                    create_statement,
+                });
+            }
+        }
+        for def in self.catalog.triggers_in(DatabaseId::TEMPORARY)? {
+            let create_statement = def
+                .show_create_sql(None)
+                .unwrap_or_else(|_| def.sql.clone());
+            out.push(SystemTrigger {
+                database_name: String::new(),
+                trigger_name: def.name.clone(),
+                uuid: def.uuid,
+                table_name: def.table_name.clone(),
+                table_uuid: def.table_uuid,
+                timing: def.timing_str().to_owned(),
+                events: def.event_labels(),
+                level: def.level_str().to_owned(),
+                enabled: def.enabled,
+                is_session_scoped: true,
+                create_statement,
+            });
+        }
+        Ok(out)
+    }
+
+    fn procedures(&self) -> Result<Vec<SystemProcedure>> {
+        let mut out = Vec::new();
+        for db in self.catalog.databases() {
+            if db.temporary {
+                continue;
+            }
+            for def in self.catalog.procedures_in(db.id)? {
+                let create_statement = def
+                    .show_create_sql(Some(&db.name))
+                    .unwrap_or_else(|_| def.sql.clone());
+                out.push(SystemProcedure {
+                    database_name: db.name.clone(),
+                    procedure_name: def.name.clone(),
+                    uuid: def.uuid,
+                    parameters: def.parameter_summary(),
+                    parameter_count: u32::try_from(def.params.len()).unwrap_or(u32::MAX),
+                    create_statement,
+                });
+            }
+        }
+        Ok(out)
     }
 
     fn processes(&self) -> Vec<SystemProcess> {

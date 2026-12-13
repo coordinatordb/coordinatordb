@@ -325,9 +325,24 @@ impl<const MAX: bool> GroupAggregate for UnsignedExtrema<MAX> {
         let column = &args[0];
         if let Some((buffer, selection)) = column.buffer() {
             match buffer.view().values {
-                ColumnView::UInt8(v) => return Ok(self.step(ids, v, selection)),
-                ColumnView::UInt16(v) => return Ok(self.step(ids, v, selection)),
-                ColumnView::UInt32(v) => return Ok(self.step(ids, v, selection)),
+                ColumnView::UInt8(v) => {
+                    return {
+                        self.step(ids, v, selection);
+                        Ok(())
+                    };
+                }
+                ColumnView::UInt16(v) => {
+                    return {
+                        self.step(ids, v, selection);
+                        Ok(())
+                    };
+                }
+                ColumnView::UInt32(v) => {
+                    return {
+                        self.step(ids, v, selection);
+                        Ok(())
+                    };
+                }
                 _ => {}
             }
         }
@@ -358,9 +373,24 @@ impl<const MAX: bool> GroupAggregate for UnsignedExtrema<MAX> {
         let column = &args[0];
         if let Some((buffer, selection)) = column.buffer() {
             match buffer.view().values {
-                ColumnView::UInt8(v) => return Ok(self.runs(ids, bounds, v, selection)),
-                ColumnView::UInt16(v) => return Ok(self.runs(ids, bounds, v, selection)),
-                ColumnView::UInt32(v) => return Ok(self.runs(ids, bounds, v, selection)),
+                ColumnView::UInt8(v) => {
+                    return {
+                        self.runs(ids, bounds, v, selection);
+                        Ok(())
+                    };
+                }
+                ColumnView::UInt16(v) => {
+                    return {
+                        self.runs(ids, bounds, v, selection);
+                        Ok(())
+                    };
+                }
+                ColumnView::UInt32(v) => {
+                    return {
+                        self.runs(ids, bounds, v, selection);
+                        Ok(())
+                    };
+                }
                 _ => {}
             }
         }
@@ -1004,7 +1034,7 @@ mod tests {
                 let bound = registry
                     .resolve_aggregate(name, 1)
                     .unwrap()
-                    .bind(name, &[ty.clone()], Collation::Binary)
+                    .bind(name, std::slice::from_ref(&ty), Collation::Binary)
                     .unwrap();
                 let mut block_acc = bound.kernel.new_accumulator();
                 let mut row_acc = bound.kernel.new_accumulator();

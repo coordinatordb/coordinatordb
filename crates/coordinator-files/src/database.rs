@@ -508,7 +508,8 @@ impl DatabaseDir {
      * this directory in deterministic order (`<db>-head.cdb` followed by `<db>-data-N.cdb`).
      */
     pub fn segment_files(&self) -> Result<Vec<String>> {
-        let mut by_db: BTreeMap<String, (Option<String>, Vec<(u32, String)>)> = BTreeMap::new();
+        type DbSegments = (Option<String>, Vec<(u32, String)>);
+        let mut by_db: BTreeMap<String, DbSegments> = BTreeMap::new();
         for entry in fs::read_dir(self.dir()).map_err(|e| {
             Error::new(
                 ErrorCode::IoError,

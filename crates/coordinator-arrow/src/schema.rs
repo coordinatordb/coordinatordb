@@ -495,8 +495,8 @@ fn convert_fixed_binary(
     };
     let limbs = |bytes: &[u8]| {
         let mut limbs = [0_u64; 4];
-        for (index, chunk) in bytes.chunks_exact(8).enumerate() {
-            limbs[index] = u64::from_le_bytes(chunk.try_into().expect("eight bytes"));
+        for (index, &chunk) in bytes.as_chunks::<8>().0.iter().enumerate() {
+            limbs[index] = u64::from_le_bytes(chunk);
         }
         limbs
     };
@@ -603,8 +603,8 @@ fn decode_value(array: &ArrayRef, index: usize, ty: &DataType, depth: usize) -> 
                 .expect("decimal256 array");
             let bytes = values.value(index).to_le_bytes();
             let mut limbs = [0_u64; 4];
-            for (limb, chunk) in limbs.iter_mut().zip(bytes.chunks_exact(8)) {
-                *limb = u64::from_le_bytes(chunk.try_into().expect("eight bytes"));
+            for (limb, &chunk) in limbs.iter_mut().zip(bytes.as_chunks::<8>().0) {
+                *limb = u64::from_le_bytes(chunk);
             }
             Ok(Value::Int256(Box::new(I256(limbs))))
         }
@@ -763,7 +763,7 @@ fn decode_value(array: &ArrayRef, index: usize, ty: &DataType, depth: usize) -> 
                         if child.is_null(index) {
                             Ok(Value::Null)
                         } else {
-                            decode_value(child, index, &ty, depth + 1)
+                            decode_value(child, index, ty, depth + 1)
                         }
                     })
                     .collect::<Result<_>>()?,

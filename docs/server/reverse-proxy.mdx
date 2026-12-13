@@ -1,0 +1,92 @@
+---
+title: "HTTPS Reverse Proxy"
+description: "Expose CoordinatorDB's HTTP SQL API and Playground safely behind nginx or Caddy."
+language: en
+navigation:
+  label: "Reverse Proxy"
+---
+
+# HTTPS Reverse Proxy
+
+CoordinatorDB's HTTP listener binds only to loopback addresses (`127.0.0.1`, `::1`, or `localhost`). It refuses non-loopback addresses at startup so plaintext HTTP and credentials are never exposed to the network by mistake.
+
+To access HTTP SQL or Playground remotely, terminate HTTPS in a reverse proxy (such as nginx or Caddy) on the same host and forward traffic to `http://127.0.0.1:24702`.
+
+## Before You Expose HTTP
+
+1. **Enable authentication**: configure `<security><users_file>` in `config.xml` first. Without `users.xml`, loopback requests run as anonymous `default` with full privileges.
+2. **Disable proxy buffering**: turn off request and response buffering so streaming `SELECT` downloads and large `INSERT` uploads do not stall or fill proxy disk.
+3. **Allow WebSockets (if using Playground)**: Playground connects each tab over WebSocket on `/play/session/<id>/terminal`.
+
+## Example nginx Configuration
+
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name db.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/db.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/db.example.com/privkey.pem;
+
+    client_max_body_size 1g;
+    proxy_buffering off;
+    proxy_request_buffering off;
+    proxy_http_version 1.1;
+    proxy_read_timeout 3600s;
+
+    location ~ ^/play/session/[^/]+/terminal$ {
+        proxy_pass http://127.0.0.1:24702;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+    }
+
+    location / {
+        proxy_pass http://127.0.0.1:24702;
+    }
+}
+```
+
+## Verifying the Proxy
+
+Check health without credentials:
+
+```bash
+curl -s https://db.example.com/ping
+```
+
+Run an authenticated query over HTTPS:
+
+```bash
+curl -s -u alice:secret 'https://db.example.com/?query=SELECT+1'
+```
+
+## Optional Settings and Notes
+
+<AccordionGroup>
+  <Accordion title="SQL Only (Disable Playground)" id="disable-playground">
+    If you want to expose only the SQL API and `/ping` without `/play`, turn Playground off in `config.xml`:
+
+    ```xml
+    <coordinator>
+      <http>
+        <playground>
+          <enabled>false</enabled>
+        </playground>
+      </http>
+      <security>
+        <users_file>users.xml</users_file>
+      </security>
+    </coordinator>
+    ```
+  </Accordion>
+
+  <Accordion title="CORS, Headers, and Client IP Logging" id="cors-and-logging">
+    - The SQL endpoint (`/`) sends `Access-Control-Allow-Origin: *` by default. Override or strip CORS headers in your reverse proxy if you want to restrict browser origins.
+    - Because traffic comes from localhost, CoordinatorDB logs `127.0.0.1` as the socket peer. Keep reverse-proxy access logs if you need real client IP addresses.
+  </Accordion>
+</AccordionGroup>
+
+## See Also
+
+- [Server Setup](./setup.mdx)
+- [Security](../operations/security/overview.mdx)

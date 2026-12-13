@@ -4,6 +4,7 @@
  */
 
 use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -13,10 +14,11 @@ use coordinator_sql::{ChangeCommand, TtlAction, format_change_command, format_ex
 use coordinator_storage::{
     ColumnSizes, EngineState, MaintenanceBudget, MaintenanceTask, MutationBody, MutationInfo,
     NewMutation, OnReadCounts, OnReadKind, OwnedVectorScan, PartInfo, PartSizes, PendingMutation,
-    ReadCtx, ScanCursor, ScanMorsels, ScanRequest, StorageTable, TtlPartInfo, TtlRangeInfo,
-    WriteCtx,
+    ReadCtx, RowLocator, RowUpdate, ScanCursor, ScanMorsels, ScanRequest, StorageTable,
+    TtlPartInfo, TtlRangeInfo, WriteCtx,
 };
-use coordinator_types::{DataType, Error, Result, Row};
+use coordinator_types::{DataType, Error, ErrorCode, Result, Row, Value};
+use roaring::RoaringTreemap;
 
 use crate::background::{self, MutationRun, merged_name, run_mutation};
 use crate::bad_definition;
@@ -70,6 +72,10 @@ pub struct MergeColumnsTable {
     listed: RefCell<Option<(crate::parts::PartList, Vec<OutdatedPart>)>>,
     /** What the statement has written, from its first write on. */
     write: RefCell<Option<TableWrite>>,
+    /** Row-addressed deletes staged by the running statement. */
+    row_deletes: RefCell<Vec<RowLocator>>,
+    /** Row-addressed updates staged by the running statement. */
+    row_updates: RefCell<Vec<RowUpdate>>,
     tx: Rc<MergeColumnsTxState>,
     observer: Option<Arc<dyn Observer>>,
 }
@@ -203,6 +209,8 @@ impl MergeColumnsTable {
             snapshot: RefCell::new(None),
             listed: RefCell::new(None),
             write: RefCell::new(None),
+            row_deletes: RefCell::new(Vec::new()),
+            row_updates: RefCell::new(Vec::new()),
             tx,
             observer,
         })
@@ -303,6 +311,433 @@ impl MergeColumnsTable {
         let mut write = self.write.borrow_mut();
         let write = write.get_or_insert_with(|| TableWrite::new(&writer));
         write.push(&writer, files, &self.set, row)
+    }
+
+    /**
+     * Partition staged row-addressed deletes and updates into per-part delete masks, sparse
+     * column patches (for non-key columns physically present with matching type), and
+     * reinserted rows (atomic delete + append when a key or unstored column changes).
+     */
+    #[allow(clippy::type_complexity)]
+    fn build_row_deltas(
+        &self,
+        files: &dyn FileStore,
+        deletes: &[RowLocator],
+        updates: &[RowUpdate],
+    ) -> Result<(
+        Vec<(
+            PartName,
+            RoaringTreemap,
+            crate::patch::Patch,
+            Vec<usize>,
+            RoaringTreemap,
+        )>,
+        Vec<Row>,
+    )> {
+        let snapshot = self.snapshot(files)?;
+        let source = PartSource::with_overlay(files, self.id(), snapshot.overlay.clone());
+
+        let mut per_part_deletes: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
+        for loc in deletes {
+            per_part_deletes
+                .entry(loc.container as usize)
+                .or_default()
+                .push(loc.row);
+        }
+        let mut per_part_updates: BTreeMap<usize, Vec<&RowUpdate>> = BTreeMap::new();
+        for upd in updates {
+            per_part_updates
+                .entry(upd.locator.container as usize)
+                .or_default()
+                .push(upd);
+        }
+        let touched: std::collections::BTreeSet<usize> = per_part_deletes
+            .keys()
+            .chain(per_part_updates.keys())
+            .copied()
+            .collect();
+
+        let mut per_part = Vec::with_capacity(touched.len());
+        let mut reinserted = Vec::new();
+
+        for part_idx in touched {
+            let Some(part) = snapshot.parts.get(part_idx) else {
+                return Err(Error::internal(format!(
+                    "row locator part index {part_idx} out of range for snapshot of {} parts",
+                    snapshot.parts.len()
+                )));
+            };
+            let reader = source.open(part.name, &self.shape.def, &self.shape.key)?;
+            let meta = reader.meta();
+            let old_mask = source.mask(part)?;
+            let mut del_rows = RoaringTreemap::new();
+
+            if let Some(rows) = per_part_deletes.get(&part_idx) {
+                for &r in rows {
+                    if r >= part.rows {
+                        return Err(Error::internal(format!(
+                            "row locator {part_idx}:{r} out of bounds for part of {} rows",
+                            part.rows
+                        )));
+                    }
+                    if old_mask.as_ref().is_none_or(|m| !m.contains(r)) {
+                        del_rows.insert(r);
+                    }
+                }
+            }
+
+            let mut col_patches: HashMap<String, (DataType, BTreeMap<u64, Value>)> = HashMap::new();
+            let mut touched_cols = Vec::new();
+            let mut touched_granules = RoaringTreemap::new();
+
+            if let Some(part_updates) = per_part_updates.get(&part_idx) {
+                let dv = crate::columns::data_version(part.name);
+                for upd in part_updates {
+                    let r = upd.locator.row;
+                    if r >= part.rows {
+                        return Err(Error::internal(format!(
+                            "row locator {part_idx}:{r} out of bounds for part of {} rows",
+                            part.rows
+                        )));
+                    }
+                    if del_rows.contains(r) || old_mask.as_ref().is_some_and(|m| m.contains(r)) {
+                        continue;
+                    }
+                    // Determine whether every updated stored column can be patched in-place.
+                    let mut patchable = true;
+                    let mut mapped_stored: Vec<(usize, String, DataType)> = Vec::new();
+                    for &pos in &upd.updated_columns {
+                        let col = &self.shape.def.columns[pos];
+                        if col.is_virtual_generated() {
+                            continue;
+                        }
+                        if self.shape.key.columns.contains(&pos) {
+                            patchable = false;
+                            break;
+                        }
+                        match crate::columns::locate(
+                            meta,
+                            &col.name,
+                            &snapshot.schema.pending,
+                            dv,
+                            u64::MAX,
+                            pos,
+                        ) {
+                            Some(stored_idx) if meta.columns[stored_idx].ty == col.data_type => {
+                                mapped_stored.push((
+                                    pos,
+                                    meta.columns[stored_idx].name.clone(),
+                                    col.data_type.clone(),
+                                ));
+                            }
+                            _ => {
+                                patchable = false;
+                                break;
+                            }
+                        }
+                    }
+
+                    if patchable {
+                        let granule = meta.layout().granule(r);
+                        for (pos, stored_name, ty) in mapped_stored {
+                            col_patches
+                                .entry(stored_name)
+                                .or_insert_with(|| (ty, BTreeMap::new()))
+                                .1
+                                .insert(r, upd.new_row[pos].clone());
+                            touched_cols.push(pos);
+                        }
+                        touched_granules.insert(granule);
+                    } else {
+                        // Sorting-key or unstored column changed: atomic delete + append.
+                        del_rows.insert(r);
+                        reinserted.push(upd.new_row.clone());
+                    }
+                }
+            }
+
+            let mut patch = crate::patch::Patch::default();
+            for (name, (ty, rows_map)) in col_patches {
+                let pcol = patch.column_mut(&name, &ty);
+                pcol.rows.extend(rows_map);
+            }
+            patch.normalize();
+            touched_cols.sort_unstable();
+            touched_cols.dedup();
+
+            if !del_rows.is_empty() || !patch.is_empty() {
+                del_rows.optimize();
+                per_part.push((part.name, del_rows, patch, touched_cols, touched_granules));
+            }
+        }
+
+        Ok((per_part, reinserted))
+    }
+
+    /**
+     * Atomically publish autocommit row-addressed deletes, sparse patches, and newly appended
+     * parts under `PartSet::commit`, using `PendingInsert` for crash safety and emitting
+     * replication events.
+     */
+    #[allow(clippy::type_complexity)]
+    fn publish_row_deltas(
+        &self,
+        files: &dyn FileStore,
+        per_part: Vec<(
+            PartName,
+            RoaringTreemap,
+            crate::patch::Patch,
+            Vec<usize>,
+            RoaringTreemap,
+        )>,
+        extra_parts: Vec<NewPart>,
+    ) -> Result<()> {
+        if per_part.is_empty() && extra_parts.is_empty() {
+            return Ok(());
+        }
+        let table_id = self.id();
+        let sync = self.settings.borrow().sync_on_insert;
+        let sync_dir = self.settings.borrow().sync_on_rename;
+        let expected_rev = self.shape.def.storage.metadata_revision;
+        let cleanup_temps = |dirs: &[String]| {
+            for tmp in dirs {
+                let _ = files.remove_dir(&part_dir(table_id, tmp));
+            }
+        };
+        let mut temp_dirs: Vec<String> = extra_parts.iter().map(|p| p.tmp_dir.clone()).collect();
+
+        let _commit = self.set.commit();
+
+        // 1. Validate snapshot consistency and row-level FCW against active parts.
+        let mut mutated_specs = Vec::with_capacity(per_part.len());
+        let validate_res = self.set.inspect_for_tx_commit(files, |inspect| {
+            if inspect.gone {
+                return Err(Error::new(
+                    ErrorCode::TransactionConflict,
+                    format!("table {} was dropped concurrently", self.shape.def.name),
+                ));
+            }
+            if inspect
+                .shape
+                .is_some_and(|s| s.def.storage.metadata_revision != expected_rev)
+            {
+                return Err(Error::new(
+                    ErrorCode::ConcurrentDdl,
+                    format!(
+                        "table {} schema changed concurrently; retry statement",
+                        self.shape.def.name
+                    ),
+                ));
+            }
+            for (base_name, del_rows, patch, touched_cols, touched_granules) in per_part {
+                let lineage_key = (base_name.min_block, base_name.max_block, base_name.level);
+                let Some(cur) = inspect.active.iter().find(|p| {
+                    p.name.min_block == base_name.min_block
+                        && p.name.max_block == base_name.max_block
+                        && p.name.level == base_name.level
+                        && p.name.mutation >= base_name.mutation
+                }) else {
+                    return Err(Error::new(
+                        ErrorCode::TransactionConflict,
+                        format!(
+                            "Part {base_name} of table {} was merged or replaced concurrently",
+                            self.shape.def.name
+                        ),
+                    ));
+                };
+                let mut my_rows = del_rows.clone();
+                for col in &patch.columns {
+                    for &(row, _) in &col.rows {
+                        my_rows.insert(row);
+                    }
+                }
+                if inspect
+                    .mutations
+                    .range(crate::columns::data_version(cur.name) + 1..)
+                    .any(|(_, m)| !m.done && m.committed)
+                {
+                    return Err(Error::new(
+                        ErrorCode::TransactionConflict,
+                        format!(
+                            "Concurrent pending mutation conflicted with DML on table {}",
+                            self.shape.def.name
+                        ),
+                    ));
+                }
+                if cur.name.mutation > base_name.mutation {
+                    let Some(events) = inspect.lineage_log.get(&lineage_key) else {
+                        return Err(Error::new(
+                            ErrorCode::TransactionConflict,
+                            format!(
+                                "Part {base_name} of table {} was modified concurrently",
+                                self.shape.def.name
+                            ),
+                        ));
+                    };
+                    for ev in events {
+                        match ev {
+                            crate::parts::LineageEvent::FullRewrite { mutation }
+                                if *mutation > base_name.mutation =>
+                            {
+                                return Err(Error::new(
+                                    ErrorCode::TransactionConflict,
+                                    format!(
+                                        "Concurrent mutation conflicted with DML on table {}",
+                                        self.shape.def.name
+                                    ),
+                                ));
+                            }
+                            crate::parts::LineageEvent::Lightweight {
+                                mutation,
+                                modified_rows,
+                            } if *mutation > base_name.mutation
+                                && !modified_rows.is_disjoint(&my_rows) =>
+                            {
+                                return Err(Error::new(
+                                    ErrorCode::TransactionConflict,
+                                    format!(
+                                        "Concurrent write modified the same row in table {}",
+                                        self.shape.def.name
+                                    ),
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                mutated_specs.push((
+                    cur.name,
+                    del_rows,
+                    patch,
+                    touched_cols,
+                    touched_granules,
+                    my_rows,
+                ));
+            }
+            Ok(())
+        });
+        if let Err(err) = validate_res {
+            cleanup_temps(&temp_dirs);
+            return Err(err);
+        }
+
+        // 2. Reserve block/mutation numbers and materialize updated parts.
+        let num_alloc = (mutated_specs.len() + extra_parts.len()) as u64;
+        let mut next_num = self.set.reserve_blocks(num_alloc);
+        let mut staged: Vec<(String, PartName)> = Vec::with_capacity(num_alloc as usize);
+        let mut added_entries: Vec<PartEntry> = Vec::with_capacity(num_alloc as usize);
+        let mut replaced_names: Vec<PartName> = Vec::with_capacity(mutated_specs.len());
+        let mut lineage_events: Vec<((u64, u64, u32), crate::parts::LineageEvent)> =
+            Vec::with_capacity(mutated_specs.len());
+
+        for (cur_name, del_rows, patch, touched_cols, touched_granules, my_rows) in mutated_specs {
+            let mut_ver = next_num;
+            next_num += 1;
+            let final_name = PartName {
+                mutation: mut_ver,
+                ..cur_name
+            };
+            // Prefix `tmp_insert_all_` ensures full compatibility with `PendingInsert` recovery.
+            let tmp_dir = PartName::tmp_insert(next_tmp());
+            let old_dir = part_dir(table_id, &cur_name.to_string());
+            let mask_opt = (!del_rows.is_empty()).then_some(&del_rows);
+            let patch_opt = (!patch.is_empty()).then_some(&patch);
+            let entry = match crate::mutate::materialize_tx_part(
+                files,
+                &self.shape.def,
+                table_id,
+                &old_dir,
+                &tmp_dir,
+                final_name,
+                mask_opt,
+                patch_opt,
+                &touched_cols,
+                &touched_granules,
+                sync,
+            ) {
+                Ok(entry) => entry,
+                Err(err) => {
+                    temp_dirs.push(tmp_dir);
+                    cleanup_temps(&temp_dirs);
+                    return Err(err);
+                }
+            };
+            temp_dirs.push(tmp_dir.clone());
+            staged.push((tmp_dir, final_name));
+            added_entries.push(entry);
+            replaced_names.push(cur_name);
+            lineage_events.push((
+                (cur_name.min_block, cur_name.max_block, cur_name.level),
+                crate::parts::LineageEvent::Lightweight {
+                    mutation: mut_ver,
+                    modified_rows: my_rows,
+                },
+            ));
+        }
+
+        for extra in extra_parts {
+            let block_num = next_num;
+            next_num += 1;
+            let final_name = PartName::new_block(block_num);
+            let mut entry = extra.entry;
+            entry.name = final_name;
+            staged.push((extra.tmp_dir, final_name));
+            added_entries.push(entry);
+        }
+
+        let repl_parts: Vec<_> = added_entries
+            .iter()
+            .map(|e| crate::replication::part_ref(e.name))
+            .collect();
+        let replace_range = replaced_names
+            .iter()
+            .map(|p| p.min_block)
+            .min()
+            .zip(replaced_names.iter().map(|p| p.max_block).max());
+
+        // 3. Publish on disk atomically (single rename or `PendingInsert` intent).
+        if staged.len() == 1 {
+            let (tmp, final_name) = staged.remove(0);
+            if let Err(err) = files.rename_dir(
+                &part_dir(table_id, &tmp),
+                &part_dir(table_id, &final_name.to_string()),
+            ) {
+                let _ = files.remove_dir(&part_dir(table_id, &tmp));
+                return Err(err);
+            }
+            let synced = if sync_dir {
+                files.sync_dir(&crate::part::table_dir(table_id))
+            } else {
+                Ok(())
+            };
+            self.set
+                .swap_autocommit_dml(files, added_entries, &replaced_names, lineage_events);
+            synced?;
+        } else {
+            let serial = next_tmp();
+            let pending = match crate::insert_intent::PendingInsert::write(
+                files, table_id, serial, &staged, sync, sync_dir,
+            ) {
+                Ok(p) => p,
+                Err(err) => {
+                    cleanup_temps(&temp_dirs);
+                    return Err(err);
+                }
+            };
+            let committed = pending.commit(files, sync_dir, || {})?;
+            self.set
+                .swap_autocommit_dml(files, added_entries, &replaced_names, lineage_events);
+            let sync_err = committed.finish(files);
+            if let Some(err) = sync_err {
+                return Err(err);
+            }
+        }
+
+        if !repl_parts.is_empty() {
+            let _ = coordinator_replication::ReplicationHookSlot::of(files)
+                .emit_mergecolumns_parts(table_id, repl_parts, replace_range);
+        }
+        Ok(())
     }
 
     /**
@@ -755,6 +1190,9 @@ impl StorageTable for MergeColumnsTable {
             req.prewhere,
             &parts,
         );
+        if req.include_row_locator {
+            cursor.enable_row_locator(&snapshot.parts);
+        }
         cursor.use_projections(req.projection_ranges)?;
         cursor.use_probe_read_ahead(req.probe_read_ahead);
         Ok(Box::new(cursor))
@@ -854,6 +1292,9 @@ impl StorageTable for MergeColumnsTable {
         retain: usize,
         early_stop: bool,
     ) -> Result<Option<Arc<dyn coordinator_storage::RankedScan>>> {
+        if req.include_row_locator {
+            return Ok(None);
+        }
         let snapshot = self.snapshot(ctx.files())?;
         if !snapshot.schema.pending.is_empty() {
             return Ok(None);
@@ -900,7 +1341,7 @@ impl StorageTable for MergeColumnsTable {
         req: &ScanRequest<'_>,
         morsel_rows: u64,
     ) -> Result<Option<Arc<dyn ScanMorsels>>> {
-        if req.qbit.is_some() || req.text.is_some() {
+        if req.qbit.is_some() || req.text.is_some() || req.include_row_locator {
             return Ok(None);
         }
         let mut snapshot = self.snapshot(ctx.files())?;
@@ -1668,10 +2109,33 @@ impl StorageTable for MergeColumnsTable {
      * failures remove every temporary part of the statement.
      */
     fn finish_statement(&self, ctx: &mut WriteCtx<'_>) -> Result<()> {
+        let deletes: Vec<RowLocator> = self.row_deletes.borrow_mut().drain(..).collect();
+        let updates: Vec<RowUpdate> = self.row_updates.borrow_mut().drain(..).collect();
         let taken = self.write.borrow_mut().take();
-        let result = match taken {
-            Some(mut write) => write.finish(&self.writer(), ctx.files(), &self.set),
-            None => Ok(()),
+        let result = if !deletes.is_empty() || !updates.is_empty() {
+            (|| -> Result<()> {
+                let (per_part, reinserted) =
+                    self.build_row_deltas(ctx.files(), &deletes, &updates)?;
+                let w = self.writer();
+                let mut write_opt = taken;
+                for row in reinserted {
+                    let tw = write_opt.get_or_insert_with(|| TableWrite::new(&w));
+                    if let Err(err) = tw.push(&w, ctx.files(), &self.set, row) {
+                        tw.abort(&w, ctx.files());
+                        return Err(err);
+                    }
+                }
+                let extra_parts = match write_opt {
+                    Some(mut tw) => tw.finish_staged(&w, ctx.files())?,
+                    None => Vec::new(),
+                };
+                self.publish_row_deltas(ctx.files(), per_part, extra_parts)
+            })()
+        } else {
+            match taken {
+                Some(mut write) => write.finish(&self.writer(), ctx.files(), &self.set),
+                None => Ok(()),
+            }
         };
         *self.snapshot.borrow_mut() = None;
         result
@@ -1679,6 +2143,8 @@ impl StorageTable for MergeColumnsTable {
 
     /** The statement failed: drop its buffer and every part not yet published. */
     fn rolled_back(&self, ctx: ReadCtx<'_>) {
+        self.row_deletes.borrow_mut().clear();
+        self.row_updates.borrow_mut().clear();
         if let Some(mut write) = self.write.borrow_mut().take() {
             write.abort(&self.writer(), ctx.files());
         }
@@ -1686,21 +2152,69 @@ impl StorageTable for MergeColumnsTable {
     }
 
     /**
-     * Stage one statement's buffered `INSERT` writes into the active transaction without
-     * publishing them to concurrent sessions.
+     * Stage one statement's buffered `INSERT` and row-addressed DML into the active transaction
+     * without publishing them to concurrent sessions.
      */
     fn stage_statement(&self, ctx: &mut WriteCtx<'_>) -> Result<()> {
+        let deletes: Vec<RowLocator> = self.row_deletes.borrow_mut().drain(..).collect();
+        let updates: Vec<RowUpdate> = self.row_updates.borrow_mut().drain(..).collect();
         let taken = self.write.borrow_mut().take();
-        let result = match taken {
-            Some(mut write) => {
-                let new_parts = write.finish_staged(&self.writer(), ctx.files())?;
+        let result = if !deletes.is_empty() || !updates.is_empty() {
+            (|| -> Result<()> {
+                let (per_part, reinserted) =
+                    self.build_row_deltas(ctx.files(), &deletes, &updates)?;
+                let w = self.writer();
+                let mut write_opt = taken;
+                for row in reinserted {
+                    let tw = write_opt.get_or_insert_with(|| TableWrite::new(&w));
+                    if let Err(err) = tw.push(&w, ctx.files(), &self.set, row) {
+                        tw.abort(&w, ctx.files());
+                        return Err(err);
+                    }
+                }
+                let extra_parts = match write_opt {
+                    Some(mut tw) => tw.finish_staged(&w, ctx.files())?,
+                    None => Vec::new(),
+                };
                 self.tx
-                    .stage_insert_parts(ctx.files(), &self.shape, &self.set, new_parts)
+                    .stage_row_deltas(ctx.files(), &self.shape, &self.set, per_part, extra_parts)
+            })()
+        } else {
+            match taken {
+                Some(mut write) => {
+                    let new_parts = write.finish_staged(&self.writer(), ctx.files())?;
+                    self.tx
+                        .stage_insert_parts(ctx.files(), &self.shape, &self.set, new_parts)
+                }
+                None => Ok(()),
             }
-            None => Ok(()),
         };
         *self.snapshot.borrow_mut() = None;
         result
+    }
+
+    /** Stage row-addressed deletions for the running statement. */
+    fn stage_row_deletes(&self, ctx: ReadCtx<'_>, locators: &[RowLocator]) -> Result<()> {
+        let _ = ctx;
+        self.row_deletes.borrow_mut().extend_from_slice(locators);
+        Ok(())
+    }
+
+    /** Stage row-addressed updates (sparse patch or atomic delete + append) for the running statement. */
+    fn stage_row_updates(&self, ctx: ReadCtx<'_>, updates: &[RowUpdate]) -> Result<()> {
+        let _ = ctx;
+        for upd in updates {
+            if upd.new_row.len() != self.shape.def.columns.len() {
+                return Err(Error::internal(format!(
+                    "row update width {} differs from table {} ({} columns)",
+                    upd.new_row.len(),
+                    self.shape.def.name,
+                    self.shape.def.columns.len()
+                )));
+            }
+        }
+        self.row_updates.borrow_mut().extend_from_slice(updates);
+        Ok(())
     }
 
     /** Synchronously stage `UPDATE` or `DELETE` into the active transaction's overlay. */

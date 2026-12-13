@@ -485,6 +485,7 @@ struct Planned<'m> {
  *
  * See [`mutate_part`]; `CANNOT_PARSE_TEXT` and the like from a value that does not convert.
  */
+#[allow(clippy::too_many_arguments)]
 fn mutate_columns(
     w: &TableWriter<'_>,
     source: &PartSource<'_>,

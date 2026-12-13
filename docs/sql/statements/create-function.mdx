@@ -1,98 +1,119 @@
 ---
 title: "CREATE FUNCTION Statement"
-description: "Create or replace a persistent server-wide scalar SQL user-defined function using lambda syntax."
+description: "Define persistent or session-temporary SQL scalar functions, table-valued functions (UDTFs), and aggregate functions (UDAFs)."
 language: en
 navigation:
-  group: "SQL Statements"
-  order: 76
   label: "CREATE FUNCTION"
-related:
-  - ./drop.mdx
-  - ./show.mdx
-  - ./exists.mdx
-  - ../functions/index.mdx
-  - ../functions/lambda.mdx
-  - ../system-tables/sql-functions.mdx
 ---
 
 # CREATE FUNCTION Statement
 
-The `CREATE FUNCTION` statement defines a persistent, server-wide scalar SQL user-defined function using lambda syntax. Calls to a user-defined function are bound inline during query planning into standard expression IR, so they execute over column blocks with full constant folding, index pruning, and zero per-row interpreter overhead.
+`CREATE FUNCTION` registers a SQL user-defined function in the catalog (persistent across restarts) or for the current session (`TEMPORARY`).
+
+CoordinatorDB supports three SQL function kinds — all executed natively inside the query engine without external runtimes:
+
+1. **Scalar lambda functions (UDF)** — pure SQL expressions parameterized by positional arguments.
+2. **Table-valued functions (UDTF)** — parameterized `SELECT` queries returning a typed table (`RETURNS TABLE (...)`) with full predicate pushdown, column pruning, and `LATERAL` support.
+3. **Aggregate functions (UDAF)** — custom folds over typed accumulator states (`INIT`, `STEP`, `MERGE`, `FINALIZE`) supporting `GROUP BY`, `FILTER`, `DISTINCT`, `ORDER BY`, `GROUPING SETS`, `ROLLUP`, `WITH TOTALS`, window `OVER (...)`, parallel execution, and external spill.
 
 ## Examples
 
-Create a function over arrays using a nested lambda:
+### Scalar UDF (persistent and temporary)
 
 ```sql
-CREATE FUNCTION double_array AS (arr) -> array_map(x -> x * 2, arr);
-
-SELECT double_array([1, 2, 3]);
-```
-
-::: sql-output
-| double_array([1, 2, 3]) |
-| --- |
-| `[2,4,6]` |
-:::
-
-Create zero-argument, multi-argument, and composed functions:
-
-```sql
-CREATE FUNCTION default_vat AS () -> 20;
 CREATE FUNCTION price_with_tax AS (price, tax) -> round(price * (1 + tax / 100.0), 2);
-CREATE FUNCTION clean_text AS (s) -> lower(trim(s));
-CREATE FUNCTION clean_words AS (s) ->
-    array_filter(w -> length(w) > 0, split_by_char(' ', clean_text(s)));
+SELECT price_with_tax(100, 20);
 
-SELECT
-    price_with_tax(100, default_vat()) AS gross,
-    clean_words('  Hello   World  ') AS words;
+CREATE OR REPLACE TEMPORARY FUNCTION price_with_tax AS (price, tax) -> price * (1 + tax / 100.0);
+DROP TEMPORARY FUNCTION price_with_tax;
 ```
 
-::: sql-output
-| gross | words |
-| ---: | --- |
-| 120 | `['hello','world']` |
-:::
-
-Update an existing function with `CREATE OR REPLACE FUNCTION`, or keep an existing definition with `IF NOT EXISTS`:
+### SQL Table-Valued Function (UDTF)
 
 ```sql
-CREATE FUNCTION IF NOT EXISTS size_label AS (x) -> if(x > 100, 'big', 'small');
-CREATE OR REPLACE FUNCTION double_array AS (arr) -> array_map(x -> x * 3, arr);
+CREATE TABLE sales (id Int64, region String, amount Int64)
+ENGINE = MergeColumns ORDER BY id;
+
+CREATE FUNCTION region_sales(r String, min_amt Int64)
+RETURNS TABLE (id Int64, amount Int64)
+AS $$
+  SELECT id, amount
+  FROM sales
+  WHERE region = r AND amount >= min_amt
+$$;
+
+-- Outer filters push down directly into the underlying MergeColumns scan.
+SELECT id, amount FROM region_sales('US', 100) WHERE id = 4;
+
+-- Correlated LATERAL invocation.
+SELECT q.region, s.id, s.amount
+FROM quotas AS q
+JOIN LATERAL region_sales(q.region, q.min_amt) AS s ON true;
+```
+
+### SQL Aggregate Function (UDAF)
+
+Direct-expression form (`state`, `state1`/`state2`, and declared parameter names):
+
+```sql
+CREATE FUNCTION my_sum(x Int64)
+RETURNS Int64
+AGGREGATE (
+  INIT = 0,
+  STEP = state + x,
+  MERGE = state1 + state2,
+  FINALIZE = state
+);
+
+SELECT grp, my_sum(val) FROM metrics GROUP BY grp;
+```
+
+Lambda form with composite `Tuple` state (for example, weighted average):
+
+```sql
+CREATE FUNCTION weighted_avg(v Float64, weight Float64)
+RETURNS Float64
+AGGREGATE (
+  INIT = (0.0, 0.0),
+  STEP = (acc, x, wt) -> (acc.1 + x * wt, acc.2 + wt),
+  MERGE = (a, b) -> (a.1 + b.1, a.2 + b.2),
+  FINALIZE = (acc) -> if(acc.2 = 0.0, 0.0, acc.1 / acc.2)
+);
+
+SELECT weighted_avg(val, w) FILTER (WHERE w > 0) FROM metrics;
 ```
 
 ## Syntax
 
 ```sql
-CREATE [OR REPLACE] FUNCTION [IF NOT EXISTS] name
-AS (param1 [, param2, ...]) -> expression
+-- Scalar lambda UDF
+CREATE [OR REPLACE] [TEMPORARY] FUNCTION [IF NOT EXISTS] name
+AS (param1, param2, ...) -> expr;
+
+-- SQL UDTF (table-valued function)
+CREATE [OR REPLACE] [TEMPORARY] FUNCTION [IF NOT EXISTS] name(param1 Type1, ...)
+RETURNS TABLE (col1 Type1, col2 Type2, ...)
+AS $$ SELECT ... $$;
+
+-- SQL UDAF (user-defined aggregate function)
+CREATE [OR REPLACE] [TEMPORARY] FUNCTION [IF NOT EXISTS] name(param1 Type1, ...)
+RETURNS ReturnType
+AGGREGATE (
+  INIT = init_expr,
+  STEP = step_expr,
+  MERGE = merge_expr
+  [, FINALIZE = finalize_expr]
+);
 ```
 
-Single-parameter functions may omit parentheses around the parameter name (`AS x -> x * 2`). Zero-parameter functions use empty parentheses (`AS () -> 20`).
+## Notes
 
-| Clause | Description |
-|---|---|
-| `OR REPLACE` | Replaces an existing user-defined function atomically. Cannot be combined with `IF NOT EXISTS` and cannot change parameter count while another user-defined function calls this function. |
-| `IF NOT EXISTS` | Succeeds silently if a user-defined function with the same name already exists. Colliding with a built-in function still fails with `OBJECT_ALREADY_EXISTS`. |
-| `name` | Global, unqualified, case-sensitive function name. Cannot be qualified with a database name or shadow any built-in function or aggregate combinator. |
-| `(param1, ...)` | Unique parameter names bound positionally when the function is called. Argument types are inferred at each call site. |
-| `expression` | Scalar SQL expression evaluated strictly against the declared parameters and any inner lambda parameters. |
-
-## Validation and scoping rules
-
-- **Global persistence:** Definitions are stored atomically in the catalog (`user_defined/<name>.sql` inside `system-head.cdb`) and are available from every database without a database qualifier. Functions load before tables on startup, so table `DEFAULT`, `ALIAS`, and `REALIZED` expressions can call user-defined functions across restarts.
-- **Case sensitivity:** User-defined function names are case-sensitive (`name_is_case_insensitive = 0` in `system.sql_functions`).
-- **No built-in shadowing:** Creating a function whose name collides with any built-in scalar, aggregate (including combinator suffixes such as `sumState`), window, table, or special-form function fails with `OBJECT_ALREADY_EXISTS`.
-- **Scalar body only:** Aggregates (`sum`, `count`), window clauses (`OVER (...)`), `DISTINCT`, `FILTER`, subqueries, and qualified column references are rejected in the function body (`FUNCTION_MISUSE` / `UNKNOWN_COLUMN`). Passing an aggregate as a *call argument* from a query (for example, `SELECT square(sum(x)) FROM t`) is supported and evaluates the aggregate once.
-- **No recursion:** Direct and indirect cycles (including cycles introduced through `CREATE OR REPLACE FUNCTION`) are rejected with `CIRCULAR_REFERENCE`.
-- **Lexical isolation:** Identifiers inside the body resolve strictly to declared parameters or enclosing lambda parameters; caller table columns cannot leak into the body, and inner lambdas safely capture outer function parameters without variable capture.
-- **Cluster replication:** In cluster deployments, `CREATE FUNCTION` and `DROP FUNCTION` are broadcast to all nodes.
-- `CREATE TEMPORARY FUNCTION` is not supported and returns `SYNTAX_ERROR`.
-
-## Inspecting and removing functions
-
-- Run `SHOW CREATE FUNCTION name` to display the canonical `CREATE FUNCTION` statement.
-- Run `EXISTS FUNCTION name` to check whether a user-defined function exists (`1` or `0`).
-- Query `system.sql_functions WHERE function_origin = 'SQLUserDefined'` to list all user-defined functions along with their `create_statement`.
-- Run `DROP FUNCTION [IF EXISTS] name` to remove a function. Dropping a function referenced by another user-defined function fails with `DEPENDENT_OBJECTS_EXIST`.
+- **Temporary functions**: `CREATE TEMPORARY FUNCTION` stores the definition in the session's temporary catalog. It shadows any persistent function with the same name for that session, participates in `BEGIN` / `ROLLBACK` / `SAVEPOINT`, and is automatically cleared when the session resets or disconnects.
+- **NULL handling in UDAFs**: when a UDAF parameter is declared non-`Nullable` (e.g., `x Int64`), `NULL` input rows are skipped before `STEP`, matching standard SQL aggregates. Declare the parameter `Nullable(T)` to observe and handle `NULL` values explicitly in `STEP`.
+- **State type inference**: `INIT` must be constant; narrow numeric literals (such as `0` or `(0.0, 0)`) automatically widen via fixpoint type inference to match the state types produced by `STEP` and `MERGE`.
+- **Introspection**:
+  - Scalar UDFs and SQL UDAFs appear in `system.sql_functions` with `function_origin = 'SQLUserDefined'` (UDAFs set `is_aggregate_or_window = 1`).
+  - SQL UDTFs appear in `system.source_functions` (`allowed_in_read_only_mode = 1`).
+  - Use `SHOW CREATE [TEMPORARY] FUNCTION name`, `EXISTS [TEMPORARY] FUNCTION name`, and `DROP [TEMPORARY] FUNCTION [IF EXISTS] name` to inspect and manage functions.
+- **Table qualification & isolation**: unqualified table references in a UDTF `SELECT` body are automatically qualified to the creation session's current database so calls work consistently across `USE` switches, restarts, and replication. Persistent functions cannot depend on session-local `TEMPORARY` tables, views, or functions.
+- **Validation**: function names are case-sensitive, cannot collide with built-in functions, and cannot form direct or indirect recursion cycles (`CIRCULAR_REFERENCE`).

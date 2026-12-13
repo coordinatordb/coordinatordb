@@ -1,0 +1,68 @@
+---
+title: "PREPARE and EXECUTE Statements"
+description: "Save a parameterized SQL statement once in your session and run it multiple times with EXECUTE."
+language: en
+navigation:
+  label: "PREPARE and EXECUTE"
+---
+
+# PREPARE and EXECUTE Statements
+
+`PREPARE` saves a SQL statement under a name for the current session so you can run it repeatedly with `EXECUTE` and different parameter values. Remove saved statements with `DEALLOCATE`.
+
+## Examples
+
+```sql
+CREATE TABLE products (
+    id Int64,
+    name String,
+    price Nullable(Int64)
+);
+
+PREPARE insert_product (Int64, String, Nullable(Int64)) AS
+    INSERT INTO products VALUES ($1, $2, $3);
+
+EXECUTE insert_product(1, 'Keyboard', 120);
+EXECUTE insert_product(2, 'Monitor', NULL);
+```
+
+Query with positional `?` placeholders:
+
+```sql
+PREPARE find_range AS
+    SELECT id, name, price
+    FROM products
+    WHERE id >= ? AND id <= ?
+    ORDER BY id;
+
+EXECUTE find_range(1, 2);
+```
+
+::: sql-output
+| id | name | price |
+| ---: | --- | ---: |
+| 1 | Keyboard | 120 |
+| 2 | Monitor | NULL |
+:::
+
+Remove one or all prepared statements:
+
+```sql
+DEALLOCATE insert_product;
+DEALLOCATE ALL;
+```
+
+## Syntax
+
+```sql
+PREPARE statement_name [(type1, type2, ...)] AS statement;
+EXECUTE statement_name [(arg1, arg2, ...)];
+DEALLOCATE [PREPARE] statement_name;
+DEALLOCATE [PREPARE] ALL;
+```
+
+## Notes
+
+- Prepared statements belong to the current connection and disappear when you disconnect.
+- Over stateless HTTP, stateful `PREPARE`/`EXECUTE` is not supported — pass named parameters with `param_<name>=<value>` instead. See [Bind Parameters](../query-syntax/parameters.mdx).
+- If a table's schema changes after `PREPARE`, CoordinatorDB recompiles the prepared statement automatically on the next `EXECUTE`.

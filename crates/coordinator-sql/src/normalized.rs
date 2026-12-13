@@ -31,7 +31,7 @@ pub fn normalized_query_hash_with_names(sql: &str, keep_names: bool) -> Result<u
     for token in tokens {
         if matches!(
             token.kind,
-            TokenKind::Number(_) | TokenKind::Str(_) | TokenKind::Blob(_)
+            TokenKind::Number(_) | TokenKind::Str(_) | TokenKind::Blob(_) | TokenKind::Param(_)
         ) {
             if literal_count == 0 {
                 hash.write(&[0]);
@@ -101,15 +101,23 @@ pub fn query_kind(statement: &Statement) -> &'static str {
         Statement::Truncate { .. } => "Truncate",
         Statement::Update(_) => "Update",
         Statement::Delete(_) => "Delete",
+        Statement::Merge(_) => "Merge",
         Statement::CreateDatabase(_)
         | Statement::CreateTable(_)
         | Statement::CreateIndex(_)
         | Statement::CreateView(_)
+        | Statement::CreateMaterializedView(_)
         | Statement::CreateDictionary(_)
-        | Statement::CreateFunction(_) => "Create",
+        | Statement::CreateFunction(_)
+        | Statement::CreateSequence(_)
+        | Statement::CreateTrigger(_)
+        | Statement::CreateProcedure(_) => "Create",
+        Statement::Call(_) => "Call",
+        Statement::Do(_) => "Do",
+        Statement::RefreshMaterializedView(_) => "Refresh",
         Statement::DropDatabase(_) | Statement::Drop(_) => "Drop",
         Statement::RenameTable { .. } => "Rename",
-        Statement::ChangeTable(_) => "Change",
+        Statement::ChangeTable(_) | Statement::ChangeSequence(_) => "Change",
         Statement::Optimize { .. } => "Optimize",
         Statement::System { .. } => "System",
         Statement::Set(_) => "Set",
@@ -126,6 +134,9 @@ pub fn query_kind(statement: &Statement) -> &'static str {
         Statement::RollbackToSavepoint(_) => "RollbackToSavepoint",
         Statement::ReleaseSavepoint(_) => "ReleaseSavepoint",
         Statement::SetTransaction { .. } => "SetTransaction",
+        Statement::Prepare { .. } => "Prepare",
+        Statement::Execute { .. } => "Execute",
+        Statement::Deallocate { .. } => "Deallocate",
     }
 }
 
@@ -210,6 +221,10 @@ mod tests {
             ("ROLLBACK TO SAVEPOINT sp1", "RollbackToSavepoint"),
             ("RELEASE SAVEPOINT sp1", "ReleaseSavepoint"),
             ("SET TRANSACTION READ ONLY", "SetTransaction"),
+            ("PREPARE q AS SELECT 1", "Prepare"),
+            ("EXECUTE q(1)", "Execute"),
+            ("DEALLOCATE q", "Deallocate"),
+            ("DEALLOCATE ALL", "Deallocate"),
         ] {
             let ast = crate::parse(sql).unwrap();
             assert_eq!(query_kind(&ast.statements[0]), kind, "{sql}");

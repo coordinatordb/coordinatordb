@@ -3,7 +3,7 @@ use coordinator_sql::{Expr, FrameBound, FunctionArgs, InRhs, OverClause, WindowF
 pub fn expr_references_column(expr: &Expr, col: &str) -> bool {
     match expr {
         Expr::Column { name, .. } => name.eq_ignore_ascii_case(col),
-        Expr::Literal(_) => false,
+        Expr::Literal(_) | Expr::Param(_) | Expr::Default => false,
         Expr::Unary { expr, .. } | Expr::Lambda { body: expr, .. } => {
             expr_references_column(expr, col)
         }
@@ -11,13 +11,20 @@ pub fn expr_references_column(expr: &Expr, col: &str) -> bool {
             expr_references_column(left, col) || expr_references_column(right, col)
         }
         Expr::Function {
-            args, filter, over, ..
+            args,
+            order_by,
+            filter,
+            over,
+            ..
         } => {
             let in_args = match args {
                 FunctionArgs::List(list) => list.iter().any(|e| expr_references_column(e, col)),
                 FunctionArgs::Star | FunctionArgs::Empty => false,
             };
             in_args
+                || order_by
+                    .iter()
+                    .any(|t| expr_references_column(&t.expr, col))
                 || filter.as_deref().is_some_and(|e| expr_references_column(e, col))
                 // `over` is walked for the same fail-closed reason as `filter`: a window
                 // function cannot *validly* appear in a CHECK / generated / partial-index
@@ -127,108 +134,6 @@ fn frame_references_column(frame: &WindowFrame, col: &str) -> bool {
     bound_refs(&frame.start) || frame.end.as_ref().is_some_and(bound_refs)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use coordinator_sql::{Statement, parse};
-
-    fn check_expr(sql: &str) -> Expr {
-        let ast = parse(&format!("SELECT {sql}")).unwrap();
-        let Statement::Select(select) = &ast.statements[0] else {
-            unreachable!()
-        };
-        let coordinator_sql::SelectBody::Select(coordinator_sql::SelectCore::Query {
-            columns, ..
-        }) = &select.body
-        else {
-            unreachable!()
-        };
-        let coordinator_sql::ResultColumn::Expr { expr, .. } = &columns[0] else {
-            unreachable!()
-        };
-        expr.clone()
-    }
-
-    #[test]
-    fn expr_ref_finds_column_in_varied_positions() {
-        assert!(expr_references_column(&check_expr("a > 0"), "a"));
-        assert!(expr_references_column(&check_expr("A > 0"), "a")); // case-insensitive
-        assert!(expr_references_column(&check_expr("length(a) > 1"), "a")); // function arg
-        assert!(expr_references_column(
-            &check_expr("a BETWEEN 1 AND 9"),
-            "a"
-        ));
-        assert!(expr_references_column(&check_expr("a IN (1, 2, 3)"), "a"));
-        assert!(expr_references_column(
-            &check_expr("CASE WHEN a THEN 1 ELSE 0 END"),
-            "a"
-        ));
-        assert!(expr_references_column(&check_expr("(a + 1) * 2 > 0"), "a"));
-        assert!(expr_references_column(
-            &check_expr("CAST(a AS INT) > 0"),
-            "a"
-        ));
-    }
-
-    #[test]
-    fn expr_ref_finds_column_through_unary_like_isnull_and_collate() {
-        // The Unary / Like / IsNull / NotNull / Collate arms (a valid CHECK can use any
-        // of these against the column) must each report the reference.
-        assert!(expr_references_column(&check_expr("NOT a"), "a")); // Unary
-        assert!(expr_references_column(&check_expr("a LIKE 'x%'"), "a")); // Like
-        assert!(expr_references_column(&check_expr("a IS NULL"), "a")); // IsNull
-        assert!(expr_references_column(&check_expr("a IS NOT NULL"), "a")); // NotNull
-    }
-
-    #[test]
-    fn expr_ref_finds_column_inside_a_window_over_clause() {
-        // A window function is not *valid* in a CHECK, but the walk is fail-closed: if a
-        // lenient parse yields one, a column hidden only in the OVER clause must still be
-        // seen so the drop is (conservatively) blocked.
-        assert!(expr_references_column(
-            &check_expr("count(*) OVER (ORDER BY a) > 0"),
-            "a"
-        ));
-        assert!(expr_references_column(
-            &check_expr("count(*) OVER (PARTITION BY a) > 0"),
-            "a"
-        ));
-        assert!(!expr_references_column(
-            &check_expr("count(*) OVER (ORDER BY x) > 0"),
-            "a"
-        ));
-    }
-
-    #[test]
-    fn expr_ref_ignores_unrelated_names_and_literals() {
-        assert!(!expr_references_column(&check_expr("b > 0"), "a"));
-        // A string literal that spells the column name is not a column reference.
-        assert!(!expr_references_column(&check_expr("b <> 'a'"), "a"));
-        assert!(!expr_references_column(&check_expr("1 + 2 > 0"), "a"));
-    }
-
-    #[test]
-    fn expr_ref_treats_any_subquery_as_a_reference_fail_closed() {
-        // A nested SELECT (scalar subquery / EXISTS / IN (SELECT …)) is not walked into;
-        // it is treated as a reference so a drop cannot slip through a constraint we
-        // cannot analyze (the fail-CLOSED rule). Each case below reports the
-        // reference PURELY via the subquery arm — the column appears nowhere else in the
-        // expression — so a regression back to `false` would flip every assertion.
-        assert!(expr_references_column(
-            &check_expr("1 > (SELECT max(z) FROM t)"),
-            "a"
-        )); // scalar subquery
-        assert!(expr_references_column(
-            &check_expr("EXISTS (SELECT 1 FROM t)"),
-            "a"
-        )); // EXISTS
-        assert!(expr_references_column(
-            &check_expr("1 IN (SELECT z FROM t)"),
-            "a"
-        )); // IN (SELECT)
-    }
-}
-
 /**
  * Rename free column references to `from` into `to` inside a table DDL expression
  * (`DEFAULT`, generated column, `CHECK`, `TTL`, or storage key).
@@ -277,11 +182,19 @@ fn rename_column_in_expr_with_params(
             scope.extend_from_slice(inner);
             rename_column_in_expr_with_params(body, owner, from, to, &scope);
         }
-        Expr::Function { args, filter, .. } => {
+        Expr::Function {
+            args,
+            order_by,
+            filter,
+            ..
+        } => {
             if let FunctionArgs::List(args) = args {
                 for arg in args {
                     rename_column_in_expr_with_params(arg, owner, from, to, parameters);
                 }
+            }
+            for term in order_by {
+                rename_column_in_expr_with_params(&mut term.expr, owner, from, to, parameters);
             }
             if let Some(filter) = filter {
                 rename_column_in_expr_with_params(filter, owner, from, to, parameters);
@@ -349,7 +262,11 @@ fn rename_column_in_expr_with_params(
                 rename_column_in_expr_with_params(item, owner, from, to, parameters);
             }
         }
-        Expr::Literal(_) | Expr::Subquery(_) | Expr::Exists { .. } => {}
+        Expr::Literal(_)
+        | Expr::Param(_)
+        | Expr::Default
+        | Expr::Subquery(_)
+        | Expr::Exists { .. } => {}
     }
 }
 
@@ -568,9 +485,17 @@ fn rewrite_references(
                 scope.extend_from_slice(inner);
                 rewrite_references(body, &scope, rewrite)?;
             }
-            Expr::Function { args, filter, .. } => {
+            Expr::Function {
+                args,
+                order_by,
+                filter,
+                ..
+            } => {
                 if let FunctionArgs::List(args) = args {
                     stack.extend(args.iter_mut());
+                }
+                for term in order_by {
+                    stack.push(&mut term.expr);
                 }
                 if let Some(filter) = filter {
                     stack.push(filter);
@@ -615,7 +540,11 @@ fn rewrite_references(
                 }
             }
             Expr::Parenthesized(items) | Expr::Array(items) => stack.extend(items.iter_mut()),
-            Expr::Literal(_) | Expr::Subquery(_) | Expr::Exists { .. } => {}
+            Expr::Literal(_)
+            | Expr::Param(_)
+            | Expr::Default
+            | Expr::Subquery(_)
+            | Expr::Exists { .. } => {}
         }
     }
     Ok(())
@@ -688,4 +617,106 @@ fn renamed_reference(
         };
     }
     Ok(Some(reference))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use coordinator_sql::{Statement, parse};
+
+    fn check_expr(sql: &str) -> Expr {
+        let ast = parse(&format!("SELECT {sql}")).unwrap();
+        let Statement::Select(select) = &ast.statements[0] else {
+            unreachable!()
+        };
+        let coordinator_sql::SelectBody::Select(coordinator_sql::SelectCore::Query {
+            columns, ..
+        }) = &select.body
+        else {
+            unreachable!()
+        };
+        let coordinator_sql::ResultColumn::Expr { expr, .. } = &columns[0] else {
+            unreachable!()
+        };
+        expr.clone()
+    }
+
+    #[test]
+    fn expr_ref_finds_column_in_varied_positions() {
+        assert!(expr_references_column(&check_expr("a > 0"), "a"));
+        assert!(expr_references_column(&check_expr("A > 0"), "a")); // case-insensitive
+        assert!(expr_references_column(&check_expr("length(a) > 1"), "a")); // function arg
+        assert!(expr_references_column(
+            &check_expr("a BETWEEN 1 AND 9"),
+            "a"
+        ));
+        assert!(expr_references_column(&check_expr("a IN (1, 2, 3)"), "a"));
+        assert!(expr_references_column(
+            &check_expr("CASE WHEN a THEN 1 ELSE 0 END"),
+            "a"
+        ));
+        assert!(expr_references_column(&check_expr("(a + 1) * 2 > 0"), "a"));
+        assert!(expr_references_column(
+            &check_expr("CAST(a AS INT) > 0"),
+            "a"
+        ));
+    }
+
+    #[test]
+    fn expr_ref_finds_column_through_unary_like_isnull_and_collate() {
+        // The Unary / Like / IsNull / NotNull / Collate arms (a valid CHECK can use any
+        // of these against the column) must each report the reference.
+        assert!(expr_references_column(&check_expr("NOT a"), "a")); // Unary
+        assert!(expr_references_column(&check_expr("a LIKE 'x%'"), "a")); // Like
+        assert!(expr_references_column(&check_expr("a IS NULL"), "a")); // IsNull
+        assert!(expr_references_column(&check_expr("a IS NOT NULL"), "a")); // NotNull
+    }
+
+    #[test]
+    fn expr_ref_finds_column_inside_a_window_over_clause() {
+        // A window function is not *valid* in a CHECK, but the walk is fail-closed: if a
+        // lenient parse yields one, a column hidden only in the OVER clause must still be
+        // seen so the drop is (conservatively) blocked.
+        assert!(expr_references_column(
+            &check_expr("count(*) OVER (ORDER BY a) > 0"),
+            "a"
+        ));
+        assert!(expr_references_column(
+            &check_expr("count(*) OVER (PARTITION BY a) > 0"),
+            "a"
+        ));
+        assert!(!expr_references_column(
+            &check_expr("count(*) OVER (ORDER BY x) > 0"),
+            "a"
+        ));
+    }
+
+    #[test]
+    fn expr_ref_ignores_unrelated_names_and_literals() {
+        assert!(!expr_references_column(&check_expr("b > 0"), "a"));
+        // A string literal that spells the column name is not a column reference.
+        assert!(!expr_references_column(&check_expr("b <> 'a'"), "a"));
+        assert!(!expr_references_column(&check_expr("1 + 2 > 0"), "a"));
+    }
+
+    #[test]
+    fn expr_ref_treats_any_subquery_as_a_reference_fail_closed() {
+        // A nested SELECT (scalar subquery / EXISTS / IN (SELECT …)) is not walked into;
+        // it is treated as a reference so a drop cannot slip through a constraint we
+        // cannot analyze (the fail-CLOSED rule). Each case below reports the
+        // reference PURELY via the subquery arm — the column appears nowhere else in the
+        // expression — so a regression back to `false` would flip every assertion.
+        assert!(expr_references_column(
+            &check_expr("1 > (SELECT max(z) FROM t)"),
+            "a"
+        )); // scalar subquery
+        assert!(expr_references_column(
+            &check_expr("EXISTS (SELECT 1 FROM t)"),
+            "a"
+        )); // EXISTS
+        assert!(expr_references_column(
+            &check_expr("1 IN (SELECT z FROM t)"),
+            "a"
+        )); // IN (SELECT)
+    }
 }

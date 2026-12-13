@@ -50,6 +50,9 @@ const FIXTURE: &str = "
     INSERT INTO uk VALUES (1, 'one');
     CREATE TABLE fk(pid UInt64, FOREIGN KEY (pid) REFERENCES uk(id)) ENGINE = Memory;
     CREATE TABLE secret(id UInt64) ENGINE = Memory;
+    CREATE TABLE id_always(id Int64 GENERATED ALWAYS AS IDENTITY, v String) ENGINE = Memory;
+    CREATE SEQUENCE seq_exhausted MINVALUE 1 MAXVALUE 1 START WITH 1 NO CYCLE;
+    SELECT nextval('seq_exhausted');
 ";
 
 const FIXTURE_ROWS: &[&str] = &[
@@ -117,6 +120,16 @@ fn cases() -> Vec<Case> {
         case(UniqueViolation, "INSERT INTO uk VALUES (2, 'a'), (2, 'b')"),
         case(ForeignKeyViolation, "INSERT INTO fk VALUES (999)"),
         case(ForeignKeyViolation, "INSERT INTO fk VALUES (1000)"),
+        case(
+            GeneratedAlwaysColumn,
+            "INSERT INTO id_always(id, v) VALUES (1, 'x')",
+        ),
+        case(
+            GeneratedAlwaysColumn,
+            "INSERT INTO id_always VALUES (1, 'x')",
+        ),
+        case(SequenceExhausted, "SELECT nextval('seq_exhausted')"),
+        case(SequenceExhausted, "SELECT nextval('seq_exhausted') FROM t"),
 
         case(TypeMismatch, "SELECT 1 = 'x'"),
         case(TypeMismatch, "SELECT array_expand_rows(NULL)"),
@@ -245,6 +258,14 @@ fn cases() -> Vec<Case> {
         case(AmbiguousColumn, "CHANGE TABLE t DELETE WHERE id IN (SELECT id FROM t, c)"),
 
         case(NotAnAggregate, "SELECT name, row_number() OVER () FROM t GROUP BY qty"),
+        case(
+            TooManyGroupingSets,
+            "SELECT count(*) FROM (SELECT 1 c1, 2 c2, 3 c3, 4 c4, 5 c5, 6 c6, 7 c7) GROUP BY CUBE(c1, c2, c3, c4, c5, c6, c7)",
+        ),
+        case(
+            ConflictTargetRequired,
+            "INSERT INTO t (id, name, qty) VALUES (1, 'a', 1) ON CONFLICT DO UPDATE SET qty = excluded.qty",
+        ),
 
         case(InvalidTransactionState, "COMMIT"),
         case(InvalidTransactionState, "ROLLBACK"),
@@ -263,6 +284,20 @@ fn cases() -> Vec<Case> {
             code: UnknownSavepoint,
             sql: "BEGIN; RELEASE SAVEPOINT missing_sp".into(),
             cleanup: "ROLLBACK",
+        },
+        case(UnknownQueryParameter, "SELECT $1"),
+        case(UnknownQueryParameter, "SELECT :missing"),
+        case(UnknownPreparedStatement, "EXECUTE no_such_stmt"),
+        case(UnknownPreparedStatement, "DEALLOCATE no_such_stmt"),
+        Case {
+            code: InvalidParameterCount,
+            sql: "PREPARE p_cnt(Int64) AS SELECT $1; EXECUTE p_cnt(1, 2)".into(),
+            cleanup: "DEALLOCATE ALL",
+        },
+        Case {
+            code: PreparedStatementAlreadyExists,
+            sql: "PREPARE p_dup AS SELECT 1; PREPARE p_dup AS SELECT 2".into(),
+            cleanup: "DEALLOCATE ALL",
         },
         case(UnsupportedFeature, "INSERT INTO v VALUES (9, 'z')"),
         case(UnsupportedFeature, "CHANGE TABLE v DELETE WHERE 1"),
@@ -297,6 +332,10 @@ fn cases() -> Vec<Case> {
         case(UnknownWindow, "SELECT row_number() OVER (nope ORDER BY id) FROM t"),
         case(CircularReference, "CREATE TABLE x(a Int32, b ALIAS (b + 1))"),
         case(CircularReference, "CREATE TABLE x(a Int64 DEFAULT b, b Int64 DEFAULT a)"),
+        case(
+            MaterializedViewCycle,
+            "CREATE MATERIALIZED VIEW mv_self TO r AS SELECT x FROM r",
+        ),
         case(SqlLimitExceeded, deep_expr),
         case(SqlLimitExceeded, many_terms),
         case(SqlLimitExceeded, many_tables),
@@ -546,6 +585,36 @@ fn cases() -> Vec<Case> {
             code: QueryMemoryLimitExceeded,
             sql: "SET max_query_memory = 1; INSERT INTO r SELECT name FROM t ORDER BY name".into(),
             cleanup: "SET max_query_memory = 0",
+        },
+        Case {
+            code: TriggerRecursionLimit,
+            sql: "CREATE TABLE _trig_self(id Int64) ENGINE = Memory; CREATE TRIGGER _t_self AFTER INSERT ON _trig_self FOR EACH ROW EXECUTE INSERT INTO _trig_self VALUES (NEW.id + 1); INSERT INTO _trig_self VALUES (1)".into(),
+            cleanup: "DROP TABLE IF EXISTS _trig_self",
+        },
+        Case {
+            code: TriggerRecursionLimit,
+            sql: "CREATE TABLE _trig_a(id Int64) ENGINE = Memory; CREATE TABLE _trig_b(id Int64) ENGINE = Memory; CREATE TRIGGER _t_ab AFTER INSERT ON _trig_a FOR EACH ROW EXECUTE INSERT INTO _trig_b VALUES (NEW.id + 1); CREATE TRIGGER _t_ba AFTER INSERT ON _trig_b FOR EACH ROW EXECUTE INSERT INTO _trig_a VALUES (NEW.id + 1); INSERT INTO _trig_a VALUES (1)".into(),
+            cleanup: "DROP TABLE IF EXISTS _trig_a; DROP TABLE IF EXISTS _trig_b",
+        },
+        Case {
+            code: ProcedureRecursionLimit,
+            sql: "CREATE PROCEDURE _proc_inf(n Int64) AS BEGIN CALL _proc_inf(n + 1); END; CALL _proc_inf(1)".into(),
+            cleanup: "DROP PROCEDURE IF EXISTS _proc_inf",
+        },
+        Case {
+            code: ProcedureException,
+            sql: "DO $$ BEGIN RAISE EXCEPTION 'boom'; END $$".into(),
+            cleanup: "",
+        },
+        Case {
+            code: NoDataFound,
+            sql: "DO $$ DECLARE v Int64 = 0; BEGIN SELECT id INTO STRICT v FROM t WHERE 1 = 0; END $$".into(),
+            cleanup: "",
+        },
+        Case {
+            code: TooManyRows,
+            sql: "DO $$ DECLARE v Int64 = 0; BEGIN SELECT number INTO STRICT v FROM numbers(2); END $$".into(),
+            cleanup: "",
         },
     ]
 }

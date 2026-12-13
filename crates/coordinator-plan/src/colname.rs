@@ -1,4 +1,6 @@
-use coordinator_sql::{BinaryOp, ElementStep, Expr, FunctionArgs, Literal, NumberValue, UnaryOp};
+use coordinator_sql::{
+    BinaryOp, ElementStep, Expr, FunctionArgs, Literal, NumberValue, QueryParam, UnaryOp,
+};
 use coordinator_types::write_f64_text;
 
 use crate::bind::scope::Scope;
@@ -64,6 +66,18 @@ pub(crate) fn output_column_name(scope: &Scope, e: &Expr) -> String {
 fn render(e: &Expr) -> String {
     match e {
         Expr::Literal(lit) => render_literal(lit),
+        Expr::Param(param) => match param {
+            QueryParam::Positional(index) => format!("${index}"),
+            QueryParam::Named {
+                name,
+                type_name: None,
+            } => format!(":{name}"),
+            QueryParam::Named {
+                name,
+                type_name: Some(ty),
+            } => format!("{{{name}:{ty}}}"),
+        },
+        Expr::Default => "DEFAULT".to_string(),
         Expr::Column {
             schema,
             table,
@@ -93,6 +107,8 @@ fn render(e: &Expr) -> String {
             name,
             distinct,
             args,
+            order_by,
+            within_group,
             ..
         } => {
             let inner = match args {
@@ -101,7 +117,23 @@ fn render(e: &Expr) -> String {
                 FunctionArgs::List(list) => list.iter().map(render).collect::<Vec<_>>().join(","),
             };
             let d = if *distinct { "DISTINCT " } else { "" };
-            format!("{name}({d}{inner})")
+            if *within_group {
+                let ob = order_by
+                    .iter()
+                    .map(|t| render(&t.expr))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("{name}({d}{inner}) WITHIN GROUP (ORDER BY {ob})")
+            } else if !order_by.is_empty() {
+                let ob = order_by
+                    .iter()
+                    .map(|t| render(&t.expr))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("{name}({d}{inner} ORDER BY {ob})")
+            } else {
+                format!("{name}({d}{inner})")
+            }
         }
         Expr::Cast { expr, type_name } => format!("CAST({} AS {})", render(expr), type_name),
         Expr::Parenthesized(list) => {
@@ -197,6 +229,7 @@ fn render_unary(op: UnaryOp) -> &'static str {
         UnaryOp::Negative => "-",
         UnaryOp::Positive => "+",
         UnaryOp::Not => "NOT ",
+        UnaryOp::BitNot => "~",
     }
 }
 
@@ -212,6 +245,11 @@ fn render_binary(op: BinaryOp) -> &'static str {
         BinaryOp::Mod => "%",
         BinaryOp::Add => "+",
         BinaryOp::Sub => "-",
+        BinaryOp::Shl => "<<",
+        BinaryOp::Shr => ">>",
+        BinaryOp::BitAnd => "&",
+        BinaryOp::BitXor => "^",
+        BinaryOp::BitOr => "|",
         BinaryOp::Lt => "<",
         BinaryOp::Le => "<=",
         BinaryOp::Gt => ">",

@@ -1,0 +1,73 @@
+---
+title: "Import and Export Overview"
+description: "Query local files and URLs directly, bulk-load rows with INSERT ... FORMAT, and export results in CSV, JSON Lines, Parquet, and more."
+language: en
+navigation:
+  label: "Overview"
+---
+
+# Import and Export
+
+CoordinatorDB lets you query external files directly with `SELECT`, load data into tables with `INSERT`, and export query results with `FORMAT`.
+
+## Quick Examples
+
+Export a table to Parquet or CSV from the CLI:
+
+```bash
+coordinator-db --query "SELECT * FROM orders FORMAT parquet" > orders.parquet
+coordinator-db --query "SELECT * FROM orders FORMAT csv_with_column_names" > orders.csv
+```
+
+Stream a file into a table over stdin:
+
+```bash
+cat orders.csv | coordinator-db --query "INSERT INTO orders FORMAT csv_with_column_names"
+```
+
+Query a local file directly from SQL (files live under the server's `user_files` directory):
+
+```sql
+SELECT *
+FROM file('orders.parquet')
+LIMIT 10;
+```
+
+Parse inline formatted text without creating any files:
+
+```sql
+SELECT *
+FROM format('csv', 'id UInt64, name String', '1,"Ada"\n2,"Grace"\n');
+```
+
+::: sql-output
+| id | name |
+| ---: | --- |
+| 1 | Ada |
+| 2 | Grace |
+:::
+
+## Ways to Move Data
+
+| Task | How to Do It | Page |
+| --- | --- | --- |
+| Read local files or globs | `FROM file('path/*.parquet')` | [Data Sources](./data-sources.mdx), [Multiple Files](./multiple-files.mdx) |
+| Read HTTP(S) endpoints | `FROM url('https://.../data.jsonl.gz')` | [Data Sources](./data-sources.mdx) |
+| Bulk-load into a table | `INSERT INTO t FORMAT <fmt>` or `INSERT INTO t SELECT ...` | [INSERT Statements](./insert.mdx) |
+| Transform while streaming | `INSERT INTO t SELECT ... FROM input(...) FORMAT <fmt>` | [Data Sources](./data-sources.mdx) |
+| Export query results | `SELECT ... FORMAT <fmt>` or CLI `--format <fmt>` | [CLI Output Formats](../clients/cli/output-formats.mdx) |
+
+## Common Formats
+
+Query `SELECT format_name, is_input, is_output FROM system.data_formats ORDER BY format_name` to list every built-in format. The most common ones are:
+
+- **CSV / TSV**: `csv`, `csv_with_column_names`, `tsv`, `tsv_with_column_names` — see [CSV Files](./csv/overview.mdx).
+- **JSON Lines**: `json_lines` (NDJSON), plus the native `JSON` column type — see [JSON Files](./json/overview.mdx).
+- **Parquet**: `parquet` (columnar, compressed, projection pushdown) — see [Parquet Files](./parquet/overview.mdx).
+- **Other formats**: `arrow_file`, `arrow_stream`, `binary_rows`, `binary_column_blocks`, `message_pack`, `protobuf`, `numpy`, `regexp`, `sql_values`, `table`, `one_field_per_line`.
+
+## Automatic Compression and Schema Inference
+
+- **Compression**: `file()` and `url()` automatically decompress `.gz`/`.gzip` (gzip) and `.zst`/`.zstd` (Zstandard) files based on the filename extension.
+- **Format detection**: omitting the format in `file()` or `url()` guesses it from the file extension (for example, `events.jsonl.gz` → `json_lines`).
+- **Schema inference**: omitting the column list infers column names and types from a preview of up to 8 MiB or 10,000 rows. Pass an explicit schema string (`'id UInt64, name String'`) when you want exact types.

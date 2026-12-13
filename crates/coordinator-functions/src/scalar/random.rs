@@ -136,7 +136,7 @@ impl crate::builtin::Builtin for RandomKind {
                                 let take = (n - out.len()).min(buf.len() / 2);
                                 let slice = &mut buf[..take * 2];
                                 context.fill_random(slice);
-                                for pair in slice.chunks_exact(2) {
+                                for pair in slice.as_chunks::<2>().0 {
                                     let x = u16::from_le_bytes([pair[0], pair[1]]);
                                     out.push(32 + ((u32::from(x) * 95) >> 16) as u8);
                                 }

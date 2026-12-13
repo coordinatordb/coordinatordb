@@ -4,11 +4,13 @@
  */
 
 use crate::ast_ddl::{
-    ChangeTable, CreateDictionary, CreateFunction, CreateIndex, CreateTable, CreateView, Drop,
-    Setting,
+    ChangeSequence, ChangeTable, CreateDictionary, CreateFunction, CreateIndex,
+    CreateMaterializedView, CreateSequence, CreateTable, CreateTrigger, CreateView, Drop,
+    RefreshMaterializedView, Setting,
 };
-use crate::ast_dml::{Delete, Insert, Update};
+use crate::ast_dml::{Delete, Insert, Merge, Update};
 use crate::ast_expr::Expr;
+use crate::ast_proc::{CallStatement, CreateProcedure, DoStatement};
 use crate::ast_select::Select;
 
 /** Access mode of a SQL transaction (`READ WRITE` or `READ ONLY`). */
@@ -63,6 +65,7 @@ pub struct FormattedInsert {
 
 /** The first statement or empty statement of a script, with its byte boundary. */
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum StatementPrefix {
     Statement {
         statement: Statement,
@@ -106,21 +109,39 @@ pub enum Statement {
         table: QualifiedName,
         if_exists: bool,
     },
-    /** Lightweight `UPDATE`. */
+    /** Lightweight or joined `UPDATE`. */
     Update(Box<Update>),
-    /** Lightweight `DELETE`. */
+    /** Lightweight or joined `DELETE`. */
     Delete(Box<Delete>),
+    /** `MERGE INTO target USING source ON ... WHEN ...`. */
+    Merge(Box<Merge>),
     /** `CREATE [TEMP] TABLE`. */
     CreateTable(Box<CreateTable>),
     /** `CREATE [UNIQUE] INDEX`. */
     CreateIndex(Box<CreateIndex>),
-    /** `CREATE [TEMP] VIEW`. */
+    /** `CREATE [OR REPLACE] [TEMPORARY] VIEW`. */
     CreateView(Box<CreateView>),
+    /** `CREATE [OR REPLACE] MATERIALIZED VIEW`. */
+    CreateMaterializedView(Box<CreateMaterializedView>),
+    /** `REFRESH MATERIALIZED VIEW [CONCURRENTLY]`. */
+    RefreshMaterializedView(RefreshMaterializedView),
     /** `CREATE DICTIONARY`. */
     CreateDictionary(CreateDictionary),
     /** `CREATE [OR REPLACE] FUNCTION`. */
     CreateFunction(Box<CreateFunction>),
-    /** `DROP {TABLE|INDEX|VIEW|DICTIONARY|FUNCTION}`. */
+    /** `CREATE [TEMPORARY] SEQUENCE`. */
+    CreateSequence(Box<CreateSequence>),
+    /** `CHANGE SEQUENCE`. */
+    ChangeSequence(Box<ChangeSequence>),
+    /** `CREATE [OR REPLACE] TRIGGER`. */
+    CreateTrigger(Box<CreateTrigger>),
+    /** `CREATE [OR REPLACE] PROCEDURE`. */
+    CreateProcedure(Box<CreateProcedure>),
+    /** `CALL [db.]name(args...)`. */
+    Call(Box<CallStatement>),
+    /** `DO $$ BEGIN ... END $$` or `DO BEGIN ... END`. */
+    Do(Box<DoStatement>),
+    /** `DROP {TABLE|INDEX|VIEW|DICTIONARY|FUNCTION|SEQUENCE|TRIGGER|PROCEDURE}`. */
     Drop(Drop),
     /** `CHANGE TABLE`. */
     ChangeTable(Box<ChangeTable>),
@@ -208,6 +229,27 @@ pub enum Statement {
     Exists(ObjectRef),
     /** `EXPLAIN stmt`. */
     Explain(Box<Statement>),
+    /** `PREPARE name [(type, ...)] AS stmt`. */
+    Prepare {
+        /** Session-local prepared statement name. */
+        name: String,
+        /** Optional declared parameter types (`Int64`, `String`, ...). */
+        param_types: Vec<String>,
+        /** The prepared inner SQL statement. */
+        statement: Box<Statement>,
+    },
+    /** `EXECUTE name [(arg, ...)]`. */
+    Execute {
+        /** Name of the session-local prepared statement to run. */
+        name: String,
+        /** Positional argument expressions evaluated at execute time. */
+        args: Vec<Expr>,
+    },
+    /** `DEALLOCATE [PREPARE] { name | ALL }`. */
+    Deallocate {
+        /** Prepared statement name, or `None` for `DEALLOCATE ALL`. */
+        name: Option<String>,
+    },
 }
 
 /** `SHOW [TEMPORARY] TABLES ...`: see [`Statement::ShowTables`]. */
@@ -256,6 +298,8 @@ pub struct ObjectRef {
     pub temporary: bool,
     /** The name; for a database, `name` alone. */
     pub name: QualifiedName,
+    /** Optional target table for `SHOW CREATE TRIGGER name ON table` / `EXISTS TRIGGER name ON table`. */
+    pub table: Option<QualifiedName>,
 }
 
 /** The kind of object `SHOW CREATE` or `EXISTS` asks for. */
@@ -265,12 +309,20 @@ pub enum ObjectKind {
     Table,
     /** `VIEW`: a view only. */
     View,
+    /** `MATERIALIZED VIEW`: a materialized view only. */
+    MaterializedView,
     /** `DICTIONARY`: a dictionary only. */
     Dictionary,
     /** `DATABASE`. */
     Database,
     /** `FUNCTION`: a user-defined SQL function. */
     Function,
+    /** `SEQUENCE`: a persistent or temporary sequence. */
+    Sequence,
+    /** `TRIGGER`: a table trigger. */
+    Trigger,
+    /** `PROCEDURE`: a stored procedure. */
+    Procedure,
 }
 
 /** What a `SYSTEM` statement does. */
@@ -290,6 +342,10 @@ pub enum SystemAction {
     ResumeReplication,
     /** `PROMOTE REPLICA` (promote a read-only replica to writable primary with epoch + 1). */
     PromoteReplica,
+    /** `PAUSE REFRESH [db.]mv` (pause scheduled materialized view refreshes). */
+    PauseRefresh,
+    /** `RESUME REFRESH [db.]mv` (resume scheduled materialized view refreshes). */
+    ResumeRefresh,
 }
 
 /**

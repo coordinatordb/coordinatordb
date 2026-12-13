@@ -779,6 +779,12 @@ pub struct AggregateCall {
      * folds equal argument tuples under them; the aggregate was bound under the first.
      */
     pub arg_collations: Vec<Collation>,
+    /**
+     * Optional per-group ordering (`agg(x ORDER BY y)` or `agg(...) WITHIN GROUP (ORDER BY y)`).
+     * When non-empty, surviving post-`FILTER` rows within each group are sorted by these
+     * keys before `DISTINCT` deduplication and accumulator stepping.
+     */
+    pub order_by: Vec<SortKey>,
 }
 
 // Compile-time contract: the aggregate/sort vocabulary shares the IR's `Send + Sync`

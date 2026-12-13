@@ -103,6 +103,10 @@ impl LocalExecutor for ConnectionLocalExecutor<'_> {
         self.db.is_view(db, name)
     }
 
+    fn is_aggregate_udf(&self, name: &str) -> bool {
+        self.db.is_aggregate_udf(name)
+    }
+
     fn in_transaction(&self) -> bool {
         self.db.in_transaction()
     }
@@ -113,6 +117,47 @@ impl LocalExecutor for ConnectionLocalExecutor<'_> {
 
     fn query_local(&mut self, sql: &str, settings: &[Setting]) -> Result<QueryResult, Error> {
         self.db.query_with_settings(sql, settings)
+    }
+
+    fn query_local_with_params(
+        &mut self,
+        sql: &str,
+        params: &coordinator::QueryParams,
+        settings: &[Setting],
+    ) -> Result<QueryResult, Error> {
+        self.db.query_with_query_params(sql, params, settings)
+    }
+
+    fn execute_prepared_local(
+        &mut self,
+        name: &str,
+        params: &coordinator::QueryParams,
+    ) -> Result<QueryResult, Error> {
+        self.db.execute_prepared_params(name, params)
+    }
+
+    fn expand_prepared_statement(
+        &mut self,
+        name: &str,
+        args: &[coordinator_sql::Expr],
+    ) -> Result<String, Error> {
+        self.db.expand_prepared_sql(name, args)
+    }
+
+    fn expand_prepared_with_params(
+        &self,
+        name: &str,
+        params: &coordinator::QueryParams,
+    ) -> Result<String, Error> {
+        self.db.expand_prepared_sql_with_params(name, params)
+    }
+
+    fn expand_parameterized_sql(
+        &self,
+        sql: &str,
+        params: &coordinator::QueryParams,
+    ) -> Result<String, Error> {
+        self.db.expand_parameterized_sql(sql, params)
     }
 
     fn query_distributed(

@@ -34,11 +34,12 @@
 
 use coordinator_expr::EvalExpr;
 use coordinator_sql::{
-    Expr, FrameBound as AstFrameBound, FrameUnits as AstFrameUnits, FunctionArgs, Literal,
-    OverClause, WindowFrame as AstWindowFrame, WindowSpec,
+    Expr, FrameBound as AstFrameBound, FrameExclude as AstFrameExclude,
+    FrameUnits as AstFrameUnits, FunctionArgs, Literal, NullTreatment, OverClause,
+    WindowFrame as AstWindowFrame, WindowSpec,
 };
 use coordinator_types::{
-    Collation, DataType, Error, ErrorCode, Result, SupertypeMode, Value, least_supertype,
+    DataType, Error, ErrorCode, Result, SupertypeMode, Value, least_supertype,
 };
 
 use crate::bind::expr::{aggregate_call, bind_sort_key, validate_aggregate_arguments};
@@ -47,7 +48,7 @@ use crate::bind::{Bound, Scope, Windowing, bind_expr, bind_typed};
 use crate::compile::aggregate::resolve_output_aliases;
 use crate::plan::{PlanNode, Window, WindowFunc};
 use crate::plan_ctx::PlanCtx;
-use crate::window::{FrameBound, FrameUnits, WindowFrame, WindowFuncKind};
+use crate::window::{FrameBound, FrameExclude, FrameUnits, WindowFrame, WindowFuncKind};
 
 /**
  * Bind a window-function call (`f(...) OVER (...)`), collecting a [`WindowFunc`] and
@@ -86,6 +87,7 @@ use crate::window::{FrameBound, FrameUnits, WindowFrame, WindowFuncKind};
  * * Every binder error from an argument, partition key, ordering term, or frame offset
  *   propagates unchanged.
  */
+#[allow(clippy::too_many_arguments)]
 pub fn bind_window_function(
     scope: &Scope,
     ctx: &mut PlanCtx,
@@ -93,6 +95,7 @@ pub fn bind_window_function(
     params: &[Literal],
     distinct: bool,
     args: &FunctionArgs,
+    null_treatment: Option<NullTreatment>,
     filter: &Option<Box<Expr>>,
     over: &OverClause,
 ) -> Result<Bound> {
@@ -119,14 +122,23 @@ pub fn bind_window_function(
     // input columns taking precedence. Bind in SOURCE order so subquery ids follow the text.
     let inner = scope.without_windowing();
     let (args, filter) = resolve_window_aliases(&inner, windowing, args, filter, &mut spec)?;
-    let (kind, ty) = bind_window_kind(&inner, ctx, name, params, distinct, &args, &filter)?;
+    let (kind, ty) = bind_window_kind(
+        &inner,
+        ctx,
+        name,
+        params,
+        distinct,
+        &args,
+        null_treatment,
+        &filter,
+    )?;
 
     let mut partition_by = Vec::with_capacity(spec.partition_by.len());
     let mut partition_collations = Vec::with_capacity(spec.partition_by.len());
     let mut partition_types = Vec::with_capacity(spec.partition_by.len());
     for p in &spec.partition_by {
-        // Partition keys use the same native equality ordering as GROUP BY keys.
-        partition_collations.push(Collation::Binary);
+        // Partition keys inherit column collation just like GROUP BY keys.
+        partition_collations.push(crate::bind::scope::expr_collation(&inner, p)?);
         let key = bind_typed(&inner, ctx, p)?;
         partition_by.push(key.expr);
         partition_types.push(key.ty);
@@ -188,12 +200,9 @@ fn resolve_window_aliases(
         resolve_output_aliases(expr, inner, windowing.output_names, windowing.output_asts)
     };
     let args = match args {
-        FunctionArgs::List(items) => FunctionArgs::List(
-            items
-                .iter()
-                .map(|expr| resolve(expr))
-                .collect::<Result<Vec<_>>>()?,
-        ),
+        FunctionArgs::List(items) => {
+            FunctionArgs::List(items.iter().map(&resolve).collect::<Result<Vec<_>>>()?)
+        }
         _ => args.clone(),
     };
     let filter = filter
@@ -240,6 +249,7 @@ fn resolve_frame_aliases(
  * scalar used as a window. Function lookup, argument type, and binding errors retain
  * their original codes.
  */
+#[allow(clippy::too_many_arguments)]
 fn bind_window_kind(
     inner: &Scope,
     ctx: &mut PlanCtx,
@@ -247,8 +257,58 @@ fn bind_window_kind(
     params: &[Literal],
     distinct: bool,
     args: &FunctionArgs,
+    null_treatment: Option<NullTreatment>,
     filter: &Option<Box<Expr>>,
 ) -> Result<(WindowFuncKind, DataType)> {
+    // `first_value(x) {IGNORE|RESPECT} NULLS OVER (...)` and `last_value(x) {IGNORE|RESPECT}
+    // NULLS OVER (...)` route to dedicated value navigation kinds so RESPECT NULLS preserves
+    // NULLs and IGNORE NULLS skips them explicitly. Without an explicit null-treatment clause
+    // they keep using the aggregate path (preserving FILTER and historical default semantics).
+    if let Some(nt) = null_treatment {
+        let lower = name.to_ascii_lowercase();
+        if matches!(lower.as_str(), "first_value" | "last_value") {
+            if !params.is_empty() {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    format!("window function {name} does not take aggregate parameters"),
+                ));
+            }
+            if distinct {
+                return Err(Error::new(
+                    ErrorCode::FunctionMisuse,
+                    "DISTINCT requires an aggregate function",
+                ));
+            }
+            if filter.is_some() {
+                return Err(Error::new(
+                    ErrorCode::FunctionMisuse,
+                    "FILTER clause may only be used with aggregate window functions",
+                ));
+            }
+            let list: &[Expr] = match args {
+                FunctionArgs::List(l) if l.len() == 1 => l.as_slice(),
+                _ => return Err(wrong_args(name)),
+            };
+            let Bound { expr, ty, .. } = bind_typed(inner, ctx, &list[0])?;
+            let default = ty.default_value();
+            let ignore_nulls = matches!(nt, NullTreatment::IgnoreNulls);
+            let kind = if lower == "first_value" {
+                WindowFuncKind::FirstValue {
+                    expr,
+                    default,
+                    ignore_nulls,
+                }
+            } else {
+                WindowFuncKind::LastValue {
+                    expr,
+                    default,
+                    ignore_nulls,
+                }
+            };
+            return Ok((kind, ty));
+        }
+    }
+
     if let Some(spec) = crate::window_functions::resolve(name) {
         if !params.is_empty() {
             return Err(Error::new(
@@ -269,7 +329,16 @@ fn bind_window_kind(
                 "FILTER clause may only be used with aggregate window functions",
             ));
         }
-        return bind_dedicated_window_kind(inner, ctx, &spec, name, args);
+        return bind_dedicated_window_kind(inner, ctx, &spec, name, args, null_treatment);
+    }
+
+    if null_treatment.is_some() {
+        return Err(Error::new(
+            ErrorCode::FunctionMisuse,
+            format!(
+                "IGNORE/RESPECT NULLS is only supported on first_value, last_value, nth_value, lag, and lead window functions, not {name}()"
+            ),
+        ));
     }
 
     // A known scalar used as a window is misuse; an unknown name retains its
@@ -298,20 +367,38 @@ fn bind_window_kind(
         Some(fe) => Some(bind_typed(inner, ctx, fe)?),
         None => None,
     };
-    // DISTINCT window aggregates compare argument values by their native byte order.
+    // DISTINCT window aggregates inherit column collations of their arguments.
     let arg_collations = match args {
-        FunctionArgs::List(items) => vec![Collation::Binary; items.len()],
+        FunctionArgs::List(items) => items
+            .iter()
+            .map(|it| crate::bind::scope::expr_collation(inner, it))
+            .collect::<Result<Vec<_>>>()?,
         _ => Vec::new(),
     };
-    let (call, ty) = aggregate_call(
-        ctx.registry,
-        name,
-        params,
-        distinct,
-        typed_args,
-        bound_filter,
-        arg_collations,
-    )?;
+    let (call, ty) = if let Some(udf) = ctx.catalog.user_function(name)?.cloned()
+        && udf.is_aggregate()
+    {
+        crate::bind::user_function::bind_user_aggregate(
+            ctx,
+            &udf,
+            params,
+            distinct,
+            typed_args,
+            bound_filter,
+            arg_collations,
+            Vec::new(),
+        )?
+    } else {
+        aggregate_call(
+            ctx.registry,
+            name,
+            params,
+            distinct,
+            typed_args,
+            bound_filter,
+            arg_collations,
+        )?
+    };
     Ok((WindowFuncKind::Aggregate(call), ty))
 }
 
@@ -330,8 +417,24 @@ fn bind_dedicated_window_kind(
     spec: &crate::window_functions::WindowFunctionSpec,
     orig: &str,
     args: &FunctionArgs,
+    null_treatment: Option<NullTreatment>,
 ) -> Result<(WindowFuncKind, DataType)> {
     use crate::window_functions::{DedicatedKind, Ranking};
+
+    if null_treatment.is_some()
+        && !matches!(
+            spec.kind,
+            DedicatedKind::Offset { .. } | DedicatedKind::NthValue
+        )
+    {
+        return Err(Error::new(
+            ErrorCode::FunctionMisuse,
+            format!(
+                "IGNORE/RESPECT NULLS is only supported on first_value, last_value, nth_value, lag, and lead window functions, not {orig}()"
+            ),
+        ));
+    }
+    let ignore_nulls = matches!(null_treatment, Some(NullTreatment::IgnoreNulls));
 
     debug_assert_eq!(
         Some(spec.name),
@@ -447,6 +550,7 @@ fn bind_dedicated_window_kind(
                         offset,
                         default,
                         in_frame,
+                        ignore_nulls,
                     },
                     ty,
                 )
@@ -457,6 +561,7 @@ fn bind_dedicated_window_kind(
                         offset,
                         default,
                         in_frame,
+                        ignore_nulls,
                     },
                     ty,
                 )
@@ -471,6 +576,7 @@ fn bind_dedicated_window_kind(
                     expr,
                     n: nth,
                     default,
+                    ignore_nulls,
                 },
                 ty,
             )
@@ -596,7 +702,18 @@ fn bind_frame(
         Some(b) => bind_frame_bound(inner, ctx, b)?,
         None => FrameBound::CurrentRow,
     };
-    Ok(WindowFrame { units, start, end })
+    let exclude = match f.exclude {
+        None | Some(AstFrameExclude::NoOthers) => FrameExclude::NoOthers,
+        Some(AstFrameExclude::CurrentRow) => FrameExclude::CurrentRow,
+        Some(AstFrameExclude::Group) => FrameExclude::Group,
+        Some(AstFrameExclude::Ties) => FrameExclude::Ties,
+    };
+    Ok(WindowFrame {
+        units,
+        start,
+        end,
+        exclude,
+    })
 }
 
 /**
@@ -803,7 +920,10 @@ fn is_aggregate_window(ctx: &PlanCtx, name: &str, args: &FunctionArgs) -> bool {
             ctx.registry.is_aggregate(name)
                 && coordinator_functions::aggregate_base(name).eq_ignore_ascii_case("count")
         }
-        _ => ctx.registry.is_aggregate(name),
+        _ => {
+            ctx.registry.is_aggregate(name)
+                || crate::bind::user_function::is_user_aggregate(ctx.catalog, name)
+        }
     }
 }
 
@@ -1132,6 +1252,7 @@ mod tests {
                 offset,
                 default,
                 in_frame: false,
+                ignore_nulls: false,
             } => {
                 assert!(matches!(expr, EvalExpr::Column(2)), "lag(v): v = Column(2)");
                 assert!(
@@ -1155,6 +1276,7 @@ mod tests {
                 offset,
                 default,
                 in_frame: false,
+                ignore_nulls: false,
             } => {
                 assert!(matches!(expr, EvalExpr::Column(2)));
                 assert!(matches!(offset, EvalExpr::Literal(Value::UInt64(2))));
@@ -1173,7 +1295,12 @@ mod tests {
     #[test]
     fn nth_value_binds_expr_and_n() {
         match &only_func(&plan("SELECT nth_value(v, 3) OVER (ORDER BY id) FROM t")).kind {
-            WindowFuncKind::NthValue { expr, n, default } => {
+            WindowFuncKind::NthValue {
+                expr,
+                n,
+                default,
+                ignore_nulls: false,
+            } => {
                 assert!(matches!(expr, EvalExpr::Column(2)));
                 assert!(matches!(n, EvalExpr::Literal(Value::UInt64(3))));
                 assert_eq!(default, &Value::Null);

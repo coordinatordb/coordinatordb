@@ -1,0 +1,138 @@
+---
+title: "CREATE MATERIALIZED VIEW Statement"
+description: "Store precomputed query results incrementally on INSERT or on a periodic refresh schedule with CREATE MATERIALIZED VIEW."
+language: en
+navigation:
+  label: "CREATE MATERIALIZED VIEW"
+---
+
+# CREATE MATERIALIZED VIEW Statement
+
+A materialized view stores the output of a `SELECT` query in a physical table so downstream reads run directly against stored data (with full sorting-key pruning, `PREWHERE`, and skipping/vector/text indexes).
+
+CoordinatorDB supports two execution models:
+
+1. **Incremental materialized views** — trigger automatically whenever rows are inserted into the leftmost source table (`INSERT`, `ON CONFLICT`, `REPLACE INTO`, and `MERGE INTO` inserts), transforming only the newly inserted batch inside the same transaction.
+2. **Refreshable materialized views** — recompute their full result on demand via `REFRESH MATERIALIZED VIEW [CONCURRENTLY]` or automatically on a periodic schedule (`REFRESH EVERY` / `REFRESH AFTER`).
+
+## Examples
+
+### Incremental materialized view with an explicit target table (`TO`)
+
+```sql
+CREATE TABLE events (id Int64, category String, amount Int64)
+ENGINE = MergeColumns ORDER BY id;
+
+CREATE TABLE high_value_events (id Int64, category String, doubled Int64)
+ENGINE = MergeColumns ORDER BY id;
+
+CREATE MATERIALIZED VIEW mv_high_value
+TO high_value_events
+POPULATE
+AS
+SELECT id, category, amount * 2 AS doubled
+FROM events
+WHERE amount >= 100;
+
+INSERT INTO events VALUES (1, 'books', 50), (2, 'tech', 250);
+SELECT * FROM mv_high_value ORDER BY id;
+```
+
+::: sql-output
+| id | category | doubled |
+| ---: | --- | ---: |
+| 2 | tech | 500 |
+:::
+
+### Incremental materialized view with an owned inner table
+
+When `TO target` is omitted, CoordinatorDB creates a hidden backing table (`.inner_id.<uuid>`) automatically and drops it when the materialized view is dropped:
+
+```sql
+CREATE MATERIALIZED VIEW mv_summary
+ENGINE = MergeColumns ORDER BY category
+POPULATE
+AS
+SELECT category, sum(amount) AS total_amount
+FROM events
+GROUP BY category;
+```
+
+### Refreshable materialized view (on-demand and scheduled)
+
+```sql
+CREATE MATERIALIZED VIEW mv_totals
+ENGINE = MergeColumns ORDER BY category
+WITH DATA
+AS
+SELECT category, count() AS cnt, sum(amount) AS total
+FROM events
+GROUP BY category;
+
+-- Recompute into a staging table and swap atomically without blocking readers:
+REFRESH MATERIALIZED VIEW CONCURRENTLY mv_totals;
+
+-- Clear stored rows without running the SELECT:
+REFRESH MATERIALIZED VIEW mv_totals WITH NO DATA;
+```
+
+Periodic background refresh:
+
+```sql
+CREATE MATERIALIZED VIEW mv_periodic
+ENGINE = MergeColumns ORDER BY category
+REFRESH EVERY 5 MINUTE OFFSET 1 MINUTE
+WITH DATA
+AS
+SELECT category, sum(amount) AS total
+FROM events
+GROUP BY category;
+
+-- Pause or resume background refreshes globally or for one view:
+SYSTEM PAUSE REFRESH mv_periodic;
+SYSTEM RESUME REFRESH mv_periodic;
+SYSTEM PAUSE REFRESH;
+SYSTEM RESUME REFRESH;
+```
+
+Use `APPEND` on a scheduled view to append each refresh's output instead of replacing existing rows:
+
+```sql
+CREATE MATERIALIZED VIEW mv_snapshots
+ENGINE = MergeColumns ORDER BY category
+REFRESH AFTER 10 MINUTE APPEND
+AS
+SELECT category, count() AS cnt FROM events GROUP BY category;
+```
+
+## Syntax
+
+```sql
+CREATE [OR REPLACE] MATERIALIZED VIEW [IF NOT EXISTS] [database.]mv_name
+[(col1 Type1, col2 Type2, ...) | (col1, col2, ...)]
+[TO [database.]target_table]
+[ENGINE = engine_name [ORDER BY ...] [PRIMARY KEY ...] [SETTINGS ...]]
+[REFRESH {EVERY | AFTER} n UNIT [OFFSET m UNIT] [APPEND | REPLACE]]
+[POPULATE]
+[WITH [NO] DATA]
+AS SELECT ...;
+
+REFRESH MATERIALIZED VIEW [CONCURRENTLY] [database.]mv_name [WITH [NO] DATA];
+
+SYSTEM {PAUSE | RESUME} REFRESH [[database.]mv_name];
+```
+
+## Inspection & System Tables
+
+- Inspect DDL and schema with [`SHOW CREATE MATERIALIZED VIEW`](./show.mdx), `EXISTS MATERIALIZED VIEW`, and [`DESCRIBE`](./describe.mdx).
+- `system.table_catalog` lists materialized views with `engine_name = 'MaterializedView'`, populated `destination_database`, `destination_table`, `definer_name`, and reverse dependencies (`dependent_databases`, `dependent_tables`) on source tables. Hidden `.inner_id.<uuid>` backing tables are excluded from unfiltered `SHOW TABLES` and `system.table_catalog` scans.
+- `system.materialized_view_refreshes` exposes live refresh status (`Idle`, `Scheduled`, `Running`, `Paused`, `Failed`), mode (`Incremental`, `Replace`, `Append`), schedule period, last/next refresh timestamps, duration, row counts, retry counts, and last error.
+
+## Notes
+
+- Direct `INSERT`, `UPDATE`, `DELETE`, and `MERGE` against a materialized view are rejected; write to its source table (incremental) or run `REFRESH MATERIALIZED VIEW` (refreshable).
+- Incremental materialized views can be chained (`source -> mv1 -> mv2`). Direct or transitive trigger cycles and chains deeper than 16 levels are rejected with `MATERIALIZED_VIEW_CYCLE` (`1120`).
+- Incremental writes execute inside the caller's statement and MVCC transaction (`BEGIN`/`COMMIT`/`ROLLBACK`/`SAVEPOINT`): a constraint failure in an MV target rolls back the source write atomically.
+- For owned inner tables, `REFRESH MATERIALIZED VIEW [CONCURRENTLY]` populates a fresh staging table and swaps the catalog target pointer atomically so concurrent readers never block or observe an empty table. For `TO target` views in `REPLACE` mode, `TRUNCATE` + `INSERT` execute atomically inside a transaction/savepoint.
+- You cannot drop a table while a materialized view writes to it (`TO target`). Drop the materialized view first with [`DROP MATERIALIZED VIEW`](./drop.mdx).
+- Replicas pause background refresh schedulers automatically and receive refreshed data and swaps through the replication stream.

@@ -1,0 +1,97 @@
+---
+title: "Troubleshooting"
+description: "Solutions for common startup, connectivity, SQL, memory, and MergeColumns errors in CoordinatorDB."
+language: en
+navigation:
+  label: "Troubleshooting"
+---
+
+# Troubleshooting
+
+Every error in CoordinatorDB includes a stable numeric code, a symbolic name, and a message:
+
+```text
+CoordinatorDB::Exception [code=1002 name=UNKNOWN_TABLE]: Unknown table users
+```
+
+Match errors in applications by numeric code or name (`1000`s = SQL, `2000`s = Format, `3000`s = I/O, `4000`s = Constraint, `5000`s = Server/Auth, `6000`s = Resource Limits).
+
+## Startup and Configuration
+
+<AccordionGroup>
+  <Accordion title="`DATABASE_IN_USE` (`3002`) on startup" id="database-in-use">
+    Another `coordinator-db serve` (or offline `backup` / `restore`) already holds the exclusive OS <Tooltip headline="flock" tip="An operating-system advisory file lock held directly on system-head.cdb so only one CoordinatorDB process can open a database directory at a time.">`flock`</Tooltip> on `system-head.cdb`.
+
+    - Stop the other process cleanly before starting a second server or running offline backup/restore.
+    - **Never delete `system-head.cdb`** — it is the system metadata container, not a temporary lock file.
+  </Accordion>
+
+  <Accordion title="`CONFIGURATION_ERROR` (`5002`) on `config.xml` or `users.xml`" id="configuration-error">
+    Both XML files are validated strictly: XML attributes, unknown tags, duplicate users/roles, or uppercase/invalid SHA-256 hashes fail startup.
+
+    - Remove XML attributes and unknown elements.
+    - Make sure every `<password_sha256>` is a 64-character lowercase hex digest (`printf '%s' 'pw' | shasum -a 256`).
+    - Restart `coordinator-db serve` after editing `config.xml` or `users.xml`.
+  </Accordion>
+</AccordionGroup>
+
+## Connectivity
+
+<AccordionGroup>
+  <Accordion title="HTTP API or Playground is unreachable remotely" id="http-unreachable">
+    The HTTP listener (`:24702`) binds **only** to loopback (`127.0.0.1`, `::1`, `localhost`) by design.
+
+    - Put nginx or Caddy in front of `127.0.0.1:24702` with HTTPS — see [Reverse Proxy](./server/reverse-proxy.mdx).
+    - For direct remote SQL clients, enable native TCP TLS on `:24700` — see [Security](./operations/security/overview.mdx).
+  </Accordion>
+</AccordionGroup>
+
+## SQL and Schema Errors
+
+<AccordionGroup>
+  <Accordion title="`EXPECTED_ALL_OR_DISTINCT` (`1068`) on `UNION`" id="expected-all-or-distinct">
+    Bare `UNION` is not allowed. Write `UNION ALL` (faster, keeps duplicates) or `UNION DISTINCT`.
+  </Accordion>
+
+  <Accordion title="`SORTING_KEY_ELEMENT_NOT_A_STORED_COLUMN` (`1088`)" id="sorting-key-not-stored">
+    `ORDER BY` and `PRIMARY KEY` in `CREATE TABLE` accept stored columns only — not expressions or `ALIAS` columns. Store the expression in a <Tooltip headline="REALIZED column" tip="A generated column evaluated at INSERT time and stored on disk so it can be used in ORDER BY and indexes.">`REALIZED`</Tooltip> column (for example, `day Date REALIZED to_date(ts)`) and put `day` in `ORDER BY`.
+  </Accordion>
+
+  <Accordion title="`SELECT` returns rows in a different order than the table's `ORDER BY`" id="select-row-order">
+    A table's `ORDER BY` sorts rows inside each immutable disk part, not query results across parallel workers. Add an explicit `ORDER BY` to your `SELECT` whenever output order matters. See [Order Preservation](./sql/dialect/order-preservation.mdx).
+  </Accordion>
+</AccordionGroup>
+
+## Storage, Merges, and Memory
+
+<AccordionGroup>
+  <Accordion title="`TOO_MANY_PARTS` (`1091`) on `INSERT`" id="too-many-parts">
+    Too many tiny single-row inserts created active parts faster than background merges could combine them.
+
+    - Batch rows (thousands to hundreds of thousands per `INSERT`).
+    - Run `OPTIMIZE TABLE table_name;` and make sure merges are not paused (`SYSTEM START MERGES;`).
+  </Accordion>
+
+  <Accordion title="`MERGES_STOPPED` (`1095`) on `OPTIMIZE TABLE`" id="merges-stopped">
+    Merges were previously paused with `SYSTEM STOP MERGES`. Resume them with `SYSTEM START MERGES;`.
+  </Accordion>
+
+  <Accordion title="`QUERY_MEMORY_LIMIT_EXCEEDED` (`6001`) or `SERVER_MEMORY_LIMIT_EXCEEDED` (`6002`)" id="memory-limit-exceeded">
+    Enable external disk spilling (`max_sort_memory` and `max_group_by_memory`), narrow your query with sorting keys or indexes, and check live usage in `system.running_queries`. See [Out-of-Memory Issues](./operations/performance/out-of-memory.mdx).
+  </Accordion>
+
+  <Accordion title="`CONCURRENT_DDL` (`1108`) on `INSERT`" id="concurrent-ddl">
+    Another session ran `CHANGE TABLE` on the same table while an `INSERT` was preparing its part. Retry the `INSERT`.
+  </Accordion>
+</AccordionGroup>
+
+## Inspecting Live Error Counters
+
+Query `system.errors` to see every error recorded since server start:
+
+```sql
+SELECT error_code, error_name, occurrences, last_message
+FROM system.errors
+WHERE occurrences > 0
+ORDER BY error_code;
+```

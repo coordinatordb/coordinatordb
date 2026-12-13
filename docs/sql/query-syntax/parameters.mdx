@@ -1,0 +1,76 @@
+---
+title: "Bind Parameters"
+description: "Pass values safely into queries using ?, $1, :name, @name, and {name:Type} placeholders."
+language: en
+navigation:
+  label: "Bind Parameters"
+---
+
+# Bind Parameters
+
+Bind parameters let you put placeholders in a SQL query and supply the actual values when the query runs. Bound values are typed directly instead of pasted into SQL text, which keeps queries readable and prevents SQL injection.
+
+## Placeholder Syntax
+
+| Placeholder | Kind | Description |
+| --- | --- | --- |
+| `?` | Positional | Numbered `1, 2, ...` in order of appearance. |
+| `$1`, `$2`, ... | Numbered positional | Refers to an argument by its 1-based position. |
+| `:name`, `@name` | Named | Refers to a parameter by name. |
+| `{name:Type}` | Typed named | Refers to a parameter by name and converts it to `Type` (for example `{id:Int64}`). |
+
+## Using Parameters with `PREPARE` and `EXECUTE`
+
+Use [`PREPARE` and `EXECUTE`](../statements/prepare.mdx) in a SQL session to define a parameterized query once and run it with different values:
+
+```sql
+CREATE TABLE products (id Int64, name String, price Int64);
+INSERT INTO products VALUES (1, 'Keyboard', 120), (2, 'Monitor', 350), (3, 'Mouse', 45);
+```
+
+### Positional Parameters (`?` and `$1`)
+
+```sql
+PREPARE find_range AS
+    SELECT id, name, price
+    FROM products
+    WHERE price >= ? AND price <= ?
+    ORDER BY id;
+
+EXECUTE find_range(50, 200);
+```
+
+::: sql-output
+| id | name | price |
+| ---: | --- | ---: |
+| 1 | Keyboard | 120 |
+:::
+
+With `$1`, `$2`, you can reference arguments in any order or reuse the same argument:
+
+```sql
+PREPARE find_by_id (Int64) AS
+    SELECT id, name, price FROM products WHERE id = $1;
+
+EXECUTE find_by_id(2);
+```
+
+::: sql-output
+| id | name | price |
+| ---: | --- | ---: |
+| 2 | Monitor | 350 |
+:::
+
+Clean up when done with `DEALLOCATE find_range;` or `DEALLOCATE ALL;`.
+
+## Passing Named Parameters over HTTP
+
+Over HTTP, pass named parameters as `param_<name>=<value>` query string parameters (use `\N` for `NULL`):
+
+```bash
+curl "http://127.0.0.1:24702/?query=SELECT+id,name+FROM+products+WHERE+id=%7Bid:Int64%7D&param_id=1"
+```
+
+## See Also
+
+- [PREPARE and EXECUTE](../statements/prepare.mdx)
