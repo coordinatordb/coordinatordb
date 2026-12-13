@@ -2,6 +2,9 @@
 name = "coordinator-collation"
 edition.workspace = true
 version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 publish.workspace = true
 
 # Locale collation, the order of `ORDER BY s COLLATE 'de'`: a port of ICU4C's collation

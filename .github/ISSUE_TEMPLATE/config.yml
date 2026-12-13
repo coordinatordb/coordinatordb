@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: CoordinatorDB Documentation
+    url: https://coordinatordb.com/docs
+    about: Read guides, SQL reference, storage engines, and operations manuals.
+  - name: Security Vulnerability Report
+    url: https://github.com/coordinatordb/coordinatordb/security/advisories/new
+    about: Privately report a security vulnerability (do not open a public issue).

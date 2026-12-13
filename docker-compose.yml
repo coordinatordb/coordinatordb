@@ -1,0 +1,32 @@
+services:
+  coordinatordb:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: coordinatordb:local
+    container_name: coordinatordb
+    restart: unless-stopped
+    ports:
+      # Native TCP listener bound to host loopback by default.
+      # Before exposing beyond 127.0.0.1, mount a users.xml file with RBAC roles
+      # and enable TLS in config.xml.
+      - "127.0.0.1:24700:24700"
+    # Note: The HTTP SQL API and browser Playground (:24702) accept loopback
+    # connections only by security design. On Linux hosts, you can uncomment
+    # `network_mode: host` (and remove `ports:` above) to reach http://127.0.0.1:24702/play
+    # directly from the host, or place a reverse proxy sidecar in front of it.
+    # network_mode: host
+    volumes:
+      - coordinatordb-data:/var/lib/coordinatordb
+      # Optional: mount custom configuration and RBAC users files:
+      # - ./config.xml:/etc/coordinatordb/config.xml:ro
+      # - ./users.xml:/etc/coordinatordb/users.xml:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:24702/ping"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  coordinatordb-data:

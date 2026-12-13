@@ -1,0 +1,30 @@
+name: Feature Request
+description: Suggest a new SQL feature, function, format, storage capability, or CLI improvement.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: Describe the problem you are trying to solve and why existing capabilities are not enough.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the SQL syntax, API, format, or CLI behavior you would like to see.
+      placeholder: |
+        Example SQL or command...
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives or workarounds
+      description: Any workarounds you have tried or alternative designs you considered.
+    validations:
+      required: false

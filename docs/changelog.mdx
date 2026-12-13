@@ -14,6 +14,15 @@ navigation:
 
 Summary of notable releases for CoordinatorDB. See [Installation](./installation.mdx) to download or update `coordinator-db`.
 
+<Update label="December 13, 2026" description="Upcoming" tags={["Docs", "Docker", "Community", "License"]}>
+  ## Apache 2.0 License, Docker Support, Community Templates, and README Refresh
+
+  - **Licensing & metadata**: added root `LICENSE` (Apache License 2.0) and populated workspace metadata (`license`, `repository`, `homepage`, `documentation`, `description`) across `Cargo.toml`, workspace crates, and the Playground `package.json`.
+  - **Community & GitHub templates**: added `SECURITY.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md` (Contributor Covenant 2.1), structured YAML Issue Forms (`bug_report.yml`, `feature_request.yml`, `question.yml`, `config.yml`), and `PULL_REQUEST_TEMPLATE.md`.
+  - **Docker**: added a multi-stage `Dockerfile` (building Playground assets and `coordinator-db` into a minimal non-root runtime image with `/ping` healthcheck), `.dockerignore`, `docker-compose.yml`, and Docker instructions in `docs/installation.mdx`.
+  - **Repository showcase**: refreshed `README.md` with a 30-second quickstart, complete feature and data-type highlights, 1,000,000-row SQL benchmark queries and latencies, Docker instructions, and badges, and added `.github/assets/social-preview.png` (`1280x640`).
+</Update>
+
 <Update label="December 13, 2026" description="Upcoming" tags={["Engine", "Transactions", "Cluster", "Security", "Fixes"]}>
   ## Code Review Hardening: Transactions, Execution, Planner, and Cluster Fixes
 

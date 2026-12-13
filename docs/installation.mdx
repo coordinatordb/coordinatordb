@@ -40,6 +40,28 @@ You see the version number, for example:
 coordinator-db 0.1.13
 ```
 
+## Run with Docker
+
+You can also build and run CoordinatorDB in Docker from the repository root:
+
+```bash
+docker compose up -d --build
+```
+
+Connect using the interactive SQL client inside the container:
+
+```bash
+docker compose exec coordinatordb coordinator-db client
+```
+
+Or connect from a host `coordinator-db` CLI over native TCP (`127.0.0.1:24700`):
+
+```bash
+coordinator-db --tcp 'coordinatordb://default@127.0.0.1:24700/default' --query "SELECT 1"
+```
+
+Database files persist in the `coordinatordb-data` Docker volume (`/var/lib/coordinatordb`).
+
 ## Supported Systems
 
 - macOS on Apple Silicon or Intel

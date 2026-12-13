@@ -1,0 +1,25 @@
+name: Question / Help
+description: Ask a question about SQL syntax, configuration, performance tuning, or deployment.
+title: "[Question]: "
+labels: ["question"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before opening a question, please check the [CoordinatorDB Documentation](https://coordinatordb.com/docs) and [Troubleshooting Guide](https://coordinatordb.com/docs/troubleshooting).
+
+  - type: textarea
+    id: question
+    attributes:
+      label: Your question
+      description: Describe what you are trying to achieve, what you tried, and where you got stuck.
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: CoordinatorDB version (if applicable)
+      placeholder: "coordinator-db 0.1.14"
+    validations:
+      required: false
