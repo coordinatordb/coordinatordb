@@ -127,6 +127,14 @@ impl MemTable {
         self.tx_commit.lock()
     }
 
+    /** Bounded-timeout variant of [`Self::lock_tx_commit`] used by distributed 2PC `PREPARE`. */
+    pub(crate) fn lock_tx_commit_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Option<OwnedLockGuard> {
+        self.tx_commit.lock_timeout(timeout)
+    }
+
     /** Whether this table has been retired via `DROP TABLE`. */
     pub(crate) fn is_gone(&self) -> bool {
         self.gone.load(Ordering::Relaxed)

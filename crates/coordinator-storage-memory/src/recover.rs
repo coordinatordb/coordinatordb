@@ -597,6 +597,7 @@ mod tests {
                 own_files: true,
                 table_id: 77,
                 clause: None,
+                partition_key: None,
                 sorting_key: None,
                 sample_key: None,
                 key_error: None,

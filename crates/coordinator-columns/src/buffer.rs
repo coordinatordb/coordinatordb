@@ -1750,6 +1750,25 @@ impl ColumnBuffer {
         }
     }
 
+    /** Whether this buffer holds a plain non-nullable, non-dictionary `Float64` vector. */
+    pub fn is_plain_f64(&self) -> bool {
+        self.ty == DataType::Float64
+            && !self.low_cardinality
+            && matches!(self.data, Data::Float64(_))
+    }
+
+    /** Unwrap the backing `Vec<f64>` of a plain non-nullable `Float64` buffer for in-place reuse. */
+    pub fn into_f64_vec(self) -> Option<Vec<f64>> {
+        if self.ty == DataType::Float64
+            && !self.low_cardinality
+            && let Data::Float64(values) = self.data
+        {
+            Some(values)
+        } else {
+            None
+        }
+    }
+
     /** Build a Float32 column from values already rounded to single precision. */
     pub fn from_f32(values: Vec<f32>) -> Self {
         Self {
@@ -1810,6 +1829,16 @@ impl ColumnBuffer {
         Self {
             ty: DataType::Date,
             data: Data::UInt16(values),
+            cycles: Vec::new(),
+            low_cardinality: false,
+        }
+    }
+
+    /** Build a Date32 column from signed calendar day numbers. */
+    pub fn from_date32(values: Vec<i32>) -> Self {
+        Self {
+            ty: DataType::Date32,
+            data: Data::Int32(values),
             cycles: Vec::new(),
             low_cardinality: false,
         }

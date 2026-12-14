@@ -37,8 +37,8 @@ pub use show_create::{
     select_table_references, table_create_with_metadata, view_as_select, view_create_query,
 };
 pub use storage::{
-    BindPurpose, Capabilities, Capability, SampleKey, SortingKey, StorageBinder, StorageBinding,
-    required_capabilities,
+    BindPurpose, Capabilities, Capability, PartitionKey, SampleKey, SortingKey, StorageBinder,
+    StorageBinding, required_capabilities,
 };
 pub use tx::{
     CatalogSavepoint, CatalogTxOverlay, PreparedCatalogTx, StagedAlterTable, StagedCreatedTable,

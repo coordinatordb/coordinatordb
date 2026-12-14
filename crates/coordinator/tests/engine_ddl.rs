@@ -3,7 +3,6 @@
 mod test_paths;
 
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -114,8 +113,8 @@ impl StorageEngine for FilesEngine {
         _: &EngineState,
         table: &TableDef,
         _: &[&IndexDef],
-    ) -> Result<Rc<dyn StorageTable>> {
-        Ok(Rc::new(FilesTable {
+    ) -> Result<Box<dyn StorageTable>> {
+        Ok(Box::new(FilesTable {
             def: table.clone(),
             log: Arc::clone(&self.0),
         }))
@@ -232,8 +231,8 @@ impl StorageEngine for VoidEngine {
         _: &EngineState,
         table: &TableDef,
         _: &[&IndexDef],
-    ) -> Result<Rc<dyn StorageTable>> {
-        Ok(Rc::new(VoidTable(table.clone())))
+    ) -> Result<Box<dyn StorageTable>> {
+        Ok(Box::new(VoidTable(table.clone())))
     }
 }
 
@@ -271,8 +270,8 @@ impl StorageEngine for RefusingEngine {
         _: &EngineState,
         table: &TableDef,
         _: &[&IndexDef],
-    ) -> Result<Rc<dyn StorageTable>> {
-        Ok(Rc::new(VoidTable(table.clone())))
+    ) -> Result<Box<dyn StorageTable>> {
+        Ok(Box::new(VoidTable(table.clone())))
     }
 }
 

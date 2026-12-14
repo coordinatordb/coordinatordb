@@ -7,18 +7,23 @@
  * The complete set is published in one snapshot change only after the whole statement succeeds.
  */
 
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use coordinator_catalog::TableDef;
 use coordinator_columns::ColumnBuffer;
 use coordinator_files::{FileStore, QueryIo};
-use coordinator_types::{Error, ErrorCode, Result, Row, Value};
+use coordinator_storage::PartitionProgram;
+use coordinator_types::{DataType, Error, ErrorCode, Result, Row, Value};
 
 use crate::columns::Fills;
 use crate::key::{Key, compare_key_rows};
 use crate::observer::{Observer, Point, Work};
 use crate::part::writer::{PartWriter, WrittenPart};
 use crate::part::{PartName, part_dir};
+use crate::partition::{
+    PartPartitionMeta, PartitionId, Partitions, format_partition_id, observe_minmax,
+};
 use crate::parts::{NewPart, PartSet, PublishTo, TableShape, next_tmp};
 use crate::settings::Settings;
 
@@ -30,6 +35,7 @@ pub struct TableWriter<'t> {
     pub stored: &'t [usize],
     pub fills: &'t Fills,
     pub ttl: &'t crate::ttl::Ttls,
+    pub partitions: &'t Partitions,
     pub(crate) indexes: &'t crate::part::skipping::Programs,
     pub observer: Option<&'t dyn Observer>,
 }
@@ -44,6 +50,7 @@ impl<'t> TableWriter<'t> {
             stored: &shape.stored,
             fills: &shape.fills,
             ttl: &shape.ttl,
+            partitions: &shape.partitions,
             indexes: &shape.indexes,
             observer,
         }
@@ -66,13 +73,59 @@ impl<'t> TableWriter<'t> {
     }
 }
 
+/** Buffered rows accumulating for one physical partition within a statement. */
+struct PartitionBuffer {
+    buffer: Vec<ColumnBuffer>,
+    rows: usize,
+    partition_values: Vec<Value>,
+    col_minmax: Vec<(Option<Value>, Option<Value>)>,
+}
+
+impl PartitionBuffer {
+    fn new(w: &TableWriter<'_>, partition_values: Vec<Value>, col_count: usize) -> Self {
+        Self {
+            buffer: w
+                .stored
+                .iter()
+                .map(|&position| ColumnBuffer::new(&w.table.columns[position].data_type))
+                .collect(),
+            rows: 0,
+            partition_values,
+            col_minmax: vec![(None, None); col_count],
+        }
+    }
+
+    fn push_row(&mut self, w: &TableWriter<'_>, row: &mut Row) -> Result<()> {
+        for (i, &position) in w.stored.iter().enumerate() {
+            if let Err(e) = self.buffer[i].push(std::mem::replace(&mut row[position], Value::Null))
+            {
+                for column in &mut self.buffer[..i] {
+                    column.truncate(self.rows);
+                }
+                return Err(e.with_context(format_args!(
+                    "column {} of table {}",
+                    w.table.columns[position].name, w.table.name
+                )));
+            }
+        }
+        self.rows += 1;
+        Ok(())
+    }
+}
+
 /** What the running statement has written to one table. */
 pub struct TableWrite {
-    /** Whether its first row was checked against `part_limit`. */
-    checked: bool,
-    /** The rows buffered for the next part: each stored column's, in its own encoding. */
+    /** Partitions already checked against `part_limit` in this statement. */
+    checked_partitions: HashSet<PartitionId>,
+    /** Cached compiled partition program (`Some(None)` for unpartitioned tables). */
+    program: Option<Option<Arc<PartitionProgram>>>,
+    /** Fast-path unpartitioned buffer (used when `PARTITION BY` is absent or empty). */
     buffer: Vec<ColumnBuffer>,
-    /** How many rows `buffer` holds. */
+    /** Partitioned buffers keyed by canonical [`PartitionId`]. */
+    partitioned: BTreeMap<PartitionId, PartitionBuffer>,
+    /** Distinct partitions touched across the entire statement (enforces `max_partitions_per_insert_block`). */
+    seen_partitions: HashSet<PartitionId>,
+    /** Total rows currently buffered across all buffers. */
     buffered: usize,
     /** Complete parts awaiting the statement's single publication. */
     staged: Vec<NewPart>,
@@ -81,30 +134,74 @@ pub struct TableWrite {
 impl TableWrite {
     /** The write of a statement of `w`, before its first row. */
     pub fn new(w: &TableWriter<'_>) -> TableWrite {
+        let is_partitioned = w
+            .table
+            .storage
+            .partition_key
+            .as_ref()
+            .is_some_and(|pk| !pk.exprs.is_empty());
         TableWrite {
-            checked: false,
-            buffer: w
-                .stored
-                .iter()
-                .map(|&position| ColumnBuffer::new(&w.table.columns[position].data_type))
-                .collect(),
+            checked_partitions: HashSet::new(),
+            program: if is_partitioned { None } else { Some(None) },
+            buffer: if is_partitioned {
+                Vec::new()
+            } else {
+                w.stored
+                    .iter()
+                    .map(|&position| ColumnBuffer::new(&w.table.columns[position].data_type))
+                    .collect()
+            },
+            partitioned: BTreeMap::new(),
+            seen_partitions: HashSet::new(),
             buffered: 0,
             staged: Vec::new(),
         }
     }
 
+    fn ensure_program(
+        &mut self,
+        w: &TableWriter<'_>,
+        files: &dyn FileStore,
+    ) -> Result<Option<Arc<PartitionProgram>>> {
+        if let Some(prog) = &self.program {
+            return Ok(prog.clone());
+        }
+        let compiled = w.partitions.get(files, w.table)?;
+        self.program = Some(compiled.clone());
+        Ok(compiled)
+    }
+
+    fn check_part_limit(
+        &mut self,
+        w: &TableWriter<'_>,
+        files: &dyn FileStore,
+        set: &Arc<PartSet>,
+        partition: &PartitionId,
+    ) -> Result<()> {
+        if self.checked_partitions.contains(partition) {
+            return Ok(());
+        }
+        let parts = set.active_count_in_partition(files, partition)?;
+        if parts >= w.settings.part_limit {
+            return Err(Error::new(
+                ErrorCode::TooManyParts,
+                format!(
+                    "table {} partition {} has {parts} parts, as many as its part_limit setting ({}) allows: \
+                     merge them with OPTIMIZE TABLE",
+                    w.table.name,
+                    partition.as_str(),
+                    w.settings.part_limit
+                ),
+            ));
+        }
+        self.checked_partitions.insert(*partition);
+        Ok(())
+    }
+
     /**
      * Buffer `row`, a whole row of the table; once `max_insert_batch_rows` rows are buffered
-     * they are sorted and staged as a part. The first row of a statement is checked
-     * against the table's active parts: a table with `part_limit` parts refuses it.
-     *
-     * # Errors
-     *
-     * * `TOO_MANY_PARTS` - the first row of a statement, into a table with
-     *   `part_limit` parts or more.
-     * * `INTERNAL_ERROR` - `row` is not as wide as the table, or holds a value that is
-     *   not of its column's type; the buffer is then as it was.
-     * * The errors of writing and publishing a part.
+     * they are sorted and staged as one part per touched partition. Each partition's active
+     * part count is checked against `part_limit` on its first row.
      */
     pub fn push(
         &mut self,
@@ -121,31 +218,49 @@ impl TableWrite {
                 w.table.columns.len()
             )));
         }
-        if !self.checked {
-            let parts = set.active(files)?.len() as u64;
-            if parts >= w.settings.part_limit {
-                return Err(Error::new(
-                    ErrorCode::TooManyParts,
-                    format!(
-                        "table {} has {parts} parts, as many as its part_limit setting ({}) allows: \
-                         merge them with OPTIMIZE TABLE",
-                        w.table.name, w.settings.part_limit
-                    ),
-                ));
+        if let Some(program) = self.ensure_program(w, files)? {
+            let mut pvalues = Vec::with_capacity(program.exprs.len());
+            for expr in &program.exprs {
+                pvalues.push(expr.eval(&row)?);
             }
-            self.checked = true;
-        }
-        for (i, &position) in w.stored.iter().enumerate() {
-            if let Err(e) = self.buffer[i].push(std::mem::replace(&mut row[position], Value::Null))
-            {
-                // The row goes in whole or not at all.
-                for column in &mut self.buffer[..i] {
-                    column.truncate(self.buffered);
+            let pid = format_partition_id(&pvalues, &program.data_types);
+            if !self.seen_partitions.contains(&pid) {
+                let limit = w.settings.max_partitions_per_insert_block;
+                if limit > 0 && self.seen_partitions.len() as u64 >= limit {
+                    return Err(Error::new(
+                        ErrorCode::TooManyPartitions,
+                        format!(
+                            "INSERT into table {} exceeds max_partitions_per_insert_block ({limit})",
+                            w.table.name
+                        ),
+                    ));
                 }
-                return Err(e.with_context(format_args!(
-                    "column {} of table {}",
-                    w.table.columns[position].name, w.table.name
-                )));
+                self.check_part_limit(w, files, set, &pid)?;
+                self.seen_partitions.insert(pid);
+            }
+            let entry = self
+                .partitioned
+                .entry(pid)
+                .or_insert_with(|| PartitionBuffer::new(w, pvalues, program.columns.len()));
+            for (slot, &col_pos) in entry.col_minmax.iter_mut().zip(program.columns.iter()) {
+                observe_minmax(slot, &w.table.columns[col_pos].data_type, &row[col_pos]);
+            }
+            entry.push_row(w, &mut row)?;
+        } else {
+            self.check_part_limit(w, files, set, &PartitionId::ALL)?;
+            for (i, &position) in w.stored.iter().enumerate() {
+                if let Err(e) =
+                    self.buffer[i].push(std::mem::replace(&mut row[position], Value::Null))
+                {
+                    // The row goes in whole or not at all.
+                    for column in &mut self.buffer[..i] {
+                        column.truncate(self.buffered);
+                    }
+                    return Err(e.with_context(format_args!(
+                        "column {} of table {}",
+                        w.table.columns[position].name, w.table.name
+                    )));
+                }
             }
         }
         self.buffered += 1;
@@ -156,22 +271,63 @@ impl TableWrite {
     }
 
     /**
-     * Sort the buffered rows by the key and stage them as a complete temporary part.
-     * Its block number is reserved later, together with every other part of the statement.
-     *
-     * # Errors
-     *
-     * The errors of [`PartWriter`]; its temporary directory is removed then.
+     * Sort the buffered rows by the key and stage them as complete temporary parts (one per
+     * touched partition). Block numbers are reserved later at publication.
      */
     fn write_block(&mut self, w: &TableWriter<'_>, files: &dyn FileStore) -> Result<()> {
         if self.buffered == 0 {
             return Ok(());
         }
         let id = w.table.storage.table_id;
+        if let Some(Some(program)) = &self.program {
+            let value_types = program.data_types.clone();
+            let col_types: Vec<DataType> = program
+                .columns
+                .iter()
+                .map(|&pos| w.table.columns[pos].data_type.clone())
+                .collect();
+            let pending = std::mem::take(&mut self.partitioned);
+            self.buffered = 0;
+            for (pid, pbuf) in pending {
+                if pbuf.rows == 0 {
+                    continue;
+                }
+                let tmp_dir = PartName::tmp_insert_partition(&pid, next_tmp());
+                let dir = part_dir(id, &tmp_dir);
+                let order = sort_permutation(w, &pbuf.buffer, pbuf.rows);
+                let pmeta = PartPartitionMeta::new(
+                    pbuf.partition_values,
+                    value_types.clone(),
+                    pbuf.col_minmax,
+                    col_types.clone(),
+                );
+                let written = write_part(w, files, &dir, &pbuf.buffer, &order, pmeta);
+                let part = match written {
+                    Ok(part) => part,
+                    Err(e) => {
+                        let _ = files.remove_dir(&dir);
+                        return Err(e);
+                    }
+                };
+                self.staged.push(NewPart {
+                    tmp_dir,
+                    entry: part.entry(PartName::new_partition_block(pid, 0)),
+                });
+            }
+            return Ok(());
+        }
+
         let tmp_dir = PartName::tmp_insert(next_tmp());
         let dir = part_dir(id, &tmp_dir);
         let order = sort_permutation(w, &self.buffer, self.buffered);
-        let written = write_part(w, files, &dir, &self.buffer, &order);
+        let written = write_part(
+            w,
+            files,
+            &dir,
+            &self.buffer,
+            &order,
+            PartPartitionMeta::default(),
+        );
         for column in &mut self.buffer {
             column.clear();
         }
@@ -233,6 +389,7 @@ impl TableWrite {
         for column in &mut self.buffer {
             column.clear();
         }
+        self.partitioned.clear();
         for part in self.staged.drain(..) {
             let _ = files.remove_dir(&part_dir(w.table.storage.table_id, &part.tmp_dir));
         }
@@ -288,11 +445,13 @@ fn write_part(
     dir: &str,
     buffer: &[ColumnBuffer],
     order: &[u32],
+    partition: PartPartitionMeta,
 ) -> Result<WrittenPart> {
     let ttl = w.ttl.get(files, w.table)?;
     let disk = files.disk_for_policy(&w.settings.storage_policy)?;
     let mut writer = PartWriter::create(files, dir, w.table, w.key, &w.settings, &disk)?
         .with_ttl(ttl, w.table)
+        .with_partition(partition)
         .with_indexes(w.indexes.get(files, w.table)?)?;
     for rows in order.chunks(w.settings.index_step) {
         writer.write_granule(buffer, rows)?;
@@ -345,6 +504,7 @@ mod tests {
         };
         let fills = Fills::default();
         let ttl = crate::ttl::Ttls::default();
+        let partitions = Partitions::default();
         let writer = TableWriter {
             table: &table,
             key: &key,
@@ -352,6 +512,7 @@ mod tests {
             stored: &[0],
             fills: &fills,
             ttl: &ttl,
+            partitions: &partitions,
             indexes: &Default::default(),
             observer: None,
         };

@@ -30,11 +30,12 @@ pub enum Capability {
     LightweightUpdate,
     Ttl,
     Projection,
+    Partitioning,
 }
 
 impl Capability {
     /** Every capability, in declaration order. */
-    pub const ALL: [Capability; 12] = [
+    pub const ALL: [Capability; 13] = [
         Capability::TextIndex,
         Capability::DataSkippingIndex,
         Capability::Persistence,
@@ -47,6 +48,7 @@ impl Capability {
         Capability::LightweightUpdate,
         Capability::Ttl,
         Capability::Projection,
+        Capability::Partitioning,
     ];
 
     /** The capability's bit in a [`Capabilities`] set. */
@@ -94,6 +96,7 @@ impl Capability {
             Capability::DataSkippingIndex | Capability::Ttl | Capability::Projection => {
                 ErrorCode::UnsupportedFeature
             }
+            Capability::Partitioning => ErrorCode::PartitioningNotSupportedByEngine,
         })
     }
 
@@ -115,6 +118,7 @@ impl Capability {
             Capability::LightweightUpdate => "UPDATE",
             Capability::Ttl => "TTL",
             Capability::Projection => "projections",
+            Capability::Partitioning => "partitioning",
         }
     }
 }
@@ -214,6 +218,8 @@ pub struct StorageBinding {
     pub own_files: bool,
     pub table_id: u128,
     pub clause: Option<StorageClause>,
+    /** Resolved `PARTITION BY` specification when declared on the table. */
+    pub partition_key: Option<PartitionKey>,
     pub sorting_key: Option<SortingKey>,
     /** Resolved `SAMPLE BY` specification when declared on the table. */
     pub sample_key: Option<SampleKey>,
@@ -221,6 +227,17 @@ pub struct StorageBinding {
     pub skipping_indexes: Vec<crate::SkippingIndex>,
     /** Query snapshots share immutable projection definitions until a schema change. */
     pub projections: Option<std::sync::Arc<Vec<crate::ProjectionDef>>>,
+}
+
+/** Resolved `PARTITION BY` specification of a table. */
+#[derive(Debug, Clone, PartialEq)]
+pub struct PartitionKey {
+    /** Partition key item expressions as written (`PARTITION BY tuple()` => empty). */
+    pub exprs: Vec<coordinator_sql::Expr>,
+    /** Result data type of each expression in [`Self::exprs`]. */
+    pub data_types: Vec<coordinator_types::DataType>,
+    /** Sorted, deduplicated stored column positions referenced by [`Self::exprs`]. */
+    pub columns: Vec<usize>,
 }
 
 /** Resolved `SAMPLE BY` specification of a table. */
@@ -372,6 +389,13 @@ pub trait StorageBinder: Send + Sync {
 }
 pub fn required_capabilities(stmt: &CreateTable) -> Capabilities {
     let mut needs = Capabilities::EMPTY;
+    if stmt
+        .storage
+        .as_ref()
+        .is_some_and(|clause| clause.partition_by.is_some())
+    {
+        needs = needs | Capability::Partitioning;
+    }
     if stmt.storage.as_ref().is_some_and(|clause| {
         clause.order_by.is_some() || clause.primary_key.is_some() || clause.sample_by.is_some()
     }) {

@@ -1,17 +1,24 @@
 /*! Synchronous maintenance and process-shared maintenance controls. */
 use coordinator_catalog::Catalog;
-use coordinator_sql::{QualifiedName, SystemAction};
+use coordinator_plan::QueryParams;
+use coordinator_sql::{PartitionTarget, QualifiedName, SystemAction};
 use coordinator_types::{Error, ErrorCode, Result};
 
 use crate::background::{cancel_table_maintenance, maintenance_of, merges_stopped};
 use crate::engine::SqlEngine;
 
 impl SqlEngine {
-    pub(crate) fn exec_optimize(&mut self, table: &QualifiedName, final_: bool) -> Result<()> {
+    pub(crate) fn exec_optimize(
+        &mut self,
+        table: &QualifiedName,
+        partition: Option<&PartitionTarget>,
+        final_: bool,
+        params: &QueryParams,
+    ) -> Result<()> {
         let db = self.alter_target_db(table)?;
         let name = &table.name;
         let (catalog, session) = (&self.snapshot, &self.session);
-        let Some(def) = catalog.table_in(db, name)? else {
+        let Some(def) = catalog.table_in(db, name)?.cloned() else {
             if catalog.view_in(db, name)?.is_some() {
                 return Err(Error::new(
                     ErrorCode::ReadOnly,
@@ -21,13 +28,18 @@ impl SqlEngine {
             return Err(no_such_table(name));
         };
         let table_id = def.storage.table_id;
-        let opened = session.table(catalog, db, def)?;
+        let opened = session.table(catalog, db, &def)?;
+        let partition_id = match partition {
+            Some(target) => Some(self.resolve_partition_target(&def, opened, target, params)?),
+            None => None,
+        };
+        let session = &self.session;
         if opened.supports_merges() && maintenance_of(session).stopped(table_id) {
             return Err(merges_stopped(name));
         }
         // A background merge of the table would only find its parts gone.
         cancel_table_maintenance(session, table_id);
-        let optimized = opened.optimize(session.read(), final_);
+        let optimized = opened.optimize(session.read(), partition_id.as_deref(), final_);
         session.queue_maintenance(table_id);
         optimized
     }
@@ -60,7 +72,7 @@ impl SqlEngine {
      */
     pub(crate) fn exec_system(
         &mut self,
-        action: SystemAction,
+        action: &SystemAction,
         table: Option<&QualifiedName>,
     ) -> Result<()> {
         match action {
@@ -97,6 +109,77 @@ impl SqlEngine {
                         )
                     })?
                     .promote_replica();
+            }
+            SystemAction::AddNode {
+                node_id,
+                address,
+                shard_id,
+                role,
+                weight,
+                max_disk_usage_percent,
+                tls,
+            } => {
+                return self
+                    .metastore_admin
+                    .as_ref()
+                    .and_then(|a| a.upgrade())
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::UnsupportedFeature,
+                            "SYSTEM ADD NODE requires cluster Raft metastore to be enabled",
+                        )
+                    })?
+                    .add_node(
+                        node_id,
+                        address,
+                        shard_id.as_deref(),
+                        role.as_deref(),
+                        *weight,
+                        *max_disk_usage_percent,
+                        *tls,
+                    );
+            }
+            SystemAction::RemoveNode { node_id } => {
+                return self
+                    .metastore_admin
+                    .as_ref()
+                    .and_then(|a| a.upgrade())
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::UnsupportedFeature,
+                            "SYSTEM REMOVE NODE requires cluster Raft metastore to be enabled",
+                        )
+                    })?
+                    .remove_node(node_id);
+            }
+            SystemAction::FailoverShard {
+                shard_id,
+                target_replica_id,
+            } => {
+                return self
+                    .metastore_admin
+                    .as_ref()
+                    .and_then(|a| a.upgrade())
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::UnsupportedFeature,
+                            "SYSTEM FAILOVER SHARD requires cluster Raft metastore to be enabled",
+                        )
+                    })?
+                    .failover_shard(shard_id, target_replica_id.as_deref());
+            }
+            SystemAction::StepDownMetastore => {
+                return self
+                    .metastore_admin
+                    .as_ref()
+                    .and_then(|a| a.upgrade())
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::UnsupportedFeature,
+                            "SYSTEM STEP DOWN METASTORE requires cluster Raft metastore to be enabled",
+                        )
+                    })?
+                    .step_down_metastore();
             }
             SystemAction::PauseRefresh => {
                 let reg = crate::mv_refresh::MvRefreshRegistry::of(self.session.files());
@@ -142,7 +225,7 @@ impl SqlEngine {
             }
             _ => {}
         }
-        if action == SystemAction::FlushLogs {
+        if *action == SystemAction::FlushLogs {
             if let Some(table) = table {
                 let db = self.alter_target_db(table)?;
                 if db == coordinator_types::DatabaseId::SYSTEM
@@ -186,7 +269,11 @@ impl SqlEngine {
             | SystemAction::ResumeReplication
             | SystemAction::PromoteReplica
             | SystemAction::PauseRefresh
-            | SystemAction::ResumeRefresh => unreachable!("handled above"),
+            | SystemAction::ResumeRefresh
+            | SystemAction::AddNode { .. }
+            | SystemAction::RemoveNode { .. }
+            | SystemAction::FailoverShard { .. }
+            | SystemAction::StepDownMetastore => unreachable!("handled above"),
         }
 
         Ok(())

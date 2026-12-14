@@ -127,6 +127,163 @@ pub(super) fn ordered_lookup<'e>(
     block_parallel_cursor(input, env, schema, true)
 }
 
+/**
+ * Drive a splittable row-producing scan chain directly into persistent per-worker
+ * consumers without routing blocks through an ordered exchange or wave barrier.
+ *
+ * Returns `Ok(None)` when `plan` cannot run on multiple morsel workers (for example
+ * when `max_workers = 1`, the table does not split, or the chain holds scalar
+ * subqueries); callers then fall back to pulling blocks normally.
+ */
+pub(super) fn run_scan_workers<S, Init, StepFn>(
+    plan: &PlanNode,
+    env: Env<'_>,
+    rt: &mut Runtime,
+    init: Init,
+    step: StepFn,
+) -> Result<Option<Vec<S>>>
+where
+    S: Send + 'static,
+    Init: Fn() -> Result<S> + Send + Sync + 'static,
+    StepFn:
+        for<'a> Fn(&mut S, Block, u128, &mut WorkerCtx<'a>) -> Result<()> + Send + Sync + 'static,
+{
+    let inner = match plan {
+        PlanNode::Parallel { input } => input.as_ref(),
+        node => node,
+    };
+    let requested = rt.query_settings().workers();
+    let threads = if requested > 1 {
+        requested.min(crate::worker::WorkerPool::capacity().max(1))
+    } else {
+        requested
+    };
+    if threads <= 1 {
+        return Ok(None);
+    }
+    let Some((segment, leaf)) = Segment::split(inner) else {
+        return Ok(None);
+    };
+    if !matches!(segment.top, Top::Rows) || !segment.scalar_subqueries().is_empty() {
+        return Ok(None);
+    }
+    let helper = ParallelCursor {
+        input: inner,
+        env,
+        outer: &[],
+        state: State::Pending,
+        held: Vec::new(),
+    };
+    let target = rt.query_settings().merge_min_rows_per_task;
+    let Some(ParallelScan {
+        morsels,
+        total_rows,
+    }) = helper.morsels(leaf, rt, target)?
+    else {
+        return Ok(None);
+    };
+    if morsels.len() <= 1 {
+        return Ok(None);
+    }
+    let Some(schema) = morsels.schema().cloned() else {
+        return Ok(None);
+    };
+    let threads = threads.min(morsels.len());
+    let segment = Arc::new(segment);
+    let database: Arc<str> = Arc::from(rt.current_database());
+    let process = rt.query_status();
+    let now_ns = rt.now_ns();
+    let deadline = rt.deadline();
+    let memory = rt.memory().clone();
+    let next = Arc::new(AtomicUsize::new(0));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let failed_at = Arc::new(AtomicUsize::new(usize::MAX));
+    let init = Arc::new(init);
+    let step = Arc::new(step);
+    rt.process_total_rows(total_rows);
+    let jobs = (0..threads)
+        .map(|worker_id| {
+            let morsels = Arc::clone(&morsels);
+            let schema = Arc::clone(&schema);
+            let segment = Arc::clone(&segment);
+            let database = Arc::clone(&database);
+            let process = process.clone();
+            let memory = memory.clone();
+            let next = Arc::clone(&next);
+            let cancel = Arc::clone(&cancel);
+            let failed_at = Arc::clone(&failed_at);
+            let init = Arc::clone(&init);
+            let step = Arc::clone(&step);
+            crate::pipeline::Processor::new(Vec::new(), move || {
+                let _thread = process.as_ref().map(QueryStatus::enter_thread);
+                let mut ctx = WorkerCtx::new(worker_id)
+                    .with_current_database(&database)
+                    .with_now_ns(now_ns)
+                    .with_resources(memory, deadline, process.clone());
+                let mut state = init()?;
+                let mut first_err: Option<(usize, Error)> = None;
+                loop {
+                    if cancel.load(Atomic::Relaxed) {
+                        break;
+                    }
+                    let morsel = next.fetch_add(1, Atomic::Relaxed);
+                    if morsel >= morsels.len() || morsel >= failed_at.load(Atomic::Acquire) {
+                        break;
+                    }
+                    let run_morsel = (|| -> Result<()> {
+                        let mut cursor = morsels.open(morsel)?;
+                        let mut block_in_morsel = 0u64;
+                        while let Some(block) = cursor.next_block(&schema, &mut ctx)? {
+                            if cancel.load(Atomic::Relaxed) {
+                                break;
+                            }
+                            coordinator_functions::TableFunctionContext::check_deadline(&ctx)?;
+                            if let Some(process) = &process {
+                                process.add_read(block.rows() as u64, block.estimated_bytes());
+                            }
+                            Segment::apply_block(
+                                &segment.steps,
+                                block,
+                                &mut ctx,
+                                &mut |ctx, block| {
+                                    let base = ((morsel as u128) << 80)
+                                        | ((block_in_morsel as u128) << 48);
+                                    block_in_morsel += 1;
+                                    step(&mut state, block, base, ctx)?;
+                                    Ok(!cancel.load(Atomic::Relaxed))
+                                },
+                            )?;
+                        }
+                        Ok(())
+                    })();
+                    if let Err(err) = run_morsel {
+                        failed_at.fetch_min(morsel, Atomic::AcqRel);
+                        cancel.store(true, Atomic::Relaxed);
+                        first_err = Some((morsel, err));
+                        break;
+                    }
+                }
+                Ok((state, first_err))
+            })
+        })
+        .collect();
+    let outcomes = crate::pipeline::run(threads, jobs)?;
+    let mut earliest_err: Option<(usize, Error)> = None;
+    let mut states = Vec::with_capacity(outcomes.len());
+    for (state, err) in outcomes {
+        if let Some((morsel, error)) = err
+            && earliest_err.as_ref().is_none_or(|(best, _)| morsel < *best)
+        {
+            earliest_err = Some((morsel, error));
+        }
+        states.push(state);
+    }
+    if let Some((_, error)) = earliest_err {
+        return Err(error);
+    }
+    Ok(Some(states))
+}
+
 fn block_parallel_cursor<'e>(
     input: &'e PlanNode,
     env: Env<'e>,
@@ -989,6 +1146,7 @@ impl<'e> ParallelCursor<'e> {
                 key_ranges: &ranges,
                 projection_ranges: &prepared.projection_ranges(),
                 indexes: &scan.indexes,
+                partition_filter: &scan.partition_filter,
                 vector: None,
                 text: None,
                 qbit: None,
@@ -1022,6 +1180,7 @@ impl<'e> ParallelCursor<'e> {
                 key_ranges: &ranges,
                 projection_ranges: &prepared.projection_ranges(),
                 indexes: &scan.indexes,
+                partition_filter: &scan.partition_filter,
                 vector: prepared.vector(),
                 text: prepared.text(),
                 qbit: None,
@@ -1298,6 +1457,7 @@ impl<'e> ParallelCursor<'e> {
                     key_ranges: &ranges,
                     projection_ranges: &prepared.projection_ranges(),
                     indexes: &s.indexes,
+                    partition_filter: &s.partition_filter,
                     vector: prepared.vector(),
                     text: prepared.text(),
                     qbit: prepared.qbit(),
@@ -2366,8 +2526,9 @@ impl DistinctKeys {
 impl Segment {
     fn split(input: &PlanNode) -> Option<(Segment, &PlanNode)> {
         let (top, mut node) = match input {
-            PlanNode::Aggregate(a) => {
+            PlanNode::Aggregate(a) if a.phase == coordinator_plan::AggregatePhase::Single => {
                 let calls = Aggregate {
+                    phase: coordinator_plan::AggregatePhase::Single,
                     key_limit: a.key_limit,
                     input: Box::new(PlanNode::SingleRow),
                     group_by: a.group_by.clone(),

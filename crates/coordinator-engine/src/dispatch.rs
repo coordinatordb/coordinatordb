@@ -298,7 +298,7 @@ impl SqlEngine {
                 let schema_cmds: Vec<_> = alter
                     .commands
                     .iter()
-                    .filter(|c| !c.changes_rows())
+                    .filter(|c| !c.changes_rows() && !c.is_partition_command())
                     .cloned()
                     .collect();
                 if !schema_cmds.is_empty() && db != coordinator_types::DatabaseId::TEMPORARY {
@@ -357,12 +357,16 @@ impl SqlEngine {
                 }
             }
             Statement::Merge(_) => self.plan_and_collect_with_params(statement, params),
-            Statement::Optimize { table, final_ } => {
-                self.exec_optimize(table, *final_)?;
+            Statement::Optimize {
+                table,
+                partition,
+                final_,
+            } => {
+                self.exec_optimize(table, partition.as_ref(), *final_, params)?;
                 Ok(None)
             }
             Statement::System { action, table } => {
-                self.exec_system(*action, table.as_ref())?;
+                self.exec_system(action, table.as_ref())?;
                 Ok(None)
             }
             Statement::Set(settings) => {
@@ -911,6 +915,17 @@ impl SqlEngine {
                         .is_some_and(|idx| key.columns.contains(&idx))
                 });
                 if touches_key {
+                    return true;
+                }
+            }
+            if let Some(pkey) = def.storage.partition_key.as_ref() {
+                let touches_partition = update.assignments.iter().any(|(col, _)| {
+                    def.columns
+                        .iter()
+                        .position(|c| c.name.eq_ignore_ascii_case(col))
+                        .is_some_and(|idx| pkey.columns.contains(&idx))
+                });
+                if touches_partition {
                     return true;
                 }
             }

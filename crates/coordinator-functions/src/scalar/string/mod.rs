@@ -3,6 +3,7 @@
 mod daily;
 mod format;
 mod regex;
+pub(crate) use daily::push_base64;
 pub(crate) use regex::extract_block;
 
 /** Count Unicode scalar values, including one replacement character for each

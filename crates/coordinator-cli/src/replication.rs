@@ -65,6 +65,9 @@ pub(crate) struct ReplicationService {
     acks: Arc<AckTracker>,
     paused: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    metastore_owns_ddl: Arc<AtomicBool>,
+    sender_stop: Mutex<Arc<AtomicBool>>,
+    sender_targets: Mutex<Vec<(String, String)>>,
     receiver_metrics: Mutex<ReplicaReceiverMetrics>,
     senders: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -73,10 +76,16 @@ struct PrimaryLogSink {
     log: Arc<ReplicationLog>,
     context: Arc<ServerContext>,
     sync_log: bool,
+    metastore_owns_ddl: Arc<AtomicBool>,
 }
 
 impl ReplicationSink for PrimaryLogSink {
     fn append_entry(&self, entry: ReplicationEntry) -> Result<(u64, u64), Error> {
+        if self.metastore_owns_ddl.load(Ordering::Acquire)
+            && matches!(entry, ReplicationEntry::Ddl { .. })
+        {
+            return Ok(self.head_lsn());
+        }
         self.log.append(entry, self.sync_log)
     }
 
@@ -121,21 +130,47 @@ impl ReplicationService {
             .collect();
         let acks = Arc::new(AckTracker::new(&replica_ids));
         let hook_slot = ReplicationHookSlot::of(context.files().as_ref());
+        let metastore_owns_ddl = Arc::new(AtomicBool::new(false));
 
         let (primary_log, replica_state, initial_recv_state) = match role {
             NodeRoleKind::Primary => {
                 let log = Arc::new(ReplicationLog::open(data_dir, &shard_id, 1)?);
-                if log.is_fenced() {
-                    hook_slot.set_fenced_readonly(true);
+                let replica_meta_path = data_dir.join("replication").join("replica.meta");
+                if log.is_fenced() && replica_meta_path.exists() {
+                    // Former primary was demoted to replica by the metastore before restart:
+                    // resume cleanly in replica mode without wiping its healed `applied_lsn`.
+                    let store = Arc::new(ReplicaStateStore::open(data_dir, &shard_id)?);
+                    if !store.snapshot().promoted {
+                        hook_slot.set_replica_readonly(true);
+                        hook_slot.set_fenced_readonly(false);
+                        hook_slot.set_sink(None);
+                        (None, Some(store), ReplicationState::Connecting)
+                    } else {
+                        hook_slot.set_fenced_readonly(true);
+                        let sink = Arc::new(PrimaryLogSink {
+                            log: Arc::clone(&log),
+                            context: Arc::clone(&context),
+                            sync_log: cluster_config.replication.mode == ReplicationMode::SemiSync,
+                            metastore_owns_ddl: Arc::clone(&metastore_owns_ddl),
+                        });
+                        hook_slot.set_replica_readonly(false);
+                        hook_slot.set_sink(Some(sink));
+                        (Some(log), Some(store), ReplicationState::Primary)
+                    }
+                } else {
+                    if log.is_fenced() {
+                        hook_slot.set_fenced_readonly(true);
+                    }
+                    let sink = Arc::new(PrimaryLogSink {
+                        log: Arc::clone(&log),
+                        context: Arc::clone(&context),
+                        sync_log: cluster_config.replication.mode == ReplicationMode::SemiSync,
+                        metastore_owns_ddl: Arc::clone(&metastore_owns_ddl),
+                    });
+                    hook_slot.set_replica_readonly(false);
+                    hook_slot.set_sink(Some(sink));
+                    (Some(log), None, ReplicationState::Primary)
                 }
-                let sink = Arc::new(PrimaryLogSink {
-                    log: Arc::clone(&log),
-                    context: Arc::clone(&context),
-                    sync_log: cluster_config.replication.mode == ReplicationMode::SemiSync,
-                });
-                hook_slot.set_replica_readonly(false);
-                hook_slot.set_sink(Some(sink));
-                (Some(log), None, ReplicationState::Primary)
             }
             NodeRoleKind::Replica => {
                 let store = Arc::new(ReplicaStateStore::open(data_dir, &shard_id)?);
@@ -147,6 +182,7 @@ impl ReplicationService {
                         log: Arc::clone(&log),
                         context: Arc::clone(&context),
                         sync_log: cluster_config.replication.mode == ReplicationMode::SemiSync,
+                        metastore_owns_ddl: Arc::clone(&metastore_owns_ddl),
                     });
                     hook_slot.set_replica_readonly(false);
                     hook_slot.set_sink(Some(sink));
@@ -177,6 +213,9 @@ impl ReplicationService {
             acks,
             paused: Arc::new(AtomicBool::new(false)),
             stop: Arc::new(AtomicBool::new(false)),
+            metastore_owns_ddl,
+            sender_stop: Mutex::new(Arc::new(AtomicBool::new(false))),
+            sender_targets: Mutex::new(Vec::new()),
             receiver_metrics: Mutex::new(ReplicaReceiverMetrics {
                 peer_id: shard_id,
                 state: initial_recv_state,
@@ -194,23 +233,242 @@ impl ReplicationService {
 
         if effective_role == NodeRoleKind::Primary && !cluster_config.self_node.replicas.is_empty()
         {
-            let mut handles = service
-                .senders
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            for endpoint in &cluster_config.self_node.replicas {
-                let svc = Arc::clone(&service);
-                let ep = endpoint.clone();
-                if let Ok(handle) = thread::Builder::new()
-                    .name(format!("repl-sender-{}", ep.id))
-                    .spawn(move || svc.run_sender_loop(ep))
-                {
-                    handles.push(handle);
-                }
-            }
+            service.spawn_senders_for(&cluster_config.self_node.replicas);
         }
 
         Ok(service)
+    }
+
+    /** Current active replication role (`Primary` or `Replica`). */
+    pub(crate) fn current_role(&self) -> NodeRoleKind {
+        *self.role.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /** Toggle whether DDL replication is owned by the Raft metastore rather than shard logs. */
+    pub(crate) fn set_metastore_owns_ddl(&self, owned: bool) {
+        self.metastore_owns_ddl.store(owned, Ordering::Release);
+    }
+
+    /**
+     * Promote this node to shard primary at a Raft-committed `target_epoch` and start
+     * replication sender threads to `replicas` (idempotent when already primary at `>= target_epoch`).
+     */
+    pub(crate) fn promote_to_epoch(
+        self: &Arc<Self>,
+        target_epoch: u64,
+        replicas: Vec<NodeEndpoint>,
+    ) -> Result<(), Error> {
+        let already_primary = self.current_role() == NodeRoleKind::Primary;
+        let (current_epoch, is_fenced) = self
+            .primary_log
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map_or((0, false), |l| (l.head().0, l.is_fenced()));
+        let mut desired_targets: Vec<(String, String)> = replicas
+            .iter()
+            .map(|r| (r.id.clone(), r.address.clone()))
+            .collect();
+        desired_targets.sort();
+        if already_primary && !is_fenced && current_epoch >= target_epoch {
+            let needs_reconcile = {
+                let cur = self
+                    .sender_targets
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                *cur != desired_targets
+            };
+            if needs_reconcile {
+                self.spawn_senders_for(&replicas);
+            }
+            return Ok(());
+        }
+
+        let base_lsn = if let Some(store) = self
+            .replica_state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
+            let (_, lsn) = store.promote_to_epoch(target_epoch)?;
+            lsn
+        } else {
+            self.primary_log
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .map_or(0, |l| l.head().1)
+        };
+
+        // Open with initial_epoch=1 so `promote_to` sees the persisted epoch/fenced/head_lsn
+        // and properly advances `head_lsn = head_lsn.max(base_lsn)` and clears any fence.
+        let log = Arc::new(ReplicationLog::open(&self.data_dir, &self.shard_id, 1)?);
+        let (cur_epoch, cur_head) = log.head_pair();
+        if cur_epoch < target_epoch || log.is_fenced() || cur_head < base_lsn {
+            log.promote_to(target_epoch, base_lsn)?;
+        }
+        let sink = Arc::new(PrimaryLogSink {
+            log: Arc::clone(&log),
+            context: Arc::clone(&self.context),
+            sync_log: self.config.mode == ReplicationMode::SemiSync,
+            metastore_owns_ddl: Arc::clone(&self.metastore_owns_ddl),
+        });
+        let hook_slot = ReplicationHookSlot::of(self.context.files().as_ref());
+        hook_slot.set_sink(Some(sink));
+        hook_slot.set_replica_readonly(false);
+        hook_slot.set_fenced_readonly(false);
+
+        *self
+            .primary_log
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(log);
+        *self.role.write().unwrap_or_else(PoisonError::into_inner) = NodeRoleKind::Primary;
+
+        self.spawn_senders_for(&replicas);
+
+        REPL_LOG.information(format_args!(
+            "Metastore promoted node '{}' to primary for shard '{}' at epoch={target_epoch} (replicas={})",
+            self.node_id,
+            self.shard_id,
+            replicas.len()
+        ));
+        Ok(())
+    }
+
+    /**
+     * Self-healing demotion: fence any stale primary log, stop outgoing sender threads,
+     * switch local writes to read-only, and prepare [`ReplicaStateStore`] to follow the new
+     * shard primary at `committed_epoch`.
+     */
+    pub(crate) fn demote_to_replica(&self, committed_epoch: u64) -> Result<(), Error> {
+        let was_primary = self.current_role() == NodeRoleKind::Primary;
+
+        // 1. Stop any running sender generation from previous primary tenure.
+        {
+            let mut stop_gen = self
+                .sender_stop
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            stop_gen.store(true, Ordering::Release);
+            *stop_gen = Arc::new(AtomicBool::new(false));
+        }
+        {
+            let mut handles = self.senders.lock().unwrap_or_else(PoisonError::into_inner);
+            handles.clear();
+        }
+        {
+            let mut targets = self
+                .sender_targets
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            targets.clear();
+        }
+        self.acks.set_peers(&[]);
+
+        // 2. Unconditionally fence and drop any existing primary log so no further writes
+        //    can append locally and sleeping sender threads exit immediately.
+        if let Some(log) = self
+            .primary_log
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            let _ = log.force_fence();
+        }
+
+        // 3. Switch storage hooks to read-only replica mode.
+        let hook_slot = ReplicationHookSlot::of(self.context.files().as_ref());
+        hook_slot.set_sink(None);
+        hook_slot.set_replica_readonly(true);
+        hook_slot.set_fenced_readonly(false);
+
+        // 4. Open/update `ReplicaStateStore`. Only reset `applied_lsn = 0` when demoting an
+        //    actual former primary (whose local tail may have diverged); healthy sibling replicas
+        //    merely advance `epoch` and keep their `applied_lsn` to avoid destructive re-bootstrap.
+        let store = {
+            let existing = self
+                .replica_state
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            match existing {
+                Some(s) => s,
+                None => {
+                    let s = Arc::new(ReplicaStateStore::open(&self.data_dir, &self.shard_id)?);
+                    *self
+                        .replica_state
+                        .write()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&s));
+                    s
+                }
+            }
+        };
+        let reset_applied_lsn = was_primary || store.snapshot().promoted;
+        store.demote_to_epoch(&self.shard_id, committed_epoch, reset_applied_lsn)?;
+        *self.role.write().unwrap_or_else(PoisonError::into_inner) = NodeRoleKind::Replica;
+        {
+            let mut m = self
+                .receiver_metrics
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            m.state = ReplicationState::Connecting;
+            m.last_error.clear();
+        }
+
+        REPL_LOG.write(
+            Level::Warning,
+            None,
+            format_args!(
+                "Metastore demoted node '{}' to read-only replica for shard '{}' at epoch={committed_epoch} (reset_lsn={reset_applied_lsn})",
+                self.node_id, self.shard_id
+            ),
+        );
+        Ok(())
+    }
+
+    fn spawn_senders_for(self: &Arc<Self>, replicas: &[NodeEndpoint]) {
+        let gen_stop = {
+            let mut stop_gen = self
+                .sender_stop
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            stop_gen.store(true, Ordering::Release);
+            let next = Arc::new(AtomicBool::new(false));
+            *stop_gen = Arc::clone(&next);
+            next
+        };
+        if let Some(log) = self
+            .primary_log
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            log.notify_all();
+        }
+        let replica_ids: Vec<String> = replicas.iter().map(|r| r.id.clone()).collect();
+        self.acks.set_peers(&replica_ids);
+        let mut target_pairs: Vec<(String, String)> = replicas
+            .iter()
+            .map(|r| (r.id.clone(), r.address.clone()))
+            .collect();
+        target_pairs.sort();
+        *self
+            .sender_targets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = target_pairs;
+        let mut handles = self.senders.lock().unwrap_or_else(PoisonError::into_inner);
+        handles.clear();
+        for endpoint in replicas {
+            let svc = Arc::clone(self);
+            let ep = endpoint.clone();
+            let stop_flag = Arc::clone(&gen_stop);
+            if let Ok(handle) = thread::Builder::new()
+                .name(format!("repl-sender-{}", ep.id))
+                .spawn(move || svc.run_sender_loop(ep, stop_flag))
+            {
+                handles.push(handle);
+            }
+        }
     }
 
     /** Current local metrics `(readonly, epoch, applied_lsn, lag_ms, state)` for `REQUEST_NODE_STATUS`. */
@@ -466,6 +724,16 @@ impl ReplicationService {
                 }
 
                 let current = store.snapshot();
+                if epoch < current.epoch {
+                    cleanup_staged_dirs(self.context.files().as_ref(), &in_flight.staged_dirs);
+                    return Err(Error::new(
+                        ErrorCode::ReadOnly,
+                        format!(
+                            "fenced stale epoch {epoch} < replica epoch {} on ReplCommit",
+                            current.epoch
+                        ),
+                    ));
+                }
                 if lsn > current.applied_lsn {
                     if let ReplicationEntry::MergeColumnsParts {
                         table_id, parts, ..
@@ -692,6 +960,13 @@ impl ReplicationService {
             ReplicationEntry::MergeColumnsTruncate { table_id, .. } => {
                 self.context.apply_replicated_truncate(*table_id)
             }
+            ReplicationEntry::MergeColumnsDropPartition {
+                table_id,
+                partition_id,
+                ..
+            } => self
+                .context
+                .mergecolumns_drop_partition(*table_id, partition_id),
             ReplicationEntry::MemoryFrame {
                 table_id,
                 sequence,
@@ -732,9 +1007,9 @@ impl ReplicationService {
     }
 
     /** Primary background loop streaming entries & snapshots to one replica endpoint. */
-    fn run_sender_loop(&self, endpoint: NodeEndpoint) {
+    fn run_sender_loop(&self, endpoint: NodeEndpoint, gen_stop: Arc<AtomicBool>) {
         let mut backoff_ms = 100u64;
-        while !self.stop.load(Ordering::Acquire) {
+        while !self.stop.load(Ordering::Acquire) && !gen_stop.load(Ordering::Acquire) {
             if self.paused.load(Ordering::Acquire) {
                 self.acks
                     .set_state(&endpoint.id, ReplicationState::Paused, "");
@@ -759,7 +1034,7 @@ impl ReplicationService {
 
             self.acks
                 .set_state(&endpoint.id, ReplicationState::Connecting, "");
-            match self.stream_to_replica(&endpoint, &log) {
+            match self.stream_to_replica(&endpoint, &log, &gen_stop) {
                 Ok(()) => {
                     backoff_ms = 100;
                 }
@@ -789,7 +1064,10 @@ impl ReplicationService {
                     let slept = backoff_ms.min(2_000);
                     backoff_ms = (backoff_ms * 2).min(2_000);
                     let deadline = Instant::now() + Duration::from_millis(slept);
-                    while !self.stop.load(Ordering::Acquire) && Instant::now() < deadline {
+                    while !self.stop.load(Ordering::Acquire)
+                        && !gen_stop.load(Ordering::Acquire)
+                        && Instant::now() < deadline
+                    {
                         thread::sleep(Duration::from_millis(25));
                     }
                 }
@@ -801,6 +1079,7 @@ impl ReplicationService {
         &self,
         endpoint: &NodeEndpoint,
         log: &ReplicationLog,
+        gen_stop: &AtomicBool,
     ) -> Result<(), Error> {
         let mut conn = ReplClientConn::connect(endpoint)?;
         let (epoch, head_lsn, min_lsn) = log.head();
@@ -836,6 +1115,7 @@ impl ReplicationService {
         let mut last_gc = Instant::now();
 
         while !self.stop.load(Ordering::Acquire)
+            && !gen_stop.load(Ordering::Acquire)
             && !self.paused.load(Ordering::Acquire)
             && !log.is_fenced()
         {
@@ -849,7 +1129,9 @@ impl ReplicationService {
             }
 
             let next = log.wait_for_next(cursor_lsn, Duration::from_millis(100), || {
-                self.stop.load(Ordering::Acquire) || self.paused.load(Ordering::Acquire)
+                self.stop.load(Ordering::Acquire)
+                    || gen_stop.load(Ordering::Acquire)
+                    || self.paused.load(Ordering::Acquire)
             })?;
             let Some(rec) = next else {
                 // Check if log was GC'd past cursor_lsn while paused or delayed.
@@ -901,6 +1183,7 @@ impl ReplicationService {
                         }
                     } else if let Some(covering) = self.context.mergecolumns_find_covering_part(
                         *table_id,
+                        &part.partition_id,
                         part.min_block,
                         part.max_block,
                     )? {
@@ -1250,19 +1533,16 @@ impl ReplicationAdmin for ReplicationService {
             ));
         };
         let (new_epoch, base_lsn) = store.promote()?;
-        let log = Arc::new(ReplicationLog::open(
-            &self.data_dir,
-            &self.shard_id,
-            new_epoch,
-        )?);
-        let (cur_epoch, _) = log.head_pair();
-        if cur_epoch < new_epoch {
+        let log = Arc::new(ReplicationLog::open(&self.data_dir, &self.shard_id, 1)?);
+        let (cur_epoch, cur_head) = log.head_pair();
+        if cur_epoch < new_epoch || log.is_fenced() || cur_head < base_lsn {
             log.promote_to(new_epoch, base_lsn)?;
         }
         let sink = Arc::new(PrimaryLogSink {
             log: Arc::clone(&log),
             context: Arc::clone(&self.context),
             sync_log: self.config.mode == ReplicationMode::SemiSync,
+            metastore_owns_ddl: Arc::clone(&self.metastore_owns_ddl),
         });
         let hook_slot = ReplicationHookSlot::of(self.context.files().as_ref());
         hook_slot.set_sink(Some(sink));

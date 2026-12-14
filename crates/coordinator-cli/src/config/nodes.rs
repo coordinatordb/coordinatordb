@@ -10,9 +10,9 @@
 use super::{DEFAULT_PORT, File, name, parse_bool};
 use crate::CliResult;
 use coordinator_cluster::{
-    AckLevel, ClusterConfig, NodeAuth, NodeEndpoint, NodeRoleKind, NodeTls, OnNodeError,
-    OnSyncTimeout, PlacementKind, ReadPreference, RemoteShardConfig, ReplicationConfig,
-    ReplicationMode, SelfNodeConfig,
+    AckLevel, ClusterConfig, ConsensusConfig, NodeAuth, NodeEndpoint, NodeRoleKind, NodeTls,
+    OnNodeError, OnSyncTimeout, PlacementKind, ReadPreference, RemoteShardConfig,
+    ReplicationConfig, ReplicationMode, SelfNodeConfig, WireCompression,
 };
 use roxmltree::Node;
 use std::collections::BTreeSet;
@@ -23,6 +23,10 @@ struct ClusterDefaults {
     on_node_error: OnNodeError,
     timeout_ms: u64,
     health_interval_ms: u64,
+    compression: WireCompression,
+    shuffle_broadcast_threshold_bytes: u64,
+    shuffle_buffer_bytes: u64,
+    shuffle_timeout_ms: u64,
     replication: ReplicationConfig,
 }
 
@@ -35,6 +39,10 @@ impl Default for ClusterDefaults {
             on_node_error: base.on_node_error,
             timeout_ms: base.timeout_ms,
             health_interval_ms: base.health_interval_ms,
+            compression: base.compression,
+            shuffle_broadcast_threshold_bytes: base.shuffle_broadcast_threshold_bytes,
+            shuffle_buffer_bytes: base.shuffle_buffer_bytes,
+            shuffle_timeout_ms: base.shuffle_timeout_ms,
             replication: base.replication,
         }
     }
@@ -46,6 +54,7 @@ impl<'a, 'input> File<'a, 'input> {
         self.no_attributes(section)?;
         let mut self_el = None;
         let mut defaults_el = None;
+        let mut consensus_el = None;
         let mut nodes_el = None;
 
         for child in self.elements(section)? {
@@ -58,6 +67,11 @@ impl<'a, 'input> File<'a, 'input> {
                 "defaults" => {
                     if defaults_el.replace(child).is_some() {
                         return Err(self.invalid(child, format_args!("<defaults> is repeated")));
+                    }
+                }
+                "consensus" => {
+                    if consensus_el.replace(child).is_some() {
+                        return Err(self.invalid(child, format_args!("<consensus> is repeated")));
                     }
                 }
                 "nodes" => {
@@ -77,6 +91,10 @@ impl<'a, 'input> File<'a, 'input> {
         let defaults = match defaults_el {
             Some(el) => self.parse_cluster_defaults(el)?,
             None => ClusterDefaults::default(),
+        };
+        let consensus = match consensus_el {
+            Some(el) => self.parse_consensus_config(el)?,
+            None => ConsensusConfig::default(),
         };
 
         let mut seen_ids = BTreeSet::new();
@@ -107,13 +125,19 @@ impl<'a, 'input> File<'a, 'input> {
         }
 
         Ok(ClusterConfig {
+            configured: true,
             self_node,
             max_disk_usage_percent: defaults.max_disk_usage_percent,
             placement: defaults.placement,
             on_node_error: defaults.on_node_error,
             timeout_ms: defaults.timeout_ms,
             health_interval_ms: defaults.health_interval_ms,
+            compression: defaults.compression,
+            shuffle_broadcast_threshold_bytes: defaults.shuffle_broadcast_threshold_bytes,
+            shuffle_buffer_bytes: defaults.shuffle_buffer_bytes,
+            shuffle_timeout_ms: defaults.shuffle_timeout_ms,
             replication: defaults.replication,
+            consensus,
             remote_shards,
         })
     }
@@ -167,6 +191,44 @@ impl<'a, 'input> File<'a, 'input> {
                 "timeout_ms" => {
                     defaults.timeout_ms = parse_timeout_ms(self, option, value)?;
                 }
+                "compression" => {
+                    defaults.compression = WireCompression::from_name(value).ok_or_else(|| {
+                        self.invalid(
+                            option,
+                            format_args!(
+                                "<compression> must be lz4, zstd, or none, not \"{value}\""
+                            ),
+                        )
+                    })?;
+                }
+                "shuffle_broadcast_threshold_bytes" => {
+                    defaults.shuffle_broadcast_threshold_bytes =
+                        value.parse::<u64>().map_err(|_| {
+                            self.invalid(
+                                option,
+                                format_args!(
+                                    "<shuffle_broadcast_threshold_bytes> must be a non-negative integer, not \"{value}\""
+                                ),
+                            )
+                        })?;
+                }
+                "shuffle_buffer_bytes" => {
+                    defaults.shuffle_buffer_bytes = value
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|&b| b >= 64 * 1024)
+                        .ok_or_else(|| {
+                            self.invalid(
+                                option,
+                                format_args!(
+                                    "<shuffle_buffer_bytes> must be an integer of at least 65536, not \"{value}\""
+                                ),
+                            )
+                        })?;
+                }
+                "shuffle_timeout_ms" => {
+                    defaults.shuffle_timeout_ms = parse_timeout_ms(self, option, value)?;
+                }
                 "health_interval_ms" => {
                     defaults.health_interval_ms = value
                         .parse::<u64>()
@@ -218,6 +280,10 @@ impl<'a, 'input> File<'a, 'input> {
                         return Err(self.invalid(option, format_args!("<id> must not be empty")));
                     }
                     config.id = value.to_owned();
+                }
+                "address" => {
+                    let value = self.value(option)?;
+                    config.address = Some(normalize_node_address(self, option, value)?);
                 }
                 "secret" => {
                     let value = self.value(option)?;
@@ -280,6 +346,128 @@ impl<'a, 'input> File<'a, 'input> {
             ));
         }
         Ok(config)
+    }
+
+    fn parse_consensus_config(&self, el: Node<'a, 'input>) -> CliResult<ConsensusConfig> {
+        self.no_attributes(el)?;
+        let mut cfg = ConsensusConfig::default();
+        let mut seen = BTreeSet::new();
+        for option in self.elements(el)? {
+            let key = option.tag_name().name();
+            if !seen.insert(key) {
+                return Err(self.invalid(option, format_args!("<{key}> is repeated")));
+            }
+            let value = self.value(option)?;
+            match key {
+                "election_timeout_min_ms" => {
+                    cfg.election_timeout_min_ms = value
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|&ms| ms >= 50)
+                        .ok_or_else(|| {
+                            self.invalid(
+                                option,
+                                format_args!(
+                                    "<election_timeout_min_ms> must be an integer >= 50, not \"{value}\""
+                                ),
+                            )
+                        })?;
+                }
+                "election_timeout_max_ms" => {
+                    cfg.election_timeout_max_ms = value
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|&ms| ms >= 100)
+                        .ok_or_else(|| {
+                            self.invalid(
+                                option,
+                                format_args!(
+                                    "<election_timeout_max_ms> must be an integer >= 100, not \"{value}\""
+                                ),
+                            )
+                        })?;
+                }
+                "heartbeat_interval_ms" => {
+                    cfg.heartbeat_interval_ms = value
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|&ms| ms >= 20)
+                        .ok_or_else(|| {
+                            self.invalid(
+                                option,
+                                format_args!(
+                                    "<heartbeat_interval_ms> must be an integer >= 20, not \"{value}\""
+                                ),
+                            )
+                        })?;
+                }
+                "failover_timeout_ms" => {
+                    cfg.failover_timeout_ms = value
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|&ms| ms >= 500)
+                        .ok_or_else(|| {
+                            self.invalid(
+                                option,
+                                format_args!(
+                                    "<failover_timeout_ms> must be an integer >= 500, not \"{value}\""
+                                ),
+                            )
+                        })?;
+                }
+                "max_voters" => {
+                    cfg.max_voters =
+                        value
+                            .parse::<usize>()
+                            .ok()
+                            .filter(|&n| n >= 1)
+                            .ok_or_else(|| {
+                                self.invalid(
+                                    option,
+                                    format_args!(
+                                        "<max_voters> must be an integer >= 1, not \"{value}\""
+                                    ),
+                                )
+                            })?;
+                }
+                "auto_failover" => {
+                    cfg.auto_failover = parse_bool(self, option, value)?;
+                }
+                "snapshot_threshold_logs" => {
+                    cfg.snapshot_threshold_logs = value
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|&n| n >= 10)
+                        .ok_or_else(|| {
+                            self.invalid(
+                                option,
+                                format_args!(
+                                    "<snapshot_threshold_logs> must be an integer >= 10, not \"{value}\""
+                                ),
+                            )
+                        })?;
+                }
+                "rpc_timeout_ms" => {
+                    cfg.rpc_timeout_ms = parse_timeout_ms(self, option, value)?;
+                }
+                _ => {
+                    return Err(self.invalid(
+                        option,
+                        format_args!("unknown setting <{key}> in <consensus>"),
+                    ));
+                }
+            }
+        }
+        if cfg.election_timeout_max_ms <= cfg.election_timeout_min_ms {
+            return Err(self.invalid(
+                el,
+                format_args!(
+                    "<election_timeout_max_ms> ({}) must be greater than <election_timeout_min_ms> ({})",
+                    cfg.election_timeout_max_ms, cfg.election_timeout_min_ms
+                ),
+            ));
+        }
+        Ok(cfg)
     }
 
     fn parse_replication_config(&self, el: Node<'a, 'input>) -> CliResult<ReplicationConfig> {
@@ -654,6 +842,7 @@ fn parse_disk_percent(file: &File<'_, '_>, option: Node<'_, '_>, value: &str) ->
 }
 
 fn parse_timeout_ms(file: &File<'_, '_>, option: Node<'_, '_>, value: &str) -> CliResult<u64> {
+    let tag = option.tag_name().name();
     value
         .parse::<u64>()
         .ok()
@@ -661,7 +850,7 @@ fn parse_timeout_ms(file: &File<'_, '_>, option: Node<'_, '_>, value: &str) -> C
         .ok_or_else(|| {
             file.invalid(
                 option,
-                format_args!("<timeout_ms> must be an integer of at least 100, not \"{value}\""),
+                format_args!("<{tag}> must be an integer of at least 100, not \"{value}\""),
             )
         })
 }
@@ -934,6 +1123,55 @@ mod tests {
             "<coordinator><cluster><self><id>dup</id></self><nodes><node><id>dup</id><address>10.0.0.2:24700</address></node></nodes></cluster></coordinator>",
             "<coordinator><cluster><nodes><node><address>10.0.0.2:0</address></node></nodes></cluster></coordinator>",
             "<coordinator><cluster><node><address>10.0.0.2:24700</address></node></cluster></coordinator>",
+        ] {
+            let err = parse_text(bad).unwrap_err();
+            assert_eq!(err.error_code(), ErrorCode::ConfigurationError, "{bad}");
+        }
+    }
+
+    #[test]
+    fn consensus_section_and_self_address_parse_and_validate() {
+        let cfg = parse_text(
+            "<coordinator>
+               <cluster>
+                 <self>
+                   <id>node-1</id>
+                   <address>10.0.0.1:24700</address>
+                   <secret>sec-1</secret>
+                 </self>
+                 <consensus>
+                   <election_timeout_min_ms>200</election_timeout_min_ms>
+                   <election_timeout_max_ms>450</election_timeout_max_ms>
+                   <heartbeat_interval_ms>75</heartbeat_interval_ms>
+                   <failover_timeout_ms>3000</failover_timeout_ms>
+                   <max_voters>3</max_voters>
+                   <auto_failover>false</auto_failover>
+                   <snapshot_threshold_logs>250</snapshot_threshold_logs>
+                   <rpc_timeout_ms>4000</rpc_timeout_ms>
+                 </consensus>
+               </cluster>
+             </coordinator>",
+        )
+        .unwrap();
+        assert!(cfg.cluster.configured);
+        assert!(cfg.cluster.has_metastore());
+        assert_eq!(
+            cfg.cluster.self_node.address.as_deref(),
+            Some("10.0.0.1:24700")
+        );
+        assert_eq!(cfg.cluster.consensus.election_timeout_min_ms, 200);
+        assert_eq!(cfg.cluster.consensus.election_timeout_max_ms, 450);
+        assert_eq!(cfg.cluster.consensus.heartbeat_interval_ms, 75);
+        assert_eq!(cfg.cluster.consensus.failover_timeout_ms, 3000);
+        assert_eq!(cfg.cluster.consensus.max_voters, 3);
+        assert!(!cfg.cluster.consensus.auto_failover);
+        assert_eq!(cfg.cluster.consensus.snapshot_threshold_logs, 250);
+        assert_eq!(cfg.cluster.consensus.rpc_timeout_ms, 4000);
+
+        for bad in [
+            "<coordinator><cluster><consensus><election_timeout_min_ms>500</election_timeout_min_ms><election_timeout_max_ms>400</election_timeout_max_ms></consensus></cluster></coordinator>",
+            "<coordinator><cluster><consensus><max_voters>0</max_voters></consensus></cluster></coordinator>",
+            "<coordinator><cluster><consensus><failover_timeout_ms>100</failover_timeout_ms></consensus></cluster></coordinator>",
         ] {
             let err = parse_text(bad).unwrap_err();
             assert_eq!(err.error_code(), ErrorCode::ConfigurationError, "{bad}");

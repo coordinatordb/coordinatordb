@@ -224,6 +224,8 @@ impl<'c> CountingContext<'c> {
                 applied_lsn: 42,
                 lag_ms: 0,
                 replication_state: "primary".into(),
+                metastore_role: "leader".into(),
+                catalog_version: 3,
             }],
             processes: vec![crate::SystemProcess {
                 query_id: "query-1".into(),
@@ -303,6 +305,8 @@ impl<'c> SystemContext<'c> for CountingContext<'c> {
         }
         let part = |n: u64| SystemPart {
             name: format!("all_{n}_{n}_0"),
+            partition_id: "all".to_string(),
+            partition_value: "tuple()".to_string(),
             rows: 5,
             bytes_on_disk: 50,
             level: 0,
@@ -414,8 +418,10 @@ fn schemas_parse_and_aliases_resolve() {
             "data_formats",
             "data_parts",
             "database_catalog",
+            "distributed_transactions",
             "errors",
             "materialized_view_refreshes",
+            "metastore",
             "nodes",
             "placement_policies",
             "procedures",
@@ -435,7 +441,7 @@ fn schemas_parse_and_aliases_resolve() {
     assert_eq!(
         widths,
         [
-            14, 26, 17, 70, 9, 11, 14, 20, 3, 6, 14, 48, 16, 3, 16, 15, 44, 18, 10, 11
+            14, 26, 17, 70, 9, 9, 11, 14, 13, 22, 3, 6, 14, 48, 16, 3, 16, 15, 44, 18, 10, 11
         ]
     );
     for t in all() {
@@ -621,8 +627,10 @@ fn objects_come_by_database_then_name() {
         ("system", "data_formats"),
         ("system", "data_parts"),
         ("system", "database_catalog"),
+        ("system", "distributed_transactions"),
         ("system", "errors"),
         ("system", "materialized_view_refreshes"),
+        ("system", "metastore"),
         ("system", "nodes"),
         ("system", "placement_policies"),
         ("system", "procedures"),
@@ -1051,6 +1059,8 @@ fn nodes_expose_cluster_snapshot_columns() {
             Value::UInt64(42),
             Value::UInt64(0),
             Value::string("primary"),
+            Value::string("leader"),
+            Value::UInt64(3),
         ]]
     );
 }

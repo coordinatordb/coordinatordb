@@ -76,6 +76,7 @@ pub(crate) fn build<'e>(
         }
         PlanNode::Parallel { input } => {
             if let PlanNode::Aggregate(aggregate) = input.as_ref()
+                && aggregate.phase == coordinator_plan::AggregatePhase::Single
                 && let Some(cursor) = super::projection::grouped(aggregate, env)?
             {
                 return Ok(Some(cursor));
@@ -248,13 +249,15 @@ pub(crate) fn build<'e>(
             )))
         }
         PlanNode::Aggregate(aggregate) => {
-            if let Some(cursor) = super::projection::grouped(aggregate, env)? {
-                return Ok(Some(cursor));
-            }
-            if let PlanNode::Join(_) = &*aggregate.input
-                && let Some(cursor) = super::join::block_join_aggregate(aggregate, env)?
-            {
-                return Ok(Some(cursor));
+            if aggregate.phase == coordinator_plan::AggregatePhase::Single {
+                if let Some(cursor) = super::projection::grouped(aggregate, env)? {
+                    return Ok(Some(cursor));
+                }
+                if let PlanNode::Join(_) = &*aggregate.input
+                    && let Some(cursor) = super::join::block_join_aggregate(aggregate, env)?
+                {
+                    return Ok(Some(cursor));
+                }
             }
             let Some(input) = build(&aggregate.input, env, outer)? else {
                 return Ok(None);
@@ -276,6 +279,12 @@ pub(crate) fn build<'e>(
             schema: Arc::new(BlockSchema::new(types.clone())),
             blocks: None,
             index: 0,
+        }))),
+        PlanNode::ExchangeScan { input_idx, types } => Ok(Some(Box::new(BlockExchangeScan {
+            input_idx: *input_idx,
+            schema: Arc::new(BlockSchema::new(types.clone())),
+            env,
+            cursor: None,
         }))),
         _ => Ok(None),
     }
@@ -375,14 +384,16 @@ fn plan_schema(node: &PlanNode, env: Env<'_>) -> Result<Option<Arc<BlockSchema>>
                 .output_key_types()
                 .iter()
                 .cloned()
-                .chain(
-                    aggregate
-                        .aggregates
-                        .iter()
-                        .map(|call| call.bound.return_type.clone()),
-                )
+                .chain(aggregate.aggregates.iter().map(|call| {
+                    if aggregate.phase == coordinator_plan::AggregatePhase::Partial {
+                        DataType::String
+                    } else {
+                        call.bound.return_type.clone()
+                    }
+                }))
                 .collect::<Vec<_>>(),
         )))),
+        PlanNode::ExchangeScan { types, .. } => Ok(Some(Arc::new(BlockSchema::new(types.clone())))),
         PlanNode::SingleRow => Ok(Some(Arc::new(BlockSchema::new(Vec::new())))),
         PlanNode::Parallel { input } => plan_schema(input, env),
         _ => Ok(None),
@@ -545,6 +556,7 @@ impl NativeScan<'_> {
             key_ranges: &ranges,
             projection_ranges: &projection_ranges,
             indexes: &node.indexes,
+            partition_filter: &node.partition_filter,
             vector: prepared.vector(),
             text: prepared.text(),
             qbit: prepared.qbit(),
@@ -1087,6 +1099,50 @@ impl BlockCursor for BlockInsertedBatch {
         let block = blocks[self.index].clone();
         self.index += 1;
         Ok(Some(block))
+    }
+}
+
+/** Native zero-copy block cursor over a prepared distributed DAG exchange inbox. */
+struct BlockExchangeScan<'e> {
+    input_idx: u16,
+    schema: Arc<BlockSchema>,
+    env: Env<'e>,
+    cursor: Option<Box<dyn ScanCursor>>,
+}
+
+impl BlockCursor for BlockExchangeScan<'_> {
+    fn schema(&self) -> Option<Arc<BlockSchema>> {
+        Some(Arc::clone(&self.schema))
+    }
+
+    fn next_block(&mut self, rt: &mut Runtime) -> Result<Option<Block>> {
+        if self.cursor.is_none() {
+            rt.check_deadline()?;
+            let source = self.env.storage.exchange_source().ok_or_else(|| {
+                coordinator_types::Error::internal(format!(
+                    "PlanNode::ExchangeScan (inbox #{}) executed without an active ExchangeSource",
+                    self.input_idx
+                ))
+            })?;
+            self.cursor = Some(source.open_exchange(self.input_idx, rt.memory().clone())?);
+        }
+        let cursor = self.cursor.as_mut().expect("initialized above");
+        while let Some(block) = cursor.next_block(&self.schema)? {
+            rt.check_deadline()?;
+            if block.rows() == 0 {
+                continue;
+            }
+            if block.schema().types() != self.schema.types() {
+                return Err(coordinator_types::Error::internal(format!(
+                    "PlanNode::ExchangeScan (inbox #{}) schema mismatch: expected {:?}, got {:?}",
+                    self.input_idx,
+                    self.schema.types(),
+                    block.schema().types()
+                )));
+            }
+            return Ok(Some(block));
+        }
+        Ok(None)
     }
 }
 

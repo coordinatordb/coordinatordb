@@ -19,7 +19,6 @@ mod version;
 mod write;
 
 use std::collections::BTreeMap;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use coordinator_catalog::{Capabilities, Capability, ColumnCommandsPlan, IndexDef, TableDef};
@@ -219,8 +218,8 @@ impl StorageEngine for MemoryEngine {
         state: &EngineState,
         table: &TableDef,
         indexes: &[&IndexDef],
-    ) -> Result<Rc<dyn StorageTable>> {
-        Ok(Rc::new(MemoryTable::open(
+    ) -> Result<Box<dyn StorageTable>> {
+        Ok(Box::new(MemoryTable::open(
             state,
             table,
             indexes,
@@ -284,7 +283,32 @@ impl StorageEngine for MemoryEngine {
     ) -> Result<Option<Box<dyn PreparedEngineTx>>> {
         state
             .get::<tx::MemoryTxState>()
-            .prepare_tx(state.files(), tx_id, multi_engine)
+            .prepare_tx(state.files(), tx_id, multi_engine, None)
+    }
+
+    fn prepare_tx_with_timeout(
+        &self,
+        state: &EngineState,
+        tx_id: u64,
+        multi_engine: bool,
+        _sync: bool,
+        lock_timeout: Option<std::time::Duration>,
+    ) -> Result<Option<Box<dyn PreparedEngineTx>>> {
+        state.get::<tx::MemoryTxState>().prepare_tx(
+            state.files(),
+            tx_id,
+            multi_engine,
+            lock_timeout,
+        )
+    }
+
+    fn reconcile_prepared_tx(
+        &self,
+        ctx: ReadCtx<'_>,
+        tx_id: u64,
+        committed: bool,
+    ) -> Result<Vec<u128>> {
+        constraints::reconcile_prepared_tx(ctx.files(), tx_id, committed)
     }
 
     fn abort_tx(&self, state: &EngineState) {

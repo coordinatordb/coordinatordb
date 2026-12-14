@@ -446,6 +446,7 @@ impl SortingKeyScanCursor<'_> {
             key_ranges: &ranges,
             projection_ranges: &prepared.projection_ranges(),
             indexes: &self.node.indexes,
+            partition_filter: &self.node.partition_filter,
             vector: prepared.vector(),
             text: prepared.text(),
             qbit: prepared.qbit(),

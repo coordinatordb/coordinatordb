@@ -2,11 +2,12 @@
 
 use std::sync::Arc;
 
-use coordinator_columns::{Column, ColumnView, ColumnViewWithNulls, RowSelection};
+use coordinator_columns::{Column, ColumnBuffer, ColumnView, ColumnViewWithNulls, RowSelection};
 use coordinator_expr::{
     AggregateAccumulator, AggregateFunction, AggregateKernel, BoundAggregate, FnContext,
+    GroupAggregate,
 };
-use coordinator_types::{Collation, DataType, Result, Value, value_bytes};
+use coordinator_types::{Collation, DataType, Error, Result, Value, value_bytes};
 
 use super::state::{in_state, read_array, read_flag};
 use crate::registry::{Arity, FunctionRegistry};
@@ -238,6 +239,274 @@ impl AggregateKernel for StatisticsKernel {
             scales: self.scales,
             moments: [0.0; 6],
         })
+    }
+
+    fn dense_group_aggregate(&self) -> Option<Box<dyn GroupAggregate>> {
+        if self.single || self.scales != [None, None] {
+            return None;
+        }
+        if self.kind.unary() {
+            Some(Box::new(DenseUnaryStats {
+                kind: self.kind,
+                moments: Vec::new(),
+            }))
+        } else {
+            Some(Box::new(DenseBinaryStats {
+                kind: self.kind,
+                moments: Vec::new(),
+            }))
+        }
+    }
+}
+
+/**
+ * Dense multi-group state for unary moment statistics (`varPop`, `varSamp`, `stddevPop`,
+ * `stddevSamp`), storing `[count, sum_x, sum_x2]` contiguously per group.
+ */
+struct DenseUnaryStats {
+    kind: StatKind,
+    moments: Vec<[f64; 3]>,
+}
+
+impl DenseUnaryStats {
+    #[inline]
+    fn result_at(&self, group: usize) -> f64 {
+        let m = self.moments[group];
+        let count = m[0];
+        let sample = matches!(self.kind, StatKind::VarSamp | StatKind::StddevSamp);
+        if count == 0.0 || sample && count <= 1.0 {
+            return f64::NAN;
+        }
+        let divisor = if sample { count - 1.0 } else { count };
+        let var = (m[2] - m[1] * m[1] / count) / divisor;
+        let var = if var.is_nan() { var } else { var.max(0.0) };
+        match self.kind {
+            StatKind::StddevPop | StatKind::StddevSamp => var.sqrt(),
+            _ => var,
+        }
+    }
+}
+
+impl GroupAggregate for DenseUnaryStats {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn add_groups(&mut self, count: usize) {
+        self.moments.resize(self.moments.len() + count, [0.0; 3]);
+    }
+
+    fn groups(&self) -> usize {
+        self.moments.len()
+    }
+
+    fn step_groups_block(
+        &mut self,
+        group_ids: &[u32],
+        args: &[Column],
+        _: &mut dyn FnContext,
+    ) -> Result<()> {
+        let column = &args[0];
+        if let Some(x) = NumericInput::of(column) {
+            if x.view.nulls.is_none() {
+                macro_rules! step_dense {
+                    ($values:expr, $conv:expr) => {{
+                        if let Some(dense) = x.selection.contiguous($values) {
+                            for (&group, &raw) in group_ids.iter().zip(dense) {
+                                let v: f64 = $conv(raw);
+                                let slot = &mut self.moments[group as usize];
+                                slot[0] += 1.0;
+                                slot[1] += v;
+                                slot[2] += v * v;
+                            }
+                        } else {
+                            for (row, &group) in group_ids.iter().enumerate() {
+                                let v: f64 = $conv($values[x.selection.source_row(row)]);
+                                let slot = &mut self.moments[group as usize];
+                                slot[0] += 1.0;
+                                slot[1] += v;
+                                slot[2] += v * v;
+                            }
+                        }
+                        return Ok(());
+                    }};
+                }
+                match &x.view.values {
+                    ColumnView::Float64(values) => step_dense!(values, |v| v),
+                    ColumnView::Int64(values) => step_dense!(values, |v| v as f64),
+                    ColumnView::UInt64(values) => step_dense!(values, |v| v as f64),
+                    _ => {}
+                }
+            }
+            for (row, &group) in group_ids.iter().enumerate() {
+                if let Some(v) = x.get(row) {
+                    let slot = &mut self.moments[group as usize];
+                    slot[0] += 1.0;
+                    slot[1] += v;
+                    slot[2] += v * v;
+                }
+            }
+            return Ok(());
+        }
+        for (row, &group) in group_ids.iter().enumerate() {
+            let value = column.value(row)?;
+            if !value.is_null() {
+                let v = StatisticsAcc::number(&value, None);
+                let slot = &mut self.moments[group as usize];
+                slot[0] += 1.0;
+                slot[1] += v;
+                slot[2] += v * v;
+            }
+        }
+        Ok(())
+    }
+
+    fn merge_from(&mut self, other: &dyn GroupAggregate, pairs: &[(u32, u32)]) -> Result<()> {
+        let other = other
+            .as_any()
+            .downcast_ref::<Self>()
+            .ok_or_else(|| Error::internal("incompatible dense statistics group state"))?;
+        for &(dst, src) in pairs {
+            let d = &mut self.moments[dst as usize];
+            let s = other.moments[src as usize];
+            d[0] += s[0];
+            d[1] += s[1];
+            d[2] += s[2];
+        }
+        Ok(())
+    }
+
+    fn finalize(&mut self, group: usize, _: &mut dyn FnContext) -> Result<Value> {
+        Ok(Value::Float64(self.result_at(group)))
+    }
+
+    fn numeric_results(&self, range: std::ops::Range<usize>) -> Option<ColumnBuffer> {
+        Some(ColumnBuffer::from_f64(
+            range.map(|group| self.result_at(group)).collect(),
+        ))
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.moments.capacity() * size_of::<[f64; 3]>()
+    }
+}
+
+/**
+ * Dense multi-group state for binary moment statistics (`covarPop`, `covarSamp`, `corr`),
+ * storing `[count, sum_x, sum_y, sum_xy, sum_x2, sum_y2]` contiguously per group.
+ */
+struct DenseBinaryStats {
+    kind: StatKind,
+    moments: Vec<[f64; 6]>,
+}
+
+impl DenseBinaryStats {
+    #[inline]
+    fn result_at(&self, group: usize) -> f64 {
+        let m = self.moments[group];
+        let count = m[0];
+        match self.kind {
+            StatKind::CovarPop => (m[3] - m[1] * m[2] / count) / count,
+            StatKind::CovarSamp => {
+                if count == 0.0 {
+                    f64::NAN
+                } else {
+                    (m[3] - m[1] * m[2] / count) / (count - 1.0)
+                }
+            }
+            StatKind::Corr => {
+                (count * m[3] - m[1] * m[2])
+                    / ((count * m[4] - m[1] * m[1]) * (count * m[5] - m[2] * m[2])).sqrt()
+            }
+            _ => unreachable!("binary statistics kind"),
+        }
+    }
+}
+
+impl GroupAggregate for DenseBinaryStats {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn add_groups(&mut self, count: usize) {
+        self.moments.resize(self.moments.len() + count, [0.0; 6]);
+    }
+
+    fn groups(&self) -> usize {
+        self.moments.len()
+    }
+
+    fn step_groups_block(
+        &mut self,
+        group_ids: &[u32],
+        args: &[Column],
+        _: &mut dyn FnContext,
+    ) -> Result<()> {
+        let corr = self.kind == StatKind::Corr;
+        let (left, right) = (&args[0], &args[1]);
+        if let (Some(x), Some(y)) = (NumericInput::of(left), NumericInput::of(right)) {
+            for (row, &group) in group_ids.iter().enumerate() {
+                if let (Some(xv), Some(yv)) = (x.get(row), y.get(row)) {
+                    let slot = &mut self.moments[group as usize];
+                    slot[0] += 1.0;
+                    slot[1] += xv;
+                    slot[2] += yv;
+                    slot[3] += xv * yv;
+                    if corr {
+                        slot[4] += xv * xv;
+                        slot[5] += yv * yv;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        for (row, &group) in group_ids.iter().enumerate() {
+            let lv = left.value(row)?;
+            let rv = right.value(row)?;
+            if !lv.is_null() && !rv.is_null() {
+                let xv = StatisticsAcc::number(&lv, None);
+                let yv = StatisticsAcc::number(&rv, None);
+                let slot = &mut self.moments[group as usize];
+                slot[0] += 1.0;
+                slot[1] += xv;
+                slot[2] += yv;
+                slot[3] += xv * yv;
+                if corr {
+                    slot[4] += xv * xv;
+                    slot[5] += yv * yv;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn merge_from(&mut self, other: &dyn GroupAggregate, pairs: &[(u32, u32)]) -> Result<()> {
+        let other = other
+            .as_any()
+            .downcast_ref::<Self>()
+            .ok_or_else(|| Error::internal("incompatible dense binary statistics group state"))?;
+        for &(dst, src) in pairs {
+            let d = &mut self.moments[dst as usize];
+            let s = other.moments[src as usize];
+            for at in 0..6 {
+                d[at] += s[at];
+            }
+        }
+        Ok(())
+    }
+
+    fn finalize(&mut self, group: usize, _: &mut dyn FnContext) -> Result<Value> {
+        Ok(Value::Float64(self.result_at(group)))
+    }
+
+    fn numeric_results(&self, range: std::ops::Range<usize>) -> Option<ColumnBuffer> {
+        Some(ColumnBuffer::from_f64(
+            range.map(|group| self.result_at(group)).collect(),
+        ))
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.moments.capacity() * size_of::<[f64; 6]>()
     }
 }
 

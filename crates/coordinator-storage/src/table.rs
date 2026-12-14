@@ -17,6 +17,8 @@ pub struct ScanRequest<'a> {
     pub lengths: &'a [usize],
     pub indexes: &'a [crate::IndexFilter],
     pub key_ranges: &'a [KeyRange<'a>],
+    /** Conservative partition-level predicates evaluated against part metadata before opening files. */
+    pub partition_filter: &'a [PartitionPredicate],
     pub projection_ranges: &'a [ProjectionRange<'a>],
     pub vector: Option<VectorScan<'a>>,
     pub text: Option<TextScan<'a>>,
@@ -28,6 +30,31 @@ pub struct ScanRequest<'a> {
      * [`RowLocator`] packed via [`RowLocator::to_u128`].
      */
     pub include_row_locator: bool,
+}
+
+/** One conservative predicate tested against a part's partition metadata before opening any files. */
+#[derive(Debug, Clone, PartialEq)]
+pub enum PartitionPredicate {
+    /** Exact comparison against the `item`-th evaluated value of the table's `PARTITION BY` tuple. */
+    KeyItem {
+        item: usize,
+        op: coordinator_types::ComparisonOp,
+        value: Value,
+    },
+    /** Membership (`IN (...)`) against the `item`-th evaluated value of `PARTITION BY`. */
+    KeyItemIn { item: usize, values: Vec<Value> },
+    /** `IS NULL` / `IS NOT NULL` against the `item`-th evaluated value of `PARTITION BY`. */
+    KeyItemNull { item: usize, is_null: bool },
+    /** Range comparison against the observed `[min, max]` of the `col_slot`-th column in `partition_key.columns`. */
+    ColumnMinMax {
+        col_slot: usize,
+        op: coordinator_types::ComparisonOp,
+        value: Value,
+    },
+    /** Membership (`IN (...)`) checked against the observed `[min, max]` of the `col_slot`-th partition column. */
+    ColumnIn { col_slot: usize, values: Vec<Value> },
+    /** Disjunction (`OR`): keep the part if any branch may match. */
+    Or(Vec<Vec<PartitionPredicate>>),
 }
 
 /** Bounds on the ordered keys of one projection generation. */
@@ -376,7 +403,11 @@ pub struct TtlPartInfo {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartInfo {
-    /** The part's name, also its directory's: `all_<min block>_<max block>_<level>[_<mutation>]`. */
+    /** Canonical filesystem-safe partition identifier (`all` for unpartitioned tables). */
+    pub partition_id: String,
+    /** Human-readable partition key value (`tuple()` for unpartitioned tables). */
+    pub partition_value: String,
+    /** The part's name, also its directory's: `<partition_id>_<min block>_<max block>_<level>[_<mutation>]`. */
     pub name: String,
     /** The rows the part holds, the ones a `DELETE` removed included. */
     pub rows: u64,
@@ -592,7 +623,7 @@ pub fn supports_join_key_stats(ty: &DataType) -> bool {
 }
 
 /** A table opened by one connection. Reads hold snapshots; statements publish complete writes. */
-pub trait StorageTable {
+pub trait StorageTable: Send {
     fn projection_groups<'a>(
         &'a self,
         _ctx: ReadCtx<'a>,
@@ -675,9 +706,50 @@ pub trait StorageTable {
         false
     }
 
-    fn optimize(&self, ctx: ReadCtx<'_>, final_: bool) -> Result<()> {
-        let _ = (ctx, final_);
+    fn optimize(&self, ctx: ReadCtx<'_>, partition: Option<&str>, final_: bool) -> Result<()> {
+        let _ = (ctx, partition, final_);
         Ok(())
+    }
+
+    /** Format evaluated partition-key tuple values into the engine's canonical `partition_id`. */
+    fn format_partition_id(&self, values: &[Value]) -> Result<String> {
+        let _ = values;
+        Err(self.refusal(Capability::Partitioning))
+    }
+
+    /** Atomically remove all active parts belonging to `partition_id` (no-op if empty). */
+    fn drop_partition(&self, ctx: ReadCtx<'_>, partition_id: &str) -> Result<()> {
+        let _ = (ctx, partition_id);
+        Err(self.refusal(Capability::Partitioning))
+    }
+
+    /** Move all active parts of `partition_id` to `detached/` while keeping active readers alive. */
+    fn detach_partition(&self, ctx: ReadCtx<'_>, partition_id: &str) -> Result<()> {
+        let _ = (ctx, partition_id);
+        Err(self.refusal(Capability::Partitioning))
+    }
+
+    /** Re-attach all detached parts belonging to `partition_id` as newly published active parts. */
+    fn attach_partition(&self, ctx: ReadCtx<'_>, partition_id: &str) -> Result<()> {
+        let _ = (ctx, partition_id);
+        Err(self.refusal(Capability::Partitioning))
+    }
+
+    /** Re-attach one named part from `detached/` as a newly published active part. */
+    fn attach_part(&self, ctx: ReadCtx<'_>, part_name: &str) -> Result<()> {
+        let _ = (ctx, part_name);
+        Err(self.refusal(Capability::Partitioning))
+    }
+
+    /** Move all active parts of `partition_id` to a configured disk or volume. */
+    fn move_partition(
+        &self,
+        ctx: ReadCtx<'_>,
+        partition_id: &str,
+        destination: &coordinator_sql::PartitionMoveTarget,
+    ) -> Result<()> {
+        let _ = (ctx, partition_id, destination);
+        Err(self.refusal(Capability::Partitioning))
     }
 
     /** Estimate candidate rows and projected uncompressed bytes after primary-key pruning. */
@@ -932,6 +1004,13 @@ pub trait StorageTable {
     }
 }
 
+/** Lightweight local storage row/byte totals read from part/version metadata without scanning disk. */
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TableStatsSnapshot {
+    pub rows: u64,
+    pub bytes: u64,
+}
+
 /**
  * Optional statement-scoped read hook attached to a [`StorageSession`](crate::StorageSession)
  * while executing a distributed read query.
@@ -952,6 +1031,25 @@ pub trait DistributedTableProvider: Send + Sync {
         &self,
         database_name: &str,
         def: &TableDef,
-        local: std::rc::Rc<dyn StorageTable>,
-    ) -> Result<std::rc::Rc<dyn StorageTable>>;
+        local: Box<dyn StorageTable>,
+    ) -> Result<Box<dyn StorageTable>>;
+}
+
+/**
+ * Statement-scoped provider supplying columnar block cursors for
+ * `PlanNode::ExchangeScan` leaves during multi-stage distributed DAG execution.
+ */
+pub trait ExchangeSource: Send + Sync {
+    /**
+     * Open the prepared exchange inbox `input_idx` for reading pre-shuffled columnar blocks.
+     *
+     * # Errors
+     *
+     * Returns `INTERNAL_ERROR` if `input_idx` was not prepared for the active exchange.
+     */
+    fn open_exchange(
+        &self,
+        input_idx: u16,
+        memory: coordinator_memory::MemoryTracker,
+    ) -> Result<Box<dyn ScanCursor>>;
 }

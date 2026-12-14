@@ -164,6 +164,32 @@ impl ReplicationHookSlot {
         Ok(())
     }
 
+    /** Emit a `MergeColumns` partition drop or detach. */
+    pub fn emit_mergecolumns_drop_partition(
+        &self,
+        table_id: u128,
+        partition_id: &str,
+    ) -> Result<()> {
+        if QueryIo::current().is_some_and(|io| io.suppress_replication()) {
+            return Ok(());
+        }
+        let Some(sink) = self.sink() else {
+            return Ok(());
+        };
+        let Some(db) = sink.resolve_table_database(table_id) else {
+            return Ok(());
+        };
+        let (_epoch, lsn) = sink.append_entry(ReplicationEntry::MergeColumnsDropPartition {
+            db,
+            table_id,
+            partition_id: partition_id.to_owned(),
+        })?;
+        if let Some(io) = QueryIo::current() {
+            io.note_replicated_lsn(lsn);
+        }
+        Ok(())
+    }
+
     /** Emit one committed `Memory` table delta frame. */
     pub fn emit_memory_frame(
         &self,

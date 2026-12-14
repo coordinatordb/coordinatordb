@@ -21,20 +21,21 @@ pub use engine::{
 pub use maintenance::{Cancel, MaintenanceBudget, MaintenanceTask, Ran};
 pub use mutation::{
     ColumnCommand, ComputedColumn, DataCommand, DataProgram, FillCompiler, FillCompilerSlot,
-    MutationBody, MutationInfo, NewMutation, OnReadKind, PendingMutation, RowExpr,
-    TtlActionProgram, TtlAssignment, TtlColumnProgram, TtlCompiler, TtlCompilerSlot, TtlProgram,
-    TtlRollupProgram, TtlRuleProgram, UncompiledMutation, ttl_expiration, ttl_unix_nanos,
+    MutationBody, MutationInfo, NewMutation, OnReadKind, PartitionCompiler, PartitionCompilerSlot,
+    PartitionProgram, PendingMutation, RowExpr, TtlActionProgram, TtlAssignment, TtlColumnProgram,
+    TtlCompiler, TtlCompilerSlot, TtlProgram, TtlRollupProgram, TtlRuleProgram, UncompiledMutation,
+    ttl_expiration, ttl_unix_nanos,
 };
 pub use registry::EngineRegistry;
 pub use session::StorageSession;
 pub use set::{StorageSet, StorageTarget, StorageView};
 pub use table::{
-    AddressedRows, ColumnSizes, DistributedTableProvider, Extremum, IndexPruning, JoinKeyStats,
-    KeyPrefix, KeyRange, OnReadCounts, OwnedTextScan, OwnedVectorScan, PartInfo, PartSizes,
-    ProjectionBatch, ProjectionGroups, ProjectionRange, QBitScan, RankTraversal, RankVisitor,
-    RankedScan, RowAddress, RowLocator, RowUpdate, ScanCursor, ScanMorsels, ScanRequest,
-    StatsRequest, StorageTable, TableStats, TextScan, TtlPartInfo, TtlRangeInfo, VectorAddress,
-    VectorCandidate, VectorCandidateCursor, VectorMaterialization, VectorScan, VectorScanMorsels,
-    supports_join_key_stats,
+    AddressedRows, ColumnSizes, DistributedTableProvider, ExchangeSource, Extremum, IndexPruning,
+    JoinKeyStats, KeyPrefix, KeyRange, OnReadCounts, OwnedTextScan, OwnedVectorScan, PartInfo,
+    PartSizes, PartitionPredicate, ProjectionBatch, ProjectionGroups, ProjectionRange, QBitScan,
+    RankTraversal, RankVisitor, RankedScan, RowAddress, RowLocator, RowUpdate, ScanCursor,
+    ScanMorsels, ScanRequest, StatsRequest, StorageTable, TableStats, TableStatsSnapshot, TextScan,
+    TtlPartInfo, TtlRangeInfo, VectorAddress, VectorCandidate, VectorCandidateCursor,
+    VectorMaterialization, VectorScan, VectorScanMorsels, supports_join_key_stats,
 };
 pub use tx::{ActiveTxRecord, OwnedLock, OwnedLockGuard, PreparedEngineTx, TxRegistry};

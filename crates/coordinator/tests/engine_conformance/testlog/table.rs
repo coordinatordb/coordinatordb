@@ -4,7 +4,7 @@
  */
 
 use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use coordinator_catalog::{IndexDef, TableDef};
 use coordinator_storage::{EngineState, ReadCtx, ScanCursor, ScanRequest, StorageTable, WriteCtx};
@@ -27,7 +27,7 @@ pub struct TestLogTable {
     /** The table's settings, from its storage clause. */
     settings: Settings,
 
-    state: Rc<TestLogState>,
+    state: Arc<TestLogState>,
     /** The record the statement reads, from its first read on. */
     snapshot: RefCell<Option<Sizes>>,
 }
@@ -97,10 +97,11 @@ impl StorageTable for TestLogTable {
                 self.def.columns.len()
             )));
         }
-        let mut write = self.state.open(self.id(), || {
-            TableWrite::open(ctx, &self.def, self.settings)
-        })?;
-        write.push(&row)
+        self.state.with_open(
+            self.id(),
+            || TableWrite::open(ctx, &self.def, self.settings),
+            |write| write.push(&row),
+        )
     }
 
     /**
@@ -113,9 +114,8 @@ impl StorageTable for TestLogTable {
      * back.
      */
     fn finish_statement(&self, ctx: &mut WriteCtx<'_>) -> Result<()> {
-        if let Some(mut write) = self.state.get(self.id()) {
-            write.finish(ctx.files())?;
-        }
+        self.state
+            .with_get(self.id(), |write| write.finish(ctx.files()))?;
         self.state.forget(self.id());
         Ok(())
     }

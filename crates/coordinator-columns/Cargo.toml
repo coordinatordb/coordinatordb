@@ -18,3 +18,4 @@ coordinator-types = { path = "../coordinator-types" }
 # column of every scalar type, and the `VarUInt` codec.
 coordinator-fileformat = { path = "../coordinator-fileformat" }
 coordinator-memory = { path = "../coordinator-memory" }
+siphasher = "1"

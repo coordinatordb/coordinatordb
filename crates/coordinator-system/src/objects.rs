@@ -13,8 +13,9 @@ use coordinator_types::{
 };
 
 use crate::context::{
-    SystemConnection, SystemContext, SystemDisk, SystemMvRefresh, SystemNode, SystemProcedure,
-    SystemReplicationStatus, SystemSequence, SystemTransaction, SystemTrigger,
+    SystemConnection, SystemContext, SystemDisk, SystemDistributedTransaction, SystemMetastore,
+    SystemMvRefresh, SystemNode, SystemProcedure, SystemReplicationStatus, SystemSequence,
+    SystemTransaction, SystemTrigger,
 };
 use crate::filter::SystemFilter;
 use crate::process_list::SystemProcess;
@@ -102,11 +103,13 @@ pub enum Object<'c> {
     SystemTable(SystemTableId),
     Connection(SystemConnection),
     Node(SystemNode),
+    Metastore(SystemMetastore),
     Replication(SystemReplicationStatus),
     Sequence(SystemSequence),
     Trigger(SystemTrigger),
     Procedure(SystemProcedure),
     Transaction(SystemTransaction),
+    DistributedTransaction(SystemDistributedTransaction),
     MvRefresh(SystemMvRefresh),
     Disk(SystemDisk),
     Error(SystemError),
@@ -256,11 +259,13 @@ pub(crate) fn object_name<'a, 'c: 'a>(object: &'a Object<'c>) -> &'a str {
         Object::SystemTable(id) => id.table().name(),
         Object::Connection(_) => "client_connections",
         Object::Node(node) => &node.node_id,
+        Object::Metastore(meta) => &meta.node_id,
         Object::Replication(rep) => &rep.peer_id,
         Object::Sequence(seq) => &seq.sequence_name,
         Object::Trigger(trig) => &trig.trigger_name,
         Object::Procedure(proc_row) => &proc_row.procedure_name,
         Object::Transaction(_) => "transactions",
+        Object::DistributedTransaction(tx) => &tx.gtx_id,
         Object::MvRefresh(info) => &info.view,
         Object::Disk(disk) => &disk.name,
         Object::Error(error) => error.code.name(),

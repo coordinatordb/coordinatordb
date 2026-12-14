@@ -56,6 +56,7 @@ pub fn plan_table_access(
 /** Tables supporting indexed access or exact columnar storage row filtering. */
 pub(crate) fn takes_sorting_key_scan(td: &TableDef) -> bool {
     td.storage.sorting_key.is_some()
+        || td.storage.partition_key.is_some()
         || td
             .storage
             .capabilities
@@ -204,6 +205,7 @@ pub(crate) fn sorting_key_access(
         projection_keys,
         aggregate_projection: None,
         indexes: Vec::new(),
+        partition_filter: Vec::new(),
         text: None,
         vector: None,
         qbit: None,
@@ -1090,7 +1092,14 @@ fn prewhere_safe(e: &EvalExpr) -> bool {
             prewhere_safe(left) && prewhere_safe(right)
         }
         EvalExpr::InList { subject, items, .. } => {
-            matches!(subject.as_ref(), EvalExpr::Column(_)) && items.is_empty()
+            (matches!(subject.as_ref(), EvalExpr::Column(_))
+                || matches!(
+                    subject.as_ref(),
+                    EvalExpr::Tuple(elements)
+                        if !elements.is_empty()
+                            && elements.iter().all(|e| matches!(e, EvalExpr::Column(_)))
+                ))
+                && items.is_empty()
         }
         EvalExpr::Func { .. } => coordinator_expr::constant_string_prefix(e)
             .is_some_and(|(subject, _)| matches!(subject, EvalExpr::Column(_))),

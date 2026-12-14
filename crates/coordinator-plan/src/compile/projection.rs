@@ -140,6 +140,7 @@ pub(super) fn groups(
         types,
         filter,
         merge: Aggregate {
+            phase: crate::AggregatePhase::Single,
             key_limit: None,
             input: Box::new(PlanNode::SingleRow),
             group_by: (0..aggregate.group_by.len())

@@ -4,6 +4,7 @@ mod access_path;
 mod bind;
 mod colname;
 mod compile;
+mod distributed;
 mod limit;
 mod plan;
 mod plan_ctx;
@@ -21,15 +22,21 @@ pub use access::{
 };
 pub use access_control::{AllowAll, Privilege, SelectAccess, StatementAccess};
 
+pub use distributed::{
+    ClusterStats, DEFAULT_DAG_BROADCAST_THRESHOLD_BYTES, DagGroupByMode, DagJoinMode,
+    DagPlanConfig, DagStage, DistributedDag, Distribution, ExchangeRouting, GatherSortKey,
+    OutputChannel, PartitionKeySpec, StageInput, StageOutput, StagePlacement,
+    build_distributed_dag, collect_plan_user_tables, format_distributed_dag,
+};
 pub use limit::{RowBound, RowCount, check_row_counts, slice};
 pub use plan::{
-    Aggregate, CheckConstraint, CompiledTrigger, CompiledTriggerAction, ConflictActionPlan,
-    ConflictMode, ConflictPlan, CtePlan, DeletePlan, DistinctOn, Fill, FillInterpolate, FillKey,
-    FillSpec, GeneratedProgram, GroupingSet, InSetKey, Insert, Join, JoinStrategy, JoinType,
-    LateralJoin, LateralRight, LateralTableArg, LimitBy, MaterializedViewPlan, MergeActionPlan,
-    MergeClausePlan, MergePlan, NestedFill, NestedSizes, Plan, PlanNode, ReturningPlan, RowFill,
-    SetOp, SetOpKind, SortLimit, SubPlan, TableGenerated, TriggerHooks, Unpivot, UnpivotItem,
-    UpdatePlan, Window, WindowFunc,
+    Aggregate, AggregatePhase, CheckConstraint, CompiledTrigger, CompiledTriggerAction,
+    ConflictActionPlan, ConflictMode, ConflictPlan, CtePlan, DeletePlan, DistinctOn, Fill,
+    FillInterpolate, FillKey, FillSpec, GeneratedProgram, GroupingSet, InSetKey, Insert, Join,
+    JoinStrategy, JoinType, LateralJoin, LateralRight, LateralTableArg, LimitBy,
+    MaterializedViewPlan, MergeActionPlan, MergeClausePlan, MergePlan, NestedFill, NestedSizes,
+    Plan, PlanNode, ReturningPlan, RowFill, SetOp, SetOpKind, SortLimit, SubPlan, TableGenerated,
+    TriggerHooks, Unpivot, UnpivotItem, UpdatePlan, Window, WindowFunc,
 };
 
 pub use window::{FrameBound, FrameExclude, FrameUnits, WindowFrame, WindowFuncKind};

@@ -6,6 +6,8 @@ use serde_json::Value;
 use std::io::Read;
 use std::time::Duration;
 
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(1800);
+
 #[derive(Clone)]
 pub struct HttpClient {
     agent: ureq::Agent,
@@ -15,14 +17,18 @@ pub struct HttpClient {
 }
 
 impl HttpClient {
+    /**
+     * Create a loopback HTTP client with timeouts large enough for 100M-row queries and
+     * chunked CSV inserts.
+     */
     pub fn new(port: u16, parameters: Option<&str>, json_format: &'static str) -> Self {
         let config = ureq::Agent::config_builder()
             .proxy(None)
             .http_status_as_error(false)
             .max_redirects(0)
             .timeout_connect(Some(Duration::from_secs(5)))
-            .timeout_recv_response(Some(Duration::from_secs(120)))
-            .timeout_per_read(Some(Duration::from_secs(120)))
+            .timeout_recv_response(Some(REQUEST_TIMEOUT))
+            .timeout_per_read(Some(REQUEST_TIMEOUT))
             .build();
         Self {
             agent: ureq::Agent::new_with_config(config),
@@ -39,7 +45,7 @@ impl HttpClient {
     }
 
     pub fn sql(&self, sql: &str) -> Result<Vec<u8>> {
-        self.post(sql.as_bytes().to_vec())
+        self.post(sql.as_bytes())
     }
 
     pub fn json(&self, sql: &str) -> Result<Vec<Value>> {
@@ -50,10 +56,21 @@ impl HttpClient {
     pub fn insert_csv(&self, table: &str, csv: Vec<u8>) -> Result<()> {
         let mut body = format!("INSERT INTO {table} FORMAT CSV\n").into_bytes();
         body.extend(csv);
+        self.post(&body).map(|_| ())
+    }
+
+    /**
+     * Send a pre-built `INSERT INTO <table> FORMAT CSV\n...` payload without copying its buffer.
+     *
+     * # Errors
+     *
+     * Returns an I/O or protocol error if the server rejects or aborts the HTTP request.
+     */
+    pub fn insert_csv_statement(&self, body: &[u8]) -> Result<()> {
         self.post(body).map(|_| ())
     }
 
-    fn post(&self, body: Vec<u8>) -> Result<Vec<u8>> {
+    fn post(&self, body: &[u8]) -> Result<Vec<u8>> {
         let url = match &self.parameters {
             Some(parameters) => format!("{}?{parameters}", self.base_url),
             None => self.base_url.clone(),

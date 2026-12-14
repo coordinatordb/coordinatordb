@@ -1,16 +1,15 @@
 /*! Row and column mutations, compiled against the statement catalog snapshot. */
-use std::rc::Rc;
 use std::sync::Arc;
 
 use coordinator_catalog::{Capability, Catalog, ColumnChange, TableDef};
 use coordinator_exec::compile_data_commands;
 use coordinator_sql::{
-    ChangeCommand, ChangeTable, Delete, Expr, KillMode, QualifiedName, Statement, Update,
-    format_change_command, format_expr, parse,
+    ChangeCommand, ChangeTable, Delete, Expr, KillMode, PartitionTarget, QualifiedName, Statement,
+    Update, format_change_command, format_expr, parse,
 };
 use coordinator_storage::{
-    ColumnCommand, DataProgram, MutationBody, NewMutation, StorageSet, StorageTable,
-    TtlCompilerSlot,
+    ColumnCommand, DataProgram, MutationBody, NewMutation, PartitionCompilerSlot, StorageSet,
+    StorageTable, TtlCompilerSlot,
 };
 use coordinator_types::{
     CastMode, Caster, DataType, DatabaseId, Error, ErrorCode, QueryParams, QueryResult, Result,
@@ -140,6 +139,8 @@ impl SqlEngine {
                 && !index_maintenance(b)
                 && !trigger_toggle(a)
                 && !trigger_toggle(b)
+                && !a.is_partition_command()
+                && !b.is_partition_command()
                 && a.changes_rows() == b.changes_rows()
         }) {
             // The batch before let its snapshot go when it waited.
@@ -169,6 +170,8 @@ impl SqlEngine {
                 }
                 self.refresh_snapshot();
                 self.sync_tx_registry();
+            } else if batch[0].is_partition_command() {
+                self.alter_partition(db, at, &batch[0], params)?;
             } else if batch[0].changes_rows() {
                 self.alter_rows(db, at, &initial, !first, batch, params)?;
             } else {
@@ -177,6 +180,80 @@ impl SqlEngine {
             first = false;
         }
         Ok(())
+    }
+
+    /**
+     * Resolve a SQL `PARTITION <expr>` or `PARTITION ID '<id>'` target into the storage engine's
+     * canonical `partition_id`.
+     */
+    pub(crate) fn resolve_partition_target(
+        &self,
+        def: &TableDef,
+        opened: &dyn StorageTable,
+        target: &PartitionTarget,
+        params: &QueryParams,
+    ) -> Result<String> {
+        def.require(Capability::Partitioning)?;
+        match target {
+            PartitionTarget::Id(id) => Ok(id.clone()),
+            PartitionTarget::Expr(expr) => {
+                let mut owned;
+                let expr_ref = if params.is_empty() {
+                    expr
+                } else {
+                    owned = expr.clone();
+                    crate::prepared::substitute_expr(&mut owned, params)?;
+                    &owned
+                };
+                let values = self
+                    .session
+                    .files()
+                    .caches()
+                    .get::<PartitionCompilerSlot>()
+                    .eval_target(def, expr_ref)?;
+                opened.format_partition_id(&values)
+            }
+        }
+    }
+
+    /** Execute a single synchronous partition maintenance command on `at.name`. */
+    fn alter_partition(
+        &mut self,
+        db: DatabaseId,
+        at: &ChangeTable,
+        command: &ChangeCommand,
+        params: &QueryParams,
+    ) -> Result<()> {
+        let def = self.table_now(db, &at.name)?;
+        def.require(Capability::Partitioning)?;
+        let table_id = def.storage.table_id;
+        let opened = self.session.table(&self.snapshot, db, &def)?;
+        crate::background::cancel_table_maintenance(&self.session, table_id);
+        let outcome = match command {
+            ChangeCommand::DropPartition { partition } => {
+                let pid = self.resolve_partition_target(&def, opened, partition, params)?;
+                opened.drop_partition(self.session.read(), &pid)
+            }
+            ChangeCommand::DetachPartition { partition } => {
+                let pid = self.resolve_partition_target(&def, opened, partition, params)?;
+                opened.detach_partition(self.session.read(), &pid)
+            }
+            ChangeCommand::AttachPartition { partition } => {
+                let pid = self.resolve_partition_target(&def, opened, partition, params)?;
+                opened.attach_partition(self.session.read(), &pid)
+            }
+            ChangeCommand::AttachPart { name } => opened.attach_part(self.session.read(), name),
+            ChangeCommand::MovePartition {
+                partition,
+                destination,
+            } => {
+                let pid = self.resolve_partition_target(&def, opened, partition, params)?;
+                opened.move_partition(self.session.read(), &pid, destination)
+            }
+            _ => unreachable!("non-partition command routed to alter_partition"),
+        };
+        self.session.queue_maintenance(table_id);
+        outcome
     }
 
     /**
@@ -357,15 +434,23 @@ impl SqlEngine {
         mutation: NewMutation,
         sync: u64,
     ) -> Result<()> {
-        let table = self.session.reopen(&self.snapshot, db, def)?;
-        self.session.join(&table);
-        // A file's rename may commit the mutation before a directory-sync error is
-        // returned. settle_statement also runs on errors and must schedule that work.
-        self.session.queue_maintenance(def.storage.table_id);
-        let version = table.add_mutation(self.session.read(), mutation, None)?;
-        table.commit_mutation(self.session.read(), version)?;
+        let version = {
+            let table = self.session.writable(&self.snapshot, db, def)?;
+            // A file's rename may commit the mutation before a directory-sync error is
+            // returned. settle_statement also runs on errors and must schedule that work.
+            self.session.queue_maintenance(def.storage.table_id);
+            let version = table.add_mutation(self.session.read(), mutation, None)?;
+            table.commit_mutation(self.session.read(), version)?;
+            version
+        };
         self.session.finish_statement()?;
-        self.start_and_wait(db, def.storage.table_id, &table, version, sync)
+        self.session.queue_maintenance(def.storage.table_id);
+        self.settle_maintenance();
+        if sync == 0 || version == 0 {
+            return Ok(());
+        }
+        let table = self.session.reopen(&self.snapshot, db, def)?;
+        table.wait_mutation(self.session.read(), version)
     }
 
     /**
@@ -382,7 +467,7 @@ impl SqlEngine {
         &mut self,
         _db: DatabaseId,
         table_id: u128,
-        table: &Rc<dyn StorageTable>,
+        table: &dyn StorageTable,
         version: u64,
         sync: u64,
     ) -> Result<()> {
@@ -642,7 +727,7 @@ impl SqlEngine {
         let expected = (before.storage.table_id, before.storage.metadata_revision);
         let mut retry = false;
         let mut version = 0;
-        let mut handle: Option<Rc<dyn StorageTable>> = None;
+        let mut handle: Option<Box<dyn StorageTable>> = None;
         let session = &self.session;
         let snapshot = &self.snapshot;
         // Waiting above holds no catalog lock. The callback validates the definition again
@@ -656,7 +741,6 @@ impl SqlEngine {
                     ));
                 }
                 let table = session.reopen(snapshot, db, before)?;
-                handle = Some(Rc::clone(&table));
                 session.queue_maintenance(before.storage.table_id);
                 if !plan.changes.is_empty() {
                     let mutation = NewMutation {
@@ -669,6 +753,7 @@ impl SqlEngine {
                     };
                     version = table.add_mutation(session.read(), mutation, Some(&plan.def))?;
                 }
+                handle = Some(table);
                 Ok(())
             };
         let changed = if db == DatabaseId::TEMPORARY {
@@ -693,7 +778,7 @@ impl SqlEngine {
             table.settings_changed(&mut self.session.write(), &before, &after)?;
         }
         table.commit_mutation(self.session.read(), version)?;
-        self.start_and_wait(db, table_id, &table, version, sync)
+        self.start_and_wait(db, table_id, &*table, version, sync)
             .map(|_| true)
     }
 

@@ -11,8 +11,9 @@ use crate::part::{PartName, part_dir, table_dir};
 use crate::parts::{PartSets, next_tmp};
 
 /** Convert an internal [`PartName`] into a transportable [`PartRef`]. */
-pub(crate) fn part_ref(name: PartName) -> PartRef {
+pub(crate) fn part_ref(name: &PartName) -> PartRef {
     PartRef {
+        partition_id: name.partition.as_str().to_owned(),
         name: name.to_string(),
         min_block: name.min_block,
         max_block: name.max_block,
@@ -74,12 +75,13 @@ pub fn part_file_path(table_id: u128, part_name: &str, rel_path: &str) -> String
 }
 
 /**
- * Locate the current active part covering `[min_block, max_block]` for merge coalescing.
- * Returns `None` if the table is gone or has no covering active part.
+ * Locate the current active part in `partition_id` covering `[min_block, max_block]` for
+ * merge coalescing. Returns `None` if the table is gone or has no covering active part.
  */
 pub fn find_covering_part(
     files: &dyn FileStore,
     table_id: u128,
+    partition_id: &str,
     min_block: u64,
     max_block: u64,
 ) -> Result<Option<PartRef>> {
@@ -90,9 +92,13 @@ pub fn find_covering_part(
     let active = set.active(files)?;
     let covering = active
         .iter()
-        .filter(|p| p.name.min_block <= min_block && p.name.max_block >= max_block)
+        .filter(|p| {
+            p.name.partition.as_str() == partition_id
+                && p.name.min_block <= min_block
+                && p.name.max_block >= max_block
+        })
         .max_by_key(|p| (p.name.level, p.name.mutation))
-        .map(|p| part_ref(p.name));
+        .map(|p| part_ref(&p.name));
     Ok(covering)
 }
 
@@ -103,7 +109,7 @@ pub fn active_parts_snapshot(files: &dyn FileStore, table_id: u128) -> Result<Ve
         return Ok(Vec::new());
     }
     let active = set.active(files)?;
-    Ok(active.iter().map(|p| part_ref(p.name)).collect())
+    Ok(active.iter().map(|p| part_ref(&p.name)).collect())
 }
 
 /**
@@ -156,4 +162,14 @@ pub fn publish_replicated_part(
 pub fn truncate_replicated_table(files: &dyn FileStore, table_id: u128) -> Result<()> {
     let set = files.caches().get::<PartSets>().get(table_id);
     set.truncate_replicated(files)
+}
+
+/** Remove all currently active parts of `partition_id` of `table_id` on a replica. */
+pub fn drop_replicated_partition(
+    files: &dyn FileStore,
+    table_id: u128,
+    partition_id: &str,
+) -> Result<()> {
+    let set = files.caches().get::<PartSets>().get(table_id);
+    set.drop_partition_replicated(files, partition_id)
 }

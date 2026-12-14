@@ -13,10 +13,11 @@ use crate::ast_ddl::{
     ChangeCommand, ChangeSequence, CodecSpec, ColumnConstraint, ColumnConstraintKind, ColumnDef,
     ColumnPosition, CreateFunction, CreateFunctionBody, CreateMaterializedView, CreateSequence,
     CreateTable, CreateTableBody, CreateTrigger, CreateView, DefaultValue, ForeignKey,
-    FunctionParam, IdentityKind, IndexedColumn, IndexedColumnTarget, ReferentialAction,
-    RefreshInterval, RefreshMaterializedView, RefreshMode, RefreshSchedule, RefreshTrigger,
-    SequenceOptions, StorageClause, StorageKey, TableConstraint, TableConstraintKind,
-    TriggerAction, TriggerEvent, TriggerLevel, TriggerTiming, TtlAction, TtlRule,
+    FunctionParam, IdentityKind, IndexedColumn, IndexedColumnTarget, PartitionMoveTarget,
+    PartitionTarget, ReferentialAction, RefreshInterval, RefreshMaterializedView, RefreshMode,
+    RefreshSchedule, RefreshTrigger, SequenceOptions, StorageClause, StorageKey, TableConstraint,
+    TableConstraintKind, TriggerAction, TriggerEvent, TriggerLevel, TriggerTiming, TtlAction,
+    TtlRule,
 };
 use crate::ast_expr::Expr;
 use crate::ast_select::SortOrder;
@@ -709,6 +710,50 @@ impl Writer {
                     None => self.push("ALL"),
                 }
             }
+            ChangeCommand::DropPartition { partition } => {
+                self.push("DROP PARTITION ");
+                self.partition_target(partition);
+            }
+            ChangeCommand::DetachPartition { partition } => {
+                self.push("DETACH PARTITION ");
+                self.partition_target(partition);
+            }
+            ChangeCommand::AttachPartition { partition } => {
+                self.push("ATTACH PARTITION ");
+                self.partition_target(partition);
+            }
+            ChangeCommand::AttachPart { name } => {
+                self.push("ATTACH PART ");
+                self.push(&quote_string(name.as_bytes()));
+            }
+            ChangeCommand::MovePartition {
+                partition,
+                destination,
+            } => {
+                self.push("MOVE PARTITION ");
+                self.partition_target(partition);
+                match destination {
+                    PartitionMoveTarget::Disk(disk) => {
+                        self.push(" TO DISK ");
+                        self.push(&quote_string(disk.as_bytes()));
+                    }
+                    PartitionMoveTarget::Volume(volume) => {
+                        self.push(" TO VOLUME ");
+                        self.push(&quote_string(volume.as_bytes()));
+                    }
+                }
+            }
+        }
+    }
+
+    /** Write a partition target (`ID '<id>'` or `<expr>`) without the leading `PARTITION`. */
+    pub(super) fn partition_target(&mut self, target: &PartitionTarget) {
+        match target {
+            PartitionTarget::Id(id) => {
+                self.push("ID ");
+                self.push(&quote_string(id.as_bytes()));
+            }
+            PartitionTarget::Expr(expr) => self.expr(expr, false),
         }
     }
 
@@ -1094,6 +1139,11 @@ impl Writer {
                 self.args(&refs);
                 self.push(")");
             }
+        }
+        if let Some(key) = &storage.partition_by {
+            part(self);
+            self.push("PARTITION BY ");
+            self.key(key);
         }
         if let Some(key) = &storage.primary_key {
             part(self);

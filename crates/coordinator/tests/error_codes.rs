@@ -11,7 +11,6 @@ use coordinator_storage::{
 use coordinator_types::DataType;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -37,6 +36,7 @@ const FIXTURE: &str = "
     CREATE TABLE mc(k Int64, v String) ENGINE = MergeColumns ORDER BY k SETTINGS part_limit = 1;
     SYSTEM STOP MERGES mc;
     INSERT INTO mc VALUES (1, 'a');
+    CREATE TABLE mcp(p Int64, k Int64) ENGINE = MergeColumns PARTITION BY p ORDER BY k SETTINGS max_partitions_per_insert_block = 2;
     CREATE TABLE mcfail(k Int64, v String) ENGINE = MergeColumns ORDER BY k;
     INSERT INTO mcfail VALUES (1, 'bad');
     CREATE TABLE mem(k Int64) ENGINE = Memory SETTINGS max_rows = 10;
@@ -63,6 +63,7 @@ const FIXTURE_ROWS: &[&str] = &[
     "SELECT * FROM w ORDER BY k",
     "SELECT * FROM nest ORDER BY id",
     "SELECT * FROM mc ORDER BY k",
+    "SELECT * FROM mcp ORDER BY p, k",
     "SELECT * FROM mem ORDER BY k",
     "SELECT * FROM memb ORDER BY k",
     "SELECT * FROM uk ORDER BY id",
@@ -490,6 +491,29 @@ fn cases() -> Vec<Case> {
         ),
         case(TooManyParts, "INSERT INTO mc VALUES (2, 'b')"),
         case(TooManyParts, "INSERT INTO mc SELECT id, name FROM t"),
+        case(TooManyPartitions, "INSERT INTO mcp VALUES (1, 1), (2, 2), (3, 3)"),
+        case(
+            TooManyPartitions,
+            "INSERT INTO mcp SELECT number, number FROM numbers(3)",
+        ),
+        case(
+            PartitioningNotSupportedByEngine,
+            "CREATE TABLE x(a Int64) ENGINE = Memory PARTITION BY a",
+        ),
+        case(
+            PartitioningNotSupportedByEngine,
+            "CHANGE TABLE mem DROP PARTITION 1",
+        ),
+        case(
+            PartitioningNotSupportedByEngine,
+            "OPTIMIZE TABLE mem PARTITION 1",
+        ),
+        case(UnknownPartition, "CHANGE TABLE mcp ATTACH PARTITION 999"),
+        case(UnknownPartition, "CHANGE TABLE mcp ATTACH PART '999_1_1_0'"),
+        case(
+            UnknownPartition,
+            "CHANGE TABLE mcp MOVE PARTITION 999 TO DISK 'default'",
+        ),
         case(AlterOfColumnIsForbidden, "CHANGE TABLE mc DROP COLUMN k"),
         case(AlterOfColumnIsForbidden, "CHANGE TABLE mc RENAME COLUMN k TO z"),
         case(AlterOfColumnIsForbidden, "CHANGE TABLE mc MODIFY COLUMN k String"),
@@ -699,8 +723,8 @@ impl StorageEngine for Bare {
         _: &EngineState,
         table: &TableDef,
         _: &[&IndexDef],
-    ) -> coordinator::Result<Rc<dyn StorageTable>> {
-        Ok(Rc::new(Empty(table.clone())))
+    ) -> coordinator::Result<Box<dyn StorageTable>> {
+        Ok(Box::new(Empty(table.clone())))
     }
 }
 
@@ -722,8 +746,8 @@ impl StorageEngine for Keyed {
         _: &EngineState,
         table: &TableDef,
         _: &[&IndexDef],
-    ) -> coordinator::Result<Rc<dyn StorageTable>> {
-        Ok(Rc::new(Empty(table.clone())))
+    ) -> coordinator::Result<Box<dyn StorageTable>> {
+        Ok(Box::new(Empty(table.clone())))
     }
 }
 
@@ -908,6 +932,30 @@ const NOT_REACHABLE_FROM_SQL: &[(ErrorCode, &str)] = &[
     (
         ErrorCode::AuthenticationFailed,
         "`http_routes_require_basic_credentials_when_users_exist` in `coordinator-cli`",
+    ),
+    (
+        ErrorCode::UnknownNode,
+        "`metastore_dynamic_node_add_and_remove` in `coordinator-metastore`: cluster management command referencing an unknown node",
+    ),
+    (
+        ErrorCode::NodeAlreadyExists,
+        "`metastore_dynamic_node_add_and_remove` in `coordinator-metastore`: cluster management command adding a duplicate node",
+    ),
+    (
+        ErrorCode::NoMetastoreQuorum,
+        "`metastore_quorum_loss_reports_no_quorum` in `coordinator-metastore`: Raft metastore without an active quorum",
+    ),
+    (
+        ErrorCode::NotMetastoreLeader,
+        "`metastore_client_write_forwards_or_reports_not_leader` in `coordinator-metastore`: write submitted to a non-leader node",
+    ),
+    (
+        ErrorCode::ShardFailoverInProgress,
+        "`metastore_failover_rejects_when_no_replica_or_stale_epoch` in `coordinator-metastore`: shard failover conflict or missing replica",
+    ),
+    (
+        ErrorCode::DistributedTxOutcomeUnknown,
+        "`distributed_tx_reports_outcome_unknown_when_phase2_quorum_is_lost` in `coordinator-cluster`: distributed 2PC Phase-2 decision lost quorum",
     ),
     (
         ErrorCode::ServerMemoryLimitExceeded,

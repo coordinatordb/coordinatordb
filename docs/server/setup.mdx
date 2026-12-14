@@ -80,6 +80,8 @@ coordinator-db serve --config /etc/coordinatordb/config.xml
 | `<limits><max_clients>` | `4096` | Maximum simultaneous TCP connections and HTTP requests. |
 | `<limits><max_running_queries>` | `0` (unlimited) | Maximum concurrent running queries across TCP and HTTP. |
 | `<limits><max_query_time_sec>` | `0` (unlimited) | Default per-query timeout in seconds. |
+| `<limits><io_threads>` | `0` (auto) | Worker threads in the shared async I/O runtime (native TCP/TLS, HTTP, and inter-shard RPCs). |
+| `<limits><query_workers>` | `0` (auto) | Bounded SQL execution worker pool shared by native TCP and HTTP requests. |
 | `<background><threads>` | `16` | Worker threads for background merges, mutations, and TTL cleanup. |
 
 ## Health Check and `systemd`

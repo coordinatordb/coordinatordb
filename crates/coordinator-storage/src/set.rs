@@ -1,5 +1,5 @@
 /*! A statement's storage: one session reaches UUID tables in every database. */
-use crate::{ReadCtx, StorageEngine, StorageSession, StorageTable, WriteCtx};
+use crate::{ExchangeSource, ReadCtx, StorageEngine, StorageSession, StorageTable, WriteCtx};
 use coordinator_catalog::{Catalog, TableDef};
 use coordinator_types::{DatabaseId, Result};
 use std::sync::Arc;
@@ -25,6 +25,10 @@ impl<'a> StorageView<'a> {
     }
     pub fn engine(self, _db: DatabaseId, def: &TableDef) -> Result<&'a Arc<dyn StorageEngine>> {
         self.session.registry().engine_of(&def.storage)
+    }
+    /** Active distributed DAG [`ExchangeSource`], if executing a multi-stage fragment. */
+    pub fn exchange_source(self) -> Option<Arc<dyn ExchangeSource>> {
+        self.session.exchange_source()
     }
 }
 #[derive(Clone, Copy)]

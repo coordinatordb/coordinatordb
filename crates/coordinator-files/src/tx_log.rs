@@ -26,15 +26,20 @@ pub fn checksum_crc32c(bytes: &[u8]) -> u32 {
     crc32c::crc32c(bytes)
 }
 
-const MAGIC: &[u8; 8] = b"CTXLOG01";
-const RECORD_LEN: usize = 13;
+const MAGIC: &[u8; 8] = b"CTXLOG02";
+const RECORD_LEN: usize = 29;
 const FLAG_COMMITTED: u8 = 1;
+const FLAG_PREPARED_DTX: u8 = 2;
+const FLAG_ABORTED_DTX: u8 = 3;
 
 /**
  * Shared per-database transaction commit log and global MVCC snapshot visibility clock.
  *
  * Stored once per database inside [`FileStore::caches`] and retrieved via
- * [`TxCommitLog::of`].
+ * [`TxCommitLog::of`]. In addition to local `Committed(tx_id)` records, the log tracks
+ * prepared 2PC distributed transactions (`Prepared(gtx_id, tx_id)` -> `Committed` or
+ * `Aborted`) so startup recovery preserves in-doubt prepared artifacts until the Raft
+ * metastore decision is consulted.
  */
 pub struct TxCommitLog {
     next_tx_id: AtomicU64,
@@ -42,6 +47,10 @@ pub struct TxCommitLog {
     ram_publish: Mutex<()>,
     active_snapshots: Mutex<BTreeMap<u64, u32>>,
     committed: RwLock<HashSet<u64>>,
+    /** Prepared distributed transactions (`gtx_id -> local_tx_id`) awaiting a final decision. */
+    in_doubt: RwLock<BTreeMap<u128, u64>>,
+    /** Reverse lookup (`local_tx_id -> gtx_id`) for fast O(1) startup recovery checks. */
+    in_doubt_by_local: RwLock<HashSet<u64>>,
     log_state: Mutex<LogState>,
     recovered: AtomicBool,
 }
@@ -128,6 +137,8 @@ impl TxCommitLog {
             ram_publish: Mutex::new(()),
             active_snapshots: Mutex::new(BTreeMap::new()),
             committed: RwLock::new(HashSet::new()),
+            in_doubt: RwLock::new(BTreeMap::new()),
+            in_doubt_by_local: RwLock::new(HashSet::new()),
             log_state: Mutex::new(LogState::default()),
             recovered: AtomicBool::new(false),
         }
@@ -210,6 +221,7 @@ impl TxCommitLog {
             return Ok(self.committed_set());
         }
         let mut set = HashSet::new();
+        let mut in_doubt_map = BTreeMap::new();
         let mut max_id = 0u64;
         if files.exists(TX_COMMIT_LOG_PATH)? {
             let file = files.open(TX_COMMIT_LOG_PATH)?;
@@ -231,16 +243,39 @@ impl TxCommitLog {
                 let mut pos = MAGIC.len();
                 while pos + RECORD_LEN <= bytes.len() {
                     let rec = &bytes[pos..pos + RECORD_LEN];
-                    let expected_crc = crc32c::crc32c(&rec[..9]);
-                    let stored_crc = u32::from_le_bytes(rec[9..13].try_into().unwrap());
+                    let expected_crc = crc32c::crc32c(&rec[..25]);
+                    let stored_crc = u32::from_le_bytes(rec[25..29].try_into().unwrap());
                     if expected_crc != stored_crc {
                         break;
                     }
                     let tx_id = u64::from_le_bytes(rec[..8].try_into().unwrap());
                     let flags = rec[8];
-                    if flags == FLAG_COMMITTED && tx_id != 0 {
-                        set.insert(tx_id);
+                    let gtx_id = u128::from_le_bytes(rec[9..25].try_into().unwrap());
+                    if tx_id != 0 {
                         max_id = max_id.max(tx_id);
+                        match flags {
+                            FLAG_COMMITTED => {
+                                set.insert(tx_id);
+                                if gtx_id != 0 {
+                                    in_doubt_map.remove(&gtx_id);
+                                } else {
+                                    in_doubt_map.retain(|_, local| *local != tx_id);
+                                }
+                            }
+                            FLAG_PREPARED_DTX if gtx_id != 0 => {
+                                if !set.contains(&tx_id) {
+                                    in_doubt_map.insert(gtx_id, tx_id);
+                                }
+                            }
+                            FLAG_ABORTED_DTX => {
+                                if gtx_id != 0 {
+                                    in_doubt_map.remove(&gtx_id);
+                                } else {
+                                    in_doubt_map.retain(|_, local| *local != tx_id);
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                     pos += RECORD_LEN;
                 }
@@ -260,6 +295,22 @@ impl TxCommitLog {
                 .unwrap_or_else(PoisonError::into_inner);
             committed.extend(set.iter().copied());
         }
+        {
+            let mut in_doubt = self
+                .in_doubt
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut by_local = self
+                .in_doubt_by_local
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            in_doubt.clear();
+            by_local.clear();
+            for (gtx_id, local_tx_id) in in_doubt_map {
+                in_doubt.insert(gtx_id, local_tx_id);
+                by_local.insert(local_tx_id);
+            }
+        }
         if max_id >= self.next_tx_id.load(Ordering::Acquire) {
             self.next_tx_id.store(max_id + 1, Ordering::Release);
         }
@@ -267,16 +318,15 @@ impl TxCommitLog {
         Ok(set)
     }
 
-    /**
-     * Durably append `Committed(tx_id)` to `tx_commit.log`.
-     *
-     * Once this returns `Ok(())`, `tx_id` is permanently committed across all engines.
-     *
-     * # Errors
-     *
-     * Returns `IO_ERROR` if creating, writing, or syncing `tx_commit.log` fails.
-     */
-    pub fn record_committed(&self, files: &dyn FileStore, tx_id: u64, sync: bool) -> Result<()> {
+    /** Append one CRC32C-checked record `(tx_id, flag, gtx_id)` to `tx_commit.log`. */
+    fn append_record(
+        &self,
+        files: &dyn FileStore,
+        tx_id: u64,
+        flag: u8,
+        gtx_id: u128,
+        sync: bool,
+    ) -> Result<()> {
         let mut state = self
             .log_state
             .lock()
@@ -308,9 +358,10 @@ impl TxCommitLog {
 
         let mut rec = [0u8; RECORD_LEN];
         rec[..8].copy_from_slice(&tx_id.to_le_bytes());
-        rec[8] = FLAG_COMMITTED;
-        let crc = crc32c::crc32c(&rec[..9]);
-        rec[9..13].copy_from_slice(&crc.to_le_bytes());
+        rec[8] = flag;
+        rec[9..25].copy_from_slice(&gtx_id.to_le_bytes());
+        let crc = crc32c::crc32c(&rec[..25]);
+        rec[25..29].copy_from_slice(&crc.to_le_bytes());
 
         file.write_all_at(&rec, state.offset)?;
         if sync {
@@ -320,11 +371,107 @@ impl TxCommitLog {
             }
         }
         state.offset += RECORD_LEN as u64;
+        Ok(())
+    }
+
+    /**
+     * Durably append `Committed(tx_id)` to `tx_commit.log`.
+     *
+     * Once this returns `Ok(())`, `tx_id` is permanently committed across all engines.
+     *
+     * # Errors
+     *
+     * Returns `IO_ERROR` if creating, writing, or syncing `tx_commit.log` fails.
+     */
+    pub fn record_committed(&self, files: &dyn FileStore, tx_id: u64, sync: bool) -> Result<()> {
+        self.append_record(files, tx_id, FLAG_COMMITTED, 0, sync)?;
         self.committed
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(tx_id);
         Ok(())
+    }
+
+    /**
+     * Durably record that distributed transaction `gtx_id` (mapped to `tx_id`) completed
+     * Phase 1 (`PREPARE`) on this shard and is now awaiting the global commit decision.
+     *
+     * # Errors
+     *
+     * Returns `IO_ERROR` if creating, writing, or syncing `tx_commit.log` fails.
+     */
+    pub fn record_prepared_dtx(
+        &self,
+        files: &dyn FileStore,
+        gtx_id: u128,
+        tx_id: u64,
+        sync: bool,
+    ) -> Result<()> {
+        self.append_record(files, tx_id, FLAG_PREPARED_DTX, gtx_id, sync)?;
+        self.in_doubt
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(gtx_id, tx_id);
+        self.in_doubt_by_local
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(tx_id);
+        Ok(())
+    }
+
+    /**
+     * Durably record the final `Committed` or `Aborted` outcome for a prepared distributed
+     * transaction `gtx_id` (`tx_id`) and clear it from the in-doubt set.
+     *
+     * # Errors
+     *
+     * Returns `IO_ERROR` if writing or syncing `tx_commit.log` fails.
+     */
+    pub fn resolve_in_doubt_tx(
+        &self,
+        files: &dyn FileStore,
+        gtx_id: u128,
+        tx_id: u64,
+        committed: bool,
+        sync: bool,
+    ) -> Result<()> {
+        let flag = if committed {
+            FLAG_COMMITTED
+        } else {
+            FLAG_ABORTED_DTX
+        };
+        self.append_record(files, tx_id, flag, gtx_id, sync)?;
+        if committed {
+            self.committed
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(tx_id);
+        }
+        self.in_doubt
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&gtx_id);
+        self.in_doubt_by_local
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&tx_id);
+        Ok(())
+    }
+
+    /** Snapshot of all prepared distributed transactions (`gtx_id -> local_tx_id`) still in doubt. */
+    pub fn in_doubt_dtx(&self) -> BTreeMap<u128, u64> {
+        self.in_doubt
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /** Whether local transaction `tx_id` is an unresolved prepared distributed transaction. */
+    pub fn is_in_doubt_tx(&self, tx_id: u64) -> bool {
+        self.in_doubt_by_local
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&tx_id)
     }
 
     /** Whether `tx_id` has passed the durable commit point. */
@@ -341,5 +488,67 @@ impl TxCommitLog {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MemFiles;
+
+    #[test]
+    fn ctxlog02_prepared_dtx_roundtrip_and_reconcile() {
+        let store = MemFiles::new();
+        store.create_dir("").unwrap();
+        let log = TxCommitLog::default();
+        log.recover(&store).unwrap();
+
+        let tx_commit = log.allocate_tx_id();
+        let tx_abort = log.allocate_tx_id();
+        let gtx_commit = 0x1111_2222_3333_4444_5555_6666_7777_8888u128;
+        let gtx_abort = 0xAAAA_BBBB_CCCC_DDDD_EEEE_FFFF_0000_1111u128;
+
+        log.record_prepared_dtx(&store, gtx_commit, tx_commit, false)
+            .unwrap();
+        log.record_prepared_dtx(&store, gtx_abort, tx_abort, false)
+            .unwrap();
+
+        // Append 5 trailing garbage bytes to simulate a torn tail record on crash.
+        let file = store.open(TX_COMMIT_LOG_PATH).unwrap();
+        let len = file.len().unwrap();
+        file.write_all_at(&[0xDE, 0xAD, 0xBE, 0xEF, 0x01], len)
+            .unwrap();
+
+        // Recover into a fresh TxCommitLog instance (simulating server restart).
+        let recovered = TxCommitLog::default();
+        let committed = recovered.recover(&store).unwrap();
+        assert!(committed.is_empty());
+        assert!(recovered.is_in_doubt_tx(tx_commit));
+        assert!(recovered.is_in_doubt_tx(tx_abort));
+        assert_eq!(recovered.in_doubt_dtx().get(&gtx_commit), Some(&tx_commit));
+        assert_eq!(recovered.in_doubt_dtx().get(&gtx_abort), Some(&tx_abort));
+        // Torn tail bytes were truncated.
+        assert_eq!(
+            store.open(TX_COMMIT_LOG_PATH).unwrap().len().unwrap() as usize,
+            MAGIC.len() + 2 * RECORD_LEN
+        );
+
+        // Reconcile one as committed and one as aborted.
+        recovered
+            .resolve_in_doubt_tx(&store, gtx_commit, tx_commit, true, false)
+            .unwrap();
+        recovered
+            .resolve_in_doubt_tx(&store, gtx_abort, tx_abort, false, false)
+            .unwrap();
+        assert!(recovered.is_committed(tx_commit));
+        assert!(!recovered.is_committed(tx_abort));
+        assert!(recovered.in_doubt_dtx().is_empty());
+
+        // Re-recover again to verify resolved decisions persist cleanly.
+        let final_log = TxCommitLog::default();
+        let final_committed = final_log.recover(&store).unwrap();
+        assert!(final_committed.contains(&tx_commit));
+        assert!(!final_committed.contains(&tx_abort));
+        assert!(final_log.in_doubt_dtx().is_empty());
     }
 }

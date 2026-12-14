@@ -6,7 +6,6 @@
 
 use std::any::{Any, TypeId};
 use std::cell::RefCell;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use coordinator_catalog::{Capabilities, Capability, ColumnCommandsPlan, IndexDef, TableDef};
@@ -211,7 +210,7 @@ pub trait StorageEngine: Send + Sync + 'static {
         state: &EngineState,
         table: &TableDef,
         indexes: &[&IndexDef],
-    ) -> Result<Rc<dyn StorageTable>>;
+    ) -> Result<Box<dyn StorageTable>>;
 
     /**
      * Global lock-acquisition priority during multi-engine transactional `COMMIT`
@@ -275,6 +274,34 @@ pub trait StorageEngine: Send + Sync + 'static {
         Ok(None)
     }
 
+    /**
+     * Bounded-timeout variant of [`Self::prepare_tx`] used by distributed 2PC `PREPARE` so
+     * cross-shard commit-lock cycles abort cleanly with `TRANSACTION_CONFLICT`.
+     */
+    fn prepare_tx_with_timeout(
+        &self,
+        state: &EngineState,
+        tx_id: u64,
+        multi_engine: bool,
+        sync: bool,
+        _lock_timeout: Option<std::time::Duration>,
+    ) -> Result<Option<Box<dyn PreparedEngineTx>>> {
+        self.prepare_tx(state, tx_id, multi_engine, sync)
+    }
+
+    /**
+     * Reconcile a startup-preserved in-doubt distributed 2PC transaction `tx_id` once the
+     * cluster metastore decision (`committed`) is known. Returns modified table UUIDs.
+     */
+    fn reconcile_prepared_tx(
+        &self,
+        _ctx: ReadCtx<'_>,
+        _tx_id: u64,
+        _committed: bool,
+    ) -> Result<Vec<u128>> {
+        Ok(Vec::new())
+    }
+
     /** Discard all uncommitted transaction state held by this engine on `state`. */
     fn abort_tx(&self, _state: &EngineState) {}
 
@@ -328,6 +355,22 @@ pub trait StorageEngine: Send + Sync + 'static {
         ))
     }
 
+    /** Apply a replicated partition drop/detach for a part-based table. */
+    fn drop_replicated_partition(
+        &self,
+        _files: &dyn FileStore,
+        _table_id: u128,
+        _partition_id: &str,
+    ) -> Result<()> {
+        Err(Error::new(
+            ErrorCode::UnsupportedFeature,
+            format!(
+                "table engine {} does not support part replication",
+                self.name()
+            ),
+        ))
+    }
+
     /** List `(relative_path, byte_len)` for all files inside a replicated part. */
     fn replicated_part_files(
         &self,
@@ -354,11 +397,12 @@ pub trait StorageEngine: Send + Sync + 'static {
         None
     }
 
-    /** Find the active part covering `[min_block, max_block]` for merge coalescing. */
+    /** Find the active part in `partition_id` covering `[min_block, max_block]` for merge coalescing. */
     fn find_replicated_covering_part(
         &self,
         _files: &dyn FileStore,
         _table_id: u128,
+        _partition_id: &str,
         _min_block: u64,
         _max_block: u64,
     ) -> Result<Option<PartRef>> {
@@ -540,19 +584,19 @@ pub fn setting_constraint(
  * # Examples
  *
  * ```
- * use std::cell::Cell;
+ * use std::sync::atomic::{AtomicU32, Ordering};
  * use std::sync::Arc;
  * use coordinator_files::MemFiles;
  * use coordinator_storage::EngineState;
  *
  * let state = EngineState::new(Arc::new(MemFiles::new()));
- * state.get::<Cell<u32>>().set(7);
- * assert_eq!(state.get::<Cell<u32>>().get(), 7); // the same value
+ * state.get::<AtomicU32>().store(7, Ordering::Relaxed);
+ * assert_eq!(state.get::<AtomicU32>().load(Ordering::Relaxed), 7); // the same value
  * ```
  */
 pub struct EngineState {
     files: Arc<dyn FileStore>,
-    slots: RefCell<Vec<(TypeId, Rc<dyn Any>)>>,
+    slots: RefCell<Vec<(TypeId, Arc<dyn Any + Send + Sync>)>>,
 }
 
 impl EngineState {
@@ -573,14 +617,14 @@ impl EngineState {
      * The connection's value of type `T`, made with `T::default()` on first use. An engine
      * keys its state by a type of its own, so engines never share a value.
      */
-    pub fn get<T: Default + 'static>(&self) -> Rc<T> {
+    pub fn get<T: Default + Send + Sync + 'static>(&self) -> Arc<T> {
         let id = TypeId::of::<T>();
         let mut slots = self.slots.borrow_mut();
         let any = match slots.iter().find(|(t, _)| *t == id) {
-            Some((_, any)) => Rc::clone(any),
+            Some((_, any)) => Arc::clone(any),
             None => {
-                let any: Rc<dyn Any> = Rc::new(T::default());
-                slots.push((id, Rc::clone(&any)));
+                let any: Arc<dyn Any + Send + Sync> = Arc::new(T::default());
+                slots.push((id, Arc::clone(&any)));
                 any
             }
         };

@@ -417,6 +417,7 @@ pub(super) fn reduce(
         .flatten()
         .any(|input| matches!(input, Input::Disk(_)));
     let a = Arc::new(Aggregate {
+        phase: coordinator_plan::AggregatePhase::Single,
         key_limit: None,
         input: Box::new(PlanNode::SingleRow),
         group_by: a.group_by.clone(),

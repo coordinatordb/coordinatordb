@@ -65,6 +65,8 @@ pub struct CreateTable {
 pub struct StorageClause {
     /** `ENGINE [=] name[(args)]`, or `None` for the registry's default engine. */
     pub engine: Option<EngineSpec>,
+    /** `PARTITION BY key`, or `None` when the clause has none. */
+    pub partition_by: Option<StorageKey>,
     /** `PRIMARY KEY key`, or `None` when the clause has none. */
     pub primary_key: Option<StorageKey>,
     /** `ORDER BY key`, or `None` when the clause has none. */
@@ -1012,9 +1014,60 @@ pub enum ChangeCommand {
         /** Trigger name, or `None` for `ALL`. */
         name: Option<String>,
     },
+    /** `DROP PARTITION <expr> | DROP PARTITION ID '<id>'`. */
+    DropPartition {
+        partition: PartitionTarget,
+    },
+    /** `DETACH PARTITION <expr> | DETACH PARTITION ID '<id>'`. */
+    DetachPartition {
+        partition: PartitionTarget,
+    },
+    /** `ATTACH PARTITION <expr> | ATTACH PARTITION ID '<id>'`. */
+    AttachPartition {
+        partition: PartitionTarget,
+    },
+    /** `ATTACH PART '<name>'`. */
+    AttachPart {
+        name: String,
+    },
+    /** `MOVE PARTITION <expr> | ID '<id>' TO { DISK | VOLUME } '<name>'`. */
+    MovePartition {
+        partition: PartitionTarget,
+        destination: PartitionMoveTarget,
+    },
+}
+
+/** How a partition DDL or `OPTIMIZE` identifies one partition. */
+#[derive(Debug, Clone, PartialEq)]
+pub enum PartitionTarget {
+    /** `PARTITION <expr>` evaluated to a canonical partition identifier. */
+    Expr(Expr),
+    /** `PARTITION ID '<id>'` naming the canonical partition identifier directly. */
+    Id(String),
+}
+
+/** Destination storage target for `CHANGE TABLE ... MOVE PARTITION`. */
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PartitionMoveTarget {
+    /** Move all active parts of the partition to a named configured disk. */
+    Disk(String),
+    /** Move all active parts of the partition to a disk chosen from a named volume. */
+    Volume(String),
 }
 
 impl ChangeCommand {
+    /** Whether the command manages physical table partitions. */
+    pub fn is_partition_command(&self) -> bool {
+        matches!(
+            self,
+            ChangeCommand::DropPartition { .. }
+                | ChangeCommand::DetachPartition { .. }
+                | ChangeCommand::AttachPartition { .. }
+                | ChangeCommand::AttachPart { .. }
+                | ChangeCommand::MovePartition { .. }
+        )
+    }
+
     /** Whether the command changes a table's rows, not its definition. */
     pub fn changes_rows(&self) -> bool {
         matches!(
@@ -1065,6 +1118,11 @@ impl ChangeCommand {
             ChangeCommand::RemoveColumnTtl { .. } => "MODIFY_COLUMN",
             ChangeCommand::EnableTrigger { .. } => "ENABLE_TRIGGER",
             ChangeCommand::DisableTrigger { .. } => "DISABLE_TRIGGER",
+            ChangeCommand::DropPartition { .. } => "DROP_PARTITION",
+            ChangeCommand::DetachPartition { .. } => "DETACH_PARTITION",
+            ChangeCommand::AttachPartition { .. } => "ATTACH_PARTITION",
+            ChangeCommand::AttachPart { .. } => "ATTACH_PART",
+            ChangeCommand::MovePartition { .. } => "MOVE_PARTITION",
         }
     }
 

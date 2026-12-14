@@ -22,8 +22,9 @@ use coordinator_expr::eval;
 use coordinator_plan::SystemTableScan;
 use coordinator_storage::{StorageView, TtlPartInfo, TtlRangeInfo};
 use coordinator_system::{
-    ConnectionSource, MvRefreshSource, NodeSource, PartSizes, ProcessList, ReplicationSource,
-    Setting, SystemConnection, SystemContext, SystemDisk, SystemFilter, SystemMutation,
+    ConnectionSource, DistributedTransactionSource, MetastoreSource, MvRefreshSource, NodeSource,
+    PartSizes, ProcessList, ReplicationSource, Setting, SystemConnection, SystemContext,
+    SystemDisk, SystemDistributedTransaction, SystemFilter, SystemMetastore, SystemMutation,
     SystemMvRefresh, SystemNode, SystemPart, SystemProcedure, SystemProcess,
     SystemReplicationStatus, SystemScan, SystemSequence, SystemStoragePolicy, SystemTransaction,
     SystemTrigger, SystemTtlPartInfo, SystemTtlRangeInfo, Totals, TransactionSource,
@@ -82,7 +83,9 @@ impl RowCursor for SystemScanCursor<'_> {
             .with_connection_source(rt.connection_source())
             .with_node_source(rt.node_source())
             .with_replication_source(rt.replication_source())
+            .with_metastore_source(rt.metastore_source())
             .with_transaction_source(rt.transaction_source())
+            .with_distributed_transaction_source(rt.distributed_transaction_source())
             .with_mv_refresh_source(rt.mv_refresh_source())
             .with_temp_sequence_store(Some(rt.temp_sequence_store()))
             .with_zero_error_values(rt.query_settings().system_events_show_zero_values)
@@ -139,7 +142,9 @@ impl SystemScanCursor<'_> {
             .with_connection_source(rt.connection_source())
             .with_node_source(rt.node_source())
             .with_replication_source(rt.replication_source())
+            .with_metastore_source(rt.metastore_source())
             .with_transaction_source(rt.transaction_source())
+            .with_distributed_transaction_source(rt.distributed_transaction_source())
             .with_mv_refresh_source(rt.mv_refresh_source())
             .with_temp_sequence_store(Some(rt.temp_sequence_store()))
             .with_zero_error_values(rt.query_settings().system_events_show_zero_values)
@@ -167,8 +172,11 @@ pub struct StorageSystem<'e, 'c> {
     nodes: Option<&'c dyn NodeSource>,
     /** The server replication status registry, absent for standalone or embedded connections. */
     replication: Option<&'c dyn ReplicationSource>,
+    metastore: Option<&'c dyn MetastoreSource>,
     /** Active explicit transactions registry, absent if unset. */
     transactions: Option<&'c dyn TransactionSource>,
+    /** Active distributed 2PC transactions registry, absent if unset. */
+    distributed_transactions: Option<&'c dyn DistributedTransactionSource>,
     /** Materialized view refresh status registry, absent if unset. */
     mv_refreshes: Option<&'c dyn MvRefreshSource>,
     /** Session-scoped temporary sequence state store, absent if unset. */
@@ -192,7 +200,9 @@ impl<'e> StorageSystem<'e, 'static> {
             connections: None,
             nodes: None,
             replication: None,
+            metastore: None,
             transactions: None,
+            distributed_transactions: None,
             mv_refreshes: None,
             temp_sequences: None,
             processes: None,
@@ -220,7 +230,9 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             connections: source,
             nodes: self.nodes,
             replication: self.replication,
+            metastore: self.metastore,
             transactions: self.transactions,
+            distributed_transactions: self.distributed_transactions,
             mv_refreshes: self.mv_refreshes,
             temp_sequences: self.temp_sequences,
             processes: self.processes,
@@ -241,7 +253,9 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             connections: self.connections,
             nodes: source,
             replication: self.replication,
+            metastore: self.metastore,
             transactions: self.transactions,
+            distributed_transactions: self.distributed_transactions,
             mv_refreshes: self.mv_refreshes,
             temp_sequences: self.temp_sequences,
             processes: self.processes,
@@ -265,7 +279,35 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             connections: self.connections,
             nodes: self.nodes,
             replication: source,
+            metastore: self.metastore,
             transactions: self.transactions,
+            distributed_transactions: self.distributed_transactions,
+            mv_refreshes: self.mv_refreshes,
+            temp_sequences: self.temp_sequences,
+            processes: self.processes,
+            show_zero_errors: self.show_zero_errors,
+            resources: self.resources,
+            user_scope: self.user_scope,
+        }
+    }
+
+    /** Include the server Raft metastore source in reads of `system.metastore`. */
+    pub fn with_metastore_source<'s>(
+        self,
+        source: Option<&'s dyn MetastoreSource>,
+    ) -> StorageSystem<'e, 's>
+    where
+        'c: 's,
+    {
+        StorageSystem {
+            catalog: self.catalog,
+            storage: self.storage,
+            connections: self.connections,
+            nodes: self.nodes,
+            replication: self.replication,
+            metastore: source,
+            transactions: self.transactions,
+            distributed_transactions: self.distributed_transactions,
             mv_refreshes: self.mv_refreshes,
             temp_sequences: self.temp_sequences,
             processes: self.processes,
@@ -289,7 +331,35 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             connections: self.connections,
             nodes: self.nodes,
             replication: self.replication,
+            metastore: self.metastore,
             transactions: source,
+            distributed_transactions: self.distributed_transactions,
+            mv_refreshes: self.mv_refreshes,
+            temp_sequences: self.temp_sequences,
+            processes: self.processes,
+            show_zero_errors: self.show_zero_errors,
+            resources: self.resources,
+            user_scope: self.user_scope,
+        }
+    }
+
+    /** Include the distributed-transaction source in reads of `system.distributed_transactions`. */
+    pub fn with_distributed_transaction_source<'s>(
+        self,
+        source: Option<&'s dyn DistributedTransactionSource>,
+    ) -> StorageSystem<'e, 's>
+    where
+        'c: 's,
+    {
+        StorageSystem {
+            catalog: self.catalog,
+            storage: self.storage,
+            connections: self.connections,
+            nodes: self.nodes,
+            replication: self.replication,
+            metastore: self.metastore,
+            transactions: self.transactions,
+            distributed_transactions: source,
             mv_refreshes: self.mv_refreshes,
             temp_sequences: self.temp_sequences,
             processes: self.processes,
@@ -313,7 +383,9 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             connections: self.connections,
             nodes: self.nodes,
             replication: self.replication,
+            metastore: self.metastore,
             transactions: self.transactions,
+            distributed_transactions: self.distributed_transactions,
             mv_refreshes: source,
             temp_sequences: self.temp_sequences,
             processes: self.processes,
@@ -337,7 +409,9 @@ impl<'e, 'c> StorageSystem<'e, 'c> {
             connections: self.connections,
             nodes: self.nodes,
             replication: self.replication,
+            metastore: self.metastore,
             transactions: self.transactions,
+            distributed_transactions: self.distributed_transactions,
             mv_refreshes: self.mv_refreshes,
             temp_sequences: store,
             processes: self.processes,
@@ -403,6 +477,12 @@ impl<'e, 'c> SystemContext<'e> for StorageSystem<'e, 'c> {
             .map_or_else(Vec::new, |source| source.snapshot())
     }
 
+    fn metastore(&self) -> Vec<SystemMetastore> {
+        self.metastore
+            .as_ref()
+            .map_or_else(Vec::new, |source| source.snapshot())
+    }
+
     fn transactions(&self) -> Vec<SystemTransaction> {
         let mut list = self
             .transactions
@@ -412,6 +492,12 @@ impl<'e, 'c> SystemContext<'e> for StorageSystem<'e, 'c> {
             list.retain(|tx| tx.user == user);
         }
         list
+    }
+
+    fn distributed_transactions(&self) -> Vec<SystemDistributedTransaction> {
+        self.distributed_transactions
+            .as_ref()
+            .map_or_else(Vec::new, |source| source.snapshot())
     }
 
     fn mv_refreshes(&self) -> Vec<SystemMvRefresh> {
@@ -697,6 +783,8 @@ impl<'e, 'c> SystemContext<'e> for StorageSystem<'e, 'c> {
                     };
                     Ok(SystemPart {
                         name: p.name,
+                        partition_id: p.partition_id,
+                        partition_value: p.partition_value,
                         rows: p.rows,
                         bytes_on_disk: p.bytes_on_disk,
                         level: p.level,

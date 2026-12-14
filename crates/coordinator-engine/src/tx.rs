@@ -95,6 +95,21 @@ pub(crate) struct ActiveTx {
     pub base_overridden_settings: HashSet<String>,
 }
 
+/** Prepared Phase-1 state held by a session awaiting a distributed 2PC commit/abort decision. */
+pub(crate) struct PreparedLocalTx {
+    pub tx_id: u64,
+    pub gtx_id: u128,
+    pub mode: TransactionMode,
+    pub snapshot_guard: SnapshotLsnGuard,
+    pub prepared_engines: Vec<Box<dyn coordinator_storage::PreparedEngineTx>>,
+    pub modified_tables: HashSet<u128>,
+    pub base_temporary: TemporaryCatalog,
+    pub base_current: DatabaseId,
+    pub base_current_name: Arc<str>,
+    pub base_query_settings: QuerySettings,
+    pub base_overridden_settings: HashSet<String>,
+}
+
 /** Explicit transaction state machine owned by [`SqlEngine`]. */
 #[derive(Default)]
 pub(crate) enum SessionTxState {
@@ -105,10 +120,12 @@ pub(crate) enum SessionTxState {
     Active(Box<ActiveTx>),
     /** A statement failed inside the transaction; only `ROLLBACK` / `ROLLBACK TO` allowed. */
     Aborted(Box<ActiveTx>),
+    /** Phase 1 of a distributed 2PC transaction completed; awaiting `COMMIT` or `ABORT`. */
+    Prepared(Box<PreparedLocalTx>),
 }
 
 impl SessionTxState {
-    /** Whether the session is inside an explicit transaction (either `Active` or `Aborted`). */
+    /** Whether the session is inside an explicit transaction (`Active`, `Aborted`, or `Prepared`). */
     pub(crate) fn is_active(&self) -> bool {
         !matches!(self, Self::Idle)
     }
@@ -122,6 +139,7 @@ impl SessionTxState {
     pub(crate) fn is_read_only(&self) -> bool {
         match self {
             Self::Active(tx) | Self::Aborted(tx) => tx.mode == TransactionMode::ReadOnly,
+            Self::Prepared(tx) => tx.mode == TransactionMode::ReadOnly,
             Self::Idle => false,
         }
     }
@@ -129,7 +147,7 @@ impl SessionTxState {
     /** Borrow the active transaction's catalog overlay, if any. */
     pub(crate) fn overlay(&self) -> Option<&CatalogTxOverlay> {
         match self {
-            Self::Idle => None,
+            Self::Idle | Self::Prepared(_) => None,
             Self::Active(tx) | Self::Aborted(tx) => Some(&tx.catalog_overlay),
         }
     }
@@ -137,7 +155,7 @@ impl SessionTxState {
     /** Mutably borrow the active transaction's catalog overlay, if any. */
     pub(crate) fn overlay_mut(&mut self) -> Option<&mut CatalogTxOverlay> {
         match self {
-            Self::Idle => None,
+            Self::Idle | Self::Prepared(_) => None,
             Self::Active(tx) | Self::Aborted(tx) => Some(&mut tx.catalog_overlay),
         }
     }
@@ -195,13 +213,14 @@ fn is_forbidden_in_tx(statement: &Statement) -> bool {
             true
         }
         Statement::ChangeTable(alter) => alter.commands.iter().any(|cmd| {
-            matches!(
-                cmd,
-                ChangeCommand::RealizeIndex { .. }
-                    | ChangeCommand::ClearIndex { .. }
-                    | ChangeCommand::RealizeProjection { .. }
-                    | ChangeCommand::RealizeTtl
-            )
+            cmd.is_partition_command()
+                || matches!(
+                    cmd,
+                    ChangeCommand::RealizeIndex { .. }
+                        | ChangeCommand::ClearIndex { .. }
+                        | ChangeCommand::RealizeProjection { .. }
+                        | ChangeCommand::RealizeTtl
+                )
         }),
         _ => false,
     }
@@ -249,6 +268,10 @@ impl SqlEngine {
                     ))
                 }
             }
+            SessionTxState::Prepared(_) => Err(Error::new(
+                ErrorCode::InvalidTransactionState,
+                "Transaction is prepared for distributed 2PC commit; only COMMIT or ABORT is allowed.",
+            )),
             SessionTxState::Active(tx) => {
                 if matches!(statement, Statement::Begin { .. }) {
                     return Err(Error::new(
@@ -396,6 +419,13 @@ impl SqlEngine {
                     "ROLLBACK TO SAVEPOINT can only be used in transaction blocks.",
                 ));
             }
+            SessionTxState::Prepared(prep) => {
+                self.tx = SessionTxState::Prepared(prep);
+                return Err(Error::new(
+                    ErrorCode::InvalidTransactionState,
+                    "Transaction is prepared for distributed 2PC commit; savepoints are no longer available.",
+                ));
+            }
             SessionTxState::Active(tx) | SessionTxState::Aborted(tx) => tx,
         };
         let Some(pos) = tx
@@ -488,11 +518,30 @@ impl SqlEngine {
      * session to `Idle`. Safe to call when already `Idle` (no-op).
      */
     pub(crate) fn rollback_active_tx(&mut self) {
-        let tx = match std::mem::replace(&mut self.tx, SessionTxState::Idle) {
-            SessionTxState::Idle => return,
-            SessionTxState::Active(tx) | SessionTxState::Aborted(tx) => tx,
-        };
-        self.abort_taken_tx(tx);
+        match std::mem::replace(&mut self.tx, SessionTxState::Idle) {
+            SessionTxState::Idle => {}
+            SessionTxState::Active(tx) | SessionTxState::Aborted(tx) => self.abort_taken_tx(tx),
+            SessionTxState::Prepared(prep) => self.abort_taken_prepared(prep),
+        }
+    }
+
+    fn abort_taken_prepared(&mut self, prep: Box<PreparedLocalTx>) {
+        let files = Arc::clone(self.session.shared_files());
+        let tx_log = TxCommitLog::of(&*files);
+        for engine_prep in prep.prepared_engines {
+            engine_prep.abort(&*files);
+        }
+        let _ = tx_log.resolve_in_doubt_tx(&*files, prep.gtx_id, prep.tx_id, false, true);
+        self.session.abort_tx();
+        self.retire_temp_tables_not_in(&prep.base_temporary);
+        self.temporary = prep.base_temporary;
+        self.current = prep.base_current;
+        self.current_name = prep.base_current_name;
+        self.rt.set_query_settings(prep.base_query_settings);
+        self.overridden_settings = prep.base_overridden_settings;
+        TxRegistry::of(&*files).unregister(prep.tx_id);
+        drop(prep.snapshot_guard);
+        self.refresh_snapshot();
     }
 
     fn abort_taken_tx(&mut self, mut tx: Box<ActiveTx>) {
@@ -535,6 +584,13 @@ impl SqlEngine {
                 return Err(Error::new(
                     ErrorCode::InvalidTransactionState,
                     "Current transaction is aborted, commands ignored until end of transaction block.",
+                ));
+            }
+            SessionTxState::Prepared(prep) => {
+                self.tx = SessionTxState::Prepared(prep);
+                return Err(Error::new(
+                    ErrorCode::InvalidTransactionState,
+                    "Transaction is already prepared; finalize via distributed commit_prepared_tx.",
                 ));
             }
             SessionTxState::Active(tx) => tx,
@@ -682,6 +738,208 @@ impl SqlEngine {
         Ok(())
     }
 
+    /**
+     * Phase 1 of distributed 2PC on a participant shard: acquire bounded commit locks,
+     * validate conflicts, persist durable `.pending` / prepared journal artifacts, record
+     * `Prepared(gtx_id, local_tx_id)` in `tx_commit.log`, and transition `Active -> Prepared`.
+     *
+     * Returns `Ok(false)` if this shard had no uncommitted writes (cleanly releasing the
+     * local transaction immediately with zero disk I/O); returns `Ok(true)` once Phase 1
+     * is durably prepared and awaiting [`Self::commit_prepared_tx`] or [`Self::abort_prepared_tx`].
+     *
+     * # Errors
+     *
+     * * `INVALID_TRANSACTION_STATE` if the session is not in `Active` (or contains persistent DDL).
+     * * `TRANSACTION_CONFLICT` on FCW conflict, constraint skew, or bounded lock timeout.
+     * * `IO_ERROR` if persisting prepared artifacts or `tx_commit.log` fails.
+     */
+    pub(crate) fn prepare_external_tx(
+        &mut self,
+        gtx_id: u128,
+        lock_timeout: std::time::Duration,
+    ) -> Result<bool> {
+        let mut tx = match std::mem::replace(&mut self.tx, SessionTxState::Idle) {
+            SessionTxState::Idle => {
+                return Err(Error::new(
+                    ErrorCode::InvalidTransactionState,
+                    "There is no active transaction to prepare.",
+                ));
+            }
+            SessionTxState::Aborted(tx) => {
+                self.tx = SessionTxState::Aborted(tx);
+                return Err(Error::new(
+                    ErrorCode::InvalidTransactionState,
+                    "Current transaction is aborted and cannot be prepared.",
+                ));
+            }
+            SessionTxState::Prepared(prep) => {
+                let same = prep.gtx_id == gtx_id;
+                self.tx = SessionTxState::Prepared(prep);
+                if same {
+                    return Ok(true);
+                }
+                return Err(Error::new(
+                    ErrorCode::InvalidTransactionState,
+                    "Another distributed transaction is already prepared on this session.",
+                ));
+            }
+            SessionTxState::Active(tx) => tx,
+        };
+
+        let tx_id = tx.tx_id;
+        if tx.catalog_overlay.is_dirty() {
+            self.abort_taken_tx(tx);
+            return Err(Error::new(
+                ErrorCode::InvalidTransactionState,
+                "Cluster-wide persistent DDL cannot be prepared inside a distributed 2PC transaction.",
+            ));
+        }
+
+        let dirty_engines = self.session.tx_dirty_engine_count();
+        if dirty_engines == 0 {
+            self.session.abort_tx();
+            let _ = self.catalog.abort_tx_overlay(&mut tx.catalog_overlay);
+            TxRegistry::of(self.session.files()).unregister(tx_id);
+            drop(tx.snapshot_guard);
+            self.refresh_snapshot();
+            return Ok(false);
+        }
+
+        let files = Arc::clone(self.session.shared_files());
+        let tx_log = TxCommitLog::of(&*files);
+        TxRegistry::of(&*files).update(tx_id, |r| {
+            r.state = "preparing";
+        });
+        let modified_tables = self.session.tx_modified_tables();
+
+        let prepared_engines = match self.session.prepare_tx_engines_with_timeout(
+            tx_id,
+            true, // Always persist durable prepared intents for 2PC crash recovery.
+            true,
+            Some(lock_timeout),
+        ) {
+            Ok(preps) => preps,
+            Err(err) => {
+                self.abort_taken_tx(tx);
+                return Err(err);
+            }
+        };
+
+        if prepared_engines.is_empty() {
+            self.session.abort_tx();
+            let _ = self.catalog.abort_tx_overlay(&mut tx.catalog_overlay);
+            TxRegistry::of(&*files).unregister(tx_id);
+            drop(tx.snapshot_guard);
+            self.refresh_snapshot();
+            return Ok(false);
+        }
+
+        if let Err(err) = tx_log.record_prepared_dtx(&*files, gtx_id, tx_id, true) {
+            for prep in prepared_engines {
+                prep.abort(&*files);
+            }
+            self.abort_taken_tx(tx);
+            return Err(err);
+        }
+
+        let _ = self.catalog.abort_tx_overlay(&mut tx.catalog_overlay);
+        TxRegistry::of(&*files).update(tx_id, |r| {
+            r.state = "prepared";
+        });
+        self.tx = SessionTxState::Prepared(Box::new(PreparedLocalTx {
+            tx_id,
+            gtx_id,
+            mode: tx.mode,
+            snapshot_guard: tx.snapshot_guard,
+            prepared_engines,
+            modified_tables,
+            base_temporary: tx.base_temporary,
+            base_current: tx.base_current,
+            base_current_name: tx.base_current_name,
+            base_query_settings: tx.base_query_settings,
+            base_overridden_settings: tx.base_overridden_settings,
+        }));
+        Ok(true)
+    }
+
+    /**
+     * Phase 3 of distributed 2PC on a participant shard: record local `Committed(tx_id)`,
+     * atomically publish RAM versions under `ram_publish`, finalize intents, emit replication
+     * frames, queue background maintenance, and return the session to `Idle`.
+     *
+     * # Errors
+     *
+     * * `INVALID_TRANSACTION_STATE` if the session is not in `Prepared`.
+     * * `IO_ERROR` if writing the local commit decision to `tx_commit.log` fails.
+     */
+    pub(crate) fn commit_prepared_tx(&mut self) -> Result<()> {
+        let mut prep = match std::mem::replace(&mut self.tx, SessionTxState::Idle) {
+            SessionTxState::Prepared(prep) => prep,
+            other => {
+                self.tx = other;
+                return Err(Error::new(
+                    ErrorCode::InvalidTransactionState,
+                    "No prepared distributed transaction to commit.",
+                ));
+            }
+        };
+
+        let files = Arc::clone(self.session.shared_files());
+        let tx_log = TxCommitLog::of(&*files);
+        TxRegistry::of(&*files).update(prep.tx_id, |r| {
+            r.state = "committing";
+        });
+
+        tx_log.resolve_in_doubt_tx(&*files, prep.gtx_id, prep.tx_id, true, true)?;
+
+        {
+            let ram_guard = tx_log.begin_ram_publish();
+            let commit_lsn = ram_guard.commit_lsn();
+            for engine_prep in &mut prep.prepared_engines {
+                engine_prep.publish_ram(commit_lsn);
+            }
+            ram_guard.publish();
+        }
+
+        self.session.end_tx();
+        for engine_prep in prep.prepared_engines {
+            let _ = engine_prep.finish_commit(&*files);
+        }
+        for uuid in prep.modified_tables {
+            self.session.queue_maintenance(uuid);
+        }
+
+        TxRegistry::of(&*files).unregister(prep.tx_id);
+        drop(prep.snapshot_guard);
+        self.refresh_snapshot();
+        self.settle_maintenance();
+        Ok(())
+    }
+
+    /**
+     * Abort a Phase-1 prepared distributed transaction (or active/aborted local transaction),
+     * rolling back durable prepared artifacts and releasing commit locks.
+     */
+    pub(crate) fn abort_prepared_tx(&mut self) {
+        self.rollback_active_tx();
+    }
+
+    /**
+     * Detach a Phase-1 `Prepared` distributed transaction during graceful server shutdown
+     * without deleting durable prepared artifacts or writing `FLAG_ABORTED_DTX` to
+     * `tx_commit.log`, so startup reconciliation resolves it against the Raft metastore.
+     */
+    pub(crate) fn detach_prepared_tx(&mut self) {
+        if let SessionTxState::Prepared(prep) =
+            std::mem::replace(&mut self.tx, SessionTxState::Idle)
+        {
+            drop(prep.prepared_engines);
+            self.session.end_tx();
+            TxRegistry::of(self.session.files()).unregister(prep.tx_id);
+            drop(prep.snapshot_guard);
+        }
+    }
+
     /** Push updated transaction counters/metadata into the shared [`TxRegistry`]. */
     pub(crate) fn sync_tx_registry(&self) {
         let (tx_id, state, mode, savepoints, cat_tables) = match &self.tx {
@@ -703,6 +961,13 @@ impl SqlEngine {
                 tx.catalog_overlay.created_tables().len()
                     + tx.catalog_overlay.altered_tables().len()
                     + tx.catalog_overlay.dropped_objects().len(),
+            ),
+            SessionTxState::Prepared(prep) => (
+                prep.tx_id,
+                "prepared",
+                mode_label(prep.mode),
+                0,
+                prep.modified_tables.len(),
             ),
         };
         let mut tables = self.session.tx_modified_tables();

@@ -69,6 +69,8 @@ pub struct SystemMutation {
  *
  * let part = SystemPart {
  *     name: "all_1_1_0".into(),
+ *     partition_id: "all".into(),
+ *     partition_value: "tuple()".into(),
  *     rows: 3,
  *     bytes_on_disk: 512,
  *     level: 0,
@@ -118,8 +120,12 @@ pub struct SystemTtlPartInfo {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SystemPart {
-    /** The part's name: `all_<min block>_<max block>_<level>[_<mutation>]`. */
+    /** The part's name: `<partition_id>_<min block>_<max block>_<level>[_<mutation>]`. */
     pub name: String,
+    /** Canonical filesystem-safe partition ID (`"all"` for unpartitioned tables). */
+    pub partition_id: String,
+    /** Human-readable partition key value (`"tuple()"` for unpartitioned tables). */
+    pub partition_value: String,
     /** The rows the part holds, the ones a `DELETE` hid included. */
     pub rows: u64,
     /** The total size of the part's files, in bytes. */
@@ -267,6 +273,26 @@ pub struct SystemNode {
     pub applied_lsn: u64,
     pub lag_ms: u64,
     pub replication_state: String,
+    pub metastore_role: String,
+    pub catalog_version: u64,
+}
+
+/** One live Raft metastore consensus row exposed by `system.metastore`. */
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SystemMetastore {
+    pub node_id: String,
+    pub raft_id: u64,
+    pub role: String,
+    pub leader_id: String,
+    pub current_term: u64,
+    pub last_log_index: u64,
+    pub committed_index: u64,
+    pub applied_catalog_version: u64,
+    pub committed_catalog_version: u64,
+    pub topology_version: u64,
+    pub voters_count: u64,
+    pub learners_count: u64,
+    pub quorum_healthy: bool,
 }
 
 /** One live replication stream row exposed by `system.replication_status`. */
@@ -414,6 +440,32 @@ pub trait ReplicationSource: Send + Sync {
     fn snapshot(&self) -> Vec<SystemReplicationStatus>;
 }
 
+/** One row of `system.distributed_transactions` describing an active cluster 2PC transaction. */
+#[derive(Debug, Clone)]
+pub struct SystemDistributedTransaction {
+    pub gtx_id: String,
+    pub coordinator_node: String,
+    pub state: String,
+    pub mode: String,
+    pub started_at: u64,
+    pub elapsed_seconds: f64,
+    pub participants: Vec<String>,
+    pub dirty_participants: Vec<String>,
+    pub savepoints: u64,
+}
+
+/** The server-owned distributed transaction source read by `system.distributed_transactions`. */
+pub trait DistributedTransactionSource: Send + Sync {
+    /** Clone one consistent snapshot of active distributed 2PC transactions on this coordinator. */
+    fn snapshot(&self) -> Vec<SystemDistributedTransaction>;
+}
+
+/** The server-owned Raft metastore source read by `system.metastore`. */
+pub trait MetastoreSource: Send + Sync {
+    /** Clone one consistent snapshot of embedded Raft metastore consensus rows. */
+    fn snapshot(&self) -> Vec<SystemMetastore>;
+}
+
 /** The server-owned cluster topology/health source read by `system.nodes`. */
 pub trait NodeSource: Send + Sync {
     /** Clone one consistent snapshot of all configured cluster nodes and replicas. */
@@ -457,8 +509,18 @@ pub trait SystemContext<'c> {
         Vec::new()
     }
 
+    /** Embedded Raft metastore consensus status; empty for standalone or embedded servers. */
+    fn metastore(&self) -> Vec<SystemMetastore> {
+        Vec::new()
+    }
+
     /** Active explicit transactions on this database instance. */
     fn transactions(&self) -> Vec<SystemTransaction> {
+        Vec::new()
+    }
+
+    /** Active distributed 2PC transactions coordinated by this server. */
+    fn distributed_transactions(&self) -> Vec<SystemDistributedTransaction> {
         Vec::new()
     }
 

@@ -5,10 +5,11 @@ use crate::ast_ddl::{
     ColumnDef, ColumnPosition, CreateFunction, CreateFunctionBody, CreateIndex,
     CreateMaterializedView, CreateSequence, CreateTable, CreateTableBody, CreateTrigger,
     CreateView, DefaultValue, DropKind, EngineSpec, FunctionParam, IdentityKind, IdentitySpec,
-    IndexDeclaration, IndexType, IndexedColumn, IndexedColumnTarget, RefreshInterval,
-    RefreshMaterializedView, RefreshMode, RefreshSchedule, RefreshTrigger, SequenceOptions,
-    Setting, StorageClause, StorageKey, TableConstraint, TableConstraintKind, TriggerAction,
-    TriggerEvent, TriggerLevel, TriggerTiming, TtlAction, TtlRule,
+    IndexDeclaration, IndexType, IndexedColumn, IndexedColumnTarget, PartitionMoveTarget,
+    PartitionTarget, RefreshInterval, RefreshMaterializedView, RefreshMode, RefreshSchedule,
+    RefreshTrigger, SequenceOptions, Setting, StorageClause, StorageKey, TableConstraint,
+    TableConstraintKind, TriggerAction, TriggerEvent, TriggerLevel, TriggerTiming, TtlAction,
+    TtlRule,
 };
 use crate::ast_expr::{Expr, Literal, UnaryOp};
 use crate::ast_select::SortOrder;
@@ -332,7 +333,11 @@ impl<'a> Parser<'a> {
             clause.engine = Some(EngineSpec { name, args });
         }
         loop {
-            if clause.primary_key.is_none() && self.check_kw(Keyword::Primary) {
+            if clause.partition_by.is_none() && self.check_kw(Keyword::Partition) {
+                self.bump();
+                self.expect_kw(Keyword::By)?;
+                clause.partition_by = Some(self.parse_storage_key()?);
+            } else if clause.primary_key.is_none() && self.check_kw(Keyword::Primary) {
                 self.bump();
                 self.expect_kw(Keyword::Key)?;
                 clause.primary_key = Some(self.parse_storage_key()?);
@@ -2315,6 +2320,11 @@ impl<'a> Parser<'a> {
             });
         }
         if self.eat_kw(Keyword::Drop) {
+            if self.eat_kw(Keyword::Partition) {
+                return Ok(ChangeCommand::DropPartition {
+                    partition: self.parse_partition_target()?,
+                });
+            }
             if self.at_ident_eq("projection") {
                 self.bump();
                 let if_exists = self.parse_change_if_exists()?;
@@ -2469,6 +2479,66 @@ impl<'a> Parser<'a> {
             };
             return Ok(ChangeCommand::EnableTrigger { name });
         }
+        if self.at_ident_eq("detach") {
+            self.mark_keyword(self.pos);
+            self.bump();
+            self.expect_kw(Keyword::Partition)?;
+            return Ok(ChangeCommand::DetachPartition {
+                partition: self.parse_partition_target()?,
+            });
+        }
+        if self.at_ident_eq("attach") {
+            self.mark_keyword(self.pos);
+            self.bump();
+            if self.eat_kw(Keyword::Partition) {
+                return Ok(ChangeCommand::AttachPartition {
+                    partition: self.parse_partition_target()?,
+                });
+            }
+            if self.at_ident_eq("part") {
+                self.mark_keyword(self.pos);
+                self.bump();
+                let TokenKind::Str(name) = self.kind() else {
+                    return self.error("expected a quoted part name after ATTACH PART");
+                };
+                let name = name.clone();
+                self.bump();
+                return Ok(ChangeCommand::AttachPart { name });
+            }
+            return self.error("expected PARTITION or PART after ATTACH");
+        }
+        if self.at_ident_eq("move") {
+            self.mark_keyword(self.pos);
+            self.bump();
+            self.expect_kw(Keyword::Partition)?;
+            let partition = self.parse_partition_target()?;
+            self.expect_kw(Keyword::To)?;
+            let destination = if self.at_ident_eq("disk") {
+                self.mark_keyword(self.pos);
+                self.bump();
+                let TokenKind::Str(name) = self.kind() else {
+                    return self.error("expected a quoted disk name after TO DISK");
+                };
+                let name = name.clone();
+                self.bump();
+                PartitionMoveTarget::Disk(name)
+            } else if self.at_ident_eq("volume") {
+                self.mark_keyword(self.pos);
+                self.bump();
+                let TokenKind::Str(name) = self.kind() else {
+                    return self.error("expected a quoted volume name after TO VOLUME");
+                };
+                let name = name.clone();
+                self.bump();
+                PartitionMoveTarget::Volume(name)
+            } else {
+                return self.error("expected DISK or VOLUME after TO in MOVE PARTITION");
+            };
+            return Ok(ChangeCommand::MovePartition {
+                partition,
+                destination,
+            });
+        }
         if self.at_ident_eq("disable") {
             self.mark_keyword(self.pos);
             self.bump();
@@ -2481,8 +2551,23 @@ impl<'a> Parser<'a> {
             return Ok(ChangeCommand::DisableTrigger { name });
         }
         self.error(
-            "expected ADD, CLEAR, DELETE, DISABLE, DROP, ENABLE, LIGHTWEIGHT UPDATE, MODIFY, REALIZE, REMOVE, RENAME or UPDATE in CHANGE TABLE",
+            "expected ADD, ATTACH, CLEAR, DELETE, DETACH, DISABLE, DROP, ENABLE, LIGHTWEIGHT UPDATE, MODIFY, MOVE, REALIZE, REMOVE, RENAME or UPDATE in CHANGE TABLE",
         )
+    }
+
+    /** Parse `ID '<partition_id>'` or a constant `<expr>` following `PARTITION`. */
+    pub(super) fn parse_partition_target(&mut self) -> Result<PartitionTarget> {
+        if self.at_ident_eq("id") {
+            self.mark_keyword(self.pos);
+            self.bump();
+            let TokenKind::Str(id) = self.kind() else {
+                return self.error("expected a quoted partition ID after PARTITION ID");
+            };
+            let id = id.clone();
+            self.bump();
+            return Ok(PartitionTarget::Id(id));
+        }
+        Ok(PartitionTarget::Expr(self.parse_expr()?))
     }
 
     // --- CREATE TRIGGER -------------------------------------------------------

@@ -1,40 +1,25 @@
 /*!
- * [`PartName`]: the name of a part, as the engine names the parts of an unpartitioned
- * `MergeTree` table: `all_<min block>_<max block>_<level>[_<mutation>]`.
+ * [`PartName`]: the name of a part: `<partition_id>_<min block>_<max block>_<level>[_<mutation>]`.
+ * For unpartitioned tables (`PARTITION BY` absent or `tuple()`), `partition_id` is `"all"`.
  */
 
 use std::cmp::Reverse;
 use std::fmt;
 
+use crate::partition::PartitionId;
+
 /**
- * The name of a part: the range of block numbers its rows came in with, how many merges
- * deep it is, and which version of its rows it holds. An `INSERT` takes one new block
- * number per part (`all_5_5_0`); a merge of adjacent parts covers their ranges and is one
- * level above the deepest (`all_1_5_1`); a new version of a part's rows, with a new delete
- * mask, takes a number of the same counter (`all_1_5_1_7`). A mutation of 0 is not printed.
- *
- * The table's state is its part directories, so a name says everything about which part
- * replaces which ([`contains`](PartName::contains)), as `MergeTreePartInfo::contains` does
- * in the engine.
- *
- * # Examples
- *
- * ```
- * use coordinator_storage_mergecolumns::PartName;
- *
- * let name = PartName { min_block: 1, max_block: 5, level: 1, mutation: 0 };
- * assert_eq!(name.to_string(), "all_1_5_1");
- * assert_eq!(PartName::from_dir("all_1_5_1"), Some(name));
- * assert_eq!(name.tmp_merge(7), "tmp_merge_all_1_5_1_7");
- * assert_eq!(PartName::from_dir("tmp_merge_all_1_5_1_7"), None);
- * assert_eq!(PartName::tmp_insert(9), "tmp_insert_all_9_9_0");
- * let version = PartName { mutation: 7, ..name };
- * assert_eq!(version.to_string(), "all_1_5_1_7");
- * assert!(version.contains(&name) && !name.contains(&version));
- * ```
+ * The name of a part: its partition identifier, the range of block numbers its rows came in
+ * with, how many merges deep it is, and which version of its rows it holds. An `INSERT` takes
+ * one new block number per part (`all_5_5_0` or `202612_5_5_0`); a merge of adjacent parts in
+ * the same partition covers their ranges and is one level above the deepest (`202612_1_5_1`);
+ * a new version of a part's rows takes a mutation number from the same counter
+ * (`202612_1_5_1_7`). A mutation of 0 is not printed.
  */
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PartName {
+    /** Canonical partition identifier (`PartitionId::All` for unpartitioned tables). */
+    pub partition: PartitionId,
     /** The first block number the part covers. */
     pub min_block: u64,
     /** The last block number the part covers. */
@@ -46,9 +31,15 @@ pub struct PartName {
 }
 
 impl PartName {
-    /** The part a single new block makes: `all_<block>_<block>_0`. */
+    /** The part a single new block makes in the default `"all"` partition: `all_<block>_<block>_0`. */
     pub fn new_block(block: u64) -> PartName {
+        Self::new_partition_block(PartitionId::ALL, block)
+    }
+
+    /** The part a single new block makes in `partition`: `<partition>_<block>_<block>_0`. */
+    pub fn new_partition_block(partition: PartitionId, block: u64) -> PartName {
         PartName {
+            partition,
             min_block: block,
             max_block: block,
             level: 0,
@@ -56,21 +47,17 @@ impl PartName {
         }
     }
 
-    /**
-     * The name of a directory an `INSERT` writes a part in, `tmp_insert_all_<n>_<n>_0`: `n`
-     * is unique in the process, since the part takes its block number only once it is
-     * written.
-     */
+    /** Temporary directory name for an `INSERT` into `"all"`: `tmp_insert_all_<n>_<n>_0`. */
     pub fn tmp_insert(n: u64) -> String {
-        format!("tmp_insert_{}", PartName::new_block(n))
+        Self::tmp_insert_partition(&PartitionId::ALL, n)
     }
 
-    /**
-     * The name a part has while a merge writes it: `tmp_merge_<name>_<n>`, `n` unique in
-     * the process, since a merge of the same parts may be under way beside it: `OPTIMIZE
-     * TABLE` cancels the table's background merges without waiting for one that waits for
-     * the table.
-     */
+    /** Temporary directory name for an `INSERT` into `partition`: `tmp_insert_<pid>_<n>_<n>_0`. */
+    pub fn tmp_insert_partition(partition: &PartitionId, n: u64) -> String {
+        format!("tmp_insert_{}_{n}_{n}_0", partition.as_str())
+    }
+
+    /** Temporary directory name while a merge writes this part: `tmp_merge_<name>_<n>`. */
     pub fn tmp_merge(&self, n: u64) -> String {
         format!("tmp_merge_{self}_{n}")
     }
@@ -91,7 +78,11 @@ impl PartName {
      * a stray entry.
      */
     pub fn from_dir(dir: &str) -> Option<PartName> {
-        let mut fields = dir.strip_prefix("all_")?.split('_');
+        let mut fields = dir.split('_');
+        let partition_str = fields.next()?;
+        if !PartitionId::is_valid_canonical(partition_str) {
+            return None;
+        }
         fn number<T: std::str::FromStr>(field: Option<&str>) -> Option<T> {
             field
                 .filter(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()))?
@@ -105,34 +96,48 @@ impl PartName {
             Some(field) => number(Some(field))?,
             None => 0,
         };
-        let name = PartName {
+        if fields.next().is_some() || min_block > max_block {
+            return None;
+        }
+        // Validate canonical numeric spelling before interning `partition_str` so malformed
+        // directory names never allocate in the global `PartitionId` interner.
+        let canonical = if mutation == 0 {
+            format!("{partition_str}_{min_block}_{max_block}_{level}")
+        } else {
+            format!("{partition_str}_{min_block}_{max_block}_{level}_{mutation}")
+        };
+        if canonical != dir {
+            return None;
+        }
+        Some(PartName {
+            partition: PartitionId::from_canonical(partition_str),
             min_block,
             max_block,
             level,
             mutation,
-        };
-        // The directory name must be exactly what the part displays as, so a part has one spelling.
-        (fields.next().is_none() && min_block <= max_block && name.to_string() == dir)
-            .then_some(name)
+        })
     }
 
     /**
-     * Whether this part replaces `other`: it covers `other`'s blocks and is at least as
-     * merged and as new, part range containment. A part contains itself.
+     * Whether this part replaces `other`: it belongs to the same partition, covers `other`'s
+     * blocks, and is at least as merged and as new. A part contains itself.
      */
     pub fn contains(&self, other: &PartName) -> bool {
-        self.min_block <= other.min_block
+        self.partition == other.partition
+            && self.min_block <= other.min_block
             && self.max_block >= other.max_block
             && self.level >= other.level
             && self.mutation >= other.mutation
     }
 
     /**
-     * The key that sorts a table's parts so that a part comes right before the parts it
-     * contains: by first block, then the widest, the deepest, and the newest first.
+     * The key that sorts a table's parts so that parts of the same partition stay contiguous
+     * and each part comes right before the parts it contains: by partition, first block,
+     * then widest, deepest, and newest first.
      */
-    pub fn cover_order(&self) -> (u64, Reverse<u64>, Reverse<u32>, Reverse<u64>) {
+    pub fn cover_order(&self) -> (PartitionId, u64, Reverse<u64>, Reverse<u32>, Reverse<u64>) {
         (
+            self.partition,
             self.min_block,
             Reverse(self.max_block),
             Reverse(self.level),
@@ -145,8 +150,11 @@ impl fmt::Display for PartName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "all_{}_{}_{}",
-            self.min_block, self.max_block, self.level
+            "{}_{}_{}_{}",
+            self.partition.as_str(),
+            self.min_block,
+            self.max_block,
+            self.level
         )?;
         if self.mutation != 0 {
             write!(f, "_{}", self.mutation)?;
@@ -168,7 +176,8 @@ mod tests {
             "all_01_1_0",
             "all_1_1_-0",
             "all__1_0",
-            "x_1_1_0",
+            "_1_1_0",
+            "tmp_1_1_0",
             "all_1_1_0x",
             "all_1_1_0_01",
             "all_1_1_0_2_3",
@@ -176,12 +185,22 @@ mod tests {
             assert_eq!(PartName::from_dir(bad), None, "{bad}");
         }
         let max = PartName {
+            partition: PartitionId::ALL,
             min_block: u64::MAX,
             max_block: u64::MAX,
             level: u32::MAX,
             mutation: u64::MAX,
         };
         assert_eq!(PartName::from_dir(&max.to_string()), Some(max));
+        let parted = PartName {
+            partition: PartitionId::from_canonical("202612"),
+            min_block: 1,
+            max_block: 5,
+            level: 1,
+            mutation: 2,
+        };
+        assert_eq!(parted.to_string(), "202612_1_5_1_2");
+        assert_eq!(PartName::from_dir("202612_1_5_1_2"), Some(parted));
         assert_eq!(PartName::tmp_insert(7), "tmp_insert_all_7_7_0");
         assert_eq!(PartName::from_dir("tmp_mutate_all_1_1_0_2"), None);
     }
@@ -189,6 +208,7 @@ mod tests {
     #[test]
     fn a_part_contains_what_it_replaces() {
         let name = |min, max, level, mutation| PartName {
+            partition: PartitionId::ALL,
             min_block: min,
             max_block: max,
             level,
@@ -204,6 +224,14 @@ mod tests {
         assert!(!merged.contains(&name(1, 1, 0, 2)), "a newer version");
         assert!(!merged.contains(&name(1, 5, 2, 0)), "a deeper merge");
         assert!(name(1, 1, 0, 2).contains(&name(1, 1, 0, 0)));
+        let other_part = PartName {
+            partition: PartitionId::from_canonical("202612"),
+            min_block: 1,
+            max_block: 1,
+            level: 0,
+            mutation: 0,
+        };
+        assert!(!merged.contains(&other_part), "another partition");
         let mut parts = [
             name(2, 2, 0, 0),
             name(1, 1, 0, 0),

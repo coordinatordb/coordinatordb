@@ -5,7 +5,6 @@
  * ([`TableLocks`]).
  */
 
-use std::cell::{RefCell, RefMut};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -63,40 +62,42 @@ impl Drop for TableLock {
 
 #[derive(Default)]
 pub struct TestLogState {
-    tables: RefCell<HashMap<u128, TableWrite>>,
+    tables: Mutex<HashMap<u128, TableWrite>>,
 }
 
 impl TestLogState {
-    /**
-     * The write state of table `table_id`, made with `open` when the statement has not
-     * written the table yet.
-     *
-     * # Errors
-     *
-     * The errors of `open`; no entry is made then.
-     */
-    pub fn open(
+    pub fn with_open<R>(
         &self,
         table_id: u128,
         open: impl FnOnce() -> Result<TableWrite>,
-    ) -> Result<RefMut<'_, TableWrite>> {
-        let mut tables = self.tables.borrow_mut();
+        f: impl FnOnce(&mut TableWrite) -> Result<R>,
+    ) -> Result<R> {
+        let mut tables = self.tables.lock().unwrap_or_else(|p| p.into_inner());
         if let Entry::Vacant(slot) = tables.entry(table_id) {
             slot.insert(open()?);
         }
-        Ok(RefMut::map(tables, |tables| {
-            tables.get_mut(&table_id).expect("the entry was made above")
-        }))
+        let write = tables.get_mut(&table_id).expect("the entry was made above");
+        f(write)
     }
 
-    /** The write state of table `table_id`, if the statement has written it. */
-    pub fn get(&self, table_id: u128) -> Option<RefMut<'_, TableWrite>> {
-        RefMut::filter_map(self.tables.borrow_mut(), |tables| tables.get_mut(&table_id)).ok()
+    pub fn with_get(
+        &self,
+        table_id: u128,
+        f: impl FnOnce(&mut TableWrite) -> Result<()>,
+    ) -> Result<()> {
+        let mut tables = self.tables.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(write) = tables.get_mut(&table_id) {
+            f(write)?;
+        }
+        Ok(())
     }
 
     /** Forget the write state of table `table_id`, returning it. */
     pub fn forget(&self, table_id: u128) -> Option<TableWrite> {
-        self.tables.borrow_mut().remove(&table_id)
+        self.tables
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&table_id)
     }
 }
 

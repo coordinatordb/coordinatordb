@@ -1432,6 +1432,7 @@ fn compile_aggregate(
     };
 
     let mut aggregate = Aggregate {
+        phase: crate::AggregatePhase::Single,
         key_limit: None,
         input: Box::new(input),
         group_by: group_by_bound,

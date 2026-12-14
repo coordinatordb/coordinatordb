@@ -154,6 +154,26 @@ pub const QUERY_SETTINGS: &[QuerySettingDescriptor] = &[
         name: "allow_unfiltered_mutations",
         kind: QuerySettingKind::Boolean,
     },
+    QuerySettingDescriptor {
+        name: "distributed_execution_mode",
+        kind: QuerySettingKind::Enum(&["auto", "dag", "coordinator"]),
+    },
+    QuerySettingDescriptor {
+        name: "distributed_join_mode",
+        kind: QuerySettingKind::Enum(&["auto", "shuffle", "broadcast", "coordinator"]),
+    },
+    QuerySettingDescriptor {
+        name: "distributed_group_by_mode",
+        kind: QuerySettingKind::Enum(&["auto", "shuffle", "scatter", "coordinator"]),
+    },
+    QuerySettingDescriptor {
+        name: "cluster_compression",
+        kind: QuerySettingKind::Enum(&["lz4", "zstd", "none"]),
+    },
+    QuerySettingDescriptor {
+        name: "shuffle_broadcast_threshold_bytes",
+        kind: INTEGER,
+    },
 ];
 
 /** Whether the setting is supported by this engine. */
@@ -223,13 +243,7 @@ pub fn parse_query_setting(name: &str, text: &str) -> Result<Setting> {
         },
     };
     if matches!(descriptor.kind, QuerySettingKind::Enum(_)) {
-        let mut options = FormatOptions::default();
-        apply_format_setting(&mut options, &setting)?;
-        if setting.name == "vector_search_filter_strategy"
-            && VectorFilterStrategy::from_name(text).is_none()
-        {
-            return Err(enum_error(&setting, &["auto", "prefilter", "postfilter"]));
-        }
+        with_settings(QuerySettings::default(), std::slice::from_ref(&setting))?;
     }
     Ok(setting)
 }
@@ -369,6 +383,7 @@ impl SqlEngine {
             self.rt.set_query_settings(session);
             return Err(error);
         }
+        let thread_guard = self.rt.query_status().map(|status| status.enter_thread());
         if self
             .rt
             .query_status()
@@ -400,6 +415,7 @@ impl SqlEngine {
             restore_session: !own.is_empty(),
             previous_input: Some(previous_input),
             previous_runtime_input: Some(previous_runtime_input),
+            _thread: thread_guard,
         })
     }
 
@@ -470,6 +486,40 @@ impl SqlEngine {
         changed_format!(parquet_rows_per_group);
         changed_format!(parquet_bytes_per_group);
         changed_format!(max_input_temp_file_bytes);
+        if let Some(ref mode) = current.distributed_execution_mode
+            && (forced("distributed_execution_mode")
+                || current.distributed_execution_mode != defaults.distributed_execution_mode)
+        {
+            out.insert("distributed_execution_mode".to_owned(), mode.clone());
+        }
+        if let Some(ref mode) = current.distributed_join_mode
+            && (forced("distributed_join_mode")
+                || current.distributed_join_mode != defaults.distributed_join_mode)
+        {
+            out.insert("distributed_join_mode".to_owned(), mode.clone());
+        }
+        if let Some(ref mode) = current.distributed_group_by_mode
+            && (forced("distributed_group_by_mode")
+                || current.distributed_group_by_mode != defaults.distributed_group_by_mode)
+        {
+            out.insert("distributed_group_by_mode".to_owned(), mode.clone());
+        }
+        if let Some(ref codec) = current.cluster_compression
+            && (forced("cluster_compression")
+                || current.cluster_compression != defaults.cluster_compression)
+        {
+            out.insert("cluster_compression".to_owned(), codec.clone());
+        }
+        if let Some(bytes) = current.shuffle_broadcast_threshold_bytes
+            && (forced("shuffle_broadcast_threshold_bytes")
+                || current.shuffle_broadcast_threshold_bytes
+                    != defaults.shuffle_broadcast_threshold_bytes)
+        {
+            out.insert(
+                "shuffle_broadcast_threshold_bytes".to_owned(),
+                bytes.to_string(),
+            );
+        }
         out
     }
 }
@@ -506,6 +556,7 @@ pub(crate) struct StatementSettings {
     restore_session: bool,
     previous_input: Option<Option<Arc<coordinator_functions::TableFunctionBindResources>>>,
     previous_runtime_input: Option<Option<Arc<coordinator_functions::TableFunctionBindResources>>>,
+    _thread: Option<coordinator_system::QueryThreadGuard>,
 }
 
 impl StatementSettings {
@@ -602,6 +653,44 @@ pub(crate) fn with_settings(base: QuerySettings, settings: &[Setting]) -> Result
                 .ok_or_else(|| enum_error(setting, &["auto", "prefilter", "postfilter"]))?;
             continue;
         }
+        if setting.name == "distributed_execution_mode" {
+            let val = text(setting)?;
+            if !["auto", "dag", "coordinator"].contains(&val) {
+                return Err(enum_error(setting, &["auto", "dag", "coordinator"]));
+            }
+            out.distributed_execution_mode = Some(val.to_owned());
+            continue;
+        }
+        if setting.name == "distributed_join_mode" {
+            let val = text(setting)?;
+            if !["auto", "shuffle", "broadcast", "coordinator"].contains(&val) {
+                return Err(enum_error(
+                    setting,
+                    &["auto", "shuffle", "broadcast", "coordinator"],
+                ));
+            }
+            out.distributed_join_mode = Some(val.to_owned());
+            continue;
+        }
+        if setting.name == "distributed_group_by_mode" {
+            let val = text(setting)?;
+            if !["auto", "shuffle", "scatter", "coordinator"].contains(&val) {
+                return Err(enum_error(
+                    setting,
+                    &["auto", "shuffle", "scatter", "coordinator"],
+                ));
+            }
+            out.distributed_group_by_mode = Some(val.to_owned());
+            continue;
+        }
+        if setting.name == "cluster_compression" {
+            let val = text(setting)?;
+            if !["lz4", "zstd", "none"].contains(&val) {
+                return Err(enum_error(setting, &["lz4", "zstd", "none"]));
+            }
+            out.cluster_compression = Some(val.to_owned());
+            continue;
+        }
         let QuerySettingKind::Integer { minimum } = query_setting(&setting.name).kind else {
             unreachable!("non-format settings are integers")
         };
@@ -618,6 +707,9 @@ pub(crate) fn with_settings(base: QuerySettings, settings: &[Setting]) -> Result
             "wait_for_alter" => out.wait_for_alter = value,
             "hnsw_candidate_list_size_for_search" => {
                 out.hnsw_candidate_list_size_for_search = value
+            }
+            "shuffle_broadcast_threshold_bytes" => {
+                out.shuffle_broadcast_threshold_bytes = Some(value)
             }
             "max_limit_for_vector_search_queries" => {
                 out.max_limit_for_vector_search_queries = value

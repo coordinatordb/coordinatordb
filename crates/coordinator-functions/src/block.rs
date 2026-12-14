@@ -61,6 +61,65 @@ pub(crate) fn call(
         };
         return Ok(Some(Column::new(Arc::new(output))));
     }
+    if name == "base64_encode"
+        && matches!(types, [DataType::String | DataType::FixedString(_)])
+        && *result == DataType::String
+    {
+        let read = args[0].string_reader();
+        let output = ColumnBuffer::from_string_rows(rows, |row, out| {
+            crate::scalar::string::push_base64(out, read(row).expect("binary base64 argument"));
+        });
+        return Ok(Some(Column::new(Arc::new(output))));
+    }
+    if matches!(
+        name,
+        "add_days" | "subtract_days" | "add_weeks" | "subtract_weeks"
+    ) && matches!(types, [DataType::Date | DataType::Date32, second] if second.is_integer())
+        && result == &types[0]
+        && let Some(raw_delta) = args[1].constant_value().and_then(|value| match value {
+            Value::Int64(delta) => Some(*delta),
+            Value::UInt64(delta) => i64::try_from(*delta).ok(),
+            _ => None,
+        })
+    {
+        let mut delta = raw_delta;
+        if matches!(name, "subtract_days" | "subtract_weeks") {
+            delta = delta.wrapping_neg();
+        }
+        if matches!(name, "add_weeks" | "subtract_weeks") {
+            delta = delta.wrapping_mul(7);
+        }
+        if *result == DataType::Date
+            && let Some((buffer, selection)) = args[0].buffer()
+            && let coordinator_columns::ColumnView::UInt16(values) = buffer.view().values
+        {
+            let shift = delta as u16;
+            let moved = if let Some(dense) = selection.contiguous(values) {
+                dense.iter().map(|&day| day.wrapping_add(shift)).collect()
+            } else {
+                (0..rows)
+                    .map(|row| values[selection.source_row(row)].wrapping_add(shift))
+                    .collect()
+            };
+            return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_dates(moved)))));
+        }
+        if *result == DataType::Date32
+            && let Some((buffer, selection)) = args[0].buffer()
+            && let coordinator_columns::ColumnView::Int32(values) = buffer.view().values
+        {
+            let shift = delta as i32;
+            let moved = if let Some(dense) = selection.contiguous(values) {
+                dense.iter().map(|&day| day.wrapping_add(shift)).collect()
+            } else {
+                (0..rows)
+                    .map(|row| values[selection.source_row(row)].wrapping_add(shift))
+                    .collect()
+            };
+            return Ok(Some(Column::new(Arc::new(ColumnBuffer::from_date32(
+                moved,
+            )))));
+        }
+    }
     if name == "reverse" && types == [DataType::String] && *result == DataType::String {
         let read = args[0].string_reader();
         let output = ColumnBuffer::from_string_rows(rows, |row, bytes| {

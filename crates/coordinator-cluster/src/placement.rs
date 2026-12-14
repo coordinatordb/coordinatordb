@@ -39,22 +39,35 @@ struct EligibleShard {
     candidate: InsertCandidate,
 }
 
-fn collect_eligible(topology: &Topology) -> Vec<EligibleShard> {
-    let mut eligible = Vec::with_capacity(1 + topology.remote_shards.len());
+fn collect_eligible(topology: &Topology) -> (Vec<EligibleShard>, usize) {
+    let snap = topology.snapshot();
+    let mut eligible = Vec::with_capacity(1 + snap.remote_shards.len());
     let local_h = topology.local_health();
     if local_h.alive
         && !local_h.readonly
-        && local_h.used_percent() < topology.self_config.max_disk_usage_percent
+        && local_h.used_percent() < snap.self_config.max_disk_usage_percent
     {
         eligible.push(EligibleShard {
             is_local: true,
             slot_id: 0,
             free_bytes: local_h.free_bytes,
-            weight: topology.self_config.weight.max(1),
+            weight: snap.self_config.weight.max(1),
             candidate: InsertCandidate::Local,
         });
     }
-    for shard in &topology.remote_shards {
+    if let Some(primary) = &snap.local_shard_primary {
+        let h = primary.health();
+        if h.alive && !h.readonly && h.used_percent() < primary.endpoint.max_disk_usage_percent {
+            eligible.push(EligibleShard {
+                is_local: false,
+                slot_id: primary.slot_id,
+                free_bytes: h.free_bytes,
+                weight: primary.endpoint.weight.max(1),
+                candidate: InsertCandidate::Remote(Arc::clone(primary)),
+            });
+        }
+    }
+    for shard in &snap.remote_shards {
         let h = shard.primary.health();
         if h.alive
             && !h.readonly
@@ -69,7 +82,7 @@ fn collect_eligible(topology: &Topology) -> Vec<EligibleShard> {
             });
         }
     }
-    eligible
+    (eligible, snap.all_remote_members.len() + 1)
 }
 
 /** Pick the live shard with the most free bytes (weighted tie-breaking on equal free space). */
@@ -80,12 +93,11 @@ pub struct MostFreePolicy {
 
 impl PlacementPolicy for MostFreePolicy {
     fn select_candidates(&self, topology: &Topology) -> Vec<InsertCandidate> {
-        let mut eligible = collect_eligible(topology);
+        let (mut eligible, total_slots) = collect_eligible(topology);
         if eligible.len() <= 1 {
             return eligible.into_iter().map(|e| e.candidate).collect();
         }
         let rotation = self.tie_cursor.fetch_add(1, Ordering::Relaxed);
-        let total_slots = topology.all_remote_members.len() + 1;
         eligible.sort_by(|a, b| {
             // Compare weighted free score only on ties; primary key is actual free bytes.
             b.free_bytes
@@ -109,12 +121,11 @@ pub struct FillLocalFirstPolicy {
 
 impl PlacementPolicy for FillLocalFirstPolicy {
     fn select_candidates(&self, topology: &Topology) -> Vec<InsertCandidate> {
-        let mut eligible = collect_eligible(topology);
+        let (mut eligible, total_slots) = collect_eligible(topology);
         if eligible.len() <= 1 {
             return eligible.into_iter().map(|e| e.candidate).collect();
         }
         let rotation = self.tie_cursor.fetch_add(1, Ordering::Relaxed);
-        let total_slots = topology.all_remote_members.len() + 1;
         eligible.sort_by(|a, b| {
             b.is_local
                 .cmp(&a.is_local)

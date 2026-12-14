@@ -3,33 +3,60 @@
  *
  * Models a cluster as equal shards (`local` + remote primaries) with optional per-shard
  * replicas, pluggable `INSERT` placement policies, parallel `DDL`/`DML` broadcast,
- * distributed `SELECT` rewriting and merging with automatic replica read fallback, and
- * live `system.nodes` snapshots via [`coordinator_system::NodeSource`].
+ * compressed columnar `SELECT` streaming, distributed MPP Shuffle (`GROUP BY`, Broadcast
+ * `JOIN`, Hash-Partitioned `JOIN`), automatic replica read fallback, and live
+ * `system.nodes` snapshots via [`coordinator_system::NodeSource`].
  */
 
 pub mod coordinator;
+pub mod dag_executor;
 pub(crate) mod distributed_table;
+pub mod dtx;
+pub mod exchange;
+pub(crate) mod gather;
 pub mod merge;
 pub mod placement;
 pub(crate) mod pushdown;
 pub mod router;
 pub mod topology;
 pub mod transport;
+pub(crate) mod worker_pool;
 
 pub use coordinator::{
-    ClusterLogHook, ClusterLogLevel, NodeCoordinator, StreamingInsertTarget,
+    ClusterLogHook, ClusterLogLevel, MetastoreBridge, NodeCoordinator, StreamingInsertTarget,
     make_create_table_if_not_exists,
+};
+pub use coordinator_columns::WireCompression;
+pub use coordinator_plan::{
+    ClusterStats, DagGroupByMode, DagJoinMode, DagPlanConfig, DistributedDag,
+    format_distributed_dag,
 };
 pub use coordinator_replication::{
     AckLevel, NodeRoleKind, OnSyncTimeout, ReadPreference, ReplicationConfig, ReplicationMode,
     ReplicationState,
 };
+pub use dag_executor::{
+    DagExecutionState, DistributedExecutionMode, DistributedGroupByMode, DistributedJoinMode,
+    EffectiveShuffleSettings, effective_shuffle_settings,
+};
+pub use dtx::{
+    DEFAULT_DTX_IDLE_TIMEOUT_MS, DEFAULT_DTX_PREPARE_TIMEOUT_MS, DistributedTxManager,
+    DistributedTxState,
+};
+pub use exchange::{ExchangeHub, ExchangeInbox, ExchangeState};
 pub use placement::{FillLocalFirstPolicy, InsertCandidate, MostFreePolicy, PlacementPolicy};
 pub use topology::{
-    ClusterConfig, NodeAuth, NodeEndpoint, NodeHealth, NodeRole, NodeTls, OnNodeError,
-    PlacementKind, RemoteMember, RemoteShard, RemoteShardConfig, SelfNodeConfig, Topology,
+    ClusterConfig, ConsensusConfig, DEFAULT_SHUFFLE_BROADCAST_THRESHOLD_BYTES,
+    DEFAULT_SHUFFLE_BUFFER_BYTES, DEFAULT_SHUFFLE_TIMEOUT_MS, NodeAuth, NodeEndpoint, NodeHealth,
+    NodeRole, NodeTls, OnNodeError, PlacementKind, RemoteMember, RemoteShard, RemoteShardConfig,
+    SelfNodeConfig, Topology, TopologySnapshot,
 };
 pub use transport::{
-    CollectedResultStream, LocalDiskProbe, LocalExecutor, NodeStatusInfo, NodeTransport,
-    RemoteInsertStream, RemoteResultStream, is_missing_object_error, is_transport_error,
+    CollectedResultStream, DagStageOutputTarget, DagStageScatterRequest, DagStageStreamRequest,
+    DistributedTxDecisionKind, LocalBlockStream, LocalDiskProbe, LocalExecutor,
+    MERGED_STREAM_CHANNEL_CAPACITY, MergedStreamItem, MultiShardStream, NodeStatusInfo,
+    NodeTransport, PendingBatch, RemoteInsertStream, RemoteResultStream, ShardFallbackOutcome,
+    ShardFallbackRequest, ShuffleInputSpec, ShuffleMode, ShufflePrepareRequest, ShufflePushSink,
+    StreamShardEvent, TxSavepointOp, collect_remote_stream, is_missing_object_error,
+    is_transport_error,
 };

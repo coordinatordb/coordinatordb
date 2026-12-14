@@ -810,6 +810,27 @@ impl Column {
         }
     }
 
+    /**
+     * Take ownership of a uniquely-held dense `Float64` buffer (`RowSelection::All` and
+     * `Arc::strong_count == 1`) so expression evaluation can transform temporary results
+     * in place without allocating a fresh vector.
+     */
+    pub fn into_unique_f64_vec(self) -> std::result::Result<Vec<f64>, Self> {
+        match self {
+            Self::Buffer {
+                values,
+                selection: RowSelection::All,
+            } if values.is_plain_f64() => match Arc::try_unwrap(values) {
+                Ok(buffer) => Ok(buffer.into_f64_vec().expect("plain Float64 buffer")),
+                Err(values) => Err(Self::Buffer {
+                    values,
+                    selection: RowSelection::All,
+                }),
+            },
+            other => Err(other),
+        }
+    }
+
     pub fn buffer(&self) -> Option<(&Arc<ColumnBuffer>, &RowSelection)> {
         match self {
             Self::Buffer { values, selection } => Some((values, selection)),

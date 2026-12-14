@@ -5,8 +5,8 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
-use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use coordinator_catalog::{IndexDef, TableDef};
 use coordinator_columns::ColumnBuffer;
@@ -41,13 +41,13 @@ type VersionSnapshotMap = Arc<BTreeMap<u128, Arc<Version>>>;
 
 #[derive(Default)]
 struct ConstraintSessionSnapshot {
-    open_handles: Cell<usize>,
-    versions: RefCell<Option<VersionSnapshotMap>>,
+    open_handles: AtomicUsize,
+    versions: Mutex<Option<VersionSnapshotMap>>,
 }
 
 impl ConstraintSessionSnapshot {
     fn clear(&self) {
-        *self.versions.borrow_mut() = None;
+        *self.versions.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 }
 
@@ -68,8 +68,8 @@ pub struct MemoryTable {
     settings: Cell<Settings>,
     table: Arc<MemTable>,
     constraints: Arc<crate::constraints::ConstraintManager>,
-    tx: Rc<MemoryTxState>,
-    session_snapshot: Rc<ConstraintSessionSnapshot>,
+    tx: Arc<MemoryTxState>,
+    session_snapshot: Arc<ConstraintSessionSnapshot>,
     related: bool,
     /** The statement's snapshot, from its first read on. */
     snapshot: RefCell<Option<Arc<Version>>>,
@@ -89,9 +89,11 @@ pub struct MemoryTable {
 
 impl Drop for MemoryTable {
     fn drop(&mut self) {
-        let remaining = self.session_snapshot.open_handles.get().saturating_sub(1);
-        self.session_snapshot.open_handles.set(remaining);
-        if remaining == 0 {
+        let prev = self
+            .session_snapshot
+            .open_handles
+            .fetch_sub(1, Ordering::AcqRel);
+        if prev <= 1 {
             self.session_snapshot.clear();
         }
     }
@@ -147,9 +149,7 @@ impl MemoryTable {
         let constraints = crate::constraints::manager(state.files());
         let related = constraints.related(table.storage.table_id);
         let session_snapshot = state.get::<ConstraintSessionSnapshot>();
-        session_snapshot
-            .open_handles
-            .set(session_snapshot.open_handles.get() + 1);
+        session_snapshot.open_handles.fetch_add(1, Ordering::AcqRel);
         Ok(MemoryTable {
             def: table.clone(),
             stored,
@@ -202,7 +202,11 @@ impl MemoryTable {
             return version;
         }
         let version = if self.related {
-            let mut group = self.session_snapshot.versions.borrow_mut();
+            let mut group = self
+                .session_snapshot
+                .versions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             let versions = group.get_or_insert_with(|| self.constraints.snapshot());
             versions
                 .get(&self.id())
@@ -531,7 +535,10 @@ impl StorageTable for MemoryTable {
      * `UNKNOWN_TABLE` when the table is gone; TTL evaluation or I/O errors from atomic
      * snapshot replacement.
      */
-    fn optimize(&self, ctx: ReadCtx<'_>, final_: bool) -> Result<()> {
+    fn optimize(&self, ctx: ReadCtx<'_>, partition: Option<&str>, final_: bool) -> Result<()> {
+        if partition.is_some() {
+            return Err(self.refusal(coordinator_catalog::Capability::Partitioning));
+        }
         let _ = final_;
         let ttl = if crate::ttl::has_ttl(&self.def, self.def.storage.clause.as_ref()) {
             Some(

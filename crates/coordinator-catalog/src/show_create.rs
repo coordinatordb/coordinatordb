@@ -16,6 +16,8 @@ use crate::def::{ColumnDef, MaterializedViewDef, TableDef, ViewDef};
 pub struct TableText {
     /** The definition as the statement that would create it. */
     create: CreateTable,
+    /** The partitioning key (`PARTITION BY`), if declared. */
+    partition_key: Option<StorageKey>,
     /** The sorting key: `ORDER BY`, else `PRIMARY KEY`; `None` without one. */
     sorting_key: Option<StorageKey>,
     /** The primary key: `PRIMARY KEY`, else the sorting key; `None` without one. */
@@ -68,6 +70,10 @@ impl TableText {
                 parenthesized: true,
             });
         }
+        let partition_key = storage
+            .partition_by
+            .clone()
+            .filter(|_| def.storage.partition_key.is_some());
         let sorting_key = storage.order_by.clone().filter(|_| keyed);
         let primary_key = storage
             .primary_key
@@ -91,6 +97,7 @@ impl TableText {
         };
         Ok(TableText {
             create,
+            partition_key,
             sorting_key,
             primary_key,
             sample_key,
@@ -112,6 +119,11 @@ impl TableText {
             .as_ref()
             .map(format_storage_clause)
             .unwrap_or_default()
+    }
+
+    /** The partitioning key's elements joined by `, ` (`partition_expression`); empty without one or for `PARTITION BY tuple()`. */
+    pub fn partition_key(&self) -> String {
+        key_text(self.partition_key.as_ref())
     }
 
     /**

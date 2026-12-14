@@ -17,10 +17,11 @@ use coordinator_plan::{
     MutationCommandPlan, MutationPlan, PlannedRowExpr, PlannedTtlAction, QueryPlanner,
 };
 use coordinator_storage::{
-    ComputedColumn, DataCommand, FillCompiler, KeyRange, RowExpr, StorageSet, TtlActionProgram,
-    TtlAssignment, TtlColumnProgram, TtlCompiler, TtlProgram, TtlRollupProgram, TtlRuleProgram,
+    ComputedColumn, DataCommand, FillCompiler, KeyRange, PartitionCompiler, PartitionProgram,
+    RowExpr, StorageSet, TtlActionProgram, TtlAssignment, TtlColumnProgram, TtlCompiler,
+    TtlProgram, TtlRollupProgram, TtlRuleProgram,
 };
-use coordinator_types::{CastMode, Caster, Result, Value, truth};
+use coordinator_types::{CastMode, Caster, Error, ErrorCode, Result, Value, truth};
 
 use crate::context::PreparedSubquery;
 use crate::env::Env;
@@ -243,6 +244,114 @@ impl coordinator_storage::SkipCompiler for PlannedFills {
                 })
             })
             .collect()
+    }
+}
+
+impl PartitionCompiler for PlannedFills {
+    fn compile_partition(&self, def: &TableDef) -> Result<Option<Arc<PartitionProgram>>> {
+        let Some(key) = &def.storage.partition_key else {
+            return Ok(None);
+        };
+        if key.exprs.is_empty() {
+            return Ok(None);
+        }
+        let exprs = key
+            .exprs
+            .iter()
+            .map(|expr| {
+                let planned = self.planner.index_expression(def, expr)?;
+                Ok(Arc::new(IndexExpression(planned)) as Arc<dyn RowExpr>)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some(Arc::new(PartitionProgram {
+            exprs,
+            data_types: key.data_types.clone(),
+            columns: key.columns.clone(),
+        })))
+    }
+
+    fn eval_partition_target(
+        &self,
+        def: &TableDef,
+        expr: &coordinator_sql::Expr,
+    ) -> Result<Vec<Value>> {
+        let key_types: &[coordinator_types::DataType] = def
+            .storage
+            .partition_key
+            .as_ref()
+            .map(|k| k.data_types.as_slice())
+            .unwrap_or(&[]);
+        let tuple_items = match expr {
+            coordinator_sql::Expr::Parenthesized(elems) => Some(elems.as_slice()),
+            coordinator_sql::Expr::Function {
+                name,
+                args: coordinator_sql::FunctionArgs::Empty,
+                ..
+            } if name.eq_ignore_ascii_case("tuple") => Some([].as_slice()),
+            coordinator_sql::Expr::Function {
+                name,
+                args: coordinator_sql::FunctionArgs::List(elems),
+                ..
+            } if name.eq_ignore_ascii_case("tuple") => Some(elems.as_slice()),
+            _ => None,
+        };
+        let items: &[coordinator_sql::Expr] = match key_types.len() {
+            0 => match tuple_items {
+                Some([]) => &[],
+                _ => {
+                    return Err(Error::new(
+                        ErrorCode::InvalidArgument,
+                        "Partition expression mismatch: table has no PARTITION BY key (use PARTITION tuple() or PARTITION ID 'all')",
+                    ));
+                }
+            },
+            1 => match tuple_items {
+                Some([single]) => std::slice::from_ref(single),
+                Some(elems) => {
+                    return Err(Error::new(
+                        ErrorCode::InvalidArgument,
+                        format!(
+                            "Partition expression tuple size mismatch: expected 1 element, got {}",
+                            elems.len()
+                        ),
+                    ));
+                }
+                None => std::slice::from_ref(expr),
+            },
+            expected => match tuple_items {
+                Some(elems) if elems.len() == expected => elems,
+                Some(elems) => {
+                    return Err(Error::new(
+                        ErrorCode::InvalidArgument,
+                        format!(
+                            "Partition expression tuple size mismatch: expected {expected} elements, got {}",
+                            elems.len()
+                        ),
+                    ));
+                }
+                None => {
+                    return Err(Error::new(
+                        ErrorCode::InvalidArgument,
+                        format!(
+                            "Partition expression must be a {expected}-element tuple matching PARTITION BY"
+                        ),
+                    ));
+                }
+            },
+        };
+        let mut ctx = WorkerCtx::new(0);
+        let mut values = Vec::with_capacity(items.len());
+        for (item_expr, target_ty) in items.iter().zip(key_types.iter()) {
+            let (bound, src_ty) = self.planner.bind_constant_expr(item_expr)?;
+            let raw = eval(&bound, &[], &mut ctx)?;
+            let casted = if &src_ty == target_ty {
+                raw
+            } else {
+                Caster::new(&src_ty, target_ty, CastMode::Cast)?.cast(raw)?
+            };
+            values.push(casted);
+        }
+        Ok(values)
     }
 }
 

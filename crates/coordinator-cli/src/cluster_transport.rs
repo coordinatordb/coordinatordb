@@ -1,43 +1,71 @@
 /*!
- * Native TCP/TLS transport, per-node secret authentication, and local session adapter
+ * Async native TCP/TLS transport, per-node secret authentication, and local session adapter
  * bridging `coordinator-cli` to [`coordinator_cluster`].
+ *
+ * All inter-shard RPCs, multi-shard fan-outs, merged streaming scans, and MPP Shuffle
+ * peer-to-peer block pushes run asynchronously on the server's shared Tokio I/O runtime
+ * without spawning per-shard or per-query OS threads.
  */
 
 use crate::VERSION;
 use crate::log::{Level, Logger};
 use crate::protocol::{
     ClientMetadata, HELLO_FLAG_LOCAL_ONLY, PROTOCOL_VERSION, STATUS_ERROR, STATUS_OK,
-    STATUS_STREAM_BATCH, STATUS_STREAM_END, STATUS_STREAM_HEADER, decode_error, decode_hello,
-    decode_node_status, decode_result, decode_stream_batch, decode_stream_header,
-    read_frame_with_limit, write_hello_with_flags, write_insert_data, write_insert_end,
+    STATUS_STREAM_BATCH, STATUS_STREAM_BLOCK, STATUS_STREAM_END, STATUS_STREAM_HEADER,
+    decode_error, decode_hello, decode_node_status, decode_result, decode_stream_batch,
+    decode_stream_block, decode_stream_header, decode_table_stats, decode_tx_prepare_response,
+    read_frame_with_limit_async, write_dag_stage_scatter_with_limit,
+    write_dag_stage_stream_with_limit, write_hello_with_flags, write_insert_data, write_insert_end,
     write_insert_with_limit, write_node_status, write_query_settings_with_limit,
     write_query_stream_settings_with_limit, write_query_stream_with_limit, write_query_with_limit,
+    write_shuffle_abort_with_limit, write_shuffle_eof_with_limit, write_shuffle_prepare_with_limit,
+    write_shuffle_push_with_limit, write_table_stats_with_limit, write_tx_abort_with_limit,
+    write_tx_begin_with_limit, write_tx_commit_with_limit, write_tx_insert_with_limit,
+    write_tx_prepare_with_limit, write_tx_query_stream_with_limit, write_tx_query_with_limit,
+    write_tx_savepoint_with_limit,
 };
 use crate::server::{InsertDecoder, append_insert_rows, flush_insert_rows};
-use crate::tls::{self, ClientStream};
+use crate::tls::{self, AsyncClientStream, ClientStream, TlsClientCache};
 use coordinator::{
-    Connection, DataType, DistributedTableProvider, Error, ErrorCode, QueryResult, Row,
-    ServerContext,
+    ClusterStats, Connection, DagPlanConfig, DataType, DistributedDag, DistributedTableProvider,
+    Error, ErrorCode, ExchangeSource, QueryParams, QueryResult, QueryStream, ServerContext,
+    TableDef, TableStatsSnapshot,
 };
 use coordinator_cluster::{
-    ClusterLogHook, ClusterLogLevel, LocalDiskProbe, LocalExecutor, NodeAuth, NodeEndpoint,
-    NodeStatusInfo, NodeTransport, RemoteInsertStream, RemoteResultStream, is_transport_error,
+    ClusterLogHook, ClusterLogLevel, DagStageScatterRequest, DagStageStreamRequest,
+    LocalBlockStream, LocalDiskProbe, LocalExecutor, MERGED_STREAM_CHANNEL_CAPACITY,
+    MergedStreamItem, MultiShardStream, NodeAuth, NodeEndpoint, NodeStatusInfo, NodeTransport,
+    OnNodeError, PendingBatch, RemoteInsertStream, RemoteResultStream, ShardFallbackOutcome,
+    ShardFallbackRequest, ShufflePrepareRequest, ShufflePushSink, StreamShardEvent, TxSavepointOp,
+    is_missing_object_error, is_transport_error,
 };
+use coordinator_columns::{Block, BlockSchema};
 use coordinator_files::DiskSpace;
+use coordinator_memory::MemoryTracker;
 use coordinator_sql::{Setting, quote_identifier};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::future::Future;
 use std::io;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 use subtle::ConstantTimeEq;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::{JoinHandle, JoinSet};
 
 /** Synthetic username sent in `HELLO` when authenticating with a node's personal `<secret>`. */
 pub(crate) const NODE_AUTH_USER: &str = "__node__";
 
 /** Maximum idle TCP connections retained per remote node in [`NativeNodeTransport`]. */
-const MAX_POOL_PER_NODE: usize = 8;
+const MAX_POOL_PER_NODE: usize = 32;
+
+/** Bounded in-flight block buffer per single-shard remote result stream. */
+const RESULT_STREAM_CHANNEL_CAPACITY: usize = 4;
+
+/** Bounded in-flight block buffer per peer-to-peer shuffle push sink. */
+const SHUFFLE_PUSH_CHANNEL_CAPACITY: usize = 4;
 
 /** Compute the SHA-256 digest of a server's personal `<self><secret>` key. */
 pub(crate) fn hash_node_secret(secret: &str) -> [u8; 32] {
@@ -111,12 +139,53 @@ impl LocalExecutor for ConnectionLocalExecutor<'_> {
         self.db.in_transaction()
     }
 
+    fn active_dtx_id(&self) -> Option<u128> {
+        self.db.active_dtx_id()
+    }
+
+    fn set_active_dtx_id(&mut self, id: Option<u128>) {
+        self.db.set_active_dtx_id(id);
+    }
+
+    fn prepare_external_tx(&mut self, gtx_id: u128, lock_timeout: Duration) -> Result<bool, Error> {
+        self.db.prepare_external_tx(gtx_id, lock_timeout)
+    }
+
+    fn commit_prepared_tx(&mut self) -> Result<(), Error> {
+        self.db.commit_prepared_tx()
+    }
+
+    fn abort_prepared_tx(&mut self) {
+        self.db.abort_prepared_tx();
+    }
+
+    fn table_def(&self, db: &str, name: &str) -> Option<TableDef> {
+        self.db.table_def(db, name)
+    }
+
+    fn table_stats(&mut self, db: &str, name: &str) -> Result<Option<TableStatsSnapshot>, Error> {
+        self.db.table_storage_stats(db, name)
+    }
+
+    fn session_cluster_settings(&self) -> Vec<Setting> {
+        self.db.session_cluster_settings()
+    }
+
     fn authorize_statement(&self, statement: &coordinator_sql::Statement) -> Result<(), Error> {
         self.db.authorize_statement(statement)
     }
 
     fn query_local(&mut self, sql: &str, settings: &[Setting]) -> Result<QueryResult, Error> {
         self.db.query_with_settings(sql, settings)
+    }
+
+    fn query_local_stream<'a>(
+        &'a mut self,
+        sql: &str,
+        settings: &[Setting],
+    ) -> Result<Box<dyn LocalBlockStream + 'a>, Error> {
+        let stream = self.db.query_stream_with_settings(sql, settings)?;
+        Ok(Box::new(LocalQueryStreamAdapter { stream }))
     }
 
     fn query_local_with_params(
@@ -170,6 +239,47 @@ impl LocalExecutor for ConnectionLocalExecutor<'_> {
             .query_with_distributed_provider(sql, settings, provider)
     }
 
+    fn query_distributed_stream<'a>(
+        &'a mut self,
+        sql: &str,
+        settings: &[Setting],
+        provider: Arc<dyn DistributedTableProvider>,
+    ) -> Result<Box<dyn LocalBlockStream + 'a>, Error> {
+        let stream = self
+            .db
+            .query_stream_with_distributed_provider(sql, settings, provider)?;
+        Ok(Box::new(LocalQueryStreamAdapter { stream }))
+    }
+
+    fn infer_select_schema(
+        &mut self,
+        sql: &str,
+        settings: &[Setting],
+        provider: Option<Arc<dyn DistributedTableProvider>>,
+    ) -> Result<(Vec<String>, Vec<DataType>), Error> {
+        self.db.infer_select_schema(sql, settings, provider)
+    }
+
+    fn open_local_insert_stream(
+        &self,
+        prefix: &str,
+        format: &str,
+        settings: &[Setting],
+    ) -> Result<Box<dyn RemoteInsertStream>, Error> {
+        let sibling = self.db.open_sibling()?;
+        let decoder = InsertDecoder::new(format)?;
+        Ok(Box::new(LocalStreamingInsertSink {
+            db: sibling,
+            prefix: prefix.to_owned(),
+            format: format.to_owned(),
+            settings: settings.to_vec(),
+            decoder,
+            rows: Vec::new(),
+            batch_bytes: 0,
+            finished: false,
+        }))
+    }
+
     fn insert_local_tsv(
         &mut self,
         prefix: &str,
@@ -207,15 +317,151 @@ impl LocalExecutor for ConnectionLocalExecutor<'_> {
         }
         res
     }
+
+    fn collect_select_user_tables(
+        &mut self,
+        sql: &str,
+        settings: &[Setting],
+        params: &QueryParams,
+    ) -> Result<Vec<(String, String)>, Error> {
+        self.db.collect_select_user_tables(sql, settings, params)
+    }
+
+    fn plan_distributed_dag(
+        &mut self,
+        sql: &str,
+        settings: &[Setting],
+        params: &QueryParams,
+        cluster_stats: &ClusterStats,
+        dag_config: DagPlanConfig,
+    ) -> Result<DistributedDag, Error> {
+        self.db
+            .plan_distributed_dag(sql, settings, params, cluster_stats, dag_config)
+    }
+
+    fn execute_dag_stage_stream<'a>(
+        &'a mut self,
+        sql: &str,
+        settings: &[Setting],
+        params: &QueryParams,
+        cluster_stats: &ClusterStats,
+        dag_config: DagPlanConfig,
+        stage_id: u16,
+        expected_fingerprint: u64,
+        exchange_source: Option<Arc<dyn ExchangeSource>>,
+    ) -> Result<Box<dyn LocalBlockStream + 'a>, Error> {
+        let stream = self.db.execute_dag_stage_stream(
+            sql,
+            settings,
+            params,
+            cluster_stats,
+            dag_config,
+            stage_id,
+            expected_fingerprint,
+            exchange_source,
+        )?;
+        Ok(Box::new(LocalQueryStreamAdapter { stream }))
+    }
+}
+
+struct LocalStreamingInsertSink {
+    db: Connection,
+    prefix: String,
+    format: String,
+    settings: Vec<Setting>,
+    decoder: InsertDecoder,
+    rows: Vec<coordinator_fileformat::input::InputRecord>,
+    batch_bytes: usize,
+    finished: bool,
+}
+
+impl RemoteInsertStream for LocalStreamingInsertSink {
+    fn send_chunk(&mut self, data: &[u8]) -> Result<(), Error> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        if self.decoder.is_binary() {
+            return self
+                .db
+                .query_batch_bytes_with_settings(
+                    &self.prefix,
+                    &self.format,
+                    data,
+                    &self.settings,
+                    false,
+                )
+                .map(|_| ());
+        }
+        let decoded = self.decoder.push(data)?;
+        append_insert_rows(
+            &mut self.db,
+            &self.prefix,
+            &self.format,
+            &self.settings,
+            &mut self.rows,
+            &mut self.batch_bytes,
+            decoded,
+        )
+    }
+
+    fn finish(mut self: Box<Self>) -> Result<(), Error> {
+        let res = if self.decoder.is_binary() {
+            self.db
+                .query_batch_bytes_with_settings(
+                    &self.prefix,
+                    &self.format,
+                    &[],
+                    &self.settings,
+                    true,
+                )
+                .map(|_| ())
+        } else {
+            let tail = self.decoder.finish()?;
+            append_insert_rows(
+                &mut self.db,
+                &self.prefix,
+                &self.format,
+                &self.settings,
+                &mut self.rows,
+                &mut self.batch_bytes,
+                tail,
+            )?;
+            flush_insert_rows(
+                &mut self.db,
+                &self.prefix,
+                &self.format,
+                &self.settings,
+                &mut self.rows,
+                true,
+            )
+        };
+        self.finished = true;
+        if res.is_err() {
+            self.db.abort_batch();
+        }
+        res
+    }
+}
+
+impl Drop for LocalStreamingInsertSink {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.db.abort_batch();
+        }
+    }
 }
 
 /**
- * Pooled native TCP/TLS transport for [`coordinator_cluster::NodeCoordinator`].
+ * Pooled asynchronous native TCP/TLS transport for [`coordinator_cluster::NodeCoordinator`].
  *
- * Keeps up to [`MAX_POOL_PER_NODE`] idle `HELLO_FLAG_LOCAL_ONLY` sessions per remote
- * endpoint ID and retries once with a fresh connection on stale-socket transport errors.
+ * Keeps up to [`MAX_POOL_PER_NODE`] idle `HELLO_FLAG_LOCAL_ONLY` async sessions per remote
+ * endpoint ID, caches TLS client configurations in [`TlsClientCache`], and executes all
+ * multi-shard fan-outs (`*_many` and `open_merged_stream`) concurrently on the shared Tokio
+ * I/O runtime with zero per-shard OS threads.
  */
 pub(crate) struct NativeNodeTransport {
+    runtime: tokio::runtime::Handle,
+    tls_cache: Arc<TlsClientCache>,
     pools: RwLock<HashMap<String, Arc<NodePool>>>,
 }
 
@@ -259,9 +505,125 @@ impl NodePool {
     }
 }
 
-impl NativeNodeTransport {
-    pub(crate) fn new() -> Self {
+/**
+ * Asynchronous batch handle running on the shared Tokio runtime.
+ *
+ * Dropping the handle before calling [`PendingBatch::wait`] cancels the underlying
+ * `JoinSet` task so abandoned shard RPCs do not leak socket work.
+ */
+struct TokioPendingBatch<T: Send + 'static> {
+    rx: Option<oneshot::Receiver<Vec<T>>>,
+    task: Option<JoinHandle<()>>,
+    count: usize,
+    on_abort: Option<Box<dyn Fn(usize) -> T + Send>>,
+}
+
+impl<T: Send + 'static> TokioPendingBatch<T> {
+    fn ready(items: Vec<T>) -> Self {
+        let count = items.len();
+        let (tx, rx) = oneshot::channel();
+        let _ = tx.send(items);
         Self {
+            rx: Some(rx),
+            task: None,
+            count,
+            on_abort: None,
+        }
+    }
+
+    fn spawn<F>(
+        runtime: &tokio::runtime::Handle,
+        count: usize,
+        on_abort: impl Fn(usize) -> T + Send + 'static,
+        fut: F,
+    ) -> Self
+    where
+        F: Future<Output = Vec<T>> + Send + 'static,
+    {
+        let (tx, rx) = oneshot::channel();
+        let task = runtime.spawn(async move {
+            let results = fut.await;
+            let _ = tx.send(results);
+        });
+        Self {
+            rx: Some(rx),
+            task: Some(task),
+            count,
+            on_abort: Some(Box::new(on_abort)),
+        }
+    }
+}
+
+impl<T: Send + 'static> Drop for TokioPendingBatch<T> {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+impl<T: Send + 'static> PendingBatch<T> for TokioPendingBatch<T> {
+    fn wait(mut self: Box<Self>) -> Vec<T> {
+        let result = match self.rx.take().and_then(|rx| rx.blocking_recv().ok()) {
+            Some(results) => results,
+            None => match self.on_abort.take() {
+                Some(make_err) => (0..self.count).map(make_err).collect(),
+                None => Vec::new(),
+            },
+        };
+        self.task = None;
+        result
+    }
+}
+
+/** Run `items` concurrently on a Tokio [`JoinSet`] and return outputs in original input order. */
+async fn run_ordered_join_set<I, T, F, Fut, E>(items: Vec<I>, f: F, on_join_err: E) -> Vec<T>
+where
+    I: Send + 'static,
+    T: Send + 'static,
+    F: Fn(I) -> Fut,
+    Fut: Future<Output = T> + Send + 'static,
+    E: Fn(usize, String) -> T,
+{
+    let count = items.len();
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut set = JoinSet::new();
+    for (idx, item) in items.into_iter().enumerate() {
+        let fut = f(item);
+        set.spawn(async move { (idx, fut.await) });
+    }
+    let mut slots: Vec<Option<T>> = (0..count).map(|_| None).collect();
+    let mut join_err_msg: Option<String> = None;
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok((idx, value)) => {
+                if idx < slots.len() {
+                    slots[idx] = Some(value);
+                }
+            }
+            Err(err) => {
+                if join_err_msg.is_none() {
+                    join_err_msg = Some(err.to_string());
+                }
+            }
+        }
+    }
+    let fallback_msg = join_err_msg.unwrap_or_else(|| "cluster RPC task aborted".to_owned());
+    slots
+        .into_iter()
+        .enumerate()
+        .map(|(idx, slot)| slot.unwrap_or_else(|| on_join_err(idx, fallback_msg.clone())))
+        .collect()
+}
+
+impl NativeNodeTransport {
+    /** Create an async node transport bound to the shared server Tokio runtime handle. */
+    pub(crate) fn new(runtime: tokio::runtime::Handle) -> Self {
+        Self {
+            runtime,
+            tls_cache: Arc::new(TlsClientCache::default()),
             pools: RwLock::new(HashMap::new()),
         }
     }
@@ -284,7 +646,7 @@ impl NativeNodeTransport {
         )
     }
 
-    fn acquire(
+    async fn acquire_async(
         &self,
         endpoint: &NodeEndpoint,
     ) -> Result<(Arc<NodePool>, NativeNodeConn, bool), Error> {
@@ -292,33 +654,582 @@ impl NativeNodeTransport {
         if let Some(conn) = pool.checkout() {
             return Ok((pool, conn, true));
         }
-        let conn = NativeNodeConn::connect(endpoint)?;
+        let conn = NativeNodeConn::connect_async(endpoint, &self.tls_cache).await?;
         Ok((pool, conn, false))
     }
-}
 
-impl NodeTransport for NativeNodeTransport {
-    fn probe_status(&self, endpoint: &NodeEndpoint) -> Result<NodeStatusInfo, Error> {
-        let (pool, mut conn, from_pool) = self.acquire(endpoint)?;
-        let res = conn.probe_status(endpoint);
+    async fn probe_status_async(&self, endpoint: &NodeEndpoint) -> Result<NodeStatusInfo, Error> {
+        let (pool, mut conn, from_pool) = self.acquire_async(endpoint).await?;
+        let res = conn.probe_status_async(endpoint).await;
         match res {
             Ok(info) => {
                 pool.checkin(conn);
                 Ok(info)
             }
-            Err(err) if from_pool && is_transport_error(&err) => {
-                let mut fresh = NativeNodeConn::connect(endpoint)?;
-                let info = fresh.probe_status(endpoint)?;
+            Err(_) if from_pool && conn.last_stale_retryable => {
+                let mut fresh = NativeNodeConn::connect_async(endpoint, &self.tls_cache).await?;
+                let info = fresh.probe_status_async(endpoint).await?;
                 pool.checkin(fresh);
                 Ok(info)
             }
             Err(err) => {
-                if !is_transport_error(&err) {
+                if !conn.last_transport_broken {
                     pool.checkin(conn);
                 }
                 Err(err)
             }
         }
+    }
+
+    async fn query_async(
+        &self,
+        endpoint: &NodeEndpoint,
+        current_db: &str,
+        sql: &str,
+        settings: &[Setting],
+    ) -> Result<QueryResult, Error> {
+        let (pool, mut conn, from_pool) = self.acquire_async(endpoint).await?;
+        let mut db_switch_failed = false;
+        let res = match conn.ensure_database_async(current_db, endpoint).await {
+            Ok(()) => conn.query_async(sql, settings, endpoint).await,
+            Err(err) => {
+                db_switch_failed = true;
+                Err(err)
+            }
+        };
+        match res {
+            Ok(result) => {
+                pool.checkin(conn);
+                Ok(result)
+            }
+            // Only retry a potentially mutating query if the stale socket failed before the
+            // statement payload was sent (or during the idempotent `USE` prelude).
+            Err(_)
+                if from_pool
+                    && (conn.last_write_failed
+                        || (db_switch_failed && conn.last_stale_retryable)) =>
+            {
+                let mut fresh = NativeNodeConn::connect_async(endpoint, &self.tls_cache).await?;
+                fresh.ensure_database_async(current_db, endpoint).await?;
+                let result = fresh.query_async(sql, settings, endpoint).await?;
+                pool.checkin(fresh);
+                Ok(result)
+            }
+            Err(err) => {
+                if !conn.last_transport_broken {
+                    pool.checkin(conn);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn open_query_stream_async(
+        &self,
+        endpoint: &NodeEndpoint,
+        current_db: &str,
+        sql: &str,
+        settings: &[Setting],
+    ) -> Result<(Arc<NodePool>, NativeNodeConn, Vec<String>, Vec<DataType>), Error> {
+        let (pool, mut conn, from_pool) = self.acquire_async(endpoint).await?;
+        let opened = match conn.ensure_database_async(current_db, endpoint).await {
+            Ok(()) => conn.begin_query_stream_async(sql, settings, endpoint).await,
+            Err(err) => Err(err),
+        };
+        match opened {
+            Ok((columns, types)) => Ok((pool, conn, columns, types)),
+            Err(_) if from_pool && conn.last_stale_retryable => {
+                let mut fresh = NativeNodeConn::connect_async(endpoint, &self.tls_cache).await?;
+                fresh.ensure_database_async(current_db, endpoint).await?;
+                let (columns, types) = fresh
+                    .begin_query_stream_async(sql, settings, endpoint)
+                    .await?;
+                Ok((pool, fresh, columns, types))
+            }
+            Err(err) => {
+                if !conn.last_transport_broken {
+                    pool.checkin(conn);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn table_stats_async(
+        &self,
+        endpoint: &NodeEndpoint,
+        db: &str,
+        table: &str,
+    ) -> Result<Option<TableStatsSnapshot>, Error> {
+        let (pool, mut conn, from_pool) = self.acquire_async(endpoint).await?;
+        match conn.table_stats_async(db, table, endpoint).await {
+            Ok(stats) => {
+                pool.checkin(conn);
+                Ok(stats)
+            }
+            Err(_) if from_pool && conn.last_stale_retryable => {
+                let mut fresh = NativeNodeConn::connect_async(endpoint, &self.tls_cache).await?;
+                let stats = fresh.table_stats_async(db, table, endpoint).await?;
+                pool.checkin(fresh);
+                Ok(stats)
+            }
+            Err(err) => {
+                if !conn.last_transport_broken {
+                    pool.checkin(conn);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn shuffle_prepare_async(
+        &self,
+        endpoint: &NodeEndpoint,
+        req: &ShufflePrepareRequest,
+    ) -> Result<(), Error> {
+        let (pool, mut conn, from_pool) = self.acquire_async(endpoint).await?;
+        match conn.shuffle_prepare_async(req, endpoint).await {
+            Ok(()) => {
+                pool.checkin(conn);
+                Ok(())
+            }
+            Err(_) if from_pool && conn.last_stale_retryable => {
+                let mut fresh = NativeNodeConn::connect_async(endpoint, &self.tls_cache).await?;
+                fresh.shuffle_prepare_async(req, endpoint).await?;
+                pool.checkin(fresh);
+                Ok(())
+            }
+            Err(err) => {
+                if !conn.last_transport_broken {
+                    pool.checkin(conn);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn dag_stage_scatter_async(
+        &self,
+        endpoint: &NodeEndpoint,
+        req: &DagStageScatterRequest,
+    ) -> Result<(), Error> {
+        let (pool, mut conn, from_pool) = self.acquire_async(endpoint).await?;
+        // Do NOT send `USE <db>` before `REQUEST_DAG_STAGE_SCATTER`: the worker must first
+        // execute `wait_for_catalog_version(req.catalog_version)` before switching databases.
+        let res = conn.dag_stage_scatter_async(req, endpoint).await;
+        match res {
+            Ok(()) => {
+                if !req.current_db.is_empty() {
+                    conn.current_db = req.current_db.clone();
+                }
+                pool.checkin(conn);
+                Ok(())
+            }
+            // Never retry scatter after the peer may have started pushing blocks (would duplicate rows).
+            Err(_) if from_pool && conn.last_write_failed => {
+                let mut fresh = NativeNodeConn::connect_async(endpoint, &self.tls_cache).await?;
+                fresh.dag_stage_scatter_async(req, endpoint).await?;
+                if !req.current_db.is_empty() {
+                    fresh.current_db = req.current_db.clone();
+                }
+                pool.checkin(fresh);
+                Ok(())
+            }
+            Err(err) => {
+                if !conn.last_transport_broken {
+                    conn.current_db.clear();
+                    pool.checkin(conn);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn open_dag_stage_async(
+        &self,
+        endpoint: &NodeEndpoint,
+        req: &DagStageStreamRequest,
+    ) -> Result<(Arc<NodePool>, NativeNodeConn, Vec<String>, Vec<DataType>), Error> {
+        let (pool, mut conn, from_pool) = self.acquire_async(endpoint).await?;
+        // Worker switches to `req.current_db` after `wait_for_catalog_version(req.catalog_version)`.
+        let opened = conn.begin_dag_stage_async(req, endpoint).await;
+        match opened {
+            Ok((columns, types)) => {
+                if !req.current_db.is_empty() {
+                    conn.current_db = req.current_db.clone();
+                }
+                Ok((pool, conn, columns, types))
+            }
+            Err(_) if from_pool && conn.last_stale_retryable => {
+                let mut fresh = NativeNodeConn::connect_async(endpoint, &self.tls_cache).await?;
+                let (columns, types) = fresh.begin_dag_stage_async(req, endpoint).await?;
+                if !req.current_db.is_empty() {
+                    fresh.current_db = req.current_db.clone();
+                }
+                Ok((pool, fresh, columns, types))
+            }
+            Err(err) => {
+                if !conn.last_transport_broken {
+                    conn.current_db.clear();
+                    pool.checkin(conn);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn shuffle_abort_async(
+        &self,
+        endpoint: &NodeEndpoint,
+        exchange_id: u128,
+        reason: &str,
+    ) -> Result<(), Error> {
+        let (pool, mut conn, from_pool) = self.acquire_async(endpoint).await?;
+        match conn
+            .shuffle_abort_async(exchange_id, reason, endpoint)
+            .await
+        {
+            Ok(()) => {
+                pool.checkin(conn);
+                Ok(())
+            }
+            Err(_) if from_pool && conn.last_stale_retryable => {
+                let mut fresh = NativeNodeConn::connect_async(endpoint, &self.tls_cache).await?;
+                fresh
+                    .shuffle_abort_async(exchange_id, reason, endpoint)
+                    .await?;
+                pool.checkin(fresh);
+                Ok(())
+            }
+            Err(err) => {
+                if !conn.last_transport_broken {
+                    pool.checkin(conn);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn tx_begin_async(
+        &self,
+        endpoint: &NodeEndpoint,
+        gtx_id: u128,
+        read_only: bool,
+        current_db: &str,
+        idle_timeout_ms: u64,
+    ) -> Result<(), Error> {
+        let (pool, mut conn, from_pool) = self.acquire_async(endpoint).await?;
+        match conn
+            .tx_begin_async(gtx_id, read_only, current_db, idle_timeout_ms, endpoint)
+            .await
+        {
+            Ok(()) => {
+                pool.checkin(conn);
+                Ok(())
+            }
+            Err(_) if from_pool && conn.last_stale_retryable => {
+                let mut fresh = NativeNodeConn::connect_async(endpoint, &self.tls_cache).await?;
+                fresh
+                    .tx_begin_async(gtx_id, read_only, current_db, idle_timeout_ms, endpoint)
+                    .await?;
+                pool.checkin(fresh);
+                Ok(())
+            }
+            Err(err) => {
+                if !conn.last_transport_broken {
+                    pool.checkin(conn);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn tx_query_async(
+        &self,
+        endpoint: &NodeEndpoint,
+        gtx_id: u128,
+        current_db: &str,
+        sql: &str,
+        settings: &[Setting],
+    ) -> Result<QueryResult, Error> {
+        let (pool, mut conn, from_pool) = self.acquire_async(endpoint).await?;
+        match conn
+            .tx_query_async(gtx_id, current_db, sql, settings, endpoint)
+            .await
+        {
+            Ok(res) => {
+                pool.checkin(conn);
+                Ok(res)
+            }
+            Err(_) if from_pool && conn.last_write_failed => {
+                let mut fresh = NativeNodeConn::connect_async(endpoint, &self.tls_cache).await?;
+                let res = fresh
+                    .tx_query_async(gtx_id, current_db, sql, settings, endpoint)
+                    .await?;
+                pool.checkin(fresh);
+                Ok(res)
+            }
+            Err(err) => {
+                if !conn.last_transport_broken {
+                    pool.checkin(conn);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn open_tx_query_stream_async(
+        &self,
+        endpoint: &NodeEndpoint,
+        gtx_id: u128,
+        current_db: &str,
+        sql: &str,
+        settings: &[Setting],
+    ) -> Result<(Arc<NodePool>, NativeNodeConn, Vec<String>, Vec<DataType>), Error> {
+        let (pool, mut conn, from_pool) = self.acquire_async(endpoint).await?;
+        match conn
+            .begin_tx_query_stream_async(gtx_id, current_db, sql, settings, endpoint)
+            .await
+        {
+            Ok((columns, types)) => Ok((pool, conn, columns, types)),
+            Err(_) if from_pool && conn.last_stale_retryable => {
+                let mut fresh = NativeNodeConn::connect_async(endpoint, &self.tls_cache).await?;
+                let (columns, types) = fresh
+                    .begin_tx_query_stream_async(gtx_id, current_db, sql, settings, endpoint)
+                    .await?;
+                Ok((pool, fresh, columns, types))
+            }
+            Err(err) => {
+                if !conn.last_transport_broken {
+                    pool.checkin(conn);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn begin_tx_insert_async(
+        &self,
+        endpoint: &NodeEndpoint,
+        gtx_id: u128,
+        current_db: &str,
+        prefix: &str,
+        format: &str,
+        settings: &[Setting],
+    ) -> Result<(Arc<NodePool>, NativeNodeConn), Error> {
+        let (pool, mut conn, from_pool) = self.acquire_async(endpoint).await?;
+        match conn
+            .begin_tx_insert_async(gtx_id, current_db, prefix, format, settings, endpoint)
+            .await
+        {
+            Ok(()) => Ok((pool, conn)),
+            Err(_) if from_pool && conn.last_write_failed => {
+                let mut fresh = NativeNodeConn::connect_async(endpoint, &self.tls_cache).await?;
+                fresh
+                    .begin_tx_insert_async(gtx_id, current_db, prefix, format, settings, endpoint)
+                    .await?;
+                Ok((pool, fresh))
+            }
+            Err(err) => {
+                if !conn.last_transport_broken {
+                    pool.checkin(conn);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn tx_savepoint_async(
+        &self,
+        endpoint: &NodeEndpoint,
+        gtx_id: u128,
+        op: TxSavepointOp,
+        name: &str,
+    ) -> Result<(), Error> {
+        let (pool, mut conn, from_pool) = self.acquire_async(endpoint).await?;
+        match conn.tx_savepoint_async(gtx_id, op, name, endpoint).await {
+            Ok(()) => {
+                pool.checkin(conn);
+                Ok(())
+            }
+            Err(_) if from_pool && conn.last_stale_retryable => {
+                let mut fresh = NativeNodeConn::connect_async(endpoint, &self.tls_cache).await?;
+                fresh.tx_savepoint_async(gtx_id, op, name, endpoint).await?;
+                pool.checkin(fresh);
+                Ok(())
+            }
+            Err(err) => {
+                if !conn.last_transport_broken {
+                    pool.checkin(conn);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn tx_prepare_async(
+        &self,
+        endpoint: &NodeEndpoint,
+        gtx_id: u128,
+        timeout_ms: u64,
+    ) -> Result<bool, Error> {
+        let (pool, mut conn, from_pool) = self.acquire_async(endpoint).await?;
+        match conn.tx_prepare_async(gtx_id, timeout_ms, endpoint).await {
+            Ok(dirty) => {
+                pool.checkin(conn);
+                Ok(dirty)
+            }
+            Err(_) if from_pool && conn.last_stale_retryable => {
+                let mut fresh = NativeNodeConn::connect_async(endpoint, &self.tls_cache).await?;
+                let dirty = fresh.tx_prepare_async(gtx_id, timeout_ms, endpoint).await?;
+                pool.checkin(fresh);
+                Ok(dirty)
+            }
+            Err(err) => {
+                if !conn.last_transport_broken {
+                    pool.checkin(conn);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn tx_commit_async(&self, endpoint: &NodeEndpoint, gtx_id: u128) -> Result<(), Error> {
+        let (pool, mut conn, from_pool) = self.acquire_async(endpoint).await?;
+        match conn.tx_commit_async(gtx_id, endpoint).await {
+            Ok(()) => {
+                pool.checkin(conn);
+                Ok(())
+            }
+            Err(_) if from_pool && conn.last_stale_retryable => {
+                let mut fresh = NativeNodeConn::connect_async(endpoint, &self.tls_cache).await?;
+                fresh.tx_commit_async(gtx_id, endpoint).await?;
+                pool.checkin(fresh);
+                Ok(())
+            }
+            Err(err) => {
+                if !conn.last_transport_broken {
+                    pool.checkin(conn);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn tx_abort_async(&self, endpoint: &NodeEndpoint, gtx_id: u128) -> Result<(), Error> {
+        let (pool, mut conn, from_pool) = self.acquire_async(endpoint).await?;
+        match conn.tx_abort_async(gtx_id, endpoint).await {
+            Ok(()) => {
+                pool.checkin(conn);
+                Ok(())
+            }
+            Err(_) if from_pool && conn.last_stale_retryable => {
+                let mut fresh = NativeNodeConn::connect_async(endpoint, &self.tls_cache).await?;
+                fresh.tx_abort_async(gtx_id, endpoint).await?;
+                pool.checkin(fresh);
+                Ok(())
+            }
+            Err(err) => {
+                if !conn.last_transport_broken {
+                    pool.checkin(conn);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn begin_insert_async(
+        &self,
+        endpoint: &NodeEndpoint,
+        current_db: &str,
+        prefix: &str,
+        format: &str,
+        settings: &[Setting],
+    ) -> Result<(Arc<NodePool>, NativeNodeConn), Error> {
+        let (pool, mut conn, from_pool) = self.acquire_async(endpoint).await?;
+        let started = match conn.ensure_database_async(current_db, endpoint).await {
+            Ok(()) => {
+                conn.begin_insert_async(prefix, format, settings, endpoint)
+                    .await
+            }
+            Err(err) => Err(err),
+        };
+        match started {
+            Ok(()) => Ok((pool, conn)),
+            Err(_) if from_pool && conn.last_stale_retryable => {
+                let mut fresh = NativeNodeConn::connect_async(endpoint, &self.tls_cache).await?;
+                fresh.ensure_database_async(current_db, endpoint).await?;
+                fresh
+                    .begin_insert_async(prefix, format, settings, endpoint)
+                    .await?;
+                Ok((pool, fresh))
+            }
+            Err(err) => {
+                if !conn.last_transport_broken {
+                    pool.checkin(conn);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn spawn_result_stream(
+        &self,
+        pool: Arc<NodePool>,
+        mut conn: NativeNodeConn,
+        columns: Vec<String>,
+        types: Vec<DataType>,
+        timeout: Duration,
+        label: String,
+    ) -> Box<dyn RemoteResultStream> {
+        let schema = Arc::new(BlockSchema::new(types.clone()));
+        let reader_schema = Arc::clone(&schema);
+        let reader_types = types.clone();
+        let (tx, rx) = mpsc::channel::<Result<Block, Error>>(RESULT_STREAM_CHANNEL_CAPACITY);
+        let task = self.runtime.spawn(async move {
+            loop {
+                match read_next_stream_block(
+                    &mut conn,
+                    &reader_schema,
+                    &reader_types,
+                    timeout,
+                    &label,
+                )
+                .await
+                {
+                    Ok(Some(block)) => {
+                        if tx.send(Ok(block)).await.is_err() {
+                            return;
+                        }
+                    }
+                    Ok(None) => {
+                        pool.checkin(conn);
+                        return;
+                    }
+                    Err((err, reusable)) => {
+                        if reusable {
+                            pool.checkin(conn);
+                        }
+                        let _ = tx.send(Err(err)).await;
+                        return;
+                    }
+                }
+            }
+        });
+        Box::new(NativeResultStream {
+            rx,
+            task: Some(task),
+            columns,
+            types,
+            schema,
+            done: false,
+        })
+    }
+}
+
+impl NodeTransport for NativeNodeTransport {
+    fn probe_status(&self, endpoint: &NodeEndpoint) -> Result<NodeStatusInfo, Error> {
+        self.runtime.block_on(self.probe_status_async(endpoint))
     }
 
     fn query(
@@ -328,29 +1239,8 @@ impl NodeTransport for NativeNodeTransport {
         sql: &str,
         settings: &[Setting],
     ) -> Result<QueryResult, Error> {
-        let (pool, mut conn, from_pool) = self.acquire(endpoint)?;
-        let res = conn
-            .ensure_database(current_db, endpoint)
-            .and_then(|()| conn.query(sql, settings, endpoint));
-        match res {
-            Ok(result) => {
-                pool.checkin(conn);
-                Ok(result)
-            }
-            Err(err) if from_pool && is_transport_error(&err) => {
-                let mut fresh = NativeNodeConn::connect(endpoint)?;
-                fresh.ensure_database(current_db, endpoint)?;
-                let result = fresh.query(sql, settings, endpoint)?;
-                pool.checkin(fresh);
-                Ok(result)
-            }
-            Err(err) => {
-                if !is_transport_error(&err) {
-                    pool.checkin(conn);
-                }
-                Err(err)
-            }
-        }
+        self.runtime
+            .block_on(self.query_async(endpoint, current_db, sql, settings))
     }
 
     fn query_stream(
@@ -360,33 +1250,384 @@ impl NodeTransport for NativeNodeTransport {
         sql: &str,
         settings: &[Setting],
     ) -> Result<Box<dyn RemoteResultStream>, Error> {
-        let (pool, mut conn, from_pool) = self.acquire(endpoint)?;
-        let opened = conn
-            .ensure_database(current_db, endpoint)
-            .and_then(|()| conn.begin_query_stream(sql, settings, endpoint));
-        let (conn, columns, types) = match opened {
-            Ok((columns, types)) => (conn, columns, types),
-            Err(err) if from_pool && is_transport_error(&err) => {
-                let mut fresh = NativeNodeConn::connect(endpoint)?;
-                fresh.ensure_database(current_db, endpoint)?;
-                let (columns, types) = fresh.begin_query_stream(sql, settings, endpoint)?;
-                (fresh, columns, types)
-            }
-            Err(err) => {
-                if !is_transport_error(&err) {
-                    pool.checkin(conn);
-                }
-                return Err(err);
-            }
-        };
-        Ok(Box::new(NativeResultStream {
+        let (pool, conn, columns, types) = self
+            .runtime
+            .block_on(self.open_query_stream_async(endpoint, current_db, sql, settings))?;
+        let label = format!("{} ({})", endpoint.id, endpoint.address);
+        Ok(self.spawn_result_stream(
             pool,
-            conn: Some(conn),
-            label: format!("{} ({})", endpoint.id, endpoint.address),
+            conn,
             columns,
             types,
-            done: false,
+            endpoint_timeout(endpoint),
+            label,
+        ))
+    }
+
+    fn table_stats(
+        &self,
+        endpoint: &NodeEndpoint,
+        db: &str,
+        table: &str,
+    ) -> Result<Option<TableStatsSnapshot>, Error> {
+        self.runtime
+            .block_on(self.table_stats_async(endpoint, db, table))
+    }
+
+    fn supports_shuffle(&self) -> bool {
+        true
+    }
+
+    fn supports_distributed_tx(&self) -> bool {
+        true
+    }
+
+    fn shuffle_prepare(
+        &self,
+        endpoint: &NodeEndpoint,
+        req: &ShufflePrepareRequest,
+    ) -> Result<(), Error> {
+        self.runtime
+            .block_on(self.shuffle_prepare_async(endpoint, req))
+    }
+
+    fn dag_stage_scatter(
+        &self,
+        endpoint: &NodeEndpoint,
+        req: &DagStageScatterRequest,
+    ) -> Result<(), Error> {
+        self.runtime
+            .block_on(self.dag_stage_scatter_async(endpoint, req))
+    }
+
+    fn open_shuffle_push(
+        &self,
+        endpoint: &NodeEndpoint,
+        exchange_id: u128,
+        input_idx: u16,
+        sender_id: &str,
+    ) -> Result<Box<dyn ShufflePushSink>, Error> {
+        let (pool, conn, from_pool) = self.runtime.block_on(self.acquire_async(endpoint))?;
+        let (cmd_tx, cmd_rx) = mpsc::channel::<ShufflePushCmd>(SHUFFLE_PUSH_CHANNEL_CAPACITY);
+        let (result_tx, result_rx) = oneshot::channel::<Result<(), Error>>();
+        let endpoint_owned = endpoint.clone();
+        let tls_cache = Arc::clone(&self.tls_cache);
+        let sender_id = sender_id.to_owned();
+        let task = self.runtime.spawn(run_shuffle_push_writer(
+            pool,
+            conn,
+            from_pool,
+            endpoint_owned,
+            tls_cache,
+            exchange_id,
+            input_idx,
+            sender_id,
+            cmd_rx,
+            result_tx,
+        ));
+        Ok(Box::new(NativeShufflePushSink {
+            cmd_tx: Some(cmd_tx),
+            result_rx: Some(result_rx),
+            task: Some(task),
         }))
+    }
+
+    fn dag_stage_stream(
+        &self,
+        endpoint: &NodeEndpoint,
+        req: &DagStageStreamRequest,
+    ) -> Result<Box<dyn RemoteResultStream>, Error> {
+        let (pool, conn, columns, types) = self
+            .runtime
+            .block_on(self.open_dag_stage_async(endpoint, req))?;
+        let label = format!("{} ({})", endpoint.id, endpoint.address);
+        Ok(self.spawn_result_stream(
+            pool,
+            conn,
+            columns,
+            types,
+            endpoint_timeout(endpoint),
+            label,
+        ))
+    }
+
+    fn shuffle_abort(
+        &self,
+        endpoint: &NodeEndpoint,
+        exchange_id: u128,
+        reason: &str,
+    ) -> Result<(), Error> {
+        self.runtime
+            .block_on(self.shuffle_abort_async(endpoint, exchange_id, reason))
+    }
+
+    fn tx_begin(
+        &self,
+        endpoint: &NodeEndpoint,
+        gtx_id: u128,
+        read_only: bool,
+        current_db: &str,
+        idle_timeout_ms: u64,
+    ) -> Result<(), Error> {
+        self.runtime.block_on(self.tx_begin_async(
+            endpoint,
+            gtx_id,
+            read_only,
+            current_db,
+            idle_timeout_ms,
+        ))
+    }
+
+    fn tx_query(
+        &self,
+        endpoint: &NodeEndpoint,
+        gtx_id: u128,
+        current_db: &str,
+        sql: &str,
+        settings: &[Setting],
+    ) -> Result<QueryResult, Error> {
+        self.runtime
+            .block_on(self.tx_query_async(endpoint, gtx_id, current_db, sql, settings))
+    }
+
+    fn tx_query_stream(
+        &self,
+        endpoint: &NodeEndpoint,
+        gtx_id: u128,
+        current_db: &str,
+        sql: &str,
+        settings: &[Setting],
+    ) -> Result<Box<dyn RemoteResultStream>, Error> {
+        let (pool, conn, columns, types) = self.runtime.block_on(
+            self.open_tx_query_stream_async(endpoint, gtx_id, current_db, sql, settings),
+        )?;
+        let label = format!("{} ({})", endpoint.id, endpoint.address);
+        Ok(self.spawn_result_stream(
+            pool,
+            conn,
+            columns,
+            types,
+            endpoint_timeout(endpoint),
+            label,
+        ))
+    }
+
+    fn tx_begin_insert(
+        &self,
+        endpoint: &NodeEndpoint,
+        gtx_id: u128,
+        current_db: &str,
+        prefix: &str,
+        format: &str,
+        settings: &[Setting],
+    ) -> Result<Box<dyn RemoteInsertStream>, Error> {
+        let (pool, conn) = self.runtime.block_on(
+            self.begin_tx_insert_async(endpoint, gtx_id, current_db, prefix, format, settings),
+        )?;
+        Ok(Box::new(NativeInsertStream {
+            runtime: self.runtime.clone(),
+            pool,
+            conn: Some(conn),
+            timeout: endpoint_timeout(endpoint),
+            label: format!("{} ({})", endpoint.id, endpoint.address),
+        }))
+    }
+
+    fn tx_savepoint(
+        &self,
+        endpoint: &NodeEndpoint,
+        gtx_id: u128,
+        op: TxSavepointOp,
+        name: &str,
+    ) -> Result<(), Error> {
+        self.runtime
+            .block_on(self.tx_savepoint_async(endpoint, gtx_id, op, name))
+    }
+
+    fn tx_prepare(
+        &self,
+        endpoint: &NodeEndpoint,
+        gtx_id: u128,
+        timeout_ms: u64,
+    ) -> Result<bool, Error> {
+        self.runtime
+            .block_on(self.tx_prepare_async(endpoint, gtx_id, timeout_ms))
+    }
+
+    fn tx_commit(&self, endpoint: &NodeEndpoint, gtx_id: u128) -> Result<(), Error> {
+        self.runtime
+            .block_on(self.tx_commit_async(endpoint, gtx_id))
+    }
+
+    fn tx_abort(&self, endpoint: &NodeEndpoint, gtx_id: u128) -> Result<(), Error> {
+        self.runtime.block_on(self.tx_abort_async(endpoint, gtx_id))
+    }
+
+    fn start_tx_begin_many(
+        self: Arc<Self>,
+        targets: Vec<NodeEndpoint>,
+        gtx_id: u128,
+        read_only: bool,
+        current_db: String,
+        idle_timeout_ms: u64,
+    ) -> Box<dyn PendingBatch<Result<(), Error>>> {
+        if targets.is_empty() {
+            return Box::new(TokioPendingBatch::ready(Vec::new()));
+        }
+        let count = targets.len();
+        let runtime = self.runtime.clone();
+        let current_db = Arc::new(current_db);
+        Box::new(TokioPendingBatch::spawn(
+            &runtime,
+            count,
+            |_| Err(Error::internal("tx_begin batch aborted")),
+            run_ordered_join_set(
+                targets,
+                move |ep| {
+                    let transport = Arc::clone(&self);
+                    let current_db = Arc::clone(&current_db);
+                    async move {
+                        transport
+                            .tx_begin_async(&ep, gtx_id, read_only, &current_db, idle_timeout_ms)
+                            .await
+                    }
+                },
+                |_, msg| Err(Error::internal(format!("tx_begin task failed: {msg}"))),
+            ),
+        ))
+    }
+
+    fn start_tx_query_many(
+        self: Arc<Self>,
+        tasks: Vec<(NodeEndpoint, u128, String, String, Vec<Setting>)>,
+    ) -> Box<dyn PendingBatch<Result<QueryResult, Error>>> {
+        if tasks.is_empty() {
+            return Box::new(TokioPendingBatch::ready(Vec::new()));
+        }
+        let count = tasks.len();
+        let runtime = self.runtime.clone();
+        Box::new(TokioPendingBatch::spawn(
+            &runtime,
+            count,
+            |_| Err(Error::internal("tx_query batch aborted")),
+            run_ordered_join_set(
+                tasks,
+                move |(ep, gtx_id, db, sql, settings)| {
+                    let transport = Arc::clone(&self);
+                    async move {
+                        transport
+                            .tx_query_async(&ep, gtx_id, &db, &sql, &settings)
+                            .await
+                    }
+                },
+                |_, msg| Err(Error::internal(format!("tx_query task failed: {msg}"))),
+            ),
+        ))
+    }
+
+    fn start_tx_savepoint_many(
+        self: Arc<Self>,
+        targets: Vec<NodeEndpoint>,
+        gtx_id: u128,
+        op: TxSavepointOp,
+        name: String,
+    ) -> Box<dyn PendingBatch<Result<(), Error>>> {
+        if targets.is_empty() {
+            return Box::new(TokioPendingBatch::ready(Vec::new()));
+        }
+        let count = targets.len();
+        let runtime = self.runtime.clone();
+        let name = Arc::new(name);
+        Box::new(TokioPendingBatch::spawn(
+            &runtime,
+            count,
+            |_| Err(Error::internal("tx_savepoint batch aborted")),
+            run_ordered_join_set(
+                targets,
+                move |ep| {
+                    let transport = Arc::clone(&self);
+                    let name = Arc::clone(&name);
+                    async move { transport.tx_savepoint_async(&ep, gtx_id, op, &name).await }
+                },
+                |_, msg| Err(Error::internal(format!("tx_savepoint task failed: {msg}"))),
+            ),
+        ))
+    }
+
+    fn start_tx_prepare_many(
+        self: Arc<Self>,
+        targets: Vec<NodeEndpoint>,
+        gtx_id: u128,
+        timeout_ms: u64,
+    ) -> Box<dyn PendingBatch<Result<bool, Error>>> {
+        if targets.is_empty() {
+            return Box::new(TokioPendingBatch::ready(Vec::new()));
+        }
+        let count = targets.len();
+        let runtime = self.runtime.clone();
+        Box::new(TokioPendingBatch::spawn(
+            &runtime,
+            count,
+            |_| Err(Error::internal("tx_prepare batch aborted")),
+            run_ordered_join_set(
+                targets,
+                move |ep| {
+                    let transport = Arc::clone(&self);
+                    async move { transport.tx_prepare_async(&ep, gtx_id, timeout_ms).await }
+                },
+                |_, msg| Err(Error::internal(format!("tx_prepare task failed: {msg}"))),
+            ),
+        ))
+    }
+
+    fn start_tx_commit_many(
+        self: Arc<Self>,
+        targets: Vec<NodeEndpoint>,
+        gtx_id: u128,
+    ) -> Box<dyn PendingBatch<Result<(), Error>>> {
+        if targets.is_empty() {
+            return Box::new(TokioPendingBatch::ready(Vec::new()));
+        }
+        let count = targets.len();
+        let runtime = self.runtime.clone();
+        Box::new(TokioPendingBatch::spawn(
+            &runtime,
+            count,
+            |_| Err(Error::internal("tx_commit batch aborted")),
+            run_ordered_join_set(
+                targets,
+                move |ep| {
+                    let transport = Arc::clone(&self);
+                    async move { transport.tx_commit_async(&ep, gtx_id).await }
+                },
+                |_, msg| Err(Error::internal(format!("tx_commit task failed: {msg}"))),
+            ),
+        ))
+    }
+
+    fn start_tx_abort_many(
+        self: Arc<Self>,
+        targets: Vec<NodeEndpoint>,
+        gtx_id: u128,
+    ) -> Box<dyn PendingBatch<Result<(), Error>>> {
+        if targets.is_empty() {
+            return Box::new(TokioPendingBatch::ready(Vec::new()));
+        }
+        let count = targets.len();
+        let runtime = self.runtime.clone();
+        Box::new(TokioPendingBatch::spawn(
+            &runtime,
+            count,
+            |_| Err(Error::internal("tx_abort batch aborted")),
+            run_ordered_join_set(
+                targets,
+                move |ep| {
+                    let transport = Arc::clone(&self);
+                    async move { transport.tx_abort_async(&ep, gtx_id).await }
+                },
+                |_, msg| Err(Error::internal(format!("tx_abort task failed: {msg}"))),
+            ),
+        ))
     }
 
     fn begin_insert(
@@ -397,28 +1638,14 @@ impl NodeTransport for NativeNodeTransport {
         format: &str,
         settings: &[Setting],
     ) -> Result<Box<dyn RemoteInsertStream>, Error> {
-        let (pool, mut conn, from_pool) = self.acquire(endpoint)?;
-        let started = conn
-            .ensure_database(current_db, endpoint)
-            .and_then(|()| conn.begin_insert(prefix, format, settings, endpoint));
-        let conn = match started {
-            Ok(()) => conn,
-            Err(err) if from_pool && is_transport_error(&err) => {
-                let mut fresh = NativeNodeConn::connect(endpoint)?;
-                fresh.ensure_database(current_db, endpoint)?;
-                fresh.begin_insert(prefix, format, settings, endpoint)?;
-                fresh
-            }
-            Err(err) => {
-                if !is_transport_error(&err) {
-                    pool.checkin(conn);
-                }
-                return Err(err);
-            }
-        };
+        let (pool, conn) = self
+            .runtime
+            .block_on(self.begin_insert_async(endpoint, current_db, prefix, format, settings))?;
         Ok(Box::new(NativeInsertStream {
+            runtime: self.runtime.clone(),
             pool,
             conn: Some(conn),
+            timeout: endpoint_timeout(endpoint),
             label: format!("{} ({})", endpoint.id, endpoint.address),
         }))
     }
@@ -446,16 +1673,581 @@ impl NodeTransport for NativeNodeTransport {
             pool.clear_database(db);
         }
     }
+
+    fn probe_status_many(
+        self: Arc<Self>,
+        endpoints: Vec<NodeEndpoint>,
+    ) -> Vec<Result<NodeStatusInfo, Error>> {
+        if endpoints.is_empty() {
+            return Vec::new();
+        }
+        let runtime = self.runtime.clone();
+        runtime.block_on(run_ordered_join_set(
+            endpoints,
+            move |ep| {
+                let transport = Arc::clone(&self);
+                async move { transport.probe_status_async(&ep).await }
+            },
+            |_, msg| Err(Error::internal(format!("status probe task failed: {msg}"))),
+        ))
+    }
+
+    fn start_query_many(
+        self: Arc<Self>,
+        tasks: Vec<(NodeEndpoint, String, String, Vec<Setting>)>,
+    ) -> Box<dyn PendingBatch<Result<QueryResult, Error>>> {
+        if tasks.is_empty() {
+            return Box::new(TokioPendingBatch::ready(Vec::new()));
+        }
+        let count = tasks.len();
+        let runtime = self.runtime.clone();
+        Box::new(TokioPendingBatch::spawn(
+            &runtime,
+            count,
+            |_| Err(Error::internal("cluster query batch aborted")),
+            run_ordered_join_set(
+                tasks,
+                move |(ep, db, sql, settings)| {
+                    let transport = Arc::clone(&self);
+                    async move { transport.query_async(&ep, &db, &sql, &settings).await }
+                },
+                |_, msg| Err(Error::internal(format!("cluster query task failed: {msg}"))),
+            ),
+        ))
+    }
+
+    fn start_query_fallback_many(
+        self: Arc<Self>,
+        requests: Vec<ShardFallbackRequest>,
+    ) -> Box<dyn PendingBatch<ShardFallbackOutcome<QueryResult>>> {
+        if requests.is_empty() {
+            return Box::new(TokioPendingBatch::ready(Vec::new()));
+        }
+        let count = requests.len();
+        let runtime = self.runtime.clone();
+        Box::new(TokioPendingBatch::spawn(
+            &runtime,
+            count,
+            |_| ShardFallbackOutcome {
+                result: Err(Error::internal("cluster query fallback batch aborted")),
+                failed: Vec::new(),
+                answered_index: None,
+                answered_id: None,
+            },
+            run_ordered_join_set(
+                requests,
+                move |req| {
+                    let transport = Arc::clone(&self);
+                    async move {
+                        let mut failed = Vec::new();
+                        for (idx, ep) in req.candidates.iter().enumerate() {
+                            let label = format!("{} ({})", ep.id, ep.address);
+                            let timeout = endpoint_timeout(ep);
+                            let opened = if let Some(gtx_id) = req.gtx_id {
+                                transport
+                                    .open_tx_query_stream_async(
+                                        ep,
+                                        gtx_id,
+                                        &req.current_db,
+                                        &req.sql,
+                                        &req.settings,
+                                    )
+                                    .await
+                            } else {
+                                transport
+                                    .open_query_stream_async(
+                                        ep,
+                                        &req.current_db,
+                                        &req.sql,
+                                        &req.settings,
+                                    )
+                                    .await
+                            };
+                            let res = match opened {
+                                Ok((pool, conn, columns, types)) => {
+                                    collect_stream_async(
+                                        pool, conn, columns, types, timeout, &label,
+                                    )
+                                    .await
+                                }
+                                Err(err) => Err(err),
+                            };
+                            match res {
+                                Ok(result) => {
+                                    return ShardFallbackOutcome {
+                                        result: Ok(Some(result)),
+                                        failed,
+                                        answered_index: Some(idx),
+                                        answered_id: Some(ep.id.clone()),
+                                    };
+                                }
+                                Err(err) if is_missing_object_error(&err) => {
+                                    return ShardFallbackOutcome {
+                                        result: Ok(None),
+                                        failed,
+                                        answered_index: Some(idx),
+                                        answered_id: Some(ep.id.clone()),
+                                    };
+                                }
+                                Err(err) => {
+                                    if !is_transport_error(&err) {
+                                        return ShardFallbackOutcome {
+                                            result: Err(err),
+                                            failed,
+                                            answered_index: Some(idx),
+                                            answered_id: Some(ep.id.clone()),
+                                        };
+                                    }
+                                    transport.on_node_offline(&ep.id);
+                                    failed.push((ep.id.clone(), err));
+                                }
+                            }
+                        }
+                        let last_err = failed.last().map(|(_, e)| e.clone()).unwrap_or_else(|| {
+                            Error::new(
+                                ErrorCode::IoError,
+                                format!("all members of shard '{}' are unavailable", req.shard_id),
+                            )
+                        });
+                        ShardFallbackOutcome {
+                            result: Err(last_err),
+                            failed,
+                            answered_index: None,
+                            answered_id: None,
+                        }
+                    }
+                },
+                |_, msg| ShardFallbackOutcome {
+                    result: Err(Error::internal(format!(
+                        "cluster query fallback task failed: {msg}"
+                    ))),
+                    failed: Vec::new(),
+                    answered_index: None,
+                    answered_id: None,
+                },
+            ),
+        ))
+    }
+
+    fn start_table_stats_many(
+        self: Arc<Self>,
+        requests: Vec<(NodeEndpoint, String, String)>,
+    ) -> Box<dyn PendingBatch<Result<Option<TableStatsSnapshot>, Error>>> {
+        if requests.is_empty() {
+            return Box::new(TokioPendingBatch::ready(Vec::new()));
+        }
+        let count = requests.len();
+        let runtime = self.runtime.clone();
+        Box::new(TokioPendingBatch::spawn(
+            &runtime,
+            count,
+            |_| Err(Error::internal("table stats batch aborted")),
+            run_ordered_join_set(
+                requests,
+                move |(ep, db, table)| {
+                    let transport = Arc::clone(&self);
+                    async move { transport.table_stats_async(&ep, &db, &table).await }
+                },
+                |_, msg| Err(Error::internal(format!("table stats task failed: {msg}"))),
+            ),
+        ))
+    }
+
+    fn start_shuffle_prepare_many(
+        self: Arc<Self>,
+        targets: Vec<NodeEndpoint>,
+        req: ShufflePrepareRequest,
+    ) -> Box<dyn PendingBatch<Result<(), Error>>> {
+        if targets.is_empty() {
+            return Box::new(TokioPendingBatch::ready(Vec::new()));
+        }
+        let count = targets.len();
+        let runtime = self.runtime.clone();
+        let req = Arc::new(req);
+        Box::new(TokioPendingBatch::spawn(
+            &runtime,
+            count,
+            |_| Err(Error::internal("shuffle prepare batch aborted")),
+            run_ordered_join_set(
+                targets,
+                move |ep| {
+                    let transport = Arc::clone(&self);
+                    let req = Arc::clone(&req);
+                    async move { transport.shuffle_prepare_async(&ep, &req).await }
+                },
+                |_, msg| {
+                    Err(Error::internal(format!(
+                        "shuffle prepare task failed: {msg}"
+                    )))
+                },
+            ),
+        ))
+    }
+
+    fn start_dag_stage_scatter_many(
+        self: Arc<Self>,
+        tasks: Vec<(NodeEndpoint, DagStageScatterRequest)>,
+    ) -> Box<dyn PendingBatch<Result<(), Error>>> {
+        if tasks.is_empty() {
+            return Box::new(TokioPendingBatch::ready(Vec::new()));
+        }
+        let count = tasks.len();
+        let runtime = self.runtime.clone();
+        Box::new(TokioPendingBatch::spawn(
+            &runtime,
+            count,
+            |_| Err(Error::internal("DAG stage scatter batch aborted")),
+            run_ordered_join_set(
+                tasks,
+                move |(ep, req)| {
+                    let transport = Arc::clone(&self);
+                    async move { transport.dag_stage_scatter_async(&ep, &req).await }
+                },
+                |_, msg| {
+                    Err(Error::internal(format!(
+                        "DAG stage scatter task failed: {msg}"
+                    )))
+                },
+            ),
+        ))
+    }
+
+    fn open_query_fallback_streams(
+        self: Arc<Self>,
+        requests: Vec<ShardFallbackRequest>,
+    ) -> Vec<ShardFallbackOutcome<Box<dyn RemoteResultStream>>> {
+        if requests.is_empty() {
+            return Vec::new();
+        }
+        let runtime = self.runtime.clone();
+        runtime.block_on(run_ordered_join_set(
+            requests,
+            move |req| {
+                let transport = Arc::clone(&self);
+                async move {
+                    let mut failed = Vec::new();
+                    for (idx, ep) in req.candidates.iter().enumerate() {
+                        let label = format!("{} ({})", ep.id, ep.address);
+                        let timeout = endpoint_timeout(ep);
+                        let opened = if let Some(gtx_id) = req.gtx_id {
+                            transport
+                                .open_tx_query_stream_async(
+                                    ep,
+                                    gtx_id,
+                                    &req.current_db,
+                                    &req.sql,
+                                    &req.settings,
+                                )
+                                .await
+                        } else {
+                            transport
+                                .open_query_stream_async(
+                                    ep,
+                                    &req.current_db,
+                                    &req.sql,
+                                    &req.settings,
+                                )
+                                .await
+                        };
+                        match opened {
+                            Ok((pool, conn, columns, types)) => {
+                                let stream = transport.spawn_result_stream(
+                                    pool, conn, columns, types, timeout, label,
+                                );
+                                return ShardFallbackOutcome {
+                                    result: Ok(Some(stream)),
+                                    failed,
+                                    answered_index: Some(idx),
+                                    answered_id: Some(ep.id.clone()),
+                                };
+                            }
+                            Err(err) if is_missing_object_error(&err) => {
+                                return ShardFallbackOutcome {
+                                    result: Ok(None),
+                                    failed,
+                                    answered_index: Some(idx),
+                                    answered_id: Some(ep.id.clone()),
+                                };
+                            }
+                            Err(err) => {
+                                if !is_transport_error(&err) {
+                                    return ShardFallbackOutcome {
+                                        result: Err(err),
+                                        failed,
+                                        answered_index: Some(idx),
+                                        answered_id: Some(ep.id.clone()),
+                                    };
+                                }
+                                transport.on_node_offline(&ep.id);
+                                failed.push((ep.id.clone(), err));
+                            }
+                        }
+                    }
+                    let last_err = failed.last().map(|(_, e)| e.clone()).unwrap_or_else(|| {
+                        Error::new(
+                            ErrorCode::IoError,
+                            format!("all members of shard '{}' are unavailable", req.shard_id),
+                        )
+                    });
+                    ShardFallbackOutcome {
+                        result: Err(last_err),
+                        failed,
+                        answered_index: None,
+                        answered_id: None,
+                    }
+                }
+            },
+            |_, msg| ShardFallbackOutcome {
+                result: Err(Error::internal(format!(
+                    "open query stream task failed: {msg}"
+                ))),
+                failed: Vec::new(),
+                answered_index: None,
+                answered_id: None,
+            },
+        ))
+    }
+
+    fn open_dag_stage_streams(
+        self: Arc<Self>,
+        targets: Vec<NodeEndpoint>,
+        req: DagStageStreamRequest,
+    ) -> Vec<Result<Box<dyn RemoteResultStream>, Error>> {
+        if targets.is_empty() {
+            return Vec::new();
+        }
+        let runtime = self.runtime.clone();
+        let req = Arc::new(req);
+        runtime.block_on(run_ordered_join_set(
+            targets,
+            move |ep| {
+                let transport = Arc::clone(&self);
+                let req = Arc::clone(&req);
+                async move {
+                    let label = format!("{} ({})", ep.id, ep.address);
+                    let timeout = endpoint_timeout(&ep);
+                    let (pool, conn, columns, types) =
+                        transport.open_dag_stage_async(&ep, &req).await?;
+                    Ok(transport.spawn_result_stream(pool, conn, columns, types, timeout, label))
+                }
+            },
+            |_, msg| {
+                Err(Error::internal(format!(
+                    "DAG stage stream task failed: {msg}"
+                )))
+            },
+        ))
+    }
+
+    fn shuffle_abort_many(
+        self: Arc<Self>,
+        targets: Vec<NodeEndpoint>,
+        exchange_id: u128,
+        reason: String,
+    ) {
+        if targets.is_empty() {
+            return;
+        }
+        // Fire-and-forget on the async I/O runtime so Drop paths (e.g. LIMIT early exit) never
+        // block synchronously waiting on unresponsive peers.
+        let reason = Arc::new(reason);
+        for ep in targets {
+            let transport = Arc::clone(&self);
+            let reason = Arc::clone(&reason);
+            self.runtime.spawn(async move {
+                let _ = transport
+                    .shuffle_abort_async(&ep, exchange_id, &reason)
+                    .await;
+            });
+        }
+    }
+
+    fn open_merged_stream(
+        self: Arc<Self>,
+        requests: Vec<ShardFallbackRequest>,
+        on_node_error: OnNodeError,
+        on_event: Arc<dyn Fn(StreamShardEvent) + Send + Sync>,
+    ) -> Box<dyn MultiShardStream> {
+        let (tx, rx) = mpsc::channel::<MergedStreamItem>(MERGED_STREAM_CHANNEL_CAPACITY);
+        let mut tasks = Vec::with_capacity(requests.len());
+        for req in requests {
+            let tx = tx.clone();
+            let transport = Arc::clone(&self);
+            let on_event = Arc::clone(&on_event);
+            tasks.push(self.runtime.spawn(async move {
+                let mut opened: Option<(
+                    NodeEndpoint,
+                    Arc<NodePool>,
+                    NativeNodeConn,
+                    Vec<DataType>,
+                )> = None;
+                let mut last_err: Option<Error> = None;
+                for (idx, ep) in req.candidates.iter().enumerate() {
+                    let opened_res = if let Some(gtx_id) = req.gtx_id {
+                        transport
+                            .open_tx_query_stream_async(
+                                ep,
+                                gtx_id,
+                                &req.current_db,
+                                &req.sql,
+                                &req.settings,
+                            )
+                            .await
+                    } else {
+                        transport
+                            .open_query_stream_async(ep, &req.current_db, &req.sql, &req.settings)
+                            .await
+                    };
+                    match opened_res {
+                        Ok((pool, conn, _columns, types)) => {
+                            if idx > 0 {
+                                on_event(StreamShardEvent::UsedReplica {
+                                    shard_id: req.shard_id.clone(),
+                                    primary_id: req.primary_id.clone(),
+                                    replica_id: ep.id.clone(),
+                                });
+                            }
+                            opened = Some((ep.clone(), pool, conn, types));
+                            break;
+                        }
+                        Err(err) if is_missing_object_error(&err) => {
+                            on_event(StreamShardEvent::MissingObject {
+                                shard_id: req.shard_id.clone(),
+                                member_id: ep.id.clone(),
+                                error: err,
+                            });
+                            return;
+                        }
+                        Err(err) => {
+                            if !is_transport_error(&err) {
+                                on_event(StreamShardEvent::OpenFailed {
+                                    shard_id: req.shard_id.clone(),
+                                    member_id: ep.id.clone(),
+                                    error: err.clone(),
+                                });
+                                let _ = tx.send(MergedStreamItem::Error(err)).await;
+                                return;
+                            }
+                            transport.on_node_offline(&ep.id);
+                            on_event(StreamShardEvent::OpenFailed {
+                                shard_id: req.shard_id.clone(),
+                                member_id: ep.id.clone(),
+                                error: err.clone(),
+                            });
+                            last_err = Some(err);
+                        }
+                    }
+                }
+                let Some((ep, pool, mut conn, types)) = opened else {
+                    if on_node_error == OnNodeError::Fail {
+                        let err = last_err.unwrap_or_else(|| {
+                            Error::new(
+                                ErrorCode::IoError,
+                                format!("all members of shard '{}' are unavailable", req.shard_id),
+                            )
+                        });
+                        let _ = tx.send(MergedStreamItem::Error(err)).await;
+                    }
+                    return;
+                };
+                let label = format!("{} ({})", ep.id, ep.address);
+                let timeout = endpoint_timeout(&ep);
+                let schema = Arc::new(BlockSchema::new(types.clone()));
+                loop {
+                    match read_next_stream_block(&mut conn, &schema, &types, timeout, &label).await
+                    {
+                        Ok(Some(block)) if block.rows() == 0 => continue,
+                        Ok(Some(block)) => {
+                            if tx.send(MergedStreamItem::Block(block)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(None) => {
+                            pool.checkin(conn);
+                            break;
+                        }
+                        Err((err, reusable)) => {
+                            if reusable {
+                                pool.checkin(conn);
+                            }
+                            let transport_err = !reusable && is_transport_error(&err);
+                            if transport_err {
+                                transport.on_node_offline(&ep.id);
+                            }
+                            on_event(StreamShardEvent::MidStreamFailed {
+                                shard_id: req.shard_id.clone(),
+                                member_id: ep.id,
+                                error: err.clone(),
+                            });
+                            if !transport_err || on_node_error == OnNodeError::Fail {
+                                let _ = tx.send(MergedStreamItem::Error(err)).await;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }));
+        }
+        drop(tx);
+        Box::new(AsyncMultiShardStream { rx, tasks })
+    }
 }
 
-/** Active streaming query cursor pulling `STATUS_STREAM_BATCH` frames over a pooled connection. */
+/** Multi-shard merged stream backed by async Tokio tasks pumping one bounded channel. */
+struct AsyncMultiShardStream {
+    rx: mpsc::Receiver<MergedStreamItem>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl Drop for AsyncMultiShardStream {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+impl MultiShardStream for AsyncMultiShardStream {
+    fn next_item(&mut self) -> Option<MergedStreamItem> {
+        self.rx.blocking_recv()
+    }
+}
+
+/** Local pull adapter exposing [`QueryStream`] as a [`LocalBlockStream`]. */
+struct LocalQueryStreamAdapter<'a> {
+    stream: Box<dyn QueryStream + 'a>,
+}
+
+impl LocalBlockStream for LocalQueryStreamAdapter<'_> {
+    fn columns(&self) -> &[String] {
+        &self.stream.metadata().columns
+    }
+
+    fn types(&self) -> &[DataType] {
+        &self.stream.metadata().types
+    }
+
+    fn next_block(&mut self) -> Result<Option<Block>, Error> {
+        Ok(self.stream.next_block_batch()?.map(|b| b.block))
+    }
+}
+
+/** Active streaming query cursor pulling decoded columnar [`Block`]s from an async reader task. */
 struct NativeResultStream {
-    pool: Arc<NodePool>,
-    conn: Option<NativeNodeConn>,
-    label: String,
+    rx: mpsc::Receiver<Result<Block, Error>>,
+    task: Option<JoinHandle<()>>,
     columns: Vec<String>,
     types: Vec<DataType>,
+    schema: Arc<BlockSchema>,
     done: bool,
+}
+
+impl Drop for NativeResultStream {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
 }
 
 impl RemoteResultStream for NativeResultStream {
@@ -467,75 +2259,228 @@ impl RemoteResultStream for NativeResultStream {
         &self.types
     }
 
-    fn next_batch(&mut self) -> Result<Option<Vec<Row>>, Error> {
+    fn schema(&self) -> Arc<BlockSchema> {
+        Arc::clone(&self.schema)
+    }
+
+    fn next_block(&mut self) -> Result<Option<Block>, Error> {
         if self.done {
             return Ok(None);
         }
-        let Some(conn) = self.conn.as_mut() else {
-            self.done = true;
-            return Ok(None);
-        };
-        let frame = read_frame_with_limit(&mut conn.stream, conn.max_message_size)
-            .map_err(|e| map_io_error(e, &self.label, "read stream query batch"))?
-            .ok_or_else(|| {
+        match self.rx.blocking_recv() {
+            Some(Ok(block)) => Ok(Some(block)),
+            Some(Err(err)) => {
                 self.done = true;
-                self.conn = None;
-                Error::new(
-                    ErrorCode::IoError,
-                    format!("node {} closed the connection mid-stream", self.label),
-                )
-            })?;
-        let Some((&status, body)) = frame.split_first() else {
-            self.done = true;
-            self.conn = None;
-            return Err(Error::new(
-                ErrorCode::ProtocolError,
-                format!("node {} sent an empty stream frame", self.label),
-            ));
-        };
-        match status {
-            STATUS_STREAM_BATCH => {
-                let rows = decode_stream_batch(body, &self.types).ok_or_else(|| {
-                    self.done = true;
-                    self.conn = None;
-                    Error::new(
-                        ErrorCode::ProtocolError,
-                        format!("node {} sent an invalid stream batch", self.label),
-                    )
-                })?;
-                Ok(Some(rows))
+                self.task = None;
+                Err(err)
             }
-            STATUS_STREAM_END => {
+            None => {
                 self.done = true;
-                if let Some(conn) = self.conn.take() {
-                    self.pool.checkin(conn);
-                }
+                self.task = None;
                 Ok(None)
-            }
-            STATUS_ERROR => {
-                self.done = true;
-                // A clean SQL error terminated the stream; the socket is synchronized for reuse.
-                if let Some(conn) = self.conn.take() {
-                    self.pool.checkin(conn);
-                }
-                Err(decode_status_error(body, &self.label))
-            }
-            other => {
-                self.done = true;
-                self.conn = None;
-                Err(Error::new(
-                    ErrorCode::ProtocolError,
-                    format!("node {} sent unexpected stream status {other}", self.label),
-                ))
             }
         }
     }
 }
 
-/** Active streaming `INSERT` handle over a single [`NativeNodeConn`]. */
+/** Command sent from a worker thread to the async shuffle push writer task. */
+enum ShufflePushCmd {
+    Block(Vec<u8>),
+    Finish,
+}
+
+/** Persistent async p2p sink pushing compressed columnar wire blocks to one remote shuffle target. */
+struct NativeShufflePushSink {
+    cmd_tx: Option<mpsc::Sender<ShufflePushCmd>>,
+    result_rx: Option<oneshot::Receiver<Result<(), Error>>>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl Drop for NativeShufflePushSink {
+    fn drop(&mut self) {
+        self.cmd_tx = None;
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+impl ShufflePushSink for NativeShufflePushSink {
+    fn push_block(&mut self, wire_bytes: &[u8]) -> Result<(), Error> {
+        let Some(cmd_tx) = self.cmd_tx.as_ref() else {
+            return Err(Error::new(
+                ErrorCode::ProtocolError,
+                "shuffle push stream already closed",
+            ));
+        };
+        if cmd_tx
+            .blocking_send(ShufflePushCmd::Block(wire_bytes.to_vec()))
+            .is_err()
+        {
+            self.cmd_tx = None;
+            self.task = None;
+            if let Some(rx) = self.result_rx.take()
+                && let Ok(Err(err)) = rx.blocking_recv()
+            {
+                return Err(err);
+            }
+            return Err(Error::new(
+                ErrorCode::IoError,
+                "shuffle push writer terminated unexpectedly",
+            ));
+        }
+        Ok(())
+    }
+
+    fn finish(mut self: Box<Self>) -> Result<(), Error> {
+        let Some(cmd_tx) = self.cmd_tx.take() else {
+            return Err(Error::new(
+                ErrorCode::ProtocolError,
+                "shuffle push stream already closed",
+            ));
+        };
+        let _ = cmd_tx.blocking_send(ShufflePushCmd::Finish);
+        drop(cmd_tx);
+        let result = match self.result_rx.take() {
+            Some(rx) => match rx.blocking_recv() {
+                Ok(res) => res,
+                Err(_) => Err(Error::new(
+                    ErrorCode::IoError,
+                    "shuffle push writer terminated unexpectedly",
+                )),
+            },
+            None => Err(Error::new(
+                ErrorCode::ProtocolError,
+                "shuffle push stream already closed",
+            )),
+        };
+        self.task = None;
+        result
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_shuffle_push_writer(
+    pool: Arc<NodePool>,
+    mut conn: NativeNodeConn,
+    from_pool: bool,
+    endpoint: NodeEndpoint,
+    tls_cache: Arc<TlsClientCache>,
+    exchange_id: u128,
+    input_idx: u16,
+    sender_id: String,
+    mut cmd_rx: mpsc::Receiver<ShufflePushCmd>,
+    result_tx: oneshot::Sender<Result<(), Error>>,
+) {
+    let label = format!("{} ({})", endpoint.id, endpoint.address);
+    let timeout = endpoint_timeout(&endpoint);
+    let mut used_once = false;
+    while let Some(cmd) = cmd_rx.recv().await {
+        match cmd {
+            ShufflePushCmd::Block(wire_bytes) => {
+                match conn
+                    .shuffle_push_async(exchange_id, input_idx, &wire_bytes, timeout, &label)
+                    .await
+                {
+                    Ok(()) => {
+                        used_once = true;
+                    }
+                    Err(_) if from_pool && !used_once && conn.last_write_failed => {
+                        // Retry once only if a stale pooled socket failed during write before the
+                        // peer could accept and buffer the block (prevents duplicate shuffle rows).
+                        let mut fresh =
+                            match NativeNodeConn::connect_async(&endpoint, &tls_cache).await {
+                                Ok(fresh) => fresh,
+                                Err(connect_err) => {
+                                    let _ = result_tx.send(Err(connect_err));
+                                    return;
+                                }
+                            };
+                        if let Err(retry_err) = fresh
+                            .shuffle_push_async(
+                                exchange_id,
+                                input_idx,
+                                &wire_bytes,
+                                timeout,
+                                &label,
+                            )
+                            .await
+                        {
+                            if !fresh.last_transport_broken {
+                                pool.checkin(fresh);
+                            }
+                            let _ = result_tx.send(Err(retry_err));
+                            return;
+                        }
+                        conn = fresh;
+                        used_once = true;
+                    }
+                    Err(err) => {
+                        if !conn.last_transport_broken {
+                            pool.checkin(conn);
+                        }
+                        let _ = result_tx.send(Err(err));
+                        return;
+                    }
+                }
+            }
+            ShufflePushCmd::Finish => {
+                let res = match conn
+                    .shuffle_eof_async(exchange_id, input_idx, &sender_id, timeout, &label)
+                    .await
+                {
+                    Ok(()) => {
+                        pool.checkin(conn);
+                        Ok(())
+                    }
+                    Err(_) if from_pool && !used_once && conn.last_stale_retryable => {
+                        match NativeNodeConn::connect_async(&endpoint, &tls_cache).await {
+                            Ok(mut fresh) => {
+                                match fresh
+                                    .shuffle_eof_async(
+                                        exchange_id,
+                                        input_idx,
+                                        &sender_id,
+                                        timeout,
+                                        &label,
+                                    )
+                                    .await
+                                {
+                                    Ok(()) => {
+                                        pool.checkin(fresh);
+                                        Ok(())
+                                    }
+                                    Err(retry_err) => {
+                                        if !fresh.last_transport_broken {
+                                            pool.checkin(fresh);
+                                        }
+                                        Err(retry_err)
+                                    }
+                                }
+                            }
+                            Err(connect_err) => Err(connect_err),
+                        }
+                    }
+                    Err(err) => {
+                        if !conn.last_transport_broken {
+                            pool.checkin(conn);
+                        }
+                        Err(err)
+                    }
+                };
+                let _ = result_tx.send(res);
+                return;
+            }
+        }
+    }
+}
+
+/** Active streaming `INSERT` handle driving one async [`NativeNodeConn`] from a worker thread. */
 struct NativeInsertStream {
+    runtime: tokio::runtime::Handle,
     pool: Arc<NodePool>,
     conn: Option<NativeNodeConn>,
+    timeout: Duration,
     label: String,
 }
 
@@ -547,7 +2492,8 @@ impl RemoteInsertStream for NativeInsertStream {
                 "remote insert stream already closed",
             )
         })?;
-        conn.send_insert_data(data, &self.label)
+        self.runtime
+            .block_on(conn.send_insert_data_async(data, self.timeout, &self.label))
     }
 
     fn finish(mut self: Box<Self>) -> Result<(), Error> {
@@ -557,7 +2503,10 @@ impl RemoteInsertStream for NativeInsertStream {
                 "remote insert stream already closed",
             )
         })?;
-        match conn.finish_insert(&self.label) {
+        match self
+            .runtime
+            .block_on(conn.finish_insert_async(self.timeout, &self.label))
+        {
             Ok(()) => {
                 self.pool.checkin(conn);
                 Ok(())
@@ -572,16 +2521,22 @@ impl RemoteInsertStream for NativeInsertStream {
     }
 }
 
-/** One persistent native TCP/TLS session to a remote CoordinatorDB node. */
+/** One persistent async native TCP/TLS session to a remote CoordinatorDB node. */
 struct NativeNodeConn {
-    stream: ClientStream,
+    stream: AsyncClientStream,
     max_message_size: usize,
     current_db: String,
+    /** Set when the last RPC left the socket unusable (I/O error, EOF, or timeout). */
+    last_transport_broken: bool,
+    /** Set when the last RPC failed with a stale-socket I/O/EOF error (never timeout or STATUS_ERROR). */
+    last_stale_retryable: bool,
+    /** Set when the last RPC failed during `write_all` before the server could act on it. */
+    last_write_failed: bool,
 }
 
-/** Open a TCP (and optional TLS) client stream to `endpoint` with its configured timeout. */
+/** Open a blocking TCP (and optional TLS) client stream to `endpoint` (used by replication sender). */
 pub(crate) fn connect_endpoint_stream(endpoint: &NodeEndpoint) -> Result<ClientStream, Error> {
-    let timeout = Duration::from_millis(endpoint.timeout_ms);
+    let timeout = endpoint_timeout(endpoint);
     let label = format!("{} ({})", endpoint.id, endpoint.address);
     let socket = connect_with_timeout(&endpoint.address, timeout, &label)?;
     let _ = socket.set_nodelay(true);
@@ -595,10 +2550,147 @@ pub(crate) fn connect_endpoint_stream(endpoint: &NodeEndpoint) -> Result<ClientS
     )
 }
 
+/** Drain every streaming block from an open remote stream into a materialized [`QueryResult`]. */
+async fn collect_stream_async(
+    pool: Arc<NodePool>,
+    mut conn: NativeNodeConn,
+    columns: Vec<String>,
+    types: Vec<DataType>,
+    timeout: Duration,
+    label: &str,
+) -> Result<QueryResult, Error> {
+    let schema = Arc::new(BlockSchema::new(types.clone()));
+    let mut rows = Vec::new();
+    loop {
+        match read_next_stream_block(&mut conn, &schema, &types, timeout, label).await {
+            Ok(Some(block)) => {
+                if block.rows() > 0 {
+                    rows.extend(block.to_rows()?);
+                }
+            }
+            Ok(None) => {
+                pool.checkin(conn);
+                return Ok(QueryResult {
+                    columns,
+                    types,
+                    rows,
+                });
+            }
+            Err((err, reusable)) => {
+                if reusable {
+                    pool.checkin(conn);
+                }
+                return Err(err);
+            }
+        }
+    }
+}
+
+/**
+ * Read and decode the next streaming result frame from `conn`.
+ *
+ * Returns `Ok(Some(block))` for a data block, `Ok(None)` on `STATUS_STREAM_END`, or
+ * `Err((error, reusable))` where `reusable` is `true` only when a clean `STATUS_ERROR` frame
+ * left the wire stream synchronized and safe to return to the pool.
+ */
+async fn read_next_stream_block(
+    conn: &mut NativeNodeConn,
+    schema: &Arc<BlockSchema>,
+    types: &[DataType],
+    timeout: Duration,
+    label: &str,
+) -> Result<Option<Block>, (Error, bool)> {
+    let frame = conn
+        .read_frame_timed(
+            conn.max_message_size,
+            timeout,
+            label,
+            "read stream query block",
+            "closed the connection mid-stream",
+        )
+        .await
+        .map_err(|err| (err, false))?;
+    let Some((&status, body)) = frame.split_first() else {
+        return Err((
+            Error::new(
+                ErrorCode::ProtocolError,
+                format!("node {label} sent an empty stream frame"),
+            ),
+            false,
+        ));
+    };
+    match status {
+        STATUS_STREAM_BLOCK => {
+            let block =
+                decode_stream_block(schema, body, &MemoryTracker::unlimited()).map_err(|err| {
+                    (
+                        Error::new(
+                            ErrorCode::ProtocolError,
+                            format!(
+                                "node {label} sent an invalid columnar stream block: {}",
+                                err.message()
+                            ),
+                        ),
+                        false,
+                    )
+                })?;
+            Ok(Some(block))
+        }
+        STATUS_STREAM_BATCH => {
+            let rows = decode_stream_batch(body, types).ok_or_else(|| {
+                (
+                    Error::new(
+                        ErrorCode::ProtocolError,
+                        format!("node {label} sent an invalid stream batch"),
+                    ),
+                    false,
+                )
+            })?;
+            let block = Block::from_rows(Arc::clone(schema), rows).map_err(|err| (err, false))?;
+            Ok(Some(block))
+        }
+        STATUS_STREAM_END => Ok(None),
+        STATUS_ERROR => Err((decode_status_error(body, label), true)),
+        other => Err((
+            Error::new(
+                ErrorCode::ProtocolError,
+                format!("node {label} sent unexpected stream status {other}"),
+            ),
+            false,
+        )),
+    }
+}
+
 impl NativeNodeConn {
-    fn connect(endpoint: &NodeEndpoint) -> Result<Self, Error> {
+    async fn connect_async(
+        endpoint: &NodeEndpoint,
+        tls_cache: &TlsClientCache,
+    ) -> Result<Self, Error> {
+        let timeout = endpoint_timeout(endpoint);
         let label = format!("{} ({})", endpoint.id, endpoint.address);
-        let mut stream = connect_endpoint_stream(endpoint)?;
+        let socket = connect_tcp_async(&endpoint.address, timeout, &label).await?;
+        let _ = socket.set_nodelay(true);
+        let stream = tokio::time::timeout(
+            timeout,
+            tls::connect_address_async(
+                socket,
+                &endpoint.address,
+                endpoint.tls.enabled,
+                endpoint.tls.ca_path.as_deref(),
+                tls_cache,
+            ),
+        )
+        .await
+        .map_err(|_| map_timeout_error(&label, "complete TLS handshake"))??;
+
+        let mut conn = Self {
+            stream,
+            max_message_size: crate::protocol::MAX_FRAME,
+            current_db: String::new(),
+            last_transport_broken: false,
+            last_stale_retryable: false,
+            last_write_failed: false,
+        };
 
         let (user, password): (&str, &str) = match &endpoint.auth {
             NodeAuth::Secret(secret) => (NODE_AUTH_USER, secret.as_str()),
@@ -613,8 +2705,9 @@ impl NativeNodeConn {
             client_agent: "coordinator-node",
             client_revision: 0,
         };
+        let mut buf = Vec::with_capacity(128);
         write_hello_with_flags(
-            &mut stream,
+            &mut buf,
             HELLO_FLAG_LOCAL_ONLY,
             "coordinator-node",
             VERSION,
@@ -623,16 +2716,19 @@ impl NativeNodeConn {
             "default",
             metadata,
         )
-        .map_err(|e| map_io_error(e, &label, "send HELLO"))?;
+        .map_err(|e| map_io_error(e, &label, "encode HELLO"))?;
+        conn.write_all_timed(&buf, timeout, &label, "send HELLO")
+            .await?;
 
-        let frame = read_frame_with_limit(&mut stream, crate::protocol::MAX_FRAME)
-            .map_err(|e| map_io_error(e, &label, "read HELLO response"))?
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::IoError,
-                    format!("node {label} closed the connection during HELLO"),
-                )
-            })?;
+        let frame = conn
+            .read_frame_timed(
+                crate::protocol::MAX_FRAME,
+                timeout,
+                &label,
+                "read HELLO response",
+                "closed the connection during HELLO",
+            )
+            .await?;
         let body = unpack_status(&frame, &label)?;
         let hello = decode_hello(body).ok_or_else(|| {
             Error::new(
@@ -650,25 +2746,113 @@ impl NativeNodeConn {
             ));
         }
 
-        Ok(Self {
-            stream,
-            max_message_size: hello.max_message_size as usize,
-            current_db: hello.database.to_owned(),
-        })
+        if (hello.max_message_size as usize) < crate::protocol::MIN_FRAME {
+            return Err(Error::new(
+                ErrorCode::ProtocolError,
+                format!(
+                    "node {label} advertised invalid max_message_size {} (minimum {})",
+                    hello.max_message_size,
+                    crate::protocol::MIN_FRAME
+                ),
+            ));
+        }
+        const MAX_PEER_FRAME_CAP: usize = 256 * 1024 * 1024;
+        conn.max_message_size = (hello.max_message_size as usize).min(MAX_PEER_FRAME_CAP);
+        conn.current_db = hello.database.to_owned();
+        Ok(conn)
     }
 
-    fn probe_status(&mut self, endpoint: &NodeEndpoint) -> Result<NodeStatusInfo, Error> {
-        let label = format!("{} ({})", endpoint.id, endpoint.address);
-        write_node_status(&mut self.stream)
-            .map_err(|e| map_io_error(e, &label, "send node status probe"))?;
-        let frame = read_frame_with_limit(&mut self.stream, self.max_message_size)
-            .map_err(|e| map_io_error(e, &label, "read node status probe"))?
-            .ok_or_else(|| {
-                Error::new(
+    async fn write_all_timed(
+        &mut self,
+        buf: &[u8],
+        timeout: Duration,
+        label: &str,
+        action: &str,
+    ) -> Result<(), Error> {
+        self.last_transport_broken = false;
+        self.last_stale_retryable = false;
+        self.last_write_failed = false;
+        let res = tokio::time::timeout(timeout, async {
+            self.stream.write_all(buf).await?;
+            self.stream.flush().await
+        })
+        .await;
+        match res {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => {
+                self.last_transport_broken = true;
+                self.last_stale_retryable = true;
+                self.last_write_failed = true;
+                Err(map_io_error(err, label, action))
+            }
+            Err(_) => {
+                self.last_transport_broken = true;
+                Err(map_timeout_error(label, action))
+            }
+        }
+    }
+
+    async fn read_frame_timed(
+        &mut self,
+        max_message: usize,
+        timeout: Duration,
+        label: &str,
+        action: &str,
+        eof_msg: &str,
+    ) -> Result<Vec<u8>, Error> {
+        let res = tokio::time::timeout(
+            timeout,
+            read_frame_with_limit_async(&mut self.stream, max_message),
+        )
+        .await;
+        match res {
+            Ok(Ok(Some(frame))) => Ok(frame),
+            Ok(Ok(None)) => {
+                self.last_transport_broken = true;
+                self.last_stale_retryable = true;
+                Err(Error::new(
                     ErrorCode::IoError,
-                    format!("node {label} closed the connection during status probe"),
-                )
-            })?;
+                    format!("node {label} {eof_msg}"),
+                ))
+            }
+            Ok(Err(err)) => {
+                let stale = matches!(
+                    err.kind(),
+                    io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::UnexpectedEof
+                );
+                let mapped = map_io_error(err, label, action);
+                self.last_transport_broken = true;
+                self.last_stale_retryable = stale && mapped.error_code() == ErrorCode::IoError;
+                Err(mapped)
+            }
+            Err(_) => {
+                self.last_transport_broken = true;
+                Err(map_timeout_error(label, action))
+            }
+        }
+    }
+
+    async fn probe_status_async(
+        &mut self,
+        endpoint: &NodeEndpoint,
+    ) -> Result<NodeStatusInfo, Error> {
+        let timeout = endpoint_timeout(endpoint);
+        let label = format!("{} ({})", endpoint.id, endpoint.address);
+        let mut buf = Vec::with_capacity(8);
+        write_node_status(&mut buf).map_err(|e| map_io_error(e, &label, "encode node status"))?;
+        self.write_all_timed(&buf, timeout, &label, "send node status probe")
+            .await?;
+        let frame = self
+            .read_frame_timed(
+                self.max_message_size,
+                timeout,
+                &label,
+                "read node status probe",
+                "closed the connection during status probe",
+            )
+            .await?;
         let body = unpack_status(&frame, &label)?;
         let payload = decode_node_status(body).ok_or_else(|| {
             Error::new(
@@ -714,38 +2898,47 @@ impl NativeNodeConn {
         })
     }
 
-    fn ensure_database(&mut self, db: &str, endpoint: &NodeEndpoint) -> Result<(), Error> {
+    async fn ensure_database_async(
+        &mut self,
+        db: &str,
+        endpoint: &NodeEndpoint,
+    ) -> Result<(), Error> {
         if self.current_db.eq_ignore_ascii_case(db) {
             return Ok(());
         }
         let sql = format!("USE {}", quote_identifier(db));
-        self.query(&sql, &[], endpoint)?;
+        self.query_async(&sql, &[], endpoint).await?;
         self.current_db = db.to_owned();
         Ok(())
     }
 
-    fn query(
+    async fn query_async(
         &mut self,
         sql: &str,
         settings: &[Setting],
         endpoint: &NodeEndpoint,
     ) -> Result<QueryResult, Error> {
+        let timeout = endpoint_timeout(endpoint);
         let label = format!("{} ({})", endpoint.id, endpoint.address);
+        let mut buf = Vec::with_capacity(sql.len() + 32);
         if settings.is_empty() {
-            write_query_with_limit(&mut self.stream, sql, self.max_message_size)
+            write_query_with_limit(&mut buf, sql, self.max_message_size)
         } else {
-            write_query_settings_with_limit(&mut self.stream, sql, settings, self.max_message_size)
+            write_query_settings_with_limit(&mut buf, sql, settings, self.max_message_size)
         }
-        .map_err(|e| map_io_error(e, &label, "send query"))?;
+        .map_err(|e| map_io_error(e, &label, "encode query"))?;
+        self.write_all_timed(&buf, timeout, &label, "send query")
+            .await?;
 
-        let frame = read_frame_with_limit(&mut self.stream, self.max_message_size)
-            .map_err(|e| map_io_error(e, &label, "read query response"))?
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::IoError,
-                    format!("node {label} closed the connection during query"),
-                )
-            })?;
+        let frame = self
+            .read_frame_timed(
+                self.max_message_size,
+                timeout,
+                &label,
+                "read query response",
+                "closed the connection during query",
+            )
+            .await?;
         let body = unpack_status(&frame, &label)?;
         let decoded = decode_result(body).ok_or_else(|| {
             Error::new(
@@ -768,33 +2961,33 @@ impl NativeNodeConn {
         })
     }
 
-    fn begin_query_stream(
+    async fn begin_query_stream_async(
         &mut self,
         sql: &str,
         settings: &[Setting],
         endpoint: &NodeEndpoint,
     ) -> Result<(Vec<String>, Vec<DataType>), Error> {
+        let timeout = endpoint_timeout(endpoint);
         let label = format!("{} ({})", endpoint.id, endpoint.address);
+        let mut buf = Vec::with_capacity(sql.len() + 32);
         if settings.is_empty() {
-            write_query_stream_with_limit(&mut self.stream, sql, self.max_message_size)
+            write_query_stream_with_limit(&mut buf, sql, self.max_message_size)
         } else {
-            write_query_stream_settings_with_limit(
-                &mut self.stream,
-                sql,
-                settings,
-                self.max_message_size,
-            )
+            write_query_stream_settings_with_limit(&mut buf, sql, settings, self.max_message_size)
         }
-        .map_err(|e| map_io_error(e, &label, "send stream query"))?;
+        .map_err(|e| map_io_error(e, &label, "encode stream query"))?;
+        self.write_all_timed(&buf, timeout, &label, "send stream query")
+            .await?;
 
-        let frame = read_frame_with_limit(&mut self.stream, self.max_message_size)
-            .map_err(|e| map_io_error(e, &label, "read stream header"))?
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::IoError,
-                    format!("node {label} closed the connection during stream header"),
-                )
-            })?;
+        let frame = self
+            .read_frame_timed(
+                self.max_message_size,
+                timeout,
+                &label,
+                "read stream header",
+                "closed the connection during stream header",
+            )
+            .await?;
         let Some((&status, body)) = frame.split_first() else {
             return Err(Error::new(
                 ErrorCode::ProtocolError,
@@ -816,50 +3009,576 @@ impl NativeNodeConn {
         }
     }
 
-    fn begin_insert(
+    async fn begin_insert_async(
         &mut self,
         prefix: &str,
         format: &str,
         settings: &[Setting],
         endpoint: &NodeEndpoint,
     ) -> Result<(), Error> {
+        let timeout = endpoint_timeout(endpoint);
         let label = format!("{} ({})", endpoint.id, endpoint.address);
-        write_insert_with_limit(
-            &mut self.stream,
+        let mut buf = Vec::with_capacity(prefix.len() + format.len() + 32);
+        write_insert_with_limit(&mut buf, prefix, format, settings, self.max_message_size)
+            .map_err(|e| map_io_error(e, &label, "encode streaming INSERT"))?;
+        self.write_all_timed(&buf, timeout, &label, "begin streaming INSERT")
+            .await
+    }
+
+    async fn send_insert_data_async(
+        &mut self,
+        data: &[u8],
+        timeout: Duration,
+        label: &str,
+    ) -> Result<(), Error> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let max_chunk = self.max_message_size.saturating_sub(1).max(1);
+        let mut buf = Vec::new();
+        for chunk in data.chunks(max_chunk) {
+            buf.clear();
+            write_insert_data(&mut buf, chunk, self.max_message_size)
+                .map_err(|e| map_io_error(e, label, "encode INSERT data"))?;
+            self.write_all_timed(&buf, timeout, label, "send INSERT data")
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn finish_insert_async(&mut self, timeout: Duration, label: &str) -> Result<(), Error> {
+        let mut buf = Vec::with_capacity(8);
+        write_insert_end(&mut buf, self.max_message_size)
+            .map_err(|e| map_io_error(e, label, "encode INSERT end"))?;
+        self.write_all_timed(&buf, timeout, label, "finish INSERT")
+            .await?;
+        let frame = self
+            .read_frame_timed(
+                self.max_message_size,
+                timeout,
+                label,
+                "read INSERT response",
+                "closed the connection during INSERT",
+            )
+            .await?;
+        let _ = unpack_status(&frame, label)?;
+        Ok(())
+    }
+
+    async fn table_stats_async(
+        &mut self,
+        db: &str,
+        table: &str,
+        endpoint: &NodeEndpoint,
+    ) -> Result<Option<TableStatsSnapshot>, Error> {
+        let timeout = endpoint_timeout(endpoint);
+        let label = format!("{} ({})", endpoint.id, endpoint.address);
+        let mut buf = Vec::with_capacity(db.len() + table.len() + 16);
+        write_table_stats_with_limit(&mut buf, db, table, self.max_message_size)
+            .map_err(|e| map_io_error(e, &label, "encode table stats request"))?;
+        self.write_all_timed(&buf, timeout, &label, "send table stats request")
+            .await?;
+        let frame = self
+            .read_frame_timed(
+                self.max_message_size,
+                timeout,
+                &label,
+                "read table stats response",
+                "closed connection during table stats",
+            )
+            .await?;
+        let body = unpack_status(&frame, &label)?;
+        decode_table_stats(body).ok_or_else(|| {
+            Error::new(
+                ErrorCode::ProtocolError,
+                format!("node {label} sent invalid table stats payload"),
+            )
+        })
+    }
+
+    async fn shuffle_prepare_async(
+        &mut self,
+        req: &ShufflePrepareRequest,
+        endpoint: &NodeEndpoint,
+    ) -> Result<(), Error> {
+        let timeout = endpoint_timeout(endpoint);
+        let label = format!("{} ({})", endpoint.id, endpoint.address);
+        let mut buf = Vec::with_capacity(128);
+        write_shuffle_prepare_with_limit(&mut buf, req, self.max_message_size)
+            .map_err(|e| map_io_error(e, &label, "encode shuffle prepare"))?;
+        self.write_all_timed(&buf, timeout, &label, "send shuffle prepare")
+            .await?;
+        let frame = self
+            .read_frame_timed(
+                self.max_message_size,
+                timeout,
+                &label,
+                "read shuffle prepare response",
+                "closed connection during shuffle prepare",
+            )
+            .await?;
+        let _ = unpack_status(&frame, &label)?;
+        Ok(())
+    }
+
+    async fn dag_stage_scatter_async(
+        &mut self,
+        req: &DagStageScatterRequest,
+        endpoint: &NodeEndpoint,
+    ) -> Result<(), Error> {
+        let timeout = endpoint_timeout(endpoint);
+        let label = format!("{} ({})", endpoint.id, endpoint.address);
+        let mut buf = Vec::with_capacity(256 + req.sql.len());
+        write_dag_stage_scatter_with_limit(&mut buf, req, self.max_message_size)
+            .map_err(|e| map_io_error(e, &label, "encode DAG stage scatter"))?;
+        self.write_all_timed(&buf, timeout, &label, "send DAG stage scatter")
+            .await?;
+        let frame = self
+            .read_frame_timed(
+                self.max_message_size,
+                timeout,
+                &label,
+                "read DAG stage scatter response",
+                "closed connection during DAG stage scatter",
+            )
+            .await?;
+        let _ = unpack_status(&frame, &label)?;
+        Ok(())
+    }
+
+    async fn shuffle_push_async(
+        &mut self,
+        exchange_id: u128,
+        input_idx: u16,
+        wire_bytes: &[u8],
+        timeout: Duration,
+        label: &str,
+    ) -> Result<(), Error> {
+        let mut buf = Vec::with_capacity(32 + wire_bytes.len());
+        write_shuffle_push_with_limit(
+            &mut buf,
+            exchange_id,
+            input_idx,
+            wire_bytes,
+            self.max_message_size,
+        )
+        .map_err(|e| map_io_error(e, label, "encode shuffle push block"))?;
+        self.write_all_timed(&buf, timeout, label, "send shuffle push block")
+            .await?;
+        let frame = self
+            .read_frame_timed(
+                self.max_message_size,
+                timeout,
+                label,
+                "read shuffle push ack",
+                "closed connection during shuffle push",
+            )
+            .await?;
+        let _ = unpack_status(&frame, label)?;
+        Ok(())
+    }
+
+    async fn shuffle_eof_async(
+        &mut self,
+        exchange_id: u128,
+        input_idx: u16,
+        sender_id: &str,
+        timeout: Duration,
+        label: &str,
+    ) -> Result<(), Error> {
+        let mut buf = Vec::with_capacity(32 + sender_id.len());
+        write_shuffle_eof_with_limit(
+            &mut buf,
+            exchange_id,
+            input_idx,
+            sender_id,
+            self.max_message_size,
+        )
+        .map_err(|e| map_io_error(e, label, "encode shuffle EOF"))?;
+        self.write_all_timed(&buf, timeout, label, "send shuffle EOF")
+            .await?;
+        let frame = self
+            .read_frame_timed(
+                self.max_message_size,
+                timeout,
+                label,
+                "read shuffle EOF ack",
+                "closed connection during shuffle EOF",
+            )
+            .await?;
+        let _ = unpack_status(&frame, label)?;
+        Ok(())
+    }
+
+    async fn begin_dag_stage_async(
+        &mut self,
+        req: &DagStageStreamRequest,
+        endpoint: &NodeEndpoint,
+    ) -> Result<(Vec<String>, Vec<DataType>), Error> {
+        let timeout = endpoint_timeout(endpoint);
+        let label = format!("{} ({})", endpoint.id, endpoint.address);
+        let mut buf = Vec::with_capacity(256 + req.sql.len());
+        write_dag_stage_stream_with_limit(&mut buf, req, self.max_message_size)
+            .map_err(|e| map_io_error(e, &label, "encode DAG stage stream"))?;
+        self.write_all_timed(&buf, timeout, &label, "send DAG stage stream")
+            .await?;
+        let frame = self
+            .read_frame_timed(
+                self.max_message_size,
+                timeout,
+                &label,
+                "read DAG stage stream header",
+                "closed connection during DAG stage stream header",
+            )
+            .await?;
+        let Some((&status, body)) = frame.split_first() else {
+            return Err(Error::new(
+                ErrorCode::ProtocolError,
+                format!("node {label} sent empty DAG stage stream header"),
+            ));
+        };
+        match status {
+            STATUS_STREAM_HEADER => decode_stream_header(body).ok_or_else(|| {
+                Error::new(
+                    ErrorCode::ProtocolError,
+                    format!("node {label} sent invalid DAG stage stream header"),
+                )
+            }),
+            STATUS_ERROR => Err(decode_status_error(body, &label)),
+            other => Err(Error::new(
+                ErrorCode::ProtocolError,
+                format!("node {label} sent unexpected DAG stage stream status {other}"),
+            )),
+        }
+    }
+
+    async fn shuffle_abort_async(
+        &mut self,
+        exchange_id: u128,
+        reason: &str,
+        endpoint: &NodeEndpoint,
+    ) -> Result<(), Error> {
+        let timeout = endpoint_timeout(endpoint);
+        let label = format!("{} ({})", endpoint.id, endpoint.address);
+        let mut buf = Vec::with_capacity(32 + reason.len());
+        write_shuffle_abort_with_limit(&mut buf, exchange_id, reason, self.max_message_size)
+            .map_err(|e| map_io_error(e, &label, "encode shuffle abort"))?;
+        self.write_all_timed(&buf, timeout, &label, "send shuffle abort")
+            .await?;
+        let frame = self
+            .read_frame_timed(
+                self.max_message_size,
+                timeout,
+                &label,
+                "read shuffle abort ack",
+                "closed connection during shuffle abort",
+            )
+            .await?;
+        let _ = unpack_status(&frame, &label)?;
+        Ok(())
+    }
+
+    async fn tx_begin_async(
+        &mut self,
+        gtx_id: u128,
+        read_only: bool,
+        current_db: &str,
+        idle_timeout_ms: u64,
+        endpoint: &NodeEndpoint,
+    ) -> Result<(), Error> {
+        let timeout = endpoint_timeout(endpoint);
+        let label = format!("{} ({})", endpoint.id, endpoint.address);
+        let mut buf = Vec::with_capacity(64 + current_db.len());
+        write_tx_begin_with_limit(
+            &mut buf,
+            gtx_id,
+            read_only,
+            current_db,
+            idle_timeout_ms,
+            self.max_message_size,
+        )
+        .map_err(|e| map_io_error(e, &label, "encode tx begin"))?;
+        self.write_all_timed(&buf, timeout, &label, "send tx begin")
+            .await?;
+        let frame = self
+            .read_frame_timed(
+                self.max_message_size,
+                timeout,
+                &label,
+                "read tx begin ack",
+                "closed connection during tx begin",
+            )
+            .await?;
+        let _ = unpack_status(&frame, &label)?;
+        Ok(())
+    }
+
+    async fn tx_query_async(
+        &mut self,
+        gtx_id: u128,
+        current_db: &str,
+        sql: &str,
+        settings: &[Setting],
+        endpoint: &NodeEndpoint,
+    ) -> Result<QueryResult, Error> {
+        let timeout = endpoint_timeout(endpoint);
+        let label = format!("{} ({})", endpoint.id, endpoint.address);
+        let mut buf = Vec::with_capacity(64 + current_db.len() + sql.len());
+        write_tx_query_with_limit(
+            &mut buf,
+            gtx_id,
+            current_db,
+            sql,
+            settings,
+            self.max_message_size,
+        )
+        .map_err(|e| map_io_error(e, &label, "encode tx query"))?;
+        self.write_all_timed(&buf, timeout, &label, "send tx query")
+            .await?;
+        let frame = self
+            .read_frame_timed(
+                self.max_message_size,
+                timeout,
+                &label,
+                "read tx query response",
+                "closed connection during tx query",
+            )
+            .await?;
+        let body = unpack_status(&frame, &label)?;
+        let decoded = decode_result(body).ok_or_else(|| {
+            Error::new(
+                ErrorCode::ProtocolError,
+                format!("node {label} sent invalid tx query result"),
+            )
+        })?;
+        let columns: Vec<String> = decoded.columns.iter().map(|s| (*s).to_owned()).collect();
+        let types = decoded.types.clone();
+        let mut rows = Vec::with_capacity(decoded.row_count);
+        let mut cursor = decoded.rows();
+        let mut row = Vec::new();
+        while cursor.next_into(&mut row) {
+            rows.push(std::mem::take(&mut row));
+        }
+        Ok(QueryResult {
+            columns,
+            types,
+            rows,
+        })
+    }
+
+    async fn begin_tx_query_stream_async(
+        &mut self,
+        gtx_id: u128,
+        current_db: &str,
+        sql: &str,
+        settings: &[Setting],
+        endpoint: &NodeEndpoint,
+    ) -> Result<(Vec<String>, Vec<DataType>), Error> {
+        let timeout = endpoint_timeout(endpoint);
+        let label = format!("{} ({})", endpoint.id, endpoint.address);
+        let mut buf = Vec::with_capacity(64 + current_db.len() + sql.len());
+        write_tx_query_stream_with_limit(
+            &mut buf,
+            gtx_id,
+            current_db,
+            sql,
+            settings,
+            self.max_message_size,
+        )
+        .map_err(|e| map_io_error(e, &label, "encode tx query stream"))?;
+        self.write_all_timed(&buf, timeout, &label, "send tx query stream")
+            .await?;
+        let frame = self
+            .read_frame_timed(
+                self.max_message_size,
+                timeout,
+                &label,
+                "read tx query stream header",
+                "closed connection during tx query stream",
+            )
+            .await?;
+        let Some((&status, body)) = frame.split_first() else {
+            return Err(Error::new(
+                ErrorCode::ProtocolError,
+                format!("node {label} sent empty tx query stream header"),
+            ));
+        };
+        match status {
+            STATUS_STREAM_HEADER => decode_stream_header(body).ok_or_else(|| {
+                Error::new(
+                    ErrorCode::ProtocolError,
+                    format!("node {label} sent invalid tx query stream header"),
+                )
+            }),
+            STATUS_ERROR => Err(decode_status_error(body, &label)),
+            other => Err(Error::new(
+                ErrorCode::ProtocolError,
+                format!("node {label} sent unexpected tx query stream status {other}"),
+            )),
+        }
+    }
+
+    async fn begin_tx_insert_async(
+        &mut self,
+        gtx_id: u128,
+        current_db: &str,
+        prefix: &str,
+        format: &str,
+        settings: &[Setting],
+        endpoint: &NodeEndpoint,
+    ) -> Result<(), Error> {
+        let timeout = endpoint_timeout(endpoint);
+        let label = format!("{} ({})", endpoint.id, endpoint.address);
+        let mut buf = Vec::with_capacity(64 + current_db.len() + prefix.len() + format.len());
+        write_tx_insert_with_limit(
+            &mut buf,
+            gtx_id,
+            current_db,
             prefix,
             format,
             settings,
             self.max_message_size,
         )
-        .map_err(|e| map_io_error(e, &label, "begin streaming INSERT"))
+        .map_err(|e| map_io_error(e, &label, "encode tx insert"))?;
+        self.write_all_timed(&buf, timeout, &label, "begin tx insert")
+            .await
     }
 
-    fn send_insert_data(&mut self, data: &[u8], label: &str) -> Result<(), Error> {
-        if data.is_empty() {
-            return Ok(());
-        }
-        let max_chunk = self.max_message_size.saturating_sub(1).max(1);
-        for chunk in data.chunks(max_chunk) {
-            write_insert_data(&mut self.stream, chunk, self.max_message_size)
-                .map_err(|e| map_io_error(e, label, "send INSERT data"))?;
-        }
+    async fn tx_savepoint_async(
+        &mut self,
+        gtx_id: u128,
+        op: TxSavepointOp,
+        name: &str,
+        endpoint: &NodeEndpoint,
+    ) -> Result<(), Error> {
+        let timeout = endpoint_timeout(endpoint);
+        let label = format!("{} ({})", endpoint.id, endpoint.address);
+        let mut buf = Vec::with_capacity(32 + name.len());
+        write_tx_savepoint_with_limit(&mut buf, gtx_id, op, name, self.max_message_size)
+            .map_err(|e| map_io_error(e, &label, "encode tx savepoint"))?;
+        self.write_all_timed(&buf, timeout, &label, "send tx savepoint")
+            .await?;
+        let frame = self
+            .read_frame_timed(
+                self.max_message_size,
+                timeout,
+                &label,
+                "read tx savepoint ack",
+                "closed connection during tx savepoint",
+            )
+            .await?;
+        let _ = unpack_status(&frame, &label)?;
         Ok(())
     }
 
-    fn finish_insert(&mut self, label: &str) -> Result<(), Error> {
-        write_insert_end(&mut self.stream, self.max_message_size)
-            .map_err(|e| map_io_error(e, label, "finish INSERT"))?;
-        let frame = read_frame_with_limit(&mut self.stream, self.max_message_size)
-            .map_err(|e| map_io_error(e, label, "read INSERT response"))?
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::IoError,
-                    format!("node {label} closed the connection during INSERT"),
-                )
-            })?;
-        let _ = unpack_status(&frame, label)?;
+    async fn tx_prepare_async(
+        &mut self,
+        gtx_id: u128,
+        timeout_ms: u64,
+        endpoint: &NodeEndpoint,
+    ) -> Result<bool, Error> {
+        let timeout = endpoint_timeout(endpoint).max(Duration::from_millis(timeout_ms + 2_000));
+        let label = format!("{} ({})", endpoint.id, endpoint.address);
+        let mut buf = Vec::with_capacity(32);
+        write_tx_prepare_with_limit(&mut buf, gtx_id, timeout_ms, self.max_message_size)
+            .map_err(|e| map_io_error(e, &label, "encode tx prepare"))?;
+        self.write_all_timed(&buf, timeout, &label, "send tx prepare")
+            .await?;
+        let frame = self
+            .read_frame_timed(
+                self.max_message_size,
+                timeout,
+                &label,
+                "read tx prepare response",
+                "closed connection during tx prepare",
+            )
+            .await?;
+        decode_tx_prepare_response(&frame)
+    }
+
+    async fn tx_commit_async(
+        &mut self,
+        gtx_id: u128,
+        endpoint: &NodeEndpoint,
+    ) -> Result<(), Error> {
+        let timeout = endpoint_timeout(endpoint);
+        let label = format!("{} ({})", endpoint.id, endpoint.address);
+        let mut buf = Vec::with_capacity(24);
+        write_tx_commit_with_limit(&mut buf, gtx_id, self.max_message_size)
+            .map_err(|e| map_io_error(e, &label, "encode tx commit"))?;
+        self.write_all_timed(&buf, timeout, &label, "send tx commit")
+            .await?;
+        let frame = self
+            .read_frame_timed(
+                self.max_message_size,
+                timeout,
+                &label,
+                "read tx commit ack",
+                "closed connection during tx commit",
+            )
+            .await?;
+        let _ = unpack_status(&frame, &label)?;
         Ok(())
     }
+
+    async fn tx_abort_async(&mut self, gtx_id: u128, endpoint: &NodeEndpoint) -> Result<(), Error> {
+        let timeout = endpoint_timeout(endpoint);
+        let label = format!("{} ({})", endpoint.id, endpoint.address);
+        let mut buf = Vec::with_capacity(24);
+        write_tx_abort_with_limit(&mut buf, gtx_id, self.max_message_size)
+            .map_err(|e| map_io_error(e, &label, "encode tx abort"))?;
+        self.write_all_timed(&buf, timeout, &label, "send tx abort")
+            .await?;
+        let frame = self
+            .read_frame_timed(
+                self.max_message_size,
+                timeout,
+                &label,
+                "read tx abort ack",
+                "closed connection during tx abort",
+            )
+            .await?;
+        let _ = unpack_status(&frame, &label)?;
+        Ok(())
+    }
+}
+
+fn endpoint_timeout(endpoint: &NodeEndpoint) -> Duration {
+    Duration::from_millis(endpoint.timeout_ms)
+}
+
+async fn connect_tcp_async(
+    address: &str,
+    timeout: Duration,
+    label: &str,
+) -> Result<tokio::net::TcpStream, Error> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let remaining = || deadline.saturating_duration_since(tokio::time::Instant::now());
+    let addrs: Vec<_> = tokio::time::timeout(remaining(), tokio::net::lookup_host(address))
+        .await
+        .map_err(|_| map_timeout_error(label, "resolve address"))?
+        .map_err(|e| map_io_error(e, label, "resolve address"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(Error::new(
+            ErrorCode::IoError,
+            format!("node {label} address did not resolve"),
+        ));
+    }
+    let mut last_err: Option<Error> = None;
+    for addr in addrs {
+        let rem = remaining();
+        if rem.is_zero() {
+            return Err(map_timeout_error(label, "connect"));
+        }
+        match tokio::time::timeout(rem, tokio::net::TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(err)) => last_err = Some(map_io_error(err, label, "connect")),
+            Err(_) => return Err(map_timeout_error(label, "connect")),
+        }
+    }
+    Err(last_err
+        .unwrap_or_else(|| map_io_error(io::Error::other("connection failed"), label, "connect")))
 }
 
 fn connect_with_timeout(address: &str, timeout: Duration, label: &str) -> Result<TcpStream, Error> {
@@ -888,11 +3607,23 @@ fn connect_with_timeout(address: &str, timeout: Duration, label: &str) -> Result
 }
 
 fn map_io_error(err: io::Error, label: &str, action: &str) -> Error {
+    // Preserve wrapped protocol/frame errors (`RequestTooLarge`, `ProtocolError`, etc.)
+    // instead of collapsing them into `IoError`.
+    if err.get_ref().is_some_and(|inner| inner.is::<Error>()) {
+        return Error::from(err).with_context(format!("node {label} failed to {action}"));
+    }
     let code = match err.kind() {
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => ErrorCode::TimeoutExceeded,
         _ => ErrorCode::IoError,
     };
     Error::new(code, format!("node {label} failed to {action}: {err}"))
+}
+
+fn map_timeout_error(label: &str, action: &str) -> Error {
+    Error::new(
+        ErrorCode::TimeoutExceeded,
+        format!("node {label} timed out while trying to {action}"),
+    )
 }
 
 fn unpack_status<'a>(frame: &'a [u8], label: &str) -> Result<&'a [u8], Error> {

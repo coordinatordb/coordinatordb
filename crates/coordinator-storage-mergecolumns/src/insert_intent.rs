@@ -214,7 +214,10 @@ fn read_intent(files: &dyn FileStore, path: &str) -> Result<Vec<(String, PartNam
                 "INSERT intent {path} has an invalid part record"
             )));
         };
-        if !temporary.starts_with("tmp_insert_all_") || temporary.contains('/') {
+        let valid_tmp = temporary
+            .strip_prefix("tmp_insert_")
+            .is_some_and(|rest| !temporary.contains('/') && PartName::from_dir(rest).is_some());
+        if !valid_tmp {
             return Err(Error::format(format!(
                 "INSERT intent {path} has an invalid temporary directory"
             )));

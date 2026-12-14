@@ -87,7 +87,7 @@ impl TxRegistry {
  * Implementations may hold engine-level commit locks from Phase 1 through Phase 3 so no
  * concurrent writer can observe or race with the prepared commit sequence before RAM swap.
  */
-pub trait PreparedEngineTx {
+pub trait PreparedEngineTx: Send {
     /**
      * Phase 3a (infallible, pure RAM, under `TxCommitLog::begin_ram_publish`):
      * switch in-memory table versions/snapshots to `commit_lsn`.
@@ -138,6 +138,30 @@ impl OwnedLock {
         OwnedLockGuard {
             lock: Arc::clone(self),
         }
+    }
+
+    /**
+     * Acquire the lock within `timeout`, returning `None` if another holder keeps it past
+     * the deadline. Used by distributed 2PC `PREPARE` to break cross-shard lock cycles.
+     */
+    pub fn lock_timeout(self: &Arc<Self>, timeout: std::time::Duration) -> Option<OwnedLockGuard> {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        while *held {
+            let remaining = deadline.checked_duration_since(std::time::Instant::now())?;
+            let (guard, wait_res) = self
+                .free
+                .wait_timeout(held, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            held = guard;
+            if *held && wait_res.timed_out() {
+                return None;
+            }
+        }
+        *held = true;
+        Some(OwnedLockGuard {
+            lock: Arc::clone(self),
+        })
     }
 }
 

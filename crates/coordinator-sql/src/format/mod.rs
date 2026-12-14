@@ -109,6 +109,21 @@ pub fn format_statement(stmt: &Statement, layout: Layout) -> Option<String> {
         Statement::Delete(delete) => w.delete_stmt(delete),
         Statement::Merge(merge) => w.merge_stmt(merge),
         Statement::ChangeTable(alter) => w.change_table_stmt(alter),
+        Statement::Optimize {
+            table,
+            partition,
+            final_,
+        } => {
+            w.push("OPTIMIZE TABLE ");
+            w.qualified(table.schema.as_deref(), &table.name);
+            if let Some(target) = partition {
+                w.push(" PARTITION ");
+                w.partition_target(target);
+            }
+            if *final_ {
+                w.push(" FINAL");
+            }
+        }
         Statement::Explain(inner) => {
             let formatted = format_statement(inner, layout)?;
             w.push("EXPLAIN ");

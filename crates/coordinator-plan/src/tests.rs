@@ -1551,6 +1551,7 @@ fn cte_scans(node: &PlanNode) -> usize {
         | PlanNode::TableFunctionScan(_)
         | PlanNode::Input { .. }
         | PlanNode::InsertedBatch { .. }
+        | PlanNode::ExchangeScan { .. }
         | PlanNode::Values { .. }
         | PlanNode::SingleRow
         | PlanNode::RecursiveScan { .. } => 0,
@@ -1597,6 +1598,7 @@ fn contains_node(node: &PlanNode, pred: &dyn Fn(&PlanNode) -> bool) -> bool {
         | PlanNode::CteScan { .. }
         | PlanNode::Input { .. }
         | PlanNode::InsertedBatch { .. }
+        | PlanNode::ExchangeScan { .. }
         | PlanNode::Values { .. }
         | PlanNode::SingleRow
         | PlanNode::RecursiveScan { .. } => false,

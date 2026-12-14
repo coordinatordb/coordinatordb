@@ -1,7 +1,7 @@
 /*! One connection's opened tables, statement participants, and reader pin. */
 use crate::{
-    DistributedTableProvider, EngineRegistry, EngineState, PreparedEngineTx, ReadCtx, StorageTable,
-    WriteCtx,
+    DistributedTableProvider, EngineRegistry, EngineState, ExchangeSource, PreparedEngineTx,
+    ReadCtx, StorageTable, WriteCtx,
 };
 use coordinator_catalog::{Catalog, ColumnCommandsPlan, TableDef};
 use coordinator_files::FileStore;
@@ -10,7 +10,6 @@ use coordinator_types::{DatabaseId, Error, Result};
 use elsa::FrozenVec;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashSet, VecDeque};
-use std::rc::Rc;
 use std::sync::Arc;
 
 pub struct StorageSession {
@@ -18,17 +17,18 @@ pub struct StorageSession {
     files: Arc<dyn FileStore>,
     state: EngineState,
     open: FrozenVec<Box<OpenTable>>,
-    participants: RefCell<VecDeque<Rc<dyn StorageTable>>>,
+    participants: RefCell<VecDeque<usize>>,
     maintenance: RefCell<HashSet<u128>>,
     pin: PinSlot,
     pinned: Cell<bool>,
     tx_active: Cell<bool>,
     distributed_provider: RefCell<Option<Arc<dyn DistributedTableProvider>>>,
+    exchange_source: RefCell<Option<Arc<dyn ExchangeSource>>>,
 }
 struct OpenTable {
     uuid: u128,
     database: DatabaseId,
-    table: Rc<dyn StorageTable>,
+    table: Box<dyn StorageTable>,
 }
 impl StorageSession {
     pub fn new(registry: Arc<EngineRegistry>, files: Arc<dyn FileStore>) -> Self {
@@ -45,6 +45,7 @@ impl StorageSession {
             pinned: Cell::new(false),
             tx_active: Cell::new(false),
             distributed_provider: RefCell::new(None),
+            exchange_source: RefCell::new(None),
         }
     }
     pub fn pin_snapshot(&self) {
@@ -130,6 +131,21 @@ impl StorageSession {
         has_catalog_ddl: bool,
         sync: bool,
     ) -> Result<Vec<Box<dyn PreparedEngineTx>>> {
+        self.prepare_tx_engines_with_timeout(tx_id, has_catalog_ddl, sync, None)
+    }
+
+    /**
+     * Bounded-timeout variant of [`Self::prepare_tx_engines`] for distributed 2PC `PREPARE`.
+     * Forces `multi_engine = true` whenever `force_durable_prepare` is set so every engine
+     * persists a crash-safe prepared intent prior to voting commit.
+     */
+    pub fn prepare_tx_engines_with_timeout(
+        &self,
+        tx_id: u64,
+        force_durable_prepare: bool,
+        sync: bool,
+        lock_timeout: Option<std::time::Duration>,
+    ) -> Result<Vec<Box<dyn PreparedEngineTx>>> {
         let mut engines: Vec<_> = self
             .registry
             .engines()
@@ -137,10 +153,16 @@ impl StorageSession {
             .cloned()
             .collect();
         engines.sort_by_key(|engine| engine.tx_lock_order());
-        let multi_engine = has_catalog_ddl || engines.len() > 1;
+        let multi_engine = force_durable_prepare || engines.len() > 1;
         let mut prepared = Vec::with_capacity(engines.len());
         for engine in engines {
-            match engine.prepare_tx(&self.state, tx_id, multi_engine, sync) {
+            match engine.prepare_tx_with_timeout(
+                &self.state,
+                tx_id,
+                multi_engine,
+                sync,
+                lock_timeout,
+            ) {
                 Ok(Some(handle)) => prepared.push(handle),
                 Ok(None) => {}
                 Err(error) => {
@@ -202,6 +224,7 @@ impl StorageSession {
         provider: Option<Arc<dyn DistributedTableProvider>>,
     ) {
         *self.distributed_provider.borrow_mut() = provider;
+        self.participants.borrow_mut().clear();
         self.open.as_mut().clear();
     }
 
@@ -217,6 +240,38 @@ impl StorageSession {
     /** Whether a distributed table provider is currently active on this session. */
     pub fn has_distributed_provider(&self) -> bool {
         self.distributed_provider.borrow().is_some()
+    }
+
+    /** Install or clear the statement-scoped [`ExchangeSource`] for distributed DAG stages. */
+    pub fn set_exchange_source(&mut self, source: Option<Arc<dyn ExchangeSource>>) {
+        *self.exchange_source.borrow_mut() = source;
+    }
+
+    /** Clear the active [`ExchangeSource`] through a shared reference when a stream finishes. */
+    pub fn clear_exchange_source(&self) {
+        *self.exchange_source.borrow_mut() = None;
+    }
+
+    /** Clone the active [`ExchangeSource`], if a distributed DAG stage is running. */
+    pub fn exchange_source(&self) -> Option<Arc<dyn ExchangeSource>> {
+        self.exchange_source.borrow().clone()
+    }
+
+    /**
+     * Read local metadata-only row and byte totals for `def` without invoking any active
+     * [`DistributedTableProvider`] or caching the handle in `self.open`.
+     */
+    pub fn local_table_stats(
+        &self,
+        catalog: &dyn Catalog,
+        database: DatabaseId,
+        def: &TableDef,
+    ) -> Result<crate::TableStatsSnapshot> {
+        let table = self.reopen(catalog, database, def)?;
+        let ctx = self.read();
+        let rows = table.total_rows(ctx)?.unwrap_or(0);
+        let bytes = table.total_bytes(ctx)?.unwrap_or(0);
+        Ok(crate::TableStatsSnapshot { rows, bytes })
     }
 
     pub fn table(
@@ -270,63 +325,80 @@ impl StorageSession {
         database: DatabaseId,
         def: &TableDef,
     ) -> Result<&dyn StorageTable> {
-        if let Some(open) = self
+        if let Some((idx, open)) = self
             .open
             .iter()
-            .find(|open| open.database == database && open.uuid == def.storage.table_id)
+            .enumerate()
+            .find(|(_, open)| open.database == database && open.uuid == def.storage.table_id)
         {
-            self.join(&open.table);
+            self.join_index(idx);
             return Ok(&*open.table);
         }
         // Writes always target the local table directly, never a distributed read wrapper.
         let table = self.reopen(catalog, database, def)?;
+        let idx = self.open.len();
         let opened = self.open.push_get(Box::new(OpenTable {
             uuid: def.storage.table_id,
             database,
             table,
         }));
-        self.join(&opened.table);
+        self.join_index(idx);
         Ok(&*opened.table)
     }
-    pub fn join(&self, table: &Rc<dyn StorageTable>) {
+    /** Register an independently opened table handle as a statement participant (deduped by table UUID). */
+    pub fn join(&self, table: Box<dyn StorageTable>) {
+        let table_id = table.def().storage.table_id;
+        let idx = self.open.len();
+        self.open.push(Box::new(OpenTable {
+            uuid: table_id,
+            database: DatabaseId::DEFAULT,
+            table,
+        }));
+        self.join_index(idx);
+    }
+    fn join_index(&self, idx: usize) {
         let mut participants = self.participants.borrow_mut();
+        let table_id = self.open[idx].uuid;
         if !participants
             .iter()
-            .any(|joined| joined.def().storage.table_id == table.def().storage.table_id)
+            .any(|&joined| self.open[joined].uuid == table_id)
         {
-            participants.push_back(Rc::clone(table));
+            participants.push_back(idx);
         }
     }
     pub fn has_participants(&self) -> bool {
         !self.participants.borrow().is_empty()
     }
     pub fn finish_statement(&self) -> Result<()> {
-        let participants: Vec<_> = self.participants.borrow_mut().drain(..).collect();
+        let participants: Vec<usize> = self.participants.borrow_mut().drain(..).collect();
         if self.tx_active.get() {
-            for table in &participants {
-                if let Err(error) = table.stage_statement(&mut self.write()) {
-                    for participant in &participants {
-                        participant.rolled_back(self.read());
+            for &idx in &participants {
+                if let Err(error) = self.open[idx].table.stage_statement(&mut self.write()) {
+                    for &participant in &participants {
+                        self.open[participant].table.rolled_back(self.read());
                     }
                     return Err(error);
                 }
             }
             return Ok(());
         }
-        for table in &participants {
-            if let Err(error) = table.prepare_statement(&mut self.write()) {
-                for participant in &participants {
-                    participant.rolled_back(self.read());
-                    self.queue_maintenance(participant.def().storage.table_id);
+        for &idx in &participants {
+            if let Err(error) = self.open[idx].table.prepare_statement(&mut self.write()) {
+                for &participant in &participants {
+                    let table = &self.open[participant].table;
+                    table.rolled_back(self.read());
+                    self.queue_maintenance(table.def().storage.table_id);
                 }
                 return Err(error);
             }
         }
-        for (position, table) in participants.iter().enumerate() {
+        for (position, &idx) in participants.iter().enumerate() {
+            let table = &self.open[idx].table;
             if let Err(error) = table.finish_statement(&mut self.write()) {
-                for participant in &participants[position..] {
-                    participant.rolled_back(self.read());
-                    self.queue_maintenance(participant.def().storage.table_id);
+                for &participant in &participants[position..] {
+                    let t = &self.open[participant].table;
+                    t.rolled_back(self.read());
+                    self.queue_maintenance(t.def().storage.table_id);
                 }
                 return Err(error);
             }
@@ -335,7 +407,8 @@ impl StorageSession {
         Ok(())
     }
     pub fn abort_statement(&self) {
-        while let Some(table) = self.participants.borrow_mut().pop_front() {
+        while let Some(idx) = self.participants.borrow_mut().pop_front() {
+            let table = &self.open[idx].table;
             table.rolled_back(self.read());
             self.queue_maintenance(table.def().storage.table_id);
         }
@@ -353,13 +426,15 @@ impl StorageSession {
         def: &TableDef,
     ) -> Result<()> {
         let indexes = catalog.indexes_on_in(db, &def.name)?;
-        for table in self
+        let matching: Vec<usize> = self
             .participants
             .borrow()
             .iter()
-            .filter(|table| table.def().storage.table_id == def.storage.table_id)
-        {
-            table.schema_changed(def, &indexes)?;
+            .copied()
+            .filter(|&idx| self.open[idx].uuid == def.storage.table_id)
+            .collect();
+        for idx in matching {
+            self.open[idx].table.schema_changed(def, &indexes)?;
         }
         Ok(())
     }
@@ -368,7 +443,7 @@ impl StorageSession {
         catalog: &dyn Catalog,
         db: DatabaseId,
         def: &TableDef,
-    ) -> Result<Rc<dyn StorageTable>> {
+    ) -> Result<Box<dyn StorageTable>> {
         if let Some(error) = &def.storage.key_error {
             return Err(Error::format(error.clone()));
         }
@@ -378,6 +453,13 @@ impl StorageSession {
             .open_table(&self.state, def, &indexes)
     }
     pub fn end_statement(&mut self) {
+        self.participants.borrow_mut().clear();
         self.open.as_mut().clear();
+        *self.exchange_source.borrow_mut() = None;
     }
 }
+
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<StorageSession>();
+};

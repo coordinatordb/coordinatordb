@@ -6,7 +6,6 @@ mod engine_conformance {
 }
 
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -911,8 +910,8 @@ impl StorageEngine for ParkingEngine {
         _: &EngineState,
         table: &TableDef,
         _: &[&IndexDef],
-    ) -> coordinator::Result<Rc<dyn StorageTable>> {
-        Ok(Rc::new(ParkingTable {
+    ) -> coordinator::Result<Box<dyn StorageTable>> {
+        Ok(Box::new(ParkingTable {
             def: table.clone(),
             parking: Arc::clone(&self.0),
         }))

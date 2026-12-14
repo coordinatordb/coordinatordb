@@ -1,10 +1,9 @@
 /*! Arrow IPC cursors for local sources and streaming native INSERT. */
 
-use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io::Read;
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use coordinator_arrow::{ArrowBatch, FileReader, ParquetReader, StreamReader};
 use coordinator_fileformat::compression::Compression;
@@ -148,7 +147,7 @@ impl Read for ByteQueue {
 }
 
 #[derive(Clone, Default)]
-struct SharedReader(Rc<RefCell<ByteQueue>>);
+struct SharedReader(Arc<Mutex<ByteQueue>>);
 
 impl SharedReader {
     fn new(memory: &MemoryTracker) -> Self {
@@ -156,17 +155,21 @@ impl SharedReader {
         queue
             .set_memory(memory)
             .expect("initial reservation is zero");
-        Self(Rc::new(RefCell::new(queue)))
+        Self(Arc::new(Mutex::new(queue)))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, ByteQueue> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn set_memory(&self, memory: &MemoryTracker) -> Result<()> {
-        self.0.borrow_mut().set_memory(memory)
+        self.lock().set_memory(memory)
     }
 }
 
 impl Read for SharedReader {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        self.0.borrow_mut().read(out)
+        self.lock().read(out)
     }
 }
 
@@ -213,13 +216,13 @@ fn scan_message(
 }
 
 fn message_complete(reader: &SharedReader) -> Result<bool> {
-    let queue = reader.0.borrow();
+    let queue = reader.lock();
     let bytes = &queue.bytes[queue.position..];
     Ok(scan_message(bytes, 0)?.is_some())
 }
 
 fn batch_complete(reader: &SharedReader) -> Result<bool> {
-    let queue = reader.0.borrow();
+    let queue = reader.lock();
     let bytes = &queue.bytes[queue.position..];
     let mut offset = 0;
     loop {
@@ -244,7 +247,7 @@ enum ArrowDecoder {
         memory: MemoryTracker,
     },
     Stream {
-        reader: StreamReader<Box<dyn Read>>,
+        reader: StreamReader<Box<dyn Read + Send>>,
         pending: Pending,
     },
     File {
@@ -274,7 +277,7 @@ impl ArrowDecoder {
     }
 
     fn stream(
-        reader: Box<dyn Read>,
+        reader: Box<dyn Read + Send>,
         expected: InputSchema,
         projection: Option<Vec<usize>>,
         block_size: usize,
@@ -369,7 +372,7 @@ impl ArrowDecoder {
                 "Arrow file input is finalized before decoding",
             ));
         };
-        source.0.borrow_mut().append(bytes)?;
+        source.lock().append(bytes)?;
         if reader.is_none() {
             if !message_complete(source)? {
                 if finish {
@@ -396,7 +399,7 @@ impl ArrowDecoder {
             }
             if !batch_complete(source)? {
                 let empty = {
-                    let queue = source.0.borrow();
+                    let queue = source.lock();
                     queue.bytes[queue.position..].is_empty()
                 };
                 if finish && !empty {
@@ -411,13 +414,13 @@ impl ArrowDecoder {
             match reader.next_batch()? {
                 Some(batch) => {
                     pending.push(batch)?;
-                    source.0.borrow_mut().compact()?;
+                    source.lock().compact()?;
                     let additional = pending.rows.iter().map(|row| row_bytes(row)).sum::<u64>();
                     output_held.grow(additional)?;
                     rows.extend(pending.take_all());
                 }
                 None => {
-                    source.0.borrow_mut().compact()?;
+                    source.lock().compact()?;
                     break;
                 }
             }
@@ -662,7 +665,7 @@ pub(super) fn infer_schema(
         AccessKind::Sequential => {
             let reader = compression.reader(access.into_sequential()?, path)?;
             Ok(StreamReader::with_memory(
-                Box::new(reader) as Box<dyn Read>,
+                Box::new(reader) as Box<dyn Read + Send>,
                 None,
                 None,
                 resources.input.pending_rows.max(1),

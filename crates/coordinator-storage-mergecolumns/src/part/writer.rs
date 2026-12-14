@@ -52,6 +52,8 @@ pub struct WrittenPart {
     pub max_key: Vec<Value>,
     /** Lifecycle ranges computed from the output rows. */
     pub ttl: PartTtl,
+    /** Partition identity, display value, key tuple, and partition-column bounds. */
+    pub partition: crate::partition::PartPartitionMeta,
 }
 
 impl WrittenPart {
@@ -68,6 +70,7 @@ impl WrittenPart {
             min_key,
             max_key,
             ttl,
+            partition,
         } = self;
         PartEntry {
             name,
@@ -83,6 +86,7 @@ impl WrittenPart {
             min_key,
             max_key,
             ttl,
+            partition,
         }
     }
 }
@@ -776,6 +780,8 @@ pub struct PartWriter<'f> {
     max_key: Vec<Value>,
     /** The lifecycle program and statistics accumulated from output rows. */
     ttl: Option<(Arc<TtlProgram>, crate::ttl::LifecycleStats)>,
+    /** Partition metadata persisted in `meta` v17+. */
+    partition: crate::partition::PartPartitionMeta,
     /** Scratch row shared by index expressions and lifecycle rules. */
     row: Vec<Value>,
     indexes: Vec<IndexWriter>,
@@ -873,6 +879,7 @@ impl<'f> PartWriter<'f> {
             min_key: None,
             max_key: Vec::new(),
             ttl: None,
+            partition: crate::partition::PartPartitionMeta::default(),
             indexes: Vec::new(),
             projections,
             inputs,
@@ -888,6 +895,12 @@ impl<'f> PartWriter<'f> {
             self.inputs = self.stored.iter().copied().enumerate().collect();
         }
         self.ttl = Some((program, stats));
+        self
+    }
+
+    /** Attach persisted partition metadata for this part. */
+    pub fn with_partition(mut self, partition: crate::partition::PartPartitionMeta) -> Self {
+        self.partition = partition;
         self
     }
 
@@ -1262,6 +1275,7 @@ impl<'f> PartWriter<'f> {
             columns: metas,
             indexes: Vec::with_capacity(self.indexes.len()),
             ttl,
+            partition: self.partition,
             min_key,
             max_key,
         };
@@ -1300,6 +1314,7 @@ impl<'f> PartWriter<'f> {
             min_key,
             max_key,
             ttl,
+            partition,
             ..
         } = meta;
         Ok(FinishedPart {
@@ -1314,6 +1329,7 @@ impl<'f> PartWriter<'f> {
                 min_key,
                 max_key,
                 ttl,
+                partition,
             },
             files: self.files,
             dir: self.dir,

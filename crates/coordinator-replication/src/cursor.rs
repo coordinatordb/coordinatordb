@@ -63,6 +63,7 @@ pub struct ReplicationCursor {
 /** Identity of one published `MergeColumns` part referenced by a replication entry. */
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartRef {
+    pub partition_id: String,
     pub name: String,
     pub min_block: u64,
     pub max_block: u64,
@@ -95,6 +96,13 @@ pub enum ReplicationEntry {
     /** Truncate all active parts of one `MergeColumns` table. */
     MergeColumnsTruncate { db: String, table_id: u128 },
 
+    /** Drop/detach all active parts of one `MergeColumns` partition. */
+    MergeColumnsDropPartition {
+        db: String,
+        table_id: u128,
+        partition_id: String,
+    },
+
     /** One committed delta frame of a single `Memory` table (`format::encode_frame` payload). */
     MemoryFrame {
         db: String,
@@ -124,6 +132,7 @@ const TAG_MERGECOLUMNS_TRUNCATE: u8 = 3;
 const TAG_MEMORY_FRAME: u8 = 4;
 const TAG_MEMORY_GROUP: u8 = 5;
 const TAG_SEQUENCE_ADVANCE: u8 = 6;
+const TAG_MERGECOLUMNS_DROP_PARTITION: u8 = 7;
 
 impl ReplicationEntry {
     /** Encode `self` into a self-contained binary payload. */
@@ -146,6 +155,7 @@ impl ReplicationEntry {
                 out.extend_from_slice(&table_id.to_be_bytes());
                 out.extend_from_slice(&(parts.len() as u32).to_be_bytes());
                 for part in parts {
+                    put_str(&mut out, &part.partition_id);
                     put_str(&mut out, &part.name);
                     out.extend_from_slice(&part.min_block.to_be_bytes());
                     out.extend_from_slice(&part.max_block.to_be_bytes());
@@ -165,6 +175,16 @@ impl ReplicationEntry {
                 out.push(TAG_MERGECOLUMNS_TRUNCATE);
                 put_str(&mut out, db);
                 out.extend_from_slice(&table_id.to_be_bytes());
+            }
+            Self::MergeColumnsDropPartition {
+                db,
+                table_id,
+                partition_id,
+            } => {
+                out.push(TAG_MERGECOLUMNS_DROP_PARTITION);
+                put_str(&mut out, db);
+                out.extend_from_slice(&table_id.to_be_bytes());
+                put_str(&mut out, partition_id);
             }
             Self::MemoryFrame {
                 db,
@@ -219,12 +239,14 @@ impl ReplicationEntry {
                 let count = take_u32(&mut input)? as usize;
                 let mut parts = Vec::with_capacity(count.min(1024));
                 for _ in 0..count {
+                    let partition_id = take_str(&mut input)?;
                     let name = take_str(&mut input)?;
                     let min_block = take_u64(&mut input)?;
                     let max_block = take_u64(&mut input)?;
                     let level = take_u64(&mut input)?;
                     let mutation = take_u64(&mut input)?;
                     parts.push(PartRef {
+                        partition_id,
                         name,
                         min_block,
                         max_block,
@@ -251,6 +273,16 @@ impl ReplicationEntry {
                 let db = take_str(&mut input)?;
                 let table_id = take_u128(&mut input)?;
                 Self::MergeColumnsTruncate { db, table_id }
+            }
+            TAG_MERGECOLUMNS_DROP_PARTITION => {
+                let db = take_str(&mut input)?;
+                let table_id = take_u128(&mut input)?;
+                let partition_id = take_str(&mut input)?;
+                Self::MergeColumnsDropPartition {
+                    db,
+                    table_id,
+                    partition_id,
+                }
             }
             TAG_MEMORY_FRAME => {
                 let db = take_str(&mut input)?;

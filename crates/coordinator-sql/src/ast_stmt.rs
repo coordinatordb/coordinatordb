@@ -6,7 +6,7 @@
 use crate::ast_ddl::{
     ChangeSequence, ChangeTable, CreateDictionary, CreateFunction, CreateIndex,
     CreateMaterializedView, CreateSequence, CreateTable, CreateTrigger, CreateView, Drop,
-    RefreshMaterializedView, Setting,
+    PartitionTarget, RefreshMaterializedView, Setting,
 };
 use crate::ast_dml::{Delete, Insert, Merge, Update};
 use crate::ast_expr::Expr;
@@ -179,11 +179,15 @@ pub enum Statement {
         mode: TransactionMode,
     },
     /**
-     * `OPTIMIZE TABLE [schema.]name [FINAL]`: run the table engine's maintenance on the
-     * table now (merge its parts, for an engine that keeps them). `final_` is whether
-     * `FINAL` was written: finish the maintenance even when there is little to do.
+     * `OPTIMIZE TABLE [schema.]name [PARTITION <expr> | PARTITION ID '<id>'] [FINAL]`:
+     * run the table engine's maintenance on the table (or one partition) now. `final_` is
+     * whether `FINAL` was written: finish the maintenance even when there is little to do.
      */
-    Optimize { table: QualifiedName, final_: bool },
+    Optimize {
+        table: QualifiedName,
+        partition: Option<PartitionTarget>,
+        final_: bool,
+    },
     /**
      * `SYSTEM {STOP | START} MERGES [[schema.]name]`: stop the
      * background maintenance of a table (its merges, and every step its engine runs in
@@ -326,7 +330,7 @@ pub enum ObjectKind {
 }
 
 /** What a `SYSTEM` statement does. */
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SystemAction {
     /** `STOP MERGES`. */
     StopMerges,
@@ -346,6 +350,25 @@ pub enum SystemAction {
     PauseRefresh,
     /** `RESUME REFRESH [db.]mv` (resume scheduled materialized view refreshes). */
     ResumeRefresh,
+    /** `ADD NODE '<id>' ADDRESS '<addr>' [SHARD '<shard>'] [ROLE PRIMARY|REPLICA] [WEIGHT <n>]`. */
+    AddNode {
+        node_id: String,
+        address: String,
+        shard_id: Option<String>,
+        role: Option<String>,
+        weight: Option<u32>,
+        max_disk_usage_percent: Option<u8>,
+        tls: bool,
+    },
+    /** `REMOVE NODE '<id>'` (remove a node from dynamic cluster topology and Raft membership). */
+    RemoveNode { node_id: String },
+    /** `FAILOVER SHARD '<shard_id>' [TO '<replica_id>']` (planned failover via Raft metastore). */
+    FailoverShard {
+        shard_id: String,
+        target_replica_id: Option<String>,
+    },
+    /** `STEP DOWN METASTORE` (gracefully transfer Raft metastore leadership to another voter). */
+    StepDownMetastore,
 }
 
 /**

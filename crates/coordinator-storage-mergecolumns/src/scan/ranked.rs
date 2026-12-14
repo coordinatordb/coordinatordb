@@ -208,6 +208,13 @@ impl RankedParts {
         Ok(())
     }
 
+    /** Return the leading sort column when two-stage reading can skip non-leading columns. */
+    fn leading_stage(&self) -> Option<usize> {
+        (!self.filtered && self.binary_columns && self.read.len() > 1)
+            .then(|| self.keys.first().copied())
+            .flatten()
+    }
+
     fn cursor(
         &self,
         part: usize,
@@ -350,7 +357,7 @@ impl RankedScan for RankedParts {
     }
 
     fn uses_threshold(&self) -> bool {
-        self.order.is_some() || self.threshold_index.is_some()
+        self.order.is_some() || self.threshold_index.is_some() || self.leading_stage().is_some()
     }
 
     fn visit(
@@ -533,8 +540,7 @@ impl RankedScan for RankedParts {
                         .get(part)
                         .is_none_or(|rows| rows.is_none())
                     && self.threshold_index.is_some();
-                let leading = (threshold_schedule && self.binary_columns && self.read.len() > 1)
-                    .then(|| self.keys[0]);
+                let leading = self.leading_stage();
                 let mut cursor = self.cursor(part, Some(lo..hi), false, task.clone(), leading)?;
                 if threshold_schedule && let Some((index, desc)) = self.threshold_index {
                     let def = &self.snapshot.schema.shape.def;
@@ -643,6 +649,18 @@ impl RankedScan for RankedParts {
                                 GranuleDecision::Skip
                             })
                         })?
+                    } else if let Some(leading) = leading {
+                        cursor.reach_filtered_granule(
+                            true,
+                            Some((leading, &*visitor)),
+                            |_, _| {
+                                if visitor.stopped() {
+                                    return Ok(GranuleDecision::End);
+                                }
+                                visitor.check()?;
+                                Ok(GranuleDecision::Read)
+                            },
+                        )?
                     } else {
                         cursor.reach_visible_granule(true)?
                     };

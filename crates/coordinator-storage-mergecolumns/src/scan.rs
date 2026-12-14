@@ -252,6 +252,8 @@ struct PartScan<'a> {
     independent_predicates: bool,
     stage_sample: Option<Arc<StageSample>>,
     dense_granules: u8,
+    prewhere_checked: u32,
+    prewhere_hit: u32,
     computed_inputs: Vec<(usize, usize)>,
     part_name: crate::part::PartName,
     /** Snapshot index of this part (used when `include_row_locator` is set). */
@@ -873,6 +875,8 @@ impl<'a> PartsCursor<'a> {
             independent_predicates,
             stage_sample,
             dense_granules: 0,
+            prewhere_checked: 0,
+            prewhere_hit: 0,
             stages,
             computed_inputs,
             part_name: part.name,
@@ -1089,10 +1093,14 @@ fn prepare_granule(
             && scan.stages[stage].predicate.is_none()
             && selection.len(physical) <= physical / 16)
             .then_some(&selection);
-        // A late filter stage only knows which rows survived in this granule.
-        // Dense payload decoding still reads full blocks in sequence.
+        // A late filter or ranked leading-column stage only knows which rows survived in
+        // this granule. Keep per-granule windows for ranked scans and selective filters,
+        // but preserve sequential read-ahead once PREWHERE hits most granules.
+        let frequent_prewhere_hits = scan.stages[0].predicate.is_some()
+            && scan.prewhere_checked >= 2
+            && scan.prewhere_hit.saturating_mul(4) >= scan.prewhere_checked;
         let through = if stage > 0
-            && scan.stages[0].predicate.is_some()
+            && (rank.is_some() || (scan.stages[0].predicate.is_some() && !frequent_prewhere_hits))
             && (sparse.is_some() || scan.granules.selective)
         {
             Some(ReadWindow {
@@ -1153,44 +1161,68 @@ fn prepare_granule(
             }
         }
         if let Some(expr) = &scan.stages[stage].predicate {
-            let rows = selection.len(physical);
-            let mut columns = vec![None; block_schema.len()];
-            let start = if scan.independent_predicates {
-                range.start
-            } else {
-                0
-            };
-            for (buffer, stored) in scan.values[start..range.end]
-                .iter()
-                .zip(&scan.columns.stored[start..range.end])
+            let single_direct = range.len() == 1 && scan.columns.stored[range.start].cast.is_none();
+            let direct_matching = if single_direct
+                && !(schema.pending.is_empty()
+                    && schema.shape.key.primary_len > 0
+                    && scan.columns.stored[range.start].position == schema.shape.key.columns[0])
             {
-                columns[stored.position] =
-                    Some(Column::new(Arc::clone(buffer)).selected(selection.clone()));
-            }
-            for (pos, value) in &scan.columns.constants {
-                columns[*pos] = Some(Column::constant(
-                    block_schema.types()[*pos].clone(),
-                    value.clone(),
-                    rows,
-                ));
-            }
-            let block = ColumnBlock::new(Arc::clone(block_schema), columns, rows)?;
-            let key = &schema.shape.key;
-            let matching = if schema.pending.is_empty()
-                && key.primary_len > 0
-                && range.len() == 1
-                && scan.columns.stored[range.start].position == key.columns[0]
-                && scan.columns.stored[range.start].cast.is_none()
-            {
-                sorted_key_list(expr, key.columns[0], &block)?
+                coordinator_expr::eval_column_prewhere_selection(
+                    expr,
+                    scan.columns.stored[range.start].position,
+                    &scan.values[range.start],
+                    &selection,
+                )
             } else {
                 None
             };
-            let matching = match matching {
-                Some(matching) => matching,
-                None => coordinator_expr::eval_block_prewhere(expr, &block)?.true_selection(),
+            let matching = if let Some(matching) = direct_matching {
+                matching
+            } else {
+                let rows = selection.len(physical);
+                let mut columns = vec![None; block_schema.len()];
+                let start = if scan.independent_predicates {
+                    range.start
+                } else {
+                    0
+                };
+                for (buffer, stored) in scan.values[start..range.end]
+                    .iter()
+                    .zip(&scan.columns.stored[start..range.end])
+                {
+                    columns[stored.position] =
+                        Some(Column::new(Arc::clone(buffer)).selected(selection.clone()));
+                }
+                for (pos, value) in &scan.columns.constants {
+                    columns[*pos] = Some(Column::constant(
+                        block_schema.types()[*pos].clone(),
+                        value.clone(),
+                        rows,
+                    ));
+                }
+                let block = ColumnBlock::new(Arc::clone(block_schema), columns, rows)?;
+                let key = &schema.shape.key;
+                let matching = if schema.pending.is_empty()
+                    && key.primary_len > 0
+                    && single_direct
+                    && scan.columns.stored[range.start].position == key.columns[0]
+                {
+                    sorted_key_list(expr, key.columns[0], &block)?
+                } else {
+                    None
+                };
+                match matching {
+                    Some(matching) => matching,
+                    None => coordinator_expr::eval_block_prewhere_selection(expr, &block)?,
+                }
             };
             selection = selection.select(&matching, physical);
+            if stage == 0 {
+                scan.prewhere_checked = scan.prewhere_checked.saturating_add(1);
+                if selection.len(physical) > 0 {
+                    scan.prewhere_hit = scan.prewhere_hit.saturating_add(1);
+                }
+            }
             if sampling && let Some(sample) = &scan.stage_sample {
                 // Only empty granules avoid the next column read. Counting individual
                 // rejected rows can move an expensive nullable filter ahead of a cheap one.

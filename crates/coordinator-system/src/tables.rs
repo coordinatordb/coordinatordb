@@ -314,11 +314,13 @@ impl SystemTable for Tables {
             Object::Database(_)
             | Object::Connection(_)
             | Object::Node(_)
+            | Object::Metastore(_)
             | Object::Replication(_)
             | Object::Sequence(_)
             | Object::Trigger(_)
             | Object::Procedure(_)
             | Object::Transaction(_)
+            | Object::DistributedTransaction(_)
             | Object::MvRefresh(_)
             | Object::Disk(_)
             | Object::Error(_)
@@ -428,7 +430,13 @@ fn table_row(
         })
         .put(|| string(""))
         .put(empty_array)
-        .put(|| string(""))
+        .put(|| {
+            string(&if temporary {
+                String::new()
+            } else {
+                text_of(&|t| t.partition_key())
+            })
+        })
         .put(|| {
             string(&if temporary {
                 String::new()
@@ -771,6 +779,9 @@ pub fn create_query_of<'c>(
         Object::Node(_) => Err(Error::internal(
             "node metadata has no CREATE TABLE statement",
         )),
+        Object::Metastore(_) => Err(Error::internal(
+            "metastore metadata has no CREATE TABLE statement",
+        )),
         Object::Replication(_) => Err(Error::internal(
             "replication metadata has no CREATE TABLE statement",
         )),
@@ -785,6 +796,9 @@ pub fn create_query_of<'c>(
         )),
         Object::Transaction(_) => Err(Error::internal(
             "transaction metadata has no CREATE TABLE statement",
+        )),
+        Object::DistributedTransaction(_) => Err(Error::internal(
+            "distributed transaction metadata has no CREATE TABLE statement",
         )),
         Object::Sequence(seq) => Ok(seq.create_statement.clone()),
         Object::Trigger(trig) => Ok(trig.create_statement.clone()),

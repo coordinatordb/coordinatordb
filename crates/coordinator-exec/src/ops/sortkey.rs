@@ -32,43 +32,43 @@ fn string_row<'a>(ends: OffsetsView<'a>, bytes: &'a [u8], row: usize) -> &'a [u8
 }
 
 /**
+ * Dense native view of one key column, or `None` when the column needs the generic path.
+ */
+pub(crate) fn dense_key_slice(column: &Column) -> Option<KeySlice<'_>> {
+    let Column::Buffer { values, selection } = column else {
+        return None;
+    };
+    let (start, end) = match selection {
+        RowSelection::All => (0, values.len()),
+        RowSelection::Range { start, end } => (*start as usize, *end as usize),
+        RowSelection::Indices(_) => return None,
+    };
+    let view = values.view();
+    if view.nulls.is_some() {
+        return None;
+    }
+    match view.values {
+        ColumnView::UInt8(values) => Some(KeySlice::U8(&values[start..end])),
+        ColumnView::UInt16(values) => Some(KeySlice::U16(&values[start..end])),
+        ColumnView::UInt32(values) => Some(KeySlice::U32(&values[start..end])),
+        ColumnView::Int8(values) => Some(KeySlice::I8(&values[start..end])),
+        ColumnView::Int16(values) => Some(KeySlice::I16(&values[start..end])),
+        ColumnView::Int32(values) => Some(KeySlice::I32(&values[start..end])),
+        ColumnView::UInt64(values) => Some(KeySlice::U64(&values[start..end])),
+        ColumnView::Int64(values) => Some(KeySlice::I64(&values[start..end])),
+        ColumnView::Float64(values) => Some(KeySlice::F64(&values[start..end])),
+        ColumnView::Strings { ends, bytes } => Some(KeySlice::String { ends, bytes, start }),
+        _ => None,
+    }
+}
+
+/**
  * Dense native views of the key columns, or `None` when any column needs the generic path
  * (an index selection, NULLs, a constant, or a non-native representation). A range
  * selection is dense: the slice simply starts at the range's first row.
  */
 pub(crate) fn dense_key_slices(columns: &[Column]) -> Option<Vec<KeySlice<'_>>> {
-    columns
-        .iter()
-        .map(|column| {
-            let Column::Buffer { values, selection } = column else {
-                return None;
-            };
-            let (start, end) = match selection {
-                RowSelection::All => (0, values.len()),
-                RowSelection::Range { start, end } => (*start as usize, *end as usize),
-                RowSelection::Indices(_) => return None,
-            };
-            let view = values.view();
-            if view.nulls.is_some() {
-                return None;
-            }
-            match view.values {
-                ColumnView::UInt8(values) => Some(KeySlice::U8(&values[start..end])),
-                ColumnView::UInt16(values) => Some(KeySlice::U16(&values[start..end])),
-                ColumnView::UInt32(values) => Some(KeySlice::U32(&values[start..end])),
-                ColumnView::Int8(values) => Some(KeySlice::I8(&values[start..end])),
-                ColumnView::Int16(values) => Some(KeySlice::I16(&values[start..end])),
-                ColumnView::Int32(values) => Some(KeySlice::I32(&values[start..end])),
-                ColumnView::UInt64(values) => Some(KeySlice::U64(&values[start..end])),
-                ColumnView::Int64(values) => Some(KeySlice::I64(&values[start..end])),
-                ColumnView::Float64(values) => Some(KeySlice::F64(&values[start..end])),
-                ColumnView::Strings { ends, bytes } => {
-                    Some(KeySlice::String { ends, bytes, start })
-                }
-                _ => None,
-            }
-        })
-        .collect()
+    columns.iter().map(dense_key_slice).collect()
 }
 
 /** Compare two positions of the same native key batch. Input order resolves ties. */
@@ -142,6 +142,158 @@ pub(crate) fn competitive_leading_rows(
         (KeySlice::I16(values), BlockKey::Signed(bound)) => select!(values, bound, i64),
         (KeySlice::I32(values), BlockKey::Signed(bound)) => select!(values, bound, i64),
         (KeySlice::I64(values), BlockKey::Signed(bound)) => select!(values, bound, i64),
+        (KeySlice::F64(values), BlockKey::Float(bits)) => {
+            let bound = f64::from_bits(*bits);
+            let least = key.order().null_order() == NullOrder::Least;
+            let mut out = Vec::new();
+            if bound.is_nan() {
+                if key.desc == least {
+                    return Some((0..values.len() as u32).collect());
+                }
+                let (chunks, tail) = values.as_chunks::<8>();
+                for (ci, c) in chunks.iter().enumerate() {
+                    if c[0].is_nan()
+                        | c[1].is_nan()
+                        | c[2].is_nan()
+                        | c[3].is_nan()
+                        | c[4].is_nan()
+                        | c[5].is_nan()
+                        | c[6].is_nan()
+                        | c[7].is_nan()
+                    {
+                        let base = ci * 8;
+                        for (j, &v) in c.iter().enumerate() {
+                            if v.is_nan() {
+                                out.push((base + j) as u32);
+                            }
+                        }
+                    }
+                }
+                let base = chunks.len() * 8;
+                for (j, &v) in tail.iter().enumerate() {
+                    if v.is_nan() {
+                        out.push((base + j) as u32);
+                    }
+                }
+            } else if key.desc {
+                let (chunks, tail) = values.as_chunks::<8>();
+                if least {
+                    for (ci, c) in chunks.iter().enumerate() {
+                        if (c[0] >= bound)
+                            | (c[1] >= bound)
+                            | (c[2] >= bound)
+                            | (c[3] >= bound)
+                            | (c[4] >= bound)
+                            | (c[5] >= bound)
+                            | (c[6] >= bound)
+                            | (c[7] >= bound)
+                        {
+                            let base = ci * 8;
+                            for (j, &v) in c.iter().enumerate() {
+                                if v >= bound {
+                                    out.push((base + j) as u32);
+                                }
+                            }
+                        }
+                    }
+                    let base = chunks.len() * 8;
+                    for (j, &v) in tail.iter().enumerate() {
+                        if v >= bound {
+                            out.push((base + j) as u32);
+                        }
+                    }
+                } else {
+                    // De Morgan check: skip a chunk only when all 8 values are strictly `< bound`.
+                    // NaN yields `false` for `<`, so NaN rows stay competitive under NullOrder::Greatest.
+                    #[allow(clippy::neg_cmp_op_on_partial_ord)]
+                    {
+                        for (ci, c) in chunks.iter().enumerate() {
+                            if !((c[0] < bound)
+                                & (c[1] < bound)
+                                & (c[2] < bound)
+                                & (c[3] < bound)
+                                & (c[4] < bound)
+                                & (c[5] < bound)
+                                & (c[6] < bound)
+                                & (c[7] < bound))
+                            {
+                                let base = ci * 8;
+                                for (j, &v) in c.iter().enumerate() {
+                                    if !(v < bound) {
+                                        out.push((base + j) as u32);
+                                    }
+                                }
+                            }
+                        }
+                        let base = chunks.len() * 8;
+                        for (j, &v) in tail.iter().enumerate() {
+                            if !(v < bound) {
+                                out.push((base + j) as u32);
+                            }
+                        }
+                    }
+                }
+            } else {
+                let (chunks, tail) = values.as_chunks::<8>();
+                if least {
+                    // De Morgan check: skip a chunk only when all 8 values are strictly `> bound`.
+                    // NaN yields `false` for `>`, so NaN rows stay competitive under NullOrder::Least.
+                    #[allow(clippy::neg_cmp_op_on_partial_ord)]
+                    {
+                        for (ci, c) in chunks.iter().enumerate() {
+                            if !((c[0] > bound)
+                                & (c[1] > bound)
+                                & (c[2] > bound)
+                                & (c[3] > bound)
+                                & (c[4] > bound)
+                                & (c[5] > bound)
+                                & (c[6] > bound)
+                                & (c[7] > bound))
+                            {
+                                let base = ci * 8;
+                                for (j, &v) in c.iter().enumerate() {
+                                    if !(v > bound) {
+                                        out.push((base + j) as u32);
+                                    }
+                                }
+                            }
+                        }
+                        let base = chunks.len() * 8;
+                        for (j, &v) in tail.iter().enumerate() {
+                            if !(v > bound) {
+                                out.push((base + j) as u32);
+                            }
+                        }
+                    }
+                } else {
+                    for (ci, c) in chunks.iter().enumerate() {
+                        if (c[0] <= bound)
+                            | (c[1] <= bound)
+                            | (c[2] <= bound)
+                            | (c[3] <= bound)
+                            | (c[4] <= bound)
+                            | (c[5] <= bound)
+                            | (c[6] <= bound)
+                            | (c[7] <= bound)
+                        {
+                            let base = ci * 8;
+                            for (j, &v) in c.iter().enumerate() {
+                                if v <= bound {
+                                    out.push((base + j) as u32);
+                                }
+                            }
+                        }
+                    }
+                    let base = chunks.len() * 8;
+                    for (j, &v) in tail.iter().enumerate() {
+                        if v <= bound {
+                            out.push((base + j) as u32);
+                        }
+                    }
+                }
+            }
+            out
+        }
         (KeySlice::String { ends, bytes, start }, BlockKey::String(bound))
             if key.collation == coordinator_types::Collation::Binary =>
         {

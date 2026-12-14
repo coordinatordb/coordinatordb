@@ -5,7 +5,6 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
-use std::rc::Rc;
 use std::sync::Arc;
 
 use coordinator_catalog::{IndexDef, TableDef};
@@ -27,7 +26,6 @@ use crate::columns::PendingCommand;
 use crate::merge::merge_parts;
 use crate::mutate::remove_tmp;
 use crate::observer::{Observer, Point, Work};
-use crate::part::writer::PartWriter;
 use crate::part::{PartName, part_dir};
 use crate::parts::{
     MergeOutcome, NewPart, OutdatedPart, PartEntry, PartSet, PartSets, PartVersion, TableShape,
@@ -76,7 +74,7 @@ pub struct MergeColumnsTable {
     row_deletes: RefCell<Vec<RowLocator>>,
     /** Row-addressed updates staged by the running statement. */
     row_updates: RefCell<Vec<RowUpdate>>,
-    tx: Rc<MergeColumnsTxState>,
+    tx: Arc<MergeColumnsTxState>,
     observer: Option<Arc<dyn Observer>>,
 }
 
@@ -411,7 +409,14 @@ impl MergeColumnsTable {
                         if col.is_virtual_generated() {
                             continue;
                         }
-                        if self.shape.key.columns.contains(&pos) {
+                        let in_partition = self
+                            .shape
+                            .def
+                            .storage
+                            .partition_key
+                            .as_ref()
+                            .is_some_and(|pk| pk.columns.contains(&pos));
+                        if self.shape.key.columns.contains(&pos) || in_partition {
                             patchable = false;
                             break;
                         }
@@ -532,7 +537,8 @@ impl MergeColumnsTable {
             for (base_name, del_rows, patch, touched_cols, touched_granules) in per_part {
                 let lineage_key = (base_name.min_block, base_name.max_block, base_name.level);
                 let Some(cur) = inspect.active.iter().find(|p| {
-                    p.name.min_block == base_name.min_block
+                    p.name.partition == base_name.partition
+                        && p.name.min_block == base_name.min_block
                         && p.name.max_block == base_name.max_block
                         && p.name.level == base_name.level
                         && p.name.mutation >= base_name.mutation
@@ -678,7 +684,7 @@ impl MergeColumnsTable {
         for extra in extra_parts {
             let block_num = next_num;
             next_num += 1;
-            let final_name = PartName::new_block(block_num);
+            let final_name = PartName::new_partition_block(extra.entry.name.partition, block_num);
             let mut entry = extra.entry;
             entry.name = final_name;
             staged.push((extra.tmp_dir, final_name));
@@ -687,7 +693,7 @@ impl MergeColumnsTable {
 
         let repl_parts: Vec<_> = added_entries
             .iter()
-            .map(|e| crate::replication::part_ref(e.name))
+            .map(|e| crate::replication::part_ref(&e.name))
             .collect();
         let replace_range = replaced_names
             .iter()
@@ -772,9 +778,22 @@ impl MergeColumnsTable {
      *
      * Those of [`merge`](MergeColumnsTable::merge) and of loading the table's parts.
      */
-    fn select_and_merge(&self, files: &dyn FileStore, selector: &Selector) -> Result<()> {
+    fn select_and_merge(
+        &self,
+        files: &dyn FileStore,
+        selector: &Selector,
+        partition: Option<&str>,
+    ) -> Result<()> {
         loop {
-            let parts = self.set.active(files)?;
+            let all_parts = self.set.active(files)?;
+            let parts: Vec<Arc<PartEntry>> = match partition {
+                Some(pid) => all_parts
+                    .iter()
+                    .filter(|p| p.name.partition.as_str() == pid)
+                    .cloned()
+                    .collect(),
+                None => all_parts.iter().cloned().collect(),
+            };
             let now = unix_seconds();
             let candidates: Vec<Candidate> = parts
                 .iter()
@@ -783,12 +802,14 @@ impl MergeColumnsTable {
                     age: now.saturating_sub(p.modified),
                 })
                 .collect();
-            // Only parts at one mutation merge.
+            // Only parts in the same partition and at one mutation merge.
             let versions = self.set.current_mutations(&parts);
             let mut runs = Vec::new();
             let mut start = 0;
             for i in 1..parts.len() {
-                if versions[i] != versions[i - 1] {
+                if versions[i] != versions[i - 1]
+                    || parts[i].name.partition != parts[i - 1].name.partition
+                {
                     runs.push(start..i);
                     start = i;
                 }
@@ -915,6 +936,8 @@ impl MergeColumnsTable {
     fn part_info(&self, part: &PartEntry, active: bool, remove_time: u64) -> PartInfo {
         let name = part.name.to_string();
         PartInfo {
+            partition_id: part.name.partition.as_str().to_owned(),
+            partition_value: part.partition.partition_value.to_string(),
             dir: part_dir(self.id(), &name),
             name,
             rows: part.rows,
@@ -1073,7 +1096,10 @@ impl StorageTable for MergeColumnsTable {
             && req.qbit.is_none();
         let mut parts = std::collections::BTreeMap::new();
         for part in snapshot.parts.iter().filter(|part| {
-            part.rows > part.deleted && crate::scan::may_hold(&shape.key, &ranges, part)
+            part.rows > part.deleted
+                && (req.partition_filter.is_empty()
+                    || crate::partition::part_matches_partition_filter(part, req.partition_filter))
+                && crate::scan::may_hold(&shape.key, &ranges, part)
         }) {
             let selected = if snapshot.schema.pending.is_empty()
                 && !source.has_tx_changes(part.name)
@@ -1153,9 +1179,11 @@ impl StorageTable for MergeColumnsTable {
             .collect();
         let source = PartSource::with_overlay(ctx.files(), self.id(), snapshot.overlay.clone());
         let observer = self.observer.as_deref();
-        let parts = snapshot
-            .parts
-            .candidates(self.shape.key.primary_types(), &ranges);
+        let parts = snapshot.parts.candidates_with_partitions(
+            self.shape.key.primary_types(),
+            &ranges,
+            req.partition_filter,
+        );
         if let Some(qbit) = req.qbit {
             return crate::scan::nearest_qbit(
                 source,
@@ -1206,8 +1234,36 @@ impl StorageTable for MergeColumnsTable {
     ) -> Result<Vec<coordinator_storage::IndexPruning>> {
         let files = ctx.files();
         let snapshot = self.snapshot(files)?;
+        let mut out = Vec::new();
+        if !req.partition_filter.is_empty() {
+            let before: u64 = snapshot.parts.iter().map(|part| part.marks).sum();
+            let after: u64 = snapshot
+                .parts
+                .iter()
+                .filter(|part| {
+                    crate::partition::part_matches_partition_filter(part, req.partition_filter)
+                })
+                .map(|part| part.marks)
+                .sum();
+            out.push(coordinator_storage::IndexPruning {
+                name: "partition_key".to_owned(),
+                before,
+                after,
+            });
+        }
         if let Some(probe) = req.vector {
-            let before = snapshot.parts.iter().map(|part| part.marks).sum();
+            let before = snapshot
+                .parts
+                .iter()
+                .filter(|part| {
+                    req.partition_filter.is_empty()
+                        || crate::partition::part_matches_partition_filter(
+                            part,
+                            req.partition_filter,
+                        )
+                })
+                .map(|part| part.marks)
+                .sum();
             let name = snapshot
                 .schema
                 .shape
@@ -1217,21 +1273,35 @@ impl StorageTable for MergeColumnsTable {
                 .find(|index| index.id == probe.index)
                 .map(|index| index.name.clone())
                 .unwrap_or_else(|| "vector_similarity".to_owned());
-            return Ok(vec![coordinator_storage::IndexPruning {
+            out.push(coordinator_storage::IndexPruning {
                 name,
                 before,
                 after: probe.candidates,
-            }]);
+            });
+            return Ok(out);
         }
         if let Some(probe) = req.qbit {
-            return Ok(vec![coordinator_storage::IndexPruning {
+            let before = snapshot
+                .parts
+                .iter()
+                .filter(|part| {
+                    req.partition_filter.is_empty()
+                        || crate::partition::part_matches_partition_filter(
+                            part,
+                            req.partition_filter,
+                        )
+                })
+                .map(|part| part.marks)
+                .sum();
+            out.push(coordinator_storage::IndexPruning {
                 name: format!("QBit.{}", probe.precision),
-                before: snapshot.parts.iter().map(|part| part.marks).sum(),
+                before,
                 after: probe.candidates,
-            }]);
+            });
+            return Ok(out);
         }
         if req.indexes.is_empty() {
-            return Ok(Vec::new());
+            return Ok(out);
         }
         let source = PartSource::with_overlay(files, self.id(), snapshot.overlay.clone());
         let key = &snapshot.schema.shape.key;
@@ -1242,7 +1312,11 @@ impl StorageTable for MergeColumnsTable {
             .map(|r| OwnedRange::of(r, key.primary_len))
             .collect::<Vec<_>>();
         let mut totals = vec![(false, 0, 0); req.indexes.len()];
-        let candidates = snapshot.parts.candidates(key.primary_types(), &ranges);
+        let candidates = snapshot.parts.candidates_with_partitions(
+            key.primary_types(),
+            &ranges,
+            req.partition_filter,
+        );
         for part in candidates
             .iter()
             .filter(|part| crate::scan::may_hold(key, &ranges, part))
@@ -1265,11 +1339,8 @@ impl StorageTable for MergeColumnsTable {
                 totals[at].2 += after;
             })? {}
         }
-        Ok(req
-            .indexes
-            .iter()
-            .zip(totals)
-            .filter_map(|(filter, (applied, before, after))| {
+        out.extend(req.indexes.iter().zip(totals).filter_map(
+            |(filter, (applied, before, after))| {
                 if !applied {
                     return None;
                 }
@@ -1278,8 +1349,9 @@ impl StorageTable for MergeColumnsTable {
                     before,
                     after,
                 })
-            })
-            .collect())
+            },
+        ));
+        Ok(out)
     }
 
     /** Keep candidate and result reads on the same set of immutable parts. */
@@ -1306,7 +1378,11 @@ impl StorageTable for MergeColumnsTable {
             .iter()
             .map(|r| OwnedRange::of(r, key.primary_len))
             .collect();
-        let parts = snapshot.parts.candidate_list(key.primary_types(), &ranges);
+        let parts = snapshot.parts.candidate_list_with_partitions(
+            key.primary_types(),
+            &ranges,
+            req.partition_filter,
+        );
         let source = crate::scan::AddressSnapshot {
             files: ctx.shared_files().clone(),
             table_id: self.id(),
@@ -1358,9 +1434,11 @@ impl StorageTable for MergeColumnsTable {
             .iter()
             .map(|r| OwnedRange::of(r, self.shape.key.primary_len))
             .collect();
-        let parts = snapshot
-            .parts
-            .candidates(self.shape.key.primary_types(), &ranges);
+        let parts = snapshot.parts.candidates_with_partitions(
+            self.shape.key.primary_types(),
+            &ranges,
+            req.partition_filter,
+        );
         if let Some(vector) = req.vector {
             let morsels = VectorMorsels::new(
                 Arc::clone(ctx.shared_files()),
@@ -1412,9 +1490,11 @@ impl StorageTable for MergeColumnsTable {
             .iter()
             .map(|r| OwnedRange::of(r, self.shape.key.primary_len))
             .collect();
-        let parts = snapshot
-            .parts
-            .candidates(self.shape.key.primary_types(), &ranges);
+        let parts = snapshot.parts.candidates_with_partitions(
+            self.shape.key.primary_types(),
+            &ranges,
+            req.partition_filter,
+        );
         if let Some(text) = req.text {
             let morsels = crate::scan::TextMorsels::new(
                 Arc::clone(ctx.shared_files()),
@@ -1493,88 +1573,145 @@ impl StorageTable for MergeColumnsTable {
      * OPTIMIZE TABLE t FINAL    -- one part
      * ```
      */
-    fn optimize(&self, ctx: ReadCtx<'_>, final_: bool) -> Result<()> {
+    fn optimize(&self, ctx: ReadCtx<'_>, partition: Option<&str>, final_: bool) -> Result<()> {
         let files = ctx.files();
         let settings = self.settings.borrow().clone();
         let max_parts = settings.max_merge_parts;
         if !final_ {
             let selector =
                 Selector::aggressive(max_parts, settings.part_limit, settings.max_merge_bytes);
-            return self.select_and_merge(files, &selector);
+            return self.select_and_merge(files, &selector, partition);
         }
         if !self.run_mutations(ctx)? {
             return Ok(());
         }
-        let mut merged = false;
+        // Optimize each target partition independently down to a single merged part.
+        let mut merged_partitions = std::collections::HashSet::new();
         loop {
-            let parts = self.set.active(files)?;
-            match parts.len() {
-                0 => return Ok(()),
-                1 if merged => return Ok(()),
-                1 => {
-                    if self.merge(files, &parts)? == MergeOutcome::Published {
-                        return Ok(());
+            let active = self.set.active(files)?;
+            let mut by_partition: BTreeMap<crate::partition::PartitionId, Vec<Arc<PartEntry>>> =
+                BTreeMap::new();
+            for part in active.iter() {
+                if partition.is_some_and(|pid| part.name.partition.as_str() != pid) {
+                    continue;
+                }
+                by_partition
+                    .entry(part.name.partition)
+                    .or_default()
+                    .push(Arc::clone(part));
+            }
+            if by_partition.is_empty() {
+                return Ok(());
+            }
+            let mut did_work = false;
+            for (pid, parts) in by_partition {
+                match parts.len() {
+                    0 => {}
+                    1 if merged_partitions.contains(&pid) => {}
+                    1 => {
+                        if self.merge(files, &parts)? == MergeOutcome::Published {
+                            merged_partitions.insert(pid);
+                        }
+                        did_work = true;
+                    }
+                    _ => {
+                        for run in parts.chunks(max_parts).filter(|run| run.len() >= 2) {
+                            self.merge(files, run)?;
+                        }
+                        merged_partitions.insert(pid);
+                        did_work = true;
                     }
                 }
-                _ => {
-                    for run in parts.chunks(max_parts).filter(|run| run.len() >= 2) {
-                        self.merge(files, run)?;
-                    }
-                    merged = true;
-                }
+            }
+            if !did_work {
+                return Ok(());
             }
         }
     }
 
-    /** Publish an empty part that covers every active part, without reading their rows. */
-    fn truncate(&self, ctx: ReadCtx<'_>) -> Result<()> {
-        let files = ctx.files();
-        loop {
-            let parts = self.set.active(files)?;
-            if parts.is_empty() {
-                return Ok(());
-            }
-            let name = merged_name(&self.shape.def.name, &parts)?;
-            let tmp_dir = name.tmp_merge(next_tmp());
-            let outcome = (|| {
-                let mut writer = TableWriter::of(&self.shape, self.observer.as_deref());
-                writer.settings = self.settings.borrow().clone();
-                let ttl = self.shape.ttl.get(files, &self.shape.def)?;
-                let disk = files.disk_for_policy(&writer.settings.storage_policy)?;
-                let finished = PartWriter::create(
-                    files,
-                    &part_dir(self.id(), &tmp_dir),
-                    &self.shape.def,
-                    &self.shape.key,
-                    &writer.settings,
-                    &disk,
-                )?
-                .with_ttl(ttl, &self.shape.def)
-                .with_indexes(self.shape.indexes.get(files, &self.shape.def)?)?
-                .finish()?;
-                finished.sync_merged()?;
-                notify(&writer, Point::PartWritten(Work::Merge));
-                self.set.publish_merge(
-                    files,
-                    writer.publish_to(),
-                    NewPart {
-                        tmp_dir: tmp_dir.clone(),
-                        entry: finished.part.entry(name),
-                    },
-                    &parts,
-                )
-            })();
-            match outcome {
-                Ok(MergeOutcome::Published) => return Ok(()),
-                Ok(MergeOutcome::Stale) => {
-                    let _ = files.remove_dir(&part_dir(self.id(), &tmp_dir));
-                }
-                Err(error) => {
-                    let _ = files.remove_dir(&part_dir(self.id(), &tmp_dir));
-                    return Err(error);
-                }
-            }
+    fn format_partition_id(&self, values: &[Value]) -> Result<String> {
+        let types = self
+            .shape
+            .def
+            .storage
+            .partition_key
+            .as_ref()
+            .map(|k| k.data_types.as_slice())
+            .unwrap_or(&[]);
+        if values.is_empty() && types.is_empty() {
+            return Ok(crate::partition::ALL_PARTITION_ID.to_owned());
         }
+        Ok(crate::partition::format_partition_id(values, types)
+            .as_str()
+            .to_owned())
+    }
+
+    fn drop_partition(&self, ctx: ReadCtx<'_>, partition_id: &str) -> Result<()> {
+        let sync_dir = self.settings.borrow().sync_on_rename;
+        self.set
+            .drop_partition(ctx.files(), partition_id, sync_dir)?;
+        *self.snapshot.borrow_mut() = None;
+        Ok(())
+    }
+
+    fn detach_partition(&self, ctx: ReadCtx<'_>, partition_id: &str) -> Result<()> {
+        let sync_dir = self.settings.borrow().sync_on_rename;
+        self.set
+            .detach_partition(ctx.files(), partition_id, sync_dir)?;
+        *self.snapshot.borrow_mut() = None;
+        Ok(())
+    }
+
+    fn attach_partition(&self, ctx: ReadCtx<'_>, partition_id: &str) -> Result<()> {
+        let writer = self.writer();
+        self.set.attach_from_detached(
+            ctx.files(),
+            writer.publish_to(),
+            &self.shape.key,
+            Some(partition_id),
+            None,
+        )?;
+        *self.snapshot.borrow_mut() = None;
+        Ok(())
+    }
+
+    fn attach_part(&self, ctx: ReadCtx<'_>, part_name: &str) -> Result<()> {
+        let writer = self.writer();
+        self.set.attach_from_detached(
+            ctx.files(),
+            writer.publish_to(),
+            &self.shape.key,
+            None,
+            Some(part_name),
+        )?;
+        *self.snapshot.borrow_mut() = None;
+        Ok(())
+    }
+
+    fn move_partition(
+        &self,
+        ctx: ReadCtx<'_>,
+        partition_id: &str,
+        destination: &coordinator_sql::PartitionMoveTarget,
+    ) -> Result<()> {
+        let disk = match destination {
+            coordinator_sql::PartitionMoveTarget::Disk(disk) => disk.clone(),
+            coordinator_sql::PartitionMoveTarget::Volume(volume) => {
+                ctx.files().disk_for_volume(volume)?
+            }
+        };
+        self.set
+            .move_partition_to_disk(ctx.files(), partition_id, &disk)?;
+        *self.snapshot.borrow_mut() = None;
+        Ok(())
+    }
+
+    /** Crash-safely remove every active part across all partitions without reading their rows. */
+    fn truncate(&self, ctx: ReadCtx<'_>) -> Result<()> {
+        let sync_dir = self.settings.borrow().sync_on_rename;
+        self.set.drop_all_parts(ctx.files(), sync_dir)?;
+        *self.snapshot.borrow_mut() = None;
+        Ok(())
     }
 
     /**
@@ -1811,9 +1948,11 @@ impl StorageTable for MergeColumnsTable {
         let source = PartSource::with_overlay(files, self.id(), snapshot.overlay.clone());
         let mut rows = 0u64;
         let mut bytes = 0u64;
-        let candidates = snapshot
-            .parts
-            .candidates(shape.key.primary_types(), &ranges);
+        let candidates = snapshot.parts.candidates_with_partitions(
+            shape.key.primary_types(),
+            &ranges,
+            req.partition_filter,
+        );
         for part in candidates
             .iter()
             .filter(|part| crate::scan::may_hold(&shape.key, &ranges, part))
@@ -1891,7 +2030,7 @@ impl StorageTable for MergeColumnsTable {
         let mut total_granules = 0u64;
         for part in snapshot
             .parts
-            .candidates(shape.key.primary_types(), &ranges)
+            .candidates_with_partitions(shape.key.primary_types(), &ranges, req.partition_filter)
             .iter()
         {
             if part.rows == part.deleted || !crate::scan::may_hold(&shape.key, &ranges, part) {

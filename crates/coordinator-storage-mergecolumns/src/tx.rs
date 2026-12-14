@@ -5,9 +5,8 @@
  * First-Committer-Wins conflict detection, and crash-safe two-phase commit.
  */
 
-use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use coordinator_catalog::{ColumnChange, ColumnCommandsPlan, TableDef};
 use coordinator_files::{FileStore, TxCommitLog};
@@ -133,8 +132,9 @@ struct TxTableState {
 }
 
 impl TxTableState {
-    fn synthetic_name(id: u64) -> PartName {
+    fn synthetic_name(partition: crate::partition::PartitionId, id: u64) -> PartName {
         PartName {
+            partition,
             min_block: 0,
             max_block: 0,
             level: 0,
@@ -316,16 +316,22 @@ struct ActiveMergeColumnsTx {
 /** Per-connection holder stored in `EngineState::get::<MergeColumnsTxState>()`. */
 #[derive(Default)]
 pub(crate) struct MergeColumnsTxState {
-    active: RefCell<Option<ActiveMergeColumnsTx>>,
+    active: Mutex<Option<ActiveMergeColumnsTx>>,
+}
+
+impl MergeColumnsTxState {
+    fn lock_active(&self) -> MutexGuard<'_, Option<ActiveMergeColumnsTx>> {
+        self.active.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl MergeColumnsTxState {
     pub(crate) fn is_active(&self) -> bool {
-        self.active.borrow().is_some()
+        self.lock_active().is_some()
     }
 
     pub(crate) fn begin(&self, _tx_id: u64, snapshot_lsn: u64) {
-        *self.active.borrow_mut() = Some(ActiveMergeColumnsTx {
+        *self.lock_active() = Some(ActiveMergeColumnsTx {
             snapshot_lsn,
             tables: HashMap::new(),
             savepoints: Vec::new(),
@@ -370,7 +376,7 @@ impl MergeColumnsTxState {
     }
 
     pub(crate) fn tx_created_table(&self, files: &dyn FileStore, table: &TableDef) -> Result<()> {
-        let mut borrow = self.active.borrow_mut();
+        let mut borrow = self.lock_active();
         let Some(tx) = borrow.as_mut() else {
             return Ok(());
         };
@@ -405,7 +411,7 @@ impl MergeColumnsTxState {
     }
 
     pub(crate) fn tx_dropped_table(&self, files: &dyn FileStore, table_id: u128) {
-        let mut borrow = self.active.borrow_mut();
+        let mut borrow = self.lock_active();
         let Some(tx) = borrow.as_mut() else {
             return;
         };
@@ -436,7 +442,7 @@ impl MergeColumnsTxState {
         before: &TableDef,
         plan: &ColumnCommandsPlan,
     ) -> Result<()> {
-        let mut borrow = self.active.borrow_mut();
+        let mut borrow = self.lock_active();
         let Some(tx) = borrow.as_mut() else {
             return Ok(());
         };
@@ -471,7 +477,7 @@ impl MergeColumnsTxState {
         shape: &Arc<TableShape>,
         set: &Arc<PartSet>,
     ) -> Result<Option<TxReadView>> {
-        let mut borrow = self.active.borrow_mut();
+        let mut borrow = self.lock_active();
         let Some(tx) = borrow.as_mut() else {
             return Ok(None);
         };
@@ -490,7 +496,7 @@ impl MergeColumnsTxState {
         if new_parts.is_empty() {
             return Ok(());
         }
-        let mut borrow = self.active.borrow_mut();
+        let mut borrow = self.lock_active();
         let Some(tx) = borrow.as_mut() else {
             return Err(Error::internal(
                 "stage_insert_parts called outside a transaction",
@@ -502,7 +508,7 @@ impl MergeColumnsTxState {
             let id = next_tmp();
             let dir = part_dir(table_id, &new_part.tmp_dir);
             let meta = Arc::new(PartMeta::read(files, &dir)?);
-            let synth_name = TxTableState::synthetic_name(id);
+            let synth_name = TxTableState::synthetic_name(new_part.entry.name.partition, id);
             let mut entry = new_part.entry;
             entry.name = synth_name;
             table.staged_parts.push(StagedPart {
@@ -525,7 +531,7 @@ impl MergeColumnsTxState {
         set: &Arc<PartSet>,
         program: &DataProgram,
     ) -> Result<u64> {
-        let mut borrow = self.active.borrow_mut();
+        let mut borrow = self.lock_active();
         let Some(tx) = borrow.as_mut() else {
             return Err(Error::internal(
                 "stage_data_mutation called outside a transaction",
@@ -603,7 +609,7 @@ impl MergeColumnsTxState {
             let id = next_tmp();
             let dir = part_dir(table_id, &new_part.tmp_dir);
             let meta = Arc::new(PartMeta::read(files, &dir)?);
-            let synth_name = TxTableState::synthetic_name(id);
+            let synth_name = TxTableState::synthetic_name(new_part.entry.name.partition, id);
             let mut entry = new_part.entry;
             entry.name = synth_name;
             table.staged_parts.push(StagedPart {
@@ -632,7 +638,7 @@ impl MergeColumnsTxState {
         if per_part.is_empty() && extra_parts.is_empty() {
             return Ok(());
         }
-        let mut borrow = self.active.borrow_mut();
+        let mut borrow = self.lock_active();
         let Some(tx) = borrow.as_mut() else {
             return Err(Error::internal(
                 "stage_row_deltas called outside a transaction",
@@ -647,7 +653,7 @@ impl MergeColumnsTxState {
             let id = next_tmp();
             let dir = part_dir(table_id, &new_part.tmp_dir);
             let meta = Arc::new(PartMeta::read(files, &dir)?);
-            let synth_name = TxTableState::synthetic_name(id);
+            let synth_name = TxTableState::synthetic_name(new_part.entry.name.partition, id);
             let mut entry = new_part.entry;
             entry.name = synth_name;
             prepared_parts.push(StagedPart {
@@ -694,7 +700,7 @@ impl MergeColumnsTxState {
         shape: &Arc<TableShape>,
         set: &Arc<PartSet>,
     ) -> Result<()> {
-        let mut borrow = self.active.borrow_mut();
+        let mut borrow = self.lock_active();
         let Some(tx) = borrow.as_mut() else {
             return Err(Error::internal(
                 "stage_truncate called outside a transaction",
@@ -724,7 +730,7 @@ impl MergeColumnsTxState {
 
     /** Capture a savepoint across all MergeColumns tables touched so far. */
     pub(crate) fn savepoint(&self, name: &str) {
-        let mut borrow = self.active.borrow_mut();
+        let mut borrow = self.lock_active();
         let Some(tx) = borrow.as_mut() else {
             return;
         };
@@ -757,7 +763,7 @@ impl MergeColumnsTxState {
 
     /** Rewind all MergeColumns tables to savepoint `name`, deleting newly staged temp dirs. */
     pub(crate) fn rollback_to(&self, files: &dyn FileStore, name: &str) {
-        let mut borrow = self.active.borrow_mut();
+        let mut borrow = self.lock_active();
         let Some(tx) = borrow.as_mut() else {
             return;
         };
@@ -815,7 +821,7 @@ impl MergeColumnsTxState {
 
     /** Release savepoint `name` and any nested savepoints. */
     pub(crate) fn release_savepoint(&self, name: &str) {
-        let mut borrow = self.active.borrow_mut();
+        let mut borrow = self.lock_active();
         let Some(tx) = borrow.as_mut() else {
             return;
         };
@@ -829,14 +835,13 @@ impl MergeColumnsTxState {
     }
 
     pub(crate) fn has_changes(&self) -> bool {
-        self.active
-            .borrow()
+        self.lock_active()
             .as_ref()
             .is_some_and(|tx| tx.tables.values().any(|t| t.dirty && !t.dropped))
     }
 
     pub(crate) fn modified_tables(&self) -> Vec<u128> {
-        let borrow = self.active.borrow();
+        let borrow = self.lock_active();
         let Some(tx) = borrow.as_ref() else {
             return Vec::new();
         };
@@ -849,7 +854,7 @@ impl MergeColumnsTxState {
 
     /** Abort the active transaction: delete all staged temp part dirs and release all merge pins. */
     pub(crate) fn abort(&self, files: &dyn FileStore) {
-        let Some(mut tx) = self.active.borrow_mut().take() else {
+        let Some(mut tx) = self.lock_active().take() else {
             return;
         };
         for (table_id, mut table) in tx.tables.drain() {
@@ -874,8 +879,9 @@ impl MergeColumnsTxState {
         tx_id: u64,
         _multi_engine: bool,
         sync: bool,
+        lock_timeout: Option<std::time::Duration>,
     ) -> Result<Option<Box<dyn PreparedEngineTx>>> {
-        let mut borrow = self.active.borrow_mut();
+        let mut borrow = self.lock_active();
         let Some(tx) = borrow.as_mut() else {
             return Ok(None);
         };
@@ -907,12 +913,29 @@ impl MergeColumnsTxState {
 
         for &table_id in &dirty_ids {
             let table = tx.tables.get(&table_id).expect("collected above");
-            commit_guards.push(table.set.commit());
+            let guard = match lock_timeout {
+                Some(timeout) => match table.set.commit_timeout(timeout) {
+                    Some(g) => g,
+                    None => {
+                        cleanup_temp_dirs(files, &temp_dirs_created);
+                        return Err(Error::new(
+                            ErrorCode::TransactionConflict,
+                            format!(
+                                "Timed out acquiring commit lock on table {} during transaction prepare",
+                                table.table_name
+                            ),
+                        ));
+                    }
+                },
+                None => table.set.commit(),
+            };
+            commit_guards.push(guard);
 
             // 1. Validate live table state and detect conflicts under `PartSet::commit()`.
             let mut mutated_base_specs: Vec<MutatedBaseSpec> = Vec::new();
             let mut truncate_replaced: Vec<PartName> = Vec::new();
-            let mut truncate_cover_name: Option<PartName> = None;
+            let mut truncate_cover_names: Vec<(PartName, crate::partition::PartPartitionMeta)> =
+                Vec::new();
 
             let validate_res = table.set.inspect_for_tx_commit(files, |inspect| {
                 if inspect.gone && !table.is_created {
@@ -948,16 +971,36 @@ impl MergeColumnsTxState {
                     }
                     if !inspect.active.is_empty() {
                         truncate_replaced = inspect.active.iter().map(|p| p.name).collect();
-                        let min_b = truncate_replaced.iter().map(|p| p.min_block).min().unwrap();
-                        let max_b = truncate_replaced.iter().map(|p| p.max_block).max().unwrap();
-                        let max_l = truncate_replaced.iter().map(|p| p.level).max().unwrap();
-                        let max_m = truncate_replaced.iter().map(|p| p.mutation).max().unwrap();
-                        truncate_cover_name = Some(PartName {
-                            min_block: min_b,
-                            max_block: max_b,
-                            level: max_l + 1,
-                            mutation: max_m,
-                        });
+                        let mut per_part: std::collections::BTreeMap<
+                            crate::partition::PartitionId,
+                            (Vec<PartName>, Option<crate::partition::PartPartitionMeta>),
+                        > = std::collections::BTreeMap::new();
+                        for entry in inspect.active.iter() {
+                            let slot = per_part.entry(entry.name.partition).or_default();
+                            slot.0.push(entry.name);
+                            if slot.1.is_none() && !entry.partition.partition_values.is_empty() {
+                                let mut meta = entry.partition.clone();
+                                meta.col_minmax =
+                                    vec![(None, None); meta.col_minmax_types.len()].into();
+                                slot.1 = Some(meta);
+                            }
+                        }
+                        for (partition, (names, meta)) in per_part {
+                            let min_b = names.iter().map(|p| p.min_block).min().unwrap();
+                            let max_b = names.iter().map(|p| p.max_block).max().unwrap();
+                            let max_l = names.iter().map(|p| p.level).max().unwrap();
+                            let max_m = names.iter().map(|p| p.mutation).max().unwrap();
+                            truncate_cover_names.push((
+                                PartName {
+                                    partition,
+                                    min_block: min_b,
+                                    max_block: max_b,
+                                    level: max_l + 1,
+                                    mutation: max_m,
+                                },
+                                meta.unwrap_or_default(),
+                            ));
+                        }
                     }
                 }
 
@@ -976,7 +1019,8 @@ impl MergeColumnsTxState {
                     }
                     for base_name in touched_base {
                         let Some(cur) = inspect.active.iter().find(|p| {
-                            p.name.min_block <= base_name.min_block
+                            p.name.partition == base_name.partition
+                                && p.name.min_block <= base_name.min_block
                                 && p.name.max_block >= base_name.max_block
                         }) else {
                             return Err(Error::new(
@@ -1102,29 +1146,32 @@ impl MergeColumnsTxState {
             let mut lineage_events: Vec<((u64, u64, u32), LineageEvent)> = Vec::new();
             let mut repl_parts: Vec<coordinator_replication::PartRef> = Vec::new();
 
-            // 2a. Empty covering part for TRUNCATE.
-            if let Some(cover_name) = truncate_cover_name {
-                let tmp_dir = format!("tmp_tx_trunc_{tx_id}_{}", next_tmp());
-                let entry = match write_empty_covering_part(
-                    files,
-                    &table.shape,
-                    &tmp_dir,
-                    cover_name,
-                    sync,
-                ) {
-                    Ok(e) => e,
-                    Err(err) => {
-                        cleanup_temp_dirs(files, &temp_dirs_created);
-                        return Err(err);
-                    }
-                };
-                temp_dirs_created.push((table_id, tmp_dir.clone()));
-                all_commit_parts.push(TxCommitPart {
-                    table_id,
-                    tmp_dir,
-                    final_name: cover_name,
-                });
-                added_entries.push(entry);
+            // 2a. Empty covering part per partition for TRUNCATE.
+            if !truncate_cover_names.is_empty() {
+                for (cover_name, cover_partition) in truncate_cover_names {
+                    let tmp_dir = format!("tmp_tx_trunc_{tx_id}_{}", next_tmp());
+                    let entry = match write_empty_covering_part(
+                        files,
+                        &table.shape,
+                        &tmp_dir,
+                        cover_name,
+                        cover_partition,
+                        sync,
+                    ) {
+                        Ok(e) => e,
+                        Err(err) => {
+                            cleanup_temp_dirs(files, &temp_dirs_created);
+                            return Err(err);
+                        }
+                    };
+                    temp_dirs_created.push((table_id, tmp_dir.clone()));
+                    all_commit_parts.push(TxCommitPart {
+                        table_id,
+                        tmp_dir,
+                        final_name: cover_name,
+                    });
+                    added_entries.push(entry);
+                }
                 replaced_names.extend(truncate_replaced);
             }
 
@@ -1180,14 +1227,15 @@ impl MergeColumnsTxState {
                         modified_rows: my_rows,
                     },
                 ));
-                repl_parts.push(crate::replication::part_ref(final_name));
+                repl_parts.push(crate::replication::part_ref(&final_name));
             }
 
             // 2c. Finalize active staged insert parts (materializing masks/patches if updated inside same tx).
             for staged in active_staged {
                 let block_num = next_num;
                 next_num += 1;
-                let final_name = PartName::new_block(block_num);
+                let final_name =
+                    PartName::new_partition_block(staged.entry.name.partition, block_num);
                 let tx_mask = table.staged_masks.get(&staged.entry.name);
                 let tx_patch = table.staged_patches.get(&staged.entry.name);
 
@@ -1235,7 +1283,7 @@ impl MergeColumnsTxState {
                     final_name,
                 });
                 added_entries.push(entry);
-                repl_parts.push(crate::replication::part_ref(final_name));
+                repl_parts.push(crate::replication::part_ref(&final_name));
             }
 
             let new_shape = (!table.staged_alters.is_empty() || table.is_created)

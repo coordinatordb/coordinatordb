@@ -1888,3 +1888,362 @@ fn distributed_streaming_exceeds_single_frame_limit_and_handles_replica_fallback
         "42\tfrom_replica\trep_tag"
     );
 }
+
+fn symmetric_cluster_xml(
+    self_id: &str,
+    self_secret: &str,
+    peers: &[(&str, u16, &str)],
+    compression: &str,
+    shuffle_buffer_bytes: u64,
+) -> String {
+    let mut nodes = String::new();
+    for (id, port, secret) in peers {
+        nodes.push_str(&format!(
+            "<node><id>{id}</id><address>127.0.0.1:{port}</address><secret>{secret}</secret></node>\n"
+        ));
+    }
+    format!(
+        "<cluster>\n\
+           <self><id>{self_id}</id><secret>{self_secret}</secret></self>\n\
+           <nodes>\n{nodes}</nodes>\n\
+           <defaults>\n\
+             <timeout_ms>10000</timeout_ms>\n\
+             <health_interval_ms>500</health_interval_ms>\n\
+             <max_disk_usage_percent>99</max_disk_usage_percent>\n\
+             <on_node_error>fail</on_node_error>\n\
+             <compression>{compression}</compression>\n\
+             <shuffle_buffer_bytes>{shuffle_buffer_bytes}</shuffle_buffer_bytes>\n\
+             <shuffle_timeout_ms>15000</shuffle_timeout_ms>\n\
+           </defaults>\n\
+         </cluster>"
+    )
+}
+
+#[test]
+fn distributed_shuffle_join_and_group_by_match_coordinator_across_3_shards() {
+    let p1 = pick_free_port();
+    let p2 = pick_free_port();
+    let p3 = pick_free_port();
+
+    let n1 = NodeProcess::start(
+        temp_directory("shf_s1"),
+        p1,
+        false,
+        &symmetric_cluster_xml(
+            "shf-1",
+            "sec-1",
+            &[("shf-2", p2, "sec-2"), ("shf-3", p3, "sec-3")],
+            "lz4",
+            65_536,
+        ),
+    );
+    let n2 = NodeProcess::start(
+        temp_directory("shf_s2"),
+        p2,
+        false,
+        &symmetric_cluster_xml(
+            "shf-2",
+            "sec-2",
+            &[("shf-1", p1, "sec-1"), ("shf-3", p3, "sec-3")],
+            "lz4",
+            65_536,
+        ),
+    );
+    let n3 = NodeProcess::start(
+        temp_directory("shf_s3"),
+        p3,
+        false,
+        &symmetric_cluster_xml(
+            "shf-3",
+            "sec-3",
+            &[("shf-1", p1, "sec-1"), ("shf-2", p2, "sec-2")],
+            "lz4",
+            65_536,
+        ),
+    );
+
+    // Wait briefly for initial health probes to settle across the 3-node mesh.
+    thread::sleep(Duration::from_millis(600));
+
+    // Mixed key widths (Nullable(UInt32) vs Nullable(UInt64)) + NULL keys across all 3 shards.
+    n1.query_ok(
+        "CREATE TABLE orders (order_id UInt64, user_id Nullable(UInt32), amount Int64) ENGINE = MergeColumns ORDER BY order_id",
+    );
+    n1.query_ok(
+        "CREATE TABLE users (id Nullable(UInt64), country String) ENGINE = MergeColumns ORDER BY country",
+    );
+
+    // Seed rows directly across all 3 shards so matching keys live on different nodes.
+    n1.query_ok("INSERT INTO orders VALUES (1, 10, 100), (2, 20, 200), (3, NULL, 50)");
+    n2.query_ok("INSERT INTO orders VALUES (4, 10, 150), (5, 30, 300), (6, 99, 75)");
+    n3.query_ok("INSERT INTO orders VALUES (7, 20, 250), (8, 40, 400), (9, NULL, 25)");
+
+    n1.query_ok("INSERT INTO users VALUES (20, 'DE'), (NULL, 'NONE')");
+    n2.query_ok("INSERT INTO users VALUES (10, 'US'), (40, 'JP')");
+    n3.query_ok("INSERT INTO users VALUES (30, 'FR'), (50, 'BR')");
+
+    let join_queries = [
+        "SELECT o.order_id, u.country, o.amount FROM orders o INNER JOIN users u ON o.user_id = u.id ORDER BY o.order_id",
+        "SELECT o.order_id, u.country, o.amount FROM orders o LEFT JOIN users u ON o.user_id = u.id WHERE o.amount >= 50 ORDER BY o.order_id",
+        "SELECT o.order_id, u.country FROM orders o RIGHT JOIN users u ON o.user_id = u.id ORDER BY u.country, o.order_id",
+        "SELECT o.order_id, u.country FROM orders o FULL OUTER JOIN users u ON o.user_id = u.id ORDER BY o.order_id, u.country",
+        "SELECT o.order_id FROM orders o SEMI JOIN users u ON o.user_id = u.id ORDER BY o.order_id",
+        "SELECT o.order_id FROM orders o ANTI JOIN users u ON o.user_id = u.id ORDER BY o.order_id",
+        "SELECT u.id, count(DISTINCT o.order_id), sum(o.amount) FROM orders o INNER JOIN users u ON o.user_id = u.id GROUP BY u.id ORDER BY u.id",
+    ];
+
+    for sql in join_queries {
+        let baseline = n1.query_ok(&format!(
+            "{sql} SETTINGS distributed_join_mode = 'coordinator'"
+        ));
+        let shuffled = n1.query_ok(&format!("{sql} SETTINGS distributed_join_mode = 'shuffle'"));
+        assert_eq!(shuffled, baseline, "shuffle mismatch for: {sql}");
+
+        let broadcast = n1.query_ok(&format!(
+            "{sql} SETTINGS distributed_join_mode = 'broadcast', cluster_compression = 'zstd'"
+        ));
+        assert_eq!(broadcast, baseline, "broadcast mismatch for: {sql}");
+    }
+
+    // Complex GROUP BY, HAVING, COUNT(DISTINCT), DISTINCT, and DISTINCT ON via Shuffle GROUP BY.
+    n1.query_ok(
+        "CREATE TABLE events (user_id Nullable(UInt64), item_id UInt64, v Int64) ENGINE = MergeColumns ORDER BY item_id",
+    );
+    n1.query_ok("INSERT INTO events VALUES (1, 100, 10), (1, 101, 20), (2, 200, 5), (NULL, 1, 7)");
+    n2.query_ok("INSERT INTO events VALUES (1, 101, 30), (2, 201, 15), (3, 300, 40), (NULL, 2, 8)");
+    n3.query_ok("INSERT INTO events VALUES (2, 202, 25), (3, 300, 60), (4, 400, 90), (NULL, 1, 9)");
+
+    let group_queries = [
+        "SELECT user_id, count(DISTINCT item_id) AS uniq, sum(v) AS total FROM events GROUP BY user_id HAVING count(DISTINCT item_id) >= 2 ORDER BY user_id",
+        "SELECT user_id, count(DISTINCT item_id) AS uniq FROM events GROUP BY user_id ORDER BY uniq DESC, user_id ASC LIMIT 3 OFFSET 1",
+        "SELECT DISTINCT user_id FROM events ORDER BY user_id",
+        "SELECT DISTINCT ON (user_id) user_id, item_id FROM events ORDER BY user_id, item_id DESC",
+    ];
+
+    for sql in group_queries {
+        let baseline = n1.query_ok(&format!(
+            "{sql} SETTINGS distributed_group_by_mode = 'coordinator'"
+        ));
+        let shuffled = n1.query_ok(&format!(
+            "{sql} SETTINGS distributed_group_by_mode = 'shuffle'"
+        ));
+        assert_eq!(shuffled, baseline, "shuffle group by mismatch for: {sql}");
+    }
+
+    // Phase 4 MPP Shuffle operators: WINDOW + QUALIFY, LIMIT BY, GROUPING SETS, and
+    // compound set operations (UNION DISTINCT, INTERSECT, EXCEPT) verified against coordinator baseline.
+    let phase4_queries = [
+        "SELECT user_id, item_id, row_number() OVER (PARTITION BY user_id ORDER BY v DESC, item_id ASC) AS rn \
+         FROM events QUALIFY rn <= 2 ORDER BY user_id, rn",
+        "SELECT user_id, item_id, sum(v) OVER (PARTITION BY user_id) AS user_sum \
+         FROM events ORDER BY user_id, item_id, user_sum",
+        "SELECT user_id, item_id, v FROM events ORDER BY user_id, v DESC, item_id ASC LIMIT 2 BY user_id",
+        "SELECT user_id, item_id, count() AS c, grouping(user_id, item_id) AS g \
+         FROM events GROUP BY GROUPING SETS ((user_id, item_id), (user_id)) ORDER BY user_id, item_id, g",
+        "SELECT user_id, item_id, sum(v) AS s FROM events GROUP BY user_id, ROLLUP(item_id) ORDER BY user_id, item_id",
+    ];
+    for sql in phase4_queries {
+        let baseline = n1.query_ok(&format!(
+            "{sql} SETTINGS distributed_group_by_mode = 'coordinator'"
+        ));
+        let shuffled = n1.query_ok(&format!(
+            "{sql} SETTINGS distributed_group_by_mode = 'shuffle'"
+        ));
+        assert_eq!(shuffled, baseline, "phase 4 shuffle mismatch for: {sql}");
+    }
+
+    // Two-table set operations via ShuffleSetOpPlan (mixed integer widths + NULLs).
+    n1.query_ok(
+        "CREATE TABLE set_left (id Nullable(UInt32), tag String) ENGINE = MergeColumns ORDER BY tag",
+    );
+    n1.query_ok(
+        "CREATE TABLE set_right (id Nullable(UInt64), tag String) ENGINE = MergeColumns ORDER BY tag",
+    );
+    n1.query_ok("INSERT INTO set_left VALUES (1, 'a'), (2, 'b'), (2, 'b'), (NULL, 'n')");
+    n2.query_ok("INSERT INTO set_left VALUES (3, 'c'), (4, 'd')");
+    n2.query_ok("INSERT INTO set_right VALUES (2, 'b'), (NULL, 'n')");
+    n3.query_ok("INSERT INTO set_right VALUES (4, 'd'), (5, 'e')");
+
+    for op in [
+        "UNION DISTINCT",
+        "INTERSECT",
+        "INTERSECT ALL",
+        "EXCEPT",
+        "EXCEPT ALL",
+    ] {
+        let inner = format!("SELECT id, tag FROM set_left {op} SELECT id, tag FROM set_right");
+        let baseline = n1.query_ok(&format!(
+            "{inner} SETTINGS distributed_group_by_mode = 'coordinator'"
+        ));
+        let shuffled = n1.query_ok(&format!(
+            "{inner} SETTINGS distributed_group_by_mode = 'shuffle'"
+        ));
+        let mut base_lines: Vec<&str> = baseline.lines().collect();
+        let mut shuf_lines: Vec<&str> = shuffled.lines().collect();
+        base_lines.sort_unstable();
+        shuf_lines.sort_unstable();
+        assert_eq!(shuf_lines, base_lines, "shuffle set-op mismatch for {op}");
+    }
+
+    // Streaming INSERT ... SELECT and CTAS without coordinator full-result buffering.
+    n1.query_ok(
+        "CREATE TABLE events_copy (user_id Nullable(UInt64), item_id UInt64, v Int64) ENGINE = MergeColumns ORDER BY item_id",
+    );
+    n1.query_ok("INSERT INTO events_copy SELECT user_id, item_id, v FROM events");
+    assert_eq!(
+        n1.query_ok("SELECT count(), sum(v) FROM events_copy"),
+        n1.query_ok("SELECT count(), sum(v) FROM events")
+    );
+    // Empty streaming INSERT ... SELECT must succeed cleanly with zero rows added.
+    n1.query_ok("INSERT INTO events_copy SELECT user_id, item_id, v FROM events WHERE 1 = 0");
+    assert_eq!(
+        n1.query_ok("SELECT count() FROM events_copy"),
+        n1.query_ok("SELECT count() FROM events")
+    );
+
+    n1.query_ok("CREATE TABLE events_ctas ENGINE = MergeColumns ORDER BY item_id AS SELECT user_id, item_id, v FROM events");
+    assert_eq!(
+        n1.query_ok("SELECT count(), sum(v) FROM events_ctas"),
+        n1.query_ok("SELECT count(), sum(v) FROM events")
+    );
+}
+
+#[test]
+fn distributed_multi_stage_dag_complex_queries_match_coordinator_across_3_shards() {
+    let p1 = pick_free_port();
+    let p2 = pick_free_port();
+    let p3 = pick_free_port();
+
+    // Small 4 KiB shuffle buffer forces RAII spill-to-disk across multi-wave DAG exchanges.
+    let n1 = NodeProcess::start(
+        temp_directory("dag_s1"),
+        p1,
+        false,
+        &symmetric_cluster_xml(
+            "dag-1",
+            "dsec-1",
+            &[("dag-2", p2, "dsec-2"), ("dag-3", p3, "dsec-3")],
+            "lz4",
+            4_096,
+        ),
+    );
+    let n2 = NodeProcess::start(
+        temp_directory("dag_s2"),
+        p2,
+        false,
+        &symmetric_cluster_xml(
+            "dag-2",
+            "dsec-2",
+            &[("dag-1", p1, "dsec-1"), ("dag-3", p3, "dsec-3")],
+            "lz4",
+            4_096,
+        ),
+    );
+    let n3 = NodeProcess::start(
+        temp_directory("dag_s3"),
+        p3,
+        false,
+        &symmetric_cluster_xml(
+            "dag-3",
+            "dsec-3",
+            &[("dag-1", p1, "dsec-1"), ("dag-2", p2, "dsec-2")],
+            "lz4",
+            4_096,
+        ),
+    );
+
+    thread::sleep(Duration::from_millis(600));
+
+    n1.query_ok(
+        "CREATE TABLE dag_orders (order_id UInt64, user_id UInt64, prod_id UInt64, amount Int64) ENGINE = MergeColumns ORDER BY order_id",
+    );
+    n1.query_ok(
+        "CREATE TABLE dag_users (id UInt64, country String, tier UInt8) ENGINE = MergeColumns ORDER BY id",
+    );
+    n1.query_ok(
+        "CREATE TABLE dag_products (id UInt64, category String) ENGINE = MergeColumns ORDER BY id",
+    );
+    n1.query_ok(
+        "CREATE VIEW dag_order_view AS \
+         SELECT o.order_id, u.country, p.category, o.amount \
+         FROM dag_orders o \
+         INNER JOIN dag_users u ON o.user_id = u.id \
+         INNER JOIN dag_products p ON o.prod_id = p.id",
+    );
+
+    n1.query_ok(
+        "INSERT INTO dag_orders VALUES (1, 10, 100, 50), (2, 20, 101, 120), (3, 30, 100, 80)",
+    );
+    n2.query_ok(
+        "INSERT INTO dag_orders VALUES (4, 10, 101, 200), (5, 20, 102, 70), (6, 40, 100, 30)",
+    );
+    n3.query_ok(
+        "INSERT INTO dag_orders VALUES (7, 30, 102, 150), (8, 10, 100, 90), (9, 40, 101, 60)",
+    );
+
+    n1.query_ok("INSERT INTO dag_users VALUES (10, 'US', 1), (40, 'DE', 2)");
+    n2.query_ok("INSERT INTO dag_users VALUES (20, 'US', 1)");
+    n3.query_ok("INSERT INTO dag_users VALUES (30, 'JP', 2)");
+
+    n1.query_ok("INSERT INTO dag_products VALUES (100, 'books')");
+    n2.query_ok("INSERT INTO dag_products VALUES (101, 'games')");
+    n3.query_ok("INSERT INTO dag_products VALUES (102, 'music')");
+
+    // Verify distributed EXPLAIN shows the real multi-stage DAG rather than a single-node plan.
+    let explain = n1.query_ok(
+        "EXPLAIN SELECT u.country, p.category, count(), sum(o.amount) \
+         FROM dag_orders o \
+         INNER JOIN dag_users u ON o.user_id = u.id \
+         INNER JOIN dag_products p ON o.prod_id = p.id \
+         GROUP BY u.country, p.category",
+    );
+    assert!(
+        explain.contains("Distributed DAG"),
+        "expected distributed DAG EXPLAIN, got:\n{explain}"
+    );
+
+    let dag_queries = [
+        // 3-way JOIN + two-phase Partial/Final GROUP BY + HAVING + ORDER BY + LIMIT.
+        "SELECT u.country, p.category, count() AS c, sum(o.amount) AS total, avg(o.amount) AS avg_amt \
+         FROM dag_orders o \
+         INNER JOIN dag_users u ON o.user_id = u.id \
+         INNER JOIN dag_products p ON o.prod_id = p.id \
+         GROUP BY u.country, p.category \
+         HAVING sum(o.amount) >= 100 \
+         ORDER BY total DESC, u.country ASC, p.category ASC LIMIT 4",
+        // VIEW over 3-way JOIN.
+        "SELECT country, count(), sum(amount) FROM dag_order_view GROUP BY country ORDER BY country",
+        // Multi-ref materialized CTE (fan-out from a single upstream DAG stage).
+        "WITH user_totals AS (SELECT user_id, sum(amount) AS total FROM dag_orders GROUP BY user_id) \
+         SELECT a.user_id, a.total, b.total FROM user_totals a INNER JOIN user_totals b ON a.user_id = b.user_id ORDER BY a.user_id",
+        // Multi-window chain with DIFFERENT PARTITION BY keys + QUALIFY.
+        "SELECT o.order_id, o.user_id, u.country, \
+                row_number() OVER (PARTITION BY o.user_id ORDER BY o.amount DESC, o.order_id ASC) AS user_rn, \
+                sum(o.amount) OVER (PARTITION BY u.country) AS country_sum \
+         FROM dag_orders o INNER JOIN dag_users u ON o.user_id = u.id \
+         QUALIFY user_rn <= 2 \
+         ORDER BY o.order_id",
+        // Uncorrelated IN subquery over sharded table (broadcast to all shards).
+        "SELECT order_id, amount FROM dag_orders WHERE user_id IN (SELECT id FROM dag_users WHERE tier = 1) ORDER BY order_id",
+        // Ungrouped two-phase Partial -> Final aggregate across all shards.
+        "SELECT count(), sum(amount), min(amount), max(amount), uniq(user_id) FROM dag_orders",
+    ];
+
+    for sql in dag_queries {
+        let baseline = n1.query_ok(&format!(
+            "{sql} SETTINGS distributed_execution_mode = 'coordinator'"
+        ));
+        let dag_auto = n1.query_ok(&format!(
+            "{sql} SETTINGS distributed_execution_mode = 'dag'"
+        ));
+        assert_eq!(dag_auto, baseline, "multi-stage DAG mismatch for: {sql}");
+
+        let dag_shuffle = n1.query_ok(&format!(
+            "{sql} SETTINGS distributed_execution_mode = 'dag', distributed_join_mode = 'shuffle'"
+        ));
+        assert_eq!(
+            dag_shuffle, baseline,
+            "multi-stage DAG (forced hash shuffle) mismatch for: {sql}"
+        );
+    }
+}

@@ -4,7 +4,6 @@
  */
 
 use std::cell::Cell;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use coordinator_catalog::{Capabilities, IndexDef, TableDef};
@@ -89,9 +88,9 @@ impl StorageEngine for Broken {
         state: &EngineState,
         table: &TableDef,
         indexes: &[&IndexDef],
-    ) -> Result<Rc<dyn StorageTable>> {
+    ) -> Result<Box<dyn StorageTable>> {
         let inner = self.inner.open_table(state, table, indexes)?;
-        Ok(Rc::new(BrokenTable {
+        Ok(Box::new(BrokenTable {
             inner,
             fault: self.fault,
             inserts: Cell::new(0),
@@ -104,7 +103,7 @@ impl StorageEngine for Broken {
  * the rows one statement inserted or appended.
  */
 struct BrokenTable {
-    inner: Rc<dyn StorageTable>,
+    inner: Box<dyn StorageTable>,
     fault: Fault,
     inserts: Cell<u64>,
 }
@@ -148,8 +147,8 @@ impl StorageTable for BrokenTable {
     ) -> Result<Option<coordinator_storage::PartSizes>> {
         self.inner.part_sizes(ctx, part)
     }
-    fn optimize(&self, ctx: ReadCtx<'_>, final_: bool) -> Result<()> {
-        self.inner.optimize(ctx, final_)
+    fn optimize(&self, ctx: ReadCtx<'_>, partition: Option<&str>, final_: bool) -> Result<()> {
+        self.inner.optimize(ctx, partition, final_)
     }
 
     fn plan_maintenance(

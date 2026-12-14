@@ -78,12 +78,20 @@ pub(crate) enum RoutePlan {
      * Supports `JOIN`, CTEs (`WITH` / `WITH RECURSIVE`), subqueries, `HAVING`, window
      * functions, compound `SELECT` (`UNION`/`INTERSECT`/`EXCEPT`), `VIEW`s, and all aggregates.
      */
-    SelectDistributed,
+    SelectDistributed { allow_dag: bool },
     /**
      * `EXECUTE name [(args...)]`: resolve the session-local prepared statement and bind its
      * arguments on the coordinator, then route the resulting concrete statement across shards.
      */
     ExecutePrepared { name: String, args: Vec<Expr> },
+    /**
+     * `EXPLAIN SELECT ...` over sharded user tables: display the multi-stage distributed DAG
+     * plan instead of a misleading single-node local plan.
+     */
+    ExplainDistributed {
+        select_sql: String,
+        select_settings: Vec<coordinator_sql::Setting>,
+    },
 }
 
 /** Whether `db` is a strictly local system database that is never distributed. */
@@ -163,7 +171,6 @@ pub(crate) fn classify_statement_with_udaf(
         | Statement::RollbackToSavepoint(_)
         | Statement::ReleaseSavepoint(_)
         | Statement::SetTransaction { .. }
-        | Statement::Explain(_)
         | Statement::ShowTables(_)
         | Statement::ShowDatabases(_)
         | Statement::ShowCreate(_)
@@ -173,6 +180,26 @@ pub(crate) fn classify_statement_with_udaf(
         | Statement::System { .. }
         | Statement::Prepare { .. }
         | Statement::Deallocate { .. } => Ok(RoutePlan::LocalOnly),
+
+        Statement::Explain(inner) => {
+            if let Statement::Select(select) = inner.as_ref() {
+                let is_coord_fn = |name: &str| {
+                    is_temp(name) || is_aggregate_udf(name) || is_sequence_function_name(name)
+                };
+                let uses_session_local = select_references_temp_table(select, current_db, &is_temp)
+                    || select_calls_temp_function(select, &is_coord_fn);
+                if !uses_session_local
+                    && (select_references_view(select, current_db, &is_temp, &is_view)
+                        || select_references_user_table(select, current_db, &is_temp))
+                {
+                    return Ok(RoutePlan::ExplainDistributed {
+                        select_sql: format_select(select, Layout::OneLine),
+                        select_settings: select.settings.clone(),
+                    });
+                }
+            }
+            Ok(RoutePlan::LocalOnly)
+        }
 
         Statement::Call(_) | Statement::Do(_) => Err(Error::new(
             ErrorCode::UnsupportedFeature,
@@ -396,8 +423,17 @@ pub(crate) fn classify_statement_with_udaf(
                     ErrorCode::UnsupportedFeature,
                     "IDENTITY / SERIAL / AUTO_INCREMENT columns are not supported in multi-shard cluster mode",
                 ))
-            } else if ct.commands.iter().all(|c| c.changes_rows()) {
+            } else if ct
+                .commands
+                .iter()
+                .all(|c| c.changes_rows() || c.is_partition_command())
+            {
                 Ok(RoutePlan::DmlBroadcast)
+            } else if ct.commands.iter().any(|c| c.is_partition_command()) {
+                Err(Error::new(
+                    ErrorCode::UnsupportedFeature,
+                    "cannot mix schema DDL and shard-local partition commands in one cluster CHANGE TABLE statement",
+                ))
             } else {
                 let (db, table) = resolve_table(&ct.name, current_db);
                 Ok(RoutePlan::DdlBroadcast {
@@ -410,10 +446,7 @@ pub(crate) fn classify_statement_with_udaf(
             if is_local_object(table, current_db, &is_temp) {
                 Ok(RoutePlan::LocalOnly)
             } else {
-                Ok(RoutePlan::DdlBroadcast {
-                    invalidate: CacheInvalidation::None,
-                    created_table: None,
-                })
+                Ok(RoutePlan::DmlBroadcast)
             }
         }
         Statement::Update(u) => {
@@ -548,30 +581,34 @@ pub(crate) fn classify_statement_with_udaf(
             }
         }
         Statement::Select(select) => {
+            let is_coord_fn = |name: &str| {
+                is_temp(name) || is_aggregate_udf(name) || is_sequence_function_name(name)
+            };
+            // Session-local TEMPORARY tables/views/functions, persistent aggregate UDFs, and
+            // sequence functions cannot be resolved/executed on remote DAG workers and must
+            // execute on the coordinator over Level-2 DistributedTableProvider.
+            let uses_session_local = select_references_temp_table(select, current_db, &is_temp)
+                || select_calls_temp_function(select, &is_coord_fn);
+            let allow_dag = !uses_session_local;
+
             // Persistent and temporary views can reference sharded user tables via joins,
-            // aggregates, or subqueries: expand them through Level-2 distributed execution
-            // so semantics always match single-node (temporary base tables stay local).
+            // aggregates, or subqueries: expand them through distributed execution so semantics
+            // always match single-node (temporary base tables/views stay on Level-2 coordinator).
             if select_references_view(select, current_db, &is_temp, &is_view) {
-                return Ok(RoutePlan::SelectDistributed);
+                return Ok(RoutePlan::SelectDistributed { allow_dag });
             }
             if !select_references_user_table(select, current_db, &is_temp) {
                 return Ok(RoutePlan::LocalOnly);
             }
-            // Queries invoking session-local temporary functions, persistent aggregate UDFs,
-            // or session-stateful sequence functions over distributed tables must evaluate on
-            // the coordinator via Level-2 SelectDistributed.
-            let is_coord_fn = |name: &str| {
-                is_temp(name) || is_aggregate_udf(name) || is_sequence_function_name(name)
-            };
-            if select_calls_temp_function(select, &is_coord_fn) {
-                return Ok(RoutePlan::SelectDistributed);
+            if uses_session_local {
+                return Ok(RoutePlan::SelectDistributed { allow_dag: false });
             }
             if let Some(branches) = try_plan_union_all(select, current_db, &is_temp)? {
                 return Ok(RoutePlan::SelectUnionAll(branches));
             }
             match MergePlan::try_plan(select)? {
                 Some(plan) => Ok(RoutePlan::SelectScatter(plan)),
-                None => Ok(RoutePlan::SelectDistributed),
+                None => Ok(RoutePlan::SelectDistributed { allow_dag: true }),
             }
         }
     }
@@ -1050,6 +1087,17 @@ fn select_references_view(
         }
     }
     body_references_view(&select.body, current_db, is_temp, is_view, &cte_names)
+}
+
+/** Whether `select` references any unqualified session-local `TEMPORARY` table or view. */
+fn select_references_temp_table(
+    select: &Select,
+    current_db: &str,
+    is_temp: &impl Fn(&str) -> bool,
+) -> bool {
+    select_references_view(select, current_db, &|_| false, &|db, table| {
+        db.eq_ignore_ascii_case(current_db) && is_temp(table)
+    })
 }
 
 fn select_references_view_with_ctes(
@@ -1742,7 +1790,7 @@ mod tests {
             assert!(
                 matches!(
                     classify(sql, "analytics", "").unwrap(),
-                    RoutePlan::SelectDistributed
+                    RoutePlan::SelectDistributed { .. }
                 ),
                 "expected SelectDistributed for {sql}"
             );
@@ -1787,7 +1835,7 @@ mod tests {
                 |db, name| db == "analytics" && name == "v_summary"
             )
             .unwrap(),
-            RoutePlan::SelectDistributed
+            RoutePlan::SelectDistributed { allow_dag: true }
         ));
     }
 
@@ -1901,7 +1949,7 @@ mod tests {
             let route = classify_statement(&stmt.statements[0], "default", |_| false, |_, _| false)
                 .unwrap();
             assert!(
-                matches!(route, RoutePlan::SelectDistributed),
+                matches!(route, RoutePlan::SelectDistributed { .. }),
                 "expected SelectDistributed for `{sql}`, got {route:?}"
             );
         }
@@ -1924,7 +1972,7 @@ mod tests {
             let route = classify_statement(&stmt.statements[0], "default", |_| false, |_, _| false)
                 .unwrap();
             assert!(
-                matches!(route, RoutePlan::SelectDistributed),
+                matches!(route, RoutePlan::SelectDistributed { .. }),
                 "expected SelectDistributed for `{sql}`, got {route:?}"
             );
         }
@@ -2029,7 +2077,7 @@ mod tests {
                 |_, name| name == "my_udtf",
             )
             .unwrap(),
-            RoutePlan::SelectDistributed
+            RoutePlan::SelectDistributed { allow_dag: true }
         ));
 
         let temp_fn_select = parse("SELECT tmp_fn(id) FROM docs").unwrap();
@@ -2041,7 +2089,7 @@ mod tests {
                 |_, _| false,
             )
             .unwrap(),
-            RoutePlan::SelectDistributed
+            RoutePlan::SelectDistributed { allow_dag: false }
         ));
 
         // UDTF inside scalar subquery (even without outer user table) and temp function in GROUP BY.
@@ -2054,7 +2102,7 @@ mod tests {
                 |_, name| name == "my_udtf",
             )
             .unwrap(),
-            RoutePlan::SelectDistributed
+            RoutePlan::SelectDistributed { allow_dag: true }
         ));
 
         let group_temp_fn = parse("SELECT count() FROM docs GROUP BY tmp_fn(id)").unwrap();
@@ -2066,7 +2114,7 @@ mod tests {
                 |_, _| false,
             )
             .unwrap(),
-            RoutePlan::SelectDistributed
+            RoutePlan::SelectDistributed { allow_dag: false }
         ));
     }
 }

@@ -145,6 +145,44 @@ impl ReplicaStateStore {
         Ok((new_epoch, g.applied_lsn))
     }
 
+    /**
+     * Promote this replica to primary at an explicit Raft-committed `target_epoch`.
+     *
+     * Idempotent when already promoted at `>= target_epoch`.
+     */
+    pub fn promote_to_epoch(&self, target_epoch: u64) -> Result<(u64, u64)> {
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let next_epoch = g.epoch.max(target_epoch);
+        g.epoch = next_epoch;
+        g.promoted = true;
+        write_replica_meta(&self.root, &g)?;
+        Ok((next_epoch, g.applied_lsn))
+    }
+
+    /**
+     * Transition this node to follow a primary at `committed_epoch`.
+     *
+     * Sets `applied_lsn = 0` only when `reset_applied_lsn` is `true` (demoting a former primary
+     * whose local tail may have diverged); healthy sibling replicas advance `epoch` without
+     * wiping their `applied_lsn`.
+     */
+    pub fn demote_to_epoch(
+        &self,
+        shard_id: &str,
+        committed_epoch: u64,
+        reset_applied_lsn: bool,
+    ) -> Result<()> {
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        g.shard_id = shard_id.to_owned();
+        g.epoch = g.epoch.max(committed_epoch);
+        if reset_applied_lsn {
+            g.applied_lsn = 0;
+        }
+        g.promoted = false;
+        write_replica_meta(&self.root, &g)?;
+        Ok(())
+    }
+
     /** Reset state to follow a primary after a bootstrap or rewind. */
     pub fn reset_for_bootstrap(&self, shard_id: &str, epoch: u64, snapshot_lsn: u64) -> Result<()> {
         let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);

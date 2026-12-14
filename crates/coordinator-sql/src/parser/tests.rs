@@ -1297,6 +1297,7 @@ fn optimize_table() {
                 schema: None,
                 name: "t".into()
             },
+            partition: None,
             final_: false
         }
     );
@@ -1307,9 +1308,29 @@ fn optimize_table() {
                 schema: Some("main".into()),
                 name: "t".into()
             },
+            partition: None,
             final_: true
         }
     );
+    assert_eq!(
+        one("OPTIMIZE TABLE t PARTITION ID '202612' FINAL"),
+        Statement::Optimize {
+            table: QualifiedName {
+                schema: None,
+                name: "t".into()
+            },
+            partition: Some(PartitionTarget::Id("202612".into())),
+            final_: true
+        }
+    );
+    let Statement::Optimize {
+        partition: Some(PartitionTarget::Expr(_)),
+        final_: false,
+        ..
+    } = one("OPTIMIZE TABLE t PARTITION 202612")
+    else {
+        panic!("expected Optimize with partition expr");
+    };
     let ast = parse("OPTIMIZE TABLE t FINAL; SELECT 1").unwrap();
     assert_eq!(ast.statement_sources[0], "OPTIMIZE TABLE t FINAL");
     assert_eq!(parse_code("OPTIMIZE t"), ErrorCode::SyntaxError);
@@ -1399,6 +1420,49 @@ fn system_stop_and_start_merges() {
         one("SYSTEM PROMOTE REPLICA"),
         Statement::System {
             action: SystemAction::PromoteReplica,
+            table: None
+        }
+    );
+    assert_eq!(
+        one(
+            "SYSTEM ADD NODE 'node-4' ADDRESS '10.0.0.4:24700' SHARD 'shard-4' ROLE PRIMARY WEIGHT 2 MAX_DISK_USAGE_PERCENT 85 TLS"
+        ),
+        Statement::System {
+            action: SystemAction::AddNode {
+                node_id: "node-4".into(),
+                address: "10.0.0.4:24700".into(),
+                shard_id: Some("shard-4".into()),
+                role: Some("PRIMARY".into()),
+                weight: Some(2),
+                max_disk_usage_percent: Some(85),
+                tls: true,
+            },
+            table: None
+        }
+    );
+    assert_eq!(
+        one("SYSTEM REMOVE NODE 'node-4'"),
+        Statement::System {
+            action: SystemAction::RemoveNode {
+                node_id: "node-4".into(),
+            },
+            table: None
+        }
+    );
+    assert_eq!(
+        one("SYSTEM FAILOVER SHARD 'shard-1' TO 'node-1-r1'"),
+        Statement::System {
+            action: SystemAction::FailoverShard {
+                shard_id: "shard-1".into(),
+                target_replica_id: Some("node-1-r1".into()),
+            },
+            table: None
+        }
+    );
+    assert_eq!(
+        one("SYSTEM STEP DOWN METASTORE"),
+        Statement::System {
+            action: SystemAction::StepDownMetastore,
             table: None
         }
     );

@@ -18,7 +18,7 @@ use coordinator_expr::{
     new_group_aggregate,
 };
 use coordinator_fileformat::leb128;
-use coordinator_plan::{Aggregate, PlanNode};
+use coordinator_plan::{Aggregate, AggregatePhase, PlanNode};
 use coordinator_system::QueryStatus;
 use coordinator_types::{Collation, DataType, Error, Result, Row, Value, truth};
 
@@ -135,7 +135,8 @@ pub(crate) fn aggregate<'e>(
 
 /** A key-only aggregate can stream the first row for each native distinct key. */
 pub(super) fn distinct_key(a: &Aggregate) -> bool {
-    a.grouping_sets.is_empty()
+    a.phase == AggregatePhase::Single
+        && a.grouping_sets.is_empty()
         && a.aggregates.is_empty()
         && a.having.is_none()
         && (a.group_types == [DataType::UInt64]
@@ -204,21 +205,99 @@ impl<'e> BlockAggregateCursor<'e> {
                 .output_key_types()
                 .iter()
                 .cloned()
-                .chain(
-                    self.a
-                        .aggregates
-                        .iter()
-                        .map(|call| call.bound.return_type.clone()),
-                )
+                .chain(self.a.aggregates.iter().map(|call| {
+                    if self.a.phase == AggregatePhase::Partial {
+                        DataType::String
+                    } else {
+                        call.bound.return_type.clone()
+                    }
+                }))
                 .collect::<Vec<_>>(),
         ))
+    }
+
+    /** Merge serialized partial states (`AggregatePhase::Final`) from incoming blocks. */
+    fn build_final_merge(
+        &mut self,
+        rt: &mut Runtime,
+        mut input: Box<dyn BlockCursor + 'e>,
+    ) -> Result<GroupRows<'e>> {
+        let mut groups: Vec<GroupState> = Vec::new();
+        let mut index: HashMap<Vec<CellKey>, usize> = HashMap::new();
+        let mut held = Reservation::new(rt.memory());
+        let key_count = self.a.output_key_count();
+        let expected_width = key_count + self.a.aggregates.len();
+        let key_colls = self.a.output_key_collations();
+        let mut row_buf = Vec::new();
+
+        while let Some(block) = input.next_block(rt)? {
+            rt.check_deadline()?;
+            let rows = block.rows();
+            if rows == 0 {
+                continue;
+            }
+            let width = block.columns().len();
+            if width != expected_width {
+                return Err(Error::internal(format!(
+                    "AggregatePhase::Final expected {expected_width} columns, got {width}"
+                )));
+            }
+            row_buf.resize(width, Value::Null);
+            for row_idx in 0..rows {
+                block.fill_row(row_idx, &mut row_buf)?;
+                let key_vals: Vec<Value> = row_buf[..key_count].to_vec();
+                let key = row_key(&key_vals, &key_colls);
+                let group_idx = if let Some(&existing) = index.get(&key) {
+                    existing
+                } else {
+                    let g_idx = groups.len();
+                    let group = GroupState::new(key_vals, &self.a.aggregates);
+                    let add = GroupState::bytes(&group.key_vals, &key, self.a.aggregates.len())
+                        as u64
+                        + group.aggs.iter().map(AggState::bytes).sum::<usize>() as u64;
+                    held.grow(add)?;
+                    groups.push(group);
+                    index.insert(key, g_idx);
+                    g_idx
+                };
+                let group = &mut groups[group_idx];
+                for (j, agg) in group.aggs.iter_mut().enumerate() {
+                    match &row_buf[key_count + j] {
+                        Value::String(bytes) => {
+                            let mut slice: &[u8] = bytes;
+                            agg.acc.merge_state(&mut slice)?;
+                            if !slice.is_empty() {
+                                return Err(Error::format("trailing bytes in aggregate states"));
+                            }
+                            agg.track_heap(&mut held)?;
+                        }
+                        other => {
+                            return Err(Error::internal(format!(
+                                "AggregatePhase::Final expected serialized state bytes, got {other:?}"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        // Empty grouping sets `()` are already emitted with zero-state accumulators during
+        // `AggregatePhase::Partial` and hash-routed to a single owner shard, so `Final` must
+        // not re-synthesize them per shard (which would emit duplicate grand-total rows).
+        self.held = Some(held);
+        Ok(GroupRows::generic(self.a, self.env, groups, false))
     }
 
     fn build(&mut self, rt: &mut Runtime) -> Result<GroupRows<'e>> {
         let input = self.input.take().expect("aggregate input present");
         let mut input = input;
+        if self.a.phase == AggregatePhase::Final {
+            return self.build_final_merge(rt, input);
+        }
         if is_row_count_only(self.a) {
             let n = input.count_rows(rt)?;
+            if self.a.phase == AggregatePhase::Partial && n == 0 {
+                return Ok(GroupRows::new(self.a, self.env, Groups::One(None)));
+            }
             let mut result = Vec::with_capacity(self.a.aggregates.len());
             for call in &self.a.aggregates {
                 let mut acc = call.bound.kernel.new_accumulator();
@@ -228,11 +307,17 @@ impl<'e> BlockAggregateCursor<'e> {
                     outer: NO_OUTER,
                 };
                 acc.step_many(n, &[], &mut ctx)?;
-                result.push(acc.finalize(&mut ctx)?);
+                if self.a.phase == AggregatePhase::Partial {
+                    let mut bytes = Vec::new();
+                    acc.write_state(&mut bytes)?;
+                    result.push(Value::String(bytes.into()));
+                } else {
+                    result.push(acc.finalize(&mut ctx)?);
+                }
             }
             return Ok(GroupRows::new(self.a, self.env, Groups::One(Some(result))));
         }
-        if dense_grouping(self.a) {
+        if self.a.phase == AggregatePhase::Single && dense_grouping(self.a) {
             if string_group_column(self.a).is_some() && rt.query_settings().workers() > 1 {
                 return self.build_parallel_string(rt, input);
             }
@@ -455,6 +540,9 @@ impl<'e> BlockAggregateCursor<'e> {
             }
             seq = seq.saturating_add(block.rows() as u128);
         }
+        if self.a.phase == AggregatePhase::Partial && self.a.group_by.is_empty() && seq == 0 {
+            groups.clear();
+        }
         self.held = Some(held);
         Ok(GroupRows::generic(self.a, self.env, groups, true))
     }
@@ -663,7 +751,8 @@ fn fold_filtered(
 
 /** Whether grouping can use dense multi-group states without per-group accumulator allocations. */
 pub(super) fn dense_grouping(a: &Aggregate) -> bool {
-    a.grouping_sets.is_empty()
+    a.phase == AggregatePhase::Single
+        && a.grouping_sets.is_empty()
         && !a.group_by.is_empty()
         && a.aggregates.iter().all(|call| {
             call.order_by.is_empty()
@@ -1126,6 +1215,7 @@ pub(super) struct DenseGroups {
     keys: Vec<Row>,
     numeric: Option<Vec<Option<u64>>>,
     first: Vec<u128>,
+    seen_groups: usize,
     states: Vec<Box<dyn coordinator_expr::GroupAggregate>>,
     index: Option<GroupTable>,
     held: Reservation,
@@ -1159,6 +1249,7 @@ impl DenseGroups {
             keys: Vec::new(),
             numeric,
             first: Vec::new(),
+            seen_groups: 0,
             states: a
                 .aggregates
                 .iter()
@@ -1568,7 +1659,214 @@ impl DenseGroups {
         let first_seen = &mut self.first[group as usize];
         if *first_seen == u128::MAX {
             *first_seen = first;
+            self.seen_groups += 1;
         }
+    }
+
+    /** Return whether every dictionary group has already recorded its earliest row position. */
+    pub(super) fn all_groups_seen(&self) -> bool {
+        self.seen_groups == self.first.len()
+    }
+
+    /**
+     * Fuse a 1:1 consecutive/dense join probe with unfiltered `count()` and `Float64`
+     * `sum`/`avg` aggregates over one shared non-null float column in a single pass.
+     *
+     * Returns `Ok(true)` when the block was fully ingested without allocating group IDs,
+     * or `Ok(false)` when the caller should fall back to general group-ID ingestion.
+     */
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_ingest_fused_join_block(
+        &mut self,
+        a: &Aggregate,
+        block: &Block,
+        keys: &[u64],
+        first_key: u64,
+        last_key: u64,
+        heads: Option<&[usize]>,
+        row_groups: &[u32],
+        base_first: u128,
+    ) -> Result<bool> {
+        const STACK_GROUPS: usize = 128;
+        let groups_len = self.first.len();
+        if groups_len == 0 || groups_len > STACK_GROUPS || keys.len() != block.rows() {
+            return Ok(false);
+        }
+        let mut float_reg: Option<usize> = None;
+        let mut has_count = false;
+        let mut has_float = false;
+        for (pos, call) in a.aggregates.iter().enumerate() {
+            if call.filter.is_some() || call.distinct {
+                return Ok(false);
+            }
+            if self.states[pos].row_counts().is_some() {
+                has_count = true;
+            } else if let [EvalExpr::Column(reg)] = call.args.as_slice()
+                && self.states[pos].float_totals().is_some()
+            {
+                if let Some(prev) = float_reg
+                    && prev != *reg
+                {
+                    return Ok(false);
+                }
+                float_reg = Some(*reg);
+                has_float = true;
+            } else {
+                return Ok(false);
+            }
+        }
+        if !has_count && !has_float {
+            return Ok(false);
+        }
+        let span = last_key - first_key;
+        let all_seen = self.all_groups_seen();
+        let mut local_cnt = [0u64; STACK_GROUPS];
+        let mut local_sum = [0.0f64; STACK_GROUPS];
+        if let Some(reg) = float_reg {
+            let col = block.column(reg)?;
+            let Some((buffer, selection)) = col.buffer() else {
+                return Ok(false);
+            };
+            let view = buffer.view();
+            if view.nulls.is_some() {
+                return Ok(false);
+            }
+            let coordinator_columns::ColumnView::Float64(vals) = view.values else {
+                return Ok(false);
+            };
+            let Some(vals) = selection.contiguous(vals) else {
+                return Ok(false);
+            };
+            if vals.len() != keys.len() {
+                return Ok(false);
+            }
+            match (heads, all_seen) {
+                (None, true) => {
+                    for (&key, &val) in keys.iter().zip(vals) {
+                        let off = key.wrapping_sub(first_key);
+                        if off <= span {
+                            let g = row_groups[off as usize] as usize;
+                            local_sum[g] += val;
+                            local_cnt[g] += 1;
+                        }
+                    }
+                }
+                (None, false) => {
+                    for (row, (&key, &val)) in keys.iter().zip(vals).enumerate() {
+                        let off = key.wrapping_sub(first_key);
+                        if off <= span {
+                            let g = row_groups[off as usize] as usize;
+                            if self.first[g] == u128::MAX {
+                                self.first[g] = base_first + row as u128;
+                                self.seen_groups += 1;
+                            }
+                            local_sum[g] += val;
+                            local_cnt[g] += 1;
+                        }
+                    }
+                }
+                (Some(heads), true) => {
+                    for (&key, &val) in keys.iter().zip(vals) {
+                        let off = key.wrapping_sub(first_key);
+                        if off <= span {
+                            let pos = heads[off as usize];
+                            if pos != usize::MAX {
+                                let g = row_groups[pos] as usize;
+                                local_sum[g] += val;
+                                local_cnt[g] += 1;
+                            }
+                        }
+                    }
+                }
+                (Some(heads), false) => {
+                    for (row, (&key, &val)) in keys.iter().zip(vals).enumerate() {
+                        let off = key.wrapping_sub(first_key);
+                        if off <= span {
+                            let pos = heads[off as usize];
+                            if pos != usize::MAX {
+                                let g = row_groups[pos] as usize;
+                                if self.first[g] == u128::MAX {
+                                    self.first[g] = base_first + row as u128;
+                                    self.seen_groups += 1;
+                                }
+                                local_sum[g] += val;
+                                local_cnt[g] += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            match (heads, all_seen) {
+                (None, true) => {
+                    for &key in keys {
+                        let off = key.wrapping_sub(first_key);
+                        if off <= span {
+                            let g = row_groups[off as usize] as usize;
+                            local_cnt[g] += 1;
+                        }
+                    }
+                }
+                (None, false) => {
+                    for (row, &key) in keys.iter().enumerate() {
+                        let off = key.wrapping_sub(first_key);
+                        if off <= span {
+                            let g = row_groups[off as usize] as usize;
+                            if self.first[g] == u128::MAX {
+                                self.first[g] = base_first + row as u128;
+                                self.seen_groups += 1;
+                            }
+                            local_cnt[g] += 1;
+                        }
+                    }
+                }
+                (Some(heads), true) => {
+                    for &key in keys {
+                        let off = key.wrapping_sub(first_key);
+                        if off <= span {
+                            let pos = heads[off as usize];
+                            if pos != usize::MAX {
+                                let g = row_groups[pos] as usize;
+                                local_cnt[g] += 1;
+                            }
+                        }
+                    }
+                }
+                (Some(heads), false) => {
+                    for (row, &key) in keys.iter().enumerate() {
+                        let off = key.wrapping_sub(first_key);
+                        if off <= span {
+                            let pos = heads[off as usize];
+                            if pos != usize::MAX {
+                                let g = row_groups[pos] as usize;
+                                if self.first[g] == u128::MAX {
+                                    self.first[g] = base_first + row as u128;
+                                    self.seen_groups += 1;
+                                }
+                                local_cnt[g] += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for state in &mut self.states {
+            if let Some(counts) = state.row_counts() {
+                for g in 0..groups_len {
+                    counts[g] = counts[g].saturating_add(local_cnt[g]);
+                }
+            } else if let Some((sums, denoms)) = state.float_totals() {
+                for g in 0..groups_len {
+                    sums[g] += local_sum[g];
+                }
+                if let Some(denoms) = denoms {
+                    for g in 0..groups_len {
+                        denoms[g] = denoms[g].saturating_add(local_cnt[g]);
+                    }
+                }
+            }
+        }
+        Ok(true)
     }
 
     /** Step dense states with group ids supplied by a fused input operator. */
@@ -1791,6 +2089,7 @@ pub(super) fn merge_dense_groups<'e>(
     rt: &mut Runtime,
 ) -> Result<GroupRows<'e>> {
     let merge_plan = Aggregate {
+        phase: AggregatePhase::Single,
         key_limit: a.key_limit,
         input: Box::new(PlanNode::SingleRow),
         group_by: a.group_by.clone(),
@@ -1954,6 +2253,7 @@ pub(super) fn merge_dense_flat(
             keys,
             numeric,
             first,
+            seen_groups: _,
             states,
             index,
             held,
@@ -2019,6 +2319,7 @@ impl<'e> BlockAggregateCursor<'e> {
         let now_ns = rt.now_ns();
         let a = self.a;
         let worker_a = Arc::new(Aggregate {
+            phase: AggregatePhase::Single,
             key_limit: a.key_limit,
             input: Box::new(PlanNode::SingleRow),
             group_by: a.group_by.clone(),
@@ -2129,7 +2430,10 @@ impl BlockCursor for BlockAggregateCursor<'_> {
         if self.done {
             return Ok(None);
         }
-        if rt.query_settings().max_group_by_memory > 0 && !is_row_count_only(self.a) {
+        if rt.query_settings().max_group_by_memory > 0
+            && !is_row_count_only(self.a)
+            && self.a.phase != AggregatePhase::Final
+        {
             if let Some(mut input) = self.input.take() {
                 let mut writer = external::GroupWriter::new(
                     self.a,
@@ -2269,7 +2573,11 @@ impl<'e> GroupRows<'e> {
         mut groups: Vec<GroupState>,
         count_from_set: bool,
     ) -> Self {
-        if a.grouping_sets.is_empty() && a.group_by.is_empty() && groups.is_empty() {
+        if a.phase != AggregatePhase::Partial
+            && a.grouping_sets.is_empty()
+            && a.group_by.is_empty()
+            && groups.is_empty()
+        {
             groups.push(GroupState::new(Vec::new(), &a.aggregates));
         }
         Self::new(
@@ -2367,6 +2675,14 @@ impl<'e> GroupRows<'e> {
                     let Some(mut group) = state else {
                         return Ok(self.deferred_totals.take());
                     };
+                    if self.a.phase == AggregatePhase::Partial {
+                        for agg in &group.aggs {
+                            let mut bytes = Vec::new();
+                            agg.acc.write_state(&mut bytes)?;
+                            group.key_vals.push(Value::String(bytes.into()));
+                        }
+                        return Ok(Some(group.key_vals));
+                    }
                     for (call, agg) in self.a.aggregates.iter().zip(&mut group.aggs) {
                         let value = agg.finalize_call(call, count_from_set, &mut ctx)?;
                         group.key_vals.push(value);
@@ -2653,6 +2969,9 @@ impl RowCursor for AggregateCursor<'_> {
 
 impl<'e> AggregateCursor<'e> {
     fn build(&mut self, rt: &mut Runtime) -> Result<GroupRows<'e>> {
+        if self.a.phase == AggregatePhase::Final {
+            return self.build_final_merge_rows(rt);
+        }
         if is_row_count_only(self.a) {
             return self.build_row_count_only(rt);
         }
@@ -2686,6 +3005,61 @@ impl<'e> AggregateCursor<'e> {
         Ok(GroupRows::generic(self.a, self.env, groups, false))
     }
 
+    /** Row-cursor fallback for merging serialized partial states (`AggregatePhase::Final`). */
+    fn build_final_merge_rows(&mut self, rt: &mut Runtime) -> Result<GroupRows<'e>> {
+        let mut groups: Vec<GroupState> = Vec::new();
+        let mut index: HashMap<Vec<CellKey>, usize> = HashMap::new();
+        let held = self.held.insert(Reservation::new(rt.memory()));
+        let key_count = self.a.output_key_count();
+        let expected_width = key_count + self.a.aggregates.len();
+        let key_colls = self.a.output_key_collations();
+
+        while let Some(row) = self.input.next_row(rt)? {
+            rt.check_deadline()?;
+            if row.len() != expected_width {
+                return Err(Error::internal(format!(
+                    "AggregatePhase::Final expected {expected_width} columns, got {}",
+                    row.len()
+                )));
+            }
+            let key_vals: Vec<Value> = row[..key_count].to_vec();
+            let key = row_key(&key_vals, &key_colls);
+            let group_idx = if let Some(&existing) = index.get(&key) {
+                existing
+            } else {
+                let g_idx = groups.len();
+                let group = GroupState::new(key_vals, &self.a.aggregates);
+                let add = GroupState::bytes(&group.key_vals, &key, self.a.aggregates.len()) as u64
+                    + group.aggs.iter().map(AggState::bytes).sum::<usize>() as u64;
+                held.grow(add)?;
+                groups.push(group);
+                index.insert(key, g_idx);
+                g_idx
+            };
+            let group = &mut groups[group_idx];
+            for (j, agg) in group.aggs.iter_mut().enumerate() {
+                match &row[key_count + j] {
+                    Value::String(bytes) => {
+                        let mut slice: &[u8] = bytes;
+                        agg.acc.merge_state(&mut slice)?;
+                        if !slice.is_empty() {
+                            return Err(Error::format("trailing bytes in aggregate states"));
+                        }
+                        agg.track_heap(held)?;
+                    }
+                    other => {
+                        return Err(Error::internal(format!(
+                            "AggregatePhase::Final expected serialized state bytes, got {other:?}"
+                        )));
+                    }
+                }
+            }
+        }
+        // Empty grouping sets `()` are already emitted during `Partial` and hash-routed to one
+        // owner shard, so `Final` merges them directly without synthesizing per-shard duplicates.
+        Ok(GroupRows::generic(self.a, self.env, groups, false))
+    }
+
     /**
      * The [`is_row_count_only`] fast path: the whole aggregation is a single implicit
      * group whose result depends only on how many rows the input has. Ask the input for
@@ -2702,6 +3076,9 @@ impl<'e> AggregateCursor<'e> {
      */
     fn build_row_count_only(&mut self, rt: &mut Runtime) -> Result<GroupRows<'e>> {
         let n = self.input.count_rows(rt)?;
+        if self.a.phase == AggregatePhase::Partial && n == 0 {
+            return Ok(GroupRows::new(self.a, self.env, Groups::One(None)));
+        }
         let mut result: Row = Vec::with_capacity(self.a.aggregates.len());
         for ac in &self.a.aggregates {
             let mut acc = ac.bound.kernel.new_accumulator();
@@ -2715,7 +3092,11 @@ impl<'e> AggregateCursor<'e> {
                 // the default `step_many` replays the same empty arguments `n` times.
                 acc.step_many(n, &[], &mut ctx)?;
             }
-            let v = {
+            let v = if self.a.phase == AggregatePhase::Partial {
+                let mut bytes = Vec::new();
+                acc.write_state(&mut bytes)?;
+                Value::String(bytes.into())
+            } else {
                 let mut ctx = EvalCtx {
                     rt,
                     env: self.env,
@@ -2930,6 +3311,7 @@ fn is_row_count_only(a: &Aggregate) -> bool {
     // count shortcut. The input is counted separately; collations affect neither an
     // empty grouping key nor a zero-argument count.
     let Aggregate {
+        phase: _,
         key_limit: _,
         input: _,
         group_by,

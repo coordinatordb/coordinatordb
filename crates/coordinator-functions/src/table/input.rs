@@ -500,17 +500,17 @@ mod tests {
     use coordinator_fileformat::input::InputColumn;
     use coordinator_memory::MemoryTracker;
     use coordinator_types::{DataType, Value};
-    use std::cell::Cell;
     use std::io::Cursor;
-    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn early_limit_does_not_drain_the_source() {
         let data = b"1\n2\n3\n4\n5\n6\n7\n8\n";
-        let bytes_read = Rc::new(Cell::new(0));
+        let bytes_read = Arc::new(AtomicUsize::new(0));
         let reader = Box::new(ChunkReader {
             inner: Cursor::new(data.to_vec()),
-            bytes_read: Rc::clone(&bytes_read),
+            bytes_read: Arc::clone(&bytes_read),
             chunk: 3,
         });
         let mut cursor = FormattedCursor::new(
@@ -524,8 +524,8 @@ mod tests {
         )
         .unwrap();
         assert!(cursor.next(&mut Ctx).unwrap().is_some());
-        assert_eq!(bytes_read.get(), 3);
-        assert!(bytes_read.get() < data.len());
+        assert_eq!(bytes_read.load(Ordering::Relaxed), 3);
+        assert!(bytes_read.load(Ordering::Relaxed) < data.len());
     }
 
     #[test]
@@ -547,10 +547,10 @@ mod tests {
             &mut data,
         )
         .unwrap();
-        let bytes_read = Rc::new(Cell::new(0));
+        let bytes_read = Arc::new(AtomicUsize::new(0));
         let reader = Box::new(ChunkReader {
             inner: Cursor::new(data.clone()),
-            bytes_read: Rc::clone(&bytes_read),
+            bytes_read: Arc::clone(&bytes_read),
             chunk: 3,
         });
         let mut cursor = FormattedCursor::new(
@@ -564,7 +564,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cursor.next(&mut Ctx).unwrap(), Some(rows[0].clone()));
-        assert!(bytes_read.get() < data.len());
+        assert!(bytes_read.load(Ordering::Relaxed) < data.len());
     }
 
     #[test]
@@ -586,10 +586,10 @@ mod tests {
             .write_batch(OutputBatch::new(&columns, &rows).unwrap())
             .unwrap();
         writer.finish().unwrap();
-        let bytes_read = Rc::new(Cell::new(0));
+        let bytes_read = Arc::new(AtomicUsize::new(0));
         let reader = Box::new(ChunkReader {
             inner: Cursor::new(data.clone()),
-            bytes_read: Rc::clone(&bytes_read),
+            bytes_read: Arc::clone(&bytes_read),
             chunk: 3,
         });
         let mut cursor = FormattedCursor::new(
@@ -605,7 +605,7 @@ mod tests {
         let memory = MemoryTracker::new(16 * 1024);
         let mut ctx = LimitedCtx(memory.clone());
         assert_eq!(cursor.next(&mut ctx).unwrap(), Some(rows[0].clone()));
-        assert!(bytes_read.get() < data.len());
+        assert!(bytes_read.load(Ordering::Relaxed) < data.len());
         assert!(memory.used() > 0);
         assert_eq!(cursor.next(&mut ctx).unwrap(), Some(rows[1].clone()));
         assert_eq!(cursor.next(&mut ctx).unwrap(), None);
@@ -631,10 +631,10 @@ mod tests {
             .unwrap();
         writer.finish().unwrap();
 
-        let bytes_read = Rc::new(Cell::new(0));
+        let bytes_read = Arc::new(AtomicUsize::new(0));
         let reader = Box::new(ChunkReader {
             inner: Cursor::new(data.clone()),
-            bytes_read: Rc::clone(&bytes_read),
+            bytes_read: Arc::clone(&bytes_read),
             chunk: 3,
         });
         let mut cursor = FormattedCursor::new(
@@ -648,7 +648,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cursor.next(&mut Ctx).unwrap(), Some(first[0].clone()));
-        assert!(bytes_read.get() < data.len());
+        assert!(bytes_read.load(Ordering::Relaxed) < data.len());
     }
 
     #[test]
@@ -669,10 +669,10 @@ mod tests {
             .unwrap();
         writer.finish().unwrap();
 
-        let bytes_read = Rc::new(Cell::new(0));
+        let bytes_read = Arc::new(AtomicUsize::new(0));
         let reader = Box::new(ChunkReader {
             inner: Cursor::new(data.clone()),
-            bytes_read: Rc::clone(&bytes_read),
+            bytes_read: Arc::clone(&bytes_read),
             chunk: 3,
         });
         let mut cursor = FormattedCursor::new(
@@ -686,7 +686,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cursor.next(&mut Ctx).unwrap(), Some(first[0].clone()));
-        assert!(bytes_read.get() < data.len());
+        assert!(bytes_read.load(Ordering::Relaxed) < data.len());
     }
 
     #[test]
@@ -767,7 +767,7 @@ mod tests {
             let mut cursor = FormattedCursor::new(
                 InputAccess::Sequential(Box::new(ChunkReader {
                     inner: Cursor::new(data),
-                    bytes_read: Rc::new(Cell::new(0)),
+                    bytes_read: Arc::new(AtomicUsize::new(0)),
                     chunk,
                 })),
                 "input",
@@ -802,10 +802,10 @@ mod tests {
     #[test]
     fn messagepack_early_limit_does_not_drain_the_source() {
         let data = [0x91, 1, 0x91, 2, 0x91, 3];
-        let bytes_read = Rc::new(Cell::new(0));
+        let bytes_read = Arc::new(AtomicUsize::new(0));
         let reader = Box::new(ChunkReader {
             inner: Cursor::new(data.to_vec()),
-            bytes_read: Rc::clone(&bytes_read),
+            bytes_read: Arc::clone(&bytes_read),
             chunk: 3,
         });
         let mut cursor = FormattedCursor::new(
@@ -819,8 +819,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cursor.next(&mut Ctx).unwrap(), Some(vec![Value::UInt64(1)]));
-        assert_eq!(bytes_read.get(), 3);
-        assert!(bytes_read.get() < data.len());
+        assert_eq!(bytes_read.load(Ordering::Relaxed), 3);
+        assert!(bytes_read.load(Ordering::Relaxed) < data.len());
     }
 
     struct Ctx;
@@ -857,14 +857,14 @@ mod tests {
 
     struct ChunkReader {
         inner: Cursor<Vec<u8>>,
-        bytes_read: Rc<Cell<usize>>,
+        bytes_read: Arc<AtomicUsize>,
         chunk: usize,
     }
     impl Read for ChunkReader {
         fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
             let length = buffer.len().min(self.chunk);
             let read = self.inner.read(&mut buffer[..length])?;
-            self.bytes_read.set(self.bytes_read.get() + read);
+            self.bytes_read.fetch_add(read, Ordering::Relaxed);
             Ok(read)
         }
     }

@@ -7,9 +7,11 @@ use crate::columns::Columns;
 use crate::connections::Connections;
 use crate::databases::Databases;
 use crate::disks::Disks;
+use crate::distributed_transactions::DistributedTransactions;
 use crate::errors::Errors;
 use crate::formats::Formats;
 use crate::functions::Functions;
+use crate::metastore::Metastore;
 use crate::mutations::Mutations;
 use crate::mv_refreshes::MaterializedViewRefreshes;
 use crate::nodes::Nodes;
@@ -29,14 +31,16 @@ use crate::triggers::Triggers;
 pub const DATABASE: &str = "system";
 
 /** Every system table, by name (bytes), the order `system.table_catalog` lists them in. */
-static TABLES: [&dyn SystemTable; 20] = [
+static TABLES: [&dyn SystemTable; 22] = [
     &Connections,
     &Columns,
     &Formats,
     &Parts,
     &Databases,
+    &DistributedTransactions,
     &Errors,
     &MaterializedViewRefreshes,
+    &Metastore,
     &Nodes,
     &StoragePolicies,
     &Procedures,

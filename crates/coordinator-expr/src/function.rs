@@ -415,6 +415,10 @@ pub trait GroupAggregate: Send + Sync {
     fn float_totals(&mut self) -> Option<(&mut [f64], Option<&mut [u64]>)> {
         None
     }
+    /** Native per-group row counters for unfiltered `count()` calls that count every row. */
+    fn row_counts(&mut self) -> Option<&mut [u64]> {
+        None
+    }
     fn add_groups(&mut self, count: usize);
     fn groups(&self) -> usize;
     fn step_groups_block(

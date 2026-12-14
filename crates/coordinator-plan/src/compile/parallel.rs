@@ -167,6 +167,7 @@ fn mark(node: &mut PlanNode, catalog: &dyn Catalog, prepared_scalars: &[bool]) {
         | PlanNode::Loop { .. }
         | PlanNode::Input { .. }
         | PlanNode::InsertedBatch { .. }
+        | PlanNode::ExchangeScan { .. }
         | PlanNode::Parallel { .. } => {}
     }
 }
@@ -400,7 +401,8 @@ pub(super) fn is_parallel_top(
 ) -> bool {
     match node {
         PlanNode::Aggregate(a) => {
-            !counts_unfiltered_rows(a)
+            a.phase == crate::AggregatePhase::Single
+                && !counts_unfiltered_rows(a)
                 && aggregate_splits(a, prepared_scalars)
                 && is_parallel_chain(&a.input, catalog, prepared_scalars)
         }

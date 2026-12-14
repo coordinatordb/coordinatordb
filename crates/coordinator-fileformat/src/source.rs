@@ -13,13 +13,13 @@ impl<T: Read + Seek + Send + Sync> ReadSeek for T {}
 
 /** The capability supplied by one opened input source. */
 pub enum InputAccess {
-    Sequential(Box<dyn Read>),
+    Sequential(Box<dyn Read + Send>),
     RandomAccess(Box<dyn ReadSeek>),
 }
 
 impl InputAccess {
     /** Take the sequential reader or reject a source that needs a block-level adapter. */
-    pub fn into_sequential(self) -> Result<Box<dyn Read>> {
+    pub fn into_sequential(self) -> Result<Box<dyn Read + Send>> {
         match self {
             Self::Sequential(reader) => Ok(reader),
             Self::RandomAccess(_) => Err(Error::new(

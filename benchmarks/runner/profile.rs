@@ -80,7 +80,7 @@ pub fn run(config: Config, output: PathBuf, seconds: u64) -> Result<bool> {
     fs::create_dir_all(output.join("cpu"))?;
     for rows in &config.rows {
         println!("Preparing {rows} rows for CPU profiling...");
-        let dataset = Dataset::generate(temporary.path(), *rows)?;
+        let dataset = Dataset::for_scenarios(*rows, &scenarios);
         coordinator.prepare(&dataset)?;
         let mut scale = Scale {
             rows: *rows,

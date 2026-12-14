@@ -517,6 +517,7 @@ fn count_references(node: &PlanNode, references: &mut [usize]) {
         | PlanNode::TableFunctionScan(_)
         | PlanNode::Input { .. }
         | PlanNode::InsertedBatch { .. }
+        | PlanNode::ExchangeScan { .. }
         | PlanNode::Values { .. }
         | PlanNode::SingleRow
         | PlanNode::RecursiveScan { .. } => {}
@@ -590,6 +591,7 @@ fn inline_references(node: &mut PlanNode, bodies: &[Option<PlanNode>]) {
         | PlanNode::TableFunctionScan(_)
         | PlanNode::Input { .. }
         | PlanNode::InsertedBatch { .. }
+        | PlanNode::ExchangeScan { .. }
         | PlanNode::Values { .. }
         | PlanNode::SingleRow
         | PlanNode::CteScan { .. }

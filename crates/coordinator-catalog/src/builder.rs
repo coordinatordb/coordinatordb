@@ -230,6 +230,13 @@ pub fn table_def_from_ast(
             std::sync::Arc::make_mut(projections).push(definition);
         }
     }
+    if let Some(partition_key) = stmt
+        .storage
+        .as_ref()
+        .and_then(|storage| storage.partition_by.as_ref())
+    {
+        table.storage.partition_key = Some(build_partition_key(&table, partition_key, inference)?);
+    }
     if let Some(sample_expr) = stmt
         .storage
         .as_ref()
@@ -238,6 +245,113 @@ pub fn table_def_from_ast(
         table.storage.sample_key = Some(build_sample_key(&table, sample_expr, inference)?);
     }
     Ok(table)
+}
+
+/**
+ * Validate and resolve `PARTITION BY key` against `table`'s columns.
+ *
+ * Each item of `key` must be a deterministic scalar expression referencing only stored
+ * columns of `table` (no subqueries, aggregates, window functions, or `VIRTUAL` columns).
+ * `PARTITION BY tuple()` resolves to an empty [`PartitionKey`].
+ *
+ * # Errors
+ *
+ * * `UNKNOWN_COLUMN` - a bare column name does not exist on `table`.
+ * * `INVALID_DEFINITION` - references a subquery or a `VIRTUAL` generated column.
+ */
+fn build_partition_key(
+    table: &TableDef,
+    key: &coordinator_sql::StorageKey,
+    inference: Option<&dyn ColumnTypeInference>,
+) -> Result<crate::PartitionKey> {
+    let mut exprs = Vec::new();
+    let mut data_types = Vec::new();
+    let mut columns = Vec::new();
+
+    for item in key.items() {
+        if has_subquery(item) {
+            return Err(Error::new(
+                ErrorCode::InvalidDefinition,
+                "PARTITION BY expression cannot contain a SELECT subquery",
+            ));
+        }
+        let (ty, deps) = match item {
+            Expr::Column {
+                schema: None,
+                table: None,
+                name,
+            } => {
+                let Some(pos) = table
+                    .columns
+                    .iter()
+                    .position(|c| c.name.eq_ignore_ascii_case(name))
+                else {
+                    return Err(Error::new(
+                        ErrorCode::UnknownColumn,
+                        format!("table {} has no column named {name}", table.name),
+                    ));
+                };
+                if !table.stores_column(pos) {
+                    return Err(Error::new(
+                        ErrorCode::InvalidDefinition,
+                        format!(
+                            "column {}.{} of PARTITION BY is not stored (a VIRTUAL generated column)",
+                            table.name, table.columns[pos].name
+                        ),
+                    ));
+                }
+                (table.columns[pos].data_type.clone(), vec![pos])
+            }
+            _ => match inference {
+                Some(inf) => {
+                    let inputs = inf.index_key(table, item)?;
+                    if let Some(&alias) = inputs.aliases.first() {
+                        return Err(Error::new(
+                            ErrorCode::InvalidDefinition,
+                            format!(
+                                "column {}.{} of PARTITION BY is not stored (a VIRTUAL generated column)",
+                                table.name, table.columns[alias].name
+                            ),
+                        ));
+                    }
+                    for &dep in &inputs.dependencies {
+                        if !table.stores_column(dep) {
+                            return Err(Error::new(
+                                ErrorCode::InvalidDefinition,
+                                format!(
+                                    "column {}.{} of PARTITION BY is not stored (a VIRTUAL generated column)",
+                                    table.name, table.columns[dep].name
+                                ),
+                            ));
+                        }
+                    }
+                    (inputs.data_type, inputs.dependencies)
+                }
+                None => {
+                    let deps: Vec<usize> = table
+                        .columns
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, col)| {
+                            crate::expr_references_column(item, &col.name).then_some(i)
+                        })
+                        .collect();
+                    (DataType::String, deps)
+                }
+            },
+        };
+        exprs.push(item.clone());
+        data_types.push(ty);
+        columns.extend(deps);
+    }
+
+    columns.sort_unstable();
+    columns.dedup();
+    Ok(crate::PartitionKey {
+        exprs,
+        data_types,
+        columns,
+    })
 }
 
 /**

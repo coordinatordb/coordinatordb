@@ -52,10 +52,14 @@ pub struct SqlEngine {
     pub(crate) block_private_url_networks: bool,
     /** Late-bound server replication administration controller (absent on embedded connections). */
     pub(crate) replication_admin: Option<Arc<crate::context::SharedReplicationAdmin>>,
+    /** Late-bound server Raft metastore administration controller (absent on standalone/embedded). */
+    pub(crate) metastore_admin: Option<Arc<crate::context::SharedMetastoreAdmin>>,
     /** Internal server session (`apply_replicated_ddl` / system logs): bypasses replica read-only guard and log emission. */
     pub(crate) bypass_replication_guards: bool,
-    /** Explicit multi-statement transaction state machine (`Idle` / `Active` / `Aborted`). */
+    /** Explicit multi-statement transaction state machine (`Idle` / `Active` / `Aborted` / `Prepared`). */
     pub(crate) tx: crate::tx::SessionTxState,
+    /** Active distributed transaction identifier coordinated by `coordinator-cluster`, if any. */
+    pub(crate) active_dtx_id: Option<u128>,
     /** Session-local prepared statements registered via `PREPARE` or `Connection::prepare`. */
     pub(crate) prepared: HashMap<String, crate::prepared::PreparedStmt>,
     /** Active nested `CALL` / `DO` recursion depth (bounded by `MAX_CALL_DEPTH = 32`). */
@@ -254,8 +258,10 @@ impl SqlEngine {
             mv_scheduler: Some(mv_scheduler),
             block_private_url_networks: config.block_private_url_networks,
             replication_admin: None,
+            metastore_admin: None,
             bypass_replication_guards: false,
             tx: crate::tx::SessionTxState::Idle,
+            active_dtx_id: None,
             prepared: HashMap::new(),
             proc_call_depth: 0,
             proc_savepoint_seq: 0,
@@ -287,6 +293,11 @@ impl SqlEngine {
         let repl_source: Arc<dyn coordinator_system::ReplicationSource> =
             shared.replication.clone();
         rt.set_replication_source(Some(repl_source));
+        let meta_source: Arc<dyn coordinator_system::MetastoreSource> = shared.metastore.clone();
+        rt.set_metastore_source(Some(meta_source));
+        let dtx_source: Arc<dyn coordinator_system::DistributedTransactionSource> =
+            shared.distributed_transactions.clone();
+        rt.set_distributed_transaction_source(Some(dtx_source));
         rt.set_sequence_files(Arc::clone(&shared.files));
         rt.set_transaction_source(Some(crate::tx::TxRegistrySource::of(&*shared.files)));
         rt.set_mv_refresh_source(Some(crate::mv_refresh::MvRefreshRegistry::of(
@@ -320,8 +331,10 @@ impl SqlEngine {
                 .map(crate::mv_refresh::MaterializedViewScheduler::clone_owner),
             block_private_url_networks: shared.block_private_url_networks,
             replication_admin: Some(Arc::clone(&shared.replication_admin)),
+            metastore_admin: Some(Arc::clone(&shared.metastore_admin)),
             bypass_replication_guards: false,
             tx: crate::tx::SessionTxState::Idle,
+            active_dtx_id: None,
             prepared: HashMap::new(),
             proc_call_depth: 0,
             proc_savepoint_seq: 0,
@@ -373,8 +386,10 @@ impl SqlEngine {
             mv_scheduler: None,
             block_private_url_networks: true,
             replication_admin: None,
+            metastore_admin: None,
             bypass_replication_guards: true,
             tx: crate::tx::SessionTxState::Idle,
+            active_dtx_id: None,
             prepared: HashMap::new(),
             proc_call_depth: 0,
             proc_savepoint_seq: 0,
@@ -712,6 +727,13 @@ impl SqlEngine {
                         .collect::<Result<Vec<_>>>()?,
                 };
                 if records.is_empty() {
+                    if !finish {
+                        self.tx_check_allowed(statement)?;
+                        return Err(Error::new(
+                            ErrorCode::UnsupportedFeature,
+                            "sql_values streaming INSERT expects row records",
+                        ));
+                    }
                     return self.run_batch_with_settings(&sql, settings, finish);
                 }
                 let values = format!("{prefix} VALUES {}", records.join(","));
@@ -1090,6 +1112,9 @@ impl SqlEngine {
         caches.get::<FillCompilerSlot>().set(fills.clone());
         caches
             .get::<coordinator_storage::SkipCompilerSlot>()
+            .set(fills.clone());
+        caches
+            .get::<coordinator_storage::PartitionCompilerSlot>()
             .set(fills);
         self.session
             .files()
@@ -1142,6 +1167,7 @@ impl SqlEngine {
         access: Arc<dyn SelectAccess>,
     ) -> Result<()> {
         self.rollback_active_tx();
+        self.active_dtx_id = None;
         self.session.abort_statement();
         self.session.end_statement();
         self.session.unpin_snapshot();
@@ -1169,6 +1195,7 @@ impl SqlEngine {
 impl Drop for SqlEngine {
     fn drop(&mut self) {
         self.rollback_active_tx();
+        self.active_dtx_id = None;
         if let Some(logs) = self.system_logs.take() {
             logs.release_owner(&self.catalog, self.session.shared_files(), &self.registry);
         }
@@ -1187,6 +1214,23 @@ impl Drop for SqlEngine {
 impl Engine for SqlEngine {
     fn server_context(&self) -> Option<ServerContext> {
         Some(ServerContext::of(self))
+    }
+
+    fn open_sibling(&self) -> Result<Box<dyn Engine>> {
+        let ctx = ServerContext::of(self);
+        let mut sibling = ctx.connect()?;
+        sibling.reset_for_request(Some(&self.current_name), Arc::clone(&self.access))?;
+        sibling.sync_system_user_scope();
+        Ok(Box::new(sibling))
+    }
+
+    fn infer_select_schema(
+        &mut self,
+        sql: &str,
+        settings: &[coordinator_sql::Setting],
+        provider: Option<Arc<dyn coordinator_storage::DistributedTableProvider>>,
+    ) -> Result<(Vec<String>, Vec<DataType>)> {
+        SqlEngine::infer_select_schema(self, sql, settings, provider)
     }
 
     fn set_select_access(&mut self, access: Arc<dyn SelectAccess>) {
@@ -1378,6 +1422,133 @@ impl Engine for SqlEngine {
         )
     }
 
+    fn query_stream_with_distributed_provider<'a>(
+        &'a mut self,
+        sql: &str,
+        settings: &[coordinator_sql::Setting],
+        provider: Arc<dyn coordinator_storage::DistributedTableProvider>,
+    ) -> Result<Box<dyn crate::QueryStream + 'a>> {
+        SqlEngine::query_stream_with_distributed_provider(self, sql, settings, false, provider)
+    }
+
+    fn collect_select_user_tables(
+        &mut self,
+        sql: &str,
+        settings: &[coordinator_sql::Setting],
+        params: &QueryParams,
+    ) -> Result<Vec<(String, String)>> {
+        SqlEngine::collect_select_user_tables(self, sql, settings, params)
+    }
+
+    fn plan_distributed_dag(
+        &mut self,
+        sql: &str,
+        settings: &[coordinator_sql::Setting],
+        params: &QueryParams,
+        cluster_stats: &coordinator_plan::ClusterStats,
+        dag_config: coordinator_plan::DagPlanConfig,
+    ) -> Result<coordinator_plan::DistributedDag> {
+        SqlEngine::plan_distributed_dag(self, sql, settings, params, cluster_stats, dag_config)
+    }
+
+    fn execute_dag_stage_stream<'a>(
+        &'a mut self,
+        sql: &str,
+        settings: &[coordinator_sql::Setting],
+        params: &QueryParams,
+        cluster_stats: &coordinator_plan::ClusterStats,
+        dag_config: coordinator_plan::DagPlanConfig,
+        stage_id: u16,
+        expected_fingerprint: u64,
+        exchange_source: Option<Arc<dyn coordinator_storage::ExchangeSource>>,
+    ) -> Result<Box<dyn crate::QueryStream + 'a>> {
+        SqlEngine::execute_dag_stage_stream(
+            self,
+            sql,
+            settings,
+            params,
+            cluster_stats,
+            dag_config,
+            stage_id,
+            expected_fingerprint,
+            exchange_source,
+        )
+    }
+
+    fn table_def(&self, db: &str, name: &str) -> Option<coordinator_catalog::TableDef> {
+        let snapshot = if let Some(overlay) = self.tx.overlay() {
+            overlay.snapshot(
+                &self.catalog,
+                self.current,
+                Some(Arc::clone(&self.current_name)),
+                &self.temporary,
+            )
+        } else {
+            self.catalog.snapshot(self.current, &self.temporary)
+        };
+        let db_id = snapshot.db_of_schema(db).ok()??;
+        snapshot.table_in(db_id, name).ok().flatten().cloned()
+    }
+
+    fn table_storage_stats(
+        &mut self,
+        db: &str,
+        name: &str,
+    ) -> Result<Option<coordinator_storage::TableStatsSnapshot>> {
+        self.refresh_snapshot();
+        let Some(db_id) = self.snapshot.db_of_schema(db)? else {
+            return Ok(None);
+        };
+        let Some(def) = self.snapshot.table_in(db_id, name)? else {
+            return Ok(None);
+        };
+        let had_pin = self.tx.is_active();
+        if !had_pin {
+            self.session.pin_snapshot();
+        }
+        let stats = self.session.local_table_stats(&self.snapshot, db_id, def);
+        if !had_pin {
+            self.session.unpin_snapshot();
+        }
+        stats.map(Some)
+    }
+
+    fn session_cluster_settings(&self) -> Vec<coordinator_sql::Setting> {
+        let qs = self.rt.query_settings();
+        let mut out = Vec::new();
+        if let Some(ref v) = qs.distributed_execution_mode {
+            out.push(coordinator_sql::Setting {
+                name: "distributed_execution_mode".to_owned(),
+                value: coordinator_sql::Literal::Text(v.clone()),
+            });
+        }
+        if let Some(ref v) = qs.distributed_join_mode {
+            out.push(coordinator_sql::Setting {
+                name: "distributed_join_mode".to_owned(),
+                value: coordinator_sql::Literal::Text(v.clone()),
+            });
+        }
+        if let Some(ref v) = qs.distributed_group_by_mode {
+            out.push(coordinator_sql::Setting {
+                name: "distributed_group_by_mode".to_owned(),
+                value: coordinator_sql::Literal::Text(v.clone()),
+            });
+        }
+        if let Some(ref v) = qs.cluster_compression {
+            out.push(coordinator_sql::Setting {
+                name: "cluster_compression".to_owned(),
+                value: coordinator_sql::Literal::Text(v.clone()),
+            });
+        }
+        if let Some(v) = qs.shuffle_broadcast_threshold_bytes {
+            out.push(coordinator_sql::Setting {
+                name: "shuffle_broadcast_threshold_bytes".to_owned(),
+                value: coordinator_sql::Literal::number(v),
+            });
+        }
+        out
+    }
+
     fn query_stream_with_settings<'a>(
         &'a mut self,
         sql: &str,
@@ -1539,5 +1710,33 @@ impl Engine for SqlEngine {
 
     fn is_tx_aborted(&self) -> bool {
         SqlEngine::is_tx_aborted(self)
+    }
+
+    fn active_dtx_id(&self) -> Option<u128> {
+        self.active_dtx_id
+    }
+
+    fn set_active_dtx_id(&mut self, id: Option<u128>) {
+        self.active_dtx_id = id;
+    }
+
+    fn prepare_external_tx(
+        &mut self,
+        gtx_id: u128,
+        lock_timeout: std::time::Duration,
+    ) -> Result<bool> {
+        SqlEngine::prepare_external_tx(self, gtx_id, lock_timeout)
+    }
+
+    fn commit_prepared_tx(&mut self) -> Result<()> {
+        SqlEngine::commit_prepared_tx(self)
+    }
+
+    fn abort_prepared_tx(&mut self) {
+        SqlEngine::abort_prepared_tx(self);
+    }
+
+    fn detach_prepared_tx(&mut self) {
+        SqlEngine::detach_prepared_tx(self);
     }
 }

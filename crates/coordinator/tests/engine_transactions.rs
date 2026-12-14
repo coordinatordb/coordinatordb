@@ -1,6 +1,5 @@
 /*! A test engine records append, publication and abort hooks through the public SQL engine. */
 
-use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use coordinator::{Error, ErrorCode};
@@ -65,8 +64,8 @@ impl StorageEngine for EventsEngine {
         _: &EngineState,
         table: &TableDef,
         _: &[&IndexDef],
-    ) -> coordinator::Result<Rc<dyn StorageTable>> {
-        Ok(Rc::new(EventsTable {
+    ) -> coordinator::Result<Box<dyn StorageTable>> {
+        Ok(Box::new(EventsTable {
             def: table.clone(),
             events: Arc::clone(&self.0),
         }))

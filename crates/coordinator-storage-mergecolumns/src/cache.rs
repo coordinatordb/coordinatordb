@@ -1243,6 +1243,7 @@ mod tests {
             primary_pages: Vec::new(),
             min_key: vec![Value::Int64(1)],
             max_key: vec![Value::Int64(1)],
+            partition: Default::default(),
             columns: (0..columns)
                 .map(|position| ColumnMeta {
                     name: format!("c{position}"),

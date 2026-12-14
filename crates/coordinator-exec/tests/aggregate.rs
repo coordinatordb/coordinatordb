@@ -63,11 +63,16 @@ struct CountAcc {
 }
 
 impl AggregateAccumulator for CountAcc {
-    fn write_state(&self, _: &mut Vec<u8>) -> Result<()> {
+    fn write_state(&self, out: &mut Vec<u8>) -> Result<()> {
+        out.extend_from_slice(&self.n.to_le_bytes());
         Ok(())
     }
 
-    fn merge_state(&mut self, _: &mut &[u8]) -> Result<()> {
+    fn merge_state(&mut self, input: &mut &[u8]) -> Result<()> {
+        let mut buf = [0u8; 8];
+        buf.copy_from_slice(&input[..8]);
+        *input = &input[8..];
+        self.n = self.n.saturating_add(u64::from_le_bytes(buf));
         Ok(())
     }
 
@@ -118,11 +123,27 @@ struct SumAcc {
 }
 
 impl AggregateAccumulator for SumAcc {
-    fn write_state(&self, _: &mut Vec<u8>) -> Result<()> {
+    fn write_state(&self, out: &mut Vec<u8>) -> Result<()> {
+        match self.sum {
+            None => out.push(0),
+            Some(v) => {
+                out.push(1);
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
         Ok(())
     }
 
-    fn merge_state(&mut self, _: &mut &[u8]) -> Result<()> {
+    fn merge_state(&mut self, input: &mut &[u8]) -> Result<()> {
+        let tag = input[0];
+        *input = &input[1..];
+        if tag == 1 {
+            let mut buf = [0u8; 8];
+            buf.copy_from_slice(&input[..8]);
+            *input = &input[8..];
+            let v = i64::from_le_bytes(buf);
+            self.sum = Some(self.sum.unwrap_or(0) + v);
+        }
         Ok(())
     }
 
@@ -315,6 +336,7 @@ fn agg(
     having: Option<EvalExpr>,
 ) -> PlanNode {
     PlanNode::Aggregate(Aggregate {
+        phase: coordinator_plan::AggregatePhase::Single,
         key_limit: None,
         input: Box::new(input),
         group_types: vec![int_column(); group_by.len()],
@@ -820,6 +842,7 @@ fn grouping_sets_and_totals_emit_grouping_id_and_bypass_having() {
     // Output layout for multi-set Aggregate: [b, __grouping_id, count(*), sum(a)].
     // HAVING filters on count(*) (register 2) > 1, dropping b=2 while keeping totals row last.
     let tree = PlanNode::Aggregate(Aggregate {
+        phase: coordinator_plan::AggregatePhase::Single,
         key_limit: None,
         input: Box::new(seqscan("t", 2)),
         group_by: vec![col(1)],
@@ -902,5 +925,115 @@ fn ordered_aggregate_sorts_within_each_group() {
             vec![Value::Int64(1), Value::string("30,20,10")],
             vec![Value::Int64(2), Value::string("90,80")],
         ]
+    );
+}
+
+#[test]
+fn two_phase_partial_and_final_aggregate_via_exchange_scan_matches_single_phase() {
+    use coordinator_columns::{Block, BlockSchema};
+    use coordinator_plan::AggregatePhase;
+    use coordinator_storage::{ExchangeSource, ScanCursor};
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    struct VecExchangeSource {
+        blocks: Mutex<VecDeque<Block>>,
+    }
+    struct VecScanCursor {
+        blocks: VecDeque<Block>,
+    }
+    impl ScanCursor for VecScanCursor {
+        fn next_row(&mut self) -> coordinator_types::Result<Option<coordinator_types::Row>> {
+            Ok(None)
+        }
+        fn next_block(
+            &mut self,
+            _schema: &Arc<BlockSchema>,
+        ) -> coordinator_types::Result<Option<Block>> {
+            Ok(self.blocks.pop_front())
+        }
+    }
+    impl ExchangeSource for VecExchangeSource {
+        fn open_exchange(
+            &self,
+            _input_idx: u16,
+            _memory: coordinator_memory::MemoryTracker,
+        ) -> coordinator_types::Result<Box<dyn ScanCursor>> {
+            let blocks = self.blocks.lock().unwrap().clone();
+            Ok(Box::new(VecScanCursor { blocks }))
+        }
+    }
+
+    let mut partial_blocks = VecDeque::new();
+    let partial_schema = Arc::new(BlockSchema::new(vec![
+        int_column(),
+        DataType::String,
+        DataType::String,
+    ]));
+    for shard_rows in [
+        vec![
+            vec![Value::Int64(10), Value::Int64(1)],
+            vec![Value::Int64(20), Value::Int64(2)],
+        ],
+        vec![
+            vec![Value::Int64(30), Value::Int64(1)],
+            vec![Value::Int64(5), Value::Int64(3)],
+        ],
+        vec![],
+    ] {
+        let (mut session, cat) = db_with_table("CREATE TABLE t(a Int64 NULL, b Int64 NULL)");
+        if !shard_rows.is_empty() {
+            support::seed(&mut session, &cat, "t", shard_rows);
+        }
+        let partial_tree = PlanNode::Aggregate(Aggregate {
+            phase: AggregatePhase::Partial,
+            key_limit: None,
+            input: Box::new(seqscan("t", 2)),
+            group_by: vec![col(1)],
+            group_types: vec![int_column()],
+            group_collations: vec![Collation::Binary],
+            grouping_sets: Vec::new(),
+            totals_set_id: None,
+            aggregates: vec![count_star(false, None), sum_of(col(0))],
+            having: None,
+        });
+        let rows = run(
+            &plan(partial_tree, &["b", "c_state", "s_state"]),
+            &cat,
+            &mut session,
+        );
+        if !rows.is_empty() {
+            partial_blocks.push_back(Block::from_rows(Arc::clone(&partial_schema), rows).unwrap());
+        }
+    }
+
+    let (mut final_session, final_cat) =
+        db_with_table("CREATE TABLE t(a Int64 NULL, b Int64 NULL)");
+    final_session.set_exchange_source(Some(Arc::new(VecExchangeSource {
+        blocks: Mutex::new(partial_blocks),
+    })));
+    let final_tree = PlanNode::Aggregate(Aggregate {
+        phase: AggregatePhase::Final,
+        key_limit: None,
+        input: Box::new(PlanNode::ExchangeScan {
+            input_idx: 0,
+            types: vec![int_column(), DataType::String, DataType::String],
+        }),
+        group_by: vec![col(0)],
+        group_types: vec![int_column()],
+        group_collations: vec![Collation::Binary],
+        grouping_sets: Vec::new(),
+        totals_set_id: None,
+        aggregates: vec![count_star(false, None), sum_of(col(2))],
+        having: Some(gt(col(1), &DataType::UInt64, 1)),
+    });
+    let final_rows = run(
+        &plan(final_tree, &["b", "n", "s"]),
+        &final_cat,
+        &mut final_session,
+    );
+    assert_eq!(
+        final_rows,
+        vec![vec![Value::Int64(1), Value::UInt64(2), Value::Int64(40)]]
     );
 }

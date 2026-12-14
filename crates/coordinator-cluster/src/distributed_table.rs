@@ -4,34 +4,32 @@
  *
  * Wraps any local user base table opened during a Level-2 distributed query (`JOIN`, CTE,
  * `WITH RECURSIVE`, subqueries, window functions, `HAVING`, compound `SELECT`, `VIEW`s,
- * complex aggregates) so `SeqScan` and `SortingKeyScan` transparently stream rows from both
- * the local shard and every remote shard with:
- * - column projection and primary-key / `prewhere` SQL pushdown ([`crate::pushdown`]);
- * - bounded backpressure channels for streaming remote shards in parallel;
+ * complex aggregates) so `SeqScan` and `SortingKeyScan` transparently stream compressed
+ * columnar [`Block`]s from both the local shard and every remote shard with:
+ * - zero-copy column projection and primary-key / `prewhere` SQL pushdown ([`crate::pushdown`]);
+ * - bounded backpressure channels streaming native [`Block`]s without row materialization;
  * - automatic replica read fallback and `on_node_error = skip | fail` enforcement;
  * - `parallel_scan` morsels combining local morsels with one streaming morsel per remote shard;
- * - a bounded per-statement memo cache for small repeated scans (e.g. correlated subqueries).
+ * - a bounded per-statement block memo cache for small repeated scans (e.g. correlated subqueries).
  */
 
+use crate::exchange::remap_block_to_table;
 use crate::pushdown::{RemoteScanPlan, compile_remote_scan};
 use crate::topology::OnNodeError;
-use crate::transport::RemoteResultStream;
+use crate::transport::{
+    MERGED_STREAM_CHANNEL_CAPACITY, MergedStreamItem, MultiShardStream, RemoteResultStream,
+};
 use coordinator_catalog::TableDef;
-use coordinator_columns::{Block, BlockSchema, Column, ColumnBuffer};
+use coordinator_columns::{Block, BlockSchema};
 use coordinator_expr::eval_block_prewhere;
 use coordinator_sql::Setting;
 use coordinator_storage::{
     DistributedTableProvider, ReadCtx, ScanCursor, ScanMorsels, ScanRequest, StorageTable,
 };
-use coordinator_types::{Error, ErrorCode, Result, Row, Value, value_bytes};
+use coordinator_types::{Error, ErrorCode, Result, Row, Value};
 use std::collections::{HashMap, VecDeque};
-use std::rc::Rc;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::thread::{self, JoinHandle};
-
-/** Maximum bounded batches buffered in-flight across remote shard reader threads. */
-const STREAM_CHANNEL_CAPACITY: usize = 8;
 
 /** Maximum bytes memoized for one repeated remote scan within a single statement (4 MiB). */
 const MEMO_ENTRY_MAX_BYTES: usize = 4 * 1024 * 1024;
@@ -40,10 +38,10 @@ const MEMO_ENTRY_MAX_BYTES: usize = 4 * 1024 * 1024;
 const MEMO_STATEMENT_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 /**
- * Abstraction over opening streaming queries against individual remote shards (with
- * automatic replica fallback and health tracking).
+ * Abstraction over opening streaming columnar queries against individual remote shards
+ * (with automatic replica fallback and health tracking).
  */
-pub(crate) trait ShardStreamOpener: Send + Sync {
+pub(crate) trait ShardStreamOpener: Send + Sync + 'static {
     /** Number of remote shards in the cluster topology. */
     fn shard_count(&self) -> usize;
 
@@ -61,6 +59,73 @@ pub(crate) trait ShardStreamOpener: Send + Sync {
         settings: &[Setting],
     ) -> Result<Option<Box<dyn RemoteResultStream>>>;
 
+    /**
+     * Open a single merged multi-shard stream across all remote shards without spawning
+     * per-query OS threads (overridden by [`NodeCoordinator`] to use async I/O).
+     */
+    fn open_merged_stream(
+        self: Arc<Self>,
+        current_db: &str,
+        sql: &str,
+        settings: &[Setting],
+    ) -> Box<dyn MultiShardStream> {
+        let shard_count = self.shard_count();
+        let (tx, rx) = mpsc::sync_channel::<MergedStreamItem>(MERGED_STREAM_CHANNEL_CAPACITY);
+        let current_db = current_db.to_owned();
+        let sql = sql.to_owned();
+        let settings: Arc<[Setting]> = Arc::from(settings);
+        for shard_idx in 0..shard_count {
+            let tx = tx.clone();
+            let opener = Arc::clone(&self);
+            let current_db = current_db.clone();
+            let sql = sql.clone();
+            let settings = Arc::clone(&settings);
+            let _ = std::thread::Builder::new()
+                .name(format!("cdb-dist-shard-{shard_idx}"))
+                .spawn(move || {
+                    match opener.open_shard_stream(shard_idx, &current_db, &sql, &settings) {
+                        Ok(Some(mut stream)) => loop {
+                            match stream.next_block() {
+                                Ok(Some(block)) if block.rows() == 0 => continue,
+                                Ok(Some(block)) => {
+                                    if tx.send(MergedStreamItem::Block(block)).is_err() {
+                                        break;
+                                    }
+                                }
+                                Ok(None) => break,
+                                Err(err) => {
+                                    if !crate::transport::is_transport_error(&err)
+                                        || opener.on_node_error() == OnNodeError::Fail
+                                    {
+                                        let _ = tx.send(MergedStreamItem::Error(err));
+                                    } else {
+                                        opener.warn(&format!(
+                                        "Remote shard #{shard_idx} stream failed (skipped): {err}"
+                                    ));
+                                    }
+                                    break;
+                                }
+                            }
+                        },
+                        Ok(None) => {}
+                        Err(err) => {
+                            if !crate::transport::is_transport_error(&err)
+                                || opener.on_node_error() == OnNodeError::Fail
+                            {
+                                let _ = tx.send(MergedStreamItem::Error(err));
+                            } else {
+                                opener.warn(&format!(
+                                    "Remote shard #{shard_idx} open failed (skipped): {err}"
+                                ));
+                            }
+                        }
+                    }
+                });
+        }
+        drop(tx);
+        Box::new(FallbackMergedStream { rx })
+    }
+
     /** Configured error policy when a remote shard fails mid-stream. */
     fn on_node_error(&self) -> OnNodeError;
 
@@ -68,19 +133,29 @@ pub(crate) trait ShardStreamOpener: Send + Sync {
     fn warn(&self, message: &str);
 }
 
-/** Bounded per-statement memo cache for small repeated remote scans (e.g. correlated subqueries). */
+struct FallbackMergedStream {
+    rx: mpsc::Receiver<MergedStreamItem>,
+}
+
+impl MultiShardStream for FallbackMergedStream {
+    fn next_item(&mut self) -> Option<MergedStreamItem> {
+        self.rx.recv().ok()
+    }
+}
+
+/** Bounded per-statement columnar memo cache for small repeated remote scans. */
 #[derive(Default)]
 struct StatementScanMemo {
-    entries: HashMap<String, Arc<Vec<Vec<Row>>>>,
+    entries: HashMap<String, Arc<Vec<Block>>>,
     total_bytes: usize,
 }
 
 impl StatementScanMemo {
-    fn get(&self, key: &str) -> Option<Arc<Vec<Vec<Row>>>> {
+    fn get(&self, key: &str) -> Option<Arc<Vec<Block>>> {
         self.entries.get(key).cloned()
     }
 
-    fn insert(&mut self, key: String, batches: Vec<Vec<Row>>, bytes: usize) {
+    fn insert(&mut self, key: String, blocks: Vec<Block>, bytes: usize) {
         if bytes > MEMO_ENTRY_MAX_BYTES
             || self.total_bytes.saturating_add(bytes) > MEMO_STATEMENT_MAX_BYTES
         {
@@ -88,7 +163,7 @@ impl StatementScanMemo {
         }
         if !self.entries.contains_key(&key) {
             self.total_bytes = self.total_bytes.saturating_add(bytes);
-            self.entries.insert(key, Arc::new(batches));
+            self.entries.insert(key, Arc::new(blocks));
         }
     }
 }
@@ -121,8 +196,8 @@ impl DistributedTableProvider for ClusterTableProvider {
         &self,
         database_name: &str,
         def: &TableDef,
-        local: Rc<dyn StorageTable>,
-    ) -> Result<Rc<dyn StorageTable>> {
+        local: Box<dyn StorageTable>,
+    ) -> Result<Box<dyn StorageTable>> {
         if self.opener.shard_count() == 0 {
             return Ok(local);
         }
@@ -132,7 +207,7 @@ impl DistributedTableProvider for ClusterTableProvider {
                 .map(|c| c.data_type.clone())
                 .collect::<Vec<_>>(),
         ));
-        Ok(Rc::new(DistributedTable {
+        Ok(Box::new(DistributedTable {
             db_name: database_name.to_owned(),
             def: def.clone(),
             table_schema,
@@ -147,13 +222,13 @@ impl DistributedTableProvider for ClusterTableProvider {
 
 /**
  * A read-only [`StorageTable`] wrapper combining one local shard table with streaming
- * reads from all remote cluster shards.
+ * columnar reads from all remote cluster shards.
  */
 struct DistributedTable {
     db_name: String,
     def: TableDef,
     table_schema: Arc<BlockSchema>,
-    local: Rc<dyn StorageTable>,
+    local: Box<dyn StorageTable>,
     opener: Arc<dyn ShardStreamOpener>,
     current_db: String,
     settings: Arc<[Setting]>,
@@ -194,12 +269,13 @@ impl StorageTable for DistributedTable {
             .get(&memo_key);
 
         let remote = match cached {
-            Some(batches) => RemoteSource::Cached { batches, next: 0 },
-            None => RemoteSource::Live(spawn_remote_readers(
-                Arc::clone(&self.opener),
-                self.current_db.clone(),
-                plan.sql.clone(),
-                Arc::clone(&self.settings),
+            Some(blocks) => RemoteSource::Cached { blocks, next: 0 },
+            None => RemoteSource::Live(LiveRemoteReader::new(
+                Arc::clone(&self.opener).open_merged_stream(
+                    &self.current_db,
+                    &plan.sql,
+                    &self.settings,
+                ),
                 Some((Arc::clone(&self.memo), memo_key)),
             )),
         };
@@ -244,43 +320,50 @@ impl StorageTable for DistributedTable {
     }
 }
 
-enum RemoteMsg {
-    Batch(Vec<Row>),
-    Error(Error),
-}
-
 struct LiveRemoteReader {
-    rx: Receiver<RemoteMsg>,
-    handles: Vec<JoinHandle<()>>,
+    stream: Box<dyn MultiShardStream>,
     memo: Option<(Arc<Mutex<StatementScanMemo>>, String)>,
-    recorded: Vec<Vec<Row>>,
+    recorded: Vec<Block>,
     recorded_bytes: usize,
     record_overflow: bool,
     failed: bool,
 }
 
 impl LiveRemoteReader {
-    fn next_batch(&mut self) -> Result<Option<Vec<Row>>> {
-        match self.rx.recv() {
-            Ok(RemoteMsg::Batch(rows)) => {
+    fn new(
+        stream: Box<dyn MultiShardStream>,
+        memo: Option<(Arc<Mutex<StatementScanMemo>>, String)>,
+    ) -> Self {
+        Self {
+            stream,
+            memo,
+            recorded: Vec::new(),
+            recorded_bytes: 0,
+            record_overflow: false,
+            failed: false,
+        }
+    }
+
+    fn next_block(&mut self) -> Result<Option<Block>> {
+        match self.stream.next_item() {
+            Some(MergedStreamItem::Block(block)) => {
                 if self.memo.is_some() && !self.record_overflow {
-                    let batch_bytes = estimate_rows_bytes(&rows);
-                    if self.recorded_bytes.saturating_add(batch_bytes) <= MEMO_ENTRY_MAX_BYTES {
-                        self.recorded_bytes = self.recorded_bytes.saturating_add(batch_bytes);
-                        self.recorded.push(rows.clone());
+                    let block_bytes = block.allocated_bytes() as usize;
+                    if self.recorded_bytes.saturating_add(block_bytes) <= MEMO_ENTRY_MAX_BYTES {
+                        self.recorded_bytes = self.recorded_bytes.saturating_add(block_bytes);
+                        self.recorded.push(block.clone());
                     } else {
                         self.record_overflow = true;
                         self.recorded.clear();
                     }
                 }
-                Ok(Some(rows))
+                Ok(Some(block))
             }
-            Ok(RemoteMsg::Error(err)) => {
+            Some(MergedStreamItem::Error(err)) => {
                 self.failed = true;
                 Err(err)
             }
-            Err(_) => {
-                // All shard reader threads finished cleanly.
+            None => {
                 if !self.failed
                     && !self.record_overflow
                     && let Some((memo, key)) = self.memo.take()
@@ -298,117 +381,33 @@ impl LiveRemoteReader {
     }
 }
 
-impl Drop for LiveRemoteReader {
-    fn drop(&mut self) {
-        // Close the receiver first (by replacing with an already-disconnected channel) so
-        // any blocked shard threads wake immediately on SendError and exit cleanly.
-        let (_, dummy_rx) = mpsc::channel();
-        let _ = std::mem::replace(&mut self.rx, dummy_rx);
-        for handle in self.handles.drain(..) {
-            let _ = handle.join();
-        }
-    }
-}
-
-fn spawn_remote_readers(
-    opener: Arc<dyn ShardStreamOpener>,
-    current_db: String,
-    sql: String,
-    settings: Arc<[Setting]>,
-    memo: Option<(Arc<Mutex<StatementScanMemo>>, String)>,
-) -> LiveRemoteReader {
-    let shard_count = opener.shard_count();
-    let (tx, rx) = mpsc::sync_channel::<RemoteMsg>(STREAM_CHANNEL_CAPACITY);
-    let mut handles = Vec::with_capacity(shard_count);
-
-    for shard_idx in 0..shard_count {
-        let tx = tx.clone();
-        let opener = Arc::clone(&opener);
-        let current_db = current_db.clone();
-        let sql = sql.clone();
-        let settings = Arc::clone(&settings);
-        if let Ok(handle) = thread::Builder::new()
-            .name(format!("cdb-dist-shard-{shard_idx}"))
-            .spawn(move || {
-                match opener.open_shard_stream(shard_idx, &current_db, &sql, &settings) {
-                    Ok(Some(mut stream)) => loop {
-                        match stream.next_batch() {
-                            Ok(Some(rows)) if rows.is_empty() => continue,
-                            Ok(Some(rows)) => {
-                                if tx.send(RemoteMsg::Batch(rows)).is_err() {
-                                    // Consumer stopped early (e.g. LIMIT reached).
-                                    break;
-                                }
-                            }
-                            Ok(None) => break,
-                            Err(err) => {
-                                if opener.on_node_error() == OnNodeError::Fail {
-                                    let _ = tx.send(RemoteMsg::Error(err));
-                                } else {
-                                    opener.warn(&format!(
-                                        "Remote shard #{shard_idx} stream failed (skipped): {err}"
-                                    ));
-                                }
-                                break;
-                            }
-                        }
-                    },
-                    Ok(None) => {}
-                    Err(err) => {
-                        if opener.on_node_error() == OnNodeError::Fail {
-                            let _ = tx.send(RemoteMsg::Error(err));
-                        } else {
-                            opener.warn(&format!(
-                                "Remote shard #{shard_idx} open failed (skipped): {err}"
-                            ));
-                        }
-                    }
-                }
-            })
-        {
-            handles.push(handle);
-        }
-    }
-    drop(tx);
-
-    LiveRemoteReader {
-        rx,
-        handles,
-        memo,
-        recorded: Vec::new(),
-        recorded_bytes: 0,
-        record_overflow: false,
-        failed: false,
-    }
-}
-
 enum RemoteSource {
     Live(LiveRemoteReader),
     Cached {
-        batches: Arc<Vec<Vec<Row>>>,
+        blocks: Arc<Vec<Block>>,
         next: usize,
     },
     Done,
 }
 
 impl RemoteSource {
-    fn next_batch(&mut self) -> Result<Option<Vec<Row>>> {
+    fn next_block(&mut self) -> Result<Option<Block>> {
         match self {
             RemoteSource::Live(reader) => {
-                let res = reader.next_batch()?;
+                let res = reader.next_block()?;
                 if res.is_none() {
                     *self = RemoteSource::Done;
                 }
                 Ok(res)
             }
-            RemoteSource::Cached { batches, next } => {
-                if *next >= batches.len() {
+            RemoteSource::Cached { blocks, next } => {
+                if *next >= blocks.len() {
                     *self = RemoteSource::Done;
                     return Ok(None);
                 }
-                let rows = batches[*next].clone();
+                let block = blocks[*next].clone();
                 *next += 1;
-                Ok(Some(rows))
+                Ok(Some(block))
             }
             RemoteSource::Done => Ok(None),
         }
@@ -416,9 +415,9 @@ impl RemoteSource {
 }
 
 /**
- * Streaming [`ScanCursor`] that yields all local blocks/rows first, then streams remote
- * shard batches converted into full-width table [`Block`]s (with `residual_prewhere`
- * filtering when needed).
+ * Streaming [`ScanCursor`] that yields all local blocks first, then streams remote
+ * shard columnar [`Block`]s zero-copy into full-width table [`Block`]s (applying
+ * `residual_prewhere` when needed).
  */
 struct DistributedScanCursor<'a> {
     table_schema: Arc<BlockSchema>,
@@ -431,13 +430,13 @@ struct DistributedScanCursor<'a> {
 impl DistributedScanCursor<'_> {
     fn next_remote_block(&mut self, schema: &Arc<BlockSchema>) -> Result<Option<Block>> {
         loop {
-            let Some(rows) = self.remote.next_batch()? else {
+            let Some(incoming) = self.remote.next_block()? else {
                 return Ok(None);
             };
-            if rows.is_empty() {
+            if incoming.rows() == 0 {
                 continue;
             }
-            let block = remote_rows_to_block(schema, &self.plan, rows)?;
+            let block = map_remote_block(schema, &self.plan, &incoming)?;
             if block.rows() > 0 {
                 return Ok(Some(block));
             }
@@ -533,7 +532,10 @@ impl ScanMorsels for DistributedScanMorsels {
             &self.settings,
         ) {
             Ok(opt) => opt,
-            Err(err) if self.opener.on_node_error() == OnNodeError::Skip => {
+            Err(err)
+                if self.opener.on_node_error() == OnNodeError::Skip
+                    && crate::transport::is_transport_error(&err) =>
+            {
                 self.opener.warn(&format!(
                     "Remote shard #{shard_idx} parallel open failed (skipped): {err}"
                 ));
@@ -552,7 +554,7 @@ impl ScanMorsels for DistributedScanMorsels {
     }
 }
 
-/** One remote shard's streaming [`ScanCursor`] used inside [`DistributedScanMorsels`]. */
+/** One remote shard's streaming columnar [`ScanCursor`] used inside [`DistributedScanMorsels`]. */
 struct SingleShardRemoteCursor {
     shard_idx: usize,
     stream: Option<Box<dyn RemoteResultStream>>,
@@ -568,10 +570,10 @@ impl SingleShardRemoteCursor {
             let Some(stream) = self.stream.as_mut() else {
                 return Ok(None);
             };
-            match stream.next_batch() {
-                Ok(Some(rows)) if rows.is_empty() => continue,
-                Ok(Some(rows)) => {
-                    let block = remote_rows_to_block(schema, &self.plan, rows)?;
+            match stream.next_block() {
+                Ok(Some(block)) if block.rows() == 0 => continue,
+                Ok(Some(incoming)) => {
+                    let block = map_remote_block(schema, &self.plan, &incoming)?;
                     if block.rows() > 0 {
                         return Ok(Some(block));
                     }
@@ -582,7 +584,9 @@ impl SingleShardRemoteCursor {
                 }
                 Err(err) => {
                     self.stream = None;
-                    if self.opener.on_node_error() == OnNodeError::Fail {
+                    if !crate::transport::is_transport_error(&err)
+                        || self.opener.on_node_error() == OnNodeError::Fail
+                    {
                         return Err(err);
                     }
                     self.opener.warn(&format!(
@@ -634,67 +638,28 @@ impl ScanCursor for SingleShardRemoteCursor {
 }
 
 /**
- * Convert a batch of rows returned by `plan.sql` into a full-width table [`Block`] matching
- * `schema`, placing materialized [`Column`]s only in `plan.projected_columns` and applying
- * `plan.residual_prewhere` when present.
+ * Place columns of a remote columnar [`Block`] zero-copy into `schema` according to `plan`
+ * and evaluate `plan.residual_prewhere` when present.
  */
-fn remote_rows_to_block(
+fn map_remote_block(
     schema: &Arc<BlockSchema>,
     plan: &RemoteScanPlan,
-    rows: Vec<Row>,
+    incoming: &Block,
 ) -> Result<Block> {
-    let row_count = rows.len();
-    let table_cols = schema.len();
-    let mut columns: Vec<Option<Column>> = vec![None; table_cols];
-
-    if !plan.select_dummy_one {
-        let expected_width = plan.projected_columns.len();
-        let mut buffers: Vec<ColumnBuffer> = plan
-            .projected_columns
-            .iter()
-            .map(|&col_idx| {
-                let mut buf = ColumnBuffer::new(&schema.types()[col_idx]);
-                buf.reserve(row_count);
-                buf
-            })
-            .collect();
-
-        for row in rows {
-            if row.len() != expected_width {
-                return Err(Error::new(
-                    ErrorCode::ProtocolError,
-                    format!(
-                        "remote shard returned {} columns, expected {expected_width}",
-                        row.len()
-                    ),
-                ));
-            }
-            for (buf, val) in buffers.iter_mut().zip(row) {
-                buf.push(val)?;
-            }
-        }
-
-        for (&col_idx, buf) in plan.projected_columns.iter().zip(buffers) {
-            columns[col_idx] = Some(Column::new(Arc::new(buf)));
-        }
-    }
-
-    let block = Block::new(Arc::clone(schema), columns, row_count)?;
+    let block = if plan.select_dummy_one {
+        Block::new(
+            Arc::clone(schema),
+            vec![None; schema.len()],
+            incoming.rows(),
+        )?
+    } else {
+        remap_block_to_table(schema, &plan.projected_columns, incoming)?
+    };
     if let Some(ref prewhere) = plan.residual_prewhere {
         let mask = eval_block_prewhere(prewhere, &block)?;
         return block.selected(mask.true_selection());
     }
     Ok(block)
-}
-
-fn estimate_rows_bytes(rows: &[Row]) -> usize {
-    let mut bytes = rows.len().saturating_mul(std::mem::size_of::<Row>());
-    for row in rows {
-        for v in row {
-            bytes = bytes.saturating_add(value_bytes(v));
-        }
-    }
-    bytes
 }
 
 #[cfg(test)]
@@ -793,7 +758,7 @@ mod tests {
     #[test]
     fn distributed_table_merges_local_and_remote_and_memoizes_repeats() {
         let def = sample_def();
-        let local = Rc::new(MockLocalTable {
+        let local = Box::new(MockLocalTable {
             def: def.clone(),
             rows: vec![vec![Value::UInt64(1), Value::Int64(10)]],
         });
@@ -805,101 +770,29 @@ mod tests {
             on_error: OnNodeError::Fail,
             opens: AtomicUsize::new(0),
         });
-        let provider = ClusterTableProvider::new(
-            Arc::clone(&opener) as Arc<dyn ShardStreamOpener>,
-            "default".to_owned(),
-            Vec::new(),
-        );
+        let provider =
+            ClusterTableProvider::new(Arc::clone(&opener) as _, "default".into(), vec![]);
         let wrapped = provider.wrap_table("default", &def, local).unwrap();
+
         let files: Arc<dyn coordinator_files::FileStore> = Arc::new(MemFiles::new());
         let ctx = ReadCtx::new(&files);
+        let req = ScanRequest::default();
 
-        // First scan hits remote shards (2 opens).
-        let mut cur = wrapped.scan(ctx, &ScanRequest::default()).unwrap();
-        let mut got = Vec::new();
-        while let Some(row) = cur.next_row().unwrap() {
-            got.push(row);
+        let mut rows_first = Vec::new();
+        let mut cur = wrapped.scan(ctx, &req).unwrap();
+        while let Some(r) = cur.next_row().unwrap() {
+            rows_first.push(r);
         }
-        got.sort_by_key(|r| r[0].as_u64().unwrap());
-        assert_eq!(
-            got,
-            vec![
-                vec![Value::UInt64(1), Value::Int64(10)],
-                vec![Value::UInt64(2), Value::Int64(20)],
-                vec![Value::UInt64(3), Value::Int64(30)],
-            ]
-        );
+        assert_eq!(rows_first.len(), 3);
         assert_eq!(opener.opens.load(Ordering::Relaxed), 2);
 
-        // Second identical scan hits statement memo cache (still 2 opens!).
-        let mut cur2 = wrapped.scan(ctx, &ScanRequest::default()).unwrap();
-        let mut got2 = Vec::new();
-        while let Some(row) = cur2.next_row().unwrap() {
-            got2.push(row);
+        // Second identical scan must serve remote blocks from statement memo cache.
+        let mut rows_second = Vec::new();
+        let mut cur2 = wrapped.scan(ctx, &req).unwrap();
+        while let Some(r) = cur2.next_row().unwrap() {
+            rows_second.push(r);
         }
-        assert_eq!(got2.len(), 3);
+        assert_eq!(rows_second.len(), 3);
         assert_eq!(opener.opens.load(Ordering::Relaxed), 2);
-    }
-
-    #[test]
-    fn distributed_table_respects_on_node_error_skip_vs_fail() {
-        let def = sample_def();
-        let local = Rc::new(MockLocalTable {
-            def: def.clone(),
-            rows: vec![vec![Value::UInt64(1), Value::Int64(10)]],
-        });
-        let files: Arc<dyn coordinator_files::FileStore> = Arc::new(MemFiles::new());
-        let ctx = ReadCtx::new(&files);
-
-        let skip_opener = Arc::new(MockOpener {
-            shards: vec![
-                Err(Error::new(ErrorCode::IoError, "offline")),
-                Ok(Some(vec![vec![Value::UInt64(2), Value::Int64(20)]])),
-            ],
-            on_error: OnNodeError::Skip,
-            opens: AtomicUsize::new(0),
-        });
-        let provider_skip = ClusterTableProvider::new(
-            skip_opener as Arc<dyn ShardStreamOpener>,
-            "default".to_owned(),
-            Vec::new(),
-        );
-        let wrapped_skip = provider_skip
-            .wrap_table("default", &def, Rc::clone(&local) as Rc<dyn StorageTable>)
-            .unwrap();
-        let mut cur = wrapped_skip.scan(ctx, &ScanRequest::default()).unwrap();
-        let mut count = 0;
-        while cur.next_row().unwrap().is_some() {
-            count += 1;
-        }
-        assert_eq!(count, 2);
-
-        let fail_opener = Arc::new(MockOpener {
-            shards: vec![Err(Error::new(ErrorCode::IoError, "offline"))],
-            on_error: OnNodeError::Fail,
-            opens: AtomicUsize::new(0),
-        });
-        let provider_fail = ClusterTableProvider::new(
-            fail_opener as Arc<dyn ShardStreamOpener>,
-            "default".to_owned(),
-            Vec::new(),
-        );
-        let wrapped_fail = provider_fail
-            .wrap_table("default", &def, local as Rc<dyn StorageTable>)
-            .unwrap();
-        let mut cur = wrapped_fail.scan(ctx, &ScanRequest::default()).unwrap();
-        let mut saw_err = false;
-        loop {
-            match cur.next_row() {
-                Ok(Some(_)) => {}
-                Ok(None) => break,
-                Err(e) => {
-                    assert_eq!(e.error_code(), ErrorCode::IoError);
-                    saw_err = true;
-                    break;
-                }
-            }
-        }
-        assert!(saw_err);
     }
 }

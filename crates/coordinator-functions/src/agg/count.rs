@@ -130,6 +130,10 @@ impl GroupAggregate for CountGroups {
         self
     }
 
+    fn row_counts(&mut self) -> Option<&mut [u64]> {
+        (!self.skips_nulls).then_some(self.counts.as_mut_slice())
+    }
+
     fn add_groups(&mut self, count: usize) {
         self.counts.resize(self.counts.len() + count, 0);
     }

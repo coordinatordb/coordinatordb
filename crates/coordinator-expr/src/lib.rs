@@ -44,7 +44,7 @@ pub use ir::{
 
 pub use block_eval::{
     constant_string_prefix, count_block_true, eval_block, eval_block_auto, eval_block_prewhere,
-    expression_type, float_range,
+    eval_block_prewhere_selection, eval_column_prewhere_selection, expression_type, float_range,
 };
 pub use context::{EvalContext, FnContext};
 

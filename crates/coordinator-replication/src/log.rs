@@ -197,13 +197,27 @@ impl ReplicationLog {
         Ok(g.fenced)
     }
 
+    /** Unconditionally fence this primary log and wake any sleeping replication senders. */
+    pub fn force_fence(&self) -> Result<()> {
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        g.fenced = true;
+        write_state_meta(&g.root, &g.shard_id, g.epoch, g.head_lsn, g.fenced)?;
+        self.appended.notify_all();
+        Ok(())
+    }
+
+    /** Wake any sender threads waiting in [`Self::wait_for_next`]. */
+    pub fn notify_all(&self) {
+        self.appended.notify_all();
+    }
+
     /**
      * Promote this log to `new_epoch` starting at `base_lsn` (used when a replica is
-     * promoted to primary). Clears any prior fenced flag.
+     * promoted to primary or a fenced former primary is re-promoted). Clears any prior fenced flag.
      */
     pub fn promote_to(&self, new_epoch: u64, base_lsn: u64) -> Result<(u64, u64)> {
         let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if new_epoch <= g.epoch {
+        if new_epoch < g.epoch || (new_epoch == g.epoch && !g.fenced && g.head_lsn >= base_lsn) {
             return Err(Error::new(
                 ErrorCode::InvalidArgument,
                 format!(
@@ -355,11 +369,6 @@ impl ReplicationLog {
         }
         drop(g);
         self.read_entry(next_lsn)
-    }
-
-    /** Wake any waiting sender threads (e.g. during shutdown). */
-    pub fn notify_all(&self) {
-        self.appended.notify_all();
     }
 
     /**

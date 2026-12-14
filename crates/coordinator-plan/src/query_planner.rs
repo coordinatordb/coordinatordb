@@ -337,6 +337,25 @@ impl QueryPlanner {
         planned.reads.retain(|&i| i < table.columns.len());
         Ok(planned)
     }
+
+    /** Bind a constant scalar expression (no table columns or subqueries) with its static type. */
+    pub fn bind_constant_expr(
+        &self,
+        expr: &coordinator_sql::Expr,
+    ) -> Result<(coordinator_expr::EvalExpr, coordinator_types::DataType)> {
+        let catalog = coordinator_catalog::CatalogSnapshot::single(DatabaseId::DEFAULT, Vec::new());
+        let mut ctx = PlanCtx::new(&self.registry, &catalog);
+        let scope = crate::bind::Scope::new(&[]);
+        let before = ctx.subqueries.len();
+        let bound = crate::bind::bind_typed(&scope, &mut ctx, expr)?;
+        if ctx.subqueries.len() != before {
+            return Err(coordinator_types::Error::new(
+                coordinator_types::ErrorCode::InvalidArgument,
+                "constant expression cannot contain a subquery",
+            ));
+        }
+        Ok((bound.expr, bound.ty))
+    }
 }
 
 impl Default for QueryPlanner {
@@ -501,6 +520,86 @@ impl QueryPlanner {
         // `Parallel` node. Runs last, over the final shape of every other pass.
         crate::compile::parallel::mark_parallel(catalog, &mut plan);
         Ok(plan)
+    }
+
+    /**
+     * Compile a `SELECT` statement deterministically using cluster-wide [`crate::ClusterStats`]
+     * (never reading local shard disk) and slice it into a multi-stage [`crate::DistributedDag`].
+     *
+     * Every cluster node compiling the same `(statement, catalog_version, params, cluster_stats,
+     * dag_config)` produces an identical [`crate::DistributedDag`] with the exact same
+     * `plan_fingerprint`.
+     */
+    pub fn plan_distributed_dag(
+        &self,
+        statement: &Statement,
+        catalog: &dyn Catalog,
+        resources: Arc<coordinator_functions::TableFunctionBindResources>,
+        access: crate::StatementAccess,
+        params: &QueryParams,
+        cluster_stats: &crate::ClusterStats,
+        dag_config: crate::DagPlanConfig,
+    ) -> Result<crate::DistributedDag> {
+        let Statement::Select(sel) = statement else {
+            return Err(Error::new(
+                ErrorCode::UnsupportedFeature,
+                "distributed DAG planning requires a SELECT statement",
+            ));
+        };
+        let mut ctx = PlanCtx::with_access(&self.registry, catalog, resources, access);
+        ctx.storage = None;
+        ctx.cluster_stats = Some(cluster_stats);
+        ctx.params = params.clone();
+        let rel = compile_select(&mut ctx, sel)?;
+        let ctes = std::mem::take(&mut ctx.ctes);
+        let subqueries = std::mem::take(&mut ctx.subqueries);
+        let triggers = std::mem::take(&mut ctx.triggers);
+        drop(ctx);
+        let mut plan = Plan {
+            root: rel.node,
+            result_columns: rel.names,
+            result_types: rel.types,
+            ctes,
+            subqueries,
+            mutates: false,
+            generated: Vec::new(),
+            triggers,
+        };
+        crate::compile::generated::populate_generated(&mut plan, &self.registry, catalog)?;
+        crate::compile::cte::inline_single_use(&mut plan);
+        crate::build_distributed_dag(plan, catalog, cluster_stats, dag_config)
+    }
+
+    /**
+     * Deterministically collect all user base tables `(db_name, table_name)` referenced by a
+     * `SELECT` statement (expanding views, CTEs, and subqueries) without reading shard disks.
+     */
+    pub fn collect_select_user_tables(
+        &self,
+        statement: &Statement,
+        catalog: &dyn Catalog,
+        resources: Arc<coordinator_functions::TableFunctionBindResources>,
+        access: crate::StatementAccess,
+        params: &QueryParams,
+    ) -> Result<Vec<(String, String)>> {
+        let Statement::Select(sel) = statement else {
+            return Ok(Vec::new());
+        };
+        let mut ctx = PlanCtx::with_access(&self.registry, catalog, resources, access);
+        ctx.storage = None;
+        ctx.params = params.clone();
+        let rel = compile_select(&mut ctx, sel)?;
+        let plan = Plan {
+            root: rel.node,
+            result_columns: rel.names,
+            result_types: rel.types,
+            ctes: std::mem::take(&mut ctx.ctes),
+            subqueries: std::mem::take(&mut ctx.subqueries),
+            mutates: false,
+            generated: Vec::new(),
+            triggers: Vec::new(),
+        };
+        Ok(crate::collect_plan_user_tables(&plan, catalog))
     }
 
     /**

@@ -11,6 +11,7 @@ pub mod generated;
 pub mod insert;
 pub mod mutation;
 pub mod parallel;
+pub(crate) mod partition;
 mod projection;
 pub mod select;
 pub(crate) mod skipping;

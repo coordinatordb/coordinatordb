@@ -197,6 +197,9 @@ impl Description<'_> {
             }
             PlanNode::Input { .. } => self.text.push_str("Read input\n"),
             PlanNode::InsertedBatch { .. } => self.text.push_str("Read inserted batch\n"),
+            PlanNode::ExchangeScan { input_idx, .. } => {
+                writeln!(self.text, "ExchangeScan (inbox #{input_idx})").unwrap();
+            }
             PlanNode::Values { .. } => self.text.push_str("Values\n"),
             PlanNode::Explain { .. } => self.text.push_str("Explain\n"),
             PlanNode::Insert(_)

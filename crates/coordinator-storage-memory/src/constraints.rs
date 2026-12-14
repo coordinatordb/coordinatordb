@@ -1,8 +1,10 @@
 /*! Shared UNIQUE/FOREIGN KEY enforcement and atomic multi-table Memory commits. */
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 use std::thread::ThreadId;
+use std::time::{Duration, Instant};
 
 use crate::block::{Block, BlockRef};
 use crate::format;
@@ -24,9 +26,18 @@ const GROUP_FRAME_HEADER: usize = 25; // len(8) + seq(8) + kind(1) + tx_id(8)
 const GROUP_KIND_COMMITTED: u8 = 0;
 const GROUP_KIND_PREPARED_TX: u8 = 1;
 
+/** Owner identity for [`Gate`]: re-entrant thread ID or cross-thread `Send`-safe token. */
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GateOwner {
+    Thread(ThreadId),
+    Token(u64),
+}
+
+static NEXT_GATE_TOKEN: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Default)]
 struct GateState {
-    writer: Option<(ThreadId, usize)>,
+    writer: Option<(GateOwner, usize)>,
 }
 
 /**
@@ -47,12 +58,12 @@ impl Gate {
     }
 
     pub(crate) fn write(self: &Arc<Self>) -> GateGuard {
-        let current = std::thread::current().id();
+        let owner = GateOwner::Thread(std::thread::current().id());
         let mut state = self.state();
         if let Some((writer, depth)) = state.writer
-            && writer == current
+            && writer == owner
         {
-            state.writer = Some((current, depth + 1));
+            state.writer = Some((owner, depth + 1));
         } else {
             while state.writer.is_some() {
                 state = self
@@ -60,30 +71,76 @@ impl Gate {
                     .wait(state)
                     .unwrap_or_else(PoisonError::into_inner);
             }
-            state.writer = Some((current, 1));
+            state.writer = Some((owner, 1));
         }
         GateGuard {
             gate: Arc::clone(self),
+            owner,
         }
+    }
+
+    /**
+     * Acquire the gate with a unique non-reentrant token owner so the returned [`GateGuard`]
+     * can safely be moved to and dropped on a different worker thread (e.g. distributed 2PC
+     * `PREPARE` -> `COMMIT`/`ABORT`).
+     */
+    pub(crate) fn write_owned_timeout(
+        self: &Arc<Self>,
+        timeout: Option<Duration>,
+    ) -> Option<GateGuard> {
+        let owner = GateOwner::Token(NEXT_GATE_TOKEN.fetch_add(1, Ordering::Relaxed));
+        let deadline = timeout.map(|d| Instant::now() + d);
+        let mut state = self.state();
+        while state.writer.is_some() {
+            if let Some(deadline) = deadline {
+                let remaining = deadline.checked_duration_since(Instant::now())?;
+                let (guard, wait_res) = self
+                    .changed
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(PoisonError::into_inner);
+                state = guard;
+                if state.writer.is_some() && wait_res.timed_out() {
+                    return None;
+                }
+            } else {
+                state = self
+                    .changed
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+        state.writer = Some((owner, 1));
+        Some(GateGuard {
+            gate: Arc::clone(self),
+            owner,
+        })
     }
 }
 
 pub(crate) struct GateGuard {
     gate: Arc<Gate>,
+    owner: GateOwner,
 }
 
 impl Drop for GateGuard {
     fn drop(&mut self) {
-        let current = std::thread::current().id();
         let mut state = self.gate.state();
         if let Some((writer, depth)) = state.writer
-            && writer == current
+            && writer == self.owner
         {
-            state.writer = (depth > 1).then_some((current, depth - 1));
+            state.writer = (depth > 1).then_some((self.owner, depth - 1));
         }
         drop(state);
         self.gate.changed.notify_all();
     }
+}
+
+type InDoubtMemoryRecord = (u128, u64, VersionChange);
+
+/** In-doubt prepared Memory 2PC group records preserved across startup until metastore reconciliation. */
+#[derive(Default)]
+pub(crate) struct InDoubtMemoryTxs {
+    pending: Mutex<HashMap<u64, Vec<InDoubtMemoryRecord>>>,
 }
 
 #[derive(Clone)]
@@ -541,6 +598,11 @@ impl ConstraintManager {
 
     pub(crate) fn write(&self) -> GateGuard {
         self.gate.write()
+    }
+
+    /** Acquire a `Send`-safe gate guard with optional bounded timeout for 2PC `PREPARE`. */
+    pub(crate) fn write_owned_timeout(&self, timeout: Option<Duration>) -> Option<GateGuard> {
+        self.gate.write_owned_timeout(timeout)
     }
 
     pub(crate) fn prepare(&self, uuid: u128, write: PendingWrite) -> Result<()> {
@@ -1049,7 +1111,9 @@ pub(crate) fn recover(
     {
         return Err(Error::format("invalid Memory constraint group header"));
     }
-    let committed_txs = TxCommitLog::of(files).recover(files)?;
+    let tx_log = TxCommitLog::of(files);
+    let committed_txs = tx_log.recover(files)?;
+    let in_doubt_cache = files.caches().get::<InDoubtMemoryTxs>();
     let len = file.len()?;
     let mut offset = GROUP_BASE;
     let mut sequence = 0u64;
@@ -1073,9 +1137,25 @@ pub(crate) fn recover(
         let Ok((kind, tx_id, records)) = decode_group(&bytes, next_sequence) else {
             break;
         };
-        let apply = match kind {
-            GROUP_KIND_COMMITTED => true,
-            GROUP_KIND_PREPARED_TX => committed_txs.contains(&tx_id),
+        let mut apply = false;
+        match kind {
+            GROUP_KIND_COMMITTED => apply = true,
+            GROUP_KIND_PREPARED_TX => {
+                if committed_txs.contains(&tx_id) {
+                    apply = true;
+                } else if tx_log.is_in_doubt_tx(tx_id) {
+                    in_doubt_cache
+                        .pending
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .entry(tx_id)
+                        .or_default()
+                        .extend(records);
+                    sequence = next_sequence;
+                    offset += frame_len;
+                    continue;
+                }
+            }
             _ => return Err(Error::format("Unknown Memory constraint group kind")),
         };
         if apply {
@@ -1109,6 +1189,43 @@ pub(crate) fn recover(
         sequence,
     });
     Ok(())
+}
+
+/**
+ * Reconcile an in-doubt prepared Memory 2PC transaction `tx_id` once the Raft metastore
+ * decision (`committed`) is known.
+ */
+pub(crate) fn reconcile_prepared_tx(
+    files: &dyn FileStore,
+    tx_id: u64,
+    committed: bool,
+) -> Result<Vec<u128>> {
+    let in_doubt_cache = files.caches().get::<InDoubtMemoryTxs>();
+    let Some(records) = in_doubt_cache
+        .pending
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&tx_id)
+    else {
+        return Ok(Vec::new());
+    };
+    if !committed {
+        return Ok(Vec::new());
+    }
+    let store = files.caches().get::<MemoryStore>();
+    let manager = files.caches().get::<ConstraintManager>();
+    let _gate = manager.write_owned_timeout(None);
+    let mut modified = Vec::new();
+    for (uuid, commit, change) in records {
+        if let Some(table) = store.existing(uuid) {
+            let _lock = table.lock_tx_commit();
+            table.recover_group_change(commit, &change)?;
+            store.sync_snapshot(uuid, &table);
+            manager.publish_versions([(uuid, table.current())]);
+            modified.push(uuid);
+        }
+    }
+    Ok(modified)
 }
 
 fn group_base() -> Vec<u8> {
@@ -1227,5 +1344,34 @@ mod tests {
 
         let err = decode_group(&bytes, 1).unwrap_err();
         assert_eq!(err.error_code(), ErrorCode::FormatError);
+    }
+
+    #[test]
+    fn gate_write_owned_can_be_dropped_from_another_thread() {
+        let gate = Arc::new(Gate::default());
+        let g1 = Arc::clone(&gate);
+        let guard = std::thread::spawn(move || {
+            g1.write_owned_timeout(Some(std::time::Duration::from_secs(1)))
+                .expect("acquire write_owned_timeout on worker thread A")
+        })
+        .join()
+        .expect("join thread A");
+
+        // While guard is held, another acquisition times out cleanly.
+        assert!(
+            gate.write_owned_timeout(Some(std::time::Duration::from_millis(15)))
+                .is_none()
+        );
+
+        // Drop guard on a DIFFERENT thread (mirrors 2PC PREPARE -> COMMIT on worker pool).
+        std::thread::spawn(move || drop(guard))
+            .join()
+            .expect("join thread B");
+
+        // Gate must now be immediately acquirable without deadlock.
+        let guard2 = gate
+            .write_owned_timeout(Some(std::time::Duration::from_secs(1)))
+            .expect("re-acquire gate after cross-thread drop");
+        drop(guard2);
     }
 }

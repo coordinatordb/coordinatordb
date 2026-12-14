@@ -735,16 +735,9 @@ impl<'e> DirectJoinAggregate<'e> {
         rt: &mut Runtime,
         shared: Arc<DirectJoinTable>,
     ) -> Result<super::aggregate::GroupRows<'e>> {
-        let workers = rt
-            .query_settings()
-            .workers()
-            .min(crate::worker::WorkerPool::capacity())
-            .max(1);
         let memory = rt.memory().clone();
-        let process = rt.query_status();
-        let current_database: Arc<str> = Arc::from(rt.current_database());
-        let now_ns = rt.now_ns();
         let a = Arc::new(coordinator_plan::Aggregate {
+            phase: coordinator_plan::AggregatePhase::Single,
             key_limit: None,
             input: Box::new(PlanNode::SingleRow),
             group_by: self.a.group_by.clone(),
@@ -755,94 +748,174 @@ impl<'e> DirectJoinAggregate<'e> {
             aggregates: self.a.aggregates.clone(),
             having: None,
         });
-        let cancel = Arc::clone(&shared.cancel);
-        let mut partials = Vec::new();
-        let mut block_sequence = 0u64;
-        const BLOCKS_PER_TASK: usize = 4;
-        loop {
-            rt.check_deadline()?;
-            let mut blocks = Vec::with_capacity(workers * BLOCKS_PER_TASK);
-            for _ in 0..workers * BLOCKS_PER_TASK {
-                match self.left.next_block(rt)? {
-                    Some(block) => blocks.push(block),
-                    None => break,
+        let init_groups = {
+            let shared = Arc::clone(&shared);
+            let a = Arc::clone(&a);
+            let memory = memory.clone();
+            move || -> Result<(super::aggregate::DenseGroups, Vec<Value>, Vec<u32>)> {
+                let groups = if !shared.mixed && shared.left_groups.is_empty() {
+                    super::aggregate::DenseGroups::from_dictionary(&a, &shared.dictionary, &memory)?
+                } else {
+                    super::aggregate::DenseGroups::new(&a, &memory)
+                };
+                Ok((groups, Vec::new(), Vec::new()))
+            }
+        };
+        let step_block = {
+            let shared = Arc::clone(&shared);
+            let a = Arc::clone(&a);
+            move |(groups, scratch, ids_buf): &mut (
+                super::aggregate::DenseGroups,
+                Vec<Value>,
+                Vec<u32>,
+            ),
+                  block: Block,
+                  base_first: u128,
+                  ctx: &mut super::parallel::WorkerCtx<'_>| {
+                probe_direct_block(
+                    &a, &shared, block, base_first, groups, scratch, ids_buf, ctx,
+                )
+            }
+        };
+        let partials = if let Some(states) = super::parallel::run_scan_workers(
+            &self.join.left,
+            self.env,
+            rt,
+            init_groups,
+            step_block,
+        )? {
+            states.into_iter().map(|(groups, _, _)| groups).collect()
+        } else {
+            let workers = rt
+                .query_settings()
+                .workers()
+                .min(crate::worker::WorkerPool::capacity())
+                .max(1);
+            let process = rt.query_status();
+            let current_database: Arc<str> = Arc::from(rt.current_database());
+            let now_ns = rt.now_ns();
+            if workers <= 1 {
+                let mut ctx = super::parallel::WorkerCtx::new(0)
+                    .with_current_database(&current_database)
+                    .with_now_ns(now_ns)
+                    .with_resources(memory.clone(), shared.deadline, process);
+                let mut groups = if !shared.mixed && shared.left_groups.is_empty() {
+                    super::aggregate::DenseGroups::from_dictionary(&a, &shared.dictionary, &memory)?
+                } else {
+                    super::aggregate::DenseGroups::new(&a, &memory)
+                };
+                let mut scratch = Vec::new();
+                let mut ids_buf = Vec::new();
+                let mut block_sequence = 0u64;
+                while let Some(block) = self.left.next_block(rt)? {
+                    rt.check_deadline()?;
+                    probe_direct_block(
+                        &a,
+                        &shared,
+                        block,
+                        (block_sequence as u128) << 48,
+                        &mut groups,
+                        &mut scratch,
+                        &mut ids_buf,
+                        &mut ctx,
+                    )?;
+                    block_sequence += 1;
                 }
-            }
-            if blocks.is_empty() {
-                break;
-            }
-            let batch_size = blocks.len().div_ceil(workers).min(BLOCKS_PER_TASK);
-            let mut results = Vec::with_capacity(blocks.len().div_ceil(batch_size));
-            while !blocks.is_empty() {
-                let count = blocks.len().min(batch_size);
-                let batch = blocks.drain(..count).collect::<Vec<_>>();
-                let sequence = block_sequence;
-                block_sequence += count as u64;
-                let shared = Arc::clone(&shared);
-                let a = Arc::clone(&a);
-                let memory = memory.clone();
-                let process = process.clone();
-                let current_database = Arc::clone(&current_database);
-                let (send, receive) = mpsc::channel();
-                crate::worker::WorkerPool::spawn_cooperative(move || {
-                    let _thread = process.as_ref().map(QueryStatus::enter_thread);
-                    let mut ctx = super::parallel::WorkerCtx::new(0)
-                        .with_current_database(&current_database)
-                        .with_now_ns(now_ns)
-                        .with_resources(memory.clone(), shared.deadline, process);
-                    let result = (|| {
-                        let mut groups = if !shared.mixed && shared.left_groups.is_empty() {
-                            super::aggregate::DenseGroups::from_dictionary(
-                                &a,
-                                &shared.dictionary,
-                                &memory,
-                            )?
-                        } else {
-                            super::aggregate::DenseGroups::new(&a, &memory)
-                        };
-                        let mut scratch = Vec::new();
-                        for (offset, block) in batch.into_iter().enumerate() {
-                            probe_direct_block(
-                                &a,
-                                &shared,
-                                block,
-                                sequence + offset as u64,
-                                &mut groups,
-                                &mut scratch,
-                                &mut ctx,
-                            )?;
-                        }
-                        Ok::<_, coordinator_types::Error>(groups)
-                    })();
-                    let _ = send.send(result);
-                });
-                results.push(receive);
-            }
-            let mut failure = None;
-            for result in results {
-                match crate::worker::WorkerPool::receive(&result) {
-                    Ok(Ok(groups)) if failure.is_none() => partials.push(groups),
-                    Ok(Ok(_)) => {}
-                    Ok(Err(error)) => {
-                        cancel.store(true, Ordering::Relaxed);
-                        if failure.is_none() {
-                            failure = Some(error);
+                vec![groups]
+            } else {
+                let cancel = Arc::clone(&shared.cancel);
+                let mut partials = Vec::new();
+                let mut block_sequence = 0u64;
+                const BLOCKS_PER_TASK: usize = 4;
+                loop {
+                    rt.check_deadline()?;
+                    let mut blocks = Vec::with_capacity(workers * BLOCKS_PER_TASK);
+                    for _ in 0..workers * BLOCKS_PER_TASK {
+                        match self.left.next_block(rt)? {
+                            Some(block) => blocks.push(block),
+                            None => break,
                         }
                     }
-                    Err(_) => {
-                        cancel.store(true, Ordering::Relaxed);
-                        if failure.is_none() {
-                            failure = Some(coordinator_types::Error::internal(
-                                "fused join aggregation worker stopped without a result",
-                            ));
+                    if blocks.is_empty() {
+                        break;
+                    }
+                    let batch_size = blocks.len().div_ceil(workers).min(BLOCKS_PER_TASK);
+                    let mut results = Vec::with_capacity(blocks.len().div_ceil(batch_size));
+                    while !blocks.is_empty() {
+                        let count = blocks.len().min(batch_size);
+                        let batch = blocks.drain(..count).collect::<Vec<_>>();
+                        let sequence = block_sequence;
+                        block_sequence += count as u64;
+                        let shared = Arc::clone(&shared);
+                        let a = Arc::clone(&a);
+                        let memory = memory.clone();
+                        let process = process.clone();
+                        let current_database = Arc::clone(&current_database);
+                        let (send, receive) = mpsc::channel();
+                        crate::worker::WorkerPool::spawn_cooperative(move || {
+                            let _thread = process.as_ref().map(QueryStatus::enter_thread);
+                            let mut ctx = super::parallel::WorkerCtx::new(0)
+                                .with_current_database(&current_database)
+                                .with_now_ns(now_ns)
+                                .with_resources(memory.clone(), shared.deadline, process);
+                            let result = (|| {
+                                let mut groups = if !shared.mixed && shared.left_groups.is_empty() {
+                                    super::aggregate::DenseGroups::from_dictionary(
+                                        &a,
+                                        &shared.dictionary,
+                                        &memory,
+                                    )?
+                                } else {
+                                    super::aggregate::DenseGroups::new(&a, &memory)
+                                };
+                                let mut scratch = Vec::new();
+                                let mut ids_buf = Vec::new();
+                                for (offset, block) in batch.into_iter().enumerate() {
+                                    probe_direct_block(
+                                        &a,
+                                        &shared,
+                                        block,
+                                        ((sequence + offset as u64) as u128) << 48,
+                                        &mut groups,
+                                        &mut scratch,
+                                        &mut ids_buf,
+                                        &mut ctx,
+                                    )?;
+                                }
+                                Ok::<_, coordinator_types::Error>(groups)
+                            })();
+                            let _ = send.send(result);
+                        });
+                        results.push(receive);
+                    }
+                    let mut failure = None;
+                    for result in results {
+                        match crate::worker::WorkerPool::receive(&result) {
+                            Ok(Ok(groups)) if failure.is_none() => partials.push(groups),
+                            Ok(Ok(_)) => {}
+                            Ok(Err(error)) => {
+                                cancel.store(true, Ordering::Relaxed);
+                                if failure.is_none() {
+                                    failure = Some(error);
+                                }
+                            }
+                            Err(_) => {
+                                cancel.store(true, Ordering::Relaxed);
+                                if failure.is_none() {
+                                    failure = Some(coordinator_types::Error::internal(
+                                        "fused join aggregation worker stopped without a result",
+                                    ));
+                                }
+                            }
                         }
                     }
+                    if let Some(error) = failure {
+                        return Err(error);
+                    }
                 }
+                partials
             }
-            if let Some(error) = failure {
-                return Err(error);
-            }
-        }
+        };
         if !shared.mixed && shared.left_groups.is_empty() {
             super::aggregate::merge_dense_dictionary(
                 self.a,
@@ -876,13 +949,15 @@ fn check_direct_control(table: &DirectJoinTable) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn probe_direct_block<C: EvalContext>(
     a: &coordinator_plan::Aggregate,
     table: &DirectJoinTable,
     block: Block,
-    block_sequence: u64,
+    base_first: u128,
     groups: &mut super::aggregate::DenseGroups,
     scratch: &mut Vec<Value>,
+    ids_buf: &mut Vec<u32>,
     ctx: &mut C,
 ) -> Result<()> {
     let computed;
@@ -926,7 +1001,7 @@ fn probe_direct_block<C: EvalContext>(
                     let offset = (start - first) as usize;
                     let right = payload.slice(offset..offset + keys.len())?;
                     let joined = with_join_payload(&block, &right)?;
-                    let base = (block_sequence as u128) << 64;
+                    let base = base_first;
                     if table.mixed {
                         let created = groups.ingest_block(a, ctx, &joined, scratch)?;
                         groups.extend_first(created.into_iter().map(|row| base + row as u128));
@@ -953,7 +1028,7 @@ fn probe_direct_block<C: EvalContext>(
                 let mut rows = Vec::new();
                 let mut build_rows = Vec::new();
                 let mut ids = Vec::new();
-                let base = (block_sequence as u128) << 64;
+                let base = base_first;
                 for (chunk, keys) in keys.chunks(4096).enumerate() {
                     check_direct_control(table)?;
                     for (offset, &key) in keys.iter().enumerate() {
@@ -988,52 +1063,63 @@ fn probe_direct_block<C: EvalContext>(
                 }
                 return groups.ingest_group_ids(a, ctx, &selected, &ids, scratch);
             }
-            // A unique consecutive build range maps each matching probe directly
+            // A unique consecutive or dense build range maps each matching probe directly
             // to its aggregate group. No joined row addresses or payload are needed.
-            if matches!(table.index, DirectIndex::Consecutive)
-                && !table.mixed
+            if !table.mixed
                 && table.left_groups.is_empty()
                 && table.right_payload.is_none()
+                && table.next_rows.is_empty()
                 && let Some((first, last)) = table.range
                 && let Some(keys) = contiguous(values, selection)
             {
-                let mut ids = Vec::with_capacity(keys.len());
-                for &key in keys {
-                    if key < first || key > last {
-                        break;
+                let heads = match &table.index {
+                    DirectIndex::Consecutive => Some(None),
+                    DirectIndex::Dense { base, heads } if *base == first => {
+                        Some(Some(heads.as_slice()))
                     }
-                    ids.push(table.row_groups[(key - first) as usize]);
-                }
-                if ids.len() == keys.len() {
-                    let base = (block_sequence as u128) << 64;
-                    for (row, &group) in ids.iter().enumerate() {
-                        groups.note_group_first(group, base + row as u128);
+                    _ => None,
+                };
+                if let Some(heads) = heads {
+                    if groups.try_ingest_fused_join_block(
+                        a,
+                        &block,
+                        keys,
+                        first,
+                        last,
+                        heads,
+                        &table.row_groups,
+                        base_first,
+                    )? {
+                        return Ok(());
                     }
-                    return groups.ingest_group_ids(a, ctx, &block, &ids, scratch);
+                    if heads.is_none() {
+                        ids_buf.clear();
+                        ids_buf.reserve(keys.len());
+                        for &key in keys {
+                            if key < first || key > last {
+                                break;
+                            }
+                            ids_buf.push(table.row_groups[(key - first) as usize]);
+                        }
+                        if ids_buf.len() == keys.len() {
+                            if !groups.all_groups_seen() {
+                                for (row, &group) in ids_buf.iter().enumerate() {
+                                    groups.note_group_first(group, base_first + row as u128);
+                                }
+                            }
+                            return groups.ingest_group_ids(a, ctx, &block, ids_buf, scratch);
+                        }
+                    }
                 }
             }
-            return probe_direct_rows(
-                a,
-                table,
-                &block,
-                block_sequence,
-                groups,
-                scratch,
-                ctx,
-                |row| Ok(Some(values[selection.source_row(row)])),
-            );
+            return probe_direct_rows(a, table, &block, base_first, groups, scratch, ctx, |row| {
+                Ok(Some(values[selection.source_row(row)]))
+            });
         }
     }
-    probe_direct_rows(
-        a,
-        table,
-        &block,
-        block_sequence,
-        groups,
-        scratch,
-        ctx,
-        |row| integer_value(keys, row),
-    )
+    probe_direct_rows(a, table, &block, base_first, groups, scratch, ctx, |row| {
+        integer_value(keys, row)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1041,7 +1127,7 @@ fn probe_direct_rows<C: EvalContext>(
     a: &coordinator_plan::Aggregate,
     table: &DirectJoinTable,
     block: &Block,
-    block_sequence: u64,
+    base_first: u128,
     groups: &mut super::aggregate::DenseGroups,
     scratch: &mut Vec<Value>,
     ctx: &mut C,
@@ -1067,7 +1153,7 @@ fn probe_direct_rows<C: EvalContext>(
                       end: u128|
      -> Result<()> {
         if table.mixed {
-            let first = ((block_sequence as u128) << 64) | (end - selected.rows() as u128);
+            let first = base_first + (end - selected.rows() as u128);
             let created = groups.ingest_block(a, ctx, selected, scratch)?;
             groups.extend_first(created.into_iter().map(|r| first + r as u128));
         } else {
@@ -1136,7 +1222,7 @@ fn probe_direct_rows<C: EvalContext>(
                 } else {
                     left_group_ids[row]
                 };
-                groups.note_group_first(dictionary, ((block_sequence as u128) << 64) | sequence);
+                groups.note_group_first(dictionary, base_first + sequence);
                 group_ids.push(dictionary);
             }
             rows.push(row as u32);
@@ -1647,9 +1733,9 @@ fn join_key_stats(
 fn join_cost(node: &PlanNode, env: Env<'_>) -> Result<Option<(u64, u64)>> {
     use coordinator_plan::KeyTerm;
     use coordinator_storage::{KeyRange, ScanRequest};
-    let (db, name, columns, ends) = match node {
+    let (db, name, columns, ends, partition_filter) = match node {
         PlanNode::Parallel { input } => return join_cost(input, env),
-        PlanNode::SeqScan(s) => (s.db, &s.table, &s.columns, Vec::new()),
+        PlanNode::SeqScan(s) => (s.db, &s.table, &s.columns, Vec::new(), [].as_slice()),
         PlanNode::SortingKeyScan(s) => {
             if s.vector.is_some()
                 || s.text.is_some()
@@ -1672,7 +1758,13 @@ fn join_cost(node: &PlanNode, env: Env<'_>) -> Result<Option<(u64, u64)>> {
             else {
                 return Ok(Some((0, 0)));
             };
-            (s.db, &s.table, &s.columns, ends)
+            (
+                s.db,
+                &s.table,
+                &s.columns,
+                ends,
+                s.partition_filter.as_slice(),
+            )
         }
         _ => return Ok(None),
     };
@@ -1689,6 +1781,7 @@ fn join_cost(node: &PlanNode, env: Env<'_>) -> Result<Option<(u64, u64)>> {
         &ScanRequest {
             columns: columns.as_deref(),
             key_ranges: &ranges,
+            partition_filter,
             ..Default::default()
         },
     )
@@ -1989,9 +2082,117 @@ struct PackedJoinIndex {
     fields: Arc<[JoinField]>,
     integer_bounds: Option<(usize, u64, u64)>,
     pair: Option<DenseJoinPair>,
+    grid: Option<DenseJoinGrid>,
+    flat_pairs: Vec<HashTable<FlatPairEntry>>,
     shards: Vec<HashTable<PackedJoinEntry>>,
     filter: OnceLock<JoinKeyFilter>,
     _held: Vec<Reservation>,
+}
+
+struct FlatPairEntry {
+    keys: [u64; 2],
+    hash: u64,
+    first: usize,
+    last: usize,
+}
+
+/**
+ * Direct 2D index for dense `(integer, integer)` composite keys.
+ *
+ * Keeps duplicate build rows chained through `links` in build order while avoiding
+ * per-key hashing and heap allocations during both build and probe.
+ */
+struct DenseJoinGrid {
+    low0: u64,
+    span0: u64,
+    low1: u64,
+    span1: u64,
+    slots: Vec<usize>,
+}
+
+impl DenseJoinGrid {
+    fn build(
+        bins: &[PackedJoinBin],
+        links: &mut [usize],
+        rt: &Runtime,
+    ) -> Result<Option<(Self, Reservation)>> {
+        const MAX_SLOTS: u64 = 1 << 23;
+        let count: usize = bins.iter().map(|bin| bin.rows.len()).sum();
+        if count == 0 {
+            return Ok(None);
+        }
+        let decode = |key: &[u8]| u64::from_le_bytes(key[..8].try_into().unwrap());
+        let mut low0 = u64::MAX;
+        let mut high0 = 0u64;
+        let mut low1 = u64::MAX;
+        let mut high1 = 0u64;
+        for bin in bins {
+            rt.check_deadline()?;
+            for pair in bin.bytes.as_chunks::<16>().0 {
+                let k0 = decode(pair);
+                let k1 = decode(&pair[8..]);
+                low0 = low0.min(k0);
+                high0 = high0.max(k0);
+                low1 = low1.min(k1);
+                high1 = high1.max(k1);
+            }
+        }
+        let Some(span0) = high0.checked_sub(low0).and_then(|d| d.checked_add(1)) else {
+            return Ok(None);
+        };
+        let Some(span1) = high1.checked_sub(low1).and_then(|d| d.checked_add(1)) else {
+            return Ok(None);
+        };
+        let Some(area) = span0.checked_mul(span1) else {
+            return Ok(None);
+        };
+        let budget = (count.saturating_mul(2).max(256) as u64).min(MAX_SLOTS);
+        if area > budget {
+            return Ok(None);
+        }
+        let len = area as usize;
+        let mut held = Reservation::new(rt.memory());
+        if held.grow((len * size_of::<usize>()) as u64).is_err() {
+            return Ok(None);
+        }
+        let mut slots = vec![usize::MAX; len];
+        let mut tails: HashMap<usize, usize> = HashMap::new();
+        for bin in bins {
+            rt.check_deadline()?;
+            for (pair, &(_, row, _)) in bin.bytes.as_chunks::<16>().0.iter().zip(&bin.rows) {
+                let index = ((decode(pair) - low0) * span1 + (decode(&pair[8..]) - low1)) as usize;
+                let head = slots[index];
+                if head == usize::MAX {
+                    slots[index] = row;
+                } else {
+                    // All rows with identical keys share one hash bin in original build order.
+                    let prev = tails.insert(index, row).unwrap_or(head);
+                    links[prev] = row;
+                }
+            }
+        }
+        Ok(Some((
+            Self {
+                low0,
+                span0,
+                low1,
+                span1,
+                slots,
+            },
+            held,
+        )))
+    }
+
+    #[inline]
+    fn first(&self, k0: u64, k1: u64) -> usize {
+        let i0 = k0.wrapping_sub(self.low0);
+        let i1 = k1.wrapping_sub(self.low1);
+        if i0 < self.span0 && i1 < self.span1 {
+            self.slots[(i0 * self.span1 + i1) as usize]
+        } else {
+            usize::MAX
+        }
+    }
 }
 
 /** A dense unique integer component identifies at most one build row. Compare
@@ -2057,19 +2258,111 @@ impl PackedJoinIndex {
         links: &mut [usize],
         rt: &Runtime,
     ) -> Result<Self> {
-        if fields.as_ref() == [JoinField::Integer, JoinField::Float]
-            && let Some((pair, held)) = DenseJoinPair::build(&bins, rt)?
+        if fields.as_ref() == [JoinField::Integer, JoinField::Integer]
+            && let Some((grid, held)) = DenseJoinGrid::build(&bins, links, rt)?
+        {
+            return Ok(Self {
+                fields,
+                integer_bounds,
+                pair: None,
+                grid: Some(grid),
+                flat_pairs: Vec::new(),
+                shards: Vec::new(),
+                filter: OnceLock::new(),
+                _held: vec![held],
+            });
+        }
+        if matches!(
+            fields.as_ref(),
+            [JoinField::Integer, JoinField::Float | JoinField::Integer]
+        ) && let Some((pair, held)) = DenseJoinPair::build(&bins, rt)?
         {
             return Ok(Self {
                 fields,
                 integer_bounds,
                 pair: Some(pair),
+                grid: None,
+                flat_pairs: Vec::new(),
                 shards: Vec::new(),
                 filter: OnceLock::new(),
                 _held: vec![held],
             });
         }
         let workers = bins.len();
+        if matches!(
+            fields.as_ref(),
+            [
+                JoinField::Integer | JoinField::Float,
+                JoinField::Integer | JoinField::Float
+            ]
+        ) {
+            let jobs = bins
+                .into_iter()
+                .map(|bin| {
+                    let check = rt.statement_check();
+                    let memory = rt.memory().clone();
+                    crate::pipeline::Processor::new(Vec::new(), move || {
+                        let mut table: HashTable<FlatPairEntry> =
+                            HashTable::with_capacity(bin.rows.len());
+                        let mut duplicates = Vec::new();
+                        let mut held = Reservation::batched(&memory);
+                        for (index, (pair, &(_, row, hash))) in bin
+                            .bytes
+                            .as_chunks::<16>()
+                            .0
+                            .iter()
+                            .zip(&bin.rows)
+                            .enumerate()
+                        {
+                            if index % 1024 == 0 {
+                                check.check()?;
+                            }
+                            let keys = [
+                                u64::from_le_bytes(pair[..8].try_into().unwrap()),
+                                u64::from_le_bytes(pair[8..].try_into().unwrap()),
+                            ];
+                            if let Some(entry) = table.find_mut(hash, |entry| entry.keys == keys) {
+                                duplicates.push((entry.last, row));
+                                entry.last = row;
+                            } else {
+                                held.grow(size_of::<FlatPairEntry>() as u64)?;
+                                table.insert_unique(
+                                    hash,
+                                    FlatPairEntry {
+                                        keys,
+                                        hash,
+                                        first: row,
+                                        last: row,
+                                    },
+                                    |entry| entry.hash,
+                                );
+                            }
+                        }
+                        held.settle();
+                        Ok((table, duplicates, held))
+                    })
+                })
+                .collect();
+            let mut flat_pairs = Vec::with_capacity(workers);
+            let mut held = Vec::with_capacity(workers);
+            for (table, duplicates, reservation) in crate::pipeline::run(workers, jobs)? {
+                for (previous, row) in duplicates {
+                    links[previous] = row;
+                }
+                flat_pairs.push(table);
+                held.push(reservation);
+            }
+            return Ok(Self {
+                fields,
+                integer_bounds,
+                pair: None,
+                grid: None,
+                flat_pairs,
+                shards: Vec::new(),
+                filter: OnceLock::new(),
+                _held: held,
+            });
+        }
         let jobs = bins
             .into_iter()
             .map(|bin| {
@@ -2125,6 +2418,8 @@ impl PackedJoinIndex {
             fields,
             integer_bounds,
             pair: None,
+            grid: None,
+            flat_pairs: Vec::new(),
             shards,
             filter: OnceLock::new(),
             _held: held,
@@ -2139,6 +2434,44 @@ impl PackedJoinIndex {
         bytes: &mut Vec<u8>,
         filter: bool,
     ) -> Result<usize> {
+        if self.grid.is_some() || self.pair.is_some() || !self.flat_pairs.is_empty() {
+            let mut iter = columns;
+            let c0 = iter.next().expect("first composite key");
+            let c1 = iter.next().expect("second composite key");
+            if c0.is_null(row) || c1.is_null(row) {
+                return Ok(usize::MAX);
+            }
+            let read = |column: &Column, field: JoinField| -> Result<u64> {
+                if field == JoinField::Float {
+                    Ok(column.as_f64(row).expect("floating join key").to_bits())
+                } else {
+                    crate::hash_table::u64_key(column, row)
+                }
+            };
+            let k0 = read(c0, self.fields[0])?;
+            let k1 = read(c1, self.fields[1])?;
+            if let Some(grid) = &self.grid {
+                return Ok(grid.first(k0, k1));
+            }
+            if let Some(pair) = &self.pair {
+                return Ok(pair.first(k0, k1));
+            }
+            let mut raw = [0u8; 16];
+            raw[..8].copy_from_slice(&k0.to_le_bytes());
+            raw[8..].copy_from_slice(&k1.to_le_bytes());
+            let hash = crate::hash_table::hash_value(raw.as_slice());
+            if filter
+                && self
+                    .filter
+                    .get()
+                    .is_some_and(|filter| !filter.may_contain(hash))
+            {
+                return Ok(usize::MAX);
+            }
+            return Ok(self.flat_pairs[hash as usize % self.flat_pairs.len()]
+                .find(hash, |entry| entry.keys == [k0, k1])
+                .map_or(usize::MAX, |entry| entry.first));
+        }
         if let Some((position, low, high)) = self.integer_bounds {
             let column = columns.clone().nth(position).expect("integer join key");
             if integer_value(column, row)?.is_none_or(|value| value < low || value > high) {
@@ -2151,10 +2484,17 @@ impl PackedJoinIndex {
 
     /** Build the membership filter only after the probe sample finds enough misses. */
     fn enable_filter(&self, rt: &Runtime) -> Result<bool> {
+        if self.grid.is_some() || self.pair.is_some() {
+            return Ok(false);
+        }
         if self.filter.get().is_some() {
             return Ok(true);
         }
-        let count = self.shards.iter().map(HashTable::len).sum::<usize>();
+        let count = if !self.flat_pairs.is_empty() {
+            self.flat_pairs.iter().map(HashTable::len).sum::<usize>()
+        } else {
+            self.shards.iter().map(HashTable::len).sum::<usize>()
+        };
         let words = count.div_ceil(8).clamp(1, 1 << 18).next_power_of_two();
         let mut held = Reservation::new(rt.memory());
         if held.grow((words * size_of::<u64>()) as u64).is_err() {
@@ -2164,18 +2504,34 @@ impl PackedJoinIndex {
             words: vec![0; words],
             _held: held,
         };
-        for (i, entry) in self.shards.iter().flat_map(HashTable::iter).enumerate() {
-            if i % 4096 == 0 {
-                rt.check_deadline()?;
+        if !self.flat_pairs.is_empty() {
+            for (i, entry) in self.flat_pairs.iter().flat_map(HashTable::iter).enumerate() {
+                if i % 4096 == 0 {
+                    rt.check_deadline()?;
+                }
+                let (word, bits) = filter.position(entry.hash);
+                filter.words[word] |= bits;
             }
-            let (word, bits) = filter.position(entry.hash);
-            filter.words[word] |= bits;
+        } else {
+            for (i, entry) in self.shards.iter().flat_map(HashTable::iter).enumerate() {
+                if i % 4096 == 0 {
+                    rt.check_deadline()?;
+                }
+                let (word, bits) = filter.position(entry.hash);
+                filter.words[word] |= bits;
+            }
         }
         let _ = self.filter.set(filter);
         Ok(true)
     }
 
     fn first(&self, hash: u64, key: &[u8], filter: bool) -> usize {
+        if let Some(grid) = &self.grid {
+            return grid.first(
+                u64::from_le_bytes(key[..8].try_into().unwrap()),
+                u64::from_le_bytes(key[8..].try_into().unwrap()),
+            );
+        }
         if let Some(pair) = &self.pair {
             return pair.first(
                 u64::from_le_bytes(key[..8].try_into().unwrap()),
@@ -2189,6 +2545,15 @@ impl PackedJoinIndex {
                 .is_some_and(|filter| !filter.may_contain(hash))
         {
             return usize::MAX;
+        }
+        if !self.flat_pairs.is_empty() {
+            let keys = [
+                u64::from_le_bytes(key[..8].try_into().unwrap()),
+                u64::from_le_bytes(key[8..].try_into().unwrap()),
+            ];
+            return self.flat_pairs[hash as usize % self.flat_pairs.len()]
+                .find(hash, |entry| entry.keys == keys)
+                .map_or(usize::MAX, |entry| entry.first);
         }
         self.shards[hash as usize % self.shards.len()]
             .find(hash, |entry| entry.key.as_ref() == key)
@@ -2768,7 +3133,10 @@ impl BlockHashJoin<'_> {
                     | DataType::Int8
                     | DataType::Int16
                     | DataType::Int32
-                    | DataType::Int64 => Some(JoinField::Integer),
+                    | DataType::Int64
+                    | DataType::Date
+                    | DataType::Date32
+                    | DataType::DateTime(_) => Some(JoinField::Integer),
                     _ => None,
                 })
                 .collect::<Option<Arc<[JoinField]>>>()

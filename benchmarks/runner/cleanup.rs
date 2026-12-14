@@ -7,6 +7,7 @@ use std::sync::{Mutex, OnceLock};
 #[derive(Default)]
 struct Resources {
     coordinator_pid: Option<u32>,
+    duckdb_pid: Option<u32>,
     container: Option<String>,
     volume: Option<String>,
     temporary_directory: Option<PathBuf>,
@@ -47,6 +48,10 @@ pub fn coordinator_stopped() {
         .coordinator_pid = None;
 }
 
+pub fn duckdb(pid: u32) {
+    resources().lock().expect("cleanup resources").duckdb_pid = Some(pid);
+}
+
 pub fn clickhouse(container: String, volume: String) {
     let mut resources = resources().lock().expect("cleanup resources");
     resources.container = Some(container);
@@ -58,12 +63,18 @@ pub fn cleanup() {
         let mut resources = resources().lock().expect("cleanup resources");
         Resources {
             coordinator_pid: resources.coordinator_pid.take(),
+            duckdb_pid: resources.duckdb_pid.take(),
             container: resources.container.take(),
             volume: resources.volume.take(),
             temporary_directory: resources.temporary_directory.take(),
         }
     };
     if let Some(pid) = resources.coordinator_pid {
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status();
+    }
+    if let Some(pid) = resources.duckdb_pid {
         let _ = Command::new("kill")
             .args(["-TERM", &pid.to_string()])
             .status();

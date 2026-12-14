@@ -65,6 +65,79 @@ pub trait QueryStream {
 }
 
 impl SqlEngine {
+    /**
+     * Plan a single `SELECT` statement and return its `(columns, types)` without opening
+     * table scans or executing rows.
+     *
+     * # Errors
+     *
+     * Returns parse, authorization, or planning errors from the statement.
+     */
+    pub(crate) fn infer_select_schema(
+        &mut self,
+        sql: &str,
+        settings: &[Setting],
+        provider: Option<Arc<dyn coordinator_storage::DistributedTableProvider>>,
+    ) -> Result<(Vec<String>, Vec<DataType>)> {
+        let ast = parse(sql)?;
+        if ast.statements.len() != 1 {
+            return Err(one_statement_error());
+        }
+        let statement = &ast.statements[0];
+        let Statement::Select(select) = statement else {
+            return Err(Error::new(
+                ErrorCode::SyntaxError,
+                "Schema inference requires a SELECT statement",
+            ));
+        };
+        let session_settings = self.rt.query_settings().clone();
+        self.tx_check_allowed(statement)?;
+        let request: Vec<_> = settings
+            .iter()
+            .filter(|setting| !self.overridden_settings.contains(&setting.name))
+            .cloned()
+            .collect();
+        let request_settings = crate::settings::with_settings(session_settings.clone(), &request)?;
+        let effective_settings = if select.settings.is_empty() {
+            request_settings
+        } else {
+            crate::settings::with_settings(request_settings, &select.settings)?
+        };
+        let restore_settings = !request.is_empty() || !select.settings.is_empty();
+        self.session.end_statement();
+        self.session.pin_snapshot();
+        self.session.set_distributed_provider(provider);
+        self.refresh_snapshot();
+        self.rt.set_current_database(&self.current_name);
+        if restore_settings {
+            self.rt.set_query_settings(effective_settings);
+        }
+        // Plan schema directly without calling `begin_statement_settings` so deferred
+        // `ProcessList` entries (e.g. distributed CTAS) are not overwritten by schema inference.
+        let planned = self.planner.plan_for_snapshot_with_params(
+            statement,
+            &self.snapshot,
+            self.statement_input_resources(),
+            self.statement_access(),
+            Some(
+                StorageSet {
+                    session: &self.session,
+                }
+                .view(),
+            ),
+            &QueryParams::empty(),
+        );
+        self.finish_select_start(session_settings, restore_settings);
+        let plan = match planned {
+            Ok(plan) => plan,
+            Err(error) => {
+                self.tx.mark_aborted(self.session.files());
+                return Err(error);
+            }
+        };
+        Ok((plan.result_columns, plan.result_types))
+    }
+
     pub(crate) fn query_stream_with_settings(
         &mut self,
         sql: &str,
@@ -210,14 +283,24 @@ impl SqlEngine {
         read_only: bool,
     ) -> Result<Box<dyn QueryStream + 'a>> {
         let session_settings = self.rt.query_settings().clone();
-        self.tx_check_allowed(statement)?;
+        if let Err(error) = self.tx_check_allowed(statement) {
+            self.session.clear_distributed_provider();
+            return Err(error);
+        }
         self.sync_sequence_write_guard(read_only);
         let request: Vec<_> = settings
             .iter()
             .filter(|setting| !self.overridden_settings.contains(&setting.name))
             .cloned()
             .collect();
-        let request_settings = crate::settings::with_settings(session_settings.clone(), &request)?;
+        let request_settings =
+            match crate::settings::with_settings(session_settings.clone(), &request) {
+                Ok(settings) => settings,
+                Err(error) => {
+                    self.session.clear_distributed_provider();
+                    return Err(error);
+                }
+            };
         self.flush_client_history_if_read(source);
         self.session.end_statement();
         self.session.pin_snapshot();
@@ -286,6 +369,7 @@ impl SqlEngine {
                 if !request.is_empty() {
                     rt.set_query_settings(session_settings);
                 }
+                session.clear_distributed_provider();
                 session.abort_statement();
                 session.unpin_snapshot();
                 return Err(error);
@@ -307,6 +391,24 @@ impl SqlEngine {
             pending: None,
             pending_row: 0,
         }))
+    }
+
+    pub(crate) fn query_stream_with_distributed_provider(
+        &mut self,
+        sql: &str,
+        settings: &[Setting],
+        read_only: bool,
+        provider: Arc<dyn coordinator_storage::DistributedTableProvider>,
+    ) -> Result<Box<dyn QueryStream + '_>> {
+        let prefix = parse_statement_prefix(sql)?;
+        let consumed = match &prefix {
+            Some(StatementPrefix::Statement { consumed, .. }) => *consumed,
+            _ => 0,
+        };
+        if !parse(&sql[consumed..])?.statements.is_empty() {
+            return Err(one_statement_error());
+        }
+        self.query_stream_prefix_with_distributed_provider(prefix, settings, read_only, provider)
     }
 
     pub(crate) fn query_stream_prefix_with_distributed_provider(
@@ -341,6 +443,277 @@ impl SqlEngine {
         self.query_stream_prefix_with_params(prefix, settings, params, read_only)
     }
 
+    /**
+     * Collect every user base table `(db_name, table_name)` referenced by a `SELECT` statement
+     * (expanding views, CTEs, and subqueries) deterministically without reading local shard disk.
+     */
+    pub(crate) fn collect_select_user_tables(
+        &mut self,
+        sql: &str,
+        settings: &[Setting],
+        params: &QueryParams,
+    ) -> Result<Vec<(String, String)>> {
+        let ast = parse(sql)?;
+        if ast.statements.len() != 1 {
+            return Err(one_statement_error());
+        }
+        let statement = &ast.statements[0];
+        let select = match statement {
+            Statement::Select(s) => s,
+            Statement::Explain(inner) => match inner.as_ref() {
+                Statement::Select(s) => s,
+                _ => return Ok(Vec::new()),
+            },
+            _ => return Ok(Vec::new()),
+        };
+        let target_stmt = Statement::Select(select.clone());
+        let session_settings = self.rt.query_settings().clone();
+        self.tx_check_allowed(&target_stmt)?;
+        let request: Vec<_> = settings
+            .iter()
+            .filter(|setting| !self.overridden_settings.contains(&setting.name))
+            .cloned()
+            .collect();
+        let request_settings = crate::settings::with_settings(session_settings.clone(), &request)?;
+        let effective_settings = if select.settings.is_empty() {
+            request_settings
+        } else {
+            crate::settings::with_settings(request_settings, &select.settings)?
+        };
+        let restore_settings = !request.is_empty() || !select.settings.is_empty();
+        self.session.end_statement();
+        self.session.pin_snapshot();
+        self.refresh_snapshot();
+        self.rt.set_current_database(&self.current_name);
+        if restore_settings {
+            self.rt.set_query_settings(effective_settings);
+        }
+        let res = self.planner.collect_select_user_tables(
+            &target_stmt,
+            &self.snapshot,
+            self.statement_input_resources(),
+            self.statement_access(),
+            params,
+        );
+        self.finish_select_start(session_settings, restore_settings);
+        res
+    }
+
+    /**
+     * Deterministically compile `sql` into a multi-stage [`coordinator_plan::DistributedDag`]
+     * using cluster-wide [`coordinator_plan::ClusterStats`] without inspecting local shard disks.
+     */
+    pub(crate) fn plan_distributed_dag(
+        &mut self,
+        sql: &str,
+        settings: &[Setting],
+        params: &QueryParams,
+        cluster_stats: &coordinator_plan::ClusterStats,
+        dag_config: coordinator_plan::DagPlanConfig,
+    ) -> Result<coordinator_plan::DistributedDag> {
+        let ast = parse(sql)?;
+        if ast.statements.len() != 1 {
+            return Err(one_statement_error());
+        }
+        let statement = &ast.statements[0];
+        let select = match statement {
+            Statement::Select(s) => s,
+            Statement::Explain(inner) => match inner.as_ref() {
+                Statement::Select(s) => s,
+                _ => {
+                    return Err(Error::new(
+                        ErrorCode::UnsupportedFeature,
+                        "EXPLAIN requires a SELECT query",
+                    ));
+                }
+            },
+            _ => {
+                return Err(Error::new(
+                    ErrorCode::UnsupportedFeature,
+                    "distributed DAG planning requires a SELECT statement",
+                ));
+            }
+        };
+        let target_stmt = Statement::Select(select.clone());
+        let session_settings = self.rt.query_settings().clone();
+        self.tx_check_allowed(&target_stmt)?;
+        let request: Vec<_> = settings
+            .iter()
+            .filter(|setting| !self.overridden_settings.contains(&setting.name))
+            .cloned()
+            .collect();
+        let request_settings = crate::settings::with_settings(session_settings.clone(), &request)?;
+        let effective_settings = if select.settings.is_empty() {
+            request_settings
+        } else {
+            crate::settings::with_settings(request_settings, &select.settings)?
+        };
+        let restore_settings = !request.is_empty() || !select.settings.is_empty();
+        self.session.end_statement();
+        self.session.pin_snapshot();
+        self.refresh_snapshot();
+        self.rt.set_current_database(&self.current_name);
+        if restore_settings {
+            self.rt.set_query_settings(effective_settings);
+        }
+        let res = self.planner.plan_distributed_dag(
+            &target_stmt,
+            &self.snapshot,
+            self.statement_input_resources(),
+            self.statement_access(),
+            params,
+            cluster_stats,
+            dag_config,
+        );
+        self.finish_select_start(session_settings, restore_settings);
+        res
+    }
+
+    /**
+     * Compile `sql` deterministically, verify `plan_fingerprint == expected_fingerprint`,
+     * extract `stage_id`, attach `exchange_source`, and stream columnar blocks directly
+     * through `StreamingExecutor::execute_blocks`.
+     */
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_dag_stage_stream(
+        &mut self,
+        sql: &str,
+        settings: &[Setting],
+        params: &QueryParams,
+        cluster_stats: &coordinator_plan::ClusterStats,
+        dag_config: coordinator_plan::DagPlanConfig,
+        stage_id: u16,
+        expected_fingerprint: u64,
+        exchange_source: Option<Arc<dyn coordinator_storage::ExchangeSource>>,
+    ) -> Result<Box<dyn QueryStream + '_>> {
+        let ast = parse(sql)?;
+        if ast.statements.len() != 1 {
+            return Err(one_statement_error());
+        }
+        let statement = &ast.statements[0];
+        let Statement::Select(_) = statement else {
+            return Err(Error::new(
+                ErrorCode::UnsupportedFeature,
+                "distributed DAG stage execution requires a SELECT statement",
+            ));
+        };
+        let session_settings = self.rt.query_settings().clone();
+        self.tx_check_allowed(statement)?;
+        self.sync_sequence_write_guard(false);
+        self.flush_client_history_if_read(sql);
+        let request: Vec<_> = settings
+            .iter()
+            .filter(|setting| !self.overridden_settings.contains(&setting.name))
+            .cloned()
+            .collect();
+        let request_settings = crate::settings::with_settings(session_settings.clone(), &request)?;
+        self.session.end_statement();
+        self.session.pin_snapshot();
+        self.session.set_exchange_source(exchange_source);
+        self.refresh_snapshot();
+        self.rt.set_current_database(&self.current_name);
+        if !request.is_empty() {
+            self.rt.set_query_settings(request_settings);
+        }
+        let context = match self.begin_statement_settings(statement, sql, &request) {
+            Ok(context) => context,
+            Err(error) => {
+                self.tx.mark_aborted(self.session.files());
+                self.finish_select_start(session_settings, !request.is_empty());
+                return Err(error);
+            }
+        };
+        let dag = match self.planner.plan_distributed_dag(
+            statement,
+            &self.snapshot,
+            self.statement_input_resources(),
+            self.statement_access(),
+            params,
+            cluster_stats,
+            dag_config,
+        ) {
+            Ok(dag) => dag,
+            Err(error) => {
+                self.tx.mark_aborted(self.session.files());
+                context.finish(&mut self.rt, &mut self.statement_input);
+                self.finish_select_start(session_settings, !request.is_empty());
+                return Err(error);
+            }
+        };
+        if dag.plan_fingerprint != expected_fingerprint {
+            self.tx.mark_aborted(self.session.files());
+            context.finish(&mut self.rt, &mut self.statement_input);
+            self.finish_select_start(session_settings, !request.is_empty());
+            return Err(Error::internal(format!(
+                "distributed DAG plan fingerprint mismatch on stage #{stage_id}: expected {:016x}, got {:016x}",
+                expected_fingerprint, dag.plan_fingerprint
+            )));
+        }
+        let plan = match dag.stage_plan(stage_id) {
+            Ok(plan) => plan,
+            Err(error) => {
+                self.tx.mark_aborted(self.session.files());
+                context.finish(&mut self.rt, &mut self.statement_input);
+                self.finish_select_start(session_settings, !request.is_empty());
+                return Err(error);
+            }
+        };
+        let metadata = StreamMetadata {
+            columns: plan.result_columns.clone(),
+            types: plan.result_types.clone(),
+            output_format: None,
+            format_options: self.statement_format_options(),
+        };
+        self.stream_plan = Some(plan);
+        let SqlEngine {
+            stream_plan,
+            executor,
+            snapshot,
+            session,
+            rt,
+            statement_input,
+            catalog,
+            tx,
+            ..
+        } = self;
+        let cursor = executor.execute_blocks(
+            stream_plan.as_ref().expect("stream plan installed"),
+            snapshot,
+            StorageSet { session },
+        );
+        let cursor = match cursor {
+            Ok(cursor) => cursor,
+            Err(error) => {
+                tx.mark_aborted(session.files());
+                context.finish(rt, statement_input);
+                if !request.is_empty() {
+                    rt.set_query_settings(session_settings);
+                }
+                session.clear_distributed_provider();
+                session.clear_exchange_source();
+                session.abort_statement();
+                session.unpin_snapshot();
+                return Err(error);
+            }
+        };
+        Ok(Box::new(SelectStream {
+            cursor: Some(cursor),
+            rt,
+            session,
+            statement_input,
+            catalog,
+            tx,
+            context: Some(context),
+            session_settings,
+            restore_request: !request.is_empty(),
+            metadata,
+            state: StreamState::Active,
+            next_row: 0,
+            pending: None,
+            pending_row: 0,
+        }))
+    }
+
     fn finish_select_start(
         &mut self,
         session_settings: coordinator_exec::QuerySettings,
@@ -350,6 +723,7 @@ impl SqlEngine {
             self.rt.set_query_settings(session_settings);
         }
         self.session.clear_distributed_provider();
+        self.session.clear_exchange_source();
         self.session.abort_statement();
         self.session.end_statement();
         self.session.unpin_snapshot();
@@ -437,6 +811,7 @@ impl SelectStream<'_> {
             self.rt.set_query_settings(self.session_settings.clone());
         }
         self.session.clear_distributed_provider();
+        self.session.clear_exchange_source();
         self.session.abort_statement();
         self.session.unpin_snapshot();
         // Open table handles are reclaimed by the next statement's initial `end_statement`.

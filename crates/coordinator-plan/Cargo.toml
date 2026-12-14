@@ -11,6 +11,7 @@ publish.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
+coordinator-columns = { path = "../coordinator-columns" }
 coordinator-storage = { path = "../coordinator-storage" }
 coordinator-types = { path = "../coordinator-types" }
 coordinator-collation = { path = "../coordinator-collation" }

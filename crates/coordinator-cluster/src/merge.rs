@@ -12,6 +12,10 @@
  * incomplete answers.
  */
 
+use crate::gather::{ChunkedResultStream, GatherStream};
+use crate::gather::{GatherSortKey, GatherSpec};
+use crate::transport::LocalBlockStream;
+use coordinator_memory::{MemoryTracker, Reservation};
 use coordinator_sql::{
     BinaryOp, Distinct, Expr, FunctionArgs, InRhs, JoinTree, Layout, Limit, Literal, NullsOrder,
     NumberValue, OrderingTerm, ResultColumn, Select, SelectBody, SelectCore,
@@ -192,6 +196,229 @@ impl MergePlan {
         }
     }
 
+    /**
+     * Resolve this plan into a streaming [`GatherSpec`] when it is a non-DISTINCT row
+     * merge (`MergeStrategy::Rows { distinct: false, .. }`), enabling O(1) / O(K)
+     * streaming execution without materializing shard results.
+     */
+    pub(crate) fn stream_gather_spec(&self, columns: &[String]) -> Result<Option<GatherSpec>> {
+        let MergeStrategy::Rows {
+            distinct: false,
+            sort_keys,
+            hidden_sort_count,
+            offset,
+            limit,
+        } = &self.strategy
+        else {
+            return Ok(None);
+        };
+        let total_cols = columns.len();
+        if *hidden_sort_count > total_cols {
+            return Err(Error::internal(
+                "peer result has fewer columns than expected hidden sort keys",
+            ));
+        }
+        let visible_cols = total_cols - *hidden_sort_count;
+        let mut resolved = Vec::with_capacity(sort_keys.len());
+        for spec in sort_keys {
+            let col_index = match &spec.target {
+                SortTarget::VisibleIndex(i) => {
+                    if *i >= visible_cols {
+                        return Err(Error::internal(
+                            "ORDER BY column index out of bounds in peer merge",
+                        ));
+                    }
+                    *i
+                }
+                SortTarget::ByName(name) => columns[..visible_cols]
+                    .iter()
+                    .position(|c| c.eq_ignore_ascii_case(name))
+                    .ok_or_else(|| {
+                        Error::internal(format!(
+                            "ORDER BY alias '{name}' not found in peer result columns"
+                        ))
+                    })?,
+                SortTarget::Hidden(h) => visible_cols + *h,
+            };
+            resolved.push(GatherSortKey {
+                col_index,
+                order: spec.order,
+            });
+        }
+        Ok(Some(GatherSpec {
+            sort_keys: resolved,
+            hidden_sort_count: *hidden_sort_count,
+            offset: *offset,
+            limit: *limit,
+        }))
+    }
+
+    /**
+     * Stream and merge live shard [`LocalBlockStream`]s without collecting `Vec<QueryResult>`.
+     *
+     * - Non-`DISTINCT` row plans stream directly through [`GatherStream`] (O(1) unsorted or
+     *   O(K) k-way sorted merge with early `LIMIT` cancellation).
+     * - `DISTINCT` and `Aggregate` plans consume one block at a time into memory-tracked
+     *   state (`Reservation`) and yield chunked [`Block`]s via [`ChunkedResultStream`].
+     */
+    pub(crate) fn merge_streams<'a>(
+        &self,
+        mut streams: Vec<Box<dyn LocalBlockStream + 'a>>,
+        memory_limit_bytes: u64,
+    ) -> Result<Box<dyn LocalBlockStream + 'a>> {
+        let Some(first_meta) = streams.iter().find(|s| !s.columns().is_empty()) else {
+            return Ok(Box::new(ChunkedResultStream::new(QueryResult {
+                columns: Vec::new(),
+                types: Vec::new(),
+                rows: Vec::new(),
+            })));
+        };
+        let columns = first_meta.columns().to_vec();
+        let types = first_meta.types().to_vec();
+
+        if let Some(gather_spec) = self.stream_gather_spec(&columns)? {
+            return Ok(Box::new(GatherStream::new(
+                columns,
+                types,
+                streams,
+                gather_spec,
+                None,
+            )));
+        }
+
+        let tracker = if memory_limit_bytes > 0 {
+            MemoryTracker::new(memory_limit_bytes)
+        } else {
+            MemoryTracker::unlimited()
+        };
+        let mut held = Reservation::new(&tracker);
+
+        let merged = match &self.strategy {
+            MergeStrategy::Rows {
+                distinct,
+                sort_keys,
+                hidden_sort_count,
+                offset,
+                limit,
+            } => {
+                // Consume blocks incrementally with memory accounting; DISTINCT deduplicates on the fly.
+                let total_cols = columns.len();
+                if *hidden_sort_count > total_cols {
+                    return Err(Error::internal(
+                        "peer result has fewer columns than expected hidden sort keys",
+                    ));
+                }
+                let visible_cols = total_cols - *hidden_sort_count;
+                let mut resolved_sort = Vec::with_capacity(sort_keys.len());
+                for spec in sort_keys {
+                    let idx = match &spec.target {
+                        SortTarget::VisibleIndex(i) => {
+                            if *i >= visible_cols {
+                                return Err(Error::internal(
+                                    "ORDER BY column index out of bounds in peer merge",
+                                ));
+                            }
+                            *i
+                        }
+                        SortTarget::ByName(name) => columns[..visible_cols]
+                            .iter()
+                            .position(|c| c.eq_ignore_ascii_case(name))
+                            .ok_or_else(|| {
+                                Error::internal(format!(
+                                    "ORDER BY alias '{name}' not found in peer result columns"
+                                ))
+                            })?,
+                        SortTarget::Hidden(h) => visible_cols + *h,
+                    };
+                    resolved_sort.push((idx, spec.order));
+                }
+
+                let mut seen: HashSet<Row> = HashSet::new();
+                let mut rows: Vec<Row> = Vec::new();
+                let defer_distinct =
+                    *distinct && *hidden_sort_count > 0 && !resolved_sort.is_empty();
+                for stream in &mut streams {
+                    if !stream.columns().is_empty() && stream.columns().len() != total_cols {
+                        return Err(Error::new(
+                            ErrorCode::ProtocolError,
+                            format!(
+                                "peer returned {} columns, expected {total_cols}",
+                                stream.columns().len()
+                            ),
+                        ));
+                    }
+                    while let Some(block) = stream.next_block()? {
+                        if block.rows() == 0 {
+                            continue;
+                        }
+                        for mut row in block.to_rows()? {
+                            if *distinct && !defer_distinct {
+                                let dedup_key = if *hidden_sort_count > 0 {
+                                    row[..visible_cols].to_vec()
+                                } else {
+                                    row.clone()
+                                };
+                                if !seen.insert(dedup_key) {
+                                    continue;
+                                }
+                            }
+                            let est = (row.len() as u64).saturating_mul(32);
+                            held.grow(est)?;
+                            if *hidden_sort_count > 0 && resolved_sort.is_empty() {
+                                row.truncate(visible_cols);
+                            }
+                            rows.push(row);
+                        }
+                    }
+                }
+                if !resolved_sort.is_empty() {
+                    rows.sort_by(|a, b| compare_rows(a, b, &types, &resolved_sort));
+                    if *hidden_sort_count > 0 {
+                        for row in &mut rows {
+                            row.truncate(visible_cols);
+                        }
+                    }
+                    if defer_distinct {
+                        rows.retain(|row| seen.insert(row.clone()));
+                    }
+                }
+                let out_cols = columns[..visible_cols].to_vec();
+                let out_types = types[..visible_cols].to_vec();
+                QueryResult {
+                    columns: out_cols,
+                    types: out_types,
+                    rows: apply_offset_limit(rows, *offset, *limit),
+                }
+            }
+            MergeStrategy::Aggregate {
+                outputs,
+                visible_outputs,
+                group_key_indices,
+                ungrouped_count_index,
+                having,
+                sort_keys,
+                distinct,
+                offset,
+                limit,
+            } => merge_aggregates_streaming(
+                &mut streams,
+                &types,
+                outputs,
+                *visible_outputs,
+                group_key_indices,
+                *ungrouped_count_index,
+                having.as_ref(),
+                sort_keys,
+                *distinct,
+                *offset,
+                *limit,
+                &mut held,
+            )?,
+        };
+        Ok(Box::new(ChunkedResultStream::new(merged)))
+    }
+
+    #[cfg(test)]
     /**
      * Merge the partial [`QueryResult`]s returned by the local node and all live peers.
      *
@@ -648,6 +875,7 @@ fn plan_aggregate_query(
     })
 }
 
+#[cfg(test)]
 fn merge_rows(
     partials: Vec<QueryResult>,
     distinct: bool,
@@ -742,6 +970,212 @@ fn merge_rows(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn merge_aggregates_streaming<'a>(
+    streams: &mut [Box<dyn LocalBlockStream + 'a>],
+    node_types: &[DataType],
+    outputs: &[AggOutputSpec],
+    visible_outputs: usize,
+    group_key_indices: &[usize],
+    ungrouped_count_index: Option<usize>,
+    having: Option<&HavingExpr>,
+    sort_keys: &[AggSortSpec],
+    distinct: bool,
+    offset: usize,
+    limit: Option<usize>,
+    held: &mut Reservation,
+) -> Result<QueryResult> {
+    let expected_node_cols = node_types.len();
+    if visible_outputs > outputs.len() {
+        return Err(Error::new(
+            ErrorCode::ProtocolError,
+            format!(
+                "aggregate merge plan expects {visible_outputs} visible outputs, only {} defined",
+                outputs.len()
+            ),
+        ));
+    }
+    let check_idx = |idx: usize| -> Result<()> {
+        if idx >= expected_node_cols {
+            return Err(Error::new(
+                ErrorCode::ProtocolError,
+                format!(
+                    "peer returned {expected_node_cols} columns, missing aggregate column index {idx}"
+                ),
+            ));
+        }
+        Ok(())
+    };
+    if let Some(cnt_idx) = ungrouped_count_index {
+        check_idx(cnt_idx)?;
+    }
+    for o in outputs {
+        match o.kind {
+            AggOutputKind::GroupKey { node_idx }
+            | AggOutputKind::Count { node_idx }
+            | AggOutputKind::Sum { node_idx }
+            | AggOutputKind::Min { node_idx }
+            | AggOutputKind::Max { node_idx } => check_idx(node_idx)?,
+            AggOutputKind::Avg { sum_idx, count_idx } => {
+                check_idx(sum_idx)?;
+                check_idx(count_idx)?;
+            }
+        }
+    }
+    let all_types: Vec<DataType> = outputs
+        .iter()
+        .map(|o| match o.kind {
+            AggOutputKind::GroupKey { node_idx }
+            | AggOutputKind::Count { node_idx }
+            | AggOutputKind::Sum { node_idx }
+            | AggOutputKind::Min { node_idx }
+            | AggOutputKind::Max { node_idx } => node_types[node_idx].clone(),
+            AggOutputKind::Avg { sum_idx, .. } => {
+                if node_types[sum_idx].is_nullable() {
+                    DataType::Float64.make_nullable()
+                } else {
+                    DataType::Float64
+                }
+            }
+        })
+        .collect();
+    let out_columns: Vec<String> = outputs[..visible_outputs]
+        .iter()
+        .map(|o| o.name.clone())
+        .collect();
+    let out_types: Vec<DataType> = all_types[..visible_outputs].to_vec();
+
+    if let Some(cnt_idx) = ungrouped_count_index {
+        let mut states = init_agg_states(outputs, node_types);
+        let mut any_non_empty = false;
+        let mut first_empty_row: Option<Row> = None;
+        for stream in streams.iter_mut() {
+            if !stream.columns().is_empty() && stream.columns().len() != expected_node_cols {
+                return Err(Error::new(
+                    ErrorCode::ProtocolError,
+                    format!(
+                        "peer returned {} columns, expected {expected_node_cols}",
+                        stream.columns().len()
+                    ),
+                ));
+            }
+            while let Some(block) = stream.next_block()? {
+                if block.rows() == 0 {
+                    continue;
+                }
+                for row in block.to_rows()? {
+                    let row_count = row[cnt_idx].as_u64().unwrap_or(0);
+                    if row_count == 0 {
+                        if first_empty_row.is_none() {
+                            first_empty_row = Some(row);
+                        }
+                        continue;
+                    }
+                    any_non_empty = true;
+                    accumulate_row(&mut states, outputs, node_types, &row);
+                }
+            }
+        }
+        let mut row = if !any_non_empty && let Some(empty_row) = first_empty_row {
+            let mut out = Vec::with_capacity(outputs.len());
+            for spec in outputs {
+                let val = match spec.kind {
+                    AggOutputKind::GroupKey { node_idx }
+                    | AggOutputKind::Count { node_idx }
+                    | AggOutputKind::Sum { node_idx }
+                    | AggOutputKind::Min { node_idx }
+                    | AggOutputKind::Max { node_idx } => empty_row[node_idx].clone(),
+                    AggOutputKind::Avg { sum_idx, .. } => {
+                        if node_types[sum_idx].is_nullable() {
+                            Value::Null
+                        } else {
+                            Value::Float64(f64::NAN)
+                        }
+                    }
+                };
+                out.push(val);
+            }
+            out
+        } else {
+            finalize_agg_states(states, outputs, node_types)
+        };
+        let mut rows = if having.is_none_or(|h| eval_having_bool(h, &row, &all_types)) {
+            row.truncate(visible_outputs);
+            vec![row]
+        } else {
+            Vec::new()
+        };
+        rows = apply_offset_limit(rows, offset, limit);
+        return Ok(QueryResult {
+            columns: out_columns,
+            types: out_types,
+            rows,
+        });
+    }
+
+    let mut groups: HashMap<Vec<Value>, Vec<AggState>> = HashMap::new();
+    let mut group_order: Vec<Vec<Value>> = Vec::new();
+    for stream in streams.iter_mut() {
+        if !stream.columns().is_empty() && stream.columns().len() != expected_node_cols {
+            return Err(Error::new(
+                ErrorCode::ProtocolError,
+                format!(
+                    "peer returned {} columns, expected {expected_node_cols}",
+                    stream.columns().len()
+                ),
+            ));
+        }
+        while let Some(block) = stream.next_block()? {
+            if block.rows() == 0 {
+                continue;
+            }
+            for row in block.to_rows()? {
+                let key: Vec<Value> = group_key_indices.iter().map(|&i| row[i].clone()).collect();
+                let states = if let Some(existing) = groups.get_mut(&key) {
+                    existing
+                } else {
+                    let est = ((key.len() + outputs.len()) as u64).saturating_mul(48);
+                    held.grow(est)?;
+                    group_order.push(key.clone());
+                    let initial = init_agg_states(outputs, node_types);
+                    groups.entry(key).or_insert(initial)
+                };
+                accumulate_row(states, outputs, node_types, &row);
+            }
+        }
+    }
+
+    let mut rows: Vec<Row> = Vec::with_capacity(group_order.len());
+    for key in group_order {
+        if let Some(states) = groups.remove(&key) {
+            let mut finalized = finalize_agg_states(states, outputs, node_types);
+            if having.is_none_or(|h| eval_having_bool(h, &finalized, &all_types)) {
+                finalized.truncate(visible_outputs);
+                rows.push(finalized);
+            }
+        }
+    }
+
+    if !sort_keys.is_empty() {
+        let resolved: Vec<(usize, SortOrder)> = sort_keys
+            .iter()
+            .map(|s| (s.output_index, s.order))
+            .collect();
+        rows.sort_by(|a, b| compare_rows(a, b, &out_types, &resolved));
+    }
+    if distinct {
+        let mut seen: HashSet<Row> = HashSet::with_capacity(rows.len());
+        rows.retain(|row| seen.insert(row.clone()));
+    }
+    let rows = apply_offset_limit(rows, offset, limit);
+    Ok(QueryResult {
+        columns: out_columns,
+        types: out_types,
+        rows,
+    })
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn merge_aggregates(
     partials: Vec<QueryResult>,
@@ -868,6 +1302,7 @@ fn merge_aggregates(
     })
 }
 
+#[cfg(test)]
 fn merge_ungrouped_rows(
     partials: Vec<QueryResult>,
     expected_node_cols: usize,
@@ -1465,7 +1900,7 @@ fn parse_supported_aggregate(expr: &Expr) -> Result<Option<SupportedAgg>> {
     }
 }
 
-fn is_aggregate_function_name(name: &str) -> bool {
+pub(crate) fn is_aggregate_function_name(name: &str) -> bool {
     // Normalize away underscores and ASCII case so both `camelCase` (`uniqExact`, `sumIf`)
     // and `snake_case` (`uniq_exact`, `sum_if`, `group_array`, `arg_min`) match reliably.
     const SUFFIXES: &[&str] = &[

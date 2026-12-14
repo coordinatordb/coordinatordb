@@ -8,6 +8,7 @@
  * a remote shard primary (plus its own optional `<replicas>`).
  */
 
+use coordinator_columns::WireCompression;
 use coordinator_replication::{NodeRoleKind, ReplicationConfig};
 use std::collections::HashSet;
 use std::fmt;
@@ -94,6 +95,8 @@ pub enum PlacementKind {
 #[derive(Clone, PartialEq, Eq)]
 pub struct SelfNodeConfig {
     pub id: String,
+    /** Advertised `host:port` address used by peers in Raft metastore membership. */
+    pub address: Option<String>,
     /** Personal secret key verified for incoming `HELLO_FLAG_LOCAL_ONLY` node connections. */
     pub secret: Option<String>,
     /** Operational role within the local shard (`primary` or `replica`). */
@@ -109,6 +112,7 @@ impl Default for SelfNodeConfig {
     fn default() -> Self {
         Self {
             id: "local".to_owned(),
+            address: None,
             secret: None,
             role: NodeRoleKind::Primary,
             replica_of: None,
@@ -123,6 +127,7 @@ impl fmt::Debug for SelfNodeConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SelfNodeConfig")
             .field("id", &self.id)
+            .field("address", &self.address)
             .field("secret_set", &self.secret.is_some())
             .field("role", &self.role)
             .field("replica_of", &self.replica_of)
@@ -130,6 +135,34 @@ impl fmt::Debug for SelfNodeConfig {
             .field("max_disk_usage_percent", &self.max_disk_usage_percent)
             .field("replicas", &self.replicas)
             .finish()
+    }
+}
+
+/** Configuration for the embedded Raft metastore (`<cluster><consensus>`). */
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConsensusConfig {
+    pub election_timeout_min_ms: u64,
+    pub election_timeout_max_ms: u64,
+    pub heartbeat_interval_ms: u64,
+    pub failover_timeout_ms: u64,
+    pub max_voters: usize,
+    pub auto_failover: bool,
+    pub snapshot_threshold_logs: u64,
+    pub rpc_timeout_ms: u64,
+}
+
+impl Default for ConsensusConfig {
+    fn default() -> Self {
+        Self {
+            election_timeout_min_ms: 300,
+            election_timeout_max_ms: 600,
+            heartbeat_interval_ms: 100,
+            failover_timeout_ms: 5_000,
+            max_voters: 5,
+            auto_failover: true,
+            snapshot_threshold_logs: 1_000,
+            rpc_timeout_ms: 5_000,
+        }
     }
 }
 
@@ -141,29 +174,53 @@ pub struct RemoteShardConfig {
     pub replicas: Vec<NodeEndpoint>,
 }
 
+/** Default broadcast-join threshold (16 MiB) below which the smaller side is broadcast. */
+pub const DEFAULT_SHUFFLE_BROADCAST_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
+/** Default per-input RAM buffer in [`ExchangeHub`](crate::ExchangeHub) before spilling to disk (32 MiB). */
+pub const DEFAULT_SHUFFLE_BUFFER_BYTES: u64 = 32 * 1024 * 1024;
+/** Default lifetime timeout for an active distributed shuffle exchange (30 s). */
+pub const DEFAULT_SHUFFLE_TIMEOUT_MS: u64 = 30_000;
+
 /** Full cluster configuration parsed from `<cluster>` in `config.xml`. */
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClusterConfig {
+    /** Whether a `<cluster>` section was explicitly present in `config.xml`. */
+    pub configured: bool,
     pub self_node: SelfNodeConfig,
     pub max_disk_usage_percent: u8,
     pub placement: PlacementKind,
     pub on_node_error: OnNodeError,
     pub timeout_ms: u64,
     pub health_interval_ms: u64,
+    /** Inter-shard columnar block compression (`lz4`, `zstd`, or `none`). */
+    pub compression: WireCompression,
+    /** Broadcast the smaller join side when its cluster size is at or below this byte limit. */
+    pub shuffle_broadcast_threshold_bytes: u64,
+    /** Maximum in-memory bytes buffered per shuffle input before spilling compressed blocks to disk. */
+    pub shuffle_buffer_bytes: u64,
+    /** Expiration timeout in milliseconds for an inactive or stalled shuffle exchange. */
+    pub shuffle_timeout_ms: u64,
     pub replication: ReplicationConfig,
+    pub consensus: ConsensusConfig,
     pub remote_shards: Vec<RemoteShardConfig>,
 }
 
 impl Default for ClusterConfig {
     fn default() -> Self {
         Self {
+            configured: false,
             self_node: SelfNodeConfig::default(),
             max_disk_usage_percent: 80,
             placement: PlacementKind::MostFree,
             on_node_error: OnNodeError::Skip,
             timeout_ms: 3_000,
             health_interval_ms: 5_000,
+            compression: WireCompression::Lz4,
+            shuffle_broadcast_threshold_bytes: DEFAULT_SHUFFLE_BROADCAST_THRESHOLD_BYTES,
+            shuffle_buffer_bytes: DEFAULT_SHUFFLE_BUFFER_BYTES,
+            shuffle_timeout_ms: DEFAULT_SHUFFLE_TIMEOUT_MS,
             replication: ReplicationConfig::default(),
+            consensus: ConsensusConfig::default(),
             remote_shards: Vec::new(),
         }
     }
@@ -178,6 +235,11 @@ impl ClusterConfig {
     /** Whether this server should activate per-shard replication (as primary or replica). */
     pub fn has_replication(&self) -> bool {
         self.self_node.role == NodeRoleKind::Replica || !self.self_node.replicas.is_empty()
+    }
+
+    /** Whether this server should activate the embedded Raft metastore (full or standby). */
+    pub fn has_metastore(&self) -> bool {
+        self.configured || self.has_cluster_nodes()
     }
 }
 
@@ -367,78 +429,122 @@ pub struct RemoteShard {
     pub replicas: Vec<Arc<RemoteMember>>,
 }
 
-/** Complete live cluster topology owned by [`NodeCoordinator`](crate::NodeCoordinator). */
-pub struct Topology {
+/** Immutable point-in-time cluster membership snapshot atomically swapped on topology changes. */
+pub struct TopologySnapshot {
+    pub version: u64,
     pub local_shard_id: String,
     pub self_config: SelfNodeConfig,
-    pub local_health: RwLock<NodeHealth>,
+    /** Primary node of the local shard when the local server is a replica/demoted primary. */
+    pub local_shard_primary: Option<Arc<RemoteMember>>,
     pub local_replicas: Vec<Arc<RemoteMember>>,
     pub remote_shards: Vec<RemoteShard>,
     pub all_remote_members: Vec<Arc<RemoteMember>>,
 }
 
+impl TopologySnapshot {
+    /**
+     * Resolve a peer endpoint by node/shard id from this snapshot without ever
+     * transmitting credentials or secrets over the wire.
+     */
+    pub fn find_peer_by_id(&self, node_id: &str) -> Option<Arc<RemoteMember>> {
+        if let Some(member) = self
+            .all_remote_members
+            .iter()
+            .find(|m| m.endpoint.id == node_id)
+        {
+            return Some(Arc::clone(member));
+        }
+        if let Some(primary) = &self.local_shard_primary
+            && primary.shard_id == node_id
+        {
+            return Some(Arc::clone(primary));
+        }
+        self.remote_shards
+            .iter()
+            .find(|s| s.id == node_id)
+            .map(|s| Arc::clone(&s.primary))
+    }
+}
+
+/** Complete live cluster topology owned by [`NodeCoordinator`](crate::NodeCoordinator). */
+pub struct Topology {
+    snapshot: RwLock<Arc<TopologySnapshot>>,
+    pub local_health: RwLock<NodeHealth>,
+}
+
 impl Topology {
     pub fn from_config(config: &ClusterConfig, local_version: &str) -> Self {
-        let local_shard_id = config.self_node.id.clone();
-        let mut slot = 1usize;
-        let mut all_remote_members = Vec::new();
-
-        let mut local_replicas = Vec::with_capacity(config.self_node.replicas.len());
-        for rep in &config.self_node.replicas {
-            let member = Arc::new(RemoteMember::new(
-                slot,
-                local_shard_id.clone(),
-                NodeRole::Replica,
-                rep.clone(),
-            ));
-            slot += 1;
-            all_remote_members.push(Arc::clone(&member));
-            local_replicas.push(member);
-        }
-
-        let mut remote_shards = Vec::with_capacity(config.remote_shards.len());
-        for shard in &config.remote_shards {
-            let primary = Arc::new(RemoteMember::new(
-                slot,
-                shard.id.clone(),
-                NodeRole::Primary,
-                shard.primary.clone(),
-            ));
-            slot += 1;
-            all_remote_members.push(Arc::clone(&primary));
-
-            let mut replicas = Vec::with_capacity(shard.replicas.len());
-            for rep in &shard.replicas {
-                let member = Arc::new(RemoteMember::new(
-                    slot,
-                    shard.id.clone(),
-                    NodeRole::Replica,
-                    rep.clone(),
-                ));
-                slot += 1;
-                all_remote_members.push(Arc::clone(&member));
-                replicas.push(member);
-            }
-
-            remote_shards.push(RemoteShard {
-                id: shard.id.clone(),
-                primary,
-                replicas,
-            });
-        }
-
+        let local_shard_id = match config.self_node.role {
+            NodeRoleKind::Primary => config.self_node.id.clone(),
+            NodeRoleKind::Replica => config
+                .self_node
+                .replica_of
+                .clone()
+                .unwrap_or_else(|| config.self_node.id.clone()),
+        };
+        let snap = build_topology_snapshot(
+            0,
+            local_shard_id,
+            config.self_node.clone(),
+            None,
+            &config.self_node.replicas,
+            &config.remote_shards,
+            None,
+        );
         let initial_local = NodeHealth {
             server_version: local_version.to_owned(),
+            readonly: config.self_node.role == NodeRoleKind::Replica,
             ..NodeHealth::default()
         };
-
         Self {
-            local_shard_id,
-            self_config: config.self_node.clone(),
+            snapshot: RwLock::new(Arc::new(snap)),
             local_health: RwLock::new(initial_local),
+        }
+    }
+
+    /** Return an O(1) cloned `Arc` to the current live [`TopologySnapshot`]. */
+    pub fn snapshot(&self) -> Arc<TopologySnapshot> {
+        Arc::clone(&self.snapshot.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /** Atomically swap the live [`TopologySnapshot`] from committed metastore state. */
+    pub fn apply_metastore_update(
+        &self,
+        version: u64,
+        local_shard_id: String,
+        self_role: NodeRoleKind,
+        local_shard_primary: Option<&NodeEndpoint>,
+        local_replicas: &[NodeEndpoint],
+        remote_shards: &[RemoteShardConfig],
+    ) {
+        let mut guard = self
+            .snapshot
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if version > 0 && version <= guard.version {
+            return;
+        }
+        let prev_role = guard.self_config.role;
+        let mut next_self = guard.self_config.clone();
+        next_self.role = self_role;
+        next_self.replicas = local_replicas.to_vec();
+        let next = build_topology_snapshot(
+            version,
+            local_shard_id,
+            next_self,
+            local_shard_primary,
             local_replicas,
             remote_shards,
-            all_remote_members,
+            Some(&guard),
+        );
+        *guard = Arc::new(next);
+        drop(guard);
+        if prev_role != self_role {
+            let mut h = self
+                .local_health
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            h.readonly = self_role == NodeRoleKind::Replica;
         }
     }
 
@@ -449,7 +555,6 @@ impl Topology {
             .unwrap_or_else(PoisonError::into_inner);
         h.alive = true;
         h.probed = true;
-        h.readonly = false;
         h.free_bytes = free_bytes;
         h.total_bytes = total_bytes;
         h.last_checked = Some(Instant::now());
@@ -490,6 +595,137 @@ impl Topology {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /**
+     * Resolve a peer endpoint by node/shard id from the current live topology without
+     * ever transmitting credentials or secrets over the wire.
+     */
+    pub fn find_peer_by_id(&self, node_id: &str) -> Option<Arc<RemoteMember>> {
+        self.snapshot().find_peer_by_id(node_id)
+    }
+}
+
+fn reuse_or_create_member(
+    prev: Option<&TopologySnapshot>,
+    slot_id: usize,
+    shard_id: String,
+    role: NodeRole,
+    endpoint: NodeEndpoint,
+) -> Arc<RemoteMember> {
+    if let Some(prev_snap) = prev
+        && let Some(existing) = prev_snap.all_remote_members.iter().find(|m| {
+            m.slot_id == slot_id
+                && m.endpoint == endpoint
+                && m.shard_id == shard_id
+                && m.role == role
+        })
+    {
+        return Arc::clone(existing);
+    }
+    let member = Arc::new(RemoteMember::new(slot_id, shard_id, role, endpoint));
+    // Carry forward health metrics if the same node changed slot/config or switched role
+    // (e.g. replica -> primary), resetting stale `readonly`/`probed` on role transitions so a
+    // newly promoted primary becomes immediately eligible for INSERT placement and re-probing.
+    if let Some(prev_snap) = prev
+        && let Some(old) = prev_snap
+            .all_remote_members
+            .iter()
+            .find(|m| m.endpoint.id == member.endpoint.id)
+    {
+        let mut carried = old.health();
+        if old.role != role {
+            carried.readonly = role == NodeRole::Replica;
+            carried.probed = false;
+        }
+        *member
+            .health
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = carried;
+    }
+    member
+}
+
+fn build_topology_snapshot(
+    version: u64,
+    local_shard_id: String,
+    self_config: SelfNodeConfig,
+    local_shard_primary_cfg: Option<&NodeEndpoint>,
+    local_replicas_cfg: &[NodeEndpoint],
+    remote_shards_cfg: &[RemoteShardConfig],
+    prev: Option<&TopologySnapshot>,
+) -> TopologySnapshot {
+    let mut slot = 1usize;
+    let mut all_remote_members = Vec::new();
+
+    let local_shard_primary = local_shard_primary_cfg.map(|primary_ep| {
+        let member = reuse_or_create_member(
+            prev,
+            slot,
+            local_shard_id.clone(),
+            NodeRole::Primary,
+            primary_ep.clone(),
+        );
+        slot += 1;
+        all_remote_members.push(Arc::clone(&member));
+        member
+    });
+
+    let mut local_replicas = Vec::with_capacity(local_replicas_cfg.len());
+    for rep in local_replicas_cfg {
+        let member = reuse_or_create_member(
+            prev,
+            slot,
+            local_shard_id.clone(),
+            NodeRole::Replica,
+            rep.clone(),
+        );
+        slot += 1;
+        all_remote_members.push(Arc::clone(&member));
+        local_replicas.push(member);
+    }
+
+    let mut remote_shards = Vec::with_capacity(remote_shards_cfg.len());
+    for shard in remote_shards_cfg {
+        let primary = reuse_or_create_member(
+            prev,
+            slot,
+            shard.id.clone(),
+            NodeRole::Primary,
+            shard.primary.clone(),
+        );
+        slot += 1;
+        all_remote_members.push(Arc::clone(&primary));
+
+        let mut replicas = Vec::with_capacity(shard.replicas.len());
+        for rep in &shard.replicas {
+            let member = reuse_or_create_member(
+                prev,
+                slot,
+                shard.id.clone(),
+                NodeRole::Replica,
+                rep.clone(),
+            );
+            slot += 1;
+            all_remote_members.push(Arc::clone(&member));
+            replicas.push(member);
+        }
+
+        remote_shards.push(RemoteShard {
+            id: shard.id.clone(),
+            primary,
+            replicas,
+        });
+    }
+
+    TopologySnapshot {
+        version,
+        local_shard_id,
+        self_config,
+        local_shard_primary,
+        local_replicas,
+        remote_shards,
+        all_remote_members,
     }
 }
 

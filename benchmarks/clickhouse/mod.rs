@@ -7,7 +7,6 @@ use crate::http::HttpClient;
 use crate::model::{Database, Execution, Scenario, io, protocol};
 use coordinator_types::Result;
 use serde_json::Value;
-use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -102,30 +101,9 @@ impl Database for ClickHouse {
         self.client.sql(&format!(
             "CREATE TABLE wide_events({WIDE_EVENT_COLUMNS}) ENGINE = MergeTree ORDER BY id"
         ))?;
-        self.client.insert_csv("users", fs::read(&dataset.users)?)?;
-        self.client
-            .insert_csv("events", fs::read(&dataset.events)?)?;
-        self.client
-            .insert_csv("wide_events", fs::read(&dataset.wide_events)?)?;
         self.client
             .sql("CREATE VIEW events_view AS SELECT id, user_id, value FROM events")?;
-        for table in ["events", "wide_events"] {
-            let rows = self
-                .client
-                .json(&format!("SELECT count() AS row_count FROM {table}"))?;
-            let loaded = rows
-                .first()
-                .and_then(|row| row.get("row_count"))
-                .and_then(Value::as_u64)
-                .ok_or_else(|| protocol("ClickHouse returned no loaded row count"))?;
-            if loaded != dataset.rows {
-                return Err(protocol(format!(
-                    "ClickHouse loaded {loaded} rows into {table}, expected {}",
-                    dataset.rows
-                )));
-            }
-        }
-        Ok(())
+        dataset.load_into(&self.client, self.label())
     }
 
     fn scenario_sql<'a>(&self, scenario: &'a Scenario) -> &'a str {

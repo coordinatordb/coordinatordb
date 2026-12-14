@@ -58,6 +58,8 @@ pub struct PlanCtx<'a> {
     pub catalog: &'a dyn Catalog,
     /** Pinned statement storage for optional physical cost estimates. */
     pub(crate) storage: Option<coordinator_storage::StorageView<'a>>,
+    /** Optional deterministic cluster-wide table stats for distributed join reordering. */
+    pub(crate) cluster_stats: Option<&'a crate::ClusterStats>,
     /** The user and SELECT policy shared by every nested planning pass. */
     pub access: crate::StatementAccess<'a>,
     /**
@@ -157,6 +159,7 @@ impl<'a> PlanCtx<'a> {
             registry,
             catalog,
             storage: None,
+            cluster_stats: None,
             access,
             view_database: None,
             insert_source: false,

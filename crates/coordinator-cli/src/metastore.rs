@@ -1,0 +1,1845 @@
+/*!
+ * Server host integration ([`MetastoreHost`]) wiring the embedded Raft metastore
+ * (`coordinator-metastore`) into `coordinator-cli`:
+ * - [`NativeMetastoreTransport`]: pooled async TCP/TLS peer transport over `HELLO_FLAG_METASTORE`;
+ * - [`CatalogApplier`]: durable, deterministic application of committed DDL log entries and
+ *   snapshot catalog reconciliation with explicit [`CatalogApplierState`];
+ * - Live topology projection into [`NodeCoordinator::topology`] and automatic shard failover
+ *   / self-healing demotion hooks into [`ReplicationService`];
+ * - [`MetastoreBridge`], [`MetastoreSource`] (`system.metastore`), and [`MetastoreAdmin`]
+ *   (`SYSTEM ADD NODE` / `REMOVE NODE` / `FAILOVER SHARD` / `STEP DOWN METASTORE`).
+ */
+
+use crate::VERSION;
+use crate::cluster_transport::NODE_AUTH_USER;
+use crate::log::Logger;
+use crate::protocol::{
+    ClientMetadata, HELLO_FLAG_LOCAL_ONLY, HELLO_FLAG_METASTORE, MAX_FRAME, PROTOCOL_VERSION,
+    REQUEST_RAFT_APPEND, REQUEST_RAFT_CLIENT_WRITE, REQUEST_RAFT_HEARTBEAT, REQUEST_RAFT_PRE_VOTE,
+    REQUEST_RAFT_SNAPSHOT, REQUEST_RAFT_TRANSFER_LEADER, REQUEST_RAFT_VOTE, STATUS_ERROR,
+    STATUS_OK, decode_error, decode_hello, read_frame_with_limit_async,
+    write_frame_with_limit_async, write_hello_with_flags,
+};
+use crate::replication::ReplicationService;
+use crate::tls::{AsyncClientStream, TlsClientCache, connect_address_async};
+use coordinator::{
+    Error, ErrorCode, MetastoreAdmin, MetastoreSource, ServerContext, SystemMetastore,
+};
+use coordinator_cluster::{
+    ClusterConfig, MetastoreBridge, NodeAuth, NodeCoordinator, NodeEndpoint, NodeRoleKind, NodeTls,
+    RemoteShardConfig,
+};
+use coordinator_metastore::{
+    CatalogApplierState, CatalogObjectKey, DdlObjectKind, DdlOp, MetaNode, MetaNodeRecord,
+    MetaShard, MetastoreBootstrapSeed, MetastoreConfig, MetastoreRpcRequest, MetastoreRpcResponse,
+    MetastoreRpcTransport, MetastoreService, MetastoreState, NodeHeartbeat, RaftNodeId, RpcFuture,
+    derive_raft_node_id,
+};
+use coordinator_sql::{
+    DropKind, Layout, QualifiedName, Statement, format_create_table, format_statement, parse,
+};
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
+use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
+use tokio::runtime::Handle;
+
+const META_LOG: Logger = Logger::new("Metastore");
+const APPLIED_VER_MAGIC: [u8; 4] = *b"CDBA";
+const MAX_POOLED_PER_PEER: usize = 4;
+/** Hard ceiling on peer-advertised frame sizes (256 MiB) to prevent 4 GiB OOM DoS. */
+const MAX_PEER_FRAME_CAP: usize = 256 * 1024 * 1024;
+
+/** Convert `ClusterConfig::consensus` into [`MetastoreConfig`]. */
+pub(crate) fn metastore_config_from_cluster(cfg: &ClusterConfig) -> MetastoreConfig {
+    MetastoreConfig {
+        election_timeout_min_ms: cfg.consensus.election_timeout_min_ms,
+        election_timeout_max_ms: cfg.consensus.election_timeout_max_ms,
+        heartbeat_interval_ms: cfg.consensus.heartbeat_interval_ms,
+        failover_timeout_ms: cfg.consensus.failover_timeout_ms,
+        max_voters: cfg.consensus.max_voters,
+        auto_failover: cfg.consensus.auto_failover,
+        snapshot_threshold_logs: cfg.consensus.snapshot_threshold_logs,
+        rpc_timeout_ms: cfg.consensus.rpc_timeout_ms,
+    }
+}
+
+/** Build the deterministic initial seed passed to [`MetastoreService::start`]. */
+pub(crate) fn build_bootstrap_seed(
+    cfg: &ClusterConfig,
+    listen_addr: SocketAddr,
+    self_tls_enabled: bool,
+) -> MetastoreBootstrapSeed {
+    let self_address = cfg
+        .self_node
+        .address
+        .clone()
+        .unwrap_or_else(|| advertise_address(listen_addr));
+    let self_shard_id = match cfg.self_node.role {
+        NodeRoleKind::Primary => cfg.self_node.id.clone(),
+        NodeRoleKind::Replica => cfg
+            .self_node
+            .replica_of
+            .clone()
+            .unwrap_or_else(|| cfg.self_node.id.clone()),
+    };
+
+    let mut nodes: BTreeMap<String, MetaNodeRecord> = BTreeMap::new();
+    let mut shards: BTreeMap<String, MetaShard> = BTreeMap::new();
+
+    nodes.insert(
+        cfg.self_node.id.clone(),
+        MetaNodeRecord {
+            node_id: cfg.self_node.id.clone(),
+            raft_id: derive_raft_node_id(&cfg.self_node.id),
+            shard_id: self_shard_id.clone(),
+            role: cfg.self_node.role,
+            address: self_address.clone(),
+            weight: cfg.self_node.weight,
+            max_disk_usage_percent: cfg.self_node.max_disk_usage_percent,
+            tls_enabled: self_tls_enabled,
+        },
+    );
+
+    if cfg.self_node.role == NodeRoleKind::Primary {
+        let mut replica_ids = Vec::with_capacity(cfg.self_node.replicas.len());
+        for rep in &cfg.self_node.replicas {
+            replica_ids.push(rep.id.clone());
+            nodes.insert(
+                rep.id.clone(),
+                MetaNodeRecord {
+                    node_id: rep.id.clone(),
+                    raft_id: derive_raft_node_id(&rep.id),
+                    shard_id: self_shard_id.clone(),
+                    role: NodeRoleKind::Replica,
+                    address: rep.address.clone(),
+                    weight: rep.weight,
+                    max_disk_usage_percent: rep.max_disk_usage_percent,
+                    tls_enabled: rep.tls.enabled,
+                },
+            );
+        }
+        shards.insert(
+            self_shard_id.clone(),
+            MetaShard {
+                shard_id: self_shard_id,
+                primary_node_id: cfg.self_node.id.clone(),
+                epoch: 1,
+                replica_node_ids: replica_ids,
+            },
+        );
+    }
+
+    for remote_shard in &cfg.remote_shards {
+        let p = &remote_shard.primary;
+        nodes.insert(
+            p.id.clone(),
+            MetaNodeRecord {
+                node_id: p.id.clone(),
+                raft_id: derive_raft_node_id(&p.id),
+                shard_id: remote_shard.id.clone(),
+                role: NodeRoleKind::Primary,
+                address: p.address.clone(),
+                weight: p.weight,
+                max_disk_usage_percent: p.max_disk_usage_percent,
+                tls_enabled: p.tls.enabled,
+            },
+        );
+        let mut replica_ids = Vec::with_capacity(remote_shard.replicas.len());
+        for rep in &remote_shard.replicas {
+            replica_ids.push(rep.id.clone());
+            nodes.insert(
+                rep.id.clone(),
+                MetaNodeRecord {
+                    node_id: rep.id.clone(),
+                    raft_id: derive_raft_node_id(&rep.id),
+                    shard_id: remote_shard.id.clone(),
+                    role: NodeRoleKind::Replica,
+                    address: rep.address.clone(),
+                    weight: rep.weight,
+                    max_disk_usage_percent: rep.max_disk_usage_percent,
+                    tls_enabled: rep.tls.enabled,
+                },
+            );
+        }
+        // If local node is configured as a replica of this remote shard, include it in the shard.
+        if cfg.self_node.role == NodeRoleKind::Replica
+            && cfg.self_node.replica_of.as_deref() == Some(remote_shard.id.as_str())
+            && !replica_ids.contains(&cfg.self_node.id)
+        {
+            replica_ids.push(cfg.self_node.id.clone());
+        }
+        shards.insert(
+            remote_shard.id.clone(),
+            MetaShard {
+                shard_id: remote_shard.id.clone(),
+                primary_node_id: p.id.clone(),
+                epoch: 1,
+                replica_node_ids: replica_ids,
+            },
+        );
+    }
+
+    MetastoreBootstrapSeed {
+        self_node_id: cfg.self_node.id.clone(),
+        self_address,
+        shards: shards.into_values().collect(),
+        nodes: nodes.into_values().collect(),
+    }
+}
+
+fn advertise_address(addr: SocketAddr) -> String {
+    if addr.ip().is_unspecified() {
+        format!("127.0.0.1:{}", addr.port())
+    } else {
+        addr.to_string()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native TCP/TLS pooled async transport for OpenRaft RPCs
+// ---------------------------------------------------------------------------
+
+struct PooledMetaConn {
+    stream: AsyncClientStream,
+    max_message_size: usize,
+}
+
+struct PeerCredentials {
+    auth: NodeAuth,
+    tls: NodeTls,
+}
+
+/**
+ * Pooled async TCP/TLS implementation of [`MetastoreRpcTransport`] speaking protocol v18
+ * over `HELLO_FLAG_LOCAL_ONLY | HELLO_FLAG_METASTORE`.
+ */
+pub(crate) struct NativeMetastoreTransport {
+    default_auth: NodeAuth,
+    default_tls: NodeTls,
+    peer_creds: RwLock<HashMap<String, PeerCredentials>>,
+    tls_cache: Arc<TlsClientCache>,
+    pool: tokio::sync::Mutex<HashMap<String, Vec<PooledMetaConn>>>,
+}
+
+impl NativeMetastoreTransport {
+    pub(crate) fn new(cfg: &ClusterConfig) -> Self {
+        let mut peer_creds = HashMap::new();
+        for rep in &cfg.self_node.replicas {
+            peer_creds.insert(
+                rep.id.clone(),
+                PeerCredentials {
+                    auth: rep.auth.clone(),
+                    tls: rep.tls.clone(),
+                },
+            );
+        }
+        for shard in &cfg.remote_shards {
+            peer_creds.insert(
+                shard.primary.id.clone(),
+                PeerCredentials {
+                    auth: shard.primary.auth.clone(),
+                    tls: shard.primary.tls.clone(),
+                },
+            );
+            for rep in &shard.replicas {
+                peer_creds.insert(
+                    rep.id.clone(),
+                    PeerCredentials {
+                        auth: rep.auth.clone(),
+                        tls: rep.tls.clone(),
+                    },
+                );
+            }
+        }
+        let default_auth = cfg
+            .self_node
+            .secret
+            .clone()
+            .map_or(NodeAuth::Anonymous, NodeAuth::Secret);
+        Self {
+            default_auth,
+            default_tls: NodeTls::default(),
+            peer_creds: RwLock::new(peer_creds),
+            tls_cache: Arc::new(TlsClientCache::default()),
+            pool: tokio::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn update_peer_tls(&self, state: &MetastoreState) {
+        let mut guard = self
+            .peer_creds
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        for rec in state.nodes.values() {
+            guard
+                .entry(rec.node_id.clone())
+                .and_modify(|c| {
+                    if rec.tls_enabled {
+                        c.tls.enabled = true;
+                    }
+                })
+                .or_insert_with(|| {
+                    let mut tls = self.default_tls.clone();
+                    tls.enabled = rec.tls_enabled;
+                    PeerCredentials {
+                        auth: self.default_auth.clone(),
+                        tls,
+                    }
+                });
+        }
+    }
+
+    fn resolve_creds(&self, node_id: &str) -> (NodeAuth, NodeTls) {
+        let guard = self
+            .peer_creds
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(c) = guard.get(node_id) {
+            (c.auth.clone(), c.tls.clone())
+        } else {
+            (self.default_auth.clone(), self.default_tls.clone())
+        }
+    }
+
+    async fn checkout_or_connect(
+        &self,
+        node: &MetaNode,
+        deadline: tokio::time::Instant,
+    ) -> Result<(PooledMetaConn, bool), Error> {
+        {
+            let mut pool = self.pool.lock().await;
+            if let Some(list) = pool.get_mut(&node.address)
+                && let Some(conn) = list.pop()
+            {
+                return Ok((conn, true));
+            }
+        }
+        let conn = self.open_connection(node, deadline).await?;
+        Ok((conn, false))
+    }
+
+    async fn open_connection(
+        &self,
+        node: &MetaNode,
+        deadline: tokio::time::Instant,
+    ) -> Result<PooledMetaConn, Error> {
+        let remaining = |phase: &str| -> Result<Duration, Error> {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(Error::new(
+                    ErrorCode::TimeoutExceeded,
+                    format!("metastore {phase} with '{}' timed out", node.node_id),
+                ));
+            }
+            Ok(deadline.saturating_duration_since(now))
+        };
+
+        let (auth, tls) = self.resolve_creds(&node.node_id);
+        let tcp = tokio::time::timeout(remaining("connect")?, TcpStream::connect(&node.address))
+            .await
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::TimeoutExceeded,
+                    format!(
+                        "metastore connect to '{}' ({}) timed out",
+                        node.node_id, node.address
+                    ),
+                )
+            })?
+            .map_err(|e| {
+                Error::from(e).with_context(format!(
+                    "metastore connect to '{}' ({})",
+                    node.node_id, node.address
+                ))
+            })?;
+        let _ = tcp.set_nodelay(true);
+        let mut stream = tokio::time::timeout(
+            remaining("TLS handshake")?,
+            connect_address_async(
+                tcp,
+                &node.address,
+                tls.enabled,
+                tls.ca_path.as_deref(),
+                &self.tls_cache,
+            ),
+        )
+        .await
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::TimeoutExceeded,
+                format!("metastore TLS handshake with '{}' timed out", node.node_id),
+            )
+        })??;
+
+        let (user, password) = match &auth {
+            NodeAuth::Anonymous => ("default", ""),
+            NodeAuth::Secret(s) => (NODE_AUTH_USER, s.as_str()),
+            NodeAuth::UserPassword { user, password } => {
+                (user.as_str(), password.as_deref().unwrap_or(""))
+            }
+        };
+        let meta = ClientMetadata {
+            os_user: "",
+            client_hostname: "",
+            client_agent: "coordinator-metastore",
+            client_revision: 0,
+        };
+        let mut hello_buf = Vec::new();
+        write_hello_with_flags(
+            &mut hello_buf,
+            HELLO_FLAG_LOCAL_ONLY | HELLO_FLAG_METASTORE,
+            "coordinator-metastore",
+            VERSION,
+            user,
+            password,
+            "default",
+            meta,
+        )
+        .map_err(Error::from)?;
+
+        tokio::time::timeout(remaining("HELLO write")?, async {
+            stream.write_all(&hello_buf).await?;
+            stream.flush().await
+        })
+        .await
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::TimeoutExceeded,
+                "metastore HELLO write timed out",
+            )
+        })?
+        .map_err(Error::from)?;
+
+        let reply = tokio::time::timeout(
+            remaining("HELLO read")?,
+            read_frame_with_limit_async(&mut stream, MAX_FRAME),
+        )
+        .await
+        .map_err(|_| Error::new(ErrorCode::TimeoutExceeded, "metastore HELLO read timed out"))?
+        .map_err(Error::from)?
+        .ok_or_else(|| Error::new(ErrorCode::IoError, "metastore peer closed during HELLO"))?;
+
+        let (&status, body) = reply
+            .split_first()
+            .ok_or_else(|| Error::new(ErrorCode::ProtocolError, "empty HELLO reply"))?;
+        if status == STATUS_ERROR {
+            return Err(decode_protocol_error(body, "malformed HELLO error reply"));
+        }
+        if status != STATUS_OK {
+            return Err(Error::new(
+                ErrorCode::ProtocolError,
+                format!("unexpected HELLO status {status}"),
+            ));
+        }
+        let hello = decode_hello(body)
+            .ok_or_else(|| Error::new(ErrorCode::ProtocolError, "malformed server HELLO reply"))?;
+        if hello.protocol != PROTOCOL_VERSION {
+            return Err(Error::new(
+                ErrorCode::ProtocolError,
+                format!(
+                    "metastore peer '{}' speaks protocol v{}, expected v{PROTOCOL_VERSION}",
+                    node.node_id, hello.protocol
+                ),
+            ));
+        }
+        let advertised = usize::try_from(hello.max_message_size).unwrap_or(MAX_PEER_FRAME_CAP);
+        let max_message_size = if advertised == 0 {
+            MAX_FRAME
+        } else {
+            advertised.min(MAX_PEER_FRAME_CAP)
+        };
+        Ok(PooledMetaConn {
+            stream,
+            max_message_size,
+        })
+    }
+
+    async fn return_conn(&self, address: &str, conn: PooledMetaConn) {
+        let mut pool = self.pool.lock().await;
+        let list = pool.entry(address.to_owned()).or_default();
+        if list.len() < MAX_POOLED_PER_PEER {
+            list.push(conn);
+        }
+    }
+
+    async fn send_once(
+        &self,
+        conn: &mut PooledMetaConn,
+        kind: u8,
+        json_payload: &[u8],
+        deadline: tokio::time::Instant,
+    ) -> Result<MetastoreRpcResponse, (Error, bool)> {
+        let mut frame = Vec::with_capacity(1 + json_payload.len());
+        frame.push(kind);
+        frame.extend_from_slice(json_payload);
+
+        let write_timeout = deadline
+            .checked_duration_since(tokio::time::Instant::now())
+            .ok_or_else(|| {
+                (
+                    Error::new(ErrorCode::TimeoutExceeded, "metastore RPC write timed out"),
+                    true,
+                )
+            })?;
+        tokio::time::timeout(
+            write_timeout,
+            write_frame_with_limit_async(&mut conn.stream, &frame, conn.max_message_size),
+        )
+        .await
+        .map_err(|_| {
+            (
+                Error::new(ErrorCode::TimeoutExceeded, "metastore RPC write timed out"),
+                true,
+            )
+        })?
+        .map_err(|e| (Error::from(e), true))?;
+
+        let read_timeout = deadline
+            .checked_duration_since(tokio::time::Instant::now())
+            .ok_or_else(|| {
+                (
+                    Error::new(ErrorCode::TimeoutExceeded, "metastore RPC read timed out"),
+                    false,
+                )
+            })?;
+        let reply = tokio::time::timeout(
+            read_timeout,
+            read_frame_with_limit_async(&mut conn.stream, conn.max_message_size),
+        )
+        .await
+        .map_err(|_| {
+            (
+                Error::new(ErrorCode::TimeoutExceeded, "metastore RPC read timed out"),
+                false,
+            )
+        })?
+        .map_err(|e| (Error::from(e), false))?
+        .ok_or_else(|| {
+            (
+                Error::new(ErrorCode::IoError, "metastore peer closed connection"),
+                false,
+            )
+        })?;
+
+        let (&status, body) = reply.split_first().ok_or_else(|| {
+            (
+                Error::new(ErrorCode::ProtocolError, "empty metastore RPC reply"),
+                false,
+            )
+        })?;
+        if status == STATUS_ERROR {
+            return Err((
+                decode_protocol_error(body, "malformed metastore error reply"),
+                false,
+            ));
+        }
+        if status != STATUS_OK {
+            return Err((
+                Error::new(
+                    ErrorCode::ProtocolError,
+                    format!("unexpected metastore RPC status {status}"),
+                ),
+                false,
+            ));
+        }
+        serde_json::from_slice::<MetastoreRpcResponse>(body).map_err(|e| {
+            (
+                Error::new(
+                    ErrorCode::ProtocolError,
+                    format!("invalid metastore RPC JSON reply: {e}"),
+                ),
+                false,
+            )
+        })
+    }
+}
+
+impl MetastoreRpcTransport for NativeMetastoreTransport {
+    fn send_rpc<'a>(
+        &'a self,
+        _target_raft_id: RaftNodeId,
+        target_node: &'a MetaNode,
+        request: MetastoreRpcRequest,
+        timeout: Duration,
+    ) -> RpcFuture<'a> {
+        Box::pin(async move {
+            let deadline = tokio::time::Instant::now() + timeout;
+            let kind = rpc_request_kind(&request);
+            let is_idempotent_rpc = !matches!(
+                request,
+                MetastoreRpcRequest::ClientWrite(_) | MetastoreRpcRequest::FailoverShard { .. }
+            );
+            let payload = serde_json::to_vec(&request).map_err(|e| {
+                Error::new(
+                    ErrorCode::InternalError,
+                    format!("failed to encode metastore RPC: {e}"),
+                )
+            })?;
+
+            let (mut conn, from_pool) = self.checkout_or_connect(target_node, deadline).await?;
+            match self.send_once(&mut conn, kind, &payload, deadline).await {
+                Ok(resp) => {
+                    self.return_conn(&target_node.address, conn).await;
+                    Ok(resp)
+                }
+                Err((first_err, write_failed)) => {
+                    // Retry once on a fresh TCP/TLS connection only when a pooled socket went
+                    // stale before/during write (or for inherently idempotent Raft RPCs).
+                    if from_pool
+                        && first_err.error_code() == ErrorCode::IoError
+                        && (write_failed || is_idempotent_rpc)
+                    {
+                        let mut fresh = self.open_connection(target_node, deadline).await?;
+                        let resp = self
+                            .send_once(&mut fresh, kind, &payload, deadline)
+                            .await
+                            .map_err(|(e, _)| e)?;
+                        self.return_conn(&target_node.address, fresh).await;
+                        return Ok(resp);
+                    }
+                    Err(first_err)
+                }
+            }
+        })
+    }
+}
+
+/** Decode a wire `STATUS_ERROR` body into a typed [`Error`]. */
+fn decode_protocol_error(body: &[u8], fallback: &str) -> Error {
+    match decode_error(body) {
+        Some((code, msg)) => Error::new(
+            ErrorCode::from_number(code).unwrap_or(ErrorCode::ProtocolError),
+            msg.to_owned(),
+        ),
+        None => Error::new(ErrorCode::ProtocolError, fallback.to_owned()),
+    }
+}
+
+/** Map a [`MetastoreRpcRequest`] variant to its protocol v18 request byte. */
+pub(crate) fn rpc_request_kind(req: &MetastoreRpcRequest) -> u8 {
+    match req {
+        MetastoreRpcRequest::Vote(_) => REQUEST_RAFT_VOTE,
+        MetastoreRpcRequest::PreVote(_) => REQUEST_RAFT_PRE_VOTE,
+        MetastoreRpcRequest::AppendEntries(_) => REQUEST_RAFT_APPEND,
+        MetastoreRpcRequest::InstallSnapshot(_) => REQUEST_RAFT_SNAPSHOT,
+        MetastoreRpcRequest::TransferLeader(_) => REQUEST_RAFT_TRANSFER_LEADER,
+        MetastoreRpcRequest::ClientWrite(_) | MetastoreRpcRequest::FailoverShard { .. } => {
+            REQUEST_RAFT_CLIENT_WRITE
+        }
+        MetastoreRpcRequest::Heartbeat(_) => REQUEST_RAFT_HEARTBEAT,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CatalogApplier: deterministic DDL replay + snapshot reconciliation
+// ---------------------------------------------------------------------------
+
+struct CatalogApplier {
+    version_path: PathBuf,
+    context: Arc<ServerContext>,
+    applied_version: AtomicU64,
+    state: Mutex<CatalogApplierState>,
+    /** Bounded map of per-version DDL apply errors returned to the proposing client. */
+    recent_errors: Mutex<BTreeMap<u64, Error>>,
+    apply_lock: Mutex<()>,
+    notify: (Mutex<u64>, Condvar),
+}
+
+impl CatalogApplier {
+    fn open(data_dir: &Path, context: Arc<ServerContext>) -> Result<Self, Error> {
+        let meta_dir = data_dir.join("metastore");
+        fs::create_dir_all(&meta_dir).map_err(|e| Error::new(ErrorCode::IoError, e.to_string()))?;
+        let version_path = meta_dir.join("applied_catalog_version.bin");
+        let persisted = read_applied_version(&version_path)?;
+        Ok(Self {
+            version_path,
+            context,
+            applied_version: AtomicU64::new(persisted),
+            state: Mutex::new(CatalogApplierState::CaughtUp { version: persisted }),
+            recent_errors: Mutex::new(BTreeMap::new()),
+            apply_lock: Mutex::new(()),
+            notify: (Mutex::new(persisted), Condvar::new()),
+        })
+    }
+
+    fn applied_version(&self) -> u64 {
+        self.applied_version.load(Ordering::Acquire)
+    }
+
+    fn catch_up(&self, state: &MetastoreState) -> Result<u64, Error> {
+        let target = state.catalog_version;
+        if self.applied_version() >= target {
+            return Ok(self.applied_version());
+        }
+        let _guard = self
+            .apply_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut current = self.applied_version();
+        if current >= target {
+            return Ok(current);
+        }
+
+        *self.state.lock().unwrap_or_else(PoisonError::into_inner) =
+            CatalogApplierState::CatchingUp {
+                applied_version: current,
+                target_version: target,
+            };
+
+        // If `ddl_history` no longer covers `current + 1` (e.g., node recovered from a Raft
+        // snapshot after a long outage), reconcile missing objects from `canonical_objects`.
+        let needs_snapshot_reconcile =
+            state.ddl_history_floor > 0 && current.saturating_add(1) < state.ddl_history_floor;
+        if needs_snapshot_reconcile {
+            self.reconcile_from_canonical_objects(state)?;
+            current = state.ddl_history_floor.saturating_sub(1);
+        }
+
+        for (&ver, entry) in state.ddl_history.range((current + 1)..=target) {
+            if let Err(err) = self
+                .context
+                .apply_replicated_ddl(&entry.db, &entry.canonical_sql)
+            {
+                if is_transient_ddl_error(&err) {
+                    *self.state.lock().unwrap_or_else(PoisonError::into_inner) =
+                        CatalogApplierState::Failed {
+                            version: ver,
+                            reason: err.message().to_owned(),
+                        };
+                    return Err(err);
+                }
+                // Record the deterministic SQL error for the proposing client while advancing
+                // `applied_version` so one invalid DDL can never wedge the applier.
+                let mut errs = self
+                    .recent_errors
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                errs.insert(ver, err);
+                while errs.len() > 256 {
+                    if let Some((&oldest, _)) = errs.iter().next() {
+                        errs.remove(&oldest);
+                    }
+                }
+            }
+            if let Err(err) = write_applied_version(&self.version_path, ver) {
+                *self.state.lock().unwrap_or_else(PoisonError::into_inner) =
+                    CatalogApplierState::Failed {
+                        version: ver,
+                        reason: err.message().to_owned(),
+                    };
+                return Err(err);
+            }
+            current = ver;
+            self.applied_version.store(current, Ordering::Release);
+            let (lock, cvar) = &self.notify;
+            let mut v = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            *v = (*v).max(current);
+            cvar.notify_all();
+        }
+
+        if current < target {
+            // Snapshot covered all versions up to `target` with empty history tail.
+            if let Err(err) = write_applied_version(&self.version_path, target) {
+                *self.state.lock().unwrap_or_else(PoisonError::into_inner) =
+                    CatalogApplierState::Failed {
+                        version: target,
+                        reason: err.message().to_owned(),
+                    };
+                return Err(err);
+            }
+            current = target;
+            self.applied_version.store(current, Ordering::Release);
+            let (lock, cvar) = &self.notify;
+            let mut v = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            *v = (*v).max(current);
+            cvar.notify_all();
+        }
+
+        *self.state.lock().unwrap_or_else(PoisonError::into_inner) =
+            CatalogApplierState::CaughtUp { version: current };
+        Ok(current)
+    }
+
+    fn reconcile_from_canonical_objects(&self, state: &MetastoreState) -> Result<(), Error> {
+        let mut ordered: Vec<_> = state.canonical_objects.values().collect();
+        ordered.sort_by_key(|obj| (object_apply_priority(obj.kind), obj.catalog_version));
+        for obj in ordered {
+            if let Err(err) = self.context.apply_replicated_ddl(&obj.db, &obj.create_sql)
+                && !is_idempotent_ddl_error(&err, DdlOp::CreateOrReplace)
+            {
+                META_LOG.write(
+                    crate::log::Level::Warning,
+                    None,
+                    format_args!(
+                        "Snapshot catalog reconciliation skipped {}.{} ({:?}): {err}",
+                        obj.db, obj.name, obj.kind
+                    ),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn wait_applied_for_proposer(&self, target: u64, timeout: Duration) -> Result<(), Error> {
+        if self.applied_version() < target {
+            let deadline = Instant::now() + timeout;
+            let (lock, cvar) = &self.notify;
+            let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            while *guard < target {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(Error::new(
+                        ErrorCode::TimeoutExceeded,
+                        format!(
+                            "timed out waiting for local catalog to reach metastore version {target} (applied={})",
+                            *guard
+                        ),
+                    ));
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                let (next, _) = cvar
+                    .wait_timeout(guard, remaining)
+                    .unwrap_or_else(PoisonError::into_inner);
+                guard = next;
+            }
+        }
+        let errs = self
+            .recent_errors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(err) = errs.get(&target) {
+            return Err(err.clone());
+        }
+        Ok(())
+    }
+}
+
+fn object_apply_priority(kind: DdlObjectKind) -> u8 {
+    match kind {
+        DdlObjectKind::Database => 0,
+        DdlObjectKind::Function => 1,
+        DdlObjectKind::Sequence => 2,
+        DdlObjectKind::Table => 3,
+        DdlObjectKind::View => 4,
+        DdlObjectKind::MaterializedView => 5,
+        DdlObjectKind::Dictionary => 6,
+        DdlObjectKind::Trigger => 7,
+        DdlObjectKind::Procedure => 8,
+        DdlObjectKind::Other => 9,
+    }
+}
+
+fn is_transient_ddl_error(err: &Error) -> bool {
+    matches!(
+        err.error_code(),
+        ErrorCode::IoError
+            | ErrorCode::QueryMemoryLimitExceeded
+            | ErrorCode::TimeoutExceeded
+            | ErrorCode::InternalError
+    )
+}
+
+fn is_idempotent_ddl_error(err: &Error, op: DdlOp) -> bool {
+    match op {
+        DdlOp::Create | DdlOp::CreateOrReplace => {
+            err.error_code() == ErrorCode::ObjectAlreadyExists
+        }
+        DdlOp::Drop => matches!(
+            err.error_code(),
+            ErrorCode::UnknownTable
+                | ErrorCode::UnknownDatabase
+                | ErrorCode::UnknownView
+                | ErrorCode::UnknownDictionary
+                | ErrorCode::UnknownFunction
+                | ErrorCode::UnknownIndex
+        ),
+        DdlOp::Alter | DdlOp::Rename => false,
+    }
+}
+
+fn read_applied_version(path: &Path) -> Result<u64, Error> {
+    match fs::read(path) {
+        Ok(raw) => {
+            if raw.len() != 16 || raw[0..4] != APPLIED_VER_MAGIC {
+                return Err(Error::new(
+                    ErrorCode::FormatError,
+                    format!("corrupt applied catalog version file: {}", path.display()),
+                ));
+            }
+            let ver = u64::from_be_bytes(raw[4..12].try_into().unwrap());
+            let expected_crc = u32::from_be_bytes(raw[12..16].try_into().unwrap());
+            if crc32c::crc32c(&raw[0..12]) != expected_crc {
+                return Err(Error::new(
+                    ErrorCode::ChecksumDoesntMatch,
+                    format!(
+                        "CRC32C mismatch in applied catalog version file: {}",
+                        path.display()
+                    ),
+                ));
+            }
+            Ok(ver)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(err) => Err(Error::new(ErrorCode::IoError, err.to_string())),
+    }
+}
+
+fn write_applied_version(path: &Path, version: u64) -> Result<(), Error> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = parent.join(format!(
+        ".applied_catalog_version.tmp.{}",
+        std::process::id()
+    ));
+    let mut buf = [0u8; 16];
+    buf[0..4].copy_from_slice(&APPLIED_VER_MAGIC);
+    buf[4..12].copy_from_slice(&version.to_be_bytes());
+    let crc = crc32c::crc32c(&buf[0..12]);
+    buf[12..16].copy_from_slice(&crc.to_be_bytes());
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&tmp)
+        .map_err(|e| Error::new(ErrorCode::IoError, e.to_string()))?;
+    file.write_all(&buf)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| Error::new(ErrorCode::IoError, e.to_string()))?;
+    drop(file);
+    fs::rename(&tmp, path).map_err(|e| Error::new(ErrorCode::IoError, e.to_string()))?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Canonical DDL preparation (pre-assigning deterministic UUIDs before Raft)
+// ---------------------------------------------------------------------------
+
+struct PreparedDdl {
+    db: String,
+    canonical_sql: String,
+    object_kind: DdlObjectKind,
+    object_name: String,
+    op: DdlOp,
+    snapshot_create_sql: Option<String>,
+    rename_to: Option<(String, String)>,
+}
+
+fn resolve_qualified(name: &QualifiedName, current_db: &str) -> (String, String) {
+    let db = name.schema.as_deref().unwrap_or(current_db).to_owned();
+    (db, name.name.clone())
+}
+
+fn prepare_ddl_for_metastore(
+    current_db: &str,
+    sql: &str,
+    state: &MetastoreState,
+) -> Result<PreparedDdl, Error> {
+    let ast = parse(sql)?;
+    let Some(stmt) = ast.statements.first() else {
+        return Ok(PreparedDdl {
+            db: current_db.to_owned(),
+            canonical_sql: sql.to_owned(),
+            object_kind: DdlObjectKind::Other,
+            object_name: String::new(),
+            op: DdlOp::Alter,
+            snapshot_create_sql: None,
+            rename_to: None,
+        });
+    };
+
+    match stmt {
+        Statement::CreateTable(ct) => {
+            let (db, name) = resolve_qualified(&ct.name, current_db);
+            let mut canonical = ct.clone();
+            if canonical.uuid.is_none() {
+                canonical.uuid = Some(coordinator_types::new_uuid()?);
+            }
+            let canonical_sql = format_create_table(&canonical, Layout::OneLine);
+            Ok(PreparedDdl {
+                db,
+                canonical_sql: canonical_sql.clone(),
+                object_kind: DdlObjectKind::Table,
+                object_name: name,
+                op: DdlOp::Create,
+                snapshot_create_sql: Some(canonical_sql),
+                rename_to: None,
+            })
+        }
+        Statement::CreateDatabase(cd) => {
+            let mut canonical = cd.clone();
+            if canonical.uuid.is_none() {
+                canonical.uuid = Some(coordinator_types::new_uuid()?);
+            }
+            let canonical_sql = format_statement(
+                &Statement::CreateDatabase(canonical.clone()),
+                Layout::OneLine,
+            )
+            .unwrap_or_else(|| sql.to_owned());
+            Ok(PreparedDdl {
+                db: "default".to_owned(),
+                canonical_sql: canonical_sql.clone(),
+                object_kind: DdlObjectKind::Database,
+                object_name: canonical.name,
+                op: DdlOp::Create,
+                snapshot_create_sql: Some(canonical_sql),
+                rename_to: None,
+            })
+        }
+        Statement::DropDatabase(dd) => Ok(PreparedDdl {
+            db: "default".to_owned(),
+            canonical_sql: sql.to_owned(),
+            object_kind: DdlObjectKind::Database,
+            object_name: dd.name.clone(),
+            op: DdlOp::Drop,
+            snapshot_create_sql: None,
+            rename_to: None,
+        }),
+        Statement::CreateView(cv) => {
+            let (db, name) = resolve_qualified(&cv.name, current_db);
+            let mut canonical = cv.clone();
+            if canonical.uuid.is_none() {
+                canonical.uuid = Some(coordinator_types::new_uuid()?);
+            }
+            let op = if canonical.or_replace {
+                DdlOp::CreateOrReplace
+            } else {
+                DdlOp::Create
+            };
+            let canonical_sql =
+                format_statement(&Statement::CreateView(canonical), Layout::OneLine)
+                    .unwrap_or_else(|| sql.to_owned());
+            Ok(PreparedDdl {
+                db,
+                canonical_sql: canonical_sql.clone(),
+                object_kind: DdlObjectKind::View,
+                object_name: name,
+                op,
+                snapshot_create_sql: Some(canonical_sql),
+                rename_to: None,
+            })
+        }
+        Statement::CreateMaterializedView(cmv) => {
+            let (db, name) = resolve_qualified(&cmv.name, current_db);
+            let mut canonical = cmv.clone();
+            if canonical.uuid.is_none() {
+                canonical.uuid = Some(coordinator_types::new_uuid()?);
+            }
+            if canonical.to.is_none() && canonical.inner_uuid.is_none() {
+                canonical.inner_uuid = Some(coordinator_types::new_uuid()?);
+            }
+            let op = if canonical.or_replace {
+                DdlOp::CreateOrReplace
+            } else {
+                DdlOp::Create
+            };
+            let canonical_sql = format_statement(
+                &Statement::CreateMaterializedView(canonical),
+                Layout::OneLine,
+            )
+            .unwrap_or_else(|| sql.to_owned());
+            Ok(PreparedDdl {
+                db,
+                canonical_sql: canonical_sql.clone(),
+                object_kind: DdlObjectKind::MaterializedView,
+                object_name: name,
+                op,
+                snapshot_create_sql: Some(canonical_sql),
+                rename_to: None,
+            })
+        }
+        Statement::CreateDictionary(cd) => {
+            let (db, name) = resolve_qualified(&cd.name, current_db);
+            let mut canonical = cd.clone();
+            if canonical.uuid.is_none() {
+                canonical.uuid = Some(coordinator_types::new_uuid()?);
+            }
+            let canonical_sql =
+                format_statement(&Statement::CreateDictionary(canonical), Layout::OneLine)
+                    .unwrap_or_else(|| sql.to_owned());
+            Ok(PreparedDdl {
+                db,
+                canonical_sql: canonical_sql.clone(),
+                object_kind: DdlObjectKind::Dictionary,
+                object_name: name,
+                op: DdlOp::Create,
+                snapshot_create_sql: Some(canonical_sql),
+                rename_to: None,
+            })
+        }
+        Statement::CreateSequence(cs) => {
+            let (db, name) = resolve_qualified(&cs.name, current_db);
+            let mut canonical = cs.clone();
+            if canonical.uuid.is_none() {
+                canonical.uuid = Some(coordinator_types::new_uuid()?);
+            }
+            let canonical_sql =
+                format_statement(&Statement::CreateSequence(canonical), Layout::OneLine)
+                    .unwrap_or_else(|| sql.to_owned());
+            Ok(PreparedDdl {
+                db,
+                canonical_sql: canonical_sql.clone(),
+                object_kind: DdlObjectKind::Sequence,
+                object_name: name,
+                op: DdlOp::Create,
+                snapshot_create_sql: Some(canonical_sql),
+                rename_to: None,
+            })
+        }
+        Statement::CreateFunction(cf) => Ok(PreparedDdl {
+            db: current_db.to_owned(),
+            canonical_sql: sql.to_owned(),
+            object_kind: DdlObjectKind::Function,
+            object_name: cf.name.clone(),
+            op: if cf.or_replace {
+                DdlOp::CreateOrReplace
+            } else {
+                DdlOp::Create
+            },
+            snapshot_create_sql: Some(sql.to_owned()),
+            rename_to: None,
+        }),
+        Statement::CreateTrigger(ct) => {
+            let db = ct.table.schema.as_deref().unwrap_or(current_db).to_owned();
+            let mut canonical = ct.clone();
+            if canonical.uuid.is_none() {
+                canonical.uuid = Some(coordinator_types::new_uuid()?);
+            }
+            let op = if canonical.or_replace {
+                DdlOp::CreateOrReplace
+            } else {
+                DdlOp::Create
+            };
+            let name = canonical.name.clone();
+            let canonical_sql =
+                format_statement(&Statement::CreateTrigger(canonical), Layout::OneLine)
+                    .unwrap_or_else(|| sql.to_owned());
+            Ok(PreparedDdl {
+                db,
+                canonical_sql: canonical_sql.clone(),
+                object_kind: DdlObjectKind::Trigger,
+                object_name: name,
+                op,
+                snapshot_create_sql: Some(canonical_sql),
+                rename_to: None,
+            })
+        }
+        Statement::CreateProcedure(cp) => {
+            let (db, name) = resolve_qualified(&cp.name, current_db);
+            let mut canonical = cp.clone();
+            if canonical.uuid.is_none() {
+                canonical.uuid = Some(coordinator_types::new_uuid()?);
+            }
+            let op = if canonical.or_replace {
+                DdlOp::CreateOrReplace
+            } else {
+                DdlOp::Create
+            };
+            let canonical_sql =
+                format_statement(&Statement::CreateProcedure(canonical), Layout::OneLine)
+                    .unwrap_or_else(|| sql.to_owned());
+            Ok(PreparedDdl {
+                db,
+                canonical_sql: canonical_sql.clone(),
+                object_kind: DdlObjectKind::Procedure,
+                object_name: name,
+                op,
+                snapshot_create_sql: Some(canonical_sql),
+                rename_to: None,
+            })
+        }
+        Statement::Drop(d) => {
+            let (db, name) = resolve_qualified(&d.name, current_db);
+            let kind = match d.kind {
+                DropKind::Table => DdlObjectKind::Table,
+                DropKind::View => DdlObjectKind::View,
+                DropKind::MaterializedView => DdlObjectKind::MaterializedView,
+                DropKind::Dictionary => DdlObjectKind::Dictionary,
+                DropKind::Sequence => DdlObjectKind::Sequence,
+                DropKind::Function => DdlObjectKind::Function,
+                DropKind::Trigger => DdlObjectKind::Trigger,
+                DropKind::Procedure => DdlObjectKind::Procedure,
+                DropKind::Index => DdlObjectKind::Other,
+            };
+            Ok(PreparedDdl {
+                db,
+                canonical_sql: sql.to_owned(),
+                object_kind: kind,
+                object_name: name,
+                op: DdlOp::Drop,
+                snapshot_create_sql: None,
+                rename_to: None,
+            })
+        }
+        Statement::RenameTable { from, to } => {
+            let (db, name) = resolve_qualified(from, current_db);
+            let (new_db, new_name) = resolve_qualified(to, current_db);
+            let old_key = CatalogObjectKey {
+                kind: DdlObjectKind::Table,
+                db: db.to_ascii_lowercase(),
+                name: name.to_ascii_lowercase(),
+            };
+            let rewritten_create = state
+                .canonical_objects
+                .get(&old_key)
+                .and_then(|prev| parse(&prev.create_sql).ok())
+                .and_then(|parsed| parsed.statements.into_iter().next())
+                .and_then(|s| match s {
+                    Statement::CreateTable(mut ct) => {
+                        ct.name = to.clone();
+                        Some(format_create_table(&ct, Layout::OneLine))
+                    }
+                    _ => None,
+                });
+            Ok(PreparedDdl {
+                db,
+                canonical_sql: sql.to_owned(),
+                object_kind: DdlObjectKind::Table,
+                object_name: name,
+                op: DdlOp::Rename,
+                snapshot_create_sql: rewritten_create,
+                rename_to: Some((new_db, new_name)),
+            })
+        }
+        Statement::ChangeTable(ct) => {
+            let (db, name) = resolve_qualified(&ct.name, current_db);
+            Ok(PreparedDdl {
+                db,
+                canonical_sql: sql.to_owned(),
+                object_kind: DdlObjectKind::Table,
+                object_name: name,
+                op: DdlOp::Alter,
+                snapshot_create_sql: None,
+                rename_to: None,
+            })
+        }
+        _ => Ok(PreparedDdl {
+            db: current_db.to_owned(),
+            canonical_sql: sql.to_owned(),
+            object_kind: DdlObjectKind::Other,
+            object_name: String::new(),
+            op: DdlOp::Alter,
+            snapshot_create_sql: None,
+            rename_to: None,
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MetastoreHost: server-side lifecycle, topology watcher, and SQL bridges
+// ---------------------------------------------------------------------------
+
+/** Server-owned controller hosting [`MetastoreService`], [`CatalogApplier`], and watchers. */
+pub(crate) struct MetastoreHost {
+    service: Arc<MetastoreService>,
+    applier: Arc<CatalogApplier>,
+    transport: Arc<NativeMetastoreTransport>,
+    cluster_config: ClusterConfig,
+    runtime_handle: Handle,
+    context: Arc<ServerContext>,
+    coordinator: Option<Arc<NodeCoordinator>>,
+    replication: Option<Arc<ReplicationService>>,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl Drop for MetastoreHost {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+impl MetastoreHost {
+    /**
+     * Start the embedded Raft metastore on `runtime_handle` and bind live topology,
+     * catalog applier, and shard failover watchers.
+     *
+     * When `coordinator` is `None`, the node starts in standby/joinable mode (accepting
+     * Raft replication and applying committed DDLs from the cluster leader).
+     */
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start(
+        runtime_handle: Handle,
+        data_dir: &Path,
+        listen_addr: SocketAddr,
+        self_tls_enabled: bool,
+        cluster_config: &ClusterConfig,
+        context: Arc<ServerContext>,
+        coordinator: Option<Arc<NodeCoordinator>>,
+        replication: Option<Arc<ReplicationService>>,
+    ) -> Result<Arc<Self>, Error> {
+        let meta_cfg = metastore_config_from_cluster(cluster_config);
+        let seed = build_bootstrap_seed(cluster_config, listen_addr, self_tls_enabled);
+        let transport = Arc::new(NativeMetastoreTransport::new(cluster_config));
+        let applier = Arc::new(CatalogApplier::open(data_dir, Arc::clone(&context))?);
+
+        let service = runtime_handle.block_on(MetastoreService::start(
+            data_dir,
+            meta_cfg,
+            seed,
+            Arc::clone(&transport) as Arc<dyn MetastoreRpcTransport>,
+        ))?;
+        service.set_applied_catalog_version(applier.applied_version());
+
+        // In multi-shard mode, cluster DDL flows through the Raft metastore so shard
+        // replication logs only carry data mutations; in single-shard primary+replica mode,
+        // `ReplicationLog` still carries transactional DDL in strict LSN order.
+        if let Some(repl) = &replication {
+            repl.set_metastore_owns_ddl(!cluster_config.remote_shards.is_empty());
+        }
+
+        let host = Arc::new(Self {
+            service,
+            applier,
+            transport,
+            cluster_config: cluster_config.clone(),
+            runtime_handle: runtime_handle.clone(),
+            context: Arc::clone(&context),
+            coordinator: coordinator.clone(),
+            replication,
+            shutdown: Arc::new(AtomicBool::new(false)),
+        });
+
+        context.set_metastore_source(Some(
+            Arc::downgrade(&host) as std::sync::Weak<dyn MetastoreSource>
+        ));
+        context.set_metastore_admin(Some(
+            Arc::downgrade(&host) as std::sync::Weak<dyn MetastoreAdmin>
+        ));
+        if let Some(coord) = &coordinator {
+            coord.set_metastore_bridge(Some(Arc::clone(&host) as Arc<dyn MetastoreBridge>));
+        }
+
+        // Spawn reactive state watcher (topology updates + DDL catch-up + failover/demotion).
+        let watcher = Arc::clone(&host);
+        runtime_handle.spawn(async move {
+            watcher.run_state_watcher().await;
+        });
+
+        // Spawn periodic liveness heartbeat reporter to the Raft leader.
+        let hb_host = Arc::clone(&host);
+        runtime_handle.spawn(async move {
+            hb_host.run_heartbeat_loop().await;
+        });
+
+        Ok(host)
+    }
+
+    /** Handle one incoming `REQUEST_RAFT_*` wire frame directly on the async Tokio reactor. */
+    pub(crate) async fn handle_wire_rpc(&self, kind: u8, payload: &[u8]) -> Result<Vec<u8>, Error> {
+        let req: MetastoreRpcRequest = serde_json::from_slice(payload).map_err(|e| {
+            Error::new(
+                ErrorCode::ProtocolError,
+                format!("malformed metastore RPC payload: {e}"),
+            )
+        })?;
+        if rpc_request_kind(&req) != kind {
+            return Err(Error::new(
+                ErrorCode::ProtocolError,
+                format!(
+                    "metastore RPC opcode mismatch: header=0x{kind:02x}, payload=0x{:02x}",
+                    rpc_request_kind(&req)
+                ),
+            ));
+        }
+        let resp = self.service.handle_rpc(req).await;
+        let body = serde_json::to_vec(&resp).map_err(|e| {
+            Error::new(
+                ErrorCode::InternalError,
+                format!("failed to encode metastore RPC response: {e}"),
+            )
+        })?;
+        let mut out = Vec::with_capacity(1 + body.len());
+        out.push(STATUS_OK);
+        out.extend_from_slice(&body);
+        Ok(out)
+    }
+
+    /** Gracefully stop background tasks and the OpenRaft node. */
+    pub(crate) fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        let svc = Arc::clone(&self.service);
+        self.runtime_handle.spawn(async move {
+            svc.shutdown().await;
+        });
+    }
+
+    async fn run_state_watcher(self: Arc<Self>) {
+        let mut rx = self.service.subscribe_state();
+        let mut last_topo_ver = 0u64;
+        loop {
+            let state = Arc::clone(&rx.borrow_and_update());
+            if state.initialized && state.topology_version > last_topo_ver {
+                last_topo_ver = state.topology_version;
+                self.project_topology_and_failover(&state).await;
+            }
+            if state.catalog_version > self.applier.applied_version() {
+                let applier = Arc::clone(&self.applier);
+                let svc = Arc::clone(&self.service);
+                let st = Arc::clone(&state);
+                match tokio::task::spawn_blocking(move || applier.catch_up(&st)).await {
+                    Ok(Ok(ver)) => svc.set_applied_catalog_version(ver),
+                    Ok(Err(err)) => {
+                        META_LOG.error(format_args!(
+                            "CatalogApplier failed at committed version {}: {err}",
+                            state.catalog_version
+                        ));
+                    }
+                    Err(err) => {
+                        META_LOG.error(format_args!("CatalogApplier task panicked: {err}"));
+                    }
+                }
+            }
+            if self.shutdown.load(Ordering::Acquire) {
+                break;
+            }
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+
+    async fn project_topology_and_failover(&self, state: &MetastoreState) {
+        self.transport.update_peer_tls(state);
+        let self_id = self.service.node_id();
+        let Some(self_rec) = state.nodes.get(self_id) else {
+            return;
+        };
+
+        let mut local_shard_primary_ep: Option<NodeEndpoint> = None;
+        let mut local_replicas = Vec::new();
+        let mut remote_shards = Vec::new();
+        let mut local_shard_epoch = 1u64;
+        let mut local_shard_primary = self_id.to_owned();
+
+        for shard in state.shards.values() {
+            if shard.shard_id == self_rec.shard_id {
+                local_shard_epoch = shard.epoch;
+                local_shard_primary = shard.primary_node_id.clone();
+                if shard.primary_node_id != self_id
+                    && let Some(primary_rec) = state.nodes.get(&shard.primary_node_id)
+                {
+                    local_shard_primary_ep = Some(self.endpoint_for_record(primary_rec));
+                }
+                for rep_id in &shard.replica_node_ids {
+                    if rep_id != self_id
+                        && let Some(rec) = state.nodes.get(rep_id)
+                    {
+                        local_replicas.push(self.endpoint_for_record(rec));
+                    }
+                }
+                continue;
+            }
+
+            let Some(primary_rec) = state.nodes.get(&shard.primary_node_id) else {
+                continue;
+            };
+            let primary_ep = self.endpoint_for_record(primary_rec);
+            let mut reps = Vec::with_capacity(shard.replica_node_ids.len());
+            for rep_id in &shard.replica_node_ids {
+                if let Some(rec) = state.nodes.get(rep_id) {
+                    reps.push(self.endpoint_for_record(rec));
+                }
+            }
+            remote_shards.push(RemoteShardConfig {
+                id: shard.shard_id.clone(),
+                primary: primary_ep,
+                replicas: reps,
+            });
+        }
+
+        if let Some(coord) = &self.coordinator {
+            coord.topology().apply_metastore_update(
+                state.topology_version,
+                self_rec.shard_id.clone(),
+                self_rec.role,
+                local_shard_primary_ep.as_ref(),
+                &local_replicas,
+                &remote_shards,
+            );
+        }
+
+        // Drive automatic shard promotion / self-healing demotion in `ReplicationService`
+        // off the Tokio I/O thread so disk `fsync` never stalls Raft heartbeats.
+        if let Some(repl) = &self.replication {
+            repl.set_metastore_owns_ddl(!remote_shards.is_empty());
+            if local_shard_primary == self_id {
+                let repl_bg = Arc::clone(repl);
+                let reps_bg = local_replicas;
+                let self_id_owned = self_id.to_owned();
+                match tokio::task::spawn_blocking(move || {
+                    repl_bg.promote_to_epoch(local_shard_epoch, reps_bg)
+                })
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        META_LOG.error(format_args!(
+                            "Failed to promote local node '{self_id_owned}' to primary at epoch {local_shard_epoch}: {err}"
+                        ));
+                    }
+                    Err(err) => {
+                        META_LOG.error(format_args!(
+                            "Promote task panicked for node '{self_id_owned}': {err}"
+                        ));
+                    }
+                }
+            } else {
+                let (_, local_epoch, _, _, _) = repl.local_status_metrics();
+                if repl.current_role() == NodeRoleKind::Primary || local_epoch < local_shard_epoch {
+                    let repl_bg = Arc::clone(repl);
+                    let self_id_owned = self_id.to_owned();
+                    match tokio::task::spawn_blocking(move || {
+                        repl_bg.demote_to_replica(local_shard_epoch)
+                    })
+                    .await
+                    {
+                        Ok(Ok(())) => {
+                            let svc = Arc::clone(&self.service);
+                            let shard_id = self_rec.shard_id.clone();
+                            let nid = self_id_owned;
+                            tokio::spawn(async move {
+                                let _ = svc
+                                    .confirm_node_demoted(shard_id, nid, local_shard_epoch)
+                                    .await;
+                            });
+                        }
+                        Ok(Err(err)) => {
+                            META_LOG.error(format_args!(
+                                "Failed to demote local node '{self_id_owned}' to replica at epoch {local_shard_epoch}: {err}"
+                            ));
+                        }
+                        Err(err) => {
+                            META_LOG.error(format_args!(
+                                "Demote task panicked for node '{self_id_owned}': {err}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn endpoint_for_record(&self, rec: &MetaNodeRecord) -> NodeEndpoint {
+        let (auth, mut tls) = self.transport.resolve_creds(&rec.node_id);
+        if rec.tls_enabled {
+            tls.enabled = true;
+        }
+        NodeEndpoint {
+            id: rec.node_id.clone(),
+            address: rec.address.clone(),
+            auth,
+            tls,
+            weight: rec.weight.max(1),
+            max_disk_usage_percent: rec.max_disk_usage_percent.clamp(1, 99),
+            timeout_ms: self.cluster_config.timeout_ms,
+        }
+    }
+
+    async fn run_heartbeat_loop(self: Arc<Self>) {
+        let interval = Duration::from_millis(
+            self.service
+                .config()
+                .heartbeat_interval_ms
+                .clamp(100, 1_000),
+        );
+        while !self.shutdown.load(Ordering::Acquire) {
+            tokio::time::sleep(interval).await;
+            if self.shutdown.load(Ordering::Acquire) {
+                break;
+            }
+            let (local_shard_id, default_role) = if let Some(coord) = &self.coordinator {
+                let snap = coord.topology().snapshot();
+                (snap.local_shard_id.clone(), snap.self_config.role)
+            } else {
+                let shard = match self.cluster_config.self_node.role {
+                    NodeRoleKind::Primary => self.cluster_config.self_node.id.clone(),
+                    NodeRoleKind::Replica => self
+                        .cluster_config
+                        .self_node
+                        .replica_of
+                        .clone()
+                        .unwrap_or_else(|| self.cluster_config.self_node.id.clone()),
+                };
+                (shard, self.cluster_config.self_node.role)
+            };
+            let (role, epoch, applied_lsn, is_fenced) = if let Some(repl) = &self.replication {
+                let (readonly, epoch, lsn, _, state_str) = repl.local_status_metrics();
+                (
+                    repl.current_role(),
+                    epoch.max(1),
+                    lsn,
+                    state_str == "fenced"
+                        || (repl.current_role() == NodeRoleKind::Primary && readonly),
+                )
+            } else {
+                (default_role, 1, 0, false)
+            };
+            let (free_bytes, total_bytes) = self
+                .context
+                .disk_space()
+                .ok()
+                .flatten()
+                .map_or((0, 0), |s| (s.free, s.total));
+            let hb = NodeHeartbeat {
+                node_id: self.service.node_id().to_owned(),
+                shard_id: local_shard_id,
+                role,
+                epoch,
+                applied_lsn,
+                is_fenced,
+                free_bytes,
+                total_bytes,
+                applied_catalog_version: self.applier.applied_version(),
+            };
+            let _ = self.service.send_heartbeat(hb).await;
+        }
+    }
+    /** Look up a committed 2PC distributed transaction decision in local replicated Raft state. */
+    pub(crate) fn lookup_dtx_decision(
+        &self,
+        gtx_id: u128,
+    ) -> Option<coordinator_metastore::DistributedTxDecision> {
+        self.service.lookup_dtx_decision(gtx_id)
+    }
+
+    /**
+     * Linearizably resolve an in-doubt `gtx_id` through Raft by proposing a monotonic
+     * `Aborted` decision (`Some(Committed)` on conflict, `Some(Aborted)` on success,
+     * `None` if Raft quorum is currently unreachable).
+     */
+    pub(crate) fn resolve_dtx_decision_or_abort(
+        &self,
+        gtx_id: u128,
+        decided_at_ms: u64,
+    ) -> Option<coordinator_metastore::DistributedTxDecision> {
+        self.runtime_handle.block_on(
+            self.service
+                .resolve_dtx_decision_or_abort(gtx_id, decided_at_ms),
+        )
+    }
+}
+
+impl MetastoreBridge for MetastoreHost {
+    fn propose_and_apply_ddl(&self, current_db: &str, sql: &str) -> Result<(), Error> {
+        let current_state = self.service.state();
+        let prepared = prepare_ddl_for_metastore(current_db, sql, &current_state)?;
+        let timeout = Duration::from_millis(self.service.config().rpc_timeout_ms.max(5_000));
+        let catalog_version = self.runtime_handle.block_on(self.service.propose_ddl(
+            prepared.db,
+            prepared.canonical_sql,
+            prepared.object_kind,
+            prepared.object_name,
+            prepared.op,
+            prepared.snapshot_create_sql,
+            prepared.rename_to,
+        ))?;
+        self.runtime_handle
+            .block_on(self.service.wait_catalog_version(catalog_version, timeout))?;
+        let state = self.service.state();
+        let applied = self.applier.catch_up(&state)?;
+        self.service.set_applied_catalog_version(applied);
+        self.applier
+            .wait_applied_for_proposer(catalog_version, timeout)?;
+        Ok(())
+    }
+
+    fn ensure_catalog_caught_up(&self) -> Result<(), Error> {
+        let state = self.service.state();
+        let committed = state.catalog_version;
+        if self.applier.applied_version() >= committed {
+            return Ok(());
+        }
+        let applied = self.applier.catch_up(&state)?;
+        self.service.set_applied_catalog_version(applied);
+        Ok(())
+    }
+
+    fn wait_for_catalog_version(&self, target_version: u64) -> Result<(), Error> {
+        if self.applier.applied_version() >= target_version {
+            return Ok(());
+        }
+        let timeout = Duration::from_millis(self.service.config().rpc_timeout_ms.max(5_000));
+        self.runtime_handle
+            .block_on(self.service.wait_catalog_version(target_version, timeout))?;
+        let state = self.service.state();
+        let applied = self.applier.catch_up(&state)?;
+        self.service.set_applied_catalog_version(applied);
+        self.applier
+            .wait_applied_for_proposer(target_version, timeout)?;
+        Ok(())
+    }
+
+    fn current_catalog_version(&self) -> u64 {
+        self.applier.applied_version()
+    }
+
+    fn node_metastore_info(&self, node_id: &str) -> (String, u64) {
+        let m = self.service.metrics_snapshot();
+        if node_id == m.node_id {
+            return (m.role.as_str().to_owned(), m.applied_catalog_version);
+        }
+        let rid = derive_raft_node_id(node_id);
+        let role = if m.leader_id == node_id {
+            "leader"
+        } else if m.voter_ids.contains(&rid) {
+            "follower"
+        } else if m.learner_ids.contains(&rid) {
+            "learner"
+        } else {
+            ""
+        };
+        (role.to_owned(), m.committed_catalog_version)
+    }
+
+    fn record_dtx_decision(
+        &self,
+        gtx_id: u128,
+        decision: coordinator_cluster::DistributedTxDecisionKind,
+        coordinator_node_id: &str,
+        participant_shards: &[String],
+        decided_at_ms: u64,
+    ) -> Result<(), Error> {
+        let meta_decision = match decision {
+            coordinator_cluster::DistributedTxDecisionKind::Committed => {
+                coordinator_metastore::DistributedTxDecision::Committed
+            }
+            coordinator_cluster::DistributedTxDecisionKind::Aborted => {
+                coordinator_metastore::DistributedTxDecision::Aborted
+            }
+        };
+        self.runtime_handle
+            .block_on(self.service.record_dtx_decision(
+                gtx_id,
+                meta_decision,
+                coordinator_node_id.to_owned(),
+                participant_shards.to_vec(),
+                decided_at_ms,
+            ))
+    }
+
+    fn prune_dtx_decision(&self, gtx_id: u128) -> Result<(), Error> {
+        self.runtime_handle
+            .block_on(self.service.prune_dtx_decision(gtx_id))
+    }
+
+    fn lookup_dtx_decision(
+        &self,
+        gtx_id: u128,
+    ) -> Option<coordinator_cluster::DistributedTxDecisionKind> {
+        self.service.lookup_dtx_decision(gtx_id).map(|d| match d {
+            coordinator_metastore::DistributedTxDecision::Committed => {
+                coordinator_cluster::DistributedTxDecisionKind::Committed
+            }
+            coordinator_metastore::DistributedTxDecision::Aborted => {
+                coordinator_cluster::DistributedTxDecisionKind::Aborted
+            }
+        })
+    }
+}
+
+impl MetastoreSource for MetastoreHost {
+    fn snapshot(&self) -> Vec<SystemMetastore> {
+        let m = self.service.metrics_snapshot();
+        vec![SystemMetastore {
+            node_id: m.node_id,
+            raft_id: m.raft_id,
+            role: m.role.as_str().to_owned(),
+            leader_id: m.leader_id,
+            current_term: m.current_term,
+            last_log_index: m.last_log_index,
+            committed_index: m.committed_index,
+            applied_catalog_version: m.applied_catalog_version,
+            committed_catalog_version: m.committed_catalog_version,
+            topology_version: m.topology_version,
+            voters_count: m.voters_count,
+            learners_count: m.learners_count,
+            quorum_healthy: m.quorum_healthy,
+        }]
+    }
+}
+
+impl MetastoreAdmin for MetastoreHost {
+    fn add_node(
+        &self,
+        node_id: &str,
+        address: &str,
+        shard_id: Option<&str>,
+        role: Option<&str>,
+        weight: Option<u32>,
+        max_disk_usage_percent: Option<u8>,
+        tls: bool,
+    ) -> Result<(), Error> {
+        if node_id.is_empty() || address.is_empty() {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "SYSTEM ADD NODE requires non-empty node_id and address",
+            ));
+        }
+        let parsed_role = match role.map(|s| s.to_ascii_lowercase()).as_deref() {
+            None | Some("primary") => NodeRoleKind::Primary,
+            Some("replica") => NodeRoleKind::Replica,
+            Some(other) => {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    format!("ROLE must be PRIMARY or REPLICA, not '{other}'"),
+                ));
+            }
+        };
+        let effective_shard = match shard_id {
+            Some(s) if !s.is_empty() => s.to_owned(),
+            _ => match parsed_role {
+                NodeRoleKind::Primary => node_id.to_owned(),
+                NodeRoleKind::Replica => {
+                    return Err(Error::new(
+                        ErrorCode::InvalidArgument,
+                        "SYSTEM ADD NODE ... ROLE REPLICA requires SHARD '<shard_id>'",
+                    ));
+                }
+            },
+        };
+        let disk_pct = max_disk_usage_percent.unwrap_or(self.cluster_config.max_disk_usage_percent);
+        if !(1..=99).contains(&disk_pct) {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                format!("MAX_DISK_USAGE_PERCENT must be between 1 and 99, got {disk_pct}"),
+            ));
+        }
+        let record = MetaNodeRecord {
+            node_id: node_id.to_owned(),
+            raft_id: derive_raft_node_id(node_id),
+            shard_id: effective_shard,
+            role: parsed_role,
+            address: address.to_owned(),
+            weight: weight.unwrap_or(1).max(1),
+            max_disk_usage_percent: disk_pct,
+            tls_enabled: tls,
+        };
+        self.runtime_handle
+            .block_on(self.service.add_node(record))
+            .map(|_| ())
+    }
+
+    fn remove_node(&self, node_id: &str) -> Result<(), Error> {
+        self.runtime_handle
+            .block_on(self.service.remove_node(node_id.to_owned()))
+            .map(|_| ())
+    }
+
+    fn failover_shard(&self, shard_id: &str, target_replica_id: Option<&str>) -> Result<(), Error> {
+        self.runtime_handle
+            .block_on(
+                self.service
+                    .failover_shard(shard_id.to_owned(), target_replica_id.map(str::to_owned)),
+            )
+            .map(|_| ())
+    }
+
+    fn step_down_metastore(&self) -> Result<(), Error> {
+        self.runtime_handle.block_on(self.service.step_down())
+    }
+}

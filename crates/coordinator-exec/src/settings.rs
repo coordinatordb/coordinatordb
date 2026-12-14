@@ -103,6 +103,16 @@ pub struct QuerySettings {
     pub max_limit_for_vector_search_queries: u64,
     /** Fixed ANN post-filter, exact pre-filter, or statistics-driven adaptive search. */
     pub vector_search_filter_strategy: VectorFilterStrategy,
+    /** Session override for distributed execution mode (`auto`, `dag`, `coordinator`). */
+    pub distributed_execution_mode: Option<String>,
+    /** Session override for distributed JOIN mode (`auto`, `shuffle`, `broadcast`, `coordinator`). */
+    pub distributed_join_mode: Option<String>,
+    /** Session override for distributed GROUP BY mode (`auto`, `shuffle`, `scatter`, `coordinator`). */
+    pub distributed_group_by_mode: Option<String>,
+    /** Session override for inter-shard columnar compression (`lz4`, `zstd`, `none`). */
+    pub cluster_compression: Option<String>,
+    /** Session override for broadcast join threshold in bytes. */
+    pub shuffle_broadcast_threshold_bytes: Option<u64>,
     /** Typed input/output format options resolved for this statement. */
     pub format_options: FormatOptions,
 }
@@ -128,6 +138,11 @@ impl Default for QuerySettings {
             vector_search_index_fetch_multiplier: 1.0,
             max_limit_for_vector_search_queries: 100,
             vector_search_filter_strategy: VectorFilterStrategy::Auto,
+            distributed_execution_mode: None,
+            distributed_join_mode: None,
+            distributed_group_by_mode: None,
+            cluster_compression: None,
+            shuffle_broadcast_threshold_bytes: None,
             format_options: FormatOptions::default(),
         }
     }

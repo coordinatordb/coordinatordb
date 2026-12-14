@@ -201,6 +201,7 @@ impl EngineRegistry {
             table_id: 0,
             metadata_revision: 0,
             clause: None,
+            partition_key: None,
             sorting_key: None,
             sample_key: None,
             key_error: None,
@@ -402,6 +403,7 @@ impl StorageBinder for EngineRegistry {
         }
         binding.projections = table.storage.projections.clone();
         binding.skipping_indexes = table.skipping_indexes().to_vec();
+        binding.partition_key = table.storage.partition_key.clone();
         binding.sample_key = table.storage.sample_key.clone();
         if let (Some(sample), Some(sorting)) = (&mut binding.sample_key, &binding.sorting_key)
             && let coordinator_sql::Expr::Column {

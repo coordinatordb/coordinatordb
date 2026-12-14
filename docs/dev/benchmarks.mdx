@@ -26,6 +26,12 @@ By default, the runner loads 100,000 and 1,000,000 deterministic event rows, per
 # Quick run on 100k rows with 3 measured iterations
 ./benchmarks/run.sh --rows 100000 --runs 3
 
+# Large-scale 100,000,000-row preset (7 core scenarios by default)
+./benchmarks/run.sh --100m
+
+# Include local DuckDB CLI in the 100M-row comparative run
+./benchmarks/run.sh --100m --duckdb
+
 # Run specific scenarios only
 ./benchmarks/run.sh --scenario join_aggregate --scenario group_by
 
@@ -35,13 +41,17 @@ By default, the runner loads 100,000 and 1,000,000 deterministic event rows, per
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--rows N[,N...]` | `100000,1000000` | Comma-separated event row counts to benchmark. |
+| `--rows N[,N...]` | `100000,1000000` | Comma-separated event row counts to benchmark (underscores such as `100_000_000` are accepted). |
+| `--100m` | Off | Run the `100,000,000`-row preset over the seven core scenarios unless `--scenario` is passed. Cannot be combined with `--rows`. |
+| `--duckdb` | Off | Include a persistent on-disk local `duckdb` CLI session in the comparative run (requires `duckdb` on `PATH`). |
 | `--warmups N` | `1` | Unmeasured validation runs per scenario (at least `1`). |
 | `--runs N` | `5` | Measured repetitions per scenario. |
 | `--scenario NAME` | All scenarios | Run only named scenario(s); repeatable. |
 | `--output PATH` | `benchmarks/results/benchmark-*.json` | Destination path for the JSON report. |
 | `--profile DIR` | Off | Profile scenarios on an isolated CoordinatorDB release server and write profiles to `DIR`. |
 | `--profile-seconds N` | `10` | Sampling duration per profiled scenario. |
+
+For large scales such as `100_000_000` rows, the runner streams deterministic CSV batches (`1,000,000` rows per batch for `events` and `250,000` rows per batch for `wide_events`) using reusable buffers rather than materializing multi-gigabyte CSV files on disk, and skips populating large tables not referenced by the selected scenarios.
 
 ## Profiling CoordinatorDB Directly
 

@@ -466,6 +466,16 @@ error_codes! {
     NoDataFound = 1124, "NO_DATA_FOUND";
     /** `SELECT ... INTO STRICT` inside a stored procedure or `DO` block returned more than one row. */
     TooManyRows = 1125, "TOO_MANY_ROWS";
+    /** One `INSERT` statement touched more distinct partitions than `max_partitions_per_insert_block` allows. */
+    TooManyPartitions = 1126, "TOO_MANY_PARTITIONS";
+    /** `PARTITION BY` or partition management DDL was used on a table engine without `Capability::Partitioning`. */
+    PartitioningNotSupportedByEngine = 1127, "PARTITIONING_NOT_SUPPORTED_BY_ENGINE";
+    /** `ATTACH` or `MOVE` referenced a partition or detached part that does not exist. */
+    UnknownPartition = 1128, "UNKNOWN_PARTITION";
+    /** A cluster management command referenced a node ID that does not exist in the metastore. */
+    UnknownNode = 1129, "UNKNOWN_NODE";
+    /** `SYSTEM ADD NODE` tried to register a node ID that already exists in the metastore. */
+    NodeAlreadyExists = 1130, "NODE_ALREADY_EXISTS";
 
     // 2000–2999: the database file or a table's data file is corrupt.
 
@@ -522,6 +532,14 @@ error_codes! {
     AuthenticationRequired = 5007, "AUTHENTICATION_REQUIRED";
     /** HTTP Basic or native credentials are malformed, unknown, or do not match. */
     AuthenticationFailed = 5008, "AUTHENTICATION_FAILED";
+    /** The distributed Raft metastore lost quorum or could not elect a leader before the deadline. */
+    NoMetastoreQuorum = 5009, "NO_METASTORE_QUORUM";
+    /** A metastore write reached a node that is not the current Raft leader. */
+    NotMetastoreLeader = 5010, "NOT_METASTORE_LEADER";
+    /** A shard failover could not proceed because another failover is active or no replica is eligible. */
+    ShardFailoverInProgress = 5011, "SHARD_FAILOVER_IN_PROGRESS";
+    /** A distributed 2PC commit decision could not be confirmed due to metastore quorum loss or timeout. */
+    DistributedTxOutcomeUnknown = 5012, "DISTRIBUTED_TX_OUTCOME_UNKNOWN";
 
     // 6000–6999: resource limits.
 
@@ -748,6 +766,15 @@ mod tests {
         (1123, "PROCEDURE_EXCEPTION"),
         (1124, "NO_DATA_FOUND"),
         (1125, "TOO_MANY_ROWS"),
+        (1126, "TOO_MANY_PARTITIONS"),
+        (1127, "PARTITIONING_NOT_SUPPORTED_BY_ENGINE"),
+        (1128, "UNKNOWN_PARTITION"),
+        (1129, "UNKNOWN_NODE"),
+        (1130, "NODE_ALREADY_EXISTS"),
+        (5009, "NO_METASTORE_QUORUM"),
+        (5010, "NOT_METASTORE_LEADER"),
+        (5011, "SHARD_FAILOVER_IN_PROGRESS"),
+        (5012, "DISTRIBUTED_TX_OUTCOME_UNKNOWN"),
     ];
 
     #[test]

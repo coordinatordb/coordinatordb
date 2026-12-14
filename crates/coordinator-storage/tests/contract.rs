@@ -6,9 +6,8 @@
  * engines.
  */
 
-use std::cell::Cell;
-use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicU16, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use coordinator_catalog::{
     Capabilities, Capability, CatalogSnapshot, IndexDef, StorageBinding, TableDef,
@@ -26,7 +25,7 @@ struct Stub(&'static str);
 
 /** How many tables the stub engine has opened, per connection. */
 #[derive(Default)]
-struct Opened(Cell<usize>);
+struct Opened(AtomicUsize);
 
 impl StorageEngine for Stub {
     fn name(&self) -> &'static str {
@@ -42,10 +41,10 @@ impl StorageEngine for Stub {
         state: &EngineState,
         table: &TableDef,
         _indexes: &[&IndexDef],
-    ) -> Result<Rc<dyn StorageTable>> {
+    ) -> Result<Box<dyn StorageTable>> {
         let opened = state.get::<Opened>();
-        opened.0.set(opened.0.get() + 1);
-        Ok(Rc::new(StubTable(table.clone())))
+        opened.0.fetch_add(1, Ordering::Relaxed);
+        Ok(Box::new(StubTable(table.clone())))
     }
 }
 
@@ -149,10 +148,10 @@ fn a_binding_names_its_registered_engine() {
 #[test]
 fn engine_state_keeps_one_value_per_type() {
     let state = EngineState::new(Arc::new(MemFiles::new()));
-    state.get::<Cell<u8>>().set(3);
-    state.get::<Cell<u16>>().set(9);
-    assert_eq!(state.get::<Cell<u8>>().get(), 3);
-    assert_eq!(state.get::<Cell<u16>>().get(), 9);
+    state.get::<AtomicU8>().store(3, Ordering::Relaxed);
+    state.get::<AtomicU16>().store(9, Ordering::Relaxed);
+    assert_eq!(state.get::<AtomicU8>().load(Ordering::Relaxed), 3);
+    assert_eq!(state.get::<AtomicU16>().load(Ordering::Relaxed), 9);
 }
 
 #[test]
@@ -165,11 +164,11 @@ fn a_session_opens_each_table_once_per_statement() {
     let second: *const dyn StorageTable =
         session.table(&catalog, DatabaseId::DEFAULT, &def).unwrap();
     assert!(std::ptr::addr_eq(first, second));
-    assert_eq!(session.state().get::<Opened>().0.get(), 1);
+    assert_eq!(session.state().get::<Opened>().0.load(Ordering::Relaxed), 1);
     session.end_statement();
     session.table(&catalog, DatabaseId::DEFAULT, &def).unwrap();
     assert_eq!(
-        session.state().get::<Opened>().0.get(),
+        session.state().get::<Opened>().0.load(Ordering::Relaxed),
         2,
         "a new statement opens the table anew"
     );
@@ -177,10 +176,10 @@ fn a_session_opens_each_table_once_per_statement() {
         session.table(&catalog, DatabaseId::DEFAULT, &def).unwrap();
     let reopened = session.reopen(&catalog, DatabaseId::DEFAULT, &def).unwrap();
     assert!(
-        !std::ptr::addr_eq(cached, Rc::as_ptr(&reopened)),
+        !std::ptr::addr_eq(cached, &*reopened as *const dyn StorageTable),
         "a reopen bypasses the statement's tables"
     );
-    assert_eq!(session.state().get::<Opened>().0.get(), 3);
+    assert_eq!(session.state().get::<Opened>().0.load(Ordering::Relaxed), 3);
     let again: *const dyn StorageTable =
         session.table(&catalog, DatabaseId::DEFAULT, &def).unwrap();
     assert!(
@@ -203,7 +202,7 @@ fn a_session_opens_each_table_once_per_statement() {
 /** A table that takes part in statements and records the hooks it hears in `log`. */
 struct Participant {
     def: TableDef,
-    log: Rc<std::cell::RefCell<Vec<String>>>,
+    log: Arc<Mutex<Vec<String>>>,
     /** A hook name this table fails with `IO_ERROR`. */
     fails: Option<&'static str>,
 }
@@ -212,7 +211,8 @@ impl Participant {
     fn hear(&self, event: String) -> Result<()> {
         let hook = event.split(' ').next().unwrap_or_default().to_string();
         self.log
-            .borrow_mut()
+            .lock()
+            .unwrap()
             .push(format!("{} {event}", self.def.name));
         if self.fails == Some(hook.as_str()) {
             return Err(coordinator_types::Error::new(
@@ -259,27 +259,28 @@ impl StorageTable for Participant {
 #[test]
 fn a_table_joins_once_and_hears_the_statement() {
     let session = StorageSession::new(registry(), Arc::new(MemFiles::new()));
-    let log = Rc::new(std::cell::RefCell::new(Vec::new()));
-    let table = |name: &str, id: u128, fails| -> Rc<dyn StorageTable> {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let take_log = || std::mem::take(&mut *log.lock().unwrap());
+    let table = |name: &str, id: u128, fails| -> Box<dyn StorageTable> {
         let mut def = stub_table("Log");
         def.name = name.to_string();
         def.storage.table_id = id;
-        Rc::new(Participant {
+        Box::new(Participant {
             def,
-            log: Rc::clone(&log),
+            log: Arc::clone(&log),
             fails,
         })
     };
     assert!(!session.has_participants());
 
-    session.join(&table("a", 7, None));
-    session.join(&table("a", 7, None));
-    session.join(&table("renamed", 7, None));
-    session.join(&table("b", 8, None));
+    session.join(table("a", 7, None));
+    session.join(table("a", 7, None));
+    session.join(table("renamed", 7, None));
+    session.join(table("b", 8, None));
     assert!(session.has_participants());
     session.finish_statement().unwrap();
     assert_eq!(
-        log.take(),
+        take_log(),
         ["a finish", "b finish"],
         "one join per table id"
     );
@@ -291,18 +292,18 @@ fn a_table_joins_once_and_hears_the_statement() {
     queued.sort_unstable();
     assert_eq!(queued, [7, 8]);
     session.finish_statement().unwrap();
-    assert!(log.take().is_empty());
+    assert!(take_log().is_empty());
     assert!(session.take_maintenance().is_empty());
 
-    session.join(&table("c", 9, Some("finish")));
-    session.join(&table("d", 10, None));
+    session.join(table("c", 9, Some("finish")));
+    session.join(table("d", 10, None));
     let err = session.finish_statement().unwrap_err();
     assert_eq!(
         (err.error_code(), err.message()),
         (ErrorCode::IoError, "finish failed")
     );
     assert_eq!(
-        log.take(),
+        take_log(),
         ["c finish", "c rolled_back", "d rolled_back"],
         "a failed finish rolls back the failing and remaining participants"
     );
@@ -314,7 +315,7 @@ fn a_table_joins_once_and_hears_the_statement() {
     queued.sort_unstable();
     assert_eq!(queued, [9, 10]);
     session.abort_statement();
-    assert!(log.take().is_empty());
+    assert!(take_log().is_empty());
     assert!(!session.has_participants());
     assert!(
         session.take_maintenance().is_empty(),
@@ -341,8 +342,8 @@ impl StorageEngine for Sorted {
         _state: &EngineState,
         table: &TableDef,
         _indexes: &[&IndexDef],
-    ) -> Result<Rc<dyn StorageTable>> {
-        Ok(Rc::new(StubTable(table.clone())))
+    ) -> Result<Box<dyn StorageTable>> {
+        Ok(Box::new(StubTable(table.clone())))
     }
 }
 

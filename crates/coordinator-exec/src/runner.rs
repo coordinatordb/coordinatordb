@@ -120,6 +120,9 @@ pub(crate) fn build_cursor<'e>(
         PlanNode::InsertedBatch { batch_id, types } => {
             Ok(insert::inserted_batch_rows(*batch_id, types.len(), outer))
         }
+        PlanNode::ExchangeScan { input_idx, types } => {
+            Ok(exchange_scan_rows(*input_idx, types.len(), env, outer))
+        }
 
         // --- interior read operators (build input, wrap) ---
         PlanNode::Filter { input, predicate } => {
@@ -220,6 +223,69 @@ fn is_dml_root(node: &PlanNode) -> bool {
         node,
         PlanNode::Insert(_) | PlanNode::Update(_) | PlanNode::Delete(_) | PlanNode::Merge(_)
     )
+}
+
+/** Row-cursor fallback for [`PlanNode::ExchangeScan`] when invoked from row-based paths. */
+fn exchange_scan_rows<'e>(
+    input_idx: u16,
+    column_count: usize,
+    env: Env<'e>,
+    outer: &'e [Value],
+) -> Box<dyn RowCursor + 'e> {
+    struct ExchangeRowCursor<'e> {
+        input_idx: u16,
+        column_count: usize,
+        env: Env<'e>,
+        outer: &'e [Value],
+        cursor: Option<Box<dyn coordinator_storage::ScanCursor>>,
+    }
+
+    impl RowCursor for ExchangeRowCursor<'_> {
+        fn next_row(&mut self, rt: &mut crate::Runtime) -> Result<Option<coordinator_types::Row>> {
+            rt.check_deadline()?;
+            if self.cursor.is_none() {
+                let source = self.env.storage.exchange_source().ok_or_else(|| {
+                    Error::internal(format!(
+                        "PlanNode::ExchangeScan (inbox #{}) executed without an active ExchangeSource",
+                        self.input_idx
+                    ))
+                })?;
+                self.cursor = Some(source.open_exchange(self.input_idx, rt.memory().clone())?);
+            }
+            let Some(mut row) = self
+                .cursor
+                .as_mut()
+                .expect("initialized above")
+                .next_row()?
+            else {
+                return Ok(None);
+            };
+            if row.len() != self.column_count {
+                return Err(Error::internal(format!(
+                    "PlanNode::ExchangeScan (inbox #{}) width mismatch: expected {}, got {}",
+                    self.input_idx,
+                    self.column_count,
+                    row.len()
+                )));
+            }
+            if self.outer.is_empty() {
+                Ok(Some(row))
+            } else {
+                let mut combined = Vec::with_capacity(self.outer.len() + self.column_count);
+                combined.extend_from_slice(self.outer);
+                combined.append(&mut row);
+                Ok(Some(combined))
+            }
+        }
+    }
+
+    Box::new(ExchangeRowCursor {
+        input_idx,
+        column_count,
+        env,
+        outer,
+        cursor: None,
+    })
 }
 
 pub(crate) fn build_dml<'e>(

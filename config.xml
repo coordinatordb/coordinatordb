@@ -76,8 +76,9 @@
     <!-- <audit_log>logs/coordinator-audit.jsonl</audit_log> -->
   </security>
 
-  <!-- Process-wide tracked memory, admission limits, query timeout, and spill thresholds.
-       Zero is unlimited for memory, concurrent queries, timeout, and spill;
+  <!-- Process-wide tracked memory, admission limits, query timeout, spill thresholds,
+       and shared async I/O / SQL worker pool sizes. Zero means unlimited for memory,
+       concurrent queries, timeout, and spill, or auto-sized for io_threads / query_workers;
        max_clients must be positive. -->
   <limits>
     <max_server_memory>0</max_server_memory>
@@ -86,6 +87,8 @@
     <max_query_time_sec>0</max_query_time_sec>
     <max_sort_memory>0</max_sort_memory>
     <max_group_by_memory>0</max_group_by_memory>
+    <io_threads>0</io_threads>
+    <query_workers>0</query_workers>
   </limits>
 
   <!-- Per-database LRU caches. Zero disables a cache; uncompressed block cache

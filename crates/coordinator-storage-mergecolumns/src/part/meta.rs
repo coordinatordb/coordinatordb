@@ -54,7 +54,7 @@ use super::META_FILE;
 use crate::key::Key;
 
 /** The version byte the data of a `meta` file starts with. */
-const META_VERSION: u8 = 16;
+const META_VERSION: u8 = 17;
 pub(crate) const STATS_PREFIXES: usize = 2;
 pub(crate) const STATS_HOT_KEYS: usize = 4;
 
@@ -199,6 +199,8 @@ pub struct PartMeta {
     pub indexes: Vec<IndexMeta>,
     /** Lifecycle ranges and the part's compression state. */
     pub ttl: PartTtl,
+    /** Partition identity, display value, key tuple, and partition-column bounds. */
+    pub partition: crate::partition::PartPartitionMeta,
     /** The primary key of its first row, the least it holds; empty for a part of no rows. */
     pub min_key: Vec<Value>,
     /** The primary key of its last row, the greatest it holds; empty for a part of no rows. */
@@ -609,6 +611,43 @@ impl PartMeta {
                 }
             }
         }
+        if version >= 17 {
+            write_string(self.partition.partition_id.as_str(), &mut out);
+            write_string(&self.partition.partition_value, &mut out);
+            write_var_uint(self.partition.partition_values.len() as u64, &mut out);
+            for (val, ty) in self
+                .partition
+                .partition_values
+                .iter()
+                .zip(self.partition.partition_value_types.iter())
+            {
+                write_string(&ty.to_string(), &mut out);
+                write_value(ty, val, &mut out)?;
+            }
+            write_var_uint(self.partition.col_minmax.len() as u64, &mut out);
+            for ((min, max), ty) in self
+                .partition
+                .col_minmax
+                .iter()
+                .zip(self.partition.col_minmax_types.iter())
+            {
+                write_string(&ty.to_string(), &mut out);
+                match min {
+                    Some(v) => {
+                        out.push(1);
+                        write_value(ty, v, &mut out)?;
+                    }
+                    None => out.push(0),
+                }
+                match max {
+                    Some(v) => {
+                        out.push(1);
+                        write_value(ty, v, &mut out)?;
+                    }
+                    None => out.push(0),
+                }
+            }
+        }
         Ok(out)
     }
 
@@ -782,6 +821,7 @@ impl PartMeta {
             columns,
             indexes,
             ttl,
+            partition: crate::partition::PartPartitionMeta::default(),
             min_key: Vec::new(),
             max_key: Vec::new(),
         };
@@ -1004,6 +1044,52 @@ impl PartMeta {
                 }
             }
         }
+        if version >= 17 {
+            let pid = read_string(input)?;
+            if !crate::partition::PartitionId::is_valid_canonical(&pid) {
+                return Err(Error::format("invalid partition_id in meta"));
+            }
+            let pval = read_string(input)?;
+            let pv_count = count(input)?;
+            let mut pvalues = Vec::with_capacity(pv_count as usize);
+            let mut ptypes = Vec::with_capacity(pv_count as usize);
+            for _ in 0..pv_count {
+                let ty = DataType::from_name(&read_string(input)?).map_err(|e| {
+                    Error::format(format!("invalid partition value type: {}", e.message()))
+                })?;
+                let val = read_value(&ty, input)?;
+                ptypes.push(ty);
+                pvalues.push(val);
+            }
+            let mm_count = count(input)?;
+            let mut col_minmax = Vec::with_capacity(mm_count as usize);
+            let mut col_types = Vec::with_capacity(mm_count as usize);
+            for _ in 0..mm_count {
+                let ty = DataType::from_name(&read_string(input)?).map_err(|e| {
+                    Error::format(format!("invalid partition column type: {}", e.message()))
+                })?;
+                let min = match read_byte(input)? {
+                    0 => None,
+                    1 => Some(read_value(&ty, input)?),
+                    _ => return Err(Error::format("invalid partition min flag")),
+                };
+                let max = match read_byte(input)? {
+                    0 => None,
+                    1 => Some(read_value(&ty, input)?),
+                    _ => return Err(Error::format("invalid partition max flag")),
+                };
+                col_types.push(ty);
+                col_minmax.push((min, max));
+            }
+            meta.partition = crate::partition::PartPartitionMeta {
+                partition_id: crate::partition::PartitionId::from_canonical(&pid),
+                partition_value: Arc::from(pval),
+                partition_values: pvalues.into(),
+                partition_value_types: ptypes.into(),
+                col_minmax: col_minmax.into(),
+                col_minmax_types: col_types.into(),
+            };
+        }
         if !input.is_empty() {
             return Err(Error::format("the meta record is malformed"));
         }
@@ -1139,6 +1225,7 @@ mod tests {
             primary_len: 1,
             primary_bytes: 40,
             primary_pages: Vec::new(),
+            partition: Default::default(),
             columns: vec![ColumnMeta {
                 name: "a".into(),
                 ty: DataType::from_name("Nullable(String)").unwrap(),

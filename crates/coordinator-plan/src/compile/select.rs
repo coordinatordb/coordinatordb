@@ -593,6 +593,7 @@ pub(crate) fn plan_reads_working_table(node: &PlanNode, ctes: &[CtePlan]) -> boo
         | PlanNode::TableFunctionScan(_)
         | PlanNode::Input { .. }
         | PlanNode::InsertedBatch { .. }
+        | PlanNode::ExchangeScan { .. }
         | PlanNode::Insert(_)
         | PlanNode::Update(_)
         | PlanNode::Delete(_)
@@ -666,6 +667,7 @@ pub(crate) fn plan_reaches_materialized_body(node: &PlanNode) -> bool {
         | PlanNode::SystemTableScan(_)
         | PlanNode::Input { .. }
         | PlanNode::InsertedBatch { .. }
+        | PlanNode::ExchangeScan { .. }
         | PlanNode::Insert(_)
         | PlanNode::Update(_)
         | PlanNode::Delete(_)
@@ -1226,11 +1228,12 @@ fn compile_core(
             if !shadowed_base_tables.is_empty() {
                 finalize_shadowed_scans(&mut rel.node, &shadowed_base_tables);
             }
-            if base_offset == 0
-                && sources.len() >= 3
-                && let Some(storage) = ctx.storage
-            {
-                super::from::reorder_inner_joins(&mut rel.node, catalog, storage);
+            if base_offset == 0 && sources.len() >= 3 {
+                if let Some(cluster_stats) = ctx.cluster_stats {
+                    super::from::reorder_inner_joins_cluster(&mut rel.node, catalog, cluster_stats);
+                } else if let Some(storage) = ctx.storage {
+                    super::from::reorder_inner_joins(&mut rel.node, catalog, storage);
+                }
             }
             Ok(rel)
         }

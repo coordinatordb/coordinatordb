@@ -65,9 +65,23 @@
  * ```
  */
 
-use coordinator::{DataType, Error, ErrorCode, ParamValue, QueryParams, QueryResult, Value};
+use coordinator::{
+    DataType, Error, ErrorCode, ParamValue, QueryParams, QueryResult, TableStatsSnapshot, Value,
+};
+use coordinator_cluster::{
+    ClusterStats, DagGroupByMode, DagJoinMode, DagPlanConfig, DagStageOutputTarget,
+    DagStageScatterRequest, DagStageStreamRequest, ShuffleInputSpec, ShuffleMode,
+    ShufflePrepareRequest, TxSavepointOp,
+};
+use coordinator_columns::{
+    Block, BlockSchema, NullKeyPolicy, WireCompression, decode_block_wire,
+    encode_block_wire_chunked,
+};
 use coordinator_fileformat::{leb128, value_codec};
+use coordinator_memory::MemoryTracker;
 use std::io::{self, IoSlice, Read, Write};
+use std::sync::Arc;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 #[derive(Debug)]
 struct RowBinaryLayout {
@@ -103,19 +117,23 @@ pub const MIN_FRAME: usize = 1024;
 /**
  * The protocol version this build speaks. It changes whenever a frame layout or the
  * meaning of a kind or status byte changes; client and server must speak the same
- * version. Version 16 adds bind-parameter query execution and session prepared statements
- * ([`REQUEST_QUERY_PARAMS`], [`REQUEST_PREPARE`], [`REQUEST_EXECUTE`], [`REQUEST_DEALLOCATE`]).
+ * version. Version 18 adds embedded Raft metastore RPCs over [`HELLO_FLAG_METASTORE`]
+ * ([`REQUEST_RAFT_VOTE`], [`REQUEST_RAFT_PRE_VOTE`], [`REQUEST_RAFT_APPEND`],
+ * [`REQUEST_RAFT_SNAPSHOT`], [`REQUEST_RAFT_TRANSFER_LEADER`],
+ * [`REQUEST_RAFT_CLIENT_WRITE`], [`REQUEST_RAFT_HEARTBEAT`]).
  *
  * Keep the error response layout (see [`error_response`]) in every later version:
  * a server refuses a hello of another version with an error response, and the
  * client can print that refusal only if it can still read it.
  */
-pub const PROTOCOL_VERSION: u32 = 16;
+pub const PROTOCOL_VERSION: u32 = 20;
 
 /** HELLO session flag: execute all statements locally only (never forward to `<cluster>`). */
 pub const HELLO_FLAG_LOCAL_ONLY: u8 = 0x01;
 /** HELLO session flag: open a per-shard primary->replica replication stream. */
 pub const HELLO_FLAG_REPLICATION: u8 = 0x02;
+/** HELLO session flag: open an async Raft metastore RPC session (bypasses SQL worker pool). */
+pub const HELLO_FLAG_METASTORE: u8 = 0x04;
 
 /** A byte count in the largest binary unit that keeps the number at least one. */
 pub(crate) fn binary_size(bytes: u64) -> String {
@@ -213,6 +231,50 @@ pub const REQUEST_PREPARE: u8 = 21;
 pub const REQUEST_EXECUTE: u8 = 22;
 /** Request kind: deallocate one named prepared statement or all prepared statements. */
 pub const REQUEST_DEALLOCATE: u8 = 23;
+/** Request kind: fetch metadata-only local row/byte totals for one table. */
+pub const REQUEST_TABLE_STATS: u8 = 24;
+/** Request kind: prepare bounded/spillable shuffle inboxes on a worker node. */
+pub const REQUEST_SHUFFLE_PREPARE: u8 = 25;
+/** Request kind: push one compressed columnar wire block into a worker's shuffle inbox. */
+pub const REQUEST_SHUFFLE_PUSH: u8 = 27;
+/** Request kind: mark clean EOF from one sender on a worker's shuffle inbox. */
+pub const REQUEST_SHUFFLE_EOF: u8 = 28;
+/** Request kind: abort and release one in-flight shuffle exchange on a worker node. */
+pub const REQUEST_SHUFFLE_ABORT: u8 = 30;
+/** Request kind: Raft RequestVote RPC on a [`HELLO_FLAG_METASTORE`] session. */
+pub const REQUEST_RAFT_VOTE: u8 = 31;
+/** Request kind: Raft Pre-Vote RPC on a [`HELLO_FLAG_METASTORE`] session. */
+pub const REQUEST_RAFT_PRE_VOTE: u8 = 32;
+/** Request kind: Raft AppendEntries RPC on a [`HELLO_FLAG_METASTORE`] session. */
+pub const REQUEST_RAFT_APPEND: u8 = 33;
+/** Request kind: Raft full snapshot installation RPC on a [`HELLO_FLAG_METASTORE`] session. */
+pub const REQUEST_RAFT_SNAPSHOT: u8 = 34;
+/** Request kind: Raft leader-transfer RPC on a [`HELLO_FLAG_METASTORE`] session. */
+pub const REQUEST_RAFT_TRANSFER_LEADER: u8 = 35;
+/** Request kind: forwarded metastore client write RPC (`ProposeDdl`, `AddNode`, etc.). */
+pub const REQUEST_RAFT_CLIENT_WRITE: u8 = 36;
+/** Request kind: shard liveness and replication-progress heartbeat sent to the Raft leader. */
+pub const REQUEST_RAFT_HEARTBEAT: u8 = 37;
+/** Request kind: execute an intermediate distributed DAG stage and push blocks p2p. */
+pub const REQUEST_DAG_STAGE_SCATTER: u8 = 38;
+/** Request kind: execute a final distributed DAG stage and stream compressed blocks back. */
+pub const REQUEST_DAG_STAGE_STREAM: u8 = 39;
+/** Request kind: enlist a participant transaction context for `gtx_id` (`HELLO_FLAG_LOCAL_ONLY`). */
+pub const REQUEST_TX_BEGIN: u8 = 40;
+/** Request kind: execute a SQL statement inside participant transaction `gtx_id`. */
+pub const REQUEST_TX_QUERY: u8 = 41;
+/** Request kind: execute a streaming `SELECT` inside participant transaction `gtx_id`. */
+pub const REQUEST_TX_QUERY_STREAM: u8 = 42;
+/** Request kind: start a streaming formatted `INSERT` inside participant transaction `gtx_id`. */
+pub const REQUEST_TX_INSERT: u8 = 43;
+/** Request kind: forward `SAVEPOINT` / `ROLLBACK TO` / `RELEASE` inside participant transaction `gtx_id`. */
+pub const REQUEST_TX_SAVEPOINT: u8 = 44;
+/** Request kind: Phase 1 (`PREPARE`) of distributed 2PC for `gtx_id`. */
+pub const REQUEST_TX_PREPARE: u8 = 45;
+/** Request kind: Phase 3 (`COMMIT PREPARED`) or 1PC commit of distributed 2PC for `gtx_id`. */
+pub const REQUEST_TX_COMMIT: u8 = 46;
+/** Request kind: abort an active or prepared participant transaction `gtx_id`. */
+pub const REQUEST_TX_ABORT: u8 = 47;
 
 /** Response status: the request succeeded; the rest is its result. */
 pub const STATUS_OK: u8 = 0;
@@ -224,10 +286,14 @@ pub const STATUS_ERROR: u8 = 1;
 pub const STATUS_STREAM_HEADER: u8 = 2;
 
 /** Response status: one bounded batch of RowBinary rows in a streaming query response. */
+#[allow(dead_code)]
 pub const STATUS_STREAM_BATCH: u8 = 3;
 
 /** Response status: clean end-of-stream marker ending a streaming query response. */
 pub const STATUS_STREAM_END: u8 = 4;
+
+/** Response status: one CRC32C-checked, LZ4/Zstd/None compressed columnar [`Block`] frame. */
+pub const STATUS_STREAM_BLOCK: u8 = 5;
 
 /** Client metadata carried by HELLO and exposed by `system.running_queries`. */
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -356,6 +422,87 @@ pub enum Request<'a> {
         snapshot_lsn: u64,
         sha256: [u8; 32],
     },
+    /** Fetch metadata-only row/byte totals for local table `db.table`. */
+    TableStats {
+        db: &'a str,
+        table: &'a str,
+    },
+    /** Register shuffle input inboxes in the local `ExchangeHub`. */
+    ShufflePrepare(ShufflePrepareRequest),
+    /** Run an intermediate distributed DAG stage and push compressed blocks p2p. */
+    DagStageScatter(DagStageScatterRequest),
+    /** Push one compressed columnar wire block into `(exchange_id, input_idx)`. */
+    ShufflePush {
+        exchange_id: u128,
+        input_idx: u16,
+        wire_bytes: &'a [u8],
+    },
+    /** Record clean EOF from `sender_id` for `(exchange_id, input_idx)`. */
+    ShuffleEof {
+        exchange_id: u128,
+        input_idx: u16,
+        sender_id: &'a str,
+    },
+    /** Run a final distributed DAG stage over prepared inboxes and stream compressed blocks. */
+    DagStageStream(DagStageStreamRequest),
+    /** Abort and release `exchange_id` on this worker. */
+    ShuffleAbort {
+        exchange_id: u128,
+        reason: &'a str,
+    },
+    /** Embedded Raft metastore RPC (`REQUEST_RAFT_*`) carrying its JSON payload. */
+    MetastoreRpc {
+        kind: u8,
+        payload: &'a [u8],
+    },
+    /** Enlist a participant MVCC transaction for distributed transaction `gtx_id`. */
+    TxBegin {
+        gtx_id: u128,
+        read_only: bool,
+        current_db: &'a str,
+        idle_timeout_ms: u64,
+    },
+    /** Execute a SQL statement inside enlisted participant transaction `gtx_id`. */
+    TxQuery {
+        gtx_id: u128,
+        current_db: &'a str,
+        sql: &'a str,
+        settings: Vec<coordinator_sql::Setting>,
+    },
+    /** Execute a streaming `SELECT` inside enlisted participant transaction `gtx_id`. */
+    TxQueryStream {
+        gtx_id: u128,
+        current_db: &'a str,
+        sql: &'a str,
+        settings: Vec<coordinator_sql::Setting>,
+    },
+    /** Start a streaming formatted `INSERT` inside enlisted participant transaction `gtx_id`. */
+    TxInsert {
+        gtx_id: u128,
+        current_db: &'a str,
+        prefix: &'a str,
+        format: &'a str,
+        settings: Vec<coordinator_sql::Setting>,
+    },
+    /** Forward `SAVEPOINT` / `ROLLBACK TO` / `RELEASE` inside `gtx_id`. */
+    TxSavepoint {
+        gtx_id: u128,
+        op: TxSavepointOp,
+        name: &'a str,
+    },
+    /** Execute Phase 1 (`PREPARE`) for `gtx_id` with bounded lock timeout. */
+    TxPrepare {
+        gtx_id: u128,
+        timeout_ms: u64,
+    },
+    /** Execute Phase 3 (`COMMIT PREPARED`) or 1PC commit for `gtx_id`. */
+    TxCommit {
+        gtx_id: u128,
+    },
+    /** Abort an active or prepared participant transaction `gtx_id`. */
+    TxAbort {
+        gtx_id: u128,
+    },
     /**
      * Open the session: the client speaks protocol version `protocol`, `flags` carries
      * session capabilities (such as [`HELLO_FLAG_LOCAL_ONLY`]), `client_name`
@@ -411,12 +558,29 @@ pub fn write_frame(writer: &mut impl Write, payload: &[u8]) -> io::Result<()> {
 }
 
 /** [`write_frame`] with `max_message` as the payload ceiling. */
+#[cfg(test)]
 pub fn write_frame_with_limit(
     writer: &mut impl Write,
     payload: &[u8],
     max_message: usize,
 ) -> io::Result<()> {
     write_parts(writer, &[payload], ErrorCode::ResponseTooLarge, max_message)
+}
+
+/** Asynchronous response frame writer sending a 4-byte big-endian length prefix and `payload`. */
+pub async fn write_frame_with_limit_async(
+    writer: &mut (impl AsyncWrite + Unpin),
+    payload: &[u8],
+    max_message: usize,
+) -> io::Result<()> {
+    if payload.len() > max_message {
+        let error = Error::new(ErrorCode::ResponseTooLarge, result_too_large(max_message));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, error));
+    }
+    let header = (payload.len() as u32).to_be_bytes();
+    writer.write_all(&header).await?;
+    writer.write_all(payload).await?;
+    writer.flush().await
 }
 
 /**
@@ -1116,6 +1280,489 @@ fn take_byte(input: &mut &[u8]) -> Option<u8> {
     Some(b)
 }
 
+fn take_be_u16(input: &mut &[u8]) -> Option<u16> {
+    let (bytes, rest) = input.split_first_chunk::<2>()?;
+    *input = rest;
+    Some(u16::from_be_bytes(*bytes))
+}
+
+fn take_be_u32(input: &mut &[u8]) -> Option<u32> {
+    let (bytes, rest) = input.split_first_chunk::<4>()?;
+    *input = rest;
+    Some(u32::from_be_bytes(*bytes))
+}
+
+fn take_long_str<'a>(input: &mut &'a [u8]) -> Option<&'a str> {
+    let len = take_be_u32(input)? as usize;
+    let (bytes, rest) = input.split_at_checked(len)?;
+    *input = rest;
+    std::str::from_utf8(bytes).ok()
+}
+
+fn push_long_str(buf: &mut Vec<u8>, s: &str) {
+    buf.extend_from_slice(&(s.len() as u32).to_be_bytes());
+    buf.extend_from_slice(s.as_bytes());
+}
+
+/** Send a [`REQUEST_TABLE_STATS`] frame querying local row/byte totals of `db.table`. */
+pub fn write_table_stats_with_limit(
+    writer: &mut impl Write,
+    db: &str,
+    table: &str,
+    max_message: usize,
+) -> io::Result<()> {
+    let mut payload = Vec::with_capacity(db.len() + table.len() + 8);
+    payload.push(REQUEST_TABLE_STATS);
+    push_short_str(&mut payload, db);
+    push_short_str(&mut payload, table);
+    write_parts(writer, &[&payload], ErrorCode::RequestTooLarge, max_message)
+}
+
+/** Build the `STATUS_OK` response for [`REQUEST_TABLE_STATS`]. */
+pub fn table_stats_response(stats: Option<TableStatsSnapshot>) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(18);
+    payload.push(STATUS_OK);
+    match stats {
+        Some(s) => {
+            payload.push(1);
+            payload.extend_from_slice(&s.rows.to_be_bytes());
+            payload.extend_from_slice(&s.bytes.to_be_bytes());
+        }
+        None => payload.push(0),
+    }
+    payload
+}
+
+/** Decode the body after `STATUS_OK` of a [`REQUEST_TABLE_STATS`] response. */
+pub fn decode_table_stats(mut body: &[u8]) -> Option<Option<TableStatsSnapshot>> {
+    let present = take_byte(&mut body)?;
+    match present {
+        0 if body.is_empty() => Some(None),
+        1 => {
+            let rows = take_be_u64(&mut body)?;
+            let bytes = take_be_u64(&mut body)?;
+            body.is_empty()
+                .then_some(Some(TableStatsSnapshot { rows, bytes }))
+        }
+        _ => None,
+    }
+}
+
+/** Send a [`REQUEST_SHUFFLE_PREPARE`] frame registering shuffle inboxes on a worker. */
+pub fn write_shuffle_prepare_with_limit(
+    writer: &mut impl Write,
+    req: &ShufflePrepareRequest,
+    max_message: usize,
+) -> io::Result<()> {
+    let mut payload = Vec::with_capacity(128);
+    payload.push(REQUEST_SHUFFLE_PREPARE);
+    payload.extend_from_slice(&req.exchange_id.to_be_bytes());
+    payload.extend_from_slice(&req.buffer_bytes.to_be_bytes());
+    payload.extend_from_slice(&req.timeout_ms.to_be_bytes());
+    payload.extend_from_slice(&(req.inputs.len() as u16).to_be_bytes());
+    for input in &req.inputs {
+        payload.extend_from_slice(&input.input_idx.to_be_bytes());
+        payload.extend_from_slice(&(input.expected_senders as u32).to_be_bytes());
+        payload.extend_from_slice(&(input.types.len() as u32).to_be_bytes());
+        for ty in &input.types {
+            push_short_str(&mut payload, &ty.to_string());
+        }
+    }
+    write_parts(writer, &[&payload], ErrorCode::RequestTooLarge, max_message)
+}
+
+fn append_cluster_stats(payload: &mut Vec<u8>, stats: &ClusterStats) {
+    payload.extend_from_slice(&(stats.len() as u32).to_be_bytes());
+    for ((db, table), st) in stats {
+        push_short_str(payload, db);
+        push_short_str(payload, table);
+        payload.extend_from_slice(&st.rows.to_be_bytes());
+        payload.extend_from_slice(&st.bytes.to_be_bytes());
+    }
+}
+
+fn decode_cluster_stats(r: &mut &[u8]) -> Result<ClusterStats, Error> {
+    let invalid = |msg: &'static str| Error::new(ErrorCode::ProtocolError, msg);
+    let count = take_be_u32(r).ok_or_else(|| invalid("invalid DAG cluster stats"))? as usize;
+    let mut stats = ClusterStats::new();
+    for _ in 0..count {
+        let db = take_str_ref(r)
+            .ok_or_else(|| invalid("invalid DAG cluster stats"))?
+            .to_owned();
+        let table = take_str_ref(r)
+            .ok_or_else(|| invalid("invalid DAG cluster stats"))?
+            .to_owned();
+        let rows = take_be_u64(r).ok_or_else(|| invalid("invalid DAG cluster stats"))?;
+        let bytes = take_be_u64(r).ok_or_else(|| invalid("invalid DAG cluster stats"))?;
+        stats.insert((db, table), TableStatsSnapshot { rows, bytes });
+    }
+    Ok(stats)
+}
+
+fn append_dag_config(payload: &mut Vec<u8>, cfg: &DagPlanConfig) {
+    payload.extend_from_slice(&(cfg.shard_count as u32).to_be_bytes());
+    payload.extend_from_slice(&cfg.broadcast_threshold_bytes.to_be_bytes());
+    payload.push(match cfg.join_mode {
+        DagJoinMode::Auto => 0,
+        DagJoinMode::Shuffle => 1,
+        DagJoinMode::Broadcast => 2,
+    });
+    payload.push(match cfg.group_by_mode {
+        DagGroupByMode::Auto => 0,
+        DagGroupByMode::Shuffle => 1,
+    });
+}
+
+fn decode_dag_config(r: &mut &[u8]) -> Result<DagPlanConfig, Error> {
+    let invalid = |msg: &'static str| Error::new(ErrorCode::ProtocolError, msg);
+    let shard_count = take_be_u32(r).ok_or_else(|| invalid("invalid DAG config"))? as usize;
+    let broadcast_threshold_bytes = take_be_u64(r).ok_or_else(|| invalid("invalid DAG config"))?;
+    let join_mode = match take_byte(r).ok_or_else(|| invalid("invalid DAG config"))? {
+        0 => DagJoinMode::Auto,
+        1 => DagJoinMode::Shuffle,
+        2 => DagJoinMode::Broadcast,
+        _ => return Err(invalid("invalid DAG join mode")),
+    };
+    let group_by_mode = match take_byte(r).ok_or_else(|| invalid("invalid DAG config"))? {
+        0 => DagGroupByMode::Auto,
+        1 => DagGroupByMode::Shuffle,
+        _ => return Err(invalid("invalid DAG group_by mode")),
+    };
+    Ok(DagPlanConfig {
+        shard_count,
+        broadcast_threshold_bytes,
+        join_mode,
+        group_by_mode,
+    })
+}
+
+/** Send a [`REQUEST_DAG_STAGE_SCATTER`] frame launching an intermediate DAG stage on a worker. */
+pub fn write_dag_stage_scatter_with_limit(
+    writer: &mut impl Write,
+    req: &DagStageScatterRequest,
+    max_message: usize,
+) -> io::Result<()> {
+    let mut payload = Vec::with_capacity(req.sql.len() + 256);
+    payload.push(REQUEST_DAG_STAGE_SCATTER);
+    payload.extend_from_slice(&req.exchange_id.to_be_bytes());
+    payload.extend_from_slice(&req.stage_id.to_be_bytes());
+    payload.extend_from_slice(&req.catalog_version.to_be_bytes());
+    payload.extend_from_slice(&req.plan_fingerprint.to_be_bytes());
+    push_short_str(&mut payload, &req.sender_id);
+    push_short_str(&mut payload, &req.current_db);
+    push_long_str(&mut payload, &req.sql);
+    append_query_params(&mut payload, &req.params)?;
+    append_cluster_stats(&mut payload, &req.cluster_stats);
+    append_dag_config(&mut payload, &req.dag_config);
+    payload.push(match req.compression {
+        WireCompression::None => 0u8,
+        WireCompression::Lz4 => 1u8,
+        WireCompression::Zstd => 2u8,
+    });
+    payload.extend_from_slice(&(req.consumed_inputs.len() as u16).to_be_bytes());
+    for &idx in &req.consumed_inputs {
+        payload.extend_from_slice(&idx.to_be_bytes());
+    }
+    payload.extend_from_slice(&(req.outputs.len() as u16).to_be_bytes());
+    for out in &req.outputs {
+        payload.extend_from_slice(&out.input_idx.to_be_bytes());
+        match &out.mode {
+            ShuffleMode::Broadcast => payload.push(0),
+            ShuffleMode::HashPartition {
+                key_columns,
+                key_collations,
+                null_policy,
+            } => {
+                payload.push(1);
+                payload.extend_from_slice(&(key_columns.len() as u32).to_be_bytes());
+                for &c in key_columns {
+                    payload.extend_from_slice(&(c as u32).to_be_bytes());
+                }
+                payload.extend_from_slice(&(key_collations.len() as u32).to_be_bytes());
+                for &coll in key_collations {
+                    let name = coordinator_types::collation_name(coll).unwrap_or_default();
+                    push_short_str(&mut payload, &name);
+                }
+                match *null_policy {
+                    NullKeyPolicy::HashNull => payload.push(0),
+                    NullKeyPolicy::DropNull => payload.push(1),
+                    NullKeyPolicy::KeepLocal(bucket) => {
+                        payload.push(2);
+                        payload.extend_from_slice(&(bucket as u32).to_be_bytes());
+                    }
+                }
+            }
+        }
+        payload.extend_from_slice(&(out.target_shard_ids.len() as u32).to_be_bytes());
+        for id in &out.target_shard_ids {
+            push_short_str(&mut payload, id);
+        }
+        match out.emit_columns {
+            Some(n) => {
+                payload.push(1);
+                payload.extend_from_slice(&(n as u32).to_be_bytes());
+            }
+            None => payload.push(0),
+        }
+    }
+    append_settings(&mut payload, &req.settings)?;
+    match req.gtx_id {
+        Some(gtx_id) => {
+            payload.push(1);
+            payload.extend_from_slice(&gtx_id.to_be_bytes());
+        }
+        None => payload.push(0),
+    }
+    write_parts(writer, &[&payload], ErrorCode::RequestTooLarge, max_message)
+}
+
+/** Send a [`REQUEST_SHUFFLE_PUSH`] frame carrying one compressed columnar wire block. */
+pub fn write_shuffle_push_with_limit(
+    writer: &mut impl Write,
+    exchange_id: u128,
+    input_idx: u16,
+    wire_bytes: &[u8],
+    max_message: usize,
+) -> io::Result<()> {
+    let mut header = [0u8; 19];
+    header[0] = REQUEST_SHUFFLE_PUSH;
+    header[1..17].copy_from_slice(&exchange_id.to_be_bytes());
+    header[17..19].copy_from_slice(&input_idx.to_be_bytes());
+    write_parts(
+        writer,
+        &[&header, wire_bytes],
+        ErrorCode::RequestTooLarge,
+        max_message,
+    )
+}
+
+/** Send a [`REQUEST_SHUFFLE_EOF`] frame signaling end-of-stream from `sender_id`. */
+pub fn write_shuffle_eof_with_limit(
+    writer: &mut impl Write,
+    exchange_id: u128,
+    input_idx: u16,
+    sender_id: &str,
+    max_message: usize,
+) -> io::Result<()> {
+    let mut payload = Vec::with_capacity(21 + sender_id.len());
+    payload.push(REQUEST_SHUFFLE_EOF);
+    payload.extend_from_slice(&exchange_id.to_be_bytes());
+    payload.extend_from_slice(&input_idx.to_be_bytes());
+    push_short_str(&mut payload, sender_id);
+    write_parts(writer, &[&payload], ErrorCode::RequestTooLarge, max_message)
+}
+
+/** Send a [`REQUEST_DAG_STAGE_STREAM`] frame running a final DAG stage and streaming blocks. */
+pub fn write_dag_stage_stream_with_limit(
+    writer: &mut impl Write,
+    req: &DagStageStreamRequest,
+    max_message: usize,
+) -> io::Result<()> {
+    let mut payload = Vec::with_capacity(req.sql.len() + 256);
+    payload.push(REQUEST_DAG_STAGE_STREAM);
+    payload.extend_from_slice(&req.exchange_id.to_be_bytes());
+    payload.extend_from_slice(&req.stage_id.to_be_bytes());
+    payload.extend_from_slice(&req.catalog_version.to_be_bytes());
+    payload.extend_from_slice(&req.plan_fingerprint.to_be_bytes());
+    push_short_str(&mut payload, &req.current_db);
+    push_long_str(&mut payload, &req.sql);
+    append_query_params(&mut payload, &req.params)?;
+    append_cluster_stats(&mut payload, &req.cluster_stats);
+    append_dag_config(&mut payload, &req.dag_config);
+    payload.extend_from_slice(&(req.consumed_inputs.len() as u16).to_be_bytes());
+    for &idx in &req.consumed_inputs {
+        payload.extend_from_slice(&idx.to_be_bytes());
+    }
+    append_settings(&mut payload, &req.settings)?;
+    match req.gtx_id {
+        Some(gtx_id) => {
+            payload.push(1);
+            payload.extend_from_slice(&gtx_id.to_be_bytes());
+        }
+        None => payload.push(0),
+    }
+    write_parts(writer, &[&payload], ErrorCode::RequestTooLarge, max_message)
+}
+
+/** Send a [`REQUEST_TX_BEGIN`] frame enlisting a participant transaction for `gtx_id`. */
+pub fn write_tx_begin_with_limit(
+    writer: &mut impl Write,
+    gtx_id: u128,
+    read_only: bool,
+    current_db: &str,
+    idle_timeout_ms: u64,
+    max_message: usize,
+) -> io::Result<()> {
+    let mut payload = Vec::with_capacity(28 + current_db.len());
+    payload.push(REQUEST_TX_BEGIN);
+    payload.extend_from_slice(&gtx_id.to_be_bytes());
+    payload.push(u8::from(read_only));
+    push_short_str(&mut payload, current_db);
+    payload.extend_from_slice(&idle_timeout_ms.to_be_bytes());
+    write_parts(writer, &[&payload], ErrorCode::RequestTooLarge, max_message)
+}
+
+/** Send a [`REQUEST_TX_QUERY`] frame executing `sql` inside participant transaction `gtx_id`. */
+pub fn write_tx_query_with_limit(
+    writer: &mut impl Write,
+    gtx_id: u128,
+    current_db: &str,
+    sql: &str,
+    settings: &[coordinator_sql::Setting],
+    max_message: usize,
+) -> io::Result<()> {
+    let mut payload = Vec::with_capacity(24 + current_db.len() + sql.len());
+    payload.push(REQUEST_TX_QUERY);
+    payload.extend_from_slice(&gtx_id.to_be_bytes());
+    push_short_str(&mut payload, current_db);
+    push_long_str(&mut payload, sql);
+    append_settings(&mut payload, settings)?;
+    write_parts(writer, &[&payload], ErrorCode::RequestTooLarge, max_message)
+}
+
+/** Send a [`REQUEST_TX_QUERY_STREAM`] frame streaming `sql` inside participant transaction `gtx_id`. */
+pub fn write_tx_query_stream_with_limit(
+    writer: &mut impl Write,
+    gtx_id: u128,
+    current_db: &str,
+    sql: &str,
+    settings: &[coordinator_sql::Setting],
+    max_message: usize,
+) -> io::Result<()> {
+    let mut payload = Vec::with_capacity(24 + current_db.len() + sql.len());
+    payload.push(REQUEST_TX_QUERY_STREAM);
+    payload.extend_from_slice(&gtx_id.to_be_bytes());
+    push_short_str(&mut payload, current_db);
+    push_long_str(&mut payload, sql);
+    append_settings(&mut payload, settings)?;
+    write_parts(writer, &[&payload], ErrorCode::RequestTooLarge, max_message)
+}
+
+/** Send a [`REQUEST_TX_INSERT`] frame starting a streaming `INSERT` inside `gtx_id`. */
+pub fn write_tx_insert_with_limit(
+    writer: &mut impl Write,
+    gtx_id: u128,
+    current_db: &str,
+    prefix: &str,
+    format: &str,
+    settings: &[coordinator_sql::Setting],
+    max_message: usize,
+) -> io::Result<()> {
+    let mut payload = Vec::with_capacity(28 + current_db.len() + prefix.len() + format.len());
+    payload.push(REQUEST_TX_INSERT);
+    payload.extend_from_slice(&gtx_id.to_be_bytes());
+    push_short_str(&mut payload, current_db);
+    push_long_str(&mut payload, prefix);
+    push_short_str(&mut payload, format);
+    append_settings(&mut payload, settings)?;
+    write_parts(writer, &[&payload], ErrorCode::RequestTooLarge, max_message)
+}
+
+/** Send a [`REQUEST_TX_SAVEPOINT`] frame inside `gtx_id`. */
+pub fn write_tx_savepoint_with_limit(
+    writer: &mut impl Write,
+    gtx_id: u128,
+    op: TxSavepointOp,
+    name: &str,
+    max_message: usize,
+) -> io::Result<()> {
+    let mut payload = Vec::with_capacity(20 + name.len());
+    payload.push(REQUEST_TX_SAVEPOINT);
+    payload.extend_from_slice(&gtx_id.to_be_bytes());
+    payload.push(op.code());
+    push_short_str(&mut payload, name);
+    write_parts(writer, &[&payload], ErrorCode::RequestTooLarge, max_message)
+}
+
+/** Send a [`REQUEST_TX_PREPARE`] frame for Phase 1 of distributed 2PC. */
+pub fn write_tx_prepare_with_limit(
+    writer: &mut impl Write,
+    gtx_id: u128,
+    timeout_ms: u64,
+    max_message: usize,
+) -> io::Result<()> {
+    let mut payload = Vec::with_capacity(25);
+    payload.push(REQUEST_TX_PREPARE);
+    payload.extend_from_slice(&gtx_id.to_be_bytes());
+    payload.extend_from_slice(&timeout_ms.to_be_bytes());
+    write_parts(writer, &[&payload], ErrorCode::RequestTooLarge, max_message)
+}
+
+/** Send a [`REQUEST_TX_COMMIT`] frame for Phase 3 (or 1PC) of distributed 2PC. */
+pub fn write_tx_commit_with_limit(
+    writer: &mut impl Write,
+    gtx_id: u128,
+    max_message: usize,
+) -> io::Result<()> {
+    let mut payload = Vec::with_capacity(17);
+    payload.push(REQUEST_TX_COMMIT);
+    payload.extend_from_slice(&gtx_id.to_be_bytes());
+    write_parts(writer, &[&payload], ErrorCode::RequestTooLarge, max_message)
+}
+
+/** Send a [`REQUEST_TX_ABORT`] frame aborting participant transaction `gtx_id`. */
+pub fn write_tx_abort_with_limit(
+    writer: &mut impl Write,
+    gtx_id: u128,
+    max_message: usize,
+) -> io::Result<()> {
+    let mut payload = Vec::with_capacity(17);
+    payload.push(REQUEST_TX_ABORT);
+    payload.extend_from_slice(&gtx_id.to_be_bytes());
+    write_parts(writer, &[&payload], ErrorCode::RequestTooLarge, max_message)
+}
+
+/** Encode a successful [`REQUEST_TX_PREPARE`] response payload (`STATUS_OK` + `dirty` flag byte). */
+pub fn tx_prepare_response(dirty: bool) -> Vec<u8> {
+    vec![STATUS_OK, u8::from(dirty)]
+}
+
+/** Decode a [`REQUEST_TX_PREPARE`] response payload (`Ok(dirty)` or server error). */
+pub fn decode_tx_prepare_response(payload: &[u8]) -> Result<bool, Error> {
+    match payload.first().copied() {
+        Some(STATUS_OK) if payload.len() == 2 => Ok(payload[1] != 0),
+        Some(STATUS_ERROR) => {
+            if let Some((code_num, text)) = decode_error(&payload[1..]) {
+                let code = ErrorCode::from_number(code_num).unwrap_or(ErrorCode::InternalError);
+                let message = text
+                    .strip_prefix("CoordinatorDB::Exception [")
+                    .and_then(|rest| rest.split_once("]: ").map(|(_, msg)| msg))
+                    .unwrap_or(text);
+                Err(Error::new(code, message.to_owned()))
+            } else {
+                Err(Error::new(
+                    ErrorCode::ProtocolError,
+                    "invalid distributed tx prepare error response",
+                ))
+            }
+        }
+        _ => Err(Error::new(
+            ErrorCode::ProtocolError,
+            "invalid distributed tx prepare response",
+        )),
+    }
+}
+
+/** Send a [`REQUEST_SHUFFLE_ABORT`] frame tearing down `exchange_id` on a worker. */
+pub fn write_shuffle_abort_with_limit(
+    writer: &mut impl Write,
+    exchange_id: u128,
+    reason: &str,
+    max_message: usize,
+) -> io::Result<()> {
+    let mut payload = Vec::with_capacity(19 + reason.len());
+    payload.push(REQUEST_SHUFFLE_ABORT);
+    payload.extend_from_slice(&exchange_id.to_be_bytes());
+    push_short_str(&mut payload, reason);
+    write_parts(writer, &[&payload], ErrorCode::RequestTooLarge, max_message)
+}
+
+fn take_u8(input: &mut &[u8]) -> Option<u8> {
+    let (&byte, rest) = input.split_first()?;
+    *input = rest;
+    Some(byte)
+}
+
 fn take_be_u64(input: &mut &[u8]) -> Option<u64> {
     let (bytes, rest) = input.split_first_chunk::<8>()?;
     *input = rest;
@@ -1305,6 +1952,32 @@ fn write_parts(
  */
 pub fn read_frame(reader: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
     read_frame_with_limit(reader, MAX_FRAME)
+}
+
+/** Asynchronous [`read_frame_with_limit`] returning `Ok(None)` on clean EOF before the header. */
+pub async fn read_frame_with_limit_async(
+    reader: &mut (impl AsyncRead + Unpin),
+    max_message: usize,
+) -> io::Result<Option<Vec<u8>>> {
+    let mut header = [0u8; 4];
+    let mut filled = 0usize;
+    while filled < header.len() {
+        match reader.read(&mut header[filled..]).await {
+            Ok(0) if filled == 0 => return Ok(None),
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let length = u32::from_be_bytes(header) as usize;
+    if length > max_message {
+        let error = Error::new(ErrorCode::ProtocolError, frame_too_large(max_message));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, error));
+    }
+    let mut payload = vec![0u8; length];
+    reader.read_exact(&mut payload).await?;
+    Ok(Some(payload))
 }
 
 /** [`read_frame`] with `max_message` as the payload ceiling. */
@@ -1604,6 +2277,414 @@ pub fn decode_request(payload: &[u8]) -> Result<Request<'_>, Error> {
                 sha256,
             })
         }
+        REQUEST_TABLE_STATS => {
+            let mut r = body;
+            let db = take_str_ref(&mut r).ok_or_else(|| invalid("invalid table stats request"))?;
+            let table =
+                take_str_ref(&mut r).ok_or_else(|| invalid("invalid table stats request"))?;
+            if !r.is_empty() {
+                return Err(invalid("invalid table stats request"));
+            }
+            Ok(Request::TableStats { db, table })
+        }
+        REQUEST_SHUFFLE_PREPARE => {
+            let mut r = body;
+            let exchange_id =
+                take_be_u128(&mut r).ok_or_else(|| invalid("invalid shuffle prepare"))?;
+            let buffer_bytes =
+                take_be_u64(&mut r).ok_or_else(|| invalid("invalid shuffle prepare"))?;
+            let timeout_ms =
+                take_be_u64(&mut r).ok_or_else(|| invalid("invalid shuffle prepare"))?;
+            let count =
+                take_be_u16(&mut r).ok_or_else(|| invalid("invalid shuffle prepare"))? as usize;
+            let mut inputs = Vec::with_capacity(count.min(64));
+            for _ in 0..count {
+                let input_idx =
+                    take_be_u16(&mut r).ok_or_else(|| invalid("invalid shuffle prepare"))?;
+                let expected_senders =
+                    take_be_u32(&mut r).ok_or_else(|| invalid("invalid shuffle prepare"))? as usize;
+                let type_count =
+                    take_be_u32(&mut r).ok_or_else(|| invalid("invalid shuffle prepare"))? as usize;
+                let mut types = Vec::with_capacity(type_count.min(256));
+                for _ in 0..type_count {
+                    let ty_name =
+                        take_str_ref(&mut r).ok_or_else(|| invalid("invalid shuffle prepare"))?;
+                    let ty = DataType::from_name(ty_name)
+                        .map_err(|_| invalid("invalid shuffle prepare column type"))?;
+                    types.push(ty);
+                }
+                inputs.push(ShuffleInputSpec {
+                    input_idx,
+                    expected_senders,
+                    types,
+                });
+            }
+            if !r.is_empty() {
+                return Err(invalid("invalid shuffle prepare"));
+            }
+            Ok(Request::ShufflePrepare(ShufflePrepareRequest {
+                exchange_id,
+                inputs,
+                buffer_bytes,
+                timeout_ms,
+            }))
+        }
+        REQUEST_DAG_STAGE_SCATTER => {
+            let mut r = body;
+            let exchange_id =
+                take_be_u128(&mut r).ok_or_else(|| invalid("invalid DAG stage scatter"))?;
+            let stage_id =
+                take_be_u16(&mut r).ok_or_else(|| invalid("invalid DAG stage scatter"))?;
+            let catalog_version =
+                take_be_u64(&mut r).ok_or_else(|| invalid("invalid DAG stage scatter"))?;
+            let plan_fingerprint =
+                take_be_u64(&mut r).ok_or_else(|| invalid("invalid DAG stage scatter"))?;
+            let sender_id = take_str_ref(&mut r)
+                .ok_or_else(|| invalid("invalid DAG stage scatter"))?
+                .to_owned();
+            let current_db = take_str_ref(&mut r)
+                .ok_or_else(|| invalid("invalid DAG stage scatter"))?
+                .to_owned();
+            let sql = take_long_str(&mut r)
+                .ok_or_else(|| invalid("invalid DAG stage scatter"))?
+                .to_owned();
+            let params = decode_query_params(&mut r)?;
+            let cluster_stats = decode_cluster_stats(&mut r)?;
+            let dag_config = decode_dag_config(&mut r)?;
+            let compression =
+                match take_byte(&mut r).ok_or_else(|| invalid("invalid DAG stage scatter"))? {
+                    0 => WireCompression::None,
+                    1 => WireCompression::Lz4,
+                    2 => WireCompression::Zstd,
+                    _ => return Err(invalid("invalid shuffle compression")),
+                };
+            let consumed_count =
+                take_be_u16(&mut r).ok_or_else(|| invalid("invalid DAG stage scatter"))? as usize;
+            let mut consumed_inputs = Vec::with_capacity(consumed_count.min(64));
+            for _ in 0..consumed_count {
+                consumed_inputs
+                    .push(take_be_u16(&mut r).ok_or_else(|| invalid("invalid DAG stage scatter"))?);
+            }
+            let out_count =
+                take_be_u16(&mut r).ok_or_else(|| invalid("invalid DAG stage scatter"))? as usize;
+            let mut outputs = Vec::with_capacity(out_count.min(32));
+            for _ in 0..out_count {
+                let input_idx =
+                    take_be_u16(&mut r).ok_or_else(|| invalid("invalid DAG stage scatter"))?;
+                let mode =
+                    match take_byte(&mut r).ok_or_else(|| invalid("invalid DAG stage scatter"))? {
+                        0 => ShuffleMode::Broadcast,
+                        1 => {
+                            let k_count = take_be_u32(&mut r)
+                                .ok_or_else(|| invalid("invalid DAG stage scatter"))?
+                                as usize;
+                            let mut key_columns = Vec::with_capacity(k_count.min(64));
+                            for _ in 0..k_count {
+                                key_columns.push(
+                                    take_be_u32(&mut r)
+                                        .ok_or_else(|| invalid("invalid DAG stage scatter"))?
+                                        as usize,
+                                );
+                            }
+                            let c_count = take_be_u32(&mut r)
+                                .ok_or_else(|| invalid("invalid DAG stage scatter"))?
+                                as usize;
+                            let mut key_collations = Vec::with_capacity(c_count.min(64));
+                            for _ in 0..c_count {
+                                let cname = take_str_ref(&mut r)
+                                    .ok_or_else(|| invalid("invalid DAG stage scatter"))?;
+                                if cname.is_empty() {
+                                    key_collations.push(coordinator_types::Collation::Binary);
+                                } else {
+                                    key_collations.push(coordinator_collation::intern(cname)?);
+                                }
+                            }
+                            let null_policy = match take_byte(&mut r)
+                                .ok_or_else(|| invalid("invalid DAG stage scatter"))?
+                            {
+                                0 => NullKeyPolicy::HashNull,
+                                1 => NullKeyPolicy::DropNull,
+                                2 => {
+                                    let bucket = take_be_u32(&mut r)
+                                        .ok_or_else(|| invalid("invalid DAG stage scatter"))?
+                                        as usize;
+                                    NullKeyPolicy::KeepLocal(bucket)
+                                }
+                                _ => return Err(invalid("invalid shuffle null policy")),
+                            };
+                            ShuffleMode::HashPartition {
+                                key_columns,
+                                key_collations,
+                                null_policy,
+                            }
+                        }
+                        _ => return Err(invalid("invalid shuffle mode")),
+                    };
+                let t_count = take_be_u32(&mut r)
+                    .ok_or_else(|| invalid("invalid DAG stage scatter"))?
+                    as usize;
+                let mut target_shard_ids = Vec::with_capacity(t_count.min(256));
+                for _ in 0..t_count {
+                    target_shard_ids.push(
+                        take_str_ref(&mut r)
+                            .ok_or_else(|| invalid("invalid DAG stage scatter"))?
+                            .to_owned(),
+                    );
+                }
+                let emit_columns = match take_byte(&mut r)
+                    .ok_or_else(|| invalid("invalid DAG stage scatter"))?
+                {
+                    0 => None,
+                    1 => Some(
+                        take_be_u32(&mut r).ok_or_else(|| invalid("invalid DAG stage scatter"))?
+                            as usize,
+                    ),
+                    _ => return Err(invalid("invalid shuffle emit_columns flag")),
+                };
+                outputs.push(DagStageOutputTarget {
+                    input_idx,
+                    mode,
+                    target_shard_ids,
+                    emit_columns,
+                });
+            }
+            let (settings, mut tail) = decode_query_settings(r)?;
+            let gtx_id = match take_u8(&mut tail) {
+                Some(0) => None,
+                Some(1) => Some(
+                    take_be_u128(&mut tail).ok_or_else(|| invalid("invalid DAG stage scatter"))?,
+                ),
+                _ => return Err(invalid("invalid DAG stage scatter")),
+            };
+            if !tail.is_empty() {
+                return Err(invalid("invalid DAG stage scatter"));
+            }
+            Ok(Request::DagStageScatter(DagStageScatterRequest {
+                exchange_id,
+                stage_id,
+                catalog_version,
+                plan_fingerprint,
+                sender_id,
+                current_db,
+                sql,
+                params,
+                cluster_stats,
+                dag_config,
+                outputs,
+                consumed_inputs,
+                compression,
+                settings,
+                gtx_id,
+            }))
+        }
+        REQUEST_SHUFFLE_PUSH => {
+            let mut r = body;
+            let exchange_id =
+                take_be_u128(&mut r).ok_or_else(|| invalid("invalid shuffle push"))?;
+            let input_idx = take_be_u16(&mut r).ok_or_else(|| invalid("invalid shuffle push"))?;
+            Ok(Request::ShufflePush {
+                exchange_id,
+                input_idx,
+                wire_bytes: r,
+            })
+        }
+        REQUEST_SHUFFLE_EOF => {
+            let mut r = body;
+            let exchange_id = take_be_u128(&mut r).ok_or_else(|| invalid("invalid shuffle eof"))?;
+            let input_idx = take_be_u16(&mut r).ok_or_else(|| invalid("invalid shuffle eof"))?;
+            let sender_id = take_str_ref(&mut r).ok_or_else(|| invalid("invalid shuffle eof"))?;
+            if !r.is_empty() {
+                return Err(invalid("invalid shuffle eof"));
+            }
+            Ok(Request::ShuffleEof {
+                exchange_id,
+                input_idx,
+                sender_id,
+            })
+        }
+        REQUEST_DAG_STAGE_STREAM => {
+            let mut r = body;
+            let exchange_id =
+                take_be_u128(&mut r).ok_or_else(|| invalid("invalid DAG stage stream"))?;
+            let stage_id =
+                take_be_u16(&mut r).ok_or_else(|| invalid("invalid DAG stage stream"))?;
+            let catalog_version =
+                take_be_u64(&mut r).ok_or_else(|| invalid("invalid DAG stage stream"))?;
+            let plan_fingerprint =
+                take_be_u64(&mut r).ok_or_else(|| invalid("invalid DAG stage stream"))?;
+            let current_db = take_str_ref(&mut r)
+                .ok_or_else(|| invalid("invalid DAG stage stream"))?
+                .to_owned();
+            let sql = take_long_str(&mut r)
+                .ok_or_else(|| invalid("invalid DAG stage stream"))?
+                .to_owned();
+            let params = decode_query_params(&mut r)?;
+            let cluster_stats = decode_cluster_stats(&mut r)?;
+            let dag_config = decode_dag_config(&mut r)?;
+            let consumed_count =
+                take_be_u16(&mut r).ok_or_else(|| invalid("invalid DAG stage stream"))? as usize;
+            let mut consumed_inputs = Vec::with_capacity(consumed_count.min(64));
+            for _ in 0..consumed_count {
+                consumed_inputs
+                    .push(take_be_u16(&mut r).ok_or_else(|| invalid("invalid DAG stage stream"))?);
+            }
+            let (settings, mut tail) = decode_query_settings(r)?;
+            let gtx_id = match take_u8(&mut tail) {
+                Some(0) => None,
+                Some(1) => Some(
+                    take_be_u128(&mut tail).ok_or_else(|| invalid("invalid DAG stage stream"))?,
+                ),
+                _ => return Err(invalid("invalid DAG stage stream")),
+            };
+            if !tail.is_empty() {
+                return Err(invalid("invalid DAG stage stream"));
+            }
+            Ok(Request::DagStageStream(DagStageStreamRequest {
+                exchange_id,
+                stage_id,
+                catalog_version,
+                plan_fingerprint,
+                current_db,
+                sql,
+                params,
+                cluster_stats,
+                dag_config,
+                consumed_inputs,
+                settings,
+                gtx_id,
+            }))
+        }
+        REQUEST_SHUFFLE_ABORT => {
+            let mut r = body;
+            let exchange_id =
+                take_be_u128(&mut r).ok_or_else(|| invalid("invalid shuffle abort"))?;
+            let reason = take_str_ref(&mut r).ok_or_else(|| invalid("invalid shuffle abort"))?;
+            if !r.is_empty() {
+                return Err(invalid("invalid shuffle abort"));
+            }
+            Ok(Request::ShuffleAbort {
+                exchange_id,
+                reason,
+            })
+        }
+        REQUEST_RAFT_VOTE
+        | REQUEST_RAFT_PRE_VOTE
+        | REQUEST_RAFT_APPEND
+        | REQUEST_RAFT_SNAPSHOT
+        | REQUEST_RAFT_TRANSFER_LEADER
+        | REQUEST_RAFT_CLIENT_WRITE
+        | REQUEST_RAFT_HEARTBEAT => Ok(Request::MetastoreRpc {
+            kind,
+            payload: body,
+        }),
+        REQUEST_TX_BEGIN => {
+            let mut r = body;
+            let gtx_id = take_be_u128(&mut r).ok_or_else(|| invalid("invalid tx begin"))?;
+            let read_only = match take_u8(&mut r) {
+                Some(0) => false,
+                Some(1) => true,
+                _ => return Err(invalid("invalid tx begin")),
+            };
+            let current_db = take_str_ref(&mut r).ok_or_else(|| invalid("invalid tx begin"))?;
+            let idle_timeout_ms = take_be_u64(&mut r).ok_or_else(|| invalid("invalid tx begin"))?;
+            if !r.is_empty() {
+                return Err(invalid("invalid tx begin"));
+            }
+            Ok(Request::TxBegin {
+                gtx_id,
+                read_only,
+                current_db,
+                idle_timeout_ms,
+            })
+        }
+        REQUEST_TX_QUERY => {
+            let mut r = body;
+            let gtx_id = take_be_u128(&mut r).ok_or_else(|| invalid("invalid tx query"))?;
+            let current_db = take_str_ref(&mut r).ok_or_else(|| invalid("invalid tx query"))?;
+            let sql = take_long_str(&mut r).ok_or_else(|| invalid("invalid tx query"))?;
+            let (settings, tail) = decode_query_settings(r)?;
+            if !tail.is_empty() {
+                return Err(invalid("invalid tx query"));
+            }
+            Ok(Request::TxQuery {
+                gtx_id,
+                current_db,
+                sql,
+                settings,
+            })
+        }
+        REQUEST_TX_QUERY_STREAM => {
+            let mut r = body;
+            let gtx_id = take_be_u128(&mut r).ok_or_else(|| invalid("invalid tx query stream"))?;
+            let current_db =
+                take_str_ref(&mut r).ok_or_else(|| invalid("invalid tx query stream"))?;
+            let sql = take_long_str(&mut r).ok_or_else(|| invalid("invalid tx query stream"))?;
+            let (settings, tail) = decode_query_settings(r)?;
+            if !tail.is_empty() {
+                return Err(invalid("invalid tx query stream"));
+            }
+            Ok(Request::TxQueryStream {
+                gtx_id,
+                current_db,
+                sql,
+                settings,
+            })
+        }
+        REQUEST_TX_INSERT => {
+            let mut r = body;
+            let gtx_id = take_be_u128(&mut r).ok_or_else(|| invalid("invalid tx insert"))?;
+            let current_db = take_str_ref(&mut r).ok_or_else(|| invalid("invalid tx insert"))?;
+            let prefix = take_long_str(&mut r).ok_or_else(|| invalid("invalid tx insert"))?;
+            let format = take_str_ref(&mut r).ok_or_else(|| invalid("invalid tx insert"))?;
+            let (settings, tail) = decode_query_settings(r)?;
+            if !tail.is_empty() {
+                return Err(invalid("invalid tx insert"));
+            }
+            Ok(Request::TxInsert {
+                gtx_id,
+                current_db,
+                prefix,
+                format,
+                settings,
+            })
+        }
+        REQUEST_TX_SAVEPOINT => {
+            let mut r = body;
+            let gtx_id = take_be_u128(&mut r).ok_or_else(|| invalid("invalid tx savepoint"))?;
+            let op_code = take_u8(&mut r).ok_or_else(|| invalid("invalid tx savepoint"))?;
+            let op =
+                TxSavepointOp::from_code(op_code).ok_or_else(|| invalid("invalid tx savepoint"))?;
+            let name = take_str_ref(&mut r).ok_or_else(|| invalid("invalid tx savepoint"))?;
+            if !r.is_empty() {
+                return Err(invalid("invalid tx savepoint"));
+            }
+            Ok(Request::TxSavepoint { gtx_id, op, name })
+        }
+        REQUEST_TX_PREPARE => {
+            let mut r = body;
+            let gtx_id = take_be_u128(&mut r).ok_or_else(|| invalid("invalid tx prepare"))?;
+            let timeout_ms = take_be_u64(&mut r).ok_or_else(|| invalid("invalid tx prepare"))?;
+            if !r.is_empty() {
+                return Err(invalid("invalid tx prepare"));
+            }
+            Ok(Request::TxPrepare { gtx_id, timeout_ms })
+        }
+        REQUEST_TX_COMMIT => {
+            let mut r = body;
+            let gtx_id = take_be_u128(&mut r).ok_or_else(|| invalid("invalid tx commit"))?;
+            if !r.is_empty() {
+                return Err(invalid("invalid tx commit"));
+            }
+            Ok(Request::TxCommit { gtx_id })
+        }
+        REQUEST_TX_ABORT => {
+            let mut r = body;
+            let gtx_id = take_be_u128(&mut r).ok_or_else(|| invalid("invalid tx abort"))?;
+            if !r.is_empty() {
+                return Err(invalid("invalid tx abort"));
+            }
+            Ok(Request::TxAbort { gtx_id })
+        }
         REQUEST_HELLO => {
             let (protocol, body) = body
                 .split_first_chunk::<4>()
@@ -1703,8 +2784,9 @@ fn decode_query_settings(mut body: &[u8]) -> Result<(Vec<coordinator_sql::Settin
     let invalid = || Error::new(ErrorCode::ProtocolError, "invalid query settings request");
     let (count, rest) = body.split_first_chunk::<2>().ok_or_else(invalid)?;
     body = rest;
-    let mut settings = Vec::with_capacity(u16::from_be_bytes(*count) as usize);
-    for _ in 0..u16::from_be_bytes(*count) {
+    let count = u16::from_be_bytes(*count) as usize;
+    let mut settings = Vec::with_capacity(count.min(64));
+    for _ in 0..count {
         let (length, rest) = body.split_first_chunk::<2>().ok_or_else(invalid)?;
         let raw_length = u16::from_be_bytes(*length);
         let is_text = raw_length & 0x8000 != 0;
@@ -2360,9 +3442,46 @@ pub fn stream_header_response(
 }
 
 /**
+ * Encode a columnar [`Block`] into one or more compressed [`STATUS_STREAM_BLOCK`] frames,
+ * each strictly bounded by `max_message`, and pass each frame to `emit`.
+ */
+pub fn emit_stream_block_frames<F>(
+    block: &Block,
+    compression: WireCompression,
+    max_message: usize,
+    mut emit: F,
+) -> Result<(), Error>
+where
+    F: FnMut(&[u8]) -> Result<(), Error>,
+{
+    if block.rows() == 0 {
+        return Ok(());
+    }
+    let body_limit = max_message.saturating_sub(1).max(64);
+    let mut frame = Vec::new();
+    encode_block_wire_chunked(block, compression, body_limit, |wire| {
+        frame.clear();
+        frame.reserve(1 + wire.len());
+        frame.push(STATUS_STREAM_BLOCK);
+        frame.extend_from_slice(wire);
+        emit(&frame)
+    })
+}
+
+/** Decode the body of a [`STATUS_STREAM_BLOCK`] frame directly into a typed [`Block`]. */
+pub fn decode_stream_block(
+    schema: &Arc<BlockSchema>,
+    body: &[u8],
+    memory: &MemoryTracker,
+) -> Result<Block, Error> {
+    decode_block_wire(schema, body, memory)
+}
+
+/**
  * Encode `rows` into one or more [`STATUS_STREAM_BATCH`] frames, each strictly bounded by
  * `max_message`, and pass each frame to `emit`.
  */
+#[allow(dead_code)]
 pub fn emit_stream_batch_frames<F>(
     types: &[DataType],
     rows: &[Vec<Value>],
@@ -2632,7 +3751,7 @@ mod tests {
         });
         assert_eq!(
             payload,
-            b"\x02\x00\x00\x00\x0f\x00\x00\x050.1.0\x00\x03cli\
+            b"\x02\x00\x00\x00\x11\x00\x00\x050.1.0\x00\x03cli\
               \x00\x02\x00\x04\x00\x05\x00\x00\x00\x00\x00\x00\x00\x2a\
               oshostagent\x00\x05alice\x00\x06secretdefault"
         );
@@ -2654,7 +3773,7 @@ mod tests {
         let response = hello_response("0.1.0", "data", MAX_FRAME as u32);
         assert_eq!(
             response,
-            b"\x00\x00\x00\x00\x0f\x01\x00\x00\x00\x00\x050.1.0data"
+            b"\x00\x00\x00\x00\x11\x01\x00\x00\x00\x00\x050.1.0data"
         );
         let hello = ServerHello {
             protocol: PROTOCOL_VERSION,
@@ -2705,14 +3824,14 @@ mod tests {
                 "invalid completion request",
             ),
             (b"\x02\x00\x00", "invalid hello request"),
-            (b"\x02\x00\x00\x00\x0f", "invalid hello request"),
-            (b"\x02\x00\x00\x00\x0f\x00\xFF", "invalid hello request"),
+            (b"\x02\x00\x00\x00\x11", "invalid hello request"),
+            (b"\x02\x00\x00\x00\x11\x00\xFF", "invalid hello request"),
             (
-                b"\x02\x00\x00\x00\x0f\x00\x00\x010",
+                b"\x02\x00\x00\x00\x11\x00\x00\x010",
                 "invalid hello request",
             ),
             (
-                b"\x02\x00\x00\x00\x0f\x00\x00\x010\x00\x01\xFF",
+                b"\x02\x00\x00\x00\x11\x00\x00\x010\x00\x01\xFF",
                 "invalid hello request",
             ),
             (b"\x08\x00\x00", "invalid history request"),
@@ -3281,5 +4400,300 @@ mod tests {
             decode_request(&frame).unwrap(),
             Request::Deallocate { name: None }
         );
+    }
+
+    #[test]
+    fn v17_stream_blocks_and_shuffle_rpc_frames_round_trip() {
+        let schema = Arc::new(BlockSchema::new(vec![DataType::UInt64, DataType::String]));
+        let rows: Vec<Vec<Value>> = (0..64u64)
+            .map(|i| vec![Value::UInt64(i), Value::string(format!("val-{i:020}"))])
+            .collect();
+        let block = Block::from_rows(Arc::clone(&schema), rows.clone()).unwrap();
+
+        let mut frames = Vec::new();
+        emit_stream_block_frames(&block, WireCompression::Lz4, 512, |frame| {
+            assert_eq!(frame[0], STATUS_STREAM_BLOCK);
+            assert!(frame.len() <= 512);
+            frames.push(frame.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        assert!(!frames.is_empty());
+
+        let mut decoded_rows = Vec::new();
+        for f in &frames {
+            let part = decode_stream_block(&schema, &f[1..], &MemoryTracker::unlimited()).unwrap();
+            decoded_rows.extend(part.to_rows().unwrap());
+        }
+        assert_eq!(decoded_rows, rows);
+
+        let mut wire = Vec::new();
+        write_table_stats_with_limit(&mut wire, "analytics", "events", MAX_FRAME).unwrap();
+        let frame = read_frame(&mut wire.as_slice()).unwrap().unwrap();
+        assert_eq!(
+            decode_request(&frame).unwrap(),
+            Request::TableStats {
+                db: "analytics",
+                table: "events",
+            }
+        );
+
+        let stats_resp = table_stats_response(Some(TableStatsSnapshot {
+            rows: 42,
+            bytes: 4096,
+        }));
+        assert_eq!(
+            decode_table_stats(&stats_resp[1..]).unwrap(),
+            Some(TableStatsSnapshot {
+                rows: 42,
+                bytes: 4096,
+            })
+        );
+
+        let prep = ShufflePrepareRequest {
+            exchange_id: 0xDEAD_BEEF_1234,
+            inputs: vec![ShuffleInputSpec {
+                input_idx: 0,
+                expected_senders: 3,
+                types: vec![DataType::UInt64, DataType::String],
+            }],
+            buffer_bytes: 1024 * 1024,
+            timeout_ms: 15_000,
+        };
+        wire.clear();
+        write_shuffle_prepare_with_limit(&mut wire, &prep, MAX_FRAME).unwrap();
+        let frame = read_frame(&mut wire.as_slice()).unwrap().unwrap();
+        assert_eq!(
+            decode_request(&frame).unwrap(),
+            Request::ShufflePrepare(prep)
+        );
+
+        let mut stats = ClusterStats::new();
+        stats.insert(
+            ("default".to_owned(), "t".to_owned()),
+            TableStatsSnapshot {
+                rows: 1_000,
+                bytes: 65_536,
+            },
+        );
+        let cfg = DagPlanConfig {
+            shard_count: 3,
+            broadcast_threshold_bytes: 16 * 1024 * 1024,
+            join_mode: DagJoinMode::Auto,
+            group_by_mode: DagGroupByMode::Auto,
+        };
+        let scatter = DagStageScatterRequest {
+            exchange_id: 0xDEAD_BEEF_1234,
+            stage_id: 1,
+            catalog_version: 7,
+            plan_fingerprint: 0xABCD_EF01_2345_6789,
+            sender_id: "s1".to_owned(),
+            current_db: "default".to_owned(),
+            sql: "SELECT id, name FROM default.t".to_owned(),
+            params: QueryParams::empty(),
+            cluster_stats: stats.clone(),
+            dag_config: cfg,
+            outputs: vec![DagStageOutputTarget {
+                input_idx: 0,
+                mode: ShuffleMode::HashPartition {
+                    key_columns: vec![0],
+                    key_collations: vec![coordinator_types::Collation::Binary],
+                    null_policy: NullKeyPolicy::KeepLocal(1),
+                },
+                target_shard_ids: vec!["s1".to_owned(), "s2".to_owned()],
+                emit_columns: Some(2),
+            }],
+            consumed_inputs: vec![],
+            compression: WireCompression::Zstd,
+            settings: Vec::new(),
+            gtx_id: Some(0x1122_3344_5566_7788_99AA_BBCC_DDEE_FF00),
+        };
+        wire.clear();
+        write_dag_stage_scatter_with_limit(&mut wire, &scatter, MAX_FRAME).unwrap();
+        let frame = read_frame(&mut wire.as_slice()).unwrap().unwrap();
+        assert_eq!(
+            decode_request(&frame).unwrap(),
+            Request::DagStageScatter(scatter)
+        );
+
+        let stage = DagStageStreamRequest {
+            exchange_id: 0xDEAD_BEEF_1234,
+            stage_id: 2,
+            catalog_version: 7,
+            plan_fingerprint: 0xABCD_EF01_2345_6789,
+            current_db: "default".to_owned(),
+            sql: "SELECT id, count() FROM default.t GROUP BY id".to_owned(),
+            params: QueryParams::empty(),
+            cluster_stats: stats,
+            dag_config: cfg,
+            consumed_inputs: vec![0],
+            settings: Vec::new(),
+            gtx_id: None,
+        };
+        wire.clear();
+        write_dag_stage_stream_with_limit(&mut wire, &stage, MAX_FRAME).unwrap();
+        let frame = read_frame(&mut wire.as_slice()).unwrap().unwrap();
+        assert_eq!(
+            decode_request(&frame).unwrap(),
+            Request::DagStageStream(stage)
+        );
+
+        wire.clear();
+        write_shuffle_eof_with_limit(&mut wire, 0xDEAD_BEEF_1234, 0, "s1", MAX_FRAME).unwrap();
+        let frame = read_frame(&mut wire.as_slice()).unwrap().unwrap();
+        assert_eq!(
+            decode_request(&frame).unwrap(),
+            Request::ShuffleEof {
+                exchange_id: 0xDEAD_BEEF_1234,
+                input_idx: 0,
+                sender_id: "s1",
+            }
+        );
+
+        wire.clear();
+        write_shuffle_abort_with_limit(&mut wire, 0xDEAD_BEEF_1234, "cancelled", MAX_FRAME)
+            .unwrap();
+        let frame = read_frame(&mut wire.as_slice()).unwrap().unwrap();
+        assert_eq!(
+            decode_request(&frame).unwrap(),
+            Request::ShuffleAbort {
+                exchange_id: 0xDEAD_BEEF_1234,
+                reason: "cancelled",
+            }
+        );
+    }
+
+    #[test]
+    fn tx_rpc_frames_roundtrip() {
+        let gtx_id = 0xA1B2_C3D4_E5F6_0718_293A_4B5C_6D7E_8F90u128;
+        let mut wire = Vec::new();
+
+        write_tx_begin_with_limit(&mut wire, gtx_id, true, "shop", 30_000, MAX_FRAME).unwrap();
+        let frame = read_frame(&mut wire.as_slice()).unwrap().unwrap();
+        assert_eq!(
+            decode_request(&frame).unwrap(),
+            Request::TxBegin {
+                gtx_id,
+                read_only: true,
+                current_db: "shop",
+                idle_timeout_ms: 30_000,
+            }
+        );
+
+        wire.clear();
+        write_tx_query_with_limit(
+            &mut wire,
+            gtx_id,
+            "shop",
+            "INSERT INTO t VALUES (1)",
+            &[],
+            MAX_FRAME,
+        )
+        .unwrap();
+        let frame = read_frame(&mut wire.as_slice()).unwrap().unwrap();
+        assert_eq!(
+            decode_request(&frame).unwrap(),
+            Request::TxQuery {
+                gtx_id,
+                current_db: "shop",
+                sql: "INSERT INTO t VALUES (1)",
+                settings: Vec::new(),
+            }
+        );
+
+        wire.clear();
+        write_tx_query_stream_with_limit(
+            &mut wire,
+            gtx_id,
+            "shop",
+            "SELECT id FROM t",
+            &[],
+            MAX_FRAME,
+        )
+        .unwrap();
+        let frame = read_frame(&mut wire.as_slice()).unwrap().unwrap();
+        assert_eq!(
+            decode_request(&frame).unwrap(),
+            Request::TxQueryStream {
+                gtx_id,
+                current_db: "shop",
+                sql: "SELECT id FROM t",
+                settings: Vec::new(),
+            }
+        );
+
+        wire.clear();
+        write_tx_insert_with_limit(
+            &mut wire,
+            gtx_id,
+            "shop",
+            "INSERT INTO t",
+            "TSV",
+            &[],
+            MAX_FRAME,
+        )
+        .unwrap();
+        let frame = read_frame(&mut wire.as_slice()).unwrap().unwrap();
+        assert_eq!(
+            decode_request(&frame).unwrap(),
+            Request::TxInsert {
+                gtx_id,
+                current_db: "shop",
+                prefix: "INSERT INTO t",
+                format: "TSV",
+                settings: Vec::new(),
+            }
+        );
+
+        for op in [
+            TxSavepointOp::Create,
+            TxSavepointOp::RollbackTo,
+            TxSavepointOp::Release,
+        ] {
+            wire.clear();
+            write_tx_savepoint_with_limit(&mut wire, gtx_id, op, "sp1", MAX_FRAME).unwrap();
+            let frame = read_frame(&mut wire.as_slice()).unwrap().unwrap();
+            assert_eq!(
+                decode_request(&frame).unwrap(),
+                Request::TxSavepoint {
+                    gtx_id,
+                    op,
+                    name: "sp1",
+                }
+            );
+        }
+
+        wire.clear();
+        write_tx_prepare_with_limit(&mut wire, gtx_id, 10_000, MAX_FRAME).unwrap();
+        let frame = read_frame(&mut wire.as_slice()).unwrap().unwrap();
+        assert_eq!(
+            decode_request(&frame).unwrap(),
+            Request::TxPrepare {
+                gtx_id,
+                timeout_ms: 10_000,
+            }
+        );
+
+        wire.clear();
+        write_tx_commit_with_limit(&mut wire, gtx_id, MAX_FRAME).unwrap();
+        let frame = read_frame(&mut wire.as_slice()).unwrap().unwrap();
+        assert_eq!(
+            decode_request(&frame).unwrap(),
+            Request::TxCommit { gtx_id }
+        );
+
+        wire.clear();
+        write_tx_abort_with_limit(&mut wire, gtx_id, MAX_FRAME).unwrap();
+        let frame = read_frame(&mut wire.as_slice()).unwrap().unwrap();
+        assert_eq!(decode_request(&frame).unwrap(), Request::TxAbort { gtx_id });
+
+        assert!(decode_tx_prepare_response(&tx_prepare_response(true)).unwrap());
+        assert!(!decode_tx_prepare_response(&tx_prepare_response(false)).unwrap());
+        let err_frame = error_response(&Error::new(
+            ErrorCode::TransactionConflict,
+            "write conflict",
+        ));
+        let decoded_err = decode_tx_prepare_response(&err_frame).unwrap_err();
+        assert_eq!(decoded_err.error_code(), ErrorCode::TransactionConflict);
     }
 }

@@ -411,7 +411,8 @@ fn collect_tables(node: &PlanNode, out: &mut Vec<(DatabaseId, String)>) {
         | PlanNode::SystemTableScan(_)
         | PlanNode::TableFunctionScan(_)
         | PlanNode::Input { .. }
-        | PlanNode::InsertedBatch { .. } => {}
+        | PlanNode::InsertedBatch { .. }
+        | PlanNode::ExchangeScan { .. } => {}
     }
 }
 

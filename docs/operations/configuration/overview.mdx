@@ -101,6 +101,10 @@ SETTINGS max_query_time = 30;
   Temporary spool cap (1 GiB default) for streamed Parquet/Arrow inputs (`0` disables the cap).
 </ParamField>
 
+<ParamField name="distributed_execution_mode" type="enum" default="'auto'">
+  Distributed query execution engine for clustered `SELECT` statements: `'auto'` (multi-stage distributed DAG with automatic fallback on asymmetric topologies), `'dag'` (require multi-stage distributed DAG), or `'coordinator'` (legacy single-coordinator streaming scan).
+</ParamField>
+
 Check modified settings on live queries with `SELECT query_id, query_settings FROM system.running_queries;`.
 
 ## See Also

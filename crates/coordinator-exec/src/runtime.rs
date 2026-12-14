@@ -496,8 +496,11 @@ pub struct Runtime {
     nodes: Option<Arc<dyn NodeSource>>,
     /** The server replication status source exposed through `system.replication_status`, if any. */
     replication: Option<Arc<dyn coordinator_system::ReplicationSource>>,
+    metastore: Option<Arc<dyn coordinator_system::MetastoreSource>>,
     /** The active-transaction source exposed through `system.transactions`, if any. */
     transactions: Option<Arc<dyn coordinator_system::TransactionSource>>,
+    /** The active distributed-transaction source exposed through `system.distributed_transactions`, if any. */
+    distributed_transactions: Option<Arc<dyn coordinator_system::DistributedTransactionSource>>,
     /** The materialized-view refresh source exposed through `system.materialized_view_refreshes`, if any. */
     mv_refreshes: Option<Arc<dyn coordinator_system::MvRefreshSource>>,
     /** The running-query registry exposed through `system.running_queries`. */
@@ -565,7 +568,9 @@ impl Runtime {
             connections: None,
             nodes: None,
             replication: None,
+            metastore: None,
             transactions: None,
+            distributed_transactions: None,
             mv_refreshes: None,
             processes: ProcessList::global(),
             process_guard: None,
@@ -678,12 +683,40 @@ impl Runtime {
         self.replication.as_deref()
     }
 
+    /** Expose `source` through `system.metastore`; `None` leaves the table empty. */
+    pub fn set_metastore_source(
+        &mut self,
+        source: Option<Arc<dyn coordinator_system::MetastoreSource>>,
+    ) {
+        self.metastore = source;
+    }
+
+    /** The server Raft metastore source, borrowed for one system-table context. */
+    pub(crate) fn metastore_source(&self) -> Option<&dyn coordinator_system::MetastoreSource> {
+        self.metastore.as_deref()
+    }
+
     /** Expose `source` through `system.transactions`; `None` leaves the table empty. */
     pub fn set_transaction_source(
         &mut self,
         source: Option<Arc<dyn coordinator_system::TransactionSource>>,
     ) {
         self.transactions = source;
+    }
+
+    /** Expose `source` through `system.distributed_transactions`; `None` leaves the table empty. */
+    pub fn set_distributed_transaction_source(
+        &mut self,
+        source: Option<Arc<dyn coordinator_system::DistributedTransactionSource>>,
+    ) {
+        self.distributed_transactions = source;
+    }
+
+    /** The distributed-transaction source, borrowed for one system-table context. */
+    pub(crate) fn distributed_transaction_source(
+        &self,
+    ) -> Option<&dyn coordinator_system::DistributedTransactionSource> {
+        self.distributed_transactions.as_deref()
     }
 
     /** Expose `source` through `system.materialized_view_refreshes`; `None` leaves the table empty. */

@@ -1573,11 +1573,19 @@ pub(crate) fn eval_tx_data_program(
     assigned_cols.dedup();
 
     // Check whether all updated columns can be stored as an in-place sparse patch on this part.
+    let partition_cols: &[usize] = program
+        .def
+        .storage
+        .partition_key
+        .as_ref()
+        .map_or(&[], |pk| pk.columns.as_slice());
     let can_patch_in_place = !assigned_cols.is_empty()
         && assigned_cols.iter().all(|&pos| {
             let col = &program.def.columns[pos];
-            // Never patch sorting-key columns in-place (breaks part sort order).
+            // Never patch sorting-key or partition-key columns in-place (breaks part sort order
+            // or moves rows across physical partitions).
             !w.key.columns.contains(&pos)
+                && !partition_cols.contains(&pos)
                 && locate(
                     &meta,
                     &col.name,
@@ -1792,6 +1800,7 @@ pub(crate) fn write_empty_covering_part(
     shape: &crate::parts::TableShape,
     tmp_dir: &str,
     name: PartName,
+    partition: crate::partition::PartPartitionMeta,
     sync: bool,
 ) -> Result<PartEntry> {
     let dir = part_dir(shape.def.storage.table_id, tmp_dir);
@@ -1803,7 +1812,8 @@ pub(crate) fn write_empty_covering_part(
         &shape.key,
         &shape.settings,
         &disk,
-    )?;
+    )?
+    .with_partition(partition);
     let finished = writer.finish()?;
     if sync {
         finished.sync()?;
@@ -1885,6 +1895,7 @@ mod tests {
         let entry = write_patched_part(&files, &table, &key);
         let fills = Fills::default();
         let ttl = crate::ttl::Ttls::default();
+        let partitions = crate::partition::Partitions::default();
         let indexes = crate::part::skipping::Programs::default();
         let writer = TableWriter {
             table: &table,
@@ -1893,6 +1904,7 @@ mod tests {
             stored: &[0, 1, 2],
             fills: &fills,
             ttl: &ttl,
+            partitions: &partitions,
             indexes: &indexes,
             observer: None,
         };

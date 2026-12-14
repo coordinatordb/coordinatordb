@@ -1,7 +1,7 @@
 /*! Bounded sorts over stored columns retain keys and snapshot addresses until LIMIT is known. */
 use super::sortkey::{
     compare_column_block_keys, compare_column_value, compare_dense_block_keys,
-    compare_dense_positions, competitive_leading_rows, dense_key_slices,
+    compare_dense_positions, competitive_leading_rows, dense_key_slice, dense_key_slices,
 };
 use crate::context::EvalCtx;
 use crate::env::Env;
@@ -21,7 +21,7 @@ use coordinator_types::{DataType, Error, Result, Value};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrder};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrder};
 use std::sync::{Arc, Mutex};
 
 fn registers(exprs: &[EvalExpr]) -> Option<Vec<usize>> {
@@ -219,6 +219,7 @@ pub(super) fn explain(node: &PlanNode, env: Env<'_>, rt: &Runtime) -> Result<Vec
     let ctx = env.storage.read(scan.db)?;
     let req = ScanRequest {
         columns: scan.columns.as_deref(),
+        partition_filter: &scan.partition_filter,
         ..Default::default()
     };
     let Some(source) = table.ranked_scan(
@@ -347,6 +348,66 @@ pub(super) fn packable_key(key: &SortKey) -> bool {
         DataType::UInt64 | DataType::Int64 | DataType::DateTime(_)
     ) || key.ty.remove_nullable() == &DataType::Float64
         || (key.ty == DataType::String && key.collation == coordinator_types::Collation::Binary)
+}
+
+#[inline]
+fn encode_f64_key(key: &SortKey, v: f64) -> u64 {
+    const SIGN: u64 = 1 << 63;
+    let desc = if key.desc { u64::MAX } else { 0 };
+    let least = key.order().null_order() == coordinator_types::NullOrder::Least;
+    let nan = if least { 1 } else { u64::MAX - 1 };
+    let bits = v.to_bits();
+    let magnitude = bits & !SIGN;
+    let ordered = bits ^ (((bits as i64 >> 63) as u64) | SIGN);
+    let normalized = if magnitude == 0 {
+        SIGN
+    } else if magnitude > f64::INFINITY.to_bits() {
+        nan
+    } else {
+        ordered
+    };
+    normalized ^ desc
+}
+
+#[inline]
+fn encode_single_key(key: &SortKey, column: &Column, row: usize) -> Option<u64> {
+    const SIGN: u64 = 1 << 63;
+    let desc = if key.desc { u64::MAX } else { 0 };
+    match key.ty.remove_nullable() {
+        DataType::String => {
+            let bytes = column.as_bytes(row)?;
+            short_text(bytes).map(|bits| bits ^ desc)
+        }
+        DataType::Float64 => {
+            if column.is_null(row) {
+                let least = key.order().null_order() == coordinator_types::NullOrder::Least;
+                let null = if least { 0 } else { u64::MAX };
+                Some(null ^ desc)
+            } else {
+                Some(encode_f64_key(
+                    key,
+                    column.as_f64(row).expect("Float64 sort key"),
+                ))
+            }
+        }
+        DataType::DateTime(_) => Some(column.as_u64(row).expect("DateTime sort key") ^ desc),
+        DataType::Int64 => Some((column.as_i64(row).expect("Int64 sort key") as u64 ^ SIGN) ^ desc),
+        _ => Some(column.as_u64(row).expect("unsigned sort key") ^ desc),
+    }
+}
+
+#[inline]
+fn finite_f64_bound(key: &SortKey, limit: u64) -> Option<f64> {
+    if limit == u64::MAX {
+        return None;
+    }
+    match unpack_key(key, limit) {
+        BlockKey::Float(bits) => {
+            let v = f64::from_bits(bits);
+            (!v.is_nan()).then_some(v)
+        }
+        _ => None,
+    }
 }
 
 pub(super) fn encode_keys<'a>(key: &SortKey, column: &'a Column) -> Result<Option<Cow<'a, [u64]>>> {
@@ -580,6 +641,7 @@ struct Best {
     filter: Option<Arc<EvalExpr>>,
     budget: Option<(u64, Arc<AtomicBool>)>,
     shared_threshold: Option<Arc<Mutex<Option<Value>>>>,
+    shared_numeric_limit: Option<Arc<AtomicU64>>,
     published_threshold: Option<Value>,
 }
 impl Best {
@@ -602,6 +664,7 @@ impl Best {
             filter,
             budget,
             shared_threshold: None,
+            shared_numeric_limit: None,
             published_threshold: None,
             ctx: super::parallel::WorkerCtx::new(lane)
                 .with_now_ns(rt.now_ns())
@@ -610,6 +673,7 @@ impl Best {
     }
     fn restore_heap(&mut self) -> Result<()> {
         if let Some(packed) = self.numeric.take() {
+            self.shared_numeric_limit = None;
             let bytes = (packed.items.capacity() * size_of::<NumericCandidate>()) as u64;
             for (keys, address) in packed.items {
                 let key = self
@@ -702,10 +766,195 @@ impl Best {
     }
 
     fn local_threshold(&self) -> Option<Value> {
+        if let Some(packed) = &self.numeric {
+            let cutoff = packed.cutoff?;
+            if cutoff.0[0] == u64::MAX {
+                return None;
+            }
+            return Some(unpack_key(&self.order[0], cutoff.0[0]).value());
+        }
         if self.heap.len() != self.retain {
             return None;
         }
         Some(self.heap.peek()?.key.first()?.value())
+    }
+
+    fn publish_numeric_cutoff(&mut self, cutoff: NumericCandidate) {
+        if let Some(shared) = &self.shared_numeric_limit {
+            let prev = shared.fetch_min(cutoff.0[0], AtomicOrder::Relaxed);
+            if prev <= cutoff.0[0] {
+                return;
+            }
+        }
+        if self.shared_threshold.is_some() {
+            self.publish_threshold();
+        }
+    }
+
+    /**
+     * Scan a contiguous non-null leading numeric column without materializing an encoded
+     * key vector. Returns `Ok(None)` when a secondary key cannot be packed so the caller
+     * can restore the general heap.
+     */
+    #[allow(clippy::too_many_arguments)]
+    fn block_numeric_native(
+        &mut self,
+        columns: &[Column],
+        part: usize,
+        first: u64,
+        visible: &RowSelection,
+        kept: &RowSelection,
+    ) -> Result<Option<bool>> {
+        let Some((buffer, selection)) = columns[0].buffer() else {
+            return Ok(Some(false));
+        };
+        let view = buffer.view();
+        if view.nulls.is_some() {
+            return Ok(Some(false));
+        }
+        let key0 = &self.order[0];
+        let contiguous_addr = match (visible, kept) {
+            (RowSelection::Indices(_), _) | (_, RowSelection::Indices(_)) => None,
+            _ => Some(first + visible.source_row(kept.source_row(0)) as u64),
+        };
+        let trim_at = self.retain.saturating_add(self.retain.min(8192)).max(256);
+        let retain = self.retain;
+        let rows = columns[0].len();
+        let best = self.numeric.as_mut().expect("packed rank state");
+        let target_capacity = trim_at.min(best.items.len() + rows);
+        if target_capacity > best.items.capacity() {
+            let extra = target_capacity - best.items.capacity();
+            self.held
+                .grow((extra * size_of::<NumericCandidate>()) as u64)?;
+            best.items.reserve_exact(target_capacity - best.items.len());
+        }
+        let shared = self.shared_numeric_limit.as_ref();
+        let mut cutoff = best.cutoff;
+        let mut limit = cutoff
+            .map_or(u64::MAX, |v| v.0[0])
+            .min(shared.map_or(u64::MAX, |a| a.load(AtomicOrder::Relaxed)));
+
+        macro_rules! push_candidate {
+            ($row:expr, $leading:expr) => {{
+                let k1 = if let Some(col) = columns.get(1) {
+                    let Some(bits) = encode_single_key(&self.order[1], col, $row) else {
+                        return Ok(None);
+                    };
+                    bits
+                } else {
+                    0
+                };
+                let k2 = if let Some(col) = columns.get(2) {
+                    let Some(bits) = encode_single_key(&self.order[2], col, $row) else {
+                        return Ok(None);
+                    };
+                    bits
+                } else {
+                    0
+                };
+                let address = RowAddress {
+                    part,
+                    row: contiguous_addr.map_or_else(
+                        || first + visible.source_row(kept.source_row($row)) as u64,
+                        |base| base + $row as u64,
+                    ),
+                };
+                let item = ([$leading, k1, k2], address);
+                if cutoff.is_none_or(|threshold| item < threshold) {
+                    best.items.push(item);
+                    if retain > 0 && best.items.len() >= trim_at {
+                        best.trim(retain, &mut self.held);
+                        cutoff = best.cutoff;
+                        if let Some(c) = cutoff {
+                            if let Some(shared) = shared {
+                                shared.fetch_min(c.0[0], AtomicOrder::Relaxed);
+                            }
+                            limit = limit.min(c.0[0]);
+                        }
+                    }
+                }
+            }};
+        }
+
+        match (key0.ty.remove_nullable(), view.values) {
+            (DataType::Float64, coordinator_columns::ColumnView::Float64(values))
+                if let Some(values) = selection.contiguous(values) =>
+            {
+                let desc = key0.desc;
+                let least = key0.order().null_order() == coordinator_types::NullOrder::Least;
+                let mut bound = finite_f64_bound(key0, limit);
+                for (row, &v) in values.iter().enumerate() {
+                    if let Some(b) = bound {
+                        // Negated comparisons intentionally define NaN placement under NullOrder.
+                        #[allow(clippy::neg_cmp_op_on_partial_ord)]
+                        let skip = if desc {
+                            if least { !(v >= b) } else { v < b }
+                        } else if least {
+                            v > b
+                        } else {
+                            !(v <= b)
+                        };
+                        if skip {
+                            continue;
+                        }
+                    }
+                    let leading = encode_f64_key(key0, v);
+                    if leading > limit {
+                        continue;
+                    }
+                    let before = limit;
+                    push_candidate!(row, leading);
+                    if limit < before {
+                        bound = finite_f64_bound(key0, limit);
+                    }
+                }
+            }
+            (DataType::UInt64, coordinator_columns::ColumnView::UInt64(values))
+                if let Some(values) = selection.contiguous(values) =>
+            {
+                let desc = if key0.desc { u64::MAX } else { 0 };
+                for (row, &v) in values.iter().enumerate() {
+                    let leading = v ^ desc;
+                    if leading > limit {
+                        continue;
+                    }
+                    push_candidate!(row, leading);
+                }
+            }
+            (DataType::Int64, coordinator_columns::ColumnView::Int64(values))
+                if let Some(values) = selection.contiguous(values) =>
+            {
+                const SIGN: u64 = 1 << 63;
+                let desc = if key0.desc { u64::MAX } else { 0 };
+                for (row, &v) in values.iter().enumerate() {
+                    let leading = (v as u64 ^ SIGN) ^ desc;
+                    if leading > limit {
+                        continue;
+                    }
+                    push_candidate!(row, leading);
+                }
+            }
+            (DataType::DateTime(_), coordinator_columns::ColumnView::UInt32(values))
+                if let Some(values) = selection.contiguous(values) =>
+            {
+                let desc = if key0.desc { u64::MAX } else { 0 };
+                for (row, &v) in values.iter().enumerate() {
+                    let leading = u64::from(v) ^ desc;
+                    if leading > limit {
+                        continue;
+                    }
+                    push_candidate!(row, leading);
+                }
+            }
+            _ => return Ok(Some(false)),
+        }
+        if best.cutoff.is_none() || best.items.len() > trim_at {
+            best.trim(retain, &mut self.held);
+        }
+        if let Some(c) = best.cutoff {
+            self.publish_numeric_cutoff(c);
+        }
+        Ok(Some(true))
     }
 }
 
@@ -717,6 +966,10 @@ impl RankVisitor for Best {
     }
 
     fn threshold(&self) -> Option<Value> {
+        if let Some(shared) = &self.shared_numeric_limit {
+            let limit = shared.load(AtomicOrder::Relaxed);
+            return (limit != u64::MAX).then(|| unpack_key(&self.order[0], limit).value());
+        }
         if let Some(shared) = &self.shared_threshold {
             return shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
         }
@@ -729,13 +982,13 @@ impl RankVisitor for Best {
         threshold: &Value,
     ) -> Result<RowSelection> {
         let key = &self.order[0];
-        let dense = dense_key_slices(std::slice::from_ref(column));
+        let dense = dense_key_slice(column);
         let bound = BlockKey::from_value(threshold.clone(), key.collation);
         let rows = if let Some(rows) = repeated_string_candidates(column, &bound, key)? {
             rows
         } else if let Some(rows) = dense
             .as_ref()
-            .and_then(|slices| competitive_leading_rows(&slices[0], &bound, key, column.len()))
+            .and_then(|slice| competitive_leading_rows(slice, &bound, key, column.len()))
         {
             rows
         } else {
@@ -758,6 +1011,21 @@ impl RankVisitor for Best {
         self.check.check()
     }
     fn competitive(&self, bound: &[Value], address: RowAddress) -> bool {
+        if let Some(packed) = &self.numeric {
+            let Some((worst_keys, worst_address)) = packed.cutoff else {
+                return true;
+            };
+            for ((value, key), &bits) in bound.iter().zip(self.order.iter()).zip(&worst_keys) {
+                let candidate = BlockKey::from_value(value.clone(), key.collation);
+                let other = unpack_key(key, bits);
+                let nulls = key.order().null_order();
+                let cmp = candidate.compare(&other, &key.ty, nulls, key.collation);
+                if !cmp.is_eq() {
+                    return if key.desc { cmp.is_gt() } else { cmp.is_lt() };
+                }
+            }
+            return bound.len() < self.order.len() || address < worst_address;
+        }
         if self.heap.len() < self.retain {
             return true;
         }
@@ -805,81 +1073,108 @@ impl RankVisitor for Best {
             .map(|key| coordinator_expr::eval_block(&key.expr, &key.ty, block, &mut self.ctx))
             .collect::<Result<Vec<_>>>()?;
         if self.numeric.is_some() {
-            let mut scratch = Reservation::new(self.ctx.memory());
-            scratch.grow((columns.len() * block.rows() * size_of::<u64>()) as u64)?;
-            let mut encoded = Vec::with_capacity(self.order.len());
-            let mut descending = [0u64; 3];
-            for (position, (key, column)) in self.order.iter().zip(&columns).enumerate() {
-                // Secondary keys are needed only for surviving rows. Borrow raw
-                // unsigned keys and apply descending order when retaining a row.
-                let values = if position > 0
-                    && key.desc
-                    && key.ty == DataType::UInt64
-                    && let Some((buffer, selection)) = column.buffer()
-                    && let coordinator_columns::ColumnView::UInt64(values) = buffer.view().values
-                    && let Some(values) = selection.contiguous(values)
-                {
-                    descending[position] = u64::MAX;
-                    Cow::Borrowed(values)
-                } else {
-                    let Some(values) = encode_keys(key, column)? else {
-                        break;
-                    };
-                    values
-                };
-                if matches!(&values, Cow::Borrowed(_)) {
-                    scratch.shrink((values.len() * size_of::<u64>()) as u64);
+            match self.block_numeric_native(&columns, part, first, visible, &kept)? {
+                Some(true) => return Ok(()),
+                None => {
+                    self.restore_heap()?;
                 }
-                encoded.push(values);
-            }
-            if encoded.len() != columns.len() {
-                self.restore_heap()?;
-            } else {
-                let best = self.numeric.as_mut().expect("packed rank state");
-                let needed = best.items.len() + block.rows();
-                if needed > best.items.capacity() {
-                    self.held.grow(
-                        ((needed - best.items.capacity()) * size_of::<NumericCandidate>()) as u64,
-                    )?;
-                    best.items.reserve_exact(block.rows());
-                }
-                let cutoff = best.cutoff;
-                let limit = cutoff.map_or(u64::MAX, |v| v.0[0]);
-                let contiguous = match (visible, &kept) {
-                    (RowSelection::Indices(_), _) | (_, RowSelection::Indices(_)) => None,
-                    _ => Some(first + visible.source_row(kept.source_row(0)) as u64),
-                };
-                for (row, &leading) in encoded[0].iter().enumerate() {
-                    if leading > limit {
-                        continue;
+                Some(false) => {
+                    let mut scratch = Reservation::new(self.ctx.memory());
+                    scratch.grow((columns.len() * block.rows() * size_of::<u64>()) as u64)?;
+                    let mut encoded = Vec::with_capacity(self.order.len());
+                    let mut descending = [0u64; 3];
+                    for (position, (key, column)) in self.order.iter().zip(&columns).enumerate() {
+                        // Secondary keys are needed only for surviving rows. Borrow raw
+                        // unsigned keys and apply descending order when retaining a row.
+                        let values = if position > 0
+                            && key.desc
+                            && key.ty == DataType::UInt64
+                            && let Some((buffer, selection)) = column.buffer()
+                            && let coordinator_columns::ColumnView::UInt64(values) =
+                                buffer.view().values
+                            && let Some(values) = selection.contiguous(values)
+                        {
+                            descending[position] = u64::MAX;
+                            Cow::Borrowed(values)
+                        } else {
+                            let Some(values) = encode_keys(key, column)? else {
+                                break;
+                            };
+                            values
+                        };
+                        if matches!(&values, Cow::Borrowed(_)) {
+                            scratch.shrink((values.len() * size_of::<u64>()) as u64);
+                        }
+                        encoded.push(values);
                     }
-                    let address = RowAddress {
-                        part,
-                        row: contiguous.map_or_else(
-                            || first + visible.source_row(kept.source_row(row)) as u64,
-                            |base| base + row as u64,
-                        ),
-                    };
-                    let item = (
-                        [
-                            leading,
-                            encoded.get(1).map_or(0, |v| v[row] ^ descending[1]),
-                            encoded.get(2).map_or(0, |v| v[row] ^ descending[2]),
-                        ],
-                        address,
-                    );
-                    if leading < limit || cutoff.is_none_or(|threshold| item < threshold) {
-                        best.items.push(item);
+                    if encoded.len() != columns.len() {
+                        self.restore_heap()?;
+                    } else {
+                        let shared = self.shared_numeric_limit.as_ref();
+                        let best = self.numeric.as_mut().expect("packed rank state");
+                        // Bound per-lane candidate storage to the trim threshold rather than an
+                        // entire morsel so small Top-N queries (e.g. LIMIT 20) keep O(retain) RAM
+                        // and tighten their cutoff within the very first block.
+                        let trim_at = self.retain.saturating_add(self.retain.min(8192)).max(256);
+                        let target_capacity = trim_at.min(best.items.len() + block.rows());
+                        if target_capacity > best.items.capacity() {
+                            let extra = target_capacity - best.items.capacity();
+                            self.held
+                                .grow((extra * size_of::<NumericCandidate>()) as u64)?;
+                            best.items.reserve_exact(target_capacity - best.items.len());
+                        }
+                        let mut cutoff = best.cutoff;
+                        let mut limit = cutoff
+                            .map_or(u64::MAX, |v| v.0[0])
+                            .min(shared.map_or(u64::MAX, |a| a.load(AtomicOrder::Relaxed)));
+                        let contiguous = match (visible, &kept) {
+                            (RowSelection::Indices(_), _) | (_, RowSelection::Indices(_)) => None,
+                            _ => Some(first + visible.source_row(kept.source_row(0)) as u64),
+                        };
+                        for (row, &leading) in encoded[0].iter().enumerate() {
+                            if leading > limit {
+                                continue;
+                            }
+                            let address = RowAddress {
+                                part,
+                                row: contiguous.map_or_else(
+                                    || first + visible.source_row(kept.source_row(row)) as u64,
+                                    |base| base + row as u64,
+                                ),
+                            };
+                            let item = (
+                                [
+                                    leading,
+                                    encoded.get(1).map_or(0, |v| v[row] ^ descending[1]),
+                                    encoded.get(2).map_or(0, |v| v[row] ^ descending[2]),
+                                ],
+                                address,
+                            );
+                            if leading < limit || cutoff.is_none_or(|threshold| item < threshold) {
+                                best.items.push(item);
+                                if self.retain > 0 && best.items.len() >= trim_at {
+                                    best.trim(self.retain, &mut self.held);
+                                    cutoff = best.cutoff;
+                                    if let Some(c) = cutoff {
+                                        if let Some(shared) = shared {
+                                            shared.fetch_min(c.0[0], AtomicOrder::Relaxed);
+                                        }
+                                        limit = limit.min(c.0[0]);
+                                    }
+                                }
+                            }
+                        }
+                        // The previous cutoff remains valid between selections. Amortize a
+                        // deep OFFSET over multiple blocks when few new rows can beat it.
+                        if best.cutoff.is_none() || best.items.len() > trim_at {
+                            best.trim(self.retain, &mut self.held);
+                        }
+                        if let Some(c) = best.cutoff {
+                            self.publish_numeric_cutoff(c);
+                        }
+                        return Ok(());
                     }
                 }
-                // The previous cutoff remains valid between selections. Amortize a
-                // deep OFFSET over multiple blocks when few new rows can beat it.
-                if best.cutoff.is_none()
-                    || best.items.len() > self.retain.saturating_add(self.retain.min(8192))
-                {
-                    best.trim(self.retain, &mut self.held);
-                }
-                return Ok(());
             }
         }
         let dense = dense_key_slices(&columns);
@@ -1276,6 +1571,7 @@ impl<'a> RankedLimit<'a> {
             key_ranges: &ranges,
             projection_ranges: &prepared.projection_ranges(),
             indexes: &scan.indexes,
+            partition_filter: &scan.partition_filter,
             ..Default::default()
         };
         let variable_bytes = if budget > 0 {
@@ -1316,8 +1612,9 @@ impl<'a> RankedLimit<'a> {
         let numeric = self.retain > 0
             && self.keys.len() <= 3
             && budget == 0
-            && !source.uses_threshold()
             && self.keys.iter().all(packable_key);
+        let shared_numeric_limit = (numeric && lanes > 1 && self.keys[0].ty != DataType::String)
+            .then(|| Arc::new(AtomicU64::new(u64::MAX)));
         let mut jobs = Vec::new();
         for lane in 0..lanes {
             let source = source.clone();
@@ -1339,6 +1636,7 @@ impl<'a> RankedLimit<'a> {
                 });
             }
             best.shared_threshold = shared_threshold.clone();
+            best.shared_numeric_limit = shared_numeric_limit.clone();
             jobs.push(Processor::new(Vec::new(), move || {
                 let _thread = best.process.as_ref().map(QueryStatus::enter_thread);
                 source.visit(lane, lanes, &memory, &mut best)?;

@@ -3070,12 +3070,14 @@ fn build_source_leaf(
         } if takes_sorting_key_scan(table) => {
             let pred = apply_sample_predicate(ctx, tos, src, table, *db, pred)?;
             let indexes = super::skipping::filters(ctx, table, *base, pred.iter())?;
+            let partition_filter = super::partition::filters(ctx, table, *base, pred.iter())?;
             let mut access = sorting_key_access(table, *db, pred, *base, Some(used.id()));
             if let PlanNode::SortingKeyScan(scan) = &mut access.node {
                 scan.indexes = indexes
                     .into_iter()
                     .filter(|filter| !super::skipping::redundant_ordered_union(filter, scan))
                     .collect();
+                scan.partition_filter = partition_filter;
             }
             Ok((access.node, access.residual))
         }
@@ -3316,13 +3318,22 @@ fn inline_derived_filter(
                         Error::internal("an inlined scan references a missing table")
                     })?;
                     let existing_prewhere = scan.prewhere;
+                    let mut existing_partition_filter = scan.partition_filter;
+                    let extra_partition = super::partition::filters(ctx, table, 0, [&predicate])?;
+                    existing_partition_filter.extend(extra_partition);
                     let access =
                         sorting_key_access(table, scan.db, Some(predicate), 0, scan.source);
                     let PlanNode::SortingKeyScan(mut rewritten) = access.node else {
                         unreachable!("sorting_key_access returns a sorting-key scan")
                     };
                     rewritten.columns = scan.columns;
-                    rewritten.prewhere = existing_prewhere;
+                    rewritten.prewhere = match (existing_prewhere, rewritten.prewhere) {
+                        (Some(left), Some(right)) => {
+                            Some(EvalExpr::And(Box::new(left), Box::new(right)))
+                        }
+                        (left, right) => left.or(right),
+                    };
+                    rewritten.partition_filter = existing_partition_filter;
                     let filtered = PlanNode::Filter {
                         input: Box::new(PlanNode::SortingKeyScan(rewritten)),
                         predicate: inner,
@@ -3367,12 +3378,19 @@ fn inline_derived_filter(
                 .table_in(scan.db, &scan.table)?
                 .ok_or_else(|| Error::internal("an inlined scan references a missing table"))?;
             let existing_prewhere = scan.prewhere;
+            let mut existing_partition_filter = scan.partition_filter;
+            let extra_partition = super::partition::filters(ctx, table, 0, [&predicate])?;
+            existing_partition_filter.extend(extra_partition);
             let access = sorting_key_access(table, scan.db, Some(predicate), 0, scan.source);
             let PlanNode::SortingKeyScan(mut rewritten) = access.node else {
                 unreachable!("sorting_key_access returns a sorting-key scan")
             };
             rewritten.columns = scan.columns;
-            rewritten.prewhere = existing_prewhere;
+            rewritten.prewhere = match (existing_prewhere, rewritten.prewhere) {
+                (Some(left), Some(right)) => Some(EvalExpr::And(Box::new(left), Box::new(right))),
+                (left, right) => left.or(right),
+            };
+            rewritten.partition_filter = existing_partition_filter;
             match access.residual {
                 Some(predicate) => Ok(PlanNode::Filter {
                     input: Box::new(PlanNode::SortingKeyScan(rewritten)),
@@ -4276,6 +4294,9 @@ fn add_key_terms<'e>(
     if scan.indexes.is_empty() {
         scan.indexes = super::skipping::filters(ctx, td, base, conjuncts.clone())?;
     }
+    if scan.partition_filter.is_empty() {
+        scan.partition_filter = super::partition::filters(ctx, td, base, conjuncts.clone())?;
+    }
     if !scan.key.is_empty() {
         return Ok(());
     }
@@ -4649,6 +4670,218 @@ pub(super) fn reorder_inner_joins(
     *node = reordered;
 }
 
+/**
+ * Deterministic cluster-wide join reordering driven purely by [`crate::ClusterStats`]
+ * (zero local-disk dependency so coordinator and every worker shard produce the exact
+ * same join tree).
+ */
+pub(super) fn reorder_inner_joins_cluster(
+    node: &mut PlanNode,
+    catalog: &dyn Catalog,
+    stats: &crate::ClusterStats,
+) {
+    let node = match node {
+        PlanNode::Project { input, .. }
+        | PlanNode::Filter { input, .. }
+        | PlanNode::Distinct { input, .. }
+        | PlanNode::Limit { input, .. }
+        | PlanNode::Sort { input, .. } => {
+            return reorder_inner_joins_cluster(input, catalog, stats);
+        }
+        PlanNode::DistinctOn(d) => {
+            return reorder_inner_joins_cluster(&mut d.input, catalog, stats);
+        }
+        PlanNode::LimitBy(lb) => {
+            return reorder_inner_joins_cluster(&mut lb.input, catalog, stats);
+        }
+        PlanNode::Fill(fill) => {
+            return reorder_inner_joins_cluster(&mut fill.input, catalog, stats);
+        }
+        PlanNode::Unpivot(u) => {
+            return reorder_inner_joins_cluster(&mut u.input, catalog, stats);
+        }
+        PlanNode::Aggregate(aggregate) => {
+            return reorder_inner_joins_cluster(&mut aggregate.input, catalog, stats);
+        }
+        node => node,
+    };
+    let Some(reordered) = choose_inner_order_cluster(node, catalog, stats) else {
+        return;
+    };
+    *node = reordered;
+}
+
+fn choose_inner_order_cluster(
+    node: &PlanNode,
+    catalog: &dyn Catalog,
+    stats: &crate::ClusterStats,
+) -> Option<PlanNode> {
+    if !matches!(node, PlanNode::Join(_)) {
+        return None;
+    }
+    let mut leaves = Vec::new();
+    let mut edges = Vec::new();
+    collect_inner(node, 0, &mut leaves, &mut edges)?;
+    if leaves.len() < 3 {
+        return None;
+    }
+    let owner = |register: usize| leaves.partition_point(|leaf| leaf.base <= register) - 1;
+    let mut estimates: Vec<(JoinCost, Vec<DataType>, u64)> = Vec::with_capacity(leaves.len());
+    for leaf in &leaves {
+        let leaf_scan = match leaf.node {
+            PlanNode::Filter { input, .. } => input.as_ref(),
+            scan => scan,
+        };
+        let (db, name) = match leaf_scan {
+            PlanNode::SortingKeyScan(s) => (s.db, s.table.as_str()),
+            PlanNode::SeqScan(s) => (s.db, s.table.as_str()),
+            _ => return None,
+        };
+        let db_name = catalog.database_name(db)?;
+        let st = stats.get(&(db_name.to_ascii_lowercase(), name.to_ascii_lowercase()))?;
+        let table = catalog.table_in(db, name).ok()??;
+        let rows = st.rows.max(1);
+        let cost = JoinCost {
+            rows,
+            row_bytes: st.bytes.div_ceil(rows).max(8),
+            distinct: None,
+        };
+        let types = table.columns.iter().map(|c| c.data_type.clone()).collect();
+        estimates.push((cost, types, st.rows));
+    }
+    let costs: Vec<_> = estimates.iter().map(|(c, _, _)| *c).collect();
+    let connected = |a: usize, b: usize| {
+        edges.iter().any(|edge| {
+            let (left, right) = (owner(edge.left), owner(edge.right));
+            (left == a && right == b) || (left == b && right == a)
+        })
+    };
+    let (first, second) = (0..leaves.len())
+        .flat_map(|a| (a + 1..leaves.len()).map(move |b| (a, b)))
+        .filter(|&(a, b)| connected(a, b))
+        .min_by_key(|&(a, b)| costs[a].join(costs[b]).bytes())?;
+    let mut order = vec![first, second];
+    let mut joined = costs[first].join(costs[second]);
+    while order.len() != leaves.len() {
+        let next = (0..leaves.len())
+            .filter(|next| !order.contains(next) && order.iter().any(|&i| connected(i, *next)))
+            .min_by_key(|&next| joined.join(costs[next]).bytes())?;
+        order.push(next);
+        joined = joined.join(costs[next]);
+    }
+    let cost_of = |order: &[usize]| {
+        let mut current = costs[order[0]];
+        let mut total = 0u128;
+        for &next in &order[1..order.len() - 1] {
+            current = current.join(costs[next]);
+            total = total.saturating_add(current.bytes());
+        }
+        total
+    };
+    let written: Vec<usize> = (0..leaves.len()).collect();
+    if order == written || cost_of(&order).saturating_mul(3) >= cost_of(&written) {
+        return None;
+    }
+    rebuild_reordered_inner(&leaves, &edges, &costs, estimates, &order)
+}
+
+fn rebuild_reordered_inner(
+    leaves: &[JoinLeaf<'_>],
+    edges: &[JoinEdge],
+    costs: &[JoinCost],
+    estimates: Vec<(JoinCost, Vec<DataType>, u64)>,
+    order: &[usize],
+) -> Option<PlanNode> {
+    let owner = |register: usize| leaves.partition_point(|leaf| leaf.base <= register) - 1;
+    let mut registers = vec![None; leaves.iter().map(|leaf| leaf.width).sum()];
+    let first = &leaves[order[0]];
+    for register in 0..first.width {
+        registers[first.base + register] = Some(register);
+    }
+    let mut result = first.node.clone();
+    let mut left_width = first.width;
+    let mut intermediate = costs[order[0]];
+    for &next in &order[1..] {
+        let leaf = &leaves[next];
+        let mut left_keys = Vec::new();
+        let mut right_keys = Vec::new();
+        let mut key_types = Vec::new();
+        let mut key_collations = Vec::new();
+        for edge in edges {
+            let key = if owner(edge.right) == next {
+                registers[edge.left].map(|left| (left, edge.right - leaf.base))
+            } else if owner(edge.left) == next {
+                registers[edge.right].map(|left| (left, edge.left - leaf.base))
+            } else {
+                None
+            };
+            if let Some((left, right)) = key {
+                left_keys.push(EvalExpr::Column(left));
+                right_keys.push(EvalExpr::Column(right));
+                key_types.push(edge.ty.clone());
+                key_collations.push(edge.collation);
+            }
+        }
+        let probe_leaf = costs[next].bytes() > intermediate.bytes().saturating_mul(2);
+        let (left, right, probe_width, build_width, new_base) = if probe_leaf {
+            for register in registers.iter_mut().flatten() {
+                *register += leaf.width;
+            }
+            std::mem::swap(&mut left_keys, &mut right_keys);
+            (leaf.node.clone(), result, leaf.width, left_width, 0)
+        } else {
+            (
+                result,
+                leaf.node.clone(),
+                left_width,
+                leaf.width,
+                left_width,
+            )
+        };
+        result = PlanNode::Join(Join {
+            left: Box::new(left),
+            left_width: probe_width,
+            right: Box::new(right),
+            right_width: build_width,
+            join_type: JoinType::Inner,
+            on: None,
+            left_fill: Vec::new(),
+            right_fill: Vec::new(),
+            strategy: JoinStrategy::Hash {
+                left_keys,
+                right_keys,
+                key_types,
+                key_collations,
+            },
+        });
+        for register in 0..leaf.width {
+            registers[leaf.base + register] = Some(new_base + register);
+        }
+        left_width += leaf.width;
+        intermediate = intermediate.join(costs[next]);
+    }
+    let types: Vec<DataType> = estimates
+        .into_iter()
+        .flat_map(|(_, types, _)| types)
+        .collect();
+    Some(PlanNode::Project {
+        input: Box::new(result),
+        exprs: registers
+            .into_iter()
+            .enumerate()
+            .map(|(old, new)| {
+                let leaf = &leaves[owner(old)];
+                if leaf.reads(old - leaf.base) {
+                    EvalExpr::Column(new.unwrap())
+                } else {
+                    EvalExpr::Literal(types[old].default_value())
+                }
+            })
+            .collect(),
+        types,
+    })
+}
+
 fn choose_inner_order(
     node: &PlanNode,
     catalog: &dyn Catalog,
@@ -4829,6 +5062,10 @@ fn choose_inner_order(
         left_width += leaf.width;
         intermediate = intermediate.join(costs[next]);
     }
+    let types: Vec<DataType> = estimates
+        .into_iter()
+        .flat_map(|(_, types, _)| types)
+        .collect();
     Some(PlanNode::Project {
         input: Box::new(result),
         exprs: registers
@@ -4839,14 +5076,11 @@ fn choose_inner_order(
                 if leaf.reads(old - leaf.base) {
                     EvalExpr::Column(new.unwrap())
                 } else {
-                    EvalExpr::Literal(Value::Null)
+                    EvalExpr::Literal(types[old].default_value())
                 }
             })
             .collect(),
-        types: estimates
-            .into_iter()
-            .flat_map(|(_, types, _)| types)
-            .collect(),
+        types,
     })
 }
 

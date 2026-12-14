@@ -249,6 +249,11 @@ fn compile_update(
         .sorting_key
         .as_ref()
         .map_or(&[], |key| &key.columns);
+    let partition_keys: &[usize] = def
+        .storage
+        .partition_key
+        .as_ref()
+        .map_or(&[], |key| &key.columns);
     let mut seen = HashSet::new();
     let mut planned = Vec::with_capacity(assignments.len());
     for (name, value) in assignments {
@@ -266,6 +271,12 @@ fn compile_update(
             return Err(Error::new(
                 ErrorCode::CannotUpdateColumn,
                 format!("Cannot UPDATE key column `{name}`."),
+            ));
+        }
+        if partition_keys.contains(&position) {
+            return Err(Error::new(
+                ErrorCode::CannotUpdateColumn,
+                format!("Cannot UPDATE partition key column `{name}`."),
             ));
         }
         if def.columns[position].generated.is_some() {
@@ -301,7 +312,7 @@ fn compile_update(
             .iter()
             .find_map(|position| origins.get(position).copied())
         {
-            if keys.contains(&program.col_index) {
+            if keys.contains(&program.col_index) || partition_keys.contains(&program.col_index) {
                 let column = &def.columns[origin].name;
                 let key = &def.columns[program.col_index].name;
                 return Err(Error::new(

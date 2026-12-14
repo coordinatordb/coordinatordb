@@ -4,6 +4,8 @@
 mod clickhouse;
 #[path = "../coordinator/mod.rs"]
 mod coordinator;
+#[path = "../duckdb/mod.rs"]
+mod duckdb;
 
 mod cleanup;
 mod dataset;
@@ -18,7 +20,8 @@ mod vector;
 
 use crate::clickhouse::ClickHouse;
 use crate::coordinator::Coordinator;
-use crate::dataset::Dataset;
+use crate::dataset::{Dataset, LARGE_SCALE_ROWS};
+use crate::duckdb::DuckDb;
 use crate::model::{
     Attempt, Config, Database, DatabaseReport, Environment, RunReport, ScaleReport, Scenario,
     ScenarioReport, invalid, io, protocol,
@@ -35,7 +38,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const HELP: &str = "Usage: ./benchmarks/run.sh [options]
 
 Options:
-  --rows N[,N...]    Event counts (default: 100000,1000000)
+  --rows N[,N...]    Event counts, underscores allowed (default: 100000,1000000)
+  --100m             Run the 100,000,000-row preset (7 core scenarios unless --scenario is set)
+  --duckdb           Include local DuckDB CLI in the comparative run
   --warmups N        Unmeasured validation runs per database (default: 1; at least one)
   --runs N           Measured runs per scenario (default: 5)
   --scenario NAME    Run only a scenario; may be repeated
@@ -46,6 +51,7 @@ Options:
 
 struct Arguments {
     config: Config,
+    include_duckdb: bool,
     profile: Option<PathBuf>,
     profile_seconds: u64,
 }
@@ -62,7 +68,7 @@ fn main() -> ExitCode {
         }
         Some(arguments) => match arguments.profile {
             Some(output) => profile::run(arguments.config, output, arguments.profile_seconds),
-            None => run(arguments.config),
+            None => run(arguments.config, arguments.include_duckdb),
         },
     });
     cleanup::cleanup();
@@ -76,7 +82,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(config: Config) -> Result<bool> {
+fn run(config: Config, include_duckdb: bool) -> Result<bool> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("benchmarks has a repository parent")
@@ -103,10 +109,17 @@ fn run(config: Config) -> Result<bool> {
         .collect::<std::io::Result<_>>()?;
     drop(listeners);
 
-    println!("Starting isolated CoordinatorDB and ClickHouse environments...");
+    if include_duckdb {
+        println!("Starting isolated CoordinatorDB, ClickHouse, and DuckDB environments...");
+    } else {
+        println!("Starting isolated CoordinatorDB and ClickHouse environments...");
+    }
     let coordinator = Coordinator::start(&root, temporary.path(), ports[0], ports[1])?;
     let clickhouse = ClickHouse::start(temporary.path(), ports[2])?;
-    let databases: Vec<Box<dyn Database>> = vec![Box::new(coordinator), Box::new(clickhouse)];
+    let mut databases: Vec<Box<dyn Database>> = vec![Box::new(coordinator), Box::new(clickhouse)];
+    if include_duckdb {
+        databases.push(Box::new(DuckDb::start(temporary.path())?));
+    }
     let mut versions = Vec::new();
     for database in &databases {
         versions.push((database.id().to_owned(), database.version()?));
@@ -129,7 +142,7 @@ fn run(config: Config) -> Result<bool> {
 
     for rows in &config.rows {
         println!("\nPreparing {rows} events in every database...");
-        let dataset = Dataset::generate(temporary.path(), *rows)?;
+        let dataset = Dataset::for_scenarios(*rows, &scenarios);
         for database in &databases {
             database.prepare(&dataset)?;
         }
@@ -311,12 +324,18 @@ fn rust_version() -> String {
 }
 
 fn parse_args() -> Result<Option<Arguments>> {
+    parse_args_from(env::args().skip(1))
+}
+
+fn parse_args_from(mut values: impl Iterator<Item = String>) -> Result<Option<Arguments>> {
     let mut arguments = Arguments {
         config: Config::default(),
+        include_duckdb: false,
         profile: None,
         profile_seconds: 10,
     };
-    let mut values = env::args().skip(1);
+    let mut custom_rows = false;
+    let mut preset_100m = false;
     while let Some(argument) = values.next() {
         match argument.as_str() {
             "-h" | "--help" => return Ok(None),
@@ -326,6 +345,13 @@ fn parse_args() -> Result<Option<Arguments>> {
                     .split(',')
                     .map(|value| parse_positive(value, "row count"))
                     .collect::<Result<_>>()?;
+                custom_rows = true;
+            }
+            "--100m" => {
+                preset_100m = true;
+            }
+            "--duckdb" => {
+                arguments.include_duckdb = true;
             }
             "--warmups" => {
                 arguments.config.warmups = next_value(&mut values, "--warmups")?
@@ -359,6 +385,18 @@ fn parse_args() -> Result<Option<Arguments>> {
             }
         }
     }
+    if preset_100m {
+        if custom_rows {
+            return Err(invalid("--100m cannot be combined with --rows"));
+        }
+        arguments.config.rows = vec![LARGE_SCALE_ROWS];
+        if arguments.config.scenarios.is_empty() {
+            arguments.config.scenarios = scenario::CORE_SCENARIOS
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect();
+        }
+    }
     if arguments.config.rows.is_empty() {
         return Err(invalid("--rows requires at least one row count"));
     }
@@ -375,10 +413,63 @@ fn parse_positive<T>(value: &str, name: &str) -> Result<T>
 where
     T: std::str::FromStr + TryFrom<u64>,
 {
-    let number = value
+    if value.starts_with('_') || value.ends_with('_') {
+        return Err(invalid(format!("{name} must be a positive integer")));
+    }
+    let normalized = value.replace('_', "");
+    let number = normalized
         .parse::<u64>()
         .ok()
         .filter(|number| *number > 0)
         .ok_or_else(|| invalid(format!("{name} must be a positive integer")))?;
     T::try_from(number).map_err(|_| invalid(format!("{name} is too large")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Option<Arguments>> {
+        parse_args_from(args.iter().map(|argument| (*argument).to_owned()))
+    }
+
+    #[test]
+    fn preset_100m_selects_100m_rows_and_core_scenarios() {
+        let parsed = parse(&["--100m"]).unwrap().unwrap();
+        assert_eq!(parsed.config.rows, vec![100_000_000]);
+        assert_eq!(
+            parsed.config.scenarios,
+            scenario::CORE_SCENARIOS
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn preset_100m_respects_explicit_scenarios_in_any_order() {
+        let parsed = parse(&["--100m", "--scenario", "group_by"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed.config.rows, vec![100_000_000]);
+        assert_eq!(parsed.config.scenarios, vec!["group_by"]);
+
+        let reversed = parse(&["--scenario", "group_by", "--100m"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(reversed.config.rows, vec![100_000_000]);
+        assert_eq!(reversed.config.scenarios, vec!["group_by"]);
+    }
+
+    #[test]
+    fn preset_100m_rejects_rows_conflict() {
+        assert!(parse(&["--100m", "--rows", "100000"]).is_err());
+    }
+
+    #[test]
+    fn rows_accepts_underscore_separators() {
+        let parsed = parse(&["--rows", "100_000,100_000_000"]).unwrap().unwrap();
+        assert_eq!(parsed.config.rows, vec![100_000, 100_000_000]);
+        assert!(parse(&["--rows", "_100"]).is_err());
+    }
 }

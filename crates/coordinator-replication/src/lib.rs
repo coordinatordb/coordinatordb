@@ -45,6 +45,7 @@ mod tests {
                 db: "analytics".into(),
                 table_id: 42,
                 parts: vec![PartRef {
+                    partition_id: "all".into(),
                     name: "all_1_5_2_3".into(),
                     min_block: 1,
                     max_block: 5,
@@ -56,6 +57,11 @@ mod tests {
             ReplicationEntry::MergeColumnsTruncate {
                 db: "analytics".into(),
                 table_id: 42,
+            },
+            ReplicationEntry::MergeColumnsDropPartition {
+                db: "analytics".into(),
+                table_id: 42,
+                partition_id: "202612".into(),
             },
             ReplicationEntry::MemoryFrame {
                 db: "default".into(),

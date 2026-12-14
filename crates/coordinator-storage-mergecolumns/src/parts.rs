@@ -89,6 +89,13 @@ const FIRST_BLOCK: u64 = 1;
 /** The directory of a table that holds parts it no longer uses. */
 const DETACHED: &str = "detached";
 
+/** Prefix of crash-safe drop tombstones (`drop_<part_name>`) for dropped/detached parts. */
+const DROP_MARKER_PREFIX: &str = ".drop_part_";
+
+fn drop_marker_path(table_id: u128, name: &PartName) -> String {
+    part_dir(table_id, &format!("{DROP_MARKER_PREFIX}{name}"))
+}
+
 /**
  * How long a cleanup waits before it looks again at an outdated part whose time has come
  * and that a reader still holds.
@@ -158,6 +165,8 @@ pub struct PartEntry {
     pub max_key: Vec<Value>,
     /** Lifecycle ranges and physical storage state from its metadata. */
     pub ttl: crate::part::meta::PartTtl,
+    /** Partition identity, display value, key tuple, and observed column bounds. */
+    pub partition: crate::partition::PartPartitionMeta,
     /** Long-lived read and background-operation leases, excluding the part list itself. */
     pub references: Arc<PartReferences>,
 }
@@ -187,6 +196,7 @@ impl PartEntry {
             min_key: meta.min_key,
             max_key: meta.max_key,
             ttl: meta.ttl,
+            partition: meta.partition,
             references: Arc::new(PartReferences::default()),
         }
     }
@@ -258,7 +268,38 @@ impl PartVersion {
 
     /** Locate overlapping ranges without changing scan order. Prefix maxima make
      * the lower-bound search valid even when an earlier part covers many later parts. */
+    #[cfg(test)]
     pub(crate) fn candidates(
+        &self,
+        types: &[DataType],
+        ranges: &[OwnedRange],
+    ) -> Cow<'_, [Arc<PartEntry>]> {
+        self.candidates_with_partitions(types, ranges, &[])
+    }
+
+    /**
+     * Filter active parts by both conservative `partition_filter` predicates (evaluated before
+     * opening any files) and primary-key bounds `ranges`.
+     */
+    pub(crate) fn candidates_with_partitions(
+        &self,
+        types: &[DataType],
+        ranges: &[OwnedRange],
+        partition_filter: &[coordinator_storage::PartitionPredicate],
+    ) -> Cow<'_, [Arc<PartEntry>]> {
+        let base = self.candidates_by_key(types, ranges);
+        if partition_filter.is_empty() {
+            return base;
+        }
+        let filtered: Vec<Arc<PartEntry>> = base
+            .iter()
+            .filter(|part| crate::partition::part_matches_partition_filter(part, partition_filter))
+            .cloned()
+            .collect();
+        Cow::Owned(filtered)
+    }
+
+    fn candidates_by_key(
         &self,
         types: &[DataType],
         ranges: &[OwnedRange],
@@ -317,8 +358,13 @@ impl PartVersion {
     }
 
     /** Pin the address space used by a ranked scan through candidate and payload reads. */
-    pub(crate) fn candidate_list(&self, types: &[DataType], ranges: &[OwnedRange]) -> PartList {
-        match self.candidates(types, ranges) {
+    pub(crate) fn candidate_list_with_partitions(
+        &self,
+        types: &[DataType],
+        ranges: &[OwnedRange],
+        partition_filter: &[coordinator_storage::PartitionPredicate],
+    ) -> PartList {
+        match self.candidates_with_partitions(types, ranges, partition_filter) {
             Cow::Borrowed(_) => Arc::clone(&self.entries),
             Cow::Owned(parts) => Arc::new(parts),
         }
@@ -376,6 +422,8 @@ pub struct TableShape {
     pub fills: Fills,
     /** Its lifecycle definition, compiled on first use. */
     pub ttl: crate::ttl::Ttls,
+    /** Its `PARTITION BY` definition, compiled on first use. */
+    pub partitions: crate::partition::Partitions,
     pub(crate) indexes: crate::part::skipping::Programs,
 }
 
@@ -398,6 +446,7 @@ impl TableShape {
                 .collect(),
             fills: Fills::default(),
             ttl: crate::ttl::Ttls::default(),
+            partitions: crate::partition::Partitions::default(),
             indexes: Default::default(),
         })
     }
@@ -699,6 +748,20 @@ impl PartSet {
         self.commit.lock()
     }
 
+    /** Bounded-timeout variant of [`Self::commit`] used by distributed 2PC `PREPARE`. */
+    pub(crate) fn commit_timeout(&self, timeout: Duration) -> Option<OwnedLockGuard> {
+        self.commit.lock_timeout(timeout)
+    }
+
+    /** Force reload from disk on the next read after an in-doubt 2PC transaction settles. */
+    pub(crate) fn invalidate_loaded(&self) {
+        let _commit = self.commit();
+        let mut inner = self.inner();
+        inner.loaded = false;
+        inner.active = Arc::new(PartVersion::new(Vec::new()));
+        inner.outdated.clear();
+    }
+
     /** Pin a base part against background merges while a transaction stages UPDATE/DELETE on it. */
     pub(crate) fn pin_merge(&self, name: PartName) {
         let mut inner = self.inner();
@@ -718,8 +781,22 @@ impl PartSet {
     }
 
     /** Whether any open transaction holds a merge pin on `name`. */
-    pub(crate) fn is_merge_pinned(&self, name: PartName) -> bool {
-        self.inner().merge_pins.contains_key(&name)
+    /** Whether `name` is currently pinned against background merges by an active transaction. */
+    pub(crate) fn is_merge_pinned(&self, name: &PartName) -> bool {
+        self.inner().merge_pins.contains_key(name)
+    }
+
+    /** Count active parts belonging to `partition` (used for per-partition `part_limit`). */
+    pub fn active_count_in_partition(
+        &self,
+        files: &dyn FileStore,
+        partition: &crate::partition::PartitionId,
+    ) -> Result<u64> {
+        let active = self.active(files)?;
+        Ok(active
+            .iter()
+            .filter(|p| &p.name.partition == partition)
+            .count() as u64)
     }
 
     /**
@@ -814,7 +891,7 @@ impl PartSet {
             }
         }
         active.extend(added.into_iter().map(Arc::new));
-        active.sort_by_key(|p| p.name.min_block);
+        active.sort_by_key(|a| a.name);
         inner.publish_parts(active);
         inner.outdated.extend(outdated);
         if let Some(shape) = new_shape {
@@ -854,6 +931,7 @@ impl PartSet {
         let now = unix_seconds();
         let tx_log = TxCommitLog::of(files);
         let oldest_active = tx_log.oldest_active_snapshot_lsn();
+        let ram_guard = oldest_active.map(|_| tx_log.begin_ram_publish());
         let mut inner = self.inner();
         let mut active: Vec<Arc<PartEntry>> = Vec::with_capacity(inner.active.len() + added.len());
         let mut outdated = Vec::with_capacity(replaced.len());
@@ -868,14 +946,13 @@ impl PartSet {
             }
         }
         active.extend(added.into_iter().map(Arc::new));
-        active.sort_by_key(|p| p.name.min_block);
+        active.sort_by_key(|a| a.name);
         inner.publish_parts(active);
         inner.outdated.extend(outdated);
-        if oldest_active.is_some() {
+        if let Some(guard) = ram_guard {
             for (key, event) in lineage {
                 inner.lineage_log.entry(key).or_default().push(event);
             }
-            let guard = tx_log.begin_ram_publish();
             let lsn = guard.commit_lsn();
             inner.record_history(lsn, oldest_active);
             guard.publish();
@@ -1071,6 +1148,18 @@ impl PartSet {
             return Ok(());
         }
         let _commit = self.commit();
+        self.publish_insert_with_commit(files, to, blocks)
+    }
+
+    fn publish_insert_with_commit(
+        &self,
+        files: &dyn FileStore,
+        to: PublishTo<'_>,
+        blocks: Vec<NewPart>,
+    ) -> Result<()> {
+        if blocks.is_empty() {
+            return Ok(());
+        }
         let first =
             (|| {
                 let mut inner = self.inner();
@@ -1103,7 +1192,8 @@ impl PartSet {
         let mut staged = Vec::with_capacity(blocks.len());
         let mut entries = Vec::with_capacity(blocks.len());
         for (offset, block) in blocks.into_iter().enumerate() {
-            let name = PartName::new_block(first + offset as u64);
+            let name =
+                PartName::new_partition_block(block.entry.name.partition, first + offset as u64);
             staged.push((block.tmp_dir, name));
             entries.push(PartEntry {
                 name,
@@ -1127,7 +1217,7 @@ impl PartSet {
             }
             let part_refs: Vec<_> = entries
                 .iter()
-                .map(|entry| crate::replication::part_ref(entry.name))
+                .map(|entry| crate::replication::part_ref(&entry.name))
                 .collect();
             self.swap_with_notify_and_history(files, entries, &[], true, false);
             synced?;
@@ -1159,7 +1249,7 @@ impl PartSet {
         let after_commit = committed.sync_error().is_none();
         let part_refs: Vec<_> = entries
             .iter()
-            .map(|entry| crate::replication::part_ref(entry.name))
+            .map(|entry| crate::replication::part_ref(&entry.name))
             .collect();
         self.swap_with_notify_and_history(files, entries, &[], true, false);
         let sync_error = committed.finish(files);
@@ -1313,7 +1403,7 @@ impl PartSet {
             to.notify(Point::Synced);
         }
         let replaced: Vec<PartName> = inputs.iter().map(|p| p.name).collect();
-        let new_ref = crate::replication::part_ref(new.entry.name);
+        let new_ref = crate::replication::part_ref(&new.entry.name);
         let replace_range = replaced
             .iter()
             .map(|p| p.min_block)
@@ -1411,7 +1501,8 @@ impl PartSet {
                 ));
             }
             let covered = inner.active.iter().any(|existing| {
-                existing.name.min_block <= name.min_block
+                existing.name.partition == name.partition
+                    && existing.name.min_block <= name.min_block
                     && existing.name.max_block >= name.max_block
                     && (existing.name.level > name.level
                         || (existing.name.min_block == name.min_block
@@ -1425,7 +1516,8 @@ impl PartSet {
                     .active
                     .iter()
                     .filter(|existing| {
-                        existing.name.min_block >= name.min_block
+                        existing.name.partition == name.partition
+                            && existing.name.min_block >= name.min_block
                             && existing.name.max_block <= name.max_block
                     })
                     .map(|existing| existing.name)
@@ -1487,15 +1579,336 @@ impl PartSet {
     /** Remove all active parts of this table on a replica (used for replicated TRUNCATE). */
     pub(crate) fn truncate_replicated(&self, files: &dyn FileStore) -> Result<()> {
         let _commit = self.commit();
+        self.drop_parts_locked(files, None, false)?;
+        Ok(())
+    }
+
+    /** Remove all active parts of `partition_id` on a replica (replicated DROP/DETACH PARTITION). */
+    pub(crate) fn drop_partition_replicated(
+        &self,
+        files: &dyn FileStore,
+        partition_id: &str,
+    ) -> Result<()> {
+        let _commit = self.commit();
+        self.drop_parts_locked(files, Some(partition_id), false)?;
+        Ok(())
+    }
+
+    /**
+     * Crash-safely drop all active parts of the table (used by `TRUNCATE TABLE`), retiring them
+     * immediately without scanning rows and keeping active readers alive until their pins drop.
+     */
+    pub(crate) fn drop_all_parts(&self, files: &dyn FileStore, sync_dir: bool) -> Result<()> {
+        let _commit = self.commit();
+        self.drop_parts_locked(files, None, sync_dir)?;
+        let _ = coordinator_replication::ReplicationHookSlot::of(files)
+            .emit_mergecolumns_truncate(self.table_id);
+        Ok(())
+    }
+
+    /**
+     * Crash-safely drop all active parts of `partition_id` (no-op when no active part belongs to
+     * `partition_id`). Active readers retain valid files until their snapshot leases end.
+     */
+    pub(crate) fn drop_partition(
+        &self,
+        files: &dyn FileStore,
+        partition_id: &str,
+        sync_dir: bool,
+    ) -> Result<()> {
+        let _commit = self.commit();
+        let dropped = self.drop_parts_locked(files, Some(partition_id), sync_dir)?;
+        if dropped {
+            let _ = coordinator_replication::ReplicationHookSlot::of(files)
+                .emit_mergecolumns_drop_partition(self.table_id, partition_id);
+        }
+        Ok(())
+    }
+
+    /**
+     * Hard-link all active parts of `partition_id` into `<table_dir>/detached/<part_name>` and
+     * crash-safely retire them from `active` (no-op when no active part belongs to `partition_id`).
+     */
+    pub(crate) fn detach_partition(
+        &self,
+        files: &dyn FileStore,
+        partition_id: &str,
+        sync_dir: bool,
+    ) -> Result<()> {
+        let _commit = self.commit();
+        let victims: Vec<Arc<PartEntry>> = {
+            let mut inner = self.inner();
+            self.ensure_loaded(files, &mut inner)?;
+            inner
+                .active
+                .iter()
+                .filter(|p| p.name.partition.as_str() == partition_id)
+                .cloned()
+                .collect()
+        };
+        if victims.is_empty() {
+            return Ok(());
+        }
+        let detached_root = part_dir(self.table_id, DETACHED);
+        files.create_dir(&detached_root)?;
+        let mut created_detached: Vec<String> = Vec::with_capacity(victims.len());
+        for part in &victims {
+            let src = part_dir(self.table_id, &part.name.to_string());
+            let mut dst = format!("{detached_root}/{}", part.name);
+            if files.exists(&dst)? {
+                let mut suffix = 1u64;
+                loop {
+                    let candidate = format!("{dst}_detached_{suffix}");
+                    if !files.exists(&candidate)? {
+                        dst = candidate;
+                        break;
+                    }
+                    suffix += 1;
+                }
+            }
+            if let Err(err) = copy_part_dir_hardlink(files, &src, &dst) {
+                let _ = files.remove_dir(&dst);
+                for prev in &created_detached {
+                    let _ = files.remove_dir(prev);
+                }
+                return Err(err);
+            }
+            created_detached.push(dst);
+        }
+        if sync_dir {
+            files.sync_dir(&detached_root)?;
+        }
+        let mut names = Vec::with_capacity(victims.len());
+        for part in &victims {
+            write_drop_marker(files, self.table_id, &part.name)?;
+            names.push(part.name);
+        }
+        if sync_dir {
+            files.sync_dir(&table_dir(self.table_id))?;
+        }
+        self.retire_dropped_parts(files, &names);
+        let _ = coordinator_replication::ReplicationHookSlot::of(files)
+            .emit_mergecolumns_drop_partition(self.table_id, partition_id);
+        Ok(())
+    }
+
+    /**
+     * Re-attach all detached parts matching `partition_id` (or one specific `part_name`) from
+     * `<table_dir>/detached/` into the active table with freshly allocated block numbers.
+     */
+    pub(crate) fn attach_from_detached(
+        &self,
+        files: &dyn FileStore,
+        to: PublishTo<'_>,
+        expected_key: &crate::key::Key,
+        partition_id: Option<&str>,
+        single_part_name: Option<&str>,
+    ) -> Result<()> {
+        let _commit = self.commit();
+        let detached_root = part_dir(self.table_id, DETACHED);
+        if !files.exists(&detached_root)? {
+            return Err(Error::new(
+                ErrorCode::UnknownPartition,
+                match (partition_id, single_part_name) {
+                    (Some(pid), _) => format!("no detached parts found for partition '{pid}'"),
+                    (_, Some(name)) => format!("detached part '{name}' does not exist"),
+                    _ => "no detached parts found".to_string(),
+                },
+            ));
+        }
+        let mut candidates: Vec<(String, PartName)> = Vec::new();
+        for entry in files.list(&detached_root)? {
+            let full = format!("{detached_root}/{entry}");
+            if !files.is_dir(&full)? {
+                continue;
+            }
+            // Match canonical part names or collision-suffixed `<name>_detached_<k>`.
+            let base_name = entry
+                .split_once("_detached_")
+                .map_or(entry.as_str(), |(prefix, _)| prefix);
+            if let Some(target_name) = single_part_name {
+                if entry != target_name {
+                    continue;
+                }
+                let Some(parsed) = PartName::from_dir(base_name) else {
+                    return Err(Error::new(
+                        ErrorCode::UnknownPartition,
+                        format!("detached directory '{entry}' is not a valid part name"),
+                    ));
+                };
+                candidates.push((entry, parsed));
+            } else if let Some(pid) = partition_id
+                && let Some(parsed) = PartName::from_dir(base_name)
+                && parsed.partition.as_str() == pid
+            {
+                candidates.push((entry, parsed));
+            }
+        }
+        if candidates.is_empty() {
+            return Err(Error::new(
+                ErrorCode::UnknownPartition,
+                match (partition_id, single_part_name) {
+                    (Some(pid), _) => format!("no detached parts found for partition '{pid}'"),
+                    (_, Some(name)) => format!("detached part '{name}' does not exist"),
+                    _ => "no detached parts found".to_string(),
+                },
+            ));
+        }
+        candidates.sort_by_key(|a| a.1);
+
+        let mut staged_blocks: Vec<NewPart> = Vec::with_capacity(candidates.len());
+        let mut attached_sources: Vec<String> = Vec::with_capacity(candidates.len());
+        for (dir_name, parsed) in candidates {
+            let src = format!("{detached_root}/{dir_name}");
+            let meta = PartMeta::read(files, &src)?;
+            if meta.key_columns != expected_key.names
+                || meta.primary_len != expected_key.primary_len
+                || meta.partition.partition_id != parsed.partition
+            {
+                for b in &staged_blocks {
+                    let _ = files.remove_dir(&part_dir(self.table_id, &b.tmp_dir));
+                }
+                return Err(Error::new(
+                    ErrorCode::FormatError,
+                    format!(
+                        "detached part '{dir_name}' has incompatible metadata for table {}",
+                        to.table
+                    ),
+                ));
+            }
+            // Validate every part file and recorded byte length before publishing.
+            let validated = match read_part(files, &src, parsed) {
+                Ok(entry) => entry,
+                Err(err) => {
+                    for b in &staged_blocks {
+                        let _ = files.remove_dir(&part_dir(self.table_id, &b.tmp_dir));
+                    }
+                    return Err(err);
+                }
+            };
+            let tmp_dir = PartName::tmp_insert_partition(&parsed.partition, next_tmp());
+            let dst = part_dir(self.table_id, &tmp_dir);
+            if let Err(e) = copy_part_dir_hardlink(files, &src, &dst) {
+                let _ = files.remove_dir(&dst);
+                for b in &staged_blocks {
+                    let _ = files.remove_dir(&part_dir(self.table_id, &b.tmp_dir));
+                }
+                return Err(e);
+            }
+            let entry = PartEntry {
+                name: PartName::new_partition_block(parsed.partition, 0),
+                ..validated
+            };
+            staged_blocks.push(NewPart { tmp_dir, entry });
+            attached_sources.push(src);
+        }
+
+        self.publish_insert_with_commit(files, to, staged_blocks)?;
+        for src in attached_sources {
+            let _ = files.remove_dir(&src);
+        }
+        Ok(())
+    }
+
+    /** Move all active parts of `partition_id` to `disk`. Fails with `UNKNOWN_PARTITION` if empty. */
+    pub(crate) fn move_partition_to_disk(
+        &self,
+        files: &dyn FileStore,
+        partition_id: &str,
+        disk: &str,
+    ) -> Result<()> {
+        let mut saw_any = false;
+        for _ in 0..8 {
+            let targets: Vec<PartName> = {
+                let active = self.active(files)?;
+                let mut list = Vec::new();
+                for part in active.iter() {
+                    if part.name.partition.as_str() != partition_id {
+                        continue;
+                    }
+                    saw_any = true;
+                    let dir = part_dir(self.table_id, &part.name.to_string());
+                    if files.disk_of(&dir)? != disk {
+                        list.push(part.name);
+                    }
+                }
+                list
+            };
+            if targets.is_empty() {
+                if !saw_any {
+                    return Err(Error::new(
+                        ErrorCode::UnknownPartition,
+                        format!("partition '{partition_id}' has no active parts to move"),
+                    ));
+                }
+                return Ok(());
+            }
+            for name in targets {
+                self.move_to_disk(files, name, disk)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn drop_parts_locked(
+        &self,
+        files: &dyn FileStore,
+        partition_id: Option<&str>,
+        sync_dir: bool,
+    ) -> Result<bool> {
         let replaced: Vec<PartName> = {
             let mut inner = self.inner();
             self.ensure_loaded(files, &mut inner)?;
-            inner.active.iter().map(|p| p.name).collect()
+            inner
+                .active
+                .iter()
+                .filter(|p| partition_id.is_none_or(|pid| p.name.partition.as_str() == pid))
+                .map(|p| p.name)
+                .collect()
         };
-        if !replaced.is_empty() {
-            self.swap(Vec::new(), &replaced);
+        if replaced.is_empty() {
+            return Ok(false);
         }
-        Ok(())
+        for name in &replaced {
+            write_drop_marker(files, self.table_id, name)?;
+        }
+        if sync_dir {
+            files.sync_dir(&table_dir(self.table_id))?;
+        }
+        self.retire_dropped_parts(files, &replaced);
+        Ok(true)
+    }
+
+    fn retire_dropped_parts(&self, files: &dyn FileStore, replaced: &[PartName]) {
+        let now = unix_seconds();
+        let tx_log = TxCommitLog::of(files);
+        let oldest_active = tx_log.oldest_active_snapshot_lsn();
+        let ram_guard = oldest_active.map(|_| tx_log.begin_ram_publish());
+        let mut inner = self.inner();
+        let mut active: Vec<Arc<PartEntry>> = Vec::with_capacity(inner.active.len());
+        let mut outdated = Vec::with_capacity(replaced.len());
+        for part in inner.active.iter() {
+            if replaced.contains(&part.name) {
+                outdated.push(OutdatedPart {
+                    entry: Arc::clone(part),
+                    at: NO_LIFETIME,
+                });
+            } else {
+                active.push(Arc::clone(part));
+            }
+        }
+        inner.publish_parts(active);
+        inner.outdated.extend(outdated);
+        if let Some(guard) = ram_guard {
+            let lsn = guard.commit_lsn();
+            inner.record_history(lsn, oldest_active);
+            guard.publish();
+        } else {
+            inner.prune_history(None);
+        }
+        if inner.settle_mutations(now, false) {
+            self.mutations_changed.notify_all();
+        }
     }
 
     /**
@@ -1532,6 +1945,10 @@ impl PartSet {
         let now = unix_seconds();
         let tx_log = files.map(TxCommitLog::of);
         let oldest_active = tx_log.as_ref().and_then(|l| l.oldest_active_snapshot_lsn());
+        let ram_guard = tx_log
+            .as_ref()
+            .filter(|_| oldest_active.is_some())
+            .map(|log| log.begin_ram_publish());
         let mut inner = self.inner();
         if is_mutation && oldest_active.is_some() {
             for entry in &added {
@@ -1558,12 +1975,11 @@ impl PartSet {
             }
         }
         active.extend(added.into_iter().map(Arc::new));
-        active.sort_by_key(|p| p.name.min_block);
+        active.sort_by_key(|a| a.name);
         inner.publish_parts(active);
         inner.outdated.extend(outdated);
-        if let Some(log) = &tx_log {
-            if oldest_active.is_some() {
-                let guard = log.begin_ram_publish();
+        if tx_log.is_some() {
+            if let Some(guard) = ram_guard {
                 let lsn = guard.commit_lsn();
                 inner.record_history(lsn, oldest_active);
                 guard.publish();
@@ -2336,6 +2752,10 @@ impl PartSet {
             if let Err(e) = files.remove_dir(&doomed) {
                 first_error.get_or_insert(e);
             }
+            let marker = drop_marker_path(id, &name);
+            if files.exists(&marker).unwrap_or(false) {
+                let _ = files.remove_file(&marker);
+            }
         }
         first_error.map_or(Ok(()), Err)
     }
@@ -2484,7 +2904,38 @@ fn load(files: &dyn FileStore, table_id: u128, settings: &Settings) -> Result<Lo
     let mut next_block = FIRST_BLOCK;
     let mut mutations = BTreeMap::new();
     if files.exists(&dir)? {
-        for entry in files.list(&dir)? {
+        let entries = files.list(&dir)?;
+        // First sweep crash-safe `.drop_part_<part_name>` tombstones left by DROP/DETACH PARTITION.
+        let mut tombstones = std::collections::HashSet::new();
+        for entry in &entries {
+            if let Some(dropped_name) = entry.strip_prefix(DROP_MARKER_PREFIX) {
+                let marker_path = part_dir(table_id, entry);
+                if files.is_dir(&marker_path)? {
+                    continue;
+                }
+                let victim_path = part_dir(table_id, dropped_name);
+                if files.exists(&victim_path)? {
+                    if files.is_dir(&victim_path)? {
+                        files.remove_dir(&victim_path)?;
+                    } else {
+                        files.remove_file(&victim_path)?;
+                    }
+                }
+                if let Some(parsed) = PartName::from_dir(dropped_name) {
+                    next_block = next_block
+                        .max(parsed.max_block.saturating_add(1))
+                        .max(parsed.mutation.saturating_add(1));
+                }
+                if files.exists(&marker_path)? {
+                    files.remove_file(&marker_path)?;
+                }
+                tombstones.insert(dropped_name.to_owned());
+            }
+        }
+        for entry in entries {
+            if entry.starts_with(DROP_MARKER_PREFIX) || tombstones.contains(&entry) {
+                continue;
+            }
             let path = part_dir(table_id, &entry);
             if entry.starts_with("tmp_") {
                 if files.is_dir(&path)? {
@@ -2505,6 +2956,12 @@ fn load(files: &dyn FileStore, table_id: u128, settings: &Settings) -> Result<Lo
             let Some(name) = PartName::from_dir(&entry) else {
                 continue;
             };
+            if crate::tx_intent::is_in_doubt_part(files, table_id, name) {
+                next_block = next_block
+                    .max(name.max_block.saturating_add(1))
+                    .max(name.mutation.saturating_add(1));
+                continue;
+            }
             next_block = next_block
                 .max(name.max_block.saturating_add(1))
                 .max(name.mutation.saturating_add(1));
@@ -2545,7 +3002,10 @@ fn load(files: &dyn FileStore, table_id: u128, settings: &Settings) -> Result<Lo
                 let at = part.modified;
                 outdated.push(OutdatedPart { entry: part, at });
             }
-            Some(previous) if part.name.min_block <= previous.name.max_block => {
+            Some(previous)
+                if previous.name.partition == part.name.partition
+                    && part.name.min_block <= previous.name.max_block =>
+            {
                 return Err(Error::format(format!(
                     "part {} of table {table_id} intersects part {} and neither covers the other",
                     part.name, previous.name
@@ -2677,6 +3137,32 @@ fn detach_broken(files: &dyn FileStore, table_id: u128, name: PartName) -> Resul
     files.rename_dir(&part_dir(table_id, &name.to_string()), &to)
 }
 
+/** Write an empty crash-safe tombstone file `drop_<part_name>` so crash recovery drops `name`. */
+fn write_drop_marker(files: &dyn FileStore, table_id: u128, name: &PartName) -> Result<()> {
+    let path = drop_marker_path(table_id, name);
+    if !files.exists(&path)? {
+        let _ = files.create(&path)?;
+    }
+    Ok(())
+}
+
+/** Recursively hard-link every file of part directory `src` into `dst` (same disk, zero copy). */
+fn copy_part_dir_hardlink(files: &dyn FileStore, src: &str, dst: &str) -> Result<()> {
+    let disk = files.disk_of(src)?;
+    files.place_on_disk(&disk, dst)?;
+    files.create_dir(dst)?;
+    for entry in files.list(src)? {
+        let from = format!("{src}/{entry}");
+        let to = format!("{dst}/{entry}");
+        if files.is_dir(&from)? {
+            copy_part_dir_hardlink(files, &from, &to)?;
+        } else {
+            files.hard_link(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2712,6 +3198,7 @@ mod tests {
             primary_pages: Vec::new(),
             columns: Vec::new(),
             ttl: Default::default(),
+            partition: Default::default(),
             min_key: Vec::new(),
             max_key: Vec::new(),
         };
@@ -2734,6 +3221,7 @@ mod tests {
 
     fn name(min: u64, max: u64, level: u32, mutation: u64) -> PartName {
         PartName {
+            partition: crate::partition::PartitionId::ALL,
             min_block: min,
             max_block: max,
             level,
@@ -2895,6 +3383,7 @@ mod tests {
             primary_pages: Vec::new(),
             columns: vec![column],
             ttl: Default::default(),
+            partition: Default::default(),
             min_key: Vec::new(),
             max_key: Vec::new(),
         };
@@ -3163,6 +3652,7 @@ mod tests {
                 modified: 1,
                 deleted: 0,
                 ttl: Default::default(),
+                partition: Default::default(),
                 references: Arc::new(PartReferences::default()),
                 min_key: Vec::new(),
                 max_key: Vec::new(),
@@ -3791,6 +4281,7 @@ mod tests {
                 stored: vec![0],
                 fills: Fills::default(),
                 ttl: crate::ttl::Ttls::default(),
+                partitions: crate::partition::Partitions::default(),
                 indexes: Default::default(),
             })
         };

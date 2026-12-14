@@ -83,6 +83,17 @@ impl AckTracker {
             .or_insert_with(|| PeerProgress::new(peer_id.to_owned()));
     }
 
+    /** Reconcile the tracked replica peer set to match `replica_ids` after dynamic topology changes. */
+    pub fn set_peers(&self, replica_ids: &[String]) {
+        let mut g = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
+        g.retain(|id, _| replica_ids.iter().any(|r| r == id));
+        for id in replica_ids {
+            g.entry(id.clone())
+                .or_insert_with(|| PeerProgress::new(id.clone()));
+        }
+        self.acked.notify_all();
+    }
+
     /** Update the peer's lifecycle state and optional error text. */
     pub fn set_state(&self, peer_id: &str, state: ReplicationState, error: impl Into<String>) {
         let mut g = self.peers.lock().unwrap_or_else(PoisonError::into_inner);

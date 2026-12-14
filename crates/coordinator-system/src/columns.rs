@@ -229,11 +229,13 @@ impl SystemTable for Columns {
             Object::Database(_)
             | Object::Connection(_)
             | Object::Node(_)
+            | Object::Metastore(_)
             | Object::Replication(_)
             | Object::Sequence(_)
             | Object::Trigger(_)
             | Object::Procedure(_)
             | Object::Transaction(_)
+            | Object::DistributedTransaction(_)
             | Object::MvRefresh(_)
             | Object::Disk(_)
             | Object::Error(_)
@@ -254,8 +256,8 @@ struct ColumnFacts {
     comment: &'static str,
     /** The compressed, uncompressed, and mark bytes over the active parts. */
     sizes: (u64, u64, u64),
-    /** Whether it is in the sorting key, the primary key, and the sampling key. */
-    keys: (bool, bool, bool),
+    /** Whether it is in the partition key, sorting key, primary key, and sampling key. */
+    keys: (bool, bool, bool, bool),
     /** `serialization_preference`. */
     serialization: Option<&'static str>,
     /** The column expiration expression. */
@@ -300,6 +302,11 @@ fn table_rows(
             }
         }
     }
+    let partition_columns = def
+        .storage
+        .partition_key
+        .as_ref()
+        .map_or(&[][..], |part| part.columns.as_slice());
     let (sorting, primary_len) = match &def.storage.sorting_key {
         Some(key) => (key.columns.as_slice(), key.primary_len),
         None => (&[][..], 0),
@@ -319,6 +326,7 @@ fn table_rows(
             default,
             sizes: sizes[i],
             keys: (
+                partition_columns.contains(&i),
                 key_index.is_some(),
                 key_index.is_some_and(|k| k < primary_len),
                 sample_columns.contains(&i),
@@ -437,10 +445,10 @@ fn column_row(
         .put(|| uint(facts.sizes.1))
         .put(|| uint(facts.sizes.2))
         .put(|| string(facts.comment))
-        .put(|| flag(false))
         .put(|| flag(facts.keys.0))
         .put(|| flag(facts.keys.1))
         .put(|| flag(facts.keys.2))
+        .put(|| flag(facts.keys.3))
         .put(|| string(""))
         .put(|| string(&facts.ttl))
         .put(|| nullable(type_facts.character_octet_length))

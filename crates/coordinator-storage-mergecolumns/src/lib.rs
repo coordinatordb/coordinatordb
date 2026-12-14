@@ -10,6 +10,7 @@ mod mutate;
 mod mutation;
 mod observer;
 mod part;
+pub mod partition;
 mod parts;
 mod patch;
 pub mod replication;
@@ -27,7 +28,6 @@ mod tx_intent;
 mod vector_index;
 mod write;
 
-use std::rc::Rc;
 use std::sync::Arc;
 
 use coordinator_catalog::{Capabilities, Capability, IndexDef, TableDef};
@@ -41,6 +41,10 @@ pub use cache::PART_CACHE_BYTES;
 pub use key::compare_keys;
 pub use observer::{Observer, Point, Work};
 pub use part::PartName;
+pub use partition::{
+    ALL_PARTITION_ID, ALL_PARTITION_VALUE, PartPartitionMeta, PartitionId, format_partition_id,
+    format_partition_value,
+};
 pub use settings::Settings;
 
 use cache::PartCache;
@@ -178,6 +182,7 @@ impl StorageEngine for MergeColumnsEngine {
             | Capability::Ttl
             | Capability::Projection
             | Capability::DataSkippingIndex
+            | Capability::Partitioning
     }
 
     /**
@@ -239,9 +244,9 @@ impl StorageEngine for MergeColumnsEngine {
         state: &EngineState,
         table: &TableDef,
         indexes: &[&IndexDef],
-    ) -> Result<Rc<dyn StorageTable>> {
+    ) -> Result<Box<dyn StorageTable>> {
         self.part_cache(state.files());
-        Ok(Rc::new(MergeColumnsTable::open(
+        Ok(Box::new(MergeColumnsTable::open(
             state,
             table,
             indexes,
@@ -374,9 +379,46 @@ impl StorageEngine for MergeColumnsEngine {
         multi_engine: bool,
         sync: bool,
     ) -> Result<Option<Box<dyn coordinator_storage::PreparedEngineTx>>> {
-        state
-            .get::<tx::MergeColumnsTxState>()
-            .prepare_tx(state.files(), tx_id, multi_engine, sync)
+        state.get::<tx::MergeColumnsTxState>().prepare_tx(
+            state.files(),
+            tx_id,
+            multi_engine,
+            sync,
+            None,
+        )
+    }
+
+    fn prepare_tx_with_timeout(
+        &self,
+        state: &EngineState,
+        tx_id: u64,
+        multi_engine: bool,
+        sync: bool,
+        lock_timeout: Option<std::time::Duration>,
+    ) -> Result<Option<Box<dyn coordinator_storage::PreparedEngineTx>>> {
+        state.get::<tx::MergeColumnsTxState>().prepare_tx(
+            state.files(),
+            tx_id,
+            multi_engine,
+            sync,
+            lock_timeout,
+        )
+    }
+
+    fn reconcile_prepared_tx(
+        &self,
+        ctx: ReadCtx<'_>,
+        tx_id: u64,
+        committed: bool,
+    ) -> Result<Vec<u128>> {
+        let affected = tx_intent::reconcile_tx(ctx.files(), tx_id, committed)?;
+        if !affected.is_empty() {
+            let sets = ctx.files().caches().get::<parts::PartSets>();
+            for &table_id in &affected {
+                sets.get(table_id).invalidate_loaded();
+            }
+        }
+        Ok(affected)
     }
 
     fn abort_tx(&self, state: &EngineState) {
@@ -411,6 +453,15 @@ impl StorageEngine for MergeColumnsEngine {
         replication::truncate_replicated_table(files, table_id)
     }
 
+    fn drop_replicated_partition(
+        &self,
+        files: &dyn FileStore,
+        table_id: u128,
+        partition_id: &str,
+    ) -> Result<()> {
+        replication::drop_replicated_partition(files, table_id, partition_id)
+    }
+
     fn replicated_part_files(
         &self,
         files: &dyn FileStore,
@@ -433,10 +484,11 @@ impl StorageEngine for MergeColumnsEngine {
         &self,
         files: &dyn FileStore,
         table_id: u128,
+        partition_id: &str,
         min_block: u64,
         max_block: u64,
     ) -> Result<Option<coordinator_replication::PartRef>> {
-        replication::find_covering_part(files, table_id, min_block, max_block)
+        replication::find_covering_part(files, table_id, partition_id, min_block, max_block)
     }
 
     fn replicated_active_parts(

@@ -58,39 +58,51 @@ use crate::cluster_transport::{
 };
 use crate::complete::complete;
 use crate::connections::{ConnectionGuard, Connections, client_info, unix_seconds};
+use crate::dtx_participant::{ParticipantTxHub, reconcile_in_doubt_on_startup};
 use crate::error_line::{KeepLines, OneLine};
 use crate::http::HttpServer;
 use crate::init::{CONFIG_FILE, USERS_EXAMPLE_FILE};
 use crate::log::{Level, Logger, QueryId};
+use crate::metastore::MetastoreHost;
 use crate::playground::PlaygroundManager;
 use crate::protocol::{
-    ClientMetadata, HELLO_FLAG_LOCAL_ONLY, HELLO_FLAG_REPLICATION, NodeStatusPayload,
-    PROTOCOL_VERSION, Request, STATUS_ERROR, STATUS_OK, binary_size,
-    completion_response_with_limit, decode_error, decode_request, emit_stream_batch_frames,
+    ClientMetadata, HELLO_FLAG_LOCAL_ONLY, HELLO_FLAG_METASTORE, HELLO_FLAG_REPLICATION,
+    NodeStatusPayload, PROTOCOL_VERSION, Request, STATUS_ERROR, STATUS_OK, binary_size,
+    completion_response_with_limit, decode_error, decode_request, emit_stream_block_frames,
     error_response_with_limit, hello_response, history_append_response,
-    history_response_with_limit, node_status_response, ok_empty_response, read_frame,
-    read_frame_with_limit, result_response_with_limit, stream_end_response, stream_header_response,
-    write_frame_with_limit,
+    history_response_with_limit, node_status_response, ok_empty_response,
+    read_frame_with_limit_async, result_response_with_limit, stream_end_response,
+    stream_header_response, table_stats_response, tx_prepare_response,
+    write_frame_with_limit_async,
 };
 use crate::replication::{ReplicationService, ReplicationSessionState};
+use crate::runtime::{QueryWorkerPool, ServerRuntime};
 use crate::summary::summary;
+use crate::tls::AsyncServerStream;
 use crate::{CliResult, PRODUCT, VERSION, config, log, system, users};
 use coordinator::{
-    ClientInfo, Connection, EngineConfig, Error, ErrorCode, ErrorQueryContext, NodeSource,
-    QueryCancellation, QueryResult, ServerContext,
+    ClientInfo, Connection, DistributedTransactionSource, EngineConfig, Error, ErrorCode,
+    ErrorQueryContext, NodeSource, Privilege, QueryCancellation, QueryResult, SelectAccess,
+    ServerContext,
 };
 use coordinator_cluster::{
-    ClusterConfig, NodeCoordinator, StreamingInsertTarget, is_transport_error,
+    ClusterConfig, NodeCoordinator, StreamingInsertTarget, WireCompression,
+    effective_shuffle_settings, is_transport_error,
 };
 use coordinator_fileformat::format::{InputFormat, InputKind};
 use coordinator_fileformat::input::{InputConfig, InputRecord, RecordDecoder};
 use std::io;
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::thread;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+use tokio::sync::{mpsc as async_mpsc, oneshot};
+
+/** Bounded outgoing frame chunks buffered between a streaming SQL worker and an async TCP socket. */
+const STREAM_OUT_FRAMES: usize = 4;
+/** Bounded incoming INSERT data frames buffered between an async TCP socket and an ingest worker. */
+const STREAM_IN_FRAMES: usize = 4;
 
 /**
  * How long to wait after a failed `accept`. Errors such as "too many open files"
@@ -291,6 +303,8 @@ pub fn serve(
         &values.native.tls,
         &values.logger,
         &values.cluster,
+        values.limits.io_threads,
+        values.limits.query_workers,
         config.is_some(),
     ) {
         APPLICATION.fatal(format_args!("{}", OneLine(&error)));
@@ -357,6 +371,8 @@ fn listen(
     tls: &config::TlsConfig,
     logger: &config::LoggerConfig,
     nodes_config: &ClusterConfig,
+    configured_io_threads: usize,
+    configured_query_workers: usize,
     config_loaded: bool,
 ) -> CliResult<()> {
     APPLICATION.information(format_args!("Starting {SERVER_NAME} {VERSION}"));
@@ -408,6 +424,12 @@ fn listen(
     .map_err(cannot_open)?;
     _owner.ensure_system_logs().map_err(cannot_open)?;
     let context = Arc::new(_owner.server_context().map_err(cannot_open)?);
+    let runtime = ServerRuntime::start(&context, configured_io_threads, configured_query_workers)?;
+    APPLICATION.information(format_args!(
+        "Async I/O runtime ready: {} I/O thread(s), {} SQL worker thread(s).",
+        runtime.io_threads(),
+        runtime.query_workers(),
+    ));
     let self_node_id: Arc<str> = nodes_config.self_node.id.clone().into();
     let self_secret_hash = nodes_config
         .self_node
@@ -429,7 +451,7 @@ fn listen(
     } else {
         None
     };
-    let nodes = if nodes_config.has_cluster_nodes() {
+    let nodes = if nodes_config.has_cluster_nodes() || nodes_config.has_metastore() {
         let replica_count: usize = nodes_config.self_node.replicas.len()
             + nodes_config
                 .remote_shards
@@ -448,7 +470,7 @@ fn listen(
         let coordinator = NodeCoordinator::start(
             nodes_config.clone(),
             VERSION,
-            Arc::new(NativeNodeTransport::new()),
+            Arc::new(NativeNodeTransport::new(runtime.handle())),
             Arc::new(ServerDiskProbe::new(Arc::clone(&context))),
             cluster_log_hook(),
         );
@@ -465,10 +487,43 @@ fn listen(
         context.set_node_source(Some(
             Arc::downgrade(&coordinator) as std::sync::Weak<dyn NodeSource>
         ));
+        let dtx_mgr = coordinator.dtx_manager();
+        context.set_distributed_transaction_source(Some(
+            Arc::downgrade(&dtx_mgr) as std::sync::Weak<dyn DistributedTransactionSource>
+        ));
         Some(coordinator)
     } else {
         None
     };
+    let dtx_hub = ParticipantTxHub::start(Arc::clone(&context));
+    let metastore = if nodes_config.has_metastore() {
+        let host = MetastoreHost::start(
+            runtime.handle(),
+            &absolute,
+            listener.local_addr()?,
+            native_tls.is_some(),
+            nodes_config,
+            Arc::clone(&context),
+            nodes.clone(),
+            replication.clone(),
+        )
+        .map_err(cannot_open)?;
+        APPLICATION.information(format_args!(
+            "Embedded Raft metastore enabled: self_id={}, mode={}, max_voters={}, auto_failover={}, failover_timeout_ms={}",
+            nodes_config.self_node.id,
+            if nodes_config.has_cluster_nodes() { "cluster" } else { "standby" },
+            nodes_config.consensus.max_voters,
+            nodes_config.consensus.auto_failover,
+            nodes_config.consensus.failover_timeout_ms,
+        ));
+        Some(host)
+    } else {
+        None
+    };
+    dtx_hub.set_metastore(metastore.clone());
+    let deferred_in_doubt =
+        reconcile_in_doubt_on_startup(&context, metastore.as_deref()).map_err(cannot_open)?;
+    dtx_hub.add_deferred_startup_in_doubt(deferred_in_doubt);
     let database: Arc<Path> = std::fs::canonicalize(&absolute)
         .map_err(|error| cannot_open(error.into()))?
         .into();
@@ -481,11 +536,12 @@ fn listen(
     )?;
     let _http_server = match http_listener {
         Some(listener) => Some(HttpServer::start(
+            &runtime.handle(),
             listener,
             Arc::clone(&users),
             Arc::clone(&connections),
             admission.clone(),
-            Arc::clone(&context),
+            runtime.workers(),
             nodes.clone(),
             Arc::clone(&playground),
             http.playground.enabled,
@@ -506,45 +562,52 @@ fn listen(
     }
     APPLICATION.information(format_args!("Ready for connections."));
 
-    for stream in listener.incoming() {
-        let stream = match stream {
-            Ok(stream) => stream,
-            Err(error) => {
-                let error = Error::from(error).with_context("cannot accept a client");
-                TCP_SERVER.error(format_args!("{}", OneLine(&error)));
-                thread::sleep(ACCEPT_RETRY_DELAY);
-                continue;
-            }
-        };
-        let connected_time = unix_seconds();
-        let peer_address = stream.peer_addr().ok();
-        let local_address = stream.local_addr().ok();
-        let addresses = peer_address.zip(local_address);
-        let peer = peer_address.map_or_else(|| "unknown".to_owned(), |peer| peer.to_string());
-        let connection_permit = admission.connections.acquire();
-        let database = Arc::clone(&database);
-        let context = Arc::clone(&context);
-        let thread_peer = peer.clone();
-        let admission = admission.clone();
-        let connections = Arc::clone(&connections);
-        let users = Arc::clone(&users);
-        let playground = Arc::clone(&playground);
-        let native_tls = native_tls.clone();
-        let nodes = nodes.clone();
-        let replication = replication.clone();
-        let self_node_id = Arc::clone(&self_node_id);
-        let spawned = thread::Builder::new()
-            .name(format!("client {peer}"))
-            .spawn(move || {
-                let peer = thread_peer;
+    listener.set_nonblocking(true)?;
+    let workers = runtime.workers();
+    runtime.block_on(async move {
+        let listener = tokio::net::TcpListener::from_std(listener).map_err(|error| {
+            Error::from(error).with_context("cannot register native TCP listener")
+        })?;
+        loop {
+            let (stream, peer_address) = match listener.accept().await {
+                Ok(accepted) => accepted,
+                Err(error) => {
+                    let error = Error::from(error).with_context("cannot accept a client");
+                    TCP_SERVER.error(format_args!("{}", OneLine(&error)));
+                    tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
+                    continue;
+                }
+            };
+            let connected_time = unix_seconds();
+            let local_address = stream.local_addr().ok();
+            let addresses = local_address.map(|local| (peer_address, local));
+            let peer = peer_address.to_string();
+            let connection_permit = admission.connections.acquire();
+            let database = Arc::clone(&database);
+            let context = Arc::clone(&context);
+            let workers = Arc::clone(&workers);
+            let admission = admission.clone();
+            let connections = Arc::clone(&connections);
+            let users = Arc::clone(&users);
+            let playground = Arc::clone(&playground);
+            let native_tls = native_tls.clone();
+            let nodes = nodes.clone();
+            let dtx_hub = Arc::clone(&dtx_hub);
+            let replication = replication.clone();
+            let metastore = metastore.clone();
+            let self_node_id = Arc::clone(&self_node_id);
+            tokio::spawn(async move {
                 TCP_SERVER.information(format_args!("(from {peer}) Client connected."));
-                if let Err(error) = session(
+                if let Err(error) = run_native_connection(
                     stream,
-                    &peer,
-                    &database,
+                    peer.clone(),
+                    database,
                     context,
+                    workers,
                     nodes,
+                    dtx_hub,
                     replication,
+                    metastore,
                     self_node_id,
                     self_secret_hash,
                     max_message_size,
@@ -556,17 +619,15 @@ fn listen(
                     playground,
                     addresses,
                     connected_time,
-                ) {
+                )
+                .await
+                {
                     TCP_HANDLER.error(format_args!("{} (from {peer})", OneLine(&error)));
                 }
                 TCP_SERVER.information(format_args!("(from {peer}) Client disconnected."));
             });
-        if let Err(error) = spawned {
-            let error = Error::from(error).with_context("cannot start a client thread");
-            TCP_SERVER.error(format_args!("{} (from {peer})", OneLine(&error)));
         }
-    }
-    Ok(())
+    })
 }
 
 /**
@@ -672,19 +733,58 @@ fn executable_directory(option: &str) -> CliResult<PathBuf> {
  * A clean disconnect is `Ok(())`, also before the hello, and so is a refused hello
  * (see [`greet`]), which is already logged.
  */
+/** Explicit lifecycle states of one asynchronous native TCP/TLS client connection. */
+enum NativeConnState {
+    /** Performing async TCP/TLS handshake and verifying the connection admission permit. */
+    Handshaking(tokio::net::TcpStream),
+    /** Waiting for the client's opening `REQUEST_HELLO`, authenticating, and opening the session. */
+    AwaitingHello {
+        stream: crate::tls::AsyncServerStream,
+        permit: Option<Permit>,
+    },
+    /** Authenticated and idle between requests (holds zero OS threads). */
+    Idle {
+        stream: crate::tls::AsyncServerStream,
+        client: Box<ClientSession>,
+        _permit: Permit,
+    },
+    /** Authenticated Raft metastore peer session served purely async on the Tokio reactor. */
+    Metastore {
+        stream: crate::tls::AsyncServerStream,
+        host: Arc<MetastoreHost>,
+    },
+    /** Draining session-end cleanup (`repl_session`, `client_history` flush) before closing. */
+    Closing {
+        client: Option<Box<ClientSession>>,
+        result: CliResult<()>,
+    },
+}
+
+enum GreetOutcome {
+    Sql(Box<ClientSession>),
+    Metastore(Arc<MetastoreHost>),
+}
+
+/**
+ * Serve one native TCP/TLS client asynchronously on the shared Tokio I/O runtime,
+ * dispatching blocking SQL execution onto the shared [`QueryWorkerPool`].
+ */
 #[allow(clippy::too_many_arguments)]
-fn session(
-    stream: TcpStream,
-    peer: &str,
-    database: &Path,
+async fn run_native_connection(
+    stream: tokio::net::TcpStream,
+    peer: String,
+    database: Arc<Path>,
     context: Arc<ServerContext>,
+    workers: Arc<QueryWorkerPool>,
     nodes: Option<Arc<NodeCoordinator>>,
+    dtx_hub: Arc<ParticipantTxHub>,
     replication: Option<Arc<ReplicationService>>,
+    metastore: Option<Arc<MetastoreHost>>,
     self_node_id: Arc<str>,
     self_secret_hash: Option<[u8; 32]>,
     max_message_size: usize,
     admission: Admission,
-    connection_permit: Option<Permit>,
+    mut connection_permit: Option<Permit>,
     tls: Option<Arc<rustls::ServerConfig>>,
     connections: Arc<Connections>,
     users: Arc<users::Users>,
@@ -692,53 +792,201 @@ fn session(
     addresses: Option<(SocketAddr, SocketAddr)>,
     connected_time: u64,
 ) -> CliResult<()> {
-    stream.set_nodelay(true)?;
-    let mut stream = crate::tls::accept(stream, tls)?;
-    let Some(_connection_permit) = connection_permit else {
-        let error = Error::new(
-            ErrorCode::TooManyConnections,
-            format!(
-                "Too many simultaneous connections. Maximum: {}",
-                admission.connections.limit
-            ),
-        );
-        let payload = refuse(peer, &error, max_message_size);
-        write_frame_with_limit(&mut stream, &payload, max_message_size)?;
-        return Ok(());
-    };
-    let Some(mut client) = greet(
-        &mut stream,
-        peer,
-        database,
-        context,
-        nodes,
-        replication,
-        self_node_id,
-        self_secret_hash,
-        max_message_size,
-        connections,
-        users,
-        playground,
-        addresses,
-        connected_time,
-    )?
-    else {
-        return Ok(());
-    };
-    let served = serve_requests(&mut stream, peer, &mut client, max_message_size, admission);
-    client.repl_session.clear_all(&client.context);
-    if client.wrote_history {
-        let _ = client.db.flush_system_logs();
+    let mut state = NativeConnState::Handshaking(stream);
+
+    loop {
+        state = match state {
+            NativeConnState::Handshaking(tcp) => {
+                const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+                tcp.set_nodelay(true)?;
+                let mut stream = match tokio::time::timeout(
+                    HANDSHAKE_TIMEOUT,
+                    crate::tls::accept_async(tcp, tls.clone()),
+                )
+                .await
+                {
+                    Ok(res) => res?,
+                    Err(_) => {
+                        return Err(Error::new(
+                            ErrorCode::TimeoutExceeded,
+                            "TLS handshake timed out",
+                        ));
+                    }
+                };
+                let permit = connection_permit.take();
+                if permit.is_none() && metastore.is_none() {
+                    let error = Error::new(
+                        ErrorCode::TooManyConnections,
+                        format!(
+                            "Too many simultaneous connections. Maximum: {}",
+                            admission.connections.limit
+                        ),
+                    );
+                    let payload = refuse(&peer, &error, max_message_size);
+                    let _ = tokio::time::timeout(
+                        HANDSHAKE_TIMEOUT,
+                        write_frame_with_limit_async(&mut stream, &payload, max_message_size),
+                    )
+                    .await;
+                    return Ok(());
+                }
+                NativeConnState::AwaitingHello { stream, permit }
+            }
+            NativeConnState::AwaitingHello { mut stream, permit } => {
+                let Some(outcome) = greet_async(
+                    &mut stream,
+                    &peer,
+                    Arc::clone(&database),
+                    Arc::clone(&context),
+                    nodes.clone(),
+                    Arc::clone(&dtx_hub),
+                    replication.clone(),
+                    metastore.clone(),
+                    Arc::clone(&self_node_id),
+                    self_secret_hash,
+                    max_message_size,
+                    permit.is_some(),
+                    admission.connections.limit,
+                    Arc::clone(&connections),
+                    Arc::clone(&users),
+                    Arc::clone(&playground),
+                    addresses,
+                    connected_time,
+                )
+                .await?
+                else {
+                    return Ok(());
+                };
+                match outcome {
+                    GreetOutcome::Sql(client) => NativeConnState::Idle {
+                        stream,
+                        client,
+                        _permit: permit.unwrap_or_else(|| admission.connections.uncounted()),
+                    },
+                    GreetOutcome::Metastore(host) => {
+                        // Release any client connection slot so Raft peers never consume SQL client capacity.
+                        drop(permit);
+                        NativeConnState::Metastore { stream, host }
+                    }
+                }
+            }
+            NativeConnState::Metastore { mut stream, host } => {
+                match read_frame_with_limit_async(&mut stream, max_message_size).await {
+                    Ok(Some(frame)) => {
+                        let response = match decode_request(&frame) {
+                            Ok(Request::MetastoreRpc { kind, payload }) => {
+                                match host.handle_wire_rpc(kind, payload).await {
+                                    Ok(bytes) => bytes,
+                                    Err(err) => refuse(&peer, &err, max_message_size),
+                                }
+                            }
+                            Ok(_) => refuse(
+                                &peer,
+                                &Error::new(
+                                    ErrorCode::ProtocolError,
+                                    "metastore session accepts only REQUEST_RAFT_* frames",
+                                ),
+                                max_message_size,
+                            ),
+                            Err(err) => refuse(&peer, &err, max_message_size),
+                        };
+                        const METASTORE_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+                        match tokio::time::timeout(
+                            METASTORE_WRITE_TIMEOUT,
+                            write_frame_with_limit_async(&mut stream, &response, max_message_size),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => NativeConnState::Metastore { stream, host },
+                            Ok(Err(err)) => NativeConnState::Closing {
+                                client: None,
+                                result: Err(err.into()),
+                            },
+                            Err(_) => NativeConnState::Closing {
+                                client: None,
+                                result: Err(Error::new(
+                                    ErrorCode::TimeoutExceeded,
+                                    "metastore RPC response write timed out",
+                                )),
+                            },
+                        }
+                    }
+                    Ok(None) => NativeConnState::Closing {
+                        client: None,
+                        result: Ok(()),
+                    },
+                    Err(err) => NativeConnState::Closing {
+                        client: None,
+                        result: Err(err.into()),
+                    },
+                }
+            }
+            NativeConnState::Idle {
+                mut stream,
+                client,
+                _permit,
+            } => match read_frame_with_limit_async(&mut stream, max_message_size).await {
+                Ok(Some(request)) => {
+                    match dispatch_native_request(
+                        &mut stream,
+                        &peer,
+                        client,
+                        request,
+                        &workers,
+                        max_message_size,
+                        &admission,
+                    )
+                    .await
+                    {
+                        DispatchOutcome::Continue(client) => NativeConnState::Idle {
+                            stream,
+                            client,
+                            _permit,
+                        },
+                        DispatchOutcome::Close { client, result } => {
+                            NativeConnState::Closing { client, result }
+                        }
+                    }
+                }
+                Ok(None) => NativeConnState::Closing {
+                    client: Some(client),
+                    result: Ok(()),
+                },
+                Err(err) => NativeConnState::Closing {
+                    client: Some(client),
+                    result: Err(err.into()),
+                },
+            },
+            NativeConnState::Closing { client, result } => {
+                if let Some(mut client) = client {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Some(gtx_id) = client.db.active_dtx_id() {
+                            client.db.abort_prepared_tx();
+                            client.db.set_active_dtx_id(None);
+                            if let Some(nodes) = client.nodes.as_ref() {
+                                nodes.abort_distributed_tx(gtx_id);
+                            }
+                        }
+                        client.repl_session.clear_all(&client.context);
+                        if client.wrote_history {
+                            let _ = client.db.flush_system_logs();
+                        }
+                        drop(client);
+                    })
+                    .await;
+                }
+                return result;
+            }
+        };
     }
-    drop(client);
-    served.map_err(Into::into)
 }
 
-/** One accepted SQL session and its introspection metadata. */
+/** One accepted SQL session and its introspection metadata (`Send` across the shared worker pool). */
 struct ClientSession {
     db: Connection,
     context: Arc<ServerContext>,
     nodes: Option<Arc<NodeCoordinator>>,
+    dtx_hub: Arc<ParticipantTxHub>,
     replication: Option<Arc<ReplicationService>>,
     self_node_id: Arc<str>,
     local_only: bool,
@@ -748,130 +996,70 @@ struct ClientSession {
     process_client: ClientInfo,
     user: String,
     playground: Arc<PlaygroundManager>,
-    browser: bool,
-    disconnect: TcpStream,
-    /** Lives until after the response and process registration finish. */
-    error_query: Option<ErrorQueryContext>,
     /** Whether this session recorded any interactive history entries to flush on disconnect. */
     wrote_history: bool,
 }
 
-/** Cancel a browser query when its native client disappears, without polling ordinary CLI sessions. */
-struct DisconnectWatch {
-    socket: TcpStream,
-    stopping: Arc<AtomicBool>,
-    thread: Option<thread::JoinHandle<()>>,
-}
-
-impl DisconnectWatch {
-    fn new(socket: TcpStream, cancellation: QueryCancellation) -> io::Result<Self> {
-        let watched = socket.try_clone()?;
-        socket.set_nonblocking(true)?;
-        let stopping = Arc::new(AtomicBool::new(false));
-        let stopped = Arc::clone(&stopping);
-        let thread = match thread::Builder::new()
-            .name("playground-disconnect".to_owned())
-            .spawn(move || {
-                let mut byte = [0];
-                while !stopped.load(Ordering::Acquire) {
-                    match watched.peek(&mut byte) {
-                        Ok(0) => {
-                            cancellation.cancel();
-                            break;
-                        }
-                        Ok(_) => {}
-                        Err(error)
-                            if matches!(
-                                error.kind(),
-                                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                            ) => {}
-                        Err(_) => {
-                            cancellation.cancel();
-                            break;
-                        }
-                    }
-                    thread::sleep(Duration::from_millis(20));
-                }
-            }) {
-            Ok(thread) => thread,
-            Err(error) => {
-                socket.set_nonblocking(false)?;
-                return Err(error);
-            }
-        };
-        Ok(Self {
-            socket,
-            stopping,
-            thread: Some(thread),
-        })
-    }
-}
-
-impl Drop for DisconnectWatch {
+impl Drop for ClientSession {
     fn drop(&mut self) {
-        self.stopping.store(true, Ordering::Release);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        if let Some(gtx_id) = self.db.active_dtx_id() {
+            self.db.abort_prepared_tx();
+            self.db.set_active_dtx_id(None);
+            if let Some(nodes) = self.nodes.as_ref() {
+                nodes.abort_distributed_tx(gtx_id);
+            }
         }
-        let _ = self.socket.set_nonblocking(false);
     }
 }
+
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<ClientSession>();
+};
 
 /**
- * Answer the hello that must open every session, and open the client's connection
- * to `database` for it.
- *
- * The connection is opened after the protocol version and credentials are checked, so
- * an unsupported or unauthenticated client never costs one. The selected database is
- * applied only after authentication and before the successful hello is answered. A first request that cannot
- * start a session is refused with an error response, which is also logged (see
- * [`refuse`]), so the client can report why:
- *
- * * `PROTOCOL_ERROR` `unsupported protocol version N (the server speaks the current version)` - the
- *   client speaks another [`PROTOCOL_VERSION`];
- * * `PROTOCOL_ERROR` `expected a hello request` - the first request is a query or a
- *   completion;
- * * `PROTOCOL_ERROR` - the decode error of a malformed first request (`unknown
- *   request kind`, ...);
- * * `cannot open <path>: ...` with the engine's code - the database cannot be
- *   opened (its directory was removed, the process ran out of file descriptors,
- *   ...).
- *
- * # Parameters
- *
- * * `database` - the database directory to open for this client.
- * * `name` - the database name sent in the hello response.
- *
- * # Returns
- *
- * The client's connection once the hello response is sent. `None` when there is no
- * session: the client disconnected before sending anything, or its hello was
- * refused. The caller then drops the connection.
- *
- * # Errors
- *
- * Socket errors and invalid frames, as they are.
+ * Answer the opening `REQUEST_HELLO` asynchronously, authenticating before opening the
+ * session's [`Connection`] off the I/O reactor (`spawn_blocking` so handshakes cannot
+ * block behind a saturated SQL [`QueryWorkerPool`]).
  */
 #[allow(clippy::too_many_arguments)]
-fn greet(
-    stream: &mut crate::tls::ServerStream,
+async fn greet_async(
+    stream: &mut AsyncServerStream,
     peer: &str,
-    database: &Path,
+    database: Arc<Path>,
     context: Arc<ServerContext>,
     nodes: Option<Arc<NodeCoordinator>>,
+    dtx_hub: Arc<ParticipantTxHub>,
     replication: Option<Arc<ReplicationService>>,
+    metastore: Option<Arc<MetastoreHost>>,
     self_node_id: Arc<str>,
     self_secret_hash: Option<[u8; 32]>,
     max_message_size: usize,
+    has_connection_permit: bool,
+    connection_limit: usize,
     connections: Arc<Connections>,
     users: Arc<users::Users>,
     playground: Arc<PlaygroundManager>,
     addresses: Option<(SocketAddr, SocketAddr)>,
     connected_time: u64,
-) -> CliResult<Option<ClientSession>> {
-    // HELLO is read at the protocol default; its response advertises the configured
-    // limit, which governs every subsequent frame in both directions.
-    let Some(request) = read_frame(stream)? else {
+) -> CliResult<Option<GreetOutcome>> {
+    const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+    const MAX_HELLO_FRAME: usize = 64 * 1024;
+    let frame_opt = match tokio::time::timeout(
+        HELLO_TIMEOUT,
+        read_frame_with_limit_async(stream, MAX_HELLO_FRAME),
+    )
+    .await
+    {
+        Ok(res) => res?,
+        Err(_) => {
+            return Err(Error::new(
+                ErrorCode::TimeoutExceeded,
+                "HELLO handshake timed out",
+            ));
+        }
+    };
+    let Some(request) = frame_opt else {
         return Ok(None);
     };
     let refusal = match decode_request(&request) {
@@ -890,110 +1078,168 @@ fn greet(
         }) => {
             let local_only = (flags & HELLO_FLAG_LOCAL_ONLY) != 0;
             let is_replication = (flags & HELLO_FLAG_REPLICATION) != 0;
-            let (authentication, authenticated_as_node) = if (local_only || is_replication)
-                && let Some(expected_hash) = self_secret_hash
-            {
-                let result = if verify_node_secret(&expected_hash, password) {
-                    Ok(())
+            let is_metastore = (flags & HELLO_FLAG_METASTORE) != 0;
+            let (authentication, authenticated_as_node) =
+                if (local_only || is_replication || is_metastore)
+                    && let Some(expected_hash) = self_secret_hash
+                {
+                    let result = if verify_node_secret(&expected_hash, password) {
+                        Ok(())
+                    } else {
+                        Err(Error::new(ErrorCode::AccessDenied, "Invalid node secret"))
+                    };
+                    crate::audit::authentication(
+                        "node",
+                        user,
+                        peer,
+                        result.is_ok(),
+                        result.as_ref().err().map(Error::error_code),
+                    );
+                    (result, true)
                 } else {
-                    Err(Error::new(ErrorCode::AccessDenied, "Invalid node secret"))
+                    let result = users.authenticate(user, password);
+                    crate::audit::authentication(
+                        "native",
+                        user,
+                        peer,
+                        result.is_ok(),
+                        result.as_ref().err().map(Error::error_code),
+                    );
+                    (result, false)
                 };
-                crate::audit::authentication(
-                    "node",
-                    user,
-                    peer,
-                    result.is_ok(),
-                    result.as_ref().err().map(Error::error_code),
-                );
-                (result, true)
-            } else {
-                let result = users.authenticate(user, password);
-                crate::audit::authentication(
-                    "native",
-                    user,
-                    peer,
-                    result.is_ok(),
-                    result.as_ref().err().map(Error::error_code),
-                );
-                (result, false)
-            };
             match authentication {
                 Err(error) => error,
-                Ok(()) => match Connection::open_with_context(&context) {
-                    Ok(mut db) => {
-                        if !authenticated_as_node {
-                            let access: Arc<dyn coordinator::SelectAccess> = users.clone();
-                            db.set_select_access(access);
-                        }
-                        let current = if current.is_empty() {
-                            "default"
-                        } else {
-                            current
-                        };
-                        if let Err(error) = db.execute(&format!(
-                            "USE {}",
-                            coordinator_sql::quote_identifier(current)
-                        )) {
-                            write_frame_with_limit(
-                                stream,
-                                &refuse(peer, &error, max_message_size),
-                                max_message_size,
-                            )?;
-                            return Ok(None);
-                        }
-                        write_frame_with_limit(
-                            stream,
-                            &hello_response(VERSION, current, max_message_size as u32),
-                            max_message_size,
-                        )?;
-                        let connection = addresses.and_then(|(peer_address, local_address)| {
-                            connections.register(
-                                peer_address,
-                                local_address,
-                                client_name,
-                                client_version,
-                                user,
-                                connected_time,
+                Ok(()) => {
+                    if (is_metastore || is_replication)
+                        && !authenticated_as_node
+                        && !users.is_empty()
+                        && !users.statement_allowed(user, Privilege::System, "system", "*")
+                    {
+                        Error::new(
+                            ErrorCode::AccessDenied,
+                            "Inter-node metastore/replication session requires node secret or SYSTEM privilege",
+                        )
+                    } else if is_metastore {
+                        if let Some(host) = metastore {
+                            match tokio::time::timeout(
+                                HELLO_TIMEOUT,
+                                write_frame_with_limit_async(
+                                    stream,
+                                    &hello_response(VERSION, "default", max_message_size as u32),
+                                    max_message_size,
+                                ),
                             )
-                        });
-                        let process_client = addresses
-                            .map(|(peer_address, local_address)| {
-                                client_info(
-                                    peer_address,
-                                    local_address,
-                                    client_name,
-                                    client_version,
-                                    user,
-                                    ClientMetadata {
-                                        os_user,
-                                        client_hostname,
-                                        client_agent,
-                                        client_revision,
-                                    },
-                                )
+                            .await
+                            {
+                                Ok(res) => res?,
+                                Err(_) => {
+                                    return Err(Error::new(
+                                        ErrorCode::TimeoutExceeded,
+                                        "metastore HELLO reply write timed out",
+                                    ));
+                                }
+                            }
+                            return Ok(Some(GreetOutcome::Metastore(host)));
+                        }
+                        Error::new(
+                            ErrorCode::UnsupportedFeature,
+                            "embedded Raft metastore is not enabled on this server",
+                        )
+                    } else if !has_connection_permit && !authenticated_as_node {
+                        Error::new(
+                            ErrorCode::TooManyConnections,
+                            format!(
+                                "Too many simultaneous connections. Maximum: {connection_limit}"
+                            ),
+                        )
+                    } else {
+                        let current = if current.is_empty() {
+                            "default".to_owned()
+                        } else {
+                            current.to_owned()
+                        };
+                        let open_ctx = Arc::clone(&context);
+                        let open_users = Arc::clone(&users);
+                        let open_db_path = Arc::clone(&database);
+                        let current_for_open = current.clone();
+                        let opened =
+                            tokio::task::spawn_blocking(move || -> Result<Connection, Error> {
+                                let mut db =
+                                    Connection::open_with_context(&open_ctx).map_err(|error| {
+                                        error.with_context(format!(
+                                            "cannot open {}",
+                                            open_db_path.display()
+                                        ))
+                                    })?;
+                                if !authenticated_as_node {
+                                    let access: Arc<dyn coordinator::SelectAccess> = open_users;
+                                    db.set_select_access(access);
+                                }
+                                db.execute(&format!(
+                                    "USE {}",
+                                    coordinator_sql::quote_identifier(&current_for_open)
+                                ))?;
+                                Ok(db)
                             })
-                            .unwrap_or_default();
-                        return Ok(Some(ClientSession {
-                            db,
-                            context,
-                            nodes,
-                            replication,
-                            self_node_id,
-                            local_only: local_only || is_replication,
-                            is_replication,
-                            repl_session: ReplicationSessionState::default(),
-                            connection,
-                            process_client,
-                            user: user.to_owned(),
-                            playground,
-                            browser: client_name == "CoordinatorDB Playground",
-                            disconnect: stream.socket()?,
-                            error_query: None,
-                            wrote_history: false,
-                        }));
+                            .await
+                            .unwrap_or_else(|_| Err(Error::internal("session open task failed")));
+                        match opened {
+                            Ok(db) => {
+                                write_frame_with_limit_async(
+                                    stream,
+                                    &hello_response(VERSION, &current, max_message_size as u32),
+                                    max_message_size,
+                                )
+                                .await?;
+                                let connection =
+                                    addresses.and_then(|(peer_address, local_address)| {
+                                        connections.register(
+                                            peer_address,
+                                            local_address,
+                                            client_name,
+                                            client_version,
+                                            user,
+                                            connected_time,
+                                        )
+                                    });
+                                let process_client = addresses
+                                    .map(|(peer_address, local_address)| {
+                                        client_info(
+                                            peer_address,
+                                            local_address,
+                                            client_name,
+                                            client_version,
+                                            user,
+                                            ClientMetadata {
+                                                os_user,
+                                                client_hostname,
+                                                client_agent,
+                                                client_revision,
+                                            },
+                                        )
+                                    })
+                                    .unwrap_or_default();
+                                return Ok(Some(GreetOutcome::Sql(Box::new(ClientSession {
+                                    db,
+                                    context,
+                                    nodes,
+                                    dtx_hub,
+                                    replication,
+                                    self_node_id,
+                                    local_only: local_only || is_replication,
+                                    is_replication,
+                                    repl_session: ReplicationSessionState::default(),
+                                    connection,
+                                    process_client,
+                                    user: user.to_owned(),
+                                    playground,
+                                    wrote_history: false,
+                                }))));
+                            }
+                            Err(error) => error,
+                        }
                     }
-                    Err(error) => error.with_context(format!("cannot open {}", database.display())),
-                },
+                }
             }
         }
         Ok(Request::Hello { protocol, .. }) => Error::new(
@@ -1005,323 +1251,82 @@ fn greet(
         Ok(_) => Error::new(ErrorCode::ProtocolError, "expected a hello request"),
         Err(error) => error,
     };
-    write_frame_with_limit(
+    write_frame_with_limit_async(
         stream,
         &refuse(peer, &refusal, max_message_size),
         max_message_size,
-    )?;
+    )
+    .await?;
     Ok(None)
 }
 
+/** Transition returned by [`dispatch_native_request`] to the connection state machine. */
+enum DispatchOutcome {
+    /** Return to `NativeConnState::Idle` and await the next request frame. */
+    Continue(Box<ClientSession>),
+    /** Transition to `NativeConnState::Closing` to clean up `client` and exit. */
+    Close {
+        client: Option<Box<ClientSession>>,
+        result: CliResult<()>,
+    },
+}
+
 /**
- * The request loop of `session`, handling SQL and completion on the client's own
- * connection. The engine controls statement snapshots and table/catalog locking;
- * logging, encoding and socket I/O need no shared server lock.
- *
- * A failed request gets an error response, which is also logged, and the session
- * goes on: the engine's error or `RESPONSE_TOO_LARGE` for a query (see
- * [`run_query`]), and `PROTOCOL_ERROR` for a malformed request or a second hello
- * (`the session has already started`; see [`refuse`]).
- *
- * # Errors
- *
- * Socket errors and invalid frames from [`read_frame`] / [`write_frame`].
+ * Dispatch one decoded native protocol frame from `Idle`:
+ * - lightweight control RPCs (`NodeStatus`, `ShufflePrepare/Push/Eof/Abort`) bypass the
+ *   SQL [`QueryWorkerPool`];
+ * - streaming reads (`QueryStream`, `DagStageStream`) pump encoded frames through a bounded
+ *   async channel with backpressure and reactive disconnect cancellation;
+ * - streaming `INSERT` feeds incoming data frames through a bounded async channel;
+ * - standard SQL / completion / history / replication requests execute on the shared
+ *   [`QueryWorkerPool`] while `tokio::select!` monitors the TCP socket for disconnect.
  */
-fn serve_requests(
-    stream: &mut crate::tls::ServerStream,
+async fn dispatch_native_request(
+    stream: &mut AsyncServerStream,
     peer: &str,
-    client: &mut ClientSession,
+    mut client: Box<ClientSession>,
+    request: Vec<u8>,
+    workers: &Arc<QueryWorkerPool>,
     max_message_size: usize,
-    admission: Admission,
-) -> io::Result<()> {
-    while let Some(request) = read_frame_with_limit(stream, max_message_size)? {
-        let payload = match decode_request(&request) {
-            Ok(Request::Query(sql)) => match admission.queries.acquire() {
-                Some(permit) => run_query(peer, client, sql, &[], max_message_size, &permit),
-                None => refuse(
-                    peer,
-                    &Error::new(
-                        ErrorCode::TooManyQueries,
-                        format!(
-                            "Too many simultaneous queries. Maximum: {}",
-                            admission.queries.limit
-                        ),
-                    ),
-                    max_message_size,
-                ),
-            },
-            Ok(Request::QueryWithSettings { sql, settings }) => match admission.queries.acquire() {
-                Some(permit) => run_query(peer, client, sql, &settings, max_message_size, &permit),
-                None => refuse(
-                    peer,
-                    &Error::new(
-                        ErrorCode::TooManyQueries,
-                        format!(
-                            "Too many simultaneous queries. Maximum: {}",
-                            admission.queries.limit
-                        ),
-                    ),
-                    max_message_size,
-                ),
-            },
-            Ok(Request::QueryParams {
-                sql,
-                params,
-                settings,
-            }) => match admission.queries.acquire() {
-                Some(permit) => run_query_params(
-                    peer,
-                    client,
-                    sql,
-                    &params,
-                    &settings,
-                    max_message_size,
-                    &permit,
-                ),
-                None => refuse(
-                    peer,
-                    &Error::new(
-                        ErrorCode::TooManyQueries,
-                        format!(
-                            "Too many simultaneous queries. Maximum: {}",
-                            admission.queries.limit
-                        ),
-                    ),
-                    max_message_size,
-                ),
-            },
-            Ok(Request::Prepare {
-                name,
-                param_types,
-                sql,
-            }) => match admission.queries.acquire() {
-                Some(_permit) => {
-                    let id = QueryId::random();
-                    let started = Instant::now();
-                    let parsed_types: coordinator::Result<Vec<coordinator::DataType>> = param_types
-                        .iter()
-                        .map(|ty| coordinator::DataType::from_name(ty))
-                        .collect();
-                    let outcome =
-                        parsed_types.and_then(|types| client.db.prepare_typed(name, &types, sql));
-                    let elapsed = started.elapsed();
-                    crate::audit::query(
-                        "native",
-                        &client.user,
-                        peer,
-                        id,
-                        "Prepare",
-                        outcome.is_ok(),
-                        outcome.as_ref().err().map(Error::error_code),
-                        elapsed,
-                    );
-                    match outcome {
-                        Ok(()) => ok_empty_response(),
-                        Err(error) => refuse(peer, &error, max_message_size),
-                    }
-                }
-                None => refuse(
-                    peer,
-                    &Error::new(
-                        ErrorCode::TooManyQueries,
-                        format!(
-                            "Too many simultaneous queries. Maximum: {}",
-                            admission.queries.limit
-                        ),
-                    ),
-                    max_message_size,
-                ),
-            },
-            Ok(Request::Execute { name, params }) => match admission.queries.acquire() {
-                Some(permit) => {
-                    run_execute_prepared(peer, client, name, &params, max_message_size, &permit)
-                }
-                None => refuse(
-                    peer,
-                    &Error::new(
-                        ErrorCode::TooManyQueries,
-                        format!(
-                            "Too many simultaneous queries. Maximum: {}",
-                            admission.queries.limit
-                        ),
-                    ),
-                    max_message_size,
-                ),
-            },
-            Ok(Request::Deallocate { name }) => match admission.queries.acquire() {
-                Some(_permit) => {
-                    let id = QueryId::random();
-                    let started = Instant::now();
-                    let outcome = match name {
-                        Some(name) => client.db.deallocate(name),
-                        None => client.db.deallocate_all(),
-                    };
-                    let elapsed = started.elapsed();
-                    crate::audit::query(
-                        "native",
-                        &client.user,
-                        peer,
-                        id,
-                        "Deallocate",
-                        outcome.is_ok(),
-                        outcome.as_ref().err().map(Error::error_code),
-                        elapsed,
-                    );
-                    match outcome {
-                        Ok(()) => ok_empty_response(),
-                        Err(error) => refuse(peer, &error, max_message_size),
-                    }
-                }
-                None => refuse(
-                    peer,
-                    &Error::new(
-                        ErrorCode::TooManyQueries,
-                        format!(
-                            "Too many simultaneous queries. Maximum: {}",
-                            admission.queries.limit
-                        ),
-                    ),
-                    max_message_size,
-                ),
-            },
-            Ok(Request::QueryStream(sql)) => match admission.queries.acquire() {
-                Some(permit) => {
-                    run_query_stream(stream, peer, client, sql, &[], max_message_size, &permit)?
-                }
-                None => refuse(
-                    peer,
-                    &Error::new(
-                        ErrorCode::TooManyQueries,
-                        format!(
-                            "Too many simultaneous queries. Maximum: {}",
-                            admission.queries.limit
-                        ),
-                    ),
-                    max_message_size,
-                ),
-            },
-            Ok(Request::QueryStreamWithSettings { sql, settings }) => {
-                match admission.queries.acquire() {
-                    Some(permit) => run_query_stream(
-                        stream,
-                        peer,
-                        client,
-                        sql,
-                        &settings,
-                        max_message_size,
-                        &permit,
-                    )?,
-                    None => refuse(
-                        peer,
-                        &Error::new(
-                            ErrorCode::TooManyQueries,
-                            format!(
-                                "Too many simultaneous queries. Maximum: {}",
-                                admission.queries.limit
-                            ),
-                        ),
-                        max_message_size,
-                    ),
-                }
-            }
-            Ok(Request::Insert {
-                prefix,
-                format,
-                settings,
-            }) => match admission.queries.acquire() {
-                Some(permit) => run_insert(
-                    stream,
-                    client,
-                    peer,
-                    prefix,
-                    format,
-                    &settings,
-                    max_message_size,
-                    permit,
-                )?,
-                None => {
-                    drain_insert(stream, max_message_size)?;
-                    refuse(
-                        peer,
-                        &Error::new(
-                            ErrorCode::TooManyQueries,
-                            format!(
-                                "Too many simultaneous queries. Maximum: {}",
-                                admission.queries.limit
-                            ),
-                        ),
-                        max_message_size,
-                    )
-                }
-            },
-            Ok(Request::Import(upload)) => match admission.queries.acquire() {
-                Some(permit) => run_import(peer, client, upload, max_message_size, permit),
-                None => refuse(
-                    peer,
-                    &Error::new(
-                        ErrorCode::TooManyQueries,
-                        format!(
-                            "Too many simultaneous queries. Maximum: {}",
-                            admission.queries.limit
-                        ),
-                    ),
-                    max_message_size,
-                ),
-            },
-            Ok(Request::InsertData(_) | Request::InsertEnd) => refuse(
-                peer,
-                &Error::new(ErrorCode::ProtocolError, "insert data without INSERT"),
-                max_message_size,
-            ),
-            Ok(Request::Complete { text, cursor }) => {
-                let completion = if client.db.is_tx_aborted() {
-                    crate::complete::Completion {
-                        start: cursor,
-                        candidates: Vec::new(),
-                    }
-                } else {
-                    complete(&mut client.db, text, cursor)
-                };
-                completion_response_with_limit(
-                    completion.start,
-                    &completion.candidates,
-                    max_message_size,
-                )
-            }
-            Ok(Request::HistoryLoad { limit }) => {
-                match client.db.load_client_history(&client.user, limit) {
-                    Ok(entries) => history_response_with_limit(&entries, max_message_size),
-                    Err(error) => refuse(peer, &error, max_message_size),
-                }
-            }
-            Ok(Request::HistoryAppend(entries)) => {
-                if entries.is_empty() {
-                    let flushed = if client.wrote_history {
-                        client.wrote_history = false;
-                        client.db.flush_system_logs()
-                    } else {
-                        Ok(())
-                    };
-                    match flushed {
-                        Ok(()) => history_append_response(),
-                        Err(error) => refuse(peer, &error, max_message_size),
-                    }
-                } else {
-                    match client
-                        .db
-                        .append_client_history(&client.user, &entries, unix_seconds())
-                    {
-                        Ok(added) => {
-                            if added > 0 {
-                                client.wrote_history = true;
-                            }
-                            history_append_response()
-                        }
-                        Err(error) => refuse(peer, &error, max_message_size),
-                    }
-                }
-            }
-            Ok(Request::NodeStatus) => match client.context.disk_space() {
+    admission: &Admission,
+) -> DispatchOutcome {
+    // Peek lightweight control and streaming request kinds before touching the worker pool.
+    enum RouteKind {
+        FastResponse(Vec<u8>),
+        FastShufflePush {
+            exchange_id: u128,
+            input_idx: u16,
+            wire_bytes: Vec<u8>,
+        },
+        StreamQuery {
+            sql: String,
+            settings: Vec<coordinator_sql::Setting>,
+        },
+        StreamTxQuery {
+            gtx_id: u128,
+            current_db: String,
+            sql: String,
+            settings: Vec<coordinator_sql::Setting>,
+        },
+        StreamDagStage(Box<coordinator_cluster::DagStageStreamRequest>),
+        StreamInsert {
+            prefix: String,
+            format: String,
+            settings: Vec<coordinator_sql::Setting>,
+        },
+        StreamTxInsert {
+            gtx_id: u128,
+            current_db: String,
+            prefix: String,
+            format: String,
+            settings: Vec<coordinator_sql::Setting>,
+        },
+        WorkerRequest,
+    }
+
+    let route = match decode_request(&request) {
+        Ok(Request::NodeStatus) => {
+            let payload = match client.context.disk_space() {
                 Ok(space) => {
                     let (free_bytes, total_bytes) =
                         space.map_or((0, 0), |space| (space.free, space.total));
@@ -1349,93 +1354,1463 @@ fn serve_requests(
                     })
                 }
                 Err(error) => refuse(peer, &error, max_message_size),
-            },
-            Ok(
-                req @ (Request::ReplHandshake { .. }
-                | Request::ReplEntry { .. }
-                | Request::ReplChunk { .. }
-                | Request::ReplCommit { .. }
-                | Request::ReplBootstrapBegin { .. }
-                | Request::ReplBootstrapFile { .. }
-                | Request::ReplBootstrapEnd { .. }),
-            ) => {
-                if !client.is_replication {
-                    refuse(
-                        peer,
-                        &Error::new(
-                            ErrorCode::AccessDenied,
-                            "replication commands require HELLO_FLAG_REPLICATION",
-                        ),
-                        max_message_size,
-                    )
-                } else if let Some(repl) = &client.replication {
-                    match repl.handle_request(&mut client.repl_session, req) {
-                        Ok(resp) => resp,
-                        Err(error) => refuse(peer, &error, max_message_size),
-                    }
-                } else {
-                    refuse(
-                        peer,
-                        &Error::new(
-                            ErrorCode::ReadOnly,
-                            "replication is not configured on this server",
-                        ),
-                        max_message_size,
-                    )
+            };
+            RouteKind::FastResponse(payload)
+        }
+        Ok(Request::ShufflePrepare(req)) => {
+            let payload = if !client.local_only {
+                refuse(
+                    peer,
+                    &Error::new(
+                        ErrorCode::AccessDenied,
+                        "shuffle RPC requires an authenticated inter-node session",
+                    ),
+                    max_message_size,
+                )
+            } else if let Some(nodes) = client.nodes.as_ref() {
+                match nodes.exchange_hub().prepare(
+                    req.exchange_id,
+                    &req.inputs,
+                    req.buffer_bytes,
+                    Duration::from_millis(req.timeout_ms),
+                ) {
+                    Ok(()) => ok_empty_response(),
+                    Err(error) => refuse(peer, &error, max_message_size),
+                }
+            } else {
+                refuse(
+                    peer,
+                    &Error::new(
+                        ErrorCode::ConfigurationError,
+                        "cluster mode is not enabled on this server",
+                    ),
+                    max_message_size,
+                )
+            };
+            RouteKind::FastResponse(payload)
+        }
+        Ok(Request::ShufflePush {
+            exchange_id,
+            input_idx,
+            wire_bytes,
+        }) => {
+            if !client.local_only {
+                RouteKind::FastResponse(refuse(
+                    peer,
+                    &Error::new(
+                        ErrorCode::AccessDenied,
+                        "shuffle RPC requires an authenticated inter-node session",
+                    ),
+                    max_message_size,
+                ))
+            } else if client.nodes.is_none() {
+                RouteKind::FastResponse(refuse(
+                    peer,
+                    &Error::new(
+                        ErrorCode::ConfigurationError,
+                        "cluster mode is not enabled on this server",
+                    ),
+                    max_message_size,
+                ))
+            } else {
+                RouteKind::FastShufflePush {
+                    exchange_id,
+                    input_idx,
+                    wire_bytes: wire_bytes.to_vec(),
                 }
             }
-            Ok(Request::Hello { .. }) => refuse(
-                peer,
-                &Error::new(ErrorCode::ProtocolError, "the session has already started"),
-                max_message_size,
+        }
+        Ok(Request::ShuffleEof {
+            exchange_id,
+            input_idx,
+            sender_id,
+        }) => {
+            let payload = if !client.local_only {
+                refuse(
+                    peer,
+                    &Error::new(
+                        ErrorCode::AccessDenied,
+                        "shuffle RPC requires an authenticated inter-node session",
+                    ),
+                    max_message_size,
+                )
+            } else if let Some(nodes) = client.nodes.as_ref() {
+                match nodes
+                    .exchange_hub()
+                    .mark_eof(exchange_id, input_idx, sender_id)
+                {
+                    Ok(()) => ok_empty_response(),
+                    Err(error) => refuse(peer, &error, max_message_size),
+                }
+            } else {
+                refuse(
+                    peer,
+                    &Error::new(
+                        ErrorCode::ConfigurationError,
+                        "cluster mode is not enabled on this server",
+                    ),
+                    max_message_size,
+                )
+            };
+            RouteKind::FastResponse(payload)
+        }
+        Ok(Request::ShuffleAbort {
+            exchange_id,
+            reason,
+        }) => {
+            let payload = if !client.local_only {
+                refuse(
+                    peer,
+                    &Error::new(
+                        ErrorCode::AccessDenied,
+                        "shuffle RPC requires an authenticated inter-node session",
+                    ),
+                    max_message_size,
+                )
+            } else if let Some(nodes) = client.nodes.as_ref() {
+                nodes.exchange_hub().abort(
+                    exchange_id,
+                    Error::new(ErrorCode::QueryWasCancelled, reason.to_owned()),
+                );
+                ok_empty_response()
+            } else {
+                ok_empty_response()
+            };
+            RouteKind::FastResponse(payload)
+        }
+        Ok(Request::MetastoreRpc { .. }) => RouteKind::FastResponse(refuse(
+            peer,
+            &Error::new(
+                ErrorCode::ProtocolError,
+                "metastore RPC requires a HELLO_FLAG_METASTORE session",
             ),
-            Err(error) => refuse(peer, &error, max_message_size),
-        };
-        write_frame_with_limit(stream, &payload, max_message_size)?;
-        client.db.finish_query();
-        client.error_query = None;
+            max_message_size,
+        )),
+        Ok(Request::QueryStream(sql)) => RouteKind::StreamQuery {
+            sql: sql.to_owned(),
+            settings: Vec::new(),
+        },
+        Ok(Request::QueryStreamWithSettings { sql, settings }) => RouteKind::StreamQuery {
+            sql: sql.to_owned(),
+            settings,
+        },
+        Ok(Request::TxQueryStream {
+            gtx_id,
+            current_db,
+            sql,
+            settings,
+        }) => RouteKind::StreamTxQuery {
+            gtx_id,
+            current_db: current_db.to_owned(),
+            sql: sql.to_owned(),
+            settings,
+        },
+        Ok(Request::DagStageStream(req)) => RouteKind::StreamDagStage(Box::new(req)),
+        Ok(Request::Insert {
+            prefix,
+            format,
+            settings,
+        }) => RouteKind::StreamInsert {
+            prefix: prefix.to_owned(),
+            format: format.to_owned(),
+            settings,
+        },
+        Ok(Request::TxInsert {
+            gtx_id,
+            current_db,
+            prefix,
+            format,
+            settings,
+        }) => RouteKind::StreamTxInsert {
+            gtx_id,
+            current_db: current_db.to_owned(),
+            prefix: prefix.to_owned(),
+            format: format.to_owned(),
+            settings,
+        },
+        _ => RouteKind::WorkerRequest,
+    };
+
+    match route {
+        RouteKind::FastResponse(payload) => {
+            if let Err(err) = write_frame_with_limit_async(stream, &payload, max_message_size).await
+            {
+                return DispatchOutcome::Close {
+                    client: Some(client),
+                    result: Err(err.into()),
+                };
+            }
+            DispatchOutcome::Continue(client)
+        }
+        RouteKind::FastShufflePush {
+            exchange_id,
+            input_idx,
+            wire_bytes,
+        } => {
+            let nodes = client.nodes.clone().expect("checked above");
+            let push_res = tokio::task::spawn_blocking(move || {
+                nodes
+                    .exchange_hub()
+                    .push_wire(exchange_id, input_idx, wire_bytes)
+            })
+            .await
+            .unwrap_or_else(|_| Err(Error::internal("shuffle push worker panicked")));
+            let payload = match push_res {
+                Ok(()) => ok_empty_response(),
+                Err(error) => refuse(peer, &error, max_message_size),
+            };
+            if let Err(err) = write_frame_with_limit_async(stream, &payload, max_message_size).await
+            {
+                return DispatchOutcome::Close {
+                    client: Some(client),
+                    result: Err(err.into()),
+                };
+            }
+            DispatchOutcome::Continue(client)
+        }
+        RouteKind::StreamQuery { sql, settings } => {
+            let Some(permit) = admission.queries.acquire() else {
+                let payload = refuse(
+                    peer,
+                    &Error::new(
+                        ErrorCode::TooManyQueries,
+                        format!(
+                            "Too many simultaneous queries. Maximum: {}",
+                            admission.queries.limit
+                        ),
+                    ),
+                    max_message_size,
+                );
+                if let Err(err) =
+                    write_frame_with_limit_async(stream, &payload, max_message_size).await
+                {
+                    return DispatchOutcome::Close {
+                        client: Some(client),
+                        result: Err(err.into()),
+                    };
+                }
+                return DispatchOutcome::Continue(client);
+            };
+            let (out_tx, mut out_rx) = async_mpsc::channel::<Vec<u8>>(STREAM_OUT_FRAMES);
+            let (done_tx, done_rx) = oneshot::channel::<(Box<ClientSession>, io::Result<()>)>();
+            let cancellation = QueryCancellation::default();
+            let cancel_worker = cancellation.clone();
+            let peer_owned = peer.to_owned();
+            let is_internal = client.local_only || client.is_replication;
+            let spawn_res = if is_internal {
+                workers.spawn_internal_stateful(move || {
+                    let res = run_query_stream(
+                        &out_tx,
+                        &peer_owned,
+                        &mut client,
+                        &sql,
+                        &settings,
+                        max_message_size,
+                        &permit,
+                        cancel_worker,
+                    );
+                    client.db.finish_query();
+                    let _ = done_tx.send((client, res));
+                })
+            } else {
+                workers.spawn_stateful(move || {
+                    let res = run_query_stream(
+                        &out_tx,
+                        &peer_owned,
+                        &mut client,
+                        &sql,
+                        &settings,
+                        max_message_size,
+                        &permit,
+                        cancel_worker,
+                    );
+                    client.db.finish_query();
+                    let _ = done_tx.send((client, res));
+                })
+            };
+            if let Err(err) = spawn_res {
+                return DispatchOutcome::Close {
+                    client: None,
+                    result: Err(err),
+                };
+            }
+            let mut write_err: Option<io::Error> = None;
+            let mut disconnected = false;
+            loop {
+                tokio::select! {
+                    frame = out_rx.recv() => match frame {
+                        Some(frame) => {
+                            if let Err(err) =
+                                write_frame_with_limit_async(stream, &frame, max_message_size).await
+                            {
+                                cancellation.cancel();
+                                write_err = Some(err);
+                                break;
+                            }
+                        }
+                        None => break,
+                    },
+                    _ = stream.wait_disconnect() => {
+                        cancellation.cancel();
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+            drop(out_rx);
+            match done_rx.await {
+                Ok((client, worker_res)) => {
+                    if disconnected {
+                        return DispatchOutcome::Close {
+                            client: Some(client),
+                            result: Ok(()),
+                        };
+                    }
+                    if let Some(err) = write_err {
+                        return DispatchOutcome::Close {
+                            client: Some(client),
+                            result: Err(err.into()),
+                        };
+                    }
+                    if let Err(err) = worker_res {
+                        return DispatchOutcome::Close {
+                            client: Some(client),
+                            result: Err(err.into()),
+                        };
+                    }
+                    DispatchOutcome::Continue(client)
+                }
+                Err(_) => DispatchOutcome::Close {
+                    client: None,
+                    result: Err(Error::internal("stream query worker stopped")),
+                },
+            }
+        }
+        RouteKind::StreamTxQuery {
+            gtx_id,
+            current_db,
+            sql,
+            settings,
+        } => {
+            if !client.local_only {
+                let payload = refuse(
+                    peer,
+                    &Error::new(
+                        ErrorCode::AccessDenied,
+                        "distributed transaction RPC requires an authenticated inter-node session",
+                    ),
+                    max_message_size,
+                );
+                if let Err(err) =
+                    write_frame_with_limit_async(stream, &payload, max_message_size).await
+                {
+                    return DispatchOutcome::Close {
+                        client: Some(client),
+                        result: Err(err.into()),
+                    };
+                }
+                return DispatchOutcome::Continue(client);
+            }
+            let Some(permit) = admission.queries.acquire() else {
+                let payload = refuse(
+                    peer,
+                    &Error::new(
+                        ErrorCode::TooManyQueries,
+                        format!(
+                            "Too many simultaneous queries. Maximum: {}",
+                            admission.queries.limit
+                        ),
+                    ),
+                    max_message_size,
+                );
+                if let Err(err) =
+                    write_frame_with_limit_async(stream, &payload, max_message_size).await
+                {
+                    return DispatchOutcome::Close {
+                        client: Some(client),
+                        result: Err(err.into()),
+                    };
+                }
+                return DispatchOutcome::Continue(client);
+            };
+            let (out_tx, mut out_rx) = async_mpsc::channel::<Vec<u8>>(STREAM_OUT_FRAMES);
+            let (done_tx, done_rx) = oneshot::channel::<(Box<ClientSession>, io::Result<()>)>();
+            let cancellation = QueryCancellation::default();
+            let cancel_worker = cancellation.clone();
+            let peer_owned = peer.to_owned();
+            if let Err(err) = workers.spawn_internal_stateful(move || {
+                let res = run_tx_query_stream(
+                    &out_tx,
+                    &peer_owned,
+                    &mut client,
+                    gtx_id,
+                    &current_db,
+                    &sql,
+                    &settings,
+                    max_message_size,
+                    &permit,
+                    cancel_worker,
+                );
+                let _ = done_tx.send((client, res));
+            }) {
+                return DispatchOutcome::Close {
+                    client: None,
+                    result: Err(err),
+                };
+            }
+            let mut write_err: Option<io::Error> = None;
+            let mut disconnected = false;
+            loop {
+                tokio::select! {
+                    frame = out_rx.recv() => match frame {
+                        Some(frame) => {
+                            if let Err(err) =
+                                write_frame_with_limit_async(stream, &frame, max_message_size).await
+                            {
+                                cancellation.cancel();
+                                write_err = Some(err);
+                                break;
+                            }
+                        }
+                        None => break,
+                    },
+                    _ = stream.wait_disconnect() => {
+                        cancellation.cancel();
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+            drop(out_rx);
+            match done_rx.await {
+                Ok((client, worker_res)) => {
+                    if disconnected {
+                        return DispatchOutcome::Close {
+                            client: Some(client),
+                            result: Ok(()),
+                        };
+                    }
+                    if let Some(err) = write_err {
+                        return DispatchOutcome::Close {
+                            client: Some(client),
+                            result: Err(err.into()),
+                        };
+                    }
+                    if let Err(err) = worker_res {
+                        return DispatchOutcome::Close {
+                            client: Some(client),
+                            result: Err(err.into()),
+                        };
+                    }
+                    DispatchOutcome::Continue(client)
+                }
+                Err(_) => DispatchOutcome::Close {
+                    client: None,
+                    result: Err(Error::internal("tx query stream worker stopped")),
+                },
+            }
+        }
+        RouteKind::StreamDagStage(req) => {
+            if !client.local_only {
+                let payload = refuse(
+                    peer,
+                    &Error::new(
+                        ErrorCode::AccessDenied,
+                        "shuffle RPC requires an authenticated inter-node session",
+                    ),
+                    max_message_size,
+                );
+                if let Err(err) =
+                    write_frame_with_limit_async(stream, &payload, max_message_size).await
+                {
+                    return DispatchOutcome::Close {
+                        client: Some(client),
+                        result: Err(err.into()),
+                    };
+                }
+                return DispatchOutcome::Continue(client);
+            }
+            let Some(permit) = admission.queries.acquire() else {
+                let payload = refuse(
+                    peer,
+                    &Error::new(
+                        ErrorCode::TooManyQueries,
+                        format!(
+                            "Too many simultaneous queries. Maximum: {}",
+                            admission.queries.limit
+                        ),
+                    ),
+                    max_message_size,
+                );
+                if let Err(err) =
+                    write_frame_with_limit_async(stream, &payload, max_message_size).await
+                {
+                    return DispatchOutcome::Close {
+                        client: Some(client),
+                        result: Err(err.into()),
+                    };
+                }
+                return DispatchOutcome::Continue(client);
+            };
+            let (out_tx, mut out_rx) = async_mpsc::channel::<Vec<u8>>(STREAM_OUT_FRAMES);
+            let (done_tx, done_rx) = oneshot::channel::<(Box<ClientSession>, io::Result<()>)>();
+            let cancellation = QueryCancellation::default();
+            let cancel_worker = cancellation.clone();
+            let peer_owned = peer.to_owned();
+            if let Err(err) = workers.spawn_internal_stateful(move || {
+                let res = run_shuffle_stage(
+                    &out_tx,
+                    &peer_owned,
+                    &mut client,
+                    &req,
+                    max_message_size,
+                    &permit,
+                    cancel_worker,
+                );
+                client.db.finish_query();
+                let _ = done_tx.send((client, res));
+            }) {
+                return DispatchOutcome::Close {
+                    client: None,
+                    result: Err(err),
+                };
+            }
+            let mut write_err: Option<io::Error> = None;
+            let mut disconnected = false;
+            loop {
+                tokio::select! {
+                    frame = out_rx.recv() => match frame {
+                        Some(frame) => {
+                            if let Err(err) =
+                                write_frame_with_limit_async(stream, &frame, max_message_size).await
+                            {
+                                cancellation.cancel();
+                                write_err = Some(err);
+                                break;
+                            }
+                        }
+                        None => break,
+                    },
+                    _ = stream.wait_disconnect() => {
+                        cancellation.cancel();
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+            drop(out_rx);
+            match done_rx.await {
+                Ok((client, worker_res)) => {
+                    if disconnected {
+                        return DispatchOutcome::Close {
+                            client: Some(client),
+                            result: Ok(()),
+                        };
+                    }
+                    if let Some(err) = write_err {
+                        return DispatchOutcome::Close {
+                            client: Some(client),
+                            result: Err(err.into()),
+                        };
+                    }
+                    if let Err(err) = worker_res {
+                        return DispatchOutcome::Close {
+                            client: Some(client),
+                            result: Err(err.into()),
+                        };
+                    }
+                    DispatchOutcome::Continue(client)
+                }
+                Err(_) => DispatchOutcome::Close {
+                    client: None,
+                    result: Err(Error::internal("shuffle stage worker stopped")),
+                },
+            }
+        }
+        RouteKind::StreamInsert {
+            prefix,
+            format,
+            settings,
+        } => {
+            let Some(permit) = admission.queries.acquire() else {
+                if let Err(err) = drain_insert_async(stream, max_message_size).await {
+                    return DispatchOutcome::Close {
+                        client: Some(client),
+                        result: Err(err.into()),
+                    };
+                }
+                let payload = refuse(
+                    peer,
+                    &Error::new(
+                        ErrorCode::TooManyQueries,
+                        format!(
+                            "Too many simultaneous queries. Maximum: {}",
+                            admission.queries.limit
+                        ),
+                    ),
+                    max_message_size,
+                );
+                if let Err(err) =
+                    write_frame_with_limit_async(stream, &payload, max_message_size).await
+                {
+                    return DispatchOutcome::Close {
+                        client: Some(client),
+                        result: Err(err.into()),
+                    };
+                }
+                return DispatchOutcome::Continue(client);
+            };
+            let (in_tx, mut in_rx) = async_mpsc::channel::<Vec<u8>>(STREAM_IN_FRAMES);
+            let (done_tx, done_rx) =
+                oneshot::channel::<(Box<ClientSession>, io::Result<Vec<u8>>)>();
+            let cancellation = QueryCancellation::default();
+            let cancel_worker = cancellation.clone();
+            let peer_owned = peer.to_owned();
+            let is_internal = client.local_only || client.is_replication;
+            let spawn_res = if is_internal {
+                workers.spawn_internal_stateful(move || {
+                    let res = run_insert(
+                        &mut in_rx,
+                        &mut client,
+                        &peer_owned,
+                        &prefix,
+                        &format,
+                        &settings,
+                        max_message_size,
+                        permit,
+                        cancel_worker,
+                    );
+                    client.db.finish_query();
+                    let _ = done_tx.send((client, res));
+                })
+            } else {
+                workers.spawn_stateful(move || {
+                    let res = run_insert(
+                        &mut in_rx,
+                        &mut client,
+                        &peer_owned,
+                        &prefix,
+                        &format,
+                        &settings,
+                        max_message_size,
+                        permit,
+                        cancel_worker,
+                    );
+                    client.db.finish_query();
+                    let _ = done_tx.send((client, res));
+                })
+            };
+            if let Err(err) = spawn_res {
+                return DispatchOutcome::Close {
+                    client: None,
+                    result: Err(err),
+                };
+            }
+            let mut read_err: Option<io::Error> = None;
+            loop {
+                match read_frame_with_limit_async(stream, max_message_size).await {
+                    Ok(Some(frame)) => {
+                        let is_end = matches!(decode_request(&frame), Ok(Request::InsertEnd));
+                        if in_tx.send(frame).await.is_err() {
+                            // Worker finished early; still drain until InsertEnd if needed.
+                            if !is_end
+                                && let Err(err) = drain_insert_async(stream, max_message_size).await
+                            {
+                                read_err = Some(err);
+                            }
+                            break;
+                        }
+                        if is_end {
+                            break;
+                        }
+                    }
+                    Ok(None) => {
+                        cancellation.cancel();
+                        break;
+                    }
+                    Err(err) => {
+                        cancellation.cancel();
+                        read_err = Some(err);
+                        break;
+                    }
+                }
+            }
+            drop(in_tx);
+            match done_rx.await {
+                Ok((client, worker_res)) => {
+                    if let Some(err) = read_err {
+                        return DispatchOutcome::Close {
+                            client: Some(client),
+                            result: Err(err.into()),
+                        };
+                    }
+                    let payload = match worker_res {
+                        Ok(payload) => payload,
+                        Err(err) => {
+                            return DispatchOutcome::Close {
+                                client: Some(client),
+                                result: Err(err.into()),
+                            };
+                        }
+                    };
+                    if let Err(err) =
+                        write_frame_with_limit_async(stream, &payload, max_message_size).await
+                    {
+                        return DispatchOutcome::Close {
+                            client: Some(client),
+                            result: Err(err.into()),
+                        };
+                    }
+                    DispatchOutcome::Continue(client)
+                }
+                Err(_) => DispatchOutcome::Close {
+                    client: None,
+                    result: Err(Error::internal("insert worker stopped")),
+                },
+            }
+        }
+        RouteKind::StreamTxInsert {
+            gtx_id,
+            current_db,
+            prefix,
+            format,
+            settings,
+        } => {
+            if !client.local_only {
+                if let Err(err) = drain_insert_async(stream, max_message_size).await {
+                    return DispatchOutcome::Close {
+                        client: Some(client),
+                        result: Err(err.into()),
+                    };
+                }
+                let payload = refuse(
+                    peer,
+                    &Error::new(
+                        ErrorCode::AccessDenied,
+                        "distributed transaction RPC requires an authenticated inter-node session",
+                    ),
+                    max_message_size,
+                );
+                if let Err(err) =
+                    write_frame_with_limit_async(stream, &payload, max_message_size).await
+                {
+                    return DispatchOutcome::Close {
+                        client: Some(client),
+                        result: Err(err.into()),
+                    };
+                }
+                return DispatchOutcome::Continue(client);
+            }
+            let Some(permit) = admission.queries.acquire() else {
+                if let Err(err) = drain_insert_async(stream, max_message_size).await {
+                    return DispatchOutcome::Close {
+                        client: Some(client),
+                        result: Err(err.into()),
+                    };
+                }
+                let payload = refuse(
+                    peer,
+                    &Error::new(
+                        ErrorCode::TooManyQueries,
+                        format!(
+                            "Too many simultaneous queries. Maximum: {}",
+                            admission.queries.limit
+                        ),
+                    ),
+                    max_message_size,
+                );
+                if let Err(err) =
+                    write_frame_with_limit_async(stream, &payload, max_message_size).await
+                {
+                    return DispatchOutcome::Close {
+                        client: Some(client),
+                        result: Err(err.into()),
+                    };
+                }
+                return DispatchOutcome::Continue(client);
+            };
+            let (in_tx, mut in_rx) = async_mpsc::channel::<Vec<u8>>(STREAM_IN_FRAMES);
+            let (done_tx, done_rx) =
+                oneshot::channel::<(Box<ClientSession>, io::Result<Vec<u8>>)>();
+            let cancellation = QueryCancellation::default();
+            let cancel_worker = cancellation.clone();
+            let peer_owned = peer.to_owned();
+            if let Err(err) = workers.spawn_internal_stateful(move || {
+                let res = run_tx_insert(
+                    &mut in_rx,
+                    &mut client,
+                    &peer_owned,
+                    gtx_id,
+                    &current_db,
+                    &prefix,
+                    &format,
+                    &settings,
+                    max_message_size,
+                    permit,
+                    cancel_worker,
+                );
+                let _ = done_tx.send((client, res));
+            }) {
+                return DispatchOutcome::Close {
+                    client: None,
+                    result: Err(err),
+                };
+            }
+            let mut read_err: Option<io::Error> = None;
+            loop {
+                match read_frame_with_limit_async(stream, max_message_size).await {
+                    Ok(Some(frame)) => {
+                        let is_end = matches!(decode_request(&frame), Ok(Request::InsertEnd));
+                        if in_tx.send(frame).await.is_err() {
+                            if !is_end
+                                && let Err(err) = drain_insert_async(stream, max_message_size).await
+                            {
+                                read_err = Some(err);
+                            }
+                            break;
+                        }
+                        if is_end {
+                            break;
+                        }
+                    }
+                    Ok(None) => {
+                        cancellation.cancel();
+                        break;
+                    }
+                    Err(err) => {
+                        cancellation.cancel();
+                        read_err = Some(err);
+                        break;
+                    }
+                }
+            }
+            drop(in_tx);
+            match done_rx.await {
+                Ok((client, worker_res)) => {
+                    if let Some(err) = read_err {
+                        return DispatchOutcome::Close {
+                            client: Some(client),
+                            result: Err(err.into()),
+                        };
+                    }
+                    let payload = match worker_res {
+                        Ok(payload) => payload,
+                        Err(err) => {
+                            return DispatchOutcome::Close {
+                                client: Some(client),
+                                result: Err(err.into()),
+                            };
+                        }
+                    };
+                    if let Err(err) =
+                        write_frame_with_limit_async(stream, &payload, max_message_size).await
+                    {
+                        return DispatchOutcome::Close {
+                            client: Some(client),
+                            result: Err(err.into()),
+                        };
+                    }
+                    DispatchOutcome::Continue(client)
+                }
+                Err(_) => DispatchOutcome::Close {
+                    client: None,
+                    result: Err(Error::internal("tx insert worker stopped")),
+                },
+            }
+        }
+        RouteKind::WorkerRequest => {
+            let cancellation = QueryCancellation::default();
+            let cancel_worker = cancellation.clone();
+            let peer_owned = peer.to_owned();
+            let admission_owned = admission.clone();
+            let (done_tx, mut done_rx) = oneshot::channel::<(Box<ClientSession>, Vec<u8>)>();
+            let is_internal = client.local_only || client.is_replication;
+            let spawn_res = if is_internal {
+                workers.spawn_internal_stateful(move || {
+                    let payload = execute_worker_request(
+                        &peer_owned,
+                        &mut client,
+                        &request,
+                        max_message_size,
+                        &admission_owned,
+                        cancel_worker,
+                    );
+                    client.db.finish_query();
+                    let _ = done_tx.send((client, payload));
+                })
+            } else {
+                workers.spawn_stateful(move || {
+                    let payload = execute_worker_request(
+                        &peer_owned,
+                        &mut client,
+                        &request,
+                        max_message_size,
+                        &admission_owned,
+                        cancel_worker,
+                    );
+                    client.db.finish_query();
+                    let _ = done_tx.send((client, payload));
+                })
+            };
+            if let Err(err) = spawn_res {
+                return DispatchOutcome::Close {
+                    client: None,
+                    result: Err(err),
+                };
+            }
+            let (client, payload, disconnected) = tokio::select! {
+                res = &mut done_rx => match res {
+                    Ok((client, payload)) => (client, payload, false),
+                    Err(_) => {
+                        return DispatchOutcome::Close {
+                            client: None,
+                            result: Err(Error::internal("query worker stopped")),
+                        };
+                    }
+                },
+                _ = stream.wait_disconnect() => {
+                    cancellation.cancel();
+                    match done_rx.await {
+                        Ok((client, payload)) => (client, payload, true),
+                        Err(_) => {
+                            return DispatchOutcome::Close {
+                                client: None,
+                                result: Err(Error::internal("query worker stopped")),
+                            };
+                        }
+                    }
+                }
+            };
+            if disconnected {
+                return DispatchOutcome::Close {
+                    client: Some(client),
+                    result: Ok(()),
+                };
+            }
+            if let Err(err) = write_frame_with_limit_async(stream, &payload, max_message_size).await
+            {
+                return DispatchOutcome::Close {
+                    client: Some(client),
+                    result: Err(err.into()),
+                };
+            }
+            DispatchOutcome::Continue(client)
+        }
     }
-    Ok(())
 }
 
-/**
- * Run the SQL of one query request and build its response, logging the query
- * under a fresh [`QueryId`]. The connection executes each statement through its
- * normal read, append or DDL path without a request-wide writer gate.
- *
- * Before the SQL runs, a `Debug` record of `executeQuery` names the client and
- * holds the SQL on its own lines, as the client sent it but for the trailing
- * whitespace and with control characters other than line breaks and tabs escaped
- * (see `error_line::KeepLines`). The elapsed time starts after this record and
- * covers query execution and result encoding, including rejection of an oversized
- * result; socket transfers and log writes are excluded.
- *
- * A successful query adds a `Debug` record with the same id: `Query finished: `,
- * followed by the shared [`summary`]'s returned row count and elapsed time, then
- * `(from <peer>)`. A failed query adds an `Error` record instead: the client's error
- * line, then `(from <peer>) (in query: <sql>) (elapsed: <seconds> sec)`, all on one
- * line (see [`reject`]). Both durations have three decimal places.
- *
- * # Returns
- *
- * The response payload: the encoded result set, or the error response.
- *
- * # Examples
- *
- * ```text
- * run_query("127.0.0.1:53304", &mut db, "SELECT 1 AS connected");
- * // {3367f7cf-386d-4b39-b909-a335c4ec903c} <Debug> executeQuery: (from 127.0.0.1:53304)
- * // SELECT 1 AS connected
- * // {3367f7cf-386d-4b39-b909-a335c4ec903c} <Debug> executeQuery: Query finished: 1 row in set. Elapsed: 0.001 sec. (from 127.0.0.1:53304)
- * ```
- */
-fn drain_insert(stream: &mut crate::tls::ServerStream, max_message_size: usize) -> io::Result<()> {
-    while let Some(frame) = read_frame_with_limit(stream, max_message_size)? {
+/** Execute one request-response frame synchronously on a [`QueryWorkerPool`] thread. */
+fn execute_worker_request(
+    peer: &str,
+    client: &mut ClientSession,
+    request: &[u8],
+    max_message_size: usize,
+    admission: &Admission,
+    cancellation: QueryCancellation,
+) -> Vec<u8> {
+    match decode_request(request) {
+        Ok(Request::Query(sql)) => match admission.queries.acquire() {
+            Some(permit) => run_query(
+                peer,
+                client,
+                sql,
+                &[],
+                max_message_size,
+                &permit,
+                cancellation,
+            ),
+            None => refuse(
+                peer,
+                &Error::new(
+                    ErrorCode::TooManyQueries,
+                    format!(
+                        "Too many simultaneous queries. Maximum: {}",
+                        admission.queries.limit
+                    ),
+                ),
+                max_message_size,
+            ),
+        },
+        Ok(Request::QueryWithSettings { sql, settings }) => match admission.queries.acquire() {
+            Some(permit) => run_query(
+                peer,
+                client,
+                sql,
+                &settings,
+                max_message_size,
+                &permit,
+                cancellation,
+            ),
+            None => refuse(
+                peer,
+                &Error::new(
+                    ErrorCode::TooManyQueries,
+                    format!(
+                        "Too many simultaneous queries. Maximum: {}",
+                        admission.queries.limit
+                    ),
+                ),
+                max_message_size,
+            ),
+        },
+        Ok(Request::QueryParams {
+            sql,
+            params,
+            settings,
+        }) => match admission.queries.acquire() {
+            Some(permit) => run_query_params(
+                peer,
+                client,
+                sql,
+                &params,
+                &settings,
+                max_message_size,
+                &permit,
+                cancellation,
+            ),
+            None => refuse(
+                peer,
+                &Error::new(
+                    ErrorCode::TooManyQueries,
+                    format!(
+                        "Too many simultaneous queries. Maximum: {}",
+                        admission.queries.limit
+                    ),
+                ),
+                max_message_size,
+            ),
+        },
+        Ok(Request::Prepare {
+            name,
+            param_types,
+            sql,
+        }) => match admission.queries.acquire() {
+            Some(_permit) => {
+                let id = QueryId::random();
+                let started = Instant::now();
+                let parsed_types: coordinator::Result<Vec<coordinator::DataType>> = param_types
+                    .iter()
+                    .map(|ty| coordinator::DataType::from_name(ty))
+                    .collect();
+                let outcome =
+                    parsed_types.and_then(|types| client.db.prepare_typed(name, &types, sql));
+                let elapsed = started.elapsed();
+                crate::audit::query(
+                    "native",
+                    &client.user,
+                    peer,
+                    id,
+                    "Prepare",
+                    outcome.is_ok(),
+                    outcome.as_ref().err().map(Error::error_code),
+                    elapsed,
+                );
+                match outcome {
+                    Ok(()) => ok_empty_response(),
+                    Err(error) => refuse(peer, &error, max_message_size),
+                }
+            }
+            None => refuse(
+                peer,
+                &Error::new(
+                    ErrorCode::TooManyQueries,
+                    format!(
+                        "Too many simultaneous queries. Maximum: {}",
+                        admission.queries.limit
+                    ),
+                ),
+                max_message_size,
+            ),
+        },
+        Ok(Request::Execute { name, params }) => match admission.queries.acquire() {
+            Some(permit) => run_execute_prepared(
+                peer,
+                client,
+                name,
+                &params,
+                max_message_size,
+                &permit,
+                cancellation,
+            ),
+            None => refuse(
+                peer,
+                &Error::new(
+                    ErrorCode::TooManyQueries,
+                    format!(
+                        "Too many simultaneous queries. Maximum: {}",
+                        admission.queries.limit
+                    ),
+                ),
+                max_message_size,
+            ),
+        },
+        Ok(Request::Deallocate { name }) => match admission.queries.acquire() {
+            Some(_permit) => {
+                let id = QueryId::random();
+                let started = Instant::now();
+                let outcome = match name {
+                    Some(name) => client.db.deallocate(name),
+                    None => client.db.deallocate_all(),
+                };
+                let elapsed = started.elapsed();
+                crate::audit::query(
+                    "native",
+                    &client.user,
+                    peer,
+                    id,
+                    "Deallocate",
+                    outcome.is_ok(),
+                    outcome.as_ref().err().map(Error::error_code),
+                    elapsed,
+                );
+                match outcome {
+                    Ok(()) => ok_empty_response(),
+                    Err(error) => refuse(peer, &error, max_message_size),
+                }
+            }
+            None => refuse(
+                peer,
+                &Error::new(
+                    ErrorCode::TooManyQueries,
+                    format!(
+                        "Too many simultaneous queries. Maximum: {}",
+                        admission.queries.limit
+                    ),
+                ),
+                max_message_size,
+            ),
+        },
+        Ok(Request::Import(upload)) => match admission.queries.acquire() {
+            Some(permit) => {
+                run_import(peer, client, upload, max_message_size, permit, cancellation)
+            }
+            None => refuse(
+                peer,
+                &Error::new(
+                    ErrorCode::TooManyQueries,
+                    format!(
+                        "Too many simultaneous queries. Maximum: {}",
+                        admission.queries.limit
+                    ),
+                ),
+                max_message_size,
+            ),
+        },
+        Ok(Request::InsertData(_) | Request::InsertEnd) => refuse(
+            peer,
+            &Error::new(ErrorCode::ProtocolError, "insert data without INSERT"),
+            max_message_size,
+        ),
+        Ok(Request::Complete { text, cursor }) => {
+            let completion = if client.db.is_tx_aborted() {
+                crate::complete::Completion {
+                    start: cursor,
+                    candidates: Vec::new(),
+                }
+            } else {
+                complete(&mut client.db, text, cursor)
+            };
+            completion_response_with_limit(
+                completion.start,
+                &completion.candidates,
+                max_message_size,
+            )
+        }
+        Ok(Request::HistoryLoad { limit }) => {
+            match client.db.load_client_history(&client.user, limit) {
+                Ok(entries) => history_response_with_limit(&entries, max_message_size),
+                Err(error) => refuse(peer, &error, max_message_size),
+            }
+        }
+        Ok(Request::HistoryAppend(entries)) => {
+            if entries.is_empty() {
+                let flushed = if client.wrote_history {
+                    client.wrote_history = false;
+                    client.db.flush_system_logs()
+                } else {
+                    Ok(())
+                };
+                match flushed {
+                    Ok(()) => history_append_response(),
+                    Err(error) => refuse(peer, &error, max_message_size),
+                }
+            } else {
+                match client
+                    .db
+                    .append_client_history(&client.user, &entries, unix_seconds())
+                {
+                    Ok(added) => {
+                        if added > 0 {
+                            client.wrote_history = true;
+                        }
+                        history_append_response()
+                    }
+                    Err(error) => refuse(peer, &error, max_message_size),
+                }
+            }
+        }
+        Ok(
+            req @ (Request::ReplHandshake { .. }
+            | Request::ReplEntry { .. }
+            | Request::ReplChunk { .. }
+            | Request::ReplCommit { .. }
+            | Request::ReplBootstrapBegin { .. }
+            | Request::ReplBootstrapFile { .. }
+            | Request::ReplBootstrapEnd { .. }),
+        ) => {
+            if !client.is_replication {
+                refuse(
+                    peer,
+                    &Error::new(
+                        ErrorCode::AccessDenied,
+                        "replication commands require HELLO_FLAG_REPLICATION",
+                    ),
+                    max_message_size,
+                )
+            } else if let Some(repl) = &client.replication {
+                match repl.handle_request(&mut client.repl_session, req) {
+                    Ok(resp) => resp,
+                    Err(error) => refuse(peer, &error, max_message_size),
+                }
+            } else {
+                refuse(
+                    peer,
+                    &Error::new(
+                        ErrorCode::ReadOnly,
+                        "replication is not configured on this server",
+                    ),
+                    max_message_size,
+                )
+            }
+        }
+        Ok(Request::TableStats { db, table }) => {
+            if !client.local_only {
+                refuse(
+                    peer,
+                    &Error::new(
+                        ErrorCode::AccessDenied,
+                        "table stats RPC requires an authenticated inter-node session",
+                    ),
+                    max_message_size,
+                )
+            } else {
+                match client.db.table_storage_stats(db, table) {
+                    Ok(stats) => table_stats_response(stats),
+                    Err(error) => refuse(peer, &error, max_message_size),
+                }
+            }
+        }
+        Ok(Request::DagStageScatter(req)) => {
+            if !client.local_only {
+                refuse(
+                    peer,
+                    &Error::new(
+                        ErrorCode::AccessDenied,
+                        "DAG stage RPC requires an authenticated inter-node session",
+                    ),
+                    max_message_size,
+                )
+            } else if let Some(nodes) = client.nodes.clone() {
+                let id = QueryId::random();
+                let _error_query = ErrorQueryContext::enter(id.to_string());
+                let _activity = client
+                    .connection
+                    .as_ref()
+                    .map(|connection| connection.start_query(id));
+                client
+                    .db
+                    .begin_query(id, client.process_client.clone(), cancellation);
+                if let Err(error) = nodes.wait_for_catalog_version(req.catalog_version) {
+                    return refuse(peer, &error, max_message_size);
+                }
+                let scatter_res = if let Some(gtx_id) = req.gtx_id {
+                    let db_opt = (!req.current_db.is_empty()).then_some(req.current_db.as_str());
+                    client.dtx_hub.with_active_conn(gtx_id, db_opt, |conn| {
+                        let mut local_exec = ConnectionLocalExecutor::new(conn);
+                        nodes.execute_local_dag_scatter(&mut local_exec, &req)
+                    })
+                } else {
+                    if !req.current_db.is_empty()
+                        && !client
+                            .db
+                            .current_database()
+                            .eq_ignore_ascii_case(&req.current_db)
+                    {
+                        let use_sql = format!("USE `{}`", req.current_db.replace('`', "``"));
+                        if let Err(error) = client.db.query(&use_sql) {
+                            return refuse(peer, &error, max_message_size);
+                        }
+                    }
+                    let mut local_exec = ConnectionLocalExecutor::new(&mut client.db);
+                    nodes.execute_local_dag_scatter(&mut local_exec, &req)
+                };
+                match scatter_res {
+                    Ok(()) => ok_empty_response(),
+                    Err(error) => refuse(peer, &error, max_message_size),
+                }
+            } else {
+                refuse(
+                    peer,
+                    &Error::new(
+                        ErrorCode::ConfigurationError,
+                        "cluster mode is not enabled on this server",
+                    ),
+                    max_message_size,
+                )
+            }
+        }
+        Ok(Request::TxBegin {
+            gtx_id,
+            read_only,
+            current_db,
+            idle_timeout_ms,
+        }) => {
+            if !client.local_only {
+                return refuse(
+                    peer,
+                    &Error::new(
+                        ErrorCode::AccessDenied,
+                        "distributed transaction RPC requires an authenticated inter-node session",
+                    ),
+                    max_message_size,
+                );
+            }
+            if let Some(nodes) = client.nodes.as_ref()
+                && let Err(err) = nodes.ensure_catalog_caught_up()
+            {
+                return refuse(peer, &err, max_message_size);
+            }
+            match client
+                .dtx_hub
+                .begin(gtx_id, read_only, current_db, idle_timeout_ms)
+            {
+                Ok(()) => ok_empty_response(),
+                Err(err) => refuse(peer, &err, max_message_size),
+            }
+        }
+        Ok(Request::TxQuery {
+            gtx_id,
+            current_db,
+            sql,
+            settings,
+        }) => {
+            if !client.local_only {
+                return refuse(
+                    peer,
+                    &Error::new(
+                        ErrorCode::AccessDenied,
+                        "distributed transaction RPC requires an authenticated inter-node session",
+                    ),
+                    max_message_size,
+                );
+            }
+            let db_opt = (!current_db.is_empty()).then_some(current_db);
+            match client.dtx_hub.with_active_conn(gtx_id, db_opt, |conn| {
+                conn.query_with_settings(sql, &settings)
+            }) {
+                Ok(res) => match result_response_with_limit(&res, max_message_size) {
+                    Ok(payload) => payload,
+                    Err(err) => refuse(peer, &err, max_message_size),
+                },
+                Err(err) => refuse(peer, &err, max_message_size),
+            }
+        }
+        Ok(Request::TxSavepoint { gtx_id, op, name }) => {
+            if !client.local_only {
+                return refuse(
+                    peer,
+                    &Error::new(
+                        ErrorCode::AccessDenied,
+                        "distributed transaction RPC requires an authenticated inter-node session",
+                    ),
+                    max_message_size,
+                );
+            }
+            match client.dtx_hub.savepoint(gtx_id, op, name) {
+                Ok(()) => ok_empty_response(),
+                Err(err) => refuse(peer, &err, max_message_size),
+            }
+        }
+        Ok(Request::TxPrepare { gtx_id, timeout_ms }) => {
+            if !client.local_only {
+                return refuse(
+                    peer,
+                    &Error::new(
+                        ErrorCode::AccessDenied,
+                        "distributed transaction RPC requires an authenticated inter-node session",
+                    ),
+                    max_message_size,
+                );
+            }
+            match client.dtx_hub.prepare(gtx_id, timeout_ms) {
+                Ok(dirty) => tx_prepare_response(dirty),
+                Err(err) => refuse(peer, &err, max_message_size),
+            }
+        }
+        Ok(Request::TxCommit { gtx_id }) => {
+            if !client.local_only {
+                return refuse(
+                    peer,
+                    &Error::new(
+                        ErrorCode::AccessDenied,
+                        "distributed transaction RPC requires an authenticated inter-node session",
+                    ),
+                    max_message_size,
+                );
+            }
+            match client.dtx_hub.commit(gtx_id) {
+                Ok(()) => ok_empty_response(),
+                Err(err) => refuse(peer, &err, max_message_size),
+            }
+        }
+        Ok(Request::TxAbort { gtx_id }) => {
+            if !client.local_only {
+                return refuse(
+                    peer,
+                    &Error::new(
+                        ErrorCode::AccessDenied,
+                        "distributed transaction RPC requires an authenticated inter-node session",
+                    ),
+                    max_message_size,
+                );
+            }
+            match client.dtx_hub.abort(gtx_id) {
+                Ok(()) => ok_empty_response(),
+                Err(err) => refuse(peer, &err, max_message_size),
+            }
+        }
+        Ok(Request::Hello { .. }) => refuse(
+            peer,
+            &Error::new(ErrorCode::ProtocolError, "the session has already started"),
+            max_message_size,
+        ),
+        Ok(_) => refuse(
+            peer,
+            &Error::new(ErrorCode::ProtocolError, "unexpected request kind"),
+            max_message_size,
+        ),
+        Err(error) => refuse(peer, &error, max_message_size),
+    }
+}
+
+async fn drain_insert_async(
+    stream: &mut AsyncServerStream,
+    max_message_size: usize,
+) -> io::Result<()> {
+    while let Some(frame) = read_frame_with_limit_async(stream, max_message_size).await? {
         if matches!(decode_request(&frame), Ok(Request::InsertEnd)) {
             break;
         }
     }
     Ok(())
+}
+
+fn drain_insert_channel(rx: &mut async_mpsc::Receiver<Vec<u8>>) {
+    while let Some(frame) = rx.blocking_recv() {
+        if matches!(decode_request(&frame), Ok(Request::InsertEnd)) {
+            break;
+        }
+    }
 }
 
 pub(crate) enum InsertDecoder {
@@ -1483,7 +2858,7 @@ impl InsertDecoder {
 
 #[allow(clippy::too_many_arguments)]
 fn run_insert(
-    stream: &mut crate::tls::ServerStream,
+    frames: &mut async_mpsc::Receiver<Vec<u8>>,
     client: &mut ClientSession,
     peer: &str,
     prefix: &str,
@@ -1491,25 +2866,31 @@ fn run_insert(
     settings: &[coordinator_sql::Setting],
     max_message_size: usize,
     _permit: Permit,
+    cancellation: QueryCancellation,
 ) -> io::Result<Vec<u8>> {
-    let cancellation = QueryCancellation::default();
     let ClientSession {
         db,
         nodes,
         local_only,
         connection,
         process_client,
-        error_query,
         user,
         ..
     } = client;
     let id = QueryId::random();
-    *error_query = Some(ErrorQueryContext::enter(id.to_string()));
+    let _error_query = ErrorQueryContext::enter(id.to_string());
     let _activity = connection
         .as_ref()
         .map(|connection| connection.start_query(id));
     db.begin_query(id, process_client.clone(), cancellation);
     let started = Instant::now();
+
+    if *local_only
+        && let Some(nodes) = nodes.as_ref()
+        && let Err(err) = nodes.ensure_catalog_caught_up()
+    {
+        return Ok(refuse(peer, &err, max_message_size));
+    }
 
     if !*local_only && let Some(nodes) = nodes.as_ref() {
         let mut local_exec = ConnectionLocalExecutor::new(db);
@@ -1522,7 +2903,7 @@ fn run_insert(
                 let mut failure: Option<Error> = None;
                 let mut total_bytes = 0u64;
                 loop {
-                    let Some(frame) = read_frame_with_limit(stream, max_message_size)? else {
+                    let Some(frame) = frames.blocking_recv() else {
                         return Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
                             "client closed the connection during INSERT",
@@ -1556,6 +2937,11 @@ fn run_insert(
                                         failure = Some(error);
                                     }
                                 }
+                            }
+                            if failure.is_some()
+                                && let Some(gtx) = db.active_dtx_id()
+                            {
+                                nodes.dtx_manager().mark_aborted(gtx);
                             }
                             let (success, error_code) = match &failure {
                                 Some(error) => (false, Some(error.error_code())),
@@ -1597,7 +2983,7 @@ fn run_insert(
             }
             Ok(StreamingInsertTarget::Local) => {}
             Err(error) => {
-                drain_insert(stream, max_message_size)?;
+                drain_insert_channel(frames);
                 crate::audit::query(
                     "native",
                     user,
@@ -1635,7 +3021,8 @@ fn run_insert(
     let mut rows = Vec::new();
     let mut batch_bytes = 0usize;
     loop {
-        let Some(frame) = read_frame_with_limit(stream, max_message_size)? else {
+        let Some(frame) = frames.blocking_recv() else {
+            db.abort_batch();
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "client closed the connection during INSERT",
@@ -1713,6 +3100,12 @@ fn run_insert(
                 }
                 if failure.is_some() {
                     db.abort_batch();
+                    if !*local_only
+                        && let Some(nodes) = nodes.as_ref()
+                        && let Some(gtx) = db.active_dtx_id()
+                    {
+                        nodes.dtx_manager().mark_aborted(gtx);
+                    }
                 } else if !*local_only && let Some(nodes) = nodes.as_ref() {
                     nodes.note_local_written_bytes(local_total_bytes);
                 }
@@ -1799,6 +3192,7 @@ fn run_import(
     upload: &str,
     max_message_size: usize,
     permit: Permit,
+    cancellation: QueryCancellation,
 ) -> Vec<u8> {
     let target = match client.playground.import_target(upload, &client.user) {
         Ok(target) => target,
@@ -1816,13 +3210,20 @@ fn run_import(
             coordinator_sql::quote_string(target.relative_path.as_bytes()),
             coordinator_sql::quote_string(target.format.name().as_bytes()),
         );
-        let payload = run_query(peer, client, &sql, &[], max_message_size, &permit);
+        let payload = run_query(
+            peer,
+            client,
+            &sql,
+            &[],
+            max_message_size,
+            &permit,
+            cancellation.clone(),
+        );
         let collision = payload.first() == Some(&STATUS_ERROR)
             && decode_error(&payload[1..]).and_then(|(code, _)| ErrorCode::from_number(code))
                 == Some(ErrorCode::ObjectAlreadyExists);
         if collision {
             client.db.finish_query();
-            client.error_query = None;
             continue;
         }
         let succeeded = payload.first() == Some(&STATUS_OK);
@@ -1847,31 +3248,19 @@ fn run_query(
     settings: &[coordinator_sql::Setting],
     max_message_size: usize,
     _permit: &Permit,
+    cancellation: QueryCancellation,
 ) -> Vec<u8> {
-    let cancellation = QueryCancellation::default();
-    let disconnect = client.browser.then(|| {
-        client
-            .disconnect
-            .try_clone()
-            .and_then(|socket| DisconnectWatch::new(socket, cancellation.clone()))
-    });
-    let _disconnect = match disconnect {
-        Some(Ok(watch)) => Some(watch),
-        Some(Err(error)) => return refuse(peer, &error.into(), max_message_size),
-        None => None,
-    };
     let ClientSession {
         db,
         nodes,
         local_only,
         connection,
         process_client,
-        error_query,
         user,
         ..
     } = client;
     let id = QueryId::random();
-    *error_query = Some(ErrorQueryContext::enter(id.to_string()));
+    let _error_query = ErrorQueryContext::enter(id.to_string());
     let _activity = connection
         .as_ref()
         .map(|connection| connection.start_query(id));
@@ -1895,6 +3284,10 @@ fn run_query(
             if !*local_only && let Some(nodes) = nodes.as_ref() {
                 let mut local_exec = ConnectionLocalExecutor::new(db);
                 nodes.execute_query(&mut local_exec, sql, settings)
+            } else if let Some(nodes) = nodes.as_ref() {
+                nodes
+                    .ensure_catalog_caught_up()
+                    .and_then(|()| db.query_with_settings(sql, settings))
             } else {
                 db.query_with_settings(sql, settings)
             }
@@ -1941,6 +3334,7 @@ fn run_query(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_query_params(
     peer: &str,
     client: &mut ClientSession,
@@ -1949,20 +3343,19 @@ fn run_query_params(
     settings: &[coordinator_sql::Setting],
     max_message_size: usize,
     _permit: &Permit,
+    cancellation: QueryCancellation,
 ) -> Vec<u8> {
-    let cancellation = QueryCancellation::default();
     let ClientSession {
         db,
         nodes,
         local_only,
         connection,
         process_client,
-        error_query,
         user,
         ..
     } = client;
     let id = QueryId::random();
-    *error_query = Some(ErrorQueryContext::enter(id.to_string()));
+    let _error_query = ErrorQueryContext::enter(id.to_string());
     let _activity = connection
         .as_ref()
         .map(|connection| connection.start_query(id));
@@ -1985,6 +3378,10 @@ fn run_query_params(
             if !*local_only && let Some(nodes) = nodes.as_ref() {
                 let mut local_exec = ConnectionLocalExecutor::new(db);
                 nodes.execute_query_with_params(&mut local_exec, sql, params, settings)
+            } else if let Some(nodes) = nodes.as_ref() {
+                nodes
+                    .ensure_catalog_caught_up()
+                    .and_then(|()| db.query_with_query_params(sql, params, settings))
             } else {
                 db.query_with_query_params(sql, params, settings)
             }
@@ -2038,20 +3435,19 @@ fn run_execute_prepared(
     params: &coordinator::QueryParams,
     max_message_size: usize,
     _permit: &Permit,
+    cancellation: QueryCancellation,
 ) -> Vec<u8> {
-    let cancellation = QueryCancellation::default();
     let ClientSession {
         db,
         nodes,
         local_only,
         connection,
         process_client,
-        error_query,
         user,
         ..
     } = client;
     let id = QueryId::random();
-    *error_query = Some(ErrorQueryContext::enter(id.to_string()));
+    let _error_query = ErrorQueryContext::enter(id.to_string());
     let _activity = connection
         .as_ref()
         .map(|connection| connection.start_query(id));
@@ -2066,6 +3462,10 @@ fn run_execute_prepared(
     let outcome = if !*local_only && let Some(nodes) = nodes.as_ref() {
         let mut local_exec = ConnectionLocalExecutor::new(db);
         nodes.execute_prepared_with_params(&mut local_exec, name, params, &[])
+    } else if let Some(nodes) = nodes.as_ref() {
+        nodes
+            .ensure_catalog_caught_up()
+            .and_then(|()| db.execute_prepared_params(name, params))
     } else {
         db.execute_prepared_params(name, params)
     }
@@ -2107,33 +3507,31 @@ fn run_execute_prepared(
 
 /**
  * Execute one streaming SQL query (`REQUEST_QUERY_STREAM` / `REQUEST_QUERY_STREAM_SETTINGS`)
- * and emit `STATUS_STREAM_HEADER` followed by bounded `STATUS_STREAM_BATCH` frames.
- *
- * Returns the closing frame (`STATUS_STREAM_END` on success or `STATUS_ERROR` on SQL failure)
- * for the caller's main loop to write before finalizing query accounting.
+ * and emit `STATUS_STREAM_HEADER`, bounded compressed `STATUS_STREAM_BLOCK` frames, and
+ * a closing `STATUS_STREAM_END` or `STATUS_ERROR` frame into `out_tx`.
  */
+#[allow(clippy::too_many_arguments)]
 fn run_query_stream(
-    stream: &mut crate::tls::ServerStream,
+    out_tx: &async_mpsc::Sender<Vec<u8>>,
     peer: &str,
     client: &mut ClientSession,
     sql: &str,
     settings: &[coordinator_sql::Setting],
     max_message_size: usize,
     _permit: &Permit,
-) -> io::Result<Vec<u8>> {
+    cancellation: QueryCancellation,
+) -> io::Result<()> {
     let ClientSession {
         db,
         user,
         process_client,
         connection,
-        error_query,
         local_only,
         nodes,
         ..
     } = client;
     let id = QueryId::random();
-    let cancellation = QueryCancellation::default();
-    *error_query = Some(ErrorQueryContext::enter(id.to_string()));
+    let _error_query = ErrorQueryContext::enter(id.to_string());
     let _activity = connection
         .as_ref()
         .map(|connection| connection.start_query(id));
@@ -2152,6 +3550,14 @@ fn run_query_stream(
         .and_then(|ast| ast.statements.first().map(coordinator_sql::query_kind))
         .unwrap_or("Unknown");
 
+    let mut client_disconnected = false;
+    let mut send_frame = |frame: Vec<u8>| -> Result<(), Error> {
+        out_tx.blocking_send(frame).map_err(|_| {
+            client_disconnected = true;
+            Error::new(ErrorCode::IoError, "client disconnected mid-stream")
+        })
+    };
+
     let mut total_rows = 0usize;
     let outcome: Result<(), Error> = (|| {
         match parsed {
@@ -2165,30 +3571,43 @@ fn run_query_stream(
             Err(error) => return Err(error),
         }
 
+        let default_comp = nodes
+            .as_ref()
+            .map_or(WireCompression::Lz4, |n| n.config().compression);
+        let mut eff_settings = db.session_cluster_settings();
+        eff_settings.extend_from_slice(settings);
+        let compression = effective_shuffle_settings(&eff_settings, default_comp, 0).compression;
+
         if !*local_only && let Some(nodes) = nodes.as_ref() {
             let mut local_exec = ConnectionLocalExecutor::new(db);
-            let result = nodes.execute_query(&mut local_exec, sql, settings)?;
-            let header = stream_header_response(&result.columns, &result.types, max_message_size)?;
-            write_frame_with_limit(stream, &header, max_message_size)
-                .map_err(|e| Error::new(ErrorCode::IoError, e.to_string()))?;
-            total_rows = result.rows.len();
-            emit_stream_batch_frames(&result.types, &result.rows, max_message_size, |frame| {
-                write_frame_with_limit(stream, frame, max_message_size)
-                    .map_err(|e| Error::new(ErrorCode::IoError, e.to_string()))
-            })?;
+            let mut stream = nodes.execute_query_stream(&mut local_exec, sql, settings)?;
+            let header =
+                stream_header_response(stream.columns(), stream.types(), max_message_size)?;
+            send_frame(header)?;
+            while let Some(block) = stream.next_block()? {
+                if block.rows() == 0 {
+                    continue;
+                }
+                total_rows = total_rows.saturating_add(block.rows());
+                emit_stream_block_frames(&block, compression, max_message_size, |frame| {
+                    send_frame(frame.to_vec())
+                })?;
+            }
             return Ok(());
+        }
+
+        if *local_only && let Some(nodes) = nodes.as_ref() {
+            nodes.ensure_catalog_caught_up()?;
         }
 
         let mut query = db.query_stream_with_settings(sql, settings)?;
         let meta = query.metadata().clone();
         let header = stream_header_response(&meta.columns, &meta.types, max_message_size)?;
-        write_frame_with_limit(stream, &header, max_message_size)
-            .map_err(|e| Error::new(ErrorCode::IoError, e.to_string()))?;
-        while let Some(batch) = query.next_batch()? {
-            total_rows = total_rows.saturating_add(batch.rows.len());
-            emit_stream_batch_frames(&meta.types, &batch.rows, max_message_size, |frame| {
-                write_frame_with_limit(stream, frame, max_message_size)
-                    .map_err(|e| Error::new(ErrorCode::IoError, e.to_string()))
+        send_frame(header)?;
+        while let Some(batch) = query.next_block_batch()? {
+            total_rows = total_rows.saturating_add(batch.block.rows());
+            emit_stream_block_frames(&batch.block, compression, max_message_size, |frame| {
+                send_frame(frame.to_vec())
             })?;
         }
         Ok(())
@@ -2212,16 +3631,17 @@ fn run_query_stream(
                     summary(total_rows, elapsed)
                 ),
             );
-            Ok(stream_end_response())
+            let _ = out_tx.blocking_send(stream_end_response());
+            Ok(())
         }
         Err(error) => {
-            if error.error_code() == ErrorCode::IoError {
+            if client_disconnected {
                 return Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
                     error.message().to_owned(),
                 ));
             }
-            Ok(reject(&error, max_message_size, |line| {
+            let payload = reject(&error, max_message_size, |line| {
                 EXECUTE_QUERY.write(
                     Level::Error,
                     Some(&id),
@@ -2232,7 +3652,164 @@ fn run_query_stream(
                         elapsed.as_secs_f64()
                     ),
                 );
-            }))
+            });
+            let _ = out_tx.blocking_send(payload);
+            Ok(())
+        }
+    }
+}
+
+/**
+ * Execute one final distributed DAG stage (`REQUEST_DAG_STAGE_STREAM`) over prepared
+ * [`ExchangeHub`](coordinator_cluster::ExchangeHub) inboxes and stream compressed
+ * columnar [`STATUS_STREAM_BLOCK`] frames back through `out_tx`.
+ */
+#[allow(clippy::too_many_arguments)]
+fn run_shuffle_stage(
+    out_tx: &async_mpsc::Sender<Vec<u8>>,
+    peer: &str,
+    client: &mut ClientSession,
+    req: &coordinator_cluster::DagStageStreamRequest,
+    max_message_size: usize,
+    _permit: &Permit,
+    cancellation: QueryCancellation,
+) -> io::Result<()> {
+    let ClientSession {
+        db,
+        user,
+        process_client,
+        connection,
+        nodes,
+        dtx_hub,
+        ..
+    } = client;
+    let id = QueryId::random();
+    let _error_query = ErrorQueryContext::enter(id.to_string());
+    let _activity = connection
+        .as_ref()
+        .map(|connection| connection.start_query(id));
+    db.begin_query(id, process_client.clone(), cancellation);
+    let started = Instant::now();
+
+    let mut client_disconnected = false;
+    let mut send_frame = |frame: Vec<u8>| -> Result<(), Error> {
+        out_tx.blocking_send(frame).map_err(|_| {
+            client_disconnected = true;
+            Error::new(ErrorCode::IoError, "coordinator disconnected mid-stage")
+        })
+    };
+
+    let mut total_rows = 0usize;
+    let outcome: Result<(), Error> = (|| {
+        let Some(nodes) = nodes.as_ref() else {
+            return Err(Error::new(
+                ErrorCode::ConfigurationError,
+                "cluster mode is not enabled on this server",
+            ));
+        };
+        nodes.wait_for_catalog_version(req.catalog_version)?;
+        let compression =
+            effective_shuffle_settings(&req.settings, nodes.config().compression, 0).compression;
+        let exchange_source = if req.consumed_inputs.is_empty() {
+            None
+        } else {
+            Some(nodes.exchange_hub().exchange_source(req.exchange_id)?)
+        };
+        let res = {
+            let run_on = |conn: &mut Connection| -> Result<(), Error> {
+                if !req.current_db.is_empty()
+                    && !conn
+                        .current_database()
+                        .eq_ignore_ascii_case(&req.current_db)
+                {
+                    let use_sql = format!("USE `{}`", req.current_db.replace('`', "``"));
+                    conn.query(&use_sql)?;
+                }
+                let mut query = conn.execute_dag_stage_stream(
+                    &req.sql,
+                    &req.settings,
+                    &req.params,
+                    &req.cluster_stats,
+                    req.dag_config,
+                    req.stage_id,
+                    req.plan_fingerprint,
+                    exchange_source,
+                )?;
+                let meta = query.metadata().clone();
+                let header = stream_header_response(&meta.columns, &meta.types, max_message_size)?;
+                send_frame(header)?;
+                while let Some(batch) = query.next_block_batch()? {
+                    total_rows = total_rows.saturating_add(batch.block.rows());
+                    emit_stream_block_frames(
+                        &batch.block,
+                        compression,
+                        max_message_size,
+                        |frame| send_frame(frame.to_vec()),
+                    )?;
+                }
+                Ok(())
+            };
+            if let Some(gtx_id) = req.gtx_id {
+                let db_opt = (!req.current_db.is_empty()).then_some(req.current_db.as_str());
+                dtx_hub.with_active_conn(gtx_id, db_opt, run_on)
+            } else {
+                run_on(db)
+            }
+        };
+        if !req.consumed_inputs.is_empty() {
+            nodes.exchange_hub().remove(req.exchange_id);
+        }
+        res
+    })();
+
+    let elapsed = started.elapsed();
+    let (success, error_code) = match &outcome {
+        Ok(()) => (true, None),
+        Err(error) => (false, Some(error.error_code())),
+    };
+    crate::audit::query(
+        "native",
+        user,
+        peer,
+        id,
+        "DagStageStream",
+        success,
+        error_code,
+        elapsed,
+    );
+    match outcome {
+        Ok(()) => {
+            EXECUTE_QUERY.write(
+                Level::Debug,
+                Some(&id),
+                format_args!(
+                    "Shuffle stage finished: {} (from {peer})",
+                    summary(total_rows, elapsed)
+                ),
+            );
+            let _ = out_tx.blocking_send(stream_end_response());
+            Ok(())
+        }
+        Err(error) => {
+            if client_disconnected {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    error.message().to_owned(),
+                ));
+            }
+            let payload = reject(&error, max_message_size, |line| {
+                EXECUTE_QUERY.write(
+                    Level::Error,
+                    Some(&id),
+                    format_args!(
+                        "{} (from {peer}) (in shuffle stage) (elapsed: {:.3} sec)",
+                        OneLine(line),
+                        elapsed.as_secs_f64()
+                    ),
+                );
+            });
+            let _ = out_tx.blocking_send(payload);
+            Ok(())
         }
     }
 }
@@ -2279,6 +3856,246 @@ fn reject(error: &Error, max_message_size: usize, log: impl FnOnce(&str)) -> Vec
         log(text);
     }
     payload
+}
+
+/**
+ * Execute a streaming `SELECT` inside participant transaction `gtx_id` (`REQUEST_TX_QUERY_STREAM`),
+ * emitting `STATUS_STREAM_HEADER` + compressed `STATUS_STREAM_BLOCK` + `STATUS_STREAM_END`.
+ */
+#[allow(clippy::too_many_arguments)]
+fn run_tx_query_stream(
+    out_tx: &async_mpsc::Sender<Vec<u8>>,
+    peer: &str,
+    client: &mut ClientSession,
+    gtx_id: u128,
+    current_db: &str,
+    sql: &str,
+    settings: &[coordinator_sql::Setting],
+    max_message_size: usize,
+    _permit: &Permit,
+    cancellation: QueryCancellation,
+) -> io::Result<()> {
+    let ClientSession {
+        nodes,
+        dtx_hub,
+        process_client,
+        connection,
+        ..
+    } = client;
+    let id = QueryId::random();
+    let _error_query = ErrorQueryContext::enter(id.to_string());
+    let _activity = connection
+        .as_ref()
+        .map(|connection| connection.start_query(id));
+
+    let mut client_disconnected = false;
+    let mut send_frame = |frame: Vec<u8>| -> Result<(), Error> {
+        out_tx.blocking_send(frame).map_err(|_| {
+            client_disconnected = true;
+            Error::new(ErrorCode::IoError, "coordinator disconnected mid-tx-stream")
+        })
+    };
+
+    let compression = nodes.as_ref().map_or(WireCompression::Lz4, |n| {
+        effective_shuffle_settings(settings, n.config().compression, 0).compression
+    });
+    let db_opt = (!current_db.is_empty()).then_some(current_db);
+    let outcome: Result<(), Error> = dtx_hub.with_active_conn(gtx_id, db_opt, |conn| {
+        conn.begin_query(id, process_client.clone(), cancellation);
+        let run = (|| -> Result<(), Error> {
+            let mut query = conn.query_stream_with_settings(sql, settings)?;
+            let meta = query.metadata().clone();
+            let header = stream_header_response(&meta.columns, &meta.types, max_message_size)?;
+            send_frame(header)?;
+            while let Some(batch) = query.next_block_batch()? {
+                emit_stream_block_frames(&batch.block, compression, max_message_size, |frame| {
+                    send_frame(frame.to_vec())
+                })?;
+            }
+            Ok(())
+        })();
+        conn.finish_query();
+        run
+    });
+
+    if client_disconnected {
+        return Ok(());
+    }
+    match outcome {
+        Ok(()) => {
+            let _ = out_tx.blocking_send(stream_end_response());
+            Ok(())
+        }
+        Err(error) => {
+            let payload = refuse(peer, &error, max_message_size);
+            let _ = out_tx.blocking_send(payload);
+            Ok(())
+        }
+    }
+}
+
+/**
+ * Execute a streaming formatted `INSERT` inside participant transaction `gtx_id`
+ * (`REQUEST_TX_INSERT` + `REQUEST_INSERT_DATA*` + `REQUEST_INSERT_END`).
+ */
+#[allow(clippy::too_many_arguments)]
+fn run_tx_insert(
+    frames: &mut async_mpsc::Receiver<Vec<u8>>,
+    client: &mut ClientSession,
+    peer: &str,
+    gtx_id: u128,
+    current_db: &str,
+    prefix: &str,
+    format: &str,
+    settings: &[coordinator_sql::Setting],
+    max_message_size: usize,
+    _permit: Permit,
+    cancellation: QueryCancellation,
+) -> io::Result<Vec<u8>> {
+    let ClientSession {
+        dtx_hub,
+        process_client,
+        connection,
+        ..
+    } = client;
+    let id = QueryId::random();
+    let _error_query = ErrorQueryContext::enter(id.to_string());
+    let _activity = connection
+        .as_ref()
+        .map(|connection| connection.start_query(id));
+
+    let db_opt = (!current_db.is_empty()).then_some(current_db);
+    let mut eof_err: Option<io::Error> = None;
+    let mut entered = false;
+    let outcome = dtx_hub.with_active_conn(gtx_id, db_opt, |db| {
+        entered = true;
+        db.begin_query(id, process_client.clone(), cancellation);
+        let mut decoder = InsertDecoder::new(format);
+        let mut failure = decoder.as_ref().err().cloned();
+        let mut rows = Vec::new();
+        let mut batch_bytes = 0usize;
+        let run = loop {
+            let Some(frame) = frames.blocking_recv() else {
+                db.abort_batch();
+                eof_err = Some(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "coordinator closed connection during tx INSERT",
+                ));
+                break Ok(());
+            };
+            match decode_request(&frame) {
+                Ok(Request::InsertData(data)) if failure.is_none() => {
+                    if decoder.as_ref().is_ok_and(InsertDecoder::is_binary) {
+                        if let Err(error) = db
+                            .query_batch_bytes_with_settings(prefix, format, data, settings, false)
+                        {
+                            failure = Some(error);
+                        }
+                        continue;
+                    }
+                    let decoded = decoder
+                        .as_mut()
+                        .expect("decoder exists without a failure")
+                        .push(data);
+                    match decoded {
+                        Ok(decoded) => {
+                            if let Err(error) = append_insert_rows(
+                                db,
+                                prefix,
+                                format,
+                                settings,
+                                &mut rows,
+                                &mut batch_bytes,
+                                decoded,
+                            ) {
+                                failure = Some(error);
+                            }
+                        }
+                        Err(error) => failure = Some(error),
+                    }
+                }
+                Ok(Request::InsertData(_)) => {}
+                Ok(Request::InsertEnd) => {
+                    if failure.is_none() {
+                        if decoder.as_ref().is_ok_and(InsertDecoder::is_binary) {
+                            if let Err(error) = db.query_batch_bytes_with_settings(
+                                prefix,
+                                format,
+                                &[],
+                                settings,
+                                true,
+                            ) {
+                                failure = Some(error);
+                            }
+                        } else {
+                            match decoder
+                                .as_mut()
+                                .expect("decoder exists without a failure")
+                                .finish()
+                            {
+                                Ok(decoded) => {
+                                    if let Err(error) = append_insert_rows(
+                                        db,
+                                        prefix,
+                                        format,
+                                        settings,
+                                        &mut rows,
+                                        &mut batch_bytes,
+                                        decoded,
+                                    ) {
+                                        failure = Some(error);
+                                    }
+                                }
+                                Err(error) => failure = Some(error),
+                            }
+                            if failure.is_none()
+                                && let Err(error) =
+                                    flush_insert_rows(db, prefix, format, settings, &mut rows, true)
+                            {
+                                failure = Some(error);
+                            }
+                        }
+                    }
+                    if let Some(error) = failure {
+                        db.abort_batch();
+                        break Err(error);
+                    }
+                    break Ok(());
+                }
+                Ok(_) => {
+                    failure.get_or_insert_with(|| {
+                        Error::new(
+                            ErrorCode::ProtocolError,
+                            "expected INSERT data frame during tx INSERT",
+                        )
+                    });
+                }
+                Err(error) => {
+                    failure.get_or_insert(error);
+                }
+            }
+        };
+        db.finish_query();
+        run
+    });
+    if !entered {
+        drain_insert_channel(frames);
+    }
+    if let Some(err) = eof_err {
+        return Err(err);
+    }
+    Ok(match outcome {
+        Ok(()) => result_response_with_limit(
+            &QueryResult {
+                columns: Vec::new(),
+                types: Vec::new(),
+                rows: Vec::new(),
+            },
+            max_message_size,
+        )
+        .unwrap_or_else(|e| refuse(peer, &e, max_message_size)),
+        Err(error) => refuse(peer, &error, max_message_size),
+    })
 }
 
 #[cfg(test)]

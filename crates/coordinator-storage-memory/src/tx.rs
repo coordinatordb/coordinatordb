@@ -5,9 +5,8 @@
  * two-phase atomic commit integrated with [`TxCommitLog`].
  */
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use coordinator_catalog::{ColumnCommandsPlan, TableDef};
 use coordinator_files::FileStore;
@@ -26,7 +25,13 @@ use crate::version::{Version, VersionChange};
 /** Per-connection holder stored in `EngineState::get::<MemoryTxState>()`. */
 #[derive(Default)]
 pub(crate) struct MemoryTxState {
-    active: RefCell<Option<ActiveMemoryTx>>,
+    active: Mutex<Option<ActiveMemoryTx>>,
+}
+
+impl MemoryTxState {
+    fn lock_active(&self) -> MutexGuard<'_, Option<ActiveMemoryTx>> {
+        self.active.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 #[derive(Clone)]
@@ -79,14 +84,14 @@ struct ActiveMemoryTx {
 impl MemoryTxState {
     /** Whether an explicit transaction is currently active on this connection. */
     pub(crate) fn is_active(&self) -> bool {
-        self.active.borrow().is_some()
+        self.lock_active().is_some()
     }
 
     /** Begin an explicit transaction capturing a consistent snapshot of all `Memory` tables. */
     pub(crate) fn begin(&self, files: &dyn FileStore, _tx_id: u64) {
         let store = files.caches().get::<MemoryStore>();
         let snapshot = store.snapshot();
-        *self.active.borrow_mut() = Some(ActiveMemoryTx {
+        *self.lock_active() = Some(ActiveMemoryTx {
             snapshot,
             snapshot_indexes: BTreeMap::new(),
             dirty: BTreeMap::new(),
@@ -100,8 +105,7 @@ impl MemoryTxState {
 
     /** Return the private `Arc<MemTable>` if `table_id` was created inside this transaction. */
     pub(crate) fn created_table(&self, table_id: u128) -> Option<Arc<MemTable>> {
-        self.active
-            .borrow()
+        self.lock_active()
             .as_ref()
             .and_then(|tx| tx.created.get(&table_id).map(|(_, t)| Arc::clone(t)))
     }
@@ -117,7 +121,7 @@ impl MemoryTxState {
         columns: &[usize],
         key: &[coordinator_types::Value],
     ) -> Result<Option<crate::constraints::RowId>> {
-        let mut borrow = self.active.borrow_mut();
+        let mut borrow = self.lock_active();
         let Some(tx) = borrow.as_mut() else {
             return Ok(None);
         };
@@ -142,7 +146,7 @@ impl MemoryTxState {
 
     /** Return effective `Settings` if `table_id` was staged or altered inside this transaction. */
     pub(crate) fn effective_settings(&self, table_id: u128) -> Option<Settings> {
-        let borrow = self.active.borrow();
+        let borrow = self.lock_active();
         let tx = borrow.as_ref()?;
         if let Some(staged) = tx.dirty.get(&table_id) {
             return Some(staged.settings);
@@ -158,7 +162,7 @@ impl MemoryTxState {
      * dirty working version (RYOW) -> transaction snapshot -> empty version (for tx-created).
      */
     pub(crate) fn version_of(&self, table_id: u128, fallback: &MemTable) -> Option<Arc<Version>> {
-        let borrow = self.active.borrow();
+        let borrow = self.lock_active();
         let tx = borrow.as_ref()?;
         if let Some(staged) = tx.dirty.get(&table_id) {
             return Some(Arc::clone(&staged.working));
@@ -175,7 +179,7 @@ impl MemoryTxState {
 
     /** Register a newly created `Memory` table privately inside the active transaction. */
     pub(crate) fn tx_created_table(&self, table: &TableDef) -> Result<()> {
-        let mut borrow = self.active.borrow_mut();
+        let mut borrow = self.lock_active();
         let Some(tx) = borrow.as_mut() else {
             return Ok(());
         };
@@ -202,7 +206,7 @@ impl MemoryTxState {
 
     /** Record a `DROP TABLE` privately inside the active transaction. */
     pub(crate) fn tx_dropped_table(&self, table_id: u128) {
-        let mut borrow = self.active.borrow_mut();
+        let mut borrow = self.lock_active();
         let Some(tx) = borrow.as_mut() else {
             return;
         };
@@ -223,7 +227,7 @@ impl MemoryTxState {
         before: &TableDef,
         plan: &ColumnCommandsPlan,
     ) -> Result<()> {
-        let mut borrow = self.active.borrow_mut();
+        let mut borrow = self.lock_active();
         let Some(tx) = borrow.as_mut() else {
             return Ok(());
         };
@@ -290,7 +294,7 @@ impl MemoryTxState {
         table: &Arc<MemTable>,
         candidate: Version,
     ) -> Result<()> {
-        let mut borrow = self.active.borrow_mut();
+        let mut borrow = self.lock_active();
         let Some(tx) = borrow.as_mut() else {
             return Err(Error::internal("stage_write called outside a transaction"));
         };
@@ -463,7 +467,7 @@ impl MemoryTxState {
 
     /** Capture an O(dirty) savepoint. */
     pub(crate) fn savepoint(&self, name: &str) {
-        let mut borrow = self.active.borrow_mut();
+        let mut borrow = self.lock_active();
         let Some(tx) = borrow.as_mut() else {
             return;
         };
@@ -479,7 +483,7 @@ impl MemoryTxState {
 
     /** Rewind to the most recent savepoint matching `name` (keeping `name` alive per SQL standard). */
     pub(crate) fn rollback_to(&self, name: &str) {
-        let mut borrow = self.active.borrow_mut();
+        let mut borrow = self.lock_active();
         let Some(tx) = borrow.as_mut() else {
             return;
         };
@@ -501,7 +505,7 @@ impl MemoryTxState {
 
     /** Release the most recent savepoint matching `name` and any nested savepoints. */
     pub(crate) fn release_savepoint(&self, name: &str) {
-        let mut borrow = self.active.borrow_mut();
+        let mut borrow = self.lock_active();
         let Some(tx) = borrow.as_mut() else {
             return;
         };
@@ -516,14 +520,14 @@ impl MemoryTxState {
 
     /** Whether this transaction has any uncommitted `Memory` DML or DDL changes. */
     pub(crate) fn has_changes(&self) -> bool {
-        self.active.borrow().as_ref().is_some_and(|tx| {
+        self.lock_active().as_ref().is_some_and(|tx| {
             !tx.dirty.is_empty() || !tx.created.is_empty() || !tx.dropped.is_empty()
         })
     }
 
     /** Distinct `Memory` table UUIDs modified by this transaction. */
     pub(crate) fn modified_tables(&self) -> Vec<u128> {
-        let borrow = self.active.borrow();
+        let borrow = self.lock_active();
         let Some(tx) = borrow.as_ref() else {
             return Vec::new();
         };
@@ -535,7 +539,7 @@ impl MemoryTxState {
 
     /** Discard all uncommitted transaction state immediately. */
     pub(crate) fn abort(&self) {
-        *self.active.borrow_mut() = None;
+        *self.lock_active() = None;
     }
 
     /**
@@ -550,14 +554,15 @@ impl MemoryTxState {
         files: &dyn FileStore,
         tx_id: u64,
         multi_engine: bool,
+        lock_timeout: Option<std::time::Duration>,
     ) -> Result<Option<Box<dyn PreparedEngineTx>>> {
-        let borrow = self.active.borrow();
+        let borrow = self.lock_active();
         let Some(tx) = borrow.as_ref() else {
             return Ok(None);
         };
         if tx.dirty.is_empty() && tx.created.is_empty() && tx.dropped.is_empty() {
             drop(borrow);
-            *self.active.borrow_mut() = None;
+            *self.lock_active() = None;
             return Ok(None);
         }
 
@@ -579,7 +584,17 @@ impl MemoryTxState {
             .chain(tx.dropped.iter())
             .any(|&id| is_related_in(&live_defs, id) || mgr.related(id));
 
-        let gate = needs_gate.then(|| mgr.write());
+        let gate = if needs_gate {
+            let Some(g) = mgr.write_owned_timeout(lock_timeout) else {
+                return Err(Error::new(
+                    ErrorCode::TransactionConflict,
+                    "Timed out acquiring Memory constraint gate during transaction prepare",
+                ));
+            };
+            Some(g)
+        } else {
+            None
+        };
 
         // Refresh live defs under `Gate`.
         let mut effective_defs = mgr.defs_snapshot();
@@ -645,7 +660,23 @@ impl MemoryTxState {
                 continue;
             }
 
-            commit_guards.push(staged.table.lock_tx_commit());
+            let guard = match lock_timeout {
+                Some(timeout) => match staged.table.lock_tx_commit_timeout(timeout) {
+                    Some(g) => g,
+                    None => {
+                        cleanup_created_memory_files(files, &newly_created_files);
+                        return Err(Error::new(
+                            ErrorCode::TransactionConflict,
+                            format!(
+                                "Timed out acquiring commit lock on table {} during transaction prepare",
+                                staged.name
+                            ),
+                        ));
+                    }
+                },
+                None => staged.table.lock_tx_commit(),
+            };
+            commit_guards.push(guard);
             if staged.table.is_gone() {
                 cleanup_created_memory_files(files, &newly_created_files);
                 return Err(Error::new(
@@ -854,7 +885,7 @@ impl MemoryTxState {
             .collect();
         let dropped: Vec<u128> = tx.dropped.iter().copied().collect();
         drop(borrow);
-        *self.active.borrow_mut() = None;
+        *self.lock_active() = None;
 
         Ok(Some(Box::new(PreparedMemoryTx {
             _gate: gate,

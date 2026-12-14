@@ -13,7 +13,8 @@ use coordinator_replication::{PartRef, ReplicationHookSlot};
 use coordinator_sql::{Layout, format_create_table, quote_identifier};
 use coordinator_storage::{EngineRegistry, ReplicationBootstrapMode};
 use coordinator_system::{
-    ConnectionSource, NodeSource, ReplicationSource, SystemNode, SystemReplicationStatus,
+    ConnectionSource, DistributedTransactionSource, MetastoreSource, NodeSource, ReplicationSource,
+    SystemDistributedTransaction, SystemMetastore, SystemNode, SystemReplicationStatus,
 };
 use coordinator_types::{DatabaseId, Error, ErrorCode, Result};
 use std::collections::{BTreeMap, HashSet};
@@ -36,6 +37,31 @@ pub trait ReplicationAdmin: Send + Sync {
 
     /** Wait for `semi_sync` ACKs for `target_lsn` (no-op in `async` mode or without replicas). */
     fn wait_semi_sync(&self, target_lsn: u64) -> Result<()>;
+}
+
+/** Server-owned Raft metastore administration hooks invoked by cluster `SYSTEM` commands. */
+pub trait MetastoreAdmin: Send + Sync {
+    /** Dynamically register a node into cluster topology and Raft membership (`SYSTEM ADD NODE`). */
+    #[allow(clippy::too_many_arguments)]
+    fn add_node(
+        &self,
+        node_id: &str,
+        address: &str,
+        shard_id: Option<&str>,
+        role: Option<&str>,
+        weight: Option<u32>,
+        max_disk_usage_percent: Option<u8>,
+        tls: bool,
+    ) -> Result<()>;
+
+    /** Dynamically remove a node from cluster topology and Raft membership (`SYSTEM REMOVE NODE`). */
+    fn remove_node(&self, node_id: &str) -> Result<()>;
+
+    /** Trigger planned failover of `shard_id` via Raft consensus (`SYSTEM FAILOVER SHARD`). */
+    fn failover_shard(&self, shard_id: &str, target_replica_id: Option<&str>) -> Result<()>;
+
+    /** Gracefully transfer Raft metastore leadership (`SYSTEM STEP DOWN METASTORE`). */
+    fn step_down_metastore(&self) -> Result<()>;
 }
 
 /** One user table exported in a consistent Online Snapshot Bootstrap manifest. */
@@ -141,6 +167,74 @@ impl SharedReplicationAdmin {
     }
 }
 
+/** Shared late-bound holder for [`DistributedTransactionSource`] exposed by `system.distributed_transactions`. */
+#[derive(Default)]
+pub(crate) struct SharedDistributedTransactionSource {
+    inner: RwLock<Option<Weak<dyn DistributedTransactionSource>>>,
+}
+
+impl SharedDistributedTransactionSource {
+    fn set(&self, source: Option<Weak<dyn DistributedTransactionSource>>) {
+        *self.inner.write().unwrap_or_else(PoisonError::into_inner) = source;
+    }
+}
+
+impl DistributedTransactionSource for SharedDistributedTransactionSource {
+    fn snapshot(&self) -> Vec<SystemDistributedTransaction> {
+        let weak = self
+            .inner
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        weak.and_then(|w| w.upgrade())
+            .map_or_else(Vec::new, |source| source.snapshot())
+    }
+}
+
+/** Shared late-bound holder for [`MetastoreSource`] exposed by `system.metastore`. */
+#[derive(Default)]
+pub(crate) struct SharedMetastoreSource {
+    inner: RwLock<Option<Weak<dyn MetastoreSource>>>,
+}
+
+impl SharedMetastoreSource {
+    fn set(&self, source: Option<Weak<dyn MetastoreSource>>) {
+        *self.inner.write().unwrap_or_else(PoisonError::into_inner) = source;
+    }
+}
+
+impl MetastoreSource for SharedMetastoreSource {
+    fn snapshot(&self) -> Vec<SystemMetastore> {
+        let weak = self
+            .inner
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        weak.and_then(|w| w.upgrade())
+            .map_or_else(Vec::new, |source| source.snapshot())
+    }
+}
+
+/** Shared late-bound holder for [`MetastoreAdmin`] controls. */
+#[derive(Default)]
+pub(crate) struct SharedMetastoreAdmin {
+    inner: RwLock<Option<Weak<dyn MetastoreAdmin>>>,
+}
+
+impl SharedMetastoreAdmin {
+    fn set(&self, admin: Option<Weak<dyn MetastoreAdmin>>) {
+        *self.inner.write().unwrap_or_else(PoisonError::into_inner) = admin;
+    }
+
+    pub(crate) fn upgrade(&self) -> Option<Arc<dyn MetastoreAdmin>> {
+        self.inner
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(Weak::upgrade)
+    }
+}
+
 /** Shared catalog, storage, planner, and defaults for sessions of one server. */
 #[derive(Clone)]
 pub struct ServerContext {
@@ -158,6 +252,9 @@ pub(crate) struct Shared {
     pub(crate) nodes: Arc<SharedNodeSource>,
     pub(crate) replication: Arc<SharedReplicationSource>,
     pub(crate) replication_admin: Arc<SharedReplicationAdmin>,
+    pub(crate) metastore: Arc<SharedMetastoreSource>,
+    pub(crate) metastore_admin: Arc<SharedMetastoreAdmin>,
+    pub(crate) distributed_transactions: Arc<SharedDistributedTransactionSource>,
     pub(crate) system_logs: Option<Arc<SystemLogService>>,
     pub(crate) mv_scheduler: Option<Arc<crate::mv_refresh::MaterializedViewScheduler>>,
     pub(crate) block_private_url_networks: bool,
@@ -188,6 +285,9 @@ impl ServerContext {
                 nodes: Arc::new(SharedNodeSource::default()),
                 replication: Arc::new(SharedReplicationSource::default()),
                 replication_admin: Arc::new(SharedReplicationAdmin::default()),
+                metastore: Arc::new(SharedMetastoreSource::default()),
+                metastore_admin: Arc::new(SharedMetastoreAdmin::default()),
+                distributed_transactions: Arc::new(SharedDistributedTransactionSource::default()),
                 system_logs: engine
                     .system_logs
                     .as_ref()
@@ -234,6 +334,29 @@ impl ServerContext {
     /** Clone the active [`ReplicationAdmin`] controller, if registered. */
     pub fn replication_admin(&self) -> Option<Arc<dyn ReplicationAdmin>> {
         self.shared.replication_admin.upgrade()
+    }
+
+    /** Register (or clear) the live [`MetastoreSource`] exposed through `system.metastore`. */
+    pub fn set_metastore_source(&self, source: Option<Weak<dyn MetastoreSource>>) {
+        self.shared.metastore.set(source);
+    }
+
+    /** Register (or clear) the live [`DistributedTransactionSource`] exposed through `system.distributed_transactions`. */
+    pub fn set_distributed_transaction_source(
+        &self,
+        source: Option<Weak<dyn DistributedTransactionSource>>,
+    ) {
+        self.shared.distributed_transactions.set(source);
+    }
+
+    /** Register (or clear) the server's [`MetastoreAdmin`] controller. */
+    pub fn set_metastore_admin(&self, admin: Option<Weak<dyn MetastoreAdmin>>) {
+        self.shared.metastore_admin.set(admin);
+    }
+
+    /** Clone the active [`MetastoreAdmin`] controller, if registered. */
+    pub fn metastore_admin(&self) -> Option<Arc<dyn MetastoreAdmin>> {
+        self.shared.metastore_admin.upgrade()
     }
 
     /** Whether this server currently rejects user writes (read-only replica or fenced primary). */
@@ -717,10 +840,11 @@ impl ServerContext {
             })
     }
 
-    /** Find the active part covering `[min_block, max_block]` (Merge Coalescing). */
+    /** Find the active part covering `[min_block, max_block]` within `partition_id` (Merge Coalescing). */
     pub fn mergecolumns_find_covering_part(
         &self,
         table_id: u128,
+        partition_id: &str,
         min_block: u64,
         max_block: u64,
     ) -> Result<Option<PartRef>> {
@@ -730,9 +854,18 @@ impl ServerContext {
             .find_replicated_covering_part(
                 self.shared.files.as_ref(),
                 table_id,
+                partition_id,
                 min_block,
                 max_block,
             )
+    }
+
+    /** Apply a replicated `DROP PARTITION` (or `DETACH PARTITION`) to `table_id`. */
+    pub fn mergecolumns_drop_partition(&self, table_id: u128, partition_id: &str) -> Result<()> {
+        self.shared
+            .registry
+            .engine_with_bootstrap_mode(ReplicationBootstrapMode::PartFiles)?
+            .drop_replicated_partition(self.shared.files.as_ref(), table_id, partition_id)
     }
 
     /** Snapshot all currently active parts of `table_id`. */
@@ -741,6 +874,38 @@ impl ServerContext {
             .registry
             .engine_with_bootstrap_mode(ReplicationBootstrapMode::PartFiles)?
             .replicated_active_parts(self.shared.files.as_ref(), table_id)
+    }
+
+    /**
+     * Snapshot all prepared distributed 2PC transactions (`gtx_id -> local_tx_id`) left
+     * in doubt on disk across a crash, awaiting reconciliation against the Raft metastore.
+     */
+    pub fn in_doubt_distributed_txs(&self) -> BTreeMap<u128, u64> {
+        coordinator_files::TxCommitLog::of(self.shared.files.as_ref()).in_doubt_dtx()
+    }
+
+    /**
+     * Reconcile one startup-preserved in-doubt distributed 2PC transaction (`gtx_id`,
+     * `local_tx_id`) according to the authoritative cluster decision (`committed`).
+     *
+     * # Errors
+     *
+     * Returns `IO_ERROR` or storage errors if finalizing `tx_commit.log` or table intents fails.
+     */
+    pub fn reconcile_in_doubt_tx(
+        &self,
+        gtx_id: u128,
+        local_tx_id: u64,
+        committed: bool,
+    ) -> Result<()> {
+        let files = self.shared.files.as_ref();
+        let tx_log = coordinator_files::TxCommitLog::of(files);
+        tx_log.resolve_in_doubt_tx(files, gtx_id, local_tx_id, committed, true)?;
+        let ctx = coordinator_storage::ReadCtx::new(&self.shared.files);
+        for engine in self.shared.registry.engines() {
+            let _ = engine.reconcile_prepared_tx(ctx, local_tx_id, committed)?;
+        }
+        Ok(())
     }
 }
 

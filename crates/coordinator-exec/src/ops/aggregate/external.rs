@@ -863,7 +863,10 @@ impl ExternalGroups {
                         break;
                     }
                 }
-            } else if self.empty && a.group_by.is_empty() {
+            } else if self.empty
+                && a.group_by.is_empty()
+                && a.phase != coordinator_plan::AggregatePhase::Partial
+            {
                 self.empty = false;
                 group = Some(GroupState::new(Vec::new(), &a.aggregates));
             }

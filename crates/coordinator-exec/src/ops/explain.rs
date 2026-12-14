@@ -95,6 +95,7 @@ impl RowCursor for Explanation<'_> {
                 key_ranges: &ranges,
                 projection_ranges: &prepared.projection_ranges(),
                 indexes: &scan.indexes,
+                partition_filter: &scan.partition_filter,
                 vector: prepared.vector(),
                 text: prepared.text(),
                 qbit: prepared.qbit(),

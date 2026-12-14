@@ -27,13 +27,18 @@
 
 pub use coordinator_engine::{
     BootstrapCatalogExport, BootstrapSequenceInfo, BootstrapTableInfo, ClientHistoryConfig,
-    ClientInfo, ConnectionSource, DistributedTableProvider, EngineConfig, INTERFACE_HTTP,
-    INTERFACE_TCP, MAX_CLIENT_HISTORY_ENTRIES, MIN_CLIENT_HISTORY_FLUSH_INTERVAL_MS, NodeSource,
-    Privilege, QUERY_SETTINGS, QueryCancellation, QueryId, QueryStream, ReplicationAdmin,
-    ReplicationBootstrapMode, ReplicationSource, ScheduledHandle, SelectAccess, ServerContext,
-    StatementPrefix, StreamBatch, StreamBlock, StreamMetadata, SystemConnection, SystemNode,
-    SystemReplicationStatus, format_options_with_settings, is_query_setting, parse_query_setting,
-    schedule_periodic, thread_id,
+    ClientInfo, ClusterStats, ConnectionSource, DEFAULT_DAG_BROADCAST_THRESHOLD_BYTES,
+    DagGroupByMode, DagJoinMode, DagPlanConfig, DagStage, DistributedDag, DistributedTableProvider,
+    DistributedTransactionSource, EngineConfig, ExchangeRouting, ExchangeSource, GatherSortKey,
+    INTERFACE_HTTP, INTERFACE_TCP, MAX_CLIENT_HISTORY_ENTRIES,
+    MIN_CLIENT_HISTORY_FLUSH_INTERVAL_MS, MetastoreAdmin, MetastoreSource, NodeSource,
+    OutputChannel, Privilege, QUERY_SETTINGS, QueryCancellation, QueryId, QueryStream,
+    ReplicationAdmin, ReplicationBootstrapMode, ReplicationSource, ScheduledHandle, SelectAccess,
+    ServerContext, StageInput, StageOutput, StagePlacement, StatementPrefix, StreamBatch,
+    StreamBlock, StreamMetadata, SystemConnection, SystemDistributedTransaction, SystemMetastore,
+    SystemNode, SystemReplicationStatus, TableDef, TableStatsSnapshot, format_distributed_dag,
+    format_options_with_settings, is_query_setting, parse_query_setting, schedule_periodic,
+    thread_id,
 };
 pub use coordinator_fileformat::options::{
     ArrowCompression, FormatOptions, MessagePackUuidFormat, ParquetCompression, RegexpValueFormat,
@@ -56,6 +61,11 @@ use std::path::Path;
 pub struct Connection {
     engine: Box<dyn Engine>,
 }
+
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<Connection>();
+};
 
 impl Connection {
     /**
@@ -142,6 +152,28 @@ impl Connection {
         Ok(Connection {
             engine: Box::new(context.connect()?),
         })
+    }
+
+    /**
+     * Open a lightweight sibling session sharing this connection's [`ServerContext`],
+     * selected database, and access policy.
+     */
+    pub fn open_sibling(&self) -> Result<Connection> {
+        Ok(Connection {
+            engine: self.engine.open_sibling()?,
+        })
+    }
+
+    /**
+     * Plan `sql` and return its `(columns, types)` without scanning any rows.
+     */
+    pub fn infer_select_schema(
+        &mut self,
+        sql: &str,
+        settings: &[coordinator_engine::Setting],
+        provider: Option<std::sync::Arc<dyn DistributedTableProvider>>,
+    ) -> Result<(Vec<String>, Vec<DataType>)> {
+        self.engine.infer_select_schema(sql, settings, provider)
     }
 
     /**
@@ -468,6 +500,85 @@ impl Connection {
             .query_stream_prefix_with_distributed_provider(prefix, read_only, provider)
     }
 
+    /** Execute a SQL statement as a columnar pull stream with a distributed table provider. */
+    pub fn query_stream_with_distributed_provider(
+        &mut self,
+        sql: &str,
+        settings: &[coordinator_engine::Setting],
+        provider: std::sync::Arc<dyn DistributedTableProvider>,
+    ) -> Result<Box<dyn QueryStream + '_>> {
+        self.engine
+            .query_stream_with_distributed_provider(sql, settings, provider)
+    }
+
+    /** Collect every user base table `(db, table)` referenced by `sql` without reading disk. */
+    pub fn collect_select_user_tables(
+        &mut self,
+        sql: &str,
+        settings: &[coordinator_engine::Setting],
+        params: &QueryParams,
+    ) -> Result<Vec<(String, String)>> {
+        self.engine
+            .collect_select_user_tables(sql, settings, params)
+    }
+
+    /** Deterministically compile `sql` into a multi-stage [`DistributedDag`]. */
+    pub fn plan_distributed_dag(
+        &mut self,
+        sql: &str,
+        settings: &[coordinator_engine::Setting],
+        params: &QueryParams,
+        cluster_stats: &ClusterStats,
+        dag_config: DagPlanConfig,
+    ) -> Result<DistributedDag> {
+        self.engine
+            .plan_distributed_dag(sql, settings, params, cluster_stats, dag_config)
+    }
+
+    /** Compile `sql`, verify `expected_fingerprint`, and stream `stage_id` blocks. */
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_dag_stage_stream(
+        &mut self,
+        sql: &str,
+        settings: &[coordinator_engine::Setting],
+        params: &QueryParams,
+        cluster_stats: &ClusterStats,
+        dag_config: DagPlanConfig,
+        stage_id: u16,
+        expected_fingerprint: u64,
+        exchange_source: Option<std::sync::Arc<dyn ExchangeSource>>,
+    ) -> Result<Box<dyn QueryStream + '_>> {
+        self.engine.execute_dag_stage_stream(
+            sql,
+            settings,
+            params,
+            cluster_stats,
+            dag_config,
+            stage_id,
+            expected_fingerprint,
+            exchange_source,
+        )
+    }
+
+    /** Look up the persistent [`TableDef`] of `db.name`, or `None` if absent. */
+    pub fn table_def(&self, db: &str, name: &str) -> Option<TableDef> {
+        self.engine.table_def(db, name)
+    }
+
+    /** Read local metadata-only row and byte totals for `db.name` without scanning disk. */
+    pub fn table_storage_stats(
+        &mut self,
+        db: &str,
+        name: &str,
+    ) -> Result<Option<TableStatsSnapshot>> {
+        self.engine.table_storage_stats(db, name)
+    }
+
+    /** Active session-level cluster/shuffle `SET` overrides on this connection. */
+    pub fn session_cluster_settings(&self) -> Vec<coordinator_engine::Setting> {
+        self.engine.session_cluster_settings()
+    }
+
     /**
      * Execute one statement with default request settings and pull owned result batches.
      *
@@ -691,5 +802,47 @@ impl Connection {
     /** Return whether this connection's current transaction is in the `Aborted` state. */
     pub fn is_tx_aborted(&self) -> bool {
         self.engine.is_tx_aborted()
+    }
+
+    /** Return the active distributed 2PC transaction ID bound to this connection, if any. */
+    pub fn active_dtx_id(&self) -> Option<u128> {
+        self.engine.active_dtx_id()
+    }
+
+    /** Bind or clear the active distributed 2PC transaction ID on this connection. */
+    pub fn set_active_dtx_id(&mut self, id: Option<u128>) {
+        self.engine.set_active_dtx_id(id);
+    }
+
+    /**
+     * Execute Phase 1 (`PREPARE`) of a distributed 2PC transaction on this connection.
+     *
+     * Returns `Ok(true)` if durable prepared artifacts were written, or `Ok(false)` if
+     * this shard was read-only (in which case the local transaction is released immediately).
+     */
+    pub fn prepare_external_tx(
+        &mut self,
+        gtx_id: u128,
+        lock_timeout: std::time::Duration,
+    ) -> Result<bool> {
+        self.engine.prepare_external_tx(gtx_id, lock_timeout)
+    }
+
+    /** Execute Phase 3 (`COMMIT PREPARED`) of a distributed 2PC transaction on this connection. */
+    pub fn commit_prepared_tx(&mut self) -> Result<()> {
+        self.engine.commit_prepared_tx()
+    }
+
+    /** Abort a prepared (or active/aborted) distributed 2PC transaction on this connection. */
+    pub fn abort_prepared_tx(&mut self) {
+        self.engine.abort_prepared_tx();
+    }
+
+    /**
+     * Detach a `Prepared` distributed 2PC transaction during graceful server shutdown
+     * without erasing durable on-disk prepared artifacts needed for startup reconciliation.
+     */
+    pub fn detach_prepared_tx(&mut self) {
+        self.engine.detach_prepared_tx();
     }
 }

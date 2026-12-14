@@ -143,6 +143,17 @@ comment	database_comment	String
 is_external	is_external_database	UInt8
 database	database_name	String	object_name
 
+distributed_transactions	distributed_transactions
+gtx_id	gtx_id	String
+coordinator_node	coordinator_node	String
+state	state	LowCardinality(String)
+mode	mode	LowCardinality(String)
+started_at	started_at	DateTime
+elapsed_seconds	elapsed_seconds	Float64
+participants	participants	Array(String)
+dirty_participants	dirty_participants	Array(String)
+savepoints	savepoints	UInt64
+
 errors	errors
 name	error_name	String
 code	error_code	Int32
@@ -172,6 +183,21 @@ retry_count	retry_count	UInt64
 written_rows	written_rows	UInt64
 exception	exception	String
 
+metastore	metastore
+node_id	node_id	String
+raft_id	raft_id	UInt64
+role	role	LowCardinality(String)
+leader_id	leader_id	String
+current_term	current_term	UInt64
+last_log_index	last_log_index	UInt64
+committed_index	committed_index	UInt64
+applied_catalog_version	applied_catalog_version	UInt64
+committed_catalog_version	committed_catalog_version	UInt64
+topology_version	topology_version	UInt64
+voters_count	voters_count	UInt64
+learners_count	learners_count	UInt64
+quorum_healthy	quorum_healthy	UInt8
+
 nodes	nodes
 shard_id	shard_id	String
 node_id	node_id	String
@@ -193,6 +219,8 @@ epoch	epoch	UInt64
 applied_lsn	applied_lsn	UInt64
 lag_ms	lag_ms	UInt64
 replication_state	replication_state	LowCardinality(String)
+metastore_role	metastore_role	LowCardinality(String)
+catalog_version	catalog_version	UInt64
 
 storage_policies	placement_policies
 policy_name	placement_policy	String

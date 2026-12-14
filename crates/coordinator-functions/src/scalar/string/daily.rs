@@ -629,6 +629,17 @@ fn base64_engine() -> GeneralPurpose {
     )
 }
 
+/** Append standard padded base64 encoding directly into `out` without per-row allocations. */
+pub(crate) fn push_base64(out: &mut Vec<u8>, input: &[u8]) {
+    let encoded_len = input.len().div_ceil(3) * 4;
+    let start = out.len();
+    out.resize(start + encoded_len, 0);
+    let written = base64_engine()
+        .encode_slice(input, &mut out[start..])
+        .expect("base64 output slice sized to encoded_len");
+    out.truncate(start + written);
+}
+
 fn base64_encode(call: &Call, args: &[DataType]) -> Result<(Body, DataType)> {
     check_string(call, &args[..1], false)?;
     Ok((

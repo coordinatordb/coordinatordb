@@ -7,8 +7,6 @@ pub mod write;
 #[cfg(test)]
 mod tests;
 
-use std::rc::Rc;
-
 use coordinator_catalog::{Capabilities, Capability, IndexDef, TableDef};
 use coordinator_sql::StorageClause;
 use coordinator_storage::{EngineState, ReadCtx, StorageEngine, StorageTable, WriteCtx};
@@ -96,8 +94,8 @@ impl StorageEngine for TestLog {
         state: &EngineState,
         table: &TableDef,
         indexes: &[&IndexDef],
-    ) -> Result<Rc<dyn StorageTable>> {
-        Ok(Rc::new(TestLogTable::open(state, table, indexes)?))
+    ) -> Result<Box<dyn StorageTable>> {
+        Ok(Box::new(TestLogTable::open(state, table, indexes)?))
     }
 
     /**

@@ -88,6 +88,8 @@ pub struct SortingKeyScan {
     pub aggregate_projection: Option<Box<AggregateProjection>>,
     /** Conjunctive pruning steps, including unions over different data skipping indexes. */
     pub indexes: Vec<coordinator_storage::IndexFilter>,
+    /** Conservative partition-level pruning predicates evaluated before opening part files. */
+    pub partition_filter: Vec<coordinator_storage::PartitionPredicate>,
     /** Full-text candidates scored with BM25 statistics from all available snapshot blocks. */
     pub text: Option<TextProbe>,
     /** ANN candidate selection; residual projection and top-k remain ordinary plan nodes. */

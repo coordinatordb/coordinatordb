@@ -372,6 +372,7 @@ fn wfunc(
     let partition_types = vec![DataType::Int64; partition_by.len()];
     WindowFunc {
         kind,
+        return_type: DataType::Int64,
         partition_by,
         partition_types,
         partition_collations,

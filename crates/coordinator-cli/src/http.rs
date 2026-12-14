@@ -21,6 +21,7 @@ use crate::log::{Level, Logger, QueryId};
 use crate::playground::{
     ConsoleConnection, ConsoleCredentials, PlaygroundManager, SESSION_COOKIE, session_token,
 };
+use crate::runtime::QueryWorkerPool;
 use crate::server::{
     Admission, EXECUTE_QUERY, InsertDecoder, Permit, append_insert_rows, flush_insert_rows,
 };
@@ -39,7 +40,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use coordinator::{
     ClientInfo, Connection, Error, ErrorCode, ErrorQueryContext, QueryCancellation, QueryParams,
-    ServerContext, Value,
+    Value,
 };
 use coordinator_cluster::{
     LocalExecutor, NodeCoordinator, StreamingInsertTarget, is_transport_error,
@@ -50,9 +51,7 @@ use coordinator_sql::{Statement, StatementPrefix, parse, parse_statement_prefix}
 use futures_util::{StreamExt, stream};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener};
-use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, mpsc};
-use std::thread;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc as async_mpsc, oneshot};
 
@@ -67,178 +66,12 @@ const OUTPUT_CHUNKS: usize = 2;
 /** Input chunks retained between the HTTP body and an INSERT worker. */
 const INPUT_CHUNKS: usize = 2;
 
-/** Persistent query threads, each owning one independent SQL session. */
-struct HttpWorkerPool {
-    jobs: Arc<HttpJobs>,
-    threads: Vec<thread::JoinHandle<()>>,
-}
-
-/** Reuse the most recently idle session first. Bursts beyond the idle capacity
- * enter the FIFO backlog, so a busy server still serves queued requests in order. */
-struct HttpJobs {
-    queue: std::sync::Mutex<HttpQueue>,
-    ready: Vec<std::sync::Condvar>,
-}
-
-struct HttpQueue {
-    idle: Vec<usize>,
-    assigned: Vec<Option<WorkerJob>>,
-    pending: std::collections::VecDeque<WorkerJob>,
-    closed: bool,
-}
-
-impl HttpJobs {
-    fn new(count: usize) -> Self {
-        Self {
-            queue: std::sync::Mutex::new(HttpQueue {
-                idle: Vec::with_capacity(count),
-                assigned: (0..count).map(|_| None).collect(),
-                pending: Default::default(),
-                closed: false,
-            }),
-            ready: (0..count).map(|_| Default::default()).collect(),
-        }
-    }
-
-    fn take(&self, id: usize) -> Option<WorkerJob> {
-        let mut queue = self.queue.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(job) = queue.pending.pop_front() {
-            return Some(job);
-        }
-        if queue.closed {
-            return None;
-        }
-        queue.idle.push(id);
-        let mut queue = self.ready[id]
-            .wait_while(queue, |q| !q.closed && q.assigned[id].is_none())
-            .unwrap_or_else(|p| p.into_inner());
-        queue.assigned[id].take()
-    }
-
-    fn send(&self, job: WorkerJob) -> coordinator::Result<()> {
-        let mut queue = self.queue.lock().unwrap_or_else(|p| p.into_inner());
-        if queue.closed {
-            return Err(Error::new(
-                ErrorCode::IoError,
-                "HTTP query workers have stopped",
-            ));
-        }
-        if let Some(id) = queue.idle.pop() {
-            queue.assigned[id] = Some(job);
-            self.ready[id].notify_one();
-        } else {
-            queue.pending.push_back(job);
-        }
-        Ok(())
-    }
-
-    fn close(&self) {
-        self.queue.lock().unwrap_or_else(|p| p.into_inner()).closed = true;
-        for ready in &self.ready {
-            ready.notify_one();
-        }
-    }
-}
-
-impl HttpWorkerPool {
-    fn start(context: &Arc<ServerContext>, limit: usize) -> coordinator::Result<Arc<Self>> {
-        let available = thread::available_parallelism().map_or(1, usize::from);
-        let count = if limit == 0 {
-            available
-        } else {
-            available.min(limit)
-        }
-        .max(1);
-        let jobs = Arc::new(HttpJobs::new(count));
-        let (ready, initialized) = mpsc::channel::<Result<(), String>>();
-        let mut threads = Vec::with_capacity(count);
-        for id in 0..count {
-            let context = Arc::clone(context);
-            let work = Arc::clone(&jobs);
-            let ready = ready.clone();
-            let worker = thread::Builder::new()
-                .name(format!("http-query-{id}"))
-                .spawn(move || {
-                    let mut db = match Connection::open_with_context(&context) {
-                        Ok(db) => db,
-                        Err(error) => {
-                            let _ = ready.send(Err(error.to_string()));
-                            return;
-                        }
-                    };
-                    if ready.send(Ok(())).is_err() {
-                        return;
-                    }
-                    while let Some(job) = work.take(id) {
-                        let failed = job
-                            .output
-                            .as_ref()
-                            .expect("worker output is installed")
-                            .clone();
-                        if catch_unwind(AssertUnwindSafe(|| run_worker(job, &mut db))).is_err() {
-                            let _ = failed.blocking_send(OutputEvent::Failed(Error::internal(
-                                "HTTP query worker panicked",
-                            )));
-                        }
-                    }
-                });
-            match worker {
-                Ok(worker) => threads.push(worker),
-                Err(error) => {
-                    jobs.close();
-                    for worker in threads {
-                        let _ = worker.join();
-                    }
-                    return Err(Error::from(error).with_context("Cannot start HTTP query worker"));
-                }
-            }
-        }
-        drop(ready);
-        for _ in 0..count {
-            match initialized.recv() {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    jobs.close();
-                    for worker in threads {
-                        let _ = worker.join();
-                    }
-                    return Err(Error::new(ErrorCode::IoError, error)
-                        .with_context("Cannot initialize HTTP query worker"));
-                }
-                Err(error) => {
-                    jobs.close();
-                    for worker in threads {
-                        let _ = worker.join();
-                    }
-                    return Err(Error::new(
-                        ErrorCode::IoError,
-                        format!("HTTP query worker stopped during initialization: {error}"),
-                    ));
-                }
-            }
-        }
-        Ok(Arc::new(Self { jobs, threads }))
-    }
-}
-
-impl Drop for HttpWorkerPool {
-    fn drop(&mut self) {
-        self.jobs.close();
-        let current = thread::current().id();
-        for worker in self.threads.drain(..) {
-            if worker.thread().id() != current {
-                let _ = worker.join();
-            }
-        }
-    }
-}
-
 /** Data shared by the handlers of one HTTP listener. */
 struct HttpState {
     users: Arc<Users>,
     connections: Arc<Connections>,
     admission: Admission,
-    workers: Arc<HttpWorkerPool>,
+    workers: Arc<QueryWorkerPool>,
     nodes: Option<Arc<NodeCoordinator>>,
     playground: Arc<PlaygroundManager>,
     local: SocketAddr,
@@ -257,148 +90,109 @@ impl Drop for RequestResources {
     }
 }
 
-/** Runs until server shutdown; dropping it stops the runtime and joins its thread. */
+/** Runs on the shared server Tokio runtime until shutdown; dropping stops the listener. */
 pub(crate) struct HttpServer {
     shutdown: Option<oneshot::Sender<()>>,
-    thread: Option<thread::JoinHandle<()>>,
 }
 
 impl HttpServer {
     /**
-     * Start HTTP on an already bound loopback socket and wait for runtime readiness.
-     * This object owns the socket, so a startup error cannot leave a listener behind.
+     * Start HTTP on an already bound loopback socket using the server's shared Tokio
+     * async I/O runtime and shared [`QueryWorkerPool`].
      *
      * # Errors
      *
-     * Returns `IO_ERROR` when the runtime, thread, or async listener cannot be created.
+     * Returns `IO_ERROR` if the nonblocking listener cannot be registered with Tokio.
      */
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn start(
+        handle: &tokio::runtime::Handle,
         listener: TcpListener,
         users: Arc<Users>,
         connections: Arc<Connections>,
         admission: Admission,
-        context: Arc<ServerContext>,
+        workers: Arc<QueryWorkerPool>,
         nodes: Option<Arc<NodeCoordinator>>,
         playground_sessions: Arc<PlaygroundManager>,
         playground_enabled: bool,
     ) -> CliResult<Self> {
         let local = listener.local_addr()?;
         listener.set_nonblocking(true)?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_io()
-            .enable_time()
-            .build()
-            .map_err(|error| Error::from(error).with_context("cannot create HTTP runtime"))?;
-        let (ready, started) = mpsc::sync_channel::<Result<(), String>>(0);
-        let (shutdown, stopped) = oneshot::channel();
-        let thread = thread::Builder::new()
-            .name(format!("http {local}"))
-            .spawn(move || {
-                runtime.block_on(async move {
-                    let listener = match tokio::net::TcpListener::from_std(listener) {
-                        Ok(listener) => listener,
-                        Err(error) => {
-                            let _ = ready.send(Err(error.to_string()));
-                            return;
-                        }
-                    };
-                    let workers = match HttpWorkerPool::start(&context, admission.queries.limit()) {
-                        Ok(workers) => workers,
-                        Err(error) => {
-                            let _ = ready.send(Err(error.to_string()));
-                            return;
-                        }
-                    };
-                    let state = Arc::new(HttpState {
-                        users,
-                        connections,
-                        admission,
-                        workers,
-                        nodes,
-                        playground: playground_sessions,
-                        local,
-                    });
-                    let sql = Router::new().route("/", get(root).post(root));
-                    let playground = Router::new()
-                        .route("/play", get(playground))
-                        .route("/play/app.js", get(playground_javascript))
-                        .route("/play/style.css", get(playground_stylesheet))
-                        .route("/play/session", post(create_playground_session))
-                        .route("/play/session/{id}", delete(close_playground_session))
-                        .route(
-                            "/play/files",
-                            get(list_playground_files)
-                                .post(upload_playground_file)
-                                .delete(delete_all_playground_files),
-                        )
-                        .route("/play/files/content", get(download_playground_file));
-                    let protected = if playground_enabled {
-                        sql.merge(playground)
-                    } else {
-                        sql
-                    }
-                    .route_layer(middleware::from_fn_with_state(
-                        Arc::clone(&state),
-                        authenticate,
-                    ));
-                    let terminal = Router::new()
-                        .route("/play/session/{id}/terminal", get(playground_terminal))
-                        .route_layer(middleware::from_fn_with_state(
-                            Arc::clone(&state),
-                            authenticate_playground_terminal,
-                        ));
-                    let app = Router::new().route("/ping", get(ping)).merge(protected);
-                    let app = if playground_enabled {
-                        app.merge(terminal)
-                    } else {
-                        app
-                    }
-                    .with_state(state)
-                    .layer(middleware::from_fn(cors));
-                    if ready.send(Ok(())).is_err() {
-                        return;
-                    }
-                    let server = axum::serve(
-                        listener.tap_io(|stream| {
-                            if let Err(error) = stream.set_nodelay(true) {
-                                HTTP_SERVER.write(
-                                    Level::Warning,
-                                    None,
-                                    format_args!("Cannot set TCP_NODELAY: {error}"),
-                                );
-                            }
-                        }),
-                        app.into_make_service_with_connect_info::<SocketAddr>(),
-                    )
-                    .with_graceful_shutdown(async move {
-                        let _ = stopped.await;
-                    });
-                    if let Err(error) = server.await {
-                        HTTP_SERVER.error(format_args!("HTTP listener failed: {error}"));
-                    }
-                });
-            })?;
-        match started.recv() {
-            Ok(Ok(())) => Ok(Self {
-                shutdown: Some(shutdown),
-                thread: Some(thread),
-            }),
-            Ok(Err(error)) => {
-                let _ = shutdown.send(());
-                let _ = thread.join();
-                Err(Error::new(ErrorCode::IoError, error)
-                    .with_context("cannot start HTTP listener"))
-            }
-            Err(_) => {
-                let _ = shutdown.send(());
-                let _ = thread.join();
-                Err(Error::new(
-                    ErrorCode::IoError,
-                    "HTTP server stopped before reporting readiness",
-                ))
-            }
+        let _guard = handle.enter();
+        let listener = tokio::net::TcpListener::from_std(listener)
+            .map_err(|error| Error::from(error).with_context("cannot register HTTP listener"))?;
+        let state = Arc::new(HttpState {
+            users,
+            connections,
+            admission,
+            workers,
+            nodes,
+            playground: playground_sessions,
+            local,
+        });
+        let sql = Router::new().route("/", get(root).post(root));
+        let playground = Router::new()
+            .route("/play", get(playground))
+            .route("/play/app.js", get(playground_javascript))
+            .route("/play/style.css", get(playground_stylesheet))
+            .route("/play/session", post(create_playground_session))
+            .route("/play/session/{id}", delete(close_playground_session))
+            .route(
+                "/play/files",
+                get(list_playground_files)
+                    .post(upload_playground_file)
+                    .delete(delete_all_playground_files),
+            )
+            .route("/play/files/content", get(download_playground_file));
+        let protected = if playground_enabled {
+            sql.merge(playground)
+        } else {
+            sql
         }
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            authenticate,
+        ));
+        let terminal = Router::new()
+            .route("/play/session/{id}/terminal", get(playground_terminal))
+            .route_layer(middleware::from_fn_with_state(
+                Arc::clone(&state),
+                authenticate_playground_terminal,
+            ));
+        let app = Router::new().route("/ping", get(ping)).merge(protected);
+        let app = if playground_enabled {
+            app.merge(terminal)
+        } else {
+            app
+        }
+        .with_state(state)
+        .layer(middleware::from_fn(cors));
+
+        let (shutdown, stopped) = oneshot::channel();
+        let task = handle.spawn(async move {
+            let server = axum::serve(
+                listener.tap_io(|stream| {
+                    if let Err(error) = stream.set_nodelay(true) {
+                        HTTP_SERVER.write(
+                            Level::Warning,
+                            None,
+                            format_args!("Cannot set TCP_NODELAY: {error}"),
+                        );
+                    }
+                }),
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = stopped.await;
+            });
+            if let Err(error) = server.await {
+                HTTP_SERVER.error(format_args!("HTTP listener failed: {error}"));
+            }
+        });
+        drop(task);
+        Ok(Self {
+            shutdown: Some(shutdown),
+        })
     }
 }
 
@@ -406,9 +200,6 @@ impl Drop for HttpServer {
     fn drop(&mut self) {
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
-        }
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
         }
     }
 }
@@ -648,17 +439,10 @@ async fn upload_playground_file(
     let temporary = target.temporary.clone();
     let max_file_size = target.max_file_size;
     let (input, received) = async_mpsc::channel(INPUT_CHUNKS);
-    let (finished, result) = oneshot::channel();
-    let writer = thread::Builder::new()
-        .name("playground-upload".to_owned())
-        .spawn(move || {
-            let _ = finished.send(write_upload(&temporary, received, max_file_size));
-        });
-    if let Err(error) = writer {
-        return request_error(&peer, error.into());
-    }
+    let writer =
+        tokio::task::spawn_blocking(move || write_upload(&temporary, received, max_file_size));
     tokio::spawn(feed_input(request.into_body(), Vec::new(), input));
-    match result.await {
+    match writer.await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => return request_error(&peer, error),
         Err(_) => return request_error(&peer, Error::internal("Playground upload writer stopped")),
@@ -722,38 +506,33 @@ async fn download_playground_file(
         Err(error) => return request_error(&peer, error.into()),
     };
     let (sender, receiver) = async_mpsc::channel::<io::Result<Bytes>>(OUTPUT_CHUNKS);
-    if let Err(error) = thread::Builder::new()
-        .name("playground-download".to_owned())
-        .spawn(move || {
-            let mut file = match std::fs::File::open(path) {
-                Ok(file) => file,
-                Err(error) => {
-                    let _ = sender.blocking_send(Err(error));
-                    return;
-                }
-            };
-            let mut buffer = [0; HTTP_CHUNK_BYTES];
-            loop {
-                match file.read(&mut buffer) {
-                    Ok(0) => break,
-                    Ok(read) => {
-                        if sender
-                            .blocking_send(Ok(Bytes::copy_from_slice(&buffer[..read])))
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Err(error) => {
-                        let _ = sender.blocking_send(Err(error));
+    tokio::task::spawn_blocking(move || {
+        let mut file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(error) => {
+                let _ = sender.blocking_send(Err(error));
+                return;
+            }
+        };
+        let mut buffer = [0; HTTP_CHUNK_BYTES];
+        loop {
+            match file.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => {
+                    if sender
+                        .blocking_send(Ok(Bytes::copy_from_slice(&buffer[..read])))
+                        .is_err()
+                    {
                         break;
                     }
                 }
+                Err(error) => {
+                    let _ = sender.blocking_send(Err(error));
+                    break;
+                }
             }
-        })
-    {
-        return request_error(&peer, error.into());
-    }
+        }
+    });
     let body = stream::unfold(receiver, |mut receiver| async move {
         receiver.recv().await.map(|chunk| (chunk, receiver))
     });
@@ -1286,14 +1065,19 @@ struct WorkerJob {
     finished: Option<oneshot::Receiver<()>>,
 }
 
-/** Queue blocking execution on a persistent worker and its independent session. */
+/** Queue blocking execution on the shared query worker pool using a reusable session. */
 fn spawn_worker(mut job: WorkerJob) -> coordinator::Result<WorkerHandle> {
     let (output, events) = async_mpsc::channel(OUTPUT_CHUNKS);
     let (completion, finished) = oneshot::channel();
-    job.output = Some(output);
+    job.output = Some(output.clone());
     job.finished = Some(finished);
-    let jobs = Arc::clone(&job.state.workers.jobs);
-    jobs.send(job)?;
+    let workers = Arc::clone(&job.state.workers);
+    workers.spawn_stateless(move |db| match db {
+        Ok(db) => run_worker(job, db),
+        Err(error) => {
+            let _ = output.blocking_send(OutputEvent::Failed(error));
+        }
+    })?;
     Ok(WorkerHandle { events, completion })
 }
 
@@ -1382,10 +1166,13 @@ fn run_worker(job: WorkerJob, db: &mut Connection) {
         }
         outcome => outcome,
     };
+    drop(finished);
     send_outcome(
         &output, id, &peer, &user, statement, &logged, started, outcome,
     );
-    let _ = finished.blocking_recv();
+    // Release the shared QueryWorkerPool thread immediately once SQL execution and output
+    // enqueuing finish so slow HTTP clients draining sockets cannot starve cluster RPCs or
+    // other queries.
     db.finish_query();
 }
 
@@ -1418,7 +1205,7 @@ fn execute_query(
         );
         let mut local_exec = ConnectionLocalExecutor::new(db);
         if (!read_only || read_allowed) && !nodes.is_local_only_query(&local_exec, source) {
-            if nodes.is_distributed_stream_query(&local_exec, source) {
+            if nodes.is_distributed_stream_query(&local_exec, source, &[]) {
                 let current_db = local_exec.current_database().to_owned();
                 let provider = nodes.distributed_table_provider(&current_db, &[]);
                 db.query_stream_prefix_with_params_and_distributed_provider(
@@ -1428,22 +1215,52 @@ fn execute_query(
                     provider,
                 )?
             } else {
-                let result = if query_params.is_empty() {
-                    nodes.execute_query(&mut local_exec, source, &[])?
+                let mut stream = if query_params.is_empty() {
+                    nodes.execute_query_stream(&mut local_exec, source, &[])?
                 } else {
-                    nodes.execute_query_with_params(&mut local_exec, source, query_params, &[])?
+                    nodes.execute_query_stream_with_params(
+                        &mut local_exec,
+                        source,
+                        query_params,
+                        &[],
+                    )?
                 };
                 let format = output_format
                     .as_deref()
                     .map(Format::resolve)
                     .transpose()?
                     .unwrap_or(Format::TSV);
-                let columns = schema(&result.columns, &result.types);
-                let mut batch = Some(OwnedBatch {
-                    first_row: 0,
-                    rows: result.rows,
+                let columns = schema(stream.columns(), stream.types());
+                if format.name() == Format::JSON_LINES.name() {
+                    let writer = coordinator_output::JsonLinesWriter::new(&columns);
+                    let sink = ChannelSink::new(output.clone(), format.content_type());
+                    let mut out = io::BufWriter::with_capacity(HTTP_CHUNK_BYTES, sink);
+                    let mut rows = 0usize;
+                    while let Some(block) = stream.next_block()? {
+                        if block.rows() == 0 {
+                            continue;
+                        }
+                        rows += block.rows();
+                        writer.write_block(&block, &mut out)?;
+                    }
+                    return Ok(WorkerSuccess::finish(rows, format.content_type(), out));
+                }
+                let mut first_row = 0usize;
+                let mut batch_source = FnBatchSource::new(columns, || {
+                    while let Some(block) = stream.next_block()? {
+                        if block.rows() == 0 {
+                            continue;
+                        }
+                        let rows = block.to_rows()?;
+                        let start = first_row;
+                        first_row += rows.len();
+                        return Ok(Some(OwnedBatch {
+                            first_row: start,
+                            rows,
+                        }));
+                    }
+                    Ok(None)
                 });
-                let mut batch_source = FnBatchSource::new(columns, || Ok(batch.take()));
                 let sink = ChannelSink::new(output.clone(), format.content_type());
                 let mut out = io::BufWriter::with_capacity(HTTP_CHUNK_BYTES, sink);
                 let rendered = coordinator_output::render(
@@ -1516,31 +1333,46 @@ fn execute_transaction(
     query_params: &QueryParams,
     output: &async_mpsc::Sender<OutputEvent>,
 ) -> coordinator::Result<WorkerSuccess> {
-    if let Some(nodes) = nodes {
+    let run_res = if let Some(nodes) = nodes {
         let mut local_exec = ConnectionLocalExecutor::new(db);
         if !nodes.is_local_only_query(&local_exec, sql) {
-            let _ = if query_params.is_empty() {
-                nodes.execute_query(&mut local_exec, sql, &[])?
+            if query_params.is_empty() {
+                nodes.execute_query(&mut local_exec, sql, &[])
             } else {
-                nodes.execute_query_with_params(&mut local_exec, sql, query_params, &[])?
-            };
+                nodes.execute_query_with_params(&mut local_exec, sql, query_params, &[])
+            }
+        } else if query_params.is_empty() {
+            db.query(sql)
+        } else {
+            db.query_with_query_params(sql, query_params, &[])
         }
-    }
-    let result = match if query_params.is_empty() {
+    } else if query_params.is_empty() {
         db.query(sql)
     } else {
         db.query_with_query_params(sql, query_params, &[])
-    } {
+    };
+
+    let cleanup_uncommitted = |db: &mut Connection| {
+        if let Some(gtx_id) = db.active_dtx_id() {
+            db.abort_prepared_tx();
+            db.set_active_dtx_id(None);
+            if let Some(nodes) = nodes {
+                nodes.abort_distributed_tx(gtx_id);
+            }
+        } else if db.in_transaction() {
+            let _ = db.execute("ROLLBACK");
+        }
+    };
+
+    let result = match run_res {
         Ok(result) => result,
         Err(err) => {
-            if db.in_transaction() {
-                let _ = db.execute("ROLLBACK");
-            }
+            cleanup_uncommitted(db);
             return Err(err);
         }
     };
-    if db.in_transaction() {
-        let _ = db.execute("ROLLBACK");
+    if db.active_dtx_id().is_some() || db.in_transaction() {
+        cleanup_uncommitted(db);
         return Err(Error::new(
             ErrorCode::InvalidTransactionState,
             "Stateless HTTP transaction was not committed; rolled back automatically.",

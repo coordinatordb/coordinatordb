@@ -35,6 +35,8 @@
  *     <max_query_time_sec>0</max_query_time_sec>
  *     <max_sort_memory>0</max_sort_memory>
  *     <max_group_by_memory>0</max_group_by_memory>
+ *     <io_threads>0</io_threads>
+ *     <query_workers>0</query_workers>
  *   </limits>
  *   <cache>
  *     <part_cache_size>64M</part_cache_size>
@@ -122,6 +124,10 @@ pub struct LimitsConfig {
     pub max_clients: usize,
     /** Maximum concurrent native and HTTP query requests; 0 is unlimited. */
     pub max_running_queries: usize,
+    /** Tokio async I/O reactor threads shared by Native TCP, HTTP, and cluster transport; 0 is auto. */
+    pub io_threads: usize,
+    /** Shared SQL query worker pool threads serving Native TCP and HTTP; 0 is auto. */
+    pub query_workers: usize,
     /** Default statement deadline in seconds; 0 is unlimited. */
     pub max_query_time_sec: u64,
     /** Default ORDER BY spill threshold; 0 disables it. */
@@ -137,6 +143,8 @@ impl Default for LimitsConfig {
             max_server_memory: engine.max_server_memory,
             max_clients: 4096,
             max_running_queries: 0,
+            io_threads: 0,
+            query_workers: 0,
             max_query_time_sec: engine.max_query_time,
             max_sort_memory: engine.max_sort_memory,
             max_group_by_memory: engine.max_group_by_memory,
@@ -437,6 +445,30 @@ impl<'a, 'input> File<'a, 'input> {
                             ),
                         )
                     })?;
+                }
+                "io_threads" => {
+                    config.io_threads = parse_count(value)
+                        .filter(|&n| n <= 4096)
+                        .ok_or_else(|| {
+                            self.invalid(
+                                option,
+                                format_args!(
+                                    "<io_threads> must be an integer between 0 and 4096, not \"{value}\""
+                                ),
+                            )
+                        })?;
+                }
+                "query_workers" => {
+                    config.query_workers = parse_count(value)
+                        .filter(|&n| n <= 4096)
+                        .ok_or_else(|| {
+                            self.invalid(
+                                option,
+                                format_args!(
+                                    "<query_workers> must be an integer between 0 and 4096, not \"{value}\""
+                                ),
+                            )
+                        })?;
                 }
                 "max_query_time_sec" => {
                     config.max_query_time_sec = parse_count(value)
@@ -840,6 +872,8 @@ pub(super) mod tests {
                     max_query_time_sec: 0,
                     max_sort_memory: 0,
                     max_group_by_memory: 0,
+                    io_threads: 0,
+                    query_workers: 0,
                 },
                 cache: CacheConfig {
                     part_cache_size: 64 << 20,

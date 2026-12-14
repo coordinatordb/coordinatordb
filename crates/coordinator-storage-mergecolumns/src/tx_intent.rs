@@ -13,14 +13,44 @@
  *   temp dir and deletes the intent file.
  */
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::{Mutex, PoisonError};
 
 use coordinator_files::{FileStore, TxCommitLog, checksum_crc32c};
 use coordinator_types::{Error, ErrorCode, Result};
 
 use crate::part::{PartName, part_dir, table_dir};
 
-const MCT_MAGIC: &[u8; 8] = b"MCTX0001";
+/**
+ * Process-local cache of in-doubt prepared MergeColumns 2PC parts preserved at startup
+ * until the Raft metastore decision (`Committed` or `Aborted`) reconciles them.
+ */
+#[derive(Default)]
+pub(crate) struct InDoubtMergeParts {
+    state: Mutex<InDoubtMergeState>,
+}
+
+#[derive(Default)]
+struct InDoubtMergeState {
+    /** Hidden `(table_id, final_name)` directories that `PartSet::load` must skip until resolved. */
+    hidden_parts: HashSet<(u128, PartName)>,
+    /** Preserved intent file paths and part lists keyed by local `tx_id`. */
+    intents: HashMap<u64, (String, Vec<TxCommitPart>)>,
+}
+
+/** Whether `(table_id, name)` belongs to an unresolved in-doubt distributed 2PC transaction. */
+pub(crate) fn is_in_doubt_part(files: &dyn FileStore, table_id: u128, name: PartName) -> bool {
+    files
+        .caches()
+        .get::<InDoubtMergeParts>()
+        .state
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .hidden_parts
+        .contains(&(table_id, name))
+}
+
+const MCT_MAGIC: &[u8; 8] = b"MCTX0002";
 const TX_MC_PREFIX: &str = "tx_mc_";
 const TX_MC_SUFFIX: &str = ".pending";
 
@@ -46,6 +76,9 @@ fn encode(tx_id: u64, parts: &[TxCommitPart]) -> Vec<u8> {
         let tmp = part.tmp_dir.as_bytes();
         out.extend_from_slice(&(tmp.len() as u32).to_le_bytes());
         out.extend_from_slice(tmp);
+        let pid = part.final_name.partition.as_str().as_bytes();
+        out.extend_from_slice(&(pid.len() as u32).to_le_bytes());
+        out.extend_from_slice(pid);
         out.extend_from_slice(&part.final_name.min_block.to_le_bytes());
         out.extend_from_slice(&part.final_name.max_block.to_le_bytes());
         out.extend_from_slice(&part.final_name.level.to_le_bytes());
@@ -84,12 +117,26 @@ fn decode(bytes: &[u8]) -> Result<(u64, Vec<TxCommitPart>)> {
         pos += 16;
         let tmp_len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
         pos += 4;
-        if pos + tmp_len + 28 > body_len {
+        if pos + tmp_len + 4 > body_len {
             return Err(Error::format("Truncated MergeColumns tx intent name"));
         }
         let tmp_dir = String::from_utf8(bytes[pos..pos + tmp_len].to_vec())
             .map_err(|_| Error::format("Invalid UTF-8 in MergeColumns tx intent"))?;
         pos += tmp_len;
+        let pid_len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        if pos + pid_len + 28 > body_len {
+            return Err(Error::format("Truncated MergeColumns tx intent partition"));
+        }
+        let pid_str = std::str::from_utf8(&bytes[pos..pos + pid_len])
+            .map_err(|_| Error::format("Invalid UTF-8 partition in MergeColumns tx intent"))?;
+        if !crate::partition::PartitionId::is_valid_canonical(pid_str) {
+            return Err(Error::format(
+                "Invalid partition_id in MergeColumns tx intent",
+            ));
+        }
+        let partition = crate::partition::PartitionId::from_canonical(pid_str);
+        pos += pid_len;
         let min_block = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap());
         let max_block = u64::from_le_bytes(bytes[pos + 8..pos + 16].try_into().unwrap());
         let level = u32::from_le_bytes(bytes[pos + 16..pos + 20].try_into().unwrap());
@@ -99,6 +146,7 @@ fn decode(bytes: &[u8]) -> Result<(u64, Vec<TxCommitPart>)> {
             table_id,
             tmp_dir,
             final_name: PartName {
+                partition,
                 min_block,
                 max_block,
                 level,
@@ -146,7 +194,9 @@ pub(crate) fn remove_intent(files: &dyn FileStore, path: &str) {
  * `PartSet::load` executes.
  */
 pub(crate) fn recover(files: &dyn FileStore) -> Result<()> {
-    let committed = TxCommitLog::of(files).recover(files)?;
+    let tx_log = TxCommitLog::of(files);
+    let committed = tx_log.recover(files)?;
+    let in_doubt_cache = files.caches().get::<InDoubtMergeParts>();
     for file in files.list("")? {
         if file.starts_with(TX_MC_PREFIX) && file.ends_with(".tmp") {
             let _ = files.remove_file(&file);
@@ -171,44 +221,25 @@ pub(crate) fn recover(files: &dyn FileStore) -> Result<()> {
         match decode(&bytes) {
             Ok((tx_id, parts)) => {
                 if committed.contains(&tx_id) {
-                    // Commit point passed: all final directories were renamed and synced before
-                    // `TxCommitLog::record_committed`; only clean up any leftover tmp dirs.
+                    apply_committed_parts(files, &parts)?;
+                    files.remove_file(&file)?;
+                    let _ = files.sync_dir("");
+                } else if tx_log.is_in_doubt_tx(tx_id) {
+                    // Distributed 2PC prepared transaction: preserve intent and hide final
+                    // directories from `PartSet::load` until metastore reconciliation runs.
+                    let mut guard = in_doubt_cache
+                        .state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
                     for part in &parts {
-                        let tmp = part_dir(part.table_id, &part.tmp_dir);
-                        let final_path = part_dir(part.table_id, &part.final_name.to_string());
-                        if files.exists(&tmp)? && !files.exists(&final_path)? {
-                            files.rename_dir(&tmp, &final_path)?;
-                        } else if files.exists(&tmp)? {
-                            let _ = files.remove_dir(&tmp);
-                        }
+                        guard.hidden_parts.insert((part.table_id, part.final_name));
                     }
+                    guard.intents.insert(tx_id, (file, parts));
                 } else {
-                    // Aborted before commit point: move back any already-moved final dirs and delete.
-                    let mut synced_tables = BTreeSet::new();
-                    for part in &parts {
-                        let tmp = part_dir(part.table_id, &part.tmp_dir);
-                        let final_path = part_dir(part.table_id, &part.final_name.to_string());
-                        if files.exists(&final_path)? {
-                            if !files.exists(&tmp)? {
-                                files.rename_dir(&final_path, &tmp)?;
-                            } else {
-                                let _ = files.remove_dir(&final_path);
-                            }
-                        }
-                        if files.exists(&tmp)? {
-                            let _ = files.remove_dir(&tmp);
-                        }
-                        synced_tables.insert(part.table_id);
-                    }
-                    for table_id in synced_tables {
-                        let dir = table_dir(table_id);
-                        if files.exists(&dir)? {
-                            let _ = files.sync_dir(&dir);
-                        }
-                    }
+                    rollback_uncommitted_parts(files, &parts)?;
+                    files.remove_file(&file)?;
+                    let _ = files.sync_dir("");
                 }
-                files.remove_file(&file)?;
-                let _ = files.sync_dir("");
             }
             Err(err) => {
                 if committed.contains(&tx_id_from_name) {
@@ -220,4 +251,181 @@ pub(crate) fn recover(files: &dyn FileStore) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn apply_committed_parts(files: &dyn FileStore, parts: &[TxCommitPart]) -> Result<()> {
+    for part in parts {
+        let tmp = part_dir(part.table_id, &part.tmp_dir);
+        let final_path = part_dir(part.table_id, &part.final_name.to_string());
+        if files.exists(&tmp)? && !files.exists(&final_path)? {
+            files.rename_dir(&tmp, &final_path)?;
+        } else if files.exists(&tmp)? {
+            let _ = files.remove_dir(&tmp);
+        }
+    }
+    Ok(())
+}
+
+fn rollback_uncommitted_parts(files: &dyn FileStore, parts: &[TxCommitPart]) -> Result<()> {
+    let mut synced_tables = BTreeSet::new();
+    for part in parts {
+        let tmp = part_dir(part.table_id, &part.tmp_dir);
+        let final_path = part_dir(part.table_id, &part.final_name.to_string());
+        if files.exists(&final_path)? {
+            if !files.exists(&tmp)? {
+                files.rename_dir(&final_path, &tmp)?;
+            } else {
+                let _ = files.remove_dir(&final_path);
+            }
+        }
+        if files.exists(&tmp)? {
+            let _ = files.remove_dir(&tmp);
+        }
+        synced_tables.insert(part.table_id);
+    }
+    for table_id in synced_tables {
+        let dir = table_dir(table_id);
+        if files.exists(&dir)? {
+            let _ = files.sync_dir(&dir);
+        }
+    }
+    Ok(())
+}
+
+/**
+ * Reconcile a startup-preserved in-doubt distributed 2PC MergeColumns intent `tx_id` once
+ * the Raft metastore decision (`committed`) is known. Returns affected table UUIDs.
+ */
+pub(crate) fn reconcile_tx(
+    files: &dyn FileStore,
+    tx_id: u64,
+    committed: bool,
+) -> Result<Vec<u128>> {
+    let in_doubt_cache = files.caches().get::<InDoubtMergeParts>();
+    let entry = {
+        let mut guard = in_doubt_cache
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let removed = guard.intents.remove(&tx_id);
+        if let Some((_, ref parts)) = removed {
+            for part in parts {
+                guard.hidden_parts.remove(&(part.table_id, part.final_name));
+            }
+        }
+        removed
+    };
+    let Some((intent_file, parts)) = entry else {
+        return Ok(Vec::new());
+    };
+    let mut affected = BTreeSet::new();
+    for part in &parts {
+        affected.insert(part.table_id);
+    }
+    if committed {
+        apply_committed_parts(files, &parts)?;
+    } else {
+        rollback_uncommitted_parts(files, &parts)?;
+    }
+    if files.exists(&intent_file)? {
+        files.remove_file(&intent_file)?;
+        let _ = files.sync_dir("");
+    }
+    if committed {
+        Ok(affected.into_iter().collect())
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use coordinator_files::MemFiles;
+
+    #[test]
+    fn in_doubt_merge_parts_stay_hidden_until_reconciled() {
+        let store = MemFiles::new();
+        let log = TxCommitLog::of(&store);
+        log.recover(&store).unwrap();
+
+        let table_id = 42u128;
+        let tx_commit = log.allocate_tx_id();
+        let tx_abort = log.allocate_tx_id();
+        let gtx_commit = 1001u128;
+        let gtx_abort = 1002u128;
+
+        let part_commit = PartName::new_block(1);
+        let part_abort = PartName::new_block(2);
+
+        // Create staged temporary directories for both transactions.
+        let tmp_commit = part_dir(table_id, "tmp_commit_1");
+        let tmp_abort = part_dir(table_id, "tmp_abort_2");
+        store.create_dir(&tmp_commit).unwrap();
+        store.create_dir(&tmp_abort).unwrap();
+
+        write_pending(
+            &store,
+            tx_commit,
+            &[TxCommitPart {
+                table_id,
+                tmp_dir: "tmp_commit_1".to_owned(),
+                final_name: part_commit,
+            }],
+            false,
+        )
+        .unwrap();
+        write_pending(
+            &store,
+            tx_abort,
+            &[TxCommitPart {
+                table_id,
+                tmp_dir: "tmp_abort_2".to_owned(),
+                final_name: part_abort,
+            }],
+            false,
+        )
+        .unwrap();
+
+        log.record_prepared_dtx(&store, gtx_commit, tx_commit, false)
+            .unwrap();
+        log.record_prepared_dtx(&store, gtx_abort, tx_abort, false)
+            .unwrap();
+
+        // Startup recover must keep both prepared parts hidden without promoting or deleting them.
+        recover(&store).unwrap();
+        assert!(is_in_doubt_part(&store, table_id, part_commit));
+        assert!(is_in_doubt_part(&store, table_id, part_abort));
+        assert!(
+            !store
+                .exists(&part_dir(table_id, &part_commit.to_string()))
+                .unwrap()
+        );
+        assert!(
+            !store
+                .exists(&part_dir(table_id, &part_abort.to_string()))
+                .unwrap()
+        );
+
+        // Reconcile tx_commit -> Committed: promotes part and reveals it.
+        let affected = reconcile_tx(&store, tx_commit, true).unwrap();
+        assert_eq!(affected, vec![table_id]);
+        assert!(!is_in_doubt_part(&store, table_id, part_commit));
+        assert!(
+            store
+                .exists(&part_dir(table_id, &part_commit.to_string()))
+                .unwrap()
+        );
+
+        // Reconcile tx_abort -> Aborted: deletes staged directory and clears hidden marker.
+        let affected_abort = reconcile_tx(&store, tx_abort, false).unwrap();
+        assert!(affected_abort.is_empty());
+        assert!(!is_in_doubt_part(&store, table_id, part_abort));
+        assert!(!store.exists(&tmp_abort).unwrap());
+        assert!(
+            !store
+                .exists(&part_dir(table_id, &part_abort.to_string()))
+                .unwrap()
+        );
+    }
 }

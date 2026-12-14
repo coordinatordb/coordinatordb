@@ -308,6 +308,16 @@ pub enum PlanNode {
         types: Vec<DataType>,
     },
     /**
+     * Read pre-shuffled columnar blocks from an in-process exchange inbox registered for
+     * the active distributed DAG stage.
+     */
+    ExchangeScan {
+        /** Prepared inbox slot within the active distributed query's exchange. */
+        input_idx: u16,
+        /** Static output column types matching the upstream stage's emitted schema. */
+        types: Vec<DataType>,
+    },
+    /**
      * Keep rows where `predicate` is TRUE. Three-valued: a NULL or FALSE result
      * drops the row. Passes the row through unchanged (input layout).
      */
@@ -789,10 +799,31 @@ pub struct GroupingSet {
  * HAVING checks the finalized result row (bypassed for `totals_set_id`).
  * Empty ungrouped input (or any empty grouping set `()`) emits one row.
  */
+/** Execution phase of an [`Aggregate`] operator in single-node or distributed DAG plans. */
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum AggregatePhase {
+    /** Standard single-pass aggregation: step input rows, finalize accumulators, apply HAVING. */
+    #[default]
+    Single,
+    /**
+     * Shard-local partial aggregation: step input rows and emit raw serialized accumulator
+     * state bytes (`write_state`) as `DataType::String` columns; skips `HAVING` and empty
+     * ungrouped synthetic rows (deferred to [`Self::Final`]).
+     */
+    Partial,
+    /**
+     * Final distributed merge aggregation: read serialized accumulator states from input
+     * columns (`merge_state`), finalize accumulators, emit `WITH TOTALS`, and apply `HAVING`.
+     */
+    Final,
+}
+
 #[derive(Debug, Clone)]
 pub struct Aggregate {
     /** The rows to aggregate. */
     pub input: Box<PlanNode>,
+    /** Whether this operator performs single-pass, partial-state, or final-merge aggregation. */
+    pub phase: AggregatePhase,
     /**
      * Grouping key expressions, evaluated against an input row. Empty = a single
      * implicit group over the whole input.
@@ -1418,6 +1449,8 @@ pub struct Window {
 pub struct WindowFunc {
     /** Which window function this invocation computes. */
     pub kind: WindowFuncKind,
+    /** Exact static return type of this window function. */
+    pub return_type: DataType,
     /** `PARTITION BY` key expressions (empty = one partition over the whole input). */
     pub partition_by: Vec<EvalExpr>,
     /**

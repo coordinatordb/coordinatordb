@@ -4,10 +4,12 @@ mod connections;
 mod context;
 mod databases;
 mod disks;
+mod distributed_transactions;
 mod errors;
 mod filter;
 mod formats;
 mod functions;
+mod metastore;
 mod mutations;
 mod mv_refreshes;
 mod nodes;
@@ -36,8 +38,9 @@ mod tests;
 
 pub use column::{SystemAliasKind, SystemColumn, column_position};
 pub use context::{
-    ConnectionSource, MvRefreshSource, NodeSource, OnReadCounts, PartSizes, ReplicationSource,
-    SystemConnection, SystemContext, SystemDisk, SystemMutation, SystemMvRefresh, SystemNode,
+    ConnectionSource, DistributedTransactionSource, MetastoreSource, MvRefreshSource, NodeSource,
+    OnReadCounts, PartSizes, ReplicationSource, SystemConnection, SystemContext, SystemDisk,
+    SystemDistributedTransaction, SystemMetastore, SystemMutation, SystemMvRefresh, SystemNode,
     SystemPart, SystemProcedure, SystemReplicationStatus, SystemSequence, SystemStoragePolicy,
     SystemTransaction, SystemTrigger, SystemTtlPartInfo, SystemTtlRangeInfo, Totals,
     TransactionSource,

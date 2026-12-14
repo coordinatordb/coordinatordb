@@ -116,8 +116,10 @@ mod bytes;
 mod dynamic;
 mod low_cardinality;
 mod native;
+pub mod partition;
 mod qbit;
 mod streams;
+pub mod wire;
 
 pub use binary_blocks::{BinaryBlockDecoder, BinaryBlockWriter};
 pub use block::{Block, BlockSchema, Column, RowSelection};
@@ -125,7 +127,12 @@ pub use buffer::{
     CodesView, ColumnBuffer, ColumnView, ColumnViewWithNulls, OffsetsView, StringCycle,
 };
 pub use coordinator_types::value_bytes;
+pub use partition::{NullKeyPolicy, partition_block_by_hash};
 pub use qbit::approximate_qbit;
+pub use wire::{
+    MAX_WIRE_DECOMPRESSED_BYTES, WireCompression, decode_block_wire, encode_block_wire,
+    encode_block_wire_chunked,
+};
 
 use coordinator_types::{DataType, Error, ErrorCode, Result, Value};
 

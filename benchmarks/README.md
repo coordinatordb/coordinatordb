@@ -2,7 +2,7 @@
 
 This directory runs identical SQL scenarios against CoordinatorDB and ClickHouse on the same deterministic CSV data. The command builds CoordinatorDB, starts an isolated CoordinatorDB server and ClickHouse Docker container, checks result equivalence, and prints time and memory comparison tables.
 
-DuckDB is not included yet. A future database gets its own adapter directory and one registration in `runner/main.rs`; scenarios and report formatting remain shared.
+Pass `--duckdb` to include a local persistent on-disk `duckdb` CLI adapter alongside CoordinatorDB and ClickHouse; scenarios and report formatting remain shared.
 
 ## Run
 
@@ -16,19 +16,26 @@ The default run loads 100,000 and then 1,000,000 events into each database. Ever
 
 ```bash
 ./benchmarks/run.sh --rows 100000 --runs 3
+./benchmarks/run.sh --100m
+./benchmarks/run.sh --100m --duckdb
+./benchmarks/run.sh --100m --scenario group_by --runs 3
 ./benchmarks/run.sh --scenario join_aggregate --scenario group_by
 ./benchmarks/run.sh --rows 100000,1000000 --warmups 2 --runs 10 --output benchmarks/results/custom.json
 ```
 
 Options:
 
-- `--rows N[,N...]` changes the event counts; the default is `100000,1000000`.
+- `--rows N[,N...]` changes the event counts (underscores such as `100_000_000` are accepted); the default is `100000,1000000`.
+- `--100m` runs the 100,000,000-row preset over the seven core scenarios unless `--scenario` is passed. Cannot be combined with `--rows`.
+- `--duckdb` includes a persistent on-disk local `duckdb` CLI session in the comparative run (requires `duckdb` on `PATH`).
 - `--warmups N` changes the unmeasured validation runs; at least one always runs to check results.
 - `--runs N` changes the measured repetitions; the default is five.
 - `--scenario NAME` selects a scenario and may be repeated.
 - `--output PATH` selects the JSON report path.
 - `--profile DIR` profiles the seven core scenarios, or only scenarios selected with `--scenario`, on the isolated CoordinatorDB release server without starting a second database.
 - `--profile-seconds N` sets the sampling duration per scenario; the default is 10.
+
+Canonical CSV data is streamed directly in bounded HTTP chunks (1,000,000 rows per chunk for `events` and 250,000 rows per chunk for `wide_events`) without writing multi-gigabyte temporary CSV files to disk, and large tables not referenced by the selected scenarios are left empty.
 
 The default scenario set also includes a 20-column projection, 100k–1M grouping keys, expressions in `WHERE` and `SELECT`, `LEFT JOIN`, a view, a derived table, and an ordered 100,000-row response. Additional scenarios cover `DISTINCT`, `HAVING`, multi-key grouping, conditional aggregates, scalar and `IN` subqueries, CTEs, window functions, `UNION ALL`, and pagination. Further scenarios measure point lookup, compound filtering, min/max and `argMin`/`argMax`, conditional aggregate combinators, exact quantiles, statistical aggregates, hourly and string-derived grouping, grouped `DISTINCT`, multi-key join grouping and sorting, and a running-total window. `--scenario NAME` selects any of them by file name.
 

@@ -838,11 +838,28 @@ fn scan_statement(stmt: &Statement, out: &mut ParamScan) -> Result<()> {
                         scan_expr(selection, out)?;
                     }
                     ChangeCommand::Delete { selection } => scan_expr(selection, out)?,
+                    ChangeCommand::DropPartition {
+                        partition: coordinator_sql::PartitionTarget::Expr(expr),
+                    }
+                    | ChangeCommand::DetachPartition {
+                        partition: coordinator_sql::PartitionTarget::Expr(expr),
+                    }
+                    | ChangeCommand::AttachPartition {
+                        partition: coordinator_sql::PartitionTarget::Expr(expr),
+                    }
+                    | ChangeCommand::MovePartition {
+                        partition: coordinator_sql::PartitionTarget::Expr(expr),
+                        ..
+                    } => scan_expr(expr, out)?,
                     _ => {}
                 }
             }
             Ok(())
         }
+        Statement::Optimize {
+            partition: Some(coordinator_sql::PartitionTarget::Expr(expr)),
+            ..
+        } => scan_expr(expr, out),
         Statement::Explain(inner) => scan_statement(inner, out),
         Statement::Call(call) => {
             for arg in &call.args {
@@ -1372,11 +1389,28 @@ fn substitute_statement(stmt: &mut Statement, params: &QueryParams) -> Result<()
                         substitute_expr(selection, params)?;
                     }
                     ChangeCommand::Delete { selection } => substitute_expr(selection, params)?,
+                    ChangeCommand::DropPartition {
+                        partition: coordinator_sql::PartitionTarget::Expr(expr),
+                    }
+                    | ChangeCommand::DetachPartition {
+                        partition: coordinator_sql::PartitionTarget::Expr(expr),
+                    }
+                    | ChangeCommand::AttachPartition {
+                        partition: coordinator_sql::PartitionTarget::Expr(expr),
+                    }
+                    | ChangeCommand::MovePartition {
+                        partition: coordinator_sql::PartitionTarget::Expr(expr),
+                        ..
+                    } => substitute_expr(expr, params)?,
                     _ => {}
                 }
             }
             Ok(())
         }
+        Statement::Optimize {
+            partition: Some(coordinator_sql::PartitionTarget::Expr(expr)),
+            ..
+        } => substitute_expr(expr, params),
         Statement::Explain(inner) => substitute_statement(inner, params),
         Statement::Call(call) => {
             for arg in &mut call.args {
@@ -1669,7 +1703,7 @@ fn substitute_frame_bound(bound: &mut FrameBound, params: &QueryParams) -> Resul
     }
 }
 
-fn substitute_expr(expr: &mut Expr, params: &QueryParams) -> Result<()> {
+pub(crate) fn substitute_expr(expr: &mut Expr, params: &QueryParams) -> Result<()> {
     match expr {
         Expr::Param(param) => {
             let (value, ty) = match param {

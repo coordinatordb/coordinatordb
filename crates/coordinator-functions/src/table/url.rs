@@ -141,7 +141,7 @@ impl UrlSource {
         *self.columns.lock().expect("URL schema lock") = columns;
     }
 
-    fn open_response(&self) -> Result<Box<dyn Read>> {
+    fn open_response(&self) -> Result<Box<dyn Read + Send>> {
         let mut url = self.url.clone();
         let mut redirects = 0;
         let response = loop {

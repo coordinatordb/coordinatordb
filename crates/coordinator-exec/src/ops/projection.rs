@@ -18,6 +18,9 @@ pub(super) fn grouped<'e>(
     aggregate: &'e Aggregate,
     env: Env<'e>,
 ) -> Result<Option<Box<dyn BlockCursor + 'e>>> {
+    if aggregate.phase != coordinator_plan::AggregatePhase::Single {
+        return Ok(None);
+    }
     let input = match aggregate.input.as_ref() {
         PlanNode::Parallel { input } => input.as_ref(),
         input => input,

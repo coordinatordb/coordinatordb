@@ -113,12 +113,19 @@ pub fn merged_name(table: &str, inputs: &[Arc<PartEntry>]) -> Result<PartName> {
             "a merge of table {table} of no part"
         )));
     };
+    let partition = first.name.partition;
+    if inputs.iter().any(|p| p.name.partition != partition) {
+        return Err(Error::internal(format!(
+            "cannot merge parts from different partitions of table {table}"
+        )));
+    }
     let deepest = inputs.iter().map(|p| p.name.level).max().unwrap_or(0);
     let level = deepest
         .checked_add(1)
         .ok_or_else(|| Error::internal(format!("a merge of table {table} past level {deepest}")))?;
     let mutation = inputs.iter().map(|p| p.name.mutation).max().unwrap_or(0);
     Ok(PartName {
+        partition,
         min_block: first.name.min_block,
         max_block: last.name.max_block,
         level,
@@ -363,15 +370,20 @@ fn plan_merge(
     let merges = files.caches().get::<MergesInProgress>();
     let mut claims = merges.tables();
     let taken = claims.get(&id);
-    // Only parts at one mutation merge: a run ends where a part is taken and where that changes.
+    // Only parts in the same partition and at the same mutation merge: a run ends where a part
+    // is taken, pinned, changes partition, or changes mutation version.
     let versions = set.current_mutations(&parts);
     let mut runs = Vec::new();
     let mut start = 0;
     for (i, part) in parts.iter().enumerate() {
-        if taken.is_some_and(|taken| taken.contains(&part.name)) || set.is_merge_pinned(part.name) {
+        if taken.is_some_and(|taken| taken.contains(&part.name)) || set.is_merge_pinned(&part.name)
+        {
             runs.push(start..i);
             start = i + 1;
-        } else if i > start && versions[i] != versions[i - 1] {
+        } else if i > start
+            && (versions[i] != versions[i - 1]
+                || part.name.partition != parts[i - 1].name.partition)
+        {
             runs.push(start..i);
             start = i;
         }
@@ -379,7 +391,8 @@ fn plan_merge(
     runs.push(start..parts.len());
     let mut lifecycle = None;
     for (index, part) in parts.iter().enumerate() {
-        if taken.is_some_and(|taken| taken.contains(&part.name)) || set.is_merge_pinned(part.name) {
+        if taken.is_some_and(|taken| taken.contains(&part.name)) || set.is_merge_pinned(&part.name)
+        {
             continue;
         }
         let rewrite = ttl_due(&**files, &shape, part)?;

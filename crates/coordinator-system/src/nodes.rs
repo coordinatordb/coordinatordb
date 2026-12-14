@@ -115,6 +115,16 @@ const COLUMNS: &[SystemColumn] = &[
         "LowCardinality(String)",
         "Reported replication lifecycle state (standalone, primary, streaming, bootstrapping, fenced, etc.).",
     ),
+    SystemColumn::new(
+        "metastore_role",
+        "LowCardinality(String)",
+        "Embedded Raft metastore role for this node (leader, follower, learner, candidate, or empty).",
+    ),
+    SystemColumn::new(
+        "catalog_version",
+        "UInt64",
+        "Latest metastore DDL catalog version applied on this node.",
+    ),
 ];
 
 /** `system.nodes`. */
@@ -179,7 +189,9 @@ impl SystemTable for Nodes {
             .put(|| uint(node.epoch))
             .put(|| uint(node.applied_lsn))
             .put(|| uint(node.lag_ms))
-            .put(|| string(&node.replication_state));
+            .put(|| string(&node.replication_state))
+            .put(|| string(&node.metastore_role))
+            .put(|| uint(node.catalog_version));
         out.push(row.finish());
         Ok(())
     }

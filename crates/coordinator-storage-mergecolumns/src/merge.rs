@@ -685,6 +685,7 @@ pub fn merge_parts<'f>(
             &source.memory(),
         )?);
     }
+    let partition = crate::partition::PartPartitionMeta::merge_inputs(inputs);
     write_merged(
         w,
         source.files(),
@@ -693,6 +694,7 @@ pub fn merge_parts<'f>(
         cancel,
         &source.memory(),
         codec,
+        partition,
     )
 }
 
@@ -722,11 +724,22 @@ pub fn rewrite_part<'f>(
 ) -> Result<Option<FinishedPart<'f>>> {
     let server = files.caches().get::<MemoryTracker>();
     let codec = recompression(w, files, &[&reader.meta().ttl])?;
+    let partition = reader.meta().partition.clone();
     let input = open_input(w, files, pending, reader, name, mask, &server)?;
-    write_merged(w, files, vec![input], dir, cancel, &server, codec)
+    write_merged(
+        w,
+        files,
+        vec![input],
+        dir,
+        cancel,
+        &server,
+        codec,
+        partition,
+    )
 }
 
 /** The merge itself, of `parts`, opened (see [`merge_parts`]). */
+#[allow(clippy::too_many_arguments)]
 fn write_merged<'f>(
     w: &TableWriter<'_>,
     files: &'f dyn FileStore,
@@ -735,6 +748,7 @@ fn write_merged<'f>(
     cancel: Option<&Cancel>,
     server: &MemoryTracker,
     codec: Option<CodecSpec>,
+    partition: crate::partition::PartPartitionMeta,
 ) -> Result<Option<FinishedPart<'f>>> {
     let cancelled = || cancel.is_some_and(Cancel::is_cancelled);
     let id = w.table.storage.table_id;
@@ -767,6 +781,7 @@ fn write_merged<'f>(
         &disk,
     )?
     .with_ttl(ttl, w.table)
+    .with_partition(partition)
     .with_indexes(w.indexes.get(files, w.table)?)?;
     if let Some(codec) = codec {
         writer = writer.with_codec(&codec)?;

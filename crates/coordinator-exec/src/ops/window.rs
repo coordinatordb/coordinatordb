@@ -502,7 +502,7 @@ impl BlockWindowCursor<'_> {
         Ok(Arc::new(BlockSchema::new(types)))
     }
 
-    fn build(&mut self, rt: &mut Runtime) -> Result<Block> {
+    fn build(&mut self, rt: &mut Runtime) -> Result<Option<Block>> {
         let mut input = self.input.take().expect("window input present");
         let input_schema = input
             .schema()
@@ -511,16 +511,25 @@ impl BlockWindowCursor<'_> {
         let held = self.held.insert(Reservation::new(rt.memory()));
         while let Some(block) = input.next_block(rt)? {
             rt.check_deadline()?;
+            if block.rows() == 0 {
+                continue;
+            }
             held.grow(block.allocated_bytes())?;
             blocks.push(block);
         }
+        if blocks.is_empty() {
+            return Ok(None);
+        }
         let all_rows = concatenate_blocks(blocks, input_schema)?;
+        if all_rows.rows() == 0 {
+            return Ok(None);
+        }
         if let Some(order) = &self.order {
             let schema = Self::output_schema(self.w, &all_rows)?;
-            return order.output(self.w, rt, held, all_rows, schema);
+            return order.output(self.w, rt, held, all_rows, schema).map(Some);
         }
         if let Some(output) = partition_aggregates(self.w, rt, held, &all_rows)? {
-            return Ok(output);
+            return Ok(Some(output));
         }
         let all_rows = Arc::new(all_rows);
         let results = compute_window(
@@ -548,7 +557,7 @@ impl BlockWindowCursor<'_> {
                 }
             }));
         }
-        Block::new(output_schema, columns, all_rows.rows())
+        Block::new(output_schema, columns, all_rows.rows()).map(Some)
     }
 }
 
@@ -875,7 +884,11 @@ impl BlockCursor for BlockWindowCursor<'_> {
             return Ok(None);
         }
         if self.output.is_none() {
-            self.output = Some(self.build(rt)?);
+            let Some(built) = self.build(rt)? else {
+                self.done = true;
+                return Ok(None);
+            };
+            self.output = Some(built);
         }
         let output = self.output.as_ref().expect("window is built");
         let end = (self.position + 8192).min(output.rows());

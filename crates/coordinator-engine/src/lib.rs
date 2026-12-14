@@ -29,10 +29,13 @@ mod system_logs;
 mod tx;
 
 pub use context::{
-    BootstrapCatalogExport, BootstrapSequenceInfo, BootstrapTableInfo, ReplicationAdmin,
-    ServerContext,
+    BootstrapCatalogExport, BootstrapSequenceInfo, BootstrapTableInfo, MetastoreAdmin,
+    ReplicationAdmin, ServerContext,
 };
-pub use coordinator_storage::{DistributedTableProvider, EngineRegistry, ReplicationBootstrapMode};
+pub use coordinator_storage::{
+    DistributedTableProvider, EngineRegistry, ExchangeSource, ReplicationBootstrapMode,
+    TableStatsSnapshot,
+};
 pub use registry::{builtin_registry, builtin_registry_with_config};
 pub use scheduler::{ScheduledHandle, schedule_periodic};
 pub use settings::{
@@ -50,14 +53,19 @@ pub use system_logs::{
 // route is nameable from one place. A concrete engine constructed in `open` /
 // `open_in_memory` wires concrete implementations of these behind the `Engine`
 // trait without changing the public surface.
-pub use coordinator_catalog::Catalog;
+pub use coordinator_catalog::{Catalog, TableDef};
 pub use coordinator_exec::{Executor, RowCursor};
+pub use coordinator_plan::{
+    ClusterStats, DEFAULT_DAG_BROADCAST_THRESHOLD_BYTES, DagGroupByMode, DagJoinMode,
+    DagPlanConfig, DagStage, DistributedDag, ExchangeRouting, GatherSortKey, OutputChannel,
+    Privilege, SelectAccess, StageInput, StageOutput, StagePlacement, format_distributed_dag,
+};
 pub use coordinator_plan::{Plan, Planner};
-pub use coordinator_plan::{Privilege, SelectAccess};
 pub use coordinator_sql::{Expr, Setting, Statement, StatementPrefix, parse};
 pub use coordinator_system::{
-    ClientInfo, ConnectionSource, INTERFACE_HTTP, INTERFACE_TCP, NodeSource, QueryCancellation,
-    QueryId, ReplicationSource, SystemConnection, SystemNode, SystemReplicationStatus, thread_id,
+    ClientInfo, ConnectionSource, DistributedTransactionSource, INTERFACE_HTTP, INTERFACE_TCP,
+    MetastoreSource, NodeSource, QueryCancellation, QueryId, ReplicationSource, SystemConnection,
+    SystemDistributedTransaction, SystemMetastore, SystemNode, SystemReplicationStatus, thread_id,
 };
 pub use coordinator_types::{ParamValue, QueryParams};
 pub use stream::{QueryStream, StreamBatch, StreamBlock, StreamMetadata};
@@ -148,10 +156,37 @@ impl Default for EngineConfig {
  * # }
  * ```
  */
-pub trait Engine {
+pub trait Engine: Send {
     /** Return the shared state for lightweight sessions when this engine owns a server context. */
     fn server_context(&self) -> Option<ServerContext> {
         None
+    }
+
+    /**
+     * Open a lightweight sibling session sharing the same [`ServerContext`], current
+     * database, and access policy (used by streaming `INSERT ... SELECT` / `CTAS` when
+     * source reading and local writing run concurrently).
+     */
+    fn open_sibling(&self) -> Result<Box<dyn Engine>> {
+        Err(coordinator_types::Error::internal(
+            "this engine does not support sibling sessions",
+        ))
+    }
+
+    /**
+     * Plan `sql` under the current snapshot (with optional `provider`) and return its
+     * output `(columns, types)` without scanning table rows.
+     */
+    fn infer_select_schema(
+        &mut self,
+        _sql: &str,
+        _settings: &[coordinator_sql::Setting],
+        _provider: Option<Arc<dyn DistributedTableProvider>>,
+    ) -> Result<(Vec<String>, Vec<DataType>)> {
+        Err(coordinator_types::Error::new(
+            coordinator_types::ErrorCode::UnsupportedFeature,
+            "schema inference is not supported by this engine",
+        ))
     }
 
     /** Supply server metadata and transport cancellation until `finish_query`. */
@@ -278,6 +313,78 @@ pub trait Engine {
     ) -> Result<Box<dyn QueryStream + 'a>> {
         let _ = provider;
         self.query_stream_prefix(prefix, read_only)
+    }
+
+    /** Execute a SQL statement as a columnar pull stream with a distributed table provider. */
+    fn query_stream_with_distributed_provider<'a>(
+        &'a mut self,
+        sql: &str,
+        settings: &[coordinator_sql::Setting],
+        provider: Arc<dyn DistributedTableProvider>,
+    ) -> Result<Box<dyn QueryStream + 'a>> {
+        let _ = provider;
+        self.query_stream_with_settings(sql, settings)
+    }
+
+    /** Collect user base tables referenced by `sql` without reading local shard disk. */
+    fn collect_select_user_tables(
+        &mut self,
+        _sql: &str,
+        _settings: &[coordinator_sql::Setting],
+        _params: &coordinator_types::QueryParams,
+    ) -> Result<Vec<(String, String)>> {
+        Ok(Vec::new())
+    }
+
+    /** Deterministically compile `sql` into a multi-stage [`DistributedDag`]. */
+    fn plan_distributed_dag(
+        &mut self,
+        _sql: &str,
+        _settings: &[coordinator_sql::Setting],
+        _params: &coordinator_types::QueryParams,
+        _cluster_stats: &ClusterStats,
+        _dag_config: DagPlanConfig,
+    ) -> Result<DistributedDag> {
+        Err(coordinator_types::Error::internal(
+            "plan_distributed_dag not implemented",
+        ))
+    }
+
+    /** Compile `sql`, verify `expected_fingerprint`, and stream `stage_id` blocks. */
+    #[allow(clippy::too_many_arguments)]
+    fn execute_dag_stage_stream<'a>(
+        &'a mut self,
+        _sql: &str,
+        _settings: &[coordinator_sql::Setting],
+        _params: &coordinator_types::QueryParams,
+        _cluster_stats: &ClusterStats,
+        _dag_config: DagPlanConfig,
+        _stage_id: u16,
+        _expected_fingerprint: u64,
+        _exchange_source: Option<Arc<dyn ExchangeSource>>,
+    ) -> Result<Box<dyn QueryStream + 'a>> {
+        Err(coordinator_types::Error::internal(
+            "execute_dag_stage_stream not implemented",
+        ))
+    }
+
+    /** Look up the persistent [`TableDef`] of `db.name`, or `None` if absent. */
+    fn table_def(&self, _db: &str, _name: &str) -> Option<TableDef> {
+        None
+    }
+
+    /** Read local metadata-only row and byte totals for local table `db.name` without scanning disk. */
+    fn table_storage_stats(
+        &mut self,
+        _db: &str,
+        _name: &str,
+    ) -> Result<Option<TableStatsSnapshot>> {
+        Ok(None)
+    }
+
+    /** Active session-level cluster/shuffle `SET` overrides on this connection. */
+    fn session_cluster_settings(&self) -> Vec<coordinator_sql::Setting> {
+        Vec::new()
     }
 
     /** Execute one statement and pull owned result batches until clean EOF. */
@@ -415,6 +522,46 @@ pub trait Engine {
     fn is_tx_aborted(&self) -> bool {
         false
     }
+
+    /** Active distributed 2PC transaction ID bound to this session, if any. */
+    fn active_dtx_id(&self) -> Option<u128> {
+        None
+    }
+
+    /** Bind or clear the active distributed 2PC transaction ID on this session. */
+    fn set_active_dtx_id(&mut self, _id: Option<u128>) {}
+
+    /**
+     * Phase 1 of distributed 2PC on this session: prepare local dirty storage engines and
+     * persist `Prepared(gtx_id, local_tx_id)` in `tx_commit.log`. Returns `true` if dirty.
+     */
+    fn prepare_external_tx(
+        &mut self,
+        _gtx_id: u128,
+        _lock_timeout: std::time::Duration,
+    ) -> Result<bool> {
+        Err(coordinator_types::Error::new(
+            coordinator_types::ErrorCode::UnsupportedFeature,
+            "distributed 2PC prepare is not supported by this engine",
+        ))
+    }
+
+    /** Phase 3 of distributed 2PC on this session: commit previously prepared engines. */
+    fn commit_prepared_tx(&mut self) -> Result<()> {
+        Err(coordinator_types::Error::new(
+            coordinator_types::ErrorCode::UnsupportedFeature,
+            "distributed 2PC commit is not supported by this engine",
+        ))
+    }
+
+    /** Abort a prepared (or active/aborted) transaction on this session. */
+    fn abort_prepared_tx(&mut self) {}
+
+    /**
+     * Detach a `Prepared` distributed transaction during graceful shutdown without
+     * rolling back durable on-disk prepared artifacts.
+     */
+    fn detach_prepared_tx(&mut self) {}
 }
 
 pub fn open(path: &Path) -> Result<Box<dyn Engine>> {

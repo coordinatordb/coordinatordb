@@ -50,6 +50,8 @@ pub struct Settings {
     pub max_insert_batch_rows: usize,
     /** The part count at which an `INSERT` or an `UPDATE` fails at its first new row. */
     pub part_limit: u64,
+    /** Maximum distinct partitions one `INSERT` statement may touch (`0` = unlimited). */
+    pub max_partitions_per_insert_block: u64,
     /** The most parts one merge reads. */
     pub max_merge_parts: usize,
     /** The largest merge while the pool is free enough, in bytes of its inputs. */
@@ -89,6 +91,7 @@ impl Default for Settings {
             max_granule_bytes: 0,
             max_insert_batch_rows: 1_048_449,
             part_limit: 3000,
+            max_partitions_per_insert_block: 100,
             max_merge_parts: 100,
             max_merge_bytes: 161_061_273_600,
             max_merge_bytes_when_busy: 1 << 20,
@@ -192,6 +195,9 @@ impl Settings {
                     s.max_insert_batch_rows = integer(setting, 1, u32::MAX as u64)? as usize
                 }
                 "part_limit" => s.part_limit = integer(setting, 1, u64::MAX)?,
+                "max_partitions_per_insert_block" => {
+                    s.max_partitions_per_insert_block = integer(setting, 0, u64::MAX)?;
+                }
                 "max_merge_parts" => s.max_merge_parts = integer(setting, 2, 10_000)? as usize,
                 "max_merge_bytes" => {
                     s.max_merge_bytes = integer(setting, 1, u64::MAX)?;
@@ -347,6 +353,7 @@ mod tests {
                 mutation_history_size: 100,
                 max_insert_batch_rows: 10,
                 part_limit: 5,
+                max_partitions_per_insert_block: 100,
                 max_merge_parts: 2,
                 max_merge_bytes: 9,
                 max_merge_bytes_when_busy: 6,

@@ -313,6 +313,87 @@ impl TtlCompilerSlot {
     }
 }
 
+/** Compiled `PARTITION BY` expressions evaluated on logical table rows. */
+#[derive(Clone)]
+pub struct PartitionProgram {
+    /** Evaluators for each expression item of `PARTITION BY` (empty for `PARTITION BY tuple()`). */
+    pub exprs: Vec<Arc<dyn RowExpr>>,
+    /** Declared result data type of each expression item. */
+    pub data_types: Vec<DataType>,
+    /** Sorted, deduplicated stored column positions referenced by `PARTITION BY`. */
+    pub columns: Vec<usize>,
+}
+
+/** Compiles `PARTITION BY` expressions and evaluates constant `PARTITION <expr>` targets. */
+pub trait PartitionCompiler: Send + Sync {
+    /** Compile `def`'s `PARTITION BY` expressions for row-by-row partition routing. */
+    fn compile_partition(&self, def: &TableDef) -> Result<Option<Arc<PartitionProgram>>>;
+
+    /**
+     * Evaluate a constant `PARTITION <expr>` clause (from `CHANGE TABLE` or `OPTIMIZE TABLE`)
+     * into values cast to `def`'s partition key types.
+     */
+    fn eval_partition_target(
+        &self,
+        def: &TableDef,
+        expr: &coordinator_sql::Expr,
+    ) -> Result<Vec<Value>>;
+}
+
+/** Database-wide `PARTITION BY` compiler installed when a database opens. */
+#[derive(Default)]
+pub struct PartitionCompilerSlot {
+    compiler: Mutex<Option<Arc<dyn PartitionCompiler>>>,
+}
+
+impl PartitionCompilerSlot {
+    /** Install the first compiler; later connections of the database share it. */
+    pub fn set(&self, compiler: Arc<dyn PartitionCompiler>) {
+        self.compiler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert(compiler);
+    }
+
+    /** Compile `def`'s `PARTITION BY` clause, or return `Ok(None)` when unpartitioned. */
+    pub fn compile(&self, def: &TableDef) -> Result<Option<Arc<PartitionProgram>>> {
+        let Some(key) = &def.storage.partition_key else {
+            return Ok(None);
+        };
+        if key.exprs.is_empty() {
+            return Ok(None);
+        }
+        let compiler = self
+            .compiler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .ok_or_else(|| {
+                Error::internal(format!(
+                    "table {} has PARTITION BY and nothing to compile it",
+                    def.name
+                ))
+            })?;
+        compiler.compile_partition(def)
+    }
+
+    /** Evaluate a constant `PARTITION <expr>` target against `def`'s partition key types. */
+    pub fn eval_target(&self, def: &TableDef, expr: &coordinator_sql::Expr) -> Result<Vec<Value>> {
+        let compiler = self
+            .compiler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .ok_or_else(|| {
+                Error::internal(format!(
+                    "table {} has no partition compiler installed",
+                    def.name
+                ))
+            })?;
+        compiler.eval_partition_target(def, expr)
+    }
+}
+
 /**
  * Convert a validated TTL temporal value to nanoseconds since the Unix epoch.
  *

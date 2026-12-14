@@ -903,8 +903,9 @@ impl<'a> Parser<'a> {
      * use coordinator_sql::{parse, Statement};
      *
      * let ast = parse("OPTIMIZE TABLE main.t FINAL").unwrap();
-     * let Statement::Optimize { table, final_ } = &ast.statements[0] else { unreachable!() };
+     * let Statement::Optimize { table, partition, final_ } = &ast.statements[0] else { unreachable!() };
      * assert_eq!(table.name, "t");
+     * assert!(partition.is_none());
      * assert!(*final_);
      * ```
      */
@@ -912,11 +913,20 @@ impl<'a> Parser<'a> {
         self.bump();
         self.expect_kw(Keyword::Table)?;
         let table = self.parse_qualified_name()?;
+        let partition = if self.eat_kw(Keyword::Partition) {
+            Some(self.parse_partition_target()?)
+        } else {
+            None
+        };
         let final_ = self.at_ident_eq("final");
         if final_ {
             self.bump();
         }
-        Ok(Statement::Optimize { table, final_ })
+        Ok(Statement::Optimize {
+            table,
+            partition,
+            final_,
+        })
     }
 
     /**
@@ -1019,9 +1029,117 @@ impl<'a> Parser<'a> {
                 return self.error("expected REPLICA");
             }
             SystemAction::PromoteReplica
+        } else if self.eat_kw(Keyword::Add) {
+            if !self.at_ident_eq("node") {
+                return self.error("expected NODE after ADD");
+            }
+            self.bump();
+            let node_id = self.expect_str_lit()?;
+            if !self.at_ident_eq("address") {
+                return self.error("expected ADDRESS '<host:port>' after node id");
+            }
+            self.bump();
+            let address = self.expect_str_lit()?;
+            let mut shard_id = None;
+            let mut role = None;
+            let mut weight = None;
+            let mut max_disk_usage_percent = None;
+            let mut tls = false;
+            loop {
+                if self.at_ident_eq("shard") {
+                    self.bump();
+                    shard_id = Some(self.expect_str_lit()?);
+                } else if self.at_ident_eq("role") {
+                    self.bump();
+                    let r = if self.eat_kw(Keyword::Primary) {
+                        "PRIMARY".to_owned()
+                    } else if matches!(self.kind(), TokenKind::Str(_)) {
+                        self.expect_str_lit()?
+                    } else if self.at_ident() {
+                        self.parse_ident()?
+                    } else {
+                        return self.error("expected PRIMARY or REPLICA after ROLE");
+                    };
+                    role = Some(r);
+                } else if self.at_ident_eq("weight") {
+                    self.bump();
+                    let n = self.expect_u64_lit("WEIGHT")?;
+                    let w = u32::try_from(n)
+                        .map_err(|_| self.error::<()>("WEIGHT must fit in UInt32").unwrap_err())?;
+                    weight = Some(w);
+                } else if self.at_ident_eq("max_disk_usage_percent") {
+                    self.bump();
+                    let n = self.expect_u64_lit("MAX_DISK_USAGE_PERCENT")?;
+                    let p = u8::try_from(n).map_err(|_| {
+                        self.error::<()>("MAX_DISK_USAGE_PERCENT must be between 1 and 99")
+                            .unwrap_err()
+                    })?;
+                    max_disk_usage_percent = Some(p);
+                } else if self.at_ident_eq("tls") {
+                    self.bump();
+                    tls = true;
+                } else {
+                    break;
+                }
+            }
+            return Ok(Statement::System {
+                action: SystemAction::AddNode {
+                    node_id,
+                    address,
+                    shard_id,
+                    role,
+                    weight,
+                    max_disk_usage_percent,
+                    tls,
+                },
+                table: None,
+            });
+        } else if self.at_ident_eq("remove") {
+            self.bump();
+            if !self.at_ident_eq("node") {
+                return self.error("expected NODE after REMOVE");
+            }
+            self.bump();
+            let node_id = self.expect_str_lit()?;
+            return Ok(Statement::System {
+                action: SystemAction::RemoveNode { node_id },
+                table: None,
+            });
+        } else if self.at_ident_eq("failover") {
+            self.bump();
+            if !self.at_ident_eq("shard") {
+                return self.error("expected SHARD after FAILOVER");
+            }
+            self.bump();
+            let shard_id = self.expect_str_lit()?;
+            let target_replica_id = if self.eat_kw(Keyword::To) {
+                Some(self.expect_str_lit()?)
+            } else {
+                None
+            };
+            return Ok(Statement::System {
+                action: SystemAction::FailoverShard {
+                    shard_id,
+                    target_replica_id,
+                },
+                table: None,
+            });
+        } else if self.eat_kw(Keyword::Step) {
+            if !self.at_ident_eq("down") {
+                return self.error("expected DOWN after STEP");
+            }
+            self.bump();
+            if !self.at_ident_eq("metastore") {
+                return self.error("expected METASTORE after STEP DOWN");
+            }
+            self.bump();
+            return Ok(Statement::System {
+                action: SystemAction::StepDownMetastore,
+                table: None,
+            });
         } else {
             return self.error(
-                "expected STOP, START, FLUSH, SYNC, PAUSE, RESUME, or PROMOTE after SYSTEM",
+                "expected STOP, START, FLUSH, SYNC, PAUSE, RESUME, PROMOTE, ADD, REMOVE, FAILOVER, or STEP after SYSTEM",
             );
         };
         self.bump();
@@ -1031,6 +1149,28 @@ impl<'a> Parser<'a> {
             None
         };
         Ok(Statement::System { action, table })
+    }
+
+    fn expect_str_lit(&mut self) -> Result<String> {
+        match &self.tokens[self.pos].kind {
+            TokenKind::Str(s) => {
+                let val = s.clone();
+                self.pos += 1;
+                Ok(val)
+            }
+            _ => self.error("expected string literal"),
+        }
+    }
+
+    fn expect_u64_lit(&mut self, label: &str) -> Result<u64> {
+        match &self.tokens[self.pos].kind {
+            TokenKind::Number(crate::ast_expr::NumberValue::UInt64(n)) => {
+                let val = *n;
+                self.pos += 1;
+                Ok(val)
+            }
+            _ => self.error(&format!("expected non-negative integer after {label}")),
+        }
     }
 
     // --- transactions ---------------------------------------------------------
@@ -1124,8 +1264,7 @@ impl<'a> Parser<'a> {
         if self.at_ident_eq("write") {
             self.bump();
             Ok(crate::TransactionMode::ReadWrite)
-        } else if self.at_ident_eq("only") {
-            self.bump();
+        } else if self.eat_kw(Keyword::Only) {
             Ok(crate::TransactionMode::ReadOnly)
         } else {
             self.error("expected WRITE or ONLY after READ")

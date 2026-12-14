@@ -543,7 +543,8 @@ impl<'f> PartReader<'f> {
                 })
                 .clone()
             };
-            let compact = stream.bytes <= 8192 && stream.uncompressed_bytes > stream.bytes * 32;
+            let compact =
+                stream.bytes <= 512 * 1024 && stream.uncompressed_bytes > stream.bytes * 32;
             let image = if let Some((cache, part)) = &self.cached
                 && compact
                 && !cache.blocks_enabled()
@@ -801,7 +802,13 @@ impl ColumnReader<'_> {
                     }
                 };
                 let stream = &mut self.streams[0];
-                if let Some((header, range)) = stream.progression_bounds(start, end, end.block)?
+                let read_end = if matches!(stream.read_ahead, ReadAhead::Sequential) {
+                    end.block
+                        .max(start.block.saturating_add(64 * 1024).min(stream.len))
+                } else {
+                    end.block
+                };
+                if let Some((header, range)) = stream.progression_bounds(start, end, read_end)?
                     && range.len() == rows * width
                 {
                     let bytes = stream.parameters(start.block);

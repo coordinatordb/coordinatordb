@@ -474,7 +474,7 @@ fn part_row(
     need: &Need,
 ) -> Row {
     let mut row = Cells::new(need);
-    row.put(|| string("tuple()"))
+    row.put(|| string(&part.partition_value))
         .put(|| string(&part.name))
         .put(nil_uuid)
         .put(|| string("Wide"))
@@ -497,7 +497,7 @@ fn part_row(
     for _ in 0..4 {
         row.put(|| uint(0));
     }
-    row.put(|| string("all"))
+    row.put(|| string(&part.partition_id))
         .put(|| int(part.min_block_number))
         .put(|| int(part.max_block_number))
         .put(|| uint(u64::from(part.level)))

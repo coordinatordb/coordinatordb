@@ -438,6 +438,7 @@ mod tests {
             primary_pages: Vec::new(),
             columns: columns.iter().map(column).collect(),
             ttl: Default::default(),
+            partition: Default::default(),
             min_key: Vec::new(),
             max_key: Vec::new(),
         }
@@ -520,6 +521,7 @@ mod tests {
         assert_eq!(data_version(PartName::new_block(4)), 4);
         assert_eq!(
             data_version(PartName {
+                partition: crate::partition::PartitionId::ALL,
                 min_block: 1,
                 max_block: 3,
                 level: 1,

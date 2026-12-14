@@ -5,27 +5,42 @@
  * `system.nodes`.
  */
 
+use crate::dag_executor::{
+    DistributedExecutionMode, DistributedGroupByMode, DistributedJoinMode,
+    EffectiveShuffleSettings, effective_shuffle_settings,
+};
 use crate::distributed_table::{ClusterTableProvider, ShardStreamOpener};
+use crate::dtx::{
+    DEFAULT_DTX_IDLE_TIMEOUT_MS, DEFAULT_DTX_PREPARE_TIMEOUT_MS, DistributedTxManager,
+    DistributedTxState, unix_now_ms,
+};
+use crate::exchange::ExchangeHub;
+use crate::gather::{ChunkedResultStream, RemoteStreamSource};
 use crate::merge::MergePlan;
 use crate::placement::{InsertCandidate, PlacementPolicy, build_policy};
 use crate::router::{
     CacheInvalidation, RoutePlan, UnionAllBranch, classify_statement_with_udaf,
     extract_streaming_insert_target,
 };
-use crate::topology::{ClusterConfig, NodeRole, OnNodeError, RemoteMember, RemoteShard, Topology};
+use crate::topology::{
+    ClusterConfig, NodeEndpoint, NodeRole, OnNodeError, RemoteMember, RemoteShard, Topology,
+    TopologySnapshot,
+};
 use crate::transport::{
-    LocalDiskProbe, LocalExecutor, NodeTransport, RemoteInsertStream, RemoteResultStream,
-    is_missing_object_error, is_transport_error,
+    DistributedTxDecisionKind, LocalBlockStream, LocalDiskProbe, LocalExecutor, MultiShardStream,
+    NodeTransport, RemoteInsertStream, RemoteResultStream, ShardFallbackRequest, StreamShardEvent,
+    TxSavepointOp, collect_local_stream, is_missing_object_error, is_transport_error,
 };
 use coordinator_fileformat::options::FormatOptions;
 use coordinator_output::{FnBatchSource, Format, OwnedBatch, Style, render, schema};
 use coordinator_replication::ReadPreference;
 use coordinator_sql::{
-    CreateTable, Layout, Select, Setting, format_create_table, format_select, parse,
+    ChangeCommand, CreateTable, Layout, Select, Setting, Statement, TransactionMode,
+    format_create_table, format_select, parse,
 };
 use coordinator_storage::DistributedTableProvider;
 use coordinator_system::{NodeSource, SystemNode};
-use coordinator_types::{Error, ErrorCode, QueryResult};
+use coordinator_types::{Error, ErrorCode, QueryResult, new_uuid};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 use std::thread::{self, JoinHandle};
@@ -33,6 +48,9 @@ use std::time::Duration;
 
 /** Minimum estimated byte deduction per INSERT so equal-free shards balance naturally. */
 const MIN_INSERT_BYTES_ESTIMATE: u64 = 4096;
+
+/** Flush threshold per TSV chunk during streaming distributed `INSERT ... SELECT` / `CTAS` (1 MiB). */
+const INSERT_STREAM_CHUNK_BYTES: usize = 1024 * 1024;
 
 /** Log severity emitted by [`NodeCoordinator`] to the host server logger. */
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +77,62 @@ pub type LocalReplicationProbe = Arc<dyn Fn() -> (bool, u64, u64, u64, String) +
 /** Optional callback invoked when a same-shard peer advertises a higher epoch (fencing). */
 pub type EpochFenceHook = Arc<dyn Fn(u64) + Send + Sync>;
 
+/**
+ * Bridge connecting [`NodeCoordinator`] to the embedded Raft metastore without adding a
+ * direct dependency on `openraft` or networking crates.
+ */
+pub trait MetastoreBridge: Send + Sync {
+    /**
+     * Propose a DDL statement through Raft consensus and wait until the local server's
+     * catalog has applied it.
+     */
+    fn propose_and_apply_ddl(&self, current_db: &str, sql: &str) -> Result<(), Error>;
+
+    /**
+     * Ensure the local catalog has caught up to the latest committed metastore
+     * `catalog_version` before executing a user query.
+     */
+    fn ensure_catalog_caught_up(&self) -> Result<(), Error>;
+
+    /** Wait until the local catalog has applied at least `target_version`. */
+    fn wait_for_catalog_version(&self, _target_version: u64) -> Result<(), Error> {
+        self.ensure_catalog_caught_up()
+    }
+
+    /** Current local applied `catalog_version` (`0` when metastore is absent). */
+    fn current_catalog_version(&self) -> u64 {
+        0
+    }
+
+    /** Return `(metastore_role, catalog_version)` for `node_id` (populated in `system.nodes`). */
+    fn node_metastore_info(&self, node_id: &str) -> (String, u64);
+
+    /**
+     * Persist the authoritative 2PC outcome (`Committed` or `Aborted`) of distributed
+     * transaction `gtx_id` through Raft consensus.
+     */
+    fn record_dtx_decision(
+        &self,
+        _gtx_id: u128,
+        _decision: DistributedTxDecisionKind,
+        _coordinator_node_id: &str,
+        _participant_shards: &[String],
+        _decided_at_ms: u64,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+
+    /** Garbage-collect a settled 2PC decision record from Raft metastore state. */
+    fn prune_dtx_decision(&self, _gtx_id: u128) -> Result<(), Error> {
+        Ok(())
+    }
+
+    /** Look up the committed 2PC decision for `gtx_id` from local replicated metastore state. */
+    fn lookup_dtx_decision(&self, _gtx_id: u128) -> Option<DistributedTxDecisionKind> {
+        None
+    }
+}
+
 /** Shared cluster coordinator owned by one `coordinator-db serve` process. */
 pub struct NodeCoordinator {
     topology: Arc<Topology>,
@@ -66,26 +140,60 @@ pub struct NodeCoordinator {
     placement: Box<dyn PlacementPolicy>,
     transport: Arc<dyn NodeTransport>,
     disk_probe: Arc<dyn LocalDiskProbe>,
+    exchange_hub: Arc<ExchangeHub>,
+    dtx_manager: Arc<DistributedTxManager>,
     log_hook: ClusterLogHook,
     local_repl_probe: RwLock<Option<LocalReplicationProbe>>,
     epoch_fence_hook: RwLock<Option<EpochFenceHook>>,
+    metastore: RwLock<Option<Arc<dyn MetastoreBridge>>>,
     read_rr: Arc<AtomicUsize>,
     stop: Arc<(Mutex<bool>, Condvar)>,
     poller: Mutex<Option<JoinHandle<()>>>,
 }
 
 /** Lightweight `Send + Sync` handle used by [`ClusterTableProvider`] to open shard streams. */
+/**
+ * Pull-based [`LocalBlockStream`] wrapper that marks distributed transaction `gtx_id`
+ * as `Aborted` if any mid-stream block pull returns an error.
+ */
+struct DtxGuardedStream<'a> {
+    inner: Box<dyn LocalBlockStream + 'a>,
+    manager: Arc<DistributedTxManager>,
+    gtx_id: u128,
+}
+
+impl LocalBlockStream for DtxGuardedStream<'_> {
+    fn columns(&self) -> &[String] {
+        self.inner.columns()
+    }
+
+    fn types(&self) -> &[coordinator_types::DataType] {
+        self.inner.types()
+    }
+
+    fn next_block(&mut self) -> Result<Option<coordinator_columns::Block>, Error> {
+        let res = self.inner.next_block();
+        if res.is_err() {
+            self.manager.mark_aborted(self.gtx_id);
+        }
+        res
+    }
+}
+
 struct CoordinatorShardOpener {
-    topology: Arc<Topology>,
+    /** Pinned point-in-time topology snapshot so parallel morsel indices stay consistent. */
+    snapshot: Arc<TopologySnapshot>,
     config: ClusterConfig,
     transport: Arc<dyn NodeTransport>,
     log_hook: ClusterLogHook,
     read_rr: Arc<AtomicUsize>,
+    /** Active distributed transaction ID, if executing inside `BEGIN ... COMMIT`. */
+    gtx_id: Option<u128>,
 }
 
 impl ShardStreamOpener for CoordinatorShardOpener {
     fn shard_count(&self) -> usize {
-        self.topology.remote_shards.len()
+        self.snapshot.remote_shards.len()
     }
 
     fn open_shard_stream(
@@ -95,9 +203,22 @@ impl ShardStreamOpener for CoordinatorShardOpener {
         sql: &str,
         settings: &[Setting],
     ) -> Result<Option<Box<dyn RemoteResultStream>>, Error> {
-        let Some(shard) = self.topology.remote_shards.get(shard_index) else {
+        let Some(shard) = self.snapshot.remote_shards.get(shard_index) else {
             return Ok(None);
         };
+        if let Some(gtx_id) = self.gtx_id {
+            match self.transport.tx_query_stream(
+                &shard.primary.endpoint,
+                gtx_id,
+                current_db,
+                sql,
+                settings,
+            ) {
+                Ok(stream) => return Ok(Some(stream)),
+                Err(err) if is_missing_object_error(&err) => return Ok(None),
+                Err(err) => return Err(err),
+            }
+        }
         open_shard_stream_with_replica_fallback(
             &self.config,
             &*self.transport,
@@ -107,6 +228,130 @@ impl ShardStreamOpener for CoordinatorShardOpener {
             current_db,
             sql,
             settings,
+        )
+    }
+
+    fn open_merged_stream(
+        self: Arc<Self>,
+        current_db: &str,
+        sql: &str,
+        settings: &[Setting],
+    ) -> Box<dyn MultiShardStream> {
+        let snap = &self.snapshot;
+        let mut requests = Vec::with_capacity(snap.remote_shards.len());
+        let mut member_lookup: std::collections::HashMap<String, Arc<RemoteMember>> =
+            std::collections::HashMap::new();
+        for shard in &snap.remote_shards {
+            let mut active_endpoints = Vec::new();
+            if self.gtx_id.is_some() {
+                // Inside a distributed transaction, reads MUST target the enlisted primary
+                // so uncommitted writes on that shard are immediately visible.
+                member_lookup.insert(
+                    shard.primary.endpoint.id.clone(),
+                    Arc::clone(&shard.primary),
+                );
+                active_endpoints.push(shard.primary.endpoint.clone());
+            } else {
+                let candidates = ordered_shard_candidates(&self.config, &self.read_rr, shard);
+                for member in candidates {
+                    if is_member_known_offline(&self.config, member) {
+                        (self.log_hook)(
+                            ClusterLogLevel::Debug,
+                            &format!(
+                                "Shard '{}': skipping known-offline {} '{}' for distributed scan",
+                                shard.id,
+                                member.role.as_str(),
+                                member.endpoint.id
+                            ),
+                        );
+                        continue;
+                    }
+                    member_lookup.insert(member.endpoint.id.clone(), Arc::clone(member));
+                    active_endpoints.push(member.endpoint.clone());
+                }
+            }
+            requests.push(ShardFallbackRequest {
+                shard_id: shard.id.clone(),
+                primary_id: shard.primary.endpoint.id.clone(),
+                candidates: active_endpoints,
+                current_db: current_db.to_owned(),
+                sql: sql.to_owned(),
+                settings: settings.to_vec(),
+                gtx_id: self.gtx_id,
+            });
+        }
+
+        let log_hook = Arc::clone(&self.log_hook);
+        let members = Arc::new(member_lookup);
+        let on_event = Arc::new(move |event: StreamShardEvent| match event {
+            StreamShardEvent::UsedReplica {
+                shard_id,
+                primary_id,
+                replica_id,
+            } => {
+                (log_hook)(
+                    ClusterLogLevel::Warning,
+                    &format!(
+                        "Shard '{shard_id}': primary '{primary_id}' unavailable; served distributed scan from replica '{replica_id}'"
+                    ),
+                );
+            }
+            StreamShardEvent::MissingObject {
+                shard_id,
+                member_id,
+                error,
+            } => {
+                let role = members.get(&member_id).map_or("node", |m| m.role.as_str());
+                (log_hook)(
+                    ClusterLogLevel::Debug,
+                    &format!(
+                        "Shard '{shard_id}': {role} '{member_id}' does not have table yet (skipped): {error}"
+                    ),
+                );
+            }
+            StreamShardEvent::OpenFailed {
+                shard_id,
+                member_id,
+                error,
+            } => {
+                let role = if let Some(member) = members.get(&member_id) {
+                    if is_transport_error(&error) {
+                        member.mark_offline(error.message().to_owned());
+                    }
+                    member.role.as_str()
+                } else {
+                    "node"
+                };
+                (log_hook)(
+                    ClusterLogLevel::Warning,
+                    &format!(
+                        "Shard '{shard_id}': distributed scan on {role} '{member_id}' failed: {error}"
+                    ),
+                );
+            }
+            StreamShardEvent::MidStreamFailed {
+                shard_id,
+                member_id,
+                error,
+            } => {
+                if let Some(member) = members.get(&member_id)
+                    && is_transport_error(&error)
+                {
+                    member.mark_offline(error.message().to_owned());
+                }
+                (log_hook)(
+                    ClusterLogLevel::Warning,
+                    &format!(
+                        "Shard '{shard_id}': remote stream on '{member_id}' failed mid-stream: {error}"
+                    ),
+                );
+            }
+        });
+
+        Arc::clone(&self.transport).open_merged_stream(
+            requests,
+            self.config.on_node_error,
+            on_event,
         )
     }
 
@@ -135,15 +380,19 @@ impl NodeCoordinator {
         let topology = Arc::new(Topology::from_config(&config, local_version));
         let placement = build_policy(config.placement);
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let dtx_manager = Arc::new(DistributedTxManager::new(config.self_node.id.clone()));
         let coordinator = Arc::new(Self {
             topology,
             config,
             placement,
             transport,
             disk_probe,
+            exchange_hub: Arc::new(ExchangeHub::new()),
+            dtx_manager,
             log_hook,
             local_repl_probe: RwLock::new(None),
             epoch_fence_hook: RwLock::new(None),
+            metastore: RwLock::new(None),
             read_rr: Arc::new(AtomicUsize::new(0)),
             stop,
             poller: Mutex::new(None),
@@ -151,7 +400,14 @@ impl NodeCoordinator {
 
         coordinator.refresh_local_disk();
 
-        if !coordinator.topology.all_remote_members.is_empty() {
+        if !coordinator
+            .topology
+            .snapshot()
+            .all_remote_members
+            .is_empty()
+            || coordinator.config.has_cluster_nodes()
+            || coordinator.config.has_metastore()
+        {
             let weak = Arc::downgrade(&coordinator);
             let interval = Duration::from_millis(coordinator.config.health_interval_ms);
             let stop_signal = Arc::clone(&coordinator.stop);
@@ -163,6 +419,10 @@ impl NodeCoordinator {
                             break;
                         };
                         coord.probe_all_nodes();
+                        let bridge = coord.metastore_bridge();
+                        coord
+                            .dtx_manager
+                            .retry_pending_phase3(&coord.transport, bridge.as_ref());
                         drop(coord);
 
                         let (lock, cvar) = &*stop_signal;
@@ -205,9 +465,116 @@ impl NodeCoordinator {
             .unwrap_or_else(PoisonError::into_inner) = hook;
     }
 
+    /** Attach or detach the embedded Raft [`MetastoreBridge`] for linearizable DDL and live topology. */
+    pub fn set_metastore_bridge(&self, bridge: Option<Arc<dyn MetastoreBridge>>) {
+        *self
+            .metastore
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = bridge;
+    }
+
+    /** Whether an embedded Raft [`MetastoreBridge`] is currently attached to this coordinator. */
+    pub fn has_metastore(&self) -> bool {
+        self.metastore
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    /** Return a cloned handle to the attached Raft [`MetastoreBridge`], if any. */
+    pub fn metastore_bridge(&self) -> Option<Arc<dyn MetastoreBridge>> {
+        self.metastore
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /** Wait until the local catalog has caught up to the latest committed metastore DDL version. */
+    pub fn ensure_catalog_caught_up(&self) -> Result<(), Error> {
+        if let Some(bridge) = self
+            .metastore
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
+            bridge.ensure_catalog_caught_up()?;
+        }
+        Ok(())
+    }
+
     /** Immutable view of the parsed [`ClusterConfig`]. */
     pub fn config(&self) -> &ClusterConfig {
         &self.config
+    }
+
+    /** Process-wide shuffle inbox registry owned by this server. */
+    pub fn exchange_hub(&self) -> &Arc<ExchangeHub> {
+        &self.exchange_hub
+    }
+
+    /** Live cluster topology view. */
+    pub fn topology(&self) -> &Arc<Topology> {
+        &self.topology
+    }
+
+    /** Wait until the local catalog has applied at least `target_version`. */
+    pub fn wait_for_catalog_version(&self, target_version: u64) -> Result<(), Error> {
+        if target_version == 0 {
+            return Ok(());
+        }
+        let bridge = self
+            .metastore
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(bridge) = bridge {
+            bridge.wait_for_catalog_version(target_version)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn transport(&self) -> &Arc<dyn NodeTransport> {
+        &self.transport
+    }
+
+    pub(crate) fn mark_member_offline(&self, member: &RemoteMember, err: &Error) {
+        self.mark_remote_offline(member, err);
+    }
+
+    pub(crate) fn live_remote_workers(&self) -> Result<Vec<Arc<RemoteMember>>, Error> {
+        self.select_live_remote_workers()
+    }
+
+    pub(crate) fn local_catalog_version(&self) -> u64 {
+        let bridge = self
+            .metastore
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        bridge.map_or(0, |b| b.current_catalog_version())
+    }
+
+    pub(crate) fn effective_settings_for_query(
+        &self,
+        local: &dyn LocalExecutor,
+        request_settings: &[Setting],
+        stmt_settings: &[Setting],
+    ) -> EffectiveShuffleSettings {
+        self.effective_settings(local, request_settings, stmt_settings)
+    }
+
+    pub(crate) fn log_cluster(&self, level: ClusterLogLevel, msg: &str) {
+        self.log(level, msg);
+    }
+
+    pub(crate) fn run_level2_stream<'a>(
+        &'a self,
+        local: &'a mut dyn LocalExecutor,
+        current_db: &str,
+        stmt_sql: &str,
+        settings: &[Setting],
+    ) -> Result<Box<dyn LocalBlockStream + 'a>, Error> {
+        self.run_select_distributed_stream(local, current_db, stmt_sql, settings)
     }
 
     /** Refresh cached local filesystem disk-space snapshot. */
@@ -247,52 +614,55 @@ impl NodeCoordinator {
             self.topology
                 .update_local_replication(readonly, epoch, applied_lsn, lag_ms, state);
         }
-        let local_shard_id = self.topology.local_shard_id.clone();
+        let snap = self.topology.snapshot();
+        if snap.all_remote_members.is_empty() {
+            return;
+        }
+        let local_shard_id = snap.local_shard_id.clone();
         let fence_hook = self
             .epoch_fence_hook
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        thread::scope(|scope| {
-            for member in &self.topology.all_remote_members {
-                let member = Arc::clone(member);
-                let transport = Arc::clone(&self.transport);
-                let log_hook = Arc::clone(&self.log_hook);
-                let local_shard_id = local_shard_id.clone();
-                let fence_hook = fence_hook.clone();
-                scope.spawn(move || match transport.probe_status(&member.endpoint) {
-                    Ok(info) => {
-                        if member.shard_id == local_shard_id
-                            && info.epoch > 0
-                            && let Some(hook) = fence_hook
-                        {
-                            hook(info.epoch);
-                        }
-                        member.mark_alive_with_replication(
-                            info.free_bytes,
-                            info.total_bytes,
-                            info.readonly,
-                            info.server_version,
-                            info.epoch,
-                            info.applied_lsn,
-                            info.lag_ms,
-                            info.replication_state,
-                        );
+        let endpoints: Vec<_> = snap
+            .all_remote_members
+            .iter()
+            .map(|m| m.endpoint.clone())
+            .collect();
+        let outcomes = Arc::clone(&self.transport).probe_status_many(endpoints);
+        for (member, outcome) in snap.all_remote_members.iter().zip(outcomes) {
+            match outcome {
+                Ok(info) => {
+                    if member.shard_id == local_shard_id
+                        && info.epoch > 0
+                        && let Some(ref hook) = fence_hook
+                    {
+                        hook(info.epoch);
                     }
-                    Err(err) => {
-                        member.mark_offline(err.message().to_owned());
-                        transport.on_node_offline(&member.endpoint.id);
-                        (log_hook)(
-                            ClusterLogLevel::Debug,
-                            &format!(
-                                "Health probe for node '{}' ({}) failed: {err}",
-                                member.endpoint.id, member.endpoint.address
-                            ),
-                        );
-                    }
-                });
+                    member.mark_alive_with_replication(
+                        info.free_bytes,
+                        info.total_bytes,
+                        info.readonly,
+                        info.server_version,
+                        info.epoch,
+                        info.applied_lsn,
+                        info.lag_ms,
+                        info.replication_state,
+                    );
+                }
+                Err(err) => {
+                    member.mark_offline(err.message().to_owned());
+                    self.transport.on_node_offline(&member.endpoint.id);
+                    (self.log_hook)(
+                        ClusterLogLevel::Debug,
+                        &format!(
+                            "Health probe for node '{}' ({}) failed: {err}",
+                            member.endpoint.id, member.endpoint.address
+                        ),
+                    );
+                }
             }
-        });
+        }
     }
 
     /**
@@ -309,6 +679,7 @@ impl NodeCoordinator {
         }
         if self
             .topology
+            .snapshot()
             .remote_shards
             .iter()
             .any(|s| !s.primary.health().probed)
@@ -333,6 +704,41 @@ impl NodeCoordinator {
         Ok(ranked)
     }
 
+    /** Shared [`DistributedTxManager`] exposed through `system.distributed_transactions`. */
+    pub fn dtx_manager(&self) -> Arc<DistributedTxManager> {
+        Arc::clone(&self.dtx_manager)
+    }
+
+    /** Return enlisted remote primary workers for active distributed transaction `gtx_id`. */
+    pub(crate) fn dtx_enlisted_workers(
+        &self,
+        gtx_id: u128,
+    ) -> Result<Vec<Arc<RemoteMember>>, Error> {
+        let Some(rec) = self.dtx_manager.get(gtx_id) else {
+            return Err(Error::new(
+                ErrorCode::InvalidTransactionState,
+                "Active distributed transaction no longer exists.",
+            ));
+        };
+        Ok(rec.participants)
+    }
+
+    /**
+     * Unconditionally abort distributed transaction `gtx_id` on all remote participants
+     * (used on session disconnect / `Drop` or stateless HTTP cleanup).
+     */
+    pub fn abort_distributed_tx(&self, gtx_id: u128) {
+        let Some(rec) = self.dtx_manager.take(gtx_id) else {
+            return;
+        };
+        let endpoints = rec.remote_endpoints();
+        if !endpoints.is_empty() {
+            let _ = Arc::clone(&self.transport)
+                .start_tx_abort_many(endpoints, gtx_id)
+                .wait();
+        }
+    }
+
     /**
      * Build a statement-scoped [`DistributedTableProvider`] bound to this cluster's shard
      * topology, replica fallback rules, and streaming transport.
@@ -342,12 +748,23 @@ impl NodeCoordinator {
         current_db: &str,
         settings: &[Setting],
     ) -> Arc<dyn DistributedTableProvider> {
+        self.distributed_table_provider_for_tx(current_db, settings, None)
+    }
+
+    /** Transaction-aware variant of [`Self::distributed_table_provider`]. */
+    pub(crate) fn distributed_table_provider_for_tx(
+        &self,
+        current_db: &str,
+        settings: &[Setting],
+        gtx_id: Option<u128>,
+    ) -> Arc<dyn DistributedTableProvider> {
         let opener = Arc::new(CoordinatorShardOpener {
-            topology: Arc::clone(&self.topology),
+            snapshot: self.topology.snapshot(),
             config: self.config.clone(),
             transport: Arc::clone(&self.transport),
             log_hook: Arc::clone(&self.log_hook),
             read_rr: Arc::clone(&self.read_rr),
+            gtx_id,
         });
         Arc::new(ClusterTableProvider::new(
             opener,
@@ -361,8 +778,13 @@ impl NodeCoordinator {
      * window, compound `SELECT`, `VIEW`, or non-algebraic aggregate) that HTTP can execute
      * as a native streaming `QueryStream` with [`Self::distributed_table_provider`].
      */
-    pub fn is_distributed_stream_query(&self, local: &dyn LocalExecutor, sql: &str) -> bool {
-        if self.topology.remote_shards.is_empty() {
+    pub fn is_distributed_stream_query(
+        &self,
+        local: &dyn LocalExecutor,
+        sql: &str,
+        settings: &[Setting],
+    ) -> bool {
+        if self.topology.snapshot().remote_shards.is_empty() {
             return false;
         }
         let Ok(ast) = parse(sql) else {
@@ -372,16 +794,33 @@ impl NodeCoordinator {
             return false;
         }
         let current_db = local.current_database();
-        matches!(
-            classify_statement_with_udaf(
-                &ast.statements[0],
-                current_db,
-                |name| local.has_temporary_object(name),
-                |db, name| local.is_view(db, name),
-                |name| local.is_aggregate_udf(name),
-            ),
-            Ok(RoutePlan::SelectDistributed)
-        )
+        let allow_dag = match classify_statement_with_udaf(
+            &ast.statements[0],
+            current_db,
+            |name| local.has_temporary_object(name),
+            |db, name| local.is_view(db, name),
+            |name| local.is_aggregate_udf(name),
+        ) {
+            Ok(RoutePlan::SelectDistributed { allow_dag }) => allow_dag,
+            _ => return false,
+        };
+        // Route multi-stage DAG queries through `execute_query_stream` so HTTP clients get
+        // both parallel distributed DAG execution and O(1) streaming. Only fall back to direct
+        // Level-2 provider streaming when DAG is disallowed (session-local temp/UDF/sequence),
+        // coordinator mode is forced, or shuffle is unavailable.
+        if allow_dag
+            && self.transport.supports_shuffle()
+            && let coordinator_sql::Statement::Select(select) = &ast.statements[0]
+        {
+            let eff = self.effective_settings(local, settings, &select.settings);
+            if eff.execution_mode != DistributedExecutionMode::Coordinator
+                && eff.join_mode != DistributedJoinMode::Coordinator
+                && eff.group_by_mode != DistributedGroupByMode::Coordinator
+            {
+                return false;
+            }
+        }
+        true
     }
 
     /**
@@ -389,8 +828,11 @@ impl NodeCoordinator {
      * (used by HTTP to keep native streaming output for local-only queries).
      */
     pub fn is_local_only_query(&self, local: &dyn LocalExecutor, sql: &str) -> bool {
-        if self.topology.remote_shards.is_empty() {
+        if self.topology.snapshot().remote_shards.is_empty() {
             return true;
+        }
+        if local.active_dtx_id().is_some() {
+            return false;
         }
         let Ok(ast) = parse(sql) else {
             return true;
@@ -400,7 +842,7 @@ impl NodeCoordinator {
         }
         let current_db = local.current_database();
         ast.statements.iter().all(|stmt| {
-            !matches!(stmt, coordinator_sql::Statement::Begin { .. })
+            !is_dtx_control_stmt(stmt)
                 && matches!(
                     classify_statement_with_udaf(
                         stmt,
@@ -421,7 +863,9 @@ impl NodeCoordinator {
         sql: &str,
         settings: &[Setting],
     ) -> Result<QueryResult, Error> {
-        if self.topology.remote_shards.is_empty() {
+        self.ensure_catalog_caught_up()?;
+        let has_remote_shards = !self.topology.snapshot().remote_shards.is_empty();
+        if !has_remote_shards && !self.has_metastore() {
             return local.query_local(sql, settings);
         }
         let ast = match parse(sql) {
@@ -436,27 +880,68 @@ impl NodeCoordinator {
         };
 
         for (stmt, stmt_sql) in ast.statements.iter().zip(ast.statement_sources.iter()) {
-            if matches!(stmt, coordinator_sql::Statement::Begin { .. }) {
-                return Err(Error::new(
-                    ErrorCode::UnsupportedFeature,
-                    "Transactions are not supported across distributed cluster shards.",
-                ));
-            }
             let current_db = local.current_database().to_owned();
-            let route = classify_statement_with_udaf(
+            if has_remote_shards
+                && let Some(ctrl_res) =
+                    self.try_run_dtx_control(local, &current_db, stmt, settings)?
+            {
+                last_result = ctrl_res;
+                continue;
+            }
+            let active_gtx = local.active_dtx_id();
+            let route = match classify_statement_with_udaf(
                 stmt,
                 &current_db,
                 |name| local.has_temporary_object(name),
                 |db, name| local.is_view(db, name),
                 |name| local.is_aggregate_udf(name),
-            )?;
-            if !matches!(route, RoutePlan::LocalOnly) {
-                // Enforce session RBAC before forwarding any write/DML/DDL to remote shards
-                // that authenticate with the privileged inter-node secret.
-                local.authorize_statement(stmt)?;
+            ) {
+                Ok(route) => route,
+                Err(err) => {
+                    if let Some(gtx) = active_gtx {
+                        self.mark_dtx_aborted(local, gtx);
+                    }
+                    return Err(err);
+                }
+            };
+            if let Some(gtx) = active_gtx
+                && let Err(err) = self.dtx_validate_statement(gtx, stmt, &route)
+            {
+                if err.error_code() != ErrorCode::InvalidTransactionState {
+                    self.mark_dtx_aborted(local, gtx);
+                }
+                return Err(err);
             }
-            last_result = match route {
-                RoutePlan::LocalOnly => local.query_local(stmt_sql, settings)?,
+            if !has_remote_shards {
+                if let RoutePlan::DdlBroadcast {
+                    invalidate,
+                    created_table,
+                } = route
+                {
+                    local.authorize_statement(stmt)?;
+                    last_result = self.run_ddl_broadcast(
+                        local,
+                        &current_db,
+                        stmt_sql,
+                        settings,
+                        invalidate,
+                        created_table,
+                    )?;
+                } else {
+                    last_result = local.query_local(stmt_sql, settings)?;
+                }
+                continue;
+            }
+            if !matches!(route, RoutePlan::LocalOnly)
+                && let Err(err) = local.authorize_statement(stmt)
+            {
+                if let Some(gtx) = active_gtx {
+                    self.mark_dtx_aborted(local, gtx);
+                }
+                return Err(err);
+            }
+            let stmt_res = match route {
+                RoutePlan::LocalOnly => local.query_local(stmt_sql, settings),
                 RoutePlan::DdlBroadcast {
                     invalidate,
                     created_table,
@@ -467,9 +952,9 @@ impl NodeCoordinator {
                     settings,
                     invalidate,
                     created_table,
-                )?,
+                ),
                 RoutePlan::DmlBroadcast => {
-                    self.run_dml_broadcast(local, &current_db, stmt_sql, settings)?
+                    self.run_dml_broadcast(local, &current_db, stmt, stmt_sql, settings)
                 }
                 RoutePlan::InsertValues {
                     db: target_db,
@@ -481,7 +966,7 @@ impl NodeCoordinator {
                     &table,
                     stmt_sql,
                     settings,
-                )?,
+                ),
                 RoutePlan::InsertSelect {
                     db: target_db,
                     table,
@@ -489,12 +974,14 @@ impl NodeCoordinator {
                     source_select,
                 } => self.run_insert_select(
                     local,
+                    &current_db,
                     &target_db,
                     &table,
                     columns.as_deref(),
                     &source_select,
+                    Some(stmt_sql),
                     settings,
-                )?,
+                ),
                 RoutePlan::CreateTableAsSelect {
                     db: target_db,
                     table,
@@ -508,24 +995,282 @@ impl NodeCoordinator {
                     &create_table,
                     &source_select,
                     settings,
-                )?,
-                RoutePlan::SelectScatter(plan) => {
-                    self.run_select_scatter(local, &current_db, &plan, settings)?
-                }
+                ),
+                RoutePlan::SelectScatter(plan) => self
+                    .run_select_scatter_or_shuffle_stream(
+                        local,
+                        &current_db,
+                        stmt,
+                        stmt_sql,
+                        &plan,
+                        settings,
+                    )
+                    .and_then(collect_local_stream),
                 RoutePlan::SelectUnionAll(branches) => {
-                    self.run_select_union_all(local, &current_db, stmt_sql, &branches, settings)?
+                    self.run_select_union_all(local, &current_db, stmt_sql, &branches, settings)
                 }
-                RoutePlan::SelectDistributed => {
-                    self.run_select_distributed(local, &current_db, stmt_sql, settings)?
+                RoutePlan::SelectDistributed { allow_dag } => {
+                    let stream = if allow_dag {
+                        self.run_select_distributed_or_shuffle_stream(
+                            local,
+                            &current_db,
+                            stmt,
+                            stmt_sql,
+                            settings,
+                        )
+                    } else {
+                        self.run_select_distributed_stream(local, &current_db, stmt_sql, settings)
+                    };
+                    stream.and_then(collect_local_stream)
                 }
                 RoutePlan::ExecutePrepared { name, args } => {
-                    let expanded = local.expand_prepared_statement(&name, &args)?;
-                    self.execute_query(local, &expanded, settings)?
+                    match local.expand_prepared_statement(&name, &args) {
+                        Ok(expanded) => self.execute_query(local, &expanded, settings),
+                        Err(err) => Err(err),
+                    }
                 }
+                RoutePlan::ExplainDistributed {
+                    select_sql,
+                    select_settings,
+                } => self.run_explain_distributed(local, &select_sql, settings, &select_settings),
             };
+            match stmt_res {
+                Ok(res) => last_result = res,
+                Err(err) => {
+                    if let Some(gtx) = active_gtx {
+                        self.mark_dtx_aborted(local, gtx);
+                    }
+                    return Err(err);
+                }
+            }
         }
 
         Ok(last_result)
+    }
+
+    /**
+     * Execute a single SQL statement across the local node and all configured remote shards,
+     * returning a pull-based columnar [`LocalBlockStream`] without materializing the full
+     * result set in coordinator RAM.
+     *
+     * Supports Level-1 scatter/merge, Level-1.5 MPP Shuffle (`GROUP BY` / `JOIN` / `WINDOW`
+     * / `LIMIT BY` / set ops / `GROUPING SETS`), Level-2 `DistributedTableProvider` scans,
+     * and non-`SELECT` statements (emitted as empty/chunked streams).
+     */
+    pub fn execute_query_stream<'a>(
+        &'a self,
+        local: &'a mut dyn LocalExecutor,
+        sql: &str,
+        settings: &[Setting],
+    ) -> Result<Box<dyn LocalBlockStream + 'a>, Error> {
+        self.ensure_catalog_caught_up()?;
+        let has_remote_shards = !self.topology.snapshot().remote_shards.is_empty();
+        if !has_remote_shards && !self.has_metastore() {
+            return local.query_local_stream(sql, settings);
+        }
+        let ast = match parse(sql) {
+            Ok(ast) if ast.statements.len() == 1 => ast,
+            Ok(ast) if ast.statements.len() > 1 => {
+                // Multi-statement scripts must still honor cluster routing, RBAC, and BEGIN checks.
+                let result = self.execute_query(local, sql, settings)?;
+                return Ok(Box::new(ChunkedResultStream::new(result)));
+            }
+            _ => return local.query_local_stream(sql, settings),
+        };
+        let stmt = &ast.statements[0];
+        let stmt_sql = &ast.statement_sources[0];
+        let current_db = local.current_database().to_owned();
+        if has_remote_shards
+            && let Some(ctrl_res) = self.try_run_dtx_control(local, &current_db, stmt, settings)?
+        {
+            return Ok(Box::new(ChunkedResultStream::new(ctrl_res)));
+        }
+        let active_gtx = local.active_dtx_id();
+        let route = match classify_statement_with_udaf(
+            stmt,
+            &current_db,
+            |name| local.has_temporary_object(name),
+            |db, name| local.is_view(db, name),
+            |name| local.is_aggregate_udf(name),
+        ) {
+            Ok(route) => route,
+            Err(err) => {
+                if let Some(gtx) = active_gtx {
+                    self.mark_dtx_aborted(local, gtx);
+                }
+                return Err(err);
+            }
+        };
+        if let Some(gtx) = active_gtx
+            && let Err(err) = self.dtx_validate_statement(gtx, stmt, &route)
+        {
+            if err.error_code() != ErrorCode::InvalidTransactionState {
+                self.mark_dtx_aborted(local, gtx);
+            }
+            return Err(err);
+        }
+        if !has_remote_shards {
+            if let RoutePlan::DdlBroadcast {
+                invalidate,
+                created_table,
+            } = route
+            {
+                local.authorize_statement(stmt)?;
+                let res = self.run_ddl_broadcast(
+                    local,
+                    &current_db,
+                    stmt_sql,
+                    settings,
+                    invalidate,
+                    created_table,
+                )?;
+                return Ok(Box::new(ChunkedResultStream::new(res)));
+            }
+            return local.query_local_stream(stmt_sql, settings);
+        }
+        if !matches!(route, RoutePlan::LocalOnly)
+            && let Err(err) = local.authorize_statement(stmt)
+        {
+            if let Some(gtx) = active_gtx {
+                self.mark_dtx_aborted(local, gtx);
+            }
+            return Err(err);
+        }
+        let stream_res = match route {
+            RoutePlan::LocalOnly => local.query_local_stream(stmt_sql, settings),
+            RoutePlan::SelectScatter(plan) => self.run_select_scatter_or_shuffle_stream(
+                local,
+                &current_db,
+                stmt,
+                stmt_sql,
+                &plan,
+                settings,
+            ),
+            RoutePlan::SelectUnionAll(branches) => {
+                self.run_select_union_all_stream(local, &current_db, stmt_sql, &branches, settings)
+            }
+            RoutePlan::SelectDistributed { allow_dag } => {
+                if allow_dag {
+                    self.run_select_distributed_or_shuffle_stream(
+                        local,
+                        &current_db,
+                        stmt,
+                        stmt_sql,
+                        settings,
+                    )
+                } else {
+                    self.run_select_distributed_stream(local, &current_db, stmt_sql, settings)
+                }
+            }
+            RoutePlan::ExecutePrepared { name, args } => {
+                match local.expand_prepared_statement(&name, &args) {
+                    Ok(expanded) => self.execute_query_stream(local, &expanded, settings),
+                    Err(err) => Err(err),
+                }
+            }
+            RoutePlan::ExplainDistributed {
+                select_sql,
+                select_settings,
+            } => self
+                .run_explain_distributed(local, &select_sql, settings, &select_settings)
+                .map(|res| Box::new(ChunkedResultStream::new(res)) as Box<dyn LocalBlockStream>),
+            RoutePlan::DdlBroadcast {
+                invalidate,
+                created_table,
+            } => self
+                .run_ddl_broadcast(
+                    local,
+                    &current_db,
+                    stmt_sql,
+                    settings,
+                    invalidate,
+                    created_table,
+                )
+                .map(|res| Box::new(ChunkedResultStream::new(res)) as Box<dyn LocalBlockStream>),
+            RoutePlan::DmlBroadcast => self
+                .run_dml_broadcast(local, &current_db, stmt, stmt_sql, settings)
+                .map(|res| Box::new(ChunkedResultStream::new(res)) as Box<dyn LocalBlockStream>),
+            RoutePlan::InsertValues {
+                db: target_db,
+                table,
+            } => self
+                .run_insert_values(local, &current_db, &target_db, &table, stmt_sql, settings)
+                .map(|res| Box::new(ChunkedResultStream::new(res)) as Box<dyn LocalBlockStream>),
+            RoutePlan::InsertSelect {
+                db: target_db,
+                table,
+                columns,
+                source_select,
+            } => self
+                .run_insert_select(
+                    local,
+                    &current_db,
+                    &target_db,
+                    &table,
+                    columns.as_deref(),
+                    &source_select,
+                    Some(stmt_sql),
+                    settings,
+                )
+                .map(|res| Box::new(ChunkedResultStream::new(res)) as Box<dyn LocalBlockStream>),
+            RoutePlan::CreateTableAsSelect {
+                db: target_db,
+                table,
+                create_table,
+                source_select,
+            } => self
+                .run_ctas_distributed(
+                    local,
+                    &current_db,
+                    &target_db,
+                    &table,
+                    &create_table,
+                    &source_select,
+                    settings,
+                )
+                .map(|res| Box::new(ChunkedResultStream::new(res)) as Box<dyn LocalBlockStream>),
+        };
+        match stream_res {
+            Ok(stream) => {
+                if let Some(gtx) = active_gtx {
+                    Ok(Box::new(DtxGuardedStream {
+                        inner: stream,
+                        manager: Arc::clone(&self.dtx_manager),
+                        gtx_id: gtx,
+                    }))
+                } else {
+                    Ok(stream)
+                }
+            }
+            Err(err) => {
+                if let Some(gtx) = active_gtx {
+                    self.mark_dtx_aborted_manager_only(gtx);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /** Execute a parameterized SQL statement as a columnar stream across local and remote shards. */
+    pub fn execute_query_stream_with_params<'a>(
+        &'a self,
+        local: &'a mut dyn LocalExecutor,
+        sql: &str,
+        params: &coordinator_types::QueryParams,
+        settings: &[Setting],
+    ) -> Result<Box<dyn LocalBlockStream + 'a>, Error> {
+        self.ensure_catalog_caught_up()?;
+        if params.is_empty() {
+            return self.execute_query_stream(local, sql, settings);
+        }
+        if (self.topology.snapshot().remote_shards.is_empty() && !self.has_metastore())
+            || (local.active_dtx_id().is_none() && self.is_local_only_query(local, sql))
+        {
+            let res = local.query_local_with_params(sql, params, settings)?;
+            return Ok(Box::new(ChunkedResultStream::new(res)));
+        }
+        let expanded = local.expand_parameterized_sql(sql, params)?;
+        self.execute_query_stream(local, &expanded, settings)
     }
 
     /** Execute a parameterized SQL statement across local and remote shards. */
@@ -536,7 +1281,10 @@ impl NodeCoordinator {
         params: &coordinator_types::QueryParams,
         settings: &[Setting],
     ) -> Result<QueryResult, Error> {
-        if self.topology.remote_shards.is_empty() || self.is_local_only_query(local, sql) {
+        self.ensure_catalog_caught_up()?;
+        if (self.topology.snapshot().remote_shards.is_empty() && !self.has_metastore())
+            || (local.active_dtx_id().is_none() && self.is_local_only_query(local, sql))
+        {
             return local.query_local_with_params(sql, params, settings);
         }
         let expanded = local.expand_parameterized_sql(sql, params)?;
@@ -551,7 +1299,8 @@ impl NodeCoordinator {
         params: &coordinator_types::QueryParams,
         settings: &[Setting],
     ) -> Result<QueryResult, Error> {
-        if self.topology.remote_shards.is_empty() {
+        self.ensure_catalog_caught_up()?;
+        if self.topology.snapshot().remote_shards.is_empty() && !self.has_metastore() {
             return local.execute_prepared_local(name, params);
         }
         let expanded = local.expand_prepared_with_params(name, params)?;
@@ -566,7 +1315,8 @@ impl NodeCoordinator {
         format: &str,
         settings: &[Setting],
     ) -> Result<StreamingInsertTarget, Error> {
-        if self.topology.remote_shards.is_empty() {
+        self.ensure_catalog_caught_up()?;
+        if self.topology.snapshot().remote_shards.is_empty() {
             return Ok(StreamingInsertTarget::Local);
         }
         let current_db = local.current_database().to_owned();
@@ -579,6 +1329,28 @@ impl NodeCoordinator {
         };
         // Enforce INSERT privilege before routing streaming data to a remote shard.
         local.authorize_statement(&stmt)?;
+        let active_gtx = local.active_dtx_id();
+        if let Some(gtx) = active_gtx {
+            let rec = self.dtx_manager.get(gtx).ok_or_else(|| {
+                Error::new(
+                    ErrorCode::InvalidTransactionState,
+                    "Active distributed transaction no longer exists.",
+                )
+            })?;
+            if rec.state == DistributedTxState::Aborted {
+                return Err(Error::new(
+                    ErrorCode::InvalidTransactionState,
+                    "Current transaction is aborted, commands ignored until end of transaction block.",
+                ));
+            }
+            if rec.mode == TransactionMode::ReadOnly {
+                self.mark_dtx_aborted(local, gtx);
+                return Err(Error::new(
+                    ErrorCode::ReadOnly,
+                    "Cannot execute write or DDL statement in a read-only transaction.",
+                ));
+            }
+        }
 
         let candidates = self.select_insert_targets()?;
         let mut create_sql_cache: Option<String> = None;
@@ -586,8 +1358,40 @@ impl NodeCoordinator {
 
         for candidate in candidates {
             match candidate {
-                InsertCandidate::Local => return Ok(StreamingInsertTarget::Local),
+                InsertCandidate::Local => {
+                    if let Some(gtx) = active_gtx {
+                        self.dtx_manager.mark_local_dirty(gtx);
+                    }
+                    return Ok(StreamingInsertTarget::Local);
+                }
                 InsertCandidate::Remote(member) => {
+                    if let Some(gtx) = active_gtx {
+                        let enlisted = self.dtx_manager.get(gtx).is_some_and(|rec| {
+                            rec.participants
+                                .iter()
+                                .any(|p| p.endpoint.id == member.endpoint.id)
+                        });
+                        if !enlisted {
+                            continue;
+                        }
+                        match self.transport.tx_begin_insert(
+                            &member.endpoint,
+                            gtx,
+                            &current_db,
+                            prefix,
+                            format,
+                            settings,
+                        ) {
+                            Ok(stream) => {
+                                self.dtx_manager.mark_remote_dirty(gtx, &member.endpoint.id);
+                                return Ok(StreamingInsertTarget::Remote { member, stream });
+                            }
+                            Err(err) => {
+                                self.mark_dtx_aborted(local, gtx);
+                                return Err(err);
+                            }
+                        }
+                    }
                     if let Err(err) = self.ensure_schema_on_member(
                         local,
                         &member,
@@ -654,17 +1458,54 @@ impl NodeCoordinator {
         invalidate: CacheInvalidation,
         created_table: Option<(String, String)>,
     ) -> Result<QueryResult, Error> {
+        let snap = self.topology.snapshot();
+        // When the embedded Raft metastore is active, linearize all cluster-wide DDL through
+        // Raft consensus so every node (including offline ones) applies the exact same DDL order
+        // and canonical UUIDs.
+        if let Some(bridge) = self
+            .metastore
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
+            bridge.propose_and_apply_ddl(current_db, sql)?;
+            match &invalidate {
+                CacheInvalidation::Database(d) => {
+                    for member in &snap.all_remote_members {
+                        member.forget_database(d);
+                        self.transport.on_database_dropped(&member.endpoint.id, d);
+                    }
+                }
+                CacheInvalidation::Table(d, t) => {
+                    for member in &snap.all_remote_members {
+                        member.forget_table(d, t);
+                    }
+                }
+                CacheInvalidation::None => {}
+            }
+            if let Some((ref d, ref t)) = created_table {
+                for member in &snap.all_remote_members {
+                    member.mark_known_table(d, t);
+                }
+            }
+            return Ok(QueryResult {
+                columns: Vec::new(),
+                types: Vec::new(),
+                rows: Vec::new(),
+            });
+        }
+
         let local_res = local.query_local(sql, settings)?;
 
         match &invalidate {
             CacheInvalidation::Database(d) => {
-                for member in &self.topology.all_remote_members {
+                for member in &snap.all_remote_members {
                     member.forget_database(d);
                     self.transport.on_database_dropped(&member.endpoint.id, d);
                 }
             }
             CacheInvalidation::Table(d, t) => {
-                for member in &self.topology.all_remote_members {
+                for member in &snap.all_remote_members {
                     member.forget_table(d, t);
                 }
             }
@@ -672,61 +1513,59 @@ impl NodeCoordinator {
         }
 
         let mut fatal_err: Option<Error> = None;
-        thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(self.topology.remote_shards.len());
-            for shard in &self.topology.remote_shards {
-                let member = Arc::clone(&shard.primary);
-                if self.should_skip_known_offline(&member) {
-                    let err = offline_error(&member);
+        let mut active_members = Vec::with_capacity(snap.remote_shards.len());
+        let mut tasks = Vec::with_capacity(snap.remote_shards.len());
+        for shard in &snap.remote_shards {
+            let member = Arc::clone(&shard.primary);
+            if self.should_skip_known_offline(&member) {
+                let err = offline_error(&member);
+                self.log(
+                    ClusterLogLevel::Warning,
+                    &format!(
+                        "Skipping DDL on offline node '{}': {}",
+                        member.endpoint.id,
+                        err.message()
+                    ),
+                );
+                if self.config.on_node_error == OnNodeError::Fail && fatal_err.is_none() {
+                    fatal_err = Some(err);
+                }
+                continue;
+            }
+            tasks.push((
+                member.endpoint.clone(),
+                current_db.to_owned(),
+                sql.to_owned(),
+                settings.to_vec(),
+            ));
+            active_members.push(member);
+        }
+
+        let results = Arc::clone(&self.transport).start_query_many(tasks).wait();
+        for (member, res) in active_members.into_iter().zip(results) {
+            match res {
+                Ok(_) => {
+                    if let Some((ref d, ref t)) = created_table {
+                        member.mark_known_table(d, t);
+                    }
+                }
+                Err(err) => {
+                    if is_transport_error(&err) {
+                        self.mark_remote_offline(&member, &err);
+                    }
                     self.log(
                         ClusterLogLevel::Warning,
                         &format!(
-                            "Skipping DDL on offline node '{}': {}",
-                            member.endpoint.id,
-                            err.message()
+                            "DDL on node '{}' failed (lazy sync will catch up): {err}",
+                            member.endpoint.id
                         ),
                     );
                     if self.config.on_node_error == OnNodeError::Fail && fatal_err.is_none() {
                         fatal_err = Some(err);
                     }
-                    continue;
-                }
-                let transport = Arc::clone(&self.transport);
-                let created_table = created_table.clone();
-                handles.push(scope.spawn(move || {
-                    let res = transport.query(&member.endpoint, current_db, sql, settings);
-                    (member, created_table, res)
-                }));
-            }
-
-            for handle in handles {
-                if let Ok((member, created_table, res)) = handle.join() {
-                    match res {
-                        Ok(_) => {
-                            if let Some((ref d, ref t)) = created_table {
-                                member.mark_known_table(d, t);
-                            }
-                        }
-                        Err(err) => {
-                            if is_transport_error(&err) {
-                                self.mark_remote_offline(&member, &err);
-                            }
-                            self.log(
-                                ClusterLogLevel::Warning,
-                                &format!(
-                                    "DDL on node '{}' failed (lazy sync will catch up): {err}",
-                                    member.endpoint.id
-                                ),
-                            );
-                            if self.config.on_node_error == OnNodeError::Fail && fatal_err.is_none()
-                            {
-                                fatal_err = Some(err);
-                            }
-                        }
-                    }
                 }
             }
-        });
+        }
 
         if let Some(err) = fatal_err {
             return Err(err);
@@ -738,65 +1577,97 @@ impl NodeCoordinator {
         &self,
         local: &mut dyn LocalExecutor,
         current_db: &str,
+        stmt: &Statement,
         sql: &str,
         settings: &[Setting],
     ) -> Result<QueryResult, Error> {
-        let mut local_res = None;
+        if let Some(gtx_id) = local.active_dtx_id() {
+            return self.run_dml_broadcast_in_dtx(local, gtx_id, current_db, sql, settings);
+        }
+        let snap = self.topology.snapshot();
+        // Atomic autocommit multi-shard DML: wrap transactional row-modifying statements
+        // (`UPDATE`/`DELETE`/`TRUNCATE`/`CHANGE TABLE ... UPDATE|DELETE`) in an implicit
+        // distributed 2PC transaction when strict consistency (`on_node_error = fail`) is active.
+        // Maintenance commands (`OPTIMIZE`, partition `CHANGE TABLE`) stay non-transactional.
+        if !is_forbidden_in_dtx(stmt)
+            && self.config.on_node_error == OnNodeError::Fail
+            && !snap.remote_shards.is_empty()
+            && self.transport.supports_distributed_tx()
+        {
+            self.run_dtx_begin(local, Some(TransactionMode::ReadWrite), current_db)?;
+            let Some(gtx_id) = local.active_dtx_id() else {
+                return Err(Error::internal(
+                    "implicit distributed transaction missing gtx_id",
+                ));
+            };
+            match self.run_dml_broadcast_in_dtx(local, gtx_id, current_db, sql, settings) {
+                Ok(res) => {
+                    self.run_dtx_commit(local)?;
+                    return Ok(res);
+                }
+                Err(err) => {
+                    let _ = self.run_dtx_rollback(local);
+                    return Err(err);
+                }
+            }
+        }
         let mut fatal_err: Option<Error> = None;
-
-        thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(self.topology.remote_shards.len());
-            for shard in &self.topology.remote_shards {
-                let member = Arc::clone(&shard.primary);
-                if self.should_skip_known_offline(&member) {
-                    let err = offline_error(&member);
-                    self.log(
-                        ClusterLogLevel::Warning,
-                        &format!(
-                            "Skipping DML on offline node '{}': {}",
-                            member.endpoint.id,
-                            err.message()
-                        ),
-                    );
-                    if self.config.on_node_error == OnNodeError::Fail && fatal_err.is_none() {
-                        fatal_err = Some(err);
-                    }
-                    continue;
+        let mut active_members = Vec::with_capacity(snap.remote_shards.len());
+        let mut tasks = Vec::with_capacity(snap.remote_shards.len());
+        for shard in &snap.remote_shards {
+            let member = Arc::clone(&shard.primary);
+            if self.should_skip_known_offline(&member) {
+                let err = offline_error(&member);
+                self.log(
+                    ClusterLogLevel::Warning,
+                    &format!(
+                        "Skipping DML on offline node '{}': {}",
+                        member.endpoint.id,
+                        err.message()
+                    ),
+                );
+                if self.config.on_node_error == OnNodeError::Fail && fatal_err.is_none() {
+                    fatal_err = Some(err);
                 }
-                let transport = Arc::clone(&self.transport);
-                handles.push(scope.spawn(move || {
-                    let res = transport.query(&member.endpoint, current_db, sql, settings);
-                    (member, res)
-                }));
+                continue;
             }
+            tasks.push((
+                member.endpoint.clone(),
+                current_db.to_owned(),
+                sql.to_owned(),
+                settings.to_vec(),
+            ));
+            active_members.push(member);
+        }
 
-            local_res = Some(local.query_local(sql, settings));
+        let pending = Arc::clone(&self.transport).start_query_many(tasks);
+        let local_res = local.query_local(sql, settings);
+        let remote_results = pending.wait();
 
-            for handle in handles {
-                if let Ok((member, Err(err))) = handle.join() {
-                    if is_transport_error(&err) {
-                        self.mark_remote_offline(&member, &err);
-                    }
-                    let level = if is_missing_object_error(&err) {
-                        ClusterLogLevel::Debug
-                    } else {
-                        ClusterLogLevel::Warning
-                    };
-                    self.log(
-                        level,
-                        &format!("DML on node '{}' failed: {err}", member.endpoint.id),
-                    );
-                    if !is_missing_object_error(&err)
-                        && self.config.on_node_error == OnNodeError::Fail
-                        && fatal_err.is_none()
-                    {
-                        fatal_err = Some(err);
-                    }
+        for (member, res) in active_members.into_iter().zip(remote_results) {
+            if let Err(err) = res {
+                if is_transport_error(&err) {
+                    self.mark_remote_offline(&member, &err);
+                }
+                let level = if is_missing_object_error(&err) {
+                    ClusterLogLevel::Debug
+                } else {
+                    ClusterLogLevel::Warning
+                };
+                self.log(
+                    level,
+                    &format!("DML on node '{}' failed: {err}", member.endpoint.id),
+                );
+                if !is_missing_object_error(&err)
+                    && self.config.on_node_error == OnNodeError::Fail
+                    && fatal_err.is_none()
+                {
+                    fatal_err = Some(err);
                 }
             }
-        });
+        }
 
-        let local_out = local_res.expect("local DML always runs")?;
+        let local_out = local_res?;
         if let Some(err) = fatal_err {
             return Err(err);
         }
@@ -817,14 +1688,38 @@ impl NodeCoordinator {
         let mut last_err: Option<Error> = None;
         let est_bytes = (sql.len() as u64).max(MIN_INSERT_BYTES_ESTIMATE);
 
+        let active_gtx = local.active_dtx_id();
         for candidate in candidates {
             match candidate {
                 InsertCandidate::Local => {
                     let res = local.query_local(sql, settings)?;
+                    if let Some(gtx) = active_gtx {
+                        self.dtx_manager.mark_local_dirty(gtx);
+                    }
                     self.note_local_written_bytes(est_bytes);
                     return Ok(res);
                 }
                 InsertCandidate::Remote(member) => {
+                    if let Some(gtx) = active_gtx {
+                        let enlisted = self.dtx_manager.get(gtx).is_some_and(|rec| {
+                            rec.participants
+                                .iter()
+                                .any(|p| p.endpoint.id == member.endpoint.id)
+                        });
+                        if !enlisted {
+                            continue;
+                        }
+                        let res = self.transport.tx_query(
+                            &member.endpoint,
+                            gtx,
+                            current_db,
+                            sql,
+                            settings,
+                        )?;
+                        self.dtx_manager.mark_remote_dirty(gtx, &member.endpoint.id);
+                        self.note_remote_written_bytes(&member, est_bytes);
+                        return Ok(res);
+                    }
                     if let Err(err) = self.ensure_schema_on_member(
                         local,
                         &member,
@@ -877,18 +1772,65 @@ impl NodeCoordinator {
         }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_insert_select(
         &self,
         local: &mut dyn LocalExecutor,
+        current_db: &str,
         target_db: &str,
         table: &str,
         columns: Option<&[String]>,
         source_select: &Select,
+        original_sql: Option<&str>,
         settings: &[Setting],
     ) -> Result<QueryResult, Error> {
+        // Zero-serialization fast path: when placement chooses Local and the source SELECT
+        // runs on Level 2 (DistributedTableProvider), execute the whole INSERT ... SELECT
+        // natively inside `InsertCursor` in O(1) memory.
+        let active_gtx = local.active_dtx_id();
+        let candidates = self.select_insert_targets()?;
+        if let Some(orig_sql) = original_sql
+            && matches!(candidates.first(), Some(InsertCandidate::Local))
+        {
+            if let Some(gtx) = active_gtx {
+                // Inside an active distributed transaction, run INSERT ... SELECT directly on
+                // `local` via the transaction-aware provider so both read and write participate
+                // in the local MVCC transaction without opening a sibling connection.
+                let provider =
+                    self.distributed_table_provider_for_tx(current_db, settings, Some(gtx));
+                let res = local.query_distributed(orig_sql, settings, provider)?;
+                self.dtx_manager.mark_local_dirty(gtx);
+                self.note_local_written_bytes(MIN_INSERT_BYTES_ESTIMATE);
+                return Ok(res);
+            }
+            let source_stmt = coordinator_sql::Statement::Select(Box::new(source_select.clone()));
+            let source_route = classify_statement_with_udaf(
+                &source_stmt,
+                current_db,
+                |name| local.has_temporary_object(name),
+                |db, name| local.is_view(db, name),
+                |name| local.is_aggregate_udf(name),
+            )?;
+            let uses_dag = matches!(
+                source_route,
+                RoutePlan::SelectDistributed { allow_dag: true }
+            ) && self.transport.supports_shuffle()
+                && {
+                    let eff = self.effective_settings(local, settings, &source_select.settings);
+                    eff.execution_mode != DistributedExecutionMode::Coordinator
+                        && eff.join_mode != DistributedJoinMode::Coordinator
+                        && eff.group_by_mode != DistributedGroupByMode::Coordinator
+                };
+            if matches!(source_route, RoutePlan::SelectDistributed { .. }) && !uses_dag {
+                let provider = self.distributed_table_provider(current_db, settings);
+                let res = local.query_distributed(orig_sql, settings, provider)?;
+                self.note_local_written_bytes(MIN_INSERT_BYTES_ESTIMATE);
+                return Ok(res);
+            }
+        }
+
         let select_sql = format_select(source_select, Layout::OneLine);
-        let source_rows = self.execute_query(local, &select_sql, settings)?;
-        self.write_rows_via_placement(local, target_db, table, columns, source_rows, settings)?;
+        self.stream_select_into_table(local, target_db, table, columns, &select_sql, settings)?;
 
         Ok(QueryResult {
             columns: Vec::new(),
@@ -899,8 +1841,9 @@ impl NodeCoordinator {
 
     /**
      * Execute `CREATE TABLE [IF NOT EXISTS] target AS SELECT ...` over distributed tables:
-     * evaluate `source_select`, broadcast the inferred `CREATE TABLE` DDL to all peers, and
-     * place the resulting rows on a single eligible shard.
+     * infer schema from the query plan without scanning rows, broadcast `CREATE TABLE` DDL
+     * to all peers, and stream resulting blocks chunk-by-chunk into one placement-selected
+     * shard in O(1) coordinator memory.
      */
     #[allow(clippy::too_many_arguments)]
     fn run_ctas_distributed(
@@ -935,16 +1878,29 @@ impl NodeCoordinator {
         }
 
         let select_sql = format_select(source_select, Layout::OneLine);
-        let source_rows = self.execute_query(local, &select_sql, settings)?;
-        if source_rows.columns.is_empty() || source_rows.columns.len() != source_rows.types.len() {
+        let provider = self.distributed_table_provider(current_db, settings);
+
+        // Prefer zero-row schema inference via the query planner; fall back to evaluating
+        // the source only on mock executors that do not implement `infer_select_schema`.
+        let (inferred_cols, inferred_types, fallback_rows) =
+            match local.infer_select_schema(&select_sql, settings, Some(provider)) {
+                Ok((cols, types)) => (cols, types, None),
+                Err(err) if err.error_code() == ErrorCode::UnsupportedFeature => {
+                    let res = self.execute_query(local, &select_sql, settings)?;
+                    (res.columns.clone(), res.types.clone(), Some(res))
+                }
+                Err(err) => return Err(err),
+            };
+
+        if inferred_cols.is_empty() || inferred_cols.len() != inferred_types.len() {
             return Err(Error::new(
                 ErrorCode::SyntaxError,
                 "CREATE TABLE ... AS SELECT requires a query with at least one column",
             ));
         }
 
-        let mut col_defs = Vec::with_capacity(source_rows.columns.len());
-        for (name, ty) in source_rows.columns.iter().zip(source_rows.types.iter()) {
+        let mut col_defs = Vec::with_capacity(inferred_cols.len());
+        for (name, ty) in inferred_cols.iter().zip(inferred_types.iter()) {
             col_defs.push(format!(
                 "{} {}",
                 coordinator_sql::quote_identifier(name),
@@ -981,7 +1937,11 @@ impl NodeCoordinator {
             Some((target_db.to_owned(), table.to_owned())),
         )?;
 
-        self.write_rows_via_placement(local, target_db, table, None, source_rows, settings)?;
+        if let Some(source_rows) = fallback_rows {
+            self.write_rows_via_placement(local, target_db, table, None, source_rows, settings)?;
+        } else {
+            self.stream_select_into_table(local, target_db, table, None, &select_sql, settings)?;
+        }
 
         Ok(QueryResult {
             columns: Vec::new(),
@@ -990,7 +1950,161 @@ impl NodeCoordinator {
         })
     }
 
-    /** Encode `source_rows` as TSV and write them to one placement-selected shard. */
+    /**
+     * Stream columnar blocks from `select_sql` chunk-by-chunk (~1 MiB TSV chunks) into a
+     * single placement-selected shard without buffering the full result in coordinator RAM.
+     */
+    fn stream_select_into_table(
+        &self,
+        local: &mut dyn LocalExecutor,
+        target_db: &str,
+        table: &str,
+        columns: Option<&[String]>,
+        select_sql: &str,
+        settings: &[Setting],
+    ) -> Result<(), Error> {
+        let mut prefix = format!(
+            "INSERT INTO {}.{}",
+            coordinator_sql::quote_identifier(target_db),
+            coordinator_sql::quote_identifier(table)
+        );
+        if let Some(cols) = columns {
+            prefix.push_str(" (");
+            for (i, col) in cols.iter().enumerate() {
+                if i > 0 {
+                    prefix.push_str(", ");
+                }
+                prefix.push_str(&coordinator_sql::quote_identifier(col));
+            }
+            prefix.push(')');
+        }
+
+        // Open the target sink before borrowing `local` for `source_stream`.
+        let target = self.begin_streaming_insert(local, &prefix, "TSV", settings)?;
+        enum ActiveSink {
+            Remote {
+                member: Arc<RemoteMember>,
+                stream: Box<dyn RemoteInsertStream>,
+            },
+            LocalStream(Box<dyn RemoteInsertStream>),
+            LocalBufferedFallback(Vec<u8>),
+        }
+
+        let in_tx = local.active_dtx_id().is_some();
+        let mut sink = match target {
+            StreamingInsertTarget::Remote { member, stream } => {
+                ActiveSink::Remote { member, stream }
+            }
+            StreamingInsertTarget::Local if in_tx => ActiveSink::LocalBufferedFallback(Vec::new()),
+            StreamingInsertTarget::Local => {
+                match local.open_local_insert_stream(&prefix, "TSV", settings) {
+                    Ok(stream) => ActiveSink::LocalStream(stream),
+                    Err(err) if err.error_code() == ErrorCode::UnsupportedFeature => {
+                        ActiveSink::LocalBufferedFallback(Vec::new())
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        };
+
+        let mut total_bytes: u64 = 0;
+        let mut any_rows = false;
+        {
+            let mut source_stream = self.execute_query_stream(local, select_sql, settings)?;
+            let batch_schema = schema(source_stream.columns(), source_stream.types());
+            let mut chunk_buf: Vec<u8> = Vec::with_capacity(INSERT_STREAM_CHUNK_BYTES);
+
+            while let Some(block) = source_stream.next_block()? {
+                if block.rows() == 0 {
+                    continue;
+                }
+                any_rows = true;
+                let rows = block.to_rows()?;
+                let mut batch = Some(OwnedBatch { first_row: 0, rows });
+                let mut src = FnBatchSource::new(batch_schema.clone(), || Ok(batch.take()));
+                render(
+                    &mut src,
+                    Format::TSV,
+                    Style::Plain,
+                    &FormatOptions::default(),
+                    &mut chunk_buf,
+                )?;
+                if chunk_buf.len() >= INSERT_STREAM_CHUNK_BYTES {
+                    total_bytes = total_bytes.saturating_add(chunk_buf.len() as u64);
+                    match &mut sink {
+                        ActiveSink::Remote { member, stream } => {
+                            if let Err(err) = stream.send_chunk(&chunk_buf) {
+                                if is_transport_error(&err) {
+                                    self.mark_remote_offline(member, &err);
+                                }
+                                return Err(err);
+                            }
+                        }
+                        ActiveSink::LocalStream(stream) => {
+                            stream.send_chunk(&chunk_buf)?;
+                        }
+                        ActiveSink::LocalBufferedFallback(buf) => {
+                            buf.extend_from_slice(&chunk_buf);
+                        }
+                    }
+                    chunk_buf.clear();
+                }
+            }
+
+            if !chunk_buf.is_empty() {
+                total_bytes = total_bytes.saturating_add(chunk_buf.len() as u64);
+                match &mut sink {
+                    ActiveSink::Remote { member, stream } => {
+                        if let Err(err) = stream.send_chunk(&chunk_buf) {
+                            if is_transport_error(&err) {
+                                self.mark_remote_offline(member, &err);
+                            }
+                            return Err(err);
+                        }
+                    }
+                    ActiveSink::LocalStream(stream) => {
+                        stream.send_chunk(&chunk_buf)?;
+                    }
+                    ActiveSink::LocalBufferedFallback(buf) => {
+                        buf.extend_from_slice(&chunk_buf);
+                    }
+                }
+                chunk_buf.clear();
+            }
+        }
+
+        let est_bytes = total_bytes.max(MIN_INSERT_BYTES_ESTIMATE);
+        match sink {
+            ActiveSink::Remote { member, stream } => {
+                if let Err(err) = stream.finish() {
+                    if is_transport_error(&err) {
+                        self.mark_remote_offline(&member, &err);
+                    }
+                    return Err(err);
+                }
+                if any_rows {
+                    self.note_remote_written_bytes(&member, est_bytes);
+                }
+            }
+            ActiveSink::LocalStream(stream) => {
+                if any_rows {
+                    stream.finish()?;
+                    self.note_local_written_bytes(est_bytes);
+                } else {
+                    drop(stream);
+                }
+            }
+            ActiveSink::LocalBufferedFallback(buf) => {
+                if any_rows && !buf.is_empty() {
+                    local.insert_local_tsv(&prefix, &buf, settings)?;
+                    self.note_local_written_bytes(est_bytes);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /** Encode `source_rows` as TSV and write them to one placement-selected shard (fallback for mock executors). */
     fn write_rows_via_placement(
         &self,
         local: &mut dyn LocalExecutor,
@@ -1065,8 +2179,48 @@ impl NodeCoordinator {
         sql: &str,
         settings: &[Setting],
     ) -> Result<QueryResult, Error> {
-        let provider = self.distributed_table_provider(current_db, settings);
+        let provider =
+            self.distributed_table_provider_for_tx(current_db, settings, local.active_dtx_id());
         local.query_distributed(sql, settings, provider)
+    }
+
+    /** Execute a Level-2 distributed `SELECT` as a columnar stream via `DistributedTableProvider`. */
+    fn run_select_distributed_stream<'a>(
+        &'a self,
+        local: &'a mut dyn LocalExecutor,
+        current_db: &str,
+        sql: &str,
+        settings: &[Setting],
+    ) -> Result<Box<dyn LocalBlockStream + 'a>, Error> {
+        let provider =
+            self.distributed_table_provider_for_tx(current_db, settings, local.active_dtx_id());
+        local.query_distributed_stream(sql, settings, provider)
+    }
+
+    /**
+     * Stream a Level-1 `UNION ALL` query without materializing arm rows in coordinator RAM.
+     *
+     * Single-arm plans stream directly through Level 1; multi-arm plans stream natively
+     * through `BlockUnionCursor` over `DistributedTableProvider` (which handles both
+     * matching and supertype-coerced schemas in O(1) memory).
+     */
+    fn run_select_union_all_stream<'a>(
+        &'a self,
+        local: &'a mut dyn LocalExecutor,
+        current_db: &str,
+        full_sql: &str,
+        branches: &[UnionAllBranch],
+        settings: &[Setting],
+    ) -> Result<Box<dyn LocalBlockStream + 'a>, Error> {
+        if branches.len() == 1 {
+            return match &branches[0] {
+                UnionAllBranch::Local(arm_sql) => local.query_local_stream(arm_sql, settings),
+                UnionAllBranch::Scatter(plan) => {
+                    self.run_select_scatter_stream(local, current_db, plan, settings)
+                }
+            };
+        }
+        self.run_select_distributed_stream(local, current_db, full_sql, settings)
     }
 
     /**
@@ -1086,7 +2240,9 @@ impl NodeCoordinator {
             let res = match branch {
                 UnionAllBranch::Local(arm_sql) => local.query_local(arm_sql, settings)?,
                 UnionAllBranch::Scatter(plan) => {
-                    self.run_select_scatter(local, current_db, plan, settings)?
+                    let stream =
+                        self.run_select_scatter_stream(local, current_db, plan, settings)?;
+                    collect_local_stream(stream)?
                 }
             };
             results.push(res);
@@ -1112,192 +2268,105 @@ impl NodeCoordinator {
     }
 
     /**
-     * Scatter `plan.node_sql` to the local node and every remote shard in parallel.
+     * Stream `plan.node_sql` from the local node and every live remote shard in parallel
+     * without collecting `Vec<QueryResult>` in coordinator RAM.
      *
-     * For each remote shard, tries the primary first; if the primary is offline or fails
-     * with a transport error, automatically falls back through the shard's configured
-     * `<replicas>` in order.
+     * Non-`DISTINCT` row plans stream through [`GatherStream`] (O(1) unsorted or O(K)
+     * k-way sorted merge with early `LIMIT` cancellation); `DISTINCT` and `Aggregate`
+     * plans accumulate one block at a time under a [`coordinator_memory::Reservation`].
      */
-    fn run_select_scatter(
-        &self,
-        local: &mut dyn LocalExecutor,
+    fn run_select_scatter_stream<'a>(
+        &'a self,
+        local: &'a mut dyn LocalExecutor,
         current_db: &str,
         plan: &MergePlan,
         settings: &[Setting],
-    ) -> Result<QueryResult, Error> {
-        let mut local_res = None;
-        let mut shard_results = Vec::with_capacity(self.topology.remote_shards.len());
+    ) -> Result<Box<dyn LocalBlockStream + 'a>, Error> {
         let mut fatal_err: Option<Error> = None;
 
-        thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(self.topology.remote_shards.len());
-            for shard in &self.topology.remote_shards {
-                let node_sql = plan.node_sql.as_str();
-                handles.push(scope.spawn(move || {
-                    self.query_shard_with_replica_fallback(shard, current_db, node_sql, settings)
-                }));
-            }
-
-            local_res = Some(local.query_local(&plan.node_sql, settings));
-
-            for handle in handles {
-                match handle.join() {
-                    Ok(Ok(Some(partial))) => shard_results.push(partial),
-                    Ok(Ok(None)) => {}
-                    Ok(Err(err)) => {
-                        if self.config.on_node_error == OnNodeError::Fail && fatal_err.is_none() {
-                            fatal_err = Some(err);
-                        }
-                    }
-                    Err(_) => {
-                        self.log(
-                            ClusterLogLevel::Warning,
-                            "SELECT shard worker thread panicked (skipped)",
-                        );
-                    }
-                }
-            }
-        });
-
-        let local_out = local_res.expect("local SELECT always runs")?;
-        if let Some(err) = fatal_err {
-            return Err(err);
-        }
-        let mut all_partials = Vec::with_capacity(1 + shard_results.len());
-        all_partials.push(local_out);
-        all_partials.extend(shard_results);
-        plan.merge(all_partials)
-    }
-
-    /**
-     * Query one remote shard: try `shard.primary`, falling back through `shard.replicas`
-     * on offline/transport failure. Returns `Ok(None)` when the shard simply does not
-     * have the table yet (benign skip) or when skipped under `on_node_error = skip`.
-     */
-    fn query_shard_with_replica_fallback(
-        &self,
-        shard: &RemoteShard,
-        current_db: &str,
-        sql: &str,
-        settings: &[Setting],
-    ) -> Result<Option<QueryResult>, Error> {
-        let max_lag = self.config.replication.max_replication_lag_ms;
-        let replica_fresh = |rep: &Arc<RemoteMember>| -> bool {
-            let h = rep.health();
-            if h.probed && !h.alive {
-                return false;
-            }
-            if max_lag > 0 && h.probed && h.lag_ms > max_lag {
-                return false;
-            }
-            if h.replication_state == "bootstrapping" || h.replication_state == "fenced" {
-                return false;
-            }
-            true
-        };
-
-        let mut candidates: Vec<&Arc<RemoteMember>> = Vec::with_capacity(1 + shard.replicas.len());
-        match self.config.replication.read_preference {
-            ReadPreference::PrimaryFirst => {
-                candidates.push(&shard.primary);
-                for rep in &shard.replicas {
-                    if replica_fresh(rep) {
-                        candidates.push(rep);
-                    }
-                }
-                if self.config.replication.allow_stale_fallback {
-                    for rep in &shard.replicas {
-                        if !candidates.iter().any(|c| Arc::ptr_eq(c, rep)) {
-                            candidates.push(rep);
-                        }
-                    }
-                }
-            }
-            ReadPreference::PreferReplica => {
-                for rep in &shard.replicas {
-                    if replica_fresh(rep) {
-                        candidates.push(rep);
-                    }
-                }
-                candidates.push(&shard.primary);
-                if self.config.replication.allow_stale_fallback {
-                    for rep in &shard.replicas {
-                        if !candidates.iter().any(|c| Arc::ptr_eq(c, rep)) {
-                            candidates.push(rep);
-                        }
-                    }
-                }
-            }
-            ReadPreference::RoundRobin => {
-                let mut pool: Vec<&Arc<RemoteMember>> =
-                    Vec::with_capacity(1 + shard.replicas.len());
-                pool.push(&shard.primary);
-                for rep in &shard.replicas {
-                    if replica_fresh(rep) {
-                        pool.push(rep);
-                    }
-                }
-                let start = self.read_rr.fetch_add(1, Ordering::Relaxed) % pool.len();
-                for offset in 0..pool.len() {
-                    candidates.push(pool[(start + offset) % pool.len()]);
-                }
-                if self.config.replication.allow_stale_fallback {
-                    for rep in &shard.replicas {
-                        if !candidates.iter().any(|c| Arc::ptr_eq(c, rep)) {
-                            candidates.push(rep);
-                        }
-                    }
-                }
-            }
+        struct ShardMeta<'b> {
+            shard: &'b RemoteShard,
+            members: Vec<Arc<RemoteMember>>,
+            skipped_err: Option<Error>,
         }
 
-        let mut last_err: Option<Error> = None;
-        for (idx, member) in candidates.iter().enumerate() {
-            if self.should_skip_known_offline(member) {
-                self.log(
-                    ClusterLogLevel::Debug,
-                    &format!(
-                        "Shard '{}': skipping known-offline {} '{}'",
-                        shard.id,
-                        member.role.as_str(),
-                        member.endpoint.id
-                    ),
-                );
-                last_err.get_or_insert_with(|| offline_error(member));
-                continue;
-            }
+        let active_gtx = local.active_dtx_id();
+        let snap = self.topology.snapshot();
+        let mut requests = Vec::with_capacity(snap.remote_shards.len());
+        let mut shard_meta: Vec<ShardMeta<'_>> = Vec::with_capacity(snap.remote_shards.len());
 
-            match self
-                .transport
-                .query(&member.endpoint, current_db, sql, settings)
-            {
-                Ok(res) => {
-                    if idx > 0 {
+        for shard in &snap.remote_shards {
+            let mut active_members = Vec::new();
+            let mut active_endpoints = Vec::new();
+            let mut skipped_err: Option<Error> = None;
+            if active_gtx.is_some() {
+                // Inside a distributed transaction, always read from the enlisted primary.
+                active_endpoints.push(shard.primary.endpoint.clone());
+                active_members.push(Arc::clone(&shard.primary));
+            } else {
+                let candidates = ordered_shard_candidates(&self.config, &self.read_rr, shard);
+                for member in candidates {
+                    if self.should_skip_known_offline(member) {
                         self.log(
-                            ClusterLogLevel::Warning,
+                            ClusterLogLevel::Debug,
                             &format!(
-                                "Shard '{}': primary '{}' unavailable; served SELECT from replica '{}'",
-                                shard.id, shard.primary.endpoint.id, member.endpoint.id
+                                "Shard '{}': skipping known-offline {} '{}'",
+                                shard.id,
+                                member.role.as_str(),
+                                member.endpoint.id
                             ),
                         );
+                        skipped_err.get_or_insert_with(|| offline_error(member));
+                        continue;
                     }
-                    return Ok(Some(res));
+                    active_endpoints.push(member.endpoint.clone());
+                    active_members.push(Arc::clone(member));
                 }
-                Err(err) if is_missing_object_error(&err) => {
-                    self.log(
-                        ClusterLogLevel::Debug,
-                        &format!(
-                            "Shard '{}': {} '{}' does not have table yet (skipped): {err}",
-                            shard.id,
-                            member.role.as_str(),
-                            member.endpoint.id
-                        ),
-                    );
-                    return Ok(None);
+            }
+            if active_endpoints.is_empty() {
+                if self.config.on_node_error == OnNodeError::Fail && fatal_err.is_none() {
+                    fatal_err = Some(skipped_err.unwrap_or_else(|| {
+                        Error::new(
+                            ErrorCode::IoError,
+                            format!("all members of shard '{}' are unavailable", shard.id),
+                        )
+                    }));
                 }
-                Err(err) => {
-                    if is_transport_error(&err) {
-                        self.mark_remote_offline(member, &err);
+                continue;
+            }
+            requests.push(ShardFallbackRequest {
+                shard_id: shard.id.clone(),
+                primary_id: shard.primary.endpoint.id.clone(),
+                candidates: active_endpoints,
+                current_db: current_db.to_owned(),
+                sql: plan.node_sql.clone(),
+                settings: settings.to_vec(),
+                gtx_id: active_gtx,
+            });
+            shard_meta.push(ShardMeta {
+                shard,
+                members: active_members,
+                skipped_err,
+            });
+        }
+
+        let outcomes = Arc::clone(&self.transport).open_query_fallback_streams(requests);
+        let mut remote_streams: Vec<Box<dyn LocalBlockStream + 'a>> =
+            Vec::with_capacity(outcomes.len());
+
+        for (
+            ShardMeta {
+                shard,
+                members,
+                skipped_err,
+            },
+            outcome,
+        ) in shard_meta.into_iter().zip(outcomes)
+        {
+            for (failed_id, err) in &outcome.failed {
+                if let Some(member) = members.iter().find(|m| m.endpoint.id == *failed_id) {
+                    if is_transport_error(err) {
+                        self.mark_remote_offline(member, err);
                     }
                     self.log(
                         ClusterLogLevel::Warning,
@@ -1308,20 +2377,87 @@ impl NodeCoordinator {
                             member.endpoint.id
                         ),
                     );
-                    last_err = Some(err);
+                }
+            }
+            match outcome.result {
+                Ok(Some(stream)) => {
+                    let answered_member = outcome
+                        .answered_id
+                        .as_ref()
+                        .and_then(|id| members.iter().find(|m| m.endpoint.id == *id))
+                        .cloned();
+                    if let Some(idx) = outcome.answered_index
+                        && (idx > 0 || skipped_err.is_some())
+                        && let Some(id) = &outcome.answered_id
+                        && id != &shard.primary.endpoint.id
+                    {
+                        self.log(
+                            ClusterLogLevel::Warning,
+                            &format!(
+                                "Shard '{}': primary '{}' unavailable; served SELECT from replica '{id}'",
+                                shard.id, shard.primary.endpoint.id
+                            ),
+                        );
+                    }
+                    let transport = Arc::clone(&self.transport);
+                    let log_hook = Arc::clone(&self.log_hook);
+                    let shard_id = shard.id.clone();
+                    let cb: Box<dyn FnMut(&Error) + Send> = Box::new(move |err: &Error| {
+                        if let Some(member) = &answered_member {
+                            if is_transport_error(err) {
+                                member.mark_offline(err.message().to_owned());
+                                transport.on_node_offline(&member.endpoint.id);
+                            }
+                            log_hook(
+                                ClusterLogLevel::Warning,
+                                &format!(
+                                    "Shard '{shard_id}': mid-stream failure on '{}': {err}",
+                                    member.endpoint.id
+                                ),
+                            );
+                        }
+                    });
+                    remote_streams.push(Box::new(RemoteStreamSource::new(
+                        stream,
+                        self.config.on_node_error,
+                        Some(cb),
+                    )));
+                }
+                Ok(None) => {
+                    if let Some(id) = &outcome.answered_id
+                        && let Some(member) = members.iter().find(|m| m.endpoint.id == *id)
+                    {
+                        self.log(
+                            ClusterLogLevel::Debug,
+                            &format!(
+                                "Shard '{}': {} '{}' does not have table yet (skipped)",
+                                shard.id,
+                                member.role.as_str(),
+                                member.endpoint.id
+                            ),
+                        );
+                    }
+                }
+                Err(err) => {
+                    if (!is_transport_error(&err) || self.config.on_node_error == OnNodeError::Fail)
+                        && fatal_err.is_none()
+                    {
+                        fatal_err = Some(err);
+                    }
                 }
             }
         }
 
-        match self.config.on_node_error {
-            OnNodeError::Skip => Ok(None),
-            OnNodeError::Fail => Err(last_err.unwrap_or_else(|| {
-                Error::new(
-                    ErrorCode::IoError,
-                    format!("all members of shard '{}' are unavailable", shard.id),
-                )
-            })),
+        if let Some(err) = fatal_err {
+            return Err(err);
         }
+
+        let local_stream = local.query_local_stream(&plan.node_sql, settings)?;
+        let mut all_streams: Vec<Box<dyn LocalBlockStream + 'a>> =
+            Vec::with_capacity(1 + remote_streams.len());
+        all_streams.push(local_stream);
+        all_streams.extend(remote_streams);
+        plan.merge_streams(all_streams, 0)
     }
 
     fn ensure_schema_on_member(
@@ -1377,6 +2513,997 @@ impl NodeCoordinator {
     fn log(&self, level: ClusterLogLevel, msg: &str) {
         (self.log_hook)(level, msg);
     }
+
+    fn effective_settings(
+        &self,
+        local: &dyn LocalExecutor,
+        request_settings: &[Setting],
+        stmt_settings: &[Setting],
+    ) -> EffectiveShuffleSettings {
+        let session = local.session_cluster_settings();
+        let mut combined =
+            Vec::with_capacity(session.len() + request_settings.len() + stmt_settings.len());
+        combined.extend(session);
+        combined.extend_from_slice(request_settings);
+        combined.extend_from_slice(stmt_settings);
+        effective_shuffle_settings(
+            &combined,
+            self.config.compression,
+            self.config.shuffle_broadcast_threshold_bytes,
+        )
+    }
+
+    /** Route a Level-1 `SelectScatter` candidate as a columnar stream (honoring DAG/coordinator overrides). */
+    fn run_select_scatter_or_shuffle_stream<'a>(
+        &'a self,
+        local: &'a mut dyn LocalExecutor,
+        current_db: &str,
+        stmt: &coordinator_sql::Statement,
+        stmt_sql: &str,
+        plan: &MergePlan,
+        settings: &[Setting],
+    ) -> Result<Box<dyn LocalBlockStream + 'a>, Error> {
+        if let coordinator_sql::Statement::Select(select) = stmt {
+            let eff = self.effective_settings(local, settings, &select.settings);
+            let is_grouped_query = matches!(
+                &select.body,
+                coordinator_sql::SelectBody::Select(coordinator_sql::SelectCore::Query {
+                    group_by,
+                    distinct,
+                    limit_by,
+                    ..
+                }) if !group_by.is_empty()
+                    || !matches!(distinct, coordinator_sql::Distinct::All)
+                    || limit_by.is_some()
+            );
+            if eff.execution_mode == DistributedExecutionMode::Coordinator
+                || (eff.group_by_mode == DistributedGroupByMode::Coordinator && is_grouped_query)
+            {
+                return self.run_select_distributed_stream(local, current_db, stmt_sql, settings);
+            }
+            if self.transport.supports_shuffle()
+                && (eff.execution_mode == DistributedExecutionMode::Dag
+                    || eff.group_by_mode == DistributedGroupByMode::Shuffle)
+            {
+                return self.run_distributed_dag_stream(
+                    local,
+                    current_db,
+                    stmt_sql,
+                    settings,
+                    &select.settings,
+                );
+            }
+        }
+        self.run_select_scatter_stream(local, current_db, plan, settings)
+    }
+
+    /** Route a `SelectDistributed` candidate through the unified multi-stage DAG engine. */
+    fn run_select_distributed_or_shuffle_stream<'a>(
+        &'a self,
+        local: &'a mut dyn LocalExecutor,
+        current_db: &str,
+        stmt: &coordinator_sql::Statement,
+        stmt_sql: &str,
+        settings: &[Setting],
+    ) -> Result<Box<dyn LocalBlockStream + 'a>, Error> {
+        if let coordinator_sql::Statement::Select(select) = stmt {
+            return self.run_distributed_dag_stream(
+                local,
+                current_db,
+                stmt_sql,
+                settings,
+                &select.settings,
+            );
+        }
+        self.run_select_distributed_stream(local, current_db, stmt_sql, settings)
+    }
+
+    /** Pick one live endpoint per remote shard (primary with fresh replica fallback). */
+    fn select_live_remote_workers(&self) -> Result<Vec<Arc<RemoteMember>>, Error> {
+        let max_lag = self.config.replication.max_replication_lag_ms;
+        let replica_fresh = |rep: &Arc<RemoteMember>| -> bool {
+            let h = rep.health();
+            if h.probed && !h.alive {
+                return false;
+            }
+            if max_lag > 0 && h.probed && h.lag_ms > max_lag {
+                return false;
+            }
+            if h.replication_state == "bootstrapping" || h.replication_state == "fenced" {
+                return false;
+            }
+            true
+        };
+
+        let snap = self.topology.snapshot();
+        let mut workers = Vec::with_capacity(snap.remote_shards.len());
+        for shard in &snap.remote_shards {
+            let mut chosen: Option<Arc<RemoteMember>> = None;
+            if !self.should_skip_known_offline(&shard.primary) {
+                chosen = Some(Arc::clone(&shard.primary));
+            } else {
+                for rep in &shard.replicas {
+                    if replica_fresh(rep) && !self.should_skip_known_offline(rep) {
+                        chosen = Some(Arc::clone(rep));
+                        break;
+                    }
+                }
+            }
+            match chosen {
+                Some(m) => workers.push(m),
+                None if self.config.on_node_error == OnNodeError::Skip => {
+                    self.log(
+                        ClusterLogLevel::Warning,
+                        &format!("Shard '{}': offline prior to shuffle (skipped)", shard.id),
+                    );
+                }
+                None => return Err(offline_error(&shard.primary)),
+            }
+        }
+        Ok(workers)
+    }
+
+    /**
+     * Dispatch distributed transaction control statements (`BEGIN`, `COMMIT`, `ROLLBACK`,
+     * `SAVEPOINT`, `ROLLBACK TO`, `RELEASE`, `SET TRANSACTION`) in multi-shard cluster mode.
+     *
+     * Returns `Ok(Some(empty_result))` when `stmt` was handled as a transaction control
+     * statement, or `Ok(None)` for ordinary SQL statements.
+     */
+    fn try_run_dtx_control(
+        &self,
+        local: &mut dyn LocalExecutor,
+        current_db: &str,
+        stmt: &Statement,
+        settings: &[Setting],
+    ) -> Result<Option<QueryResult>, Error> {
+        match stmt {
+            Statement::Begin { mode } => {
+                self.run_dtx_begin(local, *mode, current_db)?;
+                Ok(Some(empty_query_result()))
+            }
+            Statement::Commit => {
+                self.run_dtx_commit(local)?;
+                Ok(Some(empty_query_result()))
+            }
+            Statement::Rollback => {
+                self.run_dtx_rollback(local)?;
+                Ok(Some(empty_query_result()))
+            }
+            Statement::Savepoint(name) => {
+                self.run_dtx_savepoint(local, name)?;
+                Ok(Some(empty_query_result()))
+            }
+            Statement::RollbackToSavepoint(name) => {
+                self.run_dtx_rollback_to_savepoint(local, name)?;
+                Ok(Some(empty_query_result()))
+            }
+            Statement::ReleaseSavepoint(name) => {
+                self.run_dtx_release_savepoint(local, name)?;
+                Ok(Some(empty_query_result()))
+            }
+            Statement::SetTransaction { mode } => {
+                self.run_dtx_set_transaction(local, *mode, settings)?;
+                Ok(Some(empty_query_result()))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /**
+     * Start a distributed MVCC transaction across the local shard and every remote shard
+     * primary with eager snapshot pinning (`REQUEST_TX_BEGIN`).
+     */
+    fn run_dtx_begin(
+        &self,
+        local: &mut dyn LocalExecutor,
+        mode: Option<TransactionMode>,
+        current_db: &str,
+    ) -> Result<(), Error> {
+        if local.active_dtx_id().is_some() || local.in_transaction() {
+            return Err(Error::new(
+                ErrorCode::InvalidTransactionState,
+                "A transaction is already active.",
+            ));
+        }
+        if !self.transport.supports_distributed_tx() {
+            return Err(Error::new(
+                ErrorCode::UnsupportedFeature,
+                "Distributed transactions are not supported by this cluster transport.",
+            ));
+        }
+        let mode = mode.unwrap_or(TransactionMode::ReadWrite);
+        if mode == TransactionMode::ReadWrite && self.topology.local_health().readonly {
+            return Err(Error::new(
+                ErrorCode::ReadOnly,
+                "Cannot start a READ WRITE distributed transaction on a read-only replica.",
+            ));
+        }
+        let snap = self.topology.snapshot();
+        let participants: Vec<Arc<RemoteMember>> = snap
+            .remote_shards
+            .iter()
+            .map(|s| Arc::clone(&s.primary))
+            .collect();
+        let endpoints: Vec<NodeEndpoint> =
+            participants.iter().map(|m| m.endpoint.clone()).collect();
+        let gtx_id = new_uuid()?;
+        let read_only = mode == TransactionMode::ReadOnly;
+        let begin_sql = if read_only {
+            "BEGIN TRANSACTION READ ONLY"
+        } else {
+            "BEGIN TRANSACTION READ WRITE"
+        };
+
+        // Start local MVCC transaction and eagerly enlist all remote shard primaries in parallel.
+        let pending = Arc::clone(&self.transport).start_tx_begin_many(
+            endpoints.clone(),
+            gtx_id,
+            read_only,
+            current_db.to_owned(),
+            DEFAULT_DTX_IDLE_TIMEOUT_MS,
+        );
+        let local_res = local.query_local(begin_sql, &[]);
+        let remote_results = pending.wait();
+
+        let mut first_err: Option<Error> = local_res.err();
+        for (member, res) in participants.iter().zip(remote_results) {
+            if let Err(err) = res {
+                if is_transport_error(&err) {
+                    self.mark_remote_offline(member, &err);
+                }
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            local.abort_prepared_tx();
+            if !endpoints.is_empty() {
+                let _ = Arc::clone(&self.transport)
+                    .start_tx_abort_many(endpoints, gtx_id)
+                    .wait();
+            }
+            return Err(err);
+        }
+
+        self.dtx_manager.register(gtx_id, mode, participants);
+        local.set_active_dtx_id(Some(gtx_id));
+        Ok(())
+    }
+
+    /** Execute `SET TRANSACTION READ WRITE | READ ONLY` across all enlisted shards. */
+    fn run_dtx_set_transaction(
+        &self,
+        local: &mut dyn LocalExecutor,
+        mode: TransactionMode,
+        settings: &[Setting],
+    ) -> Result<(), Error> {
+        let Some(gtx_id) = local.active_dtx_id() else {
+            return Err(Error::new(
+                ErrorCode::InvalidTransactionState,
+                "SET TRANSACTION can only be used in transaction blocks.",
+            ));
+        };
+        self.dtx_manager.set_mode(gtx_id, mode)?;
+        let Some(rec) = self.dtx_manager.get(gtx_id) else {
+            return Err(Error::new(
+                ErrorCode::InvalidTransactionState,
+                "Active distributed transaction no longer exists.",
+            ));
+        };
+        let sql = match mode {
+            TransactionMode::ReadWrite => "SET TRANSACTION READ WRITE",
+            TransactionMode::ReadOnly => "SET TRANSACTION READ ONLY",
+        };
+        let current_db = local.current_database().to_owned();
+        let tasks: Vec<_> = rec
+            .remote_endpoints()
+            .into_iter()
+            .map(|ep| {
+                (
+                    ep,
+                    gtx_id,
+                    current_db.clone(),
+                    sql.to_owned(),
+                    settings.to_vec(),
+                )
+            })
+            .collect();
+        let pending = Arc::clone(&self.transport).start_tx_query_many(tasks);
+        let local_res = local.query_local(sql, settings);
+        let remote_results = pending.wait();
+        if let Err(err) = local_res {
+            self.mark_dtx_aborted(local, gtx_id);
+            return Err(err);
+        }
+        for res in remote_results {
+            if let Err(err) = res {
+                self.mark_dtx_aborted(local, gtx_id);
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    /** Create a named savepoint across local + all enlisted remote shards. */
+    fn run_dtx_savepoint(&self, local: &mut dyn LocalExecutor, name: &str) -> Result<(), Error> {
+        let Some(gtx_id) = local.active_dtx_id() else {
+            return Err(Error::new(
+                ErrorCode::InvalidTransactionState,
+                "SAVEPOINT can only be used in transaction blocks.",
+            ));
+        };
+        self.dtx_manager.push_savepoint(gtx_id, name)?;
+        let Some(rec) = self.dtx_manager.get(gtx_id) else {
+            return Err(Error::new(
+                ErrorCode::InvalidTransactionState,
+                "Active distributed transaction no longer exists.",
+            ));
+        };
+        let sp_sql = format!("SAVEPOINT {}", coordinator_sql::quote_identifier(name));
+        let pending = Arc::clone(&self.transport).start_tx_savepoint_many(
+            rec.remote_endpoints(),
+            gtx_id,
+            TxSavepointOp::Create,
+            name.to_owned(),
+        );
+        let local_res = local.query_local(&sp_sql, &[]);
+        let remote_results = pending.wait();
+        if let Err(err) = local_res {
+            self.mark_dtx_aborted(local, gtx_id);
+            return Err(err);
+        }
+        for res in remote_results {
+            if let Err(err) = res {
+                self.mark_dtx_aborted(local, gtx_id);
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    /** Rewind local + all enlisted remote shards to savepoint `name`, recovering `Aborted -> Active`. */
+    fn run_dtx_rollback_to_savepoint(
+        &self,
+        local: &mut dyn LocalExecutor,
+        name: &str,
+    ) -> Result<(), Error> {
+        let Some(gtx_id) = local.active_dtx_id() else {
+            return Err(Error::new(
+                ErrorCode::InvalidTransactionState,
+                "ROLLBACK TO SAVEPOINT can only be used in transaction blocks.",
+            ));
+        };
+        self.dtx_manager.rollback_to_savepoint(gtx_id, name)?;
+        let Some(rec) = self.dtx_manager.get(gtx_id) else {
+            return Err(Error::new(
+                ErrorCode::InvalidTransactionState,
+                "Active distributed transaction no longer exists.",
+            ));
+        };
+        let sp_sql = format!(
+            "ROLLBACK TO SAVEPOINT {}",
+            coordinator_sql::quote_identifier(name)
+        );
+        let pending = Arc::clone(&self.transport).start_tx_savepoint_many(
+            rec.remote_endpoints(),
+            gtx_id,
+            TxSavepointOp::RollbackTo,
+            name.to_owned(),
+        );
+        let local_res = local.query_local(&sp_sql, &[]);
+        let remote_results = pending.wait();
+        if let Err(err) = local_res {
+            self.mark_dtx_aborted(local, gtx_id);
+            return Err(err);
+        }
+        for res in remote_results {
+            if let Err(err) = res {
+                self.mark_dtx_aborted(local, gtx_id);
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    /** Release savepoint `name` across local + all enlisted remote shards. */
+    fn run_dtx_release_savepoint(
+        &self,
+        local: &mut dyn LocalExecutor,
+        name: &str,
+    ) -> Result<(), Error> {
+        let Some(gtx_id) = local.active_dtx_id() else {
+            return Err(Error::new(
+                ErrorCode::InvalidTransactionState,
+                "RELEASE SAVEPOINT can only be used in transaction blocks.",
+            ));
+        };
+        self.dtx_manager.release_savepoint(gtx_id, name)?;
+        let Some(rec) = self.dtx_manager.get(gtx_id) else {
+            return Err(Error::new(
+                ErrorCode::InvalidTransactionState,
+                "Active distributed transaction no longer exists.",
+            ));
+        };
+        let sp_sql = format!(
+            "RELEASE SAVEPOINT {}",
+            coordinator_sql::quote_identifier(name)
+        );
+        let pending = Arc::clone(&self.transport).start_tx_savepoint_many(
+            rec.remote_endpoints(),
+            gtx_id,
+            TxSavepointOp::Release,
+            name.to_owned(),
+        );
+        let local_res = local.query_local(&sp_sql, &[]);
+        let remote_results = pending.wait();
+        if let Err(err) = local_res {
+            self.mark_dtx_aborted(local, gtx_id);
+            return Err(err);
+        }
+        for res in remote_results {
+            if let Err(err) = res {
+                self.mark_dtx_aborted(local, gtx_id);
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    /** Roll back the active distributed transaction on local + all enlisted remote shards. */
+    fn run_dtx_rollback(&self, local: &mut dyn LocalExecutor) -> Result<(), Error> {
+        let Some(gtx_id) = local.active_dtx_id() else {
+            return Err(Error::new(
+                ErrorCode::InvalidTransactionState,
+                "There is no current transaction.",
+            ));
+        };
+        local.abort_prepared_tx();
+        local.set_active_dtx_id(None);
+        self.abort_distributed_tx(gtx_id);
+        Ok(())
+    }
+
+    /**
+     * Commit the active distributed transaction using:
+     * - 0PC fast-path when no shard has writes (zero Raft I/O, zero fsyncs);
+     * - 1PC fast-path when only one shard has writes (zero Raft I/O);
+     * - Full Presumed-Abort 2PC anchored in Raft metastore (`record_dtx_decision`) when
+     *   2+ shards have writes.
+     */
+    fn run_dtx_commit(&self, local: &mut dyn LocalExecutor) -> Result<(), Error> {
+        let Some(gtx_id) = local.active_dtx_id() else {
+            return Err(Error::new(
+                ErrorCode::InvalidTransactionState,
+                "There is no current transaction.",
+            ));
+        };
+        let Some(rec) = self.dtx_manager.get(gtx_id) else {
+            local.abort_prepared_tx();
+            local.set_active_dtx_id(None);
+            return Err(Error::new(
+                ErrorCode::InvalidTransactionState,
+                "Active distributed transaction no longer exists.",
+            ));
+        };
+        if rec.state == DistributedTxState::Aborted {
+            return Err(Error::new(
+                ErrorCode::InvalidTransactionState,
+                "Current transaction is aborted, commands ignored until end of transaction block.",
+            ));
+        }
+
+        let all_remote = rec.remote_endpoints();
+        let dirty_count = rec.dirty_shard_count();
+
+        // Fast-path 0: Read-only / no-op transaction (0PC).
+        if dirty_count == 0 {
+            local.abort_prepared_tx();
+            local.set_active_dtx_id(None);
+            if !all_remote.is_empty() {
+                let _ = Arc::clone(&self.transport)
+                    .start_tx_abort_many(all_remote, gtx_id)
+                    .wait();
+            }
+            self.dtx_manager.take(gtx_id);
+            return Ok(());
+        }
+
+        // Fast-path 1a: Only the local shard is dirty (1PC, zero Raft I/O).
+        if dirty_count == 1 && rec.local_dirty {
+            let commit_res = local.query_local("COMMIT", &[]);
+            if commit_res.is_err() {
+                local.abort_prepared_tx();
+            }
+            local.set_active_dtx_id(None);
+            if !all_remote.is_empty() {
+                let _ = Arc::clone(&self.transport)
+                    .start_tx_abort_many(all_remote, gtx_id)
+                    .wait();
+            }
+            self.dtx_manager.take(gtx_id);
+            return commit_res.map(|_| ());
+        }
+
+        // Fast-path 1b: Exactly one remote shard is dirty (1PC, zero Raft I/O).
+        if dirty_count == 1 && !rec.local_dirty {
+            let dirty_remote = rec.dirty_remote_endpoints();
+            let clean_remote = rec.clean_remote_endpoints();
+            local.abort_prepared_tx();
+            local.set_active_dtx_id(None);
+            let commit_res = if let Some(ep) = dirty_remote.first() {
+                self.transport.tx_commit(ep, gtx_id)
+            } else {
+                Ok(())
+            };
+            if !clean_remote.is_empty() {
+                let _ = Arc::clone(&self.transport)
+                    .start_tx_abort_many(clean_remote, gtx_id)
+                    .wait();
+            }
+            self.dtx_manager.take(gtx_id);
+            return commit_res;
+        }
+
+        // Full 2PC (2+ dirty shards).
+        self.dtx_manager
+            .set_state(gtx_id, DistributedTxState::Preparing);
+        let dirty_remote = rec.dirty_remote_endpoints();
+        let clean_remote = rec.clean_remote_endpoints();
+
+        // Phase 1: Parallel durable PREPARE with bounded lock timeout.
+        let pending_prepare = Arc::clone(&self.transport).start_tx_prepare_many(
+            dirty_remote.clone(),
+            gtx_id,
+            DEFAULT_DTX_PREPARE_TIMEOUT_MS,
+        );
+        let local_prepare = if rec.local_dirty {
+            local.prepare_external_tx(
+                gtx_id,
+                Duration::from_millis(DEFAULT_DTX_PREPARE_TIMEOUT_MS),
+            )
+        } else {
+            Ok(false)
+        };
+        let remote_prepare_results = pending_prepare.wait();
+
+        let mut first_err: Option<Error> = None;
+        let local_prepared = match local_prepare {
+            Ok(dirty) => dirty,
+            Err(err) => {
+                first_err = Some(err);
+                false
+            }
+        };
+        let mut prepared_remote = Vec::with_capacity(dirty_remote.len());
+        let mut newly_clean_remote = Vec::new();
+        for (ep, res) in dirty_remote.into_iter().zip(remote_prepare_results) {
+            match res {
+                Ok(true) => prepared_remote.push(ep),
+                Ok(false) => newly_clean_remote.push(ep),
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        // Any Phase-1 failure -> abort every participant cleanly.
+        if let Some(err) = first_err {
+            self.dtx_manager
+                .set_state(gtx_id, DistributedTxState::Aborting);
+            local.abort_prepared_tx();
+            local.set_active_dtx_id(None);
+            let abort_results = Arc::clone(&self.transport)
+                .start_tx_abort_many(all_remote.clone(), gtx_id)
+                .wait();
+            let any_abort_failed = abort_results.iter().any(Result::is_err);
+            if any_abort_failed
+                && !prepared_remote.is_empty()
+                && let Some(bridge) = self.metastore_bridge()
+            {
+                let mut shard_ids: Vec<String> =
+                    prepared_remote.iter().map(|e| e.id.clone()).collect();
+                if local_prepared {
+                    shard_ids.push(self.dtx_manager.coordinator_node_id().to_owned());
+                }
+                let _ = bridge.record_dtx_decision(
+                    gtx_id,
+                    DistributedTxDecisionKind::Aborted,
+                    self.dtx_manager.coordinator_node_id(),
+                    &shard_ids,
+                    unix_now_ms(),
+                );
+            }
+            self.dtx_manager.take(gtx_id);
+            return Err(err);
+        }
+
+        // Phase 2: Persist the single authoritative COMMIT decision in the Raft metastore.
+        self.dtx_manager
+            .set_state(gtx_id, DistributedTxState::Committing);
+        let mut participant_shards = Vec::with_capacity(1 + prepared_remote.len());
+        if local_prepared {
+            participant_shards.push(self.dtx_manager.coordinator_node_id().to_owned());
+        }
+        for ep in &prepared_remote {
+            participant_shards.push(ep.id.clone());
+        }
+
+        let bridge = self.metastore_bridge();
+        if let Some(ref bridge) = bridge
+            && participant_shards.len() > 1
+            && let Err(err) = bridge.record_dtx_decision(
+                gtx_id,
+                DistributedTxDecisionKind::Committed,
+                self.dtx_manager.coordinator_node_id(),
+                &participant_shards,
+                unix_now_ms(),
+            )
+        {
+            // Check whether Raft actually committed the decision despite a late transport timeout.
+            // If not yet visible, race a monotonic `Aborted` decision so a transient leader blip
+            // resolves deterministically instead of leaving an uncertain outcome.
+            let resolved = match bridge.lookup_dtx_decision(gtx_id) {
+                Some(dec) => Some(dec),
+                None => match bridge.record_dtx_decision(
+                    gtx_id,
+                    DistributedTxDecisionKind::Aborted,
+                    self.dtx_manager.coordinator_node_id(),
+                    &participant_shards,
+                    unix_now_ms(),
+                ) {
+                    Ok(()) => Some(DistributedTxDecisionKind::Aborted),
+                    Err(_) => bridge.lookup_dtx_decision(gtx_id),
+                },
+            };
+            match resolved {
+                Some(DistributedTxDecisionKind::Committed) => {
+                    // Confirmed committed in Raft; proceed safely to Phase 3.
+                }
+                Some(DistributedTxDecisionKind::Aborted) => {
+                    local.abort_prepared_tx();
+                    local.set_active_dtx_id(None);
+                    let _ = Arc::clone(&self.transport)
+                        .start_tx_abort_many(all_remote, gtx_id)
+                        .wait();
+                    self.dtx_manager.take(gtx_id);
+                    return Err(err);
+                }
+                None => {
+                    // Outcome genuinely unknown (Raft quorum unreachable during Phase 2):
+                    // clear session binding and report DISTRIBUTED_TX_OUTCOME_UNKNOWN.
+                    local.abort_prepared_tx();
+                    local.set_active_dtx_id(None);
+                    self.dtx_manager.take(gtx_id);
+                    return Err(Error::new(
+                        ErrorCode::DistributedTxOutcomeUnknown,
+                        format!(
+                            "Distributed transaction {gtx_id:032x} commit outcome is unknown after Phase-2 metastore error: {}",
+                            err.message()
+                        ),
+                    ));
+                }
+            }
+        }
+
+        // Phase 3: Commit all prepared participants (idempotent; retry failed remote shards in background).
+        let pending_commit = if prepared_remote.is_empty() {
+            None
+        } else {
+            Some(Arc::clone(&self.transport).start_tx_commit_many(prepared_remote.clone(), gtx_id))
+        };
+        let local_commit_res = if local_prepared {
+            local.commit_prepared_tx()
+        } else {
+            local.abort_prepared_tx();
+            Ok(())
+        };
+        let remote_commit_results = pending_commit.map(|p| p.wait()).unwrap_or_default();
+
+        // Release remaining clean participants.
+        let mut to_release = clean_remote;
+        to_release.extend(newly_clean_remote);
+        if !to_release.is_empty() {
+            let _ = Arc::clone(&self.transport)
+                .start_tx_abort_many(to_release, gtx_id)
+                .wait();
+        }
+
+        let mut failed_phase3 = Vec::new();
+        for (ep, res) in prepared_remote.into_iter().zip(remote_commit_results) {
+            if let Err(err) = res {
+                self.log(
+                    ClusterLogLevel::Warning,
+                    &format!(
+                        "Distributed tx {gtx_id:032x}: Phase-3 COMMIT delivery to '{}' failed (queued for background retry): {err}",
+                        ep.id
+                    ),
+                );
+                failed_phase3.push(ep);
+            }
+        }
+
+        if failed_phase3.is_empty() && local_commit_res.is_ok() {
+            if let Some(ref bridge) = bridge
+                && participant_shards.len() > 1
+            {
+                let _ = bridge.prune_dtx_decision(gtx_id);
+            }
+        } else if !failed_phase3.is_empty() {
+            self.dtx_manager.enqueue_phase3_retry(gtx_id, failed_phase3);
+        }
+
+        local.set_active_dtx_id(None);
+        self.dtx_manager.take(gtx_id);
+        local_commit_res
+    }
+
+    /**
+     * Validate that `stmt` (classified as `route`) is permitted in the current state and
+     * access mode of distributed transaction `gtx_id`.
+     */
+    fn dtx_validate_statement(
+        &self,
+        gtx_id: u128,
+        stmt: &Statement,
+        route: &RoutePlan,
+    ) -> Result<(), Error> {
+        let Some(rec) = self.dtx_manager.get(gtx_id) else {
+            return Err(Error::new(
+                ErrorCode::InvalidTransactionState,
+                "Active distributed transaction no longer exists.",
+            ));
+        };
+        if rec.state == DistributedTxState::Aborted {
+            return Err(Error::new(
+                ErrorCode::InvalidTransactionState,
+                "Current transaction is aborted, commands ignored until end of transaction block.",
+            ));
+        }
+        if is_forbidden_in_dtx(stmt) {
+            return Err(Error::new(
+                ErrorCode::InvalidTransactionState,
+                "This maintenance command cannot run inside a distributed transaction.",
+            ));
+        }
+        if matches!(
+            route,
+            RoutePlan::DdlBroadcast { .. } | RoutePlan::CreateTableAsSelect { .. }
+        ) {
+            return Err(Error::new(
+                ErrorCode::InvalidTransactionState,
+                "Cluster-wide persistent DDL is not allowed inside a distributed transaction; run DDL outside BEGIN ... COMMIT.",
+            ));
+        }
+        if rec.mode == TransactionMode::ReadOnly && statement_writes_dtx_state(stmt) {
+            return Err(Error::new(
+                ErrorCode::ReadOnly,
+                "Cannot execute write or DDL statement in a read-only transaction.",
+            ));
+        }
+        Ok(())
+    }
+
+    /** Transition active distributed transaction `gtx_id` to `Aborted` on coordinator + local engine. */
+    fn mark_dtx_aborted(&self, local: &mut dyn LocalExecutor, gtx_id: u128) {
+        self.dtx_manager.mark_aborted(gtx_id);
+        let _ = local;
+    }
+
+    fn mark_dtx_aborted_manager_only(&self, gtx_id: u128) {
+        self.dtx_manager.mark_aborted(gtx_id);
+    }
+
+    /** Execute multi-shard DML (`UPDATE`/`DELETE`/`TRUNCATE`) inside active distributed transaction `gtx_id`. */
+    fn run_dml_broadcast_in_dtx(
+        &self,
+        local: &mut dyn LocalExecutor,
+        gtx_id: u128,
+        current_db: &str,
+        sql: &str,
+        settings: &[Setting],
+    ) -> Result<QueryResult, Error> {
+        let Some(rec) = self.dtx_manager.get(gtx_id) else {
+            return Err(Error::new(
+                ErrorCode::InvalidTransactionState,
+                "Active distributed transaction no longer exists.",
+            ));
+        };
+        let tasks: Vec<_> = rec
+            .participants
+            .iter()
+            .map(|m| {
+                (
+                    m.endpoint.clone(),
+                    gtx_id,
+                    current_db.to_owned(),
+                    sql.to_owned(),
+                    settings.to_vec(),
+                )
+            })
+            .collect();
+        let pending = Arc::clone(&self.transport).start_tx_query_many(tasks);
+        let local_res = local.query_local(sql, settings);
+        let remote_results = pending.wait();
+
+        self.dtx_manager.mark_all_dirty(gtx_id);
+
+        let mut first_err: Option<Error> = None;
+        for (member, res) in rec.participants.iter().zip(remote_results) {
+            if let Err(err) = res {
+                if is_transport_error(&err) {
+                    self.mark_remote_offline(member, &err);
+                }
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+        let local_out = local_res?;
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(local_out)
+    }
+}
+
+fn empty_query_result() -> QueryResult {
+    QueryResult {
+        columns: Vec::new(),
+        types: Vec::new(),
+        rows: Vec::new(),
+    }
+}
+
+fn is_dtx_control_stmt(stmt: &Statement) -> bool {
+    matches!(
+        stmt,
+        Statement::Begin { .. }
+            | Statement::Commit
+            | Statement::Rollback
+            | Statement::Savepoint(_)
+            | Statement::RollbackToSavepoint(_)
+            | Statement::ReleaseSavepoint(_)
+            | Statement::SetTransaction { .. }
+    )
+}
+
+fn is_forbidden_in_dtx(stmt: &Statement) -> bool {
+    match stmt {
+        Statement::Optimize { .. } | Statement::System { .. } | Statement::KillMutation { .. } => {
+            true
+        }
+        Statement::ChangeTable(alter) => alter.commands.iter().any(|cmd| {
+            cmd.is_partition_command()
+                || matches!(
+                    cmd,
+                    ChangeCommand::RealizeIndex { .. }
+                        | ChangeCommand::ClearIndex { .. }
+                        | ChangeCommand::RealizeProjection { .. }
+                        | ChangeCommand::RealizeTtl
+                )
+        }),
+        _ => false,
+    }
+}
+
+fn statement_writes_dtx_state(stmt: &Statement) -> bool {
+    matches!(
+        stmt,
+        Statement::Insert(_)
+            | Statement::Update(_)
+            | Statement::Delete(_)
+            | Statement::Merge(_)
+            | Statement::Truncate { .. }
+            | Statement::ChangeTable(_)
+            | Statement::CreateDatabase(_)
+            | Statement::DropDatabase(_)
+            | Statement::CreateTable(_)
+            | Statement::CreateView(_)
+            | Statement::CreateMaterializedView(_)
+            | Statement::RefreshMaterializedView(_)
+            | Statement::CreateDictionary(_)
+            | Statement::CreateFunction(_)
+            | Statement::CreateSequence(_)
+            | Statement::ChangeSequence(_)
+            | Statement::CreateTrigger(_)
+            | Statement::CreateProcedure(_)
+            | Statement::CreateIndex(_)
+            | Statement::Drop(_)
+            | Statement::RenameTable { .. }
+    )
+}
+
+/** Whether `member` was recently probed offline within the current health-check window. */
+fn is_member_known_offline(config: &ClusterConfig, member: &RemoteMember) -> bool {
+    let h = member.health();
+    if !h.probed || h.alive {
+        return false;
+    }
+    let Some(last) = h.last_checked else {
+        return false;
+    };
+    last.elapsed() < Duration::from_millis(config.health_interval_ms)
+}
+
+/** Order primary and fresh/fallback replicas of `shard` according to `read_preference`. */
+fn ordered_shard_candidates<'a>(
+    config: &ClusterConfig,
+    read_rr: &AtomicUsize,
+    shard: &'a RemoteShard,
+) -> Vec<&'a Arc<RemoteMember>> {
+    let max_lag = config.replication.max_replication_lag_ms;
+    let replica_fresh = |rep: &Arc<RemoteMember>| -> bool {
+        let h = rep.health();
+        if h.probed && !h.alive {
+            return false;
+        }
+        if max_lag > 0 && h.probed && h.lag_ms > max_lag {
+            return false;
+        }
+        if h.replication_state == "bootstrapping" || h.replication_state == "fenced" {
+            return false;
+        }
+        true
+    };
+
+    let mut candidates: Vec<&Arc<RemoteMember>> = Vec::with_capacity(1 + shard.replicas.len());
+    match config.replication.read_preference {
+        ReadPreference::PrimaryFirst => {
+            candidates.push(&shard.primary);
+            for rep in &shard.replicas {
+                if replica_fresh(rep) {
+                    candidates.push(rep);
+                }
+            }
+            if config.replication.allow_stale_fallback {
+                for rep in &shard.replicas {
+                    if !candidates.iter().any(|c| Arc::ptr_eq(c, rep)) {
+                        candidates.push(rep);
+                    }
+                }
+            }
+        }
+        ReadPreference::PreferReplica => {
+            for rep in &shard.replicas {
+                if replica_fresh(rep) {
+                    candidates.push(rep);
+                }
+            }
+            candidates.push(&shard.primary);
+            if config.replication.allow_stale_fallback {
+                for rep in &shard.replicas {
+                    if !candidates.iter().any(|c| Arc::ptr_eq(c, rep)) {
+                        candidates.push(rep);
+                    }
+                }
+            }
+        }
+        ReadPreference::RoundRobin => {
+            let mut pool: Vec<&Arc<RemoteMember>> = Vec::with_capacity(1 + shard.replicas.len());
+            pool.push(&shard.primary);
+            for rep in &shard.replicas {
+                if replica_fresh(rep) {
+                    pool.push(rep);
+                }
+            }
+            let start = read_rr.fetch_add(1, Ordering::Relaxed) % pool.len();
+            for offset in 0..pool.len() {
+                candidates.push(pool[(start + offset) % pool.len()]);
+            }
+            if config.replication.allow_stale_fallback {
+                for rep in &shard.replicas {
+                    if !candidates.iter().any(|c| Arc::ptr_eq(c, rep)) {
+                        candidates.push(rep);
+                    }
+                }
+            }
+        }
+    }
+    candidates
 }
 
 /**
@@ -1512,10 +3639,11 @@ fn open_shard_stream_with_replica_fallback(
                 return Ok(None);
             }
             Err(err) => {
-                if is_transport_error(&err) {
-                    member.mark_offline(err.message().to_owned());
-                    transport.on_node_offline(&member.endpoint.id);
+                if !is_transport_error(&err) {
+                    return Err(err);
                 }
+                member.mark_offline(err.message().to_owned());
+                transport.on_node_offline(&member.endpoint.id);
                 (log_hook)(
                     ClusterLogLevel::Warning,
                     &format!(
@@ -1543,18 +3671,28 @@ fn open_shard_stream_with_replica_fallback(
 
 impl NodeSource for NodeCoordinator {
     fn snapshot(&self) -> Vec<SystemNode> {
-        let mut rows = Vec::with_capacity(1 + self.topology.all_remote_members.len());
+        let snap = self.topology.snapshot();
+        let meta = self
+            .metastore
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let (local_meta_role, local_catalog_ver) = meta.as_ref().map_or_else(
+            || (String::new(), 0),
+            |m| m.node_metastore_info(&snap.self_config.id),
+        );
+        let mut rows = Vec::with_capacity(1 + snap.all_remote_members.len());
         let local_h = self.topology.local_health();
         rows.push(SystemNode {
-            shard_id: self.topology.local_shard_id.clone(),
-            node_id: self.topology.self_config.id.clone(),
+            shard_id: snap.local_shard_id.clone(),
+            node_id: snap.self_config.id.clone(),
             role: NodeRole::Local.as_str().to_owned(),
-            address: String::new(),
+            address: snap.self_config.address.clone().unwrap_or_default(),
             is_local: true,
             is_alive: local_h.alive,
             is_readonly: local_h.readonly,
-            weight: self.topology.self_config.weight,
-            max_disk_usage_percent: self.topology.self_config.max_disk_usage_percent,
+            weight: snap.self_config.weight,
+            max_disk_usage_percent: snap.self_config.max_disk_usage_percent,
             free_bytes: local_h.free_bytes,
             total_bytes: local_h.total_bytes,
             used_percent: local_h.used_percent(),
@@ -1566,10 +3704,16 @@ impl NodeSource for NodeCoordinator {
             applied_lsn: local_h.applied_lsn,
             lag_ms: local_h.lag_ms,
             replication_state: local_h.replication_state,
+            metastore_role: local_meta_role,
+            catalog_version: local_catalog_ver,
         });
 
-        for member in &self.topology.all_remote_members {
+        for member in &snap.all_remote_members {
             let h = member.health();
+            let (m_role, m_cat_ver) = meta.as_ref().map_or_else(
+                || (String::new(), 0),
+                |m| m.node_metastore_info(&member.endpoint.id),
+            );
             rows.push(SystemNode {
                 shard_id: member.shard_id.clone(),
                 node_id: member.endpoint.id.clone(),
@@ -1591,6 +3735,8 @@ impl NodeSource for NodeCoordinator {
                 applied_lsn: h.applied_lsn,
                 lag_ms: h.lag_ms,
                 replication_state: h.replication_state,
+                metastore_role: m_role,
+                catalog_version: m_cat_ver,
             });
         }
         rows
@@ -2057,6 +4203,471 @@ mod tests {
         assert!(
             transport.calls.lock().unwrap().is_empty(),
             "remote shards must never be contacted for unauthorized writes"
+        );
+    }
+
+    struct MockDtxMetastore {
+        decisions: Mutex<HashMap<u128, DistributedTxDecisionKind>>,
+        record_calls: Mutex<Vec<(u128, DistributedTxDecisionKind)>>,
+        prune_calls: Mutex<Vec<u128>>,
+        fail_record: std::sync::atomic::AtomicBool,
+    }
+
+    impl MockDtxMetastore {
+        fn new(fail_record: bool) -> Arc<Self> {
+            Arc::new(Self {
+                decisions: Mutex::new(HashMap::new()),
+                record_calls: Mutex::new(Vec::new()),
+                prune_calls: Mutex::new(Vec::new()),
+                fail_record: std::sync::atomic::AtomicBool::new(fail_record),
+            })
+        }
+    }
+
+    impl MetastoreBridge for MockDtxMetastore {
+        fn propose_and_apply_ddl(&self, _current_db: &str, _sql: &str) -> Result<(), Error> {
+            Ok(())
+        }
+        fn ensure_catalog_caught_up(&self) -> Result<(), Error> {
+            Ok(())
+        }
+        fn node_metastore_info(&self, _node_id: &str) -> (String, u64) {
+            ("leader".to_owned(), 1)
+        }
+        fn record_dtx_decision(
+            &self,
+            gtx_id: u128,
+            decision: DistributedTxDecisionKind,
+            _coordinator_node: &str,
+            _participants: &[String],
+            _decided_at_ms: u64,
+        ) -> Result<(), Error> {
+            self.record_calls.lock().unwrap().push((gtx_id, decision));
+            if self.fail_record.load(Ordering::Acquire) {
+                return Err(Error::new(
+                    ErrorCode::TimeoutExceeded,
+                    "metastore Raft quorum lost during Phase-2 commit",
+                ));
+            }
+            let mut map = self.decisions.lock().unwrap();
+            if let Some(&existing) = map.get(&gtx_id)
+                && existing != decision
+            {
+                return Err(Error::new(
+                    ErrorCode::TransactionConflict,
+                    "conflicting distributed transaction decision",
+                ));
+            }
+            map.insert(gtx_id, decision);
+            Ok(())
+        }
+        fn prune_dtx_decision(&self, gtx_id: u128) -> Result<(), Error> {
+            self.prune_calls.lock().unwrap().push(gtx_id);
+            self.decisions.lock().unwrap().remove(&gtx_id);
+            Ok(())
+        }
+        fn lookup_dtx_decision(&self, gtx_id: u128) -> Option<DistributedTxDecisionKind> {
+            self.decisions.lock().unwrap().get(&gtx_id).copied()
+        }
+    }
+
+    struct MockDtxTransport {
+        events: Mutex<Vec<(String, String)>>,
+        prepare_error_on: Mutex<Option<(String, Error)>>,
+        query_error_on: Mutex<Option<(String, Error)>>,
+    }
+
+    impl MockDtxTransport {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                events: Mutex::new(Vec::new()),
+                prepare_error_on: Mutex::new(None),
+                query_error_on: Mutex::new(None),
+            })
+        }
+    }
+
+    impl NodeTransport for MockDtxTransport {
+        fn supports_distributed_tx(&self) -> bool {
+            true
+        }
+        fn probe_status(&self, endpoint: &NodeEndpoint) -> Result<NodeStatusInfo, Error> {
+            Ok(NodeStatusInfo {
+                free_bytes: 500,
+                total_bytes: 1000,
+                readonly: false,
+                node_id: endpoint.id.clone(),
+                server_version: "0.1.14".into(),
+                ..NodeStatusInfo::default()
+            })
+        }
+        fn query(
+            &self,
+            endpoint: &NodeEndpoint,
+            _current_db: &str,
+            sql: &str,
+            _settings: &[Setting],
+        ) -> Result<QueryResult, Error> {
+            self.events
+                .lock()
+                .unwrap()
+                .push((endpoint.id.clone(), format!("query:{sql}")));
+            Ok(QueryResult {
+                columns: Vec::new(),
+                types: Vec::new(),
+                rows: Vec::new(),
+            })
+        }
+        fn begin_insert(
+            &self,
+            _endpoint: &NodeEndpoint,
+            _current_db: &str,
+            _prefix: &str,
+            _format: &str,
+            _settings: &[Setting],
+        ) -> Result<Box<dyn RemoteInsertStream>, Error> {
+            Err(Error::new(ErrorCode::UnsupportedFeature, "mock"))
+        }
+        fn tx_begin(
+            &self,
+            endpoint: &NodeEndpoint,
+            _gtx_id: u128,
+            read_only: bool,
+            _current_db: &str,
+            _idle_timeout_ms: u64,
+        ) -> Result<(), Error> {
+            self.events
+                .lock()
+                .unwrap()
+                .push((endpoint.id.clone(), format!("tx_begin(ro={read_only})")));
+            Ok(())
+        }
+        fn tx_query(
+            &self,
+            endpoint: &NodeEndpoint,
+            _gtx_id: u128,
+            _current_db: &str,
+            sql: &str,
+            _settings: &[Setting],
+        ) -> Result<QueryResult, Error> {
+            self.events
+                .lock()
+                .unwrap()
+                .push((endpoint.id.clone(), format!("tx_query:{sql}")));
+            if let Some((ref target, ref err)) = *self.query_error_on.lock().unwrap()
+                && target == &endpoint.id
+            {
+                return Err(err.clone());
+            }
+            Ok(QueryResult {
+                columns: Vec::new(),
+                types: Vec::new(),
+                rows: Vec::new(),
+            })
+        }
+        fn tx_savepoint(
+            &self,
+            endpoint: &NodeEndpoint,
+            _gtx_id: u128,
+            op: TxSavepointOp,
+            name: &str,
+        ) -> Result<(), Error> {
+            self.events
+                .lock()
+                .unwrap()
+                .push((endpoint.id.clone(), format!("tx_sp:{op:?}:{name}")));
+            Ok(())
+        }
+        fn tx_prepare(
+            &self,
+            endpoint: &NodeEndpoint,
+            _gtx_id: u128,
+            _timeout_ms: u64,
+        ) -> Result<bool, Error> {
+            self.events
+                .lock()
+                .unwrap()
+                .push((endpoint.id.clone(), "tx_prepare".to_owned()));
+            if let Some((ref target, ref err)) = *self.prepare_error_on.lock().unwrap()
+                && target == &endpoint.id
+            {
+                return Err(err.clone());
+            }
+            Ok(true)
+        }
+        fn tx_commit(&self, endpoint: &NodeEndpoint, _gtx_id: u128) -> Result<(), Error> {
+            self.events
+                .lock()
+                .unwrap()
+                .push((endpoint.id.clone(), "tx_commit".to_owned()));
+            Ok(())
+        }
+        fn tx_abort(&self, endpoint: &NodeEndpoint, _gtx_id: u128) -> Result<(), Error> {
+            self.events
+                .lock()
+                .unwrap()
+                .push((endpoint.id.clone(), "tx_abort".to_owned()));
+            Ok(())
+        }
+    }
+
+    struct MockDtxLocal {
+        active_dtx: Option<u128>,
+        prepared: bool,
+        committed: usize,
+        aborted: usize,
+        local_sql: Vec<String>,
+    }
+
+    impl MockDtxLocal {
+        fn new() -> Self {
+            Self {
+                active_dtx: None,
+                prepared: false,
+                committed: 0,
+                aborted: 0,
+                local_sql: Vec::new(),
+            }
+        }
+    }
+
+    impl LocalExecutor for MockDtxLocal {
+        fn current_database(&self) -> &str {
+            "default"
+        }
+        fn has_temporary_object(&self, _name: &str) -> bool {
+            false
+        }
+        fn in_transaction(&self) -> bool {
+            self.active_dtx.is_some()
+        }
+        fn active_dtx_id(&self) -> Option<u128> {
+            self.active_dtx
+        }
+        fn set_active_dtx_id(&mut self, id: Option<u128>) {
+            self.active_dtx = id;
+        }
+        fn prepare_external_tx(
+            &mut self,
+            _gtx_id: u128,
+            _lock_timeout: Duration,
+        ) -> Result<bool, Error> {
+            self.prepared = true;
+            Ok(true)
+        }
+        fn commit_prepared_tx(&mut self) -> Result<(), Error> {
+            self.prepared = false;
+            self.committed += 1;
+            Ok(())
+        }
+        fn abort_prepared_tx(&mut self) {
+            self.prepared = false;
+            self.aborted += 1;
+        }
+        fn query_local(&mut self, sql: &str, _settings: &[Setting]) -> Result<QueryResult, Error> {
+            self.local_sql.push(sql.to_owned());
+            if sql.eq_ignore_ascii_case("COMMIT") {
+                self.committed += 1;
+            }
+            Ok(QueryResult {
+                columns: Vec::new(),
+                types: Vec::new(),
+                rows: Vec::new(),
+            })
+        }
+        fn insert_local_tsv(
+            &mut self,
+            _prefix: &str,
+            _tsv_bytes: &[u8],
+            _settings: &[Setting],
+        ) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    fn two_shard_dtx_coordinator(
+        transport: Arc<MockDtxTransport>,
+        metastore: Option<Arc<MockDtxMetastore>>,
+    ) -> Arc<NodeCoordinator> {
+        let cfg = ClusterConfig {
+            self_node: SelfNodeConfig {
+                id: "node-1".into(),
+                ..SelfNodeConfig::default()
+            },
+            placement: PlacementKind::MostFree,
+            health_interval_ms: 60_000,
+            on_node_error: OnNodeError::Fail,
+            remote_shards: vec![RemoteShardConfig {
+                id: "node-2".into(),
+                primary: endpoint("node-2", 95),
+                replicas: Vec::new(),
+            }],
+            ..ClusterConfig::default()
+        };
+        let coord = NodeCoordinator::start(
+            cfg,
+            "0.1.14",
+            transport,
+            Arc::new(MockDisk(DiskSpace {
+                free: 500,
+                total: 1000,
+            })),
+            noop_log(),
+        );
+        if let Some(meta) = metastore {
+            coord.set_metastore_bridge(Some(meta));
+        }
+        coord.probe_all_nodes();
+        coord
+    }
+
+    #[test]
+    fn distributed_tx_commit_0pc_1pc_and_2pc_fast_paths() {
+        let transport = MockDtxTransport::new();
+        let meta = MockDtxMetastore::new(false);
+        let coord = two_shard_dtx_coordinator(Arc::clone(&transport), Some(Arc::clone(&meta)));
+        let mut local = MockDtxLocal::new();
+
+        // 0PC read-only commit: zero metastore writes.
+        coord
+            .execute_query(&mut local, "BEGIN READ ONLY", &[])
+            .unwrap();
+        assert!(local.active_dtx.is_some());
+        coord.execute_query(&mut local, "COMMIT", &[]).unwrap();
+        assert!(local.active_dtx.is_none());
+        assert!(meta.record_calls.lock().unwrap().is_empty());
+
+        // 1PC single-shard write commit: zero metastore writes.
+        coord.execute_query(&mut local, "BEGIN", &[]).unwrap();
+        coord
+            .execute_query(&mut local, "INSERT INTO items VALUES (1)", &[])
+            .unwrap();
+        coord.execute_query(&mut local, "COMMIT", &[]).unwrap();
+        assert!(meta.record_calls.lock().unwrap().is_empty());
+
+        // 2PC multi-shard write commit (UPDATE broadcasts across both local and remote shards).
+        coord.execute_query(&mut local, "BEGIN", &[]).unwrap();
+        coord
+            .execute_query(&mut local, "UPDATE items SET id = 2 WHERE id = 1", &[])
+            .unwrap();
+        coord.execute_query(&mut local, "COMMIT", &[]).unwrap();
+
+        let records = meta.record_calls.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].1, DistributedTxDecisionKind::Committed);
+        assert_eq!(meta.prune_calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn distributed_tx_savepoints_rollback_and_read_only_guards() {
+        let transport = MockDtxTransport::new();
+        let meta = MockDtxMetastore::new(false);
+        let coord = two_shard_dtx_coordinator(Arc::clone(&transport), Some(Arc::clone(&meta)));
+        let mut local = MockDtxLocal::new();
+
+        // Persistent DDL inside a distributed transaction is rejected with InvalidTransactionState.
+        coord.execute_query(&mut local, "BEGIN", &[]).unwrap();
+        let ddl_err = coord
+            .execute_query(&mut local, "CREATE TABLE t (id UInt64)", &[])
+            .unwrap_err();
+        assert_eq!(ddl_err.error_code(), ErrorCode::InvalidTransactionState);
+
+        // Savepoints forward to all participants and ROLLBACK TO recovers from Aborted state.
+        coord
+            .execute_query(&mut local, "SAVEPOINT sp1", &[])
+            .unwrap();
+        coord
+            .execute_query(&mut local, "SET TRANSACTION READ ONLY", &[])
+            .unwrap();
+        let ro_err = coord
+            .execute_query(&mut local, "INSERT INTO items VALUES (1)", &[])
+            .unwrap_err();
+        assert_eq!(ro_err.error_code(), ErrorCode::ReadOnly);
+        // Transaction is now aborted until ROLLBACK TO SAVEPOINT.
+        let ignored_err = coord.execute_query(&mut local, "COMMIT", &[]).unwrap_err();
+        assert_eq!(ignored_err.error_code(), ErrorCode::InvalidTransactionState);
+
+        coord
+            .execute_query(&mut local, "ROLLBACK TO SAVEPOINT sp1", &[])
+            .unwrap();
+        coord
+            .execute_query(&mut local, "RELEASE SAVEPOINT sp1", &[])
+            .unwrap();
+        coord.execute_query(&mut local, "ROLLBACK", &[]).unwrap();
+        assert!(local.active_dtx.is_none());
+        assert!(meta.record_calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn distributed_tx_phase1_conflict_aborts_all_shards() {
+        let transport = MockDtxTransport::new();
+        *transport.prepare_error_on.lock().unwrap() = Some((
+            "node-2".to_owned(),
+            Error::new(ErrorCode::TransactionConflict, "write-write conflict"),
+        ));
+        let meta = MockDtxMetastore::new(false);
+        let coord = two_shard_dtx_coordinator(Arc::clone(&transport), Some(Arc::clone(&meta)));
+        let mut local = MockDtxLocal::new();
+
+        coord.execute_query(&mut local, "BEGIN", &[]).unwrap();
+        coord
+            .execute_query(&mut local, "UPDATE items SET id = 2 WHERE id = 1", &[])
+            .unwrap();
+        let err = coord.execute_query(&mut local, "COMMIT", &[]).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::TransactionConflict);
+        assert!(local.active_dtx.is_none());
+        assert!(local.aborted >= 1);
+        assert!(
+            transport
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(n, e)| n == "node-2" && e == "tx_abort")
+        );
+        assert!(meta.record_calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn distributed_tx_reports_outcome_unknown_when_phase2_quorum_is_lost() {
+        let transport = MockDtxTransport::new();
+        let meta = MockDtxMetastore::new(true);
+        let coord = two_shard_dtx_coordinator(Arc::clone(&transport), Some(Arc::clone(&meta)));
+        let mut local = MockDtxLocal::new();
+
+        coord.execute_query(&mut local, "BEGIN", &[]).unwrap();
+        coord
+            .execute_query(&mut local, "UPDATE items SET id = 20 WHERE id = 10", &[])
+            .unwrap();
+        let err = coord.execute_query(&mut local, "COMMIT", &[]).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::DistributedTxOutcomeUnknown);
+        assert!(local.active_dtx.is_none());
+    }
+
+    #[test]
+    fn distributed_tx_autocommit_dml_rolls_back_atomically_on_shard_error() {
+        let transport = MockDtxTransport::new();
+        *transport.query_error_on.lock().unwrap() = Some((
+            "node-2".to_owned(),
+            Error::new(ErrorCode::ConstraintViolation, "check constraint failed"),
+        ));
+        let meta = MockDtxMetastore::new(false);
+        let coord = two_shard_dtx_coordinator(Arc::clone(&transport), Some(Arc::clone(&meta)));
+        let mut local = MockDtxLocal::new();
+
+        let err = coord
+            .execute_query(&mut local, "UPDATE items SET id = 99 WHERE id = 1", &[])
+            .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::ConstraintViolation);
+        assert!(local.active_dtx.is_none());
+        assert!(local.aborted >= 1);
+        assert!(
+            transport
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(n, e)| n == "node-2" && e == "tx_abort")
         );
     }
 }

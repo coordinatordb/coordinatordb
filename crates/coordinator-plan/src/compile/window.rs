@@ -153,6 +153,7 @@ pub fn bind_window_function(
 
     let wf = WindowFunc {
         kind,
+        return_type: ty.clone(),
         partition_by,
         partition_collations,
         partition_types,

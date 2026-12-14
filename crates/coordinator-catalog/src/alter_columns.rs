@@ -262,6 +262,16 @@ fn check_drop(
                 ));
             }
         }
+        if storage.partition_by.as_ref().is_some_and(|key| {
+            key.items()
+                .iter()
+                .any(|expr| expr_references_column(expr, name))
+        }) {
+            return Err(Error::new(
+                ErrorCode::DependentObjectsExist,
+                format!("Cannot drop column `{name}`, because PARTITION BY depends on it."),
+            ));
+        }
         if storage
             .sample_by
             .as_ref()
@@ -747,7 +757,29 @@ pub(crate) fn apply_commands(
                 }
                 let merged = merged_column(&columns[index], def);
                 let (before, after) = (types.of(&columns[index])?, types.of(&merged)?);
-                if before != after && (is_key(&def.name) || is_relational_key(&create, &def.name)) {
+                let is_partition_col = create
+                    .storage
+                    .as_ref()
+                    .and_then(|s| s.partition_by.as_ref())
+                    .is_some_and(|key| {
+                        key.items()
+                            .iter()
+                            .any(|expr| expr_references_column(expr, &def.name))
+                    });
+                if is_partition_col && position.is_some() {
+                    return Err(Error::new(
+                        ErrorCode::AlterOfColumnIsForbidden,
+                        format!(
+                            "Reordering partition key column {} is not allowed because existing parts index partition bounds by column order.",
+                            def.name
+                        ),
+                    ));
+                }
+                if before != after
+                    && (is_key(&def.name)
+                        || is_relational_key(&create, &def.name)
+                        || is_partition_col)
+                {
                     return Err(Error::new(
                         ErrorCode::AlterOfColumnIsForbidden,
                         format!(
@@ -837,7 +869,12 @@ pub(crate) fn apply_commands(
             | ChangeCommand::RealizeIndex { .. }
             | ChangeCommand::RealizeTtl
             | ChangeCommand::EnableTrigger { .. }
-            | ChangeCommand::DisableTrigger { .. } => {
+            | ChangeCommand::DisableTrigger { .. }
+            | ChangeCommand::DropPartition { .. }
+            | ChangeCommand::DetachPartition { .. }
+            | ChangeCommand::AttachPartition { .. }
+            | ChangeCommand::AttachPart { .. }
+            | ChangeCommand::MovePartition { .. } => {
                 return Err(Error::internal(
                     "a batch of column commands holds another command",
                 ));
@@ -984,8 +1021,9 @@ fn rename_table_column(
 
     if let Some(storage) = &mut create.storage {
         for key in storage
-            .primary_key
+            .partition_by
             .iter_mut()
+            .chain(storage.primary_key.iter_mut())
             .chain(storage.order_by.iter_mut())
         {
             for expr in &mut key.elements {

@@ -591,11 +591,9 @@ impl ProcessList {
             }
             rows.insert(id, Arc::clone(&status));
         }
-        let thread = status.enter_thread();
         Ok(QueryGuard {
             list: Arc::clone(self),
             status,
-            _thread: thread,
         })
     }
 
@@ -626,12 +624,11 @@ impl ProcessList {
     }
 }
 
-/** The registry lifetime of one statement. */
+/** The registry lifetime of one statement (`Send + Sync`; thread-local scopes are entered via [`QueryStatus::enter_thread`]). */
 #[derive(Debug)]
 pub struct QueryGuard {
     list: Arc<ProcessList>,
     status: Arc<QueryStatus>,
-    _thread: QueryThreadGuard,
 }
 
 impl QueryGuard {
@@ -679,6 +676,7 @@ mod tests {
         let list = Arc::new(ProcessList::new());
         let id = QueryId::random();
         let guard = list.register(info(id)).unwrap();
+        let _main = guard.status().enter_thread();
         guard.status().add_read(3, 30);
         guard.status().add_written(2, 20);
         guard.status().add_total_rows_approx(10);
@@ -708,6 +706,7 @@ mod tests {
         let list = Arc::new(ProcessList::new());
         let id = QueryId::random();
         let guard = list.register(info(id)).unwrap();
+        let _main = guard.status().enter_thread();
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (finish_tx, finish_rx) = std::sync::mpsc::channel();
         let worker = {
