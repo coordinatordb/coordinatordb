@@ -8,8 +8,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use coordinator_snapshot::SnapshotPins;
 use coordinator_types::{Error, ErrorCode, Result};
 
+use crate::config::DEFAULT_VOLUME_MAX_DISK_USAGE_PERCENT;
 use crate::store::remove_after_readers;
-use crate::{DiskSpace, FileStore, StoreCaches, StoreFile};
+use crate::{
+    DiskInfo, DiskSpace, DiskType, FileStore, RemoteBlobRef, StorageCacheStats, StoreCaches,
+    StoreFile,
+};
 
 const MOVE_JOURNAL: &str = ".disk_moves";
 const COPY_BUFFER: usize = 1024 * 1024;
@@ -37,7 +41,8 @@ pub struct DiskRegistry {
     disks: Arc<BTreeMap<String, Arc<dyn FileStore>>>,
     paths: Arc<BTreeMap<String, PathBuf>>,
     volumes: Arc<BTreeMap<String, Vec<String>>>,
-    policies: Arc<BTreeMap<String, String>>,
+    volume_thresholds: Arc<BTreeMap<String, u8>>,
+    policies: Arc<BTreeMap<String, Vec<String>>>,
     routing: Arc<Routing>,
 }
 
@@ -60,10 +65,17 @@ impl DiskRegistry {
             default: Arc::clone(&default),
             disks: Arc::new(disks),
             paths: Arc::new(BTreeMap::new()),
-            volumes: Arc::new(BTreeMap::new()),
+            volumes: Arc::new(BTreeMap::from([(
+                "default".to_string(),
+                vec!["default".to_string()],
+            )])),
+            volume_thresholds: Arc::new(BTreeMap::from([(
+                "default".to_string(),
+                DEFAULT_VOLUME_MAX_DISK_USAGE_PERCENT,
+            )])),
             policies: Arc::new(BTreeMap::from([(
                 "default".to_string(),
-                "default".to_string(),
+                vec!["default".to_string()],
             )])),
             routing: default.caches().get::<Routing>(),
         };
@@ -100,13 +112,83 @@ impl DiskRegistry {
         Ok(self)
     }
 
-    /** Configure policies and validate each volume reference. */
-    pub fn with_policies(mut self, policies: BTreeMap<String, String>) -> Result<Self> {
-        for volume in policies.values() {
-            self.disk_for_volume(volume)?;
+    /** Configure per-volume local disk usage thresholds (`1..=100`) for hot-to-cold spillover. */
+    pub fn with_volume_thresholds(mut self, thresholds: BTreeMap<String, u8>) -> Self {
+        self.volume_thresholds = Arc::new(thresholds);
+        self
+    }
+
+    /** Configure ordered multi-volume policies and validate each volume reference. */
+    pub fn with_policies(mut self, policies: BTreeMap<String, Vec<String>>) -> Result<Self> {
+        for vols in policies.values() {
+            if vols.is_empty() {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    "storage policy must contain at least one volume",
+                ));
+            }
+            for volume in vols {
+                if !self.volumes.contains_key(volume) {
+                    return Err(Error::new(
+                        ErrorCode::InvalidArgument,
+                        format!("unknown volume {volume}"),
+                    ));
+                }
+            }
         }
         self.policies = Arc::new(policies);
         Ok(self)
+    }
+
+    /** Whether a local disk has reached or exceeded `max_usage_percent`. Object disks never overflow. */
+    fn disk_exceeds_threshold(&self, disk: &str, max_usage_percent: u8) -> Result<bool> {
+        let info = self.disk_info(disk)?;
+        if let Some(info) = &info
+            && info.disk_type == DiskType::ObjectStorage
+        {
+            return Ok(false);
+        }
+        let Some(space) = self.disk_space(disk)? else {
+            return Ok(false);
+        };
+        if space.total == 0 {
+            return Ok(false);
+        }
+        let used = space.total.saturating_sub(space.free);
+        let used_pct = used.saturating_mul(100) / space.total;
+        Ok(used_pct >= u64::from(max_usage_percent))
+    }
+
+    /** Select the freest writable, healthy disk in `volume`, optionally enforcing `max_usage_percent`. */
+    fn select_disk_in_volume(
+        &self,
+        volume: &str,
+        enforce_threshold: Option<u8>,
+    ) -> Result<Option<String>> {
+        let disks = self.volumes.get(volume).ok_or_else(|| {
+            Error::new(
+                ErrorCode::InvalidArgument,
+                format!("unknown volume {volume}"),
+            )
+        })?;
+        let mut selected: Option<(&String, u64)> = None;
+        for disk in disks {
+            if let Some(info) = self.disk_info(disk)?
+                && (info.read_only || info.has_failed)
+            {
+                continue;
+            }
+            if let Some(limit) = enforce_threshold
+                && self.disk_exceeds_threshold(disk, limit)?
+            {
+                continue;
+            }
+            let free = self.disk_space(disk)?.map_or(0, |space| space.free);
+            if selected.is_none_or(|(_, best)| free > best) {
+                selected = Some((disk, free));
+            }
+        }
+        Ok(selected.map(|(disk, _)| disk.clone()))
     }
 
     /** Lock the path-to-disk map, tolerating a panic in unrelated maintenance. */
@@ -353,7 +435,19 @@ impl FileStore for DiskRegistry {
     }
 
     fn remove_dir(&self, path: &str) -> Result<()> {
-        self.routed(path)?.remove_dir(path)?;
+        if self.disks.len() == 1 {
+            self.default.remove_dir(path)?;
+            self.forget(path);
+            return Ok(());
+        }
+        // A table directory (`store/<3hex>/<uuid>`) can hold parts across multiple tiers
+        // (e.g. hot local NVMe + cold S3/R2). Remove `path` from every disk where it exists
+        // so `DROP TABLE` never leaves orphaned parts or remote blobs behind.
+        for store in self.disks.values() {
+            if store.exists(path)? {
+                store.remove_dir(path)?;
+            }
+        }
         self.forget(path);
         Ok(())
     }
@@ -464,23 +558,25 @@ impl FileStore for DiskRegistry {
     }
 
     fn storage_policies(&self) -> Vec<crate::StoragePolicyInfo> {
-        self.policies
-            .iter()
-            .map(|(name, volume)| crate::StoragePolicyInfo {
-                name: name.clone(),
-                volume: volume.clone(),
-                disks: self.volumes.get(volume).cloned().unwrap_or_default(),
-            })
-            .collect()
+        let mut out = Vec::new();
+        for (name, volumes) in self.policies.iter() {
+            for volume in volumes {
+                out.push(crate::StoragePolicyInfo {
+                    name: name.clone(),
+                    volume: volume.clone(),
+                    disks: self.volumes.get(volume).cloned().unwrap_or_default(),
+                });
+            }
+        }
+        out
     }
 
     fn disk_path(&self, disk: &str) -> Result<String> {
-        self.store(disk)?;
-        Ok(self
-            .paths
-            .get(disk)
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_default())
+        let store = self.store(disk)?;
+        if let Some(path) = self.paths.get(disk) {
+            return Ok(path.to_string_lossy().into_owned());
+        }
+        store.disk_path(disk)
     }
 
     fn disk_space(&self, disk: &str) -> Result<Option<DiskSpace>> {
@@ -488,32 +584,182 @@ impl FileStore for DiskRegistry {
     }
 
     fn disk_for_volume(&self, volume: &str) -> Result<String> {
-        let disks = self.volumes.get(volume).ok_or_else(|| {
+        self.select_disk_in_volume(volume, None)?.ok_or_else(|| {
             Error::new(
                 ErrorCode::InvalidArgument,
-                format!("unknown volume {volume}"),
+                format!("volume {volume} has no writable healthy disks"),
             )
-        })?;
-        let mut selected: Option<(&String, u64)> = None;
-        for disk in disks {
-            let free = self.disk_space(disk)?.map_or(0, |space| space.free);
-            if selected.is_none_or(|(_, best)| free > best) {
-                selected = Some((disk, free));
-            }
-        }
-        selected
-            .map(|(disk, _)| disk.clone())
-            .ok_or_else(|| Error::new(ErrorCode::InvalidArgument, "volume has no disks"))
+        })
     }
 
     fn disk_for_policy(&self, policy: &str) -> Result<String> {
-        let volume = self.policies.get(policy).ok_or_else(|| {
+        let volumes = self.policies.get(policy).ok_or_else(|| {
             Error::new(
                 ErrorCode::InvalidArgument,
                 format!("unknown storage policy {policy}"),
             )
         })?;
-        self.disk_for_volume(volume)
+        // Walk ordered volumes (hot -> warm -> cold) and pick the first volume with a writable
+        // disk below its configured max_disk_usage_percent threshold.
+        for volume in volumes {
+            let threshold = self
+                .volume_thresholds
+                .get(volume)
+                .copied()
+                .unwrap_or(DEFAULT_VOLUME_MAX_DISK_USAGE_PERCENT);
+            if let Some(disk) = self.select_disk_in_volume(volume, Some(threshold))? {
+                return Ok(disk);
+            }
+        }
+        // Fallback: if every local volume exceeded its soft threshold, pick the last writable volume
+        // in the chain (typically cold object storage or the freest available disk).
+        for volume in volumes.iter().rev() {
+            if let Some(disk) = self.select_disk_in_volume(volume, None)? {
+                return Ok(disk);
+            }
+        }
+        Err(Error::new(
+            ErrorCode::IoError,
+            format!("storage policy {policy} has no writable disks"),
+        ))
+    }
+
+    fn disk_info(&self, disk: &str) -> Result<Option<DiskInfo>> {
+        let store = self.store(disk)?;
+        let Some(mut info) = store.disk_info(disk)? else {
+            return Ok(None);
+        };
+        info.name = disk.to_string();
+        if info.path.is_empty()
+            && let Some(path) = self.paths.get(disk)
+        {
+            info.path = path.to_string_lossy().into_owned();
+        }
+        Ok(Some(info))
+    }
+
+    fn storage_cache_stats(&self) -> Vec<StorageCacheStats> {
+        let mut out = Vec::new();
+        for store in self.disks.values() {
+            out.extend(store.storage_cache_stats());
+        }
+        out
+    }
+
+    fn drop_storage_cache(&self, disk: Option<&str>) -> Result<u64> {
+        if let Some(name) = disk {
+            return self.store(name)?.drop_storage_cache(Some(name));
+        }
+        let mut evicted = 0u64;
+        for (name, store) in self.disks.iter() {
+            evicted = evicted.saturating_add(store.drop_storage_cache(Some(name))?);
+        }
+        Ok(evicted)
+    }
+
+    fn sync_remote_metadata(&self, disk: Option<&str>) -> Result<usize> {
+        if let Some(name) = disk {
+            return self.store(name)?.sync_remote_metadata(Some(name));
+        }
+        let mut synced = 0usize;
+        for (name, store) in self.disks.iter() {
+            synced += store.sync_remote_metadata(Some(name))?;
+        }
+        Ok(synced)
+    }
+
+    fn spillover_disk_for(&self, policy: &str, current_disk: &str) -> Result<Option<String>> {
+        let Some(volumes) = self.policies.get(policy) else {
+            return Ok(None);
+        };
+        if volumes.len() <= 1 {
+            return Ok(None);
+        }
+        let Some(vol_idx) = volumes.iter().position(|vol| {
+            self.volumes
+                .get(vol)
+                .is_some_and(|disks| disks.iter().any(|d| d == current_disk))
+        }) else {
+            return Ok(None);
+        };
+        let threshold = self
+            .volume_thresholds
+            .get(&volumes[vol_idx])
+            .copied()
+            .unwrap_or(DEFAULT_VOLUME_MAX_DISK_USAGE_PERCENT);
+        if !self.disk_exceeds_threshold(current_disk, threshold)? {
+            return Ok(None);
+        }
+        for next_vol in &volumes[vol_idx + 1..] {
+            let next_threshold = self
+                .volume_thresholds
+                .get(next_vol)
+                .copied()
+                .unwrap_or(DEFAULT_VOLUME_MAX_DISK_USAGE_PERCENT);
+            if let Some(target) = self.select_disk_in_volume(next_vol, Some(next_threshold))?
+                && target != current_disk
+            {
+                return Ok(Some(target));
+            }
+        }
+        Ok(None)
+    }
+
+    fn remote_blob_ref(&self, path: &str) -> Result<Option<RemoteBlobRef>> {
+        let disk = self.disk_of(path)?;
+        self.store(&disk)?.remote_blob_ref(path)
+    }
+
+    fn attach_remote_blob(&self, path: &str, blob: &RemoteBlobRef) -> Result<bool> {
+        let mut matched: Option<String> = None;
+        // First try the hint disk name if present, then scan all registered disks for a matching bucket_identity.
+        if let Some(store) = self.disks.get(&blob.disk_name)
+            && store.attach_remote_blob(path, blob)?
+        {
+            matched = Some(blob.disk_name.clone());
+        } else {
+            for (name, store) in self.disks.iter() {
+                if name == &blob.disk_name {
+                    continue;
+                }
+                if store.attach_remote_blob(path, blob)? {
+                    matched = Some(name.clone());
+                    break;
+                }
+            }
+        }
+        let Some(disk_name) = matched else {
+            return Ok(false);
+        };
+        // Ensure the parent staging part directory (including the 4-component part root
+        // `store/<3hex>/<uuid>/<part_dir>` when attaching nested projection files) routes to the
+        // matched object disk so subsequent `rename_dir(tmp, final)` publishes inside the object disk.
+        let mut dir_to_route = path.rsplit_once('/').map(|(p, _)| p);
+        while let Some(dir) = dir_to_route {
+            if self.default.is_dir(dir).unwrap_or(false)
+                && self
+                    .default
+                    .list(dir)
+                    .is_ok_and(|entries| entries.is_empty())
+            {
+                let _ = self.default.remove_dir(dir);
+            }
+            self.locate(dir, &disk_name);
+            // Stop at the 4-component part directory (`store/<3hex>/<uuid>/<part_dir>`), never
+            // re-routing the shared table directory (`store/<3hex>/<uuid>`) itself.
+            if dir.split('/').count() <= 4 {
+                break;
+            }
+            dir_to_route = dir.rsplit_once('/').map(|(p, _)| p);
+        }
+        self.locate(path, &disk_name);
+        Ok(true)
+    }
+
+    fn set_remote_gc_enabled(&self, enabled: bool) {
+        for store in self.disks.values() {
+            store.set_remote_gc_enabled(enabled);
+        }
     }
 
     fn place_on_disk(&self, disk: &str, dir: &str) -> Result<()> {
@@ -707,6 +953,53 @@ mod tests {
         assert_eq!(first.open("7/renamed/meta").unwrap().len().unwrap(), 4);
         second.remove_dir("7/renamed").unwrap();
         assert!(!first.exists("7/renamed/meta").unwrap());
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&cold);
+    }
+
+    #[test]
+    fn multi_volume_policy_spills_from_full_local_volume_to_cold_tier() {
+        let root = std::env::temp_dir().join(format!("disk_tier_root_{}", std::process::id()));
+        let cold = std::env::temp_dir().join(format!("disk_tier_cold_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&cold);
+        let default: Arc<dyn FileStore> = Arc::new(DiskFiles::new(&root));
+        let cold_store: Arc<dyn FileStore> = Arc::new(DiskFiles::new(&cold));
+        let files = DiskRegistry::new(
+            Arc::clone(&default),
+            BTreeMap::from([("cold".to_string(), cold_store)]),
+        )
+        .unwrap()
+        .with_volumes(BTreeMap::from([
+            ("hot".to_string(), vec!["default".to_string()]),
+            ("cold_vol".to_string(), vec!["cold".to_string()]),
+        ]))
+        .unwrap()
+        .with_volume_thresholds(BTreeMap::from([
+            // Threshold 1% ensures any non-empty filesystem triggers spillover onto `cold_vol`.
+            ("hot".to_string(), 1),
+            ("cold_vol".to_string(), 100),
+        ]))
+        .with_policies(BTreeMap::from([(
+            "tiered".to_string(),
+            vec!["hot".to_string(), "cold_vol".to_string()],
+        )]))
+        .unwrap();
+
+        assert_eq!(files.disk_for_policy("tiered").unwrap(), "cold");
+        assert_eq!(
+            files.spillover_disk_for("tiered", "default").unwrap(),
+            Some("cold".to_string())
+        );
+        assert_eq!(files.spillover_disk_for("tiered", "cold").unwrap(), None);
+        let policies = files.storage_policies();
+        let tiered_vols: Vec<&str> = policies
+            .iter()
+            .filter(|p| p.name == "tiered")
+            .map(|p| p.volume.as_str())
+            .collect();
+        assert_eq!(tiered_vols, vec!["hot", "cold_vol"]);
+
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&cold);
     }

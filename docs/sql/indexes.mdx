@@ -32,10 +32,72 @@ Add these indexes to columns that are not at the front of `ORDER BY`:
 
 ### Search Indexes
 
-| Type | Purpose |
-| --- | --- |
-| `full_text` | Word search and relevance ranking with `bm25()`. |
-| `vector_similarity` | Nearest-neighbor search over float arrays. |
+| Type | What It Does | Supported Column |
+| --- | --- | --- |
+| `full_text('simple'[, k1, b])` | Word search and relevance ranking with `bm25()`. | One stored `String` column (`MergeColumns`). |
+| `vector_similarity('hnsw', metric, dims[, quantization, connectivity, expansion_add])` | Fast nearest-neighbor search over embedding vectors. | One stored `Array(Float16 \| BFloat16 \| Float32 \| Float64)` column (`MergeColumns`). |
+
+#### Full-Text Search (`full_text` and `bm25`)
+
+Add a `full_text` index on a `String` column (optional BM25 parameters: `k1` defaults to `1.2`, `b` defaults to `0.75`), then rank matches using `ORDER BY bm25(...) DESC LIMIT N`:
+
+```sql
+CREATE TABLE articles (
+    id UInt64,
+    title String,
+    body String,
+    INDEX idx_body body TYPE full_text('simple', 1.2, 0.75)
+) ORDER BY id;
+
+SELECT id, title, bm25(body, 'columnar storage') AS score
+FROM articles
+ORDER BY score DESC
+LIMIT 10;
+```
+
+#### Vector Search (`vector_similarity` and `QBit`)
+
+Create an HNSW vector index with `vector_similarity('hnsw', metric, dimensions[, quantization, connectivity, expansion_add])`:
+
+- **`metric`**: `'l2_distance'`, `'cosine_distance'`, or `'dot_product'`.
+- **`dimensions`**: fixed number of elements in each vector.
+- **`quantization`** *(optional)*: `'f64'`, `'f32'`, `'f16'`, `'bf16'` *(default)*, `'i8'`, or `'b1'` (final scores are always rescored at full column precision).
+- **`connectivity`** *(optional)*: graph links per node (default `32`, max `512`).
+- **`expansion_add`** *(optional)*: build-time search width (default `128`, max `3200`).
+
+Query with `ORDER BY cosine_distance(vec, [...]) ASC LIMIT k`. You can tune search recall and filtering with `hnsw_candidate_list_size_for_search` (default `256`), `vector_search_index_fetch_multiplier` (default `1.0`), `vector_search_filter_strategy` (`'auto'` default, `'prefilter'`, or `'postfilter'`), and `max_limit_for_vector_search_queries` (default `100`). In `'auto'` mode, CoordinatorDB checks how selective your `WHERE` filter is and expands candidates automatically so you still get a full `LIMIT` of matching rows.
+
+For fast approximate vector search without an HNSW graph index, you can also store vectors in a [`QBit`](./data-types/qbit.mdx) column and query with `*_distance_transposed`.
+
+#### Hybrid Search (`bm25` + `vector_similarity` + `rrf_score`)
+
+Combine full-text results and vector results in one query using `rrf_score(rank[, rank_constant])` (Reciprocal Rank Fusion, default `rank_constant = 60`):
+
+```sql
+WITH
+    text_hits AS (
+        SELECT id, row_number() OVER () AS rnk
+        FROM articles
+        ORDER BY bm25(body, 'columnar search') DESC
+        LIMIT 50
+    ),
+    vec_hits AS (
+        SELECT id, row_number() OVER () AS rnk
+        FROM articles
+        ORDER BY cosine_distance(embedding, [0.1, 0.2, 0.3]) ASC
+        LIMIT 50
+    ),
+    combined AS (
+        SELECT id, rrf_score(rnk) AS score FROM text_hits
+        UNION ALL
+        SELECT id, rrf_score(rnk) AS score FROM vec_hits
+    )
+SELECT id, sum(score) AS hybrid_score
+FROM combined
+GROUP BY id
+ORDER BY hybrid_score DESC
+LIMIT 10;
+```
 
 ## Creating and Dropping Indexes
 
@@ -92,4 +154,4 @@ Index events.idx_status: granules 1 -> 1
 ## Limitations
 
 - Data skipping and search indexes are supported only on `MergeColumns` tables, not `Memory` tables.
-- Every extra index uses disk space and adds work on `INSERT`. Add indexes only for columns you filter on frequently. See [Indexing Performance](../operations/performance/indexing.mdx) for guidance.
+- Every extra index uses disk space and adds work on `INSERT`. Add indexes only for columns you filter on frequently. See [Indexing Performance](../operations/performance/indexing.mdx) and [Search and Vector Functions](./functions/search-and-vector.mdx) for details.

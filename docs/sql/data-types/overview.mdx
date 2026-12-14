@@ -31,10 +31,13 @@ Every column and value in CoordinatorDB has a fixed data type. Columns do not al
 | `Time`, `Time64(P)` | | Time of day |
 | `DateTime`, `DateTime64(P)` | `TIMESTAMP` | Date and time, with optional precision and time zone |
 | `Interval` | | Date or time duration |
-| `UUID` | | Universally unique identifier |
-| `IPv4`, `IPv6` | `INET4`, `INET6` | IP addresses |
-| `Enum8`, `Enum16` | `Enum` | Fixed set of named values |
-| `Geometry` | | Points, lines, rings, and polygons |
+| [`UUID`](./uuid.mdx) | | Universally unique identifier (128-bit) |
+| [`IPv4`, `IPv6`](./ip-addresses.mdx) | `INET4`, `INET6` | IP addresses |
+| [`Enum8`, `Enum16`](./enum.mdx) | `Enum` | Fixed set of named values |
+| [`Geometry`](./geometry.mdx) | | Points, lines, rings, and polygons |
+| [`QBit(T, dim[, stride])`](./qbit.mdx) | | Bit-plane transposed vector column for fast approximate distance search |
+| [`AggregateFunction`, `SimpleAggregateFunction`](./aggregate-function.mdx) | | Stored intermediate aggregate states for `-State`/`-Merge` rollups |
+| `Nothing` | | Empty sentinel type for untyped `NULL` literals (default `NULL`) |
 
 You can check the type of any expression with `toTypeName()`:
 
@@ -61,10 +64,10 @@ See [Typecasting](./typecasting.mdx) for converting values between types.
 | [`Array`](./array.mdx) | Ordered, variable-length list of items of the same type | `[1, 2, 3]` | `Array(Int32)` |
 | [`Map`](./map.mdx) | Key-value pairs where all keys share a type and all values share a type | `map('a', 1, 'b', 2)` | `Map(String, Int32)` |
 | [`Tuple`](./tuple.mdx) | Fixed group of values that can have different types, positional or named | `(1, 'a')` | `Tuple(Int32, String)` |
-| `Nested` | Repeated group of named columns stored as parallel arrays | | `Nested(k String, v Int32)` |
+| [`Nested`](./nested.mdx) | Repeated group of named columns stored as parallel arrays | | `Nested(k String, v Int32)` |
 | [`JSON`](../../data/json/json-type.mdx) | Semi-structured JSON document | `'{"a": 1}'` | `JSON` |
 | [`Variant`](./variant.mdx) | Holds one value from a fixed list of allowed types | `'hi'` | `Variant(Int32, String)` |
-| `Dynamic` | Holds a value of any type, chosen per row | `42` | `Dynamic` |
+| [`Dynamic`](./dynamic.mdx) | Holds a value of any type, chosen per row | `42` | `Dynamic` |
 
 ### Nesting
 
@@ -85,7 +88,7 @@ SELECT [map('a', 1), map('b', 2)];
 ## Type Wrappers
 
 - [`Nullable(T)`](./nulls.mdx) allows a column to store `NULL` values. Without it, missing values become the type's default (such as `0` or `''`).
-- `LowCardinality(T)` compresses columns that repeat a small set of values, such as country codes or status names.
+- [`LowCardinality(T)`](./low-cardinality.mdx) compresses columns that repeat a small set of values, such as country codes or status names.
 
 ## Case Sensitivity
 
@@ -105,10 +108,17 @@ Choosing smaller types (for example, `UInt16` instead of `Int64`) and skipping `
 - [DateTime](./datetime.mdx)
 - [Interval](./interval.mdx)
 - [Enum](./enum.mdx)
+- [UUID](./uuid.mdx)
+- [IPv4 / IPv6](./ip-addresses.mdx)
+- [LowCardinality](./low-cardinality.mdx)
 - [Array](./array.mdx)
 - [Map](./map.mdx)
 - [Tuple](./tuple.mdx)
+- [Nested](./nested.mdx)
 - [Variant](./variant.mdx)
+- [Dynamic](./dynamic.mdx)
 - [NULL Values](./nulls.mdx)
 - [Geometry](./geometry.mdx)
+- [QBit](./qbit.mdx)
+- [AggregateFunction](./aggregate-function.mdx)
 - [Typecasting](./typecasting.mdx)

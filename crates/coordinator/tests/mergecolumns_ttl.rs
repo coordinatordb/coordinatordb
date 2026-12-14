@@ -385,17 +385,14 @@ fn ttl_moves_parts_between_disks_and_reopens_on_the_destination() {
     let _ = std::fs::remove_dir_all(&cold);
     let config = coordinator_engine::EngineConfig {
         storage: coordinator_files::StorageConfig {
-            disks: vec![coordinator_files::DiskConfig {
-                name: "cold".to_string(),
-                path: cold.clone(),
-            }],
-            volumes: vec![coordinator_files::VolumeConfig {
-                name: "cold_volume".to_string(),
-                disks: vec!["cold".to_string()],
-            }],
+            disks: vec![coordinator_files::DiskConfig::local("cold", cold.clone())],
+            volumes: vec![coordinator_files::VolumeConfig::new(
+                "cold_volume",
+                vec!["cold".to_string()],
+            )],
             policies: std::collections::BTreeMap::from([(
                 "cold_policy".to_string(),
-                "cold_volume".to_string(),
+                vec!["cold_volume".to_string()],
             )]),
             ..Default::default()
         },
@@ -528,17 +525,14 @@ fn the_configured_default_policy_places_new_parts() {
     let _ = std::fs::remove_dir_all(&cold);
     let config = coordinator_engine::EngineConfig {
         storage: coordinator_files::StorageConfig {
-            disks: vec![coordinator_files::DiskConfig {
-                name: "cold".to_string(),
-                path: cold.clone(),
-            }],
-            volumes: vec![coordinator_files::VolumeConfig {
-                name: "cold_volume".to_string(),
-                disks: vec!["cold".to_string()],
-            }],
+            disks: vec![coordinator_files::DiskConfig::local("cold", cold.clone())],
+            volumes: vec![coordinator_files::VolumeConfig::new(
+                "cold_volume",
+                vec!["cold".to_string()],
+            )],
             policies: std::collections::BTreeMap::from([(
                 "cold_policy".to_string(),
-                "cold_volume".to_string(),
+                vec!["cold_volume".to_string()],
             )]),
             default_policy: "cold_policy".to_string(),
         },

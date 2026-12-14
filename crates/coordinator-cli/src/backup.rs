@@ -3,7 +3,8 @@
 use crate::{CliResult, config, server};
 use coordinator::{EngineConfig, Error, ErrorCode};
 use coordinator_files::{
-    DatabaseDir, DiskRegistry, FileStore, PRIMARY_DB_FILE, StorageConfig, is_container_file_name,
+    DatabaseDir, DiskKind, DiskRegistry, DiskType, FileStore, PRIMARY_DB_FILE, StorageConfig,
+    is_container_file_name,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -31,10 +32,27 @@ pub(crate) fn backup(
     for container in &extra_containers {
         container.flush_and_checkpoint()?;
     }
+    // Sync object-storage metadata snapshots so remote disks are consistent with local catalog.
+    let _ = files.sync_remote_metadata(None);
     std::fs::create_dir(destination)?;
     let result = (|| {
         let mut disks = Vec::new();
         for disk in files.disk_names() {
+            if let Some(info) = files.disk_info(&disk)?
+                && info.disk_type == DiskType::ObjectStorage
+            {
+                // Object storage blobs live durably in S3/R2; copy only the compact local metadata index.
+                if let Some(cfg) = storage.disks.iter().find(|d| d.name == disk)
+                    && let Some(common) = cfg.object_common()
+                {
+                    copy_object_metadata(
+                        &common.metadata_path,
+                        &destination.join("disks").join(&disk),
+                    )?;
+                    disks.push(disk);
+                }
+                continue;
+            }
             let source = PathBuf::from(files.disk_path(&disk)?);
             copy_segments(&source, &destination.join("disks").join(&disk))?;
             disks.push(disk);
@@ -103,28 +121,49 @@ pub(crate) fn restore(
     }
     std::fs::create_dir_all(database)?;
     for disk in &mut storage.disks {
-        disk.path = database.join("disks").join(&disk.name);
-        std::fs::create_dir_all(&disk.path)?;
+        match &mut disk.kind {
+            DiskKind::Local { path } => {
+                *path = database.join("disks").join(&disk.name);
+                std::fs::create_dir_all(path)?;
+            }
+            DiskKind::S3(s3) => {
+                s3.common.metadata_path = database.join("disks").join(&disk.name);
+                std::fs::create_dir_all(&s3.common.metadata_path)?;
+            }
+            DiskKind::R2(r2) => {
+                r2.common.metadata_path = database.join("disks").join(&disk.name);
+                std::fs::create_dir_all(&r2.common.metadata_path)?;
+            }
+        }
     }
 
-    // Copy segment files before opening `DatabaseDir` so the container loads the restored image.
+    // Copy segment/metadata files before opening `DatabaseDir` so the container loads the restored image.
     for disk in &disks {
-        let target = if *disk == "default" {
-            database.to_path_buf()
-        } else {
-            storage
-                .disks
-                .iter()
-                .find(|d| d.name == *disk)
-                .map(|d| d.path.clone())
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::ConfigurationError,
-                        format!("restore configuration has no disk {disk}"),
-                    )
-                })?
-        };
-        copy_segments(&backup.join("disks").join(disk), &target)?;
+        if *disk == "default" {
+            copy_segments(&backup.join("disks").join(disk), database)?;
+            continue;
+        }
+        let cfg = storage
+            .disks
+            .iter()
+            .find(|d| d.name == *disk)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::ConfigurationError,
+                    format!("restore configuration has no disk {disk}"),
+                )
+            })?;
+        match &cfg.kind {
+            DiskKind::Local { path } => {
+                copy_segments(&backup.join("disks").join(disk), path)?;
+            }
+            DiskKind::S3(s3) => {
+                copy_object_metadata(&backup.join("disks").join(disk), &s3.common.metadata_path)?;
+            }
+            DiskKind::R2(r2) => {
+                copy_object_metadata(&backup.join("disks").join(disk), &r2.common.metadata_path)?;
+            }
+        }
     }
 
     let (owner, extra_containers, files) = open_store(database, &storage)?;
@@ -164,17 +203,43 @@ fn open_store(database: &Path, storage: &StorageConfig) -> CliResult<OpenedStore
     let mut disk_paths = std::collections::BTreeMap::new();
     let mut extra_containers = Vec::new();
     for disk in &storage.disks {
-        std::fs::create_dir_all(&disk.path)?;
-        disk_paths.insert(disk.name.clone(), disk.path.clone());
-        let dir = Arc::new(DatabaseDir::open(&disk.path)?);
-        extra_containers.push(Arc::clone(&dir));
-        additional.insert(disk.name.clone(), dir as Arc<dyn FileStore>);
+        match &disk.kind {
+            DiskKind::Local { path } => {
+                std::fs::create_dir_all(path)?;
+                disk_paths.insert(disk.name.clone(), path.clone());
+                let dir = Arc::new(DatabaseDir::open(path)?);
+                extra_containers.push(Arc::clone(&dir));
+                additional.insert(disk.name.clone(), dir as Arc<dyn FileStore>);
+            }
+            DiskKind::S3(_) | DiskKind::R2(_) => {
+                let obj_store = coordinator_object_store::open_object_disk(
+                    disk,
+                    Arc::clone(owner.snapshots()),
+                    Arc::clone(owner.caches()),
+                    None,
+                )?;
+                additional.insert(disk.name.clone(), obj_store as Arc<dyn FileStore>);
+            }
+        }
     }
     let files = DiskRegistry::new(owner.clone() as Arc<dyn FileStore>, additional)?
         .with_disk_paths(database.to_path_buf(), disk_paths)
         .with_volumes(storage.volumes())?
+        .with_volume_thresholds(storage.volume_thresholds())
         .with_policies(storage.policies())?;
     Ok((owner, extra_containers, Arc::new(files)))
+}
+
+/** Copy compact object-storage metadata index files (`meta.ckpt`, `meta.wal`) without downloading remote blobs. */
+fn copy_object_metadata(source: &Path, destination: &Path) -> CliResult<()> {
+    std::fs::create_dir_all(destination)?;
+    for name in ["meta.ckpt", "meta.wal"] {
+        let src = source.join(name);
+        if src.is_file() {
+            std::fs::copy(&src, destination.join(name))?;
+        }
+    }
+    Ok(())
 }
 
 /** Copy every `<db>-head.cdb` and `<db>-data-N.cdb` file from `source` to `destination`. */

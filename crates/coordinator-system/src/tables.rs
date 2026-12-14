@@ -323,6 +323,7 @@ impl SystemTable for Tables {
             | Object::DistributedTransaction(_)
             | Object::MvRefresh(_)
             | Object::Disk(_)
+            | Object::StorageCache(_)
             | Object::Error(_)
             | Object::Process(_)
             | Object::Format(_)
@@ -785,7 +786,7 @@ pub fn create_query_of<'c>(
         Object::Replication(_) => Err(Error::internal(
             "replication metadata has no CREATE TABLE statement",
         )),
-        Object::Disk(_) => Err(Error::internal(
+        Object::Disk(_) | Object::StorageCache(_) => Err(Error::internal(
             "disk metadata has no CREATE TABLE statement",
         )),
         Object::Error(_) => Err(Error::internal(

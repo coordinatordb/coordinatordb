@@ -60,15 +60,33 @@ SELECT
 
 All functions below are case-sensitive.
 
-| Function | Description |
-| --- | --- |
-| `regex_matches(text, pattern)` | Returns `1` if `text` matches `pattern`, else `0` (also written `text REGEXP pattern`). Accepts column patterns. |
-| `regex_extract(text, pattern)` | First capture group (or full match if no groups) of the first match, or `''`. |
-| `regex_extract_all(text, pattern)` | `Array(String)` of all non-empty matches (or group 1 if present). |
-| `regex_extract_groups(text, pattern)` | `Array(String)` of all capture groups from the first match, or `[]`. |
-| `regex_extract_all_groups(text, pattern)` | `Array(Array(String))` of capture groups for every non-empty match. |
-| `split_by_regex(pattern, text[, max])` | Splits `text` on `pattern` into `Array(String)` (optional `max` limit). |
-| `like(text, pattern)` | Returns `1` if `text` matches SQL `LIKE` pattern (`%`, `_`), else `0`. |
+<ParamField name="regex_matches(text, pattern)" type="UInt8">
+  Returns `1` if `text` matches `pattern`, else `0` (also written `text REGEXP pattern`). Accepts column patterns.
+</ParamField>
+
+<ParamField name="regex_extract(text, pattern)" type="String">
+  First capture group (or full match if no groups) of the first match, or `''`.
+</ParamField>
+
+<ParamField name="regex_extract_all(text, pattern)" type="Array(String)">
+  All non-empty matches (or capture group 1 if present).
+</ParamField>
+
+<ParamField name="regex_extract_groups(text, pattern)" type="Array(String)">
+  All capture groups from the first match, or `[]`.
+</ParamField>
+
+<ParamField name="regex_extract_all_groups(text, pattern)" type="Array(Array(String))">
+  Capture groups for every non-empty match.
+</ParamField>
+
+<ParamField name="split_by_regex(pattern, text[, max])" type="Array(String)">
+  Splits `text` on `pattern` into an array of strings (with optional `max` limit).
+</ParamField>
+
+<ParamField name="like(text, pattern)" type="UInt8">
+  Returns `1` if `text` matches SQL `LIKE` pattern (`%`, `_`), else `0`.
+</ParamField>
 
 ## Notes
 

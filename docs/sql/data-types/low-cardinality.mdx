@@ -1,0 +1,36 @@
+---
+title: "LowCardinality Data Type"
+description: "Compress repeating text or UUID columns with LowCardinality(T) to save space and speed up filters."
+language: en
+navigation:
+  label: "LowCardinality"
+---
+
+# LowCardinality Data Type
+
+`LowCardinality(T)` stores a small dictionary of unique values alongside compact integer codes instead of repeating the same string on every row. Queries compare codes directly, which saves both disk space and CPU time.
+
+Use it for columns that repeat a limited set of values — like country codes, statuses, event types, or environment names.
+
+## Examples
+
+```sql
+CREATE TABLE events (
+    ts DateTime,
+    country LowCardinality(String),
+    env LowCardinality(Nullable(String)),
+    amount Float64
+) ORDER BY (country, ts);
+```
+
+## Rules and Tips
+
+- **Supported inner types**: `String`, `FixedString(N)`, and `UUID`, plus `Nullable(...)` wrappers around them (such as `LowCardinality(Nullable(String))`). Wrapping numeric or date/time types fails with `SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY`.
+- **Transparent in SQL**: `LowCardinality` columns work just like the unwrapped type in `WHERE`, `GROUP BY`, `JOIN`, and `ORDER BY`.
+- **Default value**: matches the inner type (`''` for `String`, `NULL` for `Nullable(String)`).
+- **When to skip it**: avoid `LowCardinality` on mostly unique columns (like random per-row UUIDs or unique URLs), where dictionary overhead hurts instead of helping.
+
+## See Also
+
+- [Schema Performance](../../operations/performance/schema.mdx)
+- [Data Types Overview](./overview.mdx)

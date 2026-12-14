@@ -712,6 +712,7 @@ impl NodeCoordinator {
                 Ok(res) => return Ok(res),
                 Err(err)
                     if attempt == 0
+                        && local.active_dtx_id().is_none()
                         && is_transport_error(&err)
                         && self.config().on_node_error == OnNodeError::Skip =>
                 {
@@ -739,7 +740,7 @@ impl NodeCoordinator {
         let mut _state = DagExecutionState::Planning;
         let gtx_id = local.active_dtx_id();
         let workers = if let Some(gtx) = gtx_id {
-            self.dtx_enlisted_workers(gtx)?
+            self.dtx_pinned_workers(gtx)?
         } else {
             self.live_remote_workers()?
         };
@@ -766,6 +767,10 @@ impl NodeCoordinator {
         // Pure single-node query (no remote work at all).
         if dag.is_coordinator_only() {
             return Ok(DagPrepared::LocalOnly);
+        }
+
+        if let Some(gtx) = gtx_id {
+            self.ensure_remotes_enlisted_many(gtx, &workers, current_db)?;
         }
 
         let exchange_id = fresh_exchange_id(&local_id);

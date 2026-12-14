@@ -1,0 +1,69 @@
+---
+title: "Browser Playground"
+description: "Open CoordinatorDB's built-in /play web console to run SQL, keep tab sessions, and drag-and-drop data files into tables."
+language: en
+navigation:
+  label: "Playground"
+---
+
+# Browser Playground
+
+Start `coordinator-db serve` and open `http://127.0.0.1:24702/play` in your browser to get a full interactive SQL console — built right into the `coordinator-db` binary with nothing extra to install.
+
+## What You Can Do in Playground
+
+- **Full SQL console in a browser**: each tab keeps its own stateful session (`USE`, `SET`, `TEMPORARY` tables, prepared statements, and history), backed by the same live autocomplete and syntax highlighting as `coordinator-db client`.
+- **Drag-and-drop file import**: upload CSV, TSV, JSON Lines, Parquet, Arrow, MessagePack, or NumPy files and Playground saves them and creates a CoordinatorDB table automatically.
+- **Safe reconnects**: sessions stay alive for **30 minutes** of inactivity and buffer up to **4 MiB** of recent terminal output, so refreshing your tab brings back where you left off.
+- **Built-in auth**: when `users.xml` has users, `/play`, its static files, `POST`/`DELETE /play/session`, and `/play/files*` require HTTP Basic Auth. The WebSocket terminal (`GET /play/session/{id}/terminal`) checks the `HttpOnly; SameSite=Strict` `coordinatordb_playground` session cookie issued when the session is created.
+
+## Configuration
+
+Playground is on by default whenever `<http>` is enabled. Turn it off or change the max upload size in `config.xml`:
+
+```xml
+<coordinator>
+  <http>
+    <enabled>true</enabled>
+    <host>127.0.0.1</host>
+    <port>24702</port>
+    <playground>
+      <enabled>true</enabled>
+      <max_upload_size>1G</max_upload_size>
+    </playground>
+  </http>
+</coordinator>
+```
+
+| Setting | Default | What It Controls |
+| --- | --- | --- |
+| `<http><playground><enabled>` | `true` | Turn `/play` and `/play/*` on or off. |
+| `<http><playground><max_upload_size>` | `1G` | Largest single file you can upload in Playground. |
+
+## Supported File Import Formats
+
+- `csv` (`.csv`) and `tsv` (`.tsv`, `.tab`)
+- `json_lines` (`.json`, `.jsonl`, `.ndjson`)
+- `parquet` (`.parquet`)
+- `arrow_file` (`.arrow`) and `arrow_stream` (`.arrowstream`)
+- `message_pack` (`.msgpk`, `.msgpack`)
+- `numpy` (`.npy`)
+
+## Playground HTTP and WebSocket Routes
+
+| Route | Purpose |
+| --- | --- |
+| `GET /play` | Loads the Playground app (`/play/app.js`, `/play/style.css` with strict CSP headers). |
+| `POST /play/session` | Starts a new session or reattaches to an existing one using the `x-coordinatordb-session` header. |
+| `DELETE /play/session/{id}` | Closes a session and its SQL connection. |
+| `GET /play/session/{id}/terminal` | WebSocket terminal stream (binary frames for terminal I/O, text frame `resize:<cols>:<rows>` to resize). |
+| `GET /play/files` | Lists uploaded files in the Playground workspace. |
+| `POST /play/files?name=<file>` | Uploads a file and returns `{id, fileName, tableName, command}` for automatic table import. |
+| `GET /play/files/content?name=<file>` | Downloads an uploaded file. |
+| `DELETE /play/files[?name=<file>]` | Deletes one uploaded file (or all uploaded files if `name` is omitted). |
+
+## See Also
+
+- [HTTP SQL API](./http-api.mdx)
+- [Reverse Proxy](./reverse-proxy.mdx)
+- [Console Commands (`import`)](../clients/cli/console-commands.mdx)

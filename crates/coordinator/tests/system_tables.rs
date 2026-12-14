@@ -908,6 +908,7 @@ fn builtin_system_tables_refuse_writes() {
             "sequences",
             "source_functions",
             "sql_functions",
+            "storage_cache",
             "storage_targets",
             "table_catalog",
             "table_changes",

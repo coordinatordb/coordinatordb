@@ -1,0 +1,50 @@
+---
+title: "EXISTS Statement"
+description: "Check whether a table, view, dictionary, sequence, function, trigger, procedure, or database exists."
+language: en
+navigation:
+  label: "EXISTS"
+---
+
+# EXISTS Statement
+
+`EXISTS` checks whether an object exists and returns a single `UInt8` row: `1` if it exists, or `0` if it does not.
+
+## Examples
+
+```sql
+EXISTS TABLE events;
+EXISTS TEMPORARY TABLE scratch;
+EXISTS VIEW active_users;
+EXISTS MATERIALIZED VIEW daily_stats;
+EXISTS DICTIONARY countries;
+EXISTS SEQUENCE order_id_seq;
+EXISTS FUNCTION normalize_email;
+EXISTS TRIGGER audit_insert ON events;
+EXISTS PROCEDURE refresh_totals;
+EXISTS DATABASE analytics;
+```
+
+## Syntax
+
+```sql
+EXISTS [TEMPORARY] [TABLE | VIEW | SEQUENCE] [database.]name;
+EXISTS [TEMPORARY] FUNCTION name;
+EXISTS MATERIALIZED VIEW [database.]name;
+EXISTS DICTIONARY [database.]name;
+EXISTS TRIGGER trigger_name [ON [database.]table_name];
+EXISTS PROCEDURE [database.]procedure_name;
+EXISTS DATABASE database_name;
+```
+
+## Notes
+
+- If you omit the object type keyword, CoordinatorDB checks for a table (`EXISTS events` is the same as `EXISTS TABLE events`).
+- `TEMPORARY` works with `TABLE`, `VIEW`, `SEQUENCE`, and `FUNCTION`.
+- Function and database names cannot include a `database.` prefix.
+
+## See Also
+
+- [SHOW](./show.mdx)
+- [DESCRIBE](./describe.mdx)
+- [System Tables](../meta/overview.mdx)

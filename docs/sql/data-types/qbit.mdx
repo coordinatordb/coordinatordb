@@ -1,0 +1,55 @@
+---
+title: "QBit Data Type"
+description: "Store fixed-length vectors with QBit(element_type, dimension[, stride]) for fast approximate vector search."
+language: en
+navigation:
+  label: "QBit"
+---
+
+# QBit Data Type
+
+`QBit(element_type, dimension[, stride])` stores fixed-length numeric vectors grouped by bit significance instead of whole numbers. That lets `*_distance_transposed` queries read only the first few bits of each number when finding top-k matches — saving disk I/O and memory bandwidth without building a separate vector graph index.
+
+## Examples
+
+```sql
+CREATE TABLE embeddings (
+    id UInt64,
+    vec QBit(Float32, 4)
+) ORDER BY id;
+
+INSERT INTO embeddings VALUES
+    (1, [1.0, 0.0, 0.0, 0.0]),
+    (2, [0.9, 0.1, 0.0, 0.0]),
+    (3, [0.0, 1.0, 0.0, 0.0]);
+
+-- Approximate top-k using only the top 8 bits of each Float32 element
+SELECT id, cosine_distance_transposed(vec, [1.0, 0.0, 0.0, 0.0], 8) AS dist
+FROM embeddings
+ORDER BY dist ASC
+LIMIT 2;
+```
+
+## Syntax
+
+```sql
+QBit(element_type, dimension)
+QBit(element_type, dimension, stride)
+```
+
+- **`element_type`**: `Int8`, `Float16`, `BFloat16`, `Float32`, or `Float64`.
+- **`dimension`**: fixed positive number of values in every vector.
+- **`stride`** *(optional)*: bit-group stride used for subcolumn layout.
+
+## Notes
+
+- Access individual bit planes as subcolumns (`vec.1` .. `vec.N`).
+- Use `l2_distance_transposed`, `cosine_distance_transposed`, or `dot_product_transposed` to query `QBit` columns (see [Search and Vector Functions](../functions/search-and-vector.mdx)).
+- The default value of `QBit` is a vector of zeros of length `dimension`.
+- `QBit` columns cannot be used in `PRIMARY KEY`, `UNIQUE`, or skipping index keys.
+
+## See Also
+
+- [Search and Vector Functions](../functions/search-and-vector.mdx)
+- [Indexes](../indexes.mdx)
+- [Data Types Overview](./overview.mdx)

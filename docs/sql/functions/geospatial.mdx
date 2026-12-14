@@ -73,54 +73,129 @@ FROM cell_row;
 
 ## Distances and Metrics
 
-| Function | Description |
-| --- | --- |
-| `geo_distance(lon1, lat1, lon2, lat2)` or `geo_distance(p1, p2)` | WGS84 ellipsoidal distance in meters. |
-| `great_circle_distance(...)` | Spherical Haversine distance in meters. |
-| `great_circle_angle(...)` | Central angle in degrees (`0`–`180`). |
-| `st_distance(g1, g2)` | Minimum planar Euclidean distance (`NaN` if empty). |
-| `st_area(g)`, `polygon_area(p)` | Unsigned planar area. |
-| `st_perimeter(g)`, `polygon_perimeter(p)` | Planar perimeter of polygonal geometries. |
-| `st_length(g)` | Planar length of `LineString`, `MultiLineString`, or `Ring`. |
+<ParamField name="geo_distance(lon1, lat1, lon2, lat2) / geo_distance(p1, p2)" type="Float64" post={["case-insensitive"]}>
+  WGS84 ellipsoidal distance in meters.
+</ParamField>
+
+<ParamField name="great_circle_distance(...)" type="Float64" post={["case-insensitive"]}>
+  Spherical Haversine distance in meters.
+</ParamField>
+
+<ParamField name="great_circle_angle(...)" type="Float64" post={["case-insensitive"]}>
+  Central angle in degrees (`0`–`180`).
+</ParamField>
+
+<ParamField name="st_distance(g1, g2)" type="Float64" post={["case-insensitive"]}>
+  Minimum planar Euclidean distance (`NaN` if empty).
+</ParamField>
+
+<ParamField name="st_area(g) / polygon_area(p)" type="Float64" post={["case-insensitive"]}>
+  Unsigned planar area.
+</ParamField>
+
+<ParamField name="st_perimeter(g) / polygon_perimeter(p)" type="Float64" post={["case-insensitive"]}>
+  Planar perimeter of polygonal geometries.
+</ParamField>
+
+<ParamField name="st_length(g)" type="Float64" post={["case-insensitive"]}>
+  Planar length of `LineString`, `MultiLineString`, or `Ring`.
+</ParamField>
 
 ## Spatial Predicates
 
 All predicates return `UInt8` (`1` or `0`):
 
-| Function | Description |
-| --- | --- |
-| `point_in_polygon(pt, poly[, hole...])` | `1` if `pt` is inside or on the boundary of the polygon. |
-| `point_in_ellipses(x, y, x0, y0, a0, b0[, ...])` | `1` if `(x, y)` lies inside at least one axis-aligned ellipse. |
-| `st_contains(g1, g2)`, `st_within(g1, g2)` | OGC `Contains` / `Within` relationship. |
-| `st_intersects(g1, g2)`, `st_disjoint(g1, g2)` | Whether two geometries share any point (or none). |
-| `st_touches(g1, g2)` | Shared boundary with disjoint interiors. |
-| `st_is_valid(g)`, `st_is_empty(g)` | Topological validity and emptiness checks. |
+<ParamField name="point_in_polygon(pt, poly[, hole...])" type="UInt8" post={["case-insensitive"]}>
+  `1` if `pt` is inside or on the boundary of the polygon.
+</ParamField>
+
+<ParamField name="point_in_ellipses(x, y, x0, y0, a0, b0[, ...])" type="UInt8" post={["case-insensitive"]}>
+  `1` if `(x, y)` lies inside at least one axis-aligned ellipse.
+</ParamField>
+
+<ParamField name="st_contains(g1, g2) / st_within(g1, g2)" type="UInt8" post={["case-insensitive"]}>
+  OGC `Contains` / `Within` relationship.
+</ParamField>
+
+<ParamField name="st_intersects(g1, g2) / st_disjoint(g1, g2)" type="UInt8" post={["case-insensitive"]}>
+  Whether two geometries share any point (or none).
+</ParamField>
+
+<ParamField name="st_touches(g1, g2)" type="UInt8" post={["case-insensitive"]}>
+  Shared boundary with disjoint interiors.
+</ParamField>
+
+<ParamField name="st_is_valid(g) / st_is_empty(g)" type="UInt8" post={["case-insensitive"]}>
+  Topological validity and emptiness checks.
+</ParamField>
 
 ## Construction, Accessors, and Formats
 
-| Function | Description |
-| --- | --- |
-| `st_x(pt)`, `st_y(pt)` | X (longitude) and Y (latitude) coordinates of a `Point`. |
-| `st_centroid(g)`, `st_envelope(g)` | Geometric center (`Nullable(Point)`) and bounding box (`Geometry`). |
-| `st_convex_hull(g)`, `polygon_convex_hull(g)` | Convex hull as `Geometry` or `Polygon`. |
-| `st_intersection(g1, g2)`, `polygons_intersection(p1, p2)` | Geometric intersection. |
-| `st_union(g1, g2)`, `polygons_union(p1, p2)` | Geometric union. |
-| `st_difference(g1, g2)` | Geometric difference `g1 \ g2`. |
-| `st_simplify(g, tolerance)` | Ramer-Douglas-Peucker simplification. |
-| `st_num_points(g)`, `st_geometry_type(g)` | Vertex count (`UInt64`) and type name (`String`). |
-| `st_geom_from_wkt(s)`, `st_as_wkt(g)` | Parse / format Well-Known Text (WKT). |
-| `st_geom_from_geojson(s)`, `st_as_geojson(g)` | Parse / format RFC 7946 GeoJSON. |
+<ParamField name="st_x(pt) / st_y(pt)" type="Float64" post={["case-insensitive"]}>
+  X (longitude) and Y (latitude) coordinates of a `Point`.
+</ParamField>
+
+<ParamField name="st_centroid(g) / st_envelope(g)" type="Nullable(Point) | Geometry" post={["case-insensitive"]}>
+  Geometric center (`Nullable(Point)`) and bounding box (`Geometry`).
+</ParamField>
+
+<ParamField name="st_convex_hull(g) / polygon_convex_hull(g)" type="Geometry | Polygon" post={["case-insensitive"]}>
+  Convex hull as `Geometry` or `Polygon`.
+</ParamField>
+
+<ParamField name="st_intersection(g1, g2) / polygons_intersection(p1, p2)" type="Geometry | MultiPolygon" post={["case-insensitive"]}>
+  Geometric intersection.
+</ParamField>
+
+<ParamField name="st_union(g1, g2) / polygons_union(p1, p2)" type="Geometry | MultiPolygon" post={["case-insensitive"]}>
+  Geometric union.
+</ParamField>
+
+<ParamField name="st_difference(g1, g2)" type="Geometry" post={["case-insensitive"]}>
+  Geometric difference `g1 \ g2`.
+</ParamField>
+
+<ParamField name="st_simplify(g, tolerance)" type="Geometry" post={["case-insensitive"]}>
+  Ramer-Douglas-Peucker simplification.
+</ParamField>
+
+<ParamField name="st_num_points(g) / st_geometry_type(g)" type="UInt64 | String" post={["case-insensitive"]}>
+  Vertex count (`UInt64`) and type name (`String`).
+</ParamField>
+
+<ParamField name="st_geom_from_wkt(s) / st_as_wkt(g)" type="Geometry | String" post={["case-insensitive"]}>
+  Parse / format Well-Known Text (WKT).
+</ParamField>
+
+<ParamField name="st_geom_from_geojson(s) / st_as_geojson(g)" type="Geometry | String" post={["case-insensitive"]}>
+  Parse / format RFC 7946 GeoJSON.
+</ParamField>
 
 ## H3 Hexagonal Indexing
 
-| Function | Description |
-| --- | --- |
-| `h3_lat_lng_to_cell(lat, lng, res)` | Convert `(lat, lng)` at resolution `0`–`15` to an H3 `UInt64` cell. |
-| `h3_cell_to_lat_lng(cell)` | Center `(lat, lng)` tuple of an H3 cell. |
-| `h3_cell_to_parent(cell, res)`, `h3_cell_to_children(cell, res)` | Parent cell or array of child cells (capped at 1,000,000 cells). |
-| `h3_grid_disk(cell, k)` | Array of cells within `k` grid hops (capped at 1,000,000 cells). |
-| `h3_grid_distance(a, b)` | Minimum grid hop distance between two same-resolution cells. |
-| `h3_resolution(cell)`, `h3_is_valid(cell)` | Cell resolution (`0`–`15`) and validity check (`1` or `0`). |
+<ParamField name="h3_lat_lng_to_cell(lat, lng, res)" type="UInt64" post={["case-insensitive"]}>
+  Convert `(lat, lng)` at resolution `0`–`15` to an H3 `UInt64` cell.
+</ParamField>
+
+<ParamField name="h3_cell_to_lat_lng(cell)" type="Tuple(Float64, Float64)" post={["case-insensitive"]}>
+  Center `(lat, lng)` tuple of an H3 cell.
+</ParamField>
+
+<ParamField name="h3_cell_to_parent(cell, res) / h3_cell_to_children(cell, res)" type="UInt64 | Array(UInt64)" post={["case-insensitive"]}>
+  Parent cell or array of child cells (capped at 1,000,000 cells).
+</ParamField>
+
+<ParamField name="h3_grid_disk(cell, k)" type="Array(UInt64)" post={["case-insensitive"]}>
+  Array of cells within `k` grid hops (capped at 1,000,000 cells).
+</ParamField>
+
+<ParamField name="h3_grid_distance(a, b)" type="Int64" post={["case-insensitive"]}>
+  Minimum grid hop distance between two same-resolution cells.
+</ParamField>
+
+<ParamField name="h3_resolution(cell) / h3_is_valid(cell)" type="UInt8" post={["case-insensitive"]}>
+  Cell resolution (`0`–`15`) and validity check (`1` or `0`).
+</ParamField>
 
 ## See Also
 

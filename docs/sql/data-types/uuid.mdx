@@ -1,0 +1,39 @@
+---
+title: "UUID Data Type"
+description: "Store 128-bit universally unique identifiers with UUID and generate random v4 values with generate_uuid_v4()."
+language: en
+navigation:
+  label: "UUID"
+---
+
+# UUID Data Type
+
+`UUID` stores a 128-bit universally unique identifier (`16` bytes on disk) formatted in standard canonical hyphenated hexadecimal notation (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`).
+
+## Examples
+
+```sql
+CREATE TABLE sessions (
+    id UUID DEFAULT generate_uuid_v4(),
+    user_id UInt64
+) ORDER BY id;
+
+INSERT INTO sessions (id, user_id) VALUES
+    ('550e8400-e29b-41d4-a716-446655440000', 1);
+
+SELECT id, to_string(id) AS text_id
+FROM sessions;
+```
+
+## Conversions and Defaults
+
+- **Default value**: `00000000-0000-0000-0000-000000000000`.
+- **Conversion functions**: `to_uuid(s)`, `to_uuid_or_null(s)`, `to_uuid_or_zero(s)`, `to_uuid_or_default(s, fallback)`, `CAST(s AS UUID)`.
+- **Generation**: `generate_uuid_v4()` generates a random RFC 4122 version 4 UUID per row.
+- `UUID` columns can be used in `ORDER BY`, `PRIMARY KEY`, `PARTITION BY`, `UNIQUE`, and data skipping indexes.
+
+## See Also
+
+- [Hash and Encoding Functions](../functions/hash-and-encoding.mdx)
+- [Type Conversion Functions](../functions/type-conversion.mdx)
+- [Data Types Overview](./overview.mdx)

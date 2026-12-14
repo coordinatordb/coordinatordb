@@ -14,7 +14,7 @@ Every error in CoordinatorDB includes a stable numeric code, a symbolic name, an
 CoordinatorDB::Exception [code=1002 name=UNKNOWN_TABLE]: Unknown table users
 ```
 
-Match errors in applications by numeric code or name (`1000`s = SQL, `2000`s = Format, `3000`s = I/O, `4000`s = Constraint, `5000`s = Server/Auth, `6000`s = Resource Limits).
+Match errors in applications by numeric code or name (`1000`s = SQL, `2000`s = Format, `3000`s = I/O, `4000`s = Constraint, `5000`s = Server/Auth, `6000`s = Resource Limits). See the complete [Error Codes Reference](./operations/error-codes.mdx) for all registered codes.
 
 ## Startup and Configuration
 
@@ -82,6 +82,33 @@ Match errors in applications by numeric code or name (`1000`s = SQL, `2000`s = F
 
   <Accordion title="`CONCURRENT_DDL` (`1108`) on `INSERT`" id="concurrent-ddl">
     Another session ran `CHANGE TABLE` on the same table while an `INSERT` was preparing its part. Retry the `INSERT`.
+  </Accordion>
+
+  <Accordion title="`TOO_MANY_PARTITIONS` (`1126`) on `INSERT`" id="too-many-partitions">
+    A single `INSERT` touched more distinct `PARTITION BY` partitions than `max_partitions_per_insert_block` (default `100`). Batch inserts by partition (for example, per day/month) or raise `max_partitions_per_insert_block` with `CHANGE TABLE ... MODIFY SETTING`.
+  </Accordion>
+</AccordionGroup>
+
+## Cluster, Raft Metastore, and Distributed Transactions
+
+<AccordionGroup>
+  <Accordion title="`NO_METASTORE_QUORUM` (`5009`) or `NOT_METASTORE_LEADER` (`5010`)" id="metastore-quorum">
+    Cluster DDL, topology changes, and multi-shard 2PC commits require a majority of voting Raft metastore nodes to be reachable.
+
+    - Check quorum health with `SELECT node_id, role, leader_id, voters_count, quorum_healthy FROM system.metastore;`.
+    - Restore unreachable voter nodes so a majority is online, then retry the operation.
+  </Accordion>
+
+  <Accordion title="`SHARD_FAILOVER_IN_PROGRESS` (`5011`)" id="shard-failover">
+    A shard is actively promoting a replica to primary (or no eligible replica is available). Wait a few seconds, check `system.nodes` and `system.replication_status`, and retry.
+  </Accordion>
+
+  <Accordion title="`DISTRIBUTED_TX_OUTCOME_UNKNOWN` (`5012`)" id="distributed-tx-unknown">
+    Raft metastore quorum was lost or timed out during Phase 2 of a multi-shard `COMMIT`. Do not assume the transaction rolled back — once quorum returns, participants automatically reconcile in-doubt writes from the metastore. Inspect active state via `SELECT * FROM system.distributed_transactions;`.
+  </Accordion>
+
+  <Accordion title="`UNKNOWN_NODE` (`1129`) or `NODE_ALREADY_EXISTS` (`1130`)" id="cluster-node-id">
+    Verify registered node and shard IDs in `SELECT shard_id, node_id, address, role FROM system.nodes;` before running `SYSTEM ADD NODE`, `SYSTEM REMOVE NODE`, or `SYSTEM FAILOVER SHARD`.
   </Accordion>
 </AccordionGroup>
 

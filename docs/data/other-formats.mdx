@@ -1,0 +1,120 @@
+---
+title: "Other File Formats"
+description: "Read and write Arrow IPC, MessagePack, Protobuf, NumPy, Regexp, SQL Values, and native binary formats."
+language: en
+navigation:
+  label: "Other Formats"
+---
+
+# Other File Formats
+
+Besides [CSV / TSV](./csv/overview.mdx), [JSON Lines](./json/overview.mdx), and [Parquet](./parquet/overview.mdx), CoordinatorDB supports Arrow IPC, MessagePack, Protobuf, NumPy, Regexp, SQL Values, and native binary formats out of the box.
+
+## All 21 Built-In Formats
+
+| Format Name | Input | Output | Auto-Detected Extensions | Notes |
+| --- | :---: | :---: | --- | --- |
+| `csv` | Yes | Yes | `.csv` | Comma-separated values without header |
+| `csv_with_column_names` | Yes | Yes | — | CSV with a column-name header row |
+| `csv_with_column_names_and_types` | Yes | Yes | — | CSV with column-name and type header rows |
+| `tsv` | Yes | Yes | `.tsv`, `.tab` | Tab-separated values without header |
+| `tsv_with_column_names` | Yes | Yes | — | TSV with a column-name header row |
+| `tsv_with_column_names_and_types` | Yes | Yes | — | TSV with column-name and type header rows |
+| `json_lines` | Yes | Yes | `.json`, `.jsonl`, `.ndjson` | One JSON object per line (NDJSON) |
+| `parquet` | Yes | Yes | `.parquet` | Apache Parquet columnar files |
+| `arrow_file` | Yes | Yes | `.arrow` | Apache Arrow IPC file format |
+| `arrow_stream` | Yes | Yes | `.arrowstream` | Apache Arrow IPC streaming format |
+| `binary_rows` | Yes | No | `.bin`, `.rowbinary` | Input-only raw binary rows (no header) |
+| `binary_rows_with_column_names` | Yes | Yes | — | Binary rows with column names |
+| `binary_rows_with_column_names_and_types` | Yes | Yes | — | Binary rows with column names and types |
+| `binary_column_blocks` | Yes | Yes | `.native` | Fast native columnar binary blocks |
+| `message_pack` | Yes | Yes | `.msgpk`, `.msgpack` | Compact binary MessagePack rows |
+| `protobuf` | Yes | Yes | `.pb`, `.protobuf` | Length-delimited Protocol Buffers messages |
+| `numpy` | Yes | Yes | `.npy` | NumPy `.npy` binary arrays |
+| `regexp` | Yes | No | — | Input-only line parser using regex capture groups |
+| `sql_values` | Yes | No | `.values` | Input-only SQL `VALUES` tuples `(1, 'a'), (2, 'b')` |
+| `table` | No | Yes | — | Output-only Unicode box table (interactive CLI default) |
+| `one_field_per_line` | No | Yes | — | Output-only vertical layout (`\G` / `--vertical`) |
+
+## Arrow IPC (`arrow_file`, `arrow_stream`)
+
+```bash
+# Export to Arrow IPC file with Zstd compression
+coordinator-db --arrow_compression zstd \
+  --query "SELECT * FROM events FORMAT arrow_file" > events.arrow
+
+# Read an Arrow file directly
+coordinator-db --query "SELECT count() FROM file('events.arrow')"
+```
+
+- Tune compression with `arrow_compression` (`'lz4_frame'` default, `'zstd'`, or `'none'`).
+- Streamed Arrow inputs respect `max_input_temp_file_bytes` (default `1 GiB`).
+
+## MessagePack (`message_pack`)
+
+```sql
+SELECT * FROM file('events.msgpack') LIMIT 10;
+
+SELECT id, uuid_col
+FROM sessions
+FORMAT message_pack
+SETTINGS messagepack_uuid_format = 'STRING';
+```
+
+- `messagepack_columns_per_row` (default `0`): number of columns per row for schema-less MessagePack streams.
+- `messagepack_uuid_format` (`'EXT'` default or `'STRING'`): how `UUID` values are written.
+
+## Protocol Buffers (`protobuf`)
+
+```sql
+SELECT *
+FROM file('events.pb', 'protobuf')
+SETTINGS
+    protobuf_schema = 'events.proto:Event',
+    protobuf_schema_directory = 'schemas';
+```
+
+- `protobuf_schema`: `file.proto:MessageName` pointing to the message definition.
+- `protobuf_schema_directory`: relative subfolder inside `<data_dir>/user_files/` (access outside `user_files/` is blocked).
+- `protobuf_generate_schema` (default `1`): automatically infers a schema from columns when `protobuf_schema` is empty.
+
+## NumPy (`numpy`)
+
+Read `.npy` files directly, or export a single numeric, boolean, or nested-array column to `.npy` (`FORMAT numpy` outputs one column at a time):
+
+```sql
+SELECT * FROM file('features.npy');
+SELECT x FROM points FORMAT numpy;
+```
+
+## Regexp (`regexp` — Input Only)
+
+Parse plain log lines by matching each line with `regexp_pattern` and turning capture groups into columns:
+
+```sql
+SELECT *
+FROM format(
+    'regexp',
+    'level String, code UInt16, msg String',
+    '[INFO] 200 ok\n[WARN] 404 missing\n'
+)
+SETTINGS
+    regexp_pattern = '^\\[(\\w+)\\] (\\d+) (.*)$',
+    regexp_value_format = 'Raw',
+    regexp_skip_unmatched_lines = 1;
+```
+
+- `regexp_value_format`: `'Raw'` (default), `'CSV'`, `'JSON'`, `'Escaped'`, or `'Quoted'`.
+- `regexp_skip_unmatched_lines`: set `1` to skip lines that do not match instead of failing.
+
+## Binary and SQL Values Formats
+
+- **`binary_column_blocks` (`.native`)**: fastest lossless columnar format for moving data between CoordinatorDB servers.
+- **`binary_rows*`**: compact row-by-row binary format (`binary_rows` is input-only; the `*_with_column_names*` variants work for both input and output).
+- **`sql_values` (`.values`, input-only)**: parses SQL tuple lists like `(1, 'a'), (2, 'b')`.
+
+## See Also
+
+- [Import and Export Overview](./overview.mdx)
+- [CLI Output Formats](../clients/cli/output-formats.mdx)
+- [Configuration Overview](../operations/configuration/overview.mdx)

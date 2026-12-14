@@ -1,0 +1,86 @@
+---
+title: "SYSTEM Statements"
+description: "Pause or resume merges, flush logs, control materialized view refreshes, manage replicas, and update cluster topology."
+language: en
+navigation:
+  label: "SYSTEM"
+---
+
+# SYSTEM Statements
+
+`SYSTEM` commands let administrators control background tasks, log flushing, materialized view refreshes, replication, and cluster membership. Every `SYSTEM` command requires `<system>true</system>` (or `<admin>true</admin>`) in `users.xml` and cannot run inside an open transaction.
+
+## Merges and Buffered Logs
+
+```sql
+-- Pause or resume background MergeColumns merges (globally or for one table)
+SYSTEM STOP MERGES [[database.]table_name];
+SYSTEM START MERGES [[database.]table_name];
+
+-- Flush buffered system log tables (such as system.client_history) to disk now
+SYSTEM FLUSH LOGS [[database.]table_name];
+```
+
+## Materialized View Refreshes
+
+```sql
+-- Pause or resume scheduled REFRESH EVERY / REFRESH AFTER jobs
+SYSTEM PAUSE REFRESH [database.]mv_name;
+SYSTEM RESUME REFRESH [database.]mv_name;
+```
+
+See [CREATE MATERIALIZED VIEW](./create-materialized-view.mdx) for refresh schedules.
+
+## Replication
+
+```sql
+-- Wait until connected replicas catch up to this primary's latest write
+SYSTEM SYNC REPLICA;
+
+-- Pause or resume streaming changes to replicas
+SYSTEM PAUSE REPLICATION;
+SYSTEM RESUME REPLICATION;
+
+-- Promote a read-only replica to writable primary (in Raft clusters, use SYSTEM FAILOVER SHARD instead)
+SYSTEM PROMOTE REPLICA;
+```
+
+## Cluster Nodes and Failover
+
+```sql
+-- Add a new primary shard or replica to the cluster without restarting
+SYSTEM ADD NODE '<node_id>' ADDRESS '<host:port>'
+    [SHARD '<shard_id>']
+    [ROLE PRIMARY | REPLICA]
+    [WEIGHT <n>]
+    [MAX_DISK_USAGE_PERCENT <n>]
+    [TLS];
+
+-- Remove a node from the cluster
+SYSTEM REMOVE NODE '<node_id>';
+
+-- Fail over a shard to its best replica (or a specific replica)
+SYSTEM FAILOVER SHARD '<shard_id>' [TO '<replica_id>'];
+
+-- Hand Raft metastore leadership to another voting node
+SYSTEM STEP DOWN METASTORE;
+```
+
+## Object Storage Cache and Metadata Sync
+
+```sql
+-- Evict local block cache for all object storage disks (S3 / Cloudflare R2) or one named disk
+SYSTEM DROP FILESYSTEM CACHE ['<disk_name>'];
+
+-- Force immediate upload of the compact `_meta/` metadata snapshot to S3 / Cloudflare R2
+SYSTEM SYNC STORAGE METADATA ['<disk_name>'];
+```
+
+See [Disks, S3 / Cloudflare R2, and Storage Policies](../../operations/storage/disks-and-policies.mdx).
+
+## See Also
+
+- [Replication](../../cluster/replication.mdx)
+- [Embedded Raft Metastore](../../cluster/metastore.mdx)
+- [CREATE MATERIALIZED VIEW](./create-materialized-view.mdx)
+- [Security and RBAC](../../operations/security/overview.mdx)

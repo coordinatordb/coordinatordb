@@ -25,8 +25,8 @@ From lowest to highest priority:
 
 1. Built-in defaults
 2. Server defaults in `config.xml` (`<limits>`)
-3. Session `SET` statements (applies to the rest of the TCP session)
-4. CLI flags (`coordinator-db --max_workers 4 --query "..."`)
+3. CLI flags (`coordinator-db --max_workers 4 --query "..."`)
+4. Session `SET` statements (applies to the rest of the TCP session and overrides CLI flags for that setting)
 5. Statement `SETTINGS` clause (`SELECT ... SETTINGS max_workers = 2`) — overrides only that statement
 
 ## Examples
@@ -51,7 +51,9 @@ SETTINGS max_query_time = 30;
 | signup | 1 |
 :::
 
-## Common Query Settings
+## Query Settings Reference (All 33 Settings)
+
+### Execution, Memory, and Mutations
 
 <ParamField name="max_workers" type="integer (>= 0)" default={0}>
   Maximum worker threads for one query (`0` uses all available CPU cores).
@@ -89,6 +91,56 @@ SETTINGS max_query_time = 30;
   Whether `CHANGE TABLE` column mutations wait for completion (`0` = async).
 </ParamField>
 
+<ParamField name="allow_unfiltered_mutations" type="boolean (0 or 1)" default={0}>
+  Allow `UPDATE` or `DELETE` without a `WHERE` clause (blocked by default with `SYNTAX_ERROR`).
+</ParamField>
+
+<ParamField name="system_events_show_zero_values" type="boolean (0 or 1)" default={0}>
+  When `1`, `system.errors` also emits registered error codes whose count is `0`.
+</ParamField>
+
+### Distributed and Cluster Execution
+
+<ParamField name="distributed_execution_mode" type="enum" default="'auto'">
+  Distributed query engine for clustered `SELECT` statements: `'auto'` (multi-stage DAG with automatic fallback), `'dag'` (require multi-stage DAG), or `'coordinator'` (single-coordinator streaming scan).
+</ParamField>
+
+<ParamField name="distributed_join_mode" type="enum" default="'auto'">
+  Distributed `JOIN` strategy: `'auto'`, `'shuffle'`, `'broadcast'`, or `'coordinator'`.
+</ParamField>
+
+<ParamField name="distributed_group_by_mode" type="enum" default="'auto'">
+  Distributed `GROUP BY` strategy: `'auto'`, `'shuffle'`, `'scatter'`, or `'coordinator'`.
+</ParamField>
+
+<ParamField name="cluster_compression" type="enum" default="'lz4'">
+  Inter-shard columnar block compression codec: `'lz4'`, `'zstd'`, or `'none'` (overrides `<cluster><defaults><compression>`).
+</ParamField>
+
+<ParamField name="shuffle_broadcast_threshold_bytes" type="integer bytes (>= 0)" default={16777216}>
+  Override for `<cluster><defaults><shuffle_broadcast_threshold_bytes>` (16 MiB default); inputs at or below this threshold use Broadcast exchange.
+</ParamField>
+
+### Vector Search (HNSW)
+
+<ParamField name="hnsw_candidate_list_size_for_search" type="integer (>= 1)" default={256}>
+  HNSW search beam width (`efSearch`). Higher values improve recall at higher CPU cost.
+</ParamField>
+
+<ParamField name="vector_search_index_fetch_multiplier" type="float (1.0..=1000.0)" default={1.0}>
+  Over-fetch multiplier applied to `LIMIT` when gathering HNSW candidates before post-filtering and rescoring.
+</ParamField>
+
+<ParamField name="max_limit_for_vector_search_queries" type="integer (>= 1)" default={100}>
+  Maximum `LIMIT` value accelerated by `vector_similarity` HNSW search.
+</ParamField>
+
+<ParamField name="vector_search_filter_strategy" type="enum" default="'auto'">
+  Filtered vector search strategy: `'auto'` (estimates filter selectivity and switches to exact prefilter or expands candidates to fulfill `LIMIT`), `'prefilter'`, or `'postfilter'`.
+</ParamField>
+
+### Input and Output Formats
+
 <ParamField name="parquet_compression" type="enum" default="'zstd'">
   Output Parquet page codec (`'zstd'`, `'gzip'`, or `'none'`).
 </ParamField>
@@ -97,18 +149,73 @@ SETTINGS max_query_time = 30;
   Maximum rows per Parquet output row group.
 </ParamField>
 
+<ParamField name="parquet_bytes_per_group" type="integer bytes (>= 1)" default={536870912}>
+  Target uncompressed bytes per Parquet output row group (default 512 MiB).
+</ParamField>
+
+<ParamField name="arrow_compression" type="enum" default="'lz4_frame'">
+  Output Arrow IPC (`arrow_file` / `arrow_stream`) compression codec: `'none'`, `'lz4_frame'`, or `'zstd'`.
+</ParamField>
+
 <ParamField name="max_input_temp_file_bytes" type="integer bytes (>= 0)" default={1073741824}>
   Temporary spool cap (1 GiB default) for streamed Parquet/Arrow inputs (`0` disables the cap).
 </ParamField>
 
-<ParamField name="distributed_execution_mode" type="enum" default="'auto'">
-  Distributed query execution engine for clustered `SELECT` statements: `'auto'` (multi-stage distributed DAG with automatic fallback on asymmetric topologies), `'dag'` (require multi-stage distributed DAG), or `'coordinator'` (legacy single-coordinator streaming scan).
+<ParamField name="regexp_pattern" type="string" default="''">
+  Regular expression with capture groups used by the `regexp` input format.
 </ParamField>
+
+<ParamField name="regexp_value_format" type="enum" default="'Raw'">
+  Parser used for each captured group in `regexp` input: `'CSV'`, `'JSON'`, `'Escaped'`, `'Quoted'`, or `'Raw'`.
+</ParamField>
+
+<ParamField name="regexp_skip_unmatched_lines" type="boolean (0 or 1)" default={0}>
+  When `1`, lines that do not match `regexp_pattern` are skipped instead of failing.
+</ParamField>
+
+<ParamField name="protobuf_schema" type="string" default="''">
+  Protobuf schema file and message name (`file.proto:MessageName`) for the `protobuf` format.
+</ParamField>
+
+<ParamField name="protobuf_schema_directory" type="string" default="''">
+  Relative directory under `<data_dir>/user_files/` containing `.proto` schema files.
+</ParamField>
+
+<ParamField name="protobuf_generate_schema" type="boolean (0 or 1)" default={1}>
+  When `1`, infer a Protobuf message schema from table columns if `protobuf_schema` is empty.
+</ParamField>
+
+<ParamField name="messagepack_columns_per_row" type="integer (>= 0)" default={0}>
+  Number of columns per row when reading schema-less `message_pack` input (`0` uses the target schema).
+</ParamField>
+
+<ParamField name="messagepack_uuid_format" type="enum" default="'EXT'">
+  UUID encoding for `message_pack` output: `'EXT'` (binary extension) or `'STRING'`.
+</ParamField>
+
+## `config.xml` Sections Map
+
+All server-wide settings live under `<coordinator>` in `config.xml` (unknown tags or XML attributes fail startup with `CONFIGURATION_ERROR`):
+
+| Section | Key Options | Documentation |
+| --- | --- | --- |
+| `<storage>` | `<data_dir>`, `<max_segment_size>` (1G), `<recovery_journal>`, `<default_policy>`, `<disks>`, `<volumes>`, `<policies>` | [Disks & Policies](../storage/disks-and-policies.mdx), [Backup & PITR](../storage/backup-and-restore.mdx) |
+| `<native>` | `<host>` (`127.0.0.1`), `<port>` (`24700`), `<max_message_size>` (`16M`), `<tls><enabled>/<certificate>/<private_key>` | [Server Setup](../../server/setup.mdx), [Security](../security/overview.mdx) |
+| `<http>` | `<enabled>` (`true`), `<host>` (`127.0.0.1`, loopback-only), `<port>` (`24702`), `<playground><enabled>/<max_upload_size>` (1G) | [HTTP API](../../server/http-api.mdx), [Playground](../../server/playground.mdx) |
+| `<security>` | `<users_file>`, `<audit_log>` | [Security](../security/overview.mdx), [Logging](../logging.mdx) |
+| `<limits>` | `<max_server_memory>`, `<max_clients>`, `<max_running_queries>`, `<max_query_time_sec>`, `<max_sort_memory>`, `<max_group_by_memory>`, `<io_threads>`, `<query_workers>` | [Limits](../limits.mdx), [Server Setup](../../server/setup.mdx) |
+| `<cache>` | `<part_cache_size>` (`64M`), `<uncompressed_cache_size>` (`0`) | [Out-of-Memory](../performance/out-of-memory.mdx) |
+| `<background>` | `<threads>` (`16`), `<tasks_per_thread>` (`2`) | [Server Setup](../../server/setup.mdx) |
+| `<metrics>` | `<collect_connections>` (`true`) | [Server Setup](../../server/setup.mdx) |
+| `<client_history>` | `<enabled>`, `<flush_interval_ms>`, `<flush_batch_size>`, `<ttl_days>`, `<max_entries_per_user>` | [CLI Editing](../../clients/cli/editing.mdx) |
+| `<logger>` | `<level>`, `<log>`, `<errorlog>`, `<size>`, `<count>` | [Logging](../logging.mdx) |
+| `<cluster>` | `<self>`, `<defaults>` (placement, shuffle, `<replication>`), `<consensus>`, `<nodes>` | [Cluster Overview](../../cluster/overview.mdx) |
 
 Check modified settings on live queries with `SELECT query_id, query_settings FROM system.running_queries;`.
 
 ## See Also
 
 - [SET Statement](../../sql/statements/set.mdx)
+- [Table Engines and Table Settings](../../sql/table-engines.mdx)
 - [Server Setup](../../server/setup.mdx)
 - [Concurrency](./concurrency.mdx)

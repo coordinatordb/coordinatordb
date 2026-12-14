@@ -59,51 +59,129 @@ FROM numbers(1, 9);
 
 ## Core and Statistical Functions
 
-Functions are case-sensitive unless marked *(case-insensitive)*.
+Functions are case-sensitive unless marked `case-insensitive`.
 
-| Function | Description |
-| --- | --- |
-| `count([expr])`, `count(*)` | *(case-insensitive)* Counts all rows (`count()` / `count(*)`) or non-`NULL` values. Supports `COUNT(DISTINCT expr)`. |
-| `sum(x)` | *(case-insensitive)* Sum of numbers (widens integer types to avoid overflow). |
-| `sumWithOverflow(x)` | Sum keeping the input's exact integer width (wraps on overflow). |
-| `sumCount(x)` | Returns a `(sum, count)` tuple of non-`NULL` values. |
-| `avg(x)` | *(case-insensitive)* Arithmetic mean as `Float64`. |
-| `avgWeighted(x, w)` | Weighted mean `sum(x * w) / sum(w)`. |
-| `min(x)`, `max(x)` | *(case-insensitive)* Smallest / largest value in the group. |
-| `any(x)`, `first_value(x)` | First non-`NULL` value seen in the group (`first_value` is case-insensitive). |
-| `anyLast(x)`, `last_value(x)` | Last non-`NULL` value seen in the group (`last_value` is case-insensitive). |
-| `anyHeavy(x)` | Picks a frequent value using a heavy-hitters sketch. |
-| `argMin(arg, val)` | Returns `arg` from a row where `val` is smallest. |
-| `argMax(arg, val)` | Returns `arg` from a row where `val` is largest. |
-| `varPop(x)`, `varSamp(x)` | Population / sample variance. |
-| `stddevPop(x)`, `stddevSamp(x)` | Population / sample standard deviation. |
-| `covarPop(x, y)`, `covarSamp(x, y)` | Population / sample covariance. |
-| `corr(x, y)` | *(case-insensitive)* Pearson correlation coefficient. |
-| `grouping(e1, ...)` | *(case-insensitive)* Bitmask (`0` = grouped, `1` = rolled up) for [`GROUPING SETS`](../query-syntax/grouping-sets.mdx). |
+<ParamField name="count([expr]) / count(*)" type="UInt64" post={["case-insensitive"]}>
+  Counts all rows (`count()` / `count(*)`) or non-`NULL` values. Supports `COUNT(DISTINCT expr)`.
+</ParamField>
+
+<ParamField name="sum(x)" type="numeric" post={["case-insensitive"]}>
+  Sum of numbers (widens integer types to avoid overflow).
+</ParamField>
+
+<ParamField name="sumWithOverflow(x)" type="same as x">
+  Sum keeping the input's exact integer width (wraps on overflow).
+</ParamField>
+
+<ParamField name="sumCount(x)" type="Tuple(sum, UInt64)">
+  Returns a `(sum, count)` tuple of non-`NULL` values.
+</ParamField>
+
+<ParamField name="avg(x)" type="Float64" post={["case-insensitive"]}>
+  Arithmetic mean.
+</ParamField>
+
+<ParamField name="avgWeighted(x, w)" type="Float64">
+  Weighted mean `sum(x * w) / sum(w)`.
+</ParamField>
+
+<ParamField name="min(x) / max(x)" type="same as x" post={["case-insensitive"]}>
+  Smallest / largest value in the group.
+</ParamField>
+
+<ParamField name="any(x) / first_value(x)" type="same as x" post={["first_value: case-insensitive"]}>
+  First non-`NULL` value seen in the group.
+</ParamField>
+
+<ParamField name="anyLast(x) / last_value(x)" type="same as x" post={["last_value: case-insensitive"]}>
+  Last non-`NULL` value seen in the group.
+</ParamField>
+
+<ParamField name="anyHeavy(x)" type="same as x">
+  Picks a frequent value using a heavy-hitters sketch.
+</ParamField>
+
+<ParamField name="argMin(arg, val)" type="same as arg">
+  Returns `arg` from a row where `val` is smallest.
+</ParamField>
+
+<ParamField name="argMax(arg, val)" type="same as arg">
+  Returns `arg` from a row where `val` is largest.
+</ParamField>
+
+<ParamField name="varPop(x) / varSamp(x)" type="Float64">
+  Population / sample variance.
+</ParamField>
+
+<ParamField name="stddevPop(x) / stddevSamp(x)" type="Float64">
+  Population / sample standard deviation.
+</ParamField>
+
+<ParamField name="covarPop(x, y) / covarSamp(x, y)" type="Float64">
+  Population / sample covariance.
+</ParamField>
+
+<ParamField name="corr(x, y)" type="Float64" post={["case-insensitive"]}>
+  Pearson correlation coefficient.
+</ParamField>
+
+<ParamField name="grouping(e1, ...)" type="UInt64" post={["case-insensitive"]}>
+  Bitmask (`0` = grouped, `1` = rolled up) for [`GROUPING SETS`](../query-syntax/grouping-sets.mdx).
+</ParamField>
 
 ## Collections and Strings
 
-| Function | Description |
-| --- | --- |
-| `groupArray([max_size])(x)` | Collects non-`NULL` values into an `Array`. |
-| `groupUniqArray([max_size])(x)` | Collects unique non-`NULL` values into an `Array`. |
-| `groupArrayLast(max_size)(x)` | Keeps up to the last `max_size` non-`NULL` values. |
-| `groupArraySample(max_size[, seed])(x)` | Reservoir sample of up to `max_size` values. |
-| `groupArraySorted(N)(x)` | Smallest `N` values sorted ascending. |
-| `groupArrayInsertAt([default[, size]])(x, pos)` | Places each `x` at 0-based index `pos`. |
-| `groupArrayIntersect(arr)` | Elements present in every array in the group. |
-| `groupConcat(x[, sep])`, `group_concat`, `string_agg` | Joins non-`NULL` values into a `String` (`group_concat` and `string_agg` are case-insensitive). |
-| `sumMapWithOverflow(keys, vals, ...)` | Sums parallel value arrays by key across rows. |
+<ParamField name="groupArray([max_size])(x)" type="Array(T)">
+  Collects non-`NULL` values into an `Array`.
+</ParamField>
+
+<ParamField name="groupUniqArray([max_size])(x)" type="Array(T)">
+  Collects unique non-`NULL` values into an `Array`.
+</ParamField>
+
+<ParamField name="groupArrayLast(max_size)(x)" type="Array(T)">
+  Keeps up to the last `max_size` non-`NULL` values.
+</ParamField>
+
+<ParamField name="groupArraySample(max_size[, seed])(x)" type="Array(T)">
+  Reservoir sample of up to `max_size` values.
+</ParamField>
+
+<ParamField name="groupArraySorted(N)(x)" type="Array(T)">
+  Smallest `N` values sorted ascending.
+</ParamField>
+
+<ParamField name="groupArrayInsertAt([default[, size]])(x, pos)" type="Array(T)">
+  Places each `x` at 0-based index `pos`.
+</ParamField>
+
+<ParamField name="groupArrayIntersect(arr)" type="Array(T)">
+  Elements present in every array in the group.
+</ParamField>
+
+<ParamField name="groupConcat(x[, sep]) / group_concat / string_agg" type="String" post={["group_concat, string_agg: case-insensitive"]}>
+  Joins non-`NULL` values into a `String`.
+</ParamField>
+
+<ParamField name="sumMapWithOverflow(keys, vals, ...)" type="Tuple(Array, Array, ...)">
+  Sums parallel value arrays by key across rows.
+</ParamField>
 
 ## Ordered-Set Aggregates (`WITHIN GROUP`)
 
 Any aggregate accepts `ORDER BY` inside its arguments or `WITHIN GROUP (ORDER BY ...)` (and `FILTER (WHERE ...)`). These functions require `WITHIN GROUP`:
 
-| Function | Description |
-| --- | --- |
-| `percentile_cont(p) WITHIN GROUP (ORDER BY x)` | *(case-insensitive)* Linearly interpolated percentile (`0.0 <= p <= 1.0`). |
-| `percentile_disc(p) WITHIN GROUP (ORDER BY x)` | *(case-insensitive)* Discrete percentile returning an actual input value. |
-| `mode() WITHIN GROUP (ORDER BY x)` | *(case-insensitive)* Most frequent non-`NULL` value. |
+<ParamField name="percentile_cont(p) WITHIN GROUP (ORDER BY x)" type="Float64" post={["case-insensitive"]}>
+  Linearly interpolated percentile (`0.0 <= p <= 1.0`).
+</ParamField>
+
+<ParamField name="percentile_disc(p) WITHIN GROUP (ORDER BY x)" type="same as x" post={["case-insensitive"]}>
+  Discrete percentile returning an actual input value.
+</ParamField>
+
+<ParamField name="mode() WITHIN GROUP (ORDER BY x)" type="same as x" post={["case-insensitive"]}>
+  Most frequent non-`NULL` value.
+</ParamField>
 
 ```sql
 SELECT
@@ -120,44 +198,105 @@ FROM numbers(1, 5);
 
 ## Quantiles, Distinct Counts, and Top-K
 
-| Function | Description |
-| --- | --- |
-| `uniq(x, ...)` | Fast approximate distinct count. |
-| `uniqExact(x, ...)` | Exact distinct count. |
-| `uniqCombined([p])(x, ...)`, `uniqCombined64([p])(x, ...)` | Hybrid HyperLogLog distinct count (`p` 12–20, default `17`). |
-| `uniqHLL12(x, ...)`, `uniqTheta(x, ...)` | 12-bit HyperLogLog / Theta Sketch distinct count. |
-| `uniqUpTo([N])(x, ...)` | Exact distinct count up to `N` (returns `N + 1` if exceeded). |
-| `topK([N[, load[, 'counts']]])(x)` | Top `N` (default `10`) most frequent values. |
-| `topKWeighted([N[, ...]])(x, weight)` | Weighted version of `topK`. |
-| `quantile([p])(x)`, `quantiles(p1, ...)(x)` | Approximate quantile(s) via reservoir sampling (alias `median`). |
-| `quantileExact([p])(x)`, `quantilesExact(p1, ...)(x)` | Exact quantile(s). |
-| `quantileExactWeighted([p])(x, w)` | Exact weighted quantile (`medianExactWeighted`, `quantilesExactWeighted`). |
-| `quantileTDigest([p])(x)` | Fast tail-accurate t-digest quantile (`medianTDigest`, `quantilesTDigest`, `*Weighted`). |
-| `quantileTiming([p])(x)` | Latency-tuned quantile (`medianTiming`, `quantilesTiming`, `*Weighted`). |
+<ParamField name="uniq(x, ...)" type="UInt64">
+  Fast approximate distinct count.
+</ParamField>
+
+<ParamField name="uniqExact(x, ...)" type="UInt64">
+  Exact distinct count.
+</ParamField>
+
+<ParamField name="uniqCombined([p])(x, ...) / uniqCombined64([p])(x, ...)" type="UInt64">
+  Hybrid HyperLogLog distinct count (`p` `12`–`20`, default `17`).
+</ParamField>
+
+<ParamField name="uniqHLL12(x, ...) / uniqTheta(x, ...)" type="UInt64">
+  12-bit HyperLogLog / Theta Sketch distinct count.
+</ParamField>
+
+<ParamField name="uniqUpTo([N])(x, ...)" type="UInt64">
+  Exact distinct count up to `N` (returns `N + 1` if exceeded).
+</ParamField>
+
+<ParamField name="topK([N[, load[, 'counts']]])(x)" type="Array">
+  Top `N` (default `10`) most frequent values.
+</ParamField>
+
+<ParamField name="topKWeighted([N[, ...]])(x, weight)" type="Array">
+  Weighted version of `topK`.
+</ParamField>
+
+<ParamField name="quantile([p])(x) / quantiles(p1, ...)(x)" type="Float64 | Array">
+  Approximate quantile(s) via reservoir sampling (alias `median`).
+</ParamField>
+
+<ParamField name="quantileDeterministic([p])(x, det) / quantilesDeterministic(p1, ...)(x, det) / medianDeterministic(x, det)" type="Float64 | Array">
+  Deterministic reservoir-sampled quantile(s) keyed by `det`.
+</ParamField>
+
+<ParamField name="quantileExact([p])(x) / quantilesExact(p1, ...)(x)" type="same as x | Array">
+  Exact quantile(s).
+</ParamField>
+
+<ParamField name="quantileExactWeighted([p])(x, w)" type="same as x | Array">
+  Exact weighted quantile (`medianExactWeighted`, `quantilesExactWeighted`).
+</ParamField>
+
+<ParamField name="quantileTDigest([p])(x)" type="Float32 | Float64 | Array">
+  Fast tail-accurate t-digest quantile (`medianTDigest`, `quantilesTDigest`, `quantileTDigestWeighted`, `quantilesTDigestWeighted`, `medianTDigestWeighted`).
+</ParamField>
+
+<ParamField name="quantileTiming([p])(x)" type="Float32 | Array">
+  Latency-tuned quantile (`medianTiming`, `quantilesTiming`, `quantileTimingWeighted`, `quantilesTimingWeighted`, `medianTimingWeighted`).
+</ParamField>
 
 ## Event and Funnel Analytics
 
 All event-analysis aggregates are case-insensitive:
 
-| Function | Description |
-| --- | --- |
-| `retention(c1, c2, ...)` | Cohort retention array (`Array(UInt8)`) over 1–32 boolean conditions. |
-| `window_funnel(window[, mode...])(ts, c1, ...)` | Longest sequential step chain completed within `window` units of `ts`. |
-| `sequence_match(pattern)(ts, c1, ...)` | Returns `1` if timestamp-ordered events match `pattern` (e.g. `'(?1).*(?2)'`). |
-| `sequence_count(pattern)(ts, c1, ...)` | Counts non-overlapping matches of `pattern`. |
-| `sequence_next_node(dir, base)(ts, ev[, c1, ...])` | Event immediately following a matching chain (`'forward'`/`'backward'`). |
+<ParamField name="retention(c1, c2, ...)" type="Array(UInt8)" post={["case-insensitive"]}>
+  Cohort retention array over 1–32 boolean conditions.
+</ParamField>
+
+<ParamField name="window_funnel(window[, mode...])(ts, c1, ...)" type="UInt8" post={["case-insensitive"]}>
+  Longest sequential step chain completed within `window` units of `ts`.
+</ParamField>
+
+<ParamField name="sequence_match(pattern)(ts, c1, ...)" type="UInt8" post={["case-insensitive"]}>
+  Returns `1` if timestamp-ordered events match `pattern` (for example, `'(?1).*(?2)'`).
+</ParamField>
+
+<ParamField name="sequence_count(pattern)(ts, c1, ...)" type="UInt64" post={["case-insensitive"]}>
+  Counts non-overlapping matches of `pattern`.
+</ParamField>
+
+<ParamField name="sequence_next_node(dir, base)(ts, ev[, c1, ...])" type="Nullable(T)" post={["case-insensitive"]}>
+  Event immediately following a matching chain (`'forward'` or `'backward'`).
+</ParamField>
 
 ## Combinators (`-If`, `-Distinct`, `-State`, `-Merge`)
 
 Append an exact-case suffix to modify how an aggregate runs:
 
-| Suffix | Example | Effect |
-| --- | --- | --- |
-| `-If` | `sumIf(x, cond)` | Only include rows where `cond` is true (same as [`FILTER (WHERE cond)`](../query-syntax/filter.mdx)). |
-| `-Distinct` | `sumDistinct(x)` | Deduplicate values before aggregating (same as `sum(DISTINCT x)`). |
-| `-State` | `sumState(x)` | Return the intermediate aggregate state for later merging. |
-| `-Merge` | `sumMerge(state)` | Combine intermediate states into the final result. |
-| `-MergeState` | `sumMergeState(state)` | Combine states and return a merged state. |
+<ParamField name="-If" type="combinator">
+  Only include rows where `cond` is true (example: `sumIf(x, cond)`; same as [`FILTER (WHERE cond)`](../query-syntax/filter.mdx)).
+</ParamField>
+
+<ParamField name="-Distinct" type="combinator">
+  Deduplicate values before aggregating (example: `sumDistinct(x)`; same as `sum(DISTINCT x)`).
+</ParamField>
+
+<ParamField name="-State" type="combinator">
+  Return the intermediate `AggregateFunction` state for later merging (example: `sumState(x)`).
+</ParamField>
+
+<ParamField name="-Merge" type="combinator">
+  Combine intermediate states into the final result (example: `sumMerge(state)`).
+</ParamField>
+
+<ParamField name="-MergeState" type="combinator">
+  Combine intermediate states and return a merged state (example: `sumMergeState(state)`).
+</ParamField>
 
 ```sql
 WITH partial AS (

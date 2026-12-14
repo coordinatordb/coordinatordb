@@ -46,7 +46,8 @@
           "pages": [
             "data/parquet/tips"
           ]
-        }
+        },
+        "data/other-formats"
       ]
     },
     {
@@ -59,25 +60,34 @@
           "page": "sql/statements/overview",
           "pages": [
             "sql/statements/change-table",
+            "sql/statements/create-database",
+            "sql/statements/create-dictionary",
             "sql/statements/create-function",
             "sql/statements/create-index",
+            "sql/statements/create-materialized-view",
             "sql/statements/create-procedure",
             "sql/statements/create-sequence",
             "sql/statements/create-table",
             "sql/statements/create-trigger",
             "sql/statements/create-view",
-            "sql/statements/create-materialized-view",
             "sql/statements/delete",
             "sql/statements/describe",
             "sql/statements/drop",
+            "sql/statements/exists",
+            "sql/statements/explain",
             "sql/statements/insert",
+            "sql/statements/kill-mutation",
             "sql/statements/merge",
+            "sql/statements/optimize",
             "sql/statements/pivot",
             "sql/statements/prepare",
+            "sql/statements/rename",
             "sql/statements/select",
             "sql/statements/set",
             "sql/statements/show",
+            "sql/statements/system",
             "sql/statements/transactions",
+            "sql/statements/truncate",
             "sql/statements/unpivot",
             "sql/statements/update",
             "sql/statements/use"
@@ -108,20 +118,27 @@
           "group": "Data Types",
           "page": "sql/data-types/overview",
           "pages": [
+            "sql/data-types/aggregate-function",
             "sql/data-types/array",
             "sql/data-types/boolean",
             "sql/data-types/date",
+            "sql/data-types/datetime",
+            "sql/data-types/dynamic",
             "sql/data-types/enum",
             "sql/data-types/geometry",
             "sql/data-types/interval",
+            "sql/data-types/ip-addresses",
+            "sql/data-types/low-cardinality",
             "sql/data-types/map",
+            "sql/data-types/nested",
             "sql/data-types/nulls",
             "sql/data-types/numeric",
-            "sql/data-types/tuple",
+            "sql/data-types/qbit",
             "sql/data-types/string",
             "sql/data-types/time",
-            "sql/data-types/datetime",
+            "sql/data-types/tuple",
             "sql/data-types/typecasting",
+            "sql/data-types/uuid",
             "sql/data-types/variant"
           ]
         },
@@ -134,12 +151,16 @@
             "sql/functions/bit",
             "sql/functions/date-and-time",
             "sql/functions/geospatial",
+            "sql/functions/hash-and-encoding",
             "sql/functions/lambda",
             "sql/functions/map",
             "sql/functions/numeric",
             "sql/functions/regular-expressions",
+            "sql/functions/search-and-vector",
             "sql/functions/string",
+            "sql/functions/table-functions",
             "sql/functions/tuple",
+            "sql/functions/type-conversion",
             "sql/functions/utility",
             "sql/functions/window-functions"
           ]
@@ -158,6 +179,8 @@
             "sql/expressions/subqueries"
           ]
         },
+        "sql/table-engines",
+        "sql/partitioning",
         "sql/meta/overview",
         "sql/constraints",
         "sql/indexes",
@@ -176,6 +199,7 @@
       "pages": [
         "clients/overview",
         "clients/connecting",
+        "clients/rust",
         {
           "group": "CLI",
           "page": "clients/cli/overview",
@@ -183,8 +207,7 @@
             "clients/cli/arguments",
             "clients/cli/console-commands",
             "clients/cli/output-formats",
-            "clients/cli/editing",
-            "clients/cli/autocomplete"
+            "clients/cli/editing"
           ]
         }
       ]
@@ -213,8 +236,16 @@
         },
         "operations/security/overview",
         "operations/limits",
-        "operations/storage/files",
-        "operations/logging"
+        {
+          "group": "Storage & Backups",
+          "page": "operations/storage/files",
+          "pages": [
+            "operations/storage/disks-and-policies",
+            "operations/storage/backup-and-restore"
+          ]
+        },
+        "operations/logging",
+        "operations/error-codes"
       ]
     },
     {
@@ -222,7 +253,19 @@
       "pages": [
         "server/overview",
         "server/setup",
+        "server/http-api",
+        "server/playground",
+        "server/protocol",
         "server/reverse-proxy"
+      ]
+    },
+    {
+      "group": "Cluster & High Availability",
+      "pages": [
+        "cluster/overview",
+        "cluster/replication",
+        "cluster/metastore",
+        "cluster/distributed-queries"
       ]
     },
     {

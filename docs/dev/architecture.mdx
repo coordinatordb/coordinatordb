@@ -1,6 +1,6 @@
 ---
 title: "Architecture"
-description: "Inside CoordinatorDB: single-binary server, columnar block execution, MergeColumns and Memory engines, and container storage."
+description: "Inside CoordinatorDB: single-binary standalone and clustered server, async runtime, columnar block execution, MergeColumns and Memory engines, Raft metastore, and container storage."
 language: en
 navigation:
   label: "Architecture"
@@ -8,7 +8,11 @@ navigation:
 
 # Architecture
 
-CoordinatorDB is a strongly typed columnar SQL database written in Rust and packaged into a single `coordinator-db` executable. One binary includes the standalone server (`serve`), interactive and batch CLI (`client`), browser Playground (`/play`), and offline backup/restore tools (`backup`, `restore`).
+CoordinatorDB is a strongly typed columnar SQL database written in Rust and packaged into a single `coordinator-db` executable. One binary includes the standalone or clustered server (`serve`), interactive and batch CLI (`client`), browser Playground (`/play`), embedded Raft metastore, and offline backup/restore tools (`backup`, `restore`).
+
+## Async Runtime and Worker Pool
+
+The server handles all TCP/TLS connections, HTTP and Playground requests, cluster traffic, replication streams, and Raft messages on one shared async I/O runtime (`<limits><io_threads>`), so idle client connections hold zero OS threads. SQL queries run on a separate bounded worker pool (`<limits><query_workers>`), with a dedicated internal lane for cluster and replication RPCs so peers never deadlock waiting on each other.
 
 ## Query Lifecycle
 
@@ -16,7 +20,7 @@ CoordinatorDB is a strongly typed columnar SQL database written in Rust and pack
 2. **Authentication & RBAC**: requests authenticate against `users.xml` and check per-table or system role privileges.
 3. **Parsing & Static Binding**: SQL is parsed into an AST and statically type-checked before execution starts. Incompatible types fail at bind time.
 4. **Planning & Pruning**: the planner pushes filters down to `MergeColumns` primary keys, <Tooltip headline="PREWHERE" tip="A MergeColumns optimization that evaluates selective filter columns first and reads the remaining columns only for matching granules.">`PREWHERE`</Tooltip>, data skipping indexes (`minmax`, `set`, `bloom_filter`, `full_text`, `vector_similarity`), and table projections.
-5. **Columnar Execution**: operators process typed <Tooltip headline="Column block" tip="A bounded batch of rows stored as typed column arrays so operators avoid row-by-row boxing.">column blocks</Tooltip> in parallel across `max_workers` threads. Every allocation is tracked against `max_query_memory` and `<limits><max_server_memory>`, with optional disk spilling for large `ORDER BY` and `GROUP BY` operations. In multi-node clusters, complex queries (N-way `JOIN`, CTEs, views, subqueries, two-phase aggregations, and multi-window pipelines) are sliced into deterministic multi-stage distributed DAG waves executed across shards over compressed columnar p2p exchanges (`PlanNode::ExchangeScan`) and streamed into an O(1)/O(K) coordinator gatherer.
+5. **Columnar Execution**: operators process typed <Tooltip headline="Column block" tip="A bounded batch of rows stored as typed column arrays so operators avoid row-by-row boxing.">column blocks</Tooltip> in parallel across `max_workers` threads. Every allocation is tracked against `max_query_memory` and `<limits><max_server_memory>`, with optional disk spilling for large `ORDER BY` and `GROUP BY` operations. In multi-node clusters, complex queries (joins, CTEs, views, subqueries, aggregations, and window pipelines) split into parallel shard stages linked by compressed columnar exchanges and stream back to the client without buffering full results.
 
 ## Storage Engines
 
@@ -35,8 +39,17 @@ Each SQL database is stored inside compact container files managed by `Container
 
 Every statement (or explicit `BEGIN ... COMMIT` transaction) pins a consistent MVCC snapshot so readers never block writers and writers never block readers.
 
+## Clustering, Replication, and Raft Consensus
+
+When `<cluster>` is configured, CoordinatorDB runs three layers over the same native TCP/TLS port:
+
+- **Sharding & distributed queries (`coordinator-cluster`)**: routes `INSERT` batches by free disk space, runs multi-stage queries across shards with compressed columnar exchanges, and coordinates multi-shard transactions using two-phase commit (with zero-Raft fast paths for single-shard and read-only transactions).
+- **Replication (`coordinator-replication`)**: streams checksummed storage changes (`<data_dir>/replication/`) from each primary to its replicas, with automatic snapshot catch-up, epoch fencing, and `async` or `semi_sync` durability.
+- **Built-in Raft metastore (`coordinator-metastore`)**: stores a checksummed Raft log and compressed snapshots in `<data_dir>/metastore/` to keep schemas in sync across every node, manage dynamic membership, trigger automatic failover, and persist multi-shard transaction decisions.
+
 ## See Also
 
 - [Files on Disk](../operations/storage/files.mdx)
 - [Concurrency](../operations/configuration/concurrency.mdx)
+- [Cluster Overview](../cluster/overview.mdx)
 - [Server Overview](../server/overview.mdx)

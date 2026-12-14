@@ -1,0 +1,75 @@
+---
+title: "Search and Vector Functions"
+description: "Compute exact vector distances, QBit transposed approximate distances, BM25 full-text scores, and Reciprocal Rank Fusion."
+language: en
+navigation:
+  label: "Search & Vector"
+---
+
+# Search and Vector Functions
+
+Functions for nearest-neighbor vector search (exact arrays, HNSW `vector_similarity` indexes, and `QBit` columns), BM25 full-text relevance ranking, and hybrid search fusion.
+
+## Examples
+
+```sql
+SELECT
+    l2_distance([0.0, 0.0], [3.0, 4.0]) AS l2,
+    cosine_distance([1.0, 0.0], [1.0, 0.0]) AS cos,
+    dot_product([1.0, 2.0], [3.0, 4.0]) AS dot;
+```
+
+```sql
+SELECT id, bm25(body, 'vector search') AS score
+FROM articles
+ORDER BY score DESC
+LIMIT 10;
+```
+
+## Exact Vector Distance Functions
+
+Accept equal-length numeric `Array(T)` or `Tuple(...)` operands (when a `vector_similarity` HNSW index matches the column and metric in `ORDER BY ... ASC LIMIT k`, the planner accelerates the query automatically):
+
+<ParamField name="l2_distance(a, b)" type="Float64">
+  Euclidean (L2) distance between equal-length vectors `a` and `b`.
+</ParamField>
+
+<ParamField name="cosine_distance(a, b)" type="Float64">
+  Cosine distance `1 - cos(a, b)` between equal-length vectors `a` and `b`.
+</ParamField>
+
+<ParamField name="dot_product(a, b)" type="Float64">
+  Inner (dot) product `sum(a_i * b_i)` of equal-length vectors `a` and `b`.
+</ParamField>
+
+## `QBit` Transposed Vector Distance Functions
+
+Operate directly on [`QBit(element_type, dimension[, stride])`](../data-types/qbit.mdx) columns by reading only the top `precision` bit planes of each element:
+
+<ParamField name="l2_distance_transposed(qbit_col, ref_vec, precision[, used_dims])" type="Float64">
+  Bit-plane approximate L2 distance on a `QBit` column.
+</ParamField>
+
+<ParamField name="cosine_distance_transposed(qbit_col, ref_vec, precision[, used_dims])" type="Float64">
+  Bit-plane approximate cosine distance on a `QBit` column.
+</ParamField>
+
+<ParamField name="dot_product_transposed(qbit_col, ref_vec, precision[, used_dims])" type="Float64">
+  Bit-plane approximate dot product on a `QBit` column.
+</ParamField>
+
+## Full-Text Search and Hybrid Rank Fusion
+
+<ParamField name="bm25(column, query)" type="Float64">
+  BM25 relevance score over a `String` column with a `full_text` index. Recognized by the planner in `ORDER BY bm25(...) DESC LIMIT N`.
+</ParamField>
+
+<ParamField name="rrf_score(rank[, rank_constant])" type="Float64" default={60}>
+  Reciprocal Rank Fusion contribution `1.0 / (rank_constant + rank)` (`rank_constant` defaults to `60`). Combine independent full-text and vector CTE branches via `UNION ALL` and `sum(rrf_score(...))`.
+</ParamField>
+
+## See Also
+
+- [Indexes (Full-Text, Vector, and Hybrid Search)](../indexes.mdx)
+- [QBit Data Type](../data-types/qbit.mdx)
+- [Configuration Overview](../../operations/configuration/overview.mdx) (for HNSW search settings)

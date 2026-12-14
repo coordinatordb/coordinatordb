@@ -1,0 +1,63 @@
+---
+title: "AggregateFunction and SimpleAggregateFunction"
+description: "Store partial aggregate states in table columns so rollups and materialized views can combine results incrementally."
+language: en
+navigation:
+  label: "AggregateFunction"
+---
+
+# AggregateFunction and SimpleAggregateFunction
+
+When you pre-aggregate data in a summary table or [materialized view](../statements/create-materialized-view.mdx), some metrics — like averages (`avg`) or distinct counts (`uniq`) — cannot be combined from plain final numbers. CoordinatorDB lets you store the intermediate state directly in a column and merge those states later.
+
+## `AggregateFunction(func[(params)], ArgType1, ...)`
+
+Stores the binary state created by a `-State` aggregate (such as `avgState`, `uniqState`, `quantileState(0.95)`, or `window_funnelState(3600)`) and combines states at query time with `-Merge`:
+
+```sql
+CREATE TABLE daily_metrics (
+    day Date,
+    avg_latency AggregateFunction(avg, Float64),
+    unique_users AggregateFunction(uniq, UInt64)
+) ORDER BY day;
+
+INSERT INTO daily_metrics
+SELECT
+    to_date(ts) AS day,
+    avgState(latency_ms),
+    uniqState(user_id)
+FROM raw_requests
+GROUP BY day;
+
+-- Combine partial states into final numbers
+SELECT
+    day,
+    avgMerge(avg_latency) AS avg_ms,
+    uniqMerge(unique_users) AS users
+FROM daily_metrics
+GROUP BY day
+ORDER BY day;
+```
+
+## `SimpleAggregateFunction(func, ArgType)`
+
+For simple aggregates like `sum`, `min`, `max`, `any`, or `anyLast`, you do not need a binary state — `SimpleAggregateFunction` stores the plain value directly:
+
+```sql
+CREATE TABLE hourly_peaks (
+    hour DateTime,
+    peak_cpu SimpleAggregateFunction(max, Float64)
+) ORDER BY hour;
+```
+
+## Notes
+
+- Default values: empty ("no rows yet") state for `AggregateFunction`, and `ArgType`'s normal default for `SimpleAggregateFunction`.
+- Neither type can be used in `PRIMARY KEY`, `UNIQUE`, or skipping index keys.
+- You can inspect a stored `AggregateFunction` state as hex with `hex_encode(col)`.
+
+## See Also
+
+- [Aggregate Functions and Combinators](../functions/aggregates.mdx)
+- [CREATE MATERIALIZED VIEW](../statements/create-materialized-view.mdx)
+- [Data Types Overview](./overview.mdx)

@@ -59,53 +59,127 @@ SELECT
 
 ## Inspection and Case
 
-Functions below are case-sensitive unless marked *(case-insensitive)*.
+Functions below are case-sensitive unless marked `case-insensitive`.
 
-| Function | Description | Example | Result |
-| --- | --- | --- | --- |
-| `length(s)` | *(case-insensitive)* Byte length of `s`. | `length('café')` | `5` |
-| `length_utf8(s)` | Number of Unicode characters in `s`. | `length_utf8('café')` | `4` |
-| `is_empty(s)`, `is_not_empty(s)` | Returns `1` if `s` is empty / non-empty, else `0`. | `is_empty('')` | `1` |
-| `lower(s)`, `upper(s)` | *(case-insensitive)* ASCII lowercase / uppercase. | `upper('abc')` | `'ABC'` |
-| `lower_utf8(s)`, `upper_utf8(s)` | Full Unicode lowercase / uppercase. | `lower_utf8('CAFÉ')` | `'café'` |
+<ParamField name="length(s)" type="UInt64" post={["case-insensitive"]}>
+  Byte length of `s`. Example: `length('café')` → `5`.
+</ParamField>
+
+<ParamField name="length_utf8(s)" type="UInt64">
+  Number of Unicode characters in `s`. Example: `length_utf8('café')` → `4`.
+</ParamField>
+
+<ParamField name="is_empty(s) / is_not_empty(s)" type="UInt8">
+  Returns `1` if `s` is empty / non-empty, else `0`. Example: `is_empty('')` → `1`.
+</ParamField>
+
+<ParamField name="lower(s) / upper(s)" type="String" post={["case-insensitive"]}>
+  ASCII lowercase / uppercase. Example: `upper('abc')` → `'ABC'`.
+</ParamField>
+
+<ParamField name="lower_utf8(s) / upper_utf8(s)" type="String">
+  Full Unicode lowercase / uppercase. Example: `lower_utf8('CAFÉ')` → `'café'`.
+</ParamField>
 
 ## Concatenation and Formatting
 
-| Function | Description | Example | Result |
-| --- | --- | --- | --- |
-| `concat(s1, s2, ...)` | *(case-insensitive)* Joins strings (same as `s1 \|\| s2`). | `concat('a', 'b')` | `'ab'` |
-| `concat_with_separator(sep, s1, ...)` | *(case-insensitive)* Joins strings with `sep`. | `concat_with_separator('-', 'a', 'b')` | `'a-b'` |
-| `repeat(s, n)` | *(case-insensitive)* Repeats `s` `n` times. | `repeat('ab', 3)` | `'ababab'` |
-| `format_string(pat, a0, ...)` | Fills `{}` or `{0}`, `{1}` placeholders. | `format_string('hi {}', 'Ada')` | `'hi Ada'` |
-| `printf(fmt, a1, ...)` | C-style `%s`, `%d`, `%f` formatting. | `printf('%04d', 7)` | `'0007'` |
+<ParamField name="concat(s1, s2, ...)" type="String" post={["case-insensitive"]}>
+  Joins strings (same as `s1 || s2`). Example: `concat('a', 'b')` → `'ab'`.
+</ParamField>
+
+<ParamField name="concat_with_separator(sep, s1, ...)" type="String" post={["case-insensitive"]}>
+  Joins strings with `sep`. Example: `concat_with_separator('-', 'a', 'b')` → `'a-b'`.
+</ParamField>
+
+<ParamField name="repeat(s, n)" type="String" post={["case-insensitive"]}>
+  Repeats `s` `n` times. Example: `repeat('ab', 3)` → `'ababab'`.
+</ParamField>
+
+<ParamField name="format_string(pat, a0, ...)" type="String">
+  Fills `{}` or `{0}`, `{1}` placeholders. Example: `format_string('hi {}', 'Ada')` → `'hi Ada'`.
+</ParamField>
+
+<ParamField name="printf(fmt, a1, ...)" type="String">
+  C-style `%s`, `%d`, `%f` formatting. Example: `printf('%04d', 7)` → `'0007'`.
+</ParamField>
+
+<ParamField name="char(b1, b2, ...)" type="String" post={["case-insensitive"]}>
+  Builds a `String` from byte code points (`0`–`255`). Example: `char(65, 66, 67)` → `'ABC'`.
+</ParamField>
+
+<ParamField name="string_before_zero_byte(s)" type="String">
+  Returns the prefix of `s` before the first NUL (`\0`) byte. Example: `string_before_zero_byte(char(65, 0, 66))` → `'A'`.
+</ParamField>
 
 ## Slicing, Padding, Trimming, and Reversing
 
-| Function | Description | Example | Result |
-| --- | --- | --- | --- |
-| `substring(s, offset[, len])` | *(case-insensitive)* 1-based byte slice (negative counts from end). | `substring('hello', 2, 3)` | `'ell'` |
-| `left(s, n)`, `right(s, n)` | *(case-insensitive)* First or last `n` bytes. | `left('hello', 2)` | `'he'` |
-| `left_pad(s, len[, pad])`, `right_pad` | Pads (or truncates) to `len` bytes. | `left_pad('7', 3, '0')` | `'007'` |
-| `trim(s[, chars])`, `trim_left`, `trim_right` | Strips ASCII spaces `' '` (or bytes in `chars`). | `trim('  hi  ')` | `'hi'` |
-| `reverse(s)`, `reverse_utf8(s)` | Reverses bytes (`reverse` is case-insensitive) or UTF-8 characters. | `reverse('abc')` | `'cba'` |
+<ParamField name="substring(s, offset[, len])" type="String" post={["case-insensitive"]}>
+  1-based byte slice (negative offsets count from the end). Example: `substring('hello', 2, 3)` → `'ell'`.
+</ParamField>
+
+<ParamField name="left(s, n) / right(s, n)" type="String" post={["case-insensitive"]}>
+  First or last `n` bytes. Example: `left('hello', 2)` → `'he'`.
+</ParamField>
+
+<ParamField name="left_pad(s, len[, pad]) / right_pad(s, len[, pad])" type="String">
+  Pads (or truncates) to `len` bytes. Example: `left_pad('7', 3, '0')` → `'007'`.
+</ParamField>
+
+<ParamField name="trim(s[, chars]) / trim_left / trim_right" type="String">
+  Strips ASCII spaces `' '` (or bytes in `chars`). Example: `trim('  hi  ')` → `'hi'`.
+</ParamField>
+
+<ParamField name="reverse(s) / reverse_utf8(s)" type="String" post={["reverse: case-insensitive"]}>
+  Reverses bytes or UTF-8 characters. Example: `reverse('abc')` → `'cba'`.
+</ParamField>
 
 ## Searching, Replacing, Splitting, and Base64
 
-| Function | Description | Example | Result |
-| --- | --- | --- | --- |
-| `position(s, needle[, start])` | *(case-insensitive)* 1-based byte position, or `0` if not found. | `position('hello', 'll')` | `3` |
-| `position_case_insensitive(...)`, `instr(s, needle)` | Case-insensitive ASCII search (`instr` is case-insensitive). | `instr('Hello', 'EL')` | `2` |
-| `position_utf8(s, needle[, start])` | 1-based Unicode character position. | `position_utf8('café!', '!')` | `5` |
-| `starts_with(s, pre)`, `ends_with(s, suf)` | Returns `1` if `s` starts / ends with substring. | `starts_with('hello', 'he')` | `1` |
-| `replace_all(s, old, new)` | *(case-insensitive)* Replaces every occurrence of `old` with `new`. | `replace_all('a-b-c', '-', '_')` | `'a_b_c'` |
-| `split_by_char(sep, s[, max])` | Splits on a single character into `Array(String)`. | `split_by_char(',', 'a,b')` | `['a','b']` |
-| `split_by_string(sep, s[, max])` | Splits on a multi-character separator. | `split_by_string('::', 'a::b')` | `['a','b']` |
-| `split_by_whitespace(s[, max])` | Splits on runs of whitespace. | `split_by_whitespace('a  b')` | `['a','b']` |
-| `split_by_regex(pat, s[, max])` | Splits on a constant regular expression. | `split_by_regex(',\s*', 'a, b')` | `['a','b']` |
-| `array_join_to_string(arr[, sep])` | Joins array elements into a string. | `array_join_to_string(['a', 'b'], ',')` | `'a,b'` |
-| `base64_encode(s)`, `base64_decode(s)` | RFC 4648 Base64 encode / decode (also `base64_decode_or_empty`). | `base64_encode('hi')` | `'aGk='` |
+<ParamField name="position(s, needle[, start])" type="UInt64" post={["case-insensitive"]}>
+  1-based byte position, or `0` if not found. Example: `position('hello', 'll')` → `3`.
+</ParamField>
+
+<ParamField name="position_case_insensitive(...) / instr(s, needle)" type="UInt64" post={["instr: case-insensitive"]}>
+  Case-insensitive ASCII search. Example: `instr('Hello', 'EL')` → `2`.
+</ParamField>
+
+<ParamField name="position_utf8(s, needle[, start])" type="UInt64">
+  1-based Unicode character position. Example: `position_utf8('café!', '!')` → `5`.
+</ParamField>
+
+<ParamField name="starts_with(s, pre) / ends_with(s, suf)" type="UInt8">
+  Returns `1` if `s` starts / ends with the substring. Example: `starts_with('hello', 'he')` → `1`.
+</ParamField>
+
+<ParamField name="replace_all(s, old, new)" type="String" post={["case-insensitive"]}>
+  Replaces every occurrence of `old` with `new`. Example: `replace_all('a-b-c', '-', '_')` → `'a_b_c'`.
+</ParamField>
+
+<ParamField name="split_by_char(sep, s[, max])" type="Array(String)">
+  Splits on a single character. Example: `split_by_char(',', 'a,b')` → `['a','b']`.
+</ParamField>
+
+<ParamField name="split_by_string(sep, s[, max])" type="Array(String)">
+  Splits on a multi-character separator. Example: `split_by_string('::', 'a::b')` → `['a','b']`.
+</ParamField>
+
+<ParamField name="split_by_whitespace(s[, max])" type="Array(String)">
+  Splits on runs of whitespace. Example: `split_by_whitespace('a  b')` → `['a','b']`.
+</ParamField>
+
+<ParamField name="split_by_regex(pat, s[, max])" type="Array(String)">
+  Splits on a constant regular expression. Example: `split_by_regex(',\s*', 'a, b')` → `['a','b']`.
+</ParamField>
+
+<ParamField name="array_join_to_string(arr[, sep])" type="String">
+  Joins array elements into a string. Example: `array_join_to_string(['a', 'b'], ',')` → `'a,b'`.
+</ParamField>
+
+<ParamField name="base64_encode(s) / base64_decode(s)" type="String">
+  RFC 4648 Base64 encode / decode (also `base64_decode_or_empty`). Example: `base64_encode('hi')` → `'aGk='`.
+</ParamField>
 
 ## Notes
 
 - By default, `trim`, `trim_left`, and `trim_right` strip only ASCII space (`' '`), not tabs or newlines. Pass an explicit character list like `trim(s, ' \t\n')` when needed.
-- For regex matching and extraction, see [Regular Expression Functions](./regular-expressions.mdx).
+- For regex matching and extraction, see [Regular Expression Functions](./regular-expressions.mdx). For `hex_encode`, `hex_decode`, and hashes, see [Hash, Encoding, and UUID Functions](./hash-and-encoding.mdx).

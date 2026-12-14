@@ -59,21 +59,57 @@ SELECT
 
 All map functions are case-sensitive.
 
-| Function | Description | Example | Result |
-| --- | --- | --- | --- |
-| `map(k1, v1, ...)` | Creates a map from alternating key/value pairs. | `map('a', 1, 'b', 2)` | `{'a':1,'b':2}` |
-| `map_from_arrays(keys, vals)` | Creates a map from equal-length key and value arrays. | `map_from_arrays(['a'], [1])` | `{'a':1}` |
-| `map_from_string(s[, kv[, pair[, q]]])` | Parses `k:v` pairs from text (defaults: `kv=':'`, `pair=' ,;'`). | `map_from_string('a:1,b:2')` | `{'a':'1','b':'2'}` |
-| `map_keys(m)` | Array of all keys in stored order. | `map_keys(map('a', 1))` | `['a']` |
-| `map_values(m)` | Array of all values in stored order. | `map_values(map('a', 1))` | `[1]` |
-| `map_contains_key(m, k)` | Returns `1` if key `k` exists, else `0`. | `map_contains_key(map('a', 1), 'a')` | `1` |
-| `map_filter(fn, m)` | Keeps entries where `(k, v) -> cond` is true. | `map_filter((k, v) -> v > 1, map('a', 1, 'b', 2))` | `{'b':2}` |
-| `map_filter_keys_like(m, pat)` | Keeps string keys matching SQL `LIKE` pattern `pat`. | `map_filter_keys_like(map('ab', 1, 'cd', 2), 'a%')` | `{'ab':1}` |
-| `map_apply(fn, m)` | Transforms entries via `(k, v) -> (k2, v2)`. | `map_apply((k, v) -> (upper(k), v), map('a', 1))` | `{'A':1}` |
-| `map_concat(m1, m2, ...)` | Appends entries from multiple maps (keeps duplicate keys). | `map_concat(map('a', 1), map('b', 2))` | `{'a':1,'b':2}` |
-| `map_update(m1, m2)` | Replaces matching keys in `m1` with `m2` and appends new ones. | `map_update(map('a', 1), map('a', 9))` | `{'a':9}` |
-| `map_add(m1, m2, ...)` | Sums numeric values for matching keys (returns sorted keys). | `map_add(map('a', 1), map('a', 2))` | `{'a':3}` |
-| `map_subtract(m1, m2, ...)` | Subtracts numeric values for matching keys (returns sorted keys). | `map_subtract(map('a', 5), map('a', 2))` | `{'a':3}` |
+<ParamField name="map(k1, v1, ...)" type="Map(K, V)">
+  Creates a map from alternating key/value pairs. Example: `map('a', 1, 'b', 2)` → `{'a':1,'b':2}`.
+</ParamField>
+
+<ParamField name="map_from_arrays(keys, vals)" type="Map(K, V)">
+  Creates a map from equal-length key and value arrays. Example: `map_from_arrays(['a'], [1])` → `{'a':1}`.
+</ParamField>
+
+<ParamField name="map_from_string(s[, kv[, pair[, q]]])" type="Map(String, String)">
+  Parses `k:v` pairs from text (defaults: `kv=':'`, `pair=' ,;'`). Example: `map_from_string('a:1,b:2')` → `{'a':'1','b':'2'}`.
+</ParamField>
+
+<ParamField name="map_keys(m)" type="Array(K)">
+  Array of all keys in stored order. Example: `map_keys(map('a', 1))` → `['a']`.
+</ParamField>
+
+<ParamField name="map_values(m)" type="Array(V)">
+  Array of all values in stored order. Example: `map_values(map('a', 1))` → `[1]`.
+</ParamField>
+
+<ParamField name="map_contains_key(m, k)" type="UInt8">
+  Returns `1` if key `k` exists, else `0`. Example: `map_contains_key(map('a', 1), 'a')` → `1`.
+</ParamField>
+
+<ParamField name="map_filter(fn, m)" type="Map(K, V)">
+  Keeps entries where `(k, v) -> cond` is true. Example: `map_filter((k, v) -> v > 1, map('a', 1, 'b', 2))` → `{'b':2}`.
+</ParamField>
+
+<ParamField name="map_filter_keys_like(m, pat)" type="Map(String, V)">
+  Keeps string keys matching SQL `LIKE` pattern `pat`. Example: `map_filter_keys_like(map('ab', 1, 'cd', 2), 'a%')` → `{'ab':1}`.
+</ParamField>
+
+<ParamField name="map_apply(fn, m)" type="Map(K2, V2)">
+  Transforms entries via `(k, v) -> (k2, v2)`. Example: `map_apply((k, v) -> (upper(k), v), map('a', 1))` → `{'A':1}`.
+</ParamField>
+
+<ParamField name="map_concat(m1, m2, ...)" type="Map(K, V)">
+  Appends entries from multiple maps (keeps duplicate keys). Example: `map_concat(map('a', 1), map('b', 2))` → `{'a':1,'b':2}`.
+</ParamField>
+
+<ParamField name="map_update(m1, m2)" type="Map(K, V)">
+  Replaces matching keys in `m1` with `m2` and appends new ones. Example: `map_update(map('a', 1), map('a', 9))` → `{'a':9}`.
+</ParamField>
+
+<ParamField name="map_add(m1, m2, ...)" type="Map(K, V)">
+  Sums numeric values for matching keys (returns sorted keys). Example: `map_add(map('a', 1), map('a', 2))` → `{'a':3}`.
+</ParamField>
+
+<ParamField name="map_subtract(m1, m2, ...)" type="Map(K, V)">
+  Subtracts numeric values for matching keys (returns sorted keys). Example: `map_subtract(map('a', 5), map('a', 2))` → `{'a':3}`.
+</ParamField>
 
 ## Notes
 

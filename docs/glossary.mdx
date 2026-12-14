@@ -1,91 +1,324 @@
 ---
 title: "Glossary"
-description: "Plain-language definitions of core CoordinatorDB terms for storage, indexing, execution, and operations."
+description: "Glossary of terminology used in the CoordinatorDB documentation."
 language: en
 navigation:
   label: "Glossary"
+related:
+  - ./dev/architecture.mdx
+  - ./sql/table-engines.mdx
+  - ./sql/indexes.mdx
+  - ./sql/statements/overview.mdx
 ---
 
 # Glossary
 
-Plain-language definitions for common terms used across the CoordinatorDB documentation.
+| [0-9](#0-9) | [A](#a) | [B](#b) | [C](#c) | [D](#d) | [E](#e) | [F](#f) | [G](#g) | [H](#h) | [I](#i) | [J](#j) | [K](#k) | [L](#l) | [M](#m) | [N](#n) | [O](#o) | [P](#p) | [Q](#q) | [R](#r) | [S](#s) | [T](#t) | [U](#u) | [V](#v) | [W](#w) | [X-Z](#x-z) |
 
-## Interfaces and Layout
+## 0-9
 
-<AccordionGroup>
-  <Accordion title="Connection string">
-    A `coordinatordb://user:password@host:port/database` URI used by native clients to connect to a server, with optional `?tls=true&tls_ca=PATH`.
-  </Accordion>
+**2PC (Two-Phase Commit)**: Presumed-Abort atomic commit protocol used for multi-shard distributed transactions, backed by the embedded Raft metastore (`dtx_decisions`). Read-only transactions (0PC) and single-shard writes (1PC) bypass Raft automatically. [More info](./sql/statements/transactions.mdx)
 
-  <Accordion title="Database">
-    A named group of tables, views, sequences, and dictionaries selected with `USE` or in the connection string.
-  </Accordion>
+## A
 
-  <Accordion title="Data directory">
-    The folder (`--path` or `<storage><data_dir>`) holding per-database `<db>-head.cdb` metadata files, `<db>-data-N.cdb` data segments, and `user_files/`. Only one server process can open a data directory at a time.
-  </Accordion>
+**AggregateFunction**: Wrapper data type (`AggregateFunction(agg, T...)`) that stores serialized intermediate aggregate states in table columns so rollups and materialized views can combine partial results with `-State` and `-Merge` combinators. [More info](./sql/data-types/aggregate-function.mdx)
 
-  <Accordion title="Playground">
-    The built-in browser SQL console served at `http://127.0.0.1:24702/play`.
-  </Accordion>
-</AccordionGroup>
+**ALIAS column**: Virtual generated column (`col Type ALIAS expr`) evaluated on read without taking disk space. [More info](./sql/statements/create-table.mdx)
 
-## Storage and Indexing
+**Anonymous block (`DO`)**: One-off procedural SQL block (`DO $$ BEGIN ... END $$`) executed immediately without storing a named procedure in the catalog. [More info](./sql/statements/create-procedure.mdx)
 
-<AccordionGroup>
-  <Accordion title="MergeColumns">
-    CoordinatorDB's default persistent table engine. Stores rows in compressed, sorted immutable column parts and merges small parts in the background.
-  </Accordion>
+**Anonymous mode**: Default server authentication mode when `users.xml` is absent or empty, allowing the `default` user with an empty password full access. [More info](./operations/security/overview.mdx)
 
-  <Accordion title="Memory">
-    In-RAM table engine with optional durable snapshots. Supports `UNIQUE` and `FOREIGN KEY` constraints and backs `TEMPORARY` tables.
-  </Accordion>
+**ARRAY JOIN**: `FROM` clause operator (`[LEFT] ARRAY JOIN`) that expands one or more `Array` columns into rows synchronously, preserving empty or `NULL` arrays when `LEFT` is specified. [More info](./sql/query-syntax/from.mdx)
 
-  <Accordion title="Data part">
-    An immutable sorted set of column files created by an `INSERT` (or background merge) in a `MergeColumns` table.
-  </Accordion>
+**ASOF JOIN**: Inexact join (`ASOF [LEFT] JOIN`) that matches each left row with at most one nearest right row along an ordered key (`>=`, `>`, `<=`, `<`), optionally partitioned by equality keys. [More info](./sql/query-syntax/from.mdx)
 
-  <Accordion title="Granule">
-    The smallest block of consecutive rows in a `MergeColumns` part that a query can read or skip via the primary key index (default `8,192` rows, set by `index_step`).
-  </Accordion>
+**Audit log**: Optional JSON Lines security log recording authentication events, authorization denials, DDL changes, and administrative commands. [More info](./operations/logging.mdx)
 
-  <Accordion title="Data skipping index">
-    An auxiliary index (`minmax`, `set`, `bloom_filter`, `full_text`, or `vector_similarity`) that summarizes groups of granules so queries skip blocks that cannot match a filter.
-  </Accordion>
+## B
 
-  <Accordion title="Projection">
-    An extra physical layout stored inside each `MergeColumns` part — either sorted by another `ORDER BY` key or pre-aggregated for a `GROUP BY` — chosen automatically by the planner.
-  </Accordion>
+**Bind parameter**: Typed query placeholder (`?`, `$1`, `:name`, `@name`, or `{name:Type}`) bound directly into a typed constant literal by the planner without string interpolation, preserving constant folding, primary-key pruning, and SQL injection safety. [More info](./sql/query-syntax/parameters.mdx)
 
-  <Accordion title="REALIZED column">
-    A generated column (`col Type REALIZED expr`) computed at `INSERT` time and stored on disk so it can be used in `ORDER BY` and indexes.
-  </Accordion>
+**Block cache**: Persistent 16-sharded local NVMe/SSD LRU cache (`<disk><cache>`) in front of AWS S3 or Cloudflare R2 object disks, storing aligned blocks (default `1 MiB`) with single-flight miss deduplication, HTTP Range GET coalescing, optional `write_through`, and CRC32C self-healing. [More info](./operations/storage/disks-and-policies.mdx)
 
-  <Accordion title="ALIAS column">
-    A virtual generated column (`col Type ALIAS expr`) computed on read without taking disk space.
-  </Accordion>
+**Bloom filter index**: Compact `MergeColumns` data skipping index (`TYPE bloom_filter`) that skips granule blocks guaranteed not to contain a searched high-cardinality value in `=` or `IN` filters. [More info](./sql/indexes.mdx)
 
-  <Accordion title="TTL (Time-To-Live)">
-    Automatic rules on a table or column that delete expired rows, roll up old data, recompress parts, or move parts between disks.
-  </Accordion>
-</AccordionGroup>
+**BM25**: Full-text relevance ranking function (`bm25(column, query)`) backed by a `full_text` index on a `MergeColumns` `String` column, with tunable `k1` (default `1.2`) and `b` (default `0.75`) parameters. [More info](./sql/functions/search-and-vector.mdx)
 
-## Query Execution and Memory
+## C
 
-<AccordionGroup>
-  <Accordion title="Column block">
-    A batch of rows stored as typed column arrays and passed between query operators without boxing individual rows.
-  </Accordion>
+**CHANGE TABLE**: CoordinatorDB's DDL statement for modifying existing tables — adding, renaming, modifying, or dropping columns, constraints, indexes, projections, TTL rules, triggers, partitions, and table settings. [More info](./sql/statements/change-table.mdx)
 
-  <Accordion title="Snapshot">
-    A consistent point-in-time view of the catalog and table parts pinned at the start of a statement or transaction so readers and writers never block each other.
-  </Accordion>
+**CHECK constraint**: Row-level boolean expression constraint (`CHECK (expr)`) enforced on `INSERT`, `UPDATE`, `ON CONFLICT`, `REPLACE INTO`, and `MERGE INTO`. [More info](./sql/constraints.mdx)
 
-  <Accordion title="Disk spilling">
-    Writing temporary `ORDER BY` sort runs or `GROUP BY` hash partitions to `$TMPDIR` when a query exceeds `max_sort_memory` or `max_group_by_memory`.
-  </Accordion>
+**Cloudflare R2 disk**: Remote object storage disk (`<type>r2</type>`) that automatically builds the canonical R2 endpoint from `<account_id>` and `<jurisdiction>`, sets `region = "auto"`, and stores immutable `MergeColumns` parts as write-once blobs with optional local block caching. [More info](./operations/storage/disks-and-policies.mdx)
 
-  <Accordion title="RBAC">
-    Role-Based Access Control configured in `users.xml`, granting table and system privileges to named roles assigned to users.
-  </Accordion>
-</AccordionGroup>
+**Collation (`COLLATE`)**: Unicode ICU locale rule declared on a column or expression (`COLLATE 'locale'`) that controls locale-aware comparisons, `ORDER BY`, `GROUP BY`, `DISTINCT`, joins, windows, and set operations. [More info](./sql/expressions/collations.mdx)
+
+**Column block**: Batch of rows stored as typed columnar arrays (`BlockCursor`) and passed between query execution operators without boxing individual rows. [More info](./dev/architecture.mdx)
+
+**Column compression codec (`CODEC`)**: Optional per-column transform (`Delta`, `DoubleDelta`, `Gorilla`, `T64`) and block compressor (`LZ4`, `ZSTD`, `NONE`) attached to fixed-width `MergeColumns` columns to reduce disk usage. [More info](./sql/table-engines.mdx)
+
+**Combinator**: Suffix appended to an aggregate function (`-If`, `-State`, `-Merge`, `-Array`, `-Distinct`, `-ForEach`) that changes how input rows are filtered, serialized, or merged. [More info](./sql/functions/aggregates.mdx)
+
+**Common Table Expression (CTE)**: Named temporary query step declared in a `WITH` or `WITH RECURSIVE` clause and referenced inside the main query. [More info](./sql/query-syntax/with.mdx)
+
+**Connection string**: A `coordinatordb://user:password@host:port/database` URI used by native clients to connect to a CoordinatorDB server, with optional parameters such as `?tls=true&tls_ca=PATH`. [More info](./clients/connecting.mdx)
+
+**Container file (`.cdb`)**: Compact binary storage file inside `<data_dir>`: `<db>-head.cdb` holds alternating A/B CRC32C superblocks, catalog metadata, and WAL, while `<db>-data-N.cdb` stores table data segments that roll over at `max_segment_size`. [More info](./operations/storage/files.mdx)
+
+## D
+
+**Data directory**: Folder (`--path` or `<storage><data_dir>`) holding per-database `.cdb` container files, `metastore/`, `replication/`, and `user_files/`. Protected by an exclusive OS `flock` lock on `system-head.cdb` so only one server process can open it at a time. [More info](./operations/storage/files.mdx)
+
+**Data part**: Immutable sorted set of column `.bin` streams, granule mark files (`.mrk`), primary key index (`primary.idx`), optional projections, delete masks, and skipping indexes created by an `INSERT` or background merge in a `MergeColumns` table. [More info](./operations/storage/files.mdx)
+
+**Data skipping index**: Auxiliary `MergeColumns` index (`minmax`, `set`, `bloom_filter`, `full_text`, or `vector_similarity`) that summarizes blocks of consecutive granules so queries skip blocks that cannot match a filter. [More info](./sql/indexes.mdx)
+
+**Database**: Named namespace grouping tables, views, materialized views, dictionaries, sequences, functions, triggers, and stored procedures, selected with `USE` or in the connection string. [More info](./sql/statements/create-database.mdx)
+
+**Delete mask**: Compact per-part bitmap marking deleted rows in a `MergeColumns` part until the next background merge or `OPTIMIZE TABLE` physically rewrites the part. [More info](./sql/statements/delete.mdx)
+
+**Detached partition / part**: Partition or data part removed from active query visibility via `CHANGE TABLE ... DETACH PARTITION` (or quarantined on startup) and kept in the table's virtual `detached/` folder until reattached with `ATTACH PARTITION` or `ATTACH PART`. [More info](./sql/partitioning.mdx)
+
+**Dictionary**: Named in-memory key-value lookup object (`CREATE DICTIONARY`) backed by a persistent `Memory` table with `UNIQUE` keys and queried with `dictionary_get()` and `dictionary_has()`. [More info](./sql/statements/create-dictionary.mdx)
+
+**Disk**: Named storage backend declared under `<storage><disks>` in `config.xml` — either local (`<type>local</type>`), AWS S3 / S3-compatible (`<type>s3</type>`), or Cloudflare R2 (`<type>r2</type>`). [More info](./operations/storage/disks-and-policies.mdx)
+
+**Disk spilling**: Writing temporary `ORDER BY` sort runs, `GROUP BY` hash partitions, or cluster shuffle buffers to `$TMPDIR` when a query exceeds `max_sort_memory` or `max_group_by_memory`. [More info](./operations/performance/out-of-memory.mdx)
+
+**DISTINCT ON**: `SELECT DISTINCT ON (expr, ...)` clause that retains only the first row for each unique combination of key expressions. [More info](./sql/query-syntax/select.mdx)
+
+**Distributed DAG / MPP shuffle**: Multi-stage clustered execution engine that splits `JOIN`, `GROUP BY`, `WINDOW`, CTE, and set operations across shards using compressed columnar broadcast or hash-partitioned exchanges. [More info](./cluster/distributed-queries.mdx)
+
+**Distributed transaction**: Multi-shard ACID transaction (`BEGIN ... COMMIT`) providing cluster-wide Snapshot Isolation and Read-Your-Own-Writes using Presumed-Abort 2PC backed by the embedded Raft metastore, with automatic 0PC and 1PC fast paths. [More info](./sql/statements/transactions.mdx)
+
+**Dynamic type**: Flexible column type (`Dynamic`) that stores values of any concrete SQL type in the same column, inspected per row with `dynamic_type()`. [More info](./sql/data-types/dynamic.mdx)
+
+## E
+
+**Embedded Raft metastore**: Built-in cluster consensus layer (`openraft`) running over the native TCP/TLS port with segmented CRC32C WAL and LZ4 snapshots. Synchronizes DDL schemas, manages online node membership, triggers automatic shard failover, and stores 2PC commit decisions with no external ZooKeeper or etcd. [More info](./cluster/metastore.mdx)
+
+**Embedded Rust API**: In-process library interface (`coordinator` crate) for running CoordinatorDB directly inside a Rust application without a separate database server process. [More info](./clients/rust.mdx)
+
+**Epoch**: Monotonically increasing shard leadership generation number incremented on every primary failover to fence returning old primaries and prevent split-brain writes. [More info](./cluster/replication.mdx)
+
+**Event analysis aggregates**: Stateful aggregate functions for funnel, cohort, and sequence queries over event streams: `retention()`, `window_funnel()`, `sequence_match()`, `sequence_count()`, and `sequence_next_node()`. [More info](./sql/functions/aggregates.mdx)
+
+**EXPLAIN**: Diagnostic statement (`EXPLAIN [PLAN | PIPELINE | INDEXES | AST | CLUSTER]`) showing the execution plan, pruned partitions and granules, skipped index blocks, and distributed cluster stages. [More info](./sql/statements/explain.mdx)
+
+## F
+
+**Failover**: Promoting an up-to-date replica to become the new primary of a shard — automatically through the embedded Raft metastore or manually via `SYSTEM FAILOVER SHARD` — while demoting a returning old primary to read-only replica. [More info](./cluster/metastore.mdx)
+
+**FILTER clause**: Aggregate and window modifier (`agg(x) FILTER (WHERE predicate)`) restricting which rows contribute to a single aggregate call without filtering the rest of the query. [More info](./sql/query-syntax/filter.mdx)
+
+**First-Committer-Wins**: Optimistic MVCC conflict rule under which two concurrent transactions modifying overlapping data cannot both commit; the later commit fails with `TRANSACTION_CONFLICT`. [More info](./sql/statements/transactions.mdx)
+
+**FOREIGN KEY constraint**: Referential integrity constraint supported on `Memory` tables ensuring column values reference a `UNIQUE` or `PRIMARY KEY` target in another `Memory` table. [More info](./sql/constraints.mdx)
+
+**Full-text index (`full_text`)**: `MergeColumns` search index (`TYPE full_text('simple'[, k1, b])`) on a `String` column that powers word search and `bm25()` relevance ranking. [More info](./sql/indexes.mdx)
+
+## G
+
+**Geometry types**: Built-in 2D spatial data types (`Point`, `Ring`, `LineString`, `MultiPoint`, `MultiLineString`, `Polygon`, `MultiPolygon`, `Geometry`) paired with 44 geodesic, planar, DE-9IM topological, WKT/GeoJSON, and H3 functions. [More info](./sql/data-types/geometry.mdx)
+
+**Granule**: Smallest block of consecutive rows in a `MergeColumns` part that a query can read or skip via the primary key index (default `8,192` rows, configured by `index_step`). [More info](./sql/indexes.mdx)
+
+**GROUPING SETS**: Multi-level grouping syntax (`GROUPING SETS`, `ROLLUP`, `CUBE`, `WITH ROLLUP`, `WITH CUBE`, `WITH TOTALS`) that computes subtotals and grand totals in a single pass. [More info](./sql/query-syntax/grouping-sets.mdx)
+
+## H
+
+**H3**: Hierarchical hexagonal geospatial indexing system exposed through built-in `h3_*` SQL functions (implemented in pure Rust with no C dependencies). [More info](./sql/functions/geospatial.mdx)
+
+**HNSW (Hierarchical Navigable Small World)**: Graph-based approximate nearest-neighbor algorithm backing CoordinatorDB's `vector_similarity('hnsw', ...)` index, supporting `l2_distance`, `cosine_distance`, and `dot_product` with optional `f64`/`f32`/`f16`/`bf16`/`i8`/`b1` quantization and full-precision rescoring. [More info](./sql/indexes.mdx)
+
+**HTTP SQL API**: Built-in HTTP interface (default port `24702`) for running SQL queries, passing bind parameters, streaming bulk `INSERT ... FORMAT` payloads, and checking health via `/ping`. [More info](./server/http-api.mdx)
+
+**Hybrid search**: Combining keyword relevance (`bm25()` via a `full_text` index) and semantic vector similarity (`vector_similarity` or `QBit`) in one SQL query using Reciprocal Rank Fusion (`rrf_score()`). [More info](./sql/indexes.mdx)
+
+## I
+
+**Identity column**: Auto-incrementing integer column declared via `GENERATED ALWAYS AS IDENTITY`, `GENERATED BY DEFAULT AS IDENTITY`, `AUTO_INCREMENT`, or `SMALLSERIAL`/`SERIAL`/`BIGSERIAL`, backed by an owned sequence. [More info](./sql/statements/create-sequence.mdx)
+
+**Incremental materialized view**: `MATERIALIZED VIEW` that automatically transforms and inserts each incoming batch on `INSERT`, `ON CONFLICT`, `REPLACE INTO`, or `MERGE INTO` inside the same transaction. [More info](./sql/statements/create-materialized-view.mdx)
+
+**Index block (`GRANULARITY`)**: Group of consecutive granules in a `MergeColumns` part summarized by one entry in a data skipping index. [More info](./sql/indexes.mdx)
+
+**INTERPOLATE / LOCF**: Modifiers of `ORDER BY ... WITH FILL` that fill non-key columns in synthetic rows using expressions over the previous row or Last Observation Carried Forward (`AS LOCF`). [More info](./sql/query-syntax/orderby.mdx)
+
+## J
+
+**JSON type**: Native semi-structured `JSON` column type supporting dot-path access, typed subcolumns, type hints, and skipping indexes alongside `json_lines` (NDJSON) import and export. [More info](./data/json/json-type.mdx)
+
+## K
+
+**KILL MUTATION**: Administrative SQL statement to preview or cancel running background `MergeColumns` mutations. [More info](./sql/statements/kill-mutation.mdx)
+
+## L
+
+**Lambda function**: Inline arrow expression (`x -> expr` or `(x, y) -> expr`) passed to higher-order `Array` and `Map` functions (`array_map`, `array_filter`, `array_fold`) and used to define scalar SQL UDFs. [More info](./sql/functions/lambda.mdx)
+
+**LATERAL join**: Correlated subquery (`LATERAL (SELECT ...)`) or table function (`LATERAL func(...)`) in a `FROM` clause that can reference columns from preceding row sources. [More info](./sql/query-syntax/from.mdx)
+
+**Learner**: Non-voting node in the embedded Raft metastore that replicates the consensus log without expanding the voting quorum beyond `max_voters`. [More info](./cluster/metastore.mdx)
+
+**LIMIT BY**: Per-group row limit (`LIMIT n [OFFSET m] BY expr, ...`) returning up to `n` rows for each unique combination of `BY` keys before applying any global `LIMIT`. [More info](./sql/query-syntax/limit.mdx)
+
+**LowCardinality**: Dictionary-encoded wrapper type (`LowCardinality(T)`) that compresses repeating `String`, `FixedString`, or `UUID` values to save space and speed up equality and grouping filters. [More info](./sql/data-types/low-cardinality.mdx)
+
+## M
+
+**Mark file (`.mrk`)**: Per-column offset index inside a `MergeColumns` part mapping each granule to its compressed block offset in the `.bin` stream so queries seek directly to matching granules. [More info](./operations/storage/files.mdx)
+
+**Materialized view**: Named catalog object (`CREATE MATERIALIZED VIEW`) storing precomputed `SELECT` results in a target or hidden `.inner_id.<uuid>` table, updated either incrementally on writes or via periodic/manual `REFRESH MATERIALIZED VIEW`. [More info](./sql/statements/create-materialized-view.mdx)
+
+**Memory**: In-RAM table engine (default for `TEMPORARY` tables) with optional durable snapshots and an append-only delta journal (`memory.bin`) for persistent tables. Supports `UNIQUE` and `FOREIGN KEY` constraints and backs `CREATE DICTIONARY`. [More info](./sql/table-engines.mdx)
+
+**Merge**: Background process (or explicit `OPTIMIZE TABLE`) that combines multiple small `MergeColumns` parts within the same partition into a larger sorted part while physically applying delete masks and TTL rules. [More info](./sql/statements/optimize.mdx)
+
+**MERGE INTO**: Single atomic SQL statement synchronizing a target table with a source relation via `WHEN MATCHED`, `WHEN NOT MATCHED`, and `WHEN NOT MATCHED BY SOURCE` branches with optional `RETURNING`. [More info](./sql/statements/merge.mdx)
+
+**MergeColumns**: CoordinatorDB's default persistent table engine. Stores rows in compressed, sorted immutable columnar parts with sparse primary key indexing, partitions, projections, TTL rules, codecs, skipping and search indexes, and multi-disk storage policies. [More info](./sql/table-engines.mdx)
+
+**Minmax index**: Lightweight `MergeColumns` data skipping index (`TYPE minmax`) recording the smallest and largest value in each index block for fast range pruning (`<`, `>`, `BETWEEN`). [More info](./sql/indexes.mdx)
+
+**MVCC (Multi-Version Concurrency Control)**: Snapshot-based concurrency model allowing concurrent readers and writers to operate on pinned point-in-time snapshots without blocking each other. [More info](./operations/configuration/concurrency.mdx)
+
+## N
+
+**Native wire protocol**: CoordinatorDB's binary TCP/TLS protocol (v20, default port `24701`) carrying framed columnar blocks, authentication, bind parameters, distributed transactions, and Raft metastore traffic over one port. [More info](./server/protocol.mdx)
+
+**Nested type**: Columnar wrapper (`Nested(col1 T1, col2 T2, ...)`) storing repeating lists of named fields inside a single row as parallel arrays. [More info](./sql/data-types/nested.mdx)
+
+**Nullable**: Wrapper type (`Nullable(T)`) allowing a column to store SQL `NULL` values. Columns in CoordinatorDB are non-nullable by default unless marked `Nullable(T)` or `NULL`. [More info](./sql/data-types/nulls.mdx)
+
+## O
+
+**Object storage disk**: Remote AWS S3 (`<type>s3</type>`) or Cloudflare R2 (`<type>r2</type>`) disk storing immutable `MergeColumns` part files as write-once blobs (`<prefix>/blobs/<2hex>/<uuid>.blob`) indexed by local metadata (`meta.ckpt` + `meta.wal`) with optional remote `_meta/` sync for fast cold starts. [More info](./operations/storage/disks-and-policies.mdx)
+
+**ON CONFLICT (UPSERT)**: Atomic conflict resolution on `INSERT` (`ON CONFLICT [(cols)] DO NOTHING | DO UPDATE SET ...` with `excluded.*`) alongside `REPLACE INTO`. [More info](./sql/statements/insert.mdx)
+
+**OPTIMIZE TABLE**: SQL statement that merges `MergeColumns` data parts (with optional `FINAL` compaction and delete/TTL materialization) or compacts a persistent `Memory` table's journal. [More info](./sql/statements/optimize.mdx)
+
+**Ordered-set aggregate**: Aggregate supporting per-group input sorting (`agg(x ORDER BY ...)` or `WITHIN GROUP (ORDER BY ...)`) such as `percentile_cont`, `percentile_disc`, and `mode`. [More info](./sql/functions/aggregates.mdx)
+
+## P
+
+**Parquet**: Columnar interchange file format natively supported by CoordinatorDB for direct querying (`file('*.parquet')`), bulk loading (`INSERT ... FORMAT Parquet`), and compressed export (`zstd` or `gzip`) with projection pushdown. [More info](./data/parquet/overview.mdx)
+
+**Partition**: Physical slice of a `MergeColumns` table created by `PARTITION BY`. Parts and merges stay isolated per partition, enabling fast partition pruning and instant `DROP`, `DETACH`, `ATTACH`, and `MOVE PARTITION` operations. [More info](./sql/partitioning.mdx)
+
+**PITR (Point-in-Time Recovery)**: Restoring a database from an offline base backup plus a `<storage><recovery_journal>` replay up to any exact RFC 3339 or nanosecond timestamp (`coordinator-db restore --at`). [More info](./operations/storage/backup-and-restore.mdx)
+
+**PIVOT / UNPIVOT**: `FROM`-clause tabular transformations that rotate unique row values into aggregated columns (`PIVOT`) or fold multiple columns into name/value rows (`UNPIVOT`). [More info](./sql/statements/pivot.mdx)
+
+**Playground**: Built-in browser SQL console served at `/play` (`http://127.0.0.1:24702/play`) with persistent tab sessions and drag-and-drop file import into tables. [More info](./server/playground.mdx)
+
+**Prepared statement**: Session-scoped parameterized SQL query saved via `PREPARE name AS stmt`, executed repeatedly with `EXECUTE name(args)`, transparently recompiled on catalog changes, and freed with `DEALLOCATE`. [More info](./sql/statements/prepare.mdx)
+
+**Primary key index**: Sparse index created automatically from a `MergeColumns` table's `ORDER BY` / `PRIMARY KEY` that stores the first key value of each granule. Accelerates range and equality pruning without enforcing uniqueness. [More info](./sql/indexes.mdx)
+
+**Projection**: Extra physical layout stored inside each `MergeColumns` part — either sorted by another `ORDER BY` key or pre-aggregated for a `GROUP BY` — chosen automatically by the query planner. [More info](./sql/table-engines.mdx)
+
+## Q
+
+**QBit**: Fixed-length vector data type (`QBit(element_type, dimension[, stride])`) storing bit-transposed vector elements for fast approximate distance search (`*_distance_transposed`) without maintaining a graph index. [More info](./sql/data-types/qbit.mdx)
+
+**QUALIFY**: Query clause (`QUALIFY predicate`) that filters rows immediately after window functions are evaluated, without wrapping the query in a subquery. [More info](./sql/query-syntax/qualify.mdx)
+
+## R
+
+**RBAC (Role-Based Access Control)**: Fail-closed privilege system configured in `users.xml` that grants table, dictionary, procedure, and system permissions to named roles assigned to users. [More info](./operations/security/overview.mdx)
+
+**Read preference**: Replication routing setting (`<read_preference>`: `primary_first`, `prefer_replica`, or `round_robin`) controlling whether read queries go to a shard primary or fresh replicas. [More info](./cluster/replication.mdx)
+
+**REALIZED column**: Stored generated column (`col Type REALIZED expr`) computed at `INSERT` time and saved on disk so it can be used in `ORDER BY` and indexes. [More info](./sql/statements/create-table.mdx)
+
+**Recovery journal**: Optional write-ahead archive (`<storage><recovery_journal>`) recording committed storage mutations under `recovery/groups/` for Point-in-Time Recovery (PITR). [More info](./operations/storage/backup-and-restore.mdx)
+
+**Refreshable materialized view**: `MATERIALIZED VIEW` updated manually (`REFRESH MATERIALIZED VIEW [CONCURRENTLY]`) or on a schedule (`REFRESH EVERY | AFTER ...`) via atomic staging-table swap without blocking readers. [More info](./sql/statements/create-materialized-view.mdx)
+
+**Replica**: Read-only follower node that streams committed storage mutations from a shard primary over a checksummed replication log, serves read traffic according to `<read_preference>`, and can be promoted to primary during failover. [More info](./cluster/replication.mdx)
+
+**RETURNING**: DML clause supported on `INSERT`, `UPDATE`, `DELETE`, and `MERGE INTO` that returns affected rows directly from the write statement. [More info](./sql/statements/update.mdx)
+
+**RRF (Reciprocal Rank Fusion)**: Rank-combining function (`rrf_score(rank[, rank_constant])`, default `60`) used to merge full-text (`bm25`) and vector similarity search hits into one hybrid ranking. [More info](./sql/functions/search-and-vector.mdx)
+
+## S
+
+**SAMPLE / SAMPLE BY**: Deterministic sampling over a `MergeColumns` table (`SAMPLE BY expr` in `CREATE TABLE`, queried via `FROM t SAMPLE k [OFFSET m]`) that automatically prunes granules when the sample key is part of the primary key. [More info](./sql/query-syntax/sample.mdx)
+
+**Savepoint**: Named rollback marker inside an active transaction (`SAVEPOINT name`) allowing partial undo via `ROLLBACK TO SAVEPOINT name` or release via `RELEASE SAVEPOINT name`. [More info](./sql/statements/transactions.mdx)
+
+**Selection**: Compact range or index vector referencing rows of a columnar block without copying underlying column buffers across `Filter`, `Project`, and `Join` operators. [More info](./dev/architecture.mdx)
+
+**Semi-sync replication**: Replication mode (`<mode>semi_sync</mode>`) in which a shard primary waits for `<min_sync_replicas>` replicas to confirm each committed write before returning to the client. [More info](./cluster/replication.mdx)
+
+**Sequence**: Persistent (`CREATE SEQUENCE`) or session-temporary integer generator (`Int16`, `Int32`, `Int64`, `UInt64`) with configurable `INCREMENT`, bounds, `CACHE`, and `CYCLE`, read via `nextval()` and `setval()`. [More info](./sql/statements/create-sequence.mdx)
+
+**Set index**: `MergeColumns` data skipping index (`TYPE set(N)`) storing up to `N` distinct column values per index block to accelerate `=` and `IN` filters on low-cardinality columns. [More info](./sql/indexes.mdx)
+
+**Shard**: Independent storage unit (one primary plus optional replicas) holding a portion of cluster data. All shards act as equal peers that can accept client queries and coordinate distributed execution. [More info](./cluster/overview.mdx)
+
+**SimpleAggregateFunction**: Lightweight aggregate state wrapper (`SimpleAggregateFunction(agg, T)`) for functions whose state matches their final value (`sum`, `min`, `max`, `any`), avoiding binary state serialization overhead. [More info](./sql/data-types/aggregate-function.mdx)
+
+**Snapshot**: Consistent point-in-time view of the catalog and table parts pinned at the start of a statement or transaction under MVCC so readers and writers never block each other. [More info](./operations/configuration/concurrency.mdx)
+
+**Sorting key (`ORDER BY`)**: Physical row sort order inside every `MergeColumns` part; defines the sparse primary key index and directly governs compression ratio and range-scan speed. [More info](./operations/performance/schema.mdx)
+
+**Star modifiers (`* EXCLUDE / REPLACE`)**: Shorthand qualifiers on `*` and `table.*` that omit listed columns (`EXCLUDE`) or substitute expressions inline (`REPLACE`) without enumerating the full schema. [More info](./sql/expressions/star.mdx)
+
+**Storage policy**: Ordered chain of `<volumes>` (each referencing local, S3, or R2 `<disks>`) assigned to a `MergeColumns` table via `SETTINGS storage_policy = '...'` to control placement, automatic hot-to-cold spillover, and TTL moves. [More info](./operations/storage/disks-and-policies.mdx)
+
+**Stored procedure**: Persistent procedural SQL program (`CREATE PROCEDURE ... AS BEGIN ... END`, called via `CALL`) supporting variables, `IF`/`WHILE`/`LOOP`/`FOR` control flow, `EXCEPTION` handling over MVCC savepoints, and `Privilege::Execute` RBAC checks. [More info](./sql/statements/create-procedure.mdx)
+
+**System tables (`system.*`)**: Built-in read-only metadata and observability tables (`system.table_catalog`, `system.data_parts`, `system.running_queries`, `system.replication_status`, `system.metastore`, `system.storage_cache`, and more). [More info](./sql/meta/overview.mdx)
+
+## T
+
+**Table function**: Function callable directly in `FROM` (`file()`, `url()`, `input()`, `filesystem()`, `numbers()`, `generate_random()`, `values()`, `dictionary()`) that produces a virtual table stream. [More info](./sql/functions/table-functions.mdx)
+
+**Temporary object**: Session-scoped `TEMPORARY TABLE`, `TEMPORARY VIEW`, `TEMPORARY SEQUENCE`, or `TEMPORARY FUNCTION` that shadows persistent objects of the same name and is automatically dropped when the session ends. [More info](./sql/statements/create-table.mdx)
+
+**Time bucketing (`time_bucket`, `tumble_*`, `hop_*`)**: Scalar functions for grouping timestamps into fixed-width non-overlapping tumbling windows or overlapping sliding hopping windows. [More info](./sql/functions/date-and-time.mdx)
+
+**Trigger**: Named catalog rule (`CREATE TRIGGER ... BEFORE | AFTER INSERT | UPDATE | DELETE`) attached to a table that executes procedural SQL per row or statement inside the same MVCC transaction, with `OLD`/`NEW` row access. [More info](./sql/statements/create-trigger.mdx)
+
+**TTL (Time-To-Live)**: Declarative lifecycle rules on a `MergeColumns` table or column that automatically delete expired rows, roll up old data (`GROUP BY`), recompress parts (`RECOMPRESS CODEC(...)`), or move parts between disks and volumes. [More info](./sql/table-engines.mdx)
+
+**Tuple**: Composite data type (`Tuple(T1, T2, ...)` or named fields) grouping heterogeneous values into a fixed-length record. [More info](./sql/data-types/tuple.mdx)
+
+## U
+
+**UDF / UDTF / UDAF (User-Defined SQL Functions)**: Persistent or temporary SQL functions created with `CREATE FUNCTION`: scalar lambda UDFs, parameterized table-valued functions (`RETURNS TABLE`, UDTFs), and custom aggregate functions (`AGGREGATE (INIT, STEP, MERGE, FINALIZE)`, UDAFs). [More info](./sql/statements/create-function.mdx)
+
+**UNIQUE constraint**: Uniqueness constraint supported on `Memory` tables that rejects duplicate keys, enables `ON CONFLICT` / `REPLACE INTO` conflict targets, and allows the table to back a `CREATE DICTIONARY`. [More info](./sql/constraints.mdx)
+
+**user_files**: Sandboxed directory inside `<data_dir>/user_files/` from which `file()` and `filesystem()` table functions can safely read local files. [More info](./data/data-sources.mdx)
+
+## V
+
+**Variant**: Tagged union data type (`Variant(T1, T2, ...)`) storing values from a fixed set of allowed SQL types in the same column. [More info](./sql/data-types/variant.mdx)
+
+**Vector similarity index (`vector_similarity`)**: HNSW nearest-neighbor index on `Array(Float16 | BFloat16 | Float32 | Float64)` columns in `MergeColumns` tables for fast semantic and hybrid search. [More info](./sql/indexes.mdx)
+
+**View**: Named saved `SELECT` query (`CREATE VIEW`) evaluated dynamically on read without storing rows on disk. [More info](./sql/statements/create-view.mdx)
+
+**Volume**: Named group of one or more `<disks>` inside `<storage><volumes>` (with optional `<max_disk_usage_percent>` threshold for automatic hot-to-cold spillover) referenced by storage policies and `TTL ... TO VOLUME`. [More info](./operations/storage/disks-and-policies.mdx)
+
+## W
+
+**WAL (Write-Ahead Log)**: Checksummed append-only durability log stored inside `<db>-head.cdb` (and separately for the Raft metastore and object-disk metadata) so committed writes survive crashes. [More info](./operations/storage/files.mdx)
+
+**Window function**: Analytical function (`OVER (PARTITION BY ... ORDER BY ... frame)`) computing rankings, running totals, and neighboring-row comparisons (`row_number`, `rank`, `lag`, `lead`, `first_value`, etc.) with `EXCLUDE` and `IGNORE/RESPECT NULLS` support. [More info](./sql/functions/window-functions.mdx)
+
+**WITH FILL**: `ORDER BY` modifier (`WITH FILL [FROM ...] [TO ...] [STEP ...] [STALENESS ...] [INTERPOLATE (...)]`) that inserts synthetic rows for missing numeric or timestamp steps. [More info](./sql/query-syntax/orderby.mdx)
+
+**WITH TIES**: `LIMIT` / `FETCH FIRST` modifier that includes all additional rows whose `ORDER BY` sort key ties with the final row inside the limit. [More info](./sql/query-syntax/limit.mdx)
+
+## X-Z
+
+**Zero-copy replication**: Replicating `MergeColumns` data parts across nodes sharing an S3 or Cloudflare R2 bucket (`<shared_bucket>true</shared_bucket>`) by transferring compact metadata references instead of copying full blob payloads. [More info](./operations/storage/disks-and-policies.mdx)
+
+**ZSTD**: High-ratio block compression codec (`CODEC(ZSTD)` or `CODEC(ZSTD(level))`, levels `-5` to `22`) supported on `MergeColumns` columns and Parquet exports alongside fast `LZ4`. [More info](./sql/table-engines.mdx)

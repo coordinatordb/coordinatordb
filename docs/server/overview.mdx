@@ -1,6 +1,6 @@
 ---
 title: "Server Overview"
-description: "Run CoordinatorDB as a standalone server exposing native TCP, HTTP SQL, and the browser Playground."
+description: "Run CoordinatorDB as a standalone or clustered server exposing native TCP, HTTP SQL, and the browser Playground."
 language: en
 navigation:
   label: "Overview"
@@ -8,7 +8,7 @@ navigation:
 
 # Server Overview
 
-`coordinator-db serve` runs CoordinatorDB as a standalone server over one data directory. A single process serves native TCP clients, HTTP SQL requests, and the built-in browser Playground at the same time.
+`coordinator-db serve` runs CoordinatorDB over a data directory either as a standalone server or as a node in a multi-shard cluster. A single process serves native TCP clients, HTTP SQL requests, inter-shard cluster/Raft RPCs, and the built-in browser Playground at the same time on a shared async I/O runtime and bounded SQL worker pool.
 
 ## Starting the Server
 
@@ -60,5 +60,9 @@ coordinator-db --query "SELECT 1 + 1"
 ## Next Steps
 
 - [Server Setup](./setup.mdx) — CLI flags, `config.xml`, memory limits, and `systemd`.
+- [HTTP SQL API](./http-api.mdx) — query parameters, streaming, CORS, and HTTP status codes.
+- [Browser Playground](./playground.mdx) — interactive web console, sessions, and file imports.
+- [Native Wire Protocol](./protocol.mdx) — TCP/TLS framing, `HELLO` handshake, and error layout.
 - [Reverse Proxy](./reverse-proxy.mdx) — expose HTTP SQL and Playground safely over HTTPS.
+- [Cluster Overview](../cluster/overview.mdx) — horizontal sharding, replication, and Raft consensus.
 - [Security](../operations/security/overview.mdx) — users, RBAC, and native TLS.

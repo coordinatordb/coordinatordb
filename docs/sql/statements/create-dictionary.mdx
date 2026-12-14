@@ -1,0 +1,61 @@
+---
+title: "CREATE DICTIONARY Statement"
+description: "Create a named lookup dictionary backed by a Memory table with UNIQUE keys and read it with dictionary()."
+language: en
+navigation:
+  label: "CREATE DICTIONARY"
+---
+
+# CREATE DICTIONARY Statement
+
+`CREATE DICTIONARY` creates a named lookup table backed by a persistent `Memory` table that has a `UNIQUE` key. Because the dictionary points to its source table by internal ID, renaming the source table will not break the dictionary.
+
+## Examples
+
+```sql
+CREATE TABLE countries_src (
+    code String UNIQUE,
+    name String
+) ENGINE = Memory;
+
+INSERT INTO countries_src VALUES ('US', 'United States'), ('DE', 'Germany');
+
+CREATE DICTIONARY IF NOT EXISTS countries
+SOURCE countries_src
+KEY (code);
+
+SELECT code, name
+FROM dictionary('countries')
+ORDER BY code;
+```
+
+Inspect or drop a dictionary:
+
+```sql
+SHOW CREATE DICTIONARY countries;
+EXISTS DICTIONARY countries;
+DROP DICTIONARY IF EXISTS countries;
+```
+
+## Syntax
+
+```sql
+CREATE DICTIONARY [IF NOT EXISTS] [database.]dictionary_name
+SOURCE [database.]source_table
+KEY (col1 [, col2, ...]);
+```
+
+Query a dictionary inside `FROM` using `dictionary('[database.]dictionary_name')`.
+
+## Notes
+
+- Dictionaries cannot be `TEMPORARY`.
+- The source table must be a persistent `Memory` table with a `UNIQUE` constraint on the `KEY (...)` columns (and no row/byte eviction caps).
+- `dictionary(name)` reads the source table inside the same consistent snapshot as the rest of your query.
+
+## See Also
+
+- [Table Engines](../table-engines.mdx)
+- [Constraints](../constraints.mdx)
+- [SHOW](./show.mdx)
+- [DROP](./drop.mdx)

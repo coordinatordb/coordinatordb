@@ -1,59 +1,520 @@
-/*! Declarative local disks, volumes, and table storage policies. */
+/*!
+ * Declarative local and object-storage disks (AWS S3, Cloudflare R2, S3-compatible),
+ * multi-tier volumes, local block cache settings, and ordered table storage policies.
+ */
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::fmt;
+use std::path::{Path, PathBuf};
 
 use coordinator_types::{Error, ErrorCode, Result};
 
-/** One named local disk root. */
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiskConfig {
-    /** Name used by lifecycle rules and introspection. */
-    pub name: String,
-    /** Filesystem root, resolved when the configuration is read. */
-    pub path: PathBuf,
+/** Default maximum local disk utilization percent before a volume spills over to the next tier. */
+pub const DEFAULT_VOLUME_MAX_DISK_USAGE_PERCENT: u8 = 85;
+/** Default local disk block cache budget per object disk (10 GiB). */
+pub const DEFAULT_OBJECT_CACHE_MAX_SIZE: u64 = 10 * 1024 * 1024 * 1024;
+/** Default aligned block size inside the local disk cache (1 MiB). */
+pub const DEFAULT_OBJECT_CACHE_BLOCK_SIZE: u64 = 1024 * 1024;
+/** Minimum allowed aligned block size for the local disk cache (64 KiB). */
+pub const MIN_OBJECT_CACHE_BLOCK_SIZE: u64 = 64 * 1024;
+/** Maximum allowed aligned block size for the local disk cache (16 MiB). */
+pub const MAX_OBJECT_CACHE_BLOCK_SIZE: u64 = 16 * 1024 * 1024;
+/** Default multipart upload part size (8 MiB, satisfies S3 and Cloudflare R2 >= 5 MiB rule). */
+pub const DEFAULT_MULTIPART_CHUNK_SIZE: u64 = 8 * 1024 * 1024;
+/** Minimum S3/R2 multipart upload chunk size (5 MiB). */
+pub const MIN_MULTIPART_CHUNK_SIZE: u64 = 5 * 1024 * 1024;
+/** Default maximum concurrent remote object uploads/downloads per object disk. */
+pub const DEFAULT_OBJECT_MAX_CONCURRENCY: usize = 8;
+/** Default per-request HTTP timeout for object storage operations (30 seconds). */
+pub const DEFAULT_OBJECT_REQUEST_TIMEOUT_MS: u64 = 30_000;
+/** Default retry count for transient object storage errors. */
+pub const DEFAULT_OBJECT_MAX_RETRIES: usize = 3;
+/** Default remote GC grace period in seconds when `shared_bucket` is enabled (1 hour). */
+pub const DEFAULT_SHARED_GC_GRACE_PERIOD_SEC: u64 = 3_600;
+
+/** Jurisdiction selector for Cloudflare R2 S3-compatible endpoints. */
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum R2Jurisdiction {
+    /** Global default endpoint (`https://<account_id>.r2.cloudflarestorage.com`). */
+    #[default]
+    Default,
+    /** European Union jurisdiction (`https://<account_id>.eu.r2.cloudflarestorage.com`). */
+    Eu,
+    /** FedRAMP jurisdiction (`https://<account_id>.fedramp.r2.cloudflarestorage.com`). */
+    FedRamp,
 }
 
-/** One named ordered list of disks. */
+impl R2Jurisdiction {
+    /** Parse a case-insensitive jurisdiction label (`default`, `eu`, `fedramp`). */
+    pub fn parse(value: &str) -> Option<Self> {
+        if value.eq_ignore_ascii_case("default") || value.is_empty() {
+            Some(Self::Default)
+        } else if value.eq_ignore_ascii_case("eu") {
+            Some(Self::Eu)
+        } else if value.eq_ignore_ascii_case("fedramp") {
+            Some(Self::FedRamp)
+        } else {
+            None
+        }
+    }
+
+    /** Canonical lowercase string representation. */
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Eu => "eu",
+            Self::FedRamp => "fedramp",
+        }
+    }
+
+    /** Build the canonical Cloudflare R2 S3-API endpoint URL for `account_id`. */
+    pub fn endpoint_url(self, account_id: &str) -> String {
+        match self {
+            Self::Default => format!("https://{account_id}.r2.cloudflarestorage.com"),
+            Self::Eu => format!("https://{account_id}.eu.r2.cloudflarestorage.com"),
+            Self::FedRamp => format!("https://{account_id}.fedramp.r2.cloudflarestorage.com"),
+        }
+    }
+}
+
+/** Persistent local disk block cache configuration attached to an object storage disk. */
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectCacheConfig {
+    /** Directory on local NVMe/SSD storing cached aligned blocks. */
+    pub path: PathBuf,
+    /** Maximum disk bytes used by cached blocks (`0` disables the local disk cache). */
+    pub max_size: u64,
+    /** Fixed aligned block size in bytes (power of two in `64 KiB..=16 MiB`, default `1 MiB`). */
+    pub block_size: u64,
+    /** Whether freshly written blobs also populate the local cache immediately. */
+    pub write_through: bool,
+    /** Whether cached blocks verify CRC32C checksums on read and self-heal on corruption. */
+    pub verify_checksums: bool,
+}
+
+impl ObjectCacheConfig {
+    /** Create a cache configuration at `path` with sensible defaults. */
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            max_size: DEFAULT_OBJECT_CACHE_MAX_SIZE,
+            block_size: DEFAULT_OBJECT_CACHE_BLOCK_SIZE,
+            write_through: true,
+            verify_checksums: true,
+        }
+    }
+}
+
+/** Shared object storage configuration common to AWS S3, S3-compatible, and Cloudflare R2 disks. */
+#[derive(Clone, PartialEq, Eq)]
+pub struct ObjectStorageCommon {
+    /** Target bucket name. */
+    pub bucket: String,
+    /** Optional key prefix inside the bucket (leading/trailing `/` normalized away). */
+    pub prefix: String,
+    /** Access key ID (redacted in `Debug`). */
+    pub access_key_id: Option<String>,
+    /** Secret access key (redacted in `Debug`). */
+    pub secret_access_key: Option<String>,
+    /** Optional temporary session token (redacted in `Debug`). */
+    pub session_token: Option<String>,
+    /** Whether to load credentials from process environment variables when not set explicitly. */
+    pub credentials_from_env: bool,
+    /** Local directory storing compact metadata index (`meta.ckpt` + `meta.wal`) and staging files. */
+    pub metadata_path: PathBuf,
+    /** Optional persistent local disk block cache configuration. */
+    pub cache: Option<ObjectCacheConfig>,
+    /** Refuse writes/mutations on this disk (useful for stateless read-only compute nodes). */
+    pub read_only: bool,
+    /** Periodically and on shutdown sync compressed metadata snapshot to `<prefix>/_meta/`. */
+    pub remote_metadata_sync: bool,
+    /**
+     * Whether multiple cluster replicas share this exact bucket/prefix for zero-copy replication.
+     * When true, replicas skip remote GC and primary defers remote deletes by `gc_grace_period_sec`.
+     */
+    pub shared_bucket: bool,
+    /** Delay in seconds before primary deletes unreferenced remote blobs (`None` = auto: 3600s if shared, else 0s). */
+    pub gc_grace_period_sec: Option<u64>,
+    /** Uniform multipart upload part size in bytes (minimum 5 MiB, default 8 MiB). */
+    pub multipart_chunk_size: u64,
+    /** Maximum concurrent remote uploads/downloads issued by this disk. */
+    pub max_concurrency: usize,
+    /** Per-request HTTP timeout in milliseconds. */
+    pub request_timeout_ms: u64,
+    /** Maximum retry attempts for transient remote errors. */
+    pub max_retries: usize,
+}
+
+impl Default for ObjectStorageCommon {
+    fn default() -> Self {
+        Self {
+            bucket: String::new(),
+            prefix: String::new(),
+            access_key_id: None,
+            secret_access_key: None,
+            session_token: None,
+            credentials_from_env: false,
+            metadata_path: PathBuf::new(),
+            cache: None,
+            read_only: false,
+            remote_metadata_sync: true,
+            shared_bucket: false,
+            gc_grace_period_sec: None,
+            multipart_chunk_size: DEFAULT_MULTIPART_CHUNK_SIZE,
+            max_concurrency: DEFAULT_OBJECT_MAX_CONCURRENCY,
+            request_timeout_ms: DEFAULT_OBJECT_REQUEST_TIMEOUT_MS,
+            max_retries: DEFAULT_OBJECT_MAX_RETRIES,
+        }
+    }
+}
+
+impl ObjectStorageCommon {
+    /** Effective remote GC grace period in seconds. */
+    pub fn effective_gc_grace_period_sec(&self) -> u64 {
+        self.gc_grace_period_sec.unwrap_or(if self.shared_bucket {
+            DEFAULT_SHARED_GC_GRACE_PERIOD_SEC
+        } else {
+            0
+        })
+    }
+
+    /** Normalized prefix without leading or trailing slashes. */
+    pub fn normalized_prefix(&self) -> &str {
+        self.prefix.trim_matches('/')
+    }
+}
+
+impl fmt::Debug for ObjectStorageCommon {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ObjectStorageCommon")
+            .field("bucket", &self.bucket)
+            .field("prefix", &self.prefix)
+            .field(
+                "access_key_id",
+                &self.access_key_id.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "secret_access_key",
+                &self.secret_access_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("credentials_from_env", &self.credentials_from_env)
+            .field("metadata_path", &self.metadata_path)
+            .field("cache", &self.cache)
+            .field("read_only", &self.read_only)
+            .field("remote_metadata_sync", &self.remote_metadata_sync)
+            .field("shared_bucket", &self.shared_bucket)
+            .field("gc_grace_period_sec", &self.gc_grace_period_sec)
+            .field("multipart_chunk_size", &self.multipart_chunk_size)
+            .field("max_concurrency", &self.max_concurrency)
+            .field("request_timeout_ms", &self.request_timeout_ms)
+            .field("max_retries", &self.max_retries)
+            .finish()
+    }
+}
+
+/** Configuration for an AWS S3 or S3-compatible object storage disk (MinIO, Ceph, Wasabi, B2). */
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct S3DiskConfig {
+    /** AWS region (e.g. `us-east-1`). */
+    pub region: String,
+    /** Optional custom S3 endpoint URL (required for MinIO/Ceph/LocalStack). */
+    pub endpoint: Option<String>,
+    /** Force path-style addressing (`https://endpoint/bucket/key`). */
+    pub force_path_style: bool,
+    /** Allow unencrypted HTTP endpoints (for local development / MinIO). */
+    pub allow_http: bool,
+    /** Common bucket, auth, metadata, cache, and concurrency settings. */
+    pub common: ObjectStorageCommon,
+}
+
+impl Default for S3DiskConfig {
+    fn default() -> Self {
+        Self {
+            region: "us-east-1".to_string(),
+            endpoint: None,
+            force_path_style: false,
+            allow_http: false,
+            common: ObjectStorageCommon::default(),
+        }
+    }
+}
+
+impl S3DiskConfig {
+    /** Canonical non-secret identity string for shared-bucket matching across replicas. */
+    pub fn bucket_identity(&self) -> String {
+        let ep = self
+            .endpoint
+            .as_deref()
+            .unwrap_or("aws")
+            .trim_end_matches('/');
+        let prefix = self.common.normalized_prefix();
+        if prefix.is_empty() {
+            format!("s3:{ep}:{}:{}", self.region, self.common.bucket)
+        } else {
+            format!("s3:{ep}:{}:{}/{prefix}", self.region, self.common.bucket)
+        }
+    }
+
+    /** Human-readable display root URI (`s3://bucket[/prefix]`). */
+    pub fn display_uri(&self) -> String {
+        let prefix = self.common.normalized_prefix();
+        if prefix.is_empty() {
+            format!("s3://{}/", self.common.bucket)
+        } else {
+            format!("s3://{}/{prefix}/", self.common.bucket)
+        }
+    }
+}
+
+/** Configuration for a Cloudflare R2 object storage disk. */
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct R2DiskConfig {
+    /** Cloudflare Account ID (32-hex identifier used to construct the R2 endpoint). */
+    pub account_id: String,
+    /** Jurisdiction (`default`, `eu`, `fedramp`). */
+    pub jurisdiction: R2Jurisdiction,
+    /** Optional explicit endpoint override (for custom proxy or local emulator tests). */
+    pub endpoint: Option<String>,
+    /** Allow unencrypted HTTP endpoint (only when custom `endpoint` is provided for dev/testing). */
+    pub allow_http: bool,
+    /** Common bucket, auth, metadata, cache, and concurrency settings. */
+    pub common: ObjectStorageCommon,
+}
+
+impl R2DiskConfig {
+    /** Effective R2 S3-compatible endpoint URL. */
+    pub fn resolved_endpoint(&self) -> String {
+        if let Some(ep) = &self.endpoint {
+            ep.trim_end_matches('/').to_string()
+        } else {
+            self.jurisdiction.endpoint_url(&self.account_id)
+        }
+    }
+
+    /** Canonical non-secret identity string for shared-bucket matching across replicas. */
+    pub fn bucket_identity(&self) -> String {
+        let ep = self.resolved_endpoint();
+        let prefix = self.common.normalized_prefix();
+        if prefix.is_empty() {
+            format!("r2:{ep}:{}", self.common.bucket)
+        } else {
+            format!("r2:{ep}:{}/{prefix}", self.common.bucket)
+        }
+    }
+
+    /** Human-readable display root URI (`r2://bucket[/prefix]`). */
+    pub fn display_uri(&self) -> String {
+        let prefix = self.common.normalized_prefix();
+        if prefix.is_empty() {
+            format!("r2://{}/", self.common.bucket)
+        } else {
+            format!("r2://{}/{prefix}/", self.common.bucket)
+        }
+    }
+}
+
+/** Storage backend type of one configured disk. */
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiskKind {
+    /** Local filesystem directory backed by per-database `ContainerStore`. */
+    Local { path: PathBuf },
+    /** Amazon S3 or S3-compatible object storage. */
+    S3(S3DiskConfig),
+    /** Cloudflare R2 object storage. */
+    R2(R2DiskConfig),
+}
+
+/** One named disk entry in `<storage><disks>`. */
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskConfig {
+    /** Name used by volumes, lifecycle rules, and introspection. */
+    pub name: String,
+    /** Backend-specific configuration (local directory, AWS S3, or Cloudflare R2). */
+    pub kind: DiskKind,
+}
+
+impl DiskConfig {
+    /** Construct a local filesystem disk entry. */
+    pub fn local(name: impl Into<String>, path: impl Into<PathBuf>) -> Self {
+        Self {
+            name: name.into(),
+            kind: DiskKind::Local { path: path.into() },
+        }
+    }
+
+    /** Construct an AWS S3 / S3-compatible object disk entry. */
+    pub fn s3(name: impl Into<String>, config: S3DiskConfig) -> Self {
+        Self {
+            name: name.into(),
+            kind: DiskKind::S3(config),
+        }
+    }
+
+    /** Construct a Cloudflare R2 object disk entry. */
+    pub fn r2(name: impl Into<String>, config: R2DiskConfig) -> Self {
+        Self {
+            name: name.into(),
+            kind: DiskKind::R2(config),
+        }
+    }
+
+    /** Local filesystem path if this is a local disk. */
+    pub fn local_path(&self) -> Option<&Path> {
+        match &self.kind {
+            DiskKind::Local { path } => Some(path.as_path()),
+            DiskKind::S3(_) | DiskKind::R2(_) => None,
+        }
+    }
+
+    /** Common object storage settings if this is an S3 or R2 disk. */
+    pub fn object_common(&self) -> Option<&ObjectStorageCommon> {
+        match &self.kind {
+            DiskKind::Local { .. } => None,
+            DiskKind::S3(cfg) => Some(&cfg.common),
+            DiskKind::R2(cfg) => Some(&cfg.common),
+        }
+    }
+}
+
+/** One named ordered list of disks with an optional local-disk overflow threshold. */
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VolumeConfig {
-    /** Name used by lifecycle move rules. */
+    /** Name used by storage policies and lifecycle move rules. */
     pub name: String,
     /** Candidate destination disks in tie-breaking order. */
     pub disks: Vec<String>,
+    /**
+     * Local disk utilization ceiling (`1..=100`, default `85`). Once every local disk in this
+     * volume reaches this percentage, a multi-volume policy spills new writes and oldest parts
+     * to the next volume in the policy chain. Ignored for object storage disks.
+     */
+    pub max_disk_usage_percent: u8,
 }
 
-/** Local storage configuration shared by every database opened by one engine. */
+impl VolumeConfig {
+    /** Construct a volume with the default `85%` overflow threshold. */
+    pub fn new(name: impl Into<String>, disks: Vec<String>) -> Self {
+        Self {
+            name: name.into(),
+            disks,
+            max_disk_usage_percent: DEFAULT_VOLUME_MAX_DISK_USAGE_PERCENT,
+        }
+    }
+}
+
+/** Storage layout configuration shared by every database opened by one engine. */
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StorageConfig {
     /** Additional disks; the database directory is always the `default` disk. */
     pub disks: Vec<DiskConfig>,
-    /** Volumes available to lifecycle move rules. */
+    /** Volumes available to policies and lifecycle move rules. */
     pub volumes: Vec<VolumeConfig>,
-    /** Named policy to volume mappings. */
-    pub policies: BTreeMap<String, String>,
-    /** Policy used by tables without an explicit policy. */
+    /** Named policy to ordered list of volumes (e.g. `hot_nvme` -> `cold_r2`). */
+    pub policies: BTreeMap<String, Vec<String>>,
+    /** Policy used by tables without an explicit `storage_policy` setting. */
     pub default_policy: String,
 }
 
 impl StorageConfig {
-    /** Validate names and references, adding the implicit default volume and policy. */
+    /**
+     * Validate names, object-storage parameters, cache bounds, and cross-references.
+     *
+     * # Errors
+     *
+     * Returns `CONFIGURATION_ERROR` when any disk, volume, cache, or policy entry is invalid.
+     */
     pub fn validate(&self) -> Result<()> {
-        let mut names = std::collections::BTreeSet::from(["default".to_string()]);
+        let mut names = BTreeSet::from(["default".to_string()]);
+        let mut local_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+
         for disk in &self.disks {
-            if disk.name.is_empty() || disk.path.as_os_str().is_empty() {
-                return Err(config_error("disk names and paths must not be empty"));
+            if disk.name.is_empty() {
+                return Err(config_error("disk names must not be empty"));
             }
             if !names.insert(disk.name.clone()) {
                 return Err(config_error(format!("disk {} is repeated", disk.name)));
             }
+            match &disk.kind {
+                DiskKind::Local { path } => {
+                    if path.as_os_str().is_empty() {
+                        return Err(config_error(format!(
+                            "local disk {} path must not be empty",
+                            disk.name
+                        )));
+                    }
+                    if !local_dirs.insert(path.clone()) {
+                        return Err(config_error(format!(
+                            "disk {} reuses local directory {}",
+                            disk.name,
+                            path.display()
+                        )));
+                    }
+                }
+                DiskKind::S3(s3) => {
+                    if s3.region.trim().is_empty() {
+                        return Err(config_error(format!(
+                            "S3 disk {} requires a non-empty region",
+                            disk.name
+                        )));
+                    }
+                    if let Some(ep) = &s3.endpoint {
+                        if ep.trim().is_empty() {
+                            return Err(config_error(format!(
+                                "S3 disk {} endpoint must not be empty",
+                                disk.name
+                            )));
+                        }
+                        if ep.starts_with("http://") && !s3.allow_http {
+                            return Err(config_error(format!(
+                                "S3 disk {} uses http:// endpoint without allow_http = true",
+                                disk.name
+                            )));
+                        }
+                    }
+                    validate_object_common(&disk.name, &s3.common, &mut local_dirs)?;
+                }
+                DiskKind::R2(r2) => {
+                    if r2.account_id.trim().is_empty() && r2.endpoint.is_none() {
+                        return Err(config_error(format!(
+                            "R2 disk {} requires <account_id> (or explicit <endpoint>)",
+                            disk.name
+                        )));
+                    }
+                    if let Some(ep) = &r2.endpoint {
+                        if ep.trim().is_empty() {
+                            return Err(config_error(format!(
+                                "R2 disk {} endpoint must not be empty",
+                                disk.name
+                            )));
+                        }
+                        if ep.starts_with("http://") && !r2.allow_http {
+                            return Err(config_error(format!(
+                                "R2 disk {} uses http:// endpoint without allow_http = true",
+                                disk.name
+                            )));
+                        }
+                    }
+                    validate_object_common(&disk.name, &r2.common, &mut local_dirs)?;
+                }
+            }
         }
+
         let mut volumes = BTreeSet::from(["default".to_string()]);
         for volume in &self.volumes {
             if volume.name.is_empty() || volume.disks.is_empty() {
                 return Err(config_error(
                     "volume names and disk lists must not be empty",
                 ));
+            }
+            if volume.max_disk_usage_percent == 0 || volume.max_disk_usage_percent > 100 {
+                return Err(config_error(format!(
+                    "volume {} max_disk_usage_percent must be in 1..=100, got {}",
+                    volume.name, volume.max_disk_usage_percent
+                )));
             }
             if !volumes.insert(volume.name.clone()) {
                 return Err(config_error(format!("volume {} is repeated", volume.name)));
@@ -67,48 +528,62 @@ impl StorageConfig {
                 }
             }
         }
+
         let default_policy = if self.default_policy.is_empty() {
             "default"
         } else {
             &self.default_policy
         };
-        if self.policies.contains_key("default")
-            && self
-                .policies
-                .get("default")
-                .is_some_and(|volume| volume != "default")
+        if let Some(vols) = self.policies.get("default")
+            && (vols.len() != 1 || vols[0] != "default")
         {
             return Err(config_error(
                 "the default policy must use the default volume",
             ));
         }
         if !self.policies.is_empty() || !self.default_policy.is_empty() {
-            let volume = match self.policies.get(default_policy) {
-                Some(volume) => volume.as_str(),
-                None if default_policy == "default" => "default",
-                None => {
+            match self.policies.get(default_policy) {
+                Some(vols) if !vols.is_empty() => {
+                    for volume in vols {
+                        if volume != "default" && !volumes.contains(volume) {
+                            return Err(config_error(format!(
+                                "default policy references unknown volume {volume}"
+                            )));
+                        }
+                    }
+                }
+                None if default_policy == "default" => {}
+                _ => {
                     return Err(config_error(format!(
                         "unknown default storage policy {default_policy}"
                     )));
                 }
-            };
-            if volume != "default" && !volumes.contains(volume) {
-                return Err(config_error(format!(
-                    "default policy references unknown volume {volume}"
-                )));
             }
         }
-        for (policy, volume) in &self.policies {
-            if volume != "default" && !volumes.contains(volume) {
+        for (policy, vols) in &self.policies {
+            if vols.is_empty() {
                 return Err(config_error(format!(
-                    "policy {policy} references unknown volume {volume}"
+                    "policy {policy} must reference at least one volume"
                 )));
+            }
+            let mut seen_vols = BTreeSet::new();
+            for volume in vols {
+                if !seen_vols.insert(volume) {
+                    return Err(config_error(format!(
+                        "policy {policy} repeats volume {volume}"
+                    )));
+                }
+                if volume != "default" && !volumes.contains(volume) {
+                    return Err(config_error(format!(
+                        "policy {policy} references unknown volume {volume}"
+                    )));
+                }
             }
         }
         Ok(())
     }
 
-    /** Volumes including the implicit default volume containing the default disk. */
+    /** Volumes (with disk lists) including the implicit `default` volume. */
     pub fn volumes(&self) -> BTreeMap<String, Vec<String>> {
         let mut volumes = BTreeMap::from([("default".to_string(), vec!["default".to_string()])]);
         for volume in &self.volumes {
@@ -117,17 +592,88 @@ impl StorageConfig {
         volumes
     }
 
-    /** Policies including the implicit default policy and its configured volume alias. */
-    pub fn policies(&self) -> BTreeMap<String, String> {
-        let mut policies = BTreeMap::from([("default".to_string(), "default".to_string())]);
+    /** Per-volume local disk usage thresholds (`1..=100`), including `default`. */
+    pub fn volume_thresholds(&self) -> BTreeMap<String, u8> {
+        let mut thresholds =
+            BTreeMap::from([("default".to_string(), DEFAULT_VOLUME_MAX_DISK_USAGE_PERCENT)]);
+        for volume in &self.volumes {
+            thresholds.insert(volume.name.clone(), volume.max_disk_usage_percent);
+        }
+        thresholds
+    }
+
+    /** Ordered volume chains for all policies, including the implicit `default` policy alias. */
+    pub fn policies(&self) -> BTreeMap<String, Vec<String>> {
+        let mut policies = BTreeMap::from([("default".to_string(), vec!["default".to_string()])]);
         policies.extend(self.policies.clone());
         if !self.default_policy.is_empty()
-            && let Some(volume) = policies.get(&self.default_policy).cloned()
+            && let Some(vols) = policies.get(&self.default_policy).cloned()
         {
-            policies.insert("default".to_string(), volume);
+            policies.insert("default".to_string(), vols);
         }
         policies
     }
+}
+
+fn validate_object_common(
+    disk_name: &str,
+    common: &ObjectStorageCommon,
+    used_dirs: &mut BTreeSet<PathBuf>,
+) -> Result<()> {
+    if common.bucket.trim().is_empty() {
+        return Err(config_error(format!(
+            "object disk {disk_name} requires a non-empty <bucket>"
+        )));
+    }
+    if common.metadata_path.as_os_str().is_empty() {
+        return Err(config_error(format!(
+            "object disk {disk_name} requires a non-empty <metadata_path>"
+        )));
+    }
+    if !used_dirs.insert(common.metadata_path.clone()) {
+        return Err(config_error(format!(
+            "object disk {disk_name} reuses local directory {}",
+            common.metadata_path.display()
+        )));
+    }
+    if common.multipart_chunk_size < MIN_MULTIPART_CHUNK_SIZE {
+        return Err(config_error(format!(
+            "object disk {disk_name} multipart_chunk_size must be at least {MIN_MULTIPART_CHUNK_SIZE} bytes"
+        )));
+    }
+    if common.max_concurrency == 0 {
+        return Err(config_error(format!(
+            "object disk {disk_name} max_concurrency must be at least 1"
+        )));
+    }
+    if common.request_timeout_ms == 0 {
+        return Err(config_error(format!(
+            "object disk {disk_name} request_timeout_ms must be greater than 0"
+        )));
+    }
+    if let Some(cache) = &common.cache {
+        if cache.path.as_os_str().is_empty() {
+            return Err(config_error(format!(
+                "object disk {disk_name} cache path must not be empty"
+            )));
+        }
+        if !used_dirs.insert(cache.path.clone()) {
+            return Err(config_error(format!(
+                "object disk {disk_name} cache path {} conflicts with another configured directory",
+                cache.path.display()
+            )));
+        }
+        if !cache.block_size.is_power_of_two()
+            || !(MIN_OBJECT_CACHE_BLOCK_SIZE..=MAX_OBJECT_CACHE_BLOCK_SIZE)
+                .contains(&cache.block_size)
+        {
+            return Err(config_error(format!(
+                "object disk {disk_name} cache block_size must be a power of two between {MIN_OBJECT_CACHE_BLOCK_SIZE} and {MAX_OBJECT_CACHE_BLOCK_SIZE}, got {}",
+                cache.block_size
+            )));
+        }
+    }
+    Ok(())
 }
 
 /** Construct one configuration error with a stable cause code. */

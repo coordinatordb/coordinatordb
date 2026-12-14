@@ -275,6 +275,8 @@ pub const REQUEST_TX_PREPARE: u8 = 45;
 pub const REQUEST_TX_COMMIT: u8 = 46;
 /** Request kind: abort an active or prepared participant transaction `gtx_id`. */
 pub const REQUEST_TX_ABORT: u8 = 47;
+/** Request kind: attach one zero-copy shared-bucket [`RemoteBlobRef`](coordinator_files::RemoteBlobRef) for a replicated `MergeColumns` part file. */
+pub const REQUEST_REPL_BLOB_REF: u8 = 48;
 
 /** Response status: the request succeeded; the rest is its result. */
 pub const STATUS_OK: u8 = 0;
@@ -390,6 +392,13 @@ pub enum Request<'a> {
         offset: u64,
         total_len: u64,
         data: &'a [u8],
+    },
+    /** Attach one zero-copy shared-bucket remote blob reference for a replicated part file. */
+    ReplBlobRef {
+        table_id: u128,
+        part_name: &'a str,
+        rel_path: &'a str,
+        blob_ref: &'a [u8],
     },
     /** Finalize a multi-chunk replicated entry and verify its SHA-256 digest. */
     ReplCommit {
@@ -1166,6 +1175,63 @@ pub fn write_repl_chunk(
         ErrorCode::RequestTooLarge,
         max_message,
     )
+}
+
+/** Send a [`REQUEST_REPL_BLOB_REF`] frame for zero-copy shared-bucket replication. */
+pub fn write_repl_blob_ref(
+    writer: &mut impl Write,
+    table_id: u128,
+    part_name: &str,
+    rel_path: &str,
+    blob_ref: &[u8],
+    max_message: usize,
+) -> io::Result<()> {
+    let mut hdr = Vec::with_capacity(24 + part_name.len() + rel_path.len());
+    hdr.push(REQUEST_REPL_BLOB_REF);
+    hdr.extend_from_slice(&table_id.to_be_bytes());
+    push_short_str(&mut hdr, part_name);
+    push_short_str(&mut hdr, rel_path);
+    write_parts(
+        writer,
+        &[&hdr, blob_ref],
+        ErrorCode::RequestTooLarge,
+        max_message,
+    )
+}
+
+/** Encode a [`RemoteBlobRef`](coordinator_files::RemoteBlobRef) into compact binary wire bytes. */
+pub fn encode_remote_blob_ref(blob: &coordinator_files::RemoteBlobRef) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        32 + blob.bucket_identity.len() + blob.disk_name.len() + blob.remote_key.len(),
+    );
+    push_short_str(&mut out, &blob.bucket_identity);
+    push_short_str(&mut out, &blob.disk_name);
+    out.extend_from_slice(&blob.blob_id.to_be_bytes());
+    push_short_str(&mut out, &blob.remote_key);
+    out.extend_from_slice(&blob.size.to_be_bytes());
+    out.extend_from_slice(&blob.crc32c.to_be_bytes());
+    out
+}
+
+/** Decode a [`RemoteBlobRef`](coordinator_files::RemoteBlobRef) from compact binary wire bytes. */
+pub fn decode_remote_blob_ref(mut body: &[u8]) -> Option<coordinator_files::RemoteBlobRef> {
+    let bucket_identity = take_str_ref(&mut body)?.to_owned();
+    let disk_name = take_str_ref(&mut body)?.to_owned();
+    let blob_id = take_be_u128(&mut body)?;
+    let remote_key = take_str_ref(&mut body)?.to_owned();
+    let size = take_be_u64(&mut body)?;
+    let crc32c = take_be_u32(&mut body)?;
+    if !body.is_empty() {
+        return None;
+    }
+    Some(coordinator_files::RemoteBlobRef {
+        bucket_identity,
+        disk_name,
+        blob_id,
+        remote_key,
+        size,
+        crc32c,
+    })
 }
 
 /** Send a [`REQUEST_REPL_COMMIT`] frame. */
@@ -2207,6 +2273,18 @@ pub fn decode_request(payload: &[u8]) -> Result<Request<'_>, Error> {
                 offset,
                 total_len,
                 data: r,
+            })
+        }
+        REQUEST_REPL_BLOB_REF => {
+            let mut r = body;
+            let table_id = take_be_u128(&mut r).ok_or_else(|| invalid("invalid repl blob ref"))?;
+            let part_name = take_str_ref(&mut r).ok_or_else(|| invalid("invalid repl blob ref"))?;
+            let rel_path = take_str_ref(&mut r).ok_or_else(|| invalid("invalid repl blob ref"))?;
+            Ok(Request::ReplBlobRef {
+                table_id,
+                part_name,
+                rel_path,
+                blob_ref: r,
             })
         }
         REQUEST_REPL_COMMIT => {
@@ -4187,6 +4265,28 @@ mod tests {
                 offset: 128,
                 total_len: 256,
                 data: b"chunk",
+            }
+        );
+
+        let blob = coordinator_files::RemoteBlobRef {
+            bucket_identity: "r2:https://acc.r2.cloudflarestorage.com:b/p".to_owned(),
+            disk_name: "r2_cold".to_owned(),
+            blob_id: 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10,
+            remote_key: "p/blobs/01/0102030405060708090a0b0c0d0e0f10.blob".to_owned(),
+            size: 1_048_576,
+            crc32c: 0xABCD_1234,
+        };
+        let encoded_blob = encode_remote_blob_ref(&blob);
+        assert_eq!(decode_remote_blob_ref(&encoded_blob), Some(blob));
+        let blob_frame =
+            sent(|w| write_repl_blob_ref(w, 777, "all_1_1_0", "id.bin", &encoded_blob, MAX_FRAME));
+        assert_eq!(
+            decode_request(&blob_frame).unwrap(),
+            Request::ReplBlobRef {
+                table_id: 777,
+                part_name: "all_1_1_0",
+                rel_path: "id.bin",
+                blob_ref: &encoded_blob,
             }
         );
 

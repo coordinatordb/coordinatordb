@@ -1001,10 +1001,44 @@ impl<'a> Parser<'a> {
             SystemAction::FlushLogs
         } else if self.at_ident_eq("sync") {
             self.bump();
-            if !self.at_ident_eq("replica") {
-                return self.error("expected REPLICA");
+            if self.at_ident_eq("replica") {
+                SystemAction::SyncReplica
+            } else if self.at_ident_eq("storage") {
+                self.bump();
+                if !self.at_ident_eq("metadata") {
+                    return self.error("expected METADATA after SYNC STORAGE");
+                }
+                self.bump();
+                let disk = if matches!(self.kind(), TokenKind::Str(_)) {
+                    Some(self.expect_str_lit()?)
+                } else {
+                    None
+                };
+                return Ok(Statement::System {
+                    action: SystemAction::SyncStorageMetadata { disk },
+                    table: None,
+                });
+            } else {
+                return self.error("expected REPLICA or STORAGE METADATA");
             }
-            SystemAction::SyncReplica
+        } else if self.eat_kw(Keyword::Drop) {
+            if !self.at_ident_eq("filesystem") {
+                return self.error("expected FILESYSTEM CACHE after DROP");
+            }
+            self.bump();
+            if !self.at_ident_eq("cache") {
+                return self.error("expected CACHE after DROP FILESYSTEM");
+            }
+            self.bump();
+            let disk = if matches!(self.kind(), TokenKind::Str(_)) {
+                Some(self.expect_str_lit()?)
+            } else {
+                None
+            };
+            return Ok(Statement::System {
+                action: SystemAction::DropFilesystemCache { disk },
+                table: None,
+            });
         } else if self.at_ident_eq("pause") {
             self.bump();
             if self.at_ident_eq("replication") {
@@ -1139,7 +1173,7 @@ impl<'a> Parser<'a> {
             });
         } else {
             return self.error(
-                "expected STOP, START, FLUSH, SYNC, PAUSE, RESUME, PROMOTE, ADD, REMOVE, FAILOVER, or STEP after SYSTEM",
+                "expected STOP, START, FLUSH, SYNC, DROP, PAUSE, RESUME, PROMOTE, ADD, REMOVE, FAILOVER, or STEP after SYSTEM",
             );
         };
         self.bump();

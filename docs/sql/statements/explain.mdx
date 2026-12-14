@@ -1,0 +1,54 @@
+---
+title: "EXPLAIN Statement"
+description: "See how CoordinatorDB plans to execute a query, which partitions and indexes it uses, and how cluster stages run."
+language: en
+navigation:
+  label: "EXPLAIN"
+---
+
+# EXPLAIN Statement
+
+`EXPLAIN` shows the execution plan for a query without actually running it. Use it to verify that your query skips partitions, uses your primary key or skipping indexes, picks a projection, or distributes cleanly across cluster shards.
+
+## Examples
+
+```sql
+EXPLAIN
+SELECT id, amount
+FROM events
+WHERE ts >= '2026-03-01 00:00:00' AND region = 'eu'
+ORDER BY id
+LIMIT 10;
+```
+
+You can also query an `EXPLAIN` output like a table:
+
+```sql
+SELECT * FROM (EXPLAIN SELECT * FROM events WHERE id = 42);
+```
+
+## Syntax
+
+```sql
+EXPLAIN statement;
+```
+
+## What `EXPLAIN` Shows
+
+- **Execution steps**: scans, filters, joins (hash, merge, ASOF, lateral), aggregations, window functions, sorts, limits, and `WITH FILL`.
+- **Primary key and `PREWHERE`**: which filters narrow the primary key scan or run early as `PREWHERE`.
+- **Partitions, indexes, and projections**: how many parts/granules are skipped by `PARTITION BY`, `minmax`, `set`, `bloom_filter`, and whether a `PROJECTION` was chosen automatically.
+- **Full-text and vector search**: HNSW filter strategy (`prefilter` vs `auto`), `bm25()` text search, and hybrid `rrf_score()` branches.
+- **Cluster stages**: on clustered tables, prints the multi-stage execution waves and broadcast/hash exchanges.
+
+## Notes
+
+- Write plain `EXPLAIN <statement>` (`EXPLAIN QUERY PLAN` is not accepted).
+- For step-by-step performance debugging, see [My Workload Is Slow](../../operations/performance/my-workload-is-slow.mdx).
+
+## See Also
+
+- [Indexes](../indexes.mdx)
+- [Partitioning](../partitioning.mdx)
+- [Distributed Queries](../../cluster/distributed-queries.mdx)
+- [Table Functions](../functions/table-functions.mdx)

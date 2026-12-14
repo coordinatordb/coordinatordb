@@ -14,8 +14,8 @@ The `ORDER BY` clause sorts the rows returned by a query. Without `ORDER BY`, ro
 
 ```sql
 ORDER BY expr [ASC | DESC] [NULLS FIRST | NULLS LAST] [COLLATE 'locale']
-    [WITH FILL [FROM expr] [TO expr] [STEP expr]] [, ...]
-[INTERPOLATE (...)]
+    [WITH FILL [FROM expr] [TO expr] [STEP expr] [STALENESS expr]] [, ...]
+[INTERPOLATE [(col [AS expr | AS LOCF] [, ...])]]
 ```
 
 Modifiers must appear in that order: `ASC`/`DESC`, then `NULLS FIRST`/`NULLS LAST`, then `COLLATE`.
@@ -110,9 +110,14 @@ ORDER BY name ASC COLLATE 'de', id ASC;
 | 4 | Clara |
 :::
 
-### Filling Gaps with `WITH FILL`
+### Filling Gaps with `WITH FILL`, `STALENESS`, and `INTERPOLATE` / `LOCF`
 
-Add `WITH FILL` to a numeric or date/time `ORDER BY` column to insert missing steps, and `INTERPOLATE` to fill values on the inserted rows:
+Add `WITH FILL` to a numeric or date/time `ORDER BY` column to insert missing steps in `[FROM, TO)` (optionally bounded by `STALENESS expr` so gaps stop after a maximum distance from the last real observation). Use `INTERPOLATE` to populate non-key columns on synthetic rows:
+
+- Bare `INTERPOLATE` copies every non-key column from the previous row.
+- `INTERPOLATE (col)` carries forward the previous row's value for `col`.
+- `INTERPOLATE (col AS expr)` computes a custom expression referencing the previous row.
+- `INTERPOLATE (col AS LOCF)` (Last Observation Carried Forward) copies the most recent non-`NULL` real observation in the current partition.
 
 ```sql
 SELECT x, y
@@ -129,6 +134,13 @@ INTERPOLATE (y);
 | 3 | 10 |
 | 4 | 40 |
 :::
+
+```sql
+SELECT ts, reading
+FROM sensor_readings
+ORDER BY sensor_id ASC, ts ASC WITH FILL STEP INTERVAL 1 MINUTE STALENESS INTERVAL 5 MINUTE
+INTERPOLATE (reading AS LOCF);
+```
 
 ## Notes
 

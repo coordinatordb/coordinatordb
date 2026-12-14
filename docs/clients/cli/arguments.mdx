@@ -81,6 +81,10 @@ coordinator-db [--tcp] [CONNECTION_STRING] [--query SQL | --queries-file PATH | 
   Wait for `;`, `\G`, or `\G;` before submitting interactive input.
 </ParamField>
 
+<ParamField name="-n, --multiquery" type="flag" id="multiquery" post={["client", "Query mode"]}>
+  Accepted compatibility no-op flag (multi-statement SQL is always enabled).
+</ParamField>
+
 <ParamField name="--interactive" type="flag" post={["client", "Query mode"]}>
   Run batch inputs first, then enter interactive mode on the same session.
 </ParamField>
@@ -114,4 +118,10 @@ coordinator-db \
   --query "SELECT * FROM events" > events.parquet
 ```
 
-Setting names are case-sensitive and validated before connecting. See [Configuration](../../operations/configuration/overview.mdx) for the list of query settings.
+Setting names are case-sensitive and validated before connecting. See [Configuration](../../operations/configuration/overview.mdx) for the full list of all 33 query settings.
+
+## Environment Variables
+
+| Variable | Description |
+| --- | --- |
+| `COORDINATOR_CLIENT_AGENT` | Overrides the client agent string sent in `REQUEST_HELLO` and reported in `system.running_queries` (`invoking_agent` column). |

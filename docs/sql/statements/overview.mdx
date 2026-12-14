@@ -17,6 +17,7 @@ Every SQL statement supported by CoordinatorDB.
 | [`SELECT`](./select.mdx) | Read, filter, join, group, and sort rows. |
 | [`PIVOT`](./pivot.mdx) | Turn rows into columns. |
 | [`UNPIVOT`](./unpivot.mdx) | Turn columns into rows. |
+| [`EXPLAIN`](./explain.mdx) | Inspect physical execution plans, index/partition pruning, and distributed DAG waves. |
 
 ## Modifying Data
 
@@ -26,21 +27,25 @@ Every SQL statement supported by CoordinatorDB.
 | [`UPDATE`](./update.mdx) | Change existing rows (`SET`, `FROM`, `WITH`, `WHERE`, `RETURNING`). |
 | [`DELETE`](./delete.mdx) | Remove rows (`USING`, `WITH`, `WHERE`, `RETURNING`). |
 | [`MERGE`](./merge.mdx) | Conditionally insert, update, or delete rows from a source relation (`RETURNING`). |
+| [`TRUNCATE TABLE`](./truncate.mdx) | Remove all rows from a table immediately while preserving its schema. |
 
 ## Creating and Changing Objects
 
 | Statement | Description |
 | --- | --- |
-| [`CREATE TABLE`](./create-table.mdx) | Create a table. |
+| [`CREATE DATABASE`](./create-database.mdx) | Create a named SQL database. |
+| [`CREATE TABLE`](./create-table.mdx) | Create a persistent or temporary table (`MergeColumns` or `Memory`). |
 | [`CREATE VIEW`](./create-view.mdx) | Save a query under a name (`OR REPLACE`, `TEMPORARY`). |
-| [`CREATE MATERIALIZED VIEW`](./create-materialized-view.mdx) | Store incremental or periodically refreshable query results (`TO`, `POPULATE`, `REFRESH`). |
+| [`CREATE MATERIALIZED VIEW`](./create-materialized-view.mdx) | Store incremental or periodically refreshable query results (`TO`, `POPULATE`, `REFRESH MATERIALIZED VIEW`). |
+| [`CREATE DICTIONARY`](./create-dictionary.mdx) | Create a persistent lookup dictionary backed by a `Memory` table with `UNIQUE` keys. |
 | [`CREATE FUNCTION`](./create-function.mdx) | Define persistent or temporary SQL scalar UDFs, table-valued UDTFs (`RETURNS TABLE`), and aggregate UDAFs (`AGGREGATE`). |
 | [`CREATE TRIGGER`](./create-trigger.mdx) | Attach `BEFORE` or `AFTER` SQL triggers to `INSERT`, `UPDATE`, and `DELETE` events on tables. |
 | [`CREATE PROCEDURE / CALL / DO`](./create-procedure.mdx) | Define and run procedural SQL stored procedures and anonymous `DO` blocks with control flow and MVCC exception savepoints. |
-| [`CREATE INDEX`](./create-index.mdx) | Add an index to a table. |
-| [`CREATE SEQUENCE`](./create-sequence.mdx) | Create a number generator. |
-| [`CHANGE TABLE`](./change-table.mdx) | Add, change, or drop columns, indexes, and table settings. |
-| [`DROP`](./drop.mdx) | Delete a table, view, database, or other object. |
+| [`CREATE INDEX`](./create-index.mdx) | Add a data skipping, full-text, or vector index to a table. |
+| [`CREATE SEQUENCE`](./create-sequence.mdx) | Create or alter (`CHANGE SEQUENCE`) a number generator. |
+| [`CHANGE TABLE`](./change-table.mdx) | Add, change, or drop columns, indexes, projections, partitions, TTL rules, and settings. |
+| [`RENAME TABLE`](./rename.mdx) | Rename a table or move it across databases without copying data. |
+| [`DROP`](./drop.mdx) | Delete a table, view, dictionary, database, or other object. |
 
 ## Sessions and Inspection
 
@@ -51,4 +56,8 @@ Every SQL statement supported by CoordinatorDB.
 | [`Transactions`](./transactions.mdx) | Group statements with `BEGIN`, `COMMIT`, `ROLLBACK`, and savepoints. |
 | [`PREPARE and EXECUTE`](./prepare.mdx) | Save a query once and run it with different parameters. |
 | [`SHOW`](./show.mdx) | List databases, tables, or an object's `CREATE` statement. |
+| [`EXISTS`](./exists.mdx) | Return `1` or `0` depending on whether a catalog object exists. |
 | [`DESCRIBE`](./describe.mdx) | List the columns and types of a table. |
+| [`OPTIMIZE TABLE`](./optimize.mdx) | Compact `MergeColumns` parts (or a single partition) or `Memory` journals. |
+| [`KILL MUTATION`](./kill-mutation.mdx) | Cancel or preview background `MergeColumns` mutations. |
+| [`SYSTEM`](./system.mdx) | Administer merges, logs, refreshes, replication, and Raft cluster topology. |

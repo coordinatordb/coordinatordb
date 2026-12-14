@@ -60,41 +60,115 @@ SELECT
 
 ## Conditional and Extremum Functions
 
-Functions below are case-sensitive unless marked *(case-insensitive)*.
+Functions below are case-sensitive unless marked `case-insensitive`.
 
-| Function | Description |
-| --- | --- |
-| `if(cond, then_val, else_val)` | *(case-insensitive)* Returns `then_val` when `cond` is true, else `else_val`. |
-| `multiIf(c1, t1, ..., else_val)` | Returns the first `t_i` whose condition `c_i` is true, else `else_val`. |
-| `greatest(x1, x2, ...)`, `least(x1, x2, ...)` | *(case-insensitive)* Largest / smallest value among two or more arguments. |
+<ParamField name="if(cond, then_val, else_val)" type="supertype" post={["case-insensitive"]}>
+  Returns `then_val` when `cond` is true, else `else_val`.
+</ParamField>
+
+<ParamField name="multiIf(c1, t1, ..., else_val)" type="supertype">
+  Returns the first `t_i` whose condition `c_i` is true, else `else_val`.
+</ParamField>
+
+<ParamField name="caseWithExpression(expr, v1, r1, ..., else_val)" type="supertype">
+  Functional form of `CASE expr WHEN v1 THEN r1 ... ELSE else_val END`.
+</ParamField>
+
+<ParamField name="greatest(x1, x2, ...) / least(x1, x2, ...)" type="supertype" post={["case-insensitive"]}>
+  Largest / smallest value among two or more arguments.
+</ParamField>
+
+<ParamField name="is_in(x, set) / is_not_in(x, set)" type="UInt8">
+  Functional forms of `x IN set` and `x NOT IN set` returning `1` or `0`.
+</ParamField>
 
 ## NULL Helpers
 
-| Function | Description |
-| --- | --- |
-| `coalesce(x1, x2, ...)` | *(case-insensitive)* First non-`NULL` argument, or `NULL`. |
-| `ifNull(x, alt)` | *(case-insensitive)* Returns `x` if non-`NULL`, else `alt`. |
-| `nullIf(x, y)` | *(case-insensitive)* Returns `NULL` if `x = y`, else `x`. |
-| `is_null(x)`, `is_not_null(x)` | Returns `1` if `x` is `NULL` / non-`NULL` (`is_null` is case-insensitive). |
-| `is_nullable(x)` | Returns `1` if the static type of `x` is `Nullable(...)`. |
-| `is_zero_or_null(x)` | Returns `1` if numeric `x` is `0` or `NULL`. |
-| `to_nullable(x)` | Wraps `x` in `Nullable(...)`. |
-| `assume_not_null(x)` | Unwraps `Nullable(T)` to `T` (replaces `NULL` with `T`'s default). |
+<ParamField name="coalesce(x1, x2, ...)" type="supertype" post={["case-insensitive"]}>
+  First non-`NULL` argument, or `NULL`.
+</ParamField>
 
-## Type, Variant, and Session Helpers
+<ParamField name="ifNull(x, alt)" type="supertype" post={["case-insensitive"]}>
+  Returns `x` if non-`NULL`, else `alt`.
+</ParamField>
 
-| Function | Description |
-| --- | --- |
-| `toTypeName(x)` | Static CoordinatorDB type name of `x` as `String`. |
-| `default_value_for_type('T')` | Default zero/empty value for type `'T'`. |
-| `variant_type(v)` | Active member type name of each row in a [`Variant`](../data-types/variant.mdx) column. |
-| `variant_element(v, 'T'[, default])` | Extracts member `'T'` from a `Variant` (or array of variants). |
-| `current_database()` | Active database name for the current session. |
-| `finalize_aggregation(state)` | Computes the scalar result of a single `-State` value without `GROUP BY`. |
-| `is_constant(x)` | Returns `1` if `x` is a compile-time constant. |
-| `identity(x)`, `materialize(x)` | Disables constant folding / turns a constant into a full column (useful for benchmarks and testing). |
-| `ignore(x1, ...)` | Evaluates arguments and always returns `0`. |
-| `throw_if(cond[, msg])` | Raises an error if numeric `cond` is non-zero; otherwise returns `0`. |
+<ParamField name="nullIf(x, y)" type="Nullable(T)" post={["case-insensitive"]}>
+  Returns `NULL` if `x = y`, else `x`.
+</ParamField>
+
+<ParamField name="is_null(x) / is_not_null(x)" type="UInt8" post={["is_null: case-insensitive"]}>
+  Returns `1` if `x` is `NULL` / non-`NULL`.
+</ParamField>
+
+<ParamField name="is_nullable(x)" type="UInt8">
+  Returns `1` if the static type of `x` is `Nullable(...)`.
+</ParamField>
+
+<ParamField name="is_zero_or_null(x)" type="UInt8">
+  Returns `1` if numeric `x` is `0` or `NULL`.
+</ParamField>
+
+<ParamField name="to_nullable(x)" type="Nullable(T)">
+  Wraps `x` in `Nullable(...)`.
+</ParamField>
+
+<ParamField name="assume_not_null(x)" type="T">
+  Unwraps `Nullable(T)` to `T` (replaces `NULL` with `T`'s default).
+</ParamField>
+
+## Type, Variant, Sequence, and Session Helpers
+
+<ParamField name="toTypeName(x)" type="String">
+  Static CoordinatorDB type name of `x`.
+</ParamField>
+
+<ParamField name="default_value_for_type('T')" type="T">
+  Default zero/empty value for type `'T'`.
+</ParamField>
+
+<ParamField name="variant_type(v)" type="String">
+  Active member type name of each row in a [`Variant`](../data-types/variant.mdx) column.
+</ParamField>
+
+<ParamField name="variant_element(v, 'T'[, default])" type="T">
+  Extracts member `'T'` from a `Variant` (or array of variants).
+</ParamField>
+
+<ParamField name="dynamic_type(x)" type="String">
+  Active runtime type name of each row in a [`Dynamic`](../data-types/dynamic.mdx) column (`'None'` for `NULL`).
+</ParamField>
+
+<ParamField name="nested(names, arr1, ...)" type="Array(Tuple(...))">
+  Combines parallel equal-length arrays into a [`Nested`](../data-types/nested.mdx) array of named tuples.
+</ParamField>
+
+<ParamField name="nextval(name) / currval(name) / lastval() / setval(name, val[, is_called])" type="integer" post={["case-insensitive"]}>
+  Advance, read, or reset sequences (see [CREATE SEQUENCE](../statements/create-sequence.mdx)).
+</ParamField>
+
+<ParamField name="current_database()" type="String">
+  Active database name for the current session.
+</ParamField>
+
+<ParamField name="finalize_aggregation(state)" type="result type">
+  Computes the scalar result of a single `-State` value without `GROUP BY`.
+</ParamField>
+
+<ParamField name="is_constant(x)" type="UInt8">
+  Returns `1` if `x` is a compile-time constant.
+</ParamField>
+
+<ParamField name="identity(x) / materialize(x)" type="same as x">
+  Disables constant folding / turns a constant into a full column (useful for benchmarks and testing).
+</ParamField>
+
+<ParamField name="ignore(x1, ...)" type="UInt8">
+  Evaluates arguments and always returns `0`.
+</ParamField>
+
+<ParamField name="throw_if(cond[, msg])" type="UInt8">
+  Raises `FUNCTION_THROW_IF_VALUE_IS_NON_ZERO` if numeric `cond` is non-zero; otherwise returns `0`.
+</ParamField>
 
 ## See Also
 

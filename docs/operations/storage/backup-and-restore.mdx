@@ -1,0 +1,80 @@
+---
+title: "Backup, Restore, and Point-in-Time Recovery (PITR)"
+description: "Back up a stopped CoordinatorDB server, turn on the recovery journal, and restore to an exact timestamp."
+language: en
+navigation:
+  label: "Backup & Restore"
+---
+
+# Backup, Restore, and Point-in-Time Recovery (PITR)
+
+CoordinatorDB has built-in `backup` and `restore` commands for offline backups, plus an optional recovery journal so you can roll a database back to any exact point in time.
+
+## Creating an Offline Backup
+
+Stop `coordinator-db serve` first — `backup` locks `system-head.cdb` so no writes happen mid-copy. The target folder (`--to`) must not exist yet:
+
+```bash
+# Single-disk database
+coordinator-db backup --path /var/lib/coordinatordb/data --to /backups/2026-12-14
+
+# Multi-disk database (pass --config so extra disks are backed up too)
+coordinator-db backup --config /etc/coordinatordb/config.xml --to /backups/2026-12-14
+```
+
+`backup` flushes and checkpoints every `.cdb` container file and writes a self-contained folder:
+
+```text
+/backups/2026-12-14/
+├── manifest             # Backup format ("CDBBACKUP2"), timestamp (ns), and disk names
+└── disks/
+    ├── default/         # Checkpointed *.cdb files from <data_dir>
+    └── cold/            # Checkpointed *.cdb files from each extra disk
+```
+
+<Note>
+  `backup` refuses symbolic links inside your data directory and cleans up the partial destination folder automatically if anything fails.
+</Note>
+
+## Restoring a Backup
+
+Restore into a fresh directory (one that does not already have a `system-head.cdb` file):
+
+```bash
+coordinator-db restore --from /backups/2026-12-14 --path /var/lib/coordinatordb/restored
+```
+
+If the backup included extra disks, pass `--config /etc/coordinatordb/config.xml` defining those disk names; extra disks are restored under `<target_path>/disks/<disk_name>/`.
+
+## Point-in-Time Recovery (PITR)
+
+By default, the recovery journal is off. To restore to any timestamp after a base backup, turn on `<storage><recovery_journal>` in `config.xml`:
+
+```xml
+<coordinator>
+  <storage>
+    <data_dir>/var/lib/coordinatordb/data</data_dir>
+    <recovery_journal>/var/lib/coordinatordb/recovery_journal</recovery_journal>
+  </storage>
+</coordinator>
+```
+
+CoordinatorDB then records every committed storage change in `<recovery_journal>/recovery/groups/`.
+
+To restore up to an exact moment, pass `--journal` and `--at` (an RFC 3339 timestamp or Unix timestamp in nanoseconds, at or after the base backup time):
+
+```bash
+coordinator-db restore \
+  --from /backups/2026-12-14 \
+  --path /var/lib/coordinatordb/restored \
+  --journal /var/lib/coordinatordb/recovery_journal/recovery \
+  --at 2026-12-14T10:15:00Z
+```
+
+If you leave out `--journal`, `restore` checks `<backup_dir>/recovery` automatically. If you leave out `--at`, it replays every available journal entry up to now, then opens the restored database once to verify everything recovered cleanly.
+
+## See Also
+
+- [CLI Arguments](../../clients/cli/arguments.mdx)
+- [Files on Disk](./files.mdx)
+- [Disks and Storage Policies](./disks-and-policies.mdx)

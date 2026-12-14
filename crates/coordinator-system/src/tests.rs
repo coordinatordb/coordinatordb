@@ -193,6 +193,7 @@ impl<'c> CountingContext<'c> {
                 path: "/var/lib/coordinator/".into(),
                 free_space: 200_000_000,
                 total_space: 1_000_000_000,
+                ..Default::default()
             }],
             errors: vec![coordinator_types::SystemError {
                 code: coordinator_types::ErrorCode::UnknownTable,
@@ -430,6 +431,7 @@ fn schemas_parse_and_aliases_resolve() {
             "sequences",
             "source_functions",
             "sql_functions",
+            "storage_cache",
             "storage_targets",
             "table_catalog",
             "table_changes",
@@ -639,6 +641,7 @@ fn objects_come_by_database_then_name() {
         ("system", "sequences"),
         ("system", "source_functions"),
         ("system", "sql_functions"),
+        ("system", "storage_cache"),
         ("system", "storage_targets"),
         ("system", "table_catalog"),
         ("system", "table_changes"),

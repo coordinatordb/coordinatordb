@@ -25,6 +25,7 @@ coordinator-replication = { path = "../coordinator-replication" }
 coordinator-sql = { path = "../coordinator-sql" }
 coordinator-types = { path = "../coordinator-types" }
 coordinator-files = { path = "../coordinator-files" }
+coordinator-object-store = { path = "../coordinator-object-store" }
 # RowBinary values and LEB128 lengths: query results travel from
 # the server to the client as length-prefixed rows encoded by their column types
 # (see `protocol`).

@@ -133,12 +133,141 @@ pub struct DiskSpace {
     pub total: u64,
 }
 
+/** Reported virtual capacity for effectively unbounded object storage disks (16 PiB). */
+pub const VIRTUAL_OBJECT_DISK_SPACE: u64 = 16 * 1024 * 1024 * 1024 * 1024 * 1024;
+
+/** Physical category of a configured storage target. */
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DiskType {
+    /** Local POSIX filesystem / container store. */
+    #[default]
+    Local,
+    /** Remote object storage (AWS S3, Cloudflare R2, S3-compatible). */
+    ObjectStorage,
+    /** In-memory temporary file store. */
+    Ram,
+}
+
+impl DiskType {
+    /** Canonical display string for `system.storage_targets.disk_type`. */
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "Local",
+            Self::ObjectStorage => "ObjectStorage",
+            Self::Ram => "RAM",
+        }
+    }
+}
+
+/** Remote object store vendor classification for `system.storage_targets.object_store_kind`. */
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ObjectStoreKind {
+    /** Not an object storage disk. */
+    #[default]
+    None,
+    /** Amazon S3 or S3-compatible endpoint (MinIO, Ceph, Wasabi, Backblaze B2). */
+    S3,
+    /** Cloudflare R2 object storage. */
+    R2,
+}
+
+impl ObjectStoreKind {
+    /** Canonical display string for `system.storage_targets.object_store_kind`. */
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::S3 => "S3",
+            Self::R2 => "R2",
+        }
+    }
+}
+
+/** How an object disk stores its logical-path-to-blob metadata index. */
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MetadataStoreKind {
+    /** Not applicable (local disk). */
+    #[default]
+    None,
+    /** Local WAL + checkpoint metadata index only. */
+    Local,
+    /** Local WAL + checkpoint mirrored periodically to remote `_meta/` manifest. */
+    LocalWithRemoteSync,
+}
+
+impl MetadataStoreKind {
+    /** Canonical display string for `system.storage_targets.metadata_store_kind`. */
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Local => "Local",
+            Self::LocalWithRemoteSync => "LocalWithRemoteSync",
+        }
+    }
+}
+
+/** Full introspection descriptor for one configured disk (`system.storage_targets`). */
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiskInfo {
+    pub name: String,
+    pub path: String,
+    pub free_space: u64,
+    pub total_space: u64,
+    pub disk_type: DiskType,
+    pub object_store_kind: ObjectStoreKind,
+    pub metadata_store_kind: MetadataStoreKind,
+    pub encrypts_data: bool,
+    pub read_only: bool,
+    pub write_once: bool,
+    pub uses_network: bool,
+    pub has_failed: bool,
+    pub cache_directory: String,
+}
+
+/** Live metrics snapshot for one object disk's local block cache and remote I/O (`system.storage_cache`). */
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StorageCacheStats {
+    pub disk_name: String,
+    pub cache_directory: String,
+    pub max_bytes: u64,
+    pub used_bytes: u64,
+    pub entries: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub remote_get_requests: u64,
+    pub remote_get_bytes: u64,
+    pub remote_put_requests: u64,
+    pub remote_put_bytes: u64,
+    pub remote_delete_requests: u64,
+    pub single_flight_dedups: u64,
+}
+
+/**
+ * Compact, secret-free pointer to an immutable remote blob stored in S3/R2, used for
+ * zero-copy shared-bucket replication and online bootstrap between primary and replicas.
+ */
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteBlobRef {
+    /** Canonical bucket+prefix identity (never contains credentials). */
+    pub bucket_identity: String,
+    /** Logical disk name on the originating node (informational fallback hint). */
+    pub disk_name: String,
+    /** Globally unique blob identifier. */
+    pub blob_id: u128,
+    /** Object key inside the bucket (including prefix). */
+    pub remote_key: String,
+    /** Exact byte length of the immutable blob. */
+    pub size: u64,
+    /** Full-object CRC32C checksum. */
+    pub crc32c: u32,
+}
+
 /** One storage policy and the disks reachable through its volume. */
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoragePolicyInfo {
     /** The policy name. */
     pub name: String,
-    /** Its volume name. */
+    /** Its volume name (one row per volume in a multi-volume policy, in priority order). */
     pub volume: String,
     /** Ordered disks of that volume. */
     pub disks: Vec<String>,
@@ -556,6 +685,80 @@ pub trait FileStore: Send + Sync {
     fn path_owner(&self, path: &str) -> Option<String> {
         let _ = path;
         None
+    }
+
+    /** Full metadata descriptor for one configured disk (`system.storage_targets`). */
+    fn disk_info(&self, disk: &str) -> Result<Option<DiskInfo>> {
+        let Some(space) = self.disk_space(disk)? else {
+            return Ok(None);
+        };
+        Ok(Some(DiskInfo {
+            name: disk.to_string(),
+            path: self.disk_path(disk)?,
+            free_space: space.free,
+            total_space: space.total,
+            disk_type: if self.durable() {
+                DiskType::Local
+            } else {
+                DiskType::Ram
+            },
+            ..DiskInfo::default()
+        }))
+    }
+
+    /** Live cache & remote I/O statistics across all object disks in this store. */
+    fn storage_cache_stats(&self) -> Vec<StorageCacheStats> {
+        Vec::new()
+    }
+
+    /** Evict cached blocks for `disk` (or every object disk when `None`), returning evicted bytes. */
+    fn drop_storage_cache(&self, disk: Option<&str>) -> Result<u64> {
+        let _ = disk;
+        Ok(0)
+    }
+
+    /** Force upload of remote metadata manifests for `disk` (or all synced object disks), returning synced disk count. */
+    fn sync_remote_metadata(&self, disk: Option<&str>) -> Result<usize> {
+        let _ = disk;
+        Ok(0)
+    }
+
+    /**
+     * When `current_disk` belongs to a local volume of `policy` that has reached its configured
+     * `max_disk_usage_percent` threshold and a colder volume follows in `policy`, return the best
+     * destination disk on that next volume for automatic hot-to-cold spillover.
+     */
+    fn spillover_disk_for(&self, policy: &str, current_disk: &str) -> Result<Option<String>> {
+        let _ = (policy, current_disk);
+        Ok(None)
+    }
+
+    /**
+     * Return a zero-copy [`RemoteBlobRef`] when `path` resides on a shared-bucket object disk,
+     * allowing replicas on the same bucket to attach it without transferring file bytes.
+     */
+    fn remote_blob_ref(&self, path: &str) -> Result<Option<RemoteBlobRef>> {
+        let _ = path;
+        Ok(None)
+    }
+
+    /**
+     * Attach an existing remote blob at `path` if this store owns an object disk matching
+     * `blob.bucket_identity`. Returns `Ok(true)` on zero-copy attach, `Ok(false)` to fall back
+     * to streaming file bytes.
+     */
+    fn attach_remote_blob(&self, path: &str, blob: &RemoteBlobRef) -> Result<bool> {
+        let _ = (path, blob);
+        Ok(false)
+    }
+
+    /**
+     * Toggle remote object garbage collection across shared-bucket object disks.
+     * Replicas disable remote GC so they never delete blobs owned by the shard primary;
+     * failover promotion re-enables it on the new primary.
+     */
+    fn set_remote_gc_enabled(&self, enabled: bool) {
+        let _ = enabled;
     }
 }
 

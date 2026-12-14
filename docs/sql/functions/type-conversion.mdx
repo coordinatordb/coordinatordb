@@ -1,0 +1,114 @@
+---
+title: "Type Conversion Functions"
+description: "Convert values safely with to_<type>, *_or_null, *_or_zero, *_or_default, and checked_cast functions."
+language: en
+navigation:
+  label: "Type Conversion"
+---
+
+# Type Conversion Functions
+
+Alongside SQL `CAST(expr AS Type)` and `expr::Type` (see [CAST Expression](../expressions/cast.mdx) and [Typecasting](../data-types/typecasting.mdx)), CoordinatorDB provides dedicated `to_<type>` and `checked_cast` functions with explicit error-handling modes.
+
+## Examples
+
+```sql
+SELECT
+    to_int64_or_null('not-a-number') AS bad_int,
+    to_ipv4_or_default('bad', to_ipv4('127.0.0.1')) AS fallback_ip,
+    checked_cast_or_null(300, 'UInt8') AS overflowed;
+```
+
+## Error-Handling Suffixes
+
+<ParamField name="to_<type>(x)" type="Target">
+  Converts `x` to `Target`, raising an error on failure (`CANNOT_PARSE_TEXT` / type-specific parse errors, `CANNOT_CONVERT_TYPE` on overflow, or `TOO_LARGE_STRING_SIZE` for `to_fixed_string`).
+</ParamField>
+
+<ParamField name="to_<type>_or_null(x)" type="Nullable(Target)">
+  Returns `NULL` if `x` cannot be parsed or converted.
+</ParamField>
+
+<ParamField name="to_<type>_or_zero(x)" type="Target">
+  Returns the target type's zero or epoch default (`0`, `1970-01-01`, `0.0.0.0`, etc.) on failure.
+</ParamField>
+
+<ParamField name="to_<type>_or_default(x[, default])" type="Target">
+  Returns `default` if supplied, otherwise the target type's default value on failure.
+</ParamField>
+
+## Full-Family Conversion Functions (`base`, `_or_null`, `_or_zero`, `_or_default`)
+
+<ParamField name="to_int8..to_int256(x)" type="Int8 | Int16 | Int32 | Int64 | Int128 | Int256">
+  Signed integer conversions (`to_int8`, `to_int16`, `to_int32`, `to_int64`, `to_int128`, `to_int256`) — each supports base, `_or_null`, `_or_zero`, and `_or_default`.
+</ParamField>
+
+<ParamField name="to_uint8..to_uint256(x)" type="UInt8 | UInt16 | UInt32 | UInt64 | UInt128 | UInt256">
+  Unsigned integer conversions (`to_uint8`, `to_uint16`, `to_uint32`, `to_uint64`, `to_uint128`, `to_uint256`) — each supports base, `_or_null`, `_or_zero`, and `_or_default`.
+</ParamField>
+
+<ParamField name="to_float16 / to_float32 / to_float64(x)" type="Float16 | Float32 | Float64">
+  IEEE floating-point conversions — each supports base, `_or_null`, `_or_zero`, and `_or_default`.
+</ParamField>
+
+<ParamField name="to_decimal32..to_decimal256(x, scale)" type="Decimal32 | Decimal64 | Decimal128 | Decimal256">
+  Fixed-point decimal conversions (`to_decimal32`, `to_decimal64`, `to_decimal128`, `to_decimal256`) with explicit `scale` — each supports base, `_or_null`, `_or_zero`, and `_or_default`.
+</ParamField>
+
+<ParamField name="to_date / to_date32 / to_datetime / to_datetime64" type="Date | Date32 | DateTime | DateTime64">
+  Calendar and timestamp conversions (`to_date(x[, tz])`, `to_date32(x[, tz])`, `to_datetime(x[, tz])`, `to_datetime64(x, scale[, tz])`) — each supports base, `_or_null`, `_or_zero`, and `_or_default`.
+</ParamField>
+
+<ParamField name="to_uuid / to_ipv4 / to_ipv6(x)" type="UUID | IPv4 | IPv6">
+  Identifier and IP address conversions — each supports base, `_or_null`, `_or_zero`, and `_or_default`.
+</ParamField>
+
+## Three-Form Functions (`base`, `_or_null`, `_or_zero`)
+
+<ParamField name="to_bfloat16(x)" type="BFloat16">
+  Brain-float conversion (`to_bfloat16`, `to_bfloat16_or_null`, `to_bfloat16_or_zero`).
+</ParamField>
+
+<ParamField name="to_time(x) / to_time64(x, scale)" type="Time | Time64">
+  Time-of-day conversions (`to_time`, `to_time_or_null`, `to_time_or_zero`, `to_time64`, `to_time64_or_null`, `to_time64_or_zero`).
+</ParamField>
+
+## Single-Form, Interval, and Checked Cast Functions
+
+<ParamField name="to_bool(x)" type="Bool">
+  Converts numbers or strings (`'true'`/`'false'`, `'1'`/`'0'`) to `Bool`.
+</ParamField>
+
+<ParamField name="to_string(x)" type="String">
+  Formats any value as `String`.
+</ParamField>
+
+<ParamField name="to_fixed_string(x, N)" type="FixedString(N)">
+  Converts a string to `FixedString(N)` (zero-padded; raises `TOO_LARGE_STRING_SIZE` if longer than `N`).
+</ParamField>
+
+<ParamField name="to_datetime32(x[, tz])" type="DateTime">
+  Alias for `to_datetime(x[, tz])`.
+</ParamField>
+
+<ParamField name="to_interval(n, 'unit')" type="Interval">
+  Constructs an `Interval` from count `n` and unit name. Unit-specific shorthands are also available: `to_interval_nanosecond`, `to_interval_microsecond`, `to_interval_millisecond`, `to_interval_second`, `to_interval_minute`, `to_interval_hour`, `to_interval_day`, `to_interval_week`, `to_interval_month`, `to_interval_quarter`, and `to_interval_year`.
+</ParamField>
+
+<ParamField name="checked_cast(x, 'Type')" type="Type">
+  Strict cast to `'Type'` that fails on overflow or parse errors.
+</ParamField>
+
+<ParamField name="checked_cast_or_null(x, 'Type')" type="Nullable(Type)">
+  Strict cast returning `NULL` on failure.
+</ParamField>
+
+<ParamField name="checked_cast_or_default(x, 'Type'[, default])" type="Type">
+  Strict cast returning `default` (or `'Type'`'s default) on failure.
+</ParamField>
+
+## See Also
+
+- [Typecasting](../data-types/typecasting.mdx)
+- [CAST Expression](../expressions/cast.mdx)
+- [Data Types Overview](../data-types/overview.mdx)

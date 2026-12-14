@@ -15,7 +15,7 @@ The `INSERT` statement adds rows to a table from inline `VALUES`, a `SELECT` que
 Insert rows with `VALUES`:
 
 ```sql
-CREATE TABLE users (id UInt64, name String);
+CREATE TABLE users (id UInt64, name String) ORDER BY id;
 
 INSERT INTO users (id, name) VALUES
     (1, 'Alice'),
@@ -64,6 +64,7 @@ INSERT INTO users (id, name) FORMAT json_lines
 ```sql
 [WITH [RECURSIVE] ...]
 INSERT INTO [database.]table_name [(col1, col2, ...)]
+    [OVERRIDING { SYSTEM | USER } VALUE]
     { DEFAULT VALUES | VALUES (expr, ...) [, ...] | SELECT ... }
     [ON CONFLICT [(col1, ...)] DO { NOTHING | UPDATE SET col = expr [, ...] [WHERE condition] }]
     [RETURNING expr [[AS] alias] [, ...]];
@@ -75,12 +76,16 @@ REPLACE [INTO] [database.]table_name [(col1, col2, ...)]
 
 INSERT INTO [database.]table_name [(col1, col2, ...)]
     FORMAT format_name data
+
+INSERT INTO [database.]table_name [(col1, col2, ...)]
+    SELECT ... FROM input('col1 Type1, ...')
+    FORMAT format_name data
 ```
 
 ## Notes
 
 - If you omit the column list, values must match every regular column in table order.
-- `DEFAULT VALUES` inserts one row using every column's `DEFAULT`, `IDENTITY`/`AUTO_INCREMENT`, or type default value.
+- `DEFAULT VALUES` inserts one row using every column's `DEFAULT`, `IDENTITY`/`AUTO_INCREMENT`, or type default value. Use `OVERRIDING SYSTEM VALUE` to supply explicit values for `GENERATED ALWAYS AS IDENTITY` columns, or `OVERRIDING USER VALUE` to ignore user values and let the identity sequence generate them.
 - Any column omitted from `(col1, col2, ...)` gets its `DEFAULT` value (or its type's default: `0`, `''`, `false`, `[]`, or `NULL` for `Nullable`).
 - Generated columns (`REALIZED` and `ALIAS`) cannot be listed in `INSERT`.
 - `ON CONFLICT` and `REPLACE INTO` match conflicts by `UNIQUE` constraints on `Memory` tables, or by explicit `(cols)` / `PRIMARY KEY` on `MergeColumns` tables. If no usable conflict target exists, CoordinatorDB returns `CONFLICT_TARGET_REQUIRED` (`1119`).

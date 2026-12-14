@@ -1,0 +1,39 @@
+---
+title: "CREATE DATABASE Statement"
+description: "Create a new named database to group related tables, views, sequences, and dictionaries."
+language: en
+navigation:
+  label: "CREATE DATABASE"
+---
+
+# CREATE DATABASE Statement
+
+`CREATE DATABASE` creates a new named database with its own `<db>-head.cdb` and `<db>-data-N.cdb` storage files.
+
+## Examples
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics;
+USE analytics;
+SHOW DATABASES;
+```
+
+## Syntax
+
+```sql
+CREATE DATABASE [IF NOT EXISTS] database_name;
+```
+
+## Notes
+
+- CoordinatorDB starts with two built-in databases: `default` (for your tables) and `system` (read-only metadata).
+- Database names are case-sensitive and cannot be `TEMPORARY`.
+- Creating a database requires `<create>` privilege on `<database>.*` (or `<admin>true</admin>`) when `users.xml` is enabled.
+- Remove a database and all of its tables with [`DROP DATABASE`](./drop.mdx).
+
+## See Also
+
+- [USE](./use.mdx)
+- [SHOW](./show.mdx)
+- [DROP](./drop.mdx)
+- [Files on Disk](../../operations/storage/files.mdx)

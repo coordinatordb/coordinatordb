@@ -8,16 +8,18 @@ navigation:
 
 # WITH Clause (CTEs)
 
-The `WITH` clause defines one or more **common table expressions (CTEs)** — named temporary queries that exist only for the current `SELECT`, `INSERT`, or view. Later CTEs in the same `WITH` list can read from earlier ones.
+The `WITH` clause defines one or more **common table expressions (CTEs)** — named temporary queries scoped to the enclosing `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, or view. Later CTEs in the same `WITH` list can read from earlier ones.
 
 ## Syntax
 
 ```sql
 WITH [RECURSIVE]
-    cte_name [(col1, col2, ...)] AS (select_stmt)
+    cte_name [(col1, col2, ...)] AS [REALIZED] (select_stmt)
     [, ...]
-SELECT ...
+SELECT | INSERT | UPDATE | DELETE | MERGE ...
 ```
+
+Add `AS REALIZED (...)` to force materializing a CTE once even when it is referenced only once (`NOT REALIZED` is not supported). By default, single-reference non-recursive CTEs are inlined and multi-reference CTEs are materialized once.
 
 ## Examples
 

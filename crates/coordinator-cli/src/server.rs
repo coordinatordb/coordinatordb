@@ -2553,6 +2553,7 @@ fn execute_worker_request(
             req @ (Request::ReplHandshake { .. }
             | Request::ReplEntry { .. }
             | Request::ReplChunk { .. }
+            | Request::ReplBlobRef { .. }
             | Request::ReplCommit { .. }
             | Request::ReplBootstrapBegin { .. }
             | Request::ReplBootstrapFile { .. }

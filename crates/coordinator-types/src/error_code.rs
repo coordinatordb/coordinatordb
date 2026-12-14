@@ -502,6 +502,10 @@ error_codes! {
     IoError = 3000, "IO_ERROR";
     /** Another process has the database open: it holds the database's `LOCK` file. */
     DatabaseInUse = 3002, "DATABASE_IN_USE";
+    /** A remote object storage operation (S3, Cloudflare R2, or compatible) failed. */
+    ObjectStorageError = 3003, "OBJECT_STORAGE_ERROR";
+    /** A write or mutation targeted an object storage disk configured as read-only. */
+    ObjectStorageReadOnly = 3004, "OBJECT_STORAGE_READ_ONLY";
 
     // 4000–4999: constraint violations.
 
@@ -775,6 +779,8 @@ mod tests {
         (5010, "NOT_METASTORE_LEADER"),
         (5011, "SHARD_FAILOVER_IN_PROGRESS"),
         (5012, "DISTRIBUTED_TX_OUTCOME_UNKNOWN"),
+        (3003, "OBJECT_STORAGE_ERROR"),
+        (3004, "OBJECT_STORAGE_READ_ONLY"),
     ];
 
     #[test]

@@ -9,8 +9,9 @@ use crate::log::{Level, Logger};
 use crate::protocol::{
     ClientMetadata, HELLO_FLAG_LOCAL_ONLY, HELLO_FLAG_REPLICATION, MAX_FRAME, PROTOCOL_VERSION,
     ReplHandshakeReply, Request, STATUS_ERROR, STATUS_OK, decode_error, decode_hello,
-    decode_repl_ack, decode_repl_handshake_response, read_frame_with_limit, repl_ack_response,
-    repl_handshake_response, write_hello_with_flags, write_repl_bootstrap_begin,
+    decode_remote_blob_ref, decode_repl_ack, decode_repl_handshake_response,
+    encode_remote_blob_ref, read_frame_with_limit, repl_ack_response, repl_handshake_response,
+    write_hello_with_flags, write_repl_blob_ref, write_repl_bootstrap_begin,
     write_repl_bootstrap_end, write_repl_bootstrap_file, write_repl_chunk, write_repl_commit,
     write_repl_entry, write_repl_handshake,
 };
@@ -41,6 +42,7 @@ const REPL_LOG: Logger = Logger::new("Replication");
 const STREAM_CHUNK_BYTES: usize = 512 * 1024;
 const BOOTSTRAP_KIND_MERGECOLUMNS: u8 = 0;
 const BOOTSTRAP_KIND_MEMORY: u8 = 1;
+const BOOTSTRAP_KIND_MERGECOLUMNS_BLOB_REF: u8 = 2;
 
 #[derive(Debug, Default, Clone)]
 struct ReplicaReceiverMetrics {
@@ -200,6 +202,10 @@ impl ReplicationService {
         } else {
             NodeRoleKind::Replica
         };
+        // Only the shard primary owns remote GC on shared object-storage buckets.
+        context
+            .files()
+            .set_remote_gc_enabled(effective_role == NodeRoleKind::Primary);
 
         let service = Arc::new(Self {
             shard_id: shard_id.clone(),
@@ -317,6 +323,7 @@ impl ReplicationService {
         hook_slot.set_sink(Some(sink));
         hook_slot.set_replica_readonly(false);
         hook_slot.set_fenced_readonly(false);
+        self.context.files().set_remote_gc_enabled(true);
 
         *self
             .primary_log
@@ -381,6 +388,7 @@ impl ReplicationService {
         hook_slot.set_sink(None);
         hook_slot.set_replica_readonly(true);
         hook_slot.set_fenced_readonly(false);
+        self.context.files().set_remote_gc_enabled(false);
 
         // 4. Open/update `ReplicaStateStore`. Only reset `applied_lsn = 0` when demoting an
         //    actual former primary (whose local tail may have diverged); healthy sibling replicas
@@ -695,6 +703,49 @@ impl ReplicationService {
                 Ok(vec![STATUS_OK])
             }
 
+            Request::ReplBlobRef {
+                table_id,
+                part_name,
+                rel_path,
+                blob_ref,
+            } => {
+                let Some(in_flight) = session.in_flight_entry.as_mut() else {
+                    return Err(Error::new(
+                        ErrorCode::ProtocolError,
+                        "received REQUEST_REPL_BLOB_REF without an active REQUEST_REPL_ENTRY",
+                    ));
+                };
+                let parsed = decode_remote_blob_ref(blob_ref).ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::ProtocolError,
+                        "malformed RemoteBlobRef payload in REQUEST_REPL_BLOB_REF",
+                    )
+                })?;
+                let key = (table_id, part_name.to_owned());
+                let (_, full_stage_dir) = match in_flight.staged_dirs.get(&key) {
+                    Some(pair) => pair.clone(),
+                    None => {
+                        let pair = self
+                            .context
+                            .mergecolumns_stage_part_dir(table_id, part_name)?;
+                        in_flight.staged_dirs.insert(key, pair.clone());
+                        pair
+                    }
+                };
+                let target_path = format!("{full_stage_dir}/{rel_path}");
+                let attached = self
+                    .context
+                    .files()
+                    .attach_remote_blob(&target_path, &parsed)?;
+                if attached {
+                    in_flight.hasher.update(blob_ref);
+                    in_flight.bytes = in_flight.bytes.saturating_add(blob_ref.len() as u64);
+                    Ok(vec![STATUS_OK, 1])
+                } else {
+                    Ok(vec![STATUS_OK, 0])
+                }
+            }
+
             Request::ReplCommit {
                 epoch,
                 lsn,
@@ -852,11 +903,10 @@ impl ReplicationService {
                         "received REQUEST_REPL_BOOTSTRAP_FILE without BOOTSTRAP_BEGIN",
                     ));
                 };
-                bs.hasher.update(data);
-                bs.bytes = bs.bytes.saturating_add(data.len() as u64);
-
                 match kind {
                     BOOTSTRAP_KIND_MERGECOLUMNS => {
+                        bs.hasher.update(data);
+                        bs.bytes = bs.bytes.saturating_add(data.len() as u64);
                         let key = (table_id, part_name.to_owned());
                         let (tmp_name, full_stage_dir) = match bs.staged_parts.get(&key) {
                             Some(pair) => pair.clone(),
@@ -882,8 +932,46 @@ impl ReplicationService {
                             self.context
                                 .apply_replicated_part(table_id, &tmp_name, part_name, false)?;
                         }
+                        Ok(vec![STATUS_OK])
+                    }
+                    BOOTSTRAP_KIND_MERGECOLUMNS_BLOB_REF => {
+                        let parsed = decode_remote_blob_ref(data).ok_or_else(|| {
+                            Error::new(
+                                ErrorCode::ProtocolError,
+                                "malformed RemoteBlobRef in bootstrap file",
+                            )
+                        })?;
+                        let key = (table_id, part_name.to_owned());
+                        let (tmp_name, full_stage_dir) = match bs.staged_parts.get(&key) {
+                            Some(pair) => pair.clone(),
+                            None => {
+                                let pair = self
+                                    .context
+                                    .mergecolumns_stage_part_dir(table_id, part_name)?;
+                                bs.staged_parts.insert(key.clone(), pair.clone());
+                                pair
+                            }
+                        };
+                        let target_path = format!("{full_stage_dir}/{rel_path}");
+                        let attached = self
+                            .context
+                            .files()
+                            .attach_remote_blob(&target_path, &parsed)?;
+                        if !attached {
+                            return Ok(vec![STATUS_OK, 0]);
+                        }
+                        bs.hasher.update(data);
+                        bs.bytes = bs.bytes.saturating_add(data.len() as u64);
+                        if finish_part {
+                            bs.staged_parts.remove(&key);
+                            self.context
+                                .apply_replicated_part(table_id, &tmp_name, part_name, false)?;
+                        }
+                        Ok(vec![STATUS_OK, 1])
                     }
                     BOOTSTRAP_KIND_MEMORY => {
+                        bs.hasher.update(data);
+                        bs.bytes = bs.bytes.saturating_add(data.len() as u64);
                         let buf = bs
                             .memory_buffers
                             .entry(table_id)
@@ -897,15 +985,13 @@ impl ReplicationService {
                             let bytes = bs.memory_buffers.remove(&table_id).unwrap_or_default();
                             self.context.import_memory_snapshot(table_id, &bytes)?;
                         }
+                        Ok(vec![STATUS_OK])
                     }
-                    other => {
-                        return Err(Error::new(
-                            ErrorCode::ProtocolError,
-                            format!("unknown bootstrap file kind {other}"),
-                        ));
-                    }
+                    other => Err(Error::new(
+                        ErrorCode::ProtocolError,
+                        format!("unknown bootstrap file kind {other}"),
+                    )),
                 }
-                Ok(vec![STATUS_OK])
             }
 
             Request::ReplBootstrapEnd {
@@ -1223,6 +1309,16 @@ impl ReplicationService {
                         let full = self
                             .context
                             .mergecolumns_part_file_path(*table_id, part_name, rel_path)?;
+                        // Zero-copy shared-bucket fast path: send only the compact RemoteBlobRef
+                        // (~80 bytes) when both primary and replica share the same S3/R2 bucket.
+                        if let Some(blob_ref) = self.context.files().remote_blob_ref(&full)? {
+                            let encoded_ref = encode_remote_blob_ref(&blob_ref);
+                            if conn.send_blob_ref(*table_id, part_name, rel_path, &encoded_ref)? {
+                                hasher.update(&encoded_ref);
+                                total_bytes += encoded_ref.len() as u64;
+                                continue;
+                            }
+                        }
                         let file = self.context.files().open_read(&full)?;
                         if *total_len == 0 {
                             conn.send_chunk(*table_id, part_name, rel_path, 0, 0, &[])?;
@@ -1295,6 +1391,22 @@ impl ReplicationService {
                                 &part.name,
                                 rel_path,
                             )?;
+                            // Zero-copy online bootstrap fast path for shared-bucket S3/R2 parts.
+                            if let Some(blob_ref) = self.context.files().remote_blob_ref(&full)? {
+                                let encoded_ref = encode_remote_blob_ref(&blob_ref);
+                                if conn.bootstrap_blob_ref(
+                                    table.table_id,
+                                    &part.name,
+                                    rel_path,
+                                    *total_len,
+                                    is_last_file,
+                                    &encoded_ref,
+                                )? {
+                                    hasher.update(&encoded_ref);
+                                    total_bytes += encoded_ref.len() as u64;
+                                    continue;
+                                }
+                            }
                             let file = self.context.files().open_read(&full)?;
                             if *total_len == 0 {
                                 conn.bootstrap_file(
@@ -1548,6 +1660,7 @@ impl ReplicationAdmin for ReplicationService {
         hook_slot.set_sink(Some(sink));
         hook_slot.set_replica_readonly(false);
         hook_slot.set_fenced_readonly(false);
+        self.context.files().set_remote_gc_enabled(true);
 
         *self
             .primary_log
@@ -1897,6 +2010,26 @@ impl ReplClientConn {
         Ok(())
     }
 
+    fn send_blob_ref(
+        &mut self,
+        table_id: u128,
+        part_name: &str,
+        rel_path: &str,
+        blob_ref: &[u8],
+    ) -> Result<bool, Error> {
+        write_repl_blob_ref(
+            &mut self.stream,
+            table_id,
+            part_name,
+            rel_path,
+            blob_ref,
+            self.max_message_size,
+        )
+        .map_err(|e| Error::new(ErrorCode::IoError, format!("send repl blob ref: {e}")))?;
+        let body = self.read_ok_body("blob ref")?;
+        Ok(body.first().copied() == Some(1))
+    }
+
     fn commit_entry(
         &mut self,
         epoch: u64,
@@ -1969,6 +2102,32 @@ impl ReplClientConn {
         .map_err(|e| Error::new(ErrorCode::IoError, format!("send bootstrap file: {e}")))?;
         let _ = self.read_ok_body("bootstrap file")?;
         Ok(())
+    }
+
+    fn bootstrap_blob_ref(
+        &mut self,
+        table_id: u128,
+        part_name: &str,
+        rel_path: &str,
+        total_len: u64,
+        finish_part: bool,
+        blob_ref: &[u8],
+    ) -> Result<bool, Error> {
+        write_repl_bootstrap_file(
+            &mut self.stream,
+            BOOTSTRAP_KIND_MERGECOLUMNS_BLOB_REF,
+            table_id,
+            part_name,
+            rel_path,
+            0,
+            total_len,
+            finish_part,
+            blob_ref,
+            self.max_message_size,
+        )
+        .map_err(|e| Error::new(ErrorCode::IoError, format!("send bootstrap blob ref: {e}")))?;
+        let body = self.read_ok_body("bootstrap blob ref")?;
+        Ok(body.first().copied() == Some(1))
     }
 
     fn bootstrap_end(

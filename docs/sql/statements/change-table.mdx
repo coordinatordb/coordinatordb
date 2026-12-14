@@ -44,19 +44,47 @@ CHANGE TABLE items
     DROP COLUMN IF EXISTS in_stock;
 ```
 
-Add, build, or drop an index on a `MergeColumns` table:
+Add, build, clear, or drop an index on a `MergeColumns` table:
 
 ```sql
 CHANGE TABLE items ADD INDEX IF NOT EXISTS idx_price price TYPE minmax;
 CHANGE TABLE items REALIZE INDEX idx_price SETTINGS wait_for_mutations = 2;
+CHANGE TABLE items CLEAR INDEX IF EXISTS idx_price;
 CHANGE TABLE items DROP INDEX IF EXISTS idx_price;
 ```
 
-Update a table setting:
+Add, backfill, or drop a projection on a `MergeColumns` table:
 
 ```sql
-CHANGE TABLE items
-    MODIFY SETTING old_parts_retention = 120;
+CHANGE TABLE items ADD PROJECTION IF NOT EXISTS by_price (SELECT * ORDER BY price, id);
+CHANGE TABLE items REALIZE PROJECTION by_price SETTINGS wait_for_mutations = 2;
+CHANGE TABLE items DROP PROJECTION IF EXISTS by_price;
+```
+
+Manage table and column TTL rules:
+
+```sql
+CHANGE TABLE items MODIFY TTL created_at + INTERVAL 90 DAY DELETE;
+CHANGE TABLE items REALIZE TTL SETTINGS wait_for_mutations = 2;
+CHANGE TABLE items REMOVE TTL;
+CHANGE TABLE items MODIFY COLUMN IF EXISTS notes REMOVE TTL;
+```
+
+Manage partitions on a partitioned `MergeColumns` table (see [Partitioning](../partitioning.mdx)):
+
+```sql
+CHANGE TABLE events DROP PARTITION 202601;
+CHANGE TABLE events DETACH PARTITION 202602;
+CHANGE TABLE events ATTACH PARTITION 202602;
+CHANGE TABLE events ATTACH PART '202602_1_1_0';
+CHANGE TABLE events MOVE PARTITION 202603 TO DISK 'cold';
+```
+
+Run a lightweight patch update (`LIGHTWEIGHT UPDATE`) or update a table setting:
+
+```sql
+CHANGE TABLE items LIGHTWEIGHT UPDATE price = price + 10 WHERE id = 1;
+CHANGE TABLE items MODIFY SETTING old_parts_retention = 120;
 ```
 
 ## Syntax
@@ -75,12 +103,14 @@ CHANGE TABLE [database.]table_name
 | `DROP COLUMN [IF EXISTS] name` | Removes a column. |
 | `RENAME COLUMN [IF EXISTS] old TO new` | Renames a column. |
 | `MODIFY COLUMN [IF EXISTS] name type [...]` | Changes a column's type, default, codec, or position. |
-| `ADD / REALIZE / CLEAR / DROP INDEX` | Manages data skipping, full-text, and vector indexes (`MergeColumns` only). |
-| `ADD / REALIZE / DROP PROJECTION` | Manages projections (`MergeColumns` only). |
-| `MODIFY / REMOVE / REALIZE TTL` | Manages automatic data expiration rules. |
+| `MODIFY COLUMN [IF EXISTS] name REMOVE TTL` | Removes a column-level TTL expression. |
+| `ADD / REALIZE / CLEAR / DROP INDEX` | Manages data skipping, full-text, and vector indexes (`CLEAR INDEX` drops built index data while keeping the definition). |
+| `ADD / REALIZE / DROP PROJECTION` | Manages sort or aggregate projections (`MergeColumns` only). |
+| `DROP / DETACH / ATTACH / MOVE PARTITION` and `ATTACH PART` | Drops, detaches, re-attaches, or moves `MergeColumns` partitions across disks/volumes. |
+| `MODIFY / REMOVE / REALIZE TTL` | Manages automatic data expiration, rollup, recompress, and move rules. |
 | `MODIFY SETTING name = value [, ...]` | Changes table engine settings (place last when chaining commands). |
 | `ENABLE \| DISABLE TRIGGER {name \| ALL}` | Enables or disables one trigger or all triggers attached to the table. |
-| `UPDATE ... WHERE ...` / `DELETE WHERE ...` | Rewrites or deletes matching rows as a background mutation. |
+| `[LIGHTWEIGHT] UPDATE ... WHERE ...` / `DELETE WHERE ...` | Rewrites or patches matching rows (`LIGHTWEIGHT UPDATE` writes sparse patches instead of rewriting full parts). |
 
 ## Notes
 

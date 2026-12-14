@@ -1,0 +1,78 @@
+---
+title: "Hash, Encoding, and UUID Functions"
+description: "Compute non-cryptographic 64-bit hashes, cryptographic digests (MD5/SHA), hex encoding, and random v4 UUIDs."
+language: en
+navigation:
+  label: "Hash & Encoding"
+---
+
+# Hash, Encoding, and UUID Functions
+
+CoordinatorDB provides fast 64-bit hashes for bucketing and deduplication, cryptographic digest functions, hexadecimal encoding/decoding, and UUID v4 generation.
+
+## Examples
+
+```sql
+SELECT
+    cityhash64('hello', 42) AS city,
+    siphash64('hello', 42) AS sip,
+    xxhash64('hello', 42) AS xx,
+    hex_encode(sha256('hello')) AS sha256_hex,
+    hex_decode('414243') AS decoded,
+    generate_uuid_v4() AS id;
+```
+
+## Non-Cryptographic Hashes
+
+All three hash functions accept zero or more arguments of any supported type (0 arguments returns `0`) and return `UInt64`:
+
+<ParamField name="cityhash64([x1, ...])" type="UInt64">
+  Fast 64-bit CityHash over zero or more arguments.
+</ParamField>
+
+<ParamField name="siphash64([x1, ...])" type="UInt64">
+  64-bit SipHash over zero or more arguments.
+</ParamField>
+
+<ParamField name="xxhash64([x1, ...])" type="UInt64">
+  64-bit xxHash64 over zero or more arguments.
+</ParamField>
+
+## Cryptographic Digests
+
+Each digest accepts one `String`, `FixedString`, or `IPv6` argument and returns raw digest bytes as `FixedString(N)`. Wrap with `hex_encode(...)` to display as printable hexadecimal:
+
+<ParamField name="md5(x)" type="FixedString(16)">
+  128-bit MD5 digest.
+</ParamField>
+
+<ParamField name="sha1(x)" type="FixedString(20)">
+  160-bit SHA-1 digest.
+</ParamField>
+
+<ParamField name="sha256(x)" type="FixedString(32)">
+  256-bit SHA-256 digest.
+</ParamField>
+
+<ParamField name="sha512(x)" type="FixedString(64)">
+  512-bit SHA-512 digest.
+</ParamField>
+
+## Hex Encoding and UUID Generation
+
+<ParamField name="hex_encode(x)" type="String" post={["case-insensitive"]}>
+  Uppercase hexadecimal encoding of numbers, `String`, `FixedString`, `Date`, `DateTime`, `UUID`, `IPv4`/`IPv6`, or `AggregateFunction` states (`Date32` and `DateTime64` are not accepted). Example: `hex_encode('ABC')` → `'414243'`.
+</ParamField>
+
+<ParamField name="hex_decode(s)" type="String" post={["case-insensitive"]}>
+  Decodes a hexadecimal string back to raw bytes. Example: `hex_decode('414243')` → `'ABC'`.
+</ParamField>
+
+<ParamField name="generate_uuid_v4([x])" type="UUID">
+  Generates a random RFC 4122 version 4 UUID per row (optional argument prevents constant folding).
+</ParamField>
+
+## See Also
+
+- [String Functions](./string.mdx) (for `base64_encode` / `base64_decode`)
+- [UUID Data Type](../data-types/uuid.mdx)

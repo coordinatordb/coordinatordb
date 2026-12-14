@@ -43,15 +43,33 @@ SELECT
 
 All bit functions are case-sensitive.
 
-| Function | Description | Example | Result |
-| --- | --- | --- | --- |
-| `bit_and(a, b)` | Bitwise AND of two integers (or `Bool`). | `bit_and(12, 10)` | `8` |
-| `bit_or(a, b)` | Bitwise OR of two integers (or `Bool`). | `bit_or(12, 10)` | `14` |
-| `bit_xor(a, b)` | Bitwise XOR of two integers (or `Bool`). | `bit_xor(12, 10)` | `6` |
-| `bit_not(a)` | Bitwise NOT preserving the input type and width. | `bit_not(to_uint8(0))` | `255` |
-| `bit_shift_left(a, n)` | Shifts bits of integer, `String`, or `FixedString` left by `n`. | `bit_shift_left(to_uint8(1), 4)` | `16` |
-| `bit_shift_right(a, n)` | Shifts bits right by `n` (sign-extending for signed integers, zero-filling for unsigned). | `bit_shift_right(to_int8(-8), 2)` | `-2` |
-| `bit_count(x)` | Counts `1` bits in integer `x`. | `bit_count(255)` | `8` |
+<ParamField name="bit_and(a, b)" type="integer">
+  Bitwise AND of two integers (or `Bool`). Example: `bit_and(12, 10)` → `8`.
+</ParamField>
+
+<ParamField name="bit_or(a, b)" type="integer">
+  Bitwise OR of two integers (or `Bool`). Example: `bit_or(12, 10)` → `14`.
+</ParamField>
+
+<ParamField name="bit_xor(a, b)" type="integer">
+  Bitwise XOR of two integers (or `Bool`). Example: `bit_xor(12, 10)` → `6`.
+</ParamField>
+
+<ParamField name="bit_not(a)" type="same as input">
+  Bitwise NOT preserving the input type and width. Example: `bit_not(to_uint8(0))` → `255`.
+</ParamField>
+
+<ParamField name="bit_shift_left(a, n)" type="same as a">
+  Shifts bits of an integer, `String`, or `FixedString` left by `n`. Example: `bit_shift_left(to_uint8(1), 4)` → `16`.
+</ParamField>
+
+<ParamField name="bit_shift_right(a, n)" type="same as a">
+  Shifts bits right by `n` (sign-extending for signed integers, zero-filling for unsigned). Example: `bit_shift_right(to_int8(-8), 2)` → `-2`.
+</ParamField>
+
+<ParamField name="bit_count(x)" type="UInt8">
+  Counts `1` bits in integer `x`. Example: `bit_count(255)` → `8`.
+</ParamField>
 
 ## Notes
 

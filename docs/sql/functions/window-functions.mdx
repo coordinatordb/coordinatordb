@@ -100,25 +100,73 @@ FROM VALUES(
 
 ## Dedicated Window Functions
 
-Functions below are case-sensitive unless marked *(case-insensitive)*.
+Functions below are case-sensitive unless marked `case-insensitive`.
 
-| Function | Description |
-| --- | --- |
-| `row_number()` | *(case-insensitive)* Sequential `UInt64` starting at `1` per partition. |
-| `rank()` | *(case-insensitive)* Rank with gaps after ties (`1, 1, 3`). |
-| `dense_rank()`, `denseRank()` | Rank without gaps after ties (`1, 1, 2`; `dense_rank` is case-insensitive). |
-| `percent_rank()`, `percentRank()` | Relative rank `(rank - 1) / (rows - 1)` in `[0, 1]` (`percent_rank` is case-insensitive). |
-| `cume_dist()` | Cumulative share of rows `<=` current row (`Float64`). |
-| `ntile(n)` | *(case-insensitive)* Splits ordered rows into `n` even buckets (`1..n`). |
-| `lag(expr[, offset[, default]])` | *(case-insensitive)* Value from `offset` rows earlier (default `1`) in the partition. |
-| `lead(expr[, offset[, default]])` | *(case-insensitive)* Value from `offset` rows later (default `1`) in the partition. |
-| `lagInFrame(...)`, `leadInFrame(...)` | Same as `lag` / `lead`, limited to the active window frame. |
-| `nth_value(expr, n)` | *(case-insensitive)* Value at the 1-based `n`-th row of the window frame. |
-| `nonNegativeDerivative(val, ts[, interval])` | `max(0, (val - prev_val) / elapsed)` over a counter and timestamp (default `interval` is 1 second). |
+<ParamField name="row_number()" type="UInt64" post={["case-insensitive"]}>
+  Sequential `UInt64` starting at `1` per partition.
+</ParamField>
+
+<ParamField name="rank()" type="UInt64" post={["case-insensitive"]}>
+  Rank with gaps after ties (`1, 1, 3`).
+</ParamField>
+
+<ParamField name="dense_rank() / denseRank()" type="UInt64" post={["dense_rank: case-insensitive"]}>
+  Rank without gaps after ties (`1, 1, 2`).
+</ParamField>
+
+<ParamField name="percent_rank() / percentRank()" type="Float64" post={["percent_rank: case-insensitive"]}>
+  Relative rank `(rank - 1) / (rows - 1)` in `[0, 1]`.
+</ParamField>
+
+<ParamField name="cume_dist()" type="Float64">
+  Cumulative share of rows `<=` the current row.
+</ParamField>
+
+<ParamField name="ntile(n)" type="UInt64" post={["case-insensitive"]}>
+  Splits ordered rows into `n` even buckets (`1..n`).
+</ParamField>
+
+<ParamField name="lag(expr[, offset[, default]])" type="same as expr" post={["case-insensitive"]}>
+  Value from `offset` rows earlier (default `1`) in the partition. Negative offsets shift forward instead of backward. Supports `IGNORE NULLS` / `RESPECT NULLS`.
+</ParamField>
+
+<ParamField name="lead(expr[, offset[, default]])" type="same as expr" post={["case-insensitive"]}>
+  Value from `offset` rows later (default `1`) in the partition. Negative offsets shift backward instead of forward. Supports `IGNORE NULLS` / `RESPECT NULLS`.
+</ParamField>
+
+<ParamField name="lagInFrame(...) / leadInFrame(...)" type="same as expr">
+  Same as `lag` / `lead`, limited to the active window frame. Supports `IGNORE NULLS` / `RESPECT NULLS`.
+</ParamField>
+
+<ParamField name="first_value(expr) / last_value(expr)" type="same as expr" post={["case-insensitive"]}>
+  First / last value of the window frame. Supports `IGNORE NULLS` / `RESPECT NULLS`.
+</ParamField>
+
+<ParamField name="nth_value(expr, n)" type="same as expr" post={["case-insensitive"]}>
+  Value at the 1-based `n`-th row of the window frame. Supports `IGNORE NULLS` / `RESPECT NULLS`.
+</ParamField>
+
+<ParamField name="nonNegativeDerivative(val, ts[, interval])" type="Float64">
+  `max(0, (val - prev_val) / elapsed)` over a counter and timestamp (default `interval` is 1 second).
+</ParamField>
+
+## `IGNORE NULLS` / `RESPECT NULLS` and Frame Exclusions
+
+Navigation functions (`first_value`, `last_value`, `nth_value`, `lag`, `lead`, `lagInFrame`, `leadInFrame`) accept `IGNORE NULLS` (skip `NULL` rows when finding the target value) or `RESPECT NULLS` (default). Frames also support `EXCLUDE CURRENT ROW`, `EXCLUDE GROUP`, `EXCLUDE TIES`, and `EXCLUDE NO OTHERS`:
+
+```sql
+SELECT
+    id,
+    val,
+    last_value(val) IGNORE NULLS OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS last_non_null,
+    sum(val) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW) AS others_sum
+FROM VALUES('id UInt64, val Nullable(Int64)', (1, 10), (2, NULL), (3, 30))
+ORDER BY id;
+```
 
 ## Notes
 
 - **Default frame**: when `ORDER BY` is present, the default frame is `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`. Without `ORDER BY`, it is the full partition.
-- **Offset `default` type**: in `lag`/`lead`, `default` must match `expr`'s type. To pass `NULL` as `default`, wrap `expr` with `to_nullable(expr)`.
+- **Offset `default` type**: in `lag`/`lead`, `default` must match `expr`'s type. To pass `NULL` as `default`, wrap `expr` with `to_nullable(expr)`. Negative `offset` reverses direction (`lag(x, -1)` reads the next row).
 - **Filtering window results**: window functions cannot be used in `WHERE` — use [`QUALIFY`](../query-syntax/qualify.mdx) instead.
 - See [WINDOW Clause](../query-syntax/window.mdx) for full frame and named-window syntax.

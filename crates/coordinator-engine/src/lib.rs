@@ -588,6 +588,17 @@ pub fn open_with(path: &Path, registry: Arc<EngineRegistry>) -> Result<Box<dyn E
     Ok(Box::new(engine::SqlEngine::open_with(path, registry)?))
 }
 
+/** Open a database over a custom [`coordinator_files::FileStore`] (e.g. a [`DiskRegistry`] with object disks). */
+pub fn open_with_file_store(
+    files: Arc<dyn coordinator_files::FileStore>,
+    root: Option<std::path::PathBuf>,
+    config: EngineConfig,
+) -> Result<Box<dyn Engine>> {
+    Ok(Box::new(engine::SqlEngine::open_with_file_store(
+        files, root, config,
+    )?))
+}
+
 pub fn open_in_memory() -> Result<Box<dyn Engine>> {
     Ok(Box::new(engine::SqlEngine::open_in_memory()?))
 }

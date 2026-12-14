@@ -96,25 +96,55 @@ x -> expression
 
 All functions below are case-sensitive and accept one or more equal-length arrays.
 
-| Function | Lambda Shape | Description |
-| --- | --- | --- |
-| `array_map(fn, arr, ...)` | `(x, ...) -> val` | Applies `fn` to every element. |
-| `array_filter(fn, arr, ...)` | `(x, ...) -> cond` | Keeps elements of the first array where `fn` is true. |
-| `array_fold(fn, arr, ..., init)` | `(acc, x, ...) -> acc` | Left-folds elements into `acc` starting at `init`. |
-| `array_count(fn, arr, ...)` | `(x, ...) -> cond` | Counts positions where `fn` is true. |
-| `array_any(fn, arr, ...)`, `array_all(fn, arr, ...)` | `(x, ...) -> cond` | Returns `1` if `fn` is true for any / every position. |
-| `array_first(fn, arr, ...)`, `array_last(fn, arr, ...)` | `(x, ...) -> cond` | First / last matching element (or type default). |
-| `array_first_or_null`, `array_last_or_null` | `(x, ...) -> cond` | First / last matching element, or `NULL`. |
-| `array_first_index`, `array_last_index` | `(x, ...) -> cond` | 1-based index of first / last match, or `0`. |
-| `array_sort([fn,] arr, ...)`, `array_sort_descending` | `(x, ...) -> key` | Sorts the first array by the key returned by `fn`. |
-| `array_min`, `array_max`, `array_sum`, `array_avg`, `array_product`, `array_cumulative_sum` | `(x, ...) -> num` | Computes the metric over values returned by `fn`. |
+<ParamField name="array_map(fn, arr, ...)" type="(x, ...) -> val">
+  Applies `fn` to every element.
+</ParamField>
+
+<ParamField name="array_filter(fn, arr, ...)" type="(x, ...) -> cond">
+  Keeps elements of the first array where `fn` is true.
+</ParamField>
+
+<ParamField name="array_fold(fn, arr, ..., init)" type="(acc, x, ...) -> acc">
+  Left-folds elements into `acc` starting at `init`.
+</ParamField>
+
+<ParamField name="array_count(fn, arr, ...)" type="(x, ...) -> cond">
+  Counts positions where `fn` is true.
+</ParamField>
+
+<ParamField name="array_any(fn, arr, ...) / array_all(fn, arr, ...)" type="(x, ...) -> cond">
+  Returns `1` if `fn` is true for any / every position.
+</ParamField>
+
+<ParamField name="array_first(fn, arr, ...) / array_last(fn, arr, ...)" type="(x, ...) -> cond">
+  First / last matching element (or the element type's default).
+</ParamField>
+
+<ParamField name="array_first_or_null / array_last_or_null" type="(x, ...) -> cond">
+  First / last matching element, or `NULL`.
+</ParamField>
+
+<ParamField name="array_first_index / array_last_index" type="(x, ...) -> cond">
+  1-based index of the first / last match, or `0`.
+</ParamField>
+
+<ParamField name="array_sort([fn,] arr, ...) / array_sort_descending" type="(x, ...) -> key">
+  Sorts the first array by the key returned by `fn`.
+</ParamField>
+
+<ParamField name="array_min / array_max / array_sum / array_avg / array_product / array_cumulative_sum" type="(x, ...) -> num">
+  Computes the metric over values returned by `fn`.
+</ParamField>
 
 ## Higher-Order Map Functions
 
-| Function | Lambda Shape | Description |
-| --- | --- | --- |
-| `map_apply(fn, m)` | `(k, v) -> (k2, v2)` | Transforms every entry (must return a 2-tuple). |
-| `map_filter(fn, m)` | `(k, v) -> cond` | Keeps entries where `fn(k, v)` is true. |
+<ParamField name="map_apply(fn, m)" type="(k, v) -> (k2, v2)">
+  Transforms every entry (must return a 2-tuple).
+</ParamField>
+
+<ParamField name="map_filter(fn, m)" type="(k, v) -> cond">
+  Keeps entries where `fn(k, v)` is true.
+</ParamField>
 
 ## See Also
 

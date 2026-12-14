@@ -1,0 +1,36 @@
+---
+title: "RENAME TABLE Statement"
+description: "Rename a table or move it into another database instantly without copying its data."
+language: en
+navigation:
+  label: "RENAME TABLE"
+---
+
+# RENAME TABLE Statement
+
+`RENAME TABLE` gives an existing table a new name or moves it to another database. It only updates catalog metadata, so it finishes instantly without rewriting table data.
+
+## Examples
+
+```sql
+RENAME TABLE events_staging TO events;
+RENAME TABLE default.events TO analytics.events;
+```
+
+## Syntax
+
+```sql
+RENAME TABLE [database.]old_name TO [database.]new_name;
+```
+
+## Notes
+
+- Triggers attached to the table and dictionaries pointing to it keep working after a rename.
+- Always use `RENAME TABLE` for tables (`CHANGE TABLE t RENAME TO ...` is not supported). To rename a column, use [`CHANGE TABLE ... RENAME COLUMN`](./change-table.mdx).
+- In clusters, `RENAME TABLE` is synchronized across every node through the built-in Raft metastore.
+
+## See Also
+
+- [CHANGE TABLE](./change-table.mdx)
+- [CREATE TABLE](./create-table.mdx)
+- [DROP](./drop.mdx)

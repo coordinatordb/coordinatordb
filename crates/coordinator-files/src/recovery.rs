@@ -4,7 +4,10 @@
  * snapshots. Uncommitted work never reaches the recovery journal.
  */
 
-use crate::{DiskSpace, FileStore, QueryIo, StoragePolicyInfo, StoreCaches, StoreFile};
+use crate::{
+    DiskInfo, DiskSpace, FileStore, QueryIo, RemoteBlobRef, StorageCacheStats, StoragePolicyInfo,
+    StoreCaches, StoreFile,
+};
 use coordinator_snapshot::SnapshotPins;
 use coordinator_types::{Error, ErrorCode, Result};
 use std::collections::{BTreeSet, HashMap};
@@ -517,6 +520,30 @@ impl FileStore for RecoveryFiles {
     }
     fn path_owner(&self, path: &str) -> Option<String> {
         self.inner.path_owner(path)
+    }
+    fn disk_info(&self, disk: &str) -> Result<Option<DiskInfo>> {
+        self.inner.disk_info(disk)
+    }
+    fn storage_cache_stats(&self) -> Vec<StorageCacheStats> {
+        self.inner.storage_cache_stats()
+    }
+    fn drop_storage_cache(&self, disk: Option<&str>) -> Result<u64> {
+        self.inner.drop_storage_cache(disk)
+    }
+    fn sync_remote_metadata(&self, disk: Option<&str>) -> Result<usize> {
+        self.inner.sync_remote_metadata(disk)
+    }
+    fn spillover_disk_for(&self, policy: &str, current_disk: &str) -> Result<Option<String>> {
+        self.inner.spillover_disk_for(policy, current_disk)
+    }
+    fn remote_blob_ref(&self, path: &str) -> Result<Option<RemoteBlobRef>> {
+        self.inner.remote_blob_ref(path)
+    }
+    fn attach_remote_blob(&self, path: &str, blob: &RemoteBlobRef) -> Result<bool> {
+        self.inner.attach_remote_blob(path, blob)
+    }
+    fn set_remote_gc_enabled(&self, enabled: bool) {
+        self.inner.set_remote_gc_enabled(enabled)
     }
 }
 

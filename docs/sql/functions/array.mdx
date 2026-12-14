@@ -14,82 +14,217 @@ Array indexes start at **1**, and negative indexes count from the end (`-1` is t
 
 ## Creating and Changing Arrays
 
-| Function | Description | Example | Result |
-| --- | --- | --- | --- |
-| `array(x, ...)` | Creates an array (same as `[x, ...]`). | `array(1, 2, 3)` | `[1,2,3]` |
-| `array_element(arr, n)` | Returns item `n` (same as `arr[n]`). | `array_element([10, 20, 30], -1)` | `30` |
-| `array_concat(arr1, ...)` | Joins two or more arrays together. | `array_concat([1, 2], [3, 4])` | `[1,2,3,4]` |
-| `array_append(arr, x)` | Adds `x` to the end. | `array_append([1, 2], 3)` | `[1,2,3]` |
-| `array_prepend(arr, x)` | Adds `x` to the start. | `array_prepend([2, 3], 1)` | `[1,2,3]` |
-| `array_remove_first(arr)` | Removes the first item. | `array_remove_first([1, 2, 3])` | `[2,3]` |
-| `array_remove_last(arr)` | Removes the last item. | `array_remove_last([1, 2, 3])` | `[1,2]` |
-| `array_remove(arr, x)` | Removes every item equal to `x`. | `array_remove([1, 2, 2, 3], 2)` | `[1,3]` |
-| `array_resize(arr, n[, fill])` | Cuts or pads the array to length `n`. | `array_resize([1, 2], 4, 0)` | `[1,2,0,0]` |
-| `array_slice(arr, start[, len])` | Returns a slice starting at `start` of up to `len` items. | `array_slice([10, 20, 30, 40], 2, 2)` | `[20,30]` |
-| `array_reverse(arr)` | Reverses the order of items. | `array_reverse([1, 2, 3])` | `[3,2,1]` |
-| `array_shuffle(arr[, seed])` | Randomly shuffles items (case-insensitive). | `array_shuffle([1, 2, 3], 42)` | `[3,2,1]` |
-| `array_indices(arr)` | Returns `[1, 2, ..., length(arr)]`. | `array_indices(['a', 'b', 'c'])` | `[1,2,3]` |
-| `array_zip(arr1, ...)` | Pairs items from equal-length arrays into tuples. | `array_zip(['a', 'b'], [1, 2])` | `[('a',1),('b',2)]` |
-| `array_join_to_string(arr[, sep])` | Joins items into a string with `sep` (default `''`). | `array_join_to_string(['a', 'b', 'c'], ', ')` | `'a, b, c'` |
+<ParamField name="array(x, ...)" type="Array(T)">
+  Creates an array (same as `[x, ...]`). Example: `array(1, 2, 3)` → `[1,2,3]`.
+</ParamField>
+
+<ParamField name="array_element(arr, n)" type="T">
+  Returns item `n` (same as `arr[n]`). Example: `array_element([10, 20, 30], -1)` → `30`.
+</ParamField>
+
+<ParamField name="array_concat(arr1, ...)" type="Array(T)">
+  Joins two or more arrays together. Example: `array_concat([1, 2], [3, 4])` → `[1,2,3,4]`.
+</ParamField>
+
+<ParamField name="array_append(arr, x)" type="Array(T)">
+  Adds `x` to the end. Example: `array_append([1, 2], 3)` → `[1,2,3]`.
+</ParamField>
+
+<ParamField name="array_prepend(arr, x)" type="Array(T)">
+  Adds `x` to the start. Example: `array_prepend([2, 3], 1)` → `[1,2,3]`.
+</ParamField>
+
+<ParamField name="array_remove_first(arr)" type="Array(T)">
+  Removes the first item. Example: `array_remove_first([1, 2, 3])` → `[2,3]`.
+</ParamField>
+
+<ParamField name="array_remove_last(arr)" type="Array(T)">
+  Removes the last item. Example: `array_remove_last([1, 2, 3])` → `[1,2]`.
+</ParamField>
+
+<ParamField name="array_remove(arr, x)" type="Array(T)">
+  Removes every item equal to `x`. Example: `array_remove([1, 2, 2, 3], 2)` → `[1,3]`.
+</ParamField>
+
+<ParamField name="array_resize(arr, n[, fill])" type="Array(T)">
+  Cuts or pads the array to length `n`. Example: `array_resize([1, 2], 4, 0)` → `[1,2,0,0]`.
+</ParamField>
+
+<ParamField name="array_slice(arr, start[, len])" type="Array(T)">
+  Returns a slice starting at `start` of up to `len` items. Example: `array_slice([10, 20, 30, 40], 2, 2)` → `[20,30]`.
+</ParamField>
+
+<ParamField name="array_reverse(arr)" type="Array(T)">
+  Reverses the order of items. Example: `array_reverse([1, 2, 3])` → `[3,2,1]`.
+</ParamField>
+
+<ParamField name="array_shuffle(arr[, seed])" type="Array(T)" post={["case-insensitive"]}>
+  Randomly shuffles items. Example: `array_shuffle([1, 2, 3], 42)` → `[3,2,1]`.
+</ParamField>
+
+<ParamField name="array_indices(arr)" type="Array(UInt64)">
+  Returns `[1, 2, ..., length(arr)]`. Example: `array_indices(['a', 'b', 'c'])` → `[1,2,3]`.
+</ParamField>
+
+<ParamField name="array_zip(arr1, ...)" type="Array(Tuple(...))">
+  Pairs items from equal-length arrays into tuples. Example: `array_zip(['a', 'b'], [1, 2])` → `[('a',1),('b',2)]`.
+</ParamField>
+
+<ParamField name="array_join_to_string(arr[, sep])" type="String">
+  Joins items into a string with `sep` (default `''`). Example: `array_join_to_string(['a', 'b', 'c'], ', ')` → `'a, b, c'`.
+</ParamField>
 
 ## Inspecting and Searching
 
-| Function | Description | Example | Result |
-| --- | --- | --- | --- |
-| `length(arr)` | Number of items (case-insensitive). | `length([10, 20, 30])` | `3` |
-| `is_empty(arr)` | Returns `1` if the array has no items, else `0`. | `is_empty([])` | `1` |
-| `is_not_empty(arr)` | Returns `1` if the array has at least one item, else `0`. | `is_not_empty([1])` | `1` |
-| `array_index_of(arr, x)` | Position of the first `x`, or `0` if not found. | `array_index_of(['a', 'b', 'c'], 'b')` | `2` |
-| `array_count_equal(arr, x)` | Counts how many items equal `x`. | `array_count_equal([1, 2, 2, 3], 2)` | `2` |
-| `array_count_distinct(arr, ...)` | Counts unique items. | `array_count_distinct([1, 2, 2, 3])` | `3` |
-| `array_contains(arr, x)` | Returns `1` if `x` is in `arr`, else `0`. | `array_contains([1, 2, 3], 2)` | `1` |
-| `array_contains_all(arr, sub)` | Returns `1` if every item of `sub` is in `arr`. | `array_contains_all([1, 2, 3], [1, 3])` | `1` |
-| `array_contains_any(arr1, arr2)` | Returns `1` if the arrays share at least one item. | `array_contains_any([1, 2], [2, 3])` | `1` |
-| `array_contains_sequence(arr, seq)` | Returns `1` if `seq` appears in order inside `arr`. | `array_contains_sequence([1, 2, 3, 4], [2, 3])` | `1` |
+<ParamField name="length(arr)" type="UInt64" post={["case-insensitive"]}>
+  Number of items. Example: `length([10, 20, 30])` → `3`.
+</ParamField>
+
+<ParamField name="is_empty(arr)" type="UInt8">
+  Returns `1` if the array has no items, else `0`. Example: `is_empty([])` → `1`.
+</ParamField>
+
+<ParamField name="is_not_empty(arr)" type="UInt8">
+  Returns `1` if the array has at least one item, else `0`. Example: `is_not_empty([1])` → `1`.
+</ParamField>
+
+<ParamField name="array_index_of(arr, x)" type="UInt64">
+  Position of the first `x`, or `0` if not found. Example: `array_index_of(['a', 'b', 'c'], 'b')` → `2`.
+</ParamField>
+
+<ParamField name="array_count_equal(arr, x)" type="UInt64">
+  Counts how many items equal `x`. Example: `array_count_equal([1, 2, 2, 3], 2)` → `2`.
+</ParamField>
+
+<ParamField name="array_count_distinct(arr, ...)" type="UInt64">
+  Counts unique items. Example: `array_count_distinct([1, 2, 2, 3])` → `3`.
+</ParamField>
+
+<ParamField name="array_contains(arr, x)" type="UInt8">
+  Returns `1` if `x` is in `arr`, else `0`. Example: `array_contains([1, 2, 3], 2)` → `1`.
+</ParamField>
+
+<ParamField name="array_contains_all(arr, sub)" type="UInt8">
+  Returns `1` if every item of `sub` is in `arr`. Example: `array_contains_all([1, 2, 3], [1, 3])` → `1`.
+</ParamField>
+
+<ParamField name="array_contains_any(arr1, arr2)" type="UInt8">
+  Returns `1` if the arrays share at least one item. Example: `array_contains_any([1, 2], [2, 3])` → `1`.
+</ParamField>
+
+<ParamField name="array_contains_sequence(arr, seq)" type="UInt8">
+  Returns `1` if `seq` appears in order inside `arr`. Example: `array_contains_sequence([1, 2, 3, 4], [2, 3])` → `1`.
+</ParamField>
 
 ## Set Operations
 
-| Function | Description | Example | Result |
-| --- | --- | --- | --- |
-| `array_distinct(arr)` | Removes duplicate items. | `array_distinct([1, 2, 2, 3])` | `[1,2,3]` |
-| `array_intersect(arr1, ...)` | Unique items present in all arrays. | `array_intersect([1, 2, 3], [2, 3, 4])` | `[2,3]` |
-| `array_union(arr1, arr2, ...)` | Unique items present in any array. | `array_union([1, 2], [2, 3])` | `[1,2,3]` |
-| `array_except(arr, exclude)` | Items from `arr` that are not in `exclude`. | `array_except([1, 2, 3], [2])` | `[1,3]` |
+<ParamField name="array_distinct(arr)" type="Array(T)">
+  Removes duplicate items. Example: `array_distinct([1, 2, 2, 3])` → `[1,2,3]`.
+</ParamField>
+
+<ParamField name="array_intersect(arr1, ...)" type="Array(T)">
+  Unique items present in all arrays. Example: `array_intersect([1, 2, 3], [2, 3, 4])` → `[2,3]`.
+</ParamField>
+
+<ParamField name="array_union(arr1, arr2, ...)" type="Array(T)">
+  Unique items present in any array. Example: `array_union([1, 2], [2, 3])` → `[1,2,3]`.
+</ParamField>
+
+<ParamField name="array_except(arr, exclude)" type="Array(T)">
+  Items from `arr` that are not in `exclude`. Example: `array_except([1, 2, 3], [2])` → `[1,3]`.
+</ParamField>
 
 ## Sorting and Math
 
-All functions in this table except `array_adjacent_differences` also accept an optional lambda as the first argument to transform or pick sort keys.
+All functions below except `array_adjacent_differences` also accept an optional lambda as the first argument to transform or pick sort keys.
 
-| Function | Description | Example | Result |
-| --- | --- | --- | --- |
-| `array_sort([fn,] arr)` | Sorts items from smallest to largest. | `array_sort([3, 1, 2])` | `[1,2,3]` |
-| `array_sort_descending([fn,] arr)` | Sorts items from largest to smallest. | `array_sort_descending([3, 1, 2])` | `[3,2,1]` |
-| `array_min([fn,] arr)` | Smallest item. | `array_min([10, 20, 30])` | `10` |
-| `array_max([fn,] arr)` | Largest item. | `array_max([10, 20, 30])` | `30` |
-| `array_sum([fn,] arr)` | Sum of items. | `array_sum([10, 20, 30])` | `60` |
-| `array_avg([fn,] arr)` | Average of items. | `array_avg([10, 20, 30])` | `20` |
-| `array_product([fn,] arr)` | Product of items. | `array_product([2, 3, 4])` | `24` |
-| `array_cumulative_sum([fn,] arr)` | Running total at each position. | `array_cumulative_sum([1, 2, 3])` | `[1,3,6]` |
-| `array_adjacent_differences(arr)` | Difference between each item and the previous one. | `array_adjacent_differences([10, 15, 22])` | `[0,5,7]` |
+<ParamField name="array_sort([fn,] arr)" type="Array(T)">
+  Sorts items from smallest to largest. Example: `array_sort([3, 1, 2])` → `[1,2,3]`.
+</ParamField>
+
+<ParamField name="array_sort_descending([fn,] arr)" type="Array(T)">
+  Sorts items from largest to smallest. Example: `array_sort_descending([3, 1, 2])` → `[3,2,1]`.
+</ParamField>
+
+<ParamField name="array_min([fn,] arr)" type="T">
+  Smallest item. Example: `array_min([10, 20, 30])` → `10`.
+</ParamField>
+
+<ParamField name="array_max([fn,] arr)" type="T">
+  Largest item. Example: `array_max([10, 20, 30])` → `30`.
+</ParamField>
+
+<ParamField name="array_sum([fn,] arr)" type="numeric">
+  Sum of items. Example: `array_sum([10, 20, 30])` → `60`.
+</ParamField>
+
+<ParamField name="array_avg([fn,] arr)" type="Float64">
+  Average of items. Example: `array_avg([10, 20, 30])` → `20`.
+</ParamField>
+
+<ParamField name="array_product([fn,] arr)" type="Float64">
+  Product of items. Example: `array_product([2, 3, 4])` → `24`.
+</ParamField>
+
+<ParamField name="array_cumulative_sum([fn,] arr)" type="Array(numeric)">
+  Running total at each position. Example: `array_cumulative_sum([1, 2, 3])` → `[1,3,6]`.
+</ParamField>
+
+<ParamField name="array_adjacent_differences(arr)" type="Array(numeric)">
+  Difference between each item and the previous one. Example: `array_adjacent_differences([10, 15, 22])` → `[0,5,7]`.
+</ParamField>
 
 ## Lambda Functions
 
 These functions take an arrow lambda (`x -> expr`) as their first argument. See [Lambda Functions](./lambda.mdx) for details.
 
-| Function | Description | Example | Result |
-| --- | --- | --- | --- |
-| `array_map(fn, arr, ...)` | Applies `fn` to every item. | `array_map(x -> x * 2, [1, 2, 3])` | `[2,4,6]` |
-| `array_filter(fn, arr, ...)` | Keeps items where `fn` is true. | `array_filter(x -> x > 2, [1, 2, 3, 4])` | `[3,4]` |
-| `array_fold(fn, arr, init)` | Reduces the array to one value starting at `init`. | `array_fold((acc, x) -> acc + x, [1, 2, 3], to_int64(0))` | `6` |
-| `array_count(fn, arr, ...)` | Counts items where `fn` is true. | `array_count(x -> x > 2, [1, 2, 3, 4])` | `2` |
-| `array_any(fn, arr, ...)` | Returns `1` if `fn` is true for any item. | `array_any(x -> x > 2, [1, 2, 3])` | `1` |
-| `array_all(fn, arr, ...)` | Returns `1` if `fn` is true for every item. | `array_all(x -> x > 0, [1, 2, 3])` | `1` |
-| `array_first(fn, arr, ...)` | First matching item, or the type's default. | `array_first(x -> x > 2, [1, 2, 3, 4])` | `3` |
-| `array_first_or_null(fn, arr, ...)` | First matching item, or `NULL`. | `array_first_or_null(x -> x > 9, [1, 2, 3])` | `NULL` |
-| `array_first_index(fn, arr, ...)` | Index of the first match, or `0`. | `array_first_index(x -> x > 2, [1, 2, 3, 4])` | `3` |
-| `array_last(fn, arr, ...)` | Last matching item, or the type's default. | `array_last(x -> x > 2, [1, 2, 3, 4])` | `4` |
-| `array_last_or_null(fn, arr, ...)` | Last matching item, or `NULL`. | `array_last_or_null(x -> x > 9, [1, 2, 3])` | `NULL` |
-| `array_last_index(fn, arr, ...)` | Index of the last match, or `0`. | `array_last_index(x -> x > 2, [1, 2, 3, 4])` | `4` |
+<ParamField name="array_map(fn, arr, ...)" type="Array(R)">
+  Applies `fn` to every item. Example: `array_map(x -> x * 2, [1, 2, 3])` → `[2,4,6]`.
+</ParamField>
+
+<ParamField name="array_filter(fn, arr, ...)" type="Array(T)">
+  Keeps items where `fn` is true. Example: `array_filter(x -> x > 2, [1, 2, 3, 4])` → `[3,4]`.
+</ParamField>
+
+<ParamField name="array_fold(fn, arr, init)" type="Acc">
+  Reduces the array to one value starting at `init`. Example: `array_fold((acc, x) -> acc + x, [1, 2, 3], to_int64(0))` → `6`.
+</ParamField>
+
+<ParamField name="array_count(fn, arr, ...)" type="UInt64">
+  Counts items where `fn` is true. Example: `array_count(x -> x > 2, [1, 2, 3, 4])` → `2`.
+</ParamField>
+
+<ParamField name="array_any(fn, arr, ...)" type="UInt8">
+  Returns `1` if `fn` is true for any item. Example: `array_any(x -> x > 2, [1, 2, 3])` → `1`.
+</ParamField>
+
+<ParamField name="array_all(fn, arr, ...)" type="UInt8">
+  Returns `1` if `fn` is true for every item. Example: `array_all(x -> x > 0, [1, 2, 3])` → `1`.
+</ParamField>
+
+<ParamField name="array_first(fn, arr, ...)" type="T">
+  First matching item, or the type's default. Example: `array_first(x -> x > 2, [1, 2, 3, 4])` → `3`.
+</ParamField>
+
+<ParamField name="array_first_or_null(fn, arr, ...)" type="Nullable(T)">
+  First matching item, or `NULL`. Example: `array_first_or_null(x -> x > 9, [1, 2, 3])` → `NULL`.
+</ParamField>
+
+<ParamField name="array_first_index(fn, arr, ...)" type="UInt64">
+  Index of the first match, or `0`. Example: `array_first_index(x -> x > 2, [1, 2, 3, 4])` → `3`.
+</ParamField>
+
+<ParamField name="array_last(fn, arr, ...)" type="T">
+  Last matching item, or the type's default. Example: `array_last(x -> x > 2, [1, 2, 3, 4])` → `4`.
+</ParamField>
+
+<ParamField name="array_last_or_null(fn, arr, ...)" type="Nullable(T)">
+  Last matching item, or `NULL`. Example: `array_last_or_null(x -> x > 9, [1, 2, 3])` → `NULL`.
+</ParamField>
+
+<ParamField name="array_last_index(fn, arr, ...)" type="UInt64">
+  Index of the last match, or `0`. Example: `array_last_index(x -> x > 2, [1, 2, 3, 4])` → `4`.
+</ParamField>
 
 ## Expanding into Rows
 

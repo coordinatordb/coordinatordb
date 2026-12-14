@@ -1,0 +1,134 @@
+---
+title: "Cluster Overview"
+description: "Run CoordinatorDB across multiple servers to store more data, keep extra copies, and run queries in parallel."
+language: en
+navigation:
+  label: "Overview"
+---
+
+# Cluster Overview
+
+When one machine is not enough for your data or workload, you can connect several CoordinatorDB servers into a cluster.
+
+Every server in a cluster is an equal peer — there is no separate coordinator server to install or manage. You can connect to **any** node with the CLI or HTTP API, and CoordinatorDB automatically handles routing your reads, writes, and schema changes across the cluster.
+
+## How a Cluster Works
+
+- **Shards store slices of your data**: each <Tooltip headline="Shard" tip="One writable primary node (plus any read-only replicas attached to it) that stores a slice of the cluster's data.">shard</Tooltip> is an independent server. When you run `INSERT`, CoordinatorDB picks one healthy shard that still has free disk space and writes the batch there.
+- **Replicas keep backup copies**: each shard can have one or more read-only <Tooltip headline="Replica" tip="A read-only copy of a shard that streams changes from its primary, serves reads, and can take over if the primary goes down.">replicas</Tooltip> that copy every change from their primary, serve read traffic, and take over if the primary goes down.
+- **Built-in coordination (Raft)**: schema changes (`CREATE`, `CHANGE`, `DROP`, `RENAME`) and automatic failover are coordinated by CoordinatorDB's built-in <Tooltip headline="Raft metastore" tip="A built-in consensus log shared across cluster nodes so every node agrees on schemas, cluster membership, and failover without ZooKeeper or etcd.">Raft metastore</Tooltip> — no ZooKeeper or etcd needed.
+- **Queries run across all shards**: when you run `SELECT`, CoordinatorDB pushes work down to every shard, combines the results in parallel, and streams them back to you.
+
+## Quick Example (`config.xml`)
+
+Add a `<cluster>` block to `config.xml` on each server. Here is a two-shard cluster where `shard-1` also has one replica:
+
+```xml
+<coordinator>
+  <storage>
+    <data_dir>/var/lib/coordinatordb/shard-1</data_dir>
+  </storage>
+
+  <native>
+    <host>0.0.0.0</host>
+    <port>24700</port>
+  </native>
+
+  <cluster>
+    <self>
+      <id>shard-1</id>
+      <address>10.0.0.11:24700</address>
+      <secret>change-me-shard-1-secret</secret>
+      <role>primary</role>
+      <replicas>
+        <replica>
+          <id>shard-1-rep-1</id>
+          <address>10.0.0.21:24700</address>
+          <secret>change-me-rep-1-secret</secret>
+        </replica>
+      </replicas>
+    </self>
+
+    <defaults>
+      <max_disk_usage_percent>80</max_disk_usage_percent>
+      <placement>most_free</placement>
+      <on_node_error>skip</on_node_error>
+      <timeout_ms>3000</timeout_ms>
+      <health_interval_ms>5000</health_interval_ms>
+      <compression>lz4</compression>
+    </defaults>
+
+    <consensus>
+      <max_voters>5</max_voters>
+      <auto_failover>true</auto_failover>
+    </consensus>
+
+    <nodes>
+      <node>
+        <id>shard-2</id>
+        <address>10.0.0.12:24700</address>
+        <secret>change-me-shard-2-secret</secret>
+      </node>
+    </nodes>
+  </cluster>
+</coordinator>
+```
+
+Check the live state of every node in the cluster with SQL:
+
+```sql
+SELECT shard_id, node_id, address, role, is_alive, used_percent, metastore_role, catalog_version
+FROM system.nodes
+ORDER BY node_id;
+```
+
+## `<cluster>` Configuration Reference
+
+### `<self>` (This Server)
+
+| Tag | Default | What It Sets |
+| --- | --- | --- |
+| `<id>` | `local` | Unique name for this node across the cluster. |
+| `<address>` | none | `host:port` that other nodes use to reach this server (port defaults to `24700`). |
+| `<secret>` | none | Private shared secret checked when peer nodes connect to this server. |
+| `<role>` | `primary` | `primary` (accepts writes) or `replica` (read-only copy). |
+| `<replica_of>` | none | Primary shard `<id>` to follow when `<role>replica</role>`. |
+| `<weight>` | `1` | Relative node weight (`>= 1`). |
+| `<max_disk_usage_percent>` | `80` | Disk fullness limit (`1`–`99`); once reached, new `INSERT`s go to other shards. |
+| `<replicas>` | empty | Optional list of `<replica>` servers attached to this primary (not allowed on a replica). |
+
+### `<defaults>` (Cluster-Wide Defaults)
+
+| Tag | Default | What It Sets |
+| --- | --- | --- |
+| `<max_disk_usage_percent>` | `80` | Disk fullness limit (`1`–`99`) for write placement. |
+| `<placement>` | `most_free` | Where new `INSERT`s go: `most_free` (shard with the most free disk) or `fill_local_first` (local shard until full, then peers). |
+| `<on_node_error>` | `skip` | What to do when a shard is unreachable: `skip` (continue with healthy shards) or `fail` (abort the query and wrap multi-shard autocommit `UPDATE`/`DELETE`/`TRUNCATE` in an atomic transaction). |
+| `<timeout_ms>` | `3000` | Default timeout in milliseconds (`>= 100`) for peer requests. |
+| `<health_interval_ms>` | `5000` | How often (in milliseconds, `>= 500`) nodes check peer health and free disk space. |
+| `<compression>` | `lz4` | Compression for data sent between shards: `lz4`, `zstd`, or `none`. |
+| `<shuffle_broadcast_threshold_bytes>` | `16777216` (16 MiB) | Small join tables at or below this size are copied to every shard instead of repartitioned. |
+| `<shuffle_buffer_bytes>` | `33554432` (32 MiB) | RAM buffer (`>= 65536`) per incoming shuffle stream before spilling to disk. |
+| `<shuffle_timeout_ms>` | `30000` | Maximum lifetime in milliseconds (`>= 100`) for one distributed shuffle exchange. |
+| `<replication>` | *(see Replication)* | Default primary-to-replica replication settings. |
+
+### `<nodes><node>` and `<replicas><replica>` (Peer Servers)
+
+| Tag | Required | What It Sets |
+| --- | --- | --- |
+| `<id>` | No | Unique node ID (derived from `<address>` if omitted). |
+| `<address>` | Yes | Peer `host:port` (port defaults to `24700`). |
+| `<secret>` | No | The peer's `<self><secret>`. Cannot be combined with `<user>`/`<password>`. |
+| `<user>` / `<password>` | No | `users.xml` credentials for connecting to this peer (`<password>` requires `<user>`). |
+| `<tls><enabled>` / `<ca>` | No | Encrypt peer traffic with TLS (`<ca>` requires `<enabled>true</enabled>`). |
+| `<weight>` | No (`1`) | Node weight (`>= 1`). |
+| `<max_disk_usage_percent>` | No | Overrides `<defaults><max_disk_usage_percent>` for this node. |
+| `<timeout_ms>` | No | Overrides `<defaults><timeout_ms>` for this node. |
+| `<replicas>` | No | Nested `<replica>` entries for a remote primary `<node>`. |
+
+## See Also
+
+- [Replication](./replication.mdx) — keep live read-only copies of every shard.
+- [Embedded Raft Metastore](./metastore.mdx) — schema sync, adding/removing nodes online, and automatic failover.
+- [Distributed Queries](./distributed-queries.mdx) — how multi-shard `SELECT` queries run and how to tune them.
+- [Transactions](../sql/statements/transactions.mdx) — atomic transactions across multiple shards.

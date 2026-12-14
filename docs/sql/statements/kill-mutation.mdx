@@ -1,0 +1,51 @@
+---
+title: "KILL MUTATION Statement"
+description: "Cancel or preview running background MergeColumns mutations with KILL MUTATION."
+language: en
+navigation:
+  label: "KILL MUTATION"
+---
+
+# KILL MUTATION Statement
+
+`KILL MUTATION` stops pending or running background `MergeColumns` mutations (such as `CHANGE TABLE ... UPDATE/DELETE`, `REALIZE INDEX`, `REALIZE PROJECTION`, or `REALIZE TTL`), or lets you preview which ones match a filter before cancelling them.
+
+## Examples
+
+Find pending mutations in `system.table_changes`:
+
+```sql
+SELECT database_name, table_name, mutation_id, change_command, is_complete
+FROM system.table_changes
+WHERE is_complete = 0;
+```
+
+Preview (`TEST`) and cancel (`SYNC`) a mutation:
+
+```sql
+KILL MUTATION WHERE database_name = 'default' AND table_name = 'events' AND mutation_id = 'mutation_3' TEST;
+KILL MUTATION WHERE database_name = 'default' AND table_name = 'events' AND mutation_id = 'mutation_3' SYNC;
+```
+
+## Syntax
+
+```sql
+KILL MUTATION WHERE condition [SYNC | ASYNC | TEST];
+```
+
+| Mode | What It Does |
+| --- | --- |
+| `ASYNC` *(default)* | Marks matching mutations as cancelled and returns right away. |
+| `SYNC` | Cancels matching mutations and waits until running work stops. |
+| `TEST` | Dry run — lists matching mutations without cancelling anything. |
+
+## Notes
+
+- `KILL MUTATION` cannot run inside an open `BEGIN ... COMMIT` transaction.
+- Requires `<system>true</system>` (or `<admin>true</admin>`) when `users.xml` is enabled.
+
+## See Also
+
+- [CHANGE TABLE](./change-table.mdx)
+- [System Tables](../meta/overview.mdx)
+- [SYSTEM](./system.mdx)

@@ -1,0 +1,52 @@
+---
+title: "Dynamic Data Type"
+description: "Store values of any type in the same column with Dynamic and check each row's type with dynamic_type()."
+language: en
+navigation:
+  label: "Dynamic"
+---
+
+# Dynamic Data Type
+
+`Dynamic` lets a single column hold values of **any** CoordinatorDB type — numbers, strings, arrays, or `NULL` — without listing the allowed types upfront.
+
+## Examples
+
+```sql
+CREATE TABLE attributes (
+    id UInt64,
+    val Dynamic
+) ORDER BY id;
+
+INSERT INTO attributes VALUES
+    (1, 42),
+    (2, 'hello'),
+    (3, [1, 2, 3]),
+    (4, NULL);
+
+SELECT id, val, dynamic_type(val) AS runtime_type
+FROM attributes
+ORDER BY id;
+```
+
+## Syntax
+
+```sql
+Dynamic
+Dynamic(max_types = N)
+```
+
+`max_types` limits how many separate native types get their own fast typed subcolumn before additional types fall back to shared storage.
+
+## Notes
+
+- The default value of `Dynamic` is `NULL`.
+- Call `dynamic_type(col)` to see the actual type stored in each row (`'None'` for `NULL`).
+- `Dynamic` columns cannot be used in `PRIMARY KEY`, `UNIQUE`, or skipping index keys.
+- If you already know the exact list of allowed types, prefer [`Variant(T1, T2, ...)`](./variant.mdx).
+
+## See Also
+
+- [Variant Data Type](./variant.mdx)
+- [JSON Data Type](../../data/json/json-type.mdx)
+- [Utility Functions](../functions/utility.mdx)

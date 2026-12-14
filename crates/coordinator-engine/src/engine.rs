@@ -10,7 +10,7 @@ use coordinator_exec::{
     Executor, PlannedFills, PlannedTtls, Reservation, Runtime, StreamingExecutor, row_bytes,
 };
 use coordinator_fileformat::input::InputRecord;
-use coordinator_files::{DatabaseDir, DiskRegistry, FileStore, MemFiles, RecoveryFiles};
+use coordinator_files::{DatabaseDir, DiskKind, DiskRegistry, FileStore, MemFiles, RecoveryFiles};
 use coordinator_plan::{AllowAll, Plan, QueryPlanner, SelectAccess, StatementAccess};
 use coordinator_sql::{StatementPrefix, parse};
 use coordinator_storage::{
@@ -118,6 +118,18 @@ impl SqlEngine {
         Self::configure(&config)?;
         Self::open_directory(path, registry, config)
     }
+    /**
+     * Open a database directly over a caller-constructed [`FileStore`] (for example, a
+     * [`DiskRegistry`] combining local storage with an in-memory or custom object store).
+     */
+    pub fn open_with_file_store(
+        files: Arc<dyn FileStore>,
+        root: Option<std::path::PathBuf>,
+        config: crate::EngineConfig,
+    ) -> Result<Self> {
+        Self::configure(&config)?;
+        Self::open_files(files, root, Arc::new(crate::builtin_registry()), config)
+    }
     fn configure(config: &crate::EngineConfig) -> Result<()> {
         config.client_history.validate()?;
         crate::background::configure_pool(
@@ -139,28 +151,42 @@ impl SqlEngine {
         let mut additional = BTreeMap::new();
         let mut disk_paths = BTreeMap::new();
         for disk in &config.storage.disks {
-            std::fs::create_dir_all(&disk.path).map_err(|error| {
-                Error::new(
-                    ErrorCode::IoError,
-                    format!(
-                        "cannot create disk directory {}: {error}",
-                        disk.path.display()
-                    ),
-                )
-            })?;
-            disk_paths.insert(disk.name.clone(), disk.path.clone());
-            additional.insert(
-                disk.name.clone(),
-                Arc::new(DatabaseDir::open_with_segment_size(
-                    &disk.path,
-                    config.max_segment_size,
-                )?) as Arc<dyn FileStore>,
-            );
+            match &disk.kind {
+                DiskKind::Local { path: disk_path } => {
+                    std::fs::create_dir_all(disk_path).map_err(|error| {
+                        Error::new(
+                            ErrorCode::IoError,
+                            format!(
+                                "cannot create disk directory {}: {error}",
+                                disk_path.display()
+                            ),
+                        )
+                    })?;
+                    disk_paths.insert(disk.name.clone(), disk_path.clone());
+                    additional.insert(
+                        disk.name.clone(),
+                        Arc::new(DatabaseDir::open_with_segment_size(
+                            disk_path,
+                            config.max_segment_size,
+                        )?) as Arc<dyn FileStore>,
+                    );
+                }
+                DiskKind::S3(_) | DiskKind::R2(_) => {
+                    let obj_store = coordinator_object_store::open_object_disk(
+                        disk,
+                        Arc::clone(directory.snapshots()),
+                        Arc::clone(directory.caches()),
+                        None,
+                    )?;
+                    additional.insert(disk.name.clone(), obj_store as Arc<dyn FileStore>);
+                }
+            }
         }
         let files = Arc::new(
             DiskRegistry::new(Arc::clone(&directory) as Arc<dyn FileStore>, additional)?
                 .with_disk_paths(directory.dir().to_path_buf(), disk_paths)
                 .with_volumes(config.storage.volumes())?
+                .with_volume_thresholds(config.storage.volume_thresholds())
                 .with_policies(config.storage.policies())?,
         );
         let mut engine = Self::open_files(

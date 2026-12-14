@@ -369,6 +369,10 @@ pub enum SystemAction {
     },
     /** `STEP DOWN METASTORE` (gracefully transfer Raft metastore leadership to another voter). */
     StepDownMetastore,
+    /** `DROP FILESYSTEM CACHE ['<disk>']` (evict local block cache for all or one object disk). */
+    DropFilesystemCache { disk: Option<String> },
+    /** `SYNC STORAGE METADATA ['<disk>']` (upload remote `_meta/` snapshot for all or one object disk). */
+    SyncStorageMetadata { disk: Option<String> },
 }
 
 /**

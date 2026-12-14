@@ -1,0 +1,62 @@
+---
+title: "Native Wire Protocol"
+description: "How CoordinatorDB's binary TCP/TLS protocol (v20) frames messages, authenticates clients, streams results, and returns error codes."
+language: en
+navigation:
+  label: "Wire Protocol"
+---
+
+# Native Wire Protocol
+
+`coordinator-db client` and cluster peers talk to `coordinator-db serve` over a compact binary TCP protocol (`PROTOCOL_VERSION = 20`, default port `24700`). When `<native><tls><enabled>true</enabled></tls></native>` is on, the TLS handshake finishes first before any protocol bytes are sent.
+
+## Message Framing
+
+Every message starts with a **4-byte big-endian length**, followed by the payload (one request-kind or status byte plus its fields):
+
+```text
++--------------------+---------------------------------------+
+| length (u32 BE)    | payload (kind/status byte + fields)   |
++--------------------+---------------------------------------+
+```
+
+- `HELLO` frames are capped at `64 KiB`.
+- Regular frames follow the server's `max_message_size` (default `16 MiB` via `<native><max_message_size>`, capped at `256 MiB` for peer links).
+
+## Connecting (`REQUEST_HELLO`)
+
+1. Right after connecting, the client sends `REQUEST_HELLO` (`kind = 2`) with `PROTOCOL_VERSION` (`20`), a flags byte, client info (`client_version`, `client_name`, `os_user`, `client_hostname`, `client_agent`, `client_revision`), credentials (username/password, or internal `__node__` secret for cluster peers), and the target database name.
+   - `0x01` (`HELLO_FLAG_LOCAL_ONLY`): inter-shard query (prevents routing loops).
+   - `0x02` (`HELLO_FLAG_REPLICATION`): shard replication stream.
+   - `0x04` (`HELLO_FLAG_METASTORE`): Raft metastore RPC (handled directly on the async I/O runtime without blocking SQL workers).
+2. The server checks credentials and replies with `STATUS_OK` (`0`) containing the server handshake info (including `max_message_size`), or `STATUS_ERROR` (`1`).
+
+## Request Types
+
+| Group | Request Kind IDs | What They Do |
+| --- | --- | --- |
+| Queries & Settings | `REQUEST_QUERY` (`0`), `REQUEST_QUERY_SETTINGS` (`3`), `REQUEST_QUERY_STREAM` (`18`), `REQUEST_QUERY_STREAM_SETTINGS` (`19`), `REQUEST_QUERY_PARAMS` (`20`) | Run SQL (buffered or streamed, with optional settings or bind parameters). |
+| Prepared Statements | `REQUEST_PREPARE` (`21`), `REQUEST_EXECUTE` (`22`), `REQUEST_DEALLOCATE` (`23`) | Create, run, and free session prepared statements. |
+| Streaming Inserts & Import | `REQUEST_INSERT` (`4`), `REQUEST_INSERT_DATA` (`5`), `REQUEST_INSERT_END` (`6`), `REQUEST_IMPORT` (`7`) | Stream formatted `INSERT` chunks and Playground file imports. |
+| Console UX | `REQUEST_COMPLETE` (`1`), `REQUEST_HISTORY_LOAD` (`8`), `REQUEST_HISTORY_APPEND` (`9`) | Live SQL Tab completion and `system.client_history` storage. |
+| Cluster & Distributed Queries | `REQUEST_NODE_STATUS` (`10`), `REQUEST_TABLE_STATS` (`24`), `REQUEST_SHUFFLE_{PREPARE,PUSH,EOF,ABORT}` (`25,27,28,30`), `REQUEST_DAG_STAGE_{SCATTER,STREAM}` (`38,39`) | Health checks, table stats, columnar shuffle, and multi-stage distributed execution. |
+| Replication | `REQUEST_REPL_{HANDSHAKE,ENTRY,CHUNK,COMMIT,BOOTSTRAP_BEGIN,BOOTSTRAP_FILE,BOOTSTRAP_END}` (`11`–`17`) | Replication log streaming and verified snapshot bootstrap. |
+| Raft Metastore | `REQUEST_RAFT_{VOTE,PRE_VOTE,APPEND,SNAPSHOT,TRANSFER_LEADER,CLIENT_WRITE,HEARTBEAT}` (`31`–`37`) | Built-in Raft consensus RPCs. |
+| Distributed 2PC | `REQUEST_TX_{BEGIN,QUERY,QUERY_STREAM,INSERT,SAVEPOINT,PREPARE,COMMIT,ABORT}` (`40`–`47`) | Multi-shard ACID transaction coordination. |
+
+## Response Status Bytes
+
+| Byte | Name | Meaning |
+| ---: | --- | --- |
+| `0` | `STATUS_OK` | Request succeeded (with optional payload). |
+| `1` | `STATUS_ERROR` | Request failed: 2-byte big-endian `ErrorCode` (`u16`) + UTF-8 error message. |
+| `2` | `STATUS_STREAM_HEADER` | Column names and types starting a streamed result. |
+| `3` | `STATUS_STREAM_BATCH` | Row-encoded streaming batch (`RowBinary`). |
+| `4` | `STATUS_STREAM_END` | Clean end of a streamed result. |
+| `5` | `STATUS_STREAM_BLOCK` | Compressed columnar block frame (CRC32C + `lz4` / `zstd` / `none`) used for fast inter-shard streaming. |
+
+## See Also
+
+- [Connecting](../clients/connecting.mdx)
+- [Error Codes Reference](../operations/error-codes.mdx)
+- [Cluster Overview](../cluster/overview.mdx)

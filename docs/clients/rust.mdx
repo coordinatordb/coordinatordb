@@ -1,0 +1,86 @@
+---
+title: "Embedded Rust API"
+description: "Run CoordinatorDB directly inside your Rust application with the coordinator crate — no separate database server needed."
+language: en
+navigation:
+  label: "Embedded Rust API"
+---
+
+# Embedded Rust API
+
+You can embed CoordinatorDB straight inside any Rust application using the `coordinator` crate. It uses the exact same SQL engine and `.cdb` storage files as `coordinator-db serve`, without running a network server. Embedded connections run as `default` with full local access.
+
+## Quick Start
+
+Open an in-memory database or a directory on disk, run SQL, and read typed `Value` rows:
+
+```rust
+use std::path::Path;
+use coordinator::{Connection, DataType, ErrorCode, Value};
+
+fn main() -> coordinator::Result<()> {
+    // 1. In-memory database (gone when dropped)
+    let mut mem = Connection::open_in_memory()?;
+
+    // 2. Persistent database on disk (or use open_with_config)
+    let mut db = Connection::open(Path::new("/var/lib/coordinatordb/app"))?;
+
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS users (id Int64, name String) ORDER BY id;
+         INSERT INTO users VALUES (1, 'Ada'), (2, 'Grace');",
+    )?;
+
+    let res = db.query("SELECT id, name FROM users ORDER BY id")?;
+    assert_eq!(res.columns, ["id", "name"]);
+    assert_eq!(res.types, [DataType::Int64, DataType::String]);
+    assert_eq!(res.rows[0], [Value::Int64(1), Value::string("Ada")]);
+
+    // Match errors by stable ErrorCode
+    let err = db.query("SELECT * FROM missing").unwrap_err();
+    assert_eq!(err.error_code(), ErrorCode::UnknownTable);
+    Ok(())
+}
+```
+
+## Using Multiple Threads
+
+Each `Connection` is `Send` and owns its own session (active database, `SET` values, temporary tables, prepared statements, and transactions). Open the directory once, grab its `ServerContext`, and create extra connections without reopening files:
+
+```rust
+let primary = Connection::open_with_config(Path::new("data"), EngineConfig::default())?;
+let ctx = primary.server_context()?;
+
+let mut worker = Connection::open_with_context(&ctx)?;
+let _rows = worker.query("SELECT count() FROM users")?;
+```
+
+Use `primary.open_sibling()?` when you want the new session to inherit the same active database and access policy.
+
+## Parameters and Prepared Statements
+
+Pass parameters safely instead of gluing values into SQL strings:
+
+```rust
+let res = db.query_with_params(
+    "SELECT name FROM users WHERE id = $1",
+    &[Value::Int64(1)],
+)?;
+
+db.prepare("get_user", "SELECT name FROM users WHERE id = $1")?;
+let row = db.execute_prepared("get_user", &[Value::Int64(2)])?;
+db.deallocate("get_user")?;
+```
+
+You can also pass named parameters (`query_with_named_params`, `query_with_query_params`), prepare with explicit parameter types (`prepare_typed`), or clear all prepared statements with `deallocate_all()`.
+
+## Streaming Large Results and Bulk Inserts
+
+- **Stream `SELECT` results**: use `query_stream(sql)` (or `query_stream_readonly`, `query_stream_with_settings`, `query_stream_with_params`) to read column batches one by one without holding the whole result in RAM.
+- **Stream `INSERT` batches**: push chunks with `query_batch_bytes_with_settings` or `query_batch_records_with_settings`, then finish with `finish_batch()` (or discard with `abort_batch()`).
+- **Cancel a query**: stop a running query with `cancel_query(query_id)`.
+
+## See Also
+
+- [Clients Overview](./overview.mdx)
+- [Error Codes Reference](../operations/error-codes.mdx)
+- [Building from Source](../dev/building.mdx)

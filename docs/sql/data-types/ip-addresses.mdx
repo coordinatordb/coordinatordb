@@ -1,0 +1,48 @@
+---
+title: "IPv4 and IPv6 Data Types"
+description: "Store compact binary IPv4 (INET4) and IPv6 (INET6) addresses with native validation and comparisons."
+language: en
+navigation:
+  label: "IPv4 / IPv6"
+---
+
+# IPv4 and IPv6 Data Types
+
+CoordinatorDB stores IP addresses compactly as binary values (`4` bytes for `IPv4`, `16` bytes for `IPv6`) while displaying them in standard dotted-quad or RFC 5952 compressed colon-hex notation.
+
+## Aliases and Defaults
+
+| Type | SQL Alias | Size | Default Value |
+| --- | --- | --- | --- |
+| `IPv4` | `INET4` | 4 bytes | `0.0.0.0` |
+| `IPv6` | `INET6` | 16 bytes | `::` |
+
+## Examples
+
+```sql
+CREATE TABLE access_log (
+    ts DateTime,
+    client_ip IPv4,
+    edge_ip IPv6
+) ORDER BY (client_ip, ts);
+
+INSERT INTO access_log VALUES
+    ('2026-12-14 10:00:00', '192.0.2.15', '2001:db8::1');
+
+SELECT client_ip, edge_ip
+FROM access_log
+WHERE client_ip >= to_ipv4('192.0.2.0') AND client_ip <= to_ipv4('192.0.2.255');
+```
+
+## Conversions
+
+- `to_ipv4(s)`, `to_ipv4_or_null(s)`, `to_ipv4_or_zero(s)`, `to_ipv4_or_default(s, fallback)`
+- `to_ipv6(s)`, `to_ipv6_or_null(s)`, `to_ipv6_or_zero(s)`, `to_ipv6_or_default(s, fallback)`
+- `CAST(s AS IPv4)` / `CAST(s AS IPv6)`
+
+Both `IPv4` and `IPv6` are directly comparable and valid in `ORDER BY`, `PRIMARY KEY`, `PARTITION BY`, and skipping indexes.
+
+## See Also
+
+- [Type Conversion Functions](../functions/type-conversion.mdx)
+- [Data Types Overview](./overview.mdx)

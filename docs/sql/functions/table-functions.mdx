@@ -1,0 +1,114 @@
+---
+title: "Table Functions"
+description: "Generate sequences, random datasets, inline rows, read dictionaries, explain plans, and query external files in FROM."
+language: en
+navigation:
+  label: "Table Functions"
+---
+
+# Table Functions
+
+Table functions return a table of rows and are used inside a `FROM` clause (including `LATERAL`). List all built-in and user-defined table functions at runtime via `SELECT * FROM system.source_functions;`.
+
+## Examples
+
+```sql
+SELECT number FROM numbers(1, 5);
+SELECT generate_series FROM generate_series(10, 30, 10);
+SELECT * FROM generateRandom('id UInt64, name String', 42, 8, 4) LIMIT 3;
+```
+
+## Row and Series Generators
+
+<ParamField name="numbers([start,] [length[, step]])" type="table function">
+  Generates `UInt64` rows in column `number`. With 0 arguments, produces an unbounded stream starting at `0`; with 1 argument `numbers(N)`, produces `0..N-1`; with `numbers(start, length[, step])`, starts at `start` across range width `length` stepping by `step` (`ceil(length / step)` rows).
+</ParamField>
+
+<ParamField name="numbers_mt([start,] [length[, step]])" type="table function">
+  Multi-threaded variant of `numbers(...)` for large parallel row generation.
+</ParamField>
+
+<ParamField name="generate_series(start, stop[, step])" type="table function">
+  Generates inclusive integers from `start` through `stop` in column `generate_series` (alias `generateSeries`).
+</ParamField>
+
+<ParamField name="zeros(N)" type="table function">
+  Generates `N` rows of `0` (`UInt8`) in column `zero`.
+</ParamField>
+
+<ParamField name="zeros_mt(N)" type="table function">
+  Multi-threaded variant of `zeros(N)`.
+</ParamField>
+
+<ParamField name="generateRandom([structure[, seed[, max_str_len[, max_arr_len]]]])" type="table function">
+  Generates random typed rows matching `structure` (combine with `LIMIT`).
+</ParamField>
+
+## Inline, Empty, Dictionary, and Wrapper Relations
+
+<ParamField name="values(['structure',] row1, row2, ...)" type="table function">
+  Builds an inline table with an optional explicit column schema string (`VALUES('a Int64, b String', (1, 'x'), (2, 'y'))`).
+</ParamField>
+
+<ParamField name="null('structure')" type="table function">
+  Produces an empty (0-row) table with the specified column schema.
+</ParamField>
+
+<ParamField name="dictionary('[database.]name')" type="table function">
+  Reads a persistent dictionary defined with [`CREATE DICTIONARY`](../statements/create-dictionary.mdx).
+</ParamField>
+
+<ParamField name="view(SELECT ...)" type="table function">
+  Wraps a `SELECT` query as an inline view table function.
+</ParamField>
+
+<ParamField name="viewExplain('EXPLAIN'[, ''], (SELECT ...))" type="table function">
+  Returns the physical [`EXPLAIN`](../statements/explain.mdx) output of a query as rows (commonly written via shorthand `FROM (EXPLAIN SELECT ...)`).
+</ParamField>
+
+<ParamField name="viewIfPermitted(SELECT ... ELSE fallback_table_func)" type="table function">
+  Evaluates the primary `SELECT` if the caller has privileges, falling back to the `ELSE` table function (such as `null('...')` or `view(SELECT ...)`) strictly on `ACCESS_DENIED`.
+</ParamField>
+
+<ParamField name="loop([database,] table | table_func)" type="table function">
+  Repeats reading rows from the given table or table function (combine with `LIMIT`).
+</ParamField>
+
+## External Files, URLs, and Streams
+
+External I/O table functions are documented in detail in [Data Sources](../../data/data-sources.mdx):
+
+<ParamField name="file(path[, format[, structure[, compression]]])" type="table function">
+  Reads files (and globs) inside `<data_dir>/user_files/`.
+</ParamField>
+
+<ParamField name="filesystem([path])" type="table function">
+  Lists directory entries and file metadata inside `<data_dir>/user_files/` (or the Playground workspace). Accepts 0 or 1 path argument.
+</ParamField>
+
+<ParamField name="fileCluster('default', path, format, structure[, compression])" type="table function">
+  Reads matching files on the current server with explicit `format` and `structure` (`'default'` is the only accepted cluster name).
+</ParamField>
+
+<ParamField name="url(uri[, format[, structure]])" type="table function">
+  Streams remote HTTP/HTTPS resources with automatic compression detection (private/loopback/cloud metadata networks are blocked in server mode).
+</ParamField>
+
+<ParamField name="input('structure')" type="table function">
+  Reads streamed client `FORMAT` payload inside `INSERT INTO ... SELECT ... FROM input(...) FORMAT ...`.
+</ParamField>
+
+<ParamField name="merge([database_regex,] table_regex)" type="table function">
+  Reads all tables matching a regex pattern as one combined stream.
+</ParamField>
+
+<ParamField name="format(format_name[, structure], data)" type="table function">
+  Parses an inline string literal using any supported input format.
+</ParamField>
+
+## See Also
+
+- [Data Sources](../../data/data-sources.mdx)
+- [CREATE DICTIONARY](../statements/create-dictionary.mdx)
+- [CREATE FUNCTION (UDTF)](../statements/create-function.mdx)
+- [System Tables](../meta/overview.mdx)

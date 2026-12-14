@@ -95,20 +95,23 @@ LIMIT 4;
 | --- | --- |
 | `system.data_parts` | Active and inactive `MergeColumns` disk parts, row counts, byte sizes, and marks. |
 | `system.table_changes` | Pending, running, finished, and failed `CHANGE TABLE` mutations. |
-| `system.storage_targets` | Configured local disks, paths, and free/total capacity. |
-| `system.placement_policies` | Configured storage placement policies and volumes. |
+| `system.storage_cache` | Live local NVMe/SSD block cache and remote S3 / Cloudflare R2 I/O counters (`hits`, `misses`, `evictions`, `remote_get_*`, `remote_put_*`, `single_flight_dedups`). |
+| `system.storage_targets` | Configured local and remote object-storage (`S3`, `R2`) disks, URIs/paths, metadata store kinds, cache directories, and capacity. |
+| `system.placement_policies` | Configured storage placement policies and their ordered volume tiers (`hot -> cold`). |
 
 ### Sessions, Queries, and Cluster State
 
 | Table | Purpose |
 | --- | --- |
 | `system.running_queries` | Currently running queries, elapsed time, memory use, and progress. |
-| `system.transactions` | Currently open explicit transactions, access modes, and savepoints. |
-| `system.client_connections` | Active native TCP and HTTP client connections. |
+| `system.transactions` | Currently open local explicit transactions, access modes, and savepoints. |
+| `system.distributed_transactions` | Currently active cluster-wide 2PC transactions (`gtx_id`, coordinator, state, mode, participants, dirty participants, savepoints). |
+| `system.client_connections` | Active native TCP and HTTP client connections (scoped to the current user without `<system>` privilege). |
 | `system.client_history` | Persistent interactive CLI command history (a writable `MergeColumns` log table). |
-| `system.errors` | Error counters and last error messages since server start. |
-| `system.nodes` | Configured cluster nodes, shards, replicas, and health status. |
-| `system.replication_status` | Live primary-to-replica replication streams, lag, and errors. |
+| `system.errors` | Error counters and last error messages since server start (set `system_events_show_zero_values = 1` to include zero-count codes). |
+| `system.nodes` | Configured and dynamic cluster nodes, shards, replicas, disk usage, epoch, `metastore_role`, `catalog_version`, and health status. |
+| `system.metastore` | Embedded Raft metastore consensus state: `node_id`, `raft_id`, `role`, `leader_id`, `current_term`, log/commit indexes, catalog/topology versions, voters/learners counts, and `quorum_healthy`. |
+| `system.replication_status` | Live primary-to-replica replication streams, epoch/LSN progress, lag, and errors. |
 
 ## Notes
 

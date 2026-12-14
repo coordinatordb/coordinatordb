@@ -223,6 +223,14 @@ impl SqlEngine {
                 reg.resume(uuid, sched.as_ref());
                 return Ok(());
             }
+            SystemAction::DropFilesystemCache { disk } => {
+                self.session.files().drop_storage_cache(disk.as_deref())?;
+                return Ok(());
+            }
+            SystemAction::SyncStorageMetadata { disk } => {
+                self.session.files().sync_remote_metadata(disk.as_deref())?;
+                return Ok(());
+            }
             _ => {}
         }
         if *action == SystemAction::FlushLogs {
@@ -273,7 +281,9 @@ impl SqlEngine {
             | SystemAction::AddNode { .. }
             | SystemAction::RemoveNode { .. }
             | SystemAction::FailoverShard { .. }
-            | SystemAction::StepDownMetastore => unreachable!("handled above"),
+            | SystemAction::StepDownMetastore
+            | SystemAction::DropFilesystemCache { .. }
+            | SystemAction::SyncStorageMetadata { .. } => unreachable!("handled above"),
         }
 
         Ok(())

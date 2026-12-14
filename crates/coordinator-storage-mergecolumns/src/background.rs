@@ -402,6 +402,30 @@ fn plan_merge(
             break;
         }
     }
+    // Hot-to-cold automatic spillover: if no TTL lifecycle action matched, check whether any
+    // unclaimed part resides on a local volume that exceeded its `max_disk_usage_percent` and
+    // move the oldest eligible part to the next (colder) volume in the table's storage policy.
+    if lifecycle.is_none() {
+        let mut oldest_spillover: Option<(usize, u64, String)> = None;
+        for (index, part) in parts.iter().enumerate() {
+            if taken.is_some_and(|taken| taken.contains(&part.name))
+                || set.is_merge_pinned(&part.name)
+            {
+                continue;
+            }
+            if let Some(target_disk) =
+                files.spillover_disk_for(&shape.settings.storage_policy, &part.ttl.disk)?
+                && oldest_spillover
+                    .as_ref()
+                    .is_none_or(|(_, best_mod, _)| part.modified < *best_mod)
+            {
+                oldest_spillover = Some((index, part.modified, target_disk));
+            }
+        }
+        if let Some((index, _, target_disk)) = oldest_spillover {
+            lifecycle = Some((index, false, Some(target_disk)));
+        }
+    }
     let (range, rewrite, move_to) = match lifecycle {
         Some((index, rewrite, move_to)) => (index..index + 1, rewrite, move_to),
         None => {

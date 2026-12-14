@@ -149,15 +149,15 @@ impl SystemTable for Disks {
             // Disk writes do not reserve space separately yet, so nothing is subtracted.
             .put(|| Value::Float64(disk.free_space as f64 / BYTES_PER_GB))
             .put(|| Value::Float64(0.0))
-            .put(|| string("Local"))
-            .put(|| string("None"))
-            .put(|| string("None"))
-            .put(|| flag(false))
-            .put(|| flag(false))
-            .put(|| flag(false))
-            .put(|| flag(false))
-            .put(|| flag(false))
-            .put(|| string(""));
+            .put(|| string(&disk.disk_type))
+            .put(|| string(&disk.object_store_kind))
+            .put(|| string(&disk.metadata_store_kind))
+            .put(|| flag(disk.encrypts_data))
+            .put(|| flag(disk.read_only))
+            .put(|| flag(disk.write_once))
+            .put(|| flag(disk.uses_network))
+            .put(|| flag(disk.has_failed))
+            .put(|| string(&disk.cache_directory));
         out.push(row.finish());
         Ok(())
     }

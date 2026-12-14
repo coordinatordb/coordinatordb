@@ -1466,6 +1466,38 @@ fn system_stop_and_start_merges() {
             table: None
         }
     );
+    assert_eq!(
+        one("SYSTEM DROP FILESYSTEM CACHE"),
+        Statement::System {
+            action: SystemAction::DropFilesystemCache { disk: None },
+            table: None
+        }
+    );
+    assert_eq!(
+        one("SYSTEM DROP FILESYSTEM CACHE 'r2_cold'"),
+        Statement::System {
+            action: SystemAction::DropFilesystemCache {
+                disk: Some("r2_cold".into()),
+            },
+            table: None
+        }
+    );
+    assert_eq!(
+        one("SYSTEM SYNC STORAGE METADATA"),
+        Statement::System {
+            action: SystemAction::SyncStorageMetadata { disk: None },
+            table: None
+        }
+    );
+    assert_eq!(
+        one("SYSTEM SYNC STORAGE METADATA 'r2_cold'"),
+        Statement::System {
+            action: SystemAction::SyncStorageMetadata {
+                disk: Some("r2_cold".into()),
+            },
+            table: None
+        }
+    );
     assert_eq!(parse_code("SYSTEM"), ErrorCode::IncompleteInput);
     assert_eq!(parse_code("SYSTEM STOP"), ErrorCode::IncompleteInput);
     assert_eq!(parse_code("SYSTEM FLUSH"), ErrorCode::IncompleteInput);

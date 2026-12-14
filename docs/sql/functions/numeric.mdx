@@ -46,53 +46,107 @@ SELECT
 
 ## Arithmetic and Float Checks
 
-Functions below are case-sensitive unless marked *(case-insensitive)*.
+Functions below are case-sensitive unless marked `case-insensitive`.
 
-| Function | Description | Example | Result |
-| --- | --- | --- | --- |
-| `abs(x)` | *(case-insensitive)* Absolute value of `x`. | `abs(-42)` | `42` |
-| `mod(a, b)` | *(case-insensitive)* Remainder of `a / b` (same as `a % b`). | `mod(10, 3)` | `1` |
-| `sign(x)` | *(case-insensitive)* `-1` if negative, `0` if zero, `1` if positive. | `sign(-7)` | `-1` |
-| `is_finite(x)` | Returns `1` if `x` is finite (not `inf` or `NaN`), else `0`. | `is_finite(1.5)` | `1` |
-| `is_infinite(x)` | Returns `1` if `x` is `+inf` or `-inf`, else `0`. | `is_infinite(1.0 / 0.0)` | `1` |
-| `is_nan(x)` | Returns `1` if `x` is `NaN`, else `0`. | `is_nan(sqrt(-1))` | `1` |
+<ParamField name="abs(x)" type="numeric" post={["case-insensitive"]}>
+  Absolute value of `x`. Example: `abs(-42)` → `42`.
+</ParamField>
+
+<ParamField name="mod(a, b)" type="numeric" post={["case-insensitive"]}>
+  Remainder of `a / b` (same as `a % b`). Example: `mod(10, 3)` → `1`.
+</ParamField>
+
+<ParamField name="sign(x)" type="Int8" post={["case-insensitive"]}>
+  `-1` if negative, `0` if zero, `1` if positive. Example: `sign(-7)` → `-1`.
+</ParamField>
+
+<ParamField name="is_finite(x)" type="UInt8">
+  Returns `1` if `x` is finite (not `inf` or `NaN`), else `0`. Example: `is_finite(1.5)` → `1`.
+</ParamField>
+
+<ParamField name="is_infinite(x)" type="UInt8">
+  Returns `1` if `x` is `+inf` or `-inf`, else `0`. Example: `is_infinite(1.0 / 0.0)` → `1`.
+</ParamField>
+
+<ParamField name="is_nan(x)" type="UInt8">
+  Returns `1` if `x` is `NaN`, else `0`. Example: `is_nan(sqrt(-1))` → `1`.
+</ParamField>
 
 ## Rounding
 
 All rounding functions keep the input type and take an optional integer `N` (default `0`):
 
-| Function | Description | Example | Result |
-| --- | --- | --- | --- |
-| `round(x[, N])` | *(case-insensitive)* Rounds to `N` decimal places. | `round(3.14159, 2)` | `3.14` |
-| `ceil(x[, N])` | *(case-insensitive)* Rounds up toward `+inf`. | `ceil(2.1)` | `3` |
-| `floor(x[, N])` | *(case-insensitive)* Rounds down toward `-inf`. | `floor(2.9)` | `2` |
-| `trunc(x[, N])` | *(case-insensitive)* Truncates toward zero. | `trunc(-2.9)` | `-2` |
+<ParamField name="round(x[, N])" type="same as x" post={["case-insensitive"]}>
+  Rounds to `N` decimal places. Example: `round(3.14159, 2)` → `3.14`.
+</ParamField>
+
+<ParamField name="ceil(x[, N])" type="same as x" post={["case-insensitive"]}>
+  Rounds up toward `+inf`. Example: `ceil(2.1)` → `3`.
+</ParamField>
+
+<ParamField name="floor(x[, N])" type="same as x" post={["case-insensitive"]}>
+  Rounds down toward `-inf`. Example: `floor(2.9)` → `2`.
+</ParamField>
+
+<ParamField name="trunc(x[, N])" type="same as x" post={["case-insensitive"]}>
+  Truncates toward zero. Example: `trunc(-2.9)` → `-2`.
+</ParamField>
 
 ## Math and Trigonometry
 
 `exp`, `ln`, and `tanh` preserve `Float32` and `BFloat16`; all other functions below return `Float64`.
 
-| Function | Description |
-| --- | --- |
-| `pow(x, y)`, `sqrt(x)` | *(case-insensitive)* Power `x^y` and square root. |
-| `exp(x)`, `ln(x)`, `log2(x)`, `log10(x)` | *(case-insensitive)* Exponential `e^x` and base-`e`, base-2, base-10 logarithms. |
-| `pi()` | *(case-insensitive)* Constant `pi` (`3.141592653589793`). Use `exp(1)` for Euler's `e`. |
-| `degrees(x)`, `radians(x)` | *(case-insensitive)* Convert between radians and degrees. |
-| `sin(x)`, `cos(x)`, `tan(x)` | *(case-insensitive)* Standard trig functions (radians). |
-| `asin(x)`, `acos(x)`, `atan(x)`, `atan2(y, x)` | *(case-insensitive)* Inverse trig functions (radians). |
-| `sinh(x)`, `cosh(x)`, `tanh(x)`, `asinh(x)`, `acosh(x)`, `atanh(x)` | Hyperbolic and inverse hyperbolic functions (`tanh` is case-insensitive). |
+<ParamField name="pow(x, y) / sqrt(x)" type="Float64" post={["case-insensitive"]}>
+  Power `x^y` and square root.
+</ParamField>
+
+<ParamField name="exp(x) / ln(x) / log2(x) / log10(x)" type="Float64 | Float32 | BFloat16" post={["case-insensitive"]}>
+  Exponential `e^x` and base-`e`, base-2, base-10 logarithms.
+</ParamField>
+
+<ParamField name="pi()" type="Float64" post={["case-insensitive"]}>
+  Constant `pi` (`3.141592653589793`). Use `exp(1)` for Euler's `e`.
+</ParamField>
+
+<ParamField name="degrees(x) / radians(x)" type="Float64" post={["case-insensitive"]}>
+  Convert between radians and degrees.
+</ParamField>
+
+<ParamField name="sin(x) / cos(x) / tan(x)" type="Float64" post={["case-insensitive"]}>
+  Standard trigonometric functions (radians).
+</ParamField>
+
+<ParamField name="asin(x) / acos(x) / atan(x) / atan2(y, x)" type="Float64" post={["case-insensitive"]}>
+  Inverse trigonometric functions (radians).
+</ParamField>
+
+<ParamField name="sinh(x) / cosh(x) / tanh(x) / asinh(x) / acosh(x) / atanh(x)" type="Float64 | Float32 | BFloat16" post={["tanh: case-insensitive"]}>
+  Hyperbolic and inverse hyperbolic functions.
+</ParamField>
 
 ## Random Generators
 
 Random generators are non-deterministic. Pass an optional dummy argument `x` (such as a row ID) to prevent two calls in the same query from sharing one value.
 
-| Function | Description |
-| --- | --- |
-| `random_uint32([x])` | *(case-insensitive)* Random `UInt32`. |
-| `random_uint64([x])` | Random `UInt64`. |
-| `random_string(len[, x])` | `String` of `len` random bytes. |
-| `random_fixed_string(len)` | `FixedString(len)` of random bytes (`len` must be constant). |
-| `random_printable_ascii(len[, x])` | `String` of `len` printable ASCII characters. |
+<ParamField name="random_uint32([x])" type="UInt32" post={["case-insensitive"]}>
+  Random `UInt32`.
+</ParamField>
+
+<ParamField name="random_uint64([x])" type="UInt64">
+  Random `UInt64`.
+</ParamField>
+
+<ParamField name="random_string(len[, x])" type="String">
+  `String` of `len` random bytes.
+</ParamField>
+
+<ParamField name="random_fixed_string(len)" type="FixedString(len)">
+  `FixedString(len)` of random bytes (`len` must be constant).
+</ParamField>
+
+<ParamField name="random_printable_ascii(len[, x])" type="String">
+  `String` of `len` printable ASCII characters.
+</ParamField>
 
 ## See Also
 

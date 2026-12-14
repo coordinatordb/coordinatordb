@@ -49,6 +49,8 @@ coordinator-sql = { path = "../coordinator-sql" }
 coordinator-catalog = { path = "../coordinator-catalog" }
 coordinator-storage = { path = "../coordinator-storage" }
 coordinator-files = { path = "../coordinator-files" }
+coordinator-object-store = { path = "../coordinator-object-store" }
+object_store = { version = "0.12", default-features = false }
 coordinator-snapshot = { path = "../coordinator-snapshot" }
 coordinator-blocks = { path = "../coordinator-blocks" }
 coordinator-columns = { path = "../coordinator-columns" }

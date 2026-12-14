@@ -1,0 +1,87 @@
+---
+title: "Replication"
+description: "Keep live read-only copies of each shard for faster reads and automatic recovery when a server fails."
+language: en
+navigation:
+  label: "Replication"
+---
+
+# Replication
+
+Each primary shard can stream its changes to one or more read-only replicas. Replicas serve read queries, act as a fallback when a primary is busy or unreachable, and can take over as the new primary if the old one fails.
+
+## How Replication Works
+
+- **Automatic change streaming**: every committed insert, update, delete, partition drop, truncate, and sequence advance is written to a checksummed log (`<data_dir>/replication/`) and streamed to replicas in order.
+- **Automatic catch-up for new replicas**: if a brand-new replica joins (or an offline replica falls too far behind the log), the primary sends a verified full snapshot and then switches smoothly back to streaming live changes.
+- **Safe failover with no split-brain**: every time a replica is promoted to primary, its generation number (`epoch`) goes up by 1. If the old primary comes back online later, it automatically steps down into a read-only replica instead of accepting conflicting writes.
+
+## Checking and Managing Replication
+
+Check live lag and status from SQL:
+
+```sql
+SELECT * FROM system.replication_status;
+SELECT shard_id, node_id, role, epoch, applied_lsn, lag_ms, replication_state FROM system.nodes;
+```
+
+Control replication manually (requires `<system>true</system>` or `<admin>true</admin>`):
+
+```sql
+-- Wait until connected replicas catch up to the latest write
+SYSTEM SYNC REPLICA;
+
+-- Pause or resume streaming from this primary
+SYSTEM PAUSE REPLICATION;
+SYSTEM RESUME REPLICATION;
+
+-- Promote a standalone replica to primary (in Raft clusters, use SYSTEM FAILOVER SHARD instead)
+SYSTEM PROMOTE REPLICA;
+```
+
+## Configuration (`<cluster><defaults><replication>`)
+
+```xml
+<cluster>
+  <defaults>
+    <replication>
+      <mode>semi_sync</mode>
+      <min_sync_replicas>1</min_sync_replicas>
+      <ack_level>durable</ack_level>
+      <sync_timeout_ms>2000</sync_timeout_ms>
+      <on_sync_timeout>fail</on_sync_timeout>
+      <read_preference>prefer_replica</read_preference>
+      <max_replication_lag_ms>5000</max_replication_lag_ms>
+      <allow_stale_fallback>true</allow_stale_fallback>
+      <max_log_bytes>2147483648</max_log_bytes>
+      <log_retention_sec>86400</log_retention_sec>
+      <pin_max_bytes>536870912</pin_max_bytes>
+      <max_bootstrap_bytes_per_sec>104857600</max_bootstrap_bytes_per_sec>
+      <max_inflight_entries>16</max_inflight_entries>
+    </replication>
+  </defaults>
+</cluster>
+```
+
+| Tag | Default | What It Controls |
+| --- | --- | --- |
+| `<mode>` | `async` | `async` returns as soon as the primary commits; `semi_sync` waits for `<min_sync_replicas>` replicas to confirm each write. |
+| `<min_sync_replicas>` | `1` | How many replicas must confirm a write in `semi_sync` mode. |
+| `<ack_level>` | `durable` | When a replica confirms a write: `received` (in memory) or `durable` (saved to disk). |
+| `<sync_timeout_ms>` | `2000` | How long (in milliseconds, `>= 50`) to wait for replica confirmation before timing out. |
+| `<on_sync_timeout>` | `fail` | What happens on semi-sync timeout: `fail` (return an error) or `degrade_to_async` (finish asynchronously). |
+| `<read_preference>` | `primary_first` | Where reads go first: `primary_first`, `prefer_replica`, or `round_robin`. |
+| `<max_replication_lag_ms>` | `5000` | Maximum lag in milliseconds for a replica to count as fresh for reads. |
+| `<allow_stale_fallback>` | `true` | Allow reading from a lagging replica if no fresh node is reachable. |
+| `<max_log_bytes>` | `2147483648` (2 GiB) | Maximum total size of retained replication log files on the primary. |
+| `<log_retention_sec>` | `86400` (24 h) | How long (in seconds) old replication log files are kept on disk. |
+| `<pin_max_bytes>` | `536870912` (512 MiB) | Soft byte budget for pinning recently replaced `MergeColumns` parts for catching-up replicas. |
+| `<max_bootstrap_bytes_per_sec>` | `104857600` (100 MiB/s) | Speed limit (bytes/sec) when copying a full snapshot to a new replica. |
+| `<max_inflight_entries>` | `16` | Maximum log entries sent to a replica at once before waiting for acknowledgments (`>= 1`). |
+
+## See Also
+
+- [Cluster Overview](./overview.mdx)
+- [Embedded Raft Metastore](./metastore.mdx)
+- [SYSTEM Statement](../sql/statements/system.mdx)
+- [System Tables](../sql/meta/overview.mdx)

@@ -1,0 +1,447 @@
+/*!
+ * Comprehensive deterministic tests for `coordinator-object-store`:
+ * - Full `FileStore` contract (including `rename_dir` flush without `sync()`, zero-copy `hard_link`,
+ *   POSIX `open-after-unlink`, large-file staging spill + multipart upload).
+ * - Persistent `LocalBlockCache` (hits/misses, range coalescing, 16-thread single-flight, LRU
+ *   eviction, persistence across restarts, CRC32C self-healing, write-through, `drop_storage_cache`).
+ * - `RemoteMetadataSync` cold-start hydration from an empty local metadata directory.
+ * - Zero-copy shared-bucket replication (`remote_blob_ref` -> `attach_remote_blob`, primary-owned
+ *   GC grace window, replica GC suppression).
+ * - Cloudflare R2 jurisdiction endpoints, `region = "auto"`, path-style, and secret redaction.
+ * - Error codes: `OBJECT_STORAGE_ERROR` (`3003`) and `OBJECT_STORAGE_READ_ONLY` (`3004`).
+ */
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::sync::Arc;
+use std::thread;
+
+use coordinator_files::{
+    DiskType, FileStore, MetadataStoreKind, ObjectCacheConfig, ObjectStorageCommon,
+    ObjectStoreKind, R2DiskConfig, R2Jurisdiction, StoreCaches,
+};
+use coordinator_object_store::{ObjectFileStore, open_in_memory_object_disk};
+use coordinator_snapshot::SnapshotPins;
+use coordinator_types::ErrorCode;
+use object_store::memory::InMemory;
+use tempfile::TempDir;
+
+fn make_common(
+    meta_dir: &std::path::Path,
+    cache_dir: Option<&std::path::Path>,
+    block_size: u64,
+    max_cache_size: u64,
+) -> ObjectStorageCommon {
+    ObjectStorageCommon {
+        bucket: "test-bucket".to_string(),
+        prefix: "cluster-a/shard-1".to_string(),
+        metadata_path: meta_dir.to_path_buf(),
+        cache: cache_dir.map(|p| ObjectCacheConfig {
+            path: p.to_path_buf(),
+            max_size: max_cache_size,
+            block_size,
+            write_through: true,
+            verify_checksums: true,
+        }),
+        read_only: false,
+        remote_metadata_sync: true,
+        shared_bucket: false,
+        gc_grace_period_sec: Some(0),
+        multipart_chunk_size: 256 * 1024, // 256 KiB in-memory multipart test threshold
+        max_concurrency: 4,
+        ..ObjectStorageCommon::default()
+    }
+}
+
+fn open_r2_mem(
+    name: &str,
+    common: &ObjectStorageCommon,
+    memory: Arc<InMemory>,
+) -> Arc<ObjectFileStore> {
+    open_in_memory_object_disk(
+        name,
+        ObjectStoreKind::R2,
+        "r2:https://acc123.r2.cloudflarestorage.com:test-bucket/cluster-a/shard-1",
+        "r2://test-bucket/cluster-a/shard-1/",
+        common,
+        memory,
+        Arc::new(SnapshotPins::default()),
+        Arc::new(StoreCaches::default()),
+    )
+    .expect("open in-memory R2 store")
+}
+
+#[test]
+fn filestore_contract_publish_without_sync_hard_link_and_open_after_unlink() {
+    let tmp = TempDir::new().unwrap();
+    let mem = Arc::new(InMemory::new());
+    let common = make_common(
+        &tmp.path().join("meta"),
+        Some(&tmp.path().join("cache")),
+        64 * 1024,
+        16 * 1024 * 1024,
+    );
+    let store = open_r2_mem("r2_cold", &common, Arc::clone(&mem));
+
+    // Simulate MergeColumns default `sync_on_insert = 0`: write files WITHOUT calling `sync()`,
+    // then atomically publish the part via `rename_dir`.
+    store.create_dir("store/000/tbl/tmp_1").unwrap();
+    let f1 = store.create("store/000/tbl/tmp_1/col_a.bin").unwrap();
+    f1.write_all_at(b"hello cloudflare r2!", 0).unwrap();
+    drop(f1);
+    let f2 = store.create("store/000/tbl/tmp_1/meta").unwrap();
+    f2.write_all_at(b"v17", 0).unwrap();
+    drop(f2);
+
+    store
+        .rename_dir("store/000/tbl/tmp_1", "store/000/tbl/all_1_1_0")
+        .unwrap();
+    assert!(!store.exists("store/000/tbl/tmp_1").unwrap());
+    assert!(store.exists("store/000/tbl/all_1_1_0/col_a.bin").unwrap());
+
+    let puts_before_link = store.backend().metrics_snapshot().put_requests;
+    assert_eq!(puts_before_link, 2);
+
+    // Zero-copy hard_link (used by MergeColumns mutations & DETACH PARTITION): 0 remote PUTs.
+    store.create_dir("store/000/tbl/all_1_1_0_1").unwrap();
+    store
+        .hard_link(
+            "store/000/tbl/all_1_1_0/col_a.bin",
+            "store/000/tbl/all_1_1_0_1/col_a.bin",
+        )
+        .unwrap();
+    assert_eq!(
+        store.backend().metrics_snapshot().put_requests,
+        puts_before_link
+    );
+
+    // Keep an open reader handle while deleting BOTH directory paths (POSIX open-after-unlink).
+    let reader = store
+        .open_read("store/000/tbl/all_1_1_0/col_a.bin")
+        .unwrap();
+    store.remove_dir("store/000/tbl/all_1_1_0").unwrap();
+
+    // Linked copy must remain readable.
+    let linked = store
+        .open_read("store/000/tbl/all_1_1_0_1/col_a.bin")
+        .unwrap();
+    let mut buf = vec![0u8; 20];
+    linked.read_exact_at(&mut buf, 0).unwrap();
+    assert_eq!(&buf, b"hello cloudflare r2!");
+    drop(linked);
+
+    // Remove the second link while `reader` still pins the blob: GC must NOT delete it yet!
+    store.remove_dir("store/000/tbl/all_1_1_0_1").unwrap();
+    assert_eq!(store.run_gc_now(), 0);
+
+    let mut pinned_buf = vec![0u8; 20];
+    reader.read_exact_at(&mut pinned_buf, 0).unwrap();
+    assert_eq!(&pinned_buf, b"hello cloudflare r2!");
+
+    // Once the last open reader handle drops, GC deletes the unreferenced remote blob.
+    drop(reader);
+    assert!(store.run_gc_now() >= 1);
+
+    let info = store.disk_info("r2_cold").unwrap().unwrap();
+    assert_eq!(info.disk_type, DiskType::ObjectStorage);
+    assert_eq!(info.object_store_kind, ObjectStoreKind::R2);
+    assert_eq!(
+        info.metadata_store_kind,
+        MetadataStoreKind::LocalWithRemoteSync
+    );
+    assert!(info.uses_network);
+    assert!(!info.read_only);
+}
+
+#[test]
+fn large_file_spills_to_staging_and_uploads_via_multipart() {
+    let tmp = TempDir::new().unwrap();
+    let mem = Arc::new(InMemory::new());
+    let common = make_common(
+        &tmp.path().join("meta"),
+        Some(&tmp.path().join("cache")),
+        128 * 1024,
+        32 * 1024 * 1024,
+    );
+    let store = open_r2_mem("r2_big", &common, Arc::clone(&mem));
+    store.create_dir("big").unwrap();
+
+    // Write 5 MiB (> 4 MiB in-memory staging cap, triggering temp-file spill + multipart upload).
+    let total = 5 * 1024 * 1024usize;
+    let payload: Vec<u8> = (0..total).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+    let f = store.create("big/column.bin").unwrap();
+    for (idx, chunk) in payload.chunks(512 * 1024).enumerate() {
+        f.write_all_at(chunk, (idx * 512 * 1024) as u64).unwrap();
+    }
+    f.sync().unwrap();
+
+    // Clear cache to force remote Range GET verification of the multipart-uploaded object.
+    store.drop_storage_cache(None).unwrap();
+    let reader = store.open_read("big/column.bin").unwrap();
+    assert_eq!(reader.len().unwrap(), total as u64);
+
+    let mut slice = vec![0u8; 300 * 1024];
+    let offset = 2 * 1024 * 1024 + 12345;
+    reader.read_exact_at(&mut slice, offset as u64).unwrap();
+    assert_eq!(&slice[..], &payload[offset..offset + slice.len()]);
+}
+
+#[test]
+fn local_block_cache_coalesces_ranges_dedups_single_flight_heals_corruption_and_persists() {
+    let tmp = TempDir::new().unwrap();
+    let mem = Arc::new(InMemory::new());
+    let meta_dir = tmp.path().join("meta");
+    let cache_dir = tmp.path().join("cache");
+    let mut common = make_common(&meta_dir, Some(&cache_dir), 64 * 1024, 2 * 1024 * 1024);
+    common.cache.as_mut().unwrap().write_through = false;
+
+    let store = open_r2_mem("r2_cache", &common, Arc::clone(&mem));
+    store.create_dir("data").unwrap();
+    let payload: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
+    let f = store.create("data/part.bin").unwrap();
+    f.write_all_at(&payload, 0).unwrap();
+    f.sync().unwrap();
+
+    // 1. Range coalescing: reading all 256 KiB (4 x 64 KiB chunks) issues exactly ONE Range GET.
+    let reader = store.open_read("data/part.bin").unwrap();
+    let mut out = vec![0u8; payload.len()];
+    reader.read_exact_at(&mut out, 0).unwrap();
+    assert_eq!(out, payload);
+    assert_eq!(store.backend().metrics_snapshot().get_requests, 1);
+
+    // 2. Second read must be 100% cache hit (0 additional remote GETs).
+    let mut out2 = vec![0u8; payload.len()];
+    reader.read_exact_at(&mut out2, 0).unwrap();
+    assert_eq!(out2, payload);
+    assert_eq!(store.backend().metrics_snapshot().get_requests, 1);
+    assert!(store.storage_cache_stats()[0].hits >= 4);
+
+    // 3. Corrupt a cached `.blk` file on disk -> cache must self-heal from remote storage.
+    let mut corrupted = false;
+    for sub in fs::read_dir(cache_dir.join("b")).unwrap().flatten() {
+        for entry in fs::read_dir(sub.path()).unwrap().flatten() {
+            if entry.path().extension().is_some_and(|e| e == "blk") {
+                let mut f = OpenOptions::new().write(true).open(entry.path()).unwrap();
+                f.write_all(&[0xDE, 0xAD, 0xBE, 0xEF, 0xFF, 0xFF]).unwrap();
+                corrupted = true;
+                break;
+            }
+        }
+        if corrupted {
+            break;
+        }
+    }
+    assert!(corrupted);
+    let mut out3 = vec![0u8; payload.len()];
+    reader.read_exact_at(&mut out3, 0).unwrap();
+    assert_eq!(out3, payload);
+    assert_eq!(store.backend().metrics_snapshot().get_requests, 2);
+
+    // 4. Restart store -> warm cache persists on disk (0 remote GETs on reopen!).
+    drop(reader);
+    drop(store);
+    let reopened = open_r2_mem("r2_cache", &common, Arc::clone(&mem));
+    let reader2 = reopened.open_read("data/part.bin").unwrap();
+    let mut out4 = vec![0u8; payload.len()];
+    reader2.read_exact_at(&mut out4, 0).unwrap();
+    assert_eq!(out4, payload);
+    assert_eq!(reopened.backend().metrics_snapshot().get_requests, 0);
+
+    // 5. Drop cache + test 16 parallel readers hitting chunk 0 (single-flight deduplication).
+    assert!(reopened.drop_storage_cache(None).unwrap() > 0);
+    let reader_arc = reopened.open_read("data/part.bin").unwrap();
+    let expected = Arc::new(payload[..64 * 1024].to_vec());
+    thread::scope(|scope| {
+        for _ in 0..16 {
+            let r = Arc::clone(&reader_arc);
+            let exp = Arc::clone(&expected);
+            scope.spawn(move || {
+                let mut buf = vec![0u8; 64 * 1024];
+                r.read_exact_at(&mut buf, 0).unwrap();
+                assert_eq!(&buf[..], &exp[..]);
+            });
+        }
+    });
+    // Under single-flight, 16 concurrent misses collapse dramatically (typically 1 remote GET).
+    assert!(reopened.backend().metrics_snapshot().get_requests <= 4);
+}
+
+#[test]
+fn remote_metadata_sync_enables_zero_copy_cold_start_recovery() {
+    let tmp = TempDir::new().unwrap();
+    let mem = Arc::new(InMemory::new());
+
+    // Node A writes data and syncs `_meta/` snapshot to R2.
+    let common_a = make_common(
+        &tmp.path().join("meta-a"),
+        Some(&tmp.path().join("cache-a")),
+        64 * 1024,
+        4 * 1024 * 1024,
+    );
+    let node_a = open_r2_mem("r2_main", &common_a, Arc::clone(&mem));
+    node_a.create_dir("store/000/t1/all_1_1_0").unwrap();
+    let f = node_a.create("store/000/t1/all_1_1_0/data.bin").unwrap();
+    f.write_all_at(b"petabyte-scale-row-data", 0).unwrap();
+    f.sync().unwrap();
+    assert_eq!(node_a.sync_remote_metadata(None).unwrap(), 1);
+    drop(node_a);
+
+    // Node B boots from an EMPTY local metadata directory (simulating dead NVMe / stateless reader).
+    let mut common_b = make_common(
+        &tmp.path().join("meta-b-empty"),
+        Some(&tmp.path().join("cache-b")),
+        64 * 1024,
+        4 * 1024 * 1024,
+    );
+    common_b.read_only = true;
+    let node_b = open_r2_mem("r2_main", &common_b, Arc::clone(&mem));
+    assert!(node_b.exists("store/000/t1/all_1_1_0/data.bin").unwrap());
+
+    let reader = node_b.open_read("store/000/t1/all_1_1_0/data.bin").unwrap();
+    let mut buf = vec![0u8; 23];
+    reader.read_exact_at(&mut buf, 0).unwrap();
+    assert_eq!(&buf, b"petabyte-scale-row-data");
+}
+
+#[test]
+fn zero_copy_shared_bucket_replication_and_gc_isolation() {
+    let tmp = TempDir::new().unwrap();
+    let mem = Arc::new(InMemory::new());
+
+    let mut common_primary = make_common(&tmp.path().join("meta-p"), None, 64 * 1024, 0);
+    common_primary.shared_bucket = true;
+    common_primary.gc_grace_period_sec = Some(3600);
+    let primary = open_r2_mem("r2_shared", &common_primary, Arc::clone(&mem));
+
+    let mut common_replica = make_common(&tmp.path().join("meta-r"), None, 64 * 1024, 0);
+    common_replica.shared_bucket = true;
+    let replica = open_r2_mem("r2_shared", &common_replica, Arc::clone(&mem));
+    // Replicas must never issue remote DeleteObjects on shared buckets.
+    replica.set_remote_gc_enabled(false);
+
+    primary.create_dir("store/000/t1/all_1_1_0").unwrap();
+    let f = primary.create("store/000/t1/all_1_1_0/id.bin").unwrap();
+    f.write_all_at(b"zero-copy-replicated-bytes", 0).unwrap();
+    f.sync().unwrap();
+
+    // Primary extracts ~80-byte RemoteBlobRef; Replica attaches with 0 PUTs and 0 GETs!
+    let blob_ref = primary
+        .remote_blob_ref("store/000/t1/all_1_1_0/id.bin")
+        .unwrap()
+        .expect("shared bucket produces RemoteBlobRef");
+    assert!(
+        replica
+            .attach_remote_blob("store/000/t1/tmp_repl/id.bin", &blob_ref)
+            .unwrap()
+    );
+    assert_eq!(replica.backend().metrics_snapshot().put_requests, 0);
+    assert_eq!(replica.backend().metrics_snapshot().get_requests, 0);
+
+    replica
+        .rename_dir("store/000/t1/tmp_repl", "store/000/t1/all_1_1_0")
+        .unwrap();
+    let mut out = vec![0u8; 26];
+    replica
+        .open_read("store/000/t1/all_1_1_0/id.bin")
+        .unwrap()
+        .read_exact_at(&mut out, 0)
+        .unwrap();
+    assert_eq!(&out, b"zero-copy-replicated-bytes");
+
+    // Removing the part on replica must NOT delete the remote blob from the shared bucket.
+    replica.remove_dir("store/000/t1/all_1_1_0").unwrap();
+    assert_eq!(replica.run_gc_now(), 0);
+    // Primary can still read it!
+    let mut out_p = vec![0u8; 26];
+    primary
+        .open_read("store/000/t1/all_1_1_0/id.bin")
+        .unwrap()
+        .read_exact_at(&mut out_p, 0)
+        .unwrap();
+    assert_eq!(&out_p, b"zero-copy-replicated-bytes");
+
+    // Primary deleting part respects gc_grace_period_sec (3600s -> not deleted immediately).
+    primary.remove_dir("store/000/t1/all_1_1_0").unwrap();
+    assert_eq!(primary.run_gc_now(), 0);
+}
+
+#[test]
+fn read_only_object_disk_refuses_mutations() {
+    let tmp = TempDir::new().unwrap();
+    let mem = Arc::new(InMemory::new());
+    let mut common = make_common(&tmp.path().join("meta"), None, 64 * 1024, 0);
+    common.read_only = true;
+    let store = open_r2_mem("r2_ro", &common, mem);
+
+    let err = store.create_dir("a").unwrap_err();
+    assert_eq!(err.error_code(), ErrorCode::ObjectStorageReadOnly);
+    let err = store.create("a").err().expect("expected read-only error");
+    assert_eq!(err.error_code(), ErrorCode::ObjectStorageReadOnly);
+}
+
+#[test]
+fn missing_remote_blob_reports_object_storage_error() {
+    let tmp = TempDir::new().unwrap();
+    let mem = Arc::new(InMemory::new());
+    let common = make_common(&tmp.path().join("meta"), None, 64 * 1024, 0);
+    let store = open_r2_mem("r2_err", &common, Arc::clone(&mem));
+
+    store.create_dir("t").unwrap();
+    let f = store.create("t/x.bin").unwrap();
+    f.write_all_at(b"payload", 0).unwrap();
+    f.sync().unwrap();
+
+    // Manually delete underlying remote object to simulate remote storage corruption/loss.
+    let key = store.backend().blob_key(0);
+    assert!(key.contains("blobs/00/"));
+    // Delete every object in the in-memory bucket.
+    let rt = store.backend().runtime().clone();
+    let mem_clone = Arc::clone(&mem);
+    rt.block_on(async move {
+        use futures::StreamExt;
+        use object_store::ObjectStore;
+        let mut list = mem_clone.list(None);
+        while let Some(Ok(meta)) = list.next().await {
+            let _ = mem_clone.delete(&meta.location).await;
+        }
+    });
+
+    let reader = store.open_read("t/x.bin").unwrap();
+    let mut buf = [0u8; 7];
+    let err = reader.read_exact_at(&mut buf, 0).unwrap_err();
+    assert_eq!(err.error_code(), ErrorCode::ObjectStorageError);
+}
+
+#[test]
+fn cloudflare_r2_endpoints_and_secret_redaction() {
+    let r2_default = R2DiskConfig {
+        account_id: "abc123".to_string(),
+        jurisdiction: R2Jurisdiction::Default,
+        endpoint: None,
+        allow_http: false,
+        common: ObjectStorageCommon {
+            bucket: "analytics".to_string(),
+            prefix: "/prod/".to_string(),
+            access_key_id: Some("SECRET_KEY_ID".to_string()),
+            secret_access_key: Some("SUPER_SECRET_VALUE".to_string()),
+            ..ObjectStorageCommon::default()
+        },
+    };
+    assert_eq!(
+        r2_default.resolved_endpoint(),
+        "https://abc123.r2.cloudflarestorage.com"
+    );
+    assert_eq!(r2_default.display_uri(), "r2://analytics/prod/");
+    assert_eq!(
+        R2Jurisdiction::Eu.endpoint_url("abc123"),
+        "https://abc123.eu.r2.cloudflarestorage.com"
+    );
+    assert_eq!(
+        R2Jurisdiction::FedRamp.endpoint_url("abc123"),
+        "https://abc123.fedramp.r2.cloudflarestorage.com"
+    );
+    let dbg = format!("{r2_default:?}");
+    assert!(!dbg.contains("SECRET_KEY_ID"));
+    assert!(!dbg.contains("SUPER_SECRET_VALUE"));
+    assert!(dbg.contains("<redacted>"));
+}

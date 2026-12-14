@@ -1,0 +1,141 @@
+---
+title: "Table Engines, TTL, Projections, and Codecs"
+description: "Choose between MergeColumns and Memory tables, tune table settings, set TTL rules, add projections, and compress columns."
+language: en
+navigation:
+  label: "Table Engines"
+---
+
+# Table Engines, TTL, Projections, and Codecs
+
+CoordinatorDB has two table engines:
+
+- **`MergeColumns`** *(default for persistent tables)* — stores sorted, compressed columnar parts on disk for fast analytics, search, and large datasets.
+- **`Memory`** *(default for `TEMPORARY` tables)* — keeps column blocks in RAM (with an optional durable journal for persistent tables) and supports `UNIQUE` and `FOREIGN KEY` constraints.
+
+## Choosing an Engine
+
+| Feature | `MergeColumns` (default) | `Memory` |
+| --- | --- | --- |
+| Where data lives | Sorted compressed parts on disk | RAM + durable `memory.bin` (RAM-only for `TEMPORARY`) |
+| `ORDER BY` / `PRIMARY KEY` | Yes (sparse index, default 8,192 rows/granule) | No |
+| `PARTITION BY` and `SAMPLE BY` | Yes | No |
+| Skipping, full-text, and vector indexes | Yes | No |
+| `PROJECTION`, `TTL`, column `CODEC(...)` | Yes | No |
+| `UNIQUE` and `FOREIGN KEY` constraints | No | Yes (when row/byte caps are off) |
+| Dictionary source (`CREATE DICTIONARY`) | No | Yes (persistent `Memory` table with `UNIQUE`) |
+| Multi-disk `storage_policy` | Yes | No |
+
+## Expiring or Moving Old Data (`TTL`)
+
+`MergeColumns` tables can automatically clean up, summarize, recompress, or move old data during background merges (or right away with `CHANGE TABLE ... REALIZE TTL`):
+
+```sql
+CREATE TABLE metrics (
+    host String,
+    ts DateTime,
+    cpu Float64,
+    debug_info String TTL ts + INTERVAL 7 DAY
+)
+ORDER BY (host, ts)
+TTL
+    ts + INTERVAL 30 DAY GROUP BY host SET cpu = avg(cpu),
+    ts + INTERVAL 90 DAY TO DISK 'cold',
+    ts + INTERVAL 365 DAY DELETE;
+```
+
+Supported rules:
+
+- **Column `TTL`**: `col Type TTL expr` resets expired values to the column's type default (`0`, `''`, or `NULL`).
+- **Delete rows**: `TTL expr DELETE [WHERE predicate]` removes expired rows.
+- **Roll up rows**: `TTL expr GROUP BY pk_prefix SET col = agg(col), ...` collapses expired rows by a leading prefix of the primary key.
+- **Move parts**: `TTL expr TO DISK 'name'` or `TO VOLUME 'name'` moves fully expired parts to another disk.
+- **Recompress parts**: `TTL expr RECOMPRESS CODEC(ZSTD(3))` rewrites fully expired parts with a stronger compressor.
+
+## Projections
+
+A projection stores an extra physical layout inside each `MergeColumns` part so CoordinatorDB can answer a second sort order or a common `GROUP BY` without scanning the whole table:
+
+```sql
+CREATE TABLE orders (
+    id UInt64,
+    user_id UInt64,
+    day Date,
+    amount Float64,
+    PROJECTION by_user (SELECT * ORDER BY user_id, id),
+    PROJECTION daily_totals (SELECT day, count(), sum(amount) GROUP BY day)
+) ORDER BY id;
+```
+
+- **Sort projection**: `PROJECTION name (SELECT * ORDER BY ...)`
+- **Aggregate projection**: `PROJECTION name (SELECT keys..., count(), sum(x), min(x), max(x) GROUP BY keys...)`
+
+You can add, backfill, or remove projections later with `CHANGE TABLE ... ADD PROJECTION`, `REALIZE PROJECTION`, and `DROP PROJECTION`.
+
+## Column Compression Codecs (`CODEC(...)`)
+
+You can attach a `CODEC(...)` to fixed-width `MergeColumns` columns (integers, floats, dates/timestamps, `FixedString`, `UUID`, `IPv4`/`IPv6`, and `Nullable` wrappers around them) to shrink disk usage further. Variable-width `String` columns do not accept `CODEC(...)`.
+
+```sql
+CREATE TABLE telemetry (
+    ts DateTime64(3) CODEC(DoubleDelta, LZ4),
+    temp Float64 CODEC(Gorilla, ZSTD(3)),
+    seq UInt64 CODEC(Delta, ZSTD(1)),
+    raw_flags FixedString(16) CODEC(NONE)
+) ORDER BY ts;
+```
+
+- **Transforms (optional, before compression)**:
+  - `Delta` — stores differences between adjacent values (`1`, `2`, `4`, `8`, or `16`-byte types).
+  - `DoubleDelta` — stores second-order differences (great for regular timestamps; `1`, `2`, `4`, `8`, or `16`-byte types).
+  - `Gorilla` — XOR float encoding for `Float32` and `Float64`.
+  - `T64` — bit-packs narrow integer ranges (`1`, `2`, `4`, `8`, or `16`-byte types).
+- **Block compressors**:
+  - `LZ4` — fast default compression.
+  - `ZSTD` or `ZSTD(level)` — smaller files, level `-5` to `22` (default `3`).
+  - `NONE` — no compression.
+
+## `MergeColumns` Table Settings
+
+Set these in `CREATE TABLE ... SETTINGS k = v` or update them with `CHANGE TABLE ... MODIFY SETTING k = v` (all except `index_step` take effect immediately):
+
+| Setting | Range / Type | Default | What It Controls |
+| --- | --- | --- | --- |
+| `index_step` | `1`–`1048576` | `8192` | Rows per granule in the primary key index (fixed at creation). |
+| `max_granule_bytes` | `0`–`1073741824` | `0` | Uncompressed byte limit per granule (`0` uses `index_step` alone). |
+| `max_insert_batch_rows` | `1`–`4294967295` | `1048449` | Maximum rows buffered into one newly written part. |
+| `part_limit` | `>= 1` | `3000` | Active parts per partition before writes fail with `TOO_MANY_PARTS`. |
+| `max_partitions_per_insert_block` | `>= 0` | `100` | Maximum partitions one `INSERT` can touch (`0` = unlimited). |
+| `max_merge_parts` | `2`–`10000` | `100` | Maximum parts combined in one merge. |
+| `max_merge_bytes` | `>= 1` | `161061273600` (150 GiB) | Largest merge input size when background slots are free. |
+| `max_merge_bytes_when_busy` | `>= 1` | `1048576` (1 MiB) | Smallest merge input cap when the background pool is busy. |
+| `merge_min_free_slots` | `>= 0` | `8` | Free-slot threshold below which merges shrink (`0` disables). |
+| `min_compression_block_size` | `1`–`1073741824` | `262144` (256 KiB) | Size where a granule starts a new compressed block (`<= max_compression_block_size`). |
+| `max_compression_block_size` | `1`–`1073741824` | `1048576` (1 MiB) | Maximum uncompressed size of one compressed block. |
+| `sync_on_insert` | `0` or `1` | `0` | `fsync` part files and delete masks before committing each write. |
+| `sync_on_rename` | `0` or `1` | `0` | `fsync` container metadata after part renames. |
+| `old_parts_retention` | `>= 0` | `480` | Seconds replaced parts stay on disk after readers finish. |
+| `max_broken_parts` | `>= 0` | `100` | Broken parts moved to `detached/` before load fails with `TOO_MANY_UNEXPECTED_DATA_PARTS`. |
+| `max_broken_parts_bytes` | `>= 0` | `1073741824` (1 GiB) | Total byte limit of quarantined broken parts before load fails. |
+| `mutation_history_size` | `>= 0` | `100` | Finished mutations kept in `system.table_changes`. |
+| `merge_ttl_delay` | `>= 0` | `14400` (4 h) | Minimum seconds between background TTL rewrites of one part. |
+| `merge_recompress_delay` | `>= 0` | `14400` (4 h) | Minimum seconds between recompression-only TTL rewrites. |
+| `storage_policy` | non-empty string | `'default'` | Storage policy from `config.xml` choosing the volume for new parts. |
+
+## `Memory` Table Settings
+
+`Memory` tables support four optional eviction caps (`0` = no limit). Setting `min_*` requires a matching `max_* >= min_*`, and eviction caps cannot be combined with `UNIQUE` or `FOREIGN KEY` constraints:
+
+| Setting | Range | Default | What It Controls |
+| --- | --- | --- | --- |
+| `min_bytes` | `>= 0` | `0` | Eviction never drops blocks below this many bytes. |
+| `max_bytes` | `>= 0` | `0` (none) | Drops oldest blocks once table size exceeds this many bytes. |
+| `min_rows` | `>= 0` | `0` | Eviction never drops blocks below this many rows. |
+| `max_rows` | `>= 0` | `0` (none) | Drops oldest blocks once row count exceeds this limit. |
+
+## See Also
+
+- [CREATE TABLE](./statements/create-table.mdx)
+- [CHANGE TABLE](./statements/change-table.mdx)
+- [Partitioning](./partitioning.mdx)
+- [Disks and Storage Policies](../operations/storage/disks-and-policies.mdx)

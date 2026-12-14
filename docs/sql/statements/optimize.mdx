@@ -1,0 +1,45 @@
+---
+title: "OPTIMIZE TABLE Statement"
+description: "Merge MergeColumns data parts, apply pending deletes and TTL rules, or compact a Memory table journal."
+language: en
+navigation:
+  label: "OPTIMIZE TABLE"
+---
+
+# OPTIMIZE TABLE Statement
+
+`OPTIMIZE TABLE` manually merges smaller `MergeColumns` parts into larger ones (applying pending delete masks, mutations, and TTL rules), or compacts a persistent `Memory` table's journal into a fresh snapshot.
+
+## Examples
+
+```sql
+-- Merge eligible parts up to max_merge_bytes
+OPTIMIZE TABLE events;
+
+-- Force merging everything down to one part per partition
+OPTIMIZE TABLE events FINAL;
+
+-- Compact just one partition
+OPTIMIZE TABLE events PARTITION 202603 FINAL;
+OPTIMIZE TABLE events PARTITION ID '202603' FINAL;
+```
+
+## Syntax
+
+```sql
+OPTIMIZE TABLE [database.]table_name
+    [PARTITION partition_expr | PARTITION ID 'partition_id']
+    [FINAL];
+```
+
+## Notes
+
+- Without `FINAL`, merges stay within the table's `max_merge_bytes` and `max_merge_parts` settings. With `FINAL`, all active parts in the target scope merge into one part per partition.
+- Parts from different `PARTITION BY` partitions are never merged together.
+- `OPTIMIZE TABLE` cannot run inside an open `BEGIN ... COMMIT` transaction.
+
+## See Also
+
+- [Partitioning](../partitioning.mdx)
+- [Table Engines](../table-engines.mdx)
+- [SYSTEM](./system.mdx)

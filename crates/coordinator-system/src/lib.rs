@@ -23,6 +23,7 @@ mod registry;
 mod replication_status;
 mod scan;
 mod sequences;
+mod storage_cache;
 mod storage_policies;
 mod table;
 mod table_functions;
@@ -41,9 +42,9 @@ pub use context::{
     ConnectionSource, DistributedTransactionSource, MetastoreSource, MvRefreshSource, NodeSource,
     OnReadCounts, PartSizes, ReplicationSource, SystemConnection, SystemContext, SystemDisk,
     SystemDistributedTransaction, SystemMetastore, SystemMutation, SystemMvRefresh, SystemNode,
-    SystemPart, SystemProcedure, SystemReplicationStatus, SystemSequence, SystemStoragePolicy,
-    SystemTransaction, SystemTrigger, SystemTtlPartInfo, SystemTtlRangeInfo, Totals,
-    TransactionSource,
+    SystemPart, SystemProcedure, SystemReplicationStatus, SystemSequence, SystemStorageCache,
+    SystemStoragePolicy, SystemTransaction, SystemTrigger, SystemTtlPartInfo, SystemTtlRangeInfo,
+    Totals, TransactionSource,
 };
 /** A storage clause setting, as [`SystemContext::recorded_settings`] returns them. */
 pub use coordinator_sql::Setting;

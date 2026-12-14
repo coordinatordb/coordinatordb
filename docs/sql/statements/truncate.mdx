@@ -1,0 +1,37 @@
+---
+title: "TRUNCATE TABLE Statement"
+description: "Delete all rows from a table immediately while keeping its columns, indexes, and triggers."
+language: en
+navigation:
+  label: "TRUNCATE TABLE"
+---
+
+# TRUNCATE TABLE Statement
+
+`TRUNCATE TABLE` empties a table in one fast step while keeping its schema, indexes, projections, and triggers intact.
+
+## Examples
+
+```sql
+TRUNCATE TABLE events;
+TRUNCATE TABLE IF EXISTS analytics.staging SYNC;
+```
+
+## Syntax
+
+```sql
+TRUNCATE TABLE [IF EXISTS] [database.]table_name [SYNC];
+```
+
+## Notes
+
+- Always include the `TABLE` keyword (`TRUNCATE t` is rejected).
+- `TRUNCATE TABLE` works inside `BEGIN ... COMMIT` transactions and rolls back cleanly on `ROLLBACK` or `ROLLBACK TO SAVEPOINT`.
+- In clusters, `TRUNCATE TABLE` empties the table on every shard (and runs inside an atomic 2PC transaction when `<on_node_error>fail</on_node_error>` is set).
+- Queries that were already reading the table finish safely on their pinned snapshot.
+
+## See Also
+
+- [DELETE](./delete.mdx)
+- [DROP](./drop.mdx)
+- [Transactions](./transactions.mdx)

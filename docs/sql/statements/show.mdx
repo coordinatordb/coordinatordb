@@ -64,5 +64,5 @@ SHOW CREATE DATABASE name;
 
 - `SHOW TABLES` lists tables, views, and materialized views in the current database (excluding hidden `.inner_id.<uuid>` backing tables).
 - `SHOW TEMPORARY TABLES` lists only session-local temporary tables and temporary views.
-- Use `EXISTS [TEMPORARY] [TABLE | VIEW | SEQUENCE | FUNCTION] name`, `EXISTS MATERIALIZED VIEW name`, `EXISTS TRIGGER name [ON table]`, or `EXISTS PROCEDURE [db.]name` to check existence (`1` or `0`).
+- Use [`EXISTS`](./exists.mdx) (`EXISTS [TEMPORARY] [TABLE | VIEW | SEQUENCE | FUNCTION] name`, `EXISTS MATERIALIZED VIEW name`, `EXISTS DICTIONARY name`, `EXISTS TRIGGER name [ON table]`, `EXISTS PROCEDURE [db.]name`, or `EXISTS DATABASE name`) to check existence (`1` or `0`).
 - See [DESCRIBE](./describe.mdx) to list the columns and types of a single table, view, or materialized view.

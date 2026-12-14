@@ -1,0 +1,101 @@
+---
+title: "Partitioning"
+description: "Split MergeColumns tables into separate partitions with PARTITION BY so queries skip irrelevant data and old data can be dropped or moved instantly."
+language: en
+navigation:
+  label: "Partitioning"
+---
+
+# Partitioning
+
+Partitioning splits a `MergeColumns` table into separate chunks on disk based on a column or expression — most commonly a month or date.
+
+Because each partition keeps its own data parts and merges independently, queries can skip whole partitions without opening their files, and you can drop, detach, or move an entire month of data in one instant command.
+
+## Creating a Partitioned Table
+
+Partition by month using `to_yyyymm(ts)`:
+
+```sql
+CREATE TABLE events (
+    ts DateTime,
+    region String,
+    user_id UInt64,
+    amount Float64
+)
+ENGINE = MergeColumns
+PARTITION BY to_yyyymm(ts)
+ORDER BY (region, user_id, ts);
+```
+
+You can also partition by multiple expressions as a tuple:
+
+```sql
+CREATE TABLE regional_events (
+    event_date Date,
+    region String,
+    payload String
+)
+ENGINE = MergeColumns
+PARTITION BY (to_yyyymm(event_date), region)
+ORDER BY (event_date, region);
+```
+
+## Managing Partitions
+
+Pass either a partition value (`PARTITION 202601`) or its exact partition ID string (`PARTITION ID '202601'`):
+
+```sql
+-- Drop an old month instantly (active readers keep finishing safely)
+CHANGE TABLE events DROP PARTITION 202601;
+CHANGE TABLE events DROP PARTITION ID '202601';
+
+-- Hide a partition without deleting it (moves its parts to detached/)
+CHANGE TABLE events DETACH PARTITION 202602;
+
+-- Bring a detached partition or single part back
+CHANGE TABLE events ATTACH PARTITION 202602;
+CHANGE TABLE events ATTACH PART '202602_1_1_0';
+
+-- Move a cold partition to another disk or volume
+CHANGE TABLE events MOVE PARTITION 202601 TO DISK 'cold';
+CHANGE TABLE events MOVE PARTITION 202601 TO VOLUME 'cold_volume';
+
+-- Compact only one partition
+OPTIMIZE TABLE events PARTITION 202603 FINAL;
+```
+
+## Inspecting Partitions
+
+Check a table's partition expression and see every active part per partition:
+
+```sql
+SELECT table_name, partition_expression
+FROM system.table_catalog
+WHERE table_name = 'events';
+
+SELECT partition_id, partition_value, data_part_name, row_count, storage_disk
+FROM system.data_parts
+WHERE table_name = 'events'
+ORDER BY partition_id, data_part_name;
+```
+
+## How Partitioning Works
+
+- **Automatic pruning**: when your `WHERE` clause filters on the partition key or its columns (`=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN`, `OR`, `IS [NOT] NULL`), CoordinatorDB skips non-matching partitions before reading data files. Run `EXPLAIN SELECT ...` to verify pruning.
+- **Part naming**: parts are named `<partition_id>_<min>_<max>_<level>[_<mutation>]` (`all` when a table is not partitioned).
+- **Guard against tiny partitions**: by default, one `INSERT` can touch at most `100` partitions (`max_partitions_per_insert_block`, `0` = unlimited). Exceeding it raises `TOO_MANY_PARTITIONS` (`1126`). Prefer coarse partitions like months rather than individual users or timestamps.
+
+## Notes
+
+- Only `MergeColumns` tables support `PARTITION BY` (using it on `Memory` raises `PARTITIONING_NOT_SUPPORTED_BY_ENGINE`, `1127`).
+- Updating a partition-key column with `UPDATE` moves the row to its new partition automatically.
+- Targeting a partition that does not exist raises `UNKNOWN_PARTITION` (`1128`).
+- `PARTITION BY` expressions must be deterministic and cannot reference `ALIAS` (virtual) columns.
+
+## See Also
+
+- [CREATE TABLE](./statements/create-table.mdx)
+- [CHANGE TABLE](./statements/change-table.mdx)
+- [OPTIMIZE TABLE](./statements/optimize.mdx)
+- [Disks and Storage Policies](../operations/storage/disks-and-policies.mdx)

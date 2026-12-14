@@ -227,16 +227,73 @@ pub struct SystemConnection {
 }
 
 /** One configured disk and its current capacity, as a row of `system.storage_targets`. */
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SystemDisk {
     /** The disk's name in the server configuration. */
     pub name: String,
-    /** The disk's mount point, with a trailing directory separator. */
+    /** The disk's mount point or remote object URI (`s3://...` / `r2://...`). */
     pub path: String,
-    /** Bytes available to an unprivileged process. */
+    /** Bytes available to an unprivileged process (or virtual capacity for object storage). */
     pub free_space: u64,
-    /** Total bytes in the disk's file system. */
+    /** Total bytes in the disk's file system (or virtual capacity for object storage). */
     pub total_space: u64,
+    /** Storage type (`Local`, `ObjectStorage`, `RAM`). */
+    pub disk_type: String,
+    /** Object storage vendor (`None`, `S3`, `R2`). */
+    pub object_store_kind: String,
+    /** Metadata store kind (`None`, `Local`, `LocalWithRemoteSync`). */
+    pub metadata_store_kind: String,
+    /** Whether the disk encrypts underlying data locally. */
+    pub encrypts_data: bool,
+    /** Whether writes are forbidden on this disk. */
+    pub read_only: bool,
+    /** Whether the disk is write-once. */
+    pub write_once: bool,
+    /** Whether disk I/O involves network requests. */
+    pub uses_network: bool,
+    /** Whether the disk is currently marked unhealthy/failed. */
+    pub has_failed: bool,
+    /** Local block cache directory attached to this disk, or empty if none. */
+    pub cache_directory: String,
+}
+
+impl Default for SystemDisk {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            path: String::new(),
+            free_space: 0,
+            total_space: 0,
+            disk_type: "Local".to_string(),
+            object_store_kind: "None".to_string(),
+            metadata_store_kind: "None".to_string(),
+            encrypts_data: false,
+            read_only: false,
+            write_once: false,
+            uses_network: false,
+            has_failed: false,
+            cache_directory: String::new(),
+        }
+    }
+}
+
+/** Live metrics row of `system.storage_cache` for one object storage disk. */
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SystemStorageCache {
+    pub disk_name: String,
+    pub cache_directory: String,
+    pub max_bytes: u64,
+    pub used_bytes: u64,
+    pub entries: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub remote_get_requests: u64,
+    pub remote_get_bytes: u64,
+    pub remote_put_requests: u64,
+    pub remote_put_bytes: u64,
+    pub remote_delete_requests: u64,
+    pub single_flight_dedups: u64,
 }
 
 /** One storage policy and its volume's ordered disks. */
@@ -558,6 +615,11 @@ pub trait SystemContext<'c> {
      * `IO_ERROR` when the operating system cannot inspect a disk's file system.
      */
     fn disks(&self) -> Result<Vec<SystemDisk>>;
+
+    /** Live local block cache and remote object-storage metrics (`system.storage_cache`). */
+    fn storage_caches(&self) -> Result<Vec<SystemStorageCache>> {
+        Ok(Vec::new())
+    }
 
     /** Configured storage policies; the default policy when no registry overrides it. */
     fn storage_policies(&self) -> Result<Vec<SystemStoragePolicy>> {

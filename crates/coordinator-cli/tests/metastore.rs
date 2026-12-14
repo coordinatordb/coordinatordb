@@ -358,17 +358,18 @@ fn three_node_cluster_distributed_transactions_acid_and_isolation() {
         "CREATE TABLE ledger_copy (id UInt64, amount Int64) ENGINE = MergeColumns ORDER BY id",
     );
 
-    // 1. Multi-shard BEGIN -> 3 round-robin INSERTs -> Read-Your-Own-Writes + system.distributed_transactions -> COMMIT.
+    // 1. Multi-shard BEGIN (lazy: only coordinator enlisted initially) -> 3 round-robin INSERTs -> Read-Your-Own-Writes + system.distributed_transactions -> COMMIT.
     let ryow = n1.script_ok(
         "BEGIN;\n\
+         SELECT length(participants) FROM system.distributed_transactions;\n\
          INSERT INTO ledger VALUES (1, 100);\n\
          INSERT INTO ledger VALUES (2, 200);\n\
          INSERT INTO ledger VALUES (3, 300);\n\
          SELECT count(), sum(amount) FROM ledger;\n\
-         SELECT count() FROM system.distributed_transactions;\n\
+         SELECT count(), max(length(participants)) FROM system.distributed_transactions;\n\
          COMMIT;\n",
     );
-    assert_eq!(ryow, "3\t600\n1");
+    assert_eq!(ryow, "1\n3\t600\n1\t3");
     // Visible from another coordinator node after COMMIT.
     assert_eq!(
         n2.query_ok("SELECT count(), sum(amount) FROM ledger"),

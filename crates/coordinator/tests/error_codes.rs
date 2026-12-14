@@ -1001,6 +1001,14 @@ const NOT_REACHABLE_FROM_SQL: &[(ErrorCode, &str)] = &[
         ErrorCode::DatabaseInUse,
         "`database_in_use_when_another_process_has_it_open` below: a second process",
     ),
+    (
+        ErrorCode::ObjectStorageError,
+        "`missing_remote_blob_reports_object_storage_error` in `coordinator-object-store`: remote S3/R2 operation failure",
+    ),
+    (
+        ErrorCode::ObjectStorageReadOnly,
+        "`read_only_object_disk_refuses_mutations` in `coordinator-object-store`: write targeted at a read-only object disk",
+    ),
 ];
 
 fn snapshot(db: &mut Connection) -> Vec<String> {

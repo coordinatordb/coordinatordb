@@ -26,8 +26,9 @@ use coordinator_system::{
     PartSizes, ProcessList, ReplicationSource, Setting, SystemConnection, SystemContext,
     SystemDisk, SystemDistributedTransaction, SystemFilter, SystemMetastore, SystemMutation,
     SystemMvRefresh, SystemNode, SystemPart, SystemProcedure, SystemProcess,
-    SystemReplicationStatus, SystemScan, SystemSequence, SystemStoragePolicy, SystemTransaction,
-    SystemTrigger, SystemTtlPartInfo, SystemTtlRangeInfo, Totals, TransactionSource,
+    SystemReplicationStatus, SystemScan, SystemSequence, SystemStorageCache, SystemStoragePolicy,
+    SystemTransaction, SystemTrigger, SystemTtlPartInfo, SystemTtlRangeInfo, Totals,
+    TransactionSource,
 };
 use coordinator_types::{DataType, DatabaseId, Result, Row, SystemError, Value};
 
@@ -676,24 +677,59 @@ impl<'e, 'c> SystemContext<'e> for StorageSystem<'e, 'c> {
         let files = self.storage.session.files();
         let mut disks = Vec::new();
         for name in files.disk_names() {
-            let Some(space) = files.disk_space(&name)? else {
+            let Some(info) = files.disk_info(&name)? else {
                 continue;
             };
-            let mut path = files.disk_path(&name)?;
+            let mut path = info.path;
             if path.is_empty() && name == "default" {
                 path = root.to_string_lossy().into_owned();
             }
-            if !path.ends_with('/') {
+            if !path.is_empty() && !path.ends_with('/') {
                 path.push('/');
             }
             disks.push(SystemDisk {
                 name,
                 path,
-                free_space: space.free,
-                total_space: space.total,
+                free_space: info.free_space,
+                total_space: info.total_space,
+                disk_type: info.disk_type.as_str().to_string(),
+                object_store_kind: info.object_store_kind.as_str().to_string(),
+                metadata_store_kind: info.metadata_store_kind.as_str().to_string(),
+                encrypts_data: info.encrypts_data,
+                read_only: info.read_only,
+                write_once: info.write_once,
+                uses_network: info.uses_network,
+                has_failed: info.has_failed,
+                cache_directory: info.cache_directory,
             });
         }
         Ok(disks)
+    }
+
+    fn storage_caches(&self) -> Result<Vec<SystemStorageCache>> {
+        Ok(self
+            .storage
+            .session
+            .files()
+            .storage_cache_stats()
+            .into_iter()
+            .map(|c| SystemStorageCache {
+                disk_name: c.disk_name,
+                cache_directory: c.cache_directory,
+                max_bytes: c.max_bytes,
+                used_bytes: c.used_bytes,
+                entries: c.entries,
+                hits: c.hits,
+                misses: c.misses,
+                evictions: c.evictions,
+                remote_get_requests: c.remote_get_requests,
+                remote_get_bytes: c.remote_get_bytes,
+                remote_put_requests: c.remote_put_requests,
+                remote_put_bytes: c.remote_put_bytes,
+                remote_delete_requests: c.remote_delete_requests,
+                single_flight_dedups: c.single_flight_dedups,
+            })
+            .collect())
     }
 
     fn storage_policies(&self) -> Result<Vec<SystemStoragePolicy>> {

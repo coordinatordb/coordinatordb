@@ -57,14 +57,16 @@ FROM format('csv', 'id UInt64, name String', '1,"Ada"\n2,"Grace"\n');
 | Transform while streaming | `INSERT INTO t SELECT ... FROM input(...) FORMAT <fmt>` | [Data Sources](./data-sources.mdx) |
 | Export query results | `SELECT ... FORMAT <fmt>` or CLI `--format <fmt>` | [CLI Output Formats](../clients/cli/output-formats.mdx) |
 
-## Common Formats
+## Built-in Formats (21 Total)
 
-Query `SELECT format_name, is_input, is_output FROM system.data_formats ORDER BY format_name` to list every built-in format. The most common ones are:
+Query `SELECT format_name, supports_input, supports_output FROM system.data_formats ORDER BY format_name` to inspect every built-in format (19 input, 18 output):
 
-- **CSV / TSV**: `csv`, `csv_with_column_names`, `tsv`, `tsv_with_column_names` — see [CSV Files](./csv/overview.mdx).
-- **JSON Lines**: `json_lines` (NDJSON), plus the native `JSON` column type — see [JSON Files](./json/overview.mdx).
-- **Parquet**: `parquet` (columnar, compressed, projection pushdown) — see [Parquet Files](./parquet/overview.mdx).
-- **Other formats**: `arrow_file`, `arrow_stream`, `binary_rows`, `binary_column_blocks`, `message_pack`, `protobuf`, `numpy`, `regexp`, `sql_values`, `table`, `one_field_per_line`.
+- **CSV / TSV** (input & output): `csv`, `csv_with_column_names`, `csv_with_column_names_and_types`, `tsv`, `tsv_with_column_names`, `tsv_with_column_names_and_types` — see [CSV Files](./csv/overview.mdx).
+- **JSON Lines** (input & output): `json_lines` (NDJSON), plus the native `JSON` column type — see [JSON Files](./json/overview.mdx).
+- **Parquet** (input & output): `parquet` (columnar, compressed, projection pushdown) — see [Parquet Files](./parquet/overview.mdx).
+- **Arrow, MessagePack, Protobuf, NumPy & Binary** (input & output): `arrow_file`, `arrow_stream`, `binary_rows_with_column_names`, `binary_rows_with_column_names_and_types`, `binary_column_blocks`, `message_pack`, `protobuf`, `numpy` — see [Other File Formats](./other-formats.mdx).
+- **Input-only formats**: `binary_rows`, `regexp`, `sql_values` — see [Other File Formats](./other-formats.mdx).
+- **Output-only formats**: `table`, `one_field_per_line` — see [CLI Output Formats](../clients/cli/output-formats.mdx).
 
 ## Automatic Compression and Schema Inference
 

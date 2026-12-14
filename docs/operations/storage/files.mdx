@@ -19,8 +19,12 @@ CoordinatorDB stores each SQL database in compact binary container files inside 
 ├── analytics-head.cdb    # Metadata and WAL for database `analytics`
 ├── analytics-data-1.cdb  # Table data segment 1 for `analytics`
 ├── analytics-data-2.cdb  # Overflow data segment 2 for `analytics`
+├── metastore/            # Embedded Raft metastore WAL, vote/commit state, and snapshots (clusters)
+├── replication/          # Per-shard replication logs (repl-*.log) and replica.meta (replicated shards)
 └── user_files/           # Sandbox directory for file() and filesystem() queries
 ```
+
+When extra `<storage><disks>` or `<storage><recovery_journal>` are configured in `config.xml`, each extra disk stores its own `.cdb` container files at its configured path (coordinated via durable `.disk_moves` intents on the primary disk), and the recovery journal stores committed PITR groups under `<recovery_journal>/recovery/groups/`.
 
 ## What Each File Does
 
@@ -29,13 +33,16 @@ CoordinatorDB stores each SQL database in compact binary container files inside 
 | `<db>-head.cdb` | Stores alternating A/B CRC32C-checksummed superblocks, checkpoint index, embedded WAL, and SQL definitions (`metadata/`). `system-head.cdb` also holds the exclusive OS process lock (`flock`). |
 | `<db>-data-N.cdb` | Created lazily on the first write in `<db>`. Stores `MergeColumns` data parts and persistent `Memory` journals, rolling over to `-data-2.cdb`, `-data-3.cdb`, ... once a segment reaches `<storage><max_segment_size>` (default `1 GiB`). |
 | `user_files/` | Local file sandbox read by [`file()` and `filesystem()`](../../data/data-sources.mdx). |
-| `$TMPDIR/coordinatordb-tmp-<hash>/` | Temporary directory created in the OS temp folder for `ORDER BY` / `GROUP BY` disk spills and streamed Parquet/Arrow spools. Cleaned up automatically on completion and startup. |
+| `metastore/` | Created on clustered servers: holds the built-in Raft metastore log (`raft-log-*.wal`), vote/commit state (`vote.bin`, `committed.bin`, `purged.bin`), compressed snapshots, and `applied_catalog_version.bin`. |
+| `replication/` | Created on replicated shards: holds checksummed replication logs (`repl-*.log`) and `replica.meta`. |
+| `<recovery_journal>/recovery/groups/` | Optional point-in-time recovery journal enabled by `<storage><recovery_journal>` in `config.xml`. |
+| `$TMPDIR/coordinatordb-tmp-<hash>/` | Temporary folder in your OS temp directory for `ORDER BY` / `GROUP BY` disk spills and streamed Parquet/Arrow spools (cluster shuffle spills use `$TMPDIR/cdb-shuffle-*.spill`). Cleaned up automatically when queries finish or on startup. |
 
 ## Inside a Table's Container Storage
 
 <AccordionGroup>
   <Accordion title="`MergeColumns` tables" id="mergecolumns-files">
-    Each table stores immutable sorted parts (`all_<min>_<max>_<level>`) containing column `.bin` streams, granule mark files (`.mrk`), `primary.idx`, optional delete masks, projections, and data skipping indexes. Temporary staging folders (`tmp_insert_*`, `tmp_merge_*`) are cleaned up automatically on error or restart.
+    Each table stores immutable sorted parts (`<partition_id>_<min>_<max>_<level>[_<mutation>]`; `all` for unpartitioned tables) containing column `.bin` streams, granule mark files (`.mrk`), `primary.idx`, optional delete masks, projections, and data skipping indexes. Detached partitions/parts (`CHANGE TABLE ... DETACH PARTITION`) and startup-quarantined broken parts live in a virtual `detached/` folder inside the table's container path (`store/<3hex>/<table-uuid>/detached/`). Temporary staging folders (`tmp_insert_*`, `tmp_merge_*`) are cleaned up automatically on error or restart.
   </Accordion>
 
   <Accordion title="Persistent `Memory` tables" id="memory-files">
@@ -52,4 +59,6 @@ CoordinatorDB stores each SQL database in compact binary container files inside 
 ## See Also
 
 - [Server Setup](../../server/setup.mdx)
+- [Disks and Storage Policies](./disks-and-policies.mdx)
+- [Backup and Restore](./backup-and-restore.mdx)
 - [Concurrency](../configuration/concurrency.mdx)

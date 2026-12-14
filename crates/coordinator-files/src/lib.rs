@@ -12,7 +12,14 @@ mod store;
 mod tx_log;
 
 pub use caches::StoreCaches;
-pub use config::{DiskConfig, StorageConfig, VolumeConfig};
+pub use config::{
+    DEFAULT_MULTIPART_CHUNK_SIZE, DEFAULT_OBJECT_CACHE_BLOCK_SIZE, DEFAULT_OBJECT_CACHE_MAX_SIZE,
+    DEFAULT_OBJECT_MAX_CONCURRENCY, DEFAULT_OBJECT_MAX_RETRIES, DEFAULT_OBJECT_REQUEST_TIMEOUT_MS,
+    DEFAULT_SHARED_GC_GRACE_PERIOD_SEC, DEFAULT_VOLUME_MAX_DISK_USAGE_PERCENT, DiskConfig,
+    DiskKind, MAX_OBJECT_CACHE_BLOCK_SIZE, MIN_MULTIPART_CHUNK_SIZE, MIN_OBJECT_CACHE_BLOCK_SIZE,
+    ObjectCacheConfig, ObjectStorageCommon, R2DiskConfig, R2Jurisdiction, S3DiskConfig,
+    StorageConfig, VolumeConfig,
+};
 pub use container::format::{
     DEFAULT_MAX_SEGMENT_SIZE, HEAD_SEGMENT_ID, MIN_SEGMENT_SIZE, PRIMARY_DB_FILE, SYSTEM_DB_PREFIX,
     data_segment_file_name, encode_db_prefix, head_file_name, is_container_file_name,
@@ -25,7 +32,11 @@ pub use disks::DiskRegistry;
 pub use lock::{DirectoryLock, LOCK_FILE_NAME};
 pub use mem::MemFiles;
 pub use recovery::{RecoveryFiles, RecoveryJournal, restore_groups};
-pub use store::{DiskSpace, FileStore, QueryIo, QueryIoScope, StoragePolicyInfo, StoreFile};
+pub use store::{
+    DiskInfo, DiskSpace, DiskType, FileStore, MetadataStoreKind, ObjectStoreKind, QueryIo,
+    QueryIoScope, RemoteBlobRef, StorageCacheStats, StoragePolicyInfo, StoreFile,
+    VIRTUAL_OBJECT_DISK_SPACE,
+};
 pub use tx_log::{
     RamPublishGuard, SnapshotLsnGuard, TX_COMMIT_LOG_PATH, TxCommitLog, checksum_crc32c,
 };

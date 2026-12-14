@@ -69,6 +69,7 @@ CREATE [TEMPORARY] TABLE [IF NOT EXISTS] [database.]table_name (
     [, ...]
 )
 [ENGINE [=] MergeColumns | Memory]
+[PARTITION BY partition_expr]
 [PRIMARY KEY key_expr]
 [ORDER BY key_expr]
 [SAMPLE BY sample_expr]
@@ -76,20 +77,25 @@ CREATE [TEMPORARY] TABLE [IF NOT EXISTS] [database.]table_name (
 [SETTINGS setting_name = literal [, ...]];
 ```
 
+`MergeColumns` tables also support physical `PARTITION BY`, sort or aggregate `PROJECTION` definitions (`PROJECTION name (SELECT ...)`), column `CODEC(...)` pipelines (`Delta`, `DoubleDelta`, `Gorilla`, `T64` with `NONE`, `LZ4`, or `ZSTD(level)`), and table/column `TTL` rules (`DELETE [WHERE ...]`, `GROUP BY ... SET ...`, `TO DISK '...'`, `TO VOLUME '...'`, `RECOMPRESS CODEC(...)`). See [Partitioning](../partitioning.mdx) and [Table Engines, TTL, Projections, and Codecs](../table-engines.mdx) for complete examples and engine settings.
+
 ## Column Options
 
 | Option | Description |
 | --- | --- |
 | `NULL` / `NOT NULL` | Columns are non-nullable by default. Add `NULL` or use `Nullable(T)` to allow `NULL`. |
 | `DEFAULT expr` | Used when a column is omitted in `INSERT`. |
+| `GENERATED {ALWAYS \| BY DEFAULT} AS IDENTITY` / `AUTO_INCREMENT` | Auto-generates integer values via an owned sequence (or use `SMALLSERIAL` / `SERIAL` / `BIGSERIAL`; see [CREATE SEQUENCE](./create-sequence.mdx)). |
 | `REALIZED expr` | Computed and stored on write; omitted from `SELECT *`. |
 | `ALIAS expr` | Computed on read; takes no disk space and is omitted from `SELECT *`. |
 | `COLLATE 'locale'` | Attaches a language collation to a string column (see [Collations](../expressions/collations.mdx)). |
-| `CODEC(...)` | Custom compression for the column (such as `ZSTD` or `Delta, LZ4`). |
-| `TTL expr` | Resets expired column values to their default. |
+| `CODEC(...)` | Custom compression for fixed-width columns (`Delta`, `DoubleDelta`, `Gorilla`, `T64` combined with `NONE`, `LZ4`, or `ZSTD(level)`). |
+| `TTL expr` | Resets expired column values to the column's type default. |
 
 ## See Also
 
+- [Table Engines, TTL, Projections, and Codecs](../table-engines.mdx)
+- [Partitioning](../partitioning.mdx)
 - [Data Types](../data-types/overview.mdx)
 - [Constraints](../constraints.mdx)
 - [CHANGE TABLE](./change-table.mdx)

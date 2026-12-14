@@ -59,59 +59,129 @@ SELECT
 
 ## Clock and Time Zone
 
-Clock functions capture one timestamp per statement. Functions below are case-sensitive unless marked *(case-insensitive)*.
+Clock functions capture one timestamp per statement. Functions below are case-sensitive unless marked `case-insensitive`.
 
-| Function | Description |
-| --- | --- |
-| `now([tz])` | *(case-insensitive)* Current `DateTime`, optionally in IANA time zone `tz`. |
-| `now64([scale[, tz]])` | *(case-insensitive)* Current `DateTime64(scale)` (`scale` 0–9, default `3`). |
-| `today([tz])` | *(case-insensitive)* Current `Date`. |
-| `yesterday([tz])` | Yesterday's `Date`. |
-| `timezone()` | *(case-insensitive)* Active session time zone name (`'UTC'`). |
+<ParamField name="now([tz])" type="DateTime" post={["case-insensitive"]}>
+  Current `DateTime`, optionally in IANA time zone `tz`.
+</ParamField>
+
+<ParamField name="now64([scale[, tz]])" type="DateTime64(scale)" post={["case-insensitive"]}>
+  Current `DateTime64(scale)` (`scale` `0`–`9`, default `3`).
+</ParamField>
+
+<ParamField name="today([tz])" type="Date" post={["case-insensitive"]}>
+  Current `Date`.
+</ParamField>
+
+<ParamField name="yesterday([tz])" type="Date">
+  Yesterday's `Date`.
+</ParamField>
+
+<ParamField name="timezone()" type="String" post={["case-insensitive"]}>
+  Active session time zone name (`'UTC'`).
+</ParamField>
 
 ## Extracting Calendar Parts
 
 Most extraction functions accept an optional constant IANA `tz` string as their last argument.
 
-| Function | Description |
-| --- | --- |
-| `year(dt[, tz])`, `quarter(dt[, tz])`, `month(dt[, tz])` | Year, quarter (`1`–`4`), or month (`1`–`12`). |
-| `day_of_month(dt[, tz])`, `day_of_year(dt[, tz])` | Day of month (`1`–`31`) or day of year (`1`–`366`). |
-| `day_of_week(dt[, mode[, tz]])` | Day of week (`mode` `0`: Mon=1..Sun=7; `1`: Mon=0..Sun=6; `2`: Sun=0..Sat=6; `3`: Sun=1..Sat=7). |
-| `hour(dt[, tz])`, `minute(dt[, tz])`, `second(dt[, tz])` | Time-of-day parts (`0`–`23`, `0`–`59`, `0`–`59`). |
-| `to_yyyymm(dt[, tz])`, `to_yyyymmdd(dt[, tz])`, `to_yyyymmdd_hhmmss(dt[, tz])` | Compact integer encodings (`202607`, `20260704`, `20260704183000`). |
+<ParamField name="year(dt[, tz]) / quarter(dt[, tz]) / month(dt[, tz])" type="UInt16 | UInt8">
+  Year, quarter (`1`–`4`), or month (`1`–`12`).
+</ParamField>
+
+<ParamField name="day_of_month(dt[, tz]) / day_of_year(dt[, tz])" type="UInt8 | UInt16">
+  Day of month (`1`–`31`) or day of year (`1`–`366`).
+</ParamField>
+
+<ParamField name="day_of_week(dt[, mode[, tz]])" type="UInt8">
+  Day of week (`mode` `0`: Mon=1..Sun=7; `1`: Mon=0..Sun=6; `2`: Sun=0..Sat=6; `3`: Sun=1..Sat=7).
+</ParamField>
+
+<ParamField name="hour(dt[, tz]) / minute(dt[, tz]) / second(dt[, tz])" type="UInt8">
+  Time-of-day parts (`0`–`23`, `0`–`59`, `0`–`59`).
+</ParamField>
+
+<ParamField name="to_yyyymm(dt[, tz]) / to_yyyymmdd(dt[, tz]) / to_yyyymmdd_hhmmss(dt[, tz])" type="UInt32 | UInt64">
+  Compact integer encodings (`202607`, `20260704`, `20260704183000`).
+</ParamField>
 
 ## Truncating and Time Buckets
 
-| Function | Description |
-| --- | --- |
-| `start_of_day(dt[, tz])`, `start_of_week(dt[, mode[, tz]])` | Round down to start of day or week. |
-| `start_of_month(dt[, tz])`, `start_of_quarter(dt[, tz])`, `start_of_year(dt[, tz])` | Round down to first day of month, quarter, or year. |
-| `start_of_interval(val, INTERVAL n unit[, origin][, tz])` | Align a date, datetime, or integer down to an interval bucket. |
-| `time_bucket(interval, ts[, origin][, tz])` | *(case-insensitive)* Align `ts` to a fixed or calendar bucket (`INTERVAL` or string like `'15 minutes'`). |
-| `tumble_start(ts, interval[, tz])`, `tumble_end(ts, interval[, tz])` | *(case-insensitive)* Start / exclusive end of the tumbling window containing `ts`. |
-| `hop_start(ts, hop, window[, tz])`, `hop_end(ts, hop, window[, tz])` | *(case-insensitive)* Start / exclusive end of the earliest hopping window containing `ts`. |
+<ParamField name="start_of_day(dt[, tz]) / start_of_week(dt[, mode[, tz]])" type="Date | DateTime">
+  Round down to start of day or week.
+</ParamField>
+
+<ParamField name="start_of_month(dt[, tz]) / start_of_quarter(dt[, tz]) / start_of_year(dt[, tz])" type="Date">
+  Round down to the first day of month, quarter, or year.
+</ParamField>
+
+<ParamField name="start_of_interval(val, INTERVAL n unit[, origin][, tz])" type="Date | DateTime | integer">
+  Align a date, datetime, or integer down to an interval bucket.
+</ParamField>
+
+<ParamField name="time_bucket(interval, ts[, origin][, tz])" type="Date | DateTime | DateTime64" post={["case-insensitive"]}>
+  Align `ts` to a fixed or calendar bucket (`INTERVAL` or string like `'15 minutes'`).
+</ParamField>
+
+<ParamField name="tumble_start(ts, interval[, tz]) / tumble_end(ts, interval[, tz])" type="DateTime | DateTime64" post={["case-insensitive"]}>
+  Start / exclusive end of the tumbling window containing `ts`.
+</ParamField>
+
+<ParamField name="hop_start(ts, hop, window[, tz]) / hop_end(ts, hop, window[, tz])" type="DateTime | DateTime64" post={["case-insensitive"]}>
+  Start / exclusive end of the earliest hopping window containing `ts`.
+</ParamField>
 
 ## Arithmetic and Differences
 
-| Function | Description |
-| --- | --- |
-| `add_days`, `add_weeks`, `add_months`, `add_quarters`, `add_years` | Add `n` calendar units to a date or datetime (e.g. `add_days(dt, 7)`). |
-| `subtract_days`, `subtract_weeks`, `subtract_months`, `subtract_quarters`, `subtract_years` | Subtract `n` calendar units (e.g. `subtract_months(dt, 1)`). |
-| `date_diff('unit', start, end[, tz])` | *(case-insensitive)* Count `'unit'` boundaries crossed between `start` and `end`. |
-| `age('unit', start, end[, tz])` | *(case-insensitive)* Completed `'unit'` difference between `start` and `end`. |
-| `time_diff_seconds(start, end)` | *(case-insensitive)* `end - start` in whole seconds (`Int64`). |
+<ParamField name="add_days / add_weeks / add_months / add_quarters / add_years" type="Date | DateTime | DateTime64">
+  Add `n` calendar units to a date or datetime (for example, `add_days(dt, 7)`).
+</ParamField>
+
+<ParamField name="subtract_days / subtract_weeks / subtract_months / subtract_quarters / subtract_years" type="Date | DateTime | DateTime64">
+  Subtract `n` calendar units (for example, `subtract_months(dt, 1)`).
+</ParamField>
+
+<ParamField name="date_diff('unit', start, end[, tz])" type="Int64" post={["case-insensitive"]}>
+  Count `'unit'` boundaries crossed between `start` and `end`.
+</ParamField>
+
+<ParamField name="age('unit', start, end[, tz])" type="Int64" post={["case-insensitive"]}>
+  Completed `'unit'` difference between `start` and `end`.
+</ParamField>
+
+<ParamField name="time_diff_seconds(start, end)" type="Int64" post={["case-insensitive"]}>
+  `end - start` in whole seconds.
+</ParamField>
 
 ## Formatting, Time Zones, and Parsing
 
-| Function | Description |
-| --- | --- |
-| `format_datetime(dt, fmt[, tz])` | Format with `%`-specifiers (`%Y`, `%m`, `%M`, `%d`, `%H`, `%i`, `%S`, etc.). |
-| `to_timezone(dt, tz)` | Display the same instant in constant IANA time zone `tz`. |
-| `timezone_offset(dt_or_tz)` | UTC offset in seconds (`Int32`) for a `DateTime` or IANA zone name. |
-| `to_unix_timestamp(val[, tz])` | Convert string, `Date`, or `DateTime` to Unix epoch seconds (`UInt32`). |
-| `from_unix_timestamp(ts[, fmt[, tz]])` | Convert Unix epoch seconds to `DateTime` (or formatted `String` if `fmt` is given). |
-| `parse_datetime_auto(s[, tz])` | Best-effort date/time string parser (also `*_or_null`, `*_or_zero`, and `parse_datetime_auto_us*` for `MM/DD/YYYY`). |
+<ParamField name="format_datetime(dt, fmt[, tz])" type="String">
+  Format with `%`-specifiers (`%Y`, `%m`, `%M`, `%d`, `%H`, `%i`, `%S`, etc.).
+</ParamField>
+
+<ParamField name="to_timezone(dt, tz)" type="DateTime | DateTime64">
+  Display the same instant in constant IANA time zone `tz`.
+</ParamField>
+
+<ParamField name="timezone_offset(dt_or_tz)" type="Int32">
+  UTC offset in seconds for a `DateTime` or IANA zone name.
+</ParamField>
+
+<ParamField name="to_unix_timestamp(val[, tz])" type="UInt32">
+  Convert string, `Date`, or `DateTime` to Unix epoch seconds.
+</ParamField>
+
+<ParamField name="date(x[, tz])" type="Date" post={["case-insensitive"]}>
+  Shorthand alias for `to_date(x[, tz])`.
+</ParamField>
+
+<ParamField name="from_unix_timestamp(ts[, fmt[, tz]])" type="DateTime | String">
+  Convert Unix epoch seconds to `DateTime` (or formatted `String` if `fmt` is given).
+</ParamField>
+
+<ParamField name="parse_datetime_auto(s[, tz])" type="DateTime | DateTime64">
+  Best-effort date/time string parser; also `parse_datetime_auto_or_null`, `parse_datetime_auto_or_zero`, `parse_datetime_auto_us`, `parse_datetime_auto_us_or_null`, and `parse_datetime_auto_us_or_zero` (for `MM/DD/YYYY`).
+</ParamField>
 
 ## See Also
 

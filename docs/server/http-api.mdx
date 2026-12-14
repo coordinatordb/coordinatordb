@@ -1,0 +1,97 @@
+---
+title: "HTTP SQL API"
+description: "Run SQL queries, stream bulk inserts, and pass bind parameters over CoordinatorDB's built-in HTTP interface."
+language: en
+navigation:
+  label: "HTTP SQL API"
+---
+
+# HTTP SQL API
+
+CoordinatorDB includes a simple HTTP/1.1 SQL interface on `http://127.0.0.1:24702` by default. For safety, it only binds to loopback (`127.0.0.1`, `::1`, or `localhost`). Put an HTTPS [Reverse Proxy](./reverse-proxy.mdx) in front of it for remote clients, or turn it off with `<http><enabled>false</enabled></http>`.
+
+## Examples
+
+Run a read-only query with `GET` and a bind parameter:
+
+```bash
+curl -s -u analyst:secret \
+  'http://127.0.0.1:24702/?database=analytics&param_min=100&query=SELECT+id+FROM+orders+WHERE+amount+%3E%3D+%7Bmin%3AInt64%7D+FORMAT+json_lines'
+```
+
+Stream a file into a table with `POST`:
+
+```bash
+curl -s -u writer:secret -X POST \
+  --data-binary @orders.jsonl \
+  'http://127.0.0.1:24702/?query=INSERT+INTO+orders+FORMAT+json_lines'
+```
+
+Send SQL in the `POST` body (including a full single-request transaction):
+
+```bash
+curl -s -u writer:secret -X POST \
+  -d 'BEGIN; INSERT INTO orders VALUES (1, 50); COMMIT;' \
+  'http://127.0.0.1:24702/?database=analytics'
+```
+
+## Endpoints
+
+| Request | Auth (`users.xml`) | What It Does |
+| --- | --- | --- |
+| `GET /ping` | Never | Health check — returns `200 OK` with `Ok.\n`. |
+| `OPTIONS /` | Never | CORS preflight — returns `204 No Content`. |
+| `GET /` (no `query`) | Yes | Authenticated liveness check — returns `200 OK` with `Ok.\n`. |
+| `GET /?query=...` | Yes | Runs a **read-only** query. Non-empty request bodies return `400` (`INVALID_ARGUMENT`); writes or DDL return `403` (`READ_ONLY`). |
+| `POST /` | Yes | Runs SQL from the request body, or runs `?query=INSERT ... FORMAT <fmt>` with data streamed in the body. |
+
+## Query Parameters
+
+Only these query-string keys are accepted (unknown or repeated keys return `400 Bad Request`):
+
+| Parameter | Purpose |
+| --- | --- |
+| `query` | URL-encoded SQL text (required for `GET` queries; optional for `POST` if SQL is in the body). |
+| `database` | Database to run against (defaults to `default`). |
+| `param_<name>` | Value for a named SQL bind parameter (`{name:Type}`, `:name`, or `@name`). |
+
+## How HTTP Requests Behave
+
+- **Fresh session every request**: HTTP is stateless — `USE`, `SET`, and temporary tables reset before every request.
+- **No `PREPARE` over HTTP**: stateful `PREPARE`/`EXECUTE`/`DEALLOCATE` are rejected over HTTP. Use `param_<name>` bind parameters (or native TCP) instead.
+- **Transactions**: a `BEGIN; ...; COMMIT;` transaction works if it starts and finishes inside one `POST` request. Leaving a transaction open rolls it back automatically and returns an error.
+- **Streaming**: responses stream in 64 KiB chunks. Headers are sent once the first chunk (or clean empty result) is ready; if an error happens mid-stream, the body aborts.
+- **CORS**: `/` sends `Access-Control-Allow-Origin: *`, `Access-Control-Allow-Methods: GET, POST, OPTIONS`, and `Access-Control-Allow-Headers: Authorization, Content-Type`.
+- **Auth**: when `users.xml` defines users, missing or wrong credentials return `401 Unauthorized` with `WWW-Authenticate: Basic realm="CoordinatorDB"`.
+
+## HTTP Status Codes
+
+| Status | When It Is Returned |
+| --- | --- |
+| `200` / `204` | Success / CORS preflight |
+| `400` | Bad URL parameters, non-empty `GET` body, SQL/format error, or any error not listed below |
+| `401` | `AUTHENTICATION_REQUIRED` or `AUTHENTICATION_FAILED` |
+| `403` | `ACCESS_DENIED` or `READ_ONLY` (for example, a write on `GET`) |
+| `409` | `TRANSACTION_CONFLICT` |
+| `500` | `IO_ERROR` or `INTERNAL_ERROR` |
+| `503` | `TOO_MANY_CONNECTIONS` or `TOO_MANY_QUERIES` |
+| `504` | `TIMEOUT_EXCEEDED` |
+
+## Configuration
+
+```xml
+<coordinator>
+  <http>
+    <enabled>true</enabled>
+    <host>127.0.0.1</host>
+    <port>24702</port>
+  </http>
+</coordinator>
+```
+
+## See Also
+
+- [Browser Playground](./playground.mdx)
+- [Reverse Proxy](./reverse-proxy.mdx)
+- [Parameters](../sql/query-syntax/parameters.mdx)
+- [Security](../operations/security/overview.mdx)

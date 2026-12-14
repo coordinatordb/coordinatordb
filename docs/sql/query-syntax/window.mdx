@@ -118,7 +118,21 @@ ORDER BY amount, id;
 | 3 | 30 | 75 |
 :::
 
-Optional frame exclusions (`EXCLUDE CURRENT ROW`, `EXCLUDE GROUP`, `EXCLUDE TIES`, `EXCLUDE NO OTHERS`) can drop specific rows from the frame.
+Optional frame exclusions (`EXCLUDE CURRENT ROW`, `EXCLUDE GROUP`, `EXCLUDE TIES`, `EXCLUDE NO OTHERS`) drop selected rows from the frame, and navigation window functions (`first_value`, `last_value`, `nth_value`, `lag`, `lead`, `lagInFrame`, `leadInFrame`) accept `IGNORE NULLS` or `RESPECT NULLS`:
+
+```sql
+SELECT
+    id,
+    amount,
+    sum(amount) OVER (
+        ORDER BY id
+        ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING
+        EXCLUDE CURRENT ROW
+    ) AS neighbors_sum,
+    lag(amount, 1, 0) IGNORE NULLS OVER (ORDER BY id) AS prev_non_null
+FROM sales
+ORDER BY id;
+```
 
 ## See Also
 

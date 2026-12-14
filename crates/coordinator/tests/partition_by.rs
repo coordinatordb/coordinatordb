@@ -497,10 +497,7 @@ fn move_partition_between_configured_disks() {
 
     let cfg = EngineConfig {
         storage: StorageConfig {
-            disks: vec![DiskConfig {
-                name: "cold".to_owned(),
-                path: cold_dir.clone(),
-            }],
+            disks: vec![DiskConfig::local("cold", cold_dir.clone())],
             ..Default::default()
         },
         ..Default::default()

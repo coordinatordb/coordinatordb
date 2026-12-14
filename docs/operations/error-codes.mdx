@@ -1,0 +1,208 @@
+---
+title: "Error Codes Reference"
+description: "Complete registry of all stable CoordinatorDB numeric error codes across SQL, Format, I/O, Constraint, Server, and Resource Limit categories."
+language: en
+navigation:
+  label: "Error Codes"
+---
+
+# Error Codes Reference
+
+Every error returned by CoordinatorDB includes a stable numeric code, a symbolic uppercase name, and a contextual message:
+
+```text
+CoordinatorDB::Exception [code=1002 name=UNKNOWN_TABLE]: Unknown table users
+```
+
+Applications and scripts should match errors by numeric code or symbolic name rather than parsing free-form message text. The thousands digit identifies the error category:
+
+| Range | Category | Meaning |
+| --- | --- | --- |
+| `1000`–`1999` | SQL | Query syntax, binding, type, schema, transaction, or cluster topology errors |
+| `2000`–`2999` | Format | Corrupt metadata, checksum mismatch, or decompression failures |
+| `3000`–`3999` | I/O | Storage, lock, or network I/O errors |
+| `4000`–`4999` | Constraint | `CHECK`, `UNIQUE`, or `FOREIGN KEY` violations |
+| `5000`–`5999` | Server | Protocol, configuration, authentication, Raft consensus, or internal faults |
+| `6000`–`6999` | Resource Limit | Memory caps, connection/query limits, timeouts, or cancellation |
+
+Query live error counts since server start with `SELECT * FROM system.errors;` (set `SET system_events_show_zero_values = 1;` to include codes with zero occurrences).
+
+## SQL Errors (`1000`–`1999`)
+
+| Code | Name | Description |
+| ---: | --- | --- |
+| `1000` | `SQL_ERROR` | Fallback SQL error when no specific code applies. |
+| `1001` | `SYNTAX_ERROR` | SQL text does not follow the grammar. |
+| `1002` | `UNKNOWN_TABLE` | Referenced table or table-like source does not exist. |
+| `1003` | `UNKNOWN_COLUMN` | Referenced column does not exist in scope. |
+| `1004` | `UNKNOWN_DATABASE` | Referenced database does not exist. |
+| `1005` | `UNKNOWN_INDEX` | Referenced index does not exist. |
+| `1006` | `UNKNOWN_VIEW` | Referenced view does not exist. |
+| `1008` | `UNKNOWN_FUNCTION` | Called scalar, aggregate, window, or table function does not exist. |
+| `1010` | `OBJECT_ALREADY_EXISTS` | Target object name is already in use. |
+| `1011` | `AMBIGUOUS_COLUMN` | Unqualified column matches multiple sources in scope. |
+| `1012` | `INVALID_ARGUMENT` | Argument value is not accepted by a function, clause, or command. |
+| `1013` | `UNSUPPORTED_FEATURE` | Statement uses an unsupported SQL or cluster feature. |
+| `1014` | `INVALID_TRANSACTION_STATE` | Operation invalid for current transaction state (e.g. `COMMIT` outside `BEGIN`, nested `BEGIN`, aborted tx, or persistent cluster DDL inside `BEGIN`). |
+| `1017` | `READ_ONLY` | Attempted write on a read-only object, `GET` HTTP request, read-only transaction, replica, or `REALIZED` column. |
+| `1018` | `TYPE_MISMATCH` | Value type does not match what the expression or target requires. |
+| `1021` | `STRING_TOO_LONG` | String or binary value exceeds the allowed size. |
+| `1025` | `INCORRECT_DATA` | Input payload is malformed (invalid JSON, `Variant`, or duplicate target row in `MERGE`). |
+| `1026` | `INCOMPLETE_INPUT` | SQL text ends unexpectedly (unclosed quote or truncated statement). |
+| `1027` | `COLUMN_COUNT_MISMATCH` | Two column lists that must match in width do not. |
+| `1028` | `WRONG_ARGUMENT_COUNT` | Function called with the wrong number of arguments. |
+| `1029` | `FUNCTION_MISUSE` | Function or modifier used in a disallowed context. |
+| `1030` | `UNKNOWN_WINDOW` | `OVER` or window clause references an undefined named window. |
+| `1031` | `CIRCULAR_REFERENCE` | Definition references itself (view, generated column, or window chain). |
+| `1032` | `SQL_LIMIT_EXCEEDED` | Statement exceeded an engine or configured input-spool limit. |
+| `1033` | `INVALID_DEFINITION` | Table, index, view, CTE, or window definition breaks a rule. |
+| `1035` | `DEPENDENT_OBJECTS_EXIST` | `DROP` or `CHANGE` refused because other objects depend on the target. |
+| `1036` | `DUPLICATE_COLUMN` | Same column name declared twice where names must be unique. |
+| `1037` | `UNKNOWN_TYPE` | Unknown type name or wrong case for a case-sensitive native type. |
+| `1038` | `INVALID_TYPE_DEFINITION` | Invalid type parameters or nesting (e.g. `FixedString(0)`, `Nullable(Array(T))`, `Variant` in `Variant`). |
+| `1039` | `DATA_TYPE_CANNOT_BE_USED_IN_TABLES` | Non-storable type (`Nothing`) used as a table column type. |
+| `1040` | `ILLEGAL_TYPE_OF_ARGUMENT` | Function, operator, aggregate, clause, or index rejects the argument type. |
+| `1041` | `NO_COMMON_TYPE` | Values have no common supertype. |
+| `1042` | `CANNOT_CONVERT_TYPE` | Conversion does not exist, overflows, or converts `NULL` to a non-`Nullable` type. |
+| `1043` | `CANNOT_PARSE_TEXT` | Text is not a valid representation of the target type or has trailing characters. |
+| `1044` | `UNKNOWN_ELEMENT_OF_ENUM` | Value is not a member of the target `Enum` type. |
+| `1045` | `DECIMAL_OVERFLOW` | `Decimal` arithmetic or conversion overflowed its precision. |
+| `1046` | `TOO_LARGE_STRING_SIZE` | Value exceeds the byte length of `FixedString(N)`. |
+| `1047` | `ILLEGAL_DIVISION` | Integer division or modulo by zero. |
+| `1048` | `UNKNOWN_TIMEZONE` | Unknown IANA time zone name. |
+| `1049` | `SIZES_OF_ARRAYS_DONT_MATCH` | Parallel arrays in `Nested`, `ARRAY JOIN`, `nested()`, or `QBit` have mismatched lengths. |
+| `1050` | `SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY` | `LowCardinality` wraps a narrow fixed-width type where dictionary encoding is counter-productive. |
+| `1051` | `INCORRECT_RESULT_OF_SCALAR_SUBQUERY` | Scalar subquery returned zero rows for a non-`Nullable` composite type (or >1 row). |
+| `1052` | `CANNOT_PARSE_NUMBER` | Text cannot be parsed as the target numeric type. |
+| `1053` | `CANNOT_PARSE_BOOL` | Text cannot be parsed as `Bool`. |
+| `1054` | `CANNOT_PARSE_DATE` | Text cannot be parsed as `Date` or `Date32`. |
+| `1055` | `CANNOT_PARSE_DATETIME` | Text cannot be parsed as `DateTime`, `DateTime64`, `Time`, or `Time64`. |
+| `1056` | `CANNOT_PARSE_UUID` | Text cannot be parsed as `UUID`. |
+| `1057` | `CANNOT_PARSE_IPV4` | Text cannot be parsed as `IPv4`. |
+| `1058` | `CANNOT_PARSE_IPV6` | Text cannot be parsed as `IPv6`. |
+| `1059` | `CANNOT_READ_ARRAY_FROM_TEXT` | Malformed array text syntax. |
+| `1060` | `CANNOT_READ_MAP_FROM_TEXT` | Malformed map text syntax. |
+| `1061` | `CANNOT_PARSE_INPUT_ASSERTION_FAILED` | Missing required delimiter or premature end of composite text value. |
+| `1062` | `CANNOT_PARSE_QUOTED_STRING` | Missing or malformed quoted string in composite input. |
+| `1063` | `UNEXPECTED_DATA_AFTER_PARSED_VALUE` | Trailing characters after a complete array, tuple, or map value. |
+| `1064` | `ARGUMENT_OUT_OF_BOUND` | Tuple/QBit index or string slice offset is out of bounds. |
+| `1065` | `ATTEMPT_TO_READ_AFTER_EOF` | Empty input or unexpected EOF while reading a value or binary stream. |
+| `1066` | `UNSUPPORTED_COLLATION_LOCALE` | Unknown collation locale or invalid locale keyword. |
+| `1067` | `BAD_COLLATION` | Collation applied to a non-string key or conflicting collations compared. |
+| `1068` | `EXPECTED_ALL_OR_DISTINCT` | Bare `UNION` without `ALL` or `DISTINCT`. |
+| `1069` | `TOO_DEEP_RECURSION` | Recursive CTE exceeded 1,000 iterations. |
+| `1070` | `INVALID_LIMIT_EXPRESSION` | `LIMIT` or `OFFSET` is not a valid constant integer or fraction in `[0, 1]`. |
+| `1071` | `UNKNOWN_STORAGE` | Unknown table engine name. |
+| `1072` | `UNKNOWN_INDEX_TYPE` | Unknown `CREATE INDEX ... TYPE` name. |
+| `1073` | `UNKNOWN_SETTING` | Unknown query or table setting name. |
+| `1074` | `INVALID_SETTING_VALUE` | Value is out of range or wrong type for the setting. |
+| `1075` | `INVALID_ENGINE_ARGUMENTS` | Invalid arguments passed to `ENGINE = name(...)`. |
+| `1078` | `TEXT_INDEX_NOT_SUPPORTED_BY_ENGINE` | Search/skipping index requested on an engine that does not support it. |
+| `1079` | `UPDATE_DELETE_NOT_SUPPORTED_BY_ENGINE` | `DELETE` or `UPDATE` targeted an engine that does not support it. |
+| `1085` | `SORTING_KEY_NOT_SUPPORTED_BY_ENGINE` | `ORDER BY` or `PRIMARY KEY` used on an engine without sorting keys (such as `Memory`). |
+| `1086` | `COLUMN_TYPE_NOT_SUPPORTED_BY_ENGINE` | Column type is not supported by the chosen table engine. |
+| `1088` | `SORTING_KEY_ELEMENT_NOT_A_STORED_COLUMN` | `ORDER BY`/`PRIMARY KEY` references an expression, constant, or `ALIAS` column. |
+| `1089` | `DUPLICATE_SORTING_KEY_COLUMN` | Same column repeated in `ORDER BY` or `PRIMARY KEY`. |
+| `1090` | `PRIMARY_KEY_NOT_PREFIX_OF_SORTING_KEY` | `PRIMARY KEY` is not a leading prefix of `ORDER BY`. |
+| `1091` | `TOO_MANY_PARTS` | Table/partition active part count reached `part_limit`. |
+| `1092` | `ALTER_SETTINGS_NOT_SUPPORTED_BY_ENGINE` | Engine does not support `CHANGE TABLE ... MODIFY SETTING`. |
+| `1093` | `READONLY_SETTING` | Attempted to change a creation-time-only setting (such as `index_step`). |
+| `1094` | `SETTING_CONSTRAINT_VIOLATION` | Contradictory settings (such as `min_rows > max_rows`). |
+| `1095` | `MERGES_STOPPED` | `OPTIMIZE TABLE` rejected because merges are stopped (`SYSTEM STOP MERGES`). |
+| `1096` | `ALTER_OF_COLUMN_IS_FORBIDDEN` | Forbidden drop, rename, or incompatible type change of a key column. |
+| `1097` | `CANNOT_UPDATE_COLUMN` | `CHANGE TABLE ... UPDATE` assigned a key or `REALIZED` column. |
+| `1098` | `UNFINISHED` | Wait for mutation aborted because the mutation failed or was killed. |
+| `1099` | `MULTIPLE_ASSIGNMENTS_TO_COLUMN` | Same column assigned twice in one `UPDATE`. |
+| `1100` | `NOT_FOUND_COLUMN_IN_BLOCK` | Column not found in table/block during `CHANGE TABLE` or mutation. |
+| `1101` | `NOT_AN_AGGREGATE` | Aggregate query references a non-grouped, non-aggregated column. |
+| `1102` | `FUNCTION_THROW_IF_VALUE_IS_NON_ZERO` | `throw_if()` condition evaluated to nonzero. |
+| `1103` | `TOO_LARGE_ARRAY_SIZE` | Array or aggregate array state exceeded the native size limit. |
+| `1104` | `CANNOT_EXTRACT_TABLE_STRUCTURE` | Schema-less source had no rows or files from which to infer columns. |
+| `1105` | `CLUSTER_DOESNT_EXIST` | Table function referenced an unconfigured cluster name. |
+| `1106` | `ACCESS_DENIED` | Authenticated user lacks required RBAC privilege on the object or action. |
+| `1107` | `UNKNOWN_DICTIONARY` | Referenced dictionary does not exist. |
+| `1108` | `CONCURRENT_DDL` | Table schema changed concurrently during an `INSERT`. |
+| `1109` | `UNKNOWN_PROJECTION` | Referenced projection does not exist. |
+| `1110` | `TRANSACTION_CONFLICT` | First-Committer-Wins MVCC conflict with a concurrent committed write or DDL. |
+| `1111` | `UNKNOWN_SAVEPOINT` | `ROLLBACK TO` or `RELEASE` named a nonexistent savepoint. |
+| `1112` | `UNKNOWN_QUERY_PARAMETER` | Query referenced an unsupplied positional or named bind parameter. |
+| `1113` | `INVALID_PARAMETER_COUNT` | `EXECUTE` supplied the wrong number of arguments for the prepared statement. |
+| `1114` | `PREPARED_STATEMENT_ALREADY_EXISTS` | `PREPARE` reused a prepared statement name already active in the session. |
+| `1115` | `UNKNOWN_PREPARED_STATEMENT` | `EXECUTE` or `DEALLOCATE` named a nonexistent prepared statement. |
+| `1116` | `GENERATED_ALWAYS_COLUMN` | Explicit value given to a `GENERATED ALWAYS AS IDENTITY` column without `OVERRIDING SYSTEM VALUE`. |
+| `1117` | `SEQUENCE_EXHAUSTED` | `nextval()` reached the limit of a `NO CYCLE` sequence. |
+| `1118` | `TOO_MANY_GROUPING_SETS` | `GROUPING SETS` / `ROLLUP` / `CUBE` exceeded the 64-set expansion limit. |
+| `1119` | `CONFLICT_TARGET_REQUIRED` | `ON CONFLICT` / `REPLACE INTO` has no usable `UNIQUE`, explicit target, or `PRIMARY KEY`. |
+| `1120` | `MATERIALIZED_VIEW_CYCLE` | Materialized view references itself or exceeded incremental cascade depth (`16`). |
+| `1121` | `TRIGGER_RECURSION_LIMIT` | Nested trigger execution exceeded maximum depth (`16`). |
+| `1122` | `PROCEDURE_RECURSION_LIMIT` | Stored procedure call chain exceeded maximum depth (`32`). |
+| `1123` | `PROCEDURE_EXCEPTION` | Stored procedure or `DO` block raised an explicit `RAISE EXCEPTION`. |
+| `1124` | `NO_DATA_FOUND` | `SELECT ... INTO STRICT` returned zero rows. |
+| `1125` | `TOO_MANY_ROWS` | `SELECT ... INTO STRICT` returned more than one row. |
+| `1126` | `TOO_MANY_PARTITIONS` | One `INSERT` touched more partitions than `max_partitions_per_insert_block`. |
+| `1127` | `PARTITIONING_NOT_SUPPORTED_BY_ENGINE` | `PARTITION BY` or partition DDL used on a non-partitionable engine (`Memory`). |
+| `1128` | `UNKNOWN_PARTITION` | `ATTACH` or `MOVE` referenced a nonexistent partition or detached part. |
+| `1129` | `UNKNOWN_NODE` | Cluster command referenced an unknown node or shard ID. |
+| `1130` | `NODE_ALREADY_EXISTS` | `SYSTEM ADD NODE` targeted a node ID already registered in the metastore. |
+
+## Format and Storage Corruption Errors (`2000`–`2999`)
+
+| Code | Name | Description |
+| ---: | --- | --- |
+| `2000` | `FORMAT_ERROR` | Catalog metadata, container file, backup manifest, or stored table structure is invalid. |
+| `2001` | `CHECKSUM_DOESNT_MATCH` | Stored data block failed CRC32C checksum verification. |
+| `2002` | `CANNOT_DECOMPRESS` | Compressed block or external compressed stream is corrupt, truncated, or uses an unknown codec. |
+| `2003` | `TOO_MANY_UNEXPECTED_DATA_PARTS` | Corrupt parts on startup exceeded `max_broken_parts` or `max_broken_parts_bytes`. |
+
+## I/O Errors (`3000`–`3999`)
+
+| Code | Name | Description |
+| ---: | --- | --- |
+| `3000` | `IO_ERROR` | Filesystem or network I/O failure. |
+| `3002` | `DATABASE_IN_USE` | Another CoordinatorDB process holds the exclusive OS `flock` on `system-head.cdb`. |
+| `3003` | `OBJECT_STORAGE_ERROR` | A remote object storage operation (S3, Cloudflare R2, or compatible) failed. |
+| `3004` | `OBJECT_STORAGE_READ_ONLY` | A write or mutation targeted an object storage disk configured as read-only. |
+
+## Constraint Violations (`4000`–`4999`)
+
+| Code | Name | Description |
+| ---: | --- | --- |
+| `4000` | `CONSTRAINT_VIOLATION` | Fallback constraint violation when no specific code applies. |
+| `4004` | `CHECK_VIOLATION` | Inserted or updated row evaluated a `CHECK` expression to false. |
+| `4005` | `UNIQUE_VIOLATION` | Write duplicated a `UNIQUE` key on a `Memory` table. |
+| `4006` | `FOREIGN_KEY_VIOLATION` | Write broke a `FOREIGN KEY` parent/child relationship on a `Memory` table. |
+
+## Server, Protocol, Auth, and Consensus Errors (`5000`–`5999`)
+
+| Code | Name | Description |
+| ---: | --- | --- |
+| `5000` | `UNKNOWN_ERROR` | External fallback error with unknown cause. |
+| `5001` | `PROTOCOL_ERROR` | Client or peer broke the native TCP wire protocol framing. |
+| `5002` | `CONFIGURATION_ERROR` | Invalid CLI flag, `config.xml`, or `users.xml`. |
+| `5003` | `RESPONSE_TOO_LARGE` | Response exceeded the negotiated protocol frame size limit. |
+| `5004` | `INTERNAL_ERROR` | Internal engine invariant violation (bug). |
+| `5006` | `REQUEST_TOO_LARGE` | Request exceeded the negotiated protocol frame size limit. |
+| `5007` | `AUTHENTICATION_REQUIRED` | Endpoint requires credentials, but none were provided. |
+| `5008` | `AUTHENTICATION_FAILED` | Credentials are malformed, unknown, or do not match `users.xml` / node secret. |
+| `5009` | `NO_METASTORE_QUORUM` | Embedded Raft metastore lost quorum or could not elect a leader in time. |
+| `5010` | `NOT_METASTORE_LEADER` | Metastore write reached a node that is not the current Raft leader. |
+| `5011` | `SHARD_FAILOVER_IN_PROGRESS` | Shard failover already in progress or no eligible replica available. |
+| `5012` | `DISTRIBUTED_TX_OUTCOME_UNKNOWN` | Phase-2 2PC commit decision could not be confirmed due to metastore quorum loss or timeout. |
+
+## Resource Limit Errors (`6000`–`6999`)
+
+| Code | Name | Description |
+| ---: | --- | --- |
+| `6001` | `QUERY_MEMORY_LIMIT_EXCEEDED` | Query exceeded its `max_query_memory` budget. |
+| `6002` | `SERVER_MEMORY_LIMIT_EXCEEDED` | Server exceeded `<limits><max_server_memory>`. |
+| `6003` | `TOO_MANY_QUERIES` | Server reached `<limits><max_running_queries>`. |
+| `6004` | `TOO_MANY_CONNECTIONS` | Server reached `<limits><max_clients>`. |
+| `6005` | `TIMEOUT_EXCEEDED` | Statement exceeded `max_query_time`. |
+| `6006` | `TOO_MANY_RETRIES_TO_FETCH_PARTS` | Repeated table source produced empty passes past retry cap. |
+| `6007` | `QUERY_WAS_CANCELLED` | Query was cancelled by client disconnect or explicit cancellation. |
+
+## See Also
+
+- [Troubleshooting](../troubleshooting.mdx)
+- [Logging and Audit](./logging.mdx)
+- [System Tables](../sql/meta/overview.mdx)

@@ -65,8 +65,8 @@ CREATE INDEX [IF NOT EXISTS] index_name
 | `minmax` | Range filters (`<`, `>`, `BETWEEN`) on numbers and dates. |
 | `set(N)` | `=` and `IN` filters on columns with few unique values. |
 | `bloom_filter[(p)]` | `=` and `IN` filters on high-cardinality columns. |
-| `full_text('simple'[, k1, b])` | Word search and relevance ranking with `bm25()`. |
-| `vector_similarity('hnsw', metric, dims[, ...])` | Nearest-neighbor search over float arrays. |
+| `full_text('simple'[, k1, b])` | Word search and relevance ranking with `bm25()` on a stored `String` column (default `k1 = 1.2`, `b = 0.75`). |
+| `vector_similarity('hnsw', metric, dims[, quantization, connectivity, expansion_add])` | Disk-backed HNSW nearest-neighbor search over `Array(Float16\|BFloat16\|Float32\|Float64)` (`metric`: `'l2_distance'`, `'cosine_distance'`, `'dot_product'`; `quantization`: `'f64'`, `'f32'`, `'f16'`, `'bf16'` default, `'i8'`, `'b1'`; default `connectivity = 32`, `expansion_add = 128`). |
 
 ## Notes
 
@@ -79,4 +79,5 @@ CREATE INDEX [IF NOT EXISTS] index_name
 ## See Also
 
 - [Indexes](../indexes.mdx)
+- [Search and Vector Functions](../functions/search-and-vector.mdx)
 - [CHANGE TABLE](./change-table.mdx)

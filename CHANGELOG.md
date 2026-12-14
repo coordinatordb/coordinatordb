@@ -1,4 +1,22 @@
 # Changelog
+## 0.1.16 (2026-12-14)
+
+### Features
+
+#### Lazy shard enlistment for distributed transactions
+
+Replaced eager `REQUEST_TX_BEGIN` fan-out across all remote shard primaries with lazy shard enlistment in `coordinator-cluster`. `BEGIN` now opens only the local MVCC transaction and pins `Arc<TopologySnapshot>` in O(1) with zero remote RPCs. Remote shard primaries enlist on demand on first statement access (`INSERT`, streaming `INSERT`, Level 1/2/DAG `SELECT`, and multi-shard DML) while replaying any active `SAVEPOINT`s and honoring `SET TRANSACTION READ ONLY | READ WRITE`. `SAVEPOINT`, `ROLLBACK TO` (restoring `Clean`/`Dirty` participant phases to preserve 0PC/1PC fast paths), `RELEASE`, `SET TRANSACTION`, `ROLLBACK`, `COMMIT`, disconnect cleanup, and `system.distributed_transactions` operate strictly on enlisted shards, so offline shards no longer block `BEGIN` or transactions that never touch them.
+
+#### Compute-storage separation with AWS S3, Cloudflare R2, local block cache, hot-to-cold spillover, and zero-copy replication
+
+Added the `coordinator-object-store` crate implementing `FileStore` over AWS S3, S3-compatible providers (MinIO, Ceph, Wasabi, B2), and first-class Cloudflare R2 (`<type>r2</type>` with `<account_id>`, `<jurisdiction>`, `region = "auto"`, path-style addressing, and uniform multipart uploads). Added a persistent 16-sharded local NVMe block cache (`LocalBlockCache` with 1 MiB aligned chunks, LRU eviction, single-flight deduplication, HTTP Range GET coalescing, write-through, and CRC32C self-healing), ordered multi-volume `hot -> cold` storage policies with automatic background `MergeColumns` spillover, remote `_meta/` manifest sync for instant cold-start recovery, zero-copy shared-bucket replication (`REQUEST_REPL_BLOB_REF` and `BOOTSTRAP_KIND_MERGECOLUMNS_BLOB_REF` with primary-owned GC), `system.storage_cache`, real object-disk metadata in `system.storage_targets`, `SYSTEM DROP FILESYSTEM CACHE`, `SYSTEM SYNC STORAGE METADATA`, and error codes `OBJECT_STORAGE_ERROR` (`3003`) and `OBJECT_STORAGE_READ_ONLY` (`3004`).
+
+### Fixes
+
+#### Complete documentation coverage across all CoordinatorDB features
+
+Added full user documentation for clustering, replication, the embedded Raft metastore, multi-stage distributed DAG queries, distributed 2PC transactions, `MergeColumns` `PARTITION BY`, table engines (`MergeColumns` and `Memory` settings, `TTL`, `PROJECTION`, `CODEC`), multi-disk storage policies, offline backup and PITR recovery, missing SQL statements (`CREATE DATABASE`, `CREATE DICTIONARY`, `RENAME TABLE`, `TRUNCATE TABLE`, `OPTIMIZE TABLE`, `EXPLAIN`, `EXISTS`, `KILL MUTATION`, `SYSTEM`), missing data types (`UUID`, `IPv4`/`IPv6`, `LowCardinality`, `Nested`, `Dynamic`, `QBit`, `AggregateFunction`), missing function groups (hash/encoding, vector/search, table functions, type conversions), all 33 query settings, all 144 registered error codes, the embedded Rust API, HTTP SQL API, Browser Playground, native wire protocol v20, and additional file formats. Standardized all function reference lists to `<ParamField>` blocks and verified every page, link, and `docs/navigation.json` entry against the codebase.
+
 ## 0.1.15 (2026-12-14)
 
 ### Features
